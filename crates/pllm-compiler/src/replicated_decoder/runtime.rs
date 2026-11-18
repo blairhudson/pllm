@@ -1123,19 +1123,267 @@ impl Drop for Worker {
     }
 }
 
-fn arithmetic_frames(frames: [Option<Message>; 3]) -> Result<Vec<(Party, PeerBytes)>, Error> {
-    frames
-        .into_iter()
-        .flatten()
-        .map(|v| Ok((v.header().to, PeerBytes::Arithmetic(v.encode()?))))
-        .collect()
+/// Convert native fixed batches without deriving allocation capacity from length
+/// or an iterator's size hint. Even an all-None batch retains exactly N slots;
+/// Worker paths returning an empty Vec separately have explicit zero capacity.
+///
+/// Reservation and acceptance precede the first encode. At most N pushes follow,
+/// so none can grow the allocation. On error or unwind, Rust drops the partial
+/// output and the remaining array iterator (including unencoded native owners).
+fn encode_peer_batch<T, U, const N: usize>(
+    frames: [Option<T>; N],
+    mut encode: impl FnMut(T) -> Result<U, Error>,
+) -> Result<Vec<U>, Error> {
+    // Audited native interfaces only. A future wider batch fails closed rather
+    // than silently changing the enclosing transport's cardinality contract.
+    if !matches!(N, 2 | 3) {
+        return Err(Error::Shape);
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(N).map_err(|_| Error::Allocation)?;
+    if out.capacity() != N {
+        return Err(Error::Allocation);
+    }
+    for frame in frames.into_iter().flatten() {
+        out.push(encode(frame)?);
+    }
+    Ok(out)
 }
-fn tensor_frames(frames: [Option<tensor::Frame>; 3]) -> Result<Vec<(Party, PeerBytes)>, Error> {
-    frames
-        .into_iter()
-        .flatten()
-        .map(|v| Ok((v.recipient(), PeerBytes::Tensor(v.encode()?))))
-        .collect()
+
+pub(super) fn arithmetic_frames<const N: usize>(
+    frames: [Option<Message>; N],
+) -> Result<Vec<(Party, PeerBytes)>, Error> {
+    encode_peer_batch(frames, |v| {
+        Ok((v.header().to, PeerBytes::Arithmetic(v.encode()?)))
+    })
+}
+pub(super) fn tensor_frames(
+    frames: [Option<tensor::Frame>; 3],
+) -> Result<Vec<(Party, PeerBytes)>, Error> {
+    encode_peer_batch(frames, |v| {
+        Ok((v.recipient(), PeerBytes::Tensor(v.encode()?)))
+    })
+}
+
+/// Codec/output-container sub-bound ONLY, not Worker transition admission.
+/// Native words, retained Frame metadata/leases, decoding, existing queues,
+/// Workers, retirement/capture and setup are deliberately excluded. In
+/// particular this grants no authority to execute under the stream's 64 MiB cap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PeerCodecBatchBound {
+    pub max_batch_capacity: usize,
+    pub max_batch_backing_bytes: usize,
+    pub max_accepted_frame_bytes: usize,
+    pub max_arithmetic_bytes: usize,
+    pub max_tensor_bytes: usize,
+    pub max_inner_scratch_bytes: usize,
+    pub max_batch_wire_peak_bytes: usize,
+}
+
+/// Allocation-free checked description of the audited codecs, not a caller
+/// supplied size or a budget token. All current Worker Active variants converge
+/// on these converters: Product (3), Tensor and BulkLookup (3), Selection
+/// Negative (3)/Product (2), Trie (2); Idle/local completion returns empty and
+/// Retired/unsupported receive phases refuse. New variants need a fresh audit.
+#[allow(dead_code)] // Enclosing transport admission remains a separate obligation.
+pub(super) fn peer_codec_batch_bound() -> Result<PeerCodecBatchBound, Error> {
+    let max_words = puma::MAX_LANES.checked_mul(2).ok_or(Error::Bounds)?;
+    let arithmetic = max_words
+        .checked_mul(std::mem::size_of::<u64>())
+        .and_then(|n| n.checked_add(44))
+        .ok_or(Error::Bounds)?;
+    let tensor = arithmetic.checked_add(48).ok_or(Error::Bounds)?;
+    let frame = puma::wire::MAX_FRAME_BYTES;
+    if tensor > frame {
+        return Err(Error::Bounds);
+    }
+    Ok(PeerCodecBatchBound {
+        max_batch_capacity: 3,
+        max_batch_backing_bytes: 3usize
+            .checked_mul(std::mem::size_of::<(Party, PeerBytes)>())
+            .ok_or(Error::Bounds)?,
+        max_accepted_frame_bytes: frame,
+        max_arithmetic_bytes: arithmetic,
+        max_tensor_bytes: tensor,
+        max_inner_scratch_bytes: arithmetic,
+        // wire::allocate checks exact byte capacity. tensor::Frame::encode
+        // retains inner while allocating outer, after earlier batch encodings;
+        // compact PUC1 payloads are no larger than ordinary PUM1 payloads.
+        max_batch_wire_peak_bytes: frame
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(arithmetic))
+            .ok_or(Error::Bounds)?,
+    })
+}
+
+#[cfg(test)]
+mod peer_batch_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn exact_capacity_is_array_capacity_not_emitted_length() {
+        for mask in 0u8..8 {
+            let input = std::array::from_fn::<_, 3, _>(|i| {
+                (mask & (1 << i) != 0).then_some(i as u8)
+            });
+            let output = encode_peer_batch(input, Ok).unwrap();
+            let expected: Vec<_> = (0u8..3).filter(|i| mask & (1 << i) != 0).collect();
+            assert_eq!(output, expected);
+            assert_eq!(output.capacity(), 3);
+        }
+        for mask in 0u8..4 {
+            let input = std::array::from_fn::<_, 2, _>(|i| {
+                (mask & (1 << i) != 0).then_some(i as u8)
+            });
+            let output = encode_peer_batch(input, Ok).unwrap();
+            let expected: Vec<_> = (0u8..2).filter(|i| mask & (1 << i) != 0).collect();
+            assert_eq!(output, expected);
+            assert_eq!(output.capacity(), 2);
+        }
+    }
+
+    struct Owner {
+        id: u8,
+        dropped: Rc<Cell<u8>>,
+    }
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            let mask = 1 << self.id;
+            assert_eq!(self.dropped.get() & mask, 0, "owner dropped twice");
+            self.dropped.set(self.dropped.get() | mask);
+        }
+    }
+    fn owners<const N: usize>(dropped: &Rc<Cell<u8>>) -> [Option<Owner>; N] {
+        std::array::from_fn(|id| {
+            Some(Owner {
+                id: id as u8,
+                dropped: dropped.clone(),
+            })
+        })
+    }
+
+    fn check_failure_cleanup<const N: usize>() {
+        for fail_at in 0..N as u8 {
+            let dropped = Rc::new(Cell::new(0));
+            let result = encode_peer_batch(owners::<N>(&dropped), |owner| {
+                if owner.id == fail_at {
+                    Err(Error::Allocation)
+                } else {
+                    Ok((owner.id, owner)) // Like Encoded, retain native owner.
+                }
+            });
+            assert!(matches!(result, Err(Error::Allocation)));
+            assert_eq!(dropped.get(), (1 << N) - 1);
+
+            let dropped = Rc::new(Cell::new(0));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                encode_peer_batch(owners::<N>(&dropped), |owner| {
+                    assert_ne!(owner.id, fail_at, "injected encoder unwind");
+                    Ok((owner.id, owner))
+                })
+            }));
+            assert!(result.is_err());
+            assert_eq!(dropped.get(), (1 << N) - 1);
+        }
+    }
+
+    #[test]
+    fn error_and_unwind_drop_partial_encodings_and_remaining_native_owners() {
+        check_failure_cleanup::<2>();
+        check_failure_cleanup::<3>();
+    }
+
+    #[test]
+    fn success_retains_owners_and_unknown_array_width_refuses_before_encoding() {
+        let dropped = Rc::new(Cell::new(0));
+        let output = encode_peer_batch(owners::<3>(&dropped), Ok).unwrap();
+        assert_eq!(output.capacity(), 3);
+        assert_eq!(dropped.get(), 0);
+        let mut output = output.into_iter();
+        drop(output.next());
+        assert_eq!(dropped.get(), 0b001);
+        drop(output); // Unvisited owners still belong to the iterator.
+        assert_eq!(dropped.get(), 0b111);
+
+        let dropped = Rc::new(Cell::new(0));
+        let called = Cell::new(false);
+        let result = encode_peer_batch(owners::<4>(&dropped), |owner| {
+            called.set(true);
+            Ok(owner)
+        });
+        assert!(matches!(result, Err(Error::Shape)));
+        assert!(!called.get());
+        assert_eq!(dropped.get(), 0b1111);
+    }
+
+    fn message(words: usize, tag: u8) -> (Message, Vec<u8>) {
+        // Independently spell out PUM1 layout, rather than using the encoder to
+        // generate its own expected bytes. Decode imports a real native owner.
+        let mut raw = vec![0; 4 + 32 + 4 + 4 + 8 * words];
+        raw[..4].copy_from_slice(b"PUM1");
+        raw[4..36].fill(tag);
+        raw[36] = Party::P0 as u8;
+        raw[37] = Party::P1 as u8;
+        raw[38] = MessagePhase::Multiply as u8;
+        raw[40..44].copy_from_slice(&(words as u32).to_le_bytes());
+        for (i, word) in raw[44..].chunks_exact_mut(8).enumerate() {
+            word.copy_from_slice(&(i as u64 + u64::from(tag)).to_le_bytes());
+        }
+        (Message::decode(&raw, Party::P0, Party::P1).unwrap(), raw)
+    }
+
+    #[test]
+    fn native_arithmetic_preserves_bytes_order_and_maximum_and_tail_geometry() {
+        for words in [1, 2, 256, 258, 2048] {
+            let (a, raw_a) = message(words, 11);
+            let (b, raw_b) = message(words, 22);
+            let output = arithmetic_frames([Some(a), None, Some(b)]).unwrap();
+            assert_eq!(output.capacity(), 3);
+            assert_eq!(output.len(), 2);
+            for ((to, encoded), raw) in output.iter().zip([raw_a, raw_b]) {
+                assert_eq!(*to, Party::P1);
+                assert!(matches!(encoded, PeerBytes::Arithmetic(_)));
+                assert_eq!(encoded.as_bytes(), raw);
+                assert_eq!(encoded.as_bytes().len(), 44 + words * 8);
+            }
+        }
+        assert_eq!(arithmetic_frames([None, None]).unwrap().capacity(), 2);
+        assert_eq!(tensor_frames([None, None, None]).unwrap().capacity(), 3);
+        assert_eq!(Vec::<(Party, PeerBytes)>::new().capacity(), 0);
+        assert!(arithmetic_frames([None, None, None, None]).is_err());
+    }
+
+    #[test]
+    fn codec_sub_bound_matches_independently_enumerated_layouts() {
+        let bound = peer_codec_batch_bound().unwrap();
+        // MAX_LANES=1024, two words per lane; PUM1=44, PUT1 prefix=48.
+        assert_eq!(puma::MAX_LANES, 1024);
+        assert_eq!(bound.max_batch_capacity, 3);
+        assert_eq!(
+            bound.max_batch_backing_bytes,
+            3 * std::mem::size_of::<(Party, PeerBytes)>()
+        );
+        assert_eq!(bound.max_accepted_frame_bytes, 16512);
+        assert_eq!(bound.max_arithmetic_bytes, 16428);
+        assert_eq!(bound.max_tensor_bytes, 16476);
+        assert_eq!(bound.max_inner_scratch_bytes, 16428);
+        assert_eq!(bound.max_batch_wire_peak_bytes, 65964);
+        for words in [1usize, 2, 256, 258, 2048] {
+            let ordinary_inner = 4 + 32 + 4 + 4 + words * 8;
+            let outer = 4 + 32 + 8 + 4 + ordinary_inner;
+            assert!(ordinary_inner <= bound.max_arithmetic_bytes);
+            assert!(outer <= bound.max_tensor_bytes);
+            // During third encode: two prior finals + inner + new outer.
+            assert!(2 * outer + ordinary_inner + outer <= bound.max_batch_wire_peak_bytes);
+            for bits in [1usize, 7, 18, 63, 64] {
+                let compact_inner = 44 + (words * bits).div_ceil(8);
+                assert!(compact_inner <= ordinary_inner);
+                assert!(48 + compact_inner <= outer);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

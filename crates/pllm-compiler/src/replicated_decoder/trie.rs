@@ -1,7 +1,7 @@
 //! Shared-prefix public lookup, enabled only through explicit parent integration.
 //! The compiler MUST authenticate token-domain and checked-source provenance.
 //! This module cannot validate those facts by observing private token components.
-use super::PeerBytes;
+use super::{arithmetic_frames, PeerBytes};
 use crate::replicated_decoder::*;
 use multiply::{boolean, boolean_to_arithmetic as b2a, conversion, Operand, PartyRuntime, Status};
 use pllm_core::public_file::PublicFile;
@@ -495,18 +495,7 @@ impl TrieLookup {
     }
     fn frames(&mut self, messages: [Option<Message>; 2]) -> Result<Vec<(Party, PeerBytes)>, Error> {
         self.alloc.checkpoint()?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(2).map_err(|_| Error::Allocation)?;
-        if out.capacity() != 2 {
-            return Err(Error::Allocation);
-        }
-        for message in messages.into_iter().flatten() {
-            out.push((
-                message.header().to,
-                PeerBytes::Arithmetic(message.encode()?),
-            ));
-        }
-        Ok(out)
+        arithmetic_frames(messages)
     }
     pub fn start_step(&mut self) -> Result<Vec<(Party, PeerBytes)>, Error> {
         let result = self.start_inner();

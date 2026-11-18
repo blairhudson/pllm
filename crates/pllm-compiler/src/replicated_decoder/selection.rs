@@ -1,7 +1,7 @@
 //! Fixed full-vocabulary stable argmax, with no per-comparison graph nodes.
 //! Scores compact in place; only a replicated original-index array is added.
 #![allow(dead_code)] // Diagnostic accessors are also used by embedding clients.
-use super::PeerBytes;
+use super::{arithmetic_frames, tensor_frames, PeerBytes};
 use crate::replicated_decoder::*;
 use multiply::{Operand, PartyRuntime, Status};
 use puma::{Message, Operation, Party, ReplicatedShare};
@@ -433,23 +433,6 @@ impl Drop for StableArgmax {
     fn drop(&mut self) {
         self.cancel();
     }
-}
-
-fn tensor_frames(frames: [Option<tensor::Frame>; 3]) -> Result<Vec<(Party, PeerBytes)>, Error> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(3).map_err(|_| Error::Allocation)?;
-    for frame in frames.into_iter().flatten() {
-        out.push((frame.recipient(), PeerBytes::Tensor(frame.encode()?)));
-    }
-    Ok(out)
-}
-fn arithmetic_frames(frames: [Option<Message>; 2]) -> Result<Vec<(Party, PeerBytes)>, Error> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(2).map_err(|_| Error::Allocation)?;
-    for frame in frames.into_iter().flatten() {
-        out.push((frame.header().to, PeerBytes::Arithmetic(frame.encode()?)));
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
