@@ -16,9 +16,10 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import BuiltinFunctionType, CodeType, FunctionType, ModuleType
+from types import BuiltinFunctionType, CodeType, FrameType, FunctionType, ModuleType, TracebackType
 from typing import Any, Callable, Iterator
 
+from pllm._json_census import JSONCensusError, json_census
 from .bundle_storage import CHUNK_BYTES
 
 
@@ -309,11 +310,14 @@ def _bounded_control_inventory(factory, converter):
 
     Input-dependent Unicode, DOM, memo entries, pairs, numbers and Python frames
     have separate named census components. Price eight simultaneous <=160-char
-    fixed error/control messages, four exception alternatives plus their dicts/
+    fixed error/control messages, five exception alternatives plus their dicts/
     args, six two-argument/result tuples, three small keyword/attribute tables,
     and 64 address-sized live counters: <=24 lexical/census locals/intermediates,
     <=16 decode/start/end/length/admission values, <=24 error positions/line/column
     and context/control values. Shared hooks are charged in full.
+    Neutral failure and mapped SourceReadError may coexist; both are measured.
+    The extracted seven-counter result has its own actual tuple owner below;
+    wrapper references alias its counters, not seven extra integer backings.
     Error messages never interpolate an input key/token. Caller callbacks and
     host exception retention after API return are explicitly outside this owner.
     """
@@ -321,6 +325,7 @@ def _bounded_control_inventory(factory, converter):
     scanner = factory(context)
     error_class = _CACHED_JSON_ERROR_PATH[9]
     errors = (SourceReadError("invalid strict source JSON"), ValueError("invalid source JSON"),
+              JSONCensusError("structure"),
               UnicodeDecodeError("utf-8", b"", 0, 1, "invalid source JSON"),
               error_class("invalid source JSON", "", 0))
     sizes = [("context", _reported_owner_bytes(context)),
@@ -332,11 +337,15 @@ def _bounded_control_inventory(factory, converter):
               + sum(_reported_owner_bytes(value) for value in _JSON_SPACE)),
              ("unicode_prefix_method", _reported_owner_bytes("".startswith)),
              ("counter_slots_64", 64 * _reported_owner_bytes(sys.maxsize)),
-             ("call_result_tuples_6", 6 * _reported_owner_bytes((None, sys.maxsize))),
+              ("call_result_tuples_6", 6 * _reported_owner_bytes((None, sys.maxsize))),
+              ("lexical_result_7", _reported_owner_bytes((0, 0, 0, 0, 0, 0, 0))),
              ("small_tables_3", 3 * _reported_owner_bytes({"a": None, "b": None, "c": None})),
              ("fixed_messages_8", 8 * _reported_owner_bytes("x" * 160))]
-    for error in errors:
-        name = _SOURCE_TYPE(error).__name__
+    for role, error in zip(("SourceReadError", "ValueError", "neutral_census_error",
+                            "UnicodeDecodeError", "JSONDecodeError"), errors):
+        # Roles remain separate conservative alternatives even when the neutral
+        # exception borrows ValueError's type. Do not deduplicate these instances.
+        name = role
         sizes.append((name, _reported_owner_bytes(error)))
         sizes.append((name + "_args", _reported_owner_bytes(error.args)))
         sizes.append((name + "_attributes", _reported_owner_bytes(error.__dict__)))
@@ -364,6 +373,121 @@ def _bounded_control_inventory(factory, converter):
     return tuple(sizes)
 
 
+def _census_helper_owner_inventory():
+    """Finite helper-owned metadata, identity-deduplicated across ALL roles.
+
+    Function/code shallow sizes include inline adaptive bytecode. Only exact
+    primitive constants and their tuples are traversed, never globals, modules,
+    builtin type graphs, __dict__, __annotations__, or materialized co_code.
+    Borrowed host/builtin roots retain the existing host-owner convention.
+    """
+    helper = json_census
+    if type(helper) is not FunctionType:
+        raise SourceReadError("source census helper layout unsupported")
+    code = helper.__code__
+    if (type(code) is not CodeType or helper.__defaults__ is not None
+            or helper.__closure__ is not None or code.co_cellvars or code.co_freevars
+            or code.co_flags & (0x20 | 0x80 | 0x200)):
+        raise SourceReadError("source census helper layout unsupported")
+    seen, rows = set(), []
+
+    def own(role, value):
+        if type(value) not in (FunctionType, CodeType, dict, tuple, str, bytes,
+                               int, float, complex, bool, type(None)):
+            raise SourceReadError("source census metadata type unsupported")
+        identity = id(value)
+        if identity in seen:
+            return
+        seen.add(identity)
+        rows.append((role, identity, _reported_owner_bytes(value)))
+        if type(value) is tuple:
+            for item in value:
+                if type(item) not in (tuple, str, bytes, int, float, complex, bool, type(None)):
+                    raise SourceReadError("source census constant type unsupported")
+                own(role, item)
+
+    own("callable", helper)
+    own("code", code)
+    own("constants", code.co_consts)
+    for name in ("co_names", "co_varnames", "co_cellvars", "co_freevars",
+                 "co_linetable", "co_exceptiontable", "co_filename", "co_name", "co_qualname"):
+        own(name, getattr(code, name))
+    defaults = helper.__kwdefaults__
+    if type(defaults) is not dict:
+        raise SourceReadError("source census keyword defaults unsupported")
+    own("keyword_defaults", defaults)
+    for key, value in defaults.items():
+        if type(key) is not str or type(value) not in (int, bool, type(None)):
+            raise SourceReadError("source census keyword default type unsupported")
+        own("keyword_defaults", key)
+        own("keyword_defaults", value)
+    for name in ("__name__", "__qualname__", "__module__", "__doc__"):
+        value = getattr(helper, name)
+        if type(value) not in (str, type(None)):
+            raise SourceReadError("source census function metadata unsupported")
+        own(name, value)
+    # CPython 3.13 release layout only: public locals/name tuples do not own
+    # internal co_localsplusnames / co_localspluskinds. Charge both independently.
+    # _PyCoCached's four pointers get a conservative 32-byte backing allowance,
+    # NOT an assertion of a distinct allocation or a shallow-size subtraction.
+    pointer = _reported_owner_bytes((None,)) - _reported_owner_bytes(())
+    if (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 13)
+            or sys.abiflags or sys.maxsize != (1 << 63) - 1
+            or hasattr(sys, "getobjects") or hasattr(sys, "gettotalrefcount")
+            or pointer != 8 or _reported_owner_bytes(()) != 40
+            or _reported_owner_bytes(b"") != 33):
+        raise SourceReadError("source census internal code layout unsupported")
+    internal = 40 + pointer * code.co_nlocals + 33 + code.co_nlocals + 32
+    rows.append(("internal_code_metadata_upper_bound", None, internal))
+    return tuple(rows)
+
+
+def _census_frame_layout_probe():
+    """Startup-only fixed exception; return sizes, never retain frame cycles.
+
+    CPython frame.__sizeof__ includes locals+stack pointer slots. Subtract this
+    probe's actual slots to obtain the materialized-frame header; then the caller
+    charges the full guarded 137 slots (including nine prefix slots) plus TWO
+    traceback objects. No parse, source payload, user callback or generator.
+    """
+    traceback = frame = None
+    try:
+        try:
+            raise ValueError("source census frame layout probe")
+        except ValueError as error:
+            traceback = error.__traceback__
+            frame = traceback.tb_frame
+            if type(traceback) is not TracebackType or type(frame) is not FrameType:
+                raise SourceReadError("source census frame layout unsupported")
+            code = frame.f_code
+            pointer = _reported_owner_bytes((None,)) - _reported_owner_bytes(())
+            header = _reported_owner_bytes(frame) - pointer * (code.co_nlocals + code.co_stacksize)
+            if pointer != 8 or header <= 0:
+                raise SourceReadError("source census frame header unsupported")
+            return header + 137 * pointer + 2 * _reported_owner_bytes(traceback)
+    finally:
+        traceback = frame = None
+
+
+def _census_unit_bounds_supported(owner_bytes, frame_bytes):
+    """One EXTENDED_CENSUS_UNIT within the EXISTING 32768-byte frame fee."""
+    return (type(owner_bytes) is int and 0 < owner_bytes <= 8192
+            and type(frame_bytes) is int and 0 < frame_bytes <= 4096
+            and 16384 + owner_bytes + frame_bytes <= 32768)
+
+
+def _capture_census_unit_support():
+    """Qualify at startup only; unsupported minors/layouts fail closed."""
+    try:
+        owners = _census_helper_owner_inventory()
+        if not _json_frames_supported((json_census,)):
+            return False
+        return _census_unit_bounds_supported(sum(size for _, _, size in owners),
+                                             _census_frame_layout_probe())
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return False
+
+
 def _capture_bounded_backend():
     """Ordinary startup trust, NOT security attestation of a hostile interpreter.
 
@@ -377,6 +501,8 @@ def _capture_bounded_backend():
         if _INVENTORY_GETSIZEOF is None:
             return None
         if not _SOURCE_JSON_FRAMES_SUPPORTED:
+            return None
+        if not _SOURCE_CENSUS_UNIT_SUPPORTED:
             return None
         if not _cached_json_error_path_supported():
             return None
@@ -412,9 +538,20 @@ class _JSONCensus:
     chunks. Memo and hook pairs get independent resizing/backing components.
     L(T)=32+4*ceil(4T/30) bounds a PyLong. Numeric covers bounded substring/ASCII,
     old/new PyLong and result float. No SRE/dtoa/_pylong input cache on this path.
-    Parse has <=2D+12 source-owned Python frames; freeze <=2D+1 (recursive helper
+    Parse has <=2D+12 source-owned Python frame UNITS; freeze <=2D+1 (recursive helper
     plus generator/comprehension). Startup code-slot guard checks <=137 slots
     including nine prefix slots, giving <32 KiB/frame with two tracebacks.
+    One named EXTENDED_CENSUS_UNIT stays reserved through the WHOLE existing
+    admitted parse window, including helper-absent scanner/retained-transfer and
+    failure phases: <=16384 interpreter heap stack chunk + <=4096 materialized
+    helper frame/two tracebacks + <=8192 HelperOwnerBytes = <=28672 <32768.
+    The active helper frame is INSIDE that unit, not counted twice; absent helper
+    leaves that unit plus other frames (<=7 hot frames, hence <=8 units at D=0).
+    Metadata lifetime ends at this same parse-owner boundary, not separately
+    quoted freeze. Pre-census caller coverage remains an external precondition.
+    Existing fixed hook charge remains per window; no new fee or generic spare.
+    Helper internal-metadata qualification currently accepts only 3.13 release
+    layout; unverified 3.11/3.12 layouts fail closed despite the older envelope.
     These are logical heap/frame owners, NOT C/Rust machine stacks, allocator
     RSS, existing caller state, arbitrary admission/tracer/profiler/signal/GC
     callbacks, or exception retention past API return. Ordinary callback owners
@@ -508,7 +645,8 @@ class SourceReadPolicy:
                 raise SourceReadError(f"invalid source {name} limit")
 
     def _require_bounded_backend(self):
-        if self.bounded_json and (_BOUNDED_BACKEND is None or not _SOURCE_JSON_FRAMES_SUPPORTED):
+        if self.bounded_json and (_BOUNDED_BACKEND is None or not _SOURCE_JSON_FRAMES_SUPPORTED
+                                  or not _SOURCE_CENSUS_UNIT_SUPPORTED):
             raise SourceReadError("bounded source JSON C/native backend unavailable")
         if self.bounded_json:
             _require_cached_json_error_path()
@@ -589,58 +727,21 @@ class SourceReadPolicy:
         limit = self._limit(limit)
         if type(raw) is not bytes or not 0 < len(raw) <= limit:
             raise SourceReadError("invalid bounded source JSON bytes")
-        nodes = depth = maximum = strings = tokens = containers = 0
-        token_length = longest = 0
-        quoted = escaped = token = False
-        for byte in raw:
-            if quoted:
-                if escaped:
-                    escaped = False
-                elif byte == 92:
-                    escaped = True
-                elif byte == 34:
-                    quoted = False
-                continue
-            if self.bounded_json and byte >= 128:
-                raise SourceReadError("non-ASCII source JSON outside string")
-            if byte in (32, 9, 10, 13, 44, 58):
-                token = False
-                token_length = 0
-                continue
-            if byte in (93, 125):
-                depth -= 1
-                if depth < 0:
-                    raise SourceReadError("invalid source JSON nesting")
-                token = False
-                token_length = 0
-                continue
-            if byte in (91, 123):
-                depth += 1
-                maximum = max(maximum, depth)
-                containers += 1
-                nodes += 1
-                token = False
-                token_length = 0
-            elif byte == 34:
-                strings += 1
-                nodes += 1
-                quoted = True
-                token = False
-                token_length = 0
-            else:
-                if not token:
-                    tokens += 1
-                    nodes += 1
-                    token = True
-                # Count first character, minus, decimal and exponent bytes too;
-                # malformed scalars get the SAME limit, without a second grammar.
-                token_length += 1
-                longest = max(longest, token_length)
-                if self.bounded_json and token_length > 1024:
-                    raise SourceReadError("source JSON scalar exceeds 1024-byte envelope")
-            if nodes > self.inventory_nodes or depth > 17:
-                raise SourceReadError("source JSON exceeds lexical node/depth envelope")
-        census = _JSONCensus(len(raw), nodes, strings, tokens, containers, maximum, longest)
+        try:
+            counters = json_census(raw, byte_limit=limit, node_limit=self.inventory_nodes,
+                                   depth_limit=17, token_limit=1024 if self.bounded_json else None,
+                                   ascii_only=self.bounded_json)
+        except JSONCensusError as exc:
+            if exc.args[0] == "ascii":
+                raise SourceReadError("non-ASCII source JSON outside string") from exc
+            if exc.args[0] == "nesting":
+                raise SourceReadError("invalid source JSON nesting") from exc
+            if exc.args[0] == "scalar":
+                raise SourceReadError("source JSON scalar exceeds 1024-byte envelope") from exc
+            if exc.args[0] == "structure":
+                raise SourceReadError("source JSON exceeds lexical node/depth envelope") from exc
+            raise SourceReadError("invalid bounded source JSON bytes") from exc
+        census = _JSONCensus(*counters)
         if max(census.parse_peak_bytes, census.retained_bytes + census.freeze_bytes) > sys.maxsize:
             raise SourceReadError("source JSON exceeds addressable byte envelope")
         return census
@@ -716,6 +817,23 @@ class SourceReadPolicy:
 _INVENTORY_GETSIZEOF = _capture_inventory_getsizeof()
 _CACHED_JSON_ERROR_PATH = _capture_cached_json_error_path()
 _SOURCE_JSON_FRAME_FUNCTIONS = (
+    # Extraction adds one NONRECURSIVE census frame, not one per depth. Actual
+    # hot paths (including read_json -> parse_json -> _parse_json) are:
+    # lexical: those 3 + wrapper + json_census = 5;
+    # result: those 3 + wrapper + _JSONCensus.__init__ = 5;
+    # addressability: those 3 + wrapper + parse_peak/numeric/integer = 7;
+    # backend/scanner cached host check: those 3 + _bounded_loads or
+    # _require_bounded_backend + require/check/module-complete = 7.
+    # Hooks and JSONDecodeError.__init__ are alternative scanner leaves, not
+    # simultaneous with census. Neutral error uses builtin ValueError init;
+    # mapping retains traceback, covered by existing two tracebacks/frame rule.
+    # Reserve EXTENDED_CENSUS_UNIT even after helper returns: helper-active frame
+    # is inside it; helper-absent phases keep it plus <=7 other frames. Thus <=8
+    # units even at D=0 fit 2D+12 WITHOUT changing fees,
+    # frame slot cap, ABI or upstream caller owners. Tests enumerate actual code
+    # slots and observe successful/failing phase stacks; startup still guards
+    # each code body <=137 slots and actual fixed controls <=8192 bytes.
+    json_census,
     _bounded_object, _bounded_constant, _ScannerContext.__init__, _bounded_loads,
     _JSONCensus.__init__, SourceReadPolicy.__init__, SourceReadPolicy.__post_init__,
     SourceReadPolicy._require_bounded_backend, SourceReadPolicy._limit,
@@ -731,4 +849,5 @@ _SOURCE_JSON_FRAME_FUNCTIONS = (
     _capture_inventory_getsizeof, _reported_owner_bytes, _bounded_control_inventory,
 )
 _SOURCE_JSON_FRAMES_SUPPORTED = _json_frames_supported(_SOURCE_JSON_FRAME_FUNCTIONS)
+_SOURCE_CENSUS_UNIT_SUPPORTED = _capture_census_unit_support()
 _BOUNDED_BACKEND = _capture_bounded_backend()

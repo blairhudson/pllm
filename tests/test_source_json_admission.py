@@ -548,3 +548,274 @@ def test_checked_address_arithmetic_precedes_callback(size):
     with pytest.raises(SourceReadError, match="addressable"):
         SourceReadPolicy(metadata_admit=observed.append)._admit(size)
     assert observed == []
+
+
+def test_shared_census_result_and_neutral_error_controls_are_in_actual_inventory():
+    assert source_io.json_census in source_io._SOURCE_JSON_FRAME_FUNCTIONS
+    assert source_io.json_census.__code__ in {
+        function.__code__ for function in source_io._SOURCE_JSON_FRAME_FUNCTIONS}
+    assert source_io._BOUNDED_BACKEND is not None, "new native wheel required"
+    sizes = dict(source_io._bounded_control_inventory(*source_io._BOUNDED_BACKEND))
+    assert sizes["lexical_result_7"] == _INTERPRETER_GETSIZEOF((0, 0, 0, 0, 0, 0, 0))
+    error = source_io.JSONCensusError("structure")
+    assert source_io.JSONCensusError is ValueError
+    assert sizes["neutral_census_error"] == _INTERPRETER_GETSIZEOF(error)
+    assert sizes["neutral_census_error_args"] == _INTERPRETER_GETSIZEOF(error.args)
+    assert sizes["neutral_census_error_attributes"] == _INTERPRETER_GETSIZEOF(error.__dict__)
+    assert sum(sizes.values()) <= 8192
+
+
+@pytest.mark.parametrize("raw,kwargs,message", [
+    (b"[]", {"limit": 0}, "invalid source metadata read limit"),
+    (bytearray(b"[]"), {}, "invalid bounded source JSON bytes"),
+    (b"", {}, "invalid bounded source JSON bytes"),
+    (b"[] ", {"limit": 2}, "invalid bounded source JSON bytes"),
+    (b"\xff", {}, "non-ASCII source JSON outside string"),
+    (b"]", {}, "invalid source JSON nesting"),
+    (b"9" * 1025, {}, "source JSON scalar exceeds 1024-byte envelope"),
+    (b"[" * 18, {}, "source JSON exceeds lexical node/depth envelope"),
+])
+def test_extracted_wrapper_preserves_exact_refusal_messages(raw, kwargs, message):
+    with pytest.raises(SourceReadError) as caught:
+        bounded()._json_census(raw, **kwargs)
+    assert str(caught.value) == message
+
+
+def test_shared_wrapper_legacy_long_scalar_and_addressability_order(monkeypatch):
+    assert SourceReadPolicy()._json_census(b"9" * 1025).longest_token == 1025
+    assert SourceReadPolicy()._json_census(b"\xff").tokens == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(source_io.sys, "maxsize", 1)
+        with pytest.raises(SourceReadError, match="addressable byte envelope"):
+            bounded()._json_census(b"[]")
+        with pytest.raises(SourceReadError, match="non-ASCII"):
+            bounded()._json_census(b"\xff")
+
+
+@pytest.mark.parametrize("raw,invalid", [
+    (b"0", False), (b"[]", False), (b'[{"a":1.25}]', False),
+    (b"[" * 17 + b"]" * 17, False), (b"9" * 1025, True),
+    (b"\xff", True), (b"]", True), (b"[1,]", True),
+])
+def test_extracted_nonrecursive_frame_derivation_fits_unchanged_envelope(tmp_path, raw, invalid):
+    """Observe actual source frames, not helper-excluding handpicked count.
+
+    Caller/test/profile frames excluded by existing source-owner boundary.
+    Even depth-zero envelope has 12 slots; extracted hot phases use <=7.
+    Code-slot ABI guard independently covers all nested code/traceback layouts.
+    """
+    assert source_io._BOUNDED_BACKEND is not None, "new native wheel required"
+    functions = source_io._SOURCE_JSON_FRAME_FUNCTIONS
+    codes = {function.__code__ for function in functions}
+    active_max, unit_max, seen = 0, 0, set()
+    helper_absent = set()
+
+    def observe(frame, event, arg):
+        nonlocal active_max, unit_max
+        if event == "call" and frame.f_code in codes:
+            next_code = frame.f_code
+            seen.add(frame.f_code)
+            count = 0
+            helper_active = False
+            while frame is not None:
+                count += frame.f_code in codes
+                helper_active |= frame.f_code is source_io.json_census.__code__
+                frame = frame.f_back
+            active_max = max(active_max, count)
+            # EXTENDED_CENSUS_UNIT persists when helper is absent; when active,
+            # its frame is inside that unit, not an additional frame fee.
+            unit_max = max(unit_max, count + (not helper_active))
+            if not helper_active:
+                helper_absent.add(next_code)
+
+    path = tmp_path / "metadata.json"
+    path.write_bytes(raw)
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(observe)
+        if invalid:
+            with pytest.raises(SourceReadError) as caught:
+                bounded().read_json(path)
+            # Both mapped and neutral traceback chains keep priced code bodies.
+            error = caught.value
+            traceback_codes = set()
+            traceback_frames = {}
+            while error is not None:
+                tb = error.__traceback__
+                while tb is not None:
+                    if tb.tb_frame.f_code in codes:
+                        traceback_codes.add(tb.tb_frame.f_code)
+                        traceback_frames[id(tb.tb_frame)] = tb.tb_frame.f_code
+                    tb = tb.tb_next
+                error = error.__cause__
+            assert len(traceback_codes) <= 12
+            traceback_units = len(traceback_frames) + (source_io.json_census.__code__ not in traceback_codes)
+            assert traceback_units <= 2 * 0 + 12
+            if raw in (b"9" * 1025, b"\xff", b"]"):
+                assert type(caught.value.__cause__) is ValueError
+                assert source_io.json_census.__code__ in traceback_codes
+        else:
+            bounded().read_json(path)
+    finally:
+        sys.setprofile(previous)
+    assert source_io.json_census.__code__ in seen
+    assert active_max <= 7 <= 2 * 0 + 12
+    assert unit_max <= 8 <= 2 * 0 + 12
+    if not invalid:
+        assert source_io._bounded_loads.__code__ in helper_absent
+    assert all(slots <= 137 for _, slots in source_io._code_slot_inventory(functions))
+
+
+def test_helper_owner_inventory_exact_finite_identity_union_and_internal_allowance():
+    assert source_io._SOURCE_CENSUS_UNIT_SUPPORTED
+    helper = source_io.json_census
+    code = helper.__code__
+    rows = source_io._census_helper_owner_inventory()
+    public = [(role, identity, size) for role, identity, size in rows if identity is not None]
+    identities = [identity for _, identity, _ in public]
+    assert len(identities) == len(set(identities))
+    expected = {}
+
+    def own(value):
+        if id(value) in expected:
+            return
+        expected[id(value)] = _INTERPRETER_GETSIZEOF(value)
+        if type(value) is tuple:
+            for item in value:
+                own(item)
+
+    for value in (helper, code, code.co_consts, code.co_names, code.co_varnames,
+                  code.co_cellvars, code.co_freevars, code.co_linetable,
+                  code.co_exceptiontable, code.co_filename, code.co_name, code.co_qualname,
+                  helper.__kwdefaults__, helper.__name__, helper.__qualname__,
+                  helper.__module__, helper.__doc__):
+        own(value)
+    for key, value in helper.__kwdefaults__.items():
+        own(key)
+        own(value)
+    assert {identity: size for _, identity, size in public} == expected
+    assert helper.__defaults__ is helper.__closure__ is None
+    assert code.co_cellvars == code.co_freevars == ()
+    assert not code.co_flags & (0x20 | 0x80 | 0x200)
+    pointer = _INTERPRETER_GETSIZEOF((None,)) - _INTERPRETER_GETSIZEOF(())
+    internal = (40 + code.co_nlocals * pointer + 33 + code.co_nlocals + 32)
+    assert rows[-1] == ("internal_code_metadata_upper_bound", None, internal)
+    assert sum(size for _, _, size in rows) == sum(expected.values()) + internal <= 8192
+    before = _INTERPRETER_GETSIZEOF(code)
+    assert code.co_varnames is code.co_varnames
+    assert _INTERPRETER_GETSIZEOF(code) == before
+
+
+def test_helper_materialized_frame_two_tracebacks_have_independent_4096_subbound():
+    from types import FrameType, TracebackType
+    def independent_probe():
+        tb = frame = None
+        try:
+            try:
+                raise ValueError("independent fixed layout probe")
+            except ValueError as error:
+                tb = error.__traceback__
+                frame = tb.tb_frame
+                assert type(frame) is FrameType and type(tb) is TracebackType
+                pointer = _INTERPRETER_GETSIZEOF((None,)) - _INTERPRETER_GETSIZEOF(())
+                assert frame.f_code.co_cellvars == ()
+                assert frame.f_code.co_freevars == ("FrameType", "TracebackType")
+                header = (_INTERPRETER_GETSIZEOF(frame)
+                          - pointer * (frame.f_code.co_nlocals
+                                       + len(frame.f_code.co_freevars)
+                                       + frame.f_code.co_stacksize))
+                assert header > 0 and pointer == 8
+                return header + 137 * pointer + 2 * _INTERPRETER_GETSIZEOF(tb)
+        finally:
+            tb = frame = None
+    size = source_io._census_frame_layout_probe()
+    assert size == independent_probe()
+    assert 0 < size <= 4096
+    owners = sum(size for _, _, size in source_io._census_helper_owner_inventory())
+    assert source_io._census_unit_bounds_supported(owners, size)
+    assert 16384 + size + owners <= 28672 < 32768
+
+
+def test_extended_census_unit_exact_caps_keep_same_parse_and_freeze_quotes():
+    assert source_io._census_unit_bounds_supported(8192, 4096)
+    assert not source_io._census_unit_bounds_supported(8193, 4096)
+    assert not source_io._census_unit_bounds_supported(8192, 4097)
+    census = bounded()._json_census(b"0")
+    assert census.parse_frame_bytes == 32768 * 12
+    assert census.fixed_control_bytes == 8192
+    assert census.freeze_bytes == 256 + 32768
+    observed = []
+    assert bounded(metadata_admit=observed.append).parse_json(b"0") == 0
+    assert observed == [census.parse_peak_bytes]
+
+
+@pytest.mark.parametrize("failure", ["owner_over", "frame_over", "layout"])
+def test_helper_startup_qualification_refuses_before_decode_admission_legacy_unchanged(monkeypatch, failure):
+    assert source_io._BOUNDED_BACKEND is not None, "new native wheel required"
+    if failure == "owner_over":
+        # Negative startup sizing only; never enlarge any fee to force success.
+        monkeypatch.setattr(source_io, "_census_helper_owner_inventory",
+                            lambda: (("oversized", None, 8193),))
+    elif failure == "frame_over":
+        monkeypatch.setattr(source_io, "_census_frame_layout_probe", lambda: 4097)
+    else:
+        def unsupported():
+            raise SourceReadError("source census internal code layout unsupported")
+        monkeypatch.setattr(source_io, "_census_helper_owner_inventory", unsupported)
+    supported = source_io._capture_census_unit_support()
+    assert not supported
+    monkeypatch.setattr(source_io, "_SOURCE_CENSUS_UNIT_SUPPORTED", supported)
+    backend = source_io._capture_bounded_backend()
+    assert backend is None
+    monkeypatch.setattr(source_io, "_BOUNDED_BACKEND", backend)
+    def forbidden(*args, **kwargs):
+        pytest.fail("unqualified helper reached admission/scanner")
+    monkeypatch.setattr(source_io, "_bounded_loads", forbidden)
+    # Invalid UTF-8 must not reach decode, not merely miss the scanner.
+    with pytest.raises(SourceReadError, match="backend unavailable"):
+        bounded(metadata_admit=forbidden).parse_json(b'"\xff"')
+    assert SourceReadPolicy().parse_json(b"9" * 1025) == int(b"9" * 1025)
+
+
+def test_helper_internal_layout_rejects_unverified_minor(monkeypatch):
+    monkeypatch.setattr(source_io.sys, "version_info", (3, 12))
+    with pytest.raises(SourceReadError, match="internal code layout unsupported"):
+        source_io._census_helper_owner_inventory()
+    assert not source_io._capture_census_unit_support()
+
+
+def test_helper_owner_inventory_uses_captured_sizer_without_object_hooks(monkeypatch):
+    before = source_io._census_helper_owner_inventory()
+    def forbidden(*args, **kwargs):
+        pytest.fail("helper metadata used later getsizeof replacement")
+    monkeypatch.setattr(sys, "getsizeof", forbidden)
+    assert source_io._census_helper_owner_inventory() == before
+
+
+@pytest.mark.parametrize("change", ["defaults", "closure_code", "generator", "constant_hook"])
+def test_helper_metadata_layout_rejects_unowned_graphs_without_hooks(monkeypatch, change):
+    from types import FunctionType
+    invoked = []
+    class ForeignConstant:
+        def __sizeof__(self):
+            invoked.append("sizeof")
+            raise AssertionError("foreign constant sizing hook")
+    def generator():
+        yield None
+    helper = source_io.json_census
+    replacement = FunctionType(helper.__code__, helper.__globals__, helper.__name__)
+    replacement.__kwdefaults__ = helper.__kwdefaults__
+    if change == "defaults":
+        replacement.__defaults__ = (None,)
+    elif change == "closure_code":
+        replacement = FunctionType(helper.__code__.replace(co_cellvars=("unowned_cell",)),
+                                   helper.__globals__)
+    elif change == "generator":
+        replacement = generator
+    else:
+        replacement = FunctionType(helper.__code__.replace(
+            co_consts=helper.__code__.co_consts + (ForeignConstant(),)), helper.__globals__)
+        replacement.__kwdefaults__ = helper.__kwdefaults__
+    monkeypatch.setattr(source_io, "json_census", replacement)
+    assert not source_io._capture_census_unit_support()
+    assert invoked == []
