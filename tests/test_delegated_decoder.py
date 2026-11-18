@@ -126,7 +126,8 @@ def _reference_scale_frequencies(frequencies, descriptor):
             result[index] = np.float32(frequency / factor)
         else:
             smooth = np.float32(np.float32(context / wave) - low) / np.float32(high - low)
-            left = np.float32(np.float32(np.float32(1) - smooth) * frequency) / factor
+            reduced = np.float32(frequency / factor)
+            left = np.float32(np.float32(np.float32(1) - smooth) * reduced)
             right = np.float32(smooth * frequency)
             result[index] = np.float32(left + right)
     return result
@@ -337,6 +338,68 @@ def test_reference_wavelength_threshold_float32_neighbors(threshold):
         frequencies, _reference_rope_descriptor(_wavelength_config()),
     )
     np.testing.assert_allclose(actual, expected, rtol=4e-7, atol=0)
+    assert np.all(actual > 0)
+
+
+@pytest.mark.parametrize("factor,expected_bits", [(3, 0x3ED55556), (5, 0x3E99999A)])
+def test_reference_wavelength_transition_declared_f32_rounding(factor, expected_bits):
+    frequencies = np.array([1.0], dtype=np.float32)
+    tau = np.float32(2 * math.pi)
+    quotient = np.float32(np.float32(16) / tau)
+    low = np.float32(quotient - np.float32(0.125))
+    high = np.float32(low + np.float32(1))
+    descriptor = {
+        "kind": "wavelength_transition", "factor": factor,
+        "low_freq_factor": float(low), "high_freq_factor": float(high),
+        "original_max_position_embeddings": 16,
+    }
+    reconstructed = tau / frequencies
+    assert np.float32(np.float32(16) / high) < reconstructed[0]
+    assert reconstructed[0] < np.float32(np.float32(16) / low)
+    smooth = np.float32(np.float32(np.float32(16) / reconstructed[0]) - low) / np.float32(high - low)
+    assert smooth == np.float32(0.125)
+    actual = _reference_scale_frequencies(frequencies, descriptor)
+    assert actual.dtype == np.dtype(np.float32)
+    assert actual.shape == frequencies.shape == (1,)
+    np.testing.assert_array_equal(actual.view(np.uint32), np.array([expected_bits], dtype=np.uint32))
+    if factor == 3:
+        assert actual.view(np.uint32)[0] != 0x3ED55555  # Multiply-before-divide counterexample.
+
+
+@pytest.mark.parametrize("factor", [3, 5])
+def test_reference_wavelength_nonpower_factors_match_published_equation(factor):
+    cfg = _wavelength_config()
+    cfg["rope_scaling"]["factor"] = factor
+    descriptor = _reference_rope_descriptor(cfg)
+    targets = np.array([
+        2, np.nextafter(np.float32(4), np.float32(0)), 4,
+        np.nextafter(np.float32(4), np.float32(np.inf)), 8,
+        np.nextafter(np.float32(16), np.float32(0)), 16,
+        np.nextafter(np.float32(16), np.float32(np.inf)), 32,
+    ], dtype=np.float32)
+    tau = np.float32(2 * math.pi)
+    frequencies = tau / targets
+    reconstructed = tau / frequencies
+    # Classify reconstructed float32 wavelengths, including rounded neighbors.
+    assert np.any(reconstructed < np.float32(4))
+    assert np.any((reconstructed > np.float32(4)) & (reconstructed < np.float32(16)))
+    assert np.any(reconstructed > np.float32(16))
+    expected = []
+    for frequency, wave in zip(frequencies, reconstructed, strict=True):
+        frequency, wave = float(frequency), float(wave)
+        if wave < 4:
+            value = frequency
+        elif wave > 16:
+            value = frequency / factor
+        else:
+            smooth = (16 / wave - 1) / 3
+            value = frequency * ((1 - smooth) / factor + smooth)
+        expected.append(value)
+    actual = _reference_scale_frequencies(frequencies, descriptor)
+    np.testing.assert_allclose(actual, expected, rtol=4e-7, atol=0)
+    assert actual.dtype == np.dtype(np.float32)
+    assert actual.shape == frequencies.shape == (9,)
+    assert np.all(np.isfinite(actual))
     assert np.all(actual > 0)
 
 
