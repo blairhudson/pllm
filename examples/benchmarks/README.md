@@ -1,5 +1,32 @@
 # Pipeline benchmark examples
 
+## Bounded paper-related primitives
+
+`paper_primitives.py` measures one fixed public-fixture primitive, not a full
+model or paper reproduction. For full-model workloads, use the Experiment route
+below; legacy/canonical paper scripts are separate and unchanged.
+
+```bash
+python examples/benchmarks/paper_primitives.py --list
+mkdir -p target/primitive-benchmarks
+python examples/benchmarks/paper_primitives.py --paper maverick --output target/primitive-benchmarks/maverick-new-run.json
+```
+
+`--list` and `--help` import no SDK. Future invocations explicitly reject inherited
+`PLLM_HOST_SOURCE_CONFIG` (even empty) before SDK imports; never silently unset it.
+Public fixtures require no Source owner or full-source prerequisite.
+
+Ten source-defined labels cover nine shared cases. HE
+cases need optional `pllm.run[he]` and its `_sealapi_cpp` backend; static listing
+does not probe installed readiness. A false `tenseal_present` is not definitive
+backend evidence. Existing missing-extra, backend, and admission exceptions
+propagate; no automatic installation or replacement. Non-HE cases require no
+optional HE backend initialization (Python encrypted adapter imports are allowed).
+Neither listing, help, nor frontend import probes installed exports/backends.
+Missing-export exceptions propagate unchanged, without fallback.
+
+## Full-model Experiment route
+
 Each YAML file defines one PLLM `Experiment`, containing one immutable `Pipeline`.
 Compare candidates under the same workload with:
 
