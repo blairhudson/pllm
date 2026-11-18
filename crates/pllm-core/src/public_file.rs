@@ -117,6 +117,16 @@ pub struct FileBacking {
 }
 
 pub type PublicFile = PublicFileStorage<File>;
+/// Digest-only immutable bytes. No signed-i8 statistic or conversion to the
+/// coefficient-bearing `PublicFile` exists. In particular, Paged rejects this:
+/// ```compile_fail
+/// use pllm_core::{public_file::PublicByteFile, paged::PagedMatrix, Executor};
+/// use std::sync::Arc;
+/// fn denied(snapshot: &PublicByteFile, executor: Arc<Executor>) {
+///     let _ = PagedMatrix::from_public_file(snapshot, [0; 32], 1, 1, executor);
+/// }
+/// ```
+pub type PublicByteFile = PublicFileStorage<File, ()>;
 /// Reader-lease snapshot, with no legacy callback-free I/O methods:
 /// ```compile_fail
 /// use pllm_core::public_file::ResidentPublicFile;
@@ -136,14 +146,14 @@ pub type ResidentPublicFile = PublicFileStorage<FileLease>;
 
 /// Immutable cached metadata and shared backing. Generic Rust ABI/layout is not
 /// guaranteed; legacy layout qualification must be checked independently.
-pub struct PublicFileStorage<B> {
+pub struct PublicFileStorage<B, M = u32> {
     file: Arc<PublicFileBacking<B>>,
     size: u64,
     digest: [u8; 32],
-    max_i8: u32,
+    max_i8: M,
 }
 
-impl<B> Clone for PublicFileStorage<B> {
+impl<B, M: Copy> Clone for PublicFileStorage<B, M> {
     fn clone(&self) -> Self {
         Self { file: Arc::clone(&self.file), size: self.size,
             digest: self.digest, max_i8: self.max_i8 }
@@ -227,7 +237,7 @@ fn format_read_error(error: PublicReadError) -> String {
     }
 }
 
-impl PublicFile {
+impl<M> PublicFileStorage<File, M> {
     /// Deliberately invalidate this anonymous snapshot for EOF regressions.
     /// Cached size/digest remain sealed; no file, path or descriptor escapes.
     /// Requires exclusive per-test ownership of snapshot mutation.
@@ -272,7 +282,7 @@ impl PublicFile {
     }
 }
 
-impl<B> PublicFileStorage<B> {
+impl<B, M> PublicFileStorage<B, M> {
     pub fn size(&self) -> u64 {
         self.size
     }
@@ -282,6 +292,8 @@ impl<B> PublicFileStorage<B> {
     pub(crate) fn file(&self) -> Arc<PublicFileBacking<B>> {
         Arc::clone(&self.file)
     }
+}
+impl<B> PublicFileStorage<B> {
     pub(crate) fn max_i8(&self) -> u32 {
         self.max_i8
     }
@@ -324,22 +336,25 @@ emit_observe_backing!(observe_backing, file, metadata, allocated_bytes, String,
 emit_observe_backing!(observe_backing_typed, file, metadata, allocated_bytes, PublicBackingError,
     backing_io_error, PublicBackingError::AllocationOverflow);
 
-struct Pending<B> {
+struct Pending<B, M = u32> {
     file: B,
     directory: Option<Arc<dyn SnapshotDirectory>>,
     size: u64,
     expected: Option<[u8; 32]>,
     written: u64,
     hash: Sha256,
-    max_i8: u32,
+    max_i8: M,
 }
 
 pub type PublicFileWriter = PublicFileWriterStorage<File>;
+/// Digest-only File writer. Bounds, authentication and sticky failure match the
+/// coefficient-bearing writer; append never scans signed-i8 magnitudes.
+pub type PublicByteFileWriter = PublicFileWriterStorage<File, ()>;
 #[cfg(unix)]
 pub type ResidentPublicFileWriter = PublicFileWriterStorage<FileLease>;
 
-pub struct PublicFileWriterStorage<B> {
-    pending: Option<Pending<B>>,
+pub struct PublicFileWriterStorage<B, M = u32> {
+    pending: Option<Pending<B, M>>,
 }
 
 /// Constant-payload append failure: no native error or owned heap escapes.
@@ -497,6 +512,69 @@ pub fn public_write_logical_quote_v1(byte_len: usize) -> Option<PublicWriteLogic
     )
 }
 
+/// Independent digest-only append profile. Never changes the coefficient v1.
+pub const PUBLIC_BYTE_WRITE_LOGICAL_VERSION: u32 = 1;
+
+// Expanded byte write_typed: same take/guard/I/O/hash/count/restore and
+// retirement endpoints as the coefficient body, but no statistic/reduction or
+// byte callback. Layouts belong to File,(), not the legacy writer pool.
+const BYTE_WRITE_FIXED_BYTES: usize = {
+    use std::{convert::Infallible, mem::size_of as s, ops::ControlFlow};
+    write_layout_sum([
+        s::<&mut PublicByteFileWriter>(), s::<&[u8]>(), s::<PublicByteFileWriter>(),
+        s::<Option<Pending<File, ()>>>(), s::<Pending<File, ()>>(),
+        s::<Option<Pending<File, ()>>>(),
+        s::<Result<Pending<File, ()>, PublicWriteError>>(),
+        s::<ControlFlow<Result<Infallible, PublicWriteError>, Pending<File, ()>>>(),
+        s::<Result<Infallible, PublicWriteError>>(),
+        s::<usize>(), s::<u64>(), s::<Option<u64>>(), s::<u64>(),
+        write_layout_mul(4, s::<bool>()), s::<&u64>(),
+        s::<&mut File>(), s::<&[u8]>(),
+        write_layout_mul(2, s::<Result<(), io::Error>>()), s::<io::Error>(),
+        s::<Result<(), PublicWriteError>>(),
+        s::<ControlFlow<Result<Infallible, PublicWriteError>, ()>>(),
+        s::<Result<Infallible, PublicWriteError>>(),
+        s::<&mut Sha256>(), s::<&[u8]>(), write_layout_mul(2, s::<()>()),
+        s::<usize>(), write_layout_mul(2, s::<u64>()),
+        s::<PublicWriteError>(), write_layout_mul(2, s::<Result<(), PublicWriteError>>()),
+        s::<&mut io::Error>(), s::<&mut File>(),
+        s::<&mut Option<Arc<dyn SnapshotDirectory>>>(),
+        s::<&mut Pending<File, ()>>(), s::<&mut PublicByteFileWriter>(),
+    ])
+};
+
+fn byte_write_logical_quote_parts(n: u64, fixed: usize) -> Option<PublicWriteLogicalQuote> {
+    let potential_bytes = u64::try_from(fixed).ok()?.checked_mul(46)?
+        .checked_add(n.checked_mul(2)?)?;
+    // Five opaque boundaries: write_all, hash, native-error/File/directory
+    // retirement. Twenty-two visits: take/Closed/propagate/bind (4), guards
+    // and Bounds alternatives (6), write/map/propagate (3), hash/count (2),
+    // Some/restore/Ok (3), error/pending/result/local retirement (4).
+    // reverse_control(F,22,1) = 2F(22+1); write/hash views add 2n.
+    5u64.checked_add(22)?.checked_add(potential_bytes)?;
+    Some(PublicWriteLogicalQuote {
+        helper_calls: 5, visits: 22, potential_bytes, control_bytes: fixed,
+        returned_owned_bytes: 0,
+    })
+}
+
+/// Pure digest-only File append branch union, including zero-length Bounds and
+/// Closed/refusal alternatives. Oversized lengths/arithmetic overflow return None.
+/// Caller prepays query/admission, input backing and retained owners separately.
+/// Constructors, finish and future successful-owner retirement cost separately.
+///
+/// H=5, V=22, P=46F+2n, control=F, returned-owned=0. F uses actual byte-writer
+/// layouts, not legacy subtraction or an assumed generic ABI. No per-byte
+/// statistic callback, reduction, synthetic zero or metadata conversion runs.
+/// `write_all`, hash and destructors stay opaque: no native stack/RSS, retry,
+/// syscall, allocator, close-success or erasure bound. Partial writes may precede
+/// failure. Keep another concrete directory owner or separately fund its possible
+/// final-owner destruction through return/unwind and eventual reader release.
+pub fn public_byte_write_logical_quote_v1(byte_len: usize) -> Option<PublicWriteLogicalQuote> {
+    if byte_len > MAX_CHUNK_BYTES { return None; }
+    byte_write_logical_quote_parts(u64::try_from(byte_len).ok()?, BYTE_WRITE_FIXED_BYTES)
+}
+
 /// Versioned source potential, not payment, allocation capacity or native work.
 /// `control_bytes` is the conservative union B, not a stack/peak measurement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -602,7 +680,7 @@ fn lifecycle_io_drop(c: &mut LifecycleCensus) -> Option<()> {
     Some(())
 }
 
-fn lifecycle_creation(authenticated: bool) -> Option<PublicFileLogicalWork> {
+fn lifecycle_creation<M>(authenticated: bool) -> Option<PublicFileLogicalWork> {
     use std::{convert::Infallible, fs::Metadata, ops::ControlFlow};
     type A = Arc<dyn SnapshotDirectory>;
     type C = PublicFileCreateError;
@@ -613,7 +691,7 @@ fn lifecycle_creation(authenticated: bool) -> Option<PublicFileLogicalWork> {
     if authenticated { r!(2, (u64, [u8;32])); } else { r!(2, u64); }
     r!(3, A); r!(1, Option<[u8;32]>);
     r!(2, (u64, Option<[u8;32]>, Option<A>));
-    r!(4, Result<PublicFileWriter,C>);
+    r!(4, Result<PublicFileWriterStorage<File,M>,C>);
     c.calls(1)?; // explicit wrapper -> shared body
     r!(2, (u64, Option<[u8;32]>, Option<A>));
     r!(2, u64); r!(3, bool); r!(1, C);
@@ -647,9 +725,9 @@ fn lifecycle_creation(authenticated: bool) -> Option<PublicFileLogicalWork> {
     lifecycle_mapper::<(),D,C,_>(&mut c, C::Directory)?;
     c.calls(4)?; // Arc deref, dynamic check, Try branch/residual
     r!(1, File); r!(1, Option<A>); r!(2, u64); r!(1, Option<[u8;32]>);
-    r!(3, Sha256); r!(1, u32); r!(1, Pending<File>);
-    r!(1, Option<Pending<File>>); r!(1, PublicFileWriter);
-    r!(2, Result<PublicFileWriter,C>);
+    r!(3, Sha256); r!(1, M); r!(1, Pending<File,M>);
+    r!(1, Option<Pending<File,M>>); r!(1, PublicFileWriterStorage<File,M>);
+    r!(2, Result<PublicFileWriterStorage<File,M>,C>);
     r!(1, &mut File); r!(1, &mut Option<A>);
     c.calls(3)?; // hash new; initialized File/directory refusal endpoints
     #[cfg(unix)] {
@@ -677,16 +755,16 @@ fn lifecycle_finish_callback<F: FnOnce([u8;32]) -> bool>(
     c.row::<(F,([u8;32],))>(1)?;
     Some(())
 }
-fn lifecycle_finish() -> Option<PublicFileLogicalWork> {
+fn lifecycle_finish<M>() -> Option<PublicFileLogicalWork> {
     use std::{convert::Infallible, ops::ControlFlow};
     type E = PublicFileFinishError;
     type A = Arc<dyn SnapshotDirectory>;
     let mut c = LifecycleCensus::default();
     macro_rules! r { ($n:expr, $t:ty) => { c.row::<$t>($n)? }; }
-    r!(2, PublicFileWriter); r!(2, (&mut Option<Pending<File>>,));
-    r!(2, Option<Pending<File>>); r!(1, E); r!(1, Result<Pending<File>,E>);
-    r!(1, ControlFlow<Result<Infallible,E>,Pending<File>>); r!(1, Result<Infallible,E>);
-    r!(1, Pending<File>); r!(2, (Sha256,)); r!(2, sha2::digest::Output<Sha256>);
+    r!(2, PublicFileWriterStorage<File,M>); r!(2, (&mut Option<Pending<File,M>>,));
+    r!(2, Option<Pending<File,M>>); r!(1, E); r!(1, Result<Pending<File,M>,E>);
+    r!(1, ControlFlow<Result<Infallible,E>,Pending<File,M>>); r!(1, Result<Infallible,E>);
+    r!(1, Pending<File,M>); r!(2, (Sha256,)); r!(2, sha2::digest::Output<Sha256>);
     r!(2, [u8;32]); r!(2, u64); r!(2, bool); r!(1, Option<[u8;32]>);
     r!(2, (&[u8;32],)); r!(1, &[u8;32]); r!(1, [u8;32]);
     r!(2, ([u8;32],)); r!(2, [u8;32]); r!(1, &[u8;32]); r!(1, [u8;32]);
@@ -695,9 +773,9 @@ fn lifecycle_finish() -> Option<PublicFileLogicalWork> {
     r!(2, (&[u8;32], &[u8;32]));
     r!(6, bool); r!(1, E);
     r!(3, File); r!(3, Option<A>); r!(3, PublicFileBacking<File>);
-    r!(3, Arc<PublicFileBacking<File>>); r!(2, u64); r!(1, [u8;32]); r!(2, u32);
-    r!(2, PublicFile); r!(2, Result<PublicFile,E>);
-    r!(1, &mut File); r!(1, &mut Option<A>); r!(1, &mut PublicFileWriter);
+    r!(3, Arc<PublicFileBacking<File>>); r!(2, u64); r!(1, [u8;32]); r!(2, M);
+    r!(2, PublicFileStorage<File,M>); r!(2, Result<PublicFileStorage<File,M>,E>);
+    r!(1, &mut File); r!(1, &mut Option<A>); r!(1, &mut PublicFileWriterStorage<File,M>);
     // No eventual backing retirement here: it is a separate future obligation.
     fn factory<F>(c: &mut LifecycleCensus, _: F) -> Option<()> { c.row::<F>(1) }
     factory(&mut c, finish_digest_callback)?;
@@ -709,7 +787,7 @@ fn lifecycle_finish() -> Option<PublicFileLogicalWork> {
     c.quote()
 }
 
-fn lifecycle_remaining(kind: u8) -> Option<PublicFileLogicalWork> {
+fn lifecycle_remaining<M>(kind: u8) -> Option<PublicFileLogicalWork> {
     type A = Arc<dyn SnapshotDirectory>;
     let mut c = LifecycleCensus::default();
     macro_rules! r { ($n:expr, $t:ty) => { c.row::<$t>($n)? }; }
@@ -717,17 +795,17 @@ fn lifecycle_remaining(kind: u8) -> Option<PublicFileLogicalWork> {
         0 => {
             // Discard still-live Pending only. Wrapper/Option/fields retire;
             // no call to take is invented for Rust's generated drop glue.
-            r!(2, (&mut PublicFileWriter,)); r!(1, Option<Pending<File>>);
-            r!(1, bool); r!(2, (&mut Pending<File>,)); r!(1, File);
+            r!(2, (&mut PublicFileWriterStorage<File,M>,)); r!(1, Option<Pending<File,M>>);
+            r!(1, bool); r!(2, (&mut Pending<File,M>,)); r!(1, File);
             r!(1, Option<A>); r!(2, u64); r!(1, Option<[u8;32]>);
-            r!(1, Sha256); r!(1, u32); r!(2, (&mut File,));
+            r!(1, Sha256); r!(1, M); r!(2, (&mut File,));
             r!(2, (&mut Option<A>,)); r!(2, (&mut Sha256,)); r!(6, ());
             c.calls(4)?; // pending glue; File; directory option; hash retirement
         }
         1 => {
-            r!(1, PublicFile); r!(2, (&mut PublicFile,));
+            r!(1, PublicFileStorage<File,M>); r!(2, (&mut PublicFileStorage<File,M>,));
             r!(2, (&mut Arc<PublicFileBacking<File>>,));
-            r!(1, u64); r!(1, [u8;32]); r!(1, u32); r!(2, ());
+            r!(1, u64); r!(1, [u8;32]); r!(1, M); r!(2, ());
             c.calls(2)?; // snapshot glue + Arc decrement, not last backing body
         }
         2 => {
@@ -750,21 +828,34 @@ fn lifecycle_remaining(kind: u8) -> Option<PublicFileLogicalWork> {
 /// keepalive requires genuine custody through every escaped reader, not a count.
 pub fn public_file_lifecycle_logical_quote_v1() -> Option<PublicFileLifecycleLogicalQuote> {
     Some(PublicFileLifecycleLogicalQuote {
-        create_computed_in: lifecycle_creation(false)?,
-        create_authenticated_in: lifecycle_creation(true)?,
-        finish_file: lifecycle_finish()?,
-        discard_pending_file: lifecycle_remaining(0)?,
-        release_snapshot_handle: lifecycle_remaining(1)?,
-        release_last_file_backing: lifecycle_remaining(2)?,
+        create_computed_in: lifecycle_creation::<u32>(false)?,
+        create_authenticated_in: lifecycle_creation::<u32>(true)?,
+        finish_file: lifecycle_finish::<u32>()?,
+        discard_pending_file: lifecycle_remaining::<u32>(0)?,
+        release_snapshot_handle: lifecycle_remaining::<u32>(1)?,
+        release_last_file_backing: lifecycle_remaining::<u32>(2)?,
+    })
+}
+
+/// Byte-only lifecycle v1. Same literal create/finish bodies and endpoint census
+/// as File v1, evaluated with actual File,() carriers and unit metadata rows.
+/// Unit construction/moves remain nominal events; no new helper/drop endpoint
+/// exists for unit metadata. All native/custody exclusions of File v1 apply.
+pub fn public_byte_file_lifecycle_logical_quote_v1() -> Option<PublicFileLifecycleLogicalQuote> {
+    Some(PublicFileLifecycleLogicalQuote {
+        create_computed_in: lifecycle_creation::<()>(false)?,
+        create_authenticated_in: lifecycle_creation::<()>(true)?,
+        finish_file: lifecycle_finish::<()>()?,
+        discard_pending_file: lifecycle_remaining::<()>(0)?,
+        release_snapshot_handle: lifecycle_remaining::<()>(1)?,
+        release_last_file_backing: lifecycle_remaining::<()>(2)?,
     })
 }
 
 // Statement-only sharing preserves legacy bookkeeping, without another frame,
 // argument slots, bindings, or cloning write authority.
-macro_rules! complete_append {
+macro_rules! append_i8_stat {
     ($pending:ident, $bytes:ident) => {
-        $pending.hash.update($bytes);
-        $pending.written += $bytes.len() as u64;
         $pending.max_i8 = $pending.max_i8.max(
             $bytes
                 .iter()
@@ -772,6 +863,44 @@ macro_rules! complete_append {
                 .max()
                 .unwrap_or(0),
         );
+    };
+}
+macro_rules! complete_append {
+    ($pending:ident, $bytes:ident) => {
+        complete_append!($pending, $bytes, [append_i8_stat!($pending, $bytes);]);
+    };
+    ($pending:ident, $bytes:ident, [$($metadata:tt)*]) => {
+        $pending.hash.update($bytes);
+        $pending.written += $bytes.len() as u64;
+        $($metadata)*
+    };
+}
+
+// Literal statement splice, not a callback, trait dispatch or runtime mode.
+// Empty metadata emits no call and no scalar metadata work in the byte writer.
+macro_rules! emit_write_typed {
+    ($self:ident, $pending:ident, $bytes:ident, [$($metadata:tt)*]) => {
+    /// Constant-payload append. Taking Pending first makes Bounds and Io sticky
+    /// retirement, not retries. Native I/O errors are dropped unformatted;
+    /// transient std errors are not claimed heap-free. No permission is minted.
+    /// The coefficient writer preserves signed-i8 bookkeeping; the byte writer
+    /// updates only digest and written count. See `public_write_logical_quote_v1`
+    /// or `public_byte_write_logical_quote_v1` respectively for opaque boundaries
+    /// and caller funding/custody requirements, not physical-attempt I/O prices.
+    pub fn write_typed(&mut $self, $bytes: &[u8]) -> Result<(), PublicWriteError> {
+        let mut $pending = $self.pending.take().ok_or(PublicWriteError::Closed)?;
+        if $bytes.is_empty()
+            || $bytes.len() > MAX_CHUNK_BYTES
+            || $pending.written.checked_add($bytes.len() as u64)
+                .is_none_or(|end| end > $pending.size)
+        {
+            return Err(PublicWriteError::Bounds);
+        }
+        $pending.file.write_all($bytes).map_err(|_| PublicWriteError::Io)?;
+        complete_append!($pending, $bytes, [$($metadata)*]);
+        $self.pending = Some($pending);
+        Ok(())
+    }
     };
 }
 
@@ -790,7 +919,7 @@ macro_rules! complete_append {
 macro_rules! emit_with_directory {
     ($name:ident, $size:ident, $expected:ident, $directory:ident, $file:ident,
      $owner:ident, $error:ty, $bounds:expr, $policy:expr, $mapper:expr,
-     $check:expr) => {
+     $check:expr, $initial:expr) => {
     fn $name(
         $size: u64,
         $expected: Option<[u8; 32]>,
@@ -820,14 +949,15 @@ macro_rules! emit_with_directory {
                 $expected,
                 written: 0,
                 hash: Sha256::new(),
-                max_i8: 0,
+                max_i8: $initial,
             }),
         })
     }
     };
 }
 
-impl PublicFileWriter {
+macro_rules! emit_file_constructors {
+    () => {
     // Wrapper census, each once: size actual/formal, expected actual/formal
     // and Some OR None, directory actual/formal/Some move; with_directory_typed
     // item and (u64,Option<[u8;32]>,Option<Arc<dyn SnapshotDirectory>>) actual/
@@ -869,19 +999,24 @@ impl PublicFileWriter {
     fn with_expected(size: u64, expected: Option<[u8; 32]>) -> Result<Self, String> {
         Self::with_directory(size, expected, None)
     }
+    };
+}
+
+impl PublicFileWriter {
+    emit_file_constructors!();
     emit_with_directory!(with_directory, size, expected, directory, file, owner, String,
         "public snapshot size exceeds bounds".into(),
         "snapshot directory exceeds explicit path policy".into(), |e| e.to_string(),
         owner.check_file(
             observe_backing(&file)?.ok_or("snapshot filesystem observation unsupported")?,
-        )?);
+        )?, 0);
     emit_with_directory!(with_directory_typed, size, expected, directory, file, owner,
         PublicFileCreateError, PublicFileCreateError::Bounds, PublicFileCreateError::DirectoryPolicy,
         creation_io_error,
         owner.check_file_typed(
             observe_backing_typed(&file).map_err(PublicFileCreateError::Observation)?
                 .ok_or(PublicFileCreateError::ObservationUnsupported)?,
-        ).map_err(PublicFileCreateError::Directory)?);
+        ).map_err(PublicFileCreateError::Directory)?, 0);
     /// Any failed append retires the incomplete file, including an invalid size.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         let mut pending = self
@@ -903,26 +1038,25 @@ impl PublicFileWriter {
         Ok(())
     }
 
-    /// Optional constant-payload append, with the same bookkeeping as `write`.
-    /// Taking Pending first makes Bounds and Io sticky retirement, not retries.
-    /// Native I/O errors are dropped unformatted; transient std errors are not
-    /// claimed heap-free. No permission is stored or minted. See
-    /// `public_write_logical_quote_v1` for opaque boundaries and required caller
-    /// funding/other directory ownership; this is not per-physical-attempt I/O.
-    pub fn write_typed(&mut self, bytes: &[u8]) -> Result<(), PublicWriteError> {
-        let mut pending = self.pending.take().ok_or(PublicWriteError::Closed)?;
-        if bytes.is_empty()
-            || bytes.len() > MAX_CHUNK_BYTES
-            || pending.written.checked_add(bytes.len() as u64)
-                .is_none_or(|end| end > pending.size)
-        {
-            return Err(PublicWriteError::Bounds);
-        }
-        pending.file.write_all(bytes).map_err(|_| PublicWriteError::Io)?;
-        complete_append!(pending, bytes);
-        self.pending = Some(pending);
-        Ok(())
-    }
+    emit_write_typed!(self, pending, bytes, [append_i8_stat!(pending, bytes);]);
+}
+
+impl PublicByteFileWriter {
+    emit_file_constructors!();
+    emit_with_directory!(with_directory, size, expected, directory, file, owner, String,
+        "public snapshot size exceeds bounds".into(),
+        "snapshot directory exceeds explicit path policy".into(), |e| e.to_string(),
+        owner.check_file(
+            observe_backing(&file)?.ok_or("snapshot filesystem observation unsupported")?,
+        )?, ());
+    emit_with_directory!(with_directory_typed, size, expected, directory, file, owner,
+        PublicFileCreateError, PublicFileCreateError::Bounds, PublicFileCreateError::DirectoryPolicy,
+        creation_io_error,
+        owner.check_file_typed(
+            observe_backing_typed(&file).map_err(PublicFileCreateError::Observation)?
+                .ok_or(PublicFileCreateError::ObservationUnsupported)?,
+        ).map_err(PublicFileCreateError::Directory)?, ());
+    emit_write_typed!(self, pending, bytes, []);
 }
 
 // Finish census: self/Option take/ok_or/Result/ControlFlow/residual/Pending;
@@ -939,7 +1073,7 @@ impl PublicFileWriter {
 macro_rules! emit_finish {
     ($name:ident, $self:ident, $pending:ident, $digest:ident, $B:ident,
      $error:ty, $closed:expr, $mismatch:expr, $callback:expr) => {
-    pub fn $name(mut $self) -> Result<PublicFileStorage<$B>, $error> {
+    pub fn $name(mut $self) -> Result<PublicFileStorage<$B, M>, $error> {
         let $pending = $self
             .pending
             .take()
@@ -960,7 +1094,7 @@ macro_rules! emit_finish {
     }
     };
 }
-impl<B> PublicFileWriterStorage<B> {
+impl<B, M> PublicFileWriterStorage<B, M> {
     emit_finish!(finish, self, pending, digest, B, String,
         "public snapshot writer is closed", "public snapshot digest or size differs".into(),
         |v| v != digest);

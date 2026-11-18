@@ -84,7 +84,7 @@ fn lifecycle_creation_priority_and_fail_closed_default() {
     assert!(owner.events.lock().unwrap().is_empty());
     for (path, calls, error) in [
         (PathBuf::from("relative"), 1, PublicFileCreateError::DirectoryPolicy),
-        (PathBuf::from(format!("/{}", "x".repeat(MAX_DIRECTORY_PATH_BYTES))), 2,
+        (owner.path.join("x".repeat(MAX_DIRECTORY_PATH_BYTES)), 2,
             PublicFileCreateError::DirectoryPolicy),
         (owner.path.join("missing-parent"), 3, PublicFileCreateError::Io),
     ] {
@@ -357,6 +357,15 @@ fn lifecycle_digest_branch_oracle_and_actual_finish_cases() {
 
 #[test]
 fn lifecycle_independent_creation_observation_endpoint_census() {
+    independent_creation_observation::<u32>(public_file_lifecycle_logical_quote_v1().unwrap());
+}
+
+#[test]
+fn lifecycle_byte_independent_creation_observation_endpoint_census() {
+    independent_creation_observation::<()>(public_byte_file_lifecycle_logical_quote_v1().unwrap());
+}
+
+fn independent_creation_observation<M>(q: PublicFileLifecycleLogicalQuote) {
     use std::{convert::Infallible, ops::ControlFlow, fs::Metadata};
     type C = PublicFileCreateError;
     type O = PublicBackingError;
@@ -379,7 +388,7 @@ fn lifecycle_independent_creation_observation_endpoint_census() {
     row!("wrapper directory actual/formal/Some move", "each wrapper alternative", 6, Directory);
     row!("wrapper expected Some/None", "each wrapper alternative", 2, Option<[u8;32]>);
     row!("callee argument tuple actual/formal", "each wrapper alternative", 4, (u64,Option<[u8;32]>,Option<Directory>));
-    row!("callee return/wrapper receipt/outer return/consumer receipt", "each wrapper alternative", 8, Result<PublicFileWriter,C>);
+    row!("callee return/wrapper receipt/outer return/consumer receipt", "each wrapper alternative", 8, Result<PublicFileWriterStorage<File,M>,C>);
     let body_start = rows.len();
     row!("with_directory argument tuple actual/formal", "entry", 2, (u64,Option<[u8;32]>,Option<Directory>));
     row!("size reads, zero and MAX", "bounds", 2, u64);
@@ -427,11 +436,11 @@ fn lifecycle_independent_creation_observation_endpoint_census() {
     row!("Pending size/written zero fields", "success", 2, u64);
     row!("Pending expected field", "success", 1, Option<[u8;32]>);
     row!("Sha256::new return/receipt/hash field move", "success, opaque hash", 3, Sha256);
-    row!("max_i8 zero field", "success", 1, u32);
-    row!("Pending/Some/writer construction", "success", 1, Pending<File>);
-    row!("Some payload and writer move", "success", 1, Option<Pending<File>>);
-    row!("writer value move", "success", 1, PublicFileWriter);
-    row!("constructor result return/receipt", "all exits", 2, Result<PublicFileWriter,C>);
+    row!("max_i8 zero field", "success", 1, M);
+    row!("Pending/Some/writer construction", "success", 1, Pending<File,M>);
+    row!("Some payload and writer move", "success", 1, Option<Pending<File,M>>);
+    row!("writer value move", "success", 1, PublicFileWriterStorage<File,M>);
+    row!("constructor result return/receipt", "all exits", 2, Result<PublicFileWriterStorage<File,M>,C>);
     row!("local file drop endpoint", "factory-success refusal/unwind", 1, &mut File);
     row!("directory parameter drop endpoint", "refusal/unwind", 1, &mut Option<Directory>);
     let unix_observe_start = rows.len();
@@ -529,7 +538,6 @@ fn lifecycle_independent_creation_observation_endpoint_census() {
         1 + 2, // hash init, local File and directory retirement
         if unix { 7 + 2 * 2 + 2 + 2 } else { 0 }, // metadata body: helpers, Try, map/invoke, drop/destructor
     ].into_iter().try_fold(0u64, u64::checked_add).unwrap();
-    let q = public_file_lifecycle_logical_quote_v1().unwrap();
     for (quote, &(_, _, count, size, _)) in [q.create_computed_in, q.create_authenticated_in]
         .into_iter().zip(&rows[..wrapper_shared_start])
     {
@@ -547,21 +555,21 @@ fn lifecycle_independent_creation_observation_endpoint_census() {
     eprintln!("creation/observation conservative logical control union={union}; tempfile::tempfile[_in] internals/RNG, Path::is_absolute/as_os_str, OsStr::len, File::metadata, MetadataExt::blocks/dev/ino, Sha256, io::Error/File/directory destructors opaque; no native backing/work closure. Arbitrary third-party SnapshotDirectory bodies remain opaque; selected Owned/Raw local bodies are separately expanded in compiler inventories (including 1/2/3 path calls), NOT hidden here as native work");
 }
 
-fn independent_finish_census<B>() -> (usize, usize) {
+fn independent_finish_census<B, M>(quote: Option<PublicFileLogicalWork>) -> (usize, usize) {
     use std::{alloc::Layout, convert::Infallible, ops::ControlFlow, sync::atomic::AtomicUsize};
     type E = PublicFileFinishError;
     let mut rows: Vec<(&str,&str,usize,usize,usize)> = Vec::new();
     macro_rules! row {
         ($name:literal,$branch:literal,$n:expr,$t:ty) => { rows.push(($name,$branch,$n,size_of::<$t>(),align_of::<$t>())); };
     }
-    row!("self actual/formal","entry",2,PublicFileWriterStorage<B>);
-    row!("take receiver actual/formal","entry",2,(&mut Option<Pending<B>>,));
-    row!("take return/ok_or receiver","entry",2,Option<Pending<B>>);
+    row!("self actual/formal","entry",2,PublicFileWriterStorage<B,M>);
+    row!("take receiver actual/formal","entry",2,(&mut Option<Pending<B,M>>,));
+    row!("take return/ok_or receiver","entry",2,Option<Pending<B,M>>);
     row!("Closed eager enum","entry",1,E);
-    row!("ok_or return","entry",1,Result<Pending<B>,E>);
-    row!("take ? ControlFlow","entry",1,ControlFlow<Result<Infallible,E>,Pending<B>>);
+    row!("ok_or return","entry",1,Result<Pending<B,M>,E>);
+    row!("take ? ControlFlow","entry",1,ControlFlow<Result<Infallible,E>,Pending<B,M>>);
     row!("take ? residual","closed",1,Result<Infallible,E>);
-    row!("Pending binding","present",1,Pending<B>);
+    row!("Pending binding","present",1,Pending<B,M>);
     row!("hash partial move/finalize actual/formal","present",2,(Sha256,));
     row!("finalize native output/Into receiver","present",2,sha2::digest::Output<Sha256>);
     row!("Into output/digest binding","present",2,[u8;32]);
@@ -585,12 +593,12 @@ fn independent_finish_census<B>() -> (usize, usize) {
     row!("Arc return/receipt/snapshot field","success",3,Arc<PublicFileBacking<B>>);
     row!("size read/field","success",2,u64);
     row!("digest field move","success",1,[u8;32]);
-    row!("max read/field","success",2,u32);
-    row!("snapshot construction/Ok move","success",2,PublicFileStorage<B>);
-    row!("result return/consumer receipt","all exits",2,Result<PublicFileStorage<B>,E>);
+    row!("max read/field","success",2,M);
+    row!("snapshot construction/Ok move","success",2,PublicFileStorage<B,M>);
+    row!("result return/consumer receipt","all exits",2,Result<PublicFileStorage<B,M>,E>);
     row!("partial Pending file drop","refusal/unwind after hash moved",1,&mut B);
     row!("partial Pending directory drop","refusal/unwind after hash moved",1,&mut Option<Arc<dyn SnapshotDirectory>>);
-    row!("empty self retirement","all exits",1,&mut PublicFileWriterStorage<B>);
+    row!("empty self retirement","all exits",1,&mut PublicFileWriterStorage<B,M>);
     row!("backing retirement endpoint","eventual last strong owner, not finish return",1,&mut PublicFileBacking<B>);
     fn callback_slots<F: FnOnce([u8;32])->bool>(rows: &mut Vec<Endpoint<'static>>, f: F) {
         // Actual returned factory type, not a duplicate lexical closure.
@@ -621,13 +629,12 @@ fn independent_finish_census<B>() -> (usize, usize) {
     assert_eq!(checked_endpoint_oracle(&one_endpoint, FINISH_ENDPOINTS),None);
     let mut wrong_branch = rows.clone(); wrong_branch[comparison].1 = "sizes match None alternative";
     assert_eq!(checked_endpoint_oracle(&wrong_branch, FINISH_ENDPOINTS),None);
-    if std::any::type_name::<B>() == std::any::type_name::<File>() {
+    if let Some(q) = quote {
         // Eventual backing retirement is NOT part of finish's executed union.
         let n = rows.iter().filter(|r| r.0 != "backing retirement endpoint")
             .try_fold(0u64, |sum,r| sum.checked_add(u64::try_from(r.2).ok()?)).unwrap();
         let b = rows.iter().filter(|r| r.0 != "backing retirement endpoint")
             .try_fold(0usize, |sum,r| sum.checked_add(r.2.checked_mul(r.3)?)).unwrap();
-        let q = public_file_lifecycle_logical_quote_v1().unwrap().finish_file;
         assert_eq!(n,72);
         assert_logical(q, n, 15, b);
         let comparison_bytes = 2usize.checked_mul(size_of::<(&[u8;32], &[u8;32])>()).unwrap();
@@ -662,11 +669,11 @@ fn lifecycle_independent_file_and_lease_finish_layouts() {
         assert_eq!((size_of::<PublicFileStorage<B>>(),align_of::<PublicFileStorage<B>>()),(size_of::<OldSnapshot<B>>(),align_of::<OldSnapshot<B>>()));
     }
     carriers::<File>();
-    let file = independent_finish_census::<File>();
+    let file = independent_finish_census::<File,u32>(Some(public_file_lifecycle_logical_quote_v1().unwrap().finish_file));
     assert!(file.1 > size_of::<Arc<PublicFileBacking<File>>>());
     #[cfg(unix)] {
         carriers::<FileLease>();
-        let lease = independent_finish_census::<FileLease>();
+        let lease = independent_finish_census::<FileLease,u32>(None);
         assert!(lease.1 > size_of::<Arc<PublicFileBacking<FileLease>>>());
         eprintln!("finish File={file:?}; FileLease={lease:?} (logical control, CONDITIONAL two-counter repr(C) Arc allocation calculation; std qualification PENDING); native hash/array comparison/Arc allocator/File/drop/unlock opaque, lease coordinator remains external");
     }
@@ -686,8 +693,18 @@ fn assert_logical(q: PublicFileLogicalWork, n: u64, k: u64, b: usize) {
 
 #[test]
 fn lifecycle_remaining_owner_independent_source_potential_oracles() {
+    independent_remaining::<u32>(public_file_lifecycle_logical_quote_v1().unwrap());
+}
+
+#[test]
+fn lifecycle_byte_finish_and_remaining_independent_source_potential_oracles() {
+    let quote = public_byte_file_lifecycle_logical_quote_v1().unwrap();
+    independent_finish_census::<File,()>(Some(quote.finish_file));
+    independent_remaining::<()>(quote);
+}
+
+fn independent_remaining<M>(q: PublicFileLifecycleLogicalQuote) {
     type A = Arc<dyn SnapshotDirectory>;
-    let q = public_file_lifecycle_logical_quote_v1().unwrap();
     #[cfg(unix)] {
         // Finite nominal/call census pins; layouts remain target observations.
         assert_eq!((q.create_computed_in.helper_calls,q.create_computed_in.visits),(56,320));
@@ -700,16 +717,16 @@ fn lifecycle_remaining_owner_independent_source_potential_oracles() {
     // Independent handwritten endpoint types/multiplicities: neither production
     // census nor its N/B/K is used to construct these expectations.
     let pending = [
-        (2,size_of::<(&mut PublicFileWriter,)>()), (1,size_of::<Option<Pending<File>>>()),
-        (1,size_of::<bool>()), (2,size_of::<(&mut Pending<File>,)>()),
+        (2,size_of::<(&mut PublicFileWriterStorage<File,M>,)>()), (1,size_of::<Option<Pending<File,M>>>()),
+        (1,size_of::<bool>()), (2,size_of::<(&mut Pending<File,M>,)>()),
         (1,size_of::<File>()), (1,size_of::<Option<A>>()), (2,size_of::<u64>()),
-        (1,size_of::<Option<[u8;32]>>()), (1,size_of::<Sha256>()), (1,size_of::<u32>()),
+        (1,size_of::<Option<[u8;32]>>()), (1,size_of::<Sha256>()), (1,size_of::<M>()),
         (2,size_of::<(&mut File,)>()), (2,size_of::<(&mut Option<A>,)>()),
         (2,size_of::<(&mut Sha256,)>()), (6,0),
     ];
-    let snapshot = [(1,size_of::<PublicFile>()), (2,size_of::<(&mut PublicFile,)>()),
+    let snapshot = [(1,size_of::<PublicFileStorage<File,M>>()), (2,size_of::<(&mut PublicFileStorage<File,M>,)>()),
         (2,size_of::<(&mut Arc<PublicFileBacking<File>>,)>()),
-        (1,size_of::<u64>()), (1,32), (1,size_of::<u32>()), (2,0)];
+        (1,size_of::<u64>()), (1,32), (1,size_of::<M>()), (2,0)];
     let last = [(2,size_of::<(&mut PublicFileBacking<File>,)>()),
         (2,size_of::<(&mut File,)>()), (2,0), (2,size_of::<(&mut Option<A>,)>()),
         (1,size_of::<bool>()), (2,size_of::<(&mut A,)>()), (2,0),
@@ -1072,6 +1089,10 @@ fn legacy_tokens(source: &str) -> Vec<String> {
     tokens
 }
 fn legacy_expansion(source: &str, emitter: &str, parameters: &[&str]) -> Vec<String> {
+    // Default u32 specialization changes only the return type spelling, not
+    // any endpoint/body token. Keep the genuine dirty pre-cut literals intact.
+    let specialized = source.replace("PublicFileStorage<$B, M>", "PublicFileStorage<$B>");
+    let source = specialized.as_str();
     let definition_marker = format!("macro_rules! {emitter} {{");
     let definition = source.split_once(definition_marker.as_str()).unwrap().1;
     let template = definition.split_once("=> {").unwrap().1.split_once("\n    };\n}").unwrap().0;
@@ -1108,7 +1129,7 @@ fn legacy_expansion(source: &str, emitter: &str, parameters: &[&str]) -> Vec<Str
 fn lifecycle_complete_legacy_items_match_genuine_dirty_pre_cut_literals() {
     let source = include_str!("public_file.rs");
     let observe = ["name","file","metadata","allocated_bytes","error","mapper","overflow"];
-    let create = ["name","size","expected","directory","file","owner","error","bounds","policy","mapper","check"];
+    let create = ["name","size","expected","directory","file","owner","error","bounds","policy","mapper","check","initial"];
     let finish = ["name","self","pending","digest","B","error","closed","mismatch","callback"];
     for (emitter,parameters,literal) in [
         ("emit_observe_backing",observe.as_slice(),PRE_CUT_OBSERVE),
@@ -1134,3 +1155,6 @@ fn lifecycle_endpoint_checked_arithmetic_rejects_overflow_and_bad_layout() {
     assert_eq!(checked_endpoint_oracle(&[("x","b",1,usize::MAX,1),("y","b",1,1,1)],"1@x@b\n1@y@b"),None);
     assert_eq!(checked_endpoint_oracle(&[("x","b",1,1,2)],"1@x@b"),None);
 }
+
+#[path = "public_file_byte_tests.rs"]
+mod byte_tests;
