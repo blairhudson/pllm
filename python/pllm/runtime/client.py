@@ -12,15 +12,18 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import AsyncIterator, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Generic, Mapping, TypeVar
+from types import GeneratorType
 from urllib.parse import quote, urlparse, urlunparse
+from weakref import WeakSet, WeakValueDictionary
 
 import httpx
 import msgpack
@@ -261,24 +264,696 @@ class _NoProviderHTTP:
         raise ProtocolError("client-only topology has no provider endpoint", 400)
 
 
-def _raise_cleanup_errors(errors: list[BaseException], primary: BaseException | None = None) -> None:
+def _raise_cleanup_errors(errors: list[BaseException], primary: BaseException | None = None,
+                          *, private: bool = False) -> None:
     if not errors:
         return
-    error = primary if primary is not None else errors[0]
-    for secondary in errors if primary is not None else errors[1:]:
-        error.add_note(f"cleanup failed: {type(secondary).__name__}: {secondary}")
-    if primary is None:
-        raise error
+    from .planned_client import _WorkerOutcome, _resolve_owned
+
+    if private and primary is not None:
+        try:
+            primary._private_cleanup_failure_count = min(255, len(errors))
+        except BaseException:
+            pass  # Optional fixed-size diagnostic cannot replace control flow.
+    _resolve_owned(_WorkerOutcome(), primary=primary, secondary=errors)
 
 
-def _cleanup_calls(calls, *, primary: BaseException | None = None) -> None:
+def _cleanup_calls(calls, *, primary: BaseException | None = None, private: bool = False) -> None:
     errors = []
     for call in calls:
         try:
             call()
         except BaseException as error:
             errors.append(error)
-    _raise_cleanup_errors(errors, primary)
+    _raise_cleanup_errors(errors, primary, private=private)
+
+
+_delivery_context = ContextVar("pllm_delivery_transaction", default=None)
+_token_request = ContextVar("pllm_token_request_entitlement", default=None)
+
+
+class _DeliveryCancellation:
+    """PreparedCancellation bridge with event-only registered signals."""
+
+    def __init__(self):
+        self.event = threading.Event()
+        self._attempts = {}
+
+    def register(self, attempt):
+        from .prepared_queue import OwnedPreparedAttempt
+        from .delegated_client import _Attempt
+        if type(attempt) not in (OwnedPreparedAttempt, _Attempt):
+            raise RuntimeError("unsupported prepared cancellation owner")
+        self._attempts[attempt] = attempt.cancelled
+        if self.event.is_set():
+            attempt.cancelled.set()
+
+    def unregister(self, attempt):
+        self._attempts.pop(attempt, None)
+
+    def cancel(self):
+        self.event.set()
+        for event in tuple(self._attempts.values()):
+            event.set()
+
+
+class _TokenRequest:
+    def __init__(self, owner):
+        self.owner = owner
+        self.consumed = False
+        self.released = False
+
+
+class _DeliveryCompletion:
+    """Callback-free, immutable private creator outcome."""
+
+    __slots__ = ("_outcome", "_done", "__weakref__")
+    _carrier_type = None
+
+    def __init__(self):
+        from .planned_client import _WorkerOutcome
+        _DeliveryCompletion._carrier_type = _WorkerOutcome
+        self._outcome = None
+        self._done = False
+
+    def publish(self, outcome):
+        if type(outcome) is not _DeliveryCompletion._carrier_type:
+            raise TypeError("delivery completion requires private carrier")
+        if self._done:
+            if self._outcome is not outcome:
+                raise ValueError("delivery completion already published")
+            return
+        self._outcome = outcome
+        self._done = True
+
+    def done(self):
+        return self._done
+
+    def result(self):
+        if not self._done:
+            raise asyncio.InvalidStateError("delivery creator is pending")
+        return self._outcome
+
+    def __repr__(self):
+        return "<_DeliveryCompletion REDACTED private>"
+
+    def __reduce__(self):
+        return dict, ()
+
+
+class _DeliveryHandoff:
+    """Custody only: no source, material, capacity or execution authority."""
+
+    __slots__ = ("issuer", "nonce", "tx", "bound", "published", "finished",
+                 "creator_done", "creator_outcome", "publication_pending",
+                 "_registration_rollback", "__weakref__")
+
+    def __init__(self, issuer):
+        self.issuer, self.nonce = issuer, object()
+        self.tx = self.creator_outcome = None
+        self.bound = self.published = self.finished = self.creator_done = False
+        self.publication_pending = False
+        self._registration_rollback = None
+
+    def __repr__(self):
+        return "<_DeliveryHandoff REDACTED private>"
+
+    def __reduce__(self):
+        return dict, ()
+
+
+class _DeliveryRetirement:
+    __slots__ = ("event", "completion", "__weakref__")
+
+    def __init__(self):
+        self.event = threading.Event()
+        self.completion = _DeliveryCompletion()
+
+    def __repr__(self):
+        return "<_DeliveryRetirement REDACTED private>"
+
+    def __reduce__(self):
+        return dict, ()
+
+
+class _DeliveryOwner:
+    """Shared custody barriers for local, delegated and lease SDK delivery."""
+
+    def _initialize_deliveries(self):
+        self._delivery_lock = threading.RLock()
+        self._deliveries = set()
+        self._delivery_issuance = WeakSet()
+        self._delivery_handoffs = {}
+        self._delivery_handoff_issuance = WeakValueDictionary()
+        self._delivery_retirement_history = {}
+        self._delivery_registration_rollbacks = {}
+        self._delivery_sealed = False
+
+    def _new_delivery_handoff(self):
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+        handoff = _DeliveryHandoff(self)
+        key = id(handoff)
+        with self._delivery_lock:
+            if self._delivery_registration_rollbacks or any(record._registration_rollback is not None
+                   for record in (*self._deliveries, *self._delivery_handoffs.values())):
+                raise RuntimeError("delivery registration rollback pending; retry close")
+            # Exact locally allocated identity, before any weak registration.
+            # Custody is not issuance and can authorize registry removal only.
+            history = [None]
+            handoff._registration_rollback = (self, handoff, history)
+            try:
+                self._delivery_handoffs[key] = handoff
+                self._delivery_handoff_issuance[key] = handoff
+            except BaseException as error:
+                failure = history[0] = _WorkerOutcome(error=error)
+                rollback = _capture_worker(self._retry_delivery_registration_locked, handoff)
+                return _resolve_owned(_settle_owned(failure, secondary=(rollback,)))
+            handoff._registration_rollback = None
+        return handoff
+
+    def _authenticate_handoff_locked(self, handoff):
+        if (type(handoff) is not _DeliveryHandoff or handoff.issuer is not self
+                or self._delivery_handoff_issuance.get(id(handoff)) is not handoff
+                or handoff._registration_rollback is not None):
+            raise RuntimeError("foreign delivery handoff")
+        tx = handoff.tx
+        if handoff.bound:
+            if (type(tx) is not _DeliveryTransaction or tx.owner is not self
+                    or tx not in self._delivery_issuance or tx.handoff is not handoff
+                    or tx.handoff_nonce is not handoff.nonce):
+                raise RuntimeError("delivery handoff has no issued transaction")
+        elif tx is not None:
+            raise RuntimeError("delivery handoff has no issued transaction")
+        return handoff
+
+    def _register_delivery(self, tx, handoff):
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+        with self._delivery_lock:
+            if (type(tx) is not _DeliveryTransaction or tx.owner is not self or tx.issued
+                    or not tx._registration_inert or tx.acquisition is not None
+                    or tx._registration_rollback is not None):
+                raise RuntimeError("foreign or reused delivery transaction")
+            if self._delivery_sealed:
+                raise RuntimeError("delivery owner is closed")
+            if self._delivery_registration_rollbacks or any(record._registration_rollback is not None
+                   for record in (*self._deliveries, *self._delivery_handoffs.values())):
+                raise RuntimeError("delivery registration rollback pending; retry close")
+            if len(self._deliveries) >= 8:
+                raise RuntimeError("client already owns eight response attempts")
+            if handoff is not None:
+                self._authenticate_handoff_locked(handoff)
+                if (handoff.bound or handoff.finished or handoff.creator_done
+                        or handoff.published or handoff.publication_pending
+                        or self._delivery_handoffs.get(id(handoff)) is not handoff):
+                    raise RuntimeError("delivery handoff already used")
+            history = [None]
+            tx._registration_rollback = (self, tx, history)
+            try:
+                self._deliveries.add(tx)
+                self._delivery_issuance.add(tx)
+            except BaseException as error:
+                failure = history[0] = _WorkerOutcome(error=error)
+                tx.acquisition = failure
+                rollback = _capture_worker(self._retry_delivery_registration_locked, tx)
+                return _resolve_owned(_settle_owned(failure, secondary=(rollback,)))
+            tx.issued = True
+            if handoff is not None:
+                tx.handoff, tx.handoff_nonce = handoff, handoff.nonce
+                handoff.tx, handoff.bound = tx, True
+            tx._registration_rollback = None
+
+    def _retry_delivery_registration_locked(self, record):
+        """Remove only recorded failed, provider-free registrations; no lifecycle grant."""
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+        if type(record) is _DeliveryHandoff:
+            if (record.issuer is not self or record.bound or record.tx is not None
+                    or record.published or record.finished or record.creator_done):
+                raise RuntimeError("invalid delivery registration rollback custody")
+            custody = record._registration_rollback
+            key = id(record)
+            def remove_issuance():
+                issued = self._delivery_handoff_issuance.get(key)
+                if issued is not None and issued is not record:
+                    raise RuntimeError("delivery registration rollback identity changed")
+                self._delivery_handoff_issuance.pop(key, None)
+            def remove_pending():
+                pending = self._delivery_handoffs.get(key)
+                if pending is not None and pending is not record:
+                    raise RuntimeError("delivery registration rollback identity changed")
+                self._delivery_handoffs.pop(key, None)
+            def check_issuance():
+                if self._delivery_handoff_issuance.get(key) is not None:
+                    raise RuntimeError("delivery registration rollback issuance remains")
+            def check_pending():
+                if self._delivery_handoffs.get(key) is not None:
+                    raise RuntimeError("delivery registration rollback pending entry remains")
+        elif type(record) is _DeliveryTransaction:
+            if (record.owner is not self or record.issued or not record._registration_inert
+                    or record.handoff is not None or record.context is not None):
+                raise RuntimeError("invalid delivery registration rollback custody")
+            custody = record._registration_rollback
+            key = id(record)
+            remove_issuance = lambda: self._delivery_issuance.discard(record)
+            remove_pending = lambda: self._deliveries.discard(record)
+            def check_issuance():
+                if record in self._delivery_issuance:
+                    raise RuntimeError("delivery registration rollback issuance remains")
+            def check_pending():
+                if record in self._deliveries:
+                    raise RuntimeError("delivery registration rollback pending entry remains")
+        else:
+            raise RuntimeError("foreign delivery registration rollback custody")
+        if (type(custody) is not tuple or len(custody) != 3
+                or custody[0] is not self or custody[1] is not record
+                or type(custody[2]) is not list or not custody[2]
+                or type(custody[2][0]) is not _WorkerOutcome
+                or custody[2][0].error is None):
+            raise RuntimeError("invalid delivery registration rollback custody")
+        history = custody[2]
+        original = history[0]
+        def establish_root():
+            rooted = self._delivery_registration_rollbacks.get(key)
+            if rooted is not None and (type(rooted) is not tuple or len(rooted) != 2
+                                      or rooted[0] is not custody or type(rooted[1]) is not list):
+                raise RuntimeError("delivery registration rollback root identity changed")
+            if rooted is None:
+                rooted = (custody, [])
+                self._delivery_registration_rollbacks[key] = rooted
+            return rooted
+        rooted = _capture_worker(establish_root)
+        if rooted.error is not None:
+            history.append(rooted)
+            return _resolve_owned(_settle_owned(original, secondary=tuple(history[1:])))
+        staged = rooted.value[1]
+        # Independent issuer root now survives either ordinary registry removal.
+        # Lookup and invocation stay inside each capture; neither result skips
+        # the other removal, and neither return value proves absence.
+        weak = _capture_worker(remove_issuance)
+        removed = _capture_worker(remove_pending)
+        weak_absent = _capture_worker(check_issuance)
+        pending_absent = _capture_worker(check_pending)
+        attempts = (weak, removed, weak_absent, pending_absent)
+        staged.extend(item for item in attempts if item.error is not None)
+        def adopt_history():
+            history.extend(item for item in staged if not any(old is item for old in history))
+        adopted = _capture_worker(adopt_history)
+        if adopted.error is not None:
+            staged.append(adopted)
+        outcome = _settle_owned(original, secondary=(*history[1:], *staged, *attempts, adopted))
+        if adopted.error is None:
+            staged.clear()
+        if adopted.error is None and weak_absent.error is None and pending_absent.error is None:
+            # Full history adopted and actual absence verified. This private
+            # owner dictionary is the final root; no provider lifecycle store.
+            del self._delivery_registration_rollbacks[key]
+            record._registration_rollback = None
+        return _resolve_owned(outcome)
+
+    def _prepare_delivery_release_locked(self, transaction, *, handoff=None,
+                                         retired=None, creator_done=None,
+                                         finished=None, publication_pending=None):
+        if transaction is not None:
+            _authenticate_delivery(self, transaction)
+            if handoff is None:
+                handoff = transaction.handoff
+            if transaction.handoff is not handoff:
+                raise RuntimeError("delivery handoff identity changed")
+            if retired is None:
+                retired = transaction.retired and (not transaction.cancellation.event.is_set()
+                                                    or transaction.retirement_cancelled)
+        else:
+            retired = True
+        key = None
+        eligible = retired
+        if handoff is not None:
+            self._authenticate_handoff_locked(handoff)
+            if handoff.tx is not transaction:
+                raise RuntimeError("delivery handoff identity changed")
+            key = id(handoff)
+            creator_done = handoff.creator_done if creator_done is None else creator_done
+            finished = handoff.finished if finished is None else finished
+            publication_pending = (handoff.publication_pending if publication_pending is None
+                                   else publication_pending)
+            eligible = retired and creator_done and finished and not publication_pending
+            pending = self._delivery_handoffs.get(key)
+            if pending is not handoff:
+                if pending is not None or not eligible:
+                    raise RuntimeError("delivery handoff pending ownership missing")
+                return None
+        if not eligible:
+            return None
+        history = self._delivery_retirement_history
+        return self._deliveries, self._delivery_handoffs, transaction, handoff, key, history, history.get(key)
+
+    def _commit_delivery_release_locked(self, prepared):
+        if prepared is None:
+            return
+        active, pending, tx, handoff, key, history, retained = prepared
+        if tx is not None:
+            active.discard(tx)
+        if handoff is not None:
+            history.pop(key, None)
+            del pending[key]
+
+    def _retain_delivery_failure_locked(self, transaction, handoff, outcome):
+        if transaction is not None:
+            transaction.history.append(outcome)
+        elif handoff is not None and self._delivery_handoffs.get(id(handoff)) is handoff:
+            self._delivery_retirement_history.setdefault(id(handoff), []).append(outcome)
+
+    def _finish_delivery_handoff(self, handoff, *, published):
+        if type(published) is not bool:
+            raise TypeError("delivery disposition requires bool")
+        with self._delivery_lock:
+            self._authenticate_handoff_locked(handoff)
+            if handoff.finished:
+                if handoff.published is not published:
+                    raise RuntimeError("delivery handoff disposition conflicts")
+                return
+            if handoff.published and not published:
+                raise RuntimeError("delivery handoff disposition conflicts")
+            if published and (handoff.tx is None or self._delivery_sealed
+                              or handoff.tx.cancellation.event.is_set()):
+                raise RuntimeError("delivery is sealed")
+            self._prepare_delivery_release_locked(handoff.tx, handoff=handoff, finished=True)
+            handoff.published = published
+            handoff.finished = True
+
+    def _complete_delivery_handoff(self, handoff, outcome, completion):
+        from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
+        if type(outcome) is not _WorkerOutcome or type(completion) is not _DeliveryCompletion:
+            raise TypeError("delivery completion requires private carrier and completion")
+        with self._delivery_lock:
+            self._authenticate_handoff_locked(handoff)
+            tx = handoff.tx
+            already_done = completion.done()
+            if already_done and (completion.result() is not outcome
+                                 or handoff.creator_outcome is not outcome or not handoff.creator_done):
+                raise RuntimeError("delivery completion ownership conflicts")
+            prepared = _capture_worker(self._prepare_delivery_release_locked, tx, handoff=handoff,
+                                       creator_done=True, publication_pending=not handoff.finished)
+            if prepared.error is not None:
+                if already_done:
+                    handoff.publication_pending = True
+                    self._retain_delivery_failure_locked(tx, handoff, prepared)
+                    return
+                outcome = _settle_owned(outcome, secondary=(prepared,))
+            release, can_release = prepared.value, prepared.error is None
+            pending_flag = not can_release or not handoff.finished
+            commit, publish = self._commit_delivery_release_locked, completion.publish
+            pending, active = self._delivery_handoffs, self._deliveries
+            key, retain_failure = id(handoff), self._retain_delivery_failure_locked
+            if not already_done:
+                publish(outcome)
+            handoff.creator_outcome = outcome
+            handoff.creator_done = True
+            handoff.publication_pending = pending_flag
+            if can_release:
+                try:
+                    commit(release)
+                except BaseException as error:
+                    handoff.publication_pending = True
+                    pending[key] = handoff
+                    if tx is not None:
+                        active.add(tx)
+                    retain_failure(tx, handoff, _WorkerOutcome(error=error))
+
+    def _reconcile_delivery_handoff(self, handoff):
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned
+        outcome = _WorkerOutcome()
+        with self._delivery_lock:
+            self._authenticate_handoff_locked(handoff)
+            tx = handoff.tx
+            if not handoff.creator_done:
+                return
+            if type(handoff.creator_outcome) is not _WorkerOutcome:
+                raise RuntimeError("delivery creator completion is not durable")
+            if not handoff.finished and not handoff.published:
+                outcome = _capture_worker(self._finish_delivery_handoff, handoff, published=False)
+            if outcome.error is None:
+                prepared = _capture_worker(self._prepare_delivery_release_locked, tx, handoff=handoff,
+                                           finished=True, publication_pending=False)
+                if prepared.error is not None:
+                    outcome = prepared
+                else:
+                    commit = self._commit_delivery_release_locked
+                    handoff.finished = True
+                    handoff.publication_pending = False
+                    outcome = _capture_worker(commit, prepared.value)
+            if outcome.error is not None:
+                handoff.publication_pending = True
+                self._delivery_handoffs[id(handoff)] = handoff
+                if tx is not None:
+                    self._deliveries.add(tx)
+                self._retain_delivery_failure_locked(tx, handoff, outcome)
+        return _resolve_owned(outcome)
+
+    def _drain_deliveries_for_close(self):
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+        with self._delivery_lock:
+            self._delivery_sealed = True
+            outcomes = []
+            rollbacks = {id(record): record
+                         for record in (*self._deliveries, *self._delivery_handoffs.values())
+                         if record._registration_rollback is not None}
+            for key, rooted in self._delivery_registration_rollbacks.items():
+                rollbacks[key] = rooted[0][1]
+            for record in rollbacks.values():
+                outcomes.append(_capture_worker(self._retry_delivery_registration_locked, record))
+            transactions = tuple(tx for tx in self._deliveries if tx._registration_rollback is None)
+            handoffs = tuple(handoff for handoff in self._delivery_handoffs.values()
+                             if handoff._registration_rollback is None)
+        for tx in transactions:
+            outcomes.append(_capture_worker(self._cancel_delivery, tx))
+        for handoff in handoffs:
+            outcomes.append(_capture_worker(self._reconcile_delivery_handoff, handoff))
+        for tx in transactions:
+            with self._delivery_lock:
+                creator_pending = tx.handoff is not None and not tx.handoff.creator_done
+            if creator_pending:
+                continue  # Never wait for a creator running in this close caller.
+            outcomes.append(_capture_worker(self._retire_delivery, tx))
+        with self._delivery_lock:
+            handoffs = tuple(handoff for handoff in self._delivery_handoffs.values()
+                             if handoff._registration_rollback is None)
+        for handoff in handoffs:
+            outcomes.append(_capture_worker(self._reconcile_delivery_handoff, handoff))
+        with self._delivery_lock:
+            pending = bool(self._deliveries or self._delivery_handoffs or self._delivery_registration_rollbacks)
+        if pending:
+            outcomes.append(_WorkerOutcome(error=RuntimeError("client close pending delivery handoff or retirement; retry close")))
+        return _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=outcomes))
+
+    def _delivery_resources_pending(self):
+        with self._delivery_lock:
+            return bool(self._deliveries or self._delivery_handoffs or self._delivery_registration_rollbacks)
+
+    def _release_retired_delivery(self, tx):
+        from .planned_client import _capture_worker, _resolve_owned
+        with tx.state_lock:
+            with self._delivery_lock:
+                prepared = _capture_worker(self._prepare_delivery_release_locked, tx)
+                released = (prepared if prepared.error is not None else
+                            _capture_worker(self._commit_delivery_release_locked, prepared.value))
+                if released.error is not None:
+                    self._deliveries.add(tx)
+                    if tx.handoff is not None:
+                        tx.handoff.publication_pending = True
+                        self._delivery_handoffs[id(tx.handoff)] = tx.handoff
+                    self._retain_delivery_failure_locked(tx, tx.handoff, released)
+        return _resolve_owned(released)
+
+
+class _DeliveryTransaction:
+    """Inert, owner-authenticated custody; never source or admission authority."""
+
+    def __init__(self, owner, body):
+        self.owner, self.body = owner, body
+        self.context = None
+        self.gate = threading.RLock()
+        self.state_lock = threading.RLock()
+        self.cancellation = _DeliveryCancellation()
+        self.issued = False
+        self.handoff = self.handoff_nonce = None
+        self.acquisition = None
+        self._registration_rollback = None
+        self._registration_inert = True
+        self.reservation = None
+        self.history = []
+        self.started = self.retired = False
+        self.value = self.creation = self.attempt = self.entitlement = None
+        self.prior_values = []
+        self.input_closers = []
+        self.retired_inputs = set()
+        self.provider = None
+        self.response_id = None
+        self.accepted = self.value_closed = self.aborted = False
+        self.retirement_thread = self.retirement_event = None
+        self.retirement_cancelled = False
+
+    def initialize(self):
+        self._registration_inert = False
+        from .prepared_queue import prepared_cancellation
+        self.context = copy_context()
+        self.context.run(prepared_cancellation.set, self.cancellation)
+        self.context.run(_delivery_context.set, self)
+
+    def __repr__(self):
+        return "<_DeliveryTransaction REDACTED private>"
+
+    def __reduce__(self):
+        return dict, ()
+
+    def adopt(self, value, *, replace=False):
+        if self.value is not None and self.value is not value:
+            if not replace:
+                raise RuntimeError("delivery result custody changed")
+            self.prior_values.append(self.value)
+        self.value = value
+        return value
+
+
+def _authenticate_delivery(owner, tx):
+    with owner._delivery_lock:
+        if (type(tx) is not _DeliveryTransaction or tx.owner is not owner
+                or tx not in owner._delivery_issuance or not tx.issued
+                or (not tx.retired and tx not in owner._deliveries)):
+            raise RuntimeError("foreign delivery transaction")
+    return tx
+
+
+def _signal_delivery(owner, tx):
+    _authenticate_delivery(owner, tx)
+    # Signal only. PreparedCancellation.cancel() invokes registered callbacks,
+    # some of which acquire execution/native locks. Never call it on this edge.
+    tx.cancellation.cancel()
+
+
+def _continue_delivery_transaction(owner, tx, create, *, accept=None):
+    from .planned_client import _capture_worker, _resolve_owned
+    _authenticate_delivery(owner, tx)
+    with tx.state_lock:
+        if tx.started or tx.retired:
+            raise RuntimeError("delivery continuation already used")
+        tx.started = True
+    with tx.gate:
+        if tx.retired:
+            raise RuntimeError("delivery already retired")
+        if tx.cancellation.event.is_set():
+            raise RuntimeError("delivery cancelled before continuation")
+        tx.creation = _capture_worker(tx.context.run, create)
+        if tx.creation.error is not None:
+            return _resolve_owned(tx.creation)
+        value = tx.adopt(tx.creation.value)
+        if isinstance(value, ResponseStream):
+            return _DeliveryStream(owner, tx, value, accept)
+        if isinstance(value, Response) and accept is not None:
+            accept(value.id)
+            tx.accepted = True
+        return value
+
+
+def _delivery_transaction_for(owner):
+    tx = _delivery_context.get()
+    if type(tx) is _DeliveryTransaction:
+        actual_owner = tx.owner is owner
+        if not actual_owner:
+            from pllm.deployment.execution import _LeaseResponses
+            actual_owner = type(tx.owner) is _LeaseResponses and tx.owner._delivery_owner is owner
+        if actual_owner:
+            _authenticate_delivery(tx.owner, tx)
+            if tx.owner is not owner:
+                if tx.provider is not None and tx.provider is not owner:
+                    raise RuntimeError("delivery provider identity changed")
+                tx.provider = owner
+            return tx
+    return None
+
+
+def _adopt_delivery(owner, value, *, replace=False):
+    tx = _delivery_transaction_for(owner)
+    if tx is not None:
+        return tx.adopt(value, replace=replace)
+    return value
+
+
+def _retire_delivery_inputs(tx):
+    from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+    outcome = _WorkerOutcome()
+    for close in tuple(tx.input_closers):
+        if close in tx.retired_inputs:
+            continue
+        cleanup = _capture_worker(close)
+        if cleanup.error is None:
+            tx.retired_inputs.add(close)
+        outcome = _settle_owned(outcome, secondary=(cleanup,))
+    return _resolve_owned(outcome)
+
+
+def _retire_delivery_transaction(owner, tx, cleanup):
+    """One cleanup claimant; successful return is actual dependency retirement."""
+    from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+    _authenticate_delivery(owner, tx)
+    ident = threading.get_ident()
+    with tx.state_lock:
+        if tx.retired and (not tx.cancellation.event.is_set() or tx.retirement_cancelled):
+            already_retired = True
+            waiting = False
+        elif tx.retirement_thread == ident:
+            raise RuntimeError("delivery retirement is reentrant")
+        else:
+            already_retired = False
+            waiting = tx.retirement_thread is not None
+            if waiting:
+                generation = tx.retirement_event
+            else:
+                # All allocation/descriptor discovery precedes the claim.
+                generation = _DeliveryRetirement()
+                publish = generation.completion.publish
+                notify = generation.event.set
+                outcome = _WorkerOutcome()
+                tx.retirement_event = generation
+                tx.retirement_thread = ident
+    if already_retired:
+        return owner._release_retired_delivery(tx)
+    if waiting:
+        while not generation.completion.done():
+            generation.event.wait(0.01)  # Notification is never retirement proof.
+        with tx.state_lock:
+            history = tuple(tx.history)
+        return _resolve_owned(_settle_owned(generation.completion.result(), secondary=history))
+    try:
+        with tx.gate:
+            outcome = (_capture_worker(cleanup) if tx.context is None else
+                       _capture_worker(tx.context.run, cleanup))
+        if outcome.error is None:
+            with tx.state_lock:
+                tx.retired = True
+                tx.retirement_cancelled = tx.cancellation.event.is_set()
+            released = _capture_worker(owner._release_retired_delivery, tx)
+            outcome = _settle_owned(outcome, secondary=(released,))
+    except BaseException as error:
+        outcome = _settle_owned(outcome, secondary=(_WorkerOutcome(error=error),))
+    finally:
+        try:
+            if outcome.error is not None:
+                with tx.state_lock:
+                    tx.history.append(outcome)
+        except BaseException as error:
+            outcome = _settle_owned(outcome, secondary=(_WorkerOutcome(error=error),))
+        finally:
+            # Every claimed generation exits DONE, even on bookkeeping failure.
+            # Notify only after the whole carrier and cleared claimant are visible.
+            with tx.state_lock:
+                publish(outcome)
+                tx.retirement_thread = None
+            notified = _capture_worker(notify)
+            if notified.error is not None:
+                with tx.state_lock:
+                    tx.history.append(notified)
+    with tx.state_lock:
+        history = tuple(tx.history)
+    return _resolve_owned(_settle_owned(generation.completion.result(), secondary=history))
 
 
 class ResponseStream(Generic[T]):
@@ -288,6 +963,10 @@ class ResponseStream(Generic[T]):
         self._close = close
         self._closed = False
         self._terminal = terminal
+        self._close_gate = threading.RLock()
+        self._close_thread = None
+        self._iterator_retired = False
+        self._iterator_close_failure = None
 
     def __iter__(self) -> "ResponseStream[T]":
         return self
@@ -299,20 +978,39 @@ class ResponseStream(Generic[T]):
         return event
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        callback, self._close = self._close, None
-
-        def close_iterator():
-            iterator_close = getattr(self.iterator, "close", None)
-            if iterator_close is not None:
-                iterator_close()
-
-        calls = [close_iterator]
-        if callback is not None:
-            calls.append(callback)
-        _cleanup_calls(calls, primary=sys.exception())
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+        primary = sys.exception()
+        with self._close_gate:
+            if self._closed:
+                return
+            ident = threading.get_ident()
+            if self._close_thread == ident:
+                raise RuntimeError("response stream cleanup is reentrant")
+            self._close_thread = ident
+            outcome = _WorkerOutcome()
+            try:
+                if not self._iterator_retired:
+                    close = getattr(self.iterator, "close", None)
+                    if self._iterator_close_failure is not None:
+                        outcome = self._iterator_close_failure
+                    elif close is not None:
+                        outcome = _capture_worker(close)
+                    if outcome.error is None:
+                        self._iterator_retired = True
+                    elif type(self.iterator) is GeneratorType:
+                        # A generator can be physically closed after failed
+                        # native cleanup. A later no-op close is NOT proof.
+                        self._iterator_close_failure = outcome
+                cleanup = _WorkerOutcome()
+                if self._close is not None:
+                    cleanup = _capture_worker(self._close)
+                    if cleanup.error is None:
+                        self._close = None
+                if self._iterator_retired and self._close is None:
+                    self._closed = True
+                return _resolve_owned(_settle_owned(outcome, primary=primary, secondary=(cleanup,)))
+            finally:
+                self._close_thread = None
 
     def _cancel(self) -> None:
         """Signal an owned iterator before waiting for its executing thread."""
@@ -325,6 +1023,219 @@ class ResponseStream(Generic[T]):
 
     def __exit__(self, _type: Any, error: BaseException | None, _traceback: Any) -> None:
         _cleanup_calls([self.close], primary=error)
+
+
+class _DeliveryStream(ResponseStream):
+    """Resume original context; retain provider and transaction until close."""
+
+    def __init__(self, owner, tx, stream, accept):
+        self.owner, self.tx, self.stream, self.accept = owner, tx, stream, accept
+        super().__init__(stream)
+
+    def __next__(self):
+        tx = _authenticate_delivery(self.owner, self.tx)
+        with tx.gate:
+            if tx.retired:
+                raise StopIteration
+            event = tx.context.run(next, self.stream)
+            response = getattr(event, "response", None)
+            if response is not None:
+                tx.response_id = response.get("id", tx.response_id)
+            if event.type in {"response.completed", "response.incomplete"} and self.accept is not None:
+                tx.context.run(self.accept, tx.response_id)
+                tx.accepted = True
+            return event
+
+    def _cancel(self):
+        self.owner._cancel_delivery(self.tx)
+
+    def close(self):
+        self.owner._retire_delivery(self.tx)
+
+
+class _LocalInputEvents:
+    """Call-time context/custody, including close before the first generator read."""
+    def __init__(self, iterator, source, prepared=None):
+        from contextvars import copy_context
+        self.iterator, self.source = iterator, source
+        self.prepared = None
+        self._prepared_attachment = None
+        self._attachment_cleanup = False
+        from .telemetry import private_input_telemetry
+        with private_input_telemetry():
+            self.context = copy_context()
+        self.lock = threading.RLock()
+        self.closed = False
+        self._closing = self._active = False
+        self._retired_stages = set()
+        self._deferred_close = []
+        if prepared is not None:
+            from .responses import _attach_prepared_prompt
+            self.prepared = self.context.run(_attach_prepared_prompt, prepared, carrier=self)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        from .planned_client import _capture_worker, _resolve_owned
+
+        with self.lock:
+            if self.closed or self._closing:
+                raise StopIteration
+            self._active = True
+            try:
+                outcome = _capture_worker(self.context.run, next, self.iterator)
+            finally:
+                self._active = False
+            if outcome.error is not None:
+                self._closing = True
+            calls = [self.close] if self._closing or self._deferred_close else []
+            _cleanup_calls(calls, primary=outcome.error, private=True)
+            return _resolve_owned(outcome)
+
+    def cancel(self):
+        cancel = getattr(self.source, "cancel", None)
+        if cancel is not None:
+            cancel()
+
+    def close(self):
+        with self.lock:
+            if self.closed and not self._deferred_close:
+                return
+            self._closing = True
+            if self._active:
+                return  # Same-thread reentry: outer context must unwind first.
+            errors = []
+
+            def stage(name, call):
+                if name in self._retired_stages:
+                    return
+                self._active = True
+                try:
+                    self.context.run(call)
+                except BaseException as error:
+                    errors.append(error)
+                else:
+                    self._retired_stages.add(name)
+                finally:
+                    self._active = False
+
+            stage("iterator", lambda: self.iterator.close())
+            stage("source", lambda: self.source.close())
+            if self.prepared is None and self._prepared_attachment is not None:
+                from .responses import _PreparedAttachment, _PreparedPromptUse
+                attachment = self._prepared_attachment
+                if type(attachment) is not _PreparedAttachment or type(attachment.owner) is not _PreparedPromptUse:
+                    raise ResponsesError("foreign local input attachment carrier")
+                with attachment._lock:
+                    with attachment.owner._lock:
+                        if attachment.owner._claimed and attachment.owner._claimant is attachment:
+                            self.prepared = attachment.owner
+                            self._attachment_cleanup = True
+            if self.prepared is not None:
+                if self._attachment_cleanup:
+                    def retire_attachment():
+                        self._prepared_attachment.abort()
+                        with self.prepared._lock:
+                            if not self.prepared._closed:
+                                raise ResponsesError("local input attachment retirement is pending")
+                    stage("prepared", retire_attachment)
+                else:
+                    def burn():
+                        self.prepared._burn_admission(attachment=self._prepared_attachment)
+                        with self.prepared._lock:
+                            # A closed owner is retired, not evidence of consumption.
+                            if not self.prepared._used and not self.prepared._closed:
+                                raise ResponsesError("local input admission burn is unauthorized or pending")
+                    stage("burn", burn)
+                    stage("prepared", lambda: self.prepared.close())
+                # Successful burn stays cached across failed prepared-close retries.
+                # A failed burn never prevents the independent close attempt.
+            required = {"iterator", "source"}
+            if self.prepared is not None:
+                required.add("prepared")
+                if not self._attachment_cleanup:
+                    required.add("burn")
+            self.closed = required <= self._retired_stages
+            # A reentrant stream close waits until ALL context entries unwind.
+            callbacks, self._deferred_close = self._deferred_close, []
+            attempted = []
+            while callbacks:
+                for callback in callbacks:
+                    if callback in attempted:
+                        if callback not in self._deferred_close:
+                            self._deferred_close.append(callback)
+                        continue
+                    attempted.append(callback)
+                    try:
+                        retired = callback()
+                    except BaseException as error:
+                        errors.append(error)
+                        retired = False
+                    if retired is False and callback not in self._deferred_close:
+                        self._deferred_close.append(callback)
+                # Newly deferred independent callbacks can run after their own
+                # context unwind, but never retry a failed callback this turn.
+                callbacks = [callback for callback in self._deferred_close if callback not in attempted]
+                self._deferred_close = [callback for callback in self._deferred_close if callback in attempted]
+            # Root release is not a cleanup stage: it follows the entire drain,
+            # including newly queued independent callbacks and retained failures.
+            if self.closed and not self._deferred_close:
+                release = getattr(self, "_release_root", None)
+                if release is not None:
+                    release()
+            _raise_cleanup_errors(errors, sys.exception(), private=True)
+
+
+class _LocalInputResponseStream(ResponseStream):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._retiring = False
+        self._iterator_retired = False
+
+    def close(self):
+        with self.iterator.lock:
+            if self._closed:
+                return
+            if self._retiring:
+                return False
+            self.iterator._closing = True
+            if self._continue_close not in self.iterator._deferred_close:
+                self.iterator._deferred_close.append(self._continue_close)
+            if self.iterator._active:
+                return False
+            # One event-stage attempt owns the entire continuation drain. Its
+            # per-drain attempt guard also covers callbacks queued by callbacks.
+            self.iterator.close()
+
+    def _continue_close(self):
+        """Retire only the independent callback, never retry event stages."""
+        with self.iterator.lock:
+            if self._closed:
+                return True
+            if self._retiring or self.iterator._active:
+                return False  # Reentry is not retirement evidence.
+            self._retiring = True
+            try:
+                self._iterator_retired = self.iterator.closed
+                if self._close is not None:
+                    self.iterator._active = True
+                    try:
+                        self.iterator.context.run(self._close)
+                    except BaseException:
+                        if self._continue_close not in self.iterator._deferred_close:
+                            self.iterator._deferred_close.append(self._continue_close)
+                        raise
+                    else:
+                        self._close = None
+                    finally:
+                        self.iterator._active = False
+                if self._continue_close in self.iterator._deferred_close:
+                    self.iterator._deferred_close.remove(self._continue_close)
+                self._closed = self._iterator_retired and self._close is None
+                return True  # Callback retired; event custody may still be pending.
+            finally:
+                self._retiring = False
 
 
 @dataclass(slots=True)
@@ -555,7 +1466,8 @@ class _Channel:
             except BaseException:
                 socket.close()
                 raise
-        future = self._send_pool.submit(send)
+        from .telemetry import private_input_job
+        future = self._send_pool.submit(private_input_job(send))
         try:
             results, result_bytes = [], 0
             for _ in payloads:
@@ -1108,7 +2020,149 @@ class _CorrelationSource:
             self.owner.audit.correlation_count += 1
 
 
-class RuntimeClient:
+class _PreparedAttemptCleanup:
+    """Inert, attempt-rooted reset owner; authority comes from queue dispatch."""
+
+    def __init__(self, client, attempt):
+        self._client = client
+        self._attempt = attempt
+        self._stages = {}
+        self._sealed = False
+        self._source_done = False
+        self._source_carrier = None
+        self._claimant = None
+        self._generations = []
+        self._failed_history = []
+        self._carriers = []
+
+    def _authenticate(self, operation):
+        attempt = self._attempt
+        claim = attempt._call_claim
+        if attempt.client is not self._client or attempt.cleanup is not self:
+            raise RuntimeError('invalid prepared cleanup owner')
+        attempt._authenticate_dispatch(
+            None if claim is None else claim.selected, operation)
+
+    def own(self, key, owner, close, *, retired) -> None:
+        from .prepared_queue import _AttemptContextReset
+
+        self._authenticate('own')
+        if (type(key) is not tuple or len(key) != 2
+                or type(key[0]) is not str or key[0] != 'attempt_context_reset'
+                or type(key[1]) is not int or key[1] != 0
+                or type(owner) is not _AttemptContextReset
+                or owner is not self._attempt._context_reset
+                or owner.attempt is not self._attempt
+                or type(close) is not types.MethodType
+                or close.__self__ is not owner
+                or close.__func__ is not _AttemptContextReset.close
+                or type(retired) is not types.MethodType
+                or retired.__self__ is not owner
+                or retired.__func__ is not _AttemptContextReset.retired):
+            raise RuntimeError('invalid prepared reset stage')
+        existing = self._stages.get(key)
+        if existing is not None:
+            if (existing['owner'] is owner
+                    and existing['close'].__self__ is close.__self__
+                    and existing['close'].__func__ is close.__func__
+                    and existing['witness'].__self__ is retired.__self__
+                    and existing['witness'].__func__ is retired.__func__):
+                return
+            raise RuntimeError('conflicting prepared reset stage')
+        if self._sealed or self._source_done or self._claimant is not None:
+            raise RuntimeError('prepared cleanup registration closed')
+        if any(stage['owner'] is owner for stage in self._stages.values()):
+            raise RuntimeError('aliased prepared reset owner')
+        self._stages[key] = dict(owner=owner, close=close, witness=retired,
+                                 callback_done=False, retired=False, carriers=[])
+
+    def source_done(self, outcome) -> None:
+        from .planned_client import _WorkerOutcome
+
+        self._authenticate('source_done')
+        self._carriers.append(outcome)
+        if (not self._attempt._source_ended
+                or not self._attempt._outer_source_ended
+                or not self._attempt._client_source_ended
+                or self._attempt._source_aggregation_pending
+                or outcome is not self._attempt._source_outcome
+                or outcome is not None and type(outcome) is not _WorkerOutcome
+                or outcome is None and (self._attempt.source is not None
+                                        or self._attempt._client_source is not None)):
+            raise RuntimeError('invalid prepared source termination')
+        if self._source_done:
+            if outcome is not self._source_carrier:
+                raise RuntimeError('conflicting prepared source termination')
+            return
+        # A failed source is still a successfully accepted termination carrier.
+        self._source_carrier = outcome
+        self._source_done = True
+
+    def seal(self) -> None:
+        self._authenticate('seal')
+        if not self._source_done or not self._attempt._source_notified:
+            raise RuntimeError('prepared cleanup seal before source acknowledgement')
+        self._sealed = True
+
+    def _settle_generation(self, generation):
+        self._authenticate('close')
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
+        settled = _capture_worker(_settle_owned, _WorkerOutcome(),
+                                  secondary=tuple(generation['carriers']))
+        # Root both originals and settlement before dropping the live claimant.
+        generation['settlements'].append(settled)
+        if settled.error is not None:
+            self._failed_history.append(settled)
+            _resolve_owned(settled)
+        generation['result'] = settled.value
+        if settled.value.error is not None:
+            self._failed_history.append(settled.value)
+        self._claimant = None
+        _resolve_owned(settled.value)
+
+    def close(self) -> None:
+        from .planned_client import _capture_worker
+
+        self._authenticate('close')
+        if not (self._source_done and self._sealed
+                and self._attempt._source_notified and self._attempt._sealed):
+            raise RuntimeError('prepared cleanup close before source acknowledgement')
+        if self._claimant is not None:
+            if not self._claimant['callbacks_ended']:
+                raise RuntimeError('prepared cleanup generation active')
+            self._settle_generation(self._claimant)
+            return
+        generation = dict(carriers=[], settlements=[], result=None, callbacks_ended=False)
+        self._generations.append(generation)
+        self._claimant = generation
+        for stage in self._stages.values():
+            if stage['retired']:
+                continue
+            if not stage['callback_done']:
+                callback = _capture_worker(stage['close'])
+                stage['carriers'].append(callback)
+                generation['carriers'].append(callback)
+                if callback.error is None:
+                    stage['callback_done'] = True
+            # Independently capture witness even when callback failed. True
+            # prevents replay, but never erases the callback failure carrier.
+            witness = _capture_worker(stage['witness'])
+            stage['carriers'].append(witness)
+            generation['carriers'].append(witness)
+            if witness.error is None and witness.value is True:
+                stage['retired'] = True
+        generation['callbacks_ended'] = True
+        self._settle_generation(generation)
+
+    @property
+    def retired(self) -> bool:
+        self._authenticate('retired')
+        return (self._sealed and self._source_done and self._claimant is None
+                and all(stage['retired'] for stage in self._stages.values()))
+
+
+class RuntimeClient(_DeliveryOwner):
     prepared_concurrency_contract = "prepared_queue_inflight_before_admission_v1"
 
     def __init__(
@@ -1160,6 +2214,11 @@ class RuntimeClient:
         else:
             raise TypeError("experiment must be an Experiment or ExperimentProfile")
         self._experiment_budget = experiment.budget if isinstance(experiment, Experiment) else None
+        self._input_experiment = experiment if isinstance(experiment, Experiment) else None
+        self._token_input_requests = 0
+        self._token_input_pending = set()
+        self._input_events = set()
+        self._initialize_deliveries()
         self._local_engine = local_engine
         self._native_worker_limit = None
         self._private_boundary = bool(getattr(self.experiment, "private_boundary", False))
@@ -2991,7 +4050,8 @@ class RuntimeClient:
                 and state.prepared_inventory is not None and state.active_prepared_responses == 0
                 and state.prepared_inventory_spare is None and not state.refill_in_progress
                 and (state.refill_future is None or state.refill_future.done())):
-            state.refill_future = self._provider_executor.submit(self._background_refill, model_id, state)
+            from .telemetry import private_input_job
+            state.refill_future = self._provider_executor.submit(private_input_job(self._background_refill), model_id, state)
 
     def _begin_foreground(self) -> None:
         with self._activity_lock:
@@ -3454,6 +4514,11 @@ class RuntimeClient:
             return self._count_response_input_tokens(model, input)
 
     def _count_response_input_tokens(self, model, input):
+        from .prompt_input import admit_input
+        admitted = admit_input(input, self._experiment_budget, experiment=self._input_experiment)
+        if admitted is not None:
+            self._token_input_source(model, admitted)
+            return len(admitted["ids"])
         state = self._transformer_state(model)
         messages = normalize_input(input)
         rendered = self._render_cached_decoder_prompt(state, messages, add_generation_prompt=True)
@@ -3475,14 +4540,24 @@ class RuntimeClient:
                 instructions=instructions, store=store, _stage_demand=_stage_demand)
 
     def _prepared_rows_for_response(self, model, input, max_output_tokens, *, instructions=None, store=True, _stage_demand=False, _phase_demand=False):
+        from .prompt_input import admit_body
+        owned, admitted = admit_body({"input": input, "instructions": instructions,
+                                     "max_output_tokens": max_output_tokens}, self._experiment_budget,
+                                     experiment=self._input_experiment)
+        if admitted is not None:
+            self._token_input_source(model, admitted)
+            max_output_tokens = owned["max_output_tokens"]
         if self._local_engine is not None:
             raise ModelError("client-only topology does not use a preparation inventory")
         state = self._transformer_state(model)
-        messages = normalize_input(input, instructions=instructions)
-        rendered = self._render_cached_decoder_prompt(state, messages, add_generation_prompt=True)
-        tokenizer = self._response_tokenizer(state.bundle)
-        add_bos = bool(state.bundle.tokenizer_descriptor.get("add_bos_token", True))
-        ids = tokenizer.encode(rendered, add_bos=add_bos)
+        if admitted is not None:
+            ids = admitted["ids"]
+        else:
+            messages = normalize_input(input, instructions=instructions)
+            rendered = self._render_cached_decoder_prompt(state, messages, add_generation_prompt=True)
+            tokenizer = self._response_tokenizer(state.bundle)
+            add_bos = bool(state.bundle.tokenizer_descriptor.get("add_bos_token", True))
+            ids = tokenizer.encode(rendered, add_bos=add_bos)
         full_ids = ids or [int(state.bundle.config["bos_token_id"])]
         cached = None
         if self.prefill_cache_bytes and store:
@@ -3576,6 +4651,19 @@ class RuntimeClient:
                 return
         raise ModelError("prepared inventory unavailable; prepare explicitly while the client is idle")
 
+    def _new_prepared_attempt_cleanup(self, attempt, claim) -> None:
+        from .prepared_queue import OwnedPreparedAttempt
+
+        if type(attempt) is not OwnedPreparedAttempt or attempt.client is not self:
+            raise RuntimeError('invalid prepared cleanup attempt')
+        with attempt.lock:
+            attempt._authenticate_dispatch(claim, 'initial')
+            if attempt.cleanup is not None:
+                raise RuntimeError('prepared cleanup already bound')
+            # Construction is fully inert; binding precedes admission/handoff.
+            helper = _PreparedAttemptCleanup(self, attempt)
+            attempt.bind_cleanup(helper, claim)
+
     def close(self) -> None:
         primary = sys.exception()
         errors = []
@@ -3585,6 +4673,17 @@ class RuntimeClient:
                 function(*args, **kwargs)
             except BaseException as error:
                 errors.append(error)
+
+        with self._activity_lock:
+            if self._foreground_active or self._online_active or self._preparation_active:
+                raise _ClientBorrowedError("client close requires retired foreground and preparation owners; close streams and retry")
+            self._closing = True
+            input_events = tuple(self._input_events)
+        self._drain_deliveries_for_close()
+        for close_input in input_events:
+            retire(close_input)
+        if errors:
+            _raise_cleanup_errors(errors, primary, private=True)
 
         with self._activity_lock:
             if self._foreground_active or self._online_active or self._preparation_active:
@@ -3817,10 +4916,185 @@ class RuntimeClient:
         return Response.from_dict(response.json())
 
     def create(self, body: dict[str, Any]) -> Response | ResponseStream[ResponseEvent]:
+        from .responses import _prepared_admission, _prepared_prompt_request
+        with _prepared_admission(_prepared_prompt_request.get()), self._token_input_scope(body) as captured:
+            return _adopt_delivery(self, self._create_owned(captured))
+
+    def _reserve_token_request(self):
+        seat = _TokenRequest(self)
+        with self._activity_lock:
+            if self._closing:
+                raise ResponsesError("client is closed")
+            budget = self._experiment_budget
+            limit = None if budget is None else budget.requests
+            if (self._input_experiment is None or type(limit) is not int or limit < 1
+                    or self._token_input_requests + len(self._token_input_pending) >= limit):
+                raise ResponsesError("token input request budget exhausted")
+            self._token_input_pending.add(seat)
+        return seat
+
+    def _consume_token_request(self, seat):
+        with self._activity_lock:
+            if (type(seat) is not _TokenRequest or seat.owner is not self
+                    or seat.consumed or seat.released or seat not in self._token_input_pending):
+                raise ResponsesError("token input requires its reserved request entitlement")
+            if self._closing:
+                raise ResponsesError("client is closed")
+            self._token_input_pending.remove(seat)
+            seat.consumed = True
+            self._token_input_requests += 1
+
+    def _release_token_request(self, seat):
+        with self._activity_lock:
+            if type(seat) is not _TokenRequest or seat.owner is not self:
+                raise ResponsesError("foreign token input request entitlement")
+            if not seat.consumed and not seat.released:
+                if seat not in self._token_input_pending:
+                    raise ResponsesError("token input request entitlement changed")
+                self._token_input_pending.remove(seat)
+                seat.released = True
+
+    def _reserve_delivery(self, body, *, cancelled=None, handoff=None):
+        from .prompt_input import is_token_input
+        from .planned_client import _WorkerOutcome, _resolve_owned
+        tx = _DeliveryTransaction(self, body)
+        with self._activity_lock:
+            if self._closing:
+                raise ResponsesError("client is closed")
+        self._register_delivery(tx, handoff)
+        try:
+            tx.initialize()
+            if is_token_input(body.get("input")):
+                tx.entitlement = self._reserve_token_request()
+                tx.context.run(_token_request.set, tx.entitlement)
+                from .prompt_input import admit_body
+                with self._activity_lock:
+                    requests = self._token_input_requests + len(self._token_input_pending)
+                tx.body, _ = admit_body(body, self._experiment_budget, requests=requests,
+                                       experiment=self._input_experiment)
+        except BaseException as error:
+            tx.acquisition = _WorkerOutcome(error=error)
+            tx.history.append(tx.acquisition)
+            return _resolve_owned(tx.acquisition)
+        return tx
+
+    def _continue_delivery(self, tx):
+        return _continue_delivery_transaction(self, tx, lambda: self.create(tx.body),
+                                              accept=self._accept_decode_response)
+
+    def _cancel_delivery(self, tx):
+        _signal_delivery(self, tx)
+
+    def _delivery_retired(self, tx):
+        return _authenticate_delivery(self, tx).retired
+
+    def _retire_delivery(self, tx):
+        def cleanup():
+            value = tx.value
+            if isinstance(value, ResponseStream) and not tx.value_closed:
+                value.close()
+                if not value._closed:
+                    raise ResponsesError("delivery stream retirement is pending")
+                tx.value_closed = True
+            elif not isinstance(value, ResponseStream):
+                _retire_delivery_inputs(tx)
+            response_id = tx.response_id
+            if response_id is None and isinstance(value, Response):
+                response_id = value.id
+            if response_id is not None and (not tx.accepted or tx.cancellation.event.is_set()) and not tx.aborted:
+                self._abort_decode_response(response_id)
+                tx.aborted = True
+            if tx.entitlement is not None:
+                self._release_token_request(tx.entitlement)
+        _retire_delivery_transaction(self, tx, cleanup)
+
+    @contextmanager
+    def _token_input_scope(self, body):
+        from .telemetry import private_input_telemetry
+        from .prompt_input import is_token_input
+        with private_input_telemetry(is_token_input(body.get("input"))):
+            with self._token_input_custody(body) as captured:
+                yield captured
+
+    @contextmanager
+    def _token_input_custody(self, body):
+        from .prompt_input import (admit_body, bind_input, input_binding_scope, _input_binding,
+                                   is_token_input, retain_source_preview)
+        if not is_token_input(body.get("input")):
+            captured, _ = self._capture_token_body(body)
+            yield captured
+            return
+        seat = _token_request.get()
+        own_seat = seat is None
+        if own_seat:
+            seat = self._reserve_token_request()
+        token = _token_request.set(seat)
+        try:
+            with self._activity_lock:
+                if (type(seat) is not _TokenRequest or seat.owner is not self
+                        or seat.released or (not seat.consumed and seat not in self._token_input_pending)):
+                    raise ResponsesError("foreign token input request entitlement")
+                requests = self._token_input_requests + len(self._token_input_pending)
+                owned, admitted = admit_body(body, self._experiment_budget,
+                    requests=requests, experiment=self._input_experiment)
+            if admitted is None:
+                raise ValueError("token input changed during admission")
+            binding = _input_binding.get()
+            if binding is None:
+                # Direct SDK: retain the legitimate known owner's exact A == B.
+                binding = bind_input(self._input_experiment, self._input_experiment, admitted)
+            with input_binding_scope(binding):
+                captured, preview = self._capture_token_body(owned)
+            with input_binding_scope(retain_source_preview(binding, preview)):
+                yield captured
+        finally:
+            _token_request.reset(token)
+            if own_seat:
+                self._release_token_request(seat)
+
+    def _capture_token_body(self, body):
+        from .prompt_input import admit_body, is_token_input, reject_prepared_input
+        from .http_gateway import validate_local_response_body
+        from .response_execution import preflight_token_source
+        from copy import deepcopy
+        from .responses import _prepared_prompt_request
+        from .prompt_input import _OwnedIds
+        reject_prepared_input(body.get("input"))
+        prepared = _prepared_prompt_request.get()
+        payload = None if prepared is None else prepared._payload
+        if payload is not None and (type(payload.ids) is _OwnedIds) != is_token_input(body.get("input")):
+            raise ResponsesError("prepared prompt input kind changed")
+        if not is_token_input(body.get("input")):
+            return body, None
+        with self._activity_lock:
+            body, admitted = admit_body(body, self._experiment_budget,
+                                       requests=self._token_input_requests + len(self._token_input_pending),
+                                       experiment=self._input_experiment)
+            if admitted is None:
+                raise ValueError("token input changed during admission")
+            model = None if self.experiment is None else self.experiment.model
+            if model is None or body.get("model") not in (None, model):
+                raise ResponsesError("token input requires its admitted Experiment model")
+            body = validate_local_response_body({**body, "model": model}, admitted_input=admitted)
+            # IDs retain their one immutable tuple; no caller body/metadata is kept.
+            captured = deepcopy({key: value for key, value in body.items() if key != "input"})
+            captured["input"] = admitted
+            from .prompt_input import _input_binding
+            binding = _input_binding.get()
+            preview = None if binding is None else binding.source_preview
+            if preview is None:
+                preview = preflight_token_source(self._input_experiment, (admitted,))
+            if preview is not None:
+                preview[2]()
+            return captured, preview
+
+    def _create_owned(self, body):
         from .prepared_queue import prepared_cancellation
         synchronous = prepared_cancellation.get() is None
         if body.get("stream"):
-            return ResponseStream(self.events(body), terminal=(self._accept_decode_response
+            from .prompt_input import is_token_input
+            stream = _LocalInputResponseStream if is_token_input(body.get("input")) else ResponseStream
+            return stream(self.events(body), terminal=(self._accept_decode_response
                 if synchronous and self.decode_cache is not None else None))
         final: Response | None = None
         response_id = None
@@ -3830,7 +5104,7 @@ class RuntimeClient:
                 for event in events:
                     if event.type in {"response.completed", "response.incomplete"}:
                         response_id = event.response["id"]
-                        final = Response.from_dict(event.response)
+                        final = _adopt_delivery(self, Response.from_dict(event.response))
             finally:
                 close = getattr(events, "close", None)
                 if close is not None:
@@ -3845,16 +5119,109 @@ class RuntimeClient:
                 self._abort_decode_response(response_id, primary=error)
             raise
 
+    def _token_input_source(self, model, admitted):
+        """Source metadata only, after immutable budget admission and before bundles."""
+        from .prompt_input import check_vocabulary
+        from .responses import _prompt_source
+        from .response_execution import preflight_token_source
+        from pllm.model_loader import resolve_model
+        experiment = self._input_experiment
+        if experiment is None or model != self.experiment.model:
+            raise ResponsesError("token input requires its admitted Experiment model")
+        from .prompt_input import _input_binding
+        binding = _input_binding.get()
+        preview = None if binding is None else binding.source_preview
+        root, config, recheck = (preflight_token_source(experiment, (admitted,))
+                                 if preview is None else preview)
+        recheck()
+        resolved = resolve_model(experiment.pipeline.model, allow_config_only=True)
+        if resolved.model != experiment.pipeline.model or resolved.path != root:
+            raise ResponsesError("token input source differs from admitted Experiment")
+        recheck()
+        descriptor = MaskedTransformerEngine._load_tokenizer_descriptor(
+            root, resolved.manifest, config.get("text_config", config))
+        check_vocabulary(admitted, descriptor.get("vocab_size"))
+        recheck()
+        return _prompt_source(experiment.pipeline.model, config, descriptor,
+                              resolved.manifest.chat_template, resolved.source_lock_digest)
+
     def events(self, body: dict[str, Any]) -> Iterator[ResponseEvent]:
+        from .responses import _prepared_admission, _prepared_prompt_request
+        with _prepared_admission(_prepared_prompt_request.get()), self._token_input_scope(body) as captured:
+            return self._captured_events(captured)
+
+    def _captured_events(self, body):
+        from .prompt_input import admit_body
+        body, admitted = admit_body(body, self._experiment_budget, experiment=self._input_experiment)
+        seat = _token_request.get() if admitted is not None else None
         if self._prepared_queue is not None:
             from .prepared_queue import OwnedPreparedAttempt
 
+            # Queue timing is unchanged and not qualified by this repair.
+            if admitted is not None:
+                self._consume_token_request(seat)
             # Preserve the caller's cancellation/tokenizer context even when a
             # different thread/context performs the first lazy stream read.
             source = OwnedPreparedAttempt(self, body)
         else:
             source = self._scoped_events(body)
-        return self._foreground_events(source)
+        foreground = self._foreground_events(source)
+        if admitted is not None:
+            from .responses import _prepared_prompt_request
+            prepared = _prepared_prompt_request.get() if self._prepared_queue is None else None
+            from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+            events = _LocalInputEvents.__new__(_LocalInputEvents)
+            gate = threading.RLock()
+            retired_stages = set()
+            constructed = _WorkerOutcome()
+            def release_root():
+                if not events.closed:
+                    return False
+                with self._activity_lock:
+                    self._input_events.discard(retire_events)
+                return True
+            def retire_events():
+                with gate:
+                    if constructed.error is not None:
+                        from .delegated_protocol import clear_failure_frames
+                        clear_failure_frames(constructed.error)
+                    if "_deferred_close" in events.__dict__:
+                        events.close()
+                        if not events.closed or events._deferred_close:
+                            raise ResponsesError("local input retirement is pending")
+                    else:
+                        # Initialization failed BEFORE attachment could claim.
+                        # Independently close only this construction's sources.
+                        outcome = _WorkerOutcome()
+                        for name, call in (("foreground", foreground.close), ("source", source.close)):
+                            if name in retired_stages:
+                                continue
+                            cleanup = _capture_worker(call)
+                            if cleanup.error is None:
+                                retired_stages.add(name)
+                            outcome = _settle_owned(outcome, secondary=(cleanup,))
+                        if outcome.error is not None:
+                            return _resolve_owned(outcome)
+                    with self._activity_lock:
+                        self._input_events.discard(retire_events)
+            with gate:
+                with self._activity_lock:
+                    if self._closing:
+                        raise ResponsesError("client is closed")
+                    self._input_events.add(retire_events)
+                tx = _delivery_transaction_for(self)
+                if tx is not None:
+                    tx.input_closers.append(retire_events)
+                constructed = _capture_worker(events.__init__, foreground, source, prepared)
+                if "_deferred_close" in events.__dict__:
+                    events._release_root = release_root
+                if constructed.error is None and self._prepared_queue is None:
+                    constructed = _capture_worker(self._consume_token_request, seat)
+                if constructed.error is not None:
+                    cleanup = _capture_worker(retire_events)
+                    return _resolve_owned(constructed, secondary=(cleanup,))
+            return events
+        return foreground
 
     def _foreground_events(self, source: Iterator[ResponseEvent]) -> Iterator[ResponseEvent]:
         # Keep ownership across yielded callbacks, online epoch gaps and inner
@@ -3870,10 +5237,30 @@ class RuntimeClient:
             _cleanup_calls([self._end_foreground], primary=sys.exception())
 
     def _scoped_events(self, body: dict[str, Any]) -> Iterator[ResponseEvent]:
-        with self.tokenizer_scope():
-            yield from self._events(body)
+        from .prompt_input import admit_body
+        from .responses import _prepared_admission, _prepared_prompt_request
+        with _prepared_admission(_prepared_prompt_request.get()):
+            body, _ = admit_body(body, self._experiment_budget, experiment=self._input_experiment)
+            with self.tokenizer_scope():
+                yield from self._events(body)
 
     def _events(self, body: dict[str, Any]) -> Iterator[ResponseEvent]:
+        from .responses import _prepared_admission, _prepared_prompt_request
+        with _prepared_admission(_prepared_prompt_request.get()):
+            yield from self._admitted_events(body)
+
+    def _admitted_events(self, body):
+        from .prompt_input import admit_body
+        body, admitted = admit_body(body, self._experiment_budget, experiment=self._input_experiment)
+        from .responses import _prepared_prompt_request
+        from .prompt_input import _OwnedIds
+        prepared = _prepared_prompt_request.get()
+        admitted_prompt = None
+        if (admitted is None and prepared is not None and prepared._payload is not None
+                and type(prepared._payload.ids) is _OwnedIds):
+            # Wrong input kind burns the existing one-attempt association before
+            # rendering, discovery or material. No replacement source is granted.
+            prepared.consume(body, None)
         requested_model = body.get("model")
         if self.experiment is not None:
             model_id = self.experiment.model
@@ -3902,12 +5289,20 @@ class RuntimeClient:
         body = {**body, "model": model_id}
         from .http_gateway import validate_response_body
 
-        body = validate_response_body(body)
-        messages = normalize_input(body.get("input", ""))
-        rendered = prompt_text(
-            normalize_input(body.get("input", ""), instructions=body.get("instructions"))
-        )
-        stored_rendered = prompt_text(messages)
+        if admitted is not None:
+            from .http_gateway import validate_local_response_body
+            body = validate_local_response_body(body, admitted_input=admitted)
+            source = self._token_input_source(model_id, admitted)
+            if prepared is not None:
+                tokenizer, ids = prepared.consume(body, source)
+                admitted_prompt = (tokenizer, ids, prepared)
+            messages, rendered, stored_rendered = [], "", ""
+        else:
+            body = validate_response_body(body)
+            messages = normalize_input(body.get("input", ""))
+            rendered = prompt_text(
+                normalize_input(body.get("input", ""), instructions=body.get("instructions")))
+            stored_rendered = prompt_text(messages)
         previous_id = body.get("previous_response_id")
         if self._private_boundary and previous_id:
             raise ModelError("private boundary requires a fresh complete prompt per response")
@@ -3933,12 +5328,15 @@ class RuntimeClient:
                 messages,
                 descriptor,
                 previous_history=previous_history,
+                **({"admitted_prompt": admitted_prompt} if admitted_prompt is not None else {}),
             )
             return
         if policy.enabled:
             raise ResponsesError(
                 "tools are unsupported by this model runtime", code="unsupported_feature"
             )
+        if admitted is not None:
+            raise ResponsesError("token input requires an ID-capable transformer runtime")
         if previous_history is not None:
             rendered = previous_history + "\n" + rendered
             stored_rendered = previous_history + "\n" + stored_rendered
@@ -4148,11 +5546,25 @@ class RuntimeClient:
 
     def _transformer_events(
         self, body: dict[str, Any], messages: list[Any], descriptor: dict[str, Any],
-        *, previous_history: str | None = None,
+        *, previous_history: str | None = None, admitted_prompt=None,
     ) -> Iterator[ResponseEvent]:
         from contextlib import ExitStack
 
         with ExitStack() as cleanup:
+            if admitted_prompt is not None:
+                from .responses import _claim_prepared_for_execution
+                from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned
+                prepared = admitted_prompt[2]
+                claimant = object()  # Preinitialized before the fallible claim.
+                try:
+                    _claim_prepared_for_execution(prepared, claimant=claimant)
+                    cleanup.callback(prepared.close)
+                except BaseException as error:
+                    with prepared._lock:
+                        acquired = prepared._claimed and prepared._claimant is claimant
+                    retired = (_capture_worker(prepared._abort_attachment, claimant)
+                               if acquired else _WorkerOutcome())
+                    _resolve_owned(_WorkerOutcome(error=error), secondary=(retired,))
             if self.decode_cache is not None:
                 if not self._decode_cache_lock.acquire(blocking=False):
                     raise ModelError("one DecodeCache admits only one active response")
@@ -4160,7 +5572,8 @@ class RuntimeClient:
                 if self._decode_pending_responses:
                     raise ModelError("decode response delivery is still pending")
             yield from self._owned_transformer_events(body, messages, descriptor,
-                previous_history=previous_history, cleanup=cleanup)
+                previous_history=previous_history, cleanup=cleanup,
+                **({"admitted_prompt": admitted_prompt} if admitted_prompt is not None else {}))
 
     def _owned_transformer_events(
         self,
@@ -4170,6 +5583,7 @@ class RuntimeClient:
         *,
         previous_history: str | None = None,
         cleanup,
+        admitted_prompt=None,
     ) -> Iterator[ResponseEvent]:
         from .prepared_queue import prepared_attempt
 
@@ -4188,9 +5602,10 @@ class RuntimeClient:
         temperature = _sampling_temperature(body)
         raw_top_p = body.get("top_p")
         top_p = None if raw_top_p is None else float(raw_top_p)
-        prompt_messages = normalize_input(
-            body.get("input", ""), instructions=body.get("instructions")
-        )
+        from .prompt_input import admit_body, check_vocabulary
+        body, admitted = admit_body(body, self._experiment_budget, experiment=self._input_experiment)
+        prompt_messages = ([] if admitted is not None else normalize_input(
+            body.get("input", ""), instructions=body.get("instructions")))
         previous_id = body.get("previous_response_id")
         policy = tool_policy(body)
         structured: list[dict[str, Any]] = []
@@ -4201,15 +5616,21 @@ class RuntimeClient:
         policy_instruction = policy.prompt_instruction()
         if policy_instruction:
             render_messages.insert(0, {"role": "system", "content": policy_instruction})
-        rendered = self._render_cached_decoder_prompt(
-            state,
-            render_messages,
-            add_generation_prompt=True,
-            tools=policy.prompt_tools() if policy.enabled else None,
-        )
-        add_bos = bool(state.bundle.tokenizer_descriptor.get("add_bos_token", True))
-        tokenizer = self._response_tokenizer(state.bundle)
-        input_ids = tokenizer.encode(rendered, add_bos=add_bos)
+        if admitted is not None:
+            check_vocabulary(admitted, state.bundle.cfg.get("vocab_size"))
+            if admitted_prompt is not None:
+                tokenizer, input_ids, _prompt_owner = admitted_prompt
+            else:
+                tokenizer = self._response_tokenizer(state.bundle)
+                input_ids = admitted["ids"]
+            rendered = ""
+        else:
+            rendered = self._render_cached_decoder_prompt(
+                state, render_messages, add_generation_prompt=True,
+                tools=policy.prompt_tools() if policy.enabled else None)
+            add_bos = bool(state.bundle.tokenizer_descriptor.get("add_bos_token", True))
+            tokenizer = self._response_tokenizer(state.bundle)
+            input_ids = tokenizer.encode(rendered, add_bos=add_bos)
         if not input_ids and state.bundle.config.get("bos_token_policy") == "nonempty_only":
             raise ModelError("model without a BOS token requires nonempty input")
         required_input_rows = len(input_ids or [int(state.bundle.config["bos_token_id"])])
@@ -4952,7 +6373,7 @@ class RuntimeClient:
                 # Admission and inventory sizing already encoded this exact
                 # rendered request. Reuse it instead of loading a second
                 # decoder-owned vocabulary and tokenizing the prompt again.
-                full_input_ids = list(full_prefill_ids)
+                full_input_ids = full_prefill_ids if admitted is not None else list(full_prefill_ids)
                 if (
                     prior is not None
                     and len(full_input_ids) >= len(prior.token_ids)
@@ -5020,6 +6441,10 @@ class RuntimeClient:
                     self.audit.prefill_cache_hits += 1
             else:
                 input_ids, logits, caches = runtime.prepare_ids(full_input_ids)
+                if admitted is not None:
+                    if tuple(input_ids) != admitted["ids"]:
+                        raise ModelError("runtime changed admitted token input")
+                    input_ids = admitted["ids"]
                 if attempt is not None and attempt.prefix is not None and attempt.prefix.is_producer:
                     from .inflight_prefix import _erase
 
@@ -6008,6 +7433,8 @@ class OpenAI:
             # must remain available for their eventual normal retirement.
             raise
         except BaseException as error:
+            if isinstance(self._core, _DeliveryOwner) and self._core._delivery_resources_pending():
+                raise  # A held creator/retirement still owns dependent topology.
             if self._owned_topology is not None:
                 _cleanup_calls([self._owned_topology.close], primary=error)
             raise
@@ -6025,13 +7452,21 @@ class OpenAI:
 class _OwnedAsyncResponseStream:
     """Serialize advancement and retirement, including concurrent async close."""
 
-    def __init__(self, iterator, close_owned, cancel):
+    def __init__(self, iterator, close_owned, cancel, *, retry_close=False,
+                 close_owned_observed=None):
         self.iterator = iterator
         self.close_owned = close_owned
+        self.close_owned_observed = close_owned_observed
         self.cancel = cancel
         self.closed = self.terminal_seen = False
         self.lock = asyncio.Lock()
         self.closing = None
+        self.retry_close = retry_close
+        self._iterator_closed = self._provider_closed = False
+        self._close_pass_finished = False
+        self._close_attempt = None
+        self._cancel_outcome = None
+        self._close_runner_attempts = []
 
     def __aiter__(self):
         return self
@@ -6048,152 +7483,539 @@ class _OwnedAsyncResponseStream:
                 self.terminal_seen = True
             return event
 
-    async def aclose(self):
-        from .planned_client import _drain
+    async def aclose(self, *, _caller_delivery=None):
+        from .planned_client import (_WorkerOutcome, _capture_async, _drain_owned,
+                                     _capture_worker, _CallerDeliveryObserver,
+                                     _resolve_owned, _settle_owned)
 
-        if self.closing is None:
-            self.closed = True
-            if not self.terminal_seen:
-                self.cancel()  # Signal before waiting for an active __anext__.
-            self.closing = asyncio.create_task(self._close())
+        primary = sys.exception()
+        attempt = self._close_attempt
+        retry = (attempt is not None and self.retry_close and attempt["users"] == 0
+                 and attempt["completion"].done() and attempt["failed"])
+        claimant = attempt is None or retry
+        if claimant:
+            # Publish the shared invocation BEFORE task creation or fallback can
+            # suspend. This joins callers, not provider/native lifecycle state.
+            attempt = {"completion": asyncio.get_running_loop().create_future(),
+                       "execution": asyncio.get_running_loop().create_future(),
+                       "execution_claimed": False, "execution_outcome": None,
+                       "runner": None, "runner_finished": False,
+                       "users": 0, "primary": primary, "first_delivery": None,
+                       "carriers": [], "failed": False}
+            self._close_attempt = attempt
+            self.closing = self._close_completion = None
+        attempt["users"] += 1
+
+        def publish(delivered):
+            if attempt["first_delivery"] is None:
+                attempt["first_delivery"] = delivered
+            attempt["carriers"].append(delivered)
+            if _caller_delivery is not None:
+                forwarded = _capture_worker(_caller_delivery.deliver, delivered)
+                if forwarded.error is None:
+                    forwarded = forwarded.value
+                if forwarded.error is not None:
+                    attempt["carriers"].append(forwarded)
+
+        observer = _CallerDeliveryObserver(asyncio.current_task(), publish)
         try:
-            await asyncio.shield(self.closing)
-        except asyncio.CancelledError:
-            try:
-                await _drain(self.closing)
-            except BaseException:
-                pass
-            raise
+            if claimant:
+                execution = await _capture_async(self._run_close_attempt(
+                    attempt, _caller_delivery=observer))
+                if execution.error is None:
+                    outcome = execution.value
+                else:
+                    # Execution ownership/result do not depend on receiving a
+                    # Task handle. Join or claim the SAME execution on any fault.
+                    adopted = await _capture_async(self._execute_close_attempt(
+                        attempt, _caller_delivery=observer))
+                    owned = adopted if adopted.error is not None else adopted.value
+                    outcome = _settle_owned(owned, secondary=(execution,))
+                    if self.closing is not None:
+                        drained = await _drain_owned(self.closing, caller_delivery=observer)
+                        outcome = _settle_owned(outcome, secondary=(drained,))
+                outcome = _settle_owned(outcome, primary=attempt["primary"],
+                    secondary=tuple(attempt["carriers"]) +
+                        (() if self._cancel_outcome is None else (self._cancel_outcome,)))
+                attempt["failed"] = outcome.error is not None
+                attempt["completion"].set_result(outcome)
+            else:
+                outcome = await _drain_owned(attempt["completion"], caller_delivery=observer)
+            # A fresh overlay imports immutable completion and every later caller
+            # carrier. Worker/inherited cancellation never establishes delivery.
+            first = attempt["first_delivery"]
+            inherited = primary if primary is not None else attempt["primary"]
+            if inherited is not None:
+                seed = _WorkerOutcome(value=outcome.value) if outcome.error is None else _WorkerOutcome()
+                outcome = _settle_owned(seed, primary=inherited,
+                    secondary=(outcome, *attempt["carriers"]))
+            elif first is not None:
+                outcome = _settle_owned(first, secondary=(outcome, *attempt["carriers"]))
+            else:
+                outcome = _settle_owned(outcome, secondary=tuple(attempt["carriers"]))
+            attempt["failed"] = attempt["failed"] or outcome.error is not None
+            return _resolve_owned(outcome)
+        finally:
+            observer.close()
+            # A completed failure becomes retryable only after ALL callers of
+            # this invocation have left. Concurrent callers never start a pass.
+            attempt["users"] -= 1
 
-    async def _close(self):
-        async with self.lock:
+    async def _run_close_attempt(self, attempt, *, _caller_delivery=None):
+        from .planned_client import (_WorkerOutcome, _capture_worker, _drain_owned,
+                                     _settle_owned)
+
+        signal = _WorkerOutcome()
+        self.closed = True
+        self._close_pass_finished = False
+        if not self.terminal_seen and self._cancel_outcome is None:
+            self._cancel_outcome = _WorkerOutcome()  # Burn the signal once.
+            self._cancel_outcome = _capture_worker(self.cancel)
+        if self._cancel_outcome is not None:
+            signal = self._cancel_outcome
+
+        async def complete():
             try:
-                await self.iterator.aclose()
+                return await self._execute_close_attempt(attempt)
             finally:
-                # Unstarted generators never enter their finally block. Explicit
-                # stream.close is idempotent and also covers a cancelled first next.
-                await self.close_owned()
+                attempt["runner_finished"] = True
+                self._close_runner_attempts[:] = [
+                    item for item in self._close_runner_attempts if item is not attempt]
+
+        # Retain a submitted runner even when the factory raises without giving
+        # us its Task. It may already be accepted, suspended, or even completed.
+        attempt["runner"] = complete()
+        self._close_runner_attempts.append(attempt)
+        creation = _capture_worker(asyncio.create_task, attempt["runner"])
+        if creation.error is None:
+            self.closing = self._close_completion = creation.value
+        attempt["carriers"].append(creation)
+        if self.closing is not None:
+            drained = await _drain_owned(self.closing, caller_delivery=_caller_delivery)
+            attempt["carriers"].append(drained)
+        # DONE reuses its full carrier; RUNNING joins its result channel;
+        # UNCLAIMED lets this fallback execute once. Never close the submitted
+        # coroutine or use Task cancellation/absence as provider retirement.
+        outcome = await self._execute_close_attempt(attempt, _caller_delivery=_caller_delivery)
+        if self.closing is not None:
+            drained = await _drain_owned(self.closing, caller_delivery=_caller_delivery)
+            outcome = _settle_owned(outcome, secondary=(drained,))
+        return _settle_owned(outcome, primary=attempt["primary"], secondary=(signal, creation))
+
+    async def _execute_close_attempt(self, attempt, *, _caller_delivery=None):
+        from .planned_client import _capture_async, _drain_owned
+
+        completion = attempt["execution"]
+        if not attempt["execution_claimed"]:
+            # No suspension between claiming and entering the one execution.
+            # Both scheduled runner and inline fallback use this claim.
+            attempt["execution_claimed"] = True
+            captured = await _capture_async(self._close_fallback(
+                attempt, _caller_delivery=_caller_delivery))
+            outcome = captured if captured.error is not None else captured.value
+            self._close_pass_finished = True  # Invocation exit, not provider proof.
+            attempt["execution_outcome"] = outcome
+            completion.set_result(outcome)
+        return await _drain_owned(completion, caller_delivery=_caller_delivery)
+
+    async def _close_fallback(self, close_attempt=None, *, _caller_delivery=None):
+        from .planned_client import _capture_async
+        # Mutex acquisition owns its delivery/retry boundary. Cleanup-originated
+        # CancelledError remains a carrier, never evidence of caller delivery.
+        captured = await _capture_async(self._close(_caller_delivery=_caller_delivery))
+        return captured if captured.error is not None else captured.value
+
+    async def _close(self, *, _caller_delivery=None):
+        from .planned_client import _WorkerOutcome, _capture_async, _capture_worker, _settle_owned
+
+        acquired = False
+        deliveries = []
+        while not acquired:
+            delivered = None
+            try:
+                acquired = await self.lock.acquire()
+            except asyncio.CancelledError as error:
+                delivered = _WorkerOutcome(error=error)
+            if delivered is not None:
+                deliveries.append(delivered)
+                if _caller_delivery is not None:
+                    observed = _caller_delivery.deliver(delivered)
+                    if observed.error is not None:
+                        deliveries.append(observed)
+        try:
+            outcome = _WorkerOutcome()
+            if not self._iterator_closed:
+                outcome = _capture_worker(self.iterator.aclose)
+                if outcome.error is None:
+                    outcome = await _capture_async(outcome.value)
+                if outcome.error is None:
+                    self._iterator_closed = True
+            # Unstarted generators never enter their finally block. Retire the
+            # underlying stream independently even when iterator cleanup failed.
+            cleanup = _WorkerOutcome()
+            if not self._provider_closed:
+                cleanup = (_capture_worker(self.close_owned) if self.close_owned_observed is None else
+                           _capture_worker(self.close_owned_observed, _caller_delivery=_caller_delivery))
+                if cleanup.error is None:
+                    cleanup = await _capture_async(cleanup.value)
+                    if cleanup.error is None and type(cleanup.value) is _WorkerOutcome:
+                        cleanup = cleanup.value
+                if cleanup.error is None:
+                    self._provider_closed = True
+            return _settle_owned(outcome, secondary=(*deliveries, cleanup))
+        finally:
+            self.lock.release()
 
 
 class AsyncResponsesResource:
     def __init__(self, resource: ResponsesResource) -> None:
         self.resource = resource
+        self._deliveries = []  # All live/abandoned streams, not only close failures.
+        self._failed_deliveries = []
+        self._closed = False
+
+    def _delivery_backend(self):
+        from .planned_client import PlannedClient
+        from .delegated_client import DelegatedClient
+        from .replicated_client import ReplicatedClient
+        from .fss_client import FssClient
+        from pllm.deployment.execution import _LeaseResponses
+        # Explicit supported owners only. No factory/metadata-derived admission
+        # and no duck-typed activation of an unknown provider.
+        if type(self.resource) is _LeaseResponses:
+            return self.resource
+        if type(self.resource) is not ResponsesResource:
+            raise RuntimeError("unsupported async response resource owner")
+        core = self.resource.core
+        if type(core) not in (RuntimeClient, PlannedClient, DelegatedClient, ReplicatedClient, FssClient):
+            raise RuntimeError("unsupported async response backend owner")
+        return core
+
+    async def _retire_delivery(self, retained, *, _caller_delivery=None):
+        from .planned_client import (_WorkerOutcome, _capture_async, _owned_thread,
+                                     _settle_owned)
+        owner, tx = retained["owner"], retained["tx"]
+        acquired = False
+        deliveries = []
+        while not acquired:
+            delivered = None
+            try:
+                acquired = await retained["lock"].acquire()
+            except asyncio.CancelledError as error:
+                delivered = _WorkerOutcome(error=error)
+            if delivered is not None:
+                deliveries.append(delivered)
+                if _caller_delivery is not None:
+                    observed = _caller_delivery.deliver(delivered)
+                    if observed.error is not None:
+                        deliveries.append(observed)
+        try:
+            if retained["retired"]:
+                handoff = retained.get("handoff")
+                if handoff is None or (handoff.creator_done and handoff.finished
+                                       and not handoff.publication_pending):
+                    self._deliveries[:] = [item for item in self._deliveries if item is not retained]
+                return _settle_owned(_WorkerOutcome(), secondary=deliveries)
+            def retire():
+                owner._retire_delivery(tx)
+                if not owner._delivery_retired(tx):
+                    raise RuntimeError("provider did not verify delivery retirement")
+            cleanup = await _capture_async(_owned_thread(retire,
+                cancel=lambda: owner._cancel_delivery(tx), caller_delivery=_caller_delivery))
+            if cleanup.error is not None:
+                if not any(item is retained for item in self._failed_deliveries):
+                    self._failed_deliveries.append(retained)
+            else:
+                retained["retired"] = True
+                handoff = retained.get("handoff")
+                if handoff is None or (handoff.creator_done and handoff.finished
+                                       and not handoff.publication_pending):
+                    self._deliveries[:] = [item for item in self._deliveries if item is not retained]
+                self._failed_deliveries[:] = [item for item in self._failed_deliveries if item is not retained]
+            cleanup = _settle_owned(cleanup, secondary=deliveries)
+            retained["cleanup"] = cleanup
+            retained["cleanup_history"].append(cleanup)
+            return cleanup
+        finally:
+            retained["lock"].release()
+
+    async def _retry_failed_deliveries(self):
+        from .planned_client import _WorkerOutcome, _capture_async, _resolve_owned, _settle_owned
+        outcome = _WorkerOutcome()
+        for retained in tuple(self._failed_deliveries):
+            cleanup = await _capture_async(self._retire_delivery(retained))
+            cleanup = cleanup if cleanup.error is not None else cleanup.value
+            outcome = _settle_owned(outcome,
+                secondary=(retained["creation"], *retained["cleanup_history"], cleanup))
+        return _resolve_owned(outcome)
+
+    async def close(self):
+        from .planned_client import _WorkerOutcome, _capture_async, _capture_worker, _resolve_owned, _settle_owned
+        self._closed = True
+        outcome = _WorkerOutcome()
+        for retained in tuple(self._deliveries):
+            handoff = retained.get("handoff")
+            if handoff is not None and not handoff.creator_done:
+                tx = handoff.tx
+                signal = (_WorkerOutcome() if tx is None else
+                          _capture_worker(retained["owner"]._cancel_delivery, tx))
+                outcome = _settle_owned(outcome, secondary=(signal, _WorkerOutcome(error=RuntimeError(
+                    "async responses close pending creator; retry close"))))
+                continue
+            stream = retained["stream"]
+            if stream is not None:
+                cleanup = await _capture_async(stream.aclose())
+            else:
+                owner, tx = retained["owner"], retained["tx"]
+                signal = _capture_worker(owner._cancel_delivery, tx)
+                cleanup = await _capture_async(self._retire_delivery(retained))
+                cleanup = cleanup if cleanup.error is not None else cleanup.value
+                cleanup = _settle_owned(cleanup, secondary=(signal,))
+            outcome = _settle_owned(outcome,
+                secondary=(retained["creation"], *retained["cleanup_history"], cleanup))
+            if handoff is not None and handoff.publication_pending:
+                outcome = _settle_owned(outcome, secondary=(_WorkerOutcome(error=RuntimeError(
+                    "async responses close pending publication confirmation; retry close")),))
+        return _resolve_owned(outcome)
 
     async def create(self, **kwargs: Any):
-        from .planned_client import PlannedClient, _owned_thread
-        from .prepared_queue import PreparedCancellation, prepared_cancellation
+        from .telemetry import private_input_telemetry
+        from .prompt_input import is_token_input
+        from .planned_client import (_WorkerOutcome, _capture_async, _capture_worker,
+            _resolve_owned, _settle_owned, _OwnedWaitState, _CallerDeliveryObserver)
+        if self._closed:
+            raise RuntimeError("async responses resource is closed")
+        owner = self._delivery_backend()
+        completion = _DeliveryCompletion()
+        parent = _OwnedWaitState()
+        coordination = owner._delivery_lock if isinstance(owner, _DeliveryOwner) else owner.lock
+        active = owner._deliveries if isinstance(owner, _DeliveryOwner) else owner.active
+        handoff = tx = observer = None
+        retained = {"owner": owner, "tx": None, "creation": _WorkerOutcome(),
+                    "stream": None, "retired": False, "cleanup": None,
+                    "cleanup_history": [], "lock": asyncio.Lock(), "handoff": None}
+        body = _WorkerOutcome()
+        terminal = _WorkerOutcome()
+        finish_attempted = False
+        postcommit = []
 
-        core = getattr(self.resource, "core", None)
-        if isinstance(core, PlannedClient):
-            return await core.async_create(kwargs)
-        context = copy_context()
-        cancellation = PreparedCancellation()
-        context.run(prepared_cancellation.set, cancellation)
-        lock = threading.Lock()
+        def state():
+            if tx is None:
+                return nullcontext()
+            return tx.state_lock if type(tx) is _DeliveryTransaction else tx.state
 
-        def owned_call(function, *args, **options):
-            # Resume/close share one context; cancellation reaches queue/prefix
-            # waiters before a provider has minted a response identifier.
-            with lock:
-                return context.run(function, *args, **options)
+        def delivered(outcome):
+            parent.fail(outcome)
+            parent.caller_cancel(outcome.error)
 
-        def create_delivery():
-            value = self.resource.create(**kwargs)
+        async def policy():
+            nonlocal body
+            with private_input_telemetry(is_token_input(kwargs.get("input"))):
+                body = await _capture_async(self._create_with_policy(
+                    retained, _caller_delivery=observer, **kwargs))
+
+        async def cleanup_unpublished():
+            nonlocal tx, observer, terminal, finish_attempted
+            if handoff is None or handoff.published:
+                return
+            if tx is None:
+                tx = handoff.tx
+                retained["tx"] = tx
+            if tx is not None and retained["cleanup"] is None:
+                if observer is None or observer._task is None:
+                    observer = _CallerDeliveryObserver(asyncio.current_task(), delivered)
+                parent.cancel = lambda: owner._cancel_delivery(tx)
+                signal = _capture_worker(owner._cancel_delivery, tx)
+                cleanup = await _capture_async(self._retire_delivery(retained, _caller_delivery=observer))
+                cleanup = cleanup if cleanup.error is not None else cleanup.value
+                terminal = _settle_owned(terminal, primary=parent.primary,
+                    secondary=(retained["creation"], *retained["cleanup_history"], signal, cleanup))
+            if not finish_attempted:
+                finish_attempted = True
+                finished = _capture_worker(owner._finish_delivery_handoff, handoff, published=False)
+                if finished.error is not None:
+                    with state():
+                        with coordination:
+                            if not handoff.published:
+                                handoff.finished = False
+                            handoff.publication_pending = True
+                terminal = _settle_owned(terminal, primary=parent.primary, secondary=(finished,))
+                if tx is None and finished.error is None:
+                    retained["retired"] = True
+                    self._deliveries[:] = [item for item in self._deliveries if item is not retained]
+
+        async def acquire():
+            nonlocal tx, handoff, observer, terminal
+            handoff = owner._new_delivery_handoff()
+            retained["handoff"] = handoff
+            self._deliveries.append(retained)
+            observer = _CallerDeliveryObserver(asyncio.current_task(), delivered)
+            # Bind before initializer/import/context/admission can fail. Failed
+            # reserve remains recoverable from the issuer's pending handoff.
+            tx = owner._reserve_delivery(kwargs, handoff=handoff)
+            retained["tx"] = tx
+            parent.cancel = lambda: owner._cancel_delivery(tx)
+            outer = await _capture_async(policy())
+            terminal = _settle_owned(body, secondary=(retained["creation"], outer))
+            if terminal.error is None and retained["stream"] is None:
+                cleanup = await _capture_async(self._retire_delivery(retained, _caller_delivery=observer))
+                cleanup = cleanup if cleanup.error is not None else cleanup.value
+                terminal = _settle_owned(terminal,
+                    secondary=(retained["creation"], *retained["cleanup_history"], cleanup))
+            # Actual policy exit and last delivering await both precede commit.
+            await parent.completion_checkpoint()
+            terminal = parent.settle(terminal)
+
+        async def finalize():
+            nonlocal terminal
             try:
-                # Pending facades have no core before create. Capture the real
-                # post-activation owner in this SAME owned worker/context and
-                # retain it with the value, never look it up during iteration.
-                marker = object()
-                owner = getattr(self.resource, "_delivery_owner", marker)
-                if owner is marker:
-                    owner = getattr(self.resource, "core", None)
-                if (owner is None or not callable(getattr(owner, "_accept_decode_response", None))
-                        or not callable(getattr(owner, "_abort_decode_response", None))):
-                    raise RuntimeError("response has no actual delivery owner")
-                return value, owner
+                if terminal.error is None:
+                    closed = _capture_worker(observer.close)
+                    terminal = _settle_owned(terminal, primary=parent.primary, secondary=(closed,))
+                    if terminal.error is None:
+                        with state():
+                            with coordination:
+                                owner._authenticate_handoff_locked(handoff)
+                                if self._closed or (retained["stream"] is not None and retained["retired"]):
+                                    raise RuntimeError("async response handoff closed")
+                                prepared = owner._prepare_delivery_release_locked(tx, handoff=handoff,
+                                    creator_done=True, finished=True, publication_pending=False)
+                                commit, finish = owner._commit_delivery_release_locked, owner._finish_delivery_handoff
+                                publish = completion.publish
+                                pending, key = owner._delivery_handoffs, id(handoff)
+                                retain_failure = owner._retain_delivery_failure_locked
+                                remaining = ([item for item in self._deliveries if item is not retained]
+                                             if retained["retired"] else None)
+                                handoff.publication_pending = True
+                                finish(handoff, published=True)  # Atomic owner-close recheck.
+                                publish(terminal)
+                                handoff.creator_outcome = terminal
+                                handoff.creator_done = True
+                                handoff.publication_pending = False
+                                try:
+                                    commit(prepared)
+                                    if remaining is not None:
+                                        self._deliveries = remaining
+                                except BaseException as error:
+                                    failed = _WorkerOutcome(error=error)
+                                    handoff.publication_pending = True
+                                    pending[key] = handoff
+                                    active.add(tx)
+                                    retain_failure(tx, handoff, failed)
+                                    postcommit.append(failed)
             except BaseException as error:
-                calls = []
-                close = getattr(value, "close", None)
-                if close is not None:
-                    calls.append(close)
-                close_failed = getattr(self.resource, "_close_failed_delivery", None)
-                if close_failed is not None:
-                    calls.append(close_failed)
-                _cleanup_calls(calls, primary=error)
-                raise
-
-        if kwargs.get("stream"):
-            created = []
-
-            def create_stream():
-                delivery = owned_call(create_delivery)
-                created.append(delivery)
-                return delivery
-
-            try:
-                stream, delivery_core = await _owned_thread(create_stream, cancel=cancellation.cancel)
-            except BaseException:
-                # Creation may have reserved a seat immediately before the
-                # awaiting caller was cancelled, without exposing the stream.
-                for value, _ in created:
-                    await _owned_thread(owned_call, value.close, cancel=cancellation.cancel)
-                raise
-            assert isinstance(stream, ResponseStream)
-
-            async def close_owned():
-                await _owned_thread(owned_call, stream.close, cancel=cancellation.cancel)
-
-            async def iterate() -> AsyncIterator[ResponseEvent]:
-                sentinel = object()
-                response_id = None
-
-                def advance():
-                    nonlocal response_id
-                    event = _next_or(stream, sentinel)
-                    response = getattr(event, "response", None) if event is not sentinel else None
-                    if response is not None:
-                        response_id = response.get("id", response_id)
-                    return event
-
-                try:
-                    while True:
-                        event = await _owned_thread(owned_call, advance, cancel=cancellation.cancel)
-                        if event is sentinel:
-                            break
-                        if event.type in {"response.completed", "response.incomplete"}:
-                            delivery_core._accept_decode_response(response_id)
-                        yield event
-                finally:
-                    primary = sys.exception()
-                    close_error = None
-                    try:
-                        await _owned_thread(owned_call, stream.close, cancel=cancellation.cancel)
-                    except BaseException as error:
-                        close_error = error
-                    finally:
-                        if cancellation.event.is_set() and response_id is not None:
-                            delivery_core._abort_decode_response(response_id, primary=primary or close_error)
-                    if close_error is not None:
-                        _raise_cleanup_errors([close_error], primary)
-
-            return _OwnedAsyncResponseStream(iterate(), close_owned, cancellation.cancel)
-        completed = []
-
-        def create():
-            delivery = owned_call(create_delivery)
-            completed.append(delivery)
-            return delivery
+                if completion.done():
+                    raise
+                terminal = _settle_owned(terminal, primary=parent.primary,
+                                         secondary=(_WorkerOutcome(error=error),))
+            finally:
+                if not completion.done():
+                    if handoff is not None and handoff.published:
+                        with state():
+                            with coordination:
+                                handoff.publication_pending = True
+                    cleaned = await _capture_async(cleanup_unpublished())
+                    terminal = _settle_owned(terminal, primary=parent.primary, secondary=(cleaned,))
+                    if observer is not None:
+                        closed = _capture_worker(observer.close)
+                        terminal = _settle_owned(terminal, primary=parent.primary, secondary=(closed,))
+                    if handoff is None:
+                        completion.publish(terminal)
+                    elif handoff.published:
+                        # Publication may have committed before a later operand
+                        # failed. Preserve uncertainty; never false-finish/prune.
+                        with state():
+                            with coordination:
+                                publish = completion.publish
+                                pending, key = owner._delivery_handoffs, id(handoff)
+                                retain_failure = owner._retain_delivery_failure_locked
+                                pending[key] = handoff
+                                if tx is not None:
+                                    active.add(tx)
+                                publish(terminal)
+                                handoff.creator_outcome = terminal
+                                handoff.creator_done = True
+                                handoff.publication_pending = True
+                                retain_failure(tx, handoff, terminal)
+                    else:
+                        remaining = ([item for item in self._deliveries if item is not retained]
+                                     if retained["retired"] else None)
+                        owner._complete_delivery_handoff(handoff, terminal, completion)
+                        if remaining is not None and not handoff.publication_pending:
+                            self._deliveries = remaining
 
         try:
-            response, delivery_core = await _owned_thread(create, cancel=cancellation.cancel)
-            delivery_core._accept_decode_response(response.id)
-            return response
-        except asyncio.CancelledError as error:
-            # Cancellation can race the final commit. The drained worker's
-            # otherwise-unobservable completed response remains ours to retire.
-            for response, delivery_core in completed:
-                delivery_core._abort_decode_response(response.id, primary=error)
-            raise
+            acquired = await _capture_async(acquire())
+            if acquired.error is not None:
+                terminal = _settle_owned(terminal, primary=parent.primary, secondary=(acquired,))
+        except BaseException as error:
+            terminal = _settle_owned(terminal, primary=parent.primary,
+                                     secondary=(_WorkerOutcome(error=error),))
+        finally:
+            finalized = await _capture_async(finalize())
+            try:
+                if finalized.error is not None:
+                    if not completion.done():
+                        terminal = _settle_owned(terminal, primary=parent.primary, secondary=(finalized,))
+                        completion.publish(terminal)
+                    else:
+                        postcommit.append(finalized)
+                    if handoff is not None:
+                        if tx is None:
+                            tx = handoff.tx
+                        with state():
+                            with coordination:
+                                handoff.creator_outcome = completion.result()
+                                handoff.creator_done = True
+                                handoff.publication_pending = True
+                                owner._delivery_handoffs[id(handoff)] = handoff
+                                if tx is not None:
+                                    active.add(tx)
+                                owner._retain_delivery_failure_locked(tx, handoff, finalized)
+            finally:
+                if observer is not None:
+                    observer.close()
+        return _resolve_owned(_settle_owned(completion.result(), secondary=postcommit))
+
+    async def _create_with_policy(self, retained, *, _caller_delivery=None, **kwargs: Any):
+        from .planned_client import _capture_async, _owned_thread, _resolve_owned, _settle_owned
+        owner, tx = retained["owner"], retained["tx"]
+        cancel = lambda: owner._cancel_delivery(tx)
+        creation = await _capture_async(_owned_thread(owner._continue_delivery, tx,
+                                                    cancel=cancel, caller_delivery=_caller_delivery))
+        retained["creation"] = creation  # Full carrier survives every cleanup/policy exit.
+        if creation.error is not None:
+            return _resolve_owned(creation)
+        value = creation.value
+        if not kwargs.get("stream"):
+            return value
+
+        async def close_owned():
+            return _resolve_owned(await self._retire_delivery(retained))
+
+        async def close_owned_observed(*, _caller_delivery=None):
+            return await self._retire_delivery(retained, _caller_delivery=_caller_delivery)
+
+        async def iterate():
+            sentinel = object()
+            while True:
+                advanced = await _capture_async(_owned_thread(_next_or, value, sentinel, cancel=cancel))
+                if advanced.error is not None:
+                    from .planned_client import _capture_worker
+                    signal = _capture_worker(cancel)
+                    cleanup = await _capture_async(self._retire_delivery(retained))
+                    cleanup = cleanup if cleanup.error is not None else cleanup.value
+                    _resolve_owned(_settle_owned(advanced, secondary=(creation, signal, cleanup)))
+                    return
+                if advanced.value is sentinel:
+                    _resolve_owned(await self._retire_delivery(retained))
+                    break
+                yield advanced.value
+
+        stream = _OwnedAsyncResponseStream(iterate(), close_owned, cancel, retry_close=True,
+                                         close_owned_observed=close_owned_observed)
+        retained["stream"] = stream
+        return stream
 
     async def retrieve(self, response_id: str) -> Response:
         return await asyncio.to_thread(self.resource.retrieve, response_id)
@@ -6287,6 +8109,8 @@ class AsyncOpenAI:
         return AsyncConversation(self, max_state_bytes=max_state_bytes, **defaults)
 
     def __init__(self, **kwargs: Any) -> None:
+        self._close_gate = asyncio.Lock()
+        self._sync_closed = False
         self.sync = OpenAI(**kwargs)
         self.responses = AsyncResponsesResource(self.sync.responses)
         self.models = AsyncModelsResource(self.sync.models)
@@ -6346,9 +8170,20 @@ class AsyncOpenAI:
         )
 
     async def close(self) -> None:
-        from .planned_client import _owned_thread
+        from .planned_client import _capture_async, _owned_thread, _resolve_owned, _settle_owned
 
-        await _owned_thread(self.sync.close, cancel=lambda: None)
+        async with self._close_gate:
+            deliveries = await _capture_async(self.responses.close())
+            if self.responses._deliveries:
+                # Physical worker exit does not prove provider retirement. Keep
+                # dependent topology/native owners while any transaction lives.
+                return _resolve_owned(deliveries)
+            def close_sync():
+                if not self._sync_closed:
+                    self.sync.close()
+                    self._sync_closed = True  # Adopt proof before worker return.
+            cleanup = await _capture_async(_owned_thread(close_sync, cancel=lambda: None))
+            return _resolve_owned(_settle_owned(deliveries, secondary=(cleanup,)))
 
     async def __aenter__(self) -> "AsyncOpenAI":
         return self

@@ -7,12 +7,17 @@ import ipaddress
 import secrets
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
 
 from .http_response import owned_response
+from .planned_client import (
+    _WorkerOutcome, _capture_worker, _owned_outcome_snapshot, _resolve_owned,
+    _settle_owned,
+)
 from .private_boundary_head_codec import HeadOutputCodec
 from .private_boundary_protocol import (
     BoundaryAdmission, BoundaryDescriptor, BoundaryError, MAX_BODY_BYTES,
@@ -50,6 +55,115 @@ class PrivateBoundaryTransport:
         head_scales: np.ndarray, bias: np.ndarray | None = None, timeout: float = 30.0,
         head_certificate: dict | None = None,
     ):
+        # Legacy construction cannot establish a durable caller root before a
+        # failing constructor returns. New callers must root _allocate_owner()
+        # before invoking _construct_owned(). No external/global root is assumed.
+        self._init_inert()
+        outcome = self._construct_owned(worker_a=worker_a, worker_b=worker_b,
+            api_key_a=api_key_a, api_key_b=api_key_b, descriptor=descriptor,
+            head_scales=head_scales, bias=bias, timeout=timeout,
+            head_certificate=head_certificate)
+        outcome.value = None
+        _resolve_owned(outcome)
+
+    @classmethod
+    def _allocate_owner(cls):
+        owner = cls.__new__(cls)
+        owner._init_inert()
+        return owner
+
+    def _init_inert(self):
+        self._lock = threading.RLock()
+        self._state_lock = threading.Lock()
+        self._finish_lock = threading.Lock()
+        self._clients = [None, None]
+        self._owned = (False, False)
+        self._head_codec = None
+        self._state = "new"
+        self._retired = self._completed = False
+        self._attempted = set()
+        self._session = self._admission = None
+        self._epoch = 0
+        self._construction_started = self._construction_ready = False
+        self._active_call_depth = 0
+        self._cleanup_active = False
+        self._pending_action = None
+        self._close_requested = False
+        self._finish_roles = None
+        self._terminal_ack = [False, False]
+        self._terminal_action = [None, None]
+        self._client_close_ack = [False, False]
+        self._codec_release_ack = True  # No codec has been acquired yet.
+        self._client_acquisition_unknown = [False, False]
+        self._codec_acquisition_unknown = False
+        self._native_acquisition_unknown = False
+        self._cleanup_outcomes = []
+        self._private_cleanup_pending = []
+
+    @property
+    def cleanup_outcomes(self):
+        """Immutable shared views of private full carriers at snapshot time."""
+        with self._state_lock:
+            return tuple(_owned_outcome_snapshot(outcome) for outcome in self._cleanup_outcomes)
+
+    def _cleanup_carriers(self):
+        """Private full history for settlement; release lock before callbacks."""
+        with self._state_lock:
+            return tuple(self._cleanup_outcomes)
+
+    def _remember(self, outcome):
+        with self._state_lock:
+            self._cleanup_outcomes.append(outcome)
+        return outcome
+
+    def _resolve_cleanup(self, outcome, *, secondary=()):
+        settled = self._remember(_settle_owned(outcome, secondary=secondary))
+        return _resolve_owned(settled)
+
+    def _construct_owned(self, *, worker_a, worker_b, api_key_a, api_key_b,
+                         descriptor, head_scales, bias=None, timeout=30.0,
+                         head_certificate=None):
+        """Return full carrier with value=self even on construction failure.
+
+        Integration pending outside this file: durably root the inert owner
+        before calling, retain the returned owner, then detach value before
+        forwarding a failure carrier to generic carrier consumers. Constructors
+        that acquire internally and raise before returning remain unqualified.
+        """
+        # Root the partial owner in the returned carrier BEFORE validation,
+        # acquisition, or settlement. Caller rooting before this call is still
+        # required; legacy __init__ does not provide that integration proof.
+        outcome = _WorkerOutcome(value=self)
+        with self._lock:
+            if self._construction_started or self._state != "new":
+                failed = _WorkerOutcome(error=BoundaryError("boundary construction is single-use"))
+            else:
+                self._construction_started = True
+                with self._state_lock:
+                    self._active_call_depth += 1
+                try:
+                    failed = _capture_worker(lambda: self._initialize(worker_a=worker_a,
+                        worker_b=worker_b, api_key_a=api_key_a, api_key_b=api_key_b,
+                        descriptor=descriptor, head_scales=head_scales, bias=bias,
+                        timeout=timeout, head_certificate=head_certificate))
+                finally:
+                    with self._state_lock:
+                        self._active_call_depth -= 1
+                with self._state_lock:
+                    cancelled = self._state != "new"
+                if failed.error is None and cancelled:
+                    failed = _WorkerOutcome(error=BoundaryError("boundary construction cancelled"))
+                self._construction_ready = failed.error is None
+                if failed.error is not None:
+                    self._remember(failed)
+                    cleanup = _capture_worker(lambda: self.close())
+                    self._remember(cleanup)
+                    failed = _settle_owned(failed, secondary=(cleanup,))
+            outcome.error, outcome._ledger = failed.error, failed._ledger
+        return outcome
+
+    def _initialize(self, *, worker_a, worker_b, api_key_a, api_key_b,
+                    descriptor, head_scales, bias, timeout, head_certificate):
         if type(descriptor) is not BoundaryDescriptor:
             raise BoundaryError("boundary requires an immutable descriptor")
         if any(type(k) is not str or not 16 <= len(k) <= 512 or not k.isascii()
@@ -73,37 +187,28 @@ class PrivateBoundaryTransport:
         if origins[0] == origins[1]:
             raise BoundaryError("boundary requires distinct origins")
         self.descriptor = descriptor
-        self._head_codec = (HeadOutputCodec(descriptor, certificate=head_certificate)
-                            if descriptor.head_output_encoding != "u32" else None)
+        if descriptor.head_output_encoding != "u32":
+            self._codec_acquisition_unknown = True
+            self._head_codec = HeadOutputCodec(descriptor, certificate=head_certificate)
+            self._codec_acquisition_unknown = False
+            self._codec_release_ack = False
         if descriptor.head_output_encoding == "u32" and head_certificate is not None:
             raise BoundaryError("unexpected head certificate")
         self._scales = np.frombuffer(raw_scales, "<f4")  # immutable private copy
         self._owned = tuple(type(c) is str for c in arguments)
-        clients = []
-        try:
-            for argument in arguments:
-                clients.append(argument if type(argument) is httpx.Client else
-                               httpx.Client(base_url=argument, timeout=timeout))
-        except BaseException:
-            for client, owned in zip(clients, self._owned):
-                if owned:
-                    client.close()
-            raise
-        self._clients = tuple(clients)
+        for index, argument in enumerate(arguments):
+            # A constructor that acquires then raises before returning remains
+            # unknown: this owner can retain only clients actually returned.
+            if type(argument) is httpx.Client:
+                self._clients[index] = argument
+            else:
+                self._client_acquisition_unknown[index] = True
+                self._clients[index] = httpx.Client(base_url=argument, timeout=timeout)
+                self._client_acquisition_unknown[index] = False
         self._keys = (api_key_a, api_key_b)
         self._credential_digests = {role: hashlib.sha256(key.encode()).hexdigest()
                                     for role, key in zip(ROLES, self._keys, strict=True)}
         self._timeout = timeout
-        self._lock = threading.RLock()
-        self._state_lock = threading.Lock()
-        self._finish_lock = threading.Lock()
-        self._state = "new"
-        self._retired = False
-        self._completed = False
-        self._attempted: set[int] = set()
-        self._admission = None
-        self._session = None
-        self._epoch = 0
         self._sequence = 0
         self._lookup_rows = self._heads = 0
         self._lookup_digest = None
@@ -117,6 +222,24 @@ class PrivateBoundaryTransport:
             "replies", "outer_body_bytes", "subframe_bytes", "header_bytes", "payload_bytes")}
             for role in ROLES}
         self._head_layout = None
+
+    @contextmanager
+    def _operation(self):
+        with self._lock:
+            with self._state_lock:
+                self._active_call_depth += 1
+            primary = _WorkerOutcome()
+            try:
+                yield
+            except BaseException as error:
+                primary = self._remember(_WorkerOutcome(error=error))
+            finally:
+                with self._state_lock:
+                    self._active_call_depth -= 1
+                    drain = self._active_call_depth == 0 and self._pending_action is not None
+                cleanup = _capture_worker(lambda: self._drain_finish()) if drain else _WorkerOutcome()
+                if primary.error is not None or cleanup.error is not None:
+                    self._resolve_cleanup(primary, secondary=(*self._cleanup_carriers(), cleanup))
 
     @property
     def session_id(self) -> str | None:
@@ -172,7 +295,39 @@ class PrivateBoundaryTransport:
                 "layout": deepcopy(self._head_layout),
                 "roles": {role: dict(values) for role, values in self._head_frame_counts.items()}}
 
-    def _post(self, index, path, payload, phase, *, limit, operation=None):
+    @contextmanager
+    def _response_scope(self, manager):
+        # Do not let one context's failing exit replace the body failure or
+        # prevent the other context from receiving its own exit attempt.
+        entered = _capture_worker(lambda: manager.__enter__())
+        if entered.error is not None:
+            self._remember(entered)
+            self._resolve_cleanup(entered)
+        response = entered.value
+        acquired_owner = _capture_worker(lambda: owned_response(response))
+        owner = acquired_owner.value
+        acquired = (acquired_owner if acquired_owner.error is not None else
+                    _capture_worker(lambda: owner.__enter__()))
+        primary = acquired
+        if acquired.error is None:
+            primary = _WorkerOutcome()
+            try:
+                yield response
+            except BaseException as error:
+                primary = _WorkerOutcome(error=error)
+        # Persist the original full carrier before either exit LOOKUP, not just
+        # before invocation. One failing lookup must not skip its sibling exit.
+        self._remember(primary)
+        error = primary.error
+        args = (type(error), error, error.__traceback__) if error is not None else (None, None, None)
+        outcomes = []
+        if acquired.error is None:
+            outcomes.append(self._remember(_capture_worker(lambda: owner.__exit__(*args))))
+        outcomes.append(self._remember(_capture_worker(lambda: manager.__exit__(*args))))
+        if primary.error is not None or any(outcome.error is not None for outcome in outcomes):
+            self._resolve_cleanup(primary, secondary=outcomes)
+
+    def _post(self, index, path, payload, phase, *, limit, operation=None, accept=None):
         role = ROLES[index]
         with self._state_lock:
             self._bodies[role][phase + "_upload_bytes"] += len(payload)
@@ -181,10 +336,10 @@ class PrivateBoundaryTransport:
         size = 0
         chunks = []
         try:
-            with self._clients[index].stream("POST", path, content=payload, timeout=self._timeout,
+            with self._response_scope(self._clients[index].stream("POST", path, content=payload, timeout=self._timeout,
                     follow_redirects=False,
                     headers={"authorization": "Bearer " + self._keys[index],
-                             "accept-encoding": "identity", "content-type": "application/octet-stream"}) as response, owned_response(response):
+                             "accept-encoding": "identity", "content-type": "application/octet-stream"})) as response:
                 if response.history or response.headers.get("content-encoding", "identity") != "identity":
                     raise BoundaryError("boundary redirects/compressed replies are not admitted")
                 for chunk in response.iter_bytes():
@@ -196,7 +351,10 @@ class PrivateBoundaryTransport:
                     if size > limit:
                         raise BoundaryError("boundary response exceeds limit")
                     chunks.append(chunk)
-                return response.status_code, b"".join(chunks)
+                raw = b"".join(chunks)
+                if accept is not None:
+                    accept(response.status_code, raw)
+                return response.status_code, raw
         except BaseException:
             # Attempted uploads and observed partial chunks stay charged. Delivery
             # and unobserved tails are unknown, never promoted to a complete ledger.
@@ -211,21 +369,21 @@ class PrivateBoundaryTransport:
         integer(epoch, 0, (1 << 32) - 1, "epoch")
         if admission.descriptor_digest != self.descriptor.digest:
             raise BoundaryError("admission descriptor differs")
-        with self._lock:
+        with self._operation():
             with self._state_lock:
-                if self._state != "new":
+                if self._state != "new" or not self._construction_ready:
                     raise BoundaryError("boundary session cannot reopen")
                 self._state = "opening"
                 self._admission, self._epoch = admission, epoch
                 self._session = secrets.token_hex(16)
-            context = context_bytes(self.descriptor, admission, self._session, epoch)
-            self._lookup_digest = contextual_lookup_digest(self.descriptor, context)
             try:
+                context = context_bytes(self.descriptor, admission, self._session, epoch)
+                self._lookup_digest = contextual_lookup_digest(self.descriptor, context)
                 for index, role in enumerate(ROLES):
                     with self._state_lock:
                         if self._state != "opening":
                             raise BoundaryError("boundary admission cancelled")
-                    self._attempted.add(index)
+                        self._attempted.add(index)
                     status, raw = self._post(index, "/v1/private-boundary/sessions", canonical({
                         "schema": SCHEMA + ".open", "role": role, "session": self._session,
                         "epoch": epoch, "admission": admission.to_dict(),
@@ -242,9 +400,10 @@ class PrivateBoundaryTransport:
                         raise BoundaryError("boundary admission cancelled")
                     self._state = "active"
                 return self
-            except BaseException:
-                self.abort()
-                raise
+            except BaseException as error:
+                primary = self._remember(_WorkerOutcome(error=error))
+                cleanup = self._remember(_capture_worker(lambda: self.abort()))
+                self._resolve_cleanup(primary, secondary=(cleanup,))
 
     def _active(self):
         with self._state_lock:
@@ -292,10 +451,25 @@ class PrivateBoundaryTransport:
             # malformed replies and BaseException. Consequently abort/close cannot
             # retire sessions or close owned clients beneath a pending request.
             # Per-pair ownership also leaves no idle executor after an exchange.
-            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pllm-boundary-head") as owner:
-                pending = [owner.submit(exchange_one, index, frames)
-                           for index, frames in enumerate((frames_a, frames_b))]
-                replies = [future.result() for future in pending]
+            owner = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pllm-boundary-head")
+            pending, outcomes, replies = [], [], []
+            try:
+                for index, frames in enumerate((frames_a, frames_b)):
+                    submitted = _capture_worker(lambda: owner.submit(_capture_worker, exchange_one, index, frames))
+                    if submitted.error is not None:
+                        outcomes.append(self._remember(submitted))
+                        break
+                    pending.append(submitted.value)
+                for future in pending:
+                    captured = _capture_worker(lambda: future.result())
+                    outcome = captured if captured.error is not None else captured.value
+                    outcomes.append(self._remember(outcome) if outcome.error is not None else outcome)
+                    replies.append(outcome.value)
+            finally:
+                outcomes.append(self._remember(_capture_worker(lambda: owner.shutdown(wait=True))))
+            failed = next((outcome for outcome in outcomes if outcome.error is not None), None)
+            if failed is not None:
+                self._resolve_cleanup(failed, secondary=outcomes)
         else:
             replies = []
             for index, frames in enumerate((frames_a, frames_b)):
@@ -307,7 +481,7 @@ class PrivateBoundaryTransport:
     def token_lookup(self, ids) -> np.ndarray:
         from pllm import _native
 
-        with self._lock:
+        with self._operation():
             try:
                 self._active()
                 indices = np.asarray(ids)
@@ -323,8 +497,10 @@ class PrivateBoundaryTransport:
                     queries = []
                     try:
                         for index in indices[start:start + 64]:
+                            self._native_acquisition_unknown = True
                             queries.append(_native.private_page_issue(self._lookup_digest,
                                 self.descriptor.vocabulary, self.descriptor.record_bytes, int(index), leaf_bits=128))
+                            self._native_acquisition_unknown = False
                         replies = self._exchange("lookup", [q[0] for q in queries], [q[1] for q in queries])
                         for offset, query in enumerate(queries):
                             raw = query[2].decode(replies[0][offset], replies[1][offset])
@@ -336,16 +512,17 @@ class PrivateBoundaryTransport:
                             # Preserve tied local_token_lookup float32 operation ordering.
                             result[start + offset] = np.frombuffer(raw, np.int8, count=self.descriptor.hidden).astype(np.float32) * scale
                     finally:
-                        for query in queries:
-                            query[2].cancel()
+                        self._cleanup_calls([lambda query=query: query[2].cancel()
+                                             for query in queries])
                 self._active()
                 return result
-            except BaseException:
-                self.abort()
-                raise
+            except BaseException as error:
+                primary = self._remember(_WorkerOutcome(error=error))
+                cleanup = self._remember(_capture_worker(lambda: self.abort()))
+                self._resolve_cleanup(primary, secondary=(cleanup,))
 
     def linear(self, stage_id: str, x: np.ndarray) -> np.ndarray:
-        with self._lock:
+        with self._operation():
             left = right = None
             try:
                 self._active()
@@ -381,46 +558,154 @@ class PrivateBoundaryTransport:
                     raise BoundaryError("boundary head produced nonfinite logits")
                 self._active()
                 return np.ascontiguousarray(result, dtype=np.float32)
-            except BaseException:
-                self.abort()
-                raise
+            except BaseException as error:
+                primary = self._remember(_WorkerOutcome(error=error))
+                cleanup = self._remember(_capture_worker(lambda: self.abort()))
+                self._resolve_cleanup(primary, secondary=(cleanup,))
             finally:
-                if left is not None:
-                    left.fill(0)
-                if right is not None:
-                    right.fill(0)
+                self._cleanup_calls([lambda share=share: share.fill(0)
+                                     for share in (left, right) if share is not None])
+
+    def _cleanup_calls(self, callbacks):
+        # Called from finally: retain the operation's primary as well as every
+        # independent private cleanup failure, including control-flow exceptions.
+        import sys
+        primary = self._remember(_WorkerOutcome(error=sys.exception()))
+        outcomes = []
+        # Each closure roots its resource AND operation before attribute lookup.
+        # Root every independent stage before invoking the first one.
+        self._private_cleanup_pending.extend(callbacks)
+        for callback in callbacks:
+            # Only failed stages remain eligible for retry.
+            outcome = self._remember(_capture_worker(callback))
+            outcomes.append(outcome)
+            if outcome.error is None:
+                self._private_cleanup_pending.remove(callback)
+        if any(outcome.error is not None for outcome in outcomes):
+            # Pending intent only while this private scope is active. Capture
+            # abort lookup too, without replacing the already durable primary.
+            outcomes.append(self._remember(_capture_worker(lambda: self.abort())))
+            self._resolve_cleanup(primary, secondary=outcomes)
 
     def _finish(self, action):
         with self._state_lock:
-            if self._retired:
-                if action == "complete" and not self._completed:
+            if action == "complete":
+                if self._completed:
+                    return
+                if self._state != "active" or self._active_call_depth or self._cleanup_active:
                     raise BoundaryError("boundary completion requires an active session")
-                return
-            if action == "complete" and self._state != "active":
-                raise BoundaryError("boundary completion requires an active session")
             self._state = "closed"  # Signal cancellation before draining active call.
-        with self._lock, self._finish_lock:
-            if self._retired:
+            self._pending_action = action
+            # The lock owner may be awaiting this foreign-thread HTTP cleanup
+            # callback. Record intent and return BEFORE touching the RLock.
+            # Only the enclosing active/private scope can establish its exit.
+            if self._active_call_depth or self._cleanup_active:
                 return
-            failures = False
-            for index in sorted(self._attempted):
-                role = ROLES[index]
-                payload = canonical({"schema": SCHEMA + "." + action, "role": role,
-                                     "session": self._session, "epoch": self._epoch})
-                try:
-                    status, raw = self._post(index, f"/v1/private-boundary/sessions/{self._session}/{action}",
-                                             payload, "teardown", limit=MAX_CONTROL_BYTES)
-                    expected = {"schema": SCHEMA + ".finished", "role": role,
-                                "session": self._session, "epoch": self._epoch, "status": action}
-                    if status != 200 or canonical(parse_control(raw)) != canonical(expected):
-                        failures = True
-                except Exception:
-                    failures = True
+        with self._lock:
+            # RLock acquisition is not quiescence: abort/close can be called by
+            # the operation itself (or a response cleanup callback).
             with self._state_lock:
-                self._completed = action == "complete" and not failures
-                self._retired = True
-            if failures and action == "complete":
-                raise BoundaryError("boundary completion failed")
+                if self._active_call_depth or self._cleanup_active:
+                    return
+            self._drain_finish()
+
+    def _terminal(self, index, action):
+        role = ROLES[index]
+        payload = canonical({"schema": SCHEMA + "." + action, "role": role,
+                             "session": self._session, "epoch": self._epoch})
+
+        def accept(status, raw):
+            expected = {"schema": SCHEMA + ".finished", "role": role,
+                        "session": self._session, "epoch": self._epoch, "status": action}
+            # Only the existing exact HTTP 200 protocol is an ACK. In
+            # particular, absent/expired sessions (404/410) are not receipts.
+            try:
+                valid = status == 200 and canonical(parse_control(raw)) == canonical(expected)
+            except Exception:
+                valid = False
+            if not valid:
+                raise BoundaryError("boundary terminal acknowledgement differs")
+            with self._state_lock:
+                self._terminal_action[index] = action
+                self._terminal_ack[index] = True
+            # Commit before response/context cleanup, which can still fail.
+
+        self._post(index, f"/v1/private-boundary/sessions/{self._session}/{action}",
+                   payload, "teardown", limit=MAX_CONTROL_BYTES, accept=accept)
+
+    def _release_codec(self):
+        self._head_codec = None
+        self._codec_release_ack = True
+
+    def _drain_finish(self):
+        with self._state_lock:
+            if self._active_call_depth or self._cleanup_active or self._pending_action is None:
+                return
+        with self._lock:
+            with self._state_lock:
+                if self._active_call_depth or self._cleanup_active or self._pending_action is None:
+                    return
+                self._cleanup_active = True
+                if self._finish_roles is None:
+                    # Admission is closed and every active operation (including
+                    # private cleanup) has exited. The obligation set is frozen.
+                    self._finish_roles = tuple(sorted(self._attempted))
+                roles = self._finish_roles
+            outcomes = []
+            try:
+                with self._finish_lock:
+                    for callback in tuple(self._private_cleanup_pending):
+                        outcome = self._remember(_capture_worker(callback))
+                        outcomes.append(outcome)
+                        if outcome.error is None:
+                            self._private_cleanup_pending.remove(callback)
+                    for index in roles:
+                        with self._state_lock:
+                            acknowledged = self._terminal_ack[index]
+                            action = self._pending_action
+                        if not acknowledged:
+                            outcome = self._remember(_capture_worker(
+                                lambda: self._terminal(index, action)))
+                            outcomes.append(outcome)
+                    # A complete ACK survives a later cancel: never resend an
+                    # acknowledged role, and never call mixed disposition complete.
+                    with self._state_lock:
+                        self._completed = (bool(roles) and len(roles) == len(ROLES)
+                            and all(self._terminal_ack[i] and self._terminal_action[i] == "complete"
+                                    for i in roles))
+                    if self._close_requested:
+                        for index, client in enumerate(self._clients):
+                            if (self._owned[index] and client is not None
+                                    and not self._client_close_ack[index]
+                                    and (index not in roles or self._terminal_ack[index])):
+                                outcome = self._remember(_capture_worker(lambda: client.close()))
+                                outcomes.append(outcome)
+                                if outcome.error is None:
+                                    self._client_close_ack[index] = True
+                        if (all(self._terminal_ack[i] for i in roles)
+                                and not self._private_cleanup_pending
+                                and not self._codec_release_ack):
+                            outcomes.append(self._remember(_capture_worker(lambda: self._release_codec())))
+            finally:
+                with self._state_lock:
+                    self._cleanup_active = False
+                    # Retirement is a resource fact, not a diagnostic verdict.
+                    # A committed ACK plus failing response exit can leave all
+                    # obligations discharged while this invocation still raises.
+                    self._retired = (all(self._terminal_ack[i] for i in roles)
+                        and not self._active_call_depth
+                        and not self._private_cleanup_pending
+                        and not any(self._client_acquisition_unknown)
+                        and not self._codec_acquisition_unknown
+                        and not self._native_acquisition_unknown
+                        and all(not owned or client is None or self._client_close_ack[i]
+                                for i, (client, owned) in enumerate(zip(self._clients, self._owned)))
+                        and self._codec_release_ack)
+            failed = next((outcome for outcome in outcomes if outcome.error is not None), None)
+            if failed is not None:
+                # Historical failures remain full carriers but do not revoke
+                # later successful ACKs or force successful stages to replay.
+                self._resolve_cleanup(failed, secondary=self._cleanup_carriers())
 
     def complete(self):
         # Completion cannot race an operation and turn its cancellation into a
@@ -436,17 +721,16 @@ class PrivateBoundaryTransport:
         self._finish("cancel")
 
     def close(self):
-        try:
-            self.abort()
-        finally:
-            for client, owned in zip(self._clients, self._owned, strict=True):
-                if owned:
-                    client.close()
-            self._head_codec = None
+        with self._state_lock:
+            self._close_requested = True
+        self.abort()
 
     def __enter__(self):
         self._active()
         return self
 
-    def __exit__(self, *_):
-        self.close()
+    def __exit__(self, exc_type, exc, traceback):
+        primary = self._remember(_WorkerOutcome(error=exc))
+        cleanup = _capture_worker(lambda: self.close())
+        if cleanup.error is not None:
+            self._resolve_cleanup(primary, secondary=(*self._cleanup_carriers(), cleanup))

@@ -419,11 +419,11 @@ def test_transient_source_rewrite_detected_even_when_bytes_restored(source, monk
 def test_disk_admission_uses_actual_snapshot_filesystem_and_owned_reads(source, tmp_path, monkeypatch):
     from collections import namedtuple
     from pathlib import Path
-    from pllm.runtime import forward_binding as binding
+    from pllm.runtime import bundle_storage, forward_binding as binding
     destination = tmp_path / "snapshot-volume"
     destination.mkdir()
     seen = []
-    original_usage = binding.shutil.disk_usage
+    original_usage = bundle_storage.shutil.disk_usage
     Usage = namedtuple("Usage", "total used free")
     def usage(path):
         if Path(path) == Path.home():
@@ -432,7 +432,7 @@ def test_disk_admission_uses_actual_snapshot_filesystem_and_owned_reads(source, 
         seen.append(path)
         return Usage(1 << 40, 0, 1 << 40)
     monkeypatch.setattr(binding.tempfile, "gettempdir", lambda: str(destination))
-    monkeypatch.setattr(binding.shutil, "disk_usage", usage)
+    monkeypatch.setattr(bundle_storage.shutil, "disk_usage", usage)
     with experiment(source).compile_forward(memory_bytes=FUNCTIONAL_SETUP_BYTES) as model:
         assert "pooler_output" in model.forward(ForwardInputs([1])).outputs
     assert seen and not tuple(destination.iterdir())
@@ -628,7 +628,7 @@ def test_controlled_baseexception_closes_every_snapshot(source, monkeypatch, tmp
 def test_target_disk_low_home_ample_refuses_before_snapshot_creation(source, monkeypatch, tmp_path):
     from collections import namedtuple
     from pathlib import Path
-    from pllm.runtime import forward_binding as binding
+    from pllm.runtime import bundle_storage, forward_binding as binding
     from pllm.runtime.bundle_storage import FilePayload
     destination = tmp_path / "full-snapshot-volume"
     destination.mkdir()
@@ -644,7 +644,7 @@ def test_target_disk_low_home_ample_refuses_before_snapshot_creation(source, mon
     def forbidden(*args, **kwargs):
         raise AssertionError("low target disk admitted a snapshot")
     monkeypatch.setattr(binding.tempfile, "gettempdir", lambda: str(destination))
-    monkeypatch.setattr(binding.shutil, "disk_usage", disk)
+    monkeypatch.setattr(bundle_storage.shutil, "disk_usage", disk)
     monkeypatch.setattr(FilePayload, "__init__", forbidden)
     with pytest.raises(ForwardBindingError, match="insufficient disk"):
         experiment(source).compile_forward(memory_bytes=64 << 20)

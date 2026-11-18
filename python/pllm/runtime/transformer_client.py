@@ -44,6 +44,238 @@ class TransformerClientError(RuntimeError):
     pass
 
 
+def _prepared_capture(function, /, *args):
+    # Lazy import: planned_client also imports transformer metadata.
+    from .planned_client import _capture_worker
+    return _capture_worker(function, *args)
+
+
+def _prepared_cancel(resource):
+    # Capture includes binding lookup, not only the eventual method call.
+    return resource.cancel()
+
+
+def _prepared_close(lease):
+    return lease.close()
+
+
+def _prepared_burn(stage, begin, count):
+    return stage.burn(begin, count)
+
+
+def _prepared_finish(owner, lease):
+    return owner._finish(lease)
+
+
+def _prepared_neutral(value=None):
+    from .planned_client import _WorkerOutcome
+    return _WorkerOutcome(value=value)
+
+
+@dataclass(slots=True)
+class _PreparedHistorySlot:
+    history: Any = field(default_factory=_prepared_neutral)
+    latest: Any = None
+    # Immutable (exact carrier, preceding link) nodes. Settlement never owns the
+    # only copy of incoming work, even when settlement itself repeatedly fails.
+    pending: Any = None
+    merge_failures: Any = None
+    version: int = 0
+    # Immutable links of explicit custody carriers; authenticated adoption alone
+    # releases these, including snapshots staged by earlier failed attempts.
+    payload: Any = None
+
+
+def _prepared_stage(records, key, outcome, *, payload=None):
+    # Caller holds owner lock. No settlement, projection, or error reconstruction.
+    slot = records.get(key)
+    if slot is None:
+        slot = _PreparedHistorySlot()
+        records[key] = slot
+    slot.pending = (outcome, slot.pending)
+    slot.latest = outcome
+    if payload is not None:
+        # Failed publication may be followed by a newer child snapshot. Keep
+        # every exact staged payload until authenticated release of custody.
+        slot.payload = (_prepared_neutral(payload), slot.payload)
+    slot.version += 1
+    return slot
+
+
+def _prepared_chain(chain):
+    carriers = []
+    while chain is not None:
+        carrier, chain = chain
+        carriers.append(carrier)
+    return tuple(reversed(carriers))
+
+
+def _prepared_merge(history, pending, failures, views=()):
+    from .planned_client import _owned_outcome_restore, _settle_owned
+    restored = tuple(_owned_outcome_restore(view) for view in views)
+    return _settle_owned(_prepared_neutral(), secondary=(
+        history, *_prepared_chain(pending), *_prepared_chain(failures), *restored))
+
+
+def _prepared_collect_merge(publication, history, pending, failures, views=()):
+    # Do not expose an internal mutable cumulative carrier as a successful
+    # attempt's value. Publication remains private until authenticated install.
+    publication.append(_prepared_merge(history, pending, failures, views))
+
+
+def _prepared_version_fault():
+    raise TransformerClientError("prepared history publication version changed")
+
+
+def _prepared_merge_failure(slot, outcome):
+    # Deliberately no recursive settlement fallback.
+    slot.merge_failures = (outcome, slot.merge_failures)
+    slot.version += 1
+
+
+def _prepared_consolidate(slot):
+    if slot.pending is None and slot.merge_failures is None:
+        return _prepared_neutral()
+    version = slot.version
+    publication = []
+    merged = _prepared_capture(_prepared_collect_merge, publication,
+                               slot.history, slot.pending, slot.merge_failures)
+    if merged.error is None and slot.version != version:
+        # A reentrant producer may have appended work. Keep both its nodes and
+        # this complete result; never clear chains from an obsolete snapshot.
+        slot.pending = (publication[0], slot.pending)
+        merged = _prepared_capture(_prepared_version_fault)
+    if merged.error is not None:
+        _prepared_merge_failure(slot, merged)
+    else:
+        slot.history = publication[0]
+        slot.pending = slot.merge_failures = None
+        slot.version += 1
+    return merged
+
+
+def _prepared_consolidation(slot):
+    attempt = _prepared_capture(_prepared_consolidate, slot)
+    if attempt.error is not None:
+        _prepared_merge_failure(slot, attempt)
+        return attempt
+    return attempt.value
+
+
+def _prepared_retry(records, outcomes, attempted=None):
+    attempted = set() if attempted is None else attempted
+    for slot in tuple(records.values()):
+        if id(slot) not in attempted and (slot.pending is not None or slot.merge_failures is not None):
+            attempted.add(id(slot))
+            outcomes.append(_prepared_consolidation(slot))
+
+
+def _prepared_unpublished(*records):
+    return any(slot.pending is not None or slot.merge_failures is not None or slot.payload is not None
+               for record in records for slot in record.values())
+
+
+def _prepared_enter(owner):
+    owner._history_calls += 1
+    owner._retired = False
+
+
+def _prepared_exit(owner, *records):
+    owner._history_calls -= 1
+    owner._retired = (owner._resources_done and owner._history_calls == 0
+                      and getattr(owner, "_publication_done", True)
+                      and not _prepared_unpublished(*records))
+
+
+def _prepared_needs_pending(owner, *records):
+    return (not owner._resources_done or owner._history_calls > 1
+            or not getattr(owner, "_publication_done", True)
+            or _prepared_unpublished(*records))
+
+
+def _prepared_pass_pending(owner, records, outcomes, *other_records):
+    if _prepared_needs_pending(owner, records, *other_records):
+        outcomes.append(_prepared_pending(records))
+        # Pending is itself staged before this fallible merge. A merge failure
+        # is another current failure, not a replacement for the pending carrier.
+        outcomes.append(_prepared_consolidation(records["pending"]))
+
+
+def _prepared_pending(records):
+    from .planned_client import _WorkerOutcome
+    outcome = _WorkerOutcome(error=TransformerClientError(
+        "prepared owner local retirement is pending"))
+    _prepared_stage(records, "pending", outcome)
+    return outcome
+
+
+def _prepared_present(outcomes):
+    from .planned_client import _WorkerOutcome, _resolve_owned
+    return _resolve_owned(_WorkerOutcome(), secondary=outcomes)
+
+
+def _prepared_resolve(outcome, secondary):
+    from .planned_client import _resolve_owned
+    return _resolve_owned(outcome, secondary=secondary)
+
+
+def _prepared_delivery(owner, function, /, *args, records=None, key="pending"):
+    delivered = _prepared_capture(function, *args)
+    if delivered.error is None:
+        return delivered.value
+    # Presentation can itself fail during settlement. Publish its complete
+    # carrier without a recursive/fallible merge fallback, while still counted
+    # as an active history producer. No successful result aliases are archived.
+    with owner._lock:
+        records = owner._cleanup if records is None else records
+        slot = records.get(key)
+        if slot is None:
+            _prepared_stage(records, key, delivered)
+        else:
+            # Do not replace the last actual audit/acquisition/physical attempt
+            # with presentation bookkeeping, or replay it on consolidation retry.
+            _prepared_merge_failure(slot, delivered)
+    raise delivered.error
+
+
+def _prepared_cleanup_present(owner, outcomes, *records):
+    _prepared_delivery(owner, _prepared_present, outcomes)
+    with owner._lock:
+        # A producer may have started while presentation was paused. Do not
+        # normally return on its pending work, and never wait for it (possibly a
+        # reentrant caller). Stage the late blocker directly, without another
+        # fallible presentation/merge loop. The wrapper still owns publication.
+        if _prepared_needs_pending(owner, *records):
+            pending = _prepared_pending(owner._cleanup)
+            raise pending.error
+
+
+def _prepared_views(*records):
+    from .planned_client import _owned_outcome_snapshot
+    carriers = []
+    for record in records:
+        for slot in record.values():
+            for carrier in (slot.history, slot.latest, *_prepared_chain(slot.pending),
+                            *_prepared_chain(slot.merge_failures), *_prepared_chain(slot.payload)):
+                if carrier is not None and not any(carrier is old for old in carriers):
+                    carriers.append(carrier)
+    return tuple(_owned_outcome_snapshot(carrier) for carrier in carriers)
+
+
+def _prepared_snapshot(records, custody):
+    # Successful attempt carries no views in its value. Only explicit custody
+    # below may retain this temporary snapshot after publication.
+    custody.extend(_prepared_views(records))
+
+
+def _prepared_custody_views(payload):
+    return tuple(view for carrier in _prepared_chain(payload) for view in carrier.value)
+
+
+def _prepared_collect_adoption(publication, history, pending, failures, payload):
+    _prepared_collect_merge(publication, history, pending, failures, _prepared_custody_views(payload))
+
+
 @dataclass(slots=True)
 class PreparedStageRows:
     request: PreparationRequest = field(repr=False)
@@ -52,6 +284,25 @@ class PreparedStageRows:
     verification: Any | None = field(default=None, repr=False)
     verification_binding: bytes = field(default=b"", repr=False)
     _mask_rows: Any | None = field(default=None, init=False, repr=False)
+    _lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
+    _retired: bool = field(default=False, init=False, repr=False)
+    _resources_done: bool = field(default=False, init=False, repr=False)
+    _history_calls: int = field(default=0, init=False, repr=False)
+    _cleaning: bool = field(default=False, init=False, repr=False)
+    _active_users: int = field(default=0, init=False, repr=False)
+    _mask_cancelled: bool = field(default=False, init=False, repr=False)
+    _cleanup: dict = field(default_factory=dict, init=False, repr=False)
+
+    @property
+    def retired(self) -> bool:
+        with self._lock:
+            return self._retired
+
+    @property
+    def cleanup_outcomes(self) -> tuple:
+        with self._lock:
+            return _prepared_views(self._cleanup)
 
     def __post_init__(self) -> None:
         if (self.input_mask is None) != (self.output_mask is None):
@@ -63,30 +314,93 @@ class PreparedStageRows:
                 self.output_mask = expand_output_mask(self.request)
 
     def take_masks(self, begin: int, count: int) -> tuple[np.ndarray, np.ndarray]:
-        if self._mask_rows is not None:
-            r, s = self._mask_rows.take(begin, count)
-            return (np.frombuffer(r, dtype="<u4").reshape(count, self.request.in_features),
-                    np.frombuffer(s, dtype="<u4").reshape(count, self.request.out_features))
-        if self.input_mask is None or self.output_mask is None:
-            raise TransformerClientError("prepared mask stream is closed")
-        return self.input_mask[begin:begin + count], self.output_mask[begin:begin + count]
+        with self._lock:
+            if self._closed:
+                raise TransformerClientError("prepared mask stream is closed")
+            if self._mask_rows is not None:
+                self._active_users += 1
+                try:
+                    r, s = self._mask_rows.take(begin, count)
+                finally:
+                    self._active_users -= 1
+                if self._closed:
+                    raise TransformerClientError("prepared mask stream is closed")
+                return (np.frombuffer(r, dtype="<u4").reshape(count, self.request.in_features),
+                        np.frombuffer(s, dtype="<u4").reshape(count, self.request.out_features))
+            if self.input_mask is None or self.output_mask is None:
+                raise TransformerClientError("prepared mask stream is closed")
+            return self.input_mask[begin:begin + count], self.output_mask[begin:begin + count]
 
     def burn(self, begin: int, count: int) -> None:
-        if self._mask_rows is not None:
-            self._mask_rows.burn(begin, count)
+        with self._lock:
+            if count == 0:
+                return
+            if self._mask_rows is not None:
+                self._active_users += 1
+                try:
+                    self._mask_rows.burn(begin, count)
+                finally:
+                    self._active_users -= 1
+            elif self._mask_cancelled:
+                # Cancel acknowledgement is not an acknowledgement of a frozen
+                # lease range burn. Do not manufacture the missing witness.
+                raise TransformerClientError("prepared range burn unavailable after mask cancellation")
 
     @property
     def retained_mask_bytes(self) -> int:
-        if self._mask_rows is not None:
-            return self._mask_rows.retained_bytes
-        return sum(value.nbytes for value in (self.input_mask, self.output_mask) if value is not None)
+        with self._lock:
+            if self._mask_rows is not None:
+                self._active_users += 1
+                try:
+                    return self._mask_rows.retained_bytes
+                finally:
+                    self._active_users -= 1
+            return sum(value.nbytes for value in (self.input_mask, self.output_mask) if value is not None)
 
     def cancel(self) -> None:
-        if self._mask_rows is not None:
-            self._mask_rows.cancel()
-        if self.verification is not None:
-            self.verification.cancel()
-            self.verification = None
+        with self._lock:
+            self._closed = True
+            if self._retired:
+                return
+            _prepared_enter(self)
+        try:
+            outcomes, attempted = [], set()
+            with self._lock:
+                if not self._cleaning and not self._active_users:
+                    self._cleaning = True
+                    try:
+                        for name in ("_mask_rows", "verification"):
+                            resource = getattr(self, name)
+                            if resource is None:
+                                continue
+                            outcome = _prepared_capture(_prepared_cancel, resource)
+                            slot = _prepared_stage(self._cleanup, name, outcome)
+                            outcomes.append(outcome)
+                            # Physical acknowledgement is permanent even if the
+                            # following consolidation fails. Siblings still run.
+                            if outcome.error is None:
+                                setattr(self, name, None)
+                                if name == "_mask_rows":
+                                    self._mask_cancelled = True
+                                else:
+                                    self.verification_binding = b""
+                            attempted.add(id(slot))
+                            outcomes.append(_prepared_consolidation(slot))
+                        if self._mask_rows is None:
+                            self.input_mask = self.output_mask = None
+                        self._resources_done = self._mask_rows is None and self.verification is None
+                        if self._resources_done:
+                            # Only owner-local references; returned aliases remain
+                            # their recipients' responsibility.
+                            self.verification_binding = b""
+                    finally:
+                        self._cleaning = False
+                _prepared_retry(self._cleanup, outcomes, attempted)
+                _prepared_pass_pending(self, self._cleanup, outcomes)
+            _prepared_cleanup_present(self, outcomes, self._cleanup)
+        finally:
+            with self._lock:
+                _prepared_exit(self, self._cleanup)
 
 
 @dataclass(slots=True)
@@ -98,8 +412,28 @@ class PreparedInventoryLease:
     _owner: "PreparedInventory" = field(repr=False)
     _offsets: dict[str, int] = field(default_factory=dict)
     _verifiers: dict[str, Any] = field(default_factory=dict, repr=False)
-    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _lock: Any = field(default_factory=threading.RLock, repr=False)
     _closed: bool = False
+    _retired: bool = field(default=False, init=False, repr=False)
+    _resources_done: bool = field(default=False, init=False, repr=False)
+    _cleaning: bool = field(default=False, init=False, repr=False)
+    _active_methods: int = field(default=0, init=False, repr=False)
+    _snapshot: Any = field(default=None, init=False, repr=False)
+    _burn_acks: set[str] = field(default_factory=set, init=False, repr=False)
+    _owned: dict = field(default_factory=dict, init=False, repr=False)
+    _accounting_committed: bool = field(default=False, init=False, repr=False)
+    _cleanup: dict = field(default_factory=dict, init=False, repr=False)
+    _history_calls: int = field(default=0, init=False, repr=False)
+
+    @property
+    def retired(self) -> bool:
+        with self._lock:
+            return self._retired
+
+    @property
+    def cleanup_outcomes(self) -> tuple:
+        with self._lock:
+            return _prepared_views(self._cleanup)
 
     @property
     def reservation_start(self) -> int:
@@ -110,45 +444,135 @@ class PreparedInventoryLease:
         return self.rows
 
     def close(self) -> None:
+        # Resource completion can precede presentation, but observable retirement
+        # cannot. Keep history rooted until the entire call has quiesced.
         with self._lock:
-            if self._closed:
+            if self._retired:
                 return
+            _prepared_enter(self)
+        try:
+            return self._close()
+        finally:
+            with self._lock:
+                _prepared_exit(self, self._cleanup)
+
+    def _close(self) -> None:
+        outcomes, attempted = [], set()
+        with self._lock:
             self._closed = True
-            consumed = min(
-                (self._offsets.get(stage_id, 0) for stage_id in self.stages),
-                default=0,
-            )
-            stage_claims = sum(self._offsets.values())
-            verifiers = tuple(self._verifiers.values())
-            self._verifiers.clear()
-            for stage_id, stage in self.stages.items():
-                used = self._offsets.get(stage_id, 0)
-                limit = stage.request.rows if self._owner.demand else self.rows
-                if used < limit:
-                    stage.burn(self.start + used, limit - used)
-        self._owner._finish(self.rows, consumed, stage_claims)
-        for verifier in verifiers:
-            verifier.cancel()
+            if self._snapshot is None:
+                self._snapshot = (
+                    min((self._offsets.get(key, 0) for key in self.stages), default=0),
+                    sum(self._offsets.values()),
+                    tuple((key, self.start + self._offsets.get(key, 0),
+                           (stage.request.rows if self._owner.demand else self.rows)
+                           - self._offsets.get(key, 0))
+                          for key, stage in self.stages.items()),
+                )
+            if not self._cleaning and not self._active_methods:
+                self._cleaning = True
+                try:
+                    for key, begin, count in self._snapshot[2]:
+                        if key in self._burn_acks:
+                            continue
+                        outcome = _prepared_capture(_prepared_burn, self.stages[key], begin, count)
+                        slot = _prepared_stage(self._cleanup, ("burn", key), outcome)
+                        outcomes.append(outcome)
+                        if outcome.error is None:
+                            self._burn_acks.add(key)
+                        attempted.add(id(slot))
+                        outcomes.append(_prepared_consolidation(slot))
+                    for key, resource in tuple(self._owned.items()):
+                        outcome = _prepared_capture(_prepared_cancel, resource)
+                        slot = _prepared_stage(self._cleanup, ("owned", key), outcome)
+                        outcomes.append(outcome)
+                        if outcome.error is None:
+                            del self._owned[key]
+                            if key[0] == "verifier" and self._verifiers.get(key[1]) is resource:
+                                del self._verifiers[key[1]]
+                        attempted.add(id(slot))
+                        outcomes.append(_prepared_consolidation(slot))
+                    if not self._accounting_committed:
+                        outcome = _prepared_capture(_prepared_finish, self._owner, self)
+                        slot = _prepared_stage(self._cleanup, "accounting", outcome)
+                        outcomes.append(outcome)
+                        # _finish commits its exact-lease acknowledgement before
+                        # audit, independently of this consolidation's result.
+                        attempted.add(id(slot))
+                        outcomes.append(_prepared_consolidation(slot))
+                    self._resources_done = (len(self._burn_acks) == len(self.stages)
+                                            and not self._owned and not self._verifiers
+                                            and self._accounting_committed and not self._active_methods)
+                finally:
+                    self._cleaning = False
+            _prepared_retry(self._cleanup, outcomes, attempted)
+            _prepared_pass_pending(self, self._cleanup, outcomes)
+        _prepared_cleanup_present(self, outcomes, self._cleanup)
 
     def take(self, stage_id: str, count: int) -> tuple[np.ndarray, np.ndarray, list[str]]:
+        with self._lock:
+            if self._closed:
+                raise TransformerClientError("prepared inventory lease is closed")
+            _prepared_enter(self)
         try:
-            return self._take(stage_id, count)
-        except BaseException:
-            self.close()
-            raise
+            outcome = _prepared_capture(self._take, stage_id, count)
+            if outcome.error is None:
+                return outcome.value
+            with self._lock:
+                _prepared_stage(self._cleanup, "pending", outcome)
+            cleanup = _prepared_capture(_prepared_close, self)
+            with self._lock:
+                _prepared_stage(self._cleanup, "pending", cleanup)
+            return _prepared_delivery(self, _prepared_resolve, outcome, (cleanup,))
+        finally:
+            with self._lock:
+                _prepared_exit(self, self._cleanup)
 
     def _take(self, stage_id: str, count: int) -> tuple[np.ndarray, np.ndarray, list[str]]:
         with self._lock:
-            stage, begin, attempts = self._claim_locked(stage_id, count)
-            if stage.verification is not None:
-                verifier = stage.verification.claim(
-                    stage.request.seed, stage.verification_binding, begin, count,
-                )
-                previous = self._verifiers.get(stage_id)
-                if previous is not None:
-                    previous.cancel()
-                self._verifiers[stage_id] = verifier
-            r, s = stage.take_masks(begin, count)
+            if self._closed:
+                raise TransformerClientError("prepared inventory lease is closed")
+            self._active_methods += 1
+            try:
+                stage, begin, attempts = self._claim_locked(stage_id, count)
+                with stage._lock:
+                    if stage._closed:
+                        raise TransformerClientError("prepared mask stream is closed")
+                    stage._active_users += 1
+                    try:
+                        if stage.verification is not None:
+                            verifier = stage.verification.claim(
+                                stage.request.seed, stage.verification_binding, begin, count,
+                            )
+                            # Root replacement before touching old owner. Distinct slot
+                            # survives a failing old cancel; admission then closes.
+                            replacement = ("replacement", stage_id, object())
+                            self._owned[replacement] = verifier
+                            if self._closed or stage._closed:
+                                raise TransformerClientError("prepared inventory lease is closed")
+                            previous = self._verifiers.get(stage_id)
+                            if previous is not None:
+                                outcome = _prepared_capture(_prepared_cancel, previous)
+                                slot = _prepared_stage(self._cleanup, ("replace", stage_id), outcome)
+                                if outcome.error is None:
+                                    del self._owned[("verifier", stage_id)]
+                                    del self._verifiers[stage_id]
+                                merged = _prepared_consolidation(slot)
+                                if outcome.error is not None or merged.error is not None:
+                                    self._closed = True
+                                    _prepared_present((outcome, merged))
+                            if self._closed or stage._closed:
+                                raise TransformerClientError("prepared inventory lease is closed")
+                            self._owned[("verifier", stage_id)] = verifier
+                            self._verifiers[stage_id] = verifier
+                            del self._owned[replacement]
+                        r, s = stage.take_masks(begin, count)
+                        if self._closed:
+                            raise TransformerClientError("prepared inventory lease is closed")
+                    finally:
+                        stage._active_users -= 1
+            finally:
+                self._active_methods -= 1
         return r, s, attempts
 
     def _claim_locked(self, stage_id: str, count: int):
@@ -161,24 +585,59 @@ class PreparedInventoryLease:
         if offset + count > (stage.request.rows if self._owner.demand else self.rows):
             raise TransformerClientError(f"prepared inventory exhausted for {stage_id}")
         begin = self.start + offset
-        self._owner._claim_stage(count)
-        self._offsets[stage_id] = offset + count
+        # Both ledgers commit before a fallible, potentially mutating audit.
+        self._owner._claim_stage(self, stage_id, offset + count, count)
+        if self._closed:
+            raise TransformerClientError("prepared inventory lease is closed")
         attempts = [derive_online_attempt_id(stage.request, row) for row in range(begin, begin + count)]
         return stage, begin, attempts
 
     def _prepare_native(self, stage_id, value, layout, chunk_rows, input_bits):
+        with self._lock:
+            if self._closed:
+                raise TransformerClientError("prepared inventory lease is closed")
+            _prepared_enter(self)
+        try:
+            outcome = _prepared_capture(self._prepare_native_owned, stage_id, value, layout, chunk_rows, input_bits)
+            if outcome.error is None:
+                return outcome.value
+            with self._lock:
+                _prepared_stage(self._cleanup, "pending", outcome)
+            cleanup = _prepared_capture(_prepared_close, self)
+            with self._lock:
+                _prepared_stage(self._cleanup, "pending", cleanup)
+            return _prepared_delivery(self, _prepared_resolve, outcome, (cleanup,))
+        finally:
+            with self._lock:
+                _prepared_exit(self, self._cleanup)
+
+    def _prepare_native_owned(self, stage_id, value, layout, chunk_rows, input_bits):
         """Same claim ledger; private masks/scales stay inside the native owner."""
-        query = None
+        key = None
+        entered = False
         try:
             rows, columns = value.shape
             chunk_rows = min(rows, chunk_rows or rows)
             batches = [secrets.token_hex(16) for _ in range(0, rows, chunk_rows)]
             with self._lock:
+                if self._closed:
+                    raise TransformerClientError("prepared inventory lease is closed")
+                self._active_methods += 1
+                entered = True
                 stage, begin, attempts = self._claim_locked(stage_id, rows)
-                if stage.verification is not None or stage._mask_rows is None:
-                    raise TransformerClientError("native stage requires lazy unverified masks")
-                query, packed = layout.prepare(stage._mask_rows, begin, rows, chunk_rows,
-                                                batches, value.astype("<f4", copy=False).tobytes())
+                with stage._lock:
+                    if stage._closed or stage.verification is not None or stage._mask_rows is None:
+                        raise TransformerClientError("native stage requires lazy unverified masks")
+                    stage._active_users += 1
+                    try:
+                        query, packed = layout.prepare(stage._mask_rows, begin, rows, chunk_rows,
+                                                        batches, value.astype("<f4", copy=False).tobytes())
+                        key = ("query", object())
+                        self._owned[key] = query
+                        if self._closed or stage._closed:
+                            raise TransformerClientError("prepared inventory lease is closed")
+                    finally:
+                        stage._active_users -= 1
             requests = []
             for index, start in enumerate(range(0, rows, chunk_rows)):
                 end = min(rows, start + chunk_rows)
@@ -186,18 +645,30 @@ class PreparedInventoryLease:
                     tuple(attempts[start:end]), packed[index], end - start, columns,
                     stage.request.wire_bits, input_bits))
                 packed[index] = b""
-            return query, requests
+            with self._lock:
+                if self._closed:
+                    raise TransformerClientError("prepared inventory lease is closed")
+                # Exact owner transfer, not cancellation or remote retirement.
+                del self._owned[key]
+                self._active_methods -= 1
+                entered = False
+                return query, requests
         except BaseException:
-            if query is not None:
-                query.cancel()
-            self.close()
+            with self._lock:
+                self._closed = True
+                if entered:
+                    self._active_methods -= 1
+                    entered = False
             raise
 
     def take_verifier(self, stage_id: str) -> Any | None:
         with self._lock:
             if self._closed:
                 raise TransformerClientError("prepared inventory lease is closed")
-            return self._verifiers.pop(stage_id, None)
+            verifier = self._verifiers.pop(stage_id, None)
+            if verifier is not None:
+                del self._owned[("verifier", stage_id)]
+            return verifier
 
 
 @dataclass(slots=True)
@@ -214,6 +685,15 @@ class PreparedInventory:
     _stage_burned: int = 0
     _discarded: int = 0
     _cancelled: bool = False
+    _retired: bool = field(default=False, init=False, repr=False)
+    _resources_done: bool = field(default=False, init=False, repr=False)
+    _publication_done: bool = field(default=False, init=False, repr=False)
+    _history_calls: int = field(default=0, init=False, repr=False)
+    _cleaning: bool = field(default=False, init=False, repr=False)
+    _leases: list = field(default_factory=list, init=False, repr=False)
+    _cleanup: dict = field(default_factory=dict, init=False, repr=False)
+    _audit_outcomes: dict = field(default_factory=dict, init=False, repr=False)
+    _audit_attempts: dict = field(default_factory=dict, init=False, repr=False)
     _audit: Callable[[str, int], None] | None = field(default=None, repr=False, compare=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     # Client-minted incarnation: a provider reissuing the same textual ID must
@@ -226,15 +706,149 @@ class PreparedInventory:
         self._record("issued", sum(s.request.rows for s in self.stages.values()) if self.demand else self.capacity * len(self.stages))
 
     def _record(self, kind: str, count: int) -> None:
-        if self._audit is not None:
-            self._audit("prepared_stage_rows_" + kind, count)
+        with self._lock:
+            _prepared_enter(self)
+        try:
+            if self._audit is not None:
+                with self._lock:
+                    self._audit_attempts[kind] = self._audit_attempts.get(kind, 0) + 1
+                # Whole notification is counted before invoking the callback.
+                # Callback may mutate then raise; never automatically replay it.
+                outcome = _prepared_capture(self._audit, "prepared_stage_rows_" + kind, count)
+                with self._lock:
+                    slot = _prepared_stage(self._audit_outcomes, kind, outcome)
+                merged = self._consolidate_history(slot)
+                _prepared_delivery(self, _prepared_present, (outcome, *merged),
+                                   records=self._audit_outcomes, key=kind)
+        finally:
+            with self._lock:
+                _prepared_exit(self, self._cleanup, self._audit_outcomes)
 
-    def _claim_stage(self, count: int) -> None:
+    @property
+    def retired(self) -> bool:
+        with self._lock:
+            return self._retired
+
+    @property
+    def cleanup_outcomes(self) -> tuple:
+        with self._lock:
+            return _prepared_views(self._cleanup, self._audit_outcomes)
+
+    def _consolidate_history(self, slot) -> tuple:
+        # Stage under inventory lock, but never invoke even local fallible
+        # settlement while holding it. A detached slot pins the exact immutable
+        # chains; commit rechecks the real owner's version before clearing them.
+        with self._lock:
+            if slot.pending is None and slot.merge_failures is None:
+                return ()
+            version, history = slot.version, slot.history
+            detached = _PreparedHistorySlot(history=history, pending=slot.pending,
+                                           merge_failures=slot.merge_failures, version=version)
+        merged = _prepared_consolidation(detached)
+        with self._lock:
+            if merged.error is not None:
+                _prepared_merge_failure(slot, merged)
+                return (merged,)
+            if slot.version != version:
+                # Keep newer incoming nodes AND this complete cumulative result.
+                slot.pending = (detached.history, slot.pending)
+                fault = _prepared_capture(_prepared_version_fault)
+                _prepared_merge_failure(slot, fault)
+                return (fault,)
+            slot.history = detached.history
+            slot.pending = detached.pending
+            slot.merge_failures = detached.merge_failures
+            slot.version += 1
+        return (merged,)
+
+    def _retry_history(self, records, outcomes, attempted=None) -> None:
+        attempted = set() if attempted is None else attempted
+        with self._lock:
+            slots = tuple(slot for slot in records.values()
+                          if id(slot) not in attempted
+                          and (slot.pending is not None or slot.merge_failures is not None))
+        for slot in slots:
+            attempted.add(id(slot))
+            outcomes.extend(self._consolidate_history(slot))
+
+    def _pending_history(self, outcomes) -> None:
+        with self._lock:
+            if not _prepared_needs_pending(self, self._cleanup, self._audit_outcomes):
+                return
+            outcomes.append(_prepared_pending(self._cleanup))
+            slot = self._cleanup["pending"]
+        outcomes.extend(self._consolidate_history(slot))
+
+    def _prune_retired_leases(self) -> list:
+        outcomes = []
+        with self._lock:
+            leases = tuple(self._leases)
+        for lease in leases:
+            # Always child -> inventory order, matching _finish. Holding this
+            # lock pins the child version through staging and parent commit.
+            with lease._lock:
+                if (not lease._retired or not lease._closed or not lease._resources_done
+                        or lease._cleaning or lease._active_methods or lease._history_calls != 0
+                        or _prepared_unpublished(lease._cleanup)):
+                    continue
+                custody = []
+                snapshot = _prepared_capture(_prepared_snapshot, lease._cleanup, custody)
+                key = ("lease", lease.start)
+                with self._lock:
+                    if lease._owner is not self or not any(item is lease for item in self._leases):
+                        continue
+                    if snapshot.error is not None:
+                        _prepared_stage(self._cleanup, key, snapshot)
+                        outcomes.append(snapshot)
+                        continue
+                    # Sole snapshot authority is explicit custody, never a latest
+                    # success value or an append-only acquisition registry.
+                    views = tuple(custody)
+                    slot = _prepared_stage(self._cleanup, key, snapshot, payload=views)
+                    version = slot.version
+                    history, pending, failures = slot.history, slot.pending, slot.merge_failures
+                    payload = slot.payload
+                publication = []
+                adopted = _prepared_capture(_prepared_collect_adoption, publication,
+                                            history, pending, failures, payload)
+                with self._lock:
+                    # Recheck authority and exact parent-slot versions. Child
+                    # cannot change under its held lock; no child witness,
+                    # snapshot, callback, or restore runs under inventory lock.
+                    if (lease._owner is not self
+                            or not any(item is lease for item in self._leases)
+                            or self._cleanup.get(key) is not slot or slot.version != version):
+                        if adopted.error is None:
+                            _prepared_stage(self._cleanup, key, publication[0])
+                        _prepared_stage(self._cleanup, key, adopted)
+                        fault = _prepared_capture(_prepared_version_fault)
+                        _prepared_stage(self._cleanup, key, fault)
+                        outcomes.append(fault)
+                        continue
+                    if adopted.error is not None:
+                        # No fallible merge as fallback. Child and explicit views
+                        # remain rooted alongside every exact failed attempt.
+                        _prepared_stage(self._cleanup, key, adopted)
+                        outcomes.append(adopted)
+                        continue
+                    # Historical failures belong in history, NOT current ack.
+                    # Commit custody before removing the inventory's child root.
+                    slot.history = publication[0]
+                    slot.latest = adopted
+                    slot.pending = slot.merge_failures = None
+                    slot.version += 1
+                    self._leases[:] = [item for item in self._leases if item is not lease]
+                    slot.payload = None
+                    slot.version += 1
+        return outcomes
+
+    def _claim_stage(self, lease, stage_id: str, offset: int, count: int) -> None:
         with self._lock:
             if self._cancelled:
                 raise TransformerClientError("prepared inventory is cancelled")
+            lease._offsets[stage_id] = offset
             self._stage_claimed += count
-            self._record("claimed", count)
+        self._record("claimed", count)
 
     @property
     def available(self) -> int:
@@ -250,35 +864,155 @@ class PreparedInventory:
         if type(rows) is not int or rows <= 0:
             raise TransformerClientError("prepared inventory reservation must be positive")
         with self._lock:
+            _prepared_enter(self)
+        try:
+            return self._reserve(rows)
+        finally:
+            with self._lock:
+                _prepared_exit(self, self._cleanup, self._audit_outcomes)
+
+    def _reserve(self, rows: int) -> PreparedInventoryLease:
+        history_outcomes = self._prune_retired_leases()
+        with self._lock:
             if self._cancelled:
                 raise TransformerClientError("prepared inventory is cancelled")
             if self._reserved + rows > self.capacity:
                 raise TransformerClientError("prepared inventory does not have enough rows")
             start = self._reserved
+            lease = PreparedInventoryLease(self.id, self.stages, start, rows, self)
+            # Inventory roots acquisition before commit or fallible notification.
+            # Monotone reservations bound this list by existing capacity. Only
+            # _prune_retired_leases may release a root after history adoption.
+            self._leases.append(lease)
             self._reserved = self.capacity if self.demand else self._reserved + rows
             self._active += rows
-            self._record("reserved", sum(s.request.rows for s in self.stages.values()) if self.demand else rows * len(self.stages))
-        return PreparedInventoryLease(self.id, self.stages, start, rows, self)
-
-    def _finish(self, rows: int, consumed: int, stage_claims: int) -> None:
+            self._resources_done = self._publication_done = False
+        notified = _prepared_capture(self._publish_reservation, lease, history_outcomes)
+        if notified.error is None:
+            return notified.value
         with self._lock:
+            _prepared_stage(self._cleanup, "acquisition", notified)
+        cleanup = _prepared_capture(_prepared_close, lease)
+        with self._lock:
+            slot = _prepared_stage(self._cleanup, "acquisition", cleanup)
+        merged = self._consolidate_history(slot)
+        return _prepared_delivery(self, _prepared_resolve, notified, (cleanup, *merged), key="acquisition")
+
+    def _publish_reservation(self, lease, history_outcomes):
+        self._record("reserved", sum(s.request.rows for s in self.stages.values())
+                     if self.demand else lease.rows * len(self.stages))
+        _prepared_present(history_outcomes)
+        with self._lock:
+            if self._cancelled:
+                raise TransformerClientError("prepared inventory is cancelled")
+            return lease
+
+    def _finish(self, lease: PreparedInventoryLease) -> None:
+        with self._lock:
+            if lease._owner is not self or not any(item is lease for item in self._leases):
+                raise TransformerClientError("prepared inventory lease owner differs")
+            if lease._accounting_committed:
+                return
+            consumed, stage_claims, _ = lease._snapshot
+            rows = lease.rows
             self._active -= rows
             self._consumed += consumed
             self._burned += rows - consumed
             burned = (sum(s.request.rows for s in self.stages.values()) if self.demand else rows * len(self.stages)) - stage_claims
             self._stage_burned += burned
-            self._record("burned", burned)
+            lease._accounting_committed = True
+        self._record("burned", burned)
 
     def cancel(self) -> None:
         with self._lock:
-            if self._cancelled:
+            if self._retired:
                 return
+            # Close admission before any pruning, callback, or acquisition work.
+            first = not self._cancelled
             self._cancelled = True
-            self._discarded = self.capacity - self._reserved
+            if first:
+                self._discarded = self.capacity - self._reserved
+            _prepared_enter(self)
+        try:
+            return self._cancel(first)
+        finally:
+            with self._lock:
+                _prepared_exit(self, self._cleanup, self._audit_outcomes)
+
+    def _cancel(self, first) -> None:
+        outcomes, attempted = [], set()
+        with self._lock:
             discarded = (sum(s.request.rows for s in self.stages.values()) if self._discarded else 0) if self.demand else self._discarded * len(self.stages)
-            self._record("discarded", discarded)
-        for stage in self.stages.values():
-            stage.cancel()
+            if self._cleaning:
+                leases = None
+            else:
+                self._cleaning = True
+                leases = tuple(self._leases)
+        if leases is None:
+            self._retry_history(self._cleanup, outcomes)
+            self._retry_history(self._audit_outcomes, outcomes)
+            self._pending_history(outcomes)
+            return _prepared_cleanup_present(self, outcomes, self._cleanup, self._audit_outcomes)
+        try:
+            if first:
+                outcome = _prepared_capture(self._record, "discarded", discarded)
+                with self._lock:
+                    slot = _prepared_stage(self._cleanup, "discarded", outcome)
+                    attempted.add(id(slot))
+                outcomes.append(outcome)
+                outcomes.extend(self._consolidate_history(slot))
+            # Never acquire lease/stage locks or invoke callbacks under inventory
+            # lock. Lease methods use the opposite (lease -> inventory) order.
+            for lease in leases:
+                if lease.retired:
+                    continue
+                outcome = _prepared_capture(_prepared_close, lease)
+                with self._lock:
+                    slot = _prepared_stage(self._cleanup, ("lease", lease.start), outcome)
+                    attempted.add(id(slot))
+                outcomes.append(outcome)
+                outcomes.extend(self._consolidate_history(slot))
+            for key, stage in self.stages.items():
+                if stage.retired:
+                    continue
+                eligible = True
+                for lease in leases:
+                    with lease._lock:
+                        if key not in lease._burn_acks or lease._active_methods:
+                            eligible = False
+                if not eligible:
+                    # Keep stage binding available for the next frozen-burn retry.
+                    # Other stages remain independently eligible for cancellation.
+                    continue
+                outcome = _prepared_capture(_prepared_cancel, stage)
+                with self._lock:
+                    slot = _prepared_stage(self._cleanup, ("stage", key), outcome)
+                    attempted.add(id(slot))
+                outcomes.append(outcome)
+                outcomes.extend(self._consolidate_history(slot))
+            # Witnesses concern only these owners' obligations, not resources
+            # already transferred to callers, transports, or native aliases.
+            resources_done = True
+            for lease in leases:
+                with lease._lock:
+                    resources_done = resources_done and lease._resources_done
+            stages_published = True
+            for stage in self.stages.values():
+                with stage._lock:
+                    resources_done = resources_done and stage._resources_done
+                    stages_published = stages_published and stage._retired
+            with self._lock:
+                self._resources_done = resources_done
+        finally:
+            with self._lock:
+                self._cleaning = False
+        outcomes.extend(self._prune_retired_leases())
+        with self._lock:
+            self._publication_done = stages_published and not self._leases
+        self._retry_history(self._cleanup, outcomes, attempted)
+        self._retry_history(self._audit_outcomes, outcomes)
+        self._pending_history(outcomes)
+        _prepared_cleanup_present(self, outcomes, self._cleanup, self._audit_outcomes)
 
     def status(self) -> dict[str, int | str]:
         with self._lock:

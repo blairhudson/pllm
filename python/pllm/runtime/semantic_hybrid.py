@@ -239,22 +239,44 @@ class _GatedDeltaWorkspace:
         self.k = np.empty_like(self.q)
         self.delta = np.empty((h.value_heads, h.value_head_dim), np.float32)
         self.outer = np.empty((h.value_heads, h.key_head_dim, h.value_head_dim), np.float32)
+        self._clear_pending = None
+        self._clear_acks = set()
 
     @property
     def nbytes(self):
         return sum(x.nbytes for x in (self.q, self.k, self.delta, self.outer))
 
     def clear(self):
-        for array in (self.q, self.k, self.delta, self.outer):
-            array.fill(0)
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
+        if self._clear_pending is None:
+            if self._clear_acks == {"q", "k", "delta", "outer"}:
+                return
+            self._clear_pending = {name: getattr(self, name) for name in ("q", "k", "delta", "outer")}
+        outcomes = []
+        for name, array in self._clear_pending.items():
+            if name not in self._clear_acks:
+                current = _capture_worker(lambda: array.fill(0))
+                outcomes.append(current)
+                if current.error is None:
+                    self._clear_acks.add(name)
+        if self._clear_acks == {"q", "k", "delta", "outer"}:
+            self._clear_pending = None
+        _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=outcomes))
+        if self._clear_pending is not None:
+            raise HybridStateError("gated-delta workspace cleanup is pending")
 
     def evaluate(self, query, key, value, decay, beta, state, *, mode):
+        if self._clear_pending is not None:
+            raise HybridStateError("gated-delta workspace cleanup is pending")
         h = self.geometry
         q, k, v, g, b, prior = h._inputs(query, key, value, decay, beta, state, mode=mode)
         if (not prior.flags.c_contiguous or not prior.flags.writeable
                 or any(np.shares_memory(prior, x) for x in (q, k, v, g, b))):
             raise HybridStateError("owned recurrence requires exclusive contiguous writable state")
         output = np.empty_like(v, order="C")
+        # All scratch writes are below, inside this serial evaluate epoch.
+        self._clear_acks.clear()
         try:
             with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
                 # Keep the reference's complete tensor layout for reductions.
@@ -275,11 +297,13 @@ class _GatedDeltaWorkspace:
                     np.einsum("hkv,hk->hv", prior[0], self.q, out=output[0, token])
                     if not np.all(np.isfinite(prior)) or not np.all(np.isfinite(output[0, token])):
                         raise HybridStateError("gated-delta execution exceeded its finite float32 domain")
-        except BaseException:
-            prior.fill(0)
-            output.fill(0)
-            self.clear()
-            raise
+        except BaseException as error:
+            from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
+            primary = _WorkerOutcome(error=error)
+            outcomes = (_capture_worker(lambda: prior.fill(0)), _capture_worker(lambda: output.fill(0)),
+                        _capture_worker(lambda: self.clear()))
+            _resolve_owned(_settle_owned(primary, secondary=outcomes))
         return output, prior
 
 
@@ -300,6 +324,8 @@ class OwnedGatedDeltaRecurrence:
         self.position = 0
         self._state = self.geometry.initial_state()
         self._workspace = _GatedDeltaWorkspace(self.geometry)
+        self._close_pending = None
+        self._close_history = []
 
     @property
     def state_bytes(self) -> int:
@@ -310,12 +336,12 @@ class OwnedGatedDeltaRecurrence:
         return 0 if self._workspace is None else self._workspace.nbytes
 
     def snapshot(self) -> np.ndarray:
-        if self._state is None:
+        if self._state is None or self._close_pending is not None:
             raise HybridStateError("owned recurrence is closed")
         return self._state.copy()
 
     def evaluate(self, query, key, value, decay, beta, *, mode="decode") -> np.ndarray:
-        if self._state is None:
+        if self._state is None or self._close_pending is not None:
             raise HybridStateError("owned recurrence is closed")
         arrays = self.geometry._inputs(query, key, value, decay, beta, self._state, mode=mode)
         tokens = arrays[0].shape[1]
@@ -323,17 +349,75 @@ class OwnedGatedDeltaRecurrence:
             raise HybridStateError("owned recurrence exceeds its token bound")
         try:
             output, _ = self._workspace.evaluate(*arrays, mode=mode)
-        except BaseException:
-            self.close()
-            raise
+        except BaseException as error:
+            from .planned_client import _resolve_owned, _settle_owned
+
+            def source_failure():
+                raise error
+
+            source = self._capture_owned_action(source_failure, error=error)
+            cleanup = self._capture_owned_action(lambda: self.close())
+            _resolve_owned(_settle_owned(source[0], secondary=(*source[1:], *cleanup)))
         self.position += tokens
         return output
 
     def close(self) -> None:
-        if self._state is not None:
-            self._state.fill(0)
-            self._workspace.clear()
+        if self._state is None:
+            return
+        if self._close_pending is None:
+            self._close_pending = {
+                "state": self._state, "workspace": self._workspace, "acks": set(),
+            }
+        pending = self._close_pending
+        from .planned_client import _WorkerOutcome, _resolve_owned, _settle_owned
+
+        outcomes = []
+        for name in ("state", "workspace"):
+            if name in pending["acks"]:
+                continue
+
+            def clear_target():
+                if name == "state":
+                    pending[name].fill(0)
+                else:
+                    pending[name].clear()
+                pending["acks"].add(name)
+
+            outcomes.extend(self._capture_owned_action(clear_target))
+        if pending["acks"] == {"state", "workspace"}:
             self._state = self._workspace = None
+            self._close_pending = None
+        _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=outcomes))
+
+    def _capture_owned_action(self, action, *, error=None):
+        """Root raw failure before ledger capture; retain every captured generation."""
+        from .planned_client import _WorkerOutcome, _capture_worker
+
+        raw = _WorkerOutcome.__new__(_WorkerOutcome)
+        raw.value, raw.error, raw._ledger = None, error, None
+        record = [raw, None, None, action]
+        self._close_history.append(record)
+
+        def invoke():
+            try:
+                return action()
+            except BaseException as error:
+                raw.error = error
+                raise
+
+        try:
+            captured = _capture_worker(invoke)
+        except BaseException as error:
+            # Recovery itself may fail. Keep original plus recovery failure,
+            # without another fallible ledger capture or skipping sibling work.
+            failed = _WorkerOutcome.__new__(_WorkerOutcome)
+            failed.value, failed.error, failed._ledger = None, error, None
+            record[2] = failed
+            record[3] = None
+            return raw, failed
+        record[1] = captured
+        record[3] = None
+        return (captured,)
 
     def __copy__(self):
         raise TypeError("owned recurrence cannot be copied")
@@ -345,12 +429,24 @@ class OwnedGatedDeltaRecurrence:
         raise TypeError("owned recurrence cannot be serialized")
 
     def __enter__(self):
-        if self._state is None:
+        if self._state is None or self._close_pending is not None:
             raise HybridStateError("owned recurrence is closed")
         return self
 
-    def __exit__(self, *_):
-        self.close()
+    def __exit__(self, exc_type, error, traceback):
+        if error is None:
+            self.close()
+            return
+        from .planned_client import _resolve_owned, _settle_owned
+
+        def source_failure():
+            raise error
+
+        source = self._capture_owned_action(source_failure, error=error)
+        cleanup = self._capture_owned_action(lambda: self.close())
+        if len(source) == 1 and len(cleanup) == 1 and cleanup[0].error is None:
+            return
+        _resolve_owned(_settle_owned(source[0], secondary=(*source[1:], *cleanup)))
 
 
 def execute_declared_causal_convolution(

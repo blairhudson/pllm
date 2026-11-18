@@ -6,6 +6,7 @@ import threading
 import time
 import hashlib
 import secrets
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from pllm.deployment.network import (
 )
 from pllm.plan import PlanningResult
 from pllm.deployment.admission import ExecutionContract, RoleAdmission
+from pllm.runtime.client import _DeliveryOwner
 
 _LEASE_KEY = object()
 
@@ -284,11 +286,15 @@ class _TokenizerView:
             if _prompt_snapshot(self.tokenizer_descriptor.get(name)) != _prompt_snapshot(
                     snapshot.tokenizer_descriptor.get(name)):
                 raise NetworkError("request tokenizer differs from selected source metadata")
-    def _prepare_pending_prompt(self, body, *, messages, tools, _preparation_owner):
+    def _prepare_pending_prompt(self, body, *, messages, tools, _preparation_owner,
+                                admitted_input=None):
         from pllm.runtime.responses import _prepare_prompt
+        from pllm.runtime.prompt_input import check_vocabulary
 
         snapshot = self._prompt_snapshot
         snapshot.check_unchanged()
+        if admitted_input is not None:
+            check_vocabulary(admitted_input, snapshot.tokenizer_descriptor.get("vocab_size"))
         # Admission already retains this SAME owner. Let this helper and every
         # constructor/render/encode frame unwind before admission retires them.
         owner = _preparation_owner
@@ -298,7 +304,8 @@ class _TokenizerView:
         owner._adopt_tokenizer(tokenizer)
         return _prepare_prompt(body, descriptor=request_view.tokenizer_descriptor,
             tokenizer=tokenizer, source=snapshot.association(), messages=messages,
-            tools=tools, _pending_source=snapshot, _preparation_owner=owner)
+            tools=tools, _pending_source=snapshot, _preparation_owner=owner,
+            admitted_input=admitted_input)
     def render_prompt(self, *args, **kwargs):
         from pllm.runtime.transformer_client import ClientBundle
 
@@ -370,10 +377,85 @@ class _PendingPlanningInputs:
         return replayed
 
 
-class _LeaseResponses:
+class _LeaseResponses(_DeliveryOwner):
     def __init__(self, lease: ExecutionLease, resource: Any):
         self._lease = lease
         self._resource = resource
+        self._initialize_deliveries()
+        with lease._lock:
+            lease._delivery_responses.add(self)
+
+    def _reserve_delivery(self, body, *, cancelled=None, handoff=None):
+        from pllm.runtime.client import _DeliveryTransaction
+        tx = _DeliveryTransaction(self, body)
+        self._register_delivery(tx, handoff)
+        try:
+            tx.initialize()
+            tx.reservation = self._lease._reserve_request(_delivery=tx)
+            from pllm.runtime.prompt_input import admit_body
+            tx.body, _ = tx.context.run(admit_body, body, self._lease._result.experiment.budget,
+                requests=self._lease._requests + 1, experiment=self._lease._result.experiment)
+        except BaseException as error:
+            from pllm.runtime.planned_client import _WorkerOutcome, _resolve_owned
+            tx.acquisition = _WorkerOutcome(error=error)
+            tx.history.append(tx.acquisition)
+            reservation = getattr(tx, "reservation", None)
+            if reservation is not None:
+                reservation._failure = error
+            return _resolve_owned(tx.acquisition)
+        return tx
+
+    def _continue_delivery(self, tx):
+        from pllm.runtime.client import _continue_delivery_transaction
+        def create():
+            value = self.create(**tx.body)
+            if tx.provider is None:
+                tx.provider = self._delivery_owner
+            return value
+        def accept(response_id):
+            tx.provider._accept_decode_response(response_id)
+        return _continue_delivery_transaction(self, tx, create, accept=accept)
+
+    def _cancel_delivery(self, tx):
+        from pllm.runtime.client import _signal_delivery
+        _signal_delivery(self, tx)
+
+    def _delivery_retired(self, tx):
+        from pllm.runtime.client import _authenticate_delivery
+        return _authenticate_delivery(self, tx).retired
+
+    def _retire_delivery(self, tx):
+        from pllm.runtime.client import (_retire_delivery_transaction, _retire_delivery_inputs,
+                                         ResponseStream, Response)
+        def cleanup():
+            value = tx.value
+            if isinstance(value, ResponseStream) and not tx.value_closed:
+                value.close()
+                if not value._closed:
+                    raise NetworkError("delivery stream retirement is pending")
+                tx.value_closed = True
+            elif not isinstance(value, ResponseStream):
+                _retire_delivery_inputs(tx)
+            response_id = value.id if isinstance(value, Response) else tx.response_id
+            if response_id is not None and (not tx.accepted or tx.cancellation.event.is_set()) and not tx.aborted:
+                provider = tx.provider if tx.provider is not None else self._delivery_owner
+                provider._abort_decode_response(response_id)
+                tx.aborted = True
+            # This is the original lease seat, including constructor faults.
+            # Lease retirement verifies producer completion before dependencies.
+            reservation = getattr(tx, "reservation", None)
+            if reservation is None:
+                return  # Initializer acquired no lease seat.
+            self._lease._finish_request_owner(reservation)
+            with self._lease._lock:
+                pending = (self._lease._request_owner is tx.reservation
+                           or self._lease._state == "closing")
+            if pending:
+                self._lease.close()
+                with self._lease._lock:
+                    if not self._lease._cleanup_complete:
+                        raise NetworkError("delivery lease retirement is pending")
+        _retire_delivery_transaction(self, tx, cleanup)
 
     @property
     def _delivery_owner(self):
@@ -396,7 +478,83 @@ class _LeaseResponses:
         # published. This is cleanup, not a replacement acceptance authority.
         self._lease.close()
 
+    def _retain_admitted_delivery(self, value, prepared):
+        """Keep the original request seat through actual stream retirement."""
+        from contextvars import copy_context
+        from pllm.runtime.client import ResponseStream, _OwnedAsyncResponseStream
+        if isinstance(value, ResponseStream):
+            context = copy_context()
+            gate = threading.RLock()
+            retired = False
+            def retire():
+                nonlocal retired
+                with gate:
+                    if retired:
+                        return
+                    context.run(value.close)
+                    self._lease._finish_request_owner(prepared)
+                    retired = True
+            class Iterator:
+                def __iter__(self):
+                    return self
+                def __next__(self):
+                    try:
+                        with gate:
+                            return context.run(next, value.iterator)
+                    except BaseException as primary:
+                        try:
+                            retire()
+                        except BaseException as cleanup:
+                            primary.add_note(f"stream cleanup retained owner: {type(cleanup).__name__}")
+                        raise
+                def close(self):
+                    retire()
+                def cancel(self):
+                    value._cancel()
+            def terminal(response_id):
+                try:
+                    if value._terminal is not None:
+                        with gate:
+                            context.run(value._terminal, response_id)
+                finally:
+                    retire()
+            return ResponseStream(Iterator(), close=retire, terminal=terminal), True
+        if isinstance(value, _OwnedAsyncResponseStream):
+            async def retire():
+                await value.aclose()
+                self._lease._finish_request_owner(prepared)
+            async def retire_observed(*, _caller_delivery=None):
+                from pllm.runtime.planned_client import (_WorkerOutcome, _capture_async,
+                    _capture_worker, _settle_owned)
+                retired = await _capture_async(value.aclose(_caller_delivery=_caller_delivery))
+                finished = _WorkerOutcome()
+                if retired.error is None:
+                    finished = _capture_worker(self._lease._finish_request_owner, prepared)
+                return _settle_owned(retired, secondary=(finished,))
+            async def iterate():
+                try:
+                    async for event in value:
+                        yield event
+                except BaseException as primary:
+                    try:
+                        await retire()
+                    except BaseException as cleanup:
+                        primary.add_note(f"async stream cleanup retained owner: {type(cleanup).__name__}")
+                    raise
+                else:
+                    await retire()
+            return _OwnedAsyncResponseStream(iterate(), retire, value.cancel, retry_close=True,
+                                            close_owned_observed=retire_observed), True
+        return value, False
+
     def create(self, **kwargs):
+        from pllm.runtime.prompt_input import is_token_input
+        from pllm.runtime.telemetry import private_input_telemetry
+        with private_input_telemetry(is_token_input(kwargs.get("input"))):
+            from pllm.runtime.client import _adopt_delivery
+            return _adopt_delivery(self, self._create_with_policy(kwargs))
+
+    def _create_with_policy(self, kwargs):
         if self._resource is None:
             return self._create_pending(kwargs)
         # This check precedes manifest requests, preparation, session opening and streaming.
@@ -405,21 +563,36 @@ class _LeaseResponses:
 
         if inspect.iscoroutinefunction(self._resource.create):
             async def complete():
+                from pllm.runtime.telemetry import private_input_telemetry
+                from pllm.runtime.prompt_input import is_token_input
+                with private_input_telemetry(is_token_input(kwargs.get("input"))):
+                    return await admitted_complete()
+            async def admitted_complete():
                 prepared = self._lease._admit_request(kwargs)
                 token = _prepared_prompt_request.set(prepared)
+                transferred = False
                 try:
-                    return await self._resource.create(**kwargs)
+                    value = await self._resource.create(**kwargs)
+                    value, transferred = self._retain_admitted_delivery(value, prepared)
+                    return value
                 finally:
                     _prepared_prompt_request.reset(token)
-                    self._lease._finish_request_owner(prepared)
+                    if not transferred:
+                        self._lease._finish_request_owner(prepared)
             return complete()
         prepared = self._lease._admit_request(kwargs)
         token = _prepared_prompt_request.set(prepared)
+        transferred = False
         try:
-            return self._resource.create(**kwargs)
+            value = self._resource.create(**kwargs)
+            from pllm.runtime.client import _adopt_delivery
+            _adopt_delivery(self, value)
+            value, transferred = self._retain_admitted_delivery(value, prepared)
+            return _adopt_delivery(self, value, replace=True)
         finally:
             _prepared_prompt_request.reset(token)
-            self._lease._finish_request_owner(prepared)
+            if not transferred:
+                self._lease._finish_request_owner(prepared)
 
     def _create_pending(self, kwargs):
         from pllm.runtime.client import ResponseStream
@@ -431,9 +604,14 @@ class _LeaseResponses:
         with self._lease._lock:
             failure_serial = self._lease._failure_serial
         try:
-            self._lease._reserve_request()
+            from pllm.runtime.client import _delivery_context, _DeliveryTransaction
+            tx = _delivery_context.get()
+            if type(tx) is _DeliveryTransaction and tx.owner is self:
+                prepared = tx.reservation
+            else:
+                prepared = self._lease._reserve_request()
             reserved = True
-            prepared = self._lease._admit_request(kwargs)
+            prepared = self._lease._admit_request(kwargs, reservation=prepared)
             self._lease._revalidate_counted_request()
             self._lease._activate_pending(prepared, kwargs)
             token = _prepared_prompt_request.set(prepared)
@@ -444,6 +622,8 @@ class _LeaseResponses:
                     raise NetworkError("execution lease is closed")
                 resource = self._lease._client.responses
             value = resource.create(**kwargs)
+            from pllm.runtime.client import _adopt_delivery
+            _adopt_delivery(self, value)
             if isinstance(value, ResponseStream):
                 retirement = threading.Lock()
                 retired = False
@@ -490,7 +670,6 @@ class _LeaseResponses:
                         with retirement:
                             retirement_thread = None
                             event.set()
-                transferred = True
                 def terminal(response_id):
                     try:
                         if value._terminal is not None:
@@ -498,7 +677,10 @@ class _LeaseResponses:
                     finally:
                         retire()
                 # Same iterator/cancellation and terminal owner; no new producer.
-                return ResponseStream(value.iterator, close=retire, terminal=terminal)
+                wrapped = ResponseStream(value.iterator, close=retire, terminal=terminal)
+                _adopt_delivery(self, wrapped, replace=True)
+                transferred = True
+                return wrapped
             return value
         except BaseException as error:
             with self._lease._lock:
@@ -580,6 +762,8 @@ class ExecutionLease:
         "_expected_protected_type", "_operation", "_operation_thread", "_operation_event",
         "_drain_attempt",
         "_close_ticket", "_failure_serial", "_operation_serial",
+        "_request_reservations",
+        "_delivery_responses",
     )
 
     def __init__(self, result, network, clock, topology, tokenizer, binding, *, _key=None,
@@ -608,6 +792,9 @@ class ExecutionLease:
         self._activation_thread = self._activation_cancel = self._facade = None
         self._request_busy = False
         self._request_owner = None
+        from weakref import WeakSet
+        self._request_reservations = WeakSet()
+        self._delivery_responses = set()
         self._pending_inputs = _pending_inputs
         self._expected_protected_type = _expected_protected_type
         self._operation = "idle"
@@ -621,10 +808,29 @@ class ExecutionLease:
 
     def _uses_gkm_custody(self):
         from pllm.runtime.delegated_client import DelegatedClient
-        return self._expected_protected_type is DelegatedClient
+        return (isinstance(self._expected_protected_type, type)
+                and issubclass(self._expected_protected_type, DelegatedClient))
 
     def _begin_gkm_operation(self, operation):
         return self._begin_operation(operation)
+
+    def _new_operation_generation(self, operation):
+        from pllm.runtime.client import _DeliveryCompletion
+        from pllm.runtime.planned_client import _WorkerOutcome, _capture_worker, _settle_owned, _resolve_owned
+        generation = threading.Event()
+        generation._error = None
+        generation._failed = False
+        generation._operation = operation
+        generation._completion = _DeliveryCompletion()
+        generation._publish = generation._completion.publish
+        generation._notify = generation.set
+        generation._history = []
+        generation._carrier = _WorkerOutcome
+        generation._capture = _capture_worker
+        generation._settle = _settle_owned
+        generation._resolve = _resolve_owned
+        generation._fallback = _WorkerOutcome()
+        return generation
 
     def _begin_operation(self, operation):
         """Only status under _lock; callbacks and generation waits stay outside.
@@ -637,10 +843,7 @@ class ExecutionLease:
         while True:
             with self._lock:
                 if self._operation == "idle":
-                    generation = threading.Event()
-                    generation._error = None
-                    generation._failed = False
-                    generation._operation = operation
+                    generation = self._new_operation_generation(operation)
                     self._operation_serial += 1
                     self._operation = operation
                     self._operation_thread = current
@@ -657,36 +860,90 @@ class ExecutionLease:
                 if producer == current:
                     attempt.cancel()
                     return False
-            generation.wait()
+            while not generation._completion.done():
+                generation.wait(0.01)
             # Observe the captured generation, never a later mutable last error
             # or a recovered owner's new state. Waiting retirement is not retry.
-            if generation._failed:
-                raise generation._error
+            from pllm.runtime.planned_client import _resolve_owned, _settle_owned
+            _resolve_owned(_settle_owned(generation._completion.result(), secondary=tuple(generation._history)))
             if generation._operation == "retiring":
                 return False
             generation = client = original = attempt = None
             # Final decrefs from an observed preparation/finishing generation
             # must finish before the next short state-lock acquisition.
 
-    def _end_gkm_operation(self):
-        self._end_operation()
+    def _end_gkm_operation(self, *, outcome=None):
+        return self._end_operation(outcome=outcome)
 
-    def _end_operation(self, *, failed=False, error=None):
-        import sys
-        selected = sys.exception() if error is None else error
+    def _end_operation(self, *, outcome=None):
         ticket = None
+        generation = self._operation_event
+        if outcome is None:
+            outcome = generation._fallback
+        elif type(outcome) is not generation._carrier:
+            raise TypeError("execution operation requires private full carrier")
         with self._lock:
-            self._operation_event._error = selected if failed else None
-            self._operation_event._failed = failed
-            if failed:
-                self._failure_serial += 1
-            if self._operation == "retiring" and not failed:
-                ticket = self._close_ticket
-                self._close_ticket = None  # This retirement consumed the request.
-            self._operation = "idle"
-            self._operation_thread = None
-            self._operation_event.set()
+            failure_serial = self._failure_serial
+            try:
+                failure_serial = self._failure_serial + (outcome.error is not None)
+                if self._operation == "retiring" and outcome.error is None:
+                    ticket = self._close_ticket
+            except BaseException as bookkeeping:
+                failure = generation._carrier(error=bookkeeping)
+                settled = generation._capture(generation._settle, outcome, secondary=(failure,))
+                if settled.error is not None:
+                    prior = outcome
+                    outcome = settled
+                    generation._history.extend((prior, failure, settled))
+                else:
+                    outcome = settled.value
+                failure_serial = self._failure_serial + 1
+                ticket = None
+            finally:
+                self._failure_serial = failure_serial
+                if self._operation == "retiring" and outcome.error is None:
+                    self._close_ticket = None
+                generation._error = outcome.error
+                generation._failed = outcome.error is not None
+                generation._publish(outcome)
+                self._operation = "idle"
+                self._operation_thread = None
+        # Full carrier and cleared claimant precede notification. A notification
+        # fault is generation-local history, never permission to reopen cleanup.
+        notified = generation._capture(generation._notify)
+        if notified.error is not None:
+            generation._history.append(notified)
         ticket = None  # Displaced custody's final decrefs run outside the gate.
+        return generation._settle(outcome, secondary=(notified,))
+
+    def _run_operation(self, function, *, primary=None, service=False, returns_outcome=False):
+        """Capture the complete claimed body; publish before caller presentation."""
+        generation = self._operation_event
+        outcome = generation._fallback
+        published = serviced = generation._fallback
+        try:
+            if type(returns_outcome) is not bool:
+                raise TypeError("execution operation body mode requires bool")
+            outcome = generation._capture(function)
+            if returns_outcome and outcome.error is None:
+                if type(outcome.value) is not generation._carrier:
+                    raise TypeError("execution operation body requires private full carrier")
+                outcome = outcome.value
+            if outcome.error is not None:
+                outcome = generation._settle(outcome, primary=primary)
+        except BaseException as error:
+            outcome = generation._settle(outcome, primary=primary,
+                                          secondary=(generation._carrier(error=error),))
+        finally:
+            publication = generation._capture(self._end_operation, outcome=outcome)
+            published = publication if publication.error is not None else publication.value
+            if service and outcome.error is None and published.error is None:
+                serviced = generation._capture(self._service_close_request,
+                    primary if primary is not None else outcome.error)
+        combined = generation._settle(outcome, secondary=(published, serviced))
+        if combined.error is not None:
+            combined = generation._settle(combined, primary=primary)
+        return generation._resolve(combined)
 
     def _defer_from_delegated(self, core, attempt, generation):
         with self._lock:
@@ -711,9 +968,25 @@ class ExecutionLease:
 
     def _resume_deferred_close(self, ticket, core, generation):
         # Never wait behind a newer closer; never retry a failed cleanup here.
+        primary = sys.exception()
+        current = threading.get_ident()
+        run = self._run_operation
+        def body():
+            # Admission seal plus ABA check; no lease lock or callbacks here.
+            with core._lock:
+                if getattr(core, "_attempt_generation", 0) != generation:
+                    return
+                core._closing = True
+            if self._uses_gkm_custody():
+                self._retire_gkm_payloads()
+            elif self._deferred:
+                self._retire_legacy_payloads()
+            else:
+                self._retire_eager_payloads()
         with self._lock:
             client = self._client
         actual_core = None if client is None else getattr(client, "_core", None)
+        retirement = self._new_operation_generation("retiring")
         with self._lock:
             if (self._close_ticket is not ticket or ticket[1] != self._failure_serial
                     or self._operation != "idle" or self._activation_thread is not None
@@ -726,34 +999,24 @@ class ExecutionLease:
                 return
             self._operation_serial += 1
             self._operation = "retiring"
-            self._operation_thread = threading.get_ident()
+            self._operation_thread = current
             previous = self._operation_event
-            self._operation_event = threading.Event()
-            self._operation_event._error = None
-            self._operation_event._failed = False
-            self._operation_event._operation = "retiring"
-        failed = False
-        try:
-            # Admission seal plus ABA check; no lease lock or callbacks here.
-            with core._lock:
-                if getattr(core, "_attempt_generation", 0) != generation:
-                    return
-                core._closing = True
+            self._operation_event = retirement
+        return run(body, primary=primary)
+
+    def _service_close_request(self, primary=None):
+        from pllm.runtime.delegated_client import _defer_delegated_close
+
+        primary = sys.exception() if primary is None else primary
+        current = threading.get_ident()
+        run = self._run_operation
+        def body():
             if self._uses_gkm_custody():
                 self._retire_gkm_payloads()
             elif self._deferred:
                 self._retire_legacy_payloads()
             else:
                 self._retire_eager_payloads()
-        except BaseException:
-            failed = True
-            raise
-        finally:
-            self._end_operation(failed=failed)
-
-    def _service_close_request(self, primary=None):
-        from pllm.runtime.delegated_client import _defer_delegated_close
-
         with self._lock:
             ticket = self._close_ticket
             if (ticket is None or not self._closed or ticket[1] != self._failure_serial
@@ -763,6 +1026,7 @@ class ExecutionLease:
         core = None if client is None else getattr(client, "_core", None)
         if core is not None and _defer_delegated_close(core, self):
             return
+        retirement = self._new_operation_generation("retiring")
         with self._lock:
             if (self._close_ticket is not ticket or ticket[1] != self._failure_serial
                     or ticket[4] != self._operation_serial or self._operation != "idle"
@@ -772,29 +1036,10 @@ class ExecutionLease:
             # failed competing retirement after a check-then-close race.
             self._operation_serial += 1
             self._operation = "retiring"
-            self._operation_thread = threading.get_ident()
+            self._operation_thread = current
             previous = self._operation_event
-            self._operation_event = threading.Event()
-            self._operation_event._error = None
-            self._operation_event._failed = False
-            self._operation_event._operation = "retiring"
-        failed = False
-        selected = None
-        try:
-            if self._uses_gkm_custody():
-                self._retire_gkm_payloads()
-            elif self._deferred:
-                self._retire_legacy_payloads()
-            else:
-                self._retire_eager_payloads()
-        except BaseException as cleanup:
-            failed = True
-            selected = primary if primary is not None else cleanup
-            if primary is None or primary is cleanup:
-                raise
-            primary.add_note(f"deferred lease cleanup retained owners: {type(cleanup).__name__}")
-        finally:
-            self._end_operation(failed=failed, error=selected)
+            self._operation_event = retirement
+        return run(body, primary=primary)
 
     def __repr__(self):
         return f"<ExecutionLease {self._network.backend} closed={self._closed}>"
@@ -857,10 +1102,21 @@ class ExecutionLease:
             core = self._client._core
         return getattr(core, name)
 
-    def _reserve_request(self):
-        if not self._begin_operation("preparing"):
-            raise NetworkError("execution request preparation is busy")
-        try:
+    def _reserve_request(self, *, _delivery=None):
+        from pllm.runtime.responses import _PreparedPromptUse
+        if _delivery is not None:
+            from pllm.runtime.client import _DeliveryTransaction, _authenticate_delivery
+            if (type(_delivery) is not _DeliveryTransaction
+                    or type(_delivery.owner) is not _LeaseResponses
+                    or _delivery.owner._lease is not self):
+                raise NetworkError("foreign execution delivery transaction")
+            _authenticate_delivery(_delivery.owner, _delivery)
+            if _delivery.reservation is not None:
+                raise NetworkError("execution delivery already owns a request")
+        prepared = _PreparedPromptUse._empty()
+        primary = sys.exception()
+        run = self._run_operation
+        def body():
             self._check()
             with self._lock:
                 if self._closed:
@@ -870,67 +1126,66 @@ class ExecutionLease:
                 if self._network.backend == "http" and self._requests:
                     raise NetworkError("HTTP execution has one admitted attempt")
                 self._request_busy = True
-        finally:
-            import sys
-            primary = sys.exception()
-            self._end_operation()
-            self._service_close_request(primary)
+                self._request_owner = prepared
+                if _delivery is not None:
+                    # Retain the exact acquired owner before registry/finalizer
+                    # hooks can fail without returning it to the SDK caller.
+                    _delivery.reservation = prepared
+                self._request_reservations.add(prepared)
+            return prepared
+        if not self._begin_operation("preparing"):
+            raise NetworkError("execution request preparation is busy")
+        return run(body, primary=primary, service=True)
 
     def _release_request(self):
         with self._lock:
             owner = self._request_owner
-            if owner is not None and not (owner._closed or owner._claimed):
+            if owner is not None and not owner._closed:
                 raise NetworkError("execution request cleanup is pending")
             self._request_owner = None
             self._request_busy = False
 
     def _finish_request_owner(self, prepared):
-        # Existing producer/attempt drain remains authoritative. A confirmed
-        # claim transfers custody; an unclaimed failed close stays lease-rooted.
-        import sys
+        # Claim transfer is not retirement. Authenticate before any operation.
+        if prepared not in self._request_reservations:
+            raise NetworkError("foreign execution request owner")
         primary = sys.exception()
-        if not self._begin_operation("finishing"):
-            return
-        failed = False
-        selected = None
-        try:
+        run = self._run_operation
+        def body():
+            with self._lock:
+                if self._request_owner is not prepared:
+                    if prepared._closed:
+                        return
+                    raise NetworkError("foreign execution request owner")
             try:
                 prepared.close_unclaimed()
-            except BaseException as cleanup:
-                failed = True
-                selected = primary if primary is not None else cleanup
+            except BaseException:
                 with self._lock:
                     self._closed = True
                     self._state = "closing"
-                if primary is not None and primary is not cleanup:
-                    primary.add_note(f"prepared cleanup retained owner: {type(cleanup).__name__}")
-                    return
                 raise
             with self._lock:
                 if (not self._closed and self._request_owner is prepared
-                        and (prepared._claimed or prepared._closed)):
+                        and prepared._closed):
                     self._request_owner = None
                     self._request_busy = False
-        finally:
-            self._end_operation(failed=failed, error=selected)
-            if not failed:
-                self._service_close_request(primary)
+        if not self._begin_operation("finishing"):
+            return
+        return run(body, primary=primary, service=True)
 
     def _revalidate_counted_request(self):
-        if not self._begin_operation("preparing"):
-            raise NetworkError("execution request validation is busy")
-        try:
+        primary = sys.exception()
+        run = self._run_operation
+        def body():
             self._check()
             if self._state == "active" and not isinstance(self._binding, LiveExecutionBinding):
                 self._result.validate(snapshot=self._network.snapshot, evaluated_at_ms=self._clock())
             with self._lock:
                 if self._closed:
                     raise NetworkError("execution lease is closed")
-        finally:
-            import sys
-            primary = sys.exception()
-            self._end_operation()
-            self._service_close_request(primary)
+        if not self._begin_operation("preparing"):
+            raise NetworkError("execution request validation is busy")
+        return run(body, primary=primary, service=True)
 
     def _check_activation_cancelled(self):
         cancellation = self._activation_cancel
@@ -989,28 +1244,34 @@ class ExecutionLease:
     def _retire_owners(self):
         if self._uses_gkm_custody():
             return self._retire_gkm_owners()
-        if not self._begin_operation("retiring"):
-            return
-        failed = False
-        try:
+        primary = sys.exception()
+        run = self._run_operation
+        def body():
             if not self._cleanup_complete:
                 if self._deferred:
                     self._retire_legacy_payloads()
                 else:
                     self._retire_eager_payloads()
-        except BaseException:
-            failed = True
-            raise
-        finally:
-            self._end_operation(failed=failed)
+        if not self._begin_operation("retiring"):
+            return
+        return run(body, primary=primary)
+
+    def _require_retired_deliveries(self):
+        with self._lock:
+            responses = tuple(self._delivery_responses)
+        if any(resource._delivery_resources_pending() for resource in responses):
+            raise NetworkError("execution cleanup pending delivery handoff or retirement; retry close")
 
     def _retire_legacy_payloads(self):
+        self._require_retired_deliveries()
         # HEAD deferred policy: topology is attempted even after client failure.
         errors = []
         client, owner, topology = self._client, self._request_owner, self._topology
         if client is not None:
             try:
                 client.close()
+                if getattr(client, "_close_complete", False) is not True:
+                    raise NetworkError("execution provider retirement is pending")
                 with self._lock:
                     self._client = None
             except BaseException as error:
@@ -1018,11 +1279,13 @@ class ExecutionLease:
         if not errors and owner is not None:
             try:
                 owner.close()
+                if not owner._closed:
+                    raise NetworkError("execution request owner retirement is pending")
                 with self._lock:
                     self._request_owner = None
             except BaseException as error:
                 errors.append(error)
-        if topology is not None:
+        if not errors and topology is not None:
             try:
                 topology.close()
                 if getattr(topology, "cleanup_complete", True):
@@ -1033,9 +1296,8 @@ class ExecutionLease:
             except BaseException as error:
                 errors.append(error)
         if errors:
-            for error in errors[1:]:
-                errors[0].add_note(f"additional cleanup failure: {type(error).__name__}")
-            raise errors[0]
+            from pllm.runtime.planned_client import _WorkerOutcome, _resolve_owned
+            _resolve_owned(_WorkerOutcome(), secondary=errors)
         metadata = self._pending_metadata_owner
         if metadata is not None:
             metadata.close()
@@ -1049,40 +1311,45 @@ class ExecutionLease:
             self._state = "closed"
 
     def _retire_eager_payloads(self):
-        # HEAD eager FINALLY precedence, including a busy RuntimeClient close.
+        self._require_retired_deliveries()
+        # A failed/busy provider close cannot release dependent topology charges.
         client, owner, topology = self._client, self._request_owner, self._topology
-        complete = False
-        try:
-            if client is not None:
-                client.close()
-            if owner is not None:
-                owner.close()
-            complete = True
-        finally:
-            if topology is not None:
-                topology.close()
-            self._cleanup_complete = complete and (topology is None or getattr(topology, "cleanup_complete", True))
-            if self._cleanup_complete:
-                self._client = self._request_owner = self._topology = None
-                self._request_busy = False
-                self._state = "closed"
+        if client is not None:
+            client.close()
+            if getattr(client, "_close_complete", False) is not True:
+                raise NetworkError("execution provider retirement is pending")
+            self._client = None
+        if owner is not None:
+            owner.close()
+            if not owner._closed:
+                raise NetworkError("execution request owner retirement is pending")
+            self._request_owner = None
+        if topology is not None:
+            topology.close()
+            if not getattr(topology, "cleanup_complete", True):
+                raise NetworkError("execution topology cleanup is pending")
+            self._topology = None
+        self._cleanup_complete = True
+        self._request_busy = False
+        self._state = "closed"
 
     def _retire_gkm_owners(self):
+        primary = sys.exception()
+        run = self._run_operation
+        def body():
+            try:
+                self._retire_gkm_payloads()
+            except BaseException:
+                with self._lock:
+                    self._closed = True
+                    self._state = "closing"
+                raise
         if not self._begin_gkm_operation("retiring"):
             return
-        failed = False
-        try:
-            self._retire_gkm_payloads()
-        except BaseException:
-            failed = True
-            with self._lock:
-                self._closed = True
-                self._state = "closing"
-            raise
-        finally:
-            self._end_operation(failed=failed)
+        return run(body, primary=primary)
 
     def _retire_gkm_payloads(self):
+        self._require_retired_deliveries()
         try:
             with self._lock:
                 if self._cleanup_complete:
@@ -1098,16 +1365,20 @@ class ExecutionLease:
                 with self._lock:
                     self._drain_attempt = attempt
                 client.close()
+                if getattr(client, "_close_complete", False) is not True:
+                    raise NetworkError("execution provider retirement is pending")
                 if attempt is not None:
                     captured, producer, completion, retired = core._lease_drain_snapshot(attempt)
                     if captured is not attempt or producer is not None or not retired or not completion.is_set():
-                        return  # Cancel-only is NOT drain; retain all dependencies.
+                        raise NetworkError("execution provider retirement is pending")
                 with self._lock:
                     self._client = None
                     self._drain_attempt = None
             owner = self._request_owner
             if owner is not None:
                 owner.close()
+                if not owner._closed:
+                    raise NetworkError("execution request owner retirement is pending")
                 with self._lock:
                     self._request_owner = None
             topology = self._topology
@@ -1155,10 +1426,10 @@ class ExecutionLease:
         return self.close()
 
     def _construct_client(self):
-        if not self._begin_operation("preparing"):
-            raise NetworkError("execution client construction is busy")
-        failed = False
-        try:
+        from pllm.runtime.planned_client import _WorkerOutcome, _capture_worker, _settle_owned
+        primary = sys.exception()
+        run = self._run_operation
+        def body():
             self._check()
             with self._lock:
                 if self._closed:
@@ -1171,9 +1442,8 @@ class ExecutionLease:
                     if self._closed:
                         raise NetworkError("execution lease is closed")
                     self._facade = facade
-                return facade
-            client = None
-            try:
+                return _WorkerOutcome(value=facade)
+            def construct():
                 client = self._topology.client()
                 with self._lock:
                     self._client = client  # Root partial construction BEFORE callbacks.
@@ -1188,72 +1458,89 @@ class ExecutionLease:
                     if self._closed:
                         raise NetworkError("execution lease is closed")
                 return client
-            except BaseException:
+            construction = _capture_worker(construct)
+            if construction.error is None:
+                return construction
+            def seal():
                 with self._lock:
                     self._closed = True
                     self._state = "closing"
-                try:
-                    self._retire_eager_payloads()
-                finally:
-                    failed = not self._cleanup_complete
-                raise
-        finally:
-            import sys
-            primary = sys.exception()
-            self._end_operation(failed=failed)
-            if not failed:
-                self._service_close_request(primary)
+            sealed = _capture_worker(seal)
+            cleanup = _capture_worker(self._retire_eager_payloads)
+            settled = _settle_owned(construction, primary=primary, secondary=(sealed, cleanup))
+            return settled
+        if not self._begin_operation("preparing"):
+            raise NetworkError("execution client construction is busy")
+        return run(body, primary=primary, service=True, returns_outcome=True)
 
-    def _admit_request(self, body: dict):
+    def _admit_request(self, body: dict, *, reservation=None):
+        primary = sys.exception()
+        run = self._run_operation
+        if reservation is None:
+            from pllm.runtime.client import _delivery_context, _DeliveryTransaction
+            tx = _delivery_context.get()
+            if (type(tx) is _DeliveryTransaction and type(tx.owner) is _LeaseResponses
+                    and tx.owner._lease is self):
+                reservation = tx.reservation
+            else:
+                reservation = self._reserve_request()
+        def admit():
+            return self._prepare_admitted_request(body, reservation=reservation, _return_outcome=True)
         if not self._begin_operation("preparing"):
             raise NetworkError("execution request preparation is busy")
-        with self._lock:
-            previous_owner = self._request_owner
-        try:
-            return self._prepare_admitted_request(body)
-        finally:
-            import sys
-            primary = sys.exception()
-            owner = self._request_owner
-            failed = (primary is not None and owner is not None
-                      and owner is not previous_owner and not owner._closed)
-            self._end_operation(failed=failed)
-            if not failed:
-                self._service_close_request(primary)
+        return run(admit, primary=primary, service=True, returns_outcome=True)
 
     def _prepare_gkm_request(self, body):
-        return self._prepare_admitted_request(body)
+        return self._admit_request(body)
 
-    def _prepare_admitted_request(self, body):
+    def _prepare_admitted_request(self, body, *, reservation=None, _return_outcome=False):
         from pllm.runtime.http_gateway import validate_response_body
         from pllm.runtime.responses import normalize_input, _PreparedPromptUse
         from pllm.runtime.tools import tool_policy
+        from pllm.runtime.planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
 
+        if type(reservation) is not _PreparedPromptUse:
+            raise NetworkError("execution requires its original request reservation")
         with self._lock:
+            if reservation not in self._request_reservations:
+                raise NetworkError("foreign execution request reservation")
             if self._closed:
                 raise NetworkError("execution lease is closed")
-            if self._request_owner is not None:
-                raise NetworkError("execution already owns request preparation/cleanup")
-            prepared = _PreparedPromptUse._empty()
-            self._request_owner = prepared
-            self._request_busy = True
+            if (self._request_owner is not reservation
+                    or not self._request_busy or reservation._payload is not None
+                    or reservation._closed or reservation._claimed or reservation._used
+                    or reservation._close_thread is not None or reservation._close_failed
+                    or reservation._claimant is not None or reservation._failure is not None):
+                raise NetworkError("execution requires its original request reservation")
+            prepared = reservation
             client = self._client
             pending = self._deferred and self._state == "pending"
-        try:
+        def admit():
             # The empty root and exclusive operation precede ALL callbacks.
-            self._check()
             budget = self._result.experiment.budget
+            from pllm.runtime.prompt_input import admit_body
+            from pllm.runtime.http_gateway import validate_local_response_body
+            # Selected immutable Experiment, never request metadata or a profile.
+            owned_body, admitted_input = admit_body(body, budget, requests=self._requests + 1,
+                                                    experiment=self._result.experiment)
+            if admitted_input is not None:
+                # Keep the SAME snapshot across lease admission and eventual activation.
+                body["input"] = owned_body["input"]
+                body["max_output_tokens"] = owned_body["max_output_tokens"]
+            self._check()
             expected_model = self.default_model
             body.setdefault("model", expected_model)
             if body["model"] != expected_model:
                 raise NetworkError("request model conflicts with selected plan")
             body.setdefault("max_output_tokens", budget.max_new_tokens)
-            validated = validate_response_body(body)
+            validated = (validate_response_body(body) if admitted_input is None else
+                         validate_local_response_body(body, admitted_input=admitted_input))
             cap = validated.get("max_output_tokens")
             if type(cap) is not int or not 1 <= cap <= budget.max_new_tokens:
                 raise NetworkError("request output cap exceeds selected budget")
-            messages = [row.to_prompt_dict() for row in normalize_input(
-                body.get("input", ""), instructions=body.get("instructions"))]
+            messages = ([] if admitted_input is not None else
+                        [row.to_prompt_dict() for row in normalize_input(
+                            body.get("input", ""), instructions=body.get("instructions"))])
             core = None if client is None else client._core
             if (self._uses_gkm_custody() and core is not None
                     and type(core) is not self._expected_protected_type):
@@ -1272,7 +1559,8 @@ class ExecutionLease:
             if self._requests >= budget.requests:
                 raise NetworkError("execution request budget exhausted")
             self._check()  # A validation/tool callback may have requested close.
-            self._populate_admitted_prompt(prepared, body, core, pending, messages, policy)
+            self._populate_admitted_prompt(prepared, body, core, pending, messages, policy,
+                                           admitted_input=admitted_input)
             if len(prepared._payload.ids) > budget.max_input_tokens:
                 raise NetworkError("request input exceeds selected budget")
             self._check()
@@ -1281,38 +1569,61 @@ class ExecutionLease:
                     raise NetworkError("execution lease is closed")
                 self._requests += 1
             return prepared
-        except BaseException as error:
-            prepared._failure = error
-            with self._lock:
-                self._closed = True
-                self._state = "closing"
-            try:
-                prepared.close()
-            except BaseException as cleanup:
-                error.add_note(f"admission cleanup retained owner: {type(cleanup).__name__}")
-            else:
+        admission = _capture_worker(admit)
+        outcome = admission
+        if admission.error is not None:
+            def seal():
+                prepared._failure = admission.error
                 with self._lock:
-                    self._request_owner = None
-                    self._request_busy = False
-            raise
+                    self._closed = True
+                    self._state = "closing"
+            sealed = _capture_worker(seal)
+            cleanup = _capture_worker(prepared.close)
+            verified = _WorkerOutcome()
+            if cleanup.error is None:
+                def release_verified_owner():
+                    # A normal close return alone is not retirement proof. The
+                    # prepared owner's full-generation migration is still held.
+                    with prepared._lock:
+                        closed = (prepared._closed is True and prepared._close_thread is None
+                                  and prepared._close_failed is False)
+                    if not closed:
+                        raise NetworkError("execution request owner retirement is pending")
+                    with self._lock:
+                        if self._request_owner is not prepared:
+                            if self._request_owner is not None:
+                                raise NetworkError("execution request owner identity changed")
+                            return
+                        self._request_owner = None
+                        self._request_busy = False
+                verified = _capture_worker(release_verified_owner)
+            outcome = _settle_owned(admission, secondary=(sealed, cleanup, verified))
+        if _return_outcome:
+            return outcome
+        return _resolve_owned(outcome)
 
-    def _populate_admitted_prompt(self, prepared, body, core, pending, messages, policy):
+    def _populate_admitted_prompt(self, prepared, body, core, pending, messages, policy,
+                                  *, admitted_input=None):
         from pllm.runtime.delegated_client import DelegatedClient
         from pllm.runtime.responses import _prepare_prompt, _prompt_source
 
         tools = policy.prompt_tools() if policy.enabled else None
         if pending:
             self._tokenizer._prepare_pending_prompt(body, messages=messages,
-                tools=tools, _preparation_owner=prepared)
+                tools=tools, _preparation_owner=prepared, admitted_input=admitted_input)
         elif isinstance(core, DelegatedClient):
             from pllm.runtime.http_gateway import GatewayError
             try:
                 core._prepare_request_prompt(body, messages=messages, tools=tools,
-                    metadata_view=self._tokenizer, _preparation_owner=prepared)
+                    metadata_view=self._tokenizer, _preparation_owner=prepared,
+                    admitted_input=admitted_input)
             except GatewayError as error:
                 raise NetworkError(str(error)) from error
         else:
             descriptor = self._tokenizer.tokenizer_descriptor
+            if admitted_input is not None:
+                from pllm.runtime.prompt_input import check_vocabulary
+                check_vocabulary(admitted_input, descriptor.get("vocab_size"))
             tokenizer = self._tokenizer.tokenizer()
             prepared._adopt_tokenizer(tokenizer)
             template = self._tokenizer.manifest.get("chat_template")
@@ -1321,7 +1632,7 @@ class ExecutionLease:
                 self._tokenizer.source_lock_digest)
             _prepare_prompt(body, descriptor=descriptor, tokenizer=tokenizer,
                 source=source, messages=messages, template=template, tools=tools,
-                _preparation_owner=prepared)
+                _preparation_owner=prepared, admitted_input=admitted_input)
 
     def close(self):
         from pllm.runtime.delegated_client import _defer_delegated_close
@@ -1336,6 +1647,14 @@ class ExecutionLease:
                     self._operation_serial, self._request_owner, None, self._client]
             thread, cancellation = self._activation_thread, self._activation_cancel
             operation_thread, client = self._operation_thread, self._client
+            delivery_responses = tuple(self._delivery_responses)
+        from pllm.runtime.planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+        deliveries = [_capture_worker(resource._drain_deliveries_for_close)
+                      for resource in delivery_responses]
+        if any(resource._delivery_resources_pending() for resource in delivery_responses):
+            return _resolve_owned(_settle_owned(_WorkerOutcome(error=NetworkError(
+                "execution close pending delivery handoff or retirement; retry close")), secondary=deliveries))
+        _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=deliveries))
         core = None if client is None else getattr(client, "_core", None)
         # BEFORE even an idle retirement claim: cancel-only is never drain proof.
         if core is not None and _defer_delegated_close(core, self):
@@ -1389,7 +1708,14 @@ def _open_protected_pending(result, network, credentials, clock, ttl_seconds, co
         integer(ttl_seconds, "ttl_seconds", minimum=5, maximum=300)
         if result.request.source_lock_digest is None:
             raise NetworkError("network execution requires an exact source lock")
-    capacity = experiment.pipeline.components["linear"].params.get("capacity", "capsule")
+    if client_type._prompt_descriptor_policy is tokenizer_admission._DescriptorPolicy.FSS:
+        from pllm.profiles import _fss_policy
+        policy = _fss_policy(experiment.pipeline)
+        if policy is None:
+            raise NetworkError("pending FuseFSS requires its complete policy")
+        capacity = policy.capacity
+    else:
+        capacity = experiment.pipeline.components["linear"].params.get("capacity", "capsule")
     metadata_owner = ExitStack()
     try:
         metadata_owner.enter_context(reserve_incremental_memory(
@@ -1414,6 +1740,9 @@ def _open_protected_pending(result, network, credentials, clock, ttl_seconds, co
             from pllm.modeling import lower_model
 
             admitted = _planning_inputs.replay(result, network, clock)
+            from pllm.runtime.prompt_input import is_token_input, check_input_binding
+            if is_token_input(body.get("input")):
+                check_input_binding(body["input"], admitted.experiment)
             lease._check_activation_cancelled()
             # Provisional Python recognition NEVER replaces original complete
             # runtime resolution (including native resolution where required).

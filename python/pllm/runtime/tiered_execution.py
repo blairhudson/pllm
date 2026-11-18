@@ -92,6 +92,10 @@ class TieredExecution:
         self.context = hashlib.sha256(_DOMAIN + _canonical({"binding": compiled.digest,
             "continuation": contract.digest, "shape": self.shape, "layers": self.layers,
             "maximum": self.maximum, "page_rows": page_rows})).hexdigest()
+        self._close_complete = False
+        self._close_acks = set()
+        self._retire_pending = None
+        self._abort_pending = None
         self.root = Path(directory)
         if head is None:
             self.root.mkdir(mode=0o700)
@@ -119,14 +123,24 @@ class TieredExecution:
                     raise ValueError("tiered disk ownership exceeds admission")
             if head is not None:
                 self._restore(head, runtime)
-        except BaseException:
-            self.close(runtime)
-            raise
+        except BaseException as error:
+            from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
+            _resolve_owned(_settle_owned(_WorkerOutcome(error=error),
+                secondary=(_capture_worker(lambda: self.close(runtime)),)))
+
+    def _require_available(self):
+        if (self.closed or self.failed or self._abort_pending is not None
+                or (self._retire_pending is not None and self._retire_pending["retiring"])):
+            raise ValueError("tiered owner is unavailable or retirement is pending")
 
     def _aad(self, metadata):
         return _DOMAIN + self.context.encode() + _canonical(metadata)
 
     def _write(self, raw, metadata):
+        self._require_available()
+        if not self.lock.is_locked:
+            raise ValueError("tiered writer lock is unavailable")
         if self.disk_bytes + len(raw) + 28 > _MAX_DISK or self.disk_files == _MAX_FILES:
             raise ValueError("tiered disk ownership exceeds admission")
         nonce = secrets.token_bytes(12)
@@ -197,6 +211,7 @@ class TieredExecution:
             secrets.token_hex(16), basis["prefill_extent"])
 
     def begin(self, runtime, ids, continuation):
+        self._require_available()
         if (self.closed or self.failed or self.pending is not None or continuation
                 or runtime.position != len(self.history)):
             raise ValueError("tiered owner is unavailable or phase differs")
@@ -221,12 +236,18 @@ class TieredExecution:
         self.phase = "decode" if runtime.position else "prefill"
 
     def load(self, runtime, layer):
+        self._require_available()
         if self.active == layer:
             return
-        if self.pending is None or self.active is not None or layer in self.done:
+        if (self.pending is None or self.active is not None or self._retire_pending is not None
+                or layer in self.done):
             raise ValueError("tiered layer ownership/order differs")
         shape = (runtime.position + self.rows, *self.shape)
         cache = LayerCache(np.zeros(shape, np.float32), np.zeros(shape, np.float32), runtime.position)
+        # Capture the slab before any page write or runtime publication. Failed
+        # loads and normal retirement use exactly this root, never cache lookup.
+        self._retire_pending = {"layer": layer, "cache": cache, "key": cache.key,
+            "value": cache.value, "acks": set(), "retiring": False}
         try:
             for page in self.records[layer]:
                 start, rows = page["start"], page["rows"]
@@ -241,18 +262,25 @@ class TieredExecution:
             runtime.caches[layer] = cache
             self.active = layer
             self.peak_live_kv_bytes = max(self.peak_live_kv_bytes, cache.key.nbytes + cache.value.nbytes)
-        except BaseException:
-            cache.key.fill(0)
-            cache.value.fill(0)
-            raise
+        except BaseException as error:
+            from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
+            self.failed = True
+            _resolve_owned(_settle_owned(_WorkerOutcome(error=error),
+                secondary=(_capture_worker(lambda: self._retire(runtime)),)))
 
     def retire_step(self, runtime, index, values):
+        self._require_available()
         layer = self.last_steps.get((self.phase, index))
         if layer is None:
             return
         if self.active != layer:
             raise ValueError("tiered layer did not execute its complete state")
-        cache = runtime.caches[layer]
+        target = self._retire_pending
+        if (target is None or target["layer"] != layer
+                or runtime.caches[layer] is not target["cache"]):
+            raise ValueError("tiered layer slab owner differs")
+        cache = target["cache"]
         if cache.length != runtime.position + self.rows:
             raise ValueError("tiered layer has incomplete KV")
         # No surviving graph alias may outlive the slab. This catches unsupported
@@ -271,17 +299,44 @@ class TieredExecution:
         self._retire(runtime)
 
     def _retire(self, runtime):
-        if self.active is not None:
-            cache = runtime.caches[self.active]
-            for value in (cache.key, cache.value):
-                if value is not None:
-                    value.fill(0)
-            runtime.caches[self.active] = LayerCache()
-            self.active = None
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
+        target = self._retire_pending
+        if target is None:
+            if self.active is not None:
+                raise ValueError("tiered active slab lacks its retirement root")
+            return
+        target["retiring"] = True
+        outcomes = []
+        for kind in ("key", "value"):
+            if kind not in target["acks"]:
+                value = target[kind]
+                current = _capture_worker(lambda: value.fill(0) if value is not None else None)
+                outcomes.append(current)
+                if current.error is None:
+                    target["acks"].add(kind)
+
+        def detach():
+            layer = target["layer"]
+            if runtime.caches[layer] is target["cache"]:
+                runtime.caches[layer] = LayerCache()
+            if self.active == layer:
+                self.active = None
+
+        if {"key", "value"} <= target["acks"]:
+            current = _capture_worker(detach)
+            outcomes.append(current)
+            if current.error is None:
+                self._retire_pending = None
+        _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=outcomes))
+        if self._retire_pending is not None:
+            raise ValueError("tiered slab retirement is pending")
 
     def finish(self, runtime, ids, logits):
+        self._require_available()
         basis = runtime._snapshot_basis
         if (self.pending is None or self.done != set(range(self.layers)) or self.active is not None
+                or self._retire_pending is not None
                 or basis is None or not basis.valid() or basis.phase not in {"completed_prefill", "incremental"}):
             raise ValueError("tiered phase lacks complete committed provenance")
         scores = np.asarray(logits, np.float32).reshape(-1, runtime.cfg["vocab_size"])[-1]
@@ -316,29 +371,110 @@ class TieredExecution:
         # durably accepts this head must leave its previous trusted head usable.
 
     def abort(self, runtime):
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
         self.failed = True
-        self._retire(runtime)
-        for name, size in self.new_files:
-            try:
-                (self.root / name).unlink(missing_ok=True)
-                self.disk_bytes -= size
-                self.disk_files -= 1
-            except OSError:
-                pass  # Unreferenced ciphertext may remain; the owner still burns.
-        self.new_files.clear()
-        self.pending = None
-        runtime.position = len(self.history)
-        runtime._snapshot_basis = None
+        if self._abort_pending is None:
+            # Publish original roots before fallible len/iteration. Neither
+            # prerequisite is ever reconstructed from later mutable state.
+            self._abort_pending = {"history_root": self.history, "ledger_root": self.new_files,
+                                   "rollback_acks": set(), "acks": set()}
+        target = self._abort_pending
+        outcomes = []
+
+        def capture_position():
+            target["position"] = len(target["history_root"])
+
+        def capture_ledger():
+            target["files"] = tuple(target["ledger_root"])
+
+        def rollback():
+            rollback_outcomes = []
+
+            def remove(name, size):
+                if not self.lock.is_locked:
+                    raise ValueError("tiered rollback requires writer lock custody")
+                try:
+                    (self.root / name).unlink(missing_ok=True)
+                except OSError:
+                    pass  # Best effort only; no retry or disk-erasure claim.
+                else:
+                    self.disk_bytes -= size
+                    self.disk_files -= 1
+
+            for index, (name, size) in enumerate(target["files"]):
+                if index not in target["rollback_acks"]:
+                    current = _capture_worker(remove, name, size)
+                    rollback_outcomes.append(current)
+                    if current.error is None:
+                        target["rollback_acks"].add(index)
+            _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=rollback_outcomes))
+            target["ledger_root"].clear()
+
+        def drop_pending():
+            self.pending = None
+
+        def restore_position():
+            runtime.position = target["position"]
+
+        def invalidate():
+            runtime._snapshot_basis = None
+
+        for name, action in (("committed_position", capture_position), ("ledger", capture_ledger),
+                             ("retire", lambda: self._retire(runtime)), ("rollback", rollback),
+                             ("pending", drop_pending), ("position", restore_position),
+                             ("snapshot", invalidate)):
+            if ((name == "rollback" and "ledger" not in target["acks"])
+                    or (name == "position" and "committed_position" not in target["acks"])):
+                continue
+            if name not in target["acks"]:
+                current = _capture_worker(action)
+                outcomes.append(current)
+                if current.error is None:
+                    target["acks"].add(name)
+        _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=outcomes))
+        if target["acks"] != {"committed_position", "ledger", "retire", "rollback", "pending", "position", "snapshot"}:
+            raise ValueError("tiered abort cleanup is pending")
 
     def close(self, runtime):
-        if not self.closed:
-            self.abort(runtime)
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
+        self.closed = True  # Execution unavailable at entry, not a cleanup receipt.
+        if self._close_complete:
+            return
+        outcomes = []
+
+        def clear_logits():
             if self.logits is not None:
                 self.logits.fill(0)
-            self.history.clear()
+
+        def release_aead():
             self.aead = None
-            self.closed = True
-            self.lock.release()
+
+        for name, action in (("abort", lambda: self.abort(runtime)), ("logits", clear_logits),
+                             ("history", lambda: self._abort_pending["history_root"].clear()),
+                             ("aead", release_aead)):
+            if name == "history" and (self._abort_pending is None
+                    or "committed_position" not in self._abort_pending["acks"]):
+                continue
+            if name not in self._close_acks:
+                current = _capture_worker(action)
+                outcomes.append(current)
+                if current.error is None:
+                    self._close_acks.add(name)
+        # Rollback must finish its one best-effort pass before lock release.
+        # Slab memory retirement can remain pending independently of lock custody.
+        if (self._abort_pending is not None and {"ledger", "rollback"} <= self._abort_pending["acks"]
+                and "lock" not in self._close_acks):
+            current = _capture_worker(lambda: self.lock.release())
+            outcomes.append(current)
+            if current.error is None:
+                self._close_acks.add("lock")
+        if self._close_acks == {"abort", "logits", "history", "aead", "lock"}:
+            self._close_complete = True
+        _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=outcomes))
+        if not self._close_complete:
+            raise ValueError("tiered close cleanup is pending")
 
 
 def tiered_runtime(compiled, remote, directory, key, *, head=None, page_rows=64):

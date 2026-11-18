@@ -202,6 +202,87 @@ def test_gateway_verification_failure_exposes_only_error(tmp_path, monkeypatch, 
         assert active_sessions(sdk._core) == [0, 0]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_gateway_post_finish_failure_exposes_only_error(tmp_path, monkeypatch, stream):
+    from pllm.runtime import benchmark_response_audit as audit
+    from pllm.runtime.delegated_source import AdmittedSource
+
+    experiment, _, _ = experiment_fixture(tmp_path, sharing="full", execution=None)
+    original = AdmittedSource.load_transport
+    finished, accepted = [], []
+    message = "injected gateway post-finish barrier failure"
+
+    class FinalBarrier:
+        def __init__(self, native):
+            self.native = native
+
+        def __getattr__(self, name):
+            return getattr(self.native, name)
+
+        def finish(self):
+            self.native.finish()  # Genuine verification must return before injection.
+            finished.append("finished")
+            raise ValueError(message)
+
+    def failed_barrier(source, *args, **kwargs):
+        native = original(source, *args, **kwargs)
+        return FinalBarrier(native) if kwargs.get("worker") is None else native
+
+    with audit.response_state_audit(os.urandom(32), runtime_kind="gkm") as records:
+        owner = audit._GKM_OWNER
+        with OpenAI(experiment=experiment) as sdk:
+            assert sdk._core.runtime_id == "compiled_gkm_v1"
+            topology = sdk._owned_topology
+            roles = topology.statuses
+            assert {role.role for role in roles} == {"worker_a", "worker_b"}
+            assert all(role.running and role.pid != os.getpid() for role in roles)
+            assert len({role.pid for role in roles}) == 2
+            sdk._core._result_hook = accepted.append
+            with monkeypatch.context() as scoped:
+                scoped.setattr(AdmittedSource, "load_transport", failed_barrier)
+                app = create_sidecar_app(client=sdk, local_api_key="post-finish-test")
+                with TestClient(app, raise_server_exceptions=False) as http:
+                    response = http.post("/v1/responses",
+                        headers={"Authorization": "Bearer post-finish-test"},
+                        json={"model": sdk._core.default_model, "input": "hello world",
+                              "max_output_tokens": 2, "temperature": 0, "stream": stream,
+                              "store": True})
+            assert AdmittedSource.load_transport is original
+            assert finished == ["finished"]
+            error = {"message": message, "type": "server_error" if stream else "invalid_request_error",
+                     "param": None, "code": "runtime_error" if stream else "invalid_request_error"}
+            if stream:
+                from test_sidecar_gateway import _sse
+
+                assert response.status_code == 200
+                assert response.headers["content-type"].lower() in (
+                    "text/event-stream", "text/event-stream; charset=utf-8")
+                assert response.headers["cache-control"] == "no-cache"
+                event = {"type": "error", "sequence_number": 0, "error": error}
+                assert _sse(response.text) == [("error", event), (None, "[DONE]")]
+                assert response.text == "event: error\ndata: " + json.dumps(
+                    event, separators=(",", ":"), ensure_ascii=False) + "\n\ndata: [DONE]\n\n"
+            else:
+                assert response.status_code == 400
+                assert response.headers["content-type"] == "application/json"
+                assert response.json() == {"error": error}
+                assert response.text == json.dumps(
+                    {"error": error}, separators=(",", ":"), ensure_ascii=False)
+            assert not any(kind in response.text for kind in (
+                "response.created", "response.output", "response.incomplete", "response.completed"))
+            assert accepted == records == []
+            assert owner.claimed and not owner.closed and owner.accepted is None
+            assert not sdk._core.records and sdk._core._active is None
+            assert sdk._core.audit.generation_completed_responses == 0
+            # Observe session retirement before shutting down either worker process.
+            assert active_sessions(sdk._core) == [0, 0]
+            assert all(role.running for role in topology.statuses)
+        assert all(not role.running for role in topology.statuses)
+        assert owner.claimed and not owner.closed and owner.accepted is None
+    assert accepted == records == []
+    assert owner.closed and owner.accepted is None and audit._GKM_OWNER is None
+
+
 @pytest.mark.parametrize("stored_dtype", ["F32", "F16", "BF16"])
 def test_generated_sidecar_private_audit_matches_stored_dtype_oracle(
         tmp_path, stored_dtype, record_property):

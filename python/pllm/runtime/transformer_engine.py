@@ -1925,6 +1925,11 @@ class MaskedTransformerEngine:
     async def execute_stage(
         self, model_id: str, stage: StageSpec, payloads: list[bytes]
     ) -> list[bytes]:
+        from .planned_client import (
+            _WorkerOutcome, _capture_async, _capture_worker,
+            _owned_thread as accepted_owned_thread, _resolve_owned, _settle_owned,
+        )
+
         model = self._model(model_id)
         runtime = self._runtime(model_id, stage.id)
         requests = [MaskedStageRequest.unpack(payload) for payload in payloads]
@@ -1978,40 +1983,54 @@ class MaskedTransformerEngine:
                 raise TransformerEngineError("masked stage seeded profile mismatch")
 
         row_counts = [request.masked_input.shape[0] for request in requests]
-        combined = np.ascontiguousarray(
+        combined = np.array(
             requests[0].masked_input
             if len(requests) == 1
             else np.concatenate([r.masked_input for r in requests], axis=0),
             dtype=np.uint32,
+            order="C", copy=True,
         )
         started = time.perf_counter_ns()
-        matrix = self._public_stage_matrix(model_id, runtime, combined.shape[0])
-        output = await asyncio.to_thread(
-            matrix.wrap32 if ring == "u32" else matrix.modular,
-            combined,
-            *(() if ring == "u32" else ((modulus,) if wrapping_profile else (runtime.modulus,))),
-        )
-        elapsed = time.perf_counter_ns() - started
+
+        def execute_owned():
+            output = None
+            outcome = _WorkerOutcome()
+            cleanup = []
+            try:
+                matrix = self._public_stage_matrix(model_id, runtime, combined.shape[0])
+                output = (matrix.wrap32(combined) if ring == "u32" else
+                          matrix.modular(combined, modulus if wrapping_profile else runtime.modulus))
+                elapsed = time.perf_counter_ns() - started
+                results: list[bytes] = []
+                offset = 0
+                for request, count in zip(requests, row_counts):
+                    chunk = output[offset:offset + count]
+                    offset += count
+                    results.append(MaskedStageResponse(
+                        correlation_id=request.correlation_id, masked_output=chunk,
+                        modulus=modulus, wire_bits=wire_bits,
+                        server_ns=int(elapsed * count / max(1, combined.shape[0])),
+                        stage_id=stage.id,
+                        ring=cast(RingKind, ring if wrapping_profile else "prime"),
+                    ).pack())
+                outcome = _WorkerOutcome(value=(results, elapsed))
+            except BaseException as error:
+                outcome = _WorkerOutcome(error=error)
+            finally:
+                # Only this physical worker touches inputs/output during native
+                # execution. Independent cleanup follows native return/raise.
+                if output is not None:
+                    cleanup.append(_capture_worker(output.fill, 0))
+            return _resolve_owned(_settle_owned(outcome, secondary=cleanup))
+
+        # Helper distinguishes caller cancellation from worker CancelledError,
+        # drains actual published driver exit, and retains full failure ledger.
+        delivered = await _capture_async(accepted_owned_thread(execute_owned, cancel=lambda: None))
+        cleanup = _capture_worker(combined.fill, 0)
+        results, elapsed = _resolve_owned(_settle_owned(delivered, secondary=(cleanup,)))
         runtime.calls += len(requests)
         runtime.rows += int(combined.shape[0])
         runtime.server_ns += elapsed
-
-        results: list[bytes] = []
-        offset = 0
-        for request, count in zip(requests, row_counts):
-            chunk = output[offset : offset + count]
-            offset += count
-            results.append(
-                MaskedStageResponse(
-                    correlation_id=request.correlation_id,
-                    masked_output=chunk,
-                    modulus=modulus,
-                    wire_bits=wire_bits,
-                    server_ns=int(elapsed * count / max(1, combined.shape[0])),
-                    stage_id=stage.id,
-                    ring=cast(RingKind, ring if wrapping_profile else "prime"),
-                ).pack()
-            )
         return results
 
     def validate_seeded_preparation(self, request: PreparationRequest) -> None:

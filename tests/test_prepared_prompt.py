@@ -2748,7 +2748,11 @@ def _pending_result_stub(exp, source_lock, *, snapshot=None):
                     # a source/body/runtime memory quote or native validation.
                     "costs": {"client_incremental_memory_bytes": 1 << 20},
                     "native_placement": {"roles": []}}}
-    result = PlanningResult(canonical(document), request, snapshot, exp)
+    result = object.__new__(PlanningResult)
+    object.__setattr__(result, "_document", canonical(document))
+    object.__setattr__(result, "request", request)
+    object.__setattr__(result, "snapshot", snapshot)
+    object.__setattr__(result, "experiment", exp)
     return result, snapshot
 
 
@@ -2895,6 +2899,73 @@ def _real_activation_closure_fixture(tmp_path, monkeypatch, kind="gkm", *, backe
     lease = execution._open_protected_pending(result, network, None, clock, 5, cfg, cls)
     state["lease"] = lease
     return lease, core, state
+
+
+@pytest.mark.parametrize("failure", [None, "config-mismatch", "capture"])
+def test_real_pending_selected_fss_uses_decoder_metadata_lease_and_retires(
+        tmp_path, monkeypatch, failure):
+    from contextlib import contextmanager
+    from pllm import _native
+    from pllm.deployment import execution, resources
+    from pllm.runtime import tokenizer_admission
+    from test_fss_source import selected_experiment
+
+    _, _, config, core, _ = _cold_metadata_client(tmp_path, monkeypatch, "fss")
+    exp = selected_experiment(tmp_path, rows=13, outputs=4)
+    events, live = [], []
+    capture = tokenizer_admission._capture_prompt_metadata
+
+    @contextmanager
+    def reserve(amount):
+        assert amount == tokenizer_admission.DECODER_METADATA_MEMORY_BYTES
+        assert not live
+        live.append(amount)
+        events.append("reserve")
+        try:
+            yield
+        finally:
+            events.append("retire")
+            live.clear()
+
+    def metadata(model, **kwargs):
+        assert live and model is exp.pipeline.model
+        assert kwargs == {"policy": tokenizer_admission._DescriptorPolicy.FSS,
+            "capacity": "decoder", "input_rows": 13, "outputs": 4, "expected_source_lock": None}
+        events.append("capture")
+        if failure == "capture":
+            raise ValueError("injected pending metadata refusal")
+        return capture(model, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("pending metadata reached native/source/topology activation")
+
+    monkeypatch.setattr(resources, "reserve_incremental_memory", reserve)
+    monkeypatch.setattr(tokenizer_admission, "_capture_prompt_metadata", metadata)
+    monkeypatch.setattr(_native, "resolve_experiment", forbidden)
+    monkeypatch.setattr(type(core), "_resolve_prompt_source", classmethod(forbidden))
+    result = SimpleNamespace(experiment=exp, request=SimpleNamespace(source_lock_digest=None))
+    lease = None
+    try:
+        if failure is not None:
+            supplied = dict(config, vocab_size=33) if failure == "config-mismatch" else config
+            with pytest.raises(ValueError, match=("source config changed" if failure == "config-mismatch"
+                                                  else "injected pending metadata refusal")):
+                execution._open_protected_pending(result, SimpleNamespace(backend="local"),
+                    None, lambda: 0, 5, supplied, type(core), _planning_inputs=object())
+            assert events == ["reserve", "capture", "retire"] and not live
+        else:
+            lease = execution._open_protected_pending(result, SimpleNamespace(backend="local"),
+                None, lambda: 0, 5, config, type(core), _planning_inputs=object())
+            assert events == ["reserve", "capture"] and live
+            assert lease._state == "pending" and lease._binding is None and lease._source_owner is None
+            assert lease._tokenizer._prompt_memory_bytes == tokenizer_admission.DECODER_METADATA_MEMORY_BYTES
+            lease.close()
+            assert events == ["reserve", "capture", "retire"] and not live
+            assert lease.closed and lease._cleanup_complete
+    finally:
+        if lease is not None:
+            lease.close()
+        core.close()
 
 
 @pytest.mark.parametrize("kind", ["gkm", "fss", "puma"])

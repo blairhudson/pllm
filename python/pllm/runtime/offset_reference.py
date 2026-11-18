@@ -119,6 +119,18 @@ class _TwoOnlineShareEvaluator:
         return None
 
     def __call__(self, stage_id: str, activation: np.ndarray) -> np.ndarray:
+        from .planned_client import _resolve_owned
+
+        return _resolve_owned(self._call_owned(stage_id, activation))
+
+    def _call_owned(self, stage_id, activation):
+        from .planned_client import _WorkerOutcome, _capture_worker
+
+        captured = _capture_worker(self._evaluate, stage_id, activation)
+        return (captured.value if captured.error is None
+                and type(captured.value) is _WorkerOutcome else captured)
+
+    def _evaluate(self, stage_id: str, activation: np.ndarray) -> np.ndarray:
         stage = self._compiled._bundle.stages.get(stage_id)
         binding = self._bindings.get(stage_id)
         if (
@@ -205,8 +217,13 @@ class _TwoOnlineShareEvaluator:
                 raise OffsetReferenceError("offset share encoding did not produce a request")
             right_ticket, right_request = right_packet
             left_result = self._exchange_a(stage_id, [left_request])
-            right_result = (pending_seed.result() if pending_seed is not None
-                            else self._exchange_b(stage_id, [right_request]))
+            if pending_seed is not None:
+                seeded = self._take_seed_owned(pending_seed)
+                if seeded.error is not None:
+                    return seeded
+                right_result = seeded.value
+            else:
+                right_result = self._exchange_b(stage_id, [right_request])
             if (
                 type(left_result) is not list
                 or type(right_result) is not list
@@ -332,12 +349,104 @@ class TwoOnlineOffsetTransport(_TwoOnlineShareEvaluator):
     operator privacy condition; whole-response resource gates remain open.
     """
 
-    def __init__(
+    def __init__(self, *args, **kwargs) -> None:
+        if args or kwargs:
+            raise OffsetReferenceError(
+                "offset transport construction requires _allocate_owner then _construct_owned; caller must root owner first")
+        self._init_inert()
+
+    @classmethod
+    def _allocate_owner(cls):
+        owner = cls.__new__(cls)
+        owner._init_inert()
+        return owner
+
+    def _init_inert(self):
+        self._construction_started = False
+        self._construction_ready = False
+        self.continuation = None
+        self._sessions = []
+        self._clients = None
+        self._keys = None
+        self._closed = False
+        self._close_requested = False
+        self._disposition = None
+        self._active_thread = None
+        self._cleanup_active = False
+        self._cleanup_thread = None
+        self._active_retirement_pass = None
+        self._seed_future = None
+        self._seed_result = None
+        self._seed_thread = None
+        self._worker_finished = [False, False]
+        self._terminal_action = [None, None]
+        self._terminal_inflight = [False, False]
+        self._admission_state = ["not_submitted"] * 2
+        self._admission_id = [None] * 2
+        self._admission_outcomes = [None] * 2
+        self._seed_shutdown_done = True
+        self._finish_outcomes = []
+        self._seed_executor = None
+        self._nonlinear = None
+        self._post = None
+        self._call_lock = threading.Lock()
+        self._finish_lock = threading.RLock()
+        self._retire_lock = threading.Lock()
+        self._http_bodies = {
+            role: {f"{phase}_{direction}_bytes": 0
+                   for phase in ("setup", "online", "teardown")
+                   for direction in ("upload", "download")}
+            for role in ("worker_a", "worker_b")
+        }
+
+    def _construct_owned(
         self, compiled: CompiledRuntimeModel, *, model_id: str,
         worker_a: httpx.Client, worker_b: httpx.Client,
         api_key_a: str, api_key_b: str,
         continuation: DecoderContinuationSchedule | None = None,
-    ) -> None:
+    ):
+        from .masked_wire import _RetirementPass
+        from .planned_client import _WorkerOutcome, _capture_worker
+
+        with self._finish_lock:
+            if self._construction_started:
+                outcome = _WorkerOutcome(error=OffsetReferenceError("offset transport construction is single-use"))
+                outcome.value = self
+                return outcome
+            if self._close_requested or self._retired_locked():
+                outcome = _WorkerOutcome(error=OffsetReferenceError(
+                    "offset transport construction requires an open owner"))
+                outcome.value = self
+                return outcome
+            self._construction_started = True
+            self._active_thread = threading.get_ident()
+        retirement_pass = _RetirementPass()
+        self._active_retirement_pass = retirement_pass
+        captured = _capture_worker(self._initialize_transport, compiled, model_id=model_id,
+            worker_a=worker_a, worker_b=worker_b, api_key_a=api_key_a, api_key_b=api_key_b,
+            continuation=continuation, retirement_pass=retirement_pass)
+        outcome = captured if captured.error is not None else captured.value
+        retirement_pass.observe(outcome)
+        with self._finish_lock:
+            if outcome.error is None and self._close_requested:
+                outcome = retirement_pass.observe(_capture_worker(self._cancelled_call))
+            self._construction_ready = outcome.error is None
+            self._active_thread = None
+        if outcome.error is not None:
+            self._finish_outcomes.append(outcome)
+            cleanup = _capture_worker(self._finish_owned, "cancel", retirement_pass=retirement_pass)
+            retirement_pass.observe(cleanup if cleanup.error is not None else cleanup.value)
+        with self._finish_lock:
+            if self._active_retirement_pass is retirement_pass and not self._cleanup_active:
+                self._active_retirement_pass = None
+        outcome = retirement_pass.settle(outcome)
+        outcome.value = self
+        return outcome
+
+    def _initialize_transport(self, compiled, *, model_id, worker_a, worker_b,
+                              api_key_a, api_key_b, continuation, retirement_pass):
+        from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
+
         if (
             type(worker_a) is not httpx.Client or type(worker_b) is not httpx.Client
             or worker_a is worker_b or type(api_key_a) is not str
@@ -362,20 +471,10 @@ class TwoOnlineOffsetTransport(_TwoOnlineShareEvaluator):
         graph_digest = two_online_reference_graph().digest()
         clients = (worker_a, worker_b)
         keys = (api_key_a, api_key_b)
+        self._clients = clients
+        self._keys = keys
         session_ids: list[str] = []
-        self._closed = True
-        self._seed_executor = None
-        self._nonlinear = None
-        self._call_lock = threading.Lock()
-        self._finish_lock = threading.Lock()
-        self._http_bodies: dict[str, dict[str, int]] = {
-            role: {
-                "setup_upload_bytes": 0, "setup_download_bytes": 0,
-                "online_upload_bytes": 0, "online_download_bytes": 0,
-                "teardown_upload_bytes": 0, "teardown_download_bytes": 0,
-            }
-            for role in ("worker_a", "worker_b")
-        }
+        self._sessions = session_ids
 
         def post(
             index: int, path: str, *, phase: str, limit: int = 4_096, **kwargs,
@@ -395,6 +494,67 @@ class TwoOnlineOffsetTransport(_TwoOnlineShareEvaluator):
                 values[f"{phase}_upload_bytes"] += request_size
                 values[f"{phase}_download_bytes"] += size
                 return response.status_code, b"".join(chunks)
+
+        self._post = post
+
+        def admit(index, request, expected):
+            # Nothing after this boundary can prove that no server ID exists.
+            with self._finish_lock:
+                if self._close_requested:
+                    return retirement_pass.observe(_capture_worker(self._cancelled_call))
+                self._admission_state[index] = "potential"
+            context = None
+            def enter():
+                nonlocal context
+                context = clients[index].stream("POST", "/v1/offset-reference/sessions",
+                    headers={"authorization": f"Bearer {keys[index]}"}, json=request)
+                return context.__enter__()
+            entered = _capture_worker(enter)
+            if entered.error is not None:
+                self._admission_outcomes[index] = entered
+                return retirement_pass.observe(entered)
+            response = entered.value
+            def body():
+                chunks, size = [], 0
+                request_size = len(response.request.content)
+                for chunk in response.iter_bytes():
+                    size += len(chunk)
+                    if size > 4_096:
+                        raise OffsetReferenceError("offset worker response exceeds its body limit")
+                    chunks.append(chunk)
+                costs = self._http_bodies[("worker_a", "worker_b")[index]]
+                costs["setup_upload_bytes"] += request_size
+                costs["setup_download_bytes"] += size
+                if response.status_code != 200:
+                    raise OffsetReferenceError("offset worker declined the bound decoder session")
+                def distinct_fields(pairs):
+                    value = {}
+                    for field, item in pairs:
+                        if field in value:
+                            raise OffsetReferenceError("offset worker admission has duplicate fields")
+                        value[field] = item
+                    return value
+                value = json.loads(b"".join(chunks), object_pairs_hook=distinct_fields)
+                valid_id = (type(value) is dict and type(value.get("id")) is str
+                    and len(value["id"]) == 32
+                    and all(char in "0123456789abcdef" for char in value["id"]))
+                if valid_id:
+                    # Adopt inside response extent, including later exit failure.
+                    self._admission_id[index] = value["id"]
+                    self._admission_state[index] = "known"
+                if (type(value) is not dict or set(value) != set(expected) | {"id"}
+                    or any(value.get(field) != item for field, item in expected.items())
+                    or not valid_id):
+                    raise OffsetReferenceError("offset worker admission response differs")
+            delivered = retirement_pass.observe(_capture_worker(body))
+            error = delivered.error
+            def exit_response():
+                return context.__exit__(type(error) if error is not None else None, error,
+                    error.__traceback__ if error is not None else None)
+            exited = retirement_pass.observe(_capture_worker(exit_response))
+            outcome = _settle_owned(delivered, secondary=(exited,))
+            self._admission_outcomes[index] = outcome if outcome.error is not None else _WorkerOutcome()
+            return outcome
 
         try:
             composition = Pipeline.from_spec(json.loads(compiled._canonical_composition))
@@ -421,20 +581,6 @@ class TwoOnlineOffsetTransport(_TwoOnlineShareEvaluator):
                     request["decoder_continuation"] = {
                         "composition": composition.to_spec(), "contract": self.continuation,
                     }
-                status, payload = post(index, "/v1/offset-reference/sessions", phase="setup",
-                                       json=request)
-                if status != 200:
-                    raise OffsetReferenceError("offset worker declined the bound decoder session")
-
-                def distinct_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
-                    value: dict[str, object] = {}
-                    for field, item in pairs:
-                        if field in value:
-                            raise OffsetReferenceError("offset worker admission has duplicate fields")
-                        value[field] = item
-                    return value
-
-                value = json.loads(payload, object_pairs_hook=distinct_fields)
                 expected = {
                     "schema": request["schema"], "role": role_id,
                     "topology_digest": graph_digest, "decoder_plan": compiled._plan.digest,
@@ -445,19 +591,10 @@ class TwoOnlineOffsetTransport(_TwoOnlineShareEvaluator):
                     expected["residue_layout_digest"] = row_layout
                 if self.continuation is not None:
                     expected["decoder_continuation"] = self.continuation
-                # Remember a valid issued ID before checking all acknowledgement
-                # fields, so a refused/malformed second acknowledgement burns both.
-                valid_id = (type(value) is dict and type(value.get("id")) is str
-                            and len(value["id"]) == 32
-                            and all(char in "0123456789abcdef" for char in value["id"]))
-                if valid_id:
-                    session_ids.append(value["id"])
-                if (
-                    type(value) is not dict or set(value) != set(expected) | {"id"}
-                    or any(value.get(field) != item for field, item in expected.items())
-                    or not valid_id
-                ):
-                    raise OffsetReferenceError("offset worker admission response differs")
+                admitted = admit(index, request, expected)
+                if admitted.error is not None:
+                    return admitted
+                session_ids.append(self._admission_id[index])
             if session_ids[0] == session_ids[1]:
                 raise OffsetReferenceError("offset workers issued an identical session ID")
 
@@ -487,19 +624,16 @@ class TwoOnlineOffsetTransport(_TwoOnlineShareEvaluator):
             if schedule.get("nonlinear") is not None:
                 from .masked_wire import ClientRegions
 
-                self._nonlinear = ClientRegions(schedule, compiled.runtime_schedule_digest,
-                                                 self._sessions, post)
+                # Publish ownership before arm requests, including partial failure.
+                self._nonlinear = ClientRegions.__new__(ClientRegions)
+                self._nonlinear.__init__(schedule, compiled.runtime_schedule_digest,
+                                         self._sessions, post)
             if composition.components["linear"].params.get("dispatch") == "seed_first":
                 self._seed_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pllm-offset-seed")
-            self._closed = False
-        except BaseException:
-            for index, session_id in enumerate(session_ids):
-                try:
-                    post(index, f"/v1/offset-reference/sessions/{session_id}/cancel",
-                         phase="teardown")
-                except (httpx.HTTPError, OffsetReferenceError):
-                    pass
-            raise
+                self._seed_shutdown_done = False
+        except BaseException as error:
+            return _WorkerOutcome(error=error)
+        return _WorkerOutcome()
 
     @property
     def http_body_costs(self) -> dict[str, dict[str, int]]:
@@ -507,81 +641,268 @@ class TwoOnlineOffsetTransport(_TwoOnlineShareEvaluator):
         return {role: dict(values) for role, values in self._http_bodies.items()}
 
     def __call__(self, stage_id: str, activation: np.ndarray) -> np.ndarray:
-        if self._closed:
-            raise OffsetReferenceError("offset worker session is already terminal")
-        if not self._call_lock.acquire(blocking=False):
-            raise OffsetReferenceError("offset session already has an active stage")
-        try:
-            result = super().__call__(stage_id, activation)
-            if self._closed:
-                raise OffsetReferenceError("offset session cancelled during its stage")
-            return result
-        except BaseException:
-            self.abort()
-            raise
-        finally:
-            self._call_lock.release()
+        from .planned_client import _resolve_owned
 
-    def _begin_seed(self, stage_id: str, payload: bytes):
-        if self._seed_executor is None:
-            return None
-        if self._closed:
-            raise OffsetReferenceError("offset session closed before seed dispatch")
-        return self._seed_executor.submit(contextvars.copy_context().run, self._exchange_b, stage_id, [payload])
+        return _resolve_owned(self._invoke_owned("stage", lambda retirement_pass:
+            super(TwoOnlineOffsetTransport, self)._call_owned(stage_id, activation)))
+
+    def _invoke_owned(self, kind, invoke):
+        from .masked_wire import _RetirementPass
+        from .planned_client import _capture_worker
+
+        retirement_pass = _RetirementPass()
+        admitted = _capture_worker(self._admit_call, kind)
+        if admitted.error is not None:
+            return admitted
+        self._active_retirement_pass = retirement_pass
+        outcome = None
+        cleanup_needed = False
+        try:
+            captured = _capture_worker(invoke, retirement_pass)
+            outcome = retirement_pass.observe(captured if captured.error is not None else captured.value)
+            if outcome.error is not None:
+                retirement_pass.observe(_capture_worker(self._request_close, "cancel"))
+        finally:
+            # Publication and close are serialized at this fence. Once released,
+            # a successful result is committed even if close starts immediately.
+            with self._finish_lock:
+                if outcome is not None and outcome.error is None and self._close_requested:
+                    outcome = retirement_pass.observe(_capture_worker(self._cancelled_call))
+                cleanup_needed = self._close_requested
+                self._seed_result = None
+                self._active_thread = None
+                self._call_lock.release()
+        if cleanup_needed:
+            cleanup = _capture_worker(self._finish_owned, self._disposition, retirement_pass=retirement_pass)
+            retirement_pass.observe(cleanup if cleanup.error is not None else cleanup.value)
+        with self._finish_lock:
+            if self._active_retirement_pass is retirement_pass and not self._cleanup_active:
+                self._active_retirement_pass = None
+        return retirement_pass.settle(outcome)
+
+    @staticmethod
+    def _cancelled_call():
+        raise OffsetReferenceError("offset session cancelled during its call")
+
+    def _admit_call(self, kind):
+        with self._finish_lock:
+            if (not self._construction_ready or self._close_requested
+                or self._closed or self._cleanup_active):
+                raise OffsetReferenceError("offset worker session is already terminal")
+            if not self._call_lock.acquire(blocking=False):
+                raise OffsetReferenceError(f"offset session already has an active {kind}")
+            self._active_thread = threading.get_ident()
+
+    def _begin_seed(self, stage_id: str, payload: bytes) -> "_FutureSlot | None":
+        from .masked_wire import _FutureSlot, _SlotDestination, _submit_future_owned
+
+        with self._finish_lock:
+            if self._close_requested:
+                raise OffsetReferenceError("offset session closed before seed dispatch")
+            if self._seed_executor is None:
+                return None
+            if self._seed_future is not None:
+                raise OffsetReferenceError("offset seed ownership is still pending")
+            slot = _FutureSlot(_SlotDestination())
+            self._seed_future = slot
+            executor = self._seed_executor
+        def exchange_seed():
+            with self._finish_lock:
+                self._seed_thread = threading.get_ident()
+            try:
+                return self._exchange_b(stage_id, [payload])
+            finally:
+                with self._finish_lock:
+                    self._seed_thread = None
+        # Bootstrap startup is awaited without the owner lock. Publication alone
+        # rechecks close permission under it; neutral launch never sees payload.
+        submitted = _submit_future_owned(slot, executor, exchange_seed, (),
+            dispatch_lock=self._finish_lock, permitted=lambda: not self._close_requested,
+            retirement_pass=self._active_retirement_pass)
+        self._active_retirement_pass.observe(submitted)
+        return slot
+
+    def _adopt_seed_slot_owned(self, slot):
+        from .masked_wire import _adopt_future_owned
+
+        outcome, released = _adopt_future_owned(slot)
+        if released:
+            self._seed_result = slot.destination.value
+            slot.destination.value = None
+            self._seed_future = None
+        return outcome
+
+    def _take_seed_owned(self, slot):
+        from .planned_client import _WorkerOutcome
+
+        retirement_pass = self._active_retirement_pass
+        outcome = retirement_pass.attempt(slot, "adopt", lambda: self._adopt_seed_slot_owned(slot))
+        if outcome.error is not None:
+            return outcome
+        if self._seed_future is not None:
+            return retirement_pass.observe(_WorkerOutcome(error=OffsetReferenceError(
+                "offset seed adoption is pending")))
+        return _WorkerOutcome(value=self._seed_result)
 
     def gated_block(self, phase: str, step: dict, gate: np.ndarray, up: np.ndarray) -> np.ndarray:
-        if self._closed or self._nonlinear is None:
+        from .planned_client import _resolve_owned
+
+        if self._nonlinear is None:
             raise OffsetReferenceError("offset session has no admitted nonlinear region")
-        if not self._call_lock.acquire(blocking=False):
-            raise OffsetReferenceError("offset session already has an active region")
-        try:
-            output = self._nonlinear.run(phase, step, gate, up)
-            if self._closed:
-                raise OffsetReferenceError("offset session cancelled during its nonlinear region")
-            return output
-        except BaseException:
-            self.abort()
-            raise
-        finally:
-            self._call_lock.release()
+        return _resolve_owned(self._invoke_owned("region", lambda retirement_pass:
+            self._nonlinear._run_owned(phase, step, gate, up, retirement_pass=retirement_pass)))
 
     @property
     def nonlinear_costs(self) -> dict[str, int]:
         return {} if self._nonlinear is None else dict(self._nonlinear.stats)
 
-    def _finish(self, action: str) -> None:
+    @property
+    def retired(self) -> bool:
         with self._finish_lock:
-            if self._closed:
-                return
-            self._closed = True
+            return self._retired_locked()
+
+    def _retired_locked(self):
+        return (self._close_requested and self._active_thread is None
+                and not self._cleanup_active and self._seed_thread is None
+                and self._seed_future is None and self._seed_result is None
+                and (self._nonlinear is None or self._nonlinear.retired)
+                and all(state in {"not_submitted", "auth_rejected", "retired"}
+                        for state in self._admission_state)
+                and not any(self._terminal_inflight) and self._seed_shutdown_done)
+
+    def _request_close(self, action: str) -> None:
+        with self._finish_lock:
+            self._close_requested = True
+            if self._disposition is None or action == "cancel":
+                self._disposition = action
         if self._nonlinear is not None:
             self._nonlinear.cancel()
-        failures = False
-        for index, (client, key, session_id) in enumerate(zip(
-            self._clients, self._keys, self._sessions, strict=True,
-        )):
-            try:
-                with client.stream(
-                    "POST", f"/v1/offset-reference/sessions/{session_id}/{action}",
-                    headers={"authorization": f"Bearer {key}"},
-                ) as response:
-                    failures |= response.status_code != 200
-                    response_size = 0
-                    for chunk in response.iter_bytes():
-                        response_size += len(chunk)
-                        if response_size > 4_096:
-                            failures = True
-                            break
-                    if response_size <= 4_096:
-                        values = self._http_bodies[("worker_a", "worker_b")[index]]
-                        values["teardown_upload_bytes"] += len(response.request.content)
-                        values["teardown_download_bytes"] += response_size
-            except httpx.HTTPError:
-                failures = True
-        if self._seed_executor is not None:
-            self._seed_executor.shutdown(wait=True, cancel_futures=True)
-        if failures and action == "complete":
-            raise OffsetReferenceError("offset worker completion failed")
+
+    def _finish(self, action: str) -> None:
+        from .masked_wire import _RetirementPass
+        from .planned_client import _resolve_owned
+
+        with self._finish_lock:
+            thread = threading.get_ident()
+            own = thread in (self._active_thread, self._seed_thread, self._cleanup_thread)
+            if self._nonlinear is not None:
+                own = own or self._nonlinear.owns_current_thread
+            retirement_pass = self._active_retirement_pass if own else None
+        _resolve_owned(self._finish_owned(action,
+            retirement_pass=retirement_pass or _RetirementPass()))
+
+    def _finish_owned(self, action, *, retirement_pass):
+        from .masked_wire import _abort_slot_owned, _shutdown_slots_owned, _slot_shutdown_eligible
+        from .planned_client import _WorkerOutcome, _capture_worker
+
+        retirement_pass.observe(_capture_worker(self._request_close, action))
+        with self._finish_lock:
+            if (self._active_thread is not None or self._cleanup_active
+                or self._seed_thread == threading.get_ident()):
+                return retirement_pass.settle(_WorkerOutcome(error=OffsetReferenceError(
+                    "offset worker retirement is pending")))
+            if not self._retire_lock.acquire(blocking=False):
+                return retirement_pass.settle(_WorkerOutcome(error=OffsetReferenceError(
+                    "offset worker retirement is pending")))
+            self._cleanup_active = True
+            self._cleanup_thread = threading.get_ident()
+            self._active_retirement_pass = retirement_pass
+        try:
+            if self._seed_future is not None:
+                slot = self._seed_future
+                with slot.ticket._condition:
+                    published = slot.ticket._published
+                if not published:
+                    _abort_slot_owned(slot, retirement_pass=retirement_pass)
+                if published or slot.bootstrap_exited:
+                    retirement_pass.attempt(slot, "adopt", lambda: self._adopt_seed_slot_owned(slot))
+            if self._seed_future is None:
+                self._seed_result = None
+            if self._nonlinear is not None and not self._nonlinear.retired:
+                retirement_pass.attempt(self._nonlinear, "retire", lambda:
+                    self._nonlinear._retire_owned(retirement_pass=retirement_pass))
+            for index in range(2):
+                if self._admission_state[index] != "known" or self._worker_finished[index]:
+                    continue
+                def terminal(index=index):
+                    from .planned_client import _settle_owned
+
+                    # Dispatch commit fixes this attempt's action. A failed
+                    # attempt may choose cancel on a later explicit invocation.
+                    with self._finish_lock:
+                        self._terminal_action[index] = self._disposition
+                        self._terminal_inflight[index] = True
+                        disposition = self._terminal_action[index]
+                    context = None
+                    def enter():
+                        nonlocal context
+                        context = self._clients[index].stream("POST",
+                            f"/v1/offset-reference/sessions/{self._admission_id[index]}/{disposition}",
+                            headers={"authorization": f"Bearer {self._keys[index]}"})
+                        return context.__enter__()
+                    try:
+                        entered = retirement_pass.observe(_capture_worker(enter))
+                        if entered.error is not None:
+                            return entered
+                        response = entered.value
+                        def body():
+                            size = 0
+                            request_size = len(response.request.content)
+                            for chunk in response.iter_bytes():
+                                size += len(chunk)
+                                if size > 4_096:
+                                    raise OffsetReferenceError("offset worker response exceeds its body limit")
+                            costs = self._http_bodies[("worker_a", "worker_b")[index]]
+                            costs["teardown_upload_bytes"] += request_size
+                            costs["teardown_download_bytes"] += size
+                            if response.status_code != 200:
+                                raise OffsetReferenceError("offset worker terminal request failed")
+                            # Existing bounded-body/200 witness commits before
+                            # response exit. Exit failure cannot undo this ack.
+                            with self._finish_lock:
+                                self._worker_finished[index] = True
+                                self._admission_state[index] = "retired"
+                        delivered = retirement_pass.observe(_capture_worker(body))
+                        error = delivered.error
+                        def exit_response():
+                            return context.__exit__(type(error) if error is not None else None, error,
+                                error.__traceback__ if error is not None else None)
+                        exited = retirement_pass.observe(_capture_worker(exit_response))
+                        return _settle_owned(delivered, secondary=(exited,))
+                    finally:
+                        with self._finish_lock:
+                            self._terminal_inflight[index] = False
+                            if not self._worker_finished[index]:
+                                self._terminal_action[index] = None
+                retirement_pass.attempt(self, ("terminal", index), terminal)
+            if (not self._seed_shutdown_done and (self._seed_future is None
+                or _slot_shutdown_eligible(self._seed_future))):
+                executor = self._seed_executor
+                slots = [self._seed_future] if self._seed_future is not None else []
+                def shutdown():
+                    outcome = _shutdown_slots_owned(executor, slots)
+                    if outcome.error is None:
+                        self._seed_shutdown_done = True
+                        self._seed_executor = None
+                    return outcome
+                retirement_pass.attempt(executor, "shutdown", shutdown)
+            if self._seed_future is not None and self._seed_future.bootstrap_exited:
+                slot = self._seed_future
+                retirement_pass.attempt(slot, "adopt", lambda: self._adopt_seed_slot_owned(slot))
+            if self._seed_future is None:
+                self._seed_result = None
+        finally:
+            with self._finish_lock:
+                self._retire_lock.release()
+                self._cleanup_active = False
+                self._cleanup_thread = None
+                self._active_retirement_pass = None
+                self._closed = self._retired_locked()
+        outcome = retirement_pass.settle(_WorkerOutcome() if self.retired else
+            _WorkerOutcome(error=OffsetReferenceError("offset worker retirement is pending")))
+        if outcome.error is not None:
+            self._finish_outcomes.append(outcome)
+        return outcome
 
     def complete(self) -> None:
         """Finish after the compiled decoder completes successfully."""
@@ -595,4 +916,11 @@ class TwoOnlineOffsetTransport(_TwoOnlineShareEvaluator):
         return self
 
     def __exit__(self, *_exc: object) -> None:
-        self.abort()
+        from .masked_wire import _RetirementPass
+        from .planned_client import _WorkerOutcome, _resolve_owned
+
+        original = _exc[1] if len(_exc) > 1 else None
+        retirement_pass = _RetirementPass()
+        retirement_pass.observe(_WorkerOutcome(error=original))
+        cleanup = self._finish_owned("cancel", retirement_pass=retirement_pass)
+        _resolve_owned(retirement_pass.settle(cleanup))

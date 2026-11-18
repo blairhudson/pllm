@@ -97,26 +97,115 @@ class RetainedExecution:
         self.selections = {}
         self.positions = {}
         self.failed = False
+        self._cleanup_pending = False
+        self._cleanup_acks = set()
+        self._closed_owners = {}
+        self._prune_acks = set()
+        self._burn_pending = None
+        self._burn_complete = False
+
+    def _fresh_cleanup_epoch(self):
+        self._cleanup_acks.clear()
+        self._closed_owners.clear()
+        self._prune_acks.clear()
+
+    def _require_available(self):
+        if self.failed or self._cleanup_pending or self._burn_pending is not None:
+            raise TransformerClientError("retained execution is burned or cleanup is pending")
+
+    def _clear_owned_state(self):
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
+        self._cleanup_pending = True
+        # Runtime cache entries alias these owners; they are not extra closes.
+        # This map stays authoritative until each distinct close acknowledges.
+        captured = _capture_worker(lambda: {id(owner): owner for owner in self.owners.values()})
+        outcomes = [captured]
+        targets = dict(self._closed_owners)
+        if captured.error is None:
+            targets.update(captured.value)
+        for identity, owner in targets.items():
+            if self._closed_owners.get(identity) is not owner:
+                current = _capture_worker(lambda: owner.close())
+                outcomes.append(current)
+                if current.error is not None:
+                    continue
+                # Strong identity root and close receipt precede any
+                # fallible alias enumeration/pruning. Retry pruning only.
+                self._closed_owners[identity] = owner
+
+            if identity not in self._prune_acks:
+                def prune():
+                    for layer, candidate in list(self.owners.items()):
+                        if candidate is owner:
+                            del self.owners[layer]
+
+                current = _capture_worker(prune)
+                outcomes.append(current)
+                if current.error is None:
+                    self._prune_acks.add(identity)
+        for name in ("selections", "positions"):
+            if name not in self._cleanup_acks:
+                current = _capture_worker(lambda: getattr(self, name).clear())
+                outcomes.append(current)
+                if current.error is None:
+                    self._cleanup_acks.add(name)
+        if (captured.error is None and not self.owners
+                and self._prune_acks == set(self._closed_owners)
+                and self._cleanup_acks == {"selections", "positions"}):
+            self._cleanup_pending = False
+        _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=outcomes))
+        if self._cleanup_pending:
+            raise TransformerClientError("retained cleanup is pending")
 
     def reset(self):
-        for owner in self.owners.values():
-            owner.close()
-        self.owners.clear()
-        self.selections.clear()
-        self.positions.clear()
+        if self._burn_pending is not None:
+            self.burn(self._burn_pending["runtime"])
+        self._clear_owned_state()
         self.input_rows = 0
         self.failed = False
+        self._burn_complete = False
 
     def burn(self, runtime):
-        self.reset()
+        from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned, _settle_owned
+
         self.failed = True
+        if self._burn_complete:
+            return
+        if self._burn_pending is None:
+            self._burn_pending = {"runtime": runtime, "acks": set()}
+            # self.owners retains authoritative roots before runtime aliases
+            # can be replaced, including every owner whose close fails.
+            self._cleanup_pending = True
+        pending = self._burn_pending
+        runtime = pending["runtime"]
+        outcomes = []
+
+        def install_caches():
+            runtime.caches = [LayerCache() for _ in range(runtime.layers)]
+
+        def invalidate():
+            runtime._snapshot_basis = None
+
         # A partial layer update cannot qualify for continuation or retry.
-        runtime.caches = [LayerCache() for _ in range(runtime.layers)]
-        runtime._snapshot_basis = None
+        for name, action in (("owners", lambda: self._clear_owned_state()),
+                             ("snapshot", invalidate), ("caches", install_caches)):
+            if name not in pending["acks"]:
+                current = _capture_worker(action)
+                outcomes.append(current)
+                if current.error is None:
+                    pending["acks"].add(name)
+        if pending["acks"] == {"owners", "snapshot", "caches"}:
+            self.input_rows = 0
+            self._burn_pending = None
+            self._burn_complete = True
+        _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=outcomes))
+        if self._burn_pending is not None:
+            raise TransformerClientError("retained burn cleanup is pending")
 
     def begin(self, runtime, rows):
-        if self.failed:
-            raise TransformerClientError("retained execution is burned")
+        self._require_available()
+        self._fresh_cleanup_epoch()
         self.positions.clear()
         self.selections.clear()
         if runtime.position == 0:
@@ -147,6 +236,7 @@ class RetainedExecution:
 
     def observe(self, operation, result, runtime):
         """Compiled semantic hook after probabilities / weighted attention values."""
+        self._require_available()
         if runtime.position != 0 or operation.get("layer") not in self.layers:
             return
         layer = operation["layer"]
@@ -158,12 +248,14 @@ class RetainedExecution:
                     or not np.all(np.isfinite(scores))):
                 raise TransformerClientError("retained importance lacks complete prefill probabilities")
             importance = scores[0, :, -self.observation_rows:, :].mean(axis=(0, 1), dtype=np.float32)
+            self._fresh_cleanup_epoch()
             self.selections[layer] = static_retention(importance, keep=self.retained_rows, recent=self.observation_rows)
         elif operation["id"] == binding["commit_after"]:
             cache = runtime.caches[layer]
             if (layer in self.owners or layer not in self.selections or type(cache) is not LayerCache
                     or cache.length != self.input_rows or cache.key is None or cache.value is None):
                 raise TransformerClientError("retained prefill lacks paired state and selected positions")
+            self._fresh_cleanup_epoch()
             owner = RetainedLayerCache(cache.key[:cache.length], cache.value[:cache.length], self.selections.pop(layer),
                 capacity=self.retained_rows + self.document["max_decode_steps"],
                 maximum_position=self.input_rows + self.document["max_decode_steps"])
@@ -171,6 +263,8 @@ class RetainedExecution:
             runtime.caches[layer] = owner
 
     def append(self, layer, position, key, value):
+        self._require_available()
+        self._fresh_cleanup_epoch()
         owner = self.owners[layer]
         owner.append(position, key, value)
         keys, values, positions = owner.gather()
@@ -178,7 +272,9 @@ class RetainedExecution:
         return keys.transpose(1, 0, 2)[None], values.transpose(1, 0, 2)[None]
 
     def finish(self, position):
+        self._require_available()
         if (self.selections or set(self.owners) != set(self.layers)
                 or any(owner.position != position for owner in self.owners.values())):
             raise TransformerClientError("retained decoder did not commit every state owner")
+        self._fresh_cleanup_epoch()
         self.positions.clear()

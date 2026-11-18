@@ -90,6 +90,8 @@ class IndexedClientTokenizer(TokenizerContract):
         from .bundle_storage import binary_digest
 
         self._lock = threading.RLock()
+        self._cache_released = set()
+        self.light = None
         self._temporary = None
         self.db = None
         self._closed = False
@@ -134,9 +136,11 @@ class IndexedClientTokenizer(TokenizerContract):
             self.db.execute("PRAGMA mmap_size=0")
             self.rank = lru_cache(maxsize=2048)(self._rank)
             self.token_id = lru_cache(maxsize=2048)(self._token_id)
-        except BaseException:
-            self.close()
-            raise
+        except BaseException as error:
+            from .planned_client import _WorkerOutcome, _resolve_owned
+
+            cleanup = self._close_owned()
+            _resolve_owned(_WorkerOutcome(error=error), secondary=(cleanup,))
 
     def _rank(self, left, right):
         row = self.db.execute("SELECT rank FROM merges WHERE a=? AND b=?", (left, right)).fetchone()
@@ -189,18 +193,46 @@ class IndexedClientTokenizer(TokenizerContract):
                         pieces.append(row[0])
             return self.light.decoder.decode(pieces)
 
-    def close(self):
+    def _close_owned(self):
+        from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
+
         with self._lock:
             self._closed = True
-            for name in ("rank", "token_id"):
-                if hasattr(self, name):
-                    getattr(self, name).cache_clear()
-            if self.db is not None:
+            outcomes = []
+
+            def release_cache(name):
+                getattr(self, name).cache_clear()
+                self._cache_released.add(name)
+
+            def release_light():
+                # Release only this owner's reference, not aliases or providers.
+                self.light = None
+
+            def release_database():
                 self.db.close()
                 self.db = None
-            if self._temporary is not None:
+
+            def release_temporary():
                 self._temporary.cleanup()
                 self._temporary = None
+
+            for name in ("rank", "token_id"):
+                if name not in self._cache_released and hasattr(self, name):
+                    outcomes.append(_capture_worker(release_cache, name))
+            if self.light is not None:
+                outcomes.append(_capture_worker(release_light))
+            if self.db is not None:
+                outcomes.append(_capture_worker(release_database))
+            # A failed SQLite close retains both database and directory for retry.
+            if self.db is None and self._temporary is not None:
+                outcomes.append(_capture_worker(release_temporary))
+            # Keep full carriers for this pass only; upstream owns failure history.
+            return _settle_owned(_WorkerOutcome(), secondary=outcomes)
+
+    def close(self):
+        from .planned_client import _resolve_owned
+
+        return _resolve_owned(self._close_owned())
 
     def __del__(self):
         if hasattr(self, "_lock"):

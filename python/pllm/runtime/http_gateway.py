@@ -94,10 +94,26 @@ def validate_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
 
 
 def validate_response_body(value: Any) -> dict[str, Any]:
+    return _validate_response_fields(value, local_input=None)
+
+
+def validate_local_response_body(value, *, admitted_input):
+    """Private local entry; caller must first admit against its actual owner budget."""
+    from .prompt_input import _OwnedIds
+    if (type(admitted_input) is not dict or set(admitted_input) != {"kind", "ids"}
+            or admitted_input.get("kind") != "token_ids"
+            or type(admitted_input.get("ids")) is not _OwnedIds
+            or value.get("input") is not admitted_input):
+        raise GatewayError("local input lacks owned token custody", param="input")
+    return _validate_response_fields(value, local_input=admitted_input)
+
+
+def _validate_response_fields(value, *, local_input):
     body = _object_body(value)
     validate_fields(body, _RESPONSE_FIELDS)
     _model(body.get("model"))
-    _input(body.get("input"))
+    if local_input is None:
+        _input(body.get("input"))
     _optional_bool(body, "stream")
     _optional_bool(body, "parallel_tool_calls")
     _optional_bool(body, "store")
@@ -557,12 +573,17 @@ def iter_chat_sse(
 
 
 def exception_envelope(exc: Exception) -> dict[str, Any]:
+    from .planned_client import _OwnedFatalCapsule
+    if isinstance(exc, (_OwnedFatalCapsule, BaseExceptionGroup)):
+        # Never retrieve private originals, inspect children, or stringify a
+        # group. A constant group title does not make raw children public.
+        return error_envelope("Runtime error", "server_error", "runtime_error")
     if isinstance(exc, GatewayError):
         return exc.to_dict()
     status_code = getattr(exc, "status_code", 500)
     error_type = "invalid_request_error" if 400 <= status_code < 500 else "server_error"
     code = "runtime_error" if error_type == "server_error" else "invalid_request_error"
-    return error_envelope(str(exc) or "Runtime error", error_type, code)
+    return error_envelope("Runtime error", error_type, code)
 
 
 def _object_body(value: Any) -> dict[str, Any]:

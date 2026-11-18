@@ -49,11 +49,29 @@ class _WorkerSession:
     rows_by_stage: dict[str, int] = field(default_factory=dict)
     terminal: bool = False
     nonlinear: WorkerRegions | None = None
+    active_operations: int = 0
+    disposition: str | None = None
+    finish_outcomes: list[Any] = field(default_factory=list, repr=False)
+    ready: bool = False
 
     def burn(self) -> None:
+        """Close admission only; active request owns native execution."""
         self.terminal = True
-        if self.nonlinear is not None:
-            self.nonlinear.cancel()
+
+    @property
+    def retired(self) -> bool:
+        return (self.terminal and not self.active_operations
+                and (self.nonlinear is None or self.nonlinear.retired))
+
+    def retire(self):
+        from .planned_client import _WorkerOutcome, _capture_worker
+
+        if self.active_operations:
+            return _WorkerOutcome(error=ValueError("offset worker retirement is pending"))
+        outcome = (_WorkerOutcome() if self.nonlinear is None or self.nonlinear.retired else
+                   _capture_worker(self.nonlinear.cancel))
+        self.finish_outcomes.append(outcome)
+        return outcome
 
 
 def _reject(message: str, *, status: int = 409) -> HTTPException:
@@ -187,7 +205,9 @@ def create_offset_worker_app(
                 artifact_cache.close()
             with lock:
                 for session in sessions.values():
+                    session.disposition = "cancel"
                     session.burn()
+                    session.retire()
 
     app = FastAPI(title="PLLM bounded offset worker", docs_url=None, redoc_url=None,
                   openapi_url=None, lifespan=lifespan)
@@ -204,13 +224,61 @@ def create_offset_worker_app(
     def lookup(session_id: str) -> _WorkerSession:
         with lock:
             session = sessions.get(session_id)
-            if session is None or session.terminal:
+            if session is None or session.terminal or not session.ready:
                 raise _reject("offset worker session is not active")
             if time.monotonic() - session.last_active > _SESSION_IDLE_SECONDS:
+                session.disposition = "cancel"
                 session.burn()
+                session.retire()
                 raise _reject("offset worker session has expired")
             session.last_active = time.monotonic()
             return session
+
+    def begin_operation(session: _WorkerSession) -> None:
+        with lock:
+            if session.terminal or not session.ready:
+                raise _reject("offset worker session is not active")
+            session.active_operations += 1
+
+    def release_operation(session: _WorkerSession):
+        from .planned_client import _WorkerOutcome
+
+        with lock:
+            session.active_operations -= 1
+            return session.retire() if session.terminal else _WorkerOutcome()
+
+    def present_failure(session, outcome, message, *, status=None):
+        # Original carriers remain private. ASGI receives only fresh fixed-text
+        # presentation, outside an active exception handler, without raw chains.
+        from .planned_client import _OwnedFatalCapsule
+
+        if session is not None:
+            session.finish_outcomes.append(outcome)
+        if isinstance(outcome.error, asyncio.CancelledError):
+            presented = asyncio.CancelledError()
+        elif not isinstance(outcome.error, Exception):
+            presented = _OwnedFatalCapsule(outcome)
+        else:
+            if isinstance(outcome.error, HTTPException):
+                status = outcome.error.status_code
+                if status == 413:
+                    message = "offset worker request exceeds the body limit"
+            elif status is None or not isinstance(outcome.error, (
+                AttributeError, ProtocolError, TransformerEngineError, TypeError, ValueError, KeyError,
+                RuntimeError,
+            )):
+                status = (400 if isinstance(outcome.error, (
+                    ProtocolError, TransformerEngineError, TypeError, ValueError, KeyError,
+                )) else 500)
+            presented = _reject(message, status=status)
+        try:
+            raise presented
+        except BaseException:
+            # Clear native chains, including an inherited caller handler. Bare
+            # re-raise preserves these cleared slots; `from None` alone does not.
+            BaseException.__cause__.__set__(presented, None)
+            BaseException.__context__.__set__(presented, None)
+            raise
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -352,63 +420,70 @@ def create_offset_worker_app(
         request: Request, authorization: str | None = Header(default=None),
     ) -> dict[str, Any]:
         authenticate(authorization)
+        from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
+
+        session = None
+        failure = None
+        message = "offset worker session document is invalid"
+        status = 400
+        phase_errors = (UnicodeError, json.JSONDecodeError, ValueError)
         try:
             body = json.loads((await _limited_body(request, 16_384)).decode("utf-8"),
                               object_pairs_hook=_strict_object)
-        except (UnicodeError, json.JSONDecodeError, ValueError) as exc:
-            raise _reject("offset worker session document is invalid", status=400) from exc
-        expected = {
-            "schema", "model", "role", "topology_digest", "decoder_plan",
-            "max_input_tokens", "max_new_tokens", "body_fingerprint",
-            "stage_commitment", "runtime_config_digest", "composition_digest",
-        }
-        if row_layout is not None:
-            expected.add("residue_layout_digest")
-        if require_continuation or (type(body) is dict and "decoder_continuation" in body):
-            expected.add("decoder_continuation")
-        if type(body) is not dict or set(body) != expected:
-            raise _reject("offset worker session schema differs")
-        bound = body["max_input_tokens"]
-        output_bound = body["max_new_tokens"]
-        if (
-            body["schema"] != _SESSION_SCHEMA
-            or body["model"] != model_id
-            or body["role"] != role_id
-            or body["topology_digest"] != graph_digest
-            or type(bound) is not int or not 1 <= bound <= (4096 if "decoder_continuation" in body else 64)
-            or type(output_bound) is not int or not 1 <= output_bound <= _MAX_OUTPUT_TOKENS
-            or type(body["decoder_plan"]) is not str
-            or len(body["decoder_plan"]) != 64
-            or any(char not in "0123456789abcdef" for char in body["decoder_plan"])
-            or body["body_fingerprint"] != metadata["body_fingerprint"]
-            or body["stage_commitment"] != metadata["seeded_stage_commitment"]
-            or body["runtime_config_digest"] != metadata["runtime_config_digest"]
-            or type(body["composition_digest"]) is not str
-            or len(body["composition_digest"]) != 64
-            or any(char not in "0123456789abcdef" for char in body["composition_digest"])
-            or (composition_digest is not None and body["composition_digest"] != composition_digest)
-            or (row_layout is not None and body.get("residue_layout_digest") != row_layout)
-            or len(model.stages) * (1 + output_bound) > _MAX_TOTAL_CALLS
-        ):
-            raise _reject("offset worker session commitments differ")
-        try:
+            message, status = "offset worker session schema differs", 409
+            expected = {
+                "schema", "model", "role", "topology_digest", "decoder_plan",
+                "max_input_tokens", "max_new_tokens", "body_fingerprint",
+                "stage_commitment", "runtime_config_digest", "composition_digest",
+            }
+            if row_layout is not None:
+                expected.add("residue_layout_digest")
+            if require_continuation or (type(body) is dict and "decoder_continuation" in body):
+                expected.add("decoder_continuation")
+            if type(body) is not dict or set(body) != expected:
+                raise _reject(message)
+            message = "offset worker session commitments differ"
+            bound = body["max_input_tokens"]
+            output_bound = body["max_new_tokens"]
+            if (
+                body["schema"] != _SESSION_SCHEMA
+                or body["model"] != model_id
+                or body["role"] != role_id
+                or body["topology_digest"] != graph_digest
+                or type(bound) is not int or not 1 <= bound <= (4096 if "decoder_continuation" in body else 64)
+                or type(output_bound) is not int or not 1 <= output_bound <= _MAX_OUTPUT_TOKENS
+                or type(body["decoder_plan"]) is not str
+                or len(body["decoder_plan"]) != 64
+                or any(char not in "0123456789abcdef" for char in body["decoder_plan"])
+                or body["body_fingerprint"] != metadata["body_fingerprint"]
+                or body["stage_commitment"] != metadata["seeded_stage_commitment"]
+                or body["runtime_config_digest"] != metadata["runtime_config_digest"]
+                or type(body["composition_digest"]) is not str
+                or len(body["composition_digest"]) != 64
+                or any(char not in "0123456789abcdef" for char in body["composition_digest"])
+                or (composition_digest is not None and body["composition_digest"] != composition_digest)
+                or (row_layout is not None and body.get("residue_layout_digest") != row_layout)
+                or len(model.stages) * (1 + output_bound) > _MAX_TOTAL_CALLS
+            ):
+                raise _reject(message)
+            message = "offset worker has no matching compiled plan"
+            phase_errors = (AttributeError, KeyError, TypeError, ValueError)
             plan = lower_model(
                 semantic_source_config(model.config), batch=1,
                 max_input_tokens=bound, max_new_tokens=output_bound,
             )
-        except (AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise _reject("offset worker has no matching compiled plan") from exc
-        if plan.digest != body["decoder_plan"]:
-            raise _reject("offset worker decoder plan differs")
-        if composition is not None:
-            try:
+            message = "offset worker decoder plan differs"
+            if plan.digest != body["decoder_plan"]:
+                raise _reject(message)
+            if composition is not None:
+                message = "offset worker composition has incomplete decoder coverage"
+                phase_errors = (AttributeError, KeyError, RuntimeError, TypeError, ValueError)
                 plan.runtime_schedule(composition)
-            except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
-                raise _reject("offset worker composition has incomplete decoder coverage") from exc
 
-        continuation_slot = None
-        if "decoder_continuation" in body:
-            try:
+            continuation_slot = None
+            if "decoder_continuation" in body:
+                message = "offset worker continuation commitment differs"
+                phase_errors = (KeyError, RuntimeError, TypeError, ValueError)
                 from pllm.configuration import Pipeline
                 from .continuation_admission import admit_continuation
 
@@ -420,61 +495,97 @@ def create_offset_worker_app(
                 if any(bound * max(model.stages[sid].spec.in_features, model.stages[sid].spec.out_features)
                        > _MAX_TENSOR_ELEMENTS for sid in engine.seeded_stage_ids(model_id)):
                     raise ValueError("continuation full-miss rows exceed worker tensor capacity")
-            except (KeyError, RuntimeError, TypeError, ValueError) as exc:
-                raise _reject("offset worker continuation commitment differs") from exc
 
-        with lock:
-            now = time.monotonic()
-            for key, old in list(sessions.items()):
-                if old.terminal or now - old.last_active > _SESSION_IDLE_SECONDS:
-                    old.burn()
-                    del sessions[key]
-            if len(sessions) >= _MAX_SESSIONS:
-                raise _reject("offset worker session capacity exceeded", status=503)
-            session_id = secrets.token_hex(16)
-            sessions[session_id] = _WorkerSession(
-                session_id, plan.digest, bound, output_bound, now,
-            )
-            if nonlinear_layout is not None:
-                schedule = plan.runtime_schedule(composition)
-                sessions[session_id].nonlinear = WorkerRegions(schedule.to_dict(), schedule.digest,
-                    0 if role_id == "worker_a" else 1, output_bound)
-        return {
-            "schema": _SESSION_SCHEMA,
-            "id": session_id,
-            "role": role_id,
-            "topology_digest": graph_digest,
-            "decoder_plan": plan.digest,
-            "body_fingerprint": metadata["body_fingerprint"],
-            "stage_commitment": metadata["seeded_stage_commitment"],
-            **({"residue_layout_digest": row_layout} if row_layout is not None else {}),
-            **({"decoder_continuation": continuation_slot} if continuation_slot is not None else {}),
-        }
+            message, status = "offset worker session capacity exceeded", 503
+            phase_errors = ()
+            with lock:
+                now = time.monotonic()
+                for key, old in list(sessions.items()):
+                    if old.terminal or now - old.last_active > _SESSION_IDLE_SECONDS:
+                        if not old.terminal:
+                            old.disposition = "cancel"
+                        old.burn()
+                        old.retire()
+                        if old.retired:
+                            del sessions[key]
+                if len(sessions) >= _MAX_SESSIONS:
+                    raise _reject(message, status=503)
+                session_id = secrets.token_hex(16)
+                session = _WorkerSession(session_id, plan.digest, bound, output_bound, now)
+                sessions[session_id] = session
+                message, status = "offset worker session initialization failed", 500
+                if nonlinear_layout is not None:
+                    session.nonlinear = WorkerRegions._inert()
+                    schedule = plan.runtime_schedule(composition)
+                    session.nonlinear._initialize(schedule.to_dict(), schedule.digest,
+                        0 if role_id == "worker_a" else 1, output_bound)
+                result = {
+                    "schema": _SESSION_SCHEMA,
+                    "id": session_id,
+                    "role": role_id,
+                    "topology_digest": graph_digest,
+                    "decoder_plan": plan.digest,
+                    "body_fingerprint": metadata["body_fingerprint"],
+                    "stage_commitment": metadata["seeded_stage_commitment"],
+                    **({"residue_layout_digest": row_layout} if row_layout is not None else {}),
+                    **({"decoder_continuation": continuation_slot} if continuation_slot is not None else {}),
+                }
+                session.ready = True
+        except BaseException as exc:
+            failure = _WorkerOutcome(error=exc)
+        # No handler is active when fixed presentation/control flow is emitted.
+        if failure is not None:
+            if not isinstance(failure.error, HTTPException) and not isinstance(failure.error, phase_errors):
+                status = 500
+            if session is not None:
+                with lock:
+                    session.disposition = "cancel"
+                    session.burn()
+                    session.finish_outcomes.append(failure)
+                    captured = _capture_worker(session.retire)
+                    cleanup = captured if captured.error is not None else captured.value
+                    failure = _settle_owned(failure, secondary=(cleanup,))
+            present_failure(session, failure, message, status=status)
+        return result
 
     @app.post("/v1/offset-reference/sessions/{session_id}/nonlinear/arm")
     async def arm_nonlinear(session_id: str, request: Request,
                             authorization: str | None = Header(default=None)) -> dict[str, str]:
         authenticate(authorization)
         session = lookup(session_id)
+        from .planned_client import _WorkerOutcome, _settle_owned
+
+        begin_operation(session)
+        failure = None
         try:
             body = await _limited_body(request, 4096)
             with lock:
                 if session.terminal or session.nonlinear is None:
                     raise ValueError("offset session has no nonlinear schedule")
-                return session.nonlinear.arm(session.id,
+                result = session.nonlinear.arm(session.id,
                     json.loads(body, object_pairs_hook=_strict_object))
         except BaseException as exc:
             with lock:
+                session.disposition = "cancel"
                 session.burn()
-            if isinstance(exc, (ValueError, TypeError, KeyError)):
-                raise _reject("offset nonlinear admission was rejected", status=400) from exc
-            raise
+            failure = _WorkerOutcome(error=exc)
+        finally:
+            body = None
+            retired = release_operation(session)
+        failure = _settle_owned(failure or _WorkerOutcome(), secondary=(retired,))
+        if failure.error is not None:
+            present_failure(session, failure, "offset nonlinear admission was rejected")
+        return result
 
     @app.post("/v1/offset-reference/sessions/{session_id}/nonlinear/{region}/{action}")
     async def nonlinear_frame(session_id: str, region: str, action: str, request: Request,
                               authorization: str | None = Header(default=None)) -> Response:
         authenticate(authorization)
         session = lookup(session_id)
+        from .planned_client import _WorkerOutcome, _settle_owned
+
+        begin_operation(session)
+        failure = None
         try:
             from .masked_wire import MAX_FRAME
 
@@ -488,13 +599,19 @@ def create_offset_worker_app(
                     output = session.nonlinear.advance(region, body)
                 else:
                     raise ValueError("unknown nonlinear action")
-            return Response(output, media_type="application/octet-stream")
+            result = Response(output, media_type="application/octet-stream")
         except BaseException as exc:
             with lock:
+                session.disposition = "cancel"
                 session.burn()
-            if isinstance(exc, (ValueError, TypeError, KeyError)):
-                raise _reject("offset nonlinear frame was rejected", status=400) from exc
-            raise
+            failure = _WorkerOutcome(error=exc)
+        finally:
+            body = output = None
+            retired = release_operation(session)
+        failure = _settle_owned(failure or _WorkerOutcome(), secondary=(retired,))
+        if failure.error is not None:
+            present_failure(session, failure, "offset nonlinear frame was rejected")
+        return result
 
     @app.post("/v1/offset-reference/sessions/{session_id}/stages/{stage_id}")
     async def execute_stage(
@@ -503,6 +620,10 @@ def create_offset_worker_app(
     ) -> Response:
         authenticate(authorization)
         session = lookup(session_id)
+        from .planned_client import _WorkerOutcome, _settle_owned
+
+        begin_operation(session)
+        failure = None
         try:
             payload = await _limited_body(request, _MAX_BODY_BYTES)
             entry = model.stages.get(stage_id)
@@ -574,26 +695,41 @@ def create_offset_worker_app(
                 from .stage_protocol import MaskedStageResponse
 
                 results = [pack_row_response(MaskedStageResponse.unpack(results[0]), entry.output_residue_bits)]
+            result = Response(results[0], media_type="application/msgpack")
         except BaseException as exc:
             with lock:
+                session.disposition = "cancel"
                 session.burn()
-            if isinstance(exc, HTTPException):
-                raise
-            if isinstance(exc, (ProtocolError, TransformerEngineError, TypeError, ValueError)):
-                raise _reject("offset worker stage was rejected", status=400) from exc
-            raise
-        return Response(results[0], media_type="application/msgpack")
+            failure = _WorkerOutcome(error=exc)
+        finally:
+            # Engine returns only after accepted physical worker and cleanup exit.
+            payload = parsed = seed = header = results = None
+            retired = release_operation(session)
+        failure = _settle_owned(failure or _WorkerOutcome(), secondary=(retired,))
+        if failure.error is not None:
+            present_failure(session, failure, "offset worker stage was rejected")
+        return result
 
     @app.post("/v1/offset-reference/sessions/{session_id}/complete")
     async def complete_session(
         session_id: str, authorization: str | None = Header(default=None),
     ) -> dict[str, str]:
         authenticate(authorization)
-        session = lookup(session_id)
         with lock:
-            pending = session.nonlinear is not None and session.nonlinear.pending is not None
+            session = sessions.get(session_id)
+            if session is None or not session.ready:
+                raise _reject("offset worker session is not active")
+            if not session.terminal and time.monotonic() - session.last_active > _SESSION_IDLE_SECONDS:
+                session.disposition = "cancel"
+                session.burn()
+                session.retire()
+                raise _reject("offset worker session has expired")
+            if session.disposition == "cancel":
+                raise _reject("offset worker session is not active")
+            session.disposition = "complete"
             session.burn()
-            if pending:
+            outcome = session.retire()
+            if outcome.error is not None or not session.retired:
                 raise _reject("offset completion has an unfinished nonlinear region", status=400)
         return {"id": session_id, "status": "completed"}
 
@@ -602,9 +738,15 @@ def create_offset_worker_app(
         session_id: str, authorization: str | None = Header(default=None),
     ) -> dict[str, str]:
         authenticate(authorization)
-        session = lookup(session_id)
         with lock:
+            session = sessions.get(session_id)
+            if session is None:
+                raise _reject("offset worker session is not active")
+            session.disposition = "cancel"
             session.burn()
+            outcome = session.retire()
+            if outcome.error is not None or not session.retired:
+                raise _reject("offset completion has an unfinished nonlinear region", status=400)
         return {"id": session_id, "status": "cancelled"}
 
     return app

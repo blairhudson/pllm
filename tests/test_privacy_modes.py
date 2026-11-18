@@ -46,6 +46,275 @@ def test_native_inert_fileno_preserves_handled_exception_context():
     assert owner.state == _native._ReadonlyFD.INERT
 
 
+def test_cached_pin_outer_refuses_before_any_input_or_factory(monkeypatch):
+    from types import SimpleNamespace
+
+    class Poison:
+        def __str__(self):
+            raise AssertionError("coercion")
+
+        def encode(self, *args):
+            raise AssertionError("encoding")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unfunded operation")
+
+    monkeypatch.setattr(hf_hub, "_validate_cached_pin_request", forbidden)
+    monkeypatch.setattr(hf_hub, "_walk_cached_pin_root", forbidden)
+    monkeypatch.setattr(hf_hub.os, "open", forbidden)
+    custody = SimpleNamespace(entry_lease=object(), quote=object(), owner=object())
+    with pytest.raises(hf_hub.HuggingFaceSourceError, match="root producer unavailable"):
+        hf_hub._open_cached_pin_root(Poison(), Poison(), Poison(), Poison(),
+                                     custody=custody, admission=forbidden)
+
+
+@pytest.mark.parametrize("root,repo,pin", [
+    ("/", "org/repo", "a" * 40),
+    ("/cache/é", "O_1/r.e-p", "0123456789abcdef" * 2 + "01234567"),
+])
+def test_cached_pin_pure_supported_grammar(root, repo, pin):
+    from pllm.runtime.source_io import SourceReadPolicy
+    policy = SourceReadPolicy(bounded_json=True, _unbuffered=True)
+    assert hf_hub._validate_cached_pin_request(root, repo, pin, policy) is None
+
+
+@pytest.mark.parametrize("root,repo,pin", [
+    ("//cache", "org/repo", "a" * 40), ("/cache/", "org/repo", "a" * 40),
+    ("/a//b", "org/repo", "a" * 40), ("/a/./b", "org/repo", "a" * 40),
+    ("/..", "org/repo", "a" * 40), ("/a\0", "org/repo", "a" * 40),
+    ("/a\x1f", "org/repo", "a" * 40), ("/a\x7f", "org/repo", "a" * 40),
+    ("/a\x9f", "org/repo", "a" * 40), ("/a\ud800", "org/repo", "a" * 40),
+    ("/a", "org/r..p", "a" * 40), ("/a", "org/r--p", "a" * 40),
+    ("/a", "org/r.git", "a" * 40), ("/a", "org/-repo", "a" * 40),
+    ("/a", "org/r/extra", "a" * 40), ("/a", "org/répo", "a" * 40),
+    ("/a", "o" * 97 + "/repo", "a" * 40), ("/a", "org/repo", "A" * 40),
+    ("/a", "org/repo", "a" * 39),
+])
+def test_cached_pin_pure_rejects_unsupported_grammar(root, repo, pin):
+    from pllm.runtime.source_io import SourceReadPolicy
+    with pytest.raises(hf_hub.HuggingFaceSourceError):
+        hf_hub._validate_cached_pin_request(
+            root, repo, pin, SourceReadPolicy(bounded_json=True, _unbuffered=True))
+
+
+def test_cached_pin_exact_types_and_limits_precede_input_scan():
+    from pllm.runtime.source_io import SourceReadPolicy
+
+    class Text(str):
+        def __len__(self):
+            raise AssertionError("subclass inspected")
+
+    policy = SourceReadPolicy(bounded_json=True, _unbuffered=True)
+    with pytest.raises(hf_hub.HuggingFaceSourceError, match="input bounds"):
+        hf_hub._validate_cached_pin_request(Text("/cache"), "org/repo", "a" * 40, policy)
+    object.__setattr__(policy, "metadata_bytes", True)
+    with pytest.raises(hf_hub.HuggingFaceSourceError, match="policy limits"):
+        hf_hub._validate_cached_pin_request(object(), object(), object(), policy)
+    with pytest.raises(hf_hub.HuggingFaceSourceError, match="policy"):
+        hf_hub._validate_cached_pin_request("/", "org/repo", "a" * 40, object())
+
+
+def test_cached_pin_inventory_missing_item_and_checked_overflow(monkeypatch):
+    import sys
+    from pllm.runtime import source_io
+    policy = source_io.SourceReadPolicy(bounded_json=True, _unbuffered=True)
+    names = ("helpers", "code", "frames_tracebacks", "owner", "slots_and_exception_refs",
+             "error", "native_wrapper_overlap", "result_and_provenance", "startup_base",
+             "native_error_controls", "inventory_control_storage")
+    # Arithmetic fault injection only: these dictionaries grant no entry funding.
+    for missing in names:
+        items = dict.fromkeys(names, 1)
+        del items[missing]
+        monkeypatch.setattr(source_io, "_cached_pin_root_controls", lambda: items)
+        with pytest.raises(source_io.SourceReadError, match="pricing unavailable"):
+            source_io._cached_pin_root_peak(policy, "/cache", "org/repo", "a" * 40)
+    items = dict.fromkeys(names, sys.maxsize)
+    with pytest.raises(source_io.SourceReadError, match="addressable"):
+        source_io._cached_pin_root_peak(policy, "/cache", "org/repo", "a" * 40)
+
+
+def test_cached_pin_derived_sizes_without_deriving_names(monkeypatch):
+    from pllm.runtime import source_io
+    names = ("helpers", "code", "frames_tracebacks", "owner", "slots_and_exception_refs",
+             "error", "native_wrapper_overlap", "result_and_provenance", "startup_base",
+             "native_error_controls", "inventory_control_storage")
+    monkeypatch.setattr(source_io, "_cached_pin_root_controls", lambda: dict.fromkeys(names, 1))
+    policy = source_io.SourceReadPolicy(bounded_json=True, _unbuffered=True)
+    short = source_io._cached_pin_root_peak(policy, "/", "o/r", "a" * 40)
+    long = source_io._cached_pin_root_peak(policy, "/", "o" * 96 + "/" + "r" * 96, "a" * 40)
+    assert long > short
+    # Pure numeric overlap check, not a qualified inventory or admitted entry.
+    assert source_io._cached_pin_root_peak(policy, "/" + "x" * 100, "o/r", "a" * 40) > short
+
+
+@pytest.mark.parametrize("failure", ["child", "fstat", "parent_unknown", "replacement", "final_status"])
+def test_cached_pin_fake_walk_failures_retain_slots_without_replay(monkeypatch, failure):
+    import pllm
+    from types import SimpleNamespace
+    from pllm.model_loader import _SourceStorageCustody, _source_close_root_slots
+    from pllm.runtime import source_io
+    original = RuntimeError(failure)
+    created = []
+
+    class FakeFD:
+        INERT, OPEN, OPEN_FAILED, OPEN_ERROR, CLOSE_ACTIVE, CLOSED, UNKNOWN = range(7)
+        DIRECTORY = 8
+
+        def __init__(self):
+            if failure == "replacement" and len(created) == 2:
+                raise original
+            self._state = self.INERT
+            self.kind = self.DIRECTORY
+            self.closes = self.opens = self.final_reads = 0
+            self.final = False
+            created.append(self)
+
+        @property
+        def state(self):
+            if self.final:
+                self.final_reads += 1
+                # Final status getter fault, NOT tuple-allocation injection.
+                if failure == "final_status" and self.final_reads == 2:
+                    raise original
+            return self._state
+
+        def open_absolute(self, path, kind):
+            assert path == b"/" and self.opens == 0
+            self.opens += 1
+            self._state = self.OPEN
+
+        def open_at(self, parent, name, kind):
+            assert self.opens == 0 and parent._state == self.OPEN
+            self.opens += 1
+            self._state = self.OPEN
+            if failure in ("child", "fstat"):
+                self._state = self.OPEN_ERROR if failure == "child" else self.OPEN_FAILED
+                raise original
+            self.final = name == b"a" * 40
+
+        def close(self):
+            assert self._state in (self.OPEN, self.OPEN_FAILED)
+            self.closes += 1
+            self._state = self.UNKNOWN if failure == "parent_unknown" else self.CLOSED
+
+    monkeypatch.setattr(pllm, "_native", SimpleNamespace(_ReadonlyFD=FakeFD))
+    # Bypass missing pricing only to exercise unwired mechanical state machine.
+    # This is NOT evidence of funded C_entry, admission authority or readiness.
+    monkeypatch.setattr(source_io, "_cached_pin_root_peak", lambda *args: 1)
+    custody = _SourceStorageCustody()
+    admission = source_io._MetadataAdmission(1, admit_peak=lambda value: None)
+    with pytest.raises((RuntimeError, hf_hub.HuggingFaceSourceError)):
+        hf_hub._walk_cached_pin_root(
+            "/cache", "org/repo", "a" * 40,
+            source_io.SourceReadPolicy(bounded_json=True, _unbuffered=True),
+            custody=custody, admission=admission)
+    owner = custody.owner
+    assert owner._root_walk_state == "unresolved" and owner.primary is not None
+    assert owner._root_fd_a is not None and owner._root_fd_b is not None
+    if failure == "parent_unknown":
+        first_closes = owner._root_fd_a.closes
+        with pytest.raises(Exception, match="unresolved"):
+            _source_close_root_slots(owner)
+        assert owner._root_fd_a.closes == first_closes
+    assert all(handle.opens <= 1 for handle in created)
+
+
+def test_cached_pin_fake_publication_failure_keeps_published_owner(monkeypatch):
+    import pllm
+    from types import SimpleNamespace
+    from pllm.model_loader import _OwnedModelSource, _SourceStorageCustody
+    from pllm.runtime import source_io
+    custody = _SourceStorageCustody()
+    original = RuntimeError("publication failed")
+    created = []
+
+    class FakeFD:
+        def __init__(self):
+            created.append(self)
+
+        def open_absolute(self, *args):
+            raise AssertionError("open before both publications")
+
+    def publish(owner, name, value):
+        if name == "_root_fd_b":
+            raise original
+        object.__setattr__(owner, name, value)
+
+    monkeypatch.setattr(pllm, "_native", SimpleNamespace(_ReadonlyFD=FakeFD))
+    monkeypatch.setattr(source_io, "_cached_pin_root_peak", lambda *args: 1)
+    monkeypatch.setattr(_OwnedModelSource, "__setattr__", publish)
+    with pytest.raises(RuntimeError) as caught:
+        hf_hub._walk_cached_pin_root(
+            "/cache", "org/repo", "a" * 40,
+            source_io.SourceReadPolicy(bounded_json=True, _unbuffered=True),
+            custody=custody,
+            admission=source_io._MetadataAdmission(1, admit_peak=lambda value: None))
+    assert caught.value is original
+    assert custody.owner._root_fd_a is created[0]
+    assert custody.owner._root_fd_b is None
+    assert custody.owner.primary is original
+    assert custody.owner._root_walk_state == "unresolved"
+
+
+def test_cached_pin_fake_success_retains_exact_provenance_and_final_slot(monkeypatch):
+    import pllm
+    from types import SimpleNamespace
+    from pllm.model_loader import _SourceStorageCustody
+    from pllm.runtime import source_io
+    created, opened = [], []
+
+    class FakeFD:
+        INERT, OPEN, OPEN_FAILED, OPEN_ERROR, CLOSE_ACTIVE, CLOSED, UNKNOWN = range(7)
+        DIRECTORY = 8
+
+        def __init__(self):
+            self.state = self.INERT
+            self.kind = self.DIRECTORY
+            created.append(self)
+
+        def open_absolute(self, path, kind):
+            assert self.state == self.INERT and path == b"/" and kind == self.DIRECTORY
+            self.state = self.OPEN
+            opened.append((self, path))
+
+        def open_at(self, parent, name, kind):
+            assert self.state == self.INERT and parent.state == self.OPEN
+            assert kind == self.DIRECTORY
+            self.state = self.OPEN
+            opened.append((self, name))
+
+        def close(self):
+            assert self.state == self.OPEN
+            self.state = self.CLOSED
+
+    monkeypatch.setattr(pllm, "_native", SimpleNamespace(_ReadonlyFD=FakeFD))
+    # Fake-only mechanical completion: pricing bypass is NOT funded C_entry,
+    # qualified admission, real native/FS walking, or production readiness.
+    monkeypatch.setattr(source_io, "_cached_pin_root_peak", lambda *args: 1)
+    custody = _SourceStorageCustody()
+    retained_owner = custody.owner
+    cache_root = "/" + "cache"
+    repo_id = "/".join(("org", "repo"))
+    revision = "".join(("a" * 20, "b" * 20))
+    result = hf_hub._walk_cached_pin_root(
+        cache_root, repo_id, revision,
+        source_io.SourceReadPolicy(bounded_json=True, _unbuffered=True),
+        custody=custody,
+        admission=source_io._MetadataAdmission(1, admit_peak=lambda value: None))
+    assert len(result) == 5
+    owner, active_slot, returned_root, returned_repo, returned_pin = result
+    assert owner is retained_owner is custody.owner
+    assert returned_root is cache_root and returned_repo is repo_id and returned_pin is revision
+    assert active_slot == owner._root_active_slot
+    final_slot = getattr(owner, "_root_fd_" + active_slot)
+    assert final_slot is created[-1] is opened[-1][0]
+    assert final_slot.state == FakeFD.OPEN and final_slot.kind == FakeFD.DIRECTORY
+    assert owner._root_walk_state == "ready"
+    assert all(handle.state == FakeFD.CLOSED for handle in created[:-1])
+    assert [name for _, name in opened] == [
+        b"/", b"cache", b"models--org--repo", b"snapshots", revision.encode("ascii")]
+
+
 def run(value):
     return asyncio.run(value)
 
