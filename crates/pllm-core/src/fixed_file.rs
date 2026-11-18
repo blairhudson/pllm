@@ -607,6 +607,399 @@ fn buffer(size: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+// Deliberately private and test-only until a production caller owns the schema,
+// source-binding, numeric and admission contracts described below.
+#[cfg(test)]
+mod i64_le_file {
+    use super::{MAX_BYTES, MAX_CHUNK_BYTES};
+    use crate::public_file::{
+        PublicByteFile, PublicByteFileWriter, PublicFileCreateError, PublicFileFinishError,
+        PublicReadError, PublicWriteError, SnapshotDirectory,
+    };
+    use std::sync::Arc;
+
+    /// Core checks only positive element extent, ordered complete i64LE words,
+    /// bounded access and the exact caller-expected SHA-256 of those bytes.
+    /// Compiler still owns tensor schema/rows, width/scale, source authentication
+    /// and binding, norms/certificates, authority and aggregate funding. Retained
+    /// directory custody is not any of those proofs or a retirement acknowledgement.
+    /// No conversion to coefficient-bearing PublicFile or matrix APIs exists.
+    #[derive(Clone)]
+    struct I64LeFile {
+        bytes: PublicByteFile,
+        elements: u64,
+    }
+
+    impl I64LeFile {
+        fn elements(&self) -> u64 {
+            self.elements
+        }
+
+        fn digest(&self) -> [u8; 32] {
+            self.bytes.digest()
+        }
+
+        /// Caller-owned complete words at an element offset, without decoding,
+        /// coercion, scratch allocation or any row interpretation.
+        fn read(&self, element_offset: u64, bytes: &mut [u8]) -> Result<(), PublicReadError> {
+            if bytes.is_empty() || bytes.len() % 8 != 0 || bytes.len() > MAX_CHUNK_BYTES {
+                return Err(PublicReadError::Bounds);
+            }
+            let end = element_offset
+                .checked_add((bytes.len() / 8) as u64)
+                .ok_or(PublicReadError::Bounds)?;
+            let offset = element_offset.checked_mul(8).ok_or(PublicReadError::Bounds)?;
+            if end > self.elements {
+                return Err(PublicReadError::Bounds);
+            }
+            self.bytes.read_unformatted(offset, bytes)
+        }
+    }
+
+    struct I64LeFileWriter {
+        pending: Option<PublicByteFileWriter>,
+        elements: u64,
+        next_element: u64,
+    }
+
+    impl I64LeFileWriter {
+        fn new(
+            elements: u64,
+            expected: [u8; 32],
+            directory: Arc<dyn SnapshotDirectory>,
+        ) -> Result<Self, PublicFileCreateError> {
+            let size = elements.checked_mul(8).ok_or(PublicFileCreateError::Bounds)?;
+            if elements == 0 || size > MAX_BYTES {
+                return Err(PublicFileCreateError::Bounds);
+            }
+            // All extent arithmetic precedes path access and file creation.
+            let writer = PublicByteFileWriter::new_in_typed(size, expected, directory)?;
+            Ok(Self { pending: Some(writer), elements, next_element: 0 })
+        }
+
+        fn write(&mut self, element_offset: u64, frame: &[u8]) -> Result<(), PublicWriteError> {
+            // Every refusal, including adapter shape/order refusal, retires the
+            // single pending backing. There is no retry or replacement file.
+            let mut writer = self.pending.take().ok_or(PublicWriteError::Closed)?;
+            if element_offset != self.next_element
+                || frame.is_empty()
+                || frame.len() % 8 != 0
+                || frame.len() > MAX_CHUNK_BYTES
+            {
+                return Err(PublicWriteError::Bounds);
+            }
+            let end = element_offset
+                .checked_add((frame.len() / 8) as u64)
+                .ok_or(PublicWriteError::Bounds)?;
+            if end > self.elements {
+                return Err(PublicWriteError::Bounds);
+            }
+            writer.write_typed(frame)?;
+            self.next_element = end;
+            self.pending = Some(writer);
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<I64LeFile, PublicFileFinishError> {
+            let writer = self.pending.take().ok_or(PublicFileFinishError::Closed)?;
+            if self.next_element != self.elements {
+                return Err(PublicFileFinishError::ContentMismatch);
+            }
+            // Only exact extent reaches Core sealing; digest mismatch consumes
+            // this backing too. No readback, second file or alternate owner.
+            let bytes = writer.finish_typed()?;
+            Ok(I64LeFile { bytes, elements: self.elements })
+        }
+    }
+
+    #[cfg(unix)]
+    mod tests {
+        use super::*;
+        use crate::public_file::{FileBacking, SnapshotDirectoryError};
+        use sha2::{Digest, Sha256};
+        use std::{
+            os::unix::fs::{FileExt, MetadataExt},
+            path::Path,
+            sync::{atomic::{AtomicUsize, Ordering}, Mutex},
+        };
+
+        struct Directory {
+            directory: tempfile::TempDir,
+            path_calls: AtomicUsize,
+            observations: Mutex<Vec<FileBacking>>,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl Directory {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    directory: tempfile::tempdir().unwrap(),
+                    path_calls: AtomicUsize::new(0),
+                    observations: Mutex::new(Vec::new()),
+                    drops: Arc::new(AtomicUsize::new(0)),
+                })
+            }
+        }
+
+        impl SnapshotDirectory for Directory {
+            fn path(&self) -> &Path {
+                self.path_calls.fetch_add(1, Ordering::SeqCst);
+                self.directory.path()
+            }
+
+            fn check_file(&self, _: FileBacking) -> Result<(), String> {
+                panic!("i64LE boundary must use typed directory checking")
+            }
+
+            fn check_file_typed(&self, file: FileBacking) -> Result<(), SnapshotDirectoryError> {
+                let metadata = self.directory.path().metadata()
+                    .map_err(|_| SnapshotDirectoryError::Io)?;
+                if metadata.dev() != file.device {
+                    return Err(SnapshotDirectoryError::DeviceMismatch);
+                }
+                self.observations.lock().unwrap().push(file);
+                Ok(())
+            }
+        }
+
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        // Explicit bytes are independent of the writer and signed-code encoder.
+        // Nominal shape is two rows of three, intentionally absent from Core.
+        const BYTES: [u8; 48] = [
+            8, 7, 6, 5, 4, 3, 2, 1,
+            248, 248, 249, 250, 251, 252, 253, 254,
+            0, 0, 0, 0, 0, 0, 0, 128,
+            255, 255, 255, 255, 255, 255, 255, 127,
+            0, 0, 0, 0, 0, 0, 0, 0,
+            239, 205, 171, 137, 103, 69, 35, 129,
+        ];
+
+        #[test]
+        fn exact_signed_bytes_cross_nominal_rows_and_clone_retains_backing_and_sponsor() {
+            let directory = Directory::new();
+            let expected: [u8; 32] = Sha256::digest(BYTES).into();
+            let mut writer = I64LeFileWriter::new(6, expected, directory.clone()).unwrap();
+            writer.write(0, &BYTES[..16]).unwrap();
+            writer.write(2, &BYTES[16..40]).unwrap(); // Crosses nominal row boundary.
+            writer.write(5, &BYTES[40..]).unwrap();
+            let file = writer.finish().unwrap();
+            assert_eq!(writer.finish().err(), Some(PublicFileFinishError::Closed));
+            assert_eq!(writer.write(0, &BYTES[..8]), Err(PublicWriteError::Closed));
+            assert_eq!(file.elements(), 6);
+            assert_eq!(file.digest(), <[u8; 32]>::from(Sha256::digest(BYTES)));
+            assert_eq!(file.bytes.size(), 48);
+            let mut actual = [0; 48];
+            file.read(0, &mut actual).unwrap();
+            assert_eq!(actual, BYTES);
+            let values: Vec<_> = actual.chunks_exact(8)
+                .map(|word| i64::from_le_bytes(word.try_into().unwrap())).collect();
+            assert_eq!(values, [
+                0x0102_0304_0506_0708, -0x0102_0304_0506_0708,
+                i64::MIN, i64::MAX, 0, -0x7edc_ba98_7654_3211,
+            ]);
+            let mut last = [0; 8];
+            file.read(5, &mut last).unwrap();
+            assert_eq!(last, BYTES[40..]);
+            let observations = directory.observations.lock().unwrap();
+            assert_eq!(observations.len(), 1, "only original backing created");
+            let backing = file.bytes.backing().unwrap().unwrap();
+            assert_eq!((backing.device, backing.file),
+                (observations[0].device, observations[0].file));
+            drop(observations);
+            let weak_backing = Arc::downgrade(&file.bytes.file());
+            let weak_directory = Arc::downgrade(&directory);
+            let drops = directory.drops.clone();
+            let clone = file.clone();
+            assert!(Arc::ptr_eq(&file.bytes.file(), &clone.bytes.file()));
+            drop(directory);
+            drop(file);
+            assert!(weak_backing.upgrade().is_some());
+            assert!(weak_directory.upgrade().is_some());
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert_eq!(clone.bytes.backing().unwrap(), Some(backing));
+            assert_eq!(clone.elements(), 6);
+            assert_eq!(clone.digest(), expected);
+            clone.read(5, &mut last).unwrap();
+            assert_eq!(last, BYTES[40..]);
+            drop(clone);
+            assert!(weak_backing.upgrade().is_none());
+            assert!(weak_directory.upgrade().is_none());
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn standalone_backing_alias_retains_sponsor_after_all_wrappers_drop() {
+            let directory = Directory::new();
+            let weak_directory = Arc::downgrade(&directory);
+            let drops = directory.drops.clone();
+            let path = directory.directory.path().to_path_buf();
+            let mut writer = I64LeFileWriter::new(
+                6, Sha256::digest(BYTES).into(), directory.clone(),
+            ).unwrap();
+            writer.write(0, &BYTES).unwrap();
+            let file = writer.finish().unwrap();
+            let clone = file.clone();
+            let backing = file.bytes.backing().unwrap().unwrap();
+            let alias = file.bytes.file();
+            let weak_backing = Arc::downgrade(&alias);
+            assert!(Arc::ptr_eq(&alias, &clone.bytes.file()));
+            assert_eq!(directory.observations.lock().unwrap().len(), 1);
+
+            drop(writer);
+            drop(directory);
+            drop(file);
+            drop(clone);
+            assert_eq!(Arc::strong_count(&alias), 1, "only standalone backing remains");
+            assert!(weak_directory.upgrade().is_some());
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert!(path.is_dir());
+            let metadata = alias.metadata().unwrap();
+            assert_eq!((metadata.dev(), metadata.ino()), (backing.device, backing.file));
+            let mut actual = [0; 48];
+            alias.read_exact_at(&mut actual, 0).unwrap();
+            assert_eq!(actual, BYTES);
+
+            drop(alias);
+            assert!(weak_backing.upgrade().is_none());
+            assert!(weak_directory.upgrade().is_none());
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn invalid_extents_refuse_before_directory_access_or_creation() {
+            let directory = Directory::new();
+            for elements in [0, MAX_BYTES / 8 + 1, u64::MAX / 8 + 1, u64::MAX] {
+                assert_eq!(I64LeFileWriter::new(elements, [0; 32], directory.clone()).err(),
+                    Some(PublicFileCreateError::Bounds));
+                assert_eq!(Arc::strong_count(&directory), 1);
+            }
+            assert_eq!(directory.path_calls.load(Ordering::SeqCst), 0);
+            assert!(directory.observations.lock().unwrap().is_empty());
+        }
+
+        #[test]
+        fn each_bad_frame_permanently_retires_fresh_pending_writer() {
+            let directory = Directory::new();
+            let oversized = vec![0; MAX_CHUNK_BYTES + 8];
+            // Empty, partial words, duplicate/backward/skipped/overflowing
+            // offsets, and extent overrun each get a fresh writer.
+            for (offset, frame) in [
+                (1, &[][..]), (1, &BYTES[..1]), (1, &BYTES[..7]),
+                (1, &BYTES[..9]), (0, &BYTES[..8]), (2, &BYTES[..8]),
+                (u64::MAX, &BYTES[..8]), (1, &BYTES[..16]),
+            ] {
+                let mut writer = I64LeFileWriter::new(2, [0; 32], directory.clone()).unwrap();
+                writer.write(0, &BYTES[..8]).unwrap();
+                assert_eq!(writer.write(offset, frame), Err(PublicWriteError::Bounds));
+                assert!(writer.pending.is_none());
+                assert_eq!(Arc::strong_count(&directory), 1);
+                let created = directory.observations.lock().unwrap().len();
+                assert_eq!(writer.write(1, &BYTES[..8]), Err(PublicWriteError::Closed));
+                assert_eq!(writer.finish().err(), Some(PublicFileFinishError::Closed));
+                assert_eq!(directory.observations.lock().unwrap().len(), created);
+            }
+            // Fits declared extent, but exceeds fixed_file's narrower chunk cap.
+            let mut writer = I64LeFileWriter::new(
+                (oversized.len() / 8) as u64, [0; 32], directory.clone(),
+            ).unwrap();
+            assert_eq!(writer.write(0, &oversized), Err(PublicWriteError::Bounds));
+            assert_eq!(writer.write(0, &BYTES[..8]), Err(PublicWriteError::Closed));
+            assert_eq!(writer.finish().err(), Some(PublicFileFinishError::Closed));
+            assert_eq!(Arc::strong_count(&directory), 1);
+
+            let mut writer = I64LeFileWriter::new(
+                1, Sha256::digest(&BYTES[..8]).into(), directory.clone(),
+            ).unwrap();
+            writer.write(0, &BYTES[..8]).unwrap();
+            assert_eq!(writer.write(1, &BYTES[..8]), Err(PublicWriteError::Bounds));
+            assert_eq!(writer.finish().err(), Some(PublicFileFinishError::Closed));
+        }
+
+        #[test]
+        fn short_or_changed_content_mints_no_owner_and_finish_is_sticky() {
+            let directory = Directory::new();
+            let expected = Sha256::digest(BYTES).into();
+            for length in [0, 8, 40, 48] {
+                let mut writer = I64LeFileWriter::new(6, expected, directory.clone()).unwrap();
+                let mut changed = BYTES;
+                changed[47] ^= 1; // One byte altered, same exact extent.
+                if length != 0 {
+                    writer.write(0, &changed[..length]).unwrap();
+                }
+                let created = directory.observations.lock().unwrap().len();
+                assert_eq!(writer.finish().err(), Some(PublicFileFinishError::ContentMismatch));
+                assert!(writer.pending.is_none());
+                assert_eq!(Arc::strong_count(&directory), 1);
+                assert_eq!(writer.finish().err(), Some(PublicFileFinishError::Closed));
+                assert_eq!(writer.write(0, &BYTES), Err(PublicWriteError::Closed));
+                assert_eq!(directory.observations.lock().unwrap().len(), created);
+            }
+        }
+
+        #[test]
+        fn reads_check_word_shape_chunk_cap_extent_and_arithmetic() {
+            let directory = Directory::new();
+            let mut writer = I64LeFileWriter::new(
+                6, Sha256::digest(BYTES).into(), directory,
+            ).unwrap();
+            writer.write(0, &BYTES).unwrap();
+            let file = writer.finish().unwrap();
+            for (offset, length) in [
+                (0, 0), (0, 1), (0, 7), (0, 9), (0, MAX_CHUNK_BYTES + 8),
+                (6, 8), (5, 16), (u64::MAX, 8), (u64::MAX / 8 + 1, 8),
+            ] {
+                let mut destination = vec![91; length];
+                assert!(matches!(file.read(offset, &mut destination), Err(PublicReadError::Bounds)));
+                assert!(destination.iter().all(|&byte| byte == 91));
+            }
+        }
+
+        #[test]
+        fn in_extent_oversized_read_refuses_but_exact_cap_succeeds_on_same_owner() {
+            let directory = Directory::new();
+            let bytes = vec![0x83; MAX_CHUNK_BYTES + 8];
+            let mut writer = I64LeFileWriter::new(
+                (bytes.len() / 8) as u64, Sha256::digest(&bytes).into(), directory.clone(),
+            ).unwrap();
+            writer.write(0, &bytes[..MAX_CHUNK_BYTES]).unwrap();
+            writer.write((MAX_CHUNK_BYTES / 8) as u64, &bytes[MAX_CHUNK_BYTES..]).unwrap();
+            let file = writer.finish().unwrap();
+            let backing = file.bytes.backing().unwrap();
+            assert_eq!(file.elements() * 8, bytes.len() as u64);
+            let mut destination = vec![91; bytes.len()];
+            // Aligned and wholly in extent: only the adapter's chunk cap refuses.
+            assert!(matches!(file.read(0, &mut destination), Err(PublicReadError::Bounds)));
+            assert!(destination.iter().all(|&byte| byte == 91));
+            // Same owner remains readable at the exact cap, including its last word.
+            file.read(1, &mut destination[..MAX_CHUNK_BYTES]).unwrap();
+            assert_eq!(&destination[..MAX_CHUNK_BYTES], &bytes[8..]);
+            assert!(destination[MAX_CHUNK_BYTES..].iter().all(|&byte| byte == 91));
+            assert_eq!(file.bytes.backing().unwrap(), backing);
+            assert_eq!(directory.observations.lock().unwrap().len(), 1);
+        }
+
+        #[test]
+        fn full_fixed_file_chunk_is_accepted_without_row_constraints() {
+            let directory = Directory::new();
+            let bytes = vec![0x83; MAX_CHUNK_BYTES];
+            let mut writer = I64LeFileWriter::new(
+                (bytes.len() / 8) as u64, Sha256::digest(&bytes).into(), directory,
+            ).unwrap();
+            writer.write(0, &bytes).unwrap();
+            let file = writer.finish().unwrap();
+            let mut actual = vec![0; MAX_CHUNK_BYTES];
+            file.read(0, &mut actual).unwrap();
+            assert_eq!(actual, bytes);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
