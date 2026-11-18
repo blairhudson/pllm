@@ -516,6 +516,134 @@ fn rotary_rows_positions_widths_and_native_owner_custody_match_original() {
     assert!(weak.upgrade().is_none());
 }
 
+fn literal_rotary_row_program(
+    bounds: Interval,
+    cosine: [i64; 4],
+    signed_sine: [i64; 4],
+) -> Result<tensor::Program, Error> {
+    let mut native = tensor::Builder::new(4, bounds)?;
+    let x = native.input();
+    let cosine = native.affine_lanes(x, &cosine.map(|left| affine(left, 0, 0)))?;
+    let cosine = native.rescale(cosine, 18)?;
+    let rotated = native.row_map(x, 4, multiply::arithmetic::RowMap::Rotate(2))?;
+    let sine = native.affine_lanes(rotated, &signed_sine.map(|left| affine(left, 0, 0)))?;
+    let sine = native.rescale(sine, 18)?;
+    let sum = native.affine(cosine, Some(sine), affine(1, 1, 0))?;
+    native.finish(sum)
+}
+
+#[test]
+fn rotary_after_reshape_maps_literal_q18_tables_to_exact_rows_and_lanes() {
+    let mut builder = Builder::default();
+    let bounds = Interval::new(-17, 31).unwrap();
+    let source = builder
+        .push(Code::Input("packed_rotary".into()), 16, bounds)
+        .unwrap();
+    let packed = builder.view(source, vec![1, 2, 8]);
+    let shape = [1, 2, 2, 4];
+
+    let mut reshape = operation(Op::Reshape);
+    reshape.attributes = serde_json::json!({"layout": "batch_heads_sequence_feature"});
+    let before_reshape = builder.nodes.len();
+    let reshaped =
+        driver::reshape::<Builder>(&reshape, &shape, Some(&packed)).expect("reshape packed input");
+    assert_eq!(reshaped.shape, shape, "reshape shape");
+    assert_eq!(reshaped.words.len(), 16, "reshape word count");
+    assert_eq!(builder.nodes.len(), before_reshape, "reshape node count");
+
+    let mut rotary = operation(Op::RotaryEmbedding);
+    rotary.attributes = serde_json::json!({"pairing": "split_half", "theta": 1_000_000});
+    let first_node = builder.nodes.len();
+    let output = attention_driver::rotary(&mut builder, &rotary, &shape, Some(&reshaped), 3, 2)
+        .expect("lower rotary on reshaped input");
+    assert_eq!(output.shape, shape, "rotary output shape");
+    assert_eq!(output.words.len(), 16, "rotary output word count");
+    assert_eq!(builder.nodes.len(), first_node + 8, "post-rotary node count");
+
+    // Width-four frequencies match width-64 columns 0 and 16. Use only the
+    // Q18 words of ROTARY_IDEAL_GRID for theta 1_000_000, in affine lane order.
+    let at_three = literal_rotary_row_program(
+        bounds,
+        [-259520, 262142, -259520, 262142],
+        [-36993, -786, 36993, 786],
+    )
+    .expect("build literal rotary program for p=3");
+    let at_four = literal_rotary_row_program(
+        bounds,
+        [-171348, 262141, -171348, 262141],
+        [198391, -1048, -198391, 1048],
+    )
+    .expect("build literal rotary program for p=4");
+
+    // (Source lane start, absolute position), in emitted head-major order.
+    for (row, (start, position)) in [(0, 3), (8, 4), (4, 3), (12, 4)].into_iter().enumerate() {
+        let expected = match position {
+            3 => &at_three,
+            4 => &at_four,
+            _ => unreachable!(),
+        };
+        let site = format!("rotary row {row} p={position}");
+        let gather_id = first_node + 2 * row;
+        let gather = &builder.nodes[gather_id];
+        let Code::Gather(cells) = &gather.code else {
+            panic!("{site} node {gather_id}: expected Gather opcode");
+        };
+        assert_eq!(gather.lanes, 4, "{site} gather {gather_id} lanes");
+        assert_eq!(gather.bounds, bounds, "{site} gather {gather_id} bounds");
+        assert_eq!(cells.len(), 4, "{site} gather {gather_id} cell count");
+        for lane in 0..4 {
+            assert_eq!(
+                cells.at(lane),
+                (source, start + lane),
+                "{site} gather {gather_id} lane {lane} source coordinate"
+            );
+        }
+
+        let tensor_id = gather_id + 1;
+        let node = &builder.nodes[tensor_id];
+        let Code::Tensor { input, program } = &node.code else {
+            panic!("{site} node {tensor_id}: expected Tensor opcode");
+        };
+        let site = format!("{site} tensor {tensor_id}");
+        assert_eq!(*input, gather_id, "{site} gather predecessor");
+        assert_eq!(node.lanes, expected.output_lanes(), "{site} node lanes");
+        assert_eq!(node.bounds, expected.output_bounds(), "{site} node bounds");
+        assert_eq!(
+            program.lanes(),
+            expected.lanes(),
+            "{site} native input lanes"
+        );
+        assert_eq!(
+            program.output_lanes(),
+            expected.output_lanes(),
+            "{site} native output lanes"
+        );
+        assert_eq!(
+            program.output_bounds(),
+            expected.output_bounds(),
+            "{site} native output bounds"
+        );
+        assert_eq!(
+            program.instructions(),
+            expected.instructions(),
+            "{site} native instruction count"
+        );
+        assert_eq!(
+            program.work_budget(),
+            expected.work_budget(),
+            "{site} native work budget"
+        );
+        assert_eq!(program.digest(), expected.digest(), "{site} native digest");
+        for lane in 0..4 {
+            assert_eq!(
+                output.words.at(4 * row + lane),
+                (tensor_id, lane),
+                "{site} output lane {lane} coordinate"
+            );
+        }
+    }
+}
+
 #[test]
 fn grouped_scores_values_and_causal_padding_preserve_original_coordinate_order() {
     for public in [false, true] {
