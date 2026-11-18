@@ -754,6 +754,19 @@ def _topology(args: argparse.Namespace, output_format: str, no_input: bool, dry_
 
 
 def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry_run: bool) -> None:
+    from pllm.runtime.benchmark_cli import validate_benchmark_timeout
+    from pllm.runtime.fss_transport import timeout_limit
+
+    # A Python factory must resolve before its explicit capacity is knowable.
+    # Defer only the potentially valid extended range; invalid numbers and
+    # ordinary/no-target requests still reject before executing a factory.
+    if not (getattr(args, "experiment", None) and type(args.timeout) in (int, float)
+            and 3600 < args.timeout <= timeout_limit("decoder")):
+        try:
+            validate_benchmark_timeout(args.timeout)
+        except ValueError as exc:
+            raise ResolutionError("BENCHMARK_TIMEOUT", str(exc)) from exc
+
     # Suite dispatch precedes decoder defaults, prompt/tokenizer admission and
     # serving imports. Python trust is still checked by the ordinary resolver.
     targets = None
@@ -793,19 +806,6 @@ def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry
         raise ResolutionError("BENCHMARK_WARMUPS", "warmups must be between 0 and 100")
     if not 1 <= args.repetitions <= 100:
         raise ResolutionError("BENCHMARK_REPETITIONS", "repetitions must be between 1 and 100")
-    from pllm.runtime.benchmark_cli import validate_benchmark_timeout
-    from pllm.runtime.fss_transport import timeout_limit
-
-    # A Python factory must resolve before its explicit capacity is knowable.
-    # Defer only the potentially valid extended range; invalid numbers and
-    # ordinary/no-target requests still reject before executing a factory.
-    if not (getattr(args, "experiment", None) and type(args.timeout) in (int, float)
-            and 3600 < args.timeout <= timeout_limit("decoder")):
-        try:
-            validate_benchmark_timeout(args.timeout)
-        except ValueError as exc:
-            raise ResolutionError("BENCHMARK_TIMEOUT", str(exc)) from exc
-
     experiments = []
     if getattr(args, "experiment", None):
         from pllm.configuration import Experiment
