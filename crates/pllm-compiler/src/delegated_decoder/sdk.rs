@@ -140,6 +140,140 @@ mod batch_metadata_tests {
             Digest::from_sha256([1; 32]), Digest::from_sha256([2; 32]))
     }
 
+    fn wavelength_source_config() -> Vec<u8> {
+        let mut config: Value = serde_json::from_slice(&source_config()).unwrap();
+        config["model_type"] = json!("llama");
+        config["rope_scaling"] = json!({"rope_type": "llama3", "factor": 8.0,
+            "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 8});
+        canonical_bytes(&config)
+    }
+
+    #[test]
+    fn wavelength_target_map_preserves_legacy_bytes_bindings_and_local_schedule() {
+        use crate::component_binding::{bind_selected, validate_selected_operation, Implementation};
+        use crate::decoder_runtime_schedule::DecoderRuntimeExecutor;
+        let pipeline = target_pipeline();
+        let descriptors = TARGET_SLOTS.map(|slot| (slot, pipeline.components[slot].component.as_str()));
+        let config = wavelength_source_config();
+        for (rows, tokens) in [(4, 3), (1, 1), (2, 2)] {
+            let runtime = compile_document(&target_document(), &config, rows, tokens).unwrap();
+            let legacy = GkmDecoderContract::compile_streamed_with_capacity(
+                &config, rows, tokens - 1, Capacity::Decoder).unwrap();
+            assert_eq!(runtime.decoder.canonical_bytes(), legacy.canonical_bytes());
+            assert_eq!(runtime.decoder.source_binding_digest(), legacy.source_binding_digest());
+            assert_eq!(runtime.decoder.matrices.len(), 5);
+            assert_eq!(runtime.decoder.input_bound, 1 << 31);
+            assert_eq!(runtime.decoder.numeric_profile, pllm_core::gkm::NUMERIC_PROFILE);
+            assert!(runtime.sharing_profile.is_none()); // Existing full-share SDK default.
+            for (phase, graph, schedule) in [
+                ("prefill", &runtime.decoder.plan.prefill, &runtime.decoder.prefill),
+                ("decode", &runtime.decoder.plan.decode, &runtime.decoder.decode),
+            ] {
+                let mut rotary_count = 0;
+                for operation in &graph.operations {
+                    let implementation = bind_selected(operation.operator, SelectedComponents::Explicit(&descriptors)).unwrap();
+                    validate_selected_operation(graph, operation, implementation).unwrap();
+                    assert_eq!(runtime.decoder.bound_step(phase, &operation.id), Ok(implementation as u8));
+                    if implementation == Implementation::RotaryEmbedding {
+                        rotary_count += 1;
+                        assert!(pllm_models::is_float32_wavelength_rotary(graph, operation));
+                        let step = schedule.steps.iter().find(|step| step.operation_ids.contains(&operation.id)).unwrap();
+                        assert_eq!(step.executor, DecoderRuntimeExecutor::ClientLocal);
+                    }
+                }
+                assert_eq!(rotary_count, 2);
+            }
+        }
+        for (slot, field, wrong) in [
+            ("rotary", "component", json!("unknown/rotary/v1")),
+            ("rotary", "params", json!({"configuration": "unscaled"})),
+            ("numeric", "component", json!("unknown/numeric/v1")),
+            ("linear", "params", json!({"capacity": "decoder", "sharing": "seeded", "generation": "fixed_length_greedy"})),
+        ] {
+            let mut document = target_document();
+            document["pipeline"]["components"][slot][field] = wrong;
+            assert!(compile_document(&document, &config, 2, 2).is_err());
+        }
+    }
+
+    #[test]
+    fn wavelength_shared_predicate_and_selected_rotary_reject_unconsumed_or_invalid_semantics() {
+        use crate::component_binding::{classify, validate_selected_operation, Implementation};
+        let runtime = compile_document(&target_document(), &wavelength_source_config(), 2, 2).unwrap();
+        for graph in [&runtime.decoder.plan.prefill, &runtime.decoder.plan.decode] {
+            for operation in graph.operations.iter().filter(|operation|
+                operation.operator == pllm_models::ModelOperator::RotaryEmbedding)
+            {
+                let rejected = |changed: &pllm_models::ModelOperation| {
+                    assert!(!pllm_models::is_float32_wavelength_rotary(graph, changed));
+                    assert!(validate_selected_operation(graph, changed, Implementation::RotaryEmbedding).is_err());
+                };
+                for key in operation.attributes.as_object().unwrap().keys() {
+                    let mut missing = operation.clone();
+                    missing.attributes.as_object_mut().unwrap().remove(key);
+                    rejected(&missing);
+                    let mut null = operation.clone();
+                    null.attributes[key] = Value::Null;
+                    rejected(&null);
+                }
+                for (key, value) in [
+                    ("unconsumed", json!(true)), ("rope_type", json!("llama3")),
+                    ("coefficient_profile", json!("pllm.numeric.rope.q30.libm.v1")),
+                    ("coefficient_profile", json!("pllm.numeric.rope.float32.per_frequency.v1")),
+                    ("pairing", json!("interleaved")), ("position_policy", json!("relative")),
+                    ("input_layout", json!("batch_sequence_heads_feature")),
+                    ("output_layout", json!("batch_sequence_heads_feature")),
+                    ("tail_policy", json!("zero")), ("theta", json!(0)),
+                    ("rotary_dimensions", json!(2)), ("frequency_scaling", json!({})),
+                ] {
+                    let mut changed = operation.clone();
+                    changed.attributes[key] = value;
+                    rejected(&changed);
+                }
+                for (key, value) in [
+                    ("kind", json!("unknown")), ("kind", json!("per_frequency_context")),
+                    ("factor", json!(1.0)), ("factor", json!(257.0)),
+                    ("factor", json!(1.000000001)), ("low_freq_factor", json!(0.0)),
+                    ("high_freq_factor", json!(1.001)), ("high_freq_factor", json!(257.0)),
+                    ("original_max_position_embeddings", json!(0)),
+                    ("original_max_position_embeddings", json!((1u64 << 24) + 1)),
+                    ("unconsumed", json!(true)),
+                ] {
+                    let mut changed = operation.clone();
+                    changed.attributes["frequency_scaling"][key] = value;
+                    rejected(&changed);
+                }
+                for key in operation.attributes["frequency_scaling"].as_object().unwrap().keys() {
+                    let mut changed = operation.clone();
+                    changed.attributes["frequency_scaling"].as_object_mut().unwrap().remove(key);
+                    rejected(&changed);
+                }
+                let mut changed = operation.clone();
+                changed.inputs[1] = "input.attention_mask".into();
+                rejected(&changed);
+                changed = operation.clone();
+                changed.inputs.push("input.positions".into());
+                rejected(&changed);
+                changed = operation.clone();
+                changed.output_shape[2] += 1;
+                rejected(&changed);
+                let mut oversized = graph.clone();
+                oversized.maximum_key_sequence = (1 << 24) + 1;
+                assert!(!pllm_models::is_float32_wavelength_rotary(&oversized, operation));
+                assert!(validate_selected_operation(&oversized, operation, Implementation::RotaryEmbedding).is_err());
+            }
+            for operation in graph.operations.iter().filter(|operation|
+                operation.operator != pllm_models::ModelOperator::RotaryEmbedding)
+            {
+                let mut changed = operation.clone();
+                changed.attributes["frequency_scaling"] = Value::Null;
+                assert!(!pllm_models::is_float32_wavelength_rotary(graph, &changed));
+                assert!(validate_selected_operation(graph, &changed, classify(changed.operator).unwrap()).is_err());
+            }
+        }
+    }
+
     #[test]
     fn exact_target_wire_map_rejects_every_slot_identity_parameter_and_link_mutation() {
         let fixture = serde_json::to_value(target_pipeline()).unwrap();

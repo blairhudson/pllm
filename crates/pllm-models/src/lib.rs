@@ -126,6 +126,7 @@ mod dense_gated_source;
 mod fused_dense_decoder;
 mod hybrid_text_decoder;
 mod rotary_scale;
+pub use rotary_scale::is_float32_wavelength_rotary;
 mod shared_kv_decoder;
 mod source_budget;
 mod source_mappings;
@@ -2989,21 +2990,8 @@ fn validate_rotary_embedding(
         && attributes.get("output_layout").and_then(Value::as_str)
             == Some("batch_heads_sequence_feature")
         && attributes.get("tail_policy").and_then(Value::as_str) == Some("unchanged");
-    let wavelength_descriptor = common_descriptor
-        && attributes
-            .get("coefficient_profile")
-            .and_then(Value::as_str)
-            == Some(rotary_scale::WAVELENGTH_COEFFICIENT_PROFILE)
-        && attributes.get("input_layout").and_then(Value::as_str)
-            == Some("batch_heads_sequence_feature")
-        && attributes.get("output_layout").and_then(Value::as_str)
-            == Some("batch_heads_sequence_feature")
-        && attributes.get("tail_policy").and_then(Value::as_str) == Some("unchanged")
-        && attributes.get("rope_type").is_none()
-        && attributes.get("output_dtype").is_none()
-        && attributes
-            .get("frequency_scaling")
-            .is_some_and(rotary_scale::valid_wavelength_descriptor);
+    let wavelength_descriptor =
+        rotary_scale::valid_wavelength_attributes(&operation.attributes, input_shape);
     let per_frequency_descriptor = common_descriptor
         && attributes.keys().all(|key| {
             [

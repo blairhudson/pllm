@@ -67,6 +67,13 @@ pub(crate) fn validate_selected_operation(
         I::Reshape => &["layout"],
         I::RmsNorm => &["epsilon", "weight", "weight_offset"],
         I::Linear => &["weight", "bias"],
+        I::RotaryEmbedding if attributes.contains_key("frequency_scaling") => {
+            return if pllm_models::is_float32_wavelength_rotary(graph, op) {
+                Ok(())
+            } else {
+                Err(InvalidBoundStep)
+            };
+        }
         I::RotaryEmbedding => &["theta", "rotary_dimensions", "pairing", "position_policy",
             "coefficient_profile", "input_layout", "output_layout", "tail_policy"],
         I::KvCacheAppend => &["state", "mode", "state_capacity", "state_layout",

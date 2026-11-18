@@ -1,12 +1,53 @@
 //! Bounded, model-neutral rotary frequency scaling descriptors.
 
-use super::ModelError;
+use super::{DecoderGraph, ModelError, ModelOperation, ModelOperator};
 use serde_json::{json, Value};
 
 pub(crate) const WAVELENGTH_COEFFICIENT_PROFILE: &str = "pllm.numeric.rope.float32.wavelength.v1";
 pub(crate) const PER_FREQUENCY_COEFFICIENT_PROFILE: &str =
     "pllm.numeric.rope.float32.per_frequency.v1";
 const MAX_POSITION: u64 = 1 << 24;
+
+/// Exact existing float32 wavelength executor semantics, without family or
+/// method admission. Runtime values and absolute positions remain caller-checked.
+/// Dense consumers retain full-width rotary and matching graph/input geometry.
+pub fn is_float32_wavelength_rotary(graph: &DecoderGraph, operation: &ModelOperation) -> bool {
+    operation.operator == ModelOperator::RotaryEmbedding
+        && operation.inputs.len() == 2
+        && operation.inputs[1] == "input.positions"
+        && graph.maximum_key_sequence > 0
+        && graph.maximum_key_sequence <= MAX_POSITION
+        && graph.operations.iter().find(|input| Some(&input.id) == operation.inputs.first())
+            .is_some_and(|input| input.output_shape == operation.output_shape)
+        && operation.output_shape.first() == Some(&graph.batch)
+        && operation.output_shape.get(2) == Some(&graph.query_sequence)
+        && operation.attributes["rotary_dimensions"].as_u64()
+            == operation.output_shape.last().copied()
+        && valid_wavelength_attributes(&operation.attributes, &operation.output_shape)
+}
+
+pub(crate) fn valid_wavelength_attributes(value: &Value, shape: &[u64]) -> bool {
+    let Some(attributes) = value.as_object() else {
+        return false;
+    };
+    let keys = ["theta", "rotary_dimensions", "pairing", "position_policy",
+        "coefficient_profile", "input_layout", "output_layout", "tail_policy", "frequency_scaling"];
+    attributes.len() == keys.len()
+        && attributes.keys().all(|key| keys.contains(&key.as_str()))
+        && shape.len() == 4
+        && shape.iter().all(|dimension| *dimension > 0)
+        && attributes.get("theta").and_then(Value::as_u64).is_some_and(|theta| theta > 0)
+        && attributes.get("rotary_dimensions").and_then(Value::as_u64)
+            .is_some_and(|width| width >= 2 && width % 2 == 0 && width <= shape[3])
+        && attributes.get("pairing").and_then(Value::as_str) == Some("split_half")
+        && attributes.get("position_policy").and_then(Value::as_str) == Some("sequential_absolute")
+        && attributes.get("coefficient_profile").and_then(Value::as_str)
+            == Some(WAVELENGTH_COEFFICIENT_PROFILE)
+        && attributes.get("input_layout").and_then(Value::as_str) == Some("batch_heads_sequence_feature")
+        && attributes.get("output_layout").and_then(Value::as_str) == Some("batch_heads_sequence_feature")
+        && attributes.get("tail_policy").and_then(Value::as_str) == Some("unchanged")
+        && attributes.get("frequency_scaling").is_some_and(valid_wavelength_descriptor)
+}
 
 pub(crate) fn source_descriptor(
     source: Option<&Value>,

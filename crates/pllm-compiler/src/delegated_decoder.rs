@@ -366,7 +366,8 @@ impl GkmDecoderContract {
                                 || dtype.as_str() != Some("model_native")
                         })
                     })
-                    || op.attributes.get("frequency_scaling").is_some()
+                    || (op.attributes.get("frequency_scaling").is_some()
+                        && !pllm_models::is_float32_wavelength_rotary(graph, op))
                     || op.attributes.get("attention_domain").is_some_and(|domain| {
                         domain["layout"].as_str() != Some("batch_kv_heads_sequence_feature")
                     })

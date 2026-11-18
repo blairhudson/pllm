@@ -70,6 +70,104 @@ fn experiment(decoder: bool, rows: usize, outputs: usize) -> Value {
     value
 }
 
+fn wavelength_config() -> Value {
+    let mut config = tiny_config(32);
+    config["model_type"] = json!("llama");
+    config["rope_scaling"] = json!({"rope_type": "llama3", "factor": 8.0,
+        "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+        "original_max_position_embeddings": 16});
+    config
+}
+
+#[test]
+fn wavelength_legacy_streamed_and_sdk_routes_preserve_remote_geometry_and_local_rotary() {
+    let scaled = wavelength_config();
+    let mut unscaled = scaled.clone();
+    unscaled.as_object_mut().unwrap().remove("rope_scaling");
+    for capacity in [Capacity::Capsule, Capacity::Decoder] {
+        for streamed in [false, true] {
+            let compile = |config: &Value| {
+                let bytes = canonical_bytes(config);
+                if streamed {
+                    GkmDecoderContract::compile_streamed_with_capacity(&bytes, 2, 1, capacity)
+                } else {
+                    GkmDecoderContract::compile_with_capacity(&bytes, 2, 1, capacity)
+                }.unwrap()
+            };
+            let baseline = document(&compile(&unscaled).canonical_bytes());
+            let contract = compile(&scaled);
+            let doc = document(&contract.canonical_bytes());
+            assert_ne!(doc["plan"], baseline["plan"]);
+            assert_eq!(doc["matrices"].as_array().unwrap().len(), 5);
+            assert_eq!(doc["window_steps"], json!(17));
+            for field in ["window_steps", "source_shapes", "local_tensors", "numeric_profile", "input_bound"] {
+                assert_eq!(doc[field], baseline[field], "{field}");
+            }
+            for (matrix, original) in doc["matrices"].as_array().unwrap().iter()
+                .zip(baseline["matrices"].as_array().unwrap())
+            {
+                for field in ["rows", "columns", "members"] {
+                    assert_eq!(matrix[field], original[field]);
+                }
+            }
+            for phase in ["prefill", "decode"] {
+                let rotary: Vec<_> = doc["plan"][phase]["operations"].as_array().unwrap().iter()
+                    .filter(|op| op["attributes"].get("frequency_scaling").is_some()).collect();
+                assert_eq!(rotary.len(), 2);
+                for operation in rotary {
+                    let step = doc[phase]["steps"].as_array().unwrap().iter().find(|step|
+                        step["operation_ids"].as_array().unwrap().contains(&operation["id"])).unwrap();
+                    assert_eq!(step["executor"], "client_local");
+                    assert_eq!(operation["attributes"]["coefficient_profile"],
+                        "pllm.numeric.rope.float32.wavelength.v1");
+                }
+                for operation in baseline["plan"][phase]["operations"].as_array().unwrap() {
+                    if operation["attributes"]["coefficient_profile"] == "pllm.numeric.rope.q30.libm.v1" {
+                        assert!(operation["attributes"].get("frequency_scaling").is_none());
+                    }
+                }
+            }
+            if streamed {
+                for explicit in [false, true] {
+                    let mut experiment = experiment(capacity == Capacity::Decoder, 2, 2);
+                    if explicit {
+                        for (slot, identity) in [
+                            ("input", "pllm/two-share-input/v1"),
+                            ("lookup", "pllm/verified-public-f32-lookup/v1"),
+                            ("regions", "pllm/client-f32-decoder-regions/v1"),
+                            ("numeric", "pllm/q11-i16-ring64-boundary/v1"),
+                        ] {
+                            experiment["pipeline"]["components"][slot] =
+                                json!({"component": identity, "params": {}});
+                        }
+                    }
+                    let sdk = runtime(&experiment, &canonical_bytes(&scaled), 2, 2).unwrap();
+                    assert_eq!(sdk.decoder().canonical_bytes(), contract.canonical_bytes());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wavelength_source_descriptor_bounds_reject_on_legacy_and_streamed_routes() {
+    for (key, value) in [
+        ("rope_type", json!("unknown")), ("rope_type", json!("longrope")),
+        ("factor", Value::Null), ("factor", json!(1.0)), ("factor", json!(257.0)),
+        ("low_freq_factor", json!(0.0)), ("high_freq_factor", json!(1.0)),
+        ("original_max_position_embeddings", json!(0)),
+        ("original_max_position_embeddings", json!(1024)), ("extra", json!(true)),
+    ] {
+        let mut config = wavelength_config();
+        config["rope_scaling"][key] = value;
+        let bytes = canonical_bytes(&config);
+        for capacity in [Capacity::Capsule, Capacity::Decoder] {
+            assert!(GkmDecoderContract::compile_with_capacity(&bytes, 2, 1, capacity).is_err(), "{key}");
+            assert!(GkmDecoderContract::compile_streamed_with_capacity(&bytes, 2, 1, capacity).is_err(), "{key}");
+        }
+    }
+}
+
 fn runtime(
     experiment: &Value,
     config: &[u8],
