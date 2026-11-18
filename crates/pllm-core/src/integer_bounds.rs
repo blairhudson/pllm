@@ -681,6 +681,76 @@ const SCAN_FINISH_SHAPE_FAILURE: &[(usize, usize)] = &[
     (3, size_of::<Error>()),
 ];
 
+// Expansion selects arithmetic only; ownership, ordering and all early exits
+// remain one body. Ordinary expansion retains the original checked expressions.
+macro_rules! scan_magnitude {
+    (ordinary, $value:ident) => { u128::from($value.unsigned_abs()) };
+    (bounded, $value:ident) => {{
+        let magnitude = $value.unsigned_abs();
+        if magnitude > self::MAGNITUDE {
+            return Err(Error::Bounds);
+        }
+        u128::from(magnitude)
+    }};
+}
+macro_rules! scan_square {
+    (ordinary, $value:ident) => { squared($value)? };
+    (bounded, $value:ident) => { $value * $value };
+}
+macro_rules! scan_add {
+    (ordinary, $left:expr, $right:ident) => { $left.checked_add($right).ok_or(Error::Bounds)? };
+    (bounded, $left:expr, $right:ident) => { $left + $right };
+}
+// Literal numeric/row statements shared by generated append and the dormant
+// test-only resident-word experiment. No runtime helper or dispatch is added.
+macro_rules! matrix_scan_accumulate {
+    ($mode:ident, $pending:ident, $magnitude:ident) => {
+        let square = scan_square!($mode, $magnitude);
+        $pending.current_row_squared = scan_add!($mode, $pending.current_row_squared, square);
+        if !$pending.columns.is_empty() {
+            let column = $pending.offset % $pending.width;
+            $pending.columns[column] = scan_add!($mode, $pending.columns[column], $magnitude);
+            $pending.current_row = scan_add!($mode, $pending.current_row, $magnitude);
+            $pending.frobenius_squared = scan_add!($mode, $pending.frobenius_squared, square);
+        }
+        $pending.offset += 1;
+        if $pending.offset % $pending.width == 0 {
+            $pending.maximum_row = $pending.maximum_row.max($pending.current_row);
+            $pending.current_row = 0;
+            $pending.maximum_row_squared =
+                $pending.maximum_row_squared.max($pending.current_row_squared);
+            $pending.current_row_squared = 0;
+        }
+    };
+}
+macro_rules! matrix_scan_append {
+    ($mode:ident, $visibility:vis) => {
+        $visibility fn append_iter(
+            &mut self,
+            offset: usize,
+            values: impl ExactSizeIterator<Item = i64>,
+        ) -> Result<(), Error> {
+            let mut pending = self.0.take().ok_or(Error::Retired)?;
+            let end = offset.checked_add(values.len()).ok_or(Error::Shape)?;
+            if values.len() == 0 || offset != pending.offset || end > pending.rows * pending.width {
+                return Err(Error::Shape);
+            }
+            for value in values {
+                if pending.offset == end {
+                    return Err(Error::Shape);
+                }
+                let magnitude = scan_magnitude!($mode, value);
+                matrix_scan_accumulate!($mode, pending, magnitude);
+            }
+            if pending.offset != end {
+                return Err(Error::Shape);
+            }
+            self.0 = Some(pending);
+            Ok(())
+        }
+    };
+}
+
 impl MatrixScan {
     /// Body of exact_column_bytes, excluding its caller-owned call endpoints.
     /// Imported ExactBuffer layout internals remain their qualified contract.
@@ -851,55 +921,7 @@ impl MatrixScan {
 
     // FixedFile decodes canonical byte chunks through this same scan without an
     // extra decoded buffer. Check iterator length too, before restoring state.
-    pub(crate) fn append_iter(
-        &mut self,
-        offset: usize,
-        values: impl ExactSizeIterator<Item = i64>,
-    ) -> Result<(), Error> {
-        let mut pending = self.0.take().ok_or(Error::Retired)?;
-        let end = offset.checked_add(values.len()).ok_or(Error::Shape)?;
-        if values.len() == 0 || offset != pending.offset || end > pending.rows * pending.width {
-            return Err(Error::Shape);
-        }
-        for value in values {
-            if pending.offset == end {
-                return Err(Error::Shape);
-            }
-            let magnitude = u128::from(value.unsigned_abs());
-            let square = squared(magnitude)?;
-            pending.current_row_squared = pending
-                .current_row_squared
-                .checked_add(square)
-                .ok_or(Error::Bounds)?;
-            if !pending.columns.is_empty() {
-                let column = pending.offset % pending.width;
-                pending.columns[column] = pending.columns[column]
-                    .checked_add(magnitude)
-                    .ok_or(Error::Bounds)?;
-                pending.current_row = pending
-                    .current_row
-                    .checked_add(magnitude)
-                    .ok_or(Error::Bounds)?;
-                pending.frobenius_squared = pending
-                    .frobenius_squared
-                    .checked_add(square)
-                    .ok_or(Error::Bounds)?;
-            }
-            pending.offset += 1;
-            if pending.offset % pending.width == 0 {
-                pending.maximum_row = pending.maximum_row.max(pending.current_row);
-                pending.current_row = 0;
-                pending.maximum_row_squared =
-                    pending.maximum_row_squared.max(pending.current_row_squared);
-                pending.current_row_squared = 0;
-            }
-        }
-        if pending.offset != end {
-            return Err(Error::Shape);
-        }
-        self.0 = Some(pending);
-        Ok(())
-    }
+    matrix_scan_append!(ordinary, pub(crate));
 
     pub fn cancel(&mut self) {
         self.0 = None;
@@ -945,6 +967,11 @@ fn exact_error(error: crate::exact_buffer::Error) -> Error {
     }
 }
 fn exact_column_push_error(_: u128) -> Error { Error::Bounds }
+
+#[cfg(any(test, feature = "insecure-test-support"))]
+#[doc(hidden)]
+#[path = "integer_bounds_segment_test_support.rs"]
+pub mod segment_test_support;
 
 #[cfg(test)]
 mod exact_column_tests {
