@@ -564,3 +564,191 @@ fn original_plan_quote_work_and_payload_formulas_stay_identical_after_shared_ext
         + (2 * plan::DEPTH + 2 * CENSUS_SLOTS) as u128;
     assert_eq!(plan::build_work(counts, 1000).unwrap(), expected);
 }
+
+mod experiment_projection_local {
+    use super::*;
+    use crate::original_source::byte_ingress_json_limits;
+    use projection::probes::{Kind, Scope, Snapshot};
+    use std::mem::size_of_val;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    const RAW: &[u8] = br#"{"ignored":{"dupe":["old",{"deep":["string",7]}],"\u0064upe":["new",{}]},"budget":{"max_input_tokens":32}}"#;
+    const SPARE: usize = 47;
+
+    fn local_quote(root: &OwnedBudget, raw: &[u8]) -> ValueQuote {
+        quote(incoming(root, raw, SPARE), working(root), byte_ingress_json_limits(32768)).unwrap()
+    }
+
+    fn snapshot(raw: &OwnedCharged<Vec<u8>>) -> Snapshot {
+        Snapshot {
+            pointer: raw.payload().as_ptr(),
+            len: raw.payload().len(),
+            capacity: raw.payload().capacity(),
+            counter: std::ptr::from_ref(raw.budget()),
+            used: raw.budget().used_bytes(),
+            raw_charge: raw.charged_bytes(),
+        }
+    }
+
+    fn require_retired(scope: &Scope, kinds: &[Kind], expected: Snapshot) {
+        let events = scope.events();
+        assert_eq!(events.iter().map(|(kind, _)| *kind).collect::<Vec<_>>().as_slice(), kinds);
+        assert_eq!(events.iter().filter_map(|(_, state)| *state).collect::<Vec<_>>(), [expected]);
+    }
+
+    #[test]
+    fn projection_retires_value_before_output_and_keeps_original_allocation() {
+        reset();
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let baseline = root.budget().used_bytes();
+        let q = local_quote(&root, RAW);
+        let mut raw = snapshot(&q.original);
+        let ordinary = local_quote(&root, RAW).construct().unwrap();
+        let ordinary_work = ordinary.payload().resources().work.total;
+        let ordinary_charge = ordinary.charged_bytes();
+        drop(ordinary);
+        let scope = Scope::start(None);
+        let out = construct_for_test::<ExperimentProjection>(q).unwrap();
+        raw.used = baseline + out.charged_bytes() + raw.raw_charge;
+        assert!(out.charged_bytes() > ordinary_charge);
+        require_retired(&scope, &[Kind::Observe, Kind::FirstField, Kind::ValueRetired, Kind::BeforeOutput], raw);
+        assert_eq!(out.payload().raw(), RAW);
+        assert_eq!(out.payload().raw().as_ptr(), raw.pointer);
+        assert_eq!(out.payload().raw().len(), raw.len);
+        assert_eq!(out.payload().raw_capacity(), raw.capacity);
+        assert_eq!(std::ptr::from_ref(out.budget()), raw.counter);
+        assert_eq!(out.payload().c9_work(), ordinary_work);
+        drop(out);
+        assert_eq!(root.budget().used_bytes(), baseline);
+        reset();
+    }
+
+    #[test]
+    fn projection_does_not_shrink_original_oversized_working_payload() {
+        reset();
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let baseline = root.budget().used_bytes();
+        let existing = 1 << 20;
+        let q = quote(incoming(&root, RAW, SPARE), root.charge_external(existing).unwrap(),
+            byte_ingress_json_limits(32768)).unwrap();
+        assert!(q.resources().required_working_payload < existing);
+        let legacy_charge = q.resources().working_charge_bytes;
+        let out = construct_for_test::<ExperimentProjection>(q).unwrap();
+        assert!(out.charged_bytes() > legacy_charge);
+        drop(out);
+        assert_eq!(root.budget().used_bytes(), baseline);
+        reset();
+    }
+
+    #[test]
+    fn projection_growth_and_pre_inline_refuse_before_any_factory_or_observer() {
+        reset();
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let baseline = root.budget().used_bytes();
+        let q = local_quote(&root, RAW);
+        let payload = projection::construction_payload::<ExperimentProjection>(&q).unwrap();
+        let growth = payload - q.charge.payload_bytes();
+        let out = construct_for_test::<ExperimentProjection>(q).unwrap();
+        let inline = size_of_val(&out) - size_of::<OwnedExternalCharge>();
+        assert_eq!(out.charged_bytes(), payload + size_of_val(&out));
+        assert!(growth > 0 && inline > 0);
+        drop(out);
+        for remaining in [growth - 1, growth + inline - 1, growth + inline] {
+            reset();
+            let scope = Scope::start(None);
+            let q = local_quote(&root, RAW);
+            let free = MAX_ALLOCATION_BYTES - root.budget().used_bytes();
+            let pressure = root.charge_external(free - remaining - size_of::<OwnedExternalCharge>()).unwrap();
+            let result = construct_for_test::<ExperimentProjection>(q);
+            if remaining == growth + inline {
+                drop(result.unwrap());
+                assert!(factories() > 0);
+                assert_eq!(scope.events().last().unwrap().0, Kind::BeforeOutput);
+            } else {
+                assert!(matches!(result, Err(Error::Native(NativeError::Resource))));
+                assert_eq!(factories(), 0);
+                assert!(scope.events().is_empty());
+            }
+            drop(pressure);
+            assert_eq!(root.budget().used_bytes(), baseline);
+        }
+        reset();
+    }
+
+    #[test]
+    fn projection_unwinds_after_partial_facts_and_after_value_drop() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let baseline = root.budget().used_bytes();
+        // Independent outer owner stays live across the caught panic. Not a phase
+        // or a test assertion about a production terminal.
+        let waiting = root.charge_external(97).unwrap().try_build(|_| Ok([11_u8; 97])).unwrap();
+        let floor = root.budget().used_bytes();
+        let expected_peak = {
+            reset();
+            let out = construct_for_test::<ExperimentProjection>(local_quote(&root, RAW)).unwrap();
+            let peak = root.budget().used_bytes();
+            drop(out);
+            peak
+        };
+        for edge in [Kind::FirstField, Kind::BeforeOutput] {
+            reset();
+            let scope = Scope::start(Some(edge));
+            let q = local_quote(&root, RAW);
+            let mut raw = snapshot(&q.original);
+            raw.used = expected_peak;
+            assert!(catch_unwind(AssertUnwindSafe(|| construct_for_test::<ExperimentProjection>(q))).is_err());
+            let order = [Kind::Observe, Kind::FirstField, Kind::ValueRetired, Kind::BeforeOutput];
+            require_retired(&scope, &order[..if edge == Kind::FirstField { 3 } else { 4 }], raw);
+            assert_eq!(root.budget().used_bytes(), floor);
+            assert_eq!(waiting.payload(), &[11; 97]);
+        }
+        drop(waiting);
+        assert_eq!(root.budget().used_bytes(), baseline);
+        reset();
+    }
+
+    #[test]
+    fn projection_build_fault_retires_initialized_nested_prefix_before_raw_and_working() {
+        const PREFIX: &[u8] = br#"["prior",{"old":["replaced"],"\u006fld":["retained",{}]},1e9999]"#;
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let baseline = root.budget().used_bytes();
+        // Last factory is the nonfinite number. The array's first two actual
+        // values have been initialized/pushed before that site can be reached.
+        let (number_site, inline) = {
+            reset();
+            let out = construct_for_test::<ExperimentProjection>(local_quote(&root, RAW)).unwrap();
+            let inline = size_of_val(&out) - size_of::<OwnedExternalCharge>();
+            drop(out);
+            reset();
+            let ordinary = local_quote(&root, PREFIX).construct();
+            assert!(matches!(ordinary, Err(Error::InvalidNumber)));
+            assert_eq!(NUMBER_CALLS.with(Cell::get), 1);
+            (factories(), inline)
+        };
+        assert!(number_site > 8);
+        for (fail, panic, error, calls) in [
+            (None, None, Error::InvalidNumber, 1),
+            (Some(number_site), None, Error::Factory, 0),
+            (None, Some(number_site), Error::Factory, 0),
+        ] {
+            reset();
+            let q = local_quote(&root, PREFIX);
+            let mut raw = snapshot(&q.original);
+            raw.used = baseline + raw.raw_charge + projection::construction_payload::<ExperimentProjection>(&q).unwrap()
+                + size_of::<OwnedExternalCharge>() + inline;
+            FACTORIES.with(|s| s.set((0, fail, panic)));
+            let scope = Scope::start(None);
+            let out = catch_unwind(AssertUnwindSafe(|| construct_for_test::<ExperimentProjection>(q)));
+            if panic.is_some() {
+                assert!(out.is_err());
+            } else {
+                assert!(matches!(out.unwrap(), Err(actual) if actual == error));
+            }
+            assert_eq!(factories(), number_site);
+            assert_eq!(NUMBER_CALLS.with(Cell::get), calls);
+            require_retired(&scope, &[Kind::BuilderReturnedErrorOrUnwound], raw);
+            assert_eq!(root.budget().used_bytes(), baseline);
+        }
+        reset();
+    }
+}

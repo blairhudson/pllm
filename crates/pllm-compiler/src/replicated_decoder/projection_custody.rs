@@ -3,6 +3,7 @@
 use super::*;
 use super::produced::OriginalProducedView;
 use pllm_models::ModelOperation;
+use super::super::ranges::StoredRowDotCap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::replicated_decoder::program) struct Geometry {
@@ -107,31 +108,100 @@ pub(super) struct ProjectionBinding<'b, 's> {
     pub(super) inner: usize,
     pub(super) columns: usize,
 }
-impl<'b, 's> ProjectionBinding<'b, 's> {
-    pub(super) fn check(
+macro_rules! projection_declaration_item {
+    (
+        impl [$($generics:tt)*] $owner:ty;
+        fn $method:ident ($($arguments:tt)*) -> $result:ty;
+        names ($builder:ident, $input:ident, $source:ident, $operation:ident,
+               $key:ident, $weight:ident, $columns:ident, $inner:ident,
+               $prior:ident, $shape:ident);
+        entry { $($entry:tt)* }
+        eligibility { $($eligibility:tt)* }
+        tail { $($tail:tt)* }
+    ) => {
+        impl<$($generics)*> $owner {
+            pub(super) fn $method($($arguments)*) -> $result {
+                $($entry)*
+                let $input = $input.binding();
+                $input.check_identity($builder, $source, $operation)?;
+                if !matches!($operation.operator, Op::Linear | Op::OutputHead)
+                    || $operation.attributes.get("bias").is_some_and(|v| !v.is_null()) {
+                    return Err(Error::Binding);
+                }
+                let $key = $operation.attributes.get("weight").and_then(|v| v.as_str()).ok_or(Error::Binding)?;
+                let $weight = $input.root().registry().source_records().get($key).ok_or(Error::Binding)?;
+                $($eligibility)*
+                let [$columns, $inner] = $weight.shape.as_slice() else { return Err(Error::Shape); };
+                let $prior = $input.geometry()?;
+                let $shape = Geometry::operation($operation)?;
+                if $prior.width() != *$inner || $shape.width() != *$columns
+                    || ($prior.lanes() / $inner).checked_mul(*$columns) != Some($shape.lanes()) {
+                    return Err(Error::Shape);
+                }
+                $source.file($key)?;
+                $($tail)*
+            }
+        }
+    };
+}
+
+projection_declaration_item! {
+    impl ['b, 's] ProjectionBinding<'b, 's>;
+    fn check(
         builder: &Builder, input: &'b impl OriginalInputBinding<'s>,
         source: &'b Arc<PublicSource>, operation: &'s ModelOperation,
-    ) -> Result<Self, Error> {
-        let input = input.binding();
-        input.check_identity(builder, source, operation)?;
-        if !matches!(operation.operator, Op::Linear | Op::OutputHead)
-            || operation.attributes.get("bias").is_some_and(|v| !v.is_null()) {
-            return Err(Error::Binding);
-        }
-        let key = operation.attributes.get("weight").and_then(|v| v.as_str()).ok_or(Error::Binding)?;
-        let weight = input.root().registry().source_records().get(key).ok_or(Error::Binding)?;
+    ) -> Result<Self, Error>;
+    names (builder, input, source, operation, key, weight, columns, inner, prior, shape);
+    entry {}
+    eligibility {
         if weight.row_squared_norm.is_some() { return Err(Error::Binding); }
-        let [columns, inner] = weight.shape.as_slice() else { return Err(Error::Shape); };
-        let prior = input.geometry()?;
-        let shape = Geometry::operation(operation)?;
-        if prior.width() != *inner || shape.width() != *columns
-            || (prior.lanes() / inner).checked_mul(*columns) != Some(shape.lanes()) {
-            return Err(Error::Shape);
-        }
-        source.file(key)?;
+    }
+    tail {
         Ok(Self { input, shape, weight, inner: *inner, columns: *columns })
     }
 }
+
+/// Borrowed declaration metadata only; no admission or numeric authority.
+pub(super) struct ProjectionDotMetadata<'b, 's> {
+    builder: &'b Builder,
+    input: BindingRef<'b, 's>,
+    operation: &'s ModelOperation,
+    shape: Geometry,
+    inner: usize,
+    columns: usize,
+    cap: StoredRowDotCap<'b, 's>,
+}
+
+projection_declaration_item! {
+    impl ['b, 's] ProjectionDotMetadata<'b, 's>;
+    fn query(
+        builder: &'b Builder, input: &'b impl OriginalInputBinding<'s>,
+        source: &'b Arc<PublicSource>, operation: &'s ModelOperation,
+        requested: i64,
+    ) -> Result<Option<Self>, Error>;
+    names (builder, input, source, operation, key, weight, columns, inner, prior, shape);
+    entry {
+        if requested < 0 { return Err(Error::Bounds); }
+    }
+    eligibility {}
+    tail {
+        let registry = input.root().registry();
+        let Some(cap) = StoredRowDotCap::new(source.as_ref(), registry, key, requested)? else {
+            return Ok(None);
+        };
+        if !std::ptr::eq(cap.source, source.as_ref())
+            || !std::ptr::eq(cap.registry, registry)
+            || !std::ptr::eq(cap.record, weight) {
+            return Err(Error::Binding);
+        }
+        Ok(Some(Self { builder, input, operation, shape,
+            inner: *inner, columns: *columns, cap }))
+    }
+}
+
+#[cfg(test)]
+#[path = "public_dot_consumer_join_tests.rs"]
+mod dot_join_tests;
 
 // Storage custody only. Implementing a reader never establishes a coefficient
 // format, source provenance, authenticated tensor ID, or input declaration.

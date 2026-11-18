@@ -169,6 +169,7 @@ impl Census {
                 Kind::Scale(v) => (v.native.len(), 0, 0, 0),
                 Kind::Rms { checked, .. } => (0, 0, checked.as_ref().map_or(0, |v| v.nodes()), 0),
                 Kind::Argmax(v) => (0, 0, 0, v.programs.len()),
+                Kind::TrieLookup { plan, .. } => (0, plan.tiles().len(), 0, 0),
                 _ => (0, 0, 0, 0),
             };
             c.rows = add_bytes(c.rows, rows)?;
@@ -207,6 +208,7 @@ impl Census {
         }
         for op in &epoch.ops {
             let count = match &op.kind {
+                Kind::TrieLookup { .. } => op.input.lanes,
                 Kind::Lookup { plan, .. } => op
                     .input
                     .lanes
@@ -348,7 +350,8 @@ impl<'s, C: CustodyOwner> OwnedSchedule<'s, C> {
             let resolved = loan.sources(index)?;
             let primary_import =
                 match &op.kind {
-                    Kind::Lookup { weight, .. } | Kind::Projection { weight, .. } => Some(
+                    Kind::Lookup { weight, .. } | Kind::TrieLookup { weight, .. }
+                    | Kind::Projection { weight, .. } => Some(
                         bind_import(&loan, *weight, resolved.primary().ok_or(Error::Binding)?)?,
                     ),
                     _ => None,
@@ -504,7 +507,9 @@ impl<C: CustodyOwner> RetainedEpochFor<C> {
             bias_norms: None,
         };
         match &op.kind {
-            Kind::Lookup { source, .. } => sources.primary = Some(self.root.tensor(source)?),
+            Kind::Lookup { source, .. } | Kind::TrieLookup { source, .. } => {
+                sources.primary = Some(self.root.tensor(source)?);
+            }
             Kind::Projection {
                 source,
                 norms,
@@ -583,6 +588,23 @@ pub(in crate::replicated_decoder::program) struct RetainedRecipesFor<C: CustodyO
     gathers: Vec<RetainedGatherFor<C>>,
     epochs: Vec<Arc<RetainedEpochFor<C>>>,
     root: Arc<FinalizedRootFor<C>>,
+}
+impl<C: CustodyOwner> RetainedRecipesFor<C> {
+    pub(in crate::replicated_decoder::program) fn trie_owner(
+        &self,
+        ordinal: usize,
+    ) -> Result<&Arc<runtime::trie::Plan>, Error> {
+        // Check exact retained root boundaries before delegating. Acceptance
+        // recipes and imports are not trie owners; no temporary RecipeBody loan.
+        let first = self.epochs.first().ok_or(Error::Binding)?;
+        let second = self.epochs.get(1).ok_or(Error::Binding)?;
+        if self.epochs.len() != 2 || ordinal >= second.epoch().next {
+            return Err(Error::Binding);
+        }
+        let retained = if ordinal < first.epoch().next { first } else { second };
+        if !Arc::ptr_eq(&retained.root, &self.root) { return Err(Error::Binding); }
+        retained.epoch().trie_owner(ordinal)
+    }
 }
 impl<C: CustodyOwner> BorrowedOrderedNodes for RetainedRecipesFor<C> {
     fn node_count(&self) -> usize {
@@ -889,6 +911,19 @@ fn describe<'s, C: CustodyOwner>(loan: &RecipeBody<'s, C>, ordinal: usize) -> Re
     let op = &epoch.ops[slot];
     let offset = ordinal.checked_sub(op.first).ok_or(Error::Binding)?;
     let (lanes, bounds, recipe) = match &op.kind {
+        Kind::TrieLookup { weight, plan, .. } => {
+            let tile = plan.tile(ordinal)?;
+            if ordinal == tile.first() {
+                return Ok(gather(ordinal, tile.rows(), op.input.bounds,
+                    Coordinates::View(&op.input, tile.row_start())));
+            }
+            (tile.rows().checked_mul(plan.width()).ok_or(Error::Bounds)?, op.output.bounds,
+                BorrowedRecipe::TrieLookup {
+                    input: tile.first(),
+                    weight: *weight,
+                    plan: epoch.trie_owner(ordinal)?.as_ref(),
+                })
+        }
         Kind::Values(values) => {
             if let Some(row) = values.rows.iter().find(|r| r.gather_offset == offset) {
                 (
@@ -1359,6 +1394,18 @@ fn validate<C: CustodyOwner>(loan: &RecipeBody<'_, C>) -> Result<(), Error> {
         }
         let sources = loan.sources(slot)?;
         let count = match &op.kind {
+            Kind::TrieLookup { weight, plan, .. } => {
+                let source = sources.primary().ok_or(Error::Binding)?;
+                source_import(loan, slot, *weight, source, false)?;
+                plan.validate(op.first, op.input.lanes, *weight, epoch.binding, source)?;
+                if public_bounds(source)? != op.output.bounds
+                    || op.input.bounds != Interval::new(0, plan.vocabulary() as i64 - 1)?
+                    || op.output.shape[2] != plan.width()
+                    || op.input.lanes.checked_mul(plan.width()) != Some(op.output.lanes)
+                    || op.output.mapping != (Mapping::TrieRows { first: op.first, width: plan.width() })
+                { return Err(Error::Binding); }
+                plan.nodes()?
+            }
             Kind::Lookup { weight, plan, .. } => {
                 let source = sources.primary().ok_or(Error::Binding)?;
                 source_import(loan, slot, *weight, source, false)?;

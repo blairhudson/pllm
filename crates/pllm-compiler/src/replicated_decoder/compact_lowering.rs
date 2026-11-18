@@ -29,6 +29,10 @@ mod row_energy_admission;
 #[path = "compact_norm.rs"]
 mod compact_norm;
 
+#[path = "compact_lowering/compact_trie.rs"]
+mod compact_trie;
+use compact_trie::CompactTrie;
+
 #[path = "compact_validity.rs"]
 mod compact_validity;
 
@@ -536,6 +540,10 @@ enum Mapping {
         first: usize,
         width: usize,
     },
+    TrieRows {
+        first: usize,
+        width: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -708,6 +716,7 @@ impl PublishedView {
             Mapping::LookupRows { first, width } => {
                 (first + 3 * (index / width) + 2, index % width)
             }
+            Mapping::TrieRows { first, width } => compact_trie::output_word(first, width, index)?,
         })
     }
 
@@ -819,6 +828,12 @@ enum PublishedKind<'a, G: ControllerAccounting = OwnedExternalCharge> {
         weight: usize,
         source: &'a SourceTensor,
         plan: CompactTokenLookup,
+    },
+    /// Inactive native-trie owner adapter; no production issuer exists yet.
+    TrieLookup {
+        weight: usize,
+        source: &'a SourceTensor,
+        plan: CompactTrie,
     },
     Projection {
         weight: usize,
@@ -1114,6 +1129,10 @@ pub(in crate::replicated_decoder) enum DescriptorKind {
         source_owner: usize,
         geometry: [usize; 3], // tokens, vocabulary, embedding width
     },
+    TrieLookup {
+        source_owner: usize,
+        geometry: [usize; 3],
+    },
     Projection {
         source_owner: usize,
         geometry: [usize; 3],
@@ -1181,6 +1200,10 @@ impl<G: ControllerAccounting> PublishedOp<'_, G> {
                 PublishedKind::TokenLookup { weight, plan, .. } => DescriptorKind::TokenLookup {
                     source_owner: *weight,
                     geometry: [self.input.lanes, plan.vocabulary, self.output.shape[2]],
+                },
+                PublishedKind::TrieLookup { weight, plan, .. } => DescriptorKind::TrieLookup {
+                    source_owner: *weight,
+                    geometry: [self.input.lanes, plan.vocabulary(), plan.width()],
                 },
                 PublishedKind::Projection {
                     weight,
@@ -1281,8 +1304,6 @@ pub(in crate::replicated_decoder) struct FailureSite<'g> {
     pub step: usize,
     pub operation: &'g str,
     pub operator: Op,
-    pub input_owners: [Option<usize>; 2],
-    pub source_owner: Option<usize>,
     pub next_virtual_owner: usize,
 }
 
@@ -1325,6 +1346,12 @@ impl PublishedView {
                     row_width: width,
                     node_stride: 3,
                     output_node: 2,
+                },
+                Mapping::TrieRows { first, width } => PhysicalLayout::BinaryTiles {
+                    first,
+                    tile_lanes: width * 8, // checked by inactive descriptor geometry
+                    node_stride: 2,
+                    output_node: 1,
                 },
             },
             lanes: self.lanes,
@@ -2882,6 +2909,18 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
     }
 
 }
+/// Typed future-entry/cleanup slots only. The existing graph's inline pending
+/// fields and their backing remain independently covered, never recounted here.
+pub(super) fn request_entry_control_bytes() -> Result<usize, Error> {
+    [
+        4 * std::mem::size_of::<std::cell::RefMut<'static, Option<compact_validity::request_rms::Tickets<'static>>>>(),
+        4 * std::mem::size_of::<std::cell::RefMut<'static, Option<compact_rotary::Pending<'static>>>>(),
+        4 * std::mem::size_of::<Option<compact_validity::request_rms::Tickets<'static>>>(),
+        4 * std::mem::size_of::<Option<compact_rotary::Pending<'static>>>(),
+        4 * std::mem::size_of::<Result<(), Error>>(),
+    ].into_iter().try_fold(0, add_bytes)
+}
+
 impl<'g, 'a> CompactGraph<'g, 'a> {
     pub(in crate::replicated_decoder) fn import_binding_storage_bound(
         semantic: &DecoderGraph,
@@ -3587,6 +3626,9 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
             }
             if let PublishedKind::TokenLookup { plan, .. } = &op.kind {
                 bytes = add_bytes(bytes, plan.baseline()?)?;
+            }
+            if let PublishedKind::TrieLookup { plan, .. } = &op.kind {
+                bytes = add_bytes(bytes, plan.retained_bytes()?)?;
             }
         }
         // Live lowering candidates and their Result/return overlaps. No refund
@@ -4454,6 +4496,11 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
         // a boolean permission, replacement issuer, ledger or refund. The fixed
         // refusal controls themselves remain unpriced root-entry UNKNOWN.
         if self.request_admission.is_some() {
+            #[cfg(test)]
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"pllm.test.compact_lower_next.authenticated_entry_unfunded\n",
+            );
             return Err(Error::Binding);
         }
         let attempted_cursor = self.cursor;
@@ -4482,26 +4529,14 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
         };
         if result.is_err() {
             self.failed = true;
-            self.failure = self.frontier.operations().nth(attempted_cursor).map(|(_, op)| {
-                let (a, b) = self.frontier.inputs(op);
+            // Six declared diagnostic events: one checked semantic-slot lookup,
+            // four borrowed/copied public fields, one Option store. No frontier
+            // input, word, attribute, or source-owner inspection/retention.
+            self.failure = self.frontier.semantic_graph().operations.get(attempted_cursor).map(|op| {
                 FailureSite {
                     step: attempted_cursor,
                     operation: &op.id,
                     operator: op.operator,
-                    input_owners: [
-                        a.and_then(|v| v.word(0).ok().map(|word| word.0)),
-                        b.and_then(|v| v.word(0).ok().map(|word| word.0)),
-                    ],
-                    source_owner: op
-                        .attributes
-                        .get("weight")
-                        .and_then(|value| value.as_str())
-                        .and_then(|key| {
-                            self.sources
-                                .iter()
-                                .filter(|(_, source)| source.public_q18.is_none())
-                                .position(|(name, _)| name == key)
-                        }),
                     next_virtual_owner: self.next,
                 }
             });
@@ -5153,6 +5188,18 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
                         );
                         hash_node_header(hash, rows.width, native.bounds);
                         hash_tensor(hash, first, &native.program);
+                    }
+                }
+                PublishedKind::TrieLookup { weight, plan, .. } => {
+                    for tile in plan.tiles() {
+                        hash_node_header(hash, tile.rows(), op.input.bounds);
+                        hash_gather(hash, (tile.row_start()..tile.row_start() + tile.rows())
+                            .map(|i| op.input.word(i).expect("validated trie gather")));
+                        hash_node_header(hash, tile.rows() * plan.width(), op.output.bounds);
+                        hash.update([12]);
+                        hash.update((tile.first() as u64).to_le_bytes());
+                        hash.update((*weight as u64).to_le_bytes());
+                        hash.update(tile.plan().digest());
                     }
                 }
                 PublishedKind::TokenLookup { weight, plan, .. } => {

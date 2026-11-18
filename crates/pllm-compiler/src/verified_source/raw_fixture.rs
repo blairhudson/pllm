@@ -39,6 +39,10 @@ impl GenerationQuote {
             +size_of::<std::collections::BTreeMap<String,Vec<usize>>>()
             +size_of::<std::collections::BTreeMap<String,usize>>()+3*size_of::<GenerationQuote>()
             +size_of::<[(&str,Vec<u8>);3]>()+3*size_of::<[u8;32]>()
+            +size_of::<crate::original_import::LocalStartup>()
+            +size_of::<Result<crate::original_import::LocalStartup, &'static str>>()
+            +size_of::<Option<Arc<snapshot_directory::RawSnapshotDirectory>>>()
+            +size_of::<Result<(), String>>()
     }
     pub(super) fn census_work(seed:&SourceHeaderEntry) -> Result<u64,Error> {
         let n=seed.original.plan().prefill.operations.len();
@@ -117,7 +121,7 @@ impl GenerationQuote {
         // pins/views, transition/cleanup controls and semantic hash workspace.
         // No body-copy buffer or serde::Value tree remains in this emitter.
         let mut resident=0usize;
-        for n in [map_slots,known,tensor_slots,views,files,controls,header,index,payload,config,
+        for n in [map_slots,known,tensor_slots,views,files,controls,header,index,payload,config,JSON_BYTES,
             canonical.hash_workspace_bytes,size_of::<[StreamFrame<'_>;16]>()] {resident=plus(resident,n)?;}
         let file_bytes=plus(config,plus(index,payload)?)?;
         let comparisons=mul(mul(plus(ops.len(),descriptors)?,plus(ops.len(),descriptors)?)?,NAME)?;
@@ -125,7 +129,7 @@ impl GenerationQuote {
         // cap; fixed-slice zero/init + JSON emission + header copy; BF16 stores;
         // complete THREE-file hashes; views/transition and whole-slot cleanup.
         let mut work=plus(CANONICAL_WORK,comparisons)?;
-        for n in [resident,header,index,header,body,file_bytes,3*128,views,resident] {work=plus(work,n)?;}
+        for n in [resident,header,index,header,body,file_bytes,3*128,views,JSON_BYTES,JSON_BYTES,resident] {work=plus(work,n)?;}
         Ok(Self {descriptors,body,header,index,payload,resident,work:u64::try_from(work).map_err(|_|Error::Bounds)?})
     }
 }
@@ -187,7 +191,7 @@ impl Fixture {
         Self::try_positive(config, _export).unwrap()
     }
     pub(super) fn try_positive(config: &[u8], _export: bool) -> Result<Self, Error> {
-        let seed=SourceHeaderEntry::begin_mode(experiment(),config,4,2,[1;32],[2;32],[3;32],true)?;
+        let seed=SourceHeaderEntry::begin_raw_entry(experiment(),config,4,2,[1;32],[2;32],[3;32])?;
         Self::from_seed(seed,_export)
     }
     fn from_seed(mut seed:SourceHeaderEntry,_export:bool) -> Result<Self,Error> {
@@ -242,13 +246,54 @@ impl Fixture {
     // Generation reserves ONE view construction for the consuming handoff,
     // not arbitrary repeated borrowed calls. Test callers must fund extra use.
     pub(super) fn with_expected<T>(&self,f:impl FnOnce(HostRawExpectations<'_>)->T) -> Result<T,Error> {
-        let mut files=exact_vec(self.files.len())?;
-        for (i,(name,_)) in self.files.iter().enumerate() {
-            files.push((name.as_str(),*self.sizes.get(i).ok_or(Error::Binding)?,*self.hashes.get(i).ok_or(Error::Binding)?));
-        }
-        let mut tensors=exact_vec(self.tensors.len())?;
-        for t in &self.tensors {tensors.push((t.name.as_str(),2,t.dtype.as_str(),t.shape.as_slice(),t.begin,t.end,t.scale.as_deref()));}
-        Ok(f(HostRawExpectations::provision(&files,&tensors,*self.hashes.first().ok_or(Error::Binding)?,self.semantic,&self.recipe)))
+        // This bounded source buffer is prepaid by GenerationQuote. The actual
+        // startup owner independently admits its read/parser/inventory overlap.
+        // No unvalidated tuple can mint the opaque selected record.
+        if self.files.len()!=self.sizes.len() || self.files.len()!=self.hashes.len() {return Err(Error::Binding);}
+        let bytes=emit(JSON_BYTES,|out| {
+            fn digest(out:&mut Cursor<&mut [u8]>, bytes:&[u8;32]) -> std::io::Result<()> {
+                out.write_all(b"\"")?;
+                for byte in bytes {write!(out,"{byte:02x}")?;}
+                out.write_all(b"\"")
+            }
+            out.write_all(br#"{"version":1,"approved_lock_digest":"#)?;
+            digest(out,&[2;32])?;
+            out.write_all(br#","config_sha256":"#)?;
+            digest(out,self.hashes.first().ok_or_else(||std::io::Error::other("missing config"))?)?;
+            out.write_all(br#","semantic_digest":"#)?; digest(out,&self.semantic)?;
+            out.write_all(br#","recipe":"#)?; json_string(out,&self.recipe)?;
+            out.write_all(br#","files":["#)?;
+            for (i,(name,_)) in self.files.iter().enumerate() {
+                if i!=0 {out.write_all(b",")?;}
+                out.write_all(br#"{"name":"#)?; json_string(out,name)?;
+                write!(out,",\"size\":{},\"sha256\":",self.sizes[i])?;
+                digest(out,&self.hashes[i])?; out.write_all(b"}")?;
+            }
+            out.write_all(br#"],"tensors":["#)?;
+            for (i,tensor) in self.tensors.iter().enumerate() {
+                if i!=0 {out.write_all(b",")?;}
+                out.write_all(br#"{"name":"#)?; json_string(out,&tensor.name)?;
+                out.write_all(br#","file":2,"dtype":"#)?; json_string(out,&tensor.dtype)?;
+                out.write_all(br#","shape":["#)?;
+                for (i,dimension) in tensor.shape.iter().enumerate() {
+                    if i!=0 {out.write_all(b",")?;} write!(out,"{dimension}")?;
+                }
+                write!(out,"],\"begin\":{},\"end\":{},\"scale\":",tensor.begin,tensor.end)?;
+                match &tensor.scale {Some(name)=>json_string(out,name)?,None=>out.write_all(b"null")?}
+                out.write_all(b"}")?;
+            }
+            out.write_all(b"]}")
+        })?;
+        let mut startup=crate::original_import::LocalStartup::new().map_err(|_|Error::Bounds)?;
+        startup.parse_into(&bytes).map_err(|_|Error::Binding)?;
+        drop(bytes);
+        let guard=startup.lock().map_err(|_|Error::Binding)?;
+        let mut result=None;
+        guard.with_expected([2;32],|expected| {
+            result=Some(f(expected.ok_or_else(||"fixture selection absent".to_owned())?));
+            Ok(())
+        }).map_err(|_|Error::Binding)?;
+        result.ok_or(Error::Binding)
     }
     pub(super) fn header_result(self) -> Result<RawPending,Error> {
         self.into_collector()?.into_fixture_raw_host()
@@ -321,11 +366,16 @@ impl SourceCollector<Fixture> {
         // Provision while the generated payload AND original charges are in
         // this payload-first collector. On error it destroys payload first.
         let fixture=self.payload.as_ref().ok_or(Error::Binding)?;
-        let directory=fixture.with_expected(|e|self.header.prepare_raw_host(e))??;
+        fixture.with_expected(|e|self.header.prepare_raw_host(e))??;
+        // Retire the intact-header probe while generated payload and actual
+        // covering guards still belong to this whole payload-first collector.
+        self.header.check_original_preparation()?;
         let SourceCollector {payload,header}=self;
-        // No fallible operation after splitting the collector.
-        let header=Arc::new(header); let identity=Arc::downgrade(&header);
-        Ok(RawPending {fixture:payload,header,identity,directory})
+        // Preconditions/probe are settled while whole. The consuming split has
+        // no fallible action now; attach actual generated custody immediately.
+        let mut preparation=header.split_original_preparation_checked();
+        preparation.companion.fixture=payload;
+        Ok(RawPending {preparation})
     }
 }
 
@@ -333,7 +383,7 @@ impl SourceCollector<Fixture> {
 mod funding_tests {
     use super::*;
     fn seed(config:&[u8]) -> SourceHeaderEntry {
-        SourceHeaderEntry::begin_mode(experiment(),config,4,2,[1;32],[2;32],[3;32],true).unwrap()
+        SourceHeaderEntry::begin_raw_entry(experiment(),config,4,2,[1;32],[2;32],[3;32]).unwrap()
     }
     // Literal fixed type/slot floor, independent of the full resident formula.
     // This is logical control accounting, not allocator/stack measurement.
@@ -349,6 +399,10 @@ mod funding_tests {
             +size_of::<std::collections::BTreeMap<String,usize>>()
             +size_of::<[(&str,Vec<u8>);3]>()
             +size_of::<[[u8;32];3]>()
+            +size_of::<crate::original_import::LocalStartup>()
+            +size_of::<Result<crate::original_import::LocalStartup, &'static str>>()
+            +size_of::<Option<Arc<snapshot_directory::RawSnapshotDirectory>>>()
+            +size_of::<Result<(), String>>()
     }
     #[test]
     fn quotation_bootstrap_matches_literal_fixed_control_floor() {
@@ -431,11 +485,15 @@ mod funding_tests {
         let controls=3*size_of::<SourceCollector<Fixture>>()+3*size_of::<RawPending>()+3*size_of::<HostRawExpectations<'_>>()
             +4*size_of::<Sha256>()+size_of::<Cursor<&mut [u8]>>()+size_of::<serde_json::Serializer<Cursor<&mut [u8]>>>()
             +size_of::<std::collections::BTreeMap<String,Vec<usize>>>()+size_of::<std::collections::BTreeMap<String,usize>>()
-            +3*size_of::<GenerationQuote>()+size_of::<[(&str,Vec<u8>);3]>()+3*size_of::<[u8;32]>();
+            +3*size_of::<GenerationQuote>()+size_of::<[(&str,Vec<u8>);3]>()+3*size_of::<[u8;32]>()
+            +size_of::<crate::original_import::LocalStartup>()
+            +size_of::<Result<crate::original_import::LocalStartup, &'static str>>()
+            +size_of::<Option<Arc<snapshot_directory::RawSnapshotDirectory>>>()
+            +size_of::<Result<(), String>>();
         let c=CONFIG.len();
-        let resident=map+known+tensors+views+files+controls+h+i+p+c
+        let resident=map+known+tensors+views+files+controls+h+i+p+c+JSON_BYTES
             +canonical::resources::<std::io::Sink>(16).unwrap().hash_workspace_bytes+size_of::<[StreamFrame<'_>;16]>();
-        let work=CANONICAL_WORK+(n+m)*(n+m)*NAME+resident+h+i+h+b+(c+i+p)+3*128+views+resident;
+        let work=CANONICAL_WORK+(n+m)*(n+m)*NAME+resident+h+i+h+b+(c+i+p)+3*128+views+2*JSON_BYTES+resident;
         (resident,work as u64,(CANONICAL_WORK+4*(n+1)*(n+1)*NAME) as u64)
     }
     #[test]
@@ -567,9 +625,9 @@ mod funding_tests {
             let pending=fixture.header_result().unwrap();
             assert!(std::ptr::eq(counter.budget(),pending.original.budget())); assert!(sibling.same_origin(&pending.original));
             assert!(std::ptr::eq(plan,pending.original.plan())); assert_eq!(config,pending.original.raw_configuration().as_ptr());
-            assert!(pending.fixture.as_ref().unwrap().seed.is_none());
-            let bootstrap=pending.original.lower_bootstrap_bytes(pending.limits).unwrap();
-            let after=pending.original.lower(pending.root.charge_external(bootstrap).unwrap(),pending.original.workload(),pending.limits).unwrap();
+            assert!(pending.preparation.companion.fixture.as_ref().unwrap().seed.is_none());
+            let bootstrap=pending.original.lower_bootstrap_bytes(pending.preparation.companion.limits).unwrap();
+            let after=pending.original.lower(pending.root.charge_external(bootstrap).unwrap(),pending.original.workload(),pending.preparation.companion.limits).unwrap();
             assert!(after.resources().prepaid_work>before); // transition debits original, not a reset
         }
     }

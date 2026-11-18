@@ -6,7 +6,11 @@
 //! Trusted in-process host code is outside this boundary; this is not isolation
 //! from that code. No candidate file, index, tensor or checksum is read here.
 //!
-//! Accounting exception approved solely for the INITIAL std::env::var_os clone:
+//! Fixed startup call/closure frames, OnceLock synchronization, and limit/quote
+//! arithmetic before budget admission are an approved UNPREPAID bootstrap
+//! exception, not a caller reservation. After admission the logical persistent
+//! controls remain prepaid on their process-lifetime owner, not per-import owners.
+//! This is separate from the INITIAL std::env::var_os clone exception:
 //! that allocation is NOT prepaid. Malicious in-process setenv can make it huge
 //! before rejection. Its borrowed encoded length and existing capacity are then
 //! checked without conversion; retained path storage is charged before open.
@@ -15,7 +19,6 @@
 //! on a separate bounded process HOST baseline, never an invented request ledger.
 //! These are logical owned slots/work, not allocator/RSS/syscall/retry/time caps.
 use crate::plan_input::json;
-use crate::replicated_decoder::program::source_entry::ingress::HostRawExpectations;
 use crate::verified_source::raw::{self, RawScalarType};
 use pllm_core::public_file;
 use pllm_garble::shared_allocation::{OwnedBudget, OwnedCharged, OwnedExternalCharge, MAX_ALLOCATION_BYTES};
@@ -25,13 +28,29 @@ use std::{ffi::OsString, fs::File, io::Read, mem::size_of, path::Path, sync::{Mu
 const JSON_BYTES: usize = 1 << 20;
 const NAME: usize = 1024;
 const PATH_BYTES: usize = 4096;
-const DESCRIPTORS: usize = crate::replicated_decoder::source_policy::DESCRIPTORS;
+const DESCRIPTORS: usize = super::DESCRIPTORS;
 const PARSER_BYTES: usize = 8 << 20; // unchanged source-entry parser payload cap
 const PARSER_WORK: u128 = 1_000_000_000;
 const PATH_READ_WORK: u128 = 4 * PATH_BYTES as u128 + 4 * (JSON_BYTES as u128 + 1);
 type Error = &'static str;
 type FileView<'a> = (&'a str, u64, [u8; 32]);
 type TensorView<'a> = (&'a str, usize, &'a str, &'a [usize], u64, u64, Option<&'a str>);
+
+/// Only this private child can mint a selection. Its record and borrowed views
+/// remain under the actual startup mutex throughout the higher-ranked callback.
+pub(crate) struct ApprovedSource<'a> {
+    record: &'a HostSourceConfig,
+    files: &'a [FileView<'a>],
+    tensors: &'a [TensorView<'a>],
+}
+impl ApprovedSource<'_> {
+    pub(crate) fn files(&self) -> &[FileView<'_>] { self.files }
+    pub(crate) fn tensors(&self) -> &[TensorView<'_>] { self.tensors }
+    pub(crate) fn configuration(&self) -> [u8; 32] { self.record.config_sha256 }
+    pub(crate) fn semantic(&self) -> [u8; 32] { self.record.semantic_digest }
+    pub(crate) fn recipe(&self) -> &str { self.record.recipe }
+    pub(crate) fn selected_lock(&self) -> [u8; 32] { self.record.approved_lock_digest }
+}
 
 struct ApprovedFile { name: String, size: u64, digest: [u8; 32] }
 struct ApprovedTensor {
@@ -62,6 +81,59 @@ struct Startup {
 }
 static STARTUP: OnceLock<Result<Startup, Error>> = OnceLock::new();
 
+/// Absent-startup logical accounting only; no source or execution authority.
+/// These scalars neither measure RSS nor qualify configured/raw publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AbsentStartupSnapshot {
+    pub host_limit_bytes: usize,
+    pub allocation_cap_bytes: usize,
+    pub bootstrap_reserved_bytes: usize,
+    pub control_payload_bytes: usize,
+    pub external_guard_metadata_bytes: usize,
+    pub used_bytes: usize,
+    pub work_limit: u128,
+    pub work_used: u128,
+    pub path_present: bool,
+    pub config_present: bool,
+}
+
+/// Scalar-only unavailable states; observation never allocates an error string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupObservationUnavailable {
+    Uninitialized,
+    Failed,
+    Configured,
+    UnexpectedPath,
+    InvalidAccounting,
+}
+
+/// Read only the published absent state. Never initialize, capture environment,
+/// inspect a configuration mutex, or acquire any owner/guard/capability.
+pub(crate) fn observe_absent_startup() -> Result<AbsentStartupSnapshot, StartupObservationUnavailable> {
+    use StartupObservationUnavailable::{Configured, Failed, InvalidAccounting, UnexpectedPath, Uninitialized};
+    let state = STARTUP.get().ok_or(Uninitialized)?.as_ref().map_err(|_| Failed)?;
+    if state.failure.is_some() { return Err(Failed); }
+    if state.config.is_some() { return Err(Configured); }
+    if state.path.is_some() { return Err(UnexpectedPath); }
+    // The same fixed quote supplied the sole root constructor's limit. No new
+    // limit or work counter is invented; usage comes from its actual atomic.
+    let host_limit_bytes = host_limit().map_err(|_| InvalidAccounting)?;
+    let bootstrap_reserved_bytes = OwnedBudget::resources().map_err(|_| InvalidAccounting)?.initial_reserved_bytes;
+    let control_payload_bytes = control_bytes().map_err(|_| InvalidAccounting)?;
+    let external_guard_metadata_bytes = size_of::<OwnedExternalCharge>();
+    let control_charge = control_payload_bytes.checked_add(external_guard_metadata_bytes).ok_or(InvalidAccounting)?;
+    let expected_used = bootstrap_reserved_bytes.checked_add(control_charge).ok_or(InvalidAccounting)?;
+    let used_bytes = state.root.budget().used_bytes();
+    let work_limit = work_limit().map_err(|_| InvalidAccounting)?;
+    let work_used = work_limit.checked_sub(state.work_left).ok_or(InvalidAccounting)?;
+    if !state._controls.is_for(state.root.budget()) || state._controls.charged_bytes() != control_charge
+        || used_bytes != expected_used || used_bytes > host_limit_bytes || work_used != 0
+    { return Err(InvalidAccounting); }
+    Ok(AbsentStartupSnapshot { host_limit_bytes, allocation_cap_bytes: MAX_ALLOCATION_BYTES,
+        bootstrap_reserved_bytes, control_payload_bytes, external_guard_metadata_bytes,
+        used_bytes, work_limit, work_used, path_present: false, config_present: false })
+}
+
 fn add(a: usize, b: usize) -> Result<usize, Error> { a.checked_add(b).ok_or("host configuration bounds") }
 fn mul(a: usize, b: usize) -> Result<usize, Error> { a.checked_mul(b).ok_or("host configuration bounds") }
 fn sum(parts: impl IntoIterator<Item = usize>) -> Result<usize, Error> { parts.into_iter().try_fold(0, add) }
@@ -90,7 +162,8 @@ fn scratch_bytes(files: usize, tensors: usize) -> Result<usize, Error> {
     sum([mul(files, size_of::<FileView<'_>>())?, mul(tensors, size_of::<TensorView<'_>>())?,
         2 * size_of::<Vec<FileView<'_>>>(), 2 * size_of::<Vec<TensorView<'_>>>(),
         2 * size_of::<FileView<'_>>(), 2 * size_of::<TensorView<'_>>(),
-        2 * size_of::<HostRawExpectations<'_>>(), size_of::<std::sync::MutexGuard<'_, HostSourceConfig>>()])
+        2 * size_of::<ApprovedSource<'_>>(), size_of::<Option<ApprovedSource<'_>>>(),
+        size_of::<Result<(), String>>(), size_of::<std::sync::MutexGuard<'_, HostSourceConfig>>()])
 }
 fn path_io_bytes(bytes: usize) -> Result<usize, Error> {
     // Named temporary path-conversion slots for std filesystem calls, separate
@@ -327,7 +400,7 @@ impl HostSourceConfig {
             let width = raw::quote(dtype, 1, cap, cap).map_err(|_| "host scalar quote failed")?.source_bytes as u64;
             let begin = number(&o["begin"])?;
             let end = number(&o["end"])?;
-            let scale = if o["scale"].is_null() { None } else { Some(copy(super::host_source_config::name(&o["scale"])?)?) };
+            let scale = if o["scale"].is_null() { None } else { Some(copy(self::name(&o["scale"])?)?) };
             if begin.checked_add(quote.source_bytes as u64) != Some(end) || end > files[file].size || begin % width != 0
                 || tensors.last().is_some_and(|t| t.file > file || (t.file == file && t.end != begin))
                 || (tensors.last().is_none_or(|t| t.file != file) && begin != 0)
@@ -363,7 +436,7 @@ impl HostSourceConfig {
         }
         Ok((files, tensors))
     }
-    fn with_expected<T>(&self, source: [u8; 32], callback: impl for<'a> FnOnce(Option<HostRawExpectations<'a>>) -> Result<T, String>) -> Result<T, String> {
+    fn with_expected<T>(&self, source: [u8; 32], callback: impl for<'a> FnOnce(Option<ApprovedSource<'a>>) -> Result<T, String>) -> Result<T, String> {
         if source != self.approved_lock_digest { return callback(None); }
         // The retained baseline scratch charge predates even these allocations.
         // Its caller holds the mutex until vectors AND header copy overlap retire.
@@ -371,14 +444,16 @@ impl HostSourceConfig {
         // uncharged request-premise validation: header copies/comparisons/hash
         // validation still prepay on their ORIGINAL header ledger downstream.
         let (files, tensors) = self.views().map_err(str::to_owned)?;
-        callback(Some(HostRawExpectations::provision(&files, &tensors, self.config_sha256, self.semantic_digest, self.recipe)))
+        callback(Some(ApprovedSource { record: self, files: &files, tensors: &tensors }))
     }
 }
 
 fn initialize(cell: &OnceLock<Result<Startup, Error>>, capture: impl FnOnce() -> Option<OsString>) -> Result<(), Error> {
     let state = cell.get_or_init(|| {
         let mut state = Startup::new(host_limit()?)?;
-        // Exactly ONE approved unprepaid allocation; no per-request env reads.
+        // Separate initial environment-clone allocation exception; fixed startup
+        // frames/synchronization/quote arithmetic above were also unprepaid.
+        // All subsequent allocation/source work stays admitted; no request read.
         let path = capture();
         if let Err(error) = state.load(path) { state.failure = Some(error); }
         Ok(state)
@@ -388,7 +463,7 @@ fn initialize(cell: &OnceLock<Result<Startup, Error>>, capture: impl FnOnce() ->
 pub(super) fn initialize_from_startup() -> Result<(), Error> {
     initialize(&STARTUP, || std::env::var_os("PLLM_HOST_SOURCE_CONFIG"))
 }
-pub(super) fn with_expected<T>(source: [u8; 32], callback: impl for<'a> FnOnce(Option<HostRawExpectations<'a>>) -> Result<T, String>) -> Result<T, String> {
+pub(super) fn with_expected<T>(source: [u8; 32], callback: impl for<'a> FnOnce(Option<ApprovedSource<'a>>) -> Result<T, String>) -> Result<T, String> {
     let Some(Ok(state)) = STARTUP.get() else { return callback(None); };
     if state.failure.is_some() { return callback(None); }
     let Some(config) = &state.config else { return callback(None); };
@@ -398,3 +473,101 @@ pub(super) fn with_expected<T>(source: [u8; 32], callback: impl for<'a> FnOnce(O
 #[cfg(test)]
 #[path = "host_source_config_tests.rs"]
 mod tests;
+
+/// Local validation uses the production loader, retained config and mutex. It
+/// exists for authored fixtures, never as an unchecked provisioning constructor.
+#[cfg(any(test, feature = "lifecycle-test-support"))]
+pub(crate) struct LocalStartup { state: Startup }
+#[cfg(any(test, feature = "lifecycle-test-support"))]
+pub(crate) struct LocalRecordGuard<'a> {
+    guard: std::sync::MutexGuard<'a, HostSourceConfig>,
+}
+#[cfg(test)]
+pub(crate) struct LocalStats {
+    pub(crate) used_bytes: usize,
+    pub(crate) controls: usize,
+    pub(crate) work_left: u128,
+    pub(crate) builds: usize,
+    pub(crate) config_present: bool,
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordObservation {
+    pub(crate) identity: usize,
+    pub(crate) file_name: usize,
+    pub(crate) tensor_name: usize,
+    pub(crate) shape: usize,
+    pub(crate) storage: usize,
+    pub(crate) scratch: usize,
+    pub(crate) scratch_payload: usize,
+    pub(crate) approved_lock: [u8; 32],
+    pub(crate) configuration: [u8; 32],
+}
+#[cfg(any(test, feature = "lifecycle-test-support"))]
+impl LocalStartup {
+    pub(crate) fn new() -> Result<Self, Error> {
+        Ok(Self { state: Startup::new(host_limit()?)? })
+    }
+    pub(crate) fn parse_into(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let source = read_source(&self.state.root, &mut std::io::Cursor::new(bytes), bytes.len())?;
+        self.state.parse(source)
+    }
+    pub(crate) fn lock(&self) -> Result<LocalRecordGuard<'_>, String> {
+        let mutex = self.state.config.as_ref().ok_or("local approved record absent")?;
+        let guard = mutex.lock().map_err(|_| "host configuration lock poisoned".to_owned())?;
+        Ok(LocalRecordGuard { guard })
+    }
+    #[cfg(test)]
+    pub(crate) fn try_lock(&self) -> std::sync::TryLockResult<LocalRecordGuard<'_>> {
+        use std::sync::{PoisonError, TryLockError};
+        self.state.config.as_ref().expect("validated local record").try_lock()
+            .map(|guard| LocalRecordGuard { guard })
+            .map_err(|error| match error {
+                TryLockError::WouldBlock => TryLockError::WouldBlock,
+                TryLockError::Poisoned(error) => TryLockError::Poisoned(
+                    PoisonError::new(LocalRecordGuard { guard: error.into_inner() })),
+            })
+    }
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> LocalStats {
+        LocalStats { used_bytes: self.state.root.budget().used_bytes(),
+            controls: self.state._controls.charged_bytes(), work_left: self.state.work_left,
+            builds: self.state.validation_builds, config_present: self.state.config.is_some() }
+    }
+    #[cfg(test)]
+    pub(crate) fn pay(&mut self, work: u128) -> Result<(), Error> { self.state.pay(work) }
+    #[cfg(test)]
+    pub(crate) fn clear_config(&mut self) { drop(self.state.config.take()); }
+}
+#[cfg(any(test, feature = "lifecycle-test-support"))]
+impl LocalRecordGuard<'_> {
+    pub(crate) fn with_expected<T>(&self, source: [u8; 32],
+        callback: impl for<'a> FnOnce(Option<ApprovedSource<'a>>) -> Result<T, String>,
+    ) -> Result<T, String> { self.guard.with_expected(source, callback) }
+    #[cfg(test)]
+    pub(crate) fn observation(&self) -> Result<RecordObservation, Error> {
+        Ok(RecordObservation { identity: &*self.guard as *const HostSourceConfig as usize,
+            file_name: self.guard.files[0].name.as_ptr() as usize,
+            tensor_name: self.guard.tensors[0].name.as_ptr() as usize,
+            shape: self.guard.tensors[0].shape.as_ptr() as usize,
+            storage: self.guard._storage.charged_bytes(), scratch: self.guard._scratch.charged_bytes(),
+            scratch_payload: self.guard._scratch.payload_bytes(),
+            approved_lock: self.guard.approved_lock_digest, configuration: self.guard.config_sha256 })
+    }
+    #[cfg(test)]
+    pub(crate) fn view_addresses(&self) -> Result<[usize; 3], Error> {
+        let (files, tensors) = self.guard.views()?;
+        Ok([files[0].0.as_ptr() as usize, tensors[0].0.as_ptr() as usize,
+            tensors[0].3.as_ptr() as usize])
+    }
+}
+#[cfg(test)]
+pub(crate) fn local_validation_work(files: usize, tensors: usize) -> Result<u128, Error> {
+    validation_work(files, tensors)
+}
+#[cfg(test)]
+pub(crate) fn local_scratch_bytes(files: usize, tensors: usize) -> Result<usize, Error> {
+    scratch_bytes(files, tensors)
+}
+#[cfg(test)]
+pub(crate) fn local_validation_prefix() -> u128 { PARSER_WORK + 2 * DESCRIPTORS as u128 }

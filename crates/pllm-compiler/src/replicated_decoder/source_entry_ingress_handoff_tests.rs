@@ -3,7 +3,11 @@
 use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
+
+#[cfg(test)]
+#[path = "source_entry_ingress_retirement_tests.rs"]
+mod retirement_tests;
 
 fn begin() -> SourceHeaderEntry {
     let config = br#"{"model_type":"qwen2","hidden_size":2,"intermediate_size":2,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"vocab_size":3,"max_position_embeddings":16,"rms_norm_eps":0.000001,"hidden_act":"silu","tie_word_embeddings":false,"attention_bias":false,"rope_theta":10000.0}"#;
@@ -17,6 +21,46 @@ fn begin() -> SourceHeaderEntry {
         "budget": {"requests": 1, "max_input_tokens": 4, "max_new_tokens": 2}
     })).unwrap();
     SourceHeaderEntry::begin(&experiment, config, 4, 2, [1; 32], [2; 32], [3; 32]).unwrap()
+}
+
+#[test]
+fn norm_candidate_handoff_preserves_genuine_origin_and_concrete_directory() {
+    for wrapped in [false, true] {
+        let super::super::Pending { directory, importer, original, manifest, raw, limits,
+            storage, registry, imports, controller, root } =
+            super::super::tests::backing_candidate_pending(wrapped, false);
+        // Fresh candidate construction from intact real ingress owners, not a
+        // Legacy Pending relabel, fake grant or empty-source authentication.
+        drop(importer);
+        drop((registry, imports));
+        let original_plan = original.plan() as *const _;
+        let original_budget = original.budget() as *const _;
+        let concrete = Arc::clone(directory.as_ref().unwrap());
+        let directory_prepaid = concrete.directory_tail_for_tests().unwrap();
+        let directory_address = Arc::as_ptr(&concrete);
+        let config_address = manifest.payload().config.as_ptr();
+        let before = cumulative_used(&original, limits).unwrap();
+        let mut entry = OwnedSourceIngress { directory, original, raw, limits,
+            storage, controller, root }.into_pending_candidate(manifest).unwrap();
+        let pending = entry.0.as_ref().unwrap();
+        assert_eq!(pending.original.plan() as *const _, original_plan);
+        assert_eq!(pending.original.budget() as *const _, original_budget);
+        assert_eq!(pending.manifest.payload().config.as_ptr(), config_address);
+        assert_eq!(Arc::as_ptr(pending.directory.as_ref().unwrap()), directory_address);
+        pending.importer.require_contained_norms(pending.root.budget()).unwrap();
+        assert!(cumulative_used(&pending.original, limits).unwrap() > before);
+        assert!(concrete.source_sponsor_for_tests().is_none(),
+            "norm completion does not install a PUBLIC tail or fund finalization");
+        assert_eq!(concrete.directory_tail_for_tests(), Some(directory_prepaid));
+        // Actual payload retires while its original controller/root/import
+        // owners still exist. No cleanup-failure/opaque allocator claim.
+        let super::super::Pending { directory, importer, original, manifest, raw, limits: _,
+            storage: _, registry, imports, controller, root } = entry.0.take().unwrap();
+        drop(importer);
+        assert!(imports.is_for(root.budget()));
+        if wrapped { concrete.retire().unwrap(); }
+        drop((directory, concrete, original, manifest, raw, registry, imports, controller, root));
+    }
 }
 
 #[test]
@@ -78,92 +122,8 @@ fn foreign_original_source_is_not_adopted_even_with_equal_header() {
     assert!(matches!(collector.into_retained(), Err(Error::Binding)));
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PayloadDrop {
-    at: usize,
-    covering_lease_live: bool,
-    header_live: bool,
-    directory_live: bool,
-}
-
-struct DropTrace {
-    counter: OwnedBudget,
-    state: Mutex<DropTraceState>,
-}
-#[derive(Clone, Copy)]
-struct DropTraceState {
-    next: usize,
-    covering_lease_live: bool,
-    header_live: bool,
-    payload: Option<PayloadDrop>,
-    lease_retiring_at: Option<usize>,
-    header_retiring_at: Option<usize>,
-    before_guard_used: Option<usize>,
-    at_header_used: Option<usize>,
-    after_guard_used: Option<usize>,
-    lease_retired_at: Option<usize>,
-}
-impl DropTraceState {
-    fn tick(&mut self) -> usize {
-        let at = self.next;
-        self.next = at + 1;
-        at
-    }
-}
-impl DropTrace {
-    fn lock(&self) -> MutexGuard<'_, DropTraceState> {
-        // Observation-only state: a prior failed assertion must not introduce a
-        // poison panic in a destructor and mask the original error/unwind.
-        // No guard escapes an observation or spans owner/lease destruction.
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn snapshot(&self) -> DropTraceState {
-        *self.lock()
-    }
-
-    fn tick(&self) -> usize {
-        self.lock().tick()
-    }
-}
-
-enum ProbeKind {
-    Header,
-    CoveringLease,
-    AfterCoveringLease,
-}
-
-/// Observation only, never a lease or runtime capability. The non-cloneable
-/// covering-lease witness occupies the field immediately BEFORE that exact guard;
-/// Rust field-drop order makes its LIVE state conservative: while LIVE, that
-/// guard's destructor cannot have begun. Ingress moves it with the actual guard,
-/// not with the replacement zero lease. No aggregate budget inequality is used.
-pub(super) struct DropProbe {
-    trace: Arc<DropTrace>,
-    kind: ProbeKind,
-}
-impl Drop for DropProbe {
-    fn drop(&mut self) {
-        let used = self.trace.counter.budget().used_bytes();
-        let mut trace = self.trace.lock();
-        match self.kind {
-            ProbeKind::Header => {
-                trace.at_header_used = Some(used);
-                assert!(std::mem::replace(&mut trace.header_live, false));
-                trace.header_retiring_at = Some(trace.tick());
-            }
-            ProbeKind::CoveringLease => {
-                trace.before_guard_used = Some(used);
-                assert!(std::mem::replace(&mut trace.covering_lease_live, false));
-                trace.lease_retiring_at = Some(trace.tick());
-            }
-            ProbeKind::AfterCoveringLease => {
-                trace.after_guard_used = Some(used);
-                trace.lease_retired_at = Some(trace.tick());
-            }
-        }
-    }
-}
+pub(in crate::replicated_decoder) use crate::original_import::test_support::DropProbe;
+use crate::original_import::test_support::{DropTrace, DropTraceState, PayloadDrop, ProbeKind};
 
 struct Observe {
     directory: std::sync::Weak<snapshot_directory::OwnedSnapshotDirectory>,
@@ -538,18 +498,18 @@ impl Drop for PendingRetiredProbe {
 // (including original config, raw and controller), then records its retirement.
 // Normal unarmed test drops remain ordinary Option field drops. This does not
 // observe an append error that has already dropped Pending internally.
-impl Drop for SourceRequestImport {
-    fn drop(&mut self) {
-        let state = self.0.as_ref().and_then(|pending| real_state(pending.root.budget()))
-            .filter(|state| state.reached.get());
-        if let Some(state) = state {
-            let pending = self.0.as_ref().unwrap();
-            // Record, do not assert/panic during the injected unwind.
-            state.retirement_allocations.set(pending_allocations(pending));
-            state.used_at_pending_retirement.set(cumulative_used(&pending.original, pending.limits).ok());
-            let owners_and_witness = (self.0.take().unwrap(), PendingRetiredProbe(state));
-            drop(owners_and_witness);
-        }
+// Canonical Drop calls this after candidate inner retirement. Candidate captures
+// therefore describe surviving outer metadata; Legacy retirement is a no-op.
+pub(in crate::replicated_decoder) fn observe_source_request_import_drop(import: &mut SourceRequestImport) {
+    let state = import.0.as_ref().and_then(|pending| real_state(pending.root.budget()))
+        .filter(|state| state.reached.get());
+    if let Some(state) = state {
+        let pending = import.0.as_ref().unwrap();
+        // Record, do not assert/panic during the injected unwind.
+        state.retirement_allocations.set(pending_allocations(pending));
+        state.used_at_pending_retirement.set(cumulative_used(&pending.original, pending.limits).ok());
+        let owners_and_witness = (import.0.take().unwrap(), PendingRetiredProbe(state));
+        drop(owners_and_witness);
     }
 }
 

@@ -14,7 +14,10 @@ from pllm import AsyncOpenAI, OpenAI
 from pllm.configuration import Experiment
 from pllm.runtime.replicated_protocol import execution_binding, STREAM_MEMORY, PEER_COUNTERS, ROLES, FRAME_LIMIT
 from pllm.runtime.replicated_source import admit_source
-from test_replicated_sdk import experiment_fixture, active_sessions
+from test_replicated_sdk import (
+    SYNTHETIC_BRANCHES, SYNTHETIC_TEMPLATE, active_sessions, experiment_fixture,
+    rendered_synthetic_branch_ids,
+)
 
 
 COMBINED = {"range_policy": "checked", "max_abs_activation": 256,
@@ -146,6 +149,36 @@ def directed_peer_bytes(work):
     return counts
 
 
+def _assert_setup_byte_delta(before, after):
+    """Check actual finish-envelope counters in the cumulative SDK audit.
+
+    Each fresh worker _Attempt starts peer_bytes at zero. HTTP rpc accounts
+    request and reverse ACK bodies once, at the initiator; execute_request
+    merges upload/download into directed links and the SDK accumulates requests.
+    These exclude HTTP headers, client/role traffic and online execution.
+    """
+    expected = {}
+    for index, source in enumerate(ROLES):
+        previous = ROLES[(index - 1) % len(ROLES)]
+        for destination in ROLES:
+            if destination == source:
+                continue
+            # Public contribution: 93B + 27B msgpack request envelope each way.
+            # Seed: 54B + 27B toward previous role only. Each delivery returns
+            # an 11B ACK in reverse: one public ACK, plus seed ACK opposite.
+            expected[f"peer_link.{source}.{destination}.setup_bytes"] = (
+                212 if destination == previous else 142)
+    # Six public deliveries + three seed deliveries, including body envelopes.
+    assert sum(expected.values()) == 6 * (93 + 27 + 11) + 3 * (54 + 27 + 11) == 1062
+    for snapshot in (before, after):
+        assert {key for key in snapshot if key.startswith("peer_link.")
+                and key.endswith(".setup_bytes")} == set(expected)
+        assert all(type(snapshot[key]) is int and snapshot[key] >= 0 for key in expected)
+    delta = {key: after[key] - before[key] for key in expected}
+    assert delta == expected
+    assert sum(delta.values()) == 1062
+
+
 def public_worker_counts(core):
     import httpx
     from pllm.runtime.replicated_peer import TRANSPORT
@@ -185,7 +218,10 @@ def assert_subprocess_roles(topology):
     COMBINED,
 ])
 def test_generated_public_policy_ordinary_sdk_final_only(tmp_path, choices):
-    baseline = experiment_fixture(tmp_path, weights="public", active=True)
+    check_setup_bytes = choices == {"range_policy": "checked"}
+    # Use the same four-row branch oracle without the default assistant suffix.
+    baseline = experiment_fixture(tmp_path, weights="public", active=True,
+                                  chat_template=SYNTHETIC_TEMPLATE)
     experiment = baseline.with_params(**{f"pipeline__components__linear__{name}": value
                                         for name, value in choices.items()})
     assert Experiment.from_spec(experiment.to_spec()).canonical_bytes() == experiment.canonical_bytes()
@@ -194,19 +230,28 @@ def test_generated_public_policy_ordinary_sdk_final_only(tmp_path, choices):
     assert source.contract["execution"] == expected
     assert source.contract.get("peer_stream_workspace_bytes_per_worker", 0) == (
         STREAM_MEMORY if choices.get("peer_transport") == "streams" else 0)
+    rendered_ids = rendered_synthetic_branch_ids(source)
     publisher, manifest = source.publisher(experiment, (3, 4), 2, lambda: False)
     try:
-        assert json.loads(manifest)["execution"] == expected
+        actual = json.loads(manifest)["execution"]
+        assert actual == expected
+        if check_setup_bytes:
+            assert actual["peer_transport"] == "http"
     finally:
         publisher.close()
     captured = []
     with OpenAI(experiment=experiment, timeout=300) as client:
         client._core._result_hook = captured.append
-        for prompt, tokens in (("hello hello", (4, 4)), ("world hello", (1, 1))):
+        for prompt, _, tokens in SYNTHETIC_BRANCHES:
+            if check_setup_bytes:
+                before_request = client._core.audit.to_dict()
             response = client.responses.create(input=prompt, max_output_tokens=2)
+            assert response.usage.input_tokens == len(rendered_ids[prompt])
             assert response.usage.output_tokens == 2
             assert captured[-1].selected == tokens  # no aggregate bit escapes native finish
             assert active_sessions(client._core) == [0, 0, 0]
+            if check_setup_bytes:
+                _assert_setup_byte_delta(before_request, client._core.audit.to_dict())
         audit = client._core.audit.to_dict()
         assert audit["plaintext_prompt_bytes_sent"] == audit["plaintext_token_ids_sent"] == 0
 

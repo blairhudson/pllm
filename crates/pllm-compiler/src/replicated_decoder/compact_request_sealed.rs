@@ -700,9 +700,9 @@ impl<C: CustodyOwner> SealedOwnedStorageFor<C> {
     }
     pub(in crate::replicated_decoder::program) fn trie_owner(
         &self,
-        _ordinal: usize,
+        ordinal: usize,
     ) -> Result<&Arc<runtime::trie::Plan>, Error> {
-        // Original source lookup uses EqualZero/PublicProduct, never a trie.
-        Err(Error::Binding)
+        self.check_completed()?;
+        self.recipes.trie_owner(ordinal)
     }
 }

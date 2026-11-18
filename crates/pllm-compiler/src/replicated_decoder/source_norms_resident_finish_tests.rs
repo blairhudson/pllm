@@ -34,6 +34,41 @@ fn completed_scan() -> BlockScan {
 }
 
 #[test]
+fn resident_finish_transfers_constructor_backing_within_quoted_block_allowance() {
+    for (rows, columns, block_rows) in [(1usize, 1, 1), (7, 5, 3)] {
+        let mut scan = BlockScan::new(rows, columns, block_rows).unwrap();
+        let blocks = &scan.0.as_ref().unwrap().blocks;
+        let pointer = blocks.as_ptr();
+        let capacity = blocks.capacity();
+        let planned = rows.div_ceil(block_rows);
+        let allowance = planned.checked_mul(std::mem::size_of::<Block>()).unwrap();
+        assert!(capacity.checked_mul(std::mem::size_of::<Block>()).unwrap() <= allowance);
+        for offset in 0..rows * columns {
+            scan.append(offset, &[1]).unwrap();
+        }
+        let pending = scan.0.as_ref().unwrap();
+        assert!(pending.scan.is_none());
+        assert_eq!(pending.blocks.len(), planned);
+        assert_eq!(pending.blocks.as_ptr(), pointer);
+        assert_eq!(pending.blocks.capacity(), capacity);
+        let mut owner = scan.into_resident_finish();
+        let mut out = None;
+        owner.finish_into(&mut out).unwrap();
+        let record = out.as_ref().unwrap();
+        assert_eq!(record.geometry(), (rows, columns, block_rows));
+        assert_eq!(record.blocks.len(), planned);
+        assert_eq!(record.blocks.as_ptr(), pointer);
+        assert_eq!(record.blocks.capacity(), capacity);
+        assert!(record.blocks.capacity().checked_mul(std::mem::size_of::<Block>()).unwrap() <= allowance);
+        record.validate(rows, columns).unwrap();
+        assert!(matches!(owner.state, FinishState::Complete));
+        let shell = owner.scan.0.as_ref().unwrap();
+        assert!(shell.blocks.is_empty());
+        assert_eq!(shell.blocks.capacity(), 0);
+    }
+}
+
+#[test]
 fn resident_conversion_moves_original_blocks_without_changing_scan_fields() {
     let mut scan = BlockScan::new(3, 2, 2).unwrap();
     scan.append(0, &[1, -2, 3, -4]).unwrap();

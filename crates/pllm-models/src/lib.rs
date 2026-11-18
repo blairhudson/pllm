@@ -134,8 +134,77 @@ mod source_mappings;
 
 pub use source_budget::{
     source_scalar_summary, ConfigLowererLimits, ConfigLowererQuote, DecoderExpansionBudget,
-    SourceScalarSummary, SourceScalarSummaryError, SOURCE_SCALAR_SUMMARY_WORK,
+    SourcePhaseRepresentationCounts, SourceQuoteRefusal, SourceScalarSummary, SourceScalarSummaryError,
+    SOURCE_SCALAR_SUMMARY_WORK,
 };
+pub use source_work::{bootstrap_bounded, quote_bounded, quote_request_bounded, BoundedSourceWorkError};
+pub use source_budget::{SOURCE_BUDGET_QUOTE_CONTROL_BYTES, SOURCE_BUDGET_QUOTE_LAYOUT_MAX};
+pub use source_mappings::{SOURCE_MAPPING_QUOTE_CONTROL_BYTES, SOURCE_MAPPING_QUOTE_LAYOUT_MAX};
+pub use source_work::{SOURCE_WORK_QUOTE_CONTROL_BYTES, SOURCE_WORK_QUOTE_LAYOUT_MAX};
+
+/// Inactive, additive exposed-control union. Universal 18-frame refusal bounds
+/// are enforced by the existing visitors. No runtime layout query, payer,
+/// constructor funding, selected-fit proof, or whole-Geometry certificate.
+pub const MODELS_QUOTE_CONTROL_BYTES: usize = source_budget::quote_layout::add(
+    source_budget::quote_layout::add(SOURCE_BUDGET_QUOTE_CONTROL_BYTES, SOURCE_MAPPING_QUOTE_CONTROL_BYTES),
+    source_budget::quote_layout::add(SOURCE_WORK_QUOTE_CONTROL_BYTES, owned_backing::SOURCE_BACKING_QUOTE_CONTROL_BYTES),
+);
+pub const MODELS_QUOTE_LAYOUT_MAX: usize = source_budget::quote_layout::maximum(
+    source_budget::quote_layout::maximum(SOURCE_BUDGET_QUOTE_LAYOUT_MAX, SOURCE_MAPPING_QUOTE_LAYOUT_MAX),
+    source_budget::quote_layout::maximum(SOURCE_WORK_QUOTE_LAYOUT_MAX, owned_backing::SOURCE_BACKING_QUOTE_LAYOUT_MAX),
+);
+
+// Independent test arithmetic only. No production profile, row, subtotal, or
+// pricing helper is read here. Owners supply their own source-site census.
+#[cfg(test)]
+pub(crate) mod quote_capacity_test_math {
+    use std::{convert::Infallible, mem::size_of, ops::ControlFlow};
+
+    #[derive(Default)]
+    pub(crate) struct Inventory { bytes: usize, largest: usize }
+    impl Inventory {
+        fn charge(&mut self, copies: usize, sizes: &[usize]) {
+            for &size in sizes {
+                self.bytes = self.bytes.checked_add(copies.checked_mul(size).unwrap()).unwrap();
+                self.largest = self.largest.max(size);
+            }
+        }
+        pub(crate) fn nominal<T>(&mut self) { self.largest = self.largest.max(size_of::<T>()); }
+        pub(crate) fn arguments<T>(&mut self, sites: usize) { self.charge(2 * sites, &[size_of::<T>()]); }
+        pub(crate) fn value<T>(&mut self, sites: usize) { self.charge(4 * sites, &[size_of::<T>()]); }
+        pub(crate) fn returned<T, Error>(&mut self, sites: usize) {
+            self.charge(4 * sites, &[
+                size_of::<T>(), size_of::<Option<T>>(), size_of::<Result<T, Error>>(),
+                size_of::<ControlFlow<Result<Infallible, Error>, T>>(),
+                size_of::<Result<Infallible, Error>>(),
+            ]);
+        }
+        pub(crate) fn plain<Args, Out>(&mut self, sites: usize) {
+            self.arguments::<Args>(sites); self.value::<Out>(sites);
+        }
+        pub(crate) fn call<Args, Out, Error>(&mut self, sites: usize) {
+            self.arguments::<Args>(sites); self.returned::<Out, Error>(sites);
+        }
+        pub(crate) fn mapped<Input, Out, Error>(&mut self, sites: usize) {
+            self.arguments::<(Input,)>(sites); self.returned::<Out, Error>(sites);
+        }
+        pub(crate) fn closure<Capture, Args, Out>(&mut self, sites: usize) {
+            self.value::<Capture>(sites); self.arguments::<Args>(sites); self.value::<Out>(sites);
+        }
+        pub(crate) fn result_closure<Capture, Args, Out, Error>(&mut self, sites: usize) {
+            self.value::<Capture>(sites); self.arguments::<Args>(sites); self.returned::<Out, Error>(sites);
+        }
+        pub(crate) fn option_residual<T>(&mut self, sites: usize) {
+            self.value::<ControlFlow<Option<Infallible>, T>>(sites);
+            self.value::<Option<Infallible>>(sites);
+        }
+        pub(crate) fn repeated(&mut self, other: Self, frames: usize) {
+            self.bytes = self.bytes.checked_add(other.bytes.checked_mul(frames).unwrap()).unwrap();
+            self.largest = self.largest.max(other.largest);
+        }
+        pub(crate) fn totals(&self) -> (usize, usize) { (self.bytes, self.largest) }
+    }
+}
 
 pub const DECODER_PLAN_SCHEMA_VERSION: &str = "pllm.decoder_plan.v1";
 
@@ -593,6 +662,136 @@ pub mod owned_backing {
         let mut census = Census::new(max_bytes);
         census.json(value, 0)?;
         Ok(census.bytes)
+    }
+
+    // The actual private Census owner, not a guessed pair in a consumer. These
+    // const-only rows cover the JSON boundary; graph/plan census is not reached.
+    mod quote_profile {
+        use super::*;
+        use crate::source_budget::quote_layout::*;
+        type J = &'static Value;
+        type C = &'static mut Census;
+        type AI = std::slice::Iter<'static, Value>;
+        type OI = serde_json::map::Iter<'static>;
+        type Item = (&'static String, J);
+        const TREE: Profile = union([
+            b::<(usize, usize), Option<usize>>().times(3), e::<usize, Error>(),
+            v::<Error>(),
+            b::<(Option<usize>,), Option<usize>>().times(2),
+            closure::<(), (usize,), Option<usize>>().times(2),
+        ]);
+        const FIXED: Profile = union([
+            b::<(usize,), Census>(), v::<Census>(), c::<(C, J, usize), (), Error>(),
+            // add body, array<Value> body, checked_array_bytes<Value> body.
+            b::<(usize, usize), Option<usize>>(), e::<usize, Error>(), v::<Error>(), v::<usize>(),
+            b::<(usize, usize), bool>(),
+            c::<(usize,), usize, Error>(), c::<(C, usize), (), Error>(),
+            b::<(usize, usize), Option<usize>>(), e::<usize, Error>(), v::<Error>(),
+            // Two distinct concrete tree-node helper bodies, not node backing.
+            TREE.times(2),
+        ]);
+        const JSON: Profile = union([
+            b::<(usize, usize), bool>(),
+            b::<(&'static String,), usize>().times(2),
+            b::<(&'static Vec<Value>,), usize>(), c::<(C, usize), (), Error>().times(3),
+            c::<(C, usize), (), Error>(), // array<Value> is a distinct callee
+            b::<(&'static serde_json::Map<String, Value>,), usize>(), b::<(usize, usize), usize>(),
+            c::<(), usize, Error>(), b::<(usize, usize), Option<usize>>(), e::<usize, Error>(), v::<Error>(),
+            v::<usize>(), v::<&'static String>(), v::<&'static Vec<Value>>(),
+            v::<&'static serde_json::Map<String, Value>>(),
+            b::<(&'static Vec<Value>,), AI>(), b::<(&'static serde_json::Map<String, Value>,), OI>(),
+            v::<AI>(), v::<OI>(), b::<(&'static mut AI,), Option<J>>(),
+            b::<(&'static mut OI,), Option<Item>>(), v::<J>(), v::<Item>(),
+            b::<(usize, usize), usize>().times(2), c::<(C, J, usize), (), Error>().times(2),
+        ]);
+        pub(super) const PROFILE: Profile = union([FIXED, JSON.times(18)]);
+
+        #[cfg(test)]
+        #[test]
+        fn quote_profile_uses_actual_private_census_and_refusal_depth() {
+            use std::{convert::Infallible, ops::ControlFlow};
+            assert_eq!(size_of::<Census>(), 2 * size_of::<usize>());
+            let endpoint = 4 * (size_of::<()>() + size_of::<Option<()>>()
+                + size_of::<Result<(), Error>>()
+                + size_of::<ControlFlow<Result<Infallible, Error>, ()>>()
+                + size_of::<Result<Infallible, Error>>());
+            assert_eq!(c::<(C, J, usize), (), Error>().bytes,
+                2 * size_of::<(C, J, usize)>() + endpoint);
+            assert_eq!(PROFILE.bytes, FIXED.bytes + 18 * JSON.bytes);
+            assert!(PROFILE.max >= size_of::<Census>());
+            assert!(PROFILE.max >= size_of::<serde_json::map::Iter<'static>>());
+        }
+    }
+    pub const SOURCE_BACKING_QUOTE_CONTROL_BYTES: usize = quote_profile::PROFILE.bytes;
+    pub const SOURCE_BACKING_QUOTE_LAYOUT_MAX: usize = quote_profile::PROFILE.max;
+
+    #[cfg(test)]
+    pub(crate) fn independent_quote_capacity() -> (usize, usize) {
+        independent_capacity::reconstruct()
+    }
+
+    #[cfg(test)]
+    mod independent_capacity {
+        use super::*;
+        use crate::quote_capacity_test_math::Inventory;
+        type Dom = &'static Value;
+        type Receiver = &'static mut Census;
+        type ArrayWalk = std::slice::Iter<'static, Value>;
+        type ObjectWalk = serde_json::map::Iter<'static>;
+        type ObjectPair = (&'static String, Dom);
+
+        pub(super) fn reconstruct() -> (usize, usize) {
+            let mut out = Inventory::default();
+            // checked_json_backing_bytes -> Census::new, actual private Census
+            // resident, then root json call. The external BI boundary is Budget's.
+            out.plain::<(usize,), Census>(1); out.value::<Census>(1);
+            out.call::<(Receiver, Dom, usize), (), Error>(1);
+            // Census::add: checked sum/error producer, total local, cap guard.
+            out.plain::<(usize, usize), Option<usize>>(1); out.returned::<usize, Error>(1);
+            out.value::<Error>(1); out.value::<usize>(1); out.plain::<(usize, usize), bool>(1);
+            // array<Value> calls checked_array_bytes<Value> then add; concrete
+            // checked_array_bytes body owns one multiply/terminal/error producer.
+            out.call::<(usize,), usize, Error>(1); out.call::<(Receiver, usize), (), Error>(1);
+            out.plain::<(usize, usize), Option<usize>>(1); out.returned::<usize, Error>(1);
+            out.value::<Error>(1);
+            // Two concrete tree-node bodies: (String,Value), (String,Vec<u64>).
+            // Their sizeof inputs are NUMBERS, not materialized tuple owners.
+            for _ in 0..2 {
+                out.plain::<(usize, usize), Option<usize>>(3);
+                out.returned::<usize, Error>(1); out.value::<Error>(1);
+                out.plain::<(Option<usize>,), Option<usize>>(2);
+                out.closure::<(), (usize,), Option<usize>>(2);
+            }
+            // One Census::json lexical frame. Both recursive edges coexist in
+            // the additive union, but only one child frame nests at a time.
+            let mut json = Inventory::default();
+            json.plain::<(usize, usize), bool>(1); // depth > 16, including refusal entry
+            json.plain::<(&'static String,), usize>(2); // text/key capacities
+            json.plain::<(&'static Vec<Value>,), usize>(1);
+            json.call::<(Receiver, usize), (), Error>(3); // String, object nodes, key -> add
+            json.call::<(Receiver, usize), (), Error>(1); // Array -> array<Value>
+            json.plain::<(&'static serde_json::Map<String, Value>,), usize>(1);
+            json.plain::<(usize, usize), usize>(1); // len.max(1)
+            json.call::<(), usize, Error>(1); // concrete tree-node query
+            json.plain::<(usize, usize), Option<usize>>(1); json.returned::<usize, Error>(1);
+            json.value::<Error>(1); json.value::<usize>(1); // producer and nodes local
+            json.value::<&'static String>(1); json.value::<&'static Vec<Value>>(1);
+            json.value::<&'static serde_json::Map<String, Value>>(1);
+            json.plain::<(&'static Vec<Value>,), ArrayWalk>(1);
+            json.plain::<(&'static serde_json::Map<String, Value>,), ObjectWalk>(1);
+            json.value::<ArrayWalk>(1); json.value::<ObjectWalk>(1);
+            json.plain::<(&'static mut ArrayWalk,), Option<Dom>>(1);
+            json.plain::<(&'static mut ObjectWalk,), Option<ObjectPair>>(1);
+            json.value::<Dom>(1); json.value::<ObjectPair>(1);
+            json.plain::<(usize, usize), usize>(2); json.call::<(Receiver, Dom, usize), (), Error>(2);
+            out.repeated(json, 18); // root through depth-17 rejection entry
+            out.totals()
+        }
+
+        #[test]
+        fn bounded_backing_every_site_bytes_and_actual_private_nominal_max_independent() {
+            assert_eq!(reconstruct(), (SOURCE_BACKING_QUOTE_CONTROL_BYTES, SOURCE_BACKING_QUOTE_LAYOUT_MAX));
+        }
     }
 
     impl DecoderGraph {

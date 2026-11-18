@@ -19,6 +19,8 @@ mod runtime;
 pub mod sdk;
 mod source;
 mod source_norms;
+#[cfg(test)]
+mod source_shape_projection;
 // Source-construction quotes are exercised by tests; request-wide admission
 // remains staged. Keep dead-code checking enabled in the test configuration.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -32,14 +34,36 @@ mod source_policy;
 // escape to query callers. No SDK route or source activation is added here.
 #[allow(unused_imports)]
 use program::source_entry::ingress::source_geometry;
+pub(crate) use program::source_entry::ingress::source_geometry::STAGE_S_NOMINAL_MAX;
+pub(crate) use program::source_entry::ingress::source_geometry::{APPEND_SEED_DELTA,APPEND_ENTRY_WORK};
+// Dormant source-derived candidate data only; no operational entry reexport.
+pub(crate) use program::source_entry::ingress::source_geometry::{
+    T_INITIAL_SEED, T_SUCCESSOR_COMPLETE, T_TOKEN_PAYLOAD, COPY_WINDOW,
+};
+pub(crate) use program::source_entry::ingress::{RawHeaderStage, stage_t_header};
 #[cfg(test)]
 mod tests;
+
+// Keep the private model factory in the library test crate, not the shared
+// source_norms module also mounted by tests/replicated_source_norms.rs.
+#[cfg(test)]
+#[test]
+fn generated_bounded_schedule_parity_including_real_bias() {
+    for family in ["llama", "qwen2"] {
+        let (config, _, _) = tests::fixture_sources(family, false);
+        let plan = program::lower_with_weights(&config, 2, 2, WeightMode::Private).unwrap();
+        for graph in [&plan.prefill, &plan.decode] {
+            source_norms::assert_fused_generated_schedule_parity(graph, family == "qwen2");
+        }
+    }
+}
+
 mod views;
 pub use policy::{ExecutionPolicy, LookupPolicy, PeerTransport, RangePolicy, SelectionPolicy};
 pub use program::{Program, SourceTensor};
 pub use public_source::{PublicSource, PublicSourceImport};
 pub use runtime::{PeerBytes, Worker};
-pub use source::{Manifest, Publisher, SourceChunk};
+pub use source::{AbsentStartupSnapshot, Manifest, Publisher, SourceChunk, StartupObservationUnavailable};
 pub use source_norms::{BlockNorms, SourceNorms};
 
 use multiply::{InputBounds, Interval, MatrixShape, arithmetic::Affine, tensor};

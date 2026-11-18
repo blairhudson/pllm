@@ -8,11 +8,63 @@ use crate::{original_source, plan_input::json};
 use pllm_garble::shared_allocation::{OwnedCharged, MAX_ALLOCATION_BYTES};
 use pllm_models::{ConfigLowererLimits, DecoderExpansionBudget, DecoderWorkload};
 
+#[path = "experiment_observation.rs"]
+mod experiment_observation;
+
+#[path = "source_policy_capacity.rs"]
+mod capacity;
+pub(in crate::replicated_decoder) use capacity::{
+    POLICY_ENDPOINT_BYTES, POLICY_CONTROL_BYTES, POLICY_NOMINAL_MAX,
+};
+
 pub(super) const CONFIG_BYTES: usize = original_source::BOOTSTRAP_CONFIG_BYTES;
 pub(super) const PUBLIC_ELEMENTS: u64 = 1 << 29;
 pub(super) const ORDINARY_LANES: usize = 1 << 20;
-pub(super) const DESCRIPTORS: usize = 65536;
+pub(super) const DESCRIPTORS: usize = crate::original_import::DESCRIPTORS;
 pub(super) const SOURCE_WORK: u64 = original_source::BOOTSTRAP_SOURCE_WORK;
+
+// Passive test evidence only: no projected facts or duplicate policy checks.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicyRefusal {
+    Descriptor,
+    ServerActivation,
+    ManifestBinding,
+    InputBudget,
+    OutputBudget,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    // None disables recording; Some(None) arms one scoped first-refusal slot.
+    static POLICY_REFUSAL: std::cell::Cell<Option<Option<PolicyRefusal>>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+fn record_policy_refusal(site: PolicyRefusal) {
+    POLICY_REFUSAL.with(|slot| {
+        if slot.get() == Some(None) {
+            slot.set(Some(Some(site)));
+        }
+    });
+}
+
+// The non-test expansion is exactly the existing Result expression. The test
+// expansion observes only its error, evaluating the real conversion once.
+#[cfg(test)]
+macro_rules! observe_policy_refusal {
+    ($site:ident, $result:expr) => {
+        $result.inspect_err(|_| record_policy_refusal(PolicyRefusal::$site))
+    };
+}
+#[cfg(not(test))]
+macro_rules! observe_policy_refusal {
+    ($site:ident, $result:expr) => {
+        $result
+    };
+}
 
 /// Borrowed permission tied to the exact SERVER config owner, not its digest.
 /// No Clone/Deserialize or constructor accepting a client policy/Manifest.
@@ -163,7 +215,8 @@ impl<'a> ServerSourcePolicy<'a> {
         }
         let server = server.payload().value();
         let params = &server["pipeline"]["components"]["linear"]["params"];
-        let storage = super::sdk::SourceStorage::from_params(params).map_err(|_| Error::Binding)?;
+        let storage = super::sdk::SourceStorage::from_params_bounded(params)
+            .map_err(|_| Error::Binding)?;
         // The current sealed compact backend authenticates exactly two output
         // epochs. Other workloads refuse prospectively, never expanded fallback.
         if storage == super::sdk::SourceStorage::Compact && workload.max_new_tokens != 2 {
@@ -174,14 +227,14 @@ impl<'a> ServerSourcePolicy<'a> {
         {
             return Err(Error::Binding);
         }
-        let activation = params
+        let activation = observe_policy_refusal!(ServerActivation, params
             .get("max_abs_activation")
             .map_or(
                 Some(u64::from(ExecutionPolicy::default().max_abs_activation)),
                 |v| v.as_u64(),
             )
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or(Error::Binding)?;
+            .ok_or(Error::Binding))?;
         if let Some(manifest) = manifest {
             if manifest.get("storage").is_some() {
                 return Err(Error::Binding);
@@ -191,6 +244,8 @@ impl<'a> ServerSourcePolicy<'a> {
                 || manifest["execution"]["max_abs_activation"].as_u64()
                     != Some(u64::from(activation))
             {
+                #[cfg(test)]
+                record_policy_refusal(PolicyRefusal::ManifestBinding);
                 return Err(Error::Binding);
             }
             if storage == super::sdk::SourceStorage::Compact
@@ -204,12 +259,12 @@ impl<'a> ServerSourcePolicy<'a> {
             }
         }
         let mut policy = Self::bounded(
-            server["budget"]["max_input_tokens"]
+            observe_policy_refusal!(InputBudget, server["budget"]["max_input_tokens"]
                 .as_u64()
-                .ok_or(Error::Binding)?,
-            server["budget"]["max_new_tokens"]
+                .ok_or(Error::Binding))?,
+            observe_policy_refusal!(OutputBudget, server["budget"]["max_new_tokens"]
                 .as_u64()
-                .ok_or(Error::Binding)?,
+                .ok_or(Error::Binding))?,
             configuration,
             workload,
             WeightMode::Public,
@@ -327,7 +382,8 @@ fn choice_at_limit(
     remaining: u64,
 ) -> Result<(original_source::Limits, super::sdk::SourceStorage), Error> {
     if let Some(m) = manifest {
-        if m.payload().value()["tensors"].as_object().ok_or(Error::Binding)?.len() > DESCRIPTORS {
+        if observe_policy_refusal!(Descriptor,
+            m.payload().value()["tensors"].as_object().ok_or(Error::Binding))?.len() > DESCRIPTORS {
             return Err(Error::Bounds);
         }
     }
@@ -345,3 +401,52 @@ fn choice_at_limit(
 #[cfg(test)]
 #[path = "source_policy_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod storage_selector_tests {
+    use super::*;
+    use pllm_garble::shared_allocation::OwnedBudget;
+    use serde_json::json;
+
+    #[test]
+    fn bounded_storage_selector_keeps_server_policy_binding_parity() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let configuration = json!({"model_type":"qwen2","hidden_size":4,
+            "intermediate_size":8,"num_hidden_layers":1,"num_attention_heads":2,
+            "num_key_value_heads":1,"vocab_size":7,"max_position_embeddings":64,
+            "hidden_act":"silu","rms_norm_eps":0.000001,"rope_theta":10000,
+            "tie_word_embeddings":true,"use_sliding_window":false});
+        let config = import(&root, &configuration);
+        let workload = DecoderWorkload {
+            batch: 1, max_input_tokens: 4, max_new_tokens: 2,
+        };
+        for (case, params, expected) in super::super::sdk::source_storage_selector_cases() {
+            let document = json!({"pipeline":{"components":{"linear":{"params":params}}},
+                "budget":{"max_input_tokens":32,"max_new_tokens":8}});
+            let server = import(&root, &document);
+            let result = ServerSourcePolicy::from_server_json(&server, &config, None, workload)
+                .map(|policy| policy.storage);
+            match expected {
+                Ok(storage) => assert!(matches!(result, Ok(actual) if actual == storage),
+                    "{case}: {document}"),
+                Err(_) => assert!(matches!(result, Err(Error::Binding)),
+                    "{case}: {document}"),
+            }
+        }
+    }
+
+    // Same admitted JSON fixture pattern as source_policy_tests.rs. No factory,
+    // source authority or request quotation is exercised by these definitions.
+    fn import(root: &OwnedBudget, value: &serde_json::Value) -> OwnedCharged<json::ImportedValue> {
+        let raw = serde_json::to_vec(value).unwrap();
+        let source = root.charge_external(raw.capacity()).unwrap()
+            .try_build(|_| Ok(raw)).unwrap();
+        json::quote(source, root.charge_external(json::bootstrap_bytes().unwrap()).unwrap(),
+            json::Limits {
+                max_source_bytes: 1 << 20, max_nodes: 65536, max_depth: 16,
+                max_string_bytes: 1 << 20, max_number_bytes: 64,
+                max_number_work: 100_000_000, max_work: 1_000_000_000,
+                max_payload_bytes: 8 << 20,
+            }).unwrap().construct().unwrap()
+    }
+}

@@ -110,8 +110,7 @@ fn compact_norm_outer_error_and_unwind_prohibit_graph_reuse_including_retirement
                 let work = graph.work_budget();
                 let programs = graph.ops.len();
                 let failure = graph.failure_site().map(|site| (
-                    site.step, site.operation, site.operator, site.input_owners,
-                    site.source_owner, site.next_virtual_owner,
+                    site.step, site.operation, site.operator, site.next_virtual_owner,
                 ));
                 assert!(matches!(graph.lower_next(), Err(Error::Retired)));
                 assert_eq!(graph.cursor, cursor);
@@ -119,8 +118,7 @@ fn compact_norm_outer_error_and_unwind_prohibit_graph_reuse_including_retirement
                 assert_eq!(graph.work_budget(), work);
                 assert!(graph.failed);
                 assert_eq!(graph.failure_site().map(|site| (
-                    site.step, site.operation, site.operator, site.input_owners,
-                    site.source_owner, site.next_virtual_owner,
+                    site.step, site.operation, site.operator, site.next_virtual_owner,
                 )), failure);
                 LOWER_NEXT_FAULT.with(|fault| assert!(fault.get().is_none()));
             }

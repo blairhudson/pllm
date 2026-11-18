@@ -50,19 +50,21 @@ fn original_lookup_norm_cumulative_exact_work_short_and_sibling_burn() {
         let host=Fixture::new().collect(17).unwrap(); host.finish().unwrap();
         // The existing original-source ledger consumes work before lookup.
         // No ledger creation, reset, reissue or decrement occurs here.
-        host.inspect(|r|r.header.original.prepay_primitive_work(&r.header.controller,7).unwrap());
+        {
+            let inspection=host.root.inspect_host().unwrap();
+            let custody=inspection.parts().final_custody;
+            custody.original.prepay_primitive_work(&custody.controller,7).unwrap();
+        }
         let lookup=genuine_norm_input(&host,RawGraph::Prefill);
         let quote=norm::quote_for_tests(&lookup);
         assert!(quote.work>4*(33792*2+24576));
-        let sibling=leave_primitive_work(&host,quote.work,short);
+        let sibling=leave_full_norm_work(&host,quote.work,short);
         let before=(norm_counts(),norm::OUTPUT_FACTORIES.with(|n|n.get()));
         let result=lookup.first_bf16_norm();
         assert_eq!(result.is_err(),short);
         if short { assert_eq!((norm_counts(),norm::OUTPUT_FACTORIES.with(|n|n.get())),before); }
-        host.inspect(|r| {
-            assert_eq!(sibling.prepay_primitive_work(&r.header.controller,0).is_err(),short);
-            if !short { assert!(sibling.prepay_primitive_work(&r.header.controller,1).is_err()); }
-        });
+        assert_eq!(pay_sibling(&host,&sibling,0).is_err(),short);
+        if !short { assert!(pay_sibling(&host,&sibling,1).is_err()); }
         drop(result);
         assert!(host.claim_reader().is_err());
         assert_eq!(host.begin_retire().unwrap(),RetirementReadiness::Ready);
@@ -75,8 +77,11 @@ fn original_lookup_norm_exact_bytes_short_before_gamma_or_output() {
         let host=Fixture::new().collect(17).unwrap(); host.finish().unwrap();
         let lookup=genuine_norm_input(&host,RawGraph::Prefill);
         let quote=norm::quote_for_tests(&lookup);
-        let sibling=leave_primitive_work(&host,quote.work,false);
-        let mut outside=host.inspect(|r|r.header.root.charge_external(0).unwrap());
+        let sibling=leave_full_norm_work(&host,quote.work,false);
+        let mut outside={
+            let inspection=host.root.inspect_host().unwrap();
+            inspection.parts().final_custody.root.charge_external(0).unwrap()
+        };
         let used=outside.budget().used_bytes();
         outside.resize_payload(MAX_PROGRAM_BYTES-used-quote.resident_bytes-size_of::<OwnedExternalCharge>()+usize::from(short)).unwrap();
         let before=(norm_counts(),norm::OUTPUT_FACTORIES.with(|n|n.get()));
@@ -84,10 +89,8 @@ fn original_lookup_norm_exact_bytes_short_before_gamma_or_output() {
         assert_eq!(result.is_err(),short);
         if short { assert_eq!((norm_counts(),norm::OUTPUT_FACTORIES.with(|n|n.get())),before); }
         else { assert_eq!(outside.budget().used_bytes(),MAX_PROGRAM_BYTES); }
-        host.inspect(|r| {
-            sibling.prepay_primitive_work(&r.header.controller,0).unwrap();
-            assert!(sibling.prepay_primitive_work(&r.header.controller,1).is_err());
-        });
+        pay_sibling(&host,&sibling,0).unwrap();
+        assert!(pay_sibling(&host,&sibling,1).is_err());
         drop(result); drop(outside);
     }
 }
@@ -115,8 +118,11 @@ fn original_lookup_norm_late_arithmetic_failure_wipes_whole_output() {
     let fixture=Fixture::new(); let host=fixture.collect(17).unwrap(); host.finish().unwrap();
     let lookup=genuine_norm_input(&host,RawGraph::Prefill);
     let quote=norm::quote_for_tests(&lookup);
-    let sibling=leave_primitive_work(&host,quote.work,false);
-    let counter=host.inspect(|r|r.header.root.try_clone().unwrap());
+    let sibling=leave_full_norm_work(&host,quote.work,false);
+    let counter={
+        let inspection=host.root.inspect_host().unwrap();
+        inspection.parts().final_custody.root.try_clone().unwrap()
+    };
     let live=counter.budget().used_bytes();
     norm::OUTPUT_DROP.with(|n|n.set(None)); norm::ROWS_DONE.with(|n|n.set(0));
     norm::OUTPUT_PREWIPE.with(|n|n.set(None));
@@ -132,10 +138,8 @@ fn original_lookup_norm_late_arithmetic_failure_wipes_whole_output() {
     assert!(raw_clear_producer::NORM_GAMMA_DROP.with(|n|n.get()).unwrap().0);
     assert!(raw_clear_producer::LOOKUP_DROP.with(|n|n.get()).unwrap().0);
     assert!(counter.budget().used_bytes()<live);
-    host.inspect(|r| {
-        sibling.prepay_primitive_work(&r.header.controller,0).unwrap();
-        assert!(sibling.prepay_primitive_work(&r.header.controller,1).is_err());
-    });
+    pay_sibling(&host,&sibling,0).unwrap();
+    assert!(pay_sibling(&host,&sibling,1).is_err());
     assert!(host.claim_reader().is_err());
     assert_eq!(host.begin_retire().unwrap(),RetirementReadiness::Ready);
 }
@@ -185,7 +189,7 @@ fn original_lookup_norm_source_gamma_cast_order_discriminator() {
     let lookup=PrivateSourceInstance::new(input).token_lookup().unwrap();
     assert_eq!(lookup.words(),[0x3f80,0x4000,0x3f80,0x4000,0x3f80,0x4000,0x3f80,0x4000]);
     let quote=norm::quote_for_tests(&lookup);
-    let sibling=leave_primitive_work(&host,quote.work,false);
+    let sibling=leave_full_norm_work(&host,quote.work,false);
     let before=(norm_counts(),norm::OUTPUT_FACTORIES.with(|n|n.get()));
     let output=lookup.first_bf16_norm().unwrap();
     assert_eq!(norm_counts(),(before.0.0+2,before.0.1+1));
@@ -227,10 +231,8 @@ fn original_lookup_norm_source_gamma_cast_order_discriminator() {
     assert_eq!(output.words(),correct);
     assert_ne!(output.words(),wrong_gamma_before_cast);
     assert_eq!(host.begin_retire().unwrap(),RetirementReadiness::Busy);
-    host.inspect(|r| {
-        sibling.prepay_primitive_work(&r.header.controller,0).unwrap();
-        assert!(sibling.prepay_primitive_work(&r.header.controller,1).is_err());
-    });
+    pay_sibling(&host,&sibling,0).unwrap();
+    assert!(pay_sibling(&host,&sibling,1).is_err());
     norm::OUTPUT_DROP.with(|n|n.set(None));
     raw_clear_producer::NORM_GAMMA_DROP.with(|n|n.set(None));
     drop(output);
@@ -251,10 +253,10 @@ fn original_lookup_norm_genuine_foreign_reader_composed_refusal() {
     let quote=norm::quote_for_tests(&lookup);
     let other=Fixture::new().collect(19).unwrap(); other.finish().unwrap();
     let reader=other.claim_reader().unwrap();
-    let sibling=leave_primitive_work(&other,quote.work,false);
+    let sibling=leave_full_norm_work(&other,quote.work,false);
     let original=leave_reader_work(&host,1,false);
-    let live=host.inspect(|r|r.header.root.budget().used_bytes());
-    let foreign_live=other.inspect(|r|r.header.root.budget().used_bytes());
+    let live=host_used_bytes(&host);
+    let foreign_live=host_used_bytes(&other);
     // Existing privileged owner-transplant negative: actual independent sole
     // reader, not a norm capability edit, equality label or fabricated guard.
     // Production consuming entry has NO reader/plan/gamma/backing arguments.
@@ -267,16 +269,14 @@ fn original_lookup_norm_genuine_foreign_reader_composed_refusal() {
     assert_eq!((norm_counts(),norm::OUTPUT_FACTORIES.with(|n|n.get())),before);
     assert!(raw_clear_producer::LOOKUP_DROP.with(|n|n.get()).unwrap().0);
     assert!(raw_clear_producer::TOKEN_DROP.with(|n|n.get()).unwrap().0);
-    assert!(host.inspect(|r|r.header.root.budget().used_bytes())<live);
-    assert_eq!(other.inspect(|r|r.header.root.budget().used_bytes()),foreign_live);
+    assert!(host_used_bytes(&host)<live);
+    assert_eq!(host_used_bytes(&other),foreign_live);
     // Existing admission prepays on the actually retained reader's ledger before
     // origin/counter mismatch refuses custody. No refund/reset; original request
     // ledger is not silently substituted or debited by the foreign attempt.
-    other.inspect(|r| {
-        sibling.prepay_primitive_work(&r.header.controller,0).unwrap();
-        assert!(sibling.prepay_primitive_work(&r.header.controller,1).is_err());
-    });
-    host.inspect(|r|original.prepay_primitive_work(&r.header.controller,1).unwrap());
+    pay_sibling(&other,&sibling,0).unwrap();
+    assert!(pay_sibling(&other,&sibling,1).is_err());
+    pay_sibling(&host,&original,1).unwrap();
     assert!(host.claim_reader().is_err()); assert!(other.claim_reader().is_err());
     assert_eq!(host.begin_retire().unwrap(),RetirementReadiness::Ready);
     assert_eq!(other.begin_retire().unwrap(),RetirementReadiness::Ready);
@@ -295,17 +295,13 @@ fn original_lookup_norm_equalcontent_foreign_backing_composed_refusal() {
     let quote=norm::quote_for_tests(&lookup);
     let other=Fixture::new().collect(19).unwrap(); other.finish().unwrap();
     let foreign_lookup=genuine_norm_input(&other,RawGraph::Prefill);
-    let sibling=leave_primitive_work(&host,quote.work,false);
+    let sibling=leave_full_norm_work(&host,quote.work,false);
     let foreign=leave_reader_work(&other,1,false);
     // Both actual headers/tensor bytes are independently ingested from the SAME
     // fixture definition, but allocations/directories/original roots differ.
     // Reuse genuinely source-funded backing; no uncharged test writer or bytes.
-    let file=other.inspect(|r|Arc::clone(r.files[2].file.as_ref().unwrap()));
-    let original_file=host.inspect(|r| {
-        assert!(!Arc::ptr_eq(r.files[2].file.as_ref().unwrap(),&file));
-        std::mem::replace(&mut r.files[2].file,Some(file))
-    });
-    let live=host.inspect(|r|r.header.root.budget().used_bytes());
+    let backing_fault=crate::original_import::test_support::swap_backing_files(&host.root,&other.root,2);
+    let live=host_used_bytes(&host);
     let before=(norm_counts(),norm::OUTPUT_FACTORIES.with(|n|n.get()));
     raw_clear_producer::LOOKUP_DROP.with(|n|n.set(None));
     raw_clear_producer::TOKEN_DROP.with(|n|n.set(None));
@@ -314,15 +310,13 @@ fn original_lookup_norm_equalcontent_foreign_backing_composed_refusal() {
     assert_eq!((norm_counts(),norm::OUTPUT_FACTORIES.with(|n|n.get())),before);
     assert!(raw_clear_producer::LOOKUP_DROP.with(|n|n.get()).unwrap().0);
     assert!(raw_clear_producer::TOKEN_DROP.with(|n|n.get()).unwrap().0);
-    assert!(host.inspect(|r|r.header.root.budget().used_bytes())<live);
-    host.inspect(|r| {
-        sibling.prepay_primitive_work(&r.header.controller,0).unwrap();
-        assert!(sibling.prepay_primitive_work(&r.header.controller,1).is_err());
-        // Teardown ONLY, after the consuming refusal; no retry, rebind, reset or
-        // successful admission uses the restored original file.
-        r.files[2].file=original_file;
-    });
-    other.inspect(|r|foreign.prepay_primitive_work(&r.header.controller,1).unwrap());
+    assert!(host_used_bytes(&host)<live);
+    pay_sibling(&host,&sibling,0).unwrap();
+    assert!(pay_sibling(&host,&sibling,1).is_err());
+    // Teardown ONLY, after consuming refusal. Both actual charged owners stayed
+    // live; restore neither retries admission nor clears the sticky reader.
+    drop(backing_fault);
+    pay_sibling(&other,&foreign,1).unwrap();
     assert!(host.claim_reader().is_err()); assert!(other.claim_reader().is_err());
     assert_eq!(other.begin_retire().unwrap(),RetirementReadiness::Busy);
     raw_clear_producer::LOOKUP_DROP.with(|n|n.set(None));

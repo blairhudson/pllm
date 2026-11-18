@@ -1546,7 +1546,9 @@ fn compact_frontier_and_native_factory_are_preadmitted_and_failure_retires_regio
     let failure = compact.failure_site().unwrap();
     assert_eq!(failure.operation, graph.operations[start].id);
     assert_eq!(failure.operator, Op::Linear);
-    assert_eq!(failure.input_owners[0], Some(input.words.at(0).0));
+    assert_eq!(failure.step, start);
+    assert_eq!(failure.next_virtual_owner, imports.nodes.len());
+    assert!(std::ptr::eq(failure.operation.as_ptr(), graph.operations[start].id.as_ptr()));
     assert_eq!(
         attempts,
         super::super::super::prepared_tensor_map::native_attempts()

@@ -1,10 +1,55 @@
 use super::*;
+// Lexical statements only: callers retain loop scope, ordering and ownership.
+macro_rules! encode_and_append_norm {
+    ($value:ident, $raw:ident, $encode:path, $scan:ident, $norms:expr,
+     $offset:ident, $i:ident, $norm_append:ident, $norm_error:expr) => {
+        let $value = $encode($raw)?;
+        if let Some($scan) = $norms {
+            $scan.$norm_append($offset + $i, std::slice::from_ref(&$value))
+                .map_err($norm_error)?;
+        }
+    };
+}
+pub(super) use encode_and_append_norm;
+
 #[path = "source/compact_publisher.rs"]
 mod compact_publisher;
 #[path = "source/compact_publisher_scan.rs"]
 mod compact_publisher_scan;
-#[path = "host_source_config.rs"]
-mod host_source_config;
+#[path = "source/ordered_raw_file.rs"]
+mod ordered_raw_file;
+#[cfg(test)]
+#[path = "source/encoded_frame_facts.rs"]
+mod encoded_frame_facts;
+#[cfg(test)]
+#[path = "source/q18_numeric_differential_tests.rs"]
+mod q18_numeric_differential_tests;
+// Narrow private ingress join. No public route, owner constructor or storage
+// change; ingress may only invoke the concrete compact factories below.
+pub(in crate::replicated_decoder) use compact_publisher::{Collection as BoundedCollection,
+    QueryDimensions, AppendAdmission, BoundedContracts, BoundedEnvelope,
+    bounded_callbacks, bounded_root_matches, bounded_capture_envelope, bounded_query_envelope};
+#[allow(unused_imports)]
+pub(in crate::replicated_decoder) use compact_publisher::{AppendFailure,AppendGate,AppendFacet,
+    AppendImport,SeededAdmission,AppendFixedGroup,append_group_work,append_external,append_boundary_error,
+    build_collecting,seeded_callbacks,seeded_capture_envelope,seeded_query_envelope,
+    APPEND_ENTRY_WORK,APPEND_FACTORY_GROUPS,APPEND_ENTRY_GROUPS,APPEND_BUILD_GROUPS};
+pub(in crate::replicated_decoder) const APPEND_ENTRY_BYTES:usize = {
+    use crate::original_source::fixed_add;
+    let mut bytes=0;
+    let mut i=0;
+    while i<APPEND_FACTORY_GROUPS.len()+APPEND_ENTRY_GROUPS.len() {
+        let group=if i<5 {APPEND_FACTORY_GROUPS[i]} else {APPEND_ENTRY_GROUPS[i-5]};
+        bytes=fixed_add(bytes,group.peak);
+        i+=1;
+    }
+    bytes
+};
+#[cfg(test)]
+pub(in crate::replicated_decoder) use compact_publisher::{bounded_test_collector,
+    bounded_test_frame, bounded_test_replace_root};
+use crate::original_import as host_source_config;
+pub use crate::original_import::{AbsentStartupSnapshot, StartupObservationUnavailable};
 
 // Layout evidence for the original begin owner's precollection quote. Not a
 // reservation, factory permission, complete publisher peak or native API.
@@ -20,13 +65,30 @@ use zeroize::Zeroize;
 
 const CHUNK: usize = 4096;
 
-pub(super) fn encode_q18(raw: &[u8]) -> Result<i64, String> {
-    let value = f32::from_le_bytes(raw.try_into().map_err(|_| "invalid float32 source word")?);
+macro_rules! emit_encode_q18 {
+    ($name:ident, $error:ty, $width:expr, $range:expr) => {
+pub(super) fn $name(raw: &[u8]) -> Result<i64, $error> {
+    let value = f32::from_le_bytes(raw.try_into().map_err(|_| $width)?);
     let scaled = value * ONE as f32;
     if !scaled.is_finite() || scaled.abs() > (1u64 << 40) as f32 {
-        return Err("replicated Q18 source range".into());
+        return Err($range);
     }
     Ok(scaled as i64)
+}
+    };
+}
+emit_encode_q18!(encode_q18, String, "invalid float32 source word", "replicated Q18 source range".into());
+emit_encode_q18!(encode_q18_typed, Error, Error::Bounds, Error::Bounds);
+
+macro_rules! emit_checked {
+    ($name:ident, $error:ty) => {
+    fn $name<T>(&mut self, result: Result<T, $error>) -> Result<T, $error> {
+        if result.is_err() {
+            self.cancel();
+        }
+        result
+    }
+    };
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,6 +281,13 @@ impl Publisher {
     #[doc(hidden)]
     pub fn initialize_raw_host_from_startup() -> Result<(), &'static str> {
         host_source_config::initialize_from_startup()
+    }
+
+    /// Allocation-free absent-startup metadata, never initialization or authority.
+    /// Fixed pre-admission bootstrap is unprepaid; persistent controls are prepaid.
+    #[doc(hidden)]
+    pub fn observe_absent_host_startup() -> Result<AbsentStartupSnapshot, StartupObservationUnavailable> {
+        host_source_config::observe_absent_startup()
     }
 
     /// Select only an independently approved immutable host entry. Request bytes,
@@ -487,11 +556,26 @@ impl Publisher {
         self.program = None;
         self.norm_scan = None;
     }
-    fn checked<T>(&mut self, result: Result<T, String>) -> Result<T, String> {
-        if result.is_err() {
-            self.cancel();
-        }
-        result
+    emit_checked!(checked, String);
+    emit_checked!(checked_typed, Error);
+
+    // Dormant compact-only specialization. Never constructs an owner or routes
+    // into the noncompact algorithm. Returned errors use existing local cancel.
+    #[allow(dead_code)]
+    fn append_compact_typed(&mut self, key: &str, offset: usize, data: &[u8]) -> Result<(), Error> {
+        let result = match &mut self.compact {
+            Some(c) => c.append_typed(key, offset, data),
+            None => Err(Error::Binding),
+        };
+        self.checked_typed(result)
+    }
+    #[allow(dead_code)]
+    fn append_compact_bounded_typed(&mut self, key: &str, offset: usize, data: &[u8]) -> Result<(), Error> {
+        let result = match &mut self.compact {
+            Some(c) => c.append_bounded_typed(key, offset, data),
+            None => Err(Error::Binding),
+        };
+        self.checked_typed(result)
     }
     pub fn append(&mut self, key: &str, offset: usize, data: &[u8]) -> Result<(), String> {
         if let Some(c) = &mut self.compact {
@@ -524,11 +608,8 @@ impl Publisher {
                     .map_err(|e| e.to_string())?;
             }
             for (i, raw) in data.chunks_exact(4).enumerate() {
-                let value = encode_q18(raw)?;
-                if let Some(scan) = &mut self.norm_scan {
-                    scan.append(offset + i, std::slice::from_ref(&value))
-                        .map_err(|e| e.to_string())?;
-                }
+                encode_and_append_norm!(value, raw, encode_q18, scan, &mut self.norm_scan,
+                    offset, i, append, |e| e.to_string());
                 if !self.values[self.cursor].is_empty() {
                     self.values[self.cursor][offset + i] = value;
                 }

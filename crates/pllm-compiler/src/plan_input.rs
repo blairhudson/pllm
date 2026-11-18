@@ -1182,6 +1182,23 @@ fn json_frame_slots() -> Result<usize, Error> {
     .try_fold(0, add)
 }
 
+/// Private parser layout scalars, not counts, imported input or admission.
+#[cfg(test)]
+pub(crate) struct JsonLayoutScalars {
+    pub number_resources: usize,
+    pub frame_slots: usize,
+    pub span: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn json_layout_scalars() -> Result<JsonLayoutScalars, Error> {
+    Ok(JsonLayoutScalars {
+        number_resources: number_resources()?.total()?,
+        frame_slots: json_frame_slots()?,
+        span: size_of::<Span>(),
+    })
+}
+
 fn active_frames(stats: SourceCounts, slots: usize) -> Result<usize, Error> {
     // Builder recursively descends only into child source spans. Array dispatch
     // and its typed wrapper share one ExactBuffer; string/enum/numeric helpers

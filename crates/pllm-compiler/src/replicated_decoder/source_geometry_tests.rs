@@ -1,7 +1,60 @@
 //! Ordinary source-owner regressions; no numeric backend or publication proof.
 use super::*;
+use crate::replicated_decoder::source_norms::{requests, requests_envelope, BlockScan, MAX_METADATA_BYTES};
 
 const CONFIG: &[u8] = br#"{"model_type":"qwen2","hidden_size":2,"intermediate_size":2,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"vocab_size":3,"max_position_embeddings":16,"rms_norm_eps":0.000001,"hidden_act":"silu","tie_word_embeddings":false,"attention_bias":false,"rope_theta":10000.0}"#;
+const QWEN: &[u8] = br#"{"model_type":"qwen2","hidden_size":896,"intermediate_size":4864,"num_hidden_layers":24,"num_attention_heads":14,"num_key_value_heads":2,"vocab_size":151936,"max_position_embeddings":32768,"rope_theta":1000000.0,"rms_norm_eps":0.000001,"hidden_act":"silu","tie_word_embeddings":true,"attention_bias":true}"#;
+
+fn qwen_rotary_norm_requests() -> std::collections::BTreeMap<String, (usize, usize, usize)> {
+    // Same public Qwen geometry as source_geometry_tests; graph metadata only.
+    // No checkpoint, source scan construction, source values or numeric backend.
+    let plan = crate::replicated_decoder::program::lower_with_weights(
+        QWEN, 1, 1, crate::replicated_decoder::WeightMode::Public,
+    ).unwrap();
+    requests(&plan.prefill).unwrap()
+}
+
+#[test]
+fn storage_hull_real_rotary_q_k_and_bias_requests_fit_separate_envelope() {
+    let actual = qwen_rotary_norm_requests();
+    let hull = BlockScan::storage_hull_bytes(151_936).unwrap();
+    assert!(!actual.is_empty());
+    for geometry in [(896, 896, 64), (128, 896, 64), (896, 1, 64), (128, 1, 64)] {
+        assert!(actual.values().any(|value| *value == geometry));
+    }
+    assert_eq!(896usize.div_ceil(64), 14);
+    assert_eq!(128usize.div_ceil(64), 2);
+    for &(rows, columns, block_rows) in actual.values() {
+        assert!(matches!((rows, columns, block_rows),
+            (896, 896, 64) | (128, 896, 64) | (896, 1, 64) | (128, 1, 64)));
+        assert!(BlockScan::payload_bytes(rows, columns, block_rows).unwrap() <= hull);
+    }
+    let envelope = requests_envelope(&actual).unwrap();
+    assert!(envelope.total_bytes <= MAX_METADATA_BYTES);
+    assert!(envelope.largest_scan_bytes <= hull);
+}
+
+#[test]
+fn storage_hull_does_not_bypass_real_request_preflight_before_scan_allocation() {
+    // Actual rotary predecessor requests, then invalid real-request fields.
+    // requests_envelope itself only quotes: no BlockScan::new is called here.
+    let valid = qwen_rotary_norm_requests();
+    let key = valid.iter().find(|(_, geometry)| **geometry == (896, 896, 64))
+        .map(|(key, _)| key.clone()).unwrap();
+    assert!(requests_envelope(&valid).is_ok());
+    assert!(BlockScan::storage_hull_bytes(usize::MAX).is_ok());
+    for (geometry, error) in [
+        ((896, 16_385, 64), Error::Shape),
+        ((896, 896, 129), Error::Shape),
+        ((896, 896, 0), Error::Shape),
+        ((0, 896, 64), Error::Bounds),
+        ((4096 * 64 + 1, 896, 64), Error::Bounds),
+    ] {
+        let mut invalid = valid.clone();
+        invalid.insert(key.clone(), geometry);
+        assert_eq!(requests_envelope(&invalid), Err(error));
+    }
+}
 
 fn experiment(storage: &str) -> Vec<u8> {
     experiment_with_workload(storage, 4, 2)
@@ -21,6 +74,43 @@ fn experiment_with_workload(storage: &str, inputs: usize, outputs: usize) -> Vec
 
 fn prepare() -> GeometryOwner {
     GeometryOwner::prepare(&experiment("compact"), CONFIG, 4, 2).unwrap()
+}
+
+#[test]
+fn candidate_geometry_reserves_additive_directory_entry_before_geometry_work() {
+    let ordinary = prepare();
+    let factories = snapshot_directory::OwnedSnapshotDirectory::factories_for_tests();
+    let candidate = GeometryOwner::prepare_candidate(&experiment("compact"), CONFIG, 4, 2).unwrap();
+    assert_eq!(candidate.controller.payload_bytes(), ordinary.controller.payload_bytes()
+        .checked_add(snapshot_directory::DIRECTORY_ENTRY_BYTES).unwrap());
+    assert!(candidate.controller.is_for(candidate.original.budget()));
+    assert!(std::ptr::eq(candidate.original.budget(), candidate.root.budget()));
+    assert_eq!(snapshot_directory::OwnedSnapshotDirectory::factories_for_tests(), factories);
+    let directory = snapshot_directory::OwnedSnapshotDirectory::prepare_candidate(
+        &candidate.original, &candidate.controller, &candidate.root,
+    ).unwrap();
+    assert!(directory.directory_tail_for_tests().is_some());
+    assert_eq!(snapshot_directory::OwnedSnapshotDirectory::factories_for_tests(), factories);
+    drop(directory);
+    assert!(candidate.root.budget().used_bytes() >= candidate.controller.charged_bytes());
+}
+
+#[test]
+fn candidate_header_selects_sponsored_pending_route_without_factory() {
+    let factories = snapshot_directory::OwnedSnapshotDirectory::factories_for_tests();
+    let header = SourceHeaderEntry::prepare_compact_candidate(
+        &experiment("compact"), CONFIG, 4, 2, [1; 32], [2; 32], [3; 32],
+    ).unwrap();
+    assert!(header.candidate_directory);
+    assert!(header.directory().directory_tail_for_tests().is_some());
+    assert_eq!(header.directory().pending_state_for_tests(), (false, false, false, false));
+    assert_eq!(snapshot_directory::OwnedSnapshotDirectory::factories_for_tests(), factories);
+    let ordinary = SourceHeaderEntry::prepare_compact(
+        &experiment("compact"), CONFIG, 4, 2, [1; 32], [2; 32], [3; 32],
+    ).unwrap();
+    assert!(!ordinary.candidate_directory);
+    assert!(ordinary.directory().directory_tail_for_tests().is_none());
+    assert_eq!(snapshot_directory::OwnedSnapshotDirectory::factories_for_tests(), factories);
 }
 
 fn assert_policy_fee(geometry: &GeometryOwner, raw_config: &[u8]) -> u128 {
@@ -44,7 +134,6 @@ fn qwen_05b_checkpoint_requirement_quote_fit() {
 
     // Public Qwen2.5-0.5B metadata, through the ordinary SourceConfigData factory.
     // No checkpoint, family-specific builder, graph census or numeric backend.
-    const QWEN: &[u8] = br#"{"model_type":"qwen2","hidden_size":896,"intermediate_size":4864,"num_hidden_layers":24,"num_attention_heads":14,"num_key_value_heads":2,"vocab_size":151936,"max_position_embeddings":32768,"rope_theta":1000000.0,"rms_norm_eps":0.000001,"hidden_act":"silu","tie_word_embeddings":true,"attention_bias":true}"#;
     let headers = HEADER_FACTORIES.with(|n| n.get());
     let directories = snapshot_directory::OwnedSnapshotDirectory::factories_for_tests();
     let geometry = GeometryOwner::prepare(

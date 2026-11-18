@@ -751,14 +751,128 @@ class StreamingTraceComparator:
         self._state, self._checkpoints = "finished", None
 
 
+def _audit_first_input_norm_scalar(config, weights, input_ids, outputs, physical, layout, tape):
+    """Independent four-word check for the existing narrow checked Qwen2 case.
+
+    This is deliberately not another decoder oracle. Whole-capture replay and
+    adapt_tapes validation must precede selection of these 20 bindings/26 lanes.
+    Source epsilon is a real model parameter; native HAL adds ONE INTEGER WORD,
+    not Q18(1.0) or the quantized source epsilon, to its truncated mean.
+    """
+    from fractions import Fraction
+
+    if (input_ids != [0, 1] or outputs != 2 or config["hidden_size"] != 2
+            or config["num_hidden_layers"] != 1
+            or config["num_attention_heads"] != 1 or config["num_key_value_heads"] != 1
+            or config.get("head_dim", 2) != 2 or config["vocab_size"] != 3):
+        raise OracleError("first input RMSNorm scalar fixture geometry")
+    epsilon = Fraction(str(config["rms_norm_eps"]))
+    if epsilon != Fraction(1, 1_000_000):
+        raise OracleError("first input RMSNorm source epsilon must be 1e-6")
+    embedding = weights["model.embed_tokens.weight"]
+    rows = embedding.rows(0, 2) if isinstance(embedding, PublicMatrix) else array(embedding)[:2]
+    compare_trace({"source rows": array([[Q//4, Q//8], [-Q//4, Q//16]])},
+                  {"source rows": rows})
+    gamma = array(weights["model.layers.0.input_layernorm.weight"])
+    compare_trace({"source gamma": array([Q, Q])}, {"source gamma": gamma})
+    means = [sum(Fraction(int(x), Q)**2 for x in row)/2 for row in rows]
+    if means != [Fraction(5, 128), Fraction(17, 512)]:
+        raise OracleError("first input RMSNorm real source means")
+    # Bind source arithmetic separately; neither real denominator is the HAL
+    # denominator below (epsilon-one is a word-level adaptation, not source EPS).
+    if [mean + epsilon for mean in means] != [
+            Fraction(78127, 2_000_000), Fraction(265633, 8_000_000)]:
+        raise OracleError("first input RMSNorm real source denominators")
+
+    name = "s0/layer.0/input_norm"
+    stages = (("/squares", 2), ("/mean", 1), ("/rsqrt/u", 1),
+              ("/rsqrt/u2", 1), ("/rsqrt/u3", 1), ("/rsqrt/u4", 1),
+              ("/rsqrt/polynomial", 1), ("/rsqrt/out", 1),
+              ("/normalize", 2), ("/gamma", 2))
+    records = []
+    for row in range(2):
+        for suffix, width in stages:
+            spec = layout[name + suffix]
+            shape = [2, 2] if width == 2 else [2]
+            if spec["shift"] != 18 or spec["shape"] != shape:
+                raise OracleError("first input RMSNorm scalar stage shape/shift")
+            coordinates = [tuple(c) for c in spec["lanes"][row*width:(row+1)*width]]
+            binding = coordinates[0][0]
+            if coordinates != [(binding, lane) for lane in range(width)]:
+                raise OracleError("first input RMSNorm scalar stage lane order")
+            records.append((row, suffix, binding, width))
+    selected = {record[2] for record in records}
+    ordered = [binding for binding in physical if binding in selected]
+
+    def check_records(labelled):
+        if len(selected) != 20 or len(ordered) != 20 or sum(r[3] for r in labelled) != 26:
+            raise OracleError("first input RMSNorm physical binding/lane census")
+        for index, (row, suffix, binding, width) in enumerate(labelled):
+            expected_suffix, expected_width = stages[index % 10]
+            if ((row, suffix, width) != (index//10, expected_suffix, expected_width)
+                    or physical[binding]["shift"] != 18
+                    or len(physical[binding]["masks"]) != width):
+                raise OracleError("first input RMSNorm labelled physical order")
+            if binding != ordered[index]:
+                raise OracleError("first input RMSNorm physical binding order")
+
+    check_records(records)
+    # Keep row/stage/width fixed; swap only same-width physical binding IDs.
+    # Binding order alone must reject, even when all captured low bits coincide.
+    swapped = list(records)
+    swapped[1] = (*records[1][:2], records[2][2], records[1][3])
+    swapped[2] = (*records[2][:2], records[1][2], records[2][3])
+    try:
+        check_records(swapped)
+    except OracleError as error:
+        if str(error) != "first input RMSNorm physical binding order":
+            raise
+    else:
+        raise OracleError("first input RMSNorm labelled-record swap control failed")
+
+    def truncate(row, stage, raw):
+        _, suffix, binding, width = records[row*10 + stage]
+        if len(raw) != width or any(not -GAP <= value < GAP for value in raw):
+            raise OracleError("first input RMSNorm scalar raw domain")
+        lows = [mask % 262144 for mask in physical[binding]["masks"]]
+        adapted = tape.batches[name + suffix]["residues"][row]
+        if np.asarray(adapted, dtype=object).reshape(-1).tolist() != lows:
+            raise OracleError("first input RMSNorm actual/adapted low mismatch")
+        return [(value + low)//262144 for value, low in zip(raw, lows)]
+
+    expected = []
+    for row, source in enumerate(rows):
+        x = [int(word) for word in source]
+        squares = truncate(row, 0, [word*word for word in x])
+        denominator = truncate(row, 1, [sum(squares)*131072])[0] + 1
+        if denominator != (10241, 8705)[row]:
+            raise OracleError("first input RMSNorm epsilon-one word denominator")
+        exponent = denominator.bit_length()
+        factor = 1 << (35-exponent)
+        u = truncate(row, 2, [denominator*factor])[0]
+        u2 = truncate(row, 3, [u*u])[0]
+        u3 = truncate(row, 4, [u2*u])[0]
+        u4 = truncate(row, 5, [u3*u])[0]
+        polynomial = truncate(row, 6, [
+            -4057974*u + 10085068*u2 - 13072088*u3 + 6823457*u4])[0] + 1086023
+        compensation = (724 if exponent % 2 == 0 else 512)*(1 << (17-exponent//2))
+        inverse = truncate(row, 7, [polynomial*compensation])[0]
+        normalized = truncate(row, 8, [word*inverse for word in x])
+        expected.append(truncate(row, 9, [word*int(g) for word, g in zip(normalized, gamma)]))
+    return array(expected)
+
+
 def audit_native_capture(config, weights, input_ids, outputs, rotary, *,
                          checkpoints, events, pair_keys, public_seed, layout,
                          checked_ranges=None, final_components=None,
-                         gqa_controls=False, dense_head_control=False):
+                         gqa_controls=False, dense_head_control=False, native_case=None):
     """Complete native/independent audit; never accepts capture-only evidence.
 
     ``layout`` is adapt_tapes' explicit semantic -> physical lane map. Every
     actual truncation lane must appear exactly once, including guarded tails.
+    ``native_case`` is the bundle caller's (mode, lookup_tiled, selection_tiled)
+    identity, not inferred from private values. Only the existing narrow checked
+    Qwen2 tiled/tiled case gets the additional independent four-word scalar check.
     Checkpoints use compiler graph IDs; native batch dimension must be one.
     Additional input.tokens/feedback.history hooks capture D9 state. No missing
     boundary is synthesized from oracle output or public input metadata.
@@ -774,6 +888,13 @@ def audit_native_capture(config, weights, input_ids, outputs, rotary, *,
             shifts[binding] = batch["shift"]
     physical = native_mask_tapes(events, pair_keys, public_seed, shifts)
     tape = adapt_tapes(physical, layout)
+    scalar_norm = None
+    if (native_case == ("checked_valid", True, True)
+            and config["model_type"] == "qwen2" and config["intermediate_size"] == 2):
+        if checked_ranges is None:
+            raise OracleError("first input RMSNorm scalar case requires checked profile")
+        scalar_norm = _audit_first_input_norm_scalar(
+            config, weights, input_ids, outputs, physical, layout, tape)
     result = run_decoder(config, weights, input_ids, outputs,
                          tape, rotary, checked_ranges=checked_ranges)
     if checked_ranges is not None and "acceptance.valid" not in result.trace:
@@ -789,6 +910,8 @@ def audit_native_capture(config, weights, input_ids, outputs, rotary, *,
         seen.add(identity)
         name = _native_checkpoint_name(selection, native_id, checkpoint.get("oracle_name"))
         value = _native_checkpoint_value(checkpoint)
+        if scalar_norm is not None and name == "s0/layer.0/input_norm":
+            compare_trace({name: scalar_norm}, {name: value})
         if name not in result.trace:
             raise OracleError(f"native boundary absent from oracle: {name}")
         compare_trace({name: result.trace[name]}, {name: value})
@@ -1424,13 +1547,19 @@ def _native_capture_main():
                                     public_seed=public_seed, layout=layout,
                                     final_components=bundle["final_components"], checked_ranges=checked,
                                     gqa_controls=bundle.get("assert_distinct_gqa", False),
-                                    dense_head_control=config["vocab_size"] == 151936)
+                                    dense_head_control=config["vocab_size"] == 151936,
+                                    native_case=(bundle["fixture_mode"], bundle["lookup_tiled"],
+                                                 bundle["selection_tiled"]))
 
     result = audit(bundle["checkpoints"], bundle["events"])
     if result.accepted != bundle["expected_accepted"]:
         raise OracleError("frozen native fixture acceptance outcome differs")
     controls = dict.fromkeys(("tensor_mutation", "missing_frame", "cursor_order", "missing_trace",
-                              "rounding_shift", "final_response_mutation"), 1)
+                               "rounding_shift", "final_response_mutation"), 1)
+    if (config["model_type"] == "qwen2" and config["intermediate_size"] == 2
+            and bundle["fixture_mode"] == "checked_valid"
+            and bundle["lookup_tiled"] and bundle["selection_tiled"]):
+        controls["first_input_norm_labelled_record_swap"] = 1
     if bundle.get("assert_distinct_gqa", False):
         controls["wrong_kv_group_routing"] = config["num_attention_heads"]*config["num_hidden_layers"]*bundle["outputs"]
 

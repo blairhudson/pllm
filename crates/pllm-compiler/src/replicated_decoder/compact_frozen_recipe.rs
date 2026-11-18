@@ -267,6 +267,18 @@ impl<'a> FrozenRegion<'a> {
     ) -> Result<(), Error> {
         for op in &self.ops {
             match &op.kind {
+                PublishedKind::TrieLookup { plan, .. } => {
+                    for tile in plan.tiles() {
+                        visit(GatherSpan {
+                            ordinal: tile.first(),
+                            coordinates: Coordinates::View {
+                                view: &op.input,
+                                start: tile.row_start(),
+                            },
+                            lanes: tile.rows(),
+                        })?;
+                    }
+                }
                 PublishedKind::AttentionScale(rows) => {
                     for (index, chunk) in rows.native.iter().enumerate() {
                         visit(GatherSpan {
@@ -442,6 +454,22 @@ impl<'a> FrozenRegion<'a> {
                 return Err(Error::Binding);
             }
             let count = match &op.kind {
+                PublishedKind::TrieLookup { weight, source, plan } => {
+                    plan.validate(op.first, op.input.lanes, *weight, self.binding, source)?;
+                    let imported = self.imports_owner.nodes.get(*weight).ok_or(Error::Binding)?;
+                    let Code::PublicInput { key, digest, .. } = &imported.code else {
+                        return Err(Error::Binding);
+                    };
+                    if !self.sources.get(key).is_some_and(|s| std::ptr::eq(s, *source))
+                        || digest != &source.digest
+                        || imported.bounds != op.output.bounds
+                        || op.input.bounds != Interval::new(0, plan.vocabulary() as i64 - 1)?
+                        || op.output.shape[2] != plan.width()
+                        || op.input.lanes.checked_mul(plan.width()) != Some(op.output.lanes)
+                        || op.output.mapping != (Mapping::TrieRows { first: op.first, width: plan.width() })
+                    { return Err(Error::Binding); }
+                    plan.nodes()?
+                }
                 PublishedKind::AttentionValues(values) => {
                     if op.output.mapping
                         != (Mapping::AttentionValues {
@@ -1013,6 +1041,19 @@ impl BorrowedOrderedNodes for FrozenSchedule<'_, '_> {
         }
         let offset = ordinal - op.first;
         let (lanes, bounds, recipe) = match &op.kind {
+            PublishedKind::TrieLookup { weight, plan, .. } => {
+                let tile = plan.tile(ordinal)?;
+                if ordinal == tile.first() {
+                    (tile.rows(), op.input.bounds, self.gather(ordinal)?)
+                } else {
+                    (tile.rows().checked_mul(plan.width()).ok_or(Error::Bounds)?, op.output.bounds,
+                        BorrowedRecipe::TrieLookup {
+                            input: tile.first(),
+                            weight: *weight,
+                            plan: plan.plan_owner(ordinal)?.as_ref(),
+                        })
+                }
+            }
             PublishedKind::AttentionValues(values) => {
                 if let Some(row) = values.rows.iter().find(|r| r.gather_offset == offset) {
                     (

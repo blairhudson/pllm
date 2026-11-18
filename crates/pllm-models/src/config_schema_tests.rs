@@ -599,6 +599,48 @@ fn serialized_census_ignores_metadata_and_declines_opaque_json() {
 }
 
 #[test]
+fn serialized_census_quote_callback_is_inactive_and_factory_separate() {
+    let workload = crate::DecoderWorkload { batch: 1, max_input_tokens: 2, max_new_tokens: 2 };
+    let expansion = crate::DecoderExpansionBudget {
+        max_layers: 8, max_feature_width: 512, max_attention_heads: 64,
+        max_vocabulary: 1024, max_tensor_elements: 1 << 20,
+    };
+    let limits = crate::ConfigLowererLimits {
+        max_operations_per_phase: 512, max_string_bytes: 1 << 16,
+        max_attribute_nodes: 1 << 20, max_retained_strings: 1 << 24, max_factory_bytes: 1 << 30,
+    };
+    for (role, document) in [qwen2(), qwen3(), llama()].into_iter().enumerate() {
+        let attempts = crate::source_budget::factory_attempts();
+        let quote = crate::ConfigLowererQuote::new(&document, workload, expansion, limits).unwrap();
+        assert_eq!(crate::source_budget::factory_attempts(), attempts);
+        let (_, _, callback) = crate::source_mappings::admitted_representation_lowerer(&document, workload, expansion).unwrap();
+        assert_eq!(callback.unwrap()(&document), source_census(role, &document));
+        assert_eq!(quote.serialized_source_census(), source_census(role, &document));
+        assert_eq!(crate::source_budget::factory_attempts(), attempts);
+        quote.construct().unwrap();
+        assert_eq!(crate::source_budget::factory_attempts(), attempts + 1);
+        // This malformed typed field passes scalar preflight/legacy quotation.
+        // New census would fail: successful construction of the quote proves it
+        // is not automatically invoked by the ordinary public path.
+        let mut malformed = document;
+        malformed["hidden_act"] = json!(false);
+        let attempts = crate::source_budget::factory_attempts();
+        let quote = crate::ConfigLowererQuote::new(&malformed, workload, expansion, limits).unwrap();
+        let _ = (quote.metadata(), quote.factory_bytes());
+        quote.representation_counts().unwrap();
+        quote.representation_retained_bytes().unwrap();
+        quote.representation_builder_backing_bytes().unwrap();
+        quote.representation_validation_workspace_bytes().unwrap();
+        assert_eq!(quote.serialized_source_census(), Err(crate::config_census::CensusError::InvalidField));
+        assert_eq!(crate::source_budget::factory_attempts(), attempts);
+        assert!(quote.construct().is_err());
+        assert_eq!(crate::source_budget::factory_attempts(), attempts + 1);
+    }
+    let other = json!({"model_type":"gpt2"});
+    assert!(crate::source_mappings::metadata_expansion_entry(&other).unwrap().serialized_census.is_none());
+}
+
+#[test]
 fn serialized_census_checked_overflow_without_large_allocation() {
     assert_eq!(crate::config_census::checked_add(usize::MAX, 0).unwrap(), usize::MAX);
     assert_eq!(crate::config_census::checked_add(usize::MAX, 1), Err(crate::config_census::CensusError::Overflow));

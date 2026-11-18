@@ -788,7 +788,7 @@ fn stale_for_test<'s>(pending: &PendingRequest<'s>, root: &OwnedBudget) -> Reque
                 registry: pending.history.sources.registry,
                 public: Arc::clone(&pending.history.sources.public),
             },
-            origin: HistoryOrigin(origin),
+            origin: HistoryOrigin(origin, None),
             resources: pending.history.resources,
             sticky: None,
             charge: root

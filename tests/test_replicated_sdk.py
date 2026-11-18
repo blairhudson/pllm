@@ -19,9 +19,43 @@ from pllm.profiles import PumaThreePartyCpu
 from pllm.runtime import replicated_transport as transport
 from pllm.runtime.replicated_protocol import ROLES, input_frame
 from pllm.runtime.replicated_source import admit_source
+from pllm.runtime.responses import _render_prompt, normalize_input
 
 
-def experiment_fixture(path, *, family="qwen2", outputs=2, requests=8, active=False, intermediate_size=2, weights="private"):
+SYNTHETIC_TEMPLATE = (
+    "syntheticprefix syntheticpadding "
+    "{% for message in messages %}{{ message['content'] }}"
+    "{% if not loop.last %} {% endif %}{% endfor %}"
+)
+SYNTHETIC_BRANCHES = (
+    ("hello hello", (2, 2, 3, 3), (4, 4)),
+    ("world hello", (2, 2, 4, 3), (1, 1)),
+)
+
+
+def rendered_synthetic_branch_ids(source):
+    """Check admitted IDs via the same renderer/tokenizer calls as _prepare_prompt.
+
+    This read-only check does not construct or inject prepared-input authority.
+    """
+    descriptor = source.tokenizer_descriptor
+    assert descriptor["chat_template"] == SYNTHETIC_TEMPLATE
+    assert descriptor["add_bos_token"] is False
+    tokenizer = source.tokenizer()
+    assert tokenizer.vocab_size == 5
+    result = {}
+    for prompt, expected_ids, _ in SYNTHETIC_BRANCHES:
+        rendered = _render_prompt(normalize_input(prompt), descriptor)
+        assert rendered == "syntheticprefix syntheticpadding " + prompt
+        ids = tuple(tokenizer.encode(rendered, add_bos=descriptor["add_bos_token"]))
+        assert ids == expected_ids  # Actual WordLevel encoding, not word counting.
+        assert len(ids) == 4
+        result[prompt] = ids
+    return result
+
+
+def experiment_fixture(path, *, family="qwen2", outputs=2, requests=8, active=False,
+                       intermediate_size=2, weights="private", chat_template=None):
     root = path / "source"
     root.mkdir(parents=True)
     config = {
@@ -40,10 +74,13 @@ def experiment_fixture(path, *, family="qwen2", outputs=2, requests=8, active=Fa
     tokenizer.pre_tokenizer = Whitespace()
     tokenizer.add_special_tokens(["<bos>", "<eos>", "<unk>"])
     tokenizer.save(str(root / "tokenizer.json"))
-    (root / "tokenizer_config.json").write_text(json.dumps({
+    tokenizer_options = {
         "bos_token": "<bos>", "eos_token": "<eos>", "add_bos_token": False,
         "model_max_length": 64,
-    }))
+    }
+    if chat_template is not None:
+        tokenizer_options["chat_template"] = chat_template
+    (root / "tokenizer_config.json").write_text(json.dumps(tokenizer_options))
     publisher = _native.ReplicatedPublisher(json.dumps(config).encode(), 2, outputs, b"s" * 32, b"c" * 32)
     arrays = {}
     for key, shape in publisher.shapes:

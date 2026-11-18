@@ -44,6 +44,98 @@ impl MatrixCertificate {
 #[repr(transparent)]
 pub(super) struct MatrixScan(integer_bounds::MatrixScan);
 
+// Exact forwarding endpoints only. Existing source_norms P/A own unchanged
+// payload preflight and its caller Try; core owns acquisition/initialization.
+// These rows own the actual raw core result, transparent map(Self), named error
+// mapper and final mapped result. No uniform-error surrogate or closure copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct ExactAdapterRow {
+    key: &'static str,
+    arguments: &'static str,
+    output: &'static str,
+    bytes: usize,
+    calls: u64,
+    controls: u64,
+}
+
+fn adapter_cells<A, R>(key: &'static str, calls: u64, controls: u64) -> ExactAdapterRow {
+    ExactAdapterRow { key, arguments: std::any::type_name::<A>(), output: std::any::type_name::<R>(),
+        bytes: 2 * std::mem::size_of::<A>() + 2 * std::mem::size_of::<R>(), calls, controls }
+}
+fn adapter_item1<A, R, F: FnOnce(A) -> R>(key: &'static str, f: F) -> ExactAdapterRow {
+    let mut row = adapter_cells::<A, R>(key, 1, 0);
+    row.bytes += 3 * std::mem::size_of_val(&f); row
+}
+fn adapter_item3<A, B, C, R, F: FnOnce(A, B, C) -> R>(key: &'static str, f: F) -> ExactAdapterRow {
+    let mut row = adapter_cells::<(A, B, C), R>(key, 1, 0);
+    row.bytes += 3 * std::mem::size_of_val(&f); row
+}
+
+fn exact_constructor_rows() -> [ExactAdapterRow; 5] {
+    [adapter_item3("core-exact-call", integer_bounds::MatrixScan::new_exact),
+        adapter_item1("transparent-map", MatrixScan),
+        adapter_cells::<Result<integer_bounds::MatrixScan, integer_bounds::Error>,
+            Result<MatrixScan, integer_bounds::Error>>("map-result", 0, 1),
+        adapter_item1("constructor-error-map", error),
+        adapter_cells::<Result<MatrixScan, integer_bounds::Error>, Result<MatrixScan, Error>>(
+            "constructor-mapped-result", 0, 1)]
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn exact_query_rows() -> [ExactAdapterRow; 6] {
+    [adapter_item1("core-observe", integer_bounds::MatrixScan::pending_backing),
+        adapter_item1("observe-error-map", error),
+        adapter_cells::<Result<Option<integer_bounds::ColumnBacking>, integer_bounds::Error>,
+            Result<Option<integer_bounds::ColumnBacking>, Error>>("observe-mapped-result", 0, 1),
+        adapter_item1("core-column-layout", integer_bounds::MatrixScan::exact_column_bytes),
+        adapter_item1("layout-error-map", error),
+        adapter_cells::<Result<usize, integer_bounds::Error>, Result<usize, Error>>(
+            "layout-mapped-result", 0, 1)]
+}
+
+fn adapter_rows_work(rows: impl IntoIterator<Item = ExactAdapterRow>) -> Result<u64, Error> {
+    rows.into_iter().try_fold(0u64, |sum, r| {
+        let e = r.calls.checked_add(r.controls).ok_or(Error::Bounds)?;
+        let bytes = u64::try_from(r.bytes).map_err(|_| Error::Bounds)?;
+        let work = bytes.checked_mul(2).and_then(|b| b.checked_mul(e.checked_add(1)?))
+            .and_then(|p| p.checked_add(e)).ok_or(Error::Bounds)?;
+        sum.checked_add(work).ok_or(Error::Bounds)
+    })
+}
+
+pub(super) fn exact_constructor_work() -> Result<u64, Error> {
+    adapter_rows_work(exact_constructor_rows())
+}
+
+pub(super) fn exact_column_quote() -> Result<(u64, usize), Error> {
+    let core = integer_bounds::MatrixScan::exact_column_work_rates().map_err(error)?;
+    let work = adapter_rows_work(exact_query_rows().into_iter().skip(3))?;
+    let inline = exact_query_rows().into_iter().skip(3).try_fold(core.1,
+        |sum, row| sum.checked_add(row.bytes).ok_or(Error::Bounds))?;
+    Ok((core.0.checked_add(work).ok_or(Error::Bounds)?, inline))
+}
+
+pub(super) fn exact_constructor_inline_bytes() -> Result<usize, Error> {
+    exact_constructor_rows().into_iter().try_fold(0usize, |sum, row|
+        sum.checked_add(row.bytes).ok_or(Error::Bounds))
+}
+
+macro_rules! emit_matrix_scan_finish {
+    () => {
+    pub fn finish(self) -> Result<MatrixCertificate, Error> {
+        let certificate = self.0.finish().map_err(error)?;
+        Ok(MatrixCertificate {
+            rows: certificate.rows(),
+            columns: certificate.columns(),
+            maximum_row_l1: certificate.maximum_row_l1(),
+            maximum_column_l1: certificate.maximum_column_l1(),
+            frobenius_squared: certificate.frobenius_squared(),
+        })
+    }
+    };
+}
+
 impl MatrixScan {
     pub fn payload_bytes(rows: usize, columns: usize) -> Result<usize, Error> {
         shape(rows, columns)?;
@@ -57,20 +149,24 @@ impl MatrixScan {
             .map_err(error)
     }
 
+    pub fn new_exact(rows: usize, columns: usize) -> Result<Self, Error> {
+        let payload = Self::payload_bytes(rows, columns)?;
+        integer_bounds::MatrixScan::new_exact(rows, columns, payload).map(Self).map_err(error)
+    }
+
+    pub fn pending_backing(&self) -> Result<Option<integer_bounds::ColumnBacking>, Error> {
+        self.0.pending_backing().map_err(error)
+    }
+
+    pub fn exact_column_bytes(columns: usize) -> Result<usize, Error> {
+        integer_bounds::MatrixScan::exact_column_bytes(columns).map_err(error)
+    }
+
     pub fn append(&mut self, offset: usize, values: &[i64]) -> Result<(), Error> {
         self.0.append(offset, values).map_err(error)
     }
 
-    pub fn finish(self) -> Result<MatrixCertificate, Error> {
-        let certificate = self.0.finish().map_err(error)?;
-        Ok(MatrixCertificate {
-            rows: certificate.rows(),
-            columns: certificate.columns(),
-            maximum_row_l1: certificate.maximum_row_l1(),
-            maximum_column_l1: certificate.maximum_column_l1(),
-            frobenius_squared: certificate.frobenius_squared(),
-        })
-    }
+    emit_matrix_scan_finish!();
 }
 
 fn shape(rows: usize, columns: usize) -> Result<(), Error> {
@@ -87,6 +183,46 @@ fn error(error: integer_bounds::Error) -> Error {
         integer_bounds::Error::Allocation => Error::Allocation,
         integer_bounds::Error::Retired => Error::Binding,
     }
+}
+
+#[cfg(test)]
+pub(super) use integer_bounds::segment_test_support::{SegmentError, Window};
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn segment_scan_error(raw: integer_bounds::Error) -> Error {
+    error(raw)
+}
+
+// The standalone norm-bounds integration target also includes this module,
+// but only the source-norm targets exercise the bounded adapter.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) struct BoundedMatrixScan(integer_bounds::segment_test_support::BoundedMatrixScan);
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl BoundedMatrixScan {
+    pub(super) fn new(rows: usize, columns: usize) -> Result<Self, Error> {
+        let payload = MatrixScan::payload_bytes(rows, columns)?;
+        integer_bounds::segment_test_support::BoundedMatrixScan::new(rows, columns, payload)
+            .map(Self)
+            .map_err(error)
+    }
+
+    pub(super) fn with_segment<E, F>(
+        &mut self,
+        local: usize,
+        count: usize,
+        f: F,
+    ) -> Result<i64, SegmentError<E>>
+    where
+        F: for<'w> FnOnce(&mut Window<'w>) -> Result<i64, E>,
+    {
+        self.0.with_segment(local, count, f)
+    }
+
+    emit_matrix_scan_finish!();
 }
 
 /// Complete output row after one truncation per coordinate. Each truncation's
@@ -136,6 +272,53 @@ pub(super) fn dot_radius(left_squared: u128, right_squared: u128) -> Result<u128
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_adapter_observes_same_owner_and_error_map() {
+        let mut scan = MatrixScan::new_exact(1, 3).unwrap();
+        assert_eq!(scan.pending_backing().unwrap().unwrap().capacity, 3);
+        assert_eq!(scan.append(1, &[0]), Err(Error::Shape));
+        assert_eq!(scan.pending_backing().unwrap(), None);
+        assert_eq!(scan.append(0, &[0]), Err(Error::Binding));
+        assert!(matches!(MatrixScan::new_exact(129, 1), Err(Error::Shape)));
+        assert_eq!(MatrixScan::exact_column_bytes(usize::MAX), Err(Error::Bounds));
+    }
+
+    #[test]
+    fn exact_adapter_actual_items_have_independent_nominal_endpoint_oracle() {
+        use std::{any::type_name, mem::size_of};
+        type C = integer_bounds::MatrixScan;
+        type K = integer_bounds::Error;
+        type O = Option<integer_bounds::ColumnBacking>;
+        fn expected<A, R>(key: &'static str, k: u64, v: u64) -> ExactAdapterRow {
+            ExactAdapterRow { key, arguments: type_name::<A>(), output: type_name::<R>(),
+                bytes: 2 * size_of::<A>() + 2 * size_of::<R>(), calls: k, controls: v }
+        }
+        let rows = [expected::<(usize, usize, usize), Result<C, K>>("core-exact-call", 1, 0),
+            expected::<C, MatrixScan>("transparent-map", 1, 0),
+            expected::<Result<C, K>, Result<MatrixScan, K>>("map-result", 0, 1),
+            expected::<K, Error>("constructor-error-map", 1, 0),
+            expected::<Result<MatrixScan, K>, Result<MatrixScan, Error>>("constructor-mapped-result", 0, 1)];
+        assert_eq!(exact_constructor_rows(), rows);
+        let work: u128 = rows.iter().map(|r| { let e = u128::from(r.calls + r.controls);
+            e + 2 * r.bytes as u128 * (e + 1) }).sum();
+        assert_eq!(u128::from(exact_constructor_work().unwrap()), work);
+        assert_eq!(exact_constructor_inline_bytes().unwrap(), rows.iter().map(|r| r.bytes).sum::<usize>());
+        assert_eq!(exact_query_rows(), [
+            expected::<&C, Result<O, K>>("core-observe", 1, 0),
+            expected::<K, Error>("observe-error-map", 1, 0),
+            expected::<Result<O, K>, Result<O, Error>>("observe-mapped-result", 0, 1),
+            expected::<usize, Result<usize, K>>("core-column-layout", 1, 0),
+            expected::<K, Error>("layout-error-map", 1, 0),
+            expected::<Result<usize, K>, Result<usize, Error>>("layout-mapped-result", 0, 1)]);
+        let mut wrong = rows.clone();
+        wrong[3] = expected::<Error, Error>("constructor-error-map", 1, 0);
+        assert_ne!(wrong, rows);
+        for index in 0..rows.len() {
+            let mut missing = rows.to_vec(); missing.remove(index);
+            assert_ne!(missing.as_slice(), rows.as_slice());
+        }
+    }
 
     fn energy(values: &[i64]) -> u128 {
         values

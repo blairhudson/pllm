@@ -60,6 +60,7 @@ pub mod fss_decoder;
 mod original_plan_owner;
 #[doc(hidden)]
 pub mod original_source;
+mod original_import;
 pub mod replicated_decoder;
 pub mod row_fold_reference;
 pub mod sigma_linear_activation;

@@ -1,6 +1,148 @@
 use super::*;
 
 #[test]
+fn publisher_f32_epsilon_boundaries_have_independent_literal_q18_words() {
+    // Binary32 predecessor of 2^-18, then exact 2^-18 and 2^-17.
+    // Expected words are literals, not results from either encoder.
+    let input = [
+        1e-6_f32,
+        f32::from_bits(0x367f_ffff),
+        f32::from_bits(0x3680_0000),
+        f32::from_bits(0x3700_0000),
+    ];
+    let expected = [0_i64, 0, 1, 2];
+    assert_eq!(input[0].to_bits(), 0x3586_37bd);
+    let bytes: Vec<_> = input.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for typed in [false, true] {
+        let mut scan = if typed { Scan::new_typed(4, None).unwrap() }
+            else { Scan::new(4, None).unwrap() };
+        let mut writer = PublicFileWriter::new_computed(32).unwrap();
+        let mut gamma = [-1; 4];
+        for (offset, word) in bytes.chunks_exact(4).enumerate() {
+            assert_eq!(encode_q18(word).unwrap(), expected[offset]);
+            assert_eq!(encode_q18_typed(word).unwrap(), expected[offset]);
+            if typed {
+                scan.append_typed(offset, word, &mut writer, Some(&mut gamma), None).unwrap();
+            } else {
+                scan.append(offset, word, &mut writer, Some(&mut gamma), None).unwrap();
+            }
+        }
+        let summary = if typed { scan.finish_typed().unwrap() }
+            else { scan.finish().unwrap() };
+        let snapshot = if typed { writer.finish_typed().unwrap() }
+            else { writer.finish().unwrap() };
+        assert_eq!(gamma, expected);
+        let mut actual = [0; 32];
+        snapshot.read(0, &mut actual).unwrap();
+        let expected_bytes: Vec<_> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(actual.as_slice(), expected_bytes);
+        assert_eq!(summary.digest, snapshot.digest());
+        assert_eq!((summary.lower, summary.upper), (0, 2));
+    }
+}
+
+#[test]
+fn typed_encoder_independent_toward_zero_range_and_width_oracle() {
+    for (value, expected) in [
+        (0.5 / ONE as f32, 0), (-0.5 / ONE as f32, 0),
+        (1.5 / ONE as f32, 1), (-1.5 / ONE as f32, -1),
+        (f32::from_bits(1), 0), (-f32::from_bits(1), 0),
+        ((1u64 << 40) as f32 / ONE as f32, 1i64 << 40),
+        (-((1u64 << 40) as f32) / ONE as f32, -(1i64 << 40)),
+    ] {
+        assert_eq!(encode_q18_typed(&value.to_le_bytes()), Ok(expected));
+        assert_eq!(encode_q18(&value.to_le_bytes()).unwrap(), expected);
+    }
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY,
+        f32::from_bits(((1u64 << 40) as f32 / ONE as f32).to_bits() + 1)] {
+        assert_eq!(encode_q18_typed(&value.to_le_bytes()), Err(Error::Bounds));
+        assert_eq!(encode_q18(&value.to_le_bytes()).unwrap_err(), "replicated Q18 source range");
+    }
+    for width in [0, 1, 3, 5, 8] {
+        assert_eq!(encode_q18_typed(&[0; 8][..width]), Err(Error::Bounds));
+        assert_eq!(encode_q18(&[0; 8][..width]).unwrap_err(), "invalid float32 source word");
+    }
+}
+
+#[test]
+fn typed_scan_fixed_bridges_consume_concrete_errors_without_string_result() {
+    for error in [PublicWriteError::Closed, PublicWriteError::Bounds, PublicWriteError::Io] {
+        assert_eq!(compact_write_error_typed(error), Error::Bounds);
+    }
+    for error in [Error::Bounds, Error::Allocation, Error::Binding, Error::Role,
+        Error::Phase, Error::Shape, Error::Entropy, Error::Retired] {
+        assert_eq!(compact_norm_error_typed(error), Error::Bounds);
+    }
+    assert!(!std::mem::needs_drop::<Result<i64, Error>>());
+    assert!(!std::mem::needs_drop::<Result<(), Error>>());
+    // Legacy formula deliberately retains its String-result layout.
+    assert_eq!(Scan::inline_peak_bytes(), 2 * size_of::<Scan>()
+        + 2 * size_of::<Zeroizing<[u8; ENCODED_BYTES]>>()
+        + size_of::<Result<Summary, String>>() + 16 * size_of::<usize>());
+}
+
+#[test]
+fn typed_scan_same_partial_mutations_sticky_retirement_and_legacy_failure_prefixes() {
+    for fault in 0..9 {
+        let mut legacy = Scan::new(2, Some(1)).unwrap();
+        let mut typed = Scan::new_typed(2, Some(1)).unwrap();
+        let mut lw = PublicFileWriter::new_computed(if fault == 8 { 8 } else { 16 }).unwrap();
+        let mut tw = PublicFileWriter::new_computed(if fault == 8 { 8 } else { 16 }).unwrap();
+        let mut lg = [0; 2];
+        let mut tg = [0; 2];
+        let mut ln = source_norms::BlockScan::new(if fault == 4 { 1 } else { 2 }, 1, 1).unwrap();
+        let mut tn = source_norms::BlockScan::new(if fault == 4 { 1 } else { 2 }, 1, 1).unwrap();
+        match fault {
+            5 => { legacy.row_sum = u64::MAX; typed.row_sum = u64::MAX; }
+            6 => { legacy.row_square_sum = u128::MAX; typed.row_square_sum = u128::MAX; }
+            7 => { legacy.row_l1_squared_sum = u128::MAX; typed.row_l1_squared_sum = u128::MAX; }
+            _ => {}
+        }
+        let values = [1f32, if fault == 3 { f32::NAN } else { 2f32 }];
+        let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let frame = if fault == 2 { &bytes[..3] } else { &bytes[..] };
+        let offset = usize::from(fault == 1);
+        let l = legacy.append(offset, frame, &mut lw, Some(&mut lg), Some(&mut ln));
+        let t = typed.append_typed(offset, frame, &mut tw, Some(&mut tg), Some(&mut tn));
+        assert_eq!(lg, tg);
+        assert_eq!((legacy.offset, legacy.retired, legacy.lower, legacy.upper,
+            legacy.row_sum, legacy.row_square_sum, legacy.row_l1_squared_sum),
+            (typed.offset, typed.retired, typed.lower, typed.upper,
+            typed.row_sum, typed.row_square_sum, typed.row_l1_squared_sum));
+        assert_eq!(ln.finish(), tn.finish());
+        if fault == 0 {
+            l.unwrap(); t.unwrap();
+            let l = legacy.finish().unwrap();
+            let t = typed.finish_typed().unwrap();
+            assert_eq!((l.digest, l.lower, l.upper, l.row_l1, l.row_squared_norm, l.row_l1_squared_sum),
+                (t.digest, t.lower, t.upper, t.row_l1, t.row_squared_norm, t.row_l1_squared_sum));
+            assert_eq!(lw.finish().unwrap().digest(), tw.finish_typed().unwrap().digest());
+        } else {
+            let expected = match fault {
+                1 | 2 => "invalid ordered replicated source frame",
+                3 => "replicated Q18 source range",
+                4 => "PUMA truncation rejected: Shape",
+                5 => "public row bound overflow",
+                6 => "public row square bound overflow",
+                7 => "public row energy overflow",
+                _ => "public snapshot chunk exceeds bounds",
+            };
+            assert_eq!(l.unwrap_err(), expected);
+            assert_eq!(t, Err(Error::Bounds));
+            assert_eq!(legacy.append(0, &bytes, &mut lw, None, None).unwrap_err(),
+                "retired compact source scan");
+            assert_eq!(typed.append_typed(0, &bytes, &mut tw, None, None), Err(Error::Bounds));
+            assert_eq!(legacy.finish().err().unwrap(), "incomplete compact source scan");
+            assert!(matches!(typed.finish_typed(), Err(Error::Bounds)));
+        }
+    }
+    for (elements, columns) in [(0, None), (2, Some(0)), (2, Some(3))] {
+        assert_eq!(Scan::new(elements, columns).err().unwrap(), "invalid compact source scan shape");
+        assert!(matches!(Scan::new_typed(elements, columns), Err(Error::Bounds)));
+    }
+}
+
+#[test]
 fn original_f32_cast_toward_zero_and_subnormal_behavior_is_not_reinterpreted() {
     for (value, expected) in [
         (0.5 / ONE as f32, 0),

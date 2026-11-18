@@ -87,6 +87,68 @@ fn fixed_codes_render_literal_legacy_variants_and_messages() {
 }
 
 #[test]
+fn bounded_fixed_variants_preserve_original_branch_categories_and_message_bytes() {
+    use crate::source_budget::SourceQuoteRefusal as R;
+    for source in [json!({}), json!({"model_type":"gpt2"}), json!({"model_type":"unknown"})] {
+        match admitted_representation_lowerer(&source, workload(), budget()).err().unwrap() {
+            ModelError::Unsupported(message) => assert_eq!(message.as_bytes(), b"source has no admitted Value factory"),
+            other => panic!("unexpected legacy error: {other:?}"),
+        }
+        assert_eq!(admitted_representation_lowerer_bounded(&source, workload(), budget()).err(), Some(R::NoAdmittedFactory));
+    }
+    let mut source = document(); source["num_hidden_layers"] = json!(0);
+    assert_invalid(admitted_representation_lowerer(&source, workload(), budget()).err().unwrap());
+    assert_eq!(admitted_representation_lowerer_bounded(&source, workload(), budget()).err(), Some(R::InvalidExpansion));
+    // Missing-metadata is a PRIVATE fixture, not an invented public registry path.
+    match metadata_expansion(&json!({})).err().unwrap() {
+        ModelError::Unsupported(message) =>
+            assert_eq!(message.as_bytes(), b"source has no bounded metadata expansion contract"),
+        other => panic!("unexpected metadata error: {other:?}"),
+    }
+    assert!(matches!(metadata_expansion_bounded(&json!({})), Err(R::NoMetadataExpansionContract)));
+    const NO_CONTRACT: &[SourceMapping] = &[SourceMapping { preflight: None, ..SYNTHETIC }];
+    let missing = eligible_mapping_from(&json!({"model_type":"synthetic"}), NO_CONTRACT).err().unwrap();
+    assert_eq!(missing.into_bounded_refusal(), R::NoExpansionContract);
+    match missing.into_model_error() {
+        ModelError::Unsupported(message) => assert_eq!(message.as_bytes(), b"source has no bounded expansion contract"),
+        other => panic!("unexpected missing-contract error: {other:?}"),
+    }
+    fn no_callback(_: &Value, _: DecoderWorkload, _: DecoderExpansionBudget) -> Result<(), ModelError> {
+        panic!("bounded Other must never invoke the allocating callback")
+    }
+    assert_eq!(SourcePreflight::Other(no_callback).check_bounded(&document(), workload(), budget()), Err(R::NoExpansionContract));
+}
+
+#[test]
+fn bounded_admitted_registry_is_dense_and_metadata_depth_is_exactly_two() {
+    for mapping in SOURCE_MAPPINGS {
+        if mapping.lower_admitted.is_none() { continue; }
+        match mapping.preflight {
+            Some(SourcePreflight::Metadata(base, _)) => assert!(matches!(base, SourcePreflight::Dense(_, _))),
+            _ => panic!("admitted registry profile changed for {}", mapping.model_type),
+        }
+        let mut source = document(); source["model_type"] = json!(mapping.model_type);
+        assert!(admitted_representation_lowerer_bounded(&source, workload(), budget()).is_ok());
+        let legacy = crate::ConfigLowererQuote::new(&source, workload(), budget(), crate::ConfigLowererLimits {
+            max_operations_per_phase: 4096, max_string_bytes: 1024,
+            max_attribute_nodes: 1 << 20, max_retained_strings: 1 << 20, max_factory_bytes: 1 << 30,
+        }).unwrap();
+        let bounded = crate::ConfigLowererQuote::new_bounded(&source, workload(), budget(), crate::ConfigLowererLimits {
+            max_operations_per_phase: 4096, max_string_bytes: 1024,
+            max_attribute_nodes: 1 << 20, max_retained_strings: 1 << 20, max_factory_bytes: 1 << 30,
+        }).unwrap();
+        let a = legacy.metadata(); let b = bounded.metadata();
+        assert_eq!((a.operations_per_phase, a.states_per_phase, a.attribute_nodes,
+            a.retained_string_bytes, a.retained_metadata_bytes, a.input_references_per_phase,
+            a.state_records_per_phase, a.max_identifier_bytes),
+            (b.operations_per_phase, b.states_per_phase, b.attribute_nodes,
+            b.retained_string_bytes, b.retained_metadata_bytes, b.input_references_per_phase,
+            b.state_records_per_phase, b.max_identifier_bytes));
+        assert_eq!(legacy.factory_bytes(), bounded.factory_bytes());
+    }
+}
+
+#[test]
 fn missing_nonstring_unknown_and_ineligible_types_have_no_factory() {
     for source in [
         json!({}), json!({"model_type":null}), json!({"model_type":7}),

@@ -40,6 +40,22 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 }
 
+// Reuse the library-test allocator for bounded quotation regressions. TLS is
+// initialized before observation; the guard disables counting during unwind.
+pub(crate) fn observe_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) { COUNTING.with(|enabled| enabled.set(false)); }
+    }
+    COUNTING.with(|enabled| assert!(!enabled.get()));
+    ALLOCATIONS.with(|count| count.set(0));
+    COUNTING.with(|enabled| enabled.set(true));
+    let stop = Stop;
+    let value = f();
+    drop(stop);
+    (value, ALLOCATIONS.with(Cell::get))
+}
+
 fn limits(plan: &DecoderPlan) -> Limits {
     let mut limits = Limits {
         max_operations: plan.prefill.operations.len() + plan.decode.operations.len(),

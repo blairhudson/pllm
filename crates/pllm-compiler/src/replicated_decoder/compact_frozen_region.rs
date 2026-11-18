@@ -250,6 +250,9 @@ impl<'a, G: ControllerAccounting> CompactGraph<'_, 'a, G> {
             native = add_bytes(native, census?.kernel_metadata_bytes)?;
         }
         for op in &self.ops {
+            if let PublishedKind::TrieLookup { plan, .. } = &op.kind {
+                native = add_bytes(native, plan.retained_bytes()?)?;
+            }
             if let PublishedKind::AttentionValues(values) = &op.kind {
                 native = add_bytes(native, values.retained_bytes()?)?;
             }

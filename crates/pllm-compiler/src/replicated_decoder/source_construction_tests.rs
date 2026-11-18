@@ -127,6 +127,14 @@ fn checked_import_exact_fit_one_short_overflow_and_fixed_ceiling_before_copy_fac
         let baseline = 293;
         let quote = PublicSourceImport::construction_quote(&registry, baseline).unwrap();
         CHECKED_IMPORT_FACTORIES.with(|n| n.set(0));
+        let candidate_quote = PublicSourceImport::construction_quote_candidate(&registry, baseline).unwrap();
+        assert_eq!(candidate_quote.new_owned_peak_bytes,
+            quote.new_owned_peak_bytes.checked_add(NORM_ENTRY_PREFIX_BYTES).unwrap()
+                .checked_add(super::super::program::source_entry::KEY_OUTER_LAYOUT.0).unwrap());
+        assert!(matches!(candidate_quote.admit(candidate_quote.peak_bytes - 1), Err(Error::Bounds)));
+        assert!(matches!(PublicSourceImport::construction_quote_candidate(&registry, usize::MAX), Err(Error::Bounds)));
+        assert!(matches!(PublicSourceImport::construction_quote_candidate(&registry, MAX_PROGRAM_BYTES), Err(Error::Bounds)));
+        assert_eq!(CHECKED_IMPORT_FACTORIES.with(|n| n.get()), 0);
         assert!(matches!(
             PublicSourceImport::new_checked(&registry, baseline, quote.peak_bytes - 1,),
             Err(Error::Bounds)
@@ -247,6 +255,7 @@ fn file_census_prices_handles_not_authenticated_disk_extent() {
         writer.write(&data).unwrap();
         PublicSource {
             files: BTreeMap::from([("weight".into(), writer.finish().unwrap())]),
+            directory: None,
             binding: [1; 32],
         }
     }
@@ -257,6 +266,132 @@ fn file_census_prices_handles_not_authenticated_disk_extent() {
         small.resident_metadata_bytes().unwrap(),
         large.resident_metadata_bytes().unwrap()
     );
+}
+
+#[test]
+fn legacy_and_anonymous_checked_imports_keep_directory_none_and_same_binding() {
+    let manifest = manifest(false);
+    let descriptors = registry(&manifest);
+    let checked = finish_import(PublicSourceImport::new_checked(&descriptors, 0, MAX_PROGRAM_BYTES).unwrap(), &manifest);
+    let legacy = finish_import(PublicSourceImport::new(&manifest).unwrap(), &manifest);
+    assert!(checked.directory.is_none());
+    assert!(legacy.directory.is_none());
+    assert_eq!(checked.binding, legacy.binding);
+    let checked_keys: Vec<_> = checked.files.keys().collect();
+    let legacy_keys: Vec<_> = legacy.files.keys().collect();
+    assert_eq!(checked_keys, legacy_keys);
+    for (checked_file, legacy_file) in checked.files.values().zip(legacy.files.values()) {
+        assert_eq!(checked_file.digest(), legacy_file.digest());
+        assert_eq!(checked_file.size(), legacy_file.size());
+    }
+}
+
+#[test]
+fn norm_entry_work_prepays_entire_aligned_fixed_inventory() {
+    // Pure arithmetic contract; no allocator/admission or initial-payer proof.
+    let bytes = u64::try_from(NORM_ENTRY_EXPOSED_SLOT_BYTES).unwrap();
+    assert_eq!(NORM_ENTRY_EXPOSED_SLOT_BYTES, NORM_ENTRY_STORAGE_BYTES);
+    let potential = bytes.checked_mul(2).unwrap();
+    assert_eq!(NORM_ENTRY_WORK, potential.checked_add(1).unwrap());
+    assert_eq!(NORM_ENTRY_WORK.checked_sub(1).unwrap(), potential);
+    assert!(NORM_ENTRY_WORK > 1);
+}
+
+#[test]
+fn key_grant_storage_and_work_partition_parent_outer_from_child_inner() {
+    let outer = super::super::program::source_entry::KEY_OUTER_LAYOUT;
+    assert_eq!(KEY_REFUSAL_WORK_LAYOUT, norm_frame([KEY_REFUSAL_INTERNAL_LAYOUT, outer]));
+    assert_eq!(NORM_ENTRY_STORAGE_LAYOUT, norm_frame([
+        NORM_CONSTRUCTION_LAYOUT, KEY_PRODUCER_LAYOUT, KEY_SLOT_LAYOUT, KEY_REFUSAL_INTERNAL_LAYOUT,
+    ]));
+    assert!(KEY_REFUSAL_WORK_LAYOUT.0 > KEY_REFUSAL_INTERNAL_LAYOUT.0);
+    assert_eq!(NORM_ENTRY_WORK, 1 + 2 * u64::try_from(NORM_ENTRY_STORAGE_LAYOUT.0).unwrap());
+    // Logical inventory only: no physical stack/RSS or complete credit-fit claim.
+}
+
+#[test]
+fn compiler_key_grant_uses_exact_shared_formula_including_zero_call_terminals() {
+    for calls in [0usize, 1, 17] {
+        let t = u64::try_from(calls).unwrap();
+        let sk = u64::try_from(KEY_SLOT_LAYOUT.0).unwrap();
+        let sr = u64::try_from(KEY_REFUSAL_WORK_LAYOUT.0).unwrap();
+        let m = u64::try_from(MAX_PROGRAM_BYTES).unwrap();
+        let expected = t * (1 + 2 * sk) + 2 * m + (1 + 3 * m) + (1 + 2 * sr);
+        assert_eq!(PublicSourceImport::key_grant_work_for_tests(calls).unwrap(), expected);
+    }
+    assert!(matches!(PublicSourceImport::key_grant_work_for_tests(usize::MAX), Err(Error::Bounds)));
+}
+
+#[test]
+fn checked_completed_key_capacity_stays_within_original_quote() {
+    let manifest = manifest(true);
+    for name in manifest.tensors.keys() {
+        let importer_name = copy_string(name).unwrap();
+        let completed = checked_copy_string(&importer_name).unwrap();
+        assert_eq!(&completed, name);
+        assert!(completed.capacity() <= importer_name.capacity());
+        assert!(importer_name.capacity() <= name.capacity());
+    }
+}
+
+#[test]
+fn checked_completed_key_allocation_refusal_stays_typed_until_helper_boundary() {
+    let name = String::from("full.original.tensor.key");
+    KEY_COPY_REFUSAL.with(|flag| flag.set(true));
+    assert!(matches!(checked_copy_string(&name), Err(Error::Allocation)));
+    assert_eq!(checked_copy_string(&name).unwrap(), name);
+}
+
+#[test]
+fn legacy_completed_keys_and_old_prefix_diagnostics_remain_full() {
+    let manifest = manifest(true);
+    let mut importer = PublicSourceImport::new(&manifest).unwrap();
+    assert!(importer.0.as_ref().unwrap().norm_state.sponsor.is_none());
+    assert_eq!(importer.append("foreign", 0, &[0; 4]).unwrap_err(),
+        "invalid ordered public source frame");
+    assert_eq!(importer.append("foreign", 0, &[0; 4]).unwrap_err(),
+        "public source importer is retired");
+    let public = finish_import(PublicSourceImport::new(&manifest).unwrap(), &manifest);
+    assert_eq!(public.binding, registry(&manifest).binding());
+    for (key, tensor) in &manifest.tensors {
+        if tensor.public_q18.is_none() {
+            assert_eq!(public.files.get_key_value(key).unwrap().0.as_bytes(), key.as_bytes());
+        }
+    }
+}
+
+#[test]
+fn norm_clone_comparison_requires_original_and_destination_containment() {
+    // Pure numeric comparison cases, not allocator/admission witnesses.
+    assert!(compare_norm_envelopes(Ok(0), Ok(0), 0).is_ok());
+    assert!(compare_norm_envelopes(Ok(100), Ok(100), 100).is_ok());
+    assert!(compare_norm_envelopes(Ok(100), Ok(80), 100).is_ok());
+    assert!(matches!(compare_norm_envelopes(Ok(101), Ok(80), 100), Err(Error::Allocation)));
+    // Merely cloned <= B is insufficient: the intermediate original bound is
+    // needed to compose with the already-admitted native import reservation.
+    assert!(matches!(compare_norm_envelopes(Ok(100), Ok(101), 200), Err(Error::Allocation)));
+}
+
+#[test]
+fn norm_clone_comparison_preserves_checked_overflow_errors() {
+    // Deterministic arithmetic overflow, no fake allocator/map capacity.
+    let overflow = || usize::MAX.checked_add(1).ok_or(Error::Bounds);
+    assert!(matches!(compare_norm_envelopes(overflow(), Ok(0), usize::MAX), Err(Error::Bounds)));
+    assert!(matches!(compare_norm_envelopes(Ok(1), overflow(), 1), Err(Error::Bounds)));
+}
+
+#[test]
+fn checked_norm_clone_measures_borrowed_and_owned_maps_without_clone_promise() {
+    let manifest = manifest(true);
+    let original = source_norms::import_envelope(&manifest.norms).unwrap();
+    assert!(original.total_bytes > 0);
+    // This tests the private pure ownership operation, NOT genuine ledger work
+    // admission or a certified peak for a clone rejected inside the helper.
+    let contained = checked_norm_clone(&manifest.norms, original.total_bytes).unwrap();
+    assert_eq!(contained.norms, manifest.norms);
+    let cloned = source_norms::import_envelope(&contained.norms).unwrap();
+    assert!(cloned.total_bytes <= original.total_bytes);
+    assert!(matches!(checked_norm_clone(&manifest.norms, original.total_bytes - 1), Err(Error::Allocation)));
 }
 
 #[test]
@@ -813,4 +948,113 @@ fn complete_plan_census_checks_depth_16_17_even_outside_borrowed_graph() {
             Err(Error::Bounds),
         ));
     }
+}
+
+fn reverse_header() -> program::source_entry::ingress::SourceHeaderEntry {
+    let experiment = serde_json::to_vec(&serde_json::json!({
+        "schema":"pllm.experiment.v1", "name":"funded-neutral-producer-query",
+        "pipeline":{"model":{"source":"original-tiny-source"},"components":{
+            "linear":{"component":crate::replicated_decoder::sdk::PROTOCOL,"params":{
+                "weights":"public","range_policy":"checked","max_abs_activation":1,"storage":"compact"
+            }}
+        }},
+        "deployment":{"kind":"local","root":"."},
+        "budget":{"requests":1,"max_input_tokens":4,"max_new_tokens":2}
+    })).unwrap();
+    program::source_entry::ingress::SourceHeaderEntry::prepare_compact(
+        &experiment, CONFIG, 1, 2, [1;32], [2;32], [3;32],
+    ).unwrap()
+}
+
+fn reverse_original_quote(
+    header: &program::source_entry::ingress::SourceHeaderEntry,
+) -> source_norms::FundedReverseQuote {
+    let operations = &header.original().plan().prefill.operations;
+    source_norms::funded_reverse_quote(
+        operations.len(), operations.iter().map(|op| op.id.len()).max().unwrap_or(0),
+    ).unwrap()
+}
+
+// Existing original-owner debit API, not a ledger accessor or replacement meter.
+// Fresh identical fixtures isolate each destructive refusal. No scratch factory
+// occurs during this logarithmic search for the exact admitted work boundary.
+fn reverse_remaining_work() -> u64 {
+    let mut low = 0u64;
+    let mut high = u64::MAX;
+    while low < high {
+        let distance = high.checked_sub(low).unwrap();
+        let middle = low.checked_add(distance / 2).unwrap().checked_add(distance % 2).unwrap();
+        let mut header = reverse_header();
+        if header.admit_collection(0, 0, middle).is_ok() {
+            low = middle;
+        } else {
+            high = middle.checked_sub(1).unwrap();
+        }
+    }
+    low
+}
+
+#[test]
+fn funded_reverse_original_work_one_short_precedes_scratch_birth() {
+    use std::cell::Cell;
+    let remaining = reverse_remaining_work();
+    for short in [true, false] {
+        let mut header = reverse_header();
+        let quote = reverse_original_quote(&header);
+        let available = quote.work.checked_sub(u64::from(short)).unwrap();
+        header.admit_collection(0, 0, remaining.checked_sub(available).unwrap()).unwrap();
+        let entered = Cell::new(false);
+        let result = header.collect(0, quote.peak_bytes, quote.work, |original, _| {
+            entered.set(true); // callback is strictly before scratch construction
+            source_norms::requests_funded(&original.plan().prefill)
+        });
+        assert_eq!(entered.get(), !short);
+        if short { assert!(matches!(result, Err(Error::Bounds))); }
+        else { assert!(result.is_ok()); }
+    }
+}
+
+#[test]
+fn funded_reverse_original_storage_one_short_precedes_scratch_birth() {
+    use std::cell::Cell;
+    use pllm_garble::shared_allocation::OwnedBudget;
+    type Requests = BTreeMap<String, (usize, usize, usize)>;
+    type Collector = program::source_entry::ingress::SourceCollector<Requests>;
+    for short in [true, false] {
+        let header = reverse_header();
+        let quote = reverse_original_quote(&header);
+        let root: OwnedBudget = header.clone_collection_budget().unwrap();
+        let collector_slots = std::mem::size_of::<Collector>().checked_mul(3).unwrap();
+        let mut outside = root.charge_external(0).unwrap();
+        // admit_collection replaces max(old manifest, requested manifest), so
+        // request zero and retain its current header-owned manifest unchanged.
+        let need = quote.peak_bytes.checked_add(collector_slots).unwrap();
+        let exact = MAX_PROGRAM_BYTES.checked_sub(root.budget().used_bytes()).unwrap()
+            .checked_sub(need).unwrap();
+        outside.resize_payload(exact.checked_add(usize::from(short)).unwrap()).unwrap();
+        let entered = Cell::new(false);
+        let result = header.collect(0, quote.peak_bytes, quote.work, |original, _| {
+            entered.set(true);
+            source_norms::requests_funded(&original.plan().prefill)
+        });
+        assert_eq!(entered.get(), !short);
+        if short { assert!(matches!(result, Err(Error::Bounds))); }
+        else { assert!(result.is_ok()); }
+        drop(result);
+        drop(outside);
+    }
+}
+
+#[test]
+fn funded_reverse_original_collect_matches_legacy_without_plan_mutation() {
+    let header = reverse_header();
+    let quote = reverse_original_quote(&header);
+    let legacy = source_norms::requests(&header.original().plan().prefill).unwrap();
+    let digest = header.original().plan().digest();
+    let collector = header.collect(0, quote.peak_bytes, quote.work, |original, _| {
+        let requests = source_norms::requests_funded(&original.plan().prefill)?;
+        assert_eq!(original.plan().digest(), digest);
+        Ok(requests)
+    }).unwrap();
+    assert_eq!(collector.payload().unwrap(), &legacy);
 }

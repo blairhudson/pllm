@@ -393,7 +393,12 @@ struct History<'s> {
 
 /// Burning is attached to the origin, rather than to the container, so a
 /// completed history can MOVE its original guards into its final Program.
-struct HistoryOrigin(Arc<OwnedCharged<Origin>>);
+// Keep custody inside this EXISTING non-Clone transport, so downstream owning
+// adapters cannot accidentally discard a new History field via `..` patterns.
+struct HistoryOrigin(
+    Arc<OwnedCharged<Origin>>,
+    Option<original_source::AttachedRequestSource>,
+);
 impl std::ops::Deref for HistoryOrigin {
     type Target = Arc<OwnedCharged<Origin>>;
     fn deref(&self) -> &Self::Target {
@@ -633,10 +638,16 @@ pub(super) struct DeclarationReceiver {
     origin_admission: pllm_garble::shared_allocation::ResidentAdmission<Origin>,
     // A split root must remain here if admission entry refuses.
     root_charge: Option<OwnedExternalCharge>,
+    request_source: Option<original_source::AttachedRequestSource>,
     charge: Option<OwnedExternalCharge>,
 }
 
 impl DeclarationReceiver {
+    pub(super) fn for_source(source: original_source::AttachedRequestSource) -> Self {
+        let mut receiver = Self::empty();
+        receiver.request_source = Some(source);
+        receiver
+    }
     pub(super) fn refuse_drain(&mut self) {
         if self.state.get() != DeclarationState::Drained {
             self.state.set(DeclarationState::CleanupOnly);
@@ -717,6 +728,7 @@ impl DeclarationReceiver {
         drop(self.pending_origin.take());
         drop(self.sealed_origin.take());
         drop(self.origin.take());
+        drop(self.request_source.take());
         #[cfg(test)]
         DECLARATION_DROP.with(|record| {
             // InputReceiver retires explicitly, then field Drop retires again.
@@ -801,6 +813,7 @@ impl DeclarationReceiver {
             state: std::cell::Cell::new(DeclarationState::Empty),
             origin_admission: pllm_garble::shared_allocation::ResidentAdmission::empty(),
             root_charge: None,
+            request_source: None,
             charge: None,
         }
     }
@@ -838,7 +851,8 @@ impl<'s> CheckedDeclarationDrain<'_, 's> {
                 fragments: std::mem::take(&mut dst.fragments),
                 projections: std::mem::take(&mut dst.projections),
                 scratch: std::mem::take(&mut dst.scratch),
-                origin, sources, resources, sticky: dst.sticky.take(), charge,
+                origin, sources, resources, sticky: dst.sticky.take(),
+                charge,
             },
         };
         dst.state.set(DeclarationState::Drained);
@@ -958,7 +972,10 @@ pub(super) fn declare_into(
     // the returned-error/unwind contract; no user callback occurs here.
     dst.origin = Some(HistoryOrigin(Arc::new(
         dst.sealed_origin.take().expect("sealed origin"),
-    )));
+    ), dst.request_source.take()));
+    if let Some(attachment) = dst.origin.as_mut().and_then(|origin| origin.1.as_mut()) {
+        attachment.install_origin(source).map_err(|_| Error::Binding)?;
+    }
     #[cfg(test)]
     MINTS.with(|v| v.set(v.get() + 1));
     let owner = dst.origin.as_ref().ok_or(Error::Binding)?.payload().input.owner();
@@ -1032,7 +1049,8 @@ pub(super) fn declare<'s>(
     let projections = reserve(resources.projection_slots)?;
     let mut words = Words::try_with_spans(add(resources.outputs, 1)?)?;
     let scratch = Words::try_with_spans(add(resources.outputs, 1)?)?;
-    let source = Arc::new(source);
+    let mut request_source = source.attach_request();
+    let source = Arc::clone(request_source.plan());
     let mut failure = None;
     // try_build admits its inline/padding before the genuine Input factory too.
     let origin = root_charge
@@ -1060,6 +1078,7 @@ pub(super) fn declare<'s>(
         })
         .map_err(|_| failure.unwrap_or(Error::Bounds))?;
     let origin = Arc::new(origin);
+    request_source.install_origin(&origin.payload().source).map_err(|_| Error::Binding)?;
     #[cfg(test)]
     MINTS.with(|v| v.set(v.get() + 1));
     Ok(RequestInputPermit {
@@ -1072,7 +1091,7 @@ pub(super) fn declare<'s>(
             fragments,
             projections,
             scratch,
-            origin: HistoryOrigin(origin),
+            origin: HistoryOrigin(origin, Some(request_source)),
             sources,
             resources,
             sticky: builder.validity,

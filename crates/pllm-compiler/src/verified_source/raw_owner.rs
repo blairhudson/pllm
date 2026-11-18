@@ -16,6 +16,30 @@ use pllm_core::public_file::{self, PublicFile, PublicFileWriter, SnapshotDirecto
 use pllm_models::bounded_canonical as canonical;
 use pllm_types::bounded_canonical::{StreamFrame, StreamLimits};
 use sha2::{Digest as _, Sha256};
+use crate::original_import::{ExpectedFile, ExpectedTensor, RawBacking, CheckedInventory};
+#[cfg(test)]
+use crate::original_import::test_support::{
+    BACKING_DROP, READER_PROBES, READER_ALLOC_FAULT, READER_IO_FAULT, reader_probe,
+};
+
+#[cfg(test)]
+thread_local! {
+    // Fail only the weight quotation, after its genuine bootstrap payment and
+    // operation latch. Never alter inventory, custody, or the sticky failure.
+    static WEIGHT_QUOTE_FAULT:std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl From<crate::original_import::ImportError> for Error {
+    fn from(error: crate::original_import::ImportError) -> Self {
+        match error {
+            crate::original_import::ImportError::Bounds => Self::Bounds,
+            crate::original_import::ImportError::Binding => Self::Binding,
+            crate::original_import::ImportError::Allocation => Self::Allocation,
+            crate::original_import::ImportError::Retired => Self::Retired,
+            crate::original_import::ImportError::Busy => Self::Binding,
+        }
+    }
+}
 
 #[cfg(any(test, feature = "lifecycle-test-support"))]
 #[path = "raw_fixture.rs"]
@@ -29,77 +53,250 @@ pub(in crate::replicated_decoder) use raw_clear_producer::{
     AdmittedRawInput, PrivateSourceInstance, RawLookupActivation,
 };
 
+// Sole canonical future energy output. Representation only: no issuer or
+// numeric constructor exists in this preparation-only cut.
+struct EnergyFirstNorm {
+    q8_row_energy: u128,
+    activation: raw_clear_producer::RawFirstNormActivation,
+}
+pub(super) const ENERGY_FIRST_NORM_RESULT_BYTES: usize =
+    size_of::<Result<EnergyFirstNorm, Error>>();
+
 const NAME: usize = 1024;
 const JSON_BYTES: usize = 1 << 20; // existing source-entry JSON cap, not a cap raise
 const FRAME: usize = 4096;
 const CANONICAL_WORK: usize = 1 << 28;
+
+const fn aligned_size(bytes:usize,alignment:usize)->usize {
+    let adjustment=match alignment.checked_sub(1) {Some(value)=>value,None=>panic!("zero import alignment")};
+    let end=layout_sum([bytes,adjustment]);layout_mul(end/alignment,alignment)
+}
+const fn arc_allocation<T>()->usize {
+    let header=size_of::<[std::sync::atomic::AtomicUsize;2]>();
+    let data_alignment=std::mem::align_of::<T>();
+    let header_alignment=std::mem::align_of::<[std::sync::atomic::AtomicUsize;2]>();
+    let alignment=if data_alignment>header_alignment {data_alignment} else {header_alignment};
+    aligned_size(layout_sum([aligned_size(header,data_alignment),size_of::<T>()]),alignment)
+}
+// Fixed RAW consumer inventory. These are the actual Legacy monomorphizations,
+// not an SDK-selected bound or a guessed uniform C. No runtime quote object is
+// constructed before geometry's genuine issuer/Original debit boundary.
+pub(super) const RAW_ENTRY_BYTES:usize=layout_sum([
+    // EntryArguments/PurposeDispatch: prepare -> seven-argument raw ingress ->
+    // four-argument geometry; constant raw purpose has no runtime role owner.
+    layout_mul(4,size_of::<&[u8]>()),layout_mul(4,size_of::<usize>()),
+    layout_mul(3,size_of::<[u8;32]>()),size_of::<Option<HostRawExpectations<'static>>>(),
+    size_of::<Result<Option<HostRawExpectations<'static>>,Error>>(),
+    // GeometryHeaderReturnOverlap and split: existing geometry storage is
+    // additive, not refunded. Each listed move/result is a distinct new slot.
+    size_of::<source_geometry::GeometryOwner>(),size_of::<Result<source_geometry::GeometryOwner,Error>>(),
+    size_of::<SourceHeaderEntry>(),size_of::<Result<SourceHeaderEntry,Error>>(),
+    size_of::<LegacyPreparation>(),size_of::<Result<LegacyPreparation,Error>>(),
+    size_of::<crate::original_import::RootFinalCustody>(),size_of::<LegacyCompanion>(),
+    size_of::<CheckedInventory>(),size_of::<RawPending>(),size_of::<Result<RawPending,Error>>(),
+    size_of::<LegacyPayload>(),size_of::<Result<LegacyPayload,Error>>(),
+    // RootArcMutexFlags+self-retention: actual Arc header/alignment and actual
+    // Mutex<OwnerState<LegacyCompanion>>, not merely sizeof Arc or a C surrogate.
+    arc_allocation::<LegacyRoot>(),size_of::<Arc<LegacyRoot>>(),size_of::<Option<Arc<LegacyRoot>>>(),
+    crate::original_import::owner_guard_bytes::<LegacyCompanion>(),
+    crate::original_import::owner_lock_result_bytes::<LegacyCompanion>(),
+    size_of::<crate::original_import::StartInspection<'static,LegacyCompanion>>(),
+    size_of::<Result<crate::original_import::StartInspection<'static,LegacyCompanion>,crate::original_import::ImportError>>(),
+    size_of::<LegacyFinishAttempt<'static>>(),
+    size_of::<Result<crate::original_import::PhysicalInspection<'static,LegacyCompanion>,crate::original_import::ImportError>>(),
+    // QuoteArithmeticResults: provision's eight-term source array and actual
+    // IntoIter, checked arithmetic and conversion/map result representations.
+    size_of::<[usize;8]>(),size_of::<std::array::IntoIter<usize,8>>(),
+    layout_mul(8,size_of::<usize>()),layout_mul(8,size_of::<Option<usize>>()),
+    layout_mul(8,size_of::<Result<usize,Error>>()),
+    size_of::<Result<u64,std::num::TryFromIntError>>(),size_of::<Result<u64,Error>>(),
+    size_of::<pllm_models::source_work::SourceControlQuote>(),
+    // ErrorFailureRetireSlots, including writer take, files clear and later
+    // concrete directory retirement. Outer controller owns the final None path.
+    size_of::<Option<PublicFileWriter>>(),size_of::<Vec<RawBacking>>(),
+    size_of::<Option<Arc<snapshot_directory::RawSnapshotDirectory>>>(),
+    size_of::<Result<(),crate::original_import::ImportError>>(),size_of::<Result<(),Error>>(),
+    size_of::<Result<(),original_source::Error>>(),
+    size_of::<Result<RetirementReadiness,Error>>(),size_of::<Result<RawHost,Error>>(),
+    size_of::<Option<LegacyPayload>>(),size_of::<RawHost>(),
+    size_of::<crate::original_import::PhysicalJsonBounds>(),
+    size_of::<Result<Arc<snapshot_directory::RawSnapshotDirectory>,Error>>(),
+]);
+const RAW_ENTRY_EVENTS:[&str;31]=["raw entry argument moves","constant role selection","controller bytes add",
+    "controller result map","genuine Original entry debit","debit result map","geometry result",
+    "header return","raw provision dispatch","initial array assembly","initial array iteration",
+    "initial fold results","checked selection ownership","ordered split","header probe retirement",
+    "final custody construction","companion construction","inventory move","directory preparation",
+    "directory installation","late admission results","same Arc clone","Arc trait coercion",
+    "physical assembly","payload assembly","root mutex assembly","root Arc publication",
+    "same root retention","start failure latch","retirement dispatch","outer final None return"];
+const RAW_ENTRY_OPAQUE_HELPERS:[&str;6]=["compiler entry debit","directory prepare","Arc clone",
+    "Arc downgrade","root Arc allocation","Mutex construction"];
+pub(super) const RAW_ENTRY_WORK:u64=layout_work(layout_sum([
+    RAW_ENTRY_EVENTS.len(),layout_mul(2,RAW_ENTRY_BYTES),RAW_ENTRY_OPAQUE_HELPERS.len(),
+]));
 
 /// Borrowed immutable independently provisioned HOST configuration only. No
 /// Deserialize, Clone, payload setter, self-attestation or expected-pin issuer.
 /// File order is config, index, shards. Tensor tuple = name, file ordinal, dtype
 /// (F32/BF16/F8_E4M3), row-major shape, relative data begin/end, optional BF16
 /// block-scale name. Safetensors supplies LE contiguous row-major layout only.
-pub(in crate::replicated_decoder) struct HostRawExpectations<'a> {
-    files: &'a [(&'a str, u64, [u8; 32])],
-    tensors: &'a [(&'a str, usize, &'a str, &'a [usize], u64, u64, Option<&'a str>)],
-    config: [u8; 32],
-    semantic: [u8; 32],
-    recipe: &'a str,
-}
+pub(in crate::replicated_decoder) type HostRawExpectations<'a> = crate::original_import::ApprovedSource<'a>;
 impl<'a> HostRawExpectations<'a> {
-    /// Provisioning is a host trust premise; this constructor authenticates no
-    /// issuer. It traverses nothing. The admitted header validates/copies later.
-    pub(in crate::replicated_decoder) fn provision(
-        files: &'a [(&'a str, u64, [u8; 32])],
-        tensors: &'a [(&'a str, usize, &'a str, &'a [usize], u64, u64, Option<&'a str>)],
-        config: [u8; 32],
-        semantic: [u8; 32],
-        recipe: &'a str,
-    ) -> Self {
-        Self { files, tensors, config, semantic, recipe }
-    }
-
     // Fixed bounded FILE census only, before any original JSON/factory/directory.
     fn preflight(&self) -> Result<(), Error> {
-        if !(3..=source_policy::DESCRIPTORS).contains(&self.files.len())
-            || self.tensors.is_empty()
-            || self.tensors.len() > source_policy::DESCRIPTORS
+        if !(3..=source_policy::DESCRIPTORS).contains(&self.files().len())
+            || self.tensors().is_empty()
+            || self.tensors().len() > source_policy::DESCRIPTORS
         { return Err(Error::Bounds); }
-        for (_, size, _) in self.files {
+        for (_, size, _) in self.files() {
             if *size == 0 || *size > public_file::MAX_BYTES { return Err(Error::Bounds); }
         }
         Ok(())
     }
 }
 
-struct ExpectedFile { name: String, size: u64, digest: [u8; 32] }
-struct ExpectedTensor {
-    name: String,
-    file: usize,
-    dtype: raw::RawScalarType,
-    shape: [usize; 2],
-    rank: usize,
-    begin: u64,
-    end: u64,
-    scale: Option<String>,
-    scale_index: Option<usize>,
-}
-impl ExpectedTensor {
-    fn elements(&self) -> Result<usize, Error> {
-        self.shape[..self.rank].iter().try_fold(1usize, |n, d| n.checked_mul(*d).ok_or(Error::Bounds))
-    }
-    fn width(&self) -> u64 { match self.dtype { raw::RawScalarType::F32Le => 4, raw::RawScalarType::Bf16Le => 2, raw::RawScalarType::E4m3Fn => 1 } }
-}
-
 /// Only this CHILD can construct. Actual retained directory Arc identity plus
 /// its original budget are custody, not equal labels, digests or fstat tuples.
 /// Directory was privately created with this header's immutable original plan.
 pub(super) struct TrustedRawPremise {
-    files: Vec<ExpectedFile>,
-    tensors: Vec<ExpectedTensor>,
+    inventory: CheckedInventory,
     identity: OwnedBudget,
     work: u64,
     phase_bytes: usize,
+}
+
+/// Decoder interpretation only. This data never supplies a physical-source
+/// policy callback. Owned consumer witnesses all retire before manifest_charge.
+struct LegacyCompanion {
+    #[cfg(any(test,feature="lifecycle-test-support"))]
+    fixture:Option<raw_fixture::Fixture>,
+    manifest:Manifest,
+    experiment:OwnedCharged<json::ImportedValue>,
+    limits:original_source::Limits,
+    json_bounds:crate::original_import::PhysicalJsonBounds,
+    concrete_directory:Option<Arc<snapshot_directory::RawSnapshotDirectory>>,
+    directory_identity:std::sync::Weak<snapshot_directory::RawSnapshotDirectory>,
+    identity:OwnedBudget,
+    work:u64,
+    phase_bytes:usize,
+    reader_charge:Option<OwnedExternalCharge>,
+    sealed:Option<LegacySealed>,
+    manifest_charge:OwnedExternalCharge,
+    #[cfg(test)]
+    _fields_dropped:CompanionFieldsDropped,
+}
+#[cfg(test)]
+struct CompanionFieldsDropped;
+#[cfg(test)]
+impl Drop for CompanionFieldsDropped {
+    fn drop(&mut self) {crate::original_import::test_support::companion_fields_dropped();}
+}
+struct LegacySealed;
+type LegacyPreparation=crate::original_import::ImportPreparation<LegacyCompanion>;
+type LegacyPayload=crate::original_import::ImportPayload<LegacyCompanion>;
+type LegacyRoot=crate::original_import::ImportRoot<LegacyCompanion>;
+
+fn check_legacy_parts(physical:&crate::original_import::ImportPhysical,companion:&LegacyCompanion,
+    final_custody:&crate::original_import::RootFinalCustody) -> Result<(),Error> {
+    #[cfg(test)] reader_probe(6);
+    let budget=final_custody.original.budget();
+    if !std::ptr::eq(companion.identity.budget(),budget)
+        || !std::ptr::eq(final_custody.root.budget(),budget)
+        || !final_custody.controller.is_for(budget) || !final_custody.collection_charge.is_for(budget)
+    {return Err(Error::Binding);}
+    let directory=companion.concrete_directory.as_ref().ok_or(Error::Binding)?;
+    let original=companion.directory_identity.upgrade().ok_or(Error::Binding)?;
+    if !Arc::ptr_eq(&original,directory)
+        || Arc::as_ptr(&physical.location).cast::<()>()!=Arc::as_ptr(directory).cast::<()>()
+    {return Err(Error::Binding);}
+    directory.check_budget(budget)
+}
+
+// No inspection, generic commit, or detachable proof leaves this wrapper. A
+// physical-only commit cannot construct the private Legacy seal in companion.
+struct LegacyFinishAttempt<'a> {
+    inspection:crate::original_import::PhysicalInspection<'a,LegacyCompanion>,
+}
+impl LegacyFinishAttempt<'_> {
+    fn complete(mut self)->Result<(),Error> {
+        {
+            let (physical,companion,final_custody)=self.inspection.parts();
+            check_legacy_parts(physical,companion,final_custody)?;
+            validate_numeric_inventory(&final_custody.original,&physical.inventory,&physical.files)?;
+            companion.sealed=Some(LegacySealed);
+        }
+        // Consuming and infallible: nothing can fail/call back after Legacy
+        // publication and before the physical gate is committed under this lock.
+        self.inspection.commit_physical();Ok(())
+    }
+}
+
+impl SourceHeaderEntry {
+    fn check_original_preparation(&mut self) -> Result<(),Error> {
+        self.raw_premise.as_ref().ok_or(Error::Binding)?.check(&self)?;
+        // OwnedSnapshotDirectory is NOT RawSnapshotDirectory. Never throw away
+        // an ordinary/candidate directory to reinterpret it as raw authority.
+        if self.directory.is_some() {return Err(Error::Binding);}
+        Ok(())
+    }
+    // Private consuming tail. Sole callers check while their WHOLE initial
+    // owner (including any generated fixture) remains intact, immediately above.
+    fn split_original_preparation_checked(mut self) -> LegacyPreparation {
+        #[cfg(test)]
+        super::append_retirement_support::consuming_transition(&self);
+        let bounds=physical_json_bounds();
+        // This consuming split, not C's later destructor, ends intact Header
+        // custody. All actual covering fields are still here during observation.
+        #[cfg(test)] drop(self.header_drop_probe.take());
+        let premise=self.raw_premise.take().expect("checked private raw premise");
+        let SourceHeaderEntry {
+            #[cfg(test)] retirement_manifest_before:_,
+            #[cfg(test)] retirement_manifest_after:_,
+            #[cfg(test)] retirement_collection_before:_,
+            #[cfg(test)] retirement_collection_after:_,
+            #[cfg(test)] header_drop_probe:_,raw_premise:_,manifest,directory:_,original,experiment,limits,
+            manifest_charge,#[cfg(test)] collection_drop_probe,collection_charge,
+            #[cfg(test)] collection_after_drop_probe,controller,root,failed:_,candidate_directory:_,
+        }=self;
+        let TrustedRawPremise {inventory,identity,work,phase_bytes}=premise;
+        // No fallible operation, callback, allocation or arithmetic occurs
+        // between these moves. Reverse local unwind order is intentional.
+        let final_custody=crate::original_import::RootFinalCustody {original,
+            #[cfg(test)] collection_drop_probe,collection_charge,
+            #[cfg(test)] collection_after_drop_probe,controller,root};
+        let companion=LegacyCompanion {#[cfg(any(test,feature="lifecycle-test-support"))] fixture:None,
+            manifest,experiment,limits,json_bounds:bounds,concrete_directory:None,
+            directory_identity:std::sync::Weak::new(),identity,work,phase_bytes,reader_charge:None,sealed:None,
+            manifest_charge,#[cfg(test)] _fields_dropped:CompanionFieldsDropped};
+        let inventory=inventory;
+        crate::original_import::ImportPreparation {inventory,companion,final_custody}
+    }
+}
+
+fn assemble_original_payload(mut preparation:LegacyPreparation) -> Result<LegacyPayload,Error> {
+    let directory=snapshot_directory::RawSnapshotDirectory::prepare(&preparation.final_custody.original,
+        &preparation.final_custody.controller,&preparation.final_custody.root)?;
+    // Install the actual UNSTARTED directory immediately. prepare has acquired
+    // no filesystem object; whole preparation owns its own charge on error.
+    preparation.companion.directory_identity=Arc::downgrade(&directory);
+    preparation.companion.concrete_directory=Some(directory);
+    if preparation.final_custody.collection_charge.payload_bytes()<preparation.companion.phase_bytes {return Err(Error::Bounds);}
+    preparation.final_custody.original.prepay_compiler_metadata(&preparation.final_custody.controller,
+        preparation.companion.work).map_err(|_|Error::Bounds)?;
+    let files=crate::original_import::reserve_files(&preparation.inventory)?;
+    let bounds=preparation.companion.json_bounds;
+    let location=Arc::clone(preparation.companion.concrete_directory.as_ref().expect("installed private raw directory"))
+        as Arc<dyn SnapshotDirectory>;
+    // All fallible admission is over. No new arithmetic, callback or allocation
+    // between the partial moves and the complete ordered payload.
+    let crate::original_import::ImportPreparation {inventory,companion,final_custody}=preparation;
+    let physical=crate::original_import::ImportPhysical::assemble(inventory,files,location,bounds);
+    Ok(crate::original_import::ImportPayload {physical,companion,final_custody})
+}
+impl std::ops::Deref for TrustedRawPremise {
+    type Target=CheckedInventory;
+    fn deref(&self) -> &CheckedInventory {&self.inventory}
 }
 impl TrustedRawPremise {
     fn check(&self, header: &SourceHeaderEntry) -> Result<(), Error> {
@@ -112,8 +309,8 @@ impl TrustedRawPremise {
         Ok(())
     }
     fn provision(header: &mut SourceHeaderEntry, expected: HostRawExpectations<'_>) -> Result<Self, Error> {
-        let f = expected.files.len();
-        let t = expected.tensors.len();
+        let f = expected.files().len();
+        let t = expected.tensors().len();
         let ops = header.original.plan().prefill.operations.len();
         // Bounds depend only on scalar counts and existing caps: no string or
         // inventory traversal before visitor/copy/validation/retirement prepay.
@@ -128,8 +325,11 @@ impl TrustedRawPremise {
         let controls = plus(mul(3, size_of::<TrustedRawPremise>())?, plus(size_of::<OwnedBudget>(), mul(3, size_of::<HostRawExpectations<'_>>())?)?)?;
         // Synthetic preparation can already own funded payload on this SAME
         // header. Retain that whole debit while provisioning/runtime overlap.
-        let initial = plus(plus(header.collection_charge.payload_bytes(), REGISTRATION_READER_IO_BOOTSTRAP_BYTES)?, plus(mul(2, source_policy::CONFIG_BYTES)?, plus(mul(2, metadata)?, plus(mul(2, shapes)?, plus(controls,
-            canonical::resources::<std::io::Sink>(16).map_err(|_| Error::Bounds)?.hash_workspace_bytes)?)?)?)?)?;
+        let selection_storage=CheckedInventory::selection_storage_bytes();
+        let initial=[header.collection_charge.payload_bytes(),REGISTRATION_READER_IO_BOOTSTRAP_BYTES,
+            selection_storage,mul(2,source_policy::CONFIG_BYTES)?,mul(2,metadata)?,mul(2,shapes)?,controls,
+            canonical::resources::<std::io::Sink>(16).map_err(|_|Error::Bounds)?.hash_workspace_bytes]
+            .into_iter().try_fold(0,plus)?;
         let comparisons = mul(mul(plus(plus(f, t)?, ops)?, plus(plus(f, t)?, ops)?)?, NAME)?;
         let visits = plus(mul(2, CANONICAL_WORK)?, plus(comparisons, plus(initial, mul(4, source_policy::CONFIG_BYTES)?)?)?)?;
         // The existing square covers deduplication and the other preparation
@@ -145,42 +345,14 @@ impl TrustedRawPremise {
             scale_relationship_comparisons, scale_index_comparisons,
         )?).map_err(|_| Error::Bounds)?)?;
         header.admit_collection(0, initial, u64::try_from(visits).map_err(|_| Error::Bounds)?)?;
-        if header.raw_premise.is_some() || expected.config == [0;32] || expected.semantic == [0;32]
-            || !matches!(expected.recipe, "D31" | "D32") { return Err(Error::Binding); }
-        if <[u8;32]>::from(Sha256::digest(header.original.raw_configuration())) != expected.config
-            || expected.files[0].2 != expected.config
-            || expected.files[0].1 != header.original.raw_configuration().len() as u64
-            || semantic_identity(header.original.plan())? != expected.semantic
-        { return Err(Error::Binding); }
-        let mut files = exact_vec(f)?;
-        let mut total = 0usize;
-        for (i, (name, size, digest)) in expected.files.iter().enumerate() {
-            if !valid_name(name) || *digest == [0;32] || expected.files[..i].iter().any(|(n,_,_)| n == name)
-                || (i == 0 && *name != "config.json")
-                || (i == 1 && !name.ends_with(".safetensors.index.json"))
-                || (i >= 2 && !name.ends_with(".safetensors")) { return Err(Error::Binding); }
-            if i < 2 && *size > JSON_BYTES as u64 { return Err(Error::Bounds); }
-            total = plus(total, usize::try_from(*size).map_err(|_| Error::Bounds)?)?;
-            files.push(ExpectedFile { name: copy_text(name)?, size: *size, digest: *digest });
-        }
-        let mut tensors: Vec<ExpectedTensor> = exact_vec(t)?;
-        for (i, (name, file, dtype, shape, begin, end, scale)) in expected.tensors.iter().enumerate() {
-            if !valid_name(name) || *file < 2 || *file >= f || !(1..=2).contains(&shape.len())
-                || shape.contains(&0) || expected.tensors[..i].iter().any(|x| x.0 == *name)
-                || scale.is_some_and(|s| !valid_name(s)) { return Err(Error::Binding); }
-            let dtype = match *dtype { "F32" => raw::RawScalarType::F32Le, "BF16" => raw::RawScalarType::Bf16Le,
-                "F8_E4M3" if expected.recipe == "D32" => raw::RawScalarType::E4m3Fn, _ => return Err(Error::Binding) };
-            let mut dimensions = [1;2]; dimensions[..shape.len()].copy_from_slice(shape);
-            let tensor = ExpectedTensor { name: copy_text(name)?, file: *file, dtype, shape: dimensions, rank: shape.len(), begin: *begin, end: *end, scale: scale.map(copy_text).transpose()?, scale_index: None };
-            let quote = raw::quote(dtype, tensor.elements()?, usize::MAX, usize::MAX).map_err(|_| Error::Bounds)?;
-            if begin.checked_add(quote.source_bytes as u64) != Some(*end) || *end > files[*file].size || *begin % tensor.width() != 0
-                || (i > 0 && (tensors[i-1].file > *file || (tensors[i-1].file == *file && tensors[i-1].end != *begin)))
-                || ((i == 0 || tensors[i-1].file != *file) && *begin != 0)
-            { return Err(Error::Binding); }
-            tensors.push(tensor);
-        }
+        if header.raw_premise.is_some() || expected.configuration() == [0;32] || expected.semantic() == [0;32]
+            || !matches!(expected.recipe(), "D31" | "D32") { return Err(Error::Binding); }
+        let inventory=CheckedInventory::from_approved(&expected,&header.original,
+            &header.controller,&header.collection_charge,&header.root,JSON_BYTES)?;
+        let files=&inventory.files;
+        let tensors=&inventory.tensors;
         for file in 2..f { if !tensors.iter().any(|x| x.file == file) { return Err(Error::Binding); } }
-        for tensor in &tensors {
+        for tensor in tensors {
             match (tensor.dtype, tensor.scale.as_deref()) {
                 (raw::RawScalarType::E4m3Fn, Some(name)) if tensor.rank == 2 => {
                     let scale = tensors.iter().find(|x| x.name == name).ok_or(Error::Binding)?;
@@ -193,10 +365,6 @@ impl TrustedRawPremise {
                 _ => return Err(Error::Binding),
             }
         }
-        for i in 0..tensors.len() {
-            let index = tensors[i].scale.as_ref().map(|name| tensors.iter().position(|s| &s.name==name).ok_or(Error::Binding)).transpose()?;
-            tensors[i].scale_index=index;
-        }
         // Existing model-neutral semantic shape owner, not projection custody.
         let (required, _) = crate::replicated_decoder::program::source_shapes_from_plan(header.original.plan(), WeightMode::Public).map_err(|_| Error::Binding)?;
         for (name, shape) in &required {
@@ -204,7 +372,7 @@ impl TrustedRawPremise {
             if found.shape[..found.rank] != shape[..] { return Err(Error::Shape); }
         }
         let config = parse_borrowed_configuration(header)?;
-        if expected.recipe == "D32" {
+        if expected.recipe() == "D32" {
             let q = &config.payload().value()["quantization_config"];
             if q["quant_method"].as_str() != Some("fp8") || q["fmt"].as_str() != Some("e4m3")
                 || q["weight_block_size"].as_array().is_none_or(|a| a.len()!=2 || a[0].as_u64()!=Some(128) || a[1].as_u64()!=Some(128))
@@ -245,7 +413,8 @@ impl TrustedRawPremise {
         // Grow the ORIGINAL live charge, not merely its claimed future size.
         // This must precede the header Arc/Weak freeze and every host allocation.
         header.admit_collection(0, phase_bytes, 0)?;
-        Ok(Self { files, tensors, identity, work: u64::try_from(work).map_err(|_| Error::Bounds)?, phase_bytes })
+        Ok(Self { inventory, identity,
+            work: u64::try_from(work).map_err(|_| Error::Bounds)?, phase_bytes })
     }
 }
 
@@ -259,48 +428,42 @@ impl SourceHeaderEntry {
     ) -> Result<RawPending, Error> {
         let expected = expected.ok_or(Error::Binding)?;
         expected.preflight()?;
-        Self::begin_mode(experiment, config, rows, outputs, session, source, composition, true)?.into_raw_host(expected)
+        Self::begin_raw_entry(experiment,config,rows,outputs,session,source,composition)?.into_raw_host(expected)
     }
     // Private consuming tail: never constructs another original/root/ledger.
     fn into_raw_host(mut self, expected:HostRawExpectations<'_>) -> Result<RawPending,Error> {
-        let directory=self.prepare_raw_host(expected)?;
-        let header=Arc::new(self); let identity=Arc::downgrade(&header);
-        Ok(RawPending {
-            #[cfg(any(test,feature="lifecycle-test-support"))] fixture:None,
-            header,identity,directory,
-        })
+        self.prepare_raw_host(expected)?;
+        self.check_original_preparation()?;
+        Ok(RawPending {preparation:self.split_original_preparation_checked()})
     }
-    fn prepare_raw_host(&mut self, expected:HostRawExpectations<'_>) -> Result<Arc<snapshot_directory::RawSnapshotDirectory>,Error> {
+    fn prepare_raw_host(&mut self, expected:HostRawExpectations<'_>) -> Result<(),Error> {
         expected.preflight()?;
         let premise=TrustedRawPremise::provision(self,expected)?;
         self.raw_premise=Some(premise);
-        // Filesystem-free, separately charged location owner, prepared before
-        // freezing the whole header. No parent metadata, mkdir or tempfile here.
-        snapshot_directory::RawSnapshotDirectory::prepare(&self.original,&self.controller,&self.root)
+        Ok(())
     }
 }
 
 /// Custody of all manifest/session/config/execution/plan/limits and original
 /// charges, including experiment and prepaid work. Not a digest permission.
 pub(in crate::replicated_decoder) struct RawPending {
-    // Generated files/descriptors first, covering original header LAST.
-    #[cfg(any(test,feature="lifecycle-test-support"))]
-    fixture:Option<raw_fixture::Fixture>,
-    header: Arc<SourceHeaderEntry>,
-    identity: std::sync::Weak<SourceHeaderEntry>,
-    directory: Arc<snapshot_directory::RawSnapshotDirectory>,
+    preparation:LegacyPreparation,
 }
 impl std::ops::Deref for RawPending {
-    type Target = SourceHeaderEntry;
-    fn deref(&self) -> &SourceHeaderEntry { &self.header }
+    type Target = crate::original_import::RootFinalCustody;
+    fn deref(&self) -> &Self::Target { &self.preparation.final_custody }
 }
 impl RawPending {
     fn check(&self) -> Result<(), Error> {
-        let original = self.identity.upgrade().ok_or(Error::Binding)?;
-        if !Arc::ptr_eq(&original, &self.header) { return Err(Error::Binding); }
-        self.directory.check_budget(self.header.original.budget())?;
-        self.raw_premise.as_ref().ok_or(Error::Binding)?.check(&self.header)
+        let final_custody=&self.preparation.final_custody;
+        if !std::ptr::eq(self.preparation.companion.identity.budget(),final_custody.original.budget())
+            || !std::ptr::eq(final_custody.root.budget(),final_custody.original.budget())
+            || !final_custody.controller.is_for(final_custody.original.budget())
+            || !final_custody.collection_charge.is_for(final_custody.original.budget())
+            || self.preparation.companion.concrete_directory.is_some() {return Err(Error::Binding);}
+        Ok(())
     }
+    fn manifest(&self)->&Manifest {&self.preparation.companion.manifest}
 }
 
 /// Checked logical API/pass counts, NOT CPU fuel, RSS, native syscall retries,
@@ -353,39 +516,20 @@ impl PassLedger {
     }
 }
 
-/// Private payload. Only the in-place rooted host may drive it. A failing core
-/// writer can burn its incomplete backing/hash, but never these surviving owners.
-struct RawRegistration {
-    files: Vec<RawBacking>,
-    writer: Option<PublicFileWriter>,
-    cursor: usize,
-    offset: u64,
-    identity: std::sync::Weak<snapshot_directory::RawSnapshotDirectory>,
-    directory: Arc<snapshot_directory::RawSnapshotDirectory>,
-    header: RawPending,
-    // Reader controls remain covered through directory retirement and genuine
-    // outer lease exit. Reader Drop must not refund the host's final charge.
-    reader_charge: Option<OwnedExternalCharge>,
+type RootedRawHost=LegacyRoot;
+type RawRegistration<'a>=crate::original_import::ReaderParts<'a,LegacyCompanion>;
+type LegacyReaderInspection<'a>=crate::original_import::ReaderInspection<'a,LegacyCompanion>;
+struct LegacyReaderOperation<'a> {inner:crate::original_import::ReaderOperation<'a,LegacyCompanion>}
+impl LegacyReaderOperation<'_> {
+    fn inspect(&self)->Result<LegacyReaderInspection<'_>,Error> {
+        let inspection=self.inner.inspect()?;
+        check_legacy_reader(&inspection.parts())?;Ok(inspection)
+    }
+    fn commit(self)->Result<(),Error> {self.inner.commit().map_err(Error::from)}
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HostStage { Pending, Collecting, Sealed, Failed, DirectoryRetired, Released }
-struct RawHostState {
-    #[cfg(feature = "lifecycle-test-support")]
-    observations_left: usize,
-    #[cfg(feature = "lifecycle-test-support")]
-    fixture_chunks_left: usize,
-    payload: Option<RawRegistration>,
-    retained: Option<Arc<RootedRawHost>>,
-    stage: HostStage,
-    retire_attempted: bool,
-    retire_reserved: bool,
-    reader_claimed: bool,
-    reader_live: bool,
-    reader_failed: bool,
-}
-struct RootedRawHost {
-    state: std::sync::Mutex<RawHostState>,
+fn check_legacy_reader(parts:&RawRegistration<'_>)->Result<(),Error> {
+    if parts.companion.sealed.is_none() {return Err(Error::Retired);}
+    Ok(())
 }
 
 /// Readiness is a typed lifecycle result, not disk/lease authority. Ready means
@@ -429,7 +573,7 @@ pub(in crate::replicated_decoder) enum RawGraph { Prefill, Decode }
 /// therefore its last descendant dies before reader_live can be cleared.
 /// No constructor accepts a file, label, digest, declaration or caller buffer.
 pub(in crate::replicated_decoder) struct RawReader {
-    root: Arc<RootedRawHost>,
+    inner:crate::original_import::OpaqueImportReader<LegacyCompanion>,
 }
 
 /// Original semantic operation and ExpectedTensor index, never a detached file.
@@ -474,14 +618,14 @@ const fn layout_work(n: usize) -> u64 {
 const READER_CONTROL_BYTES: usize = layout_sum([
     layout_mul(3,size_of::<RawReader>()),
     layout_mul(2,size_of::<Result<RawReader,Error>>()),
-    layout_mul(2,size_of::<std::sync::MutexGuard<'static,RawHostState>>()),
+    layout_mul(2,crate::original_import::owner_guard_bytes::<LegacyCompanion>()),
     size_of::<OwnedExternalCharge>(),
 ]);
 const TENSOR_CONTROL_BYTES: usize = layout_add(
     layout_mul(3,size_of::<RawTensor<'static>>()),
     layout_mul(2,size_of::<Result<RawTensor<'static>,Error>>()));
 const PRIMITIVE_CONTROL_BYTES: usize = layout_sum([
-    layout_mul(2,size_of::<std::sync::MutexGuard<'static,RawHostState>>()),
+    layout_mul(2,crate::original_import::owner_guard_bytes::<LegacyCompanion>()),
     layout_mul(2,size_of::<OriginalOperationKey>()),layout_mul(3,size_of::<PrimitiveQuote>()),
     layout_mul(2,size_of::<OwnedExternalCharge>()),layout_mul(4,size_of::<Arc<PublicFile>>()),
     layout_mul(2,size_of::<Arc<RootedRawHost>>()),layout_mul(16,size_of::<u64>()),
@@ -517,13 +661,14 @@ const RAW_SHARED_IO_CONTROL_BYTES: usize = layout_sum([
 // Mutually exclusive entry paths share this fixed inventory under the host mutex;
 // array and its owning IntoIter are BOTH counted, including move overlap.
 const REGISTRATION_READER_IO_BOOTSTRAP_BYTES: usize = layout_sum([
+    raw_clear_producer::NORM_BOOTSTRAP_BYTES,
     // Shared registration/header/payload I/O lifetime: add ONCE to INITIAL, not
     // phase/demand or a detached charge. Old two full window Err slots stay below.
     RAW_SHARED_IO_CONTROL_BYTES,
     // Entry/lock result, guard plus move, host/reader/tensor and header borrows.
-    size_of::<std::sync::LockResult<std::sync::MutexGuard<'static,RawHostState>>>(),
-    size_of::<Result<std::sync::MutexGuard<'static,RawHostState>,Error>>(),
-    layout_mul(2,size_of::<std::sync::MutexGuard<'static,RawHostState>>()),
+    crate::original_import::owner_lock_result_bytes::<LegacyCompanion>(),
+    size_of::<Result<LegacyReaderInspection<'static>,Error>>(),
+    layout_mul(2,crate::original_import::owner_guard_bytes::<LegacyCompanion>()),
     size_of::<&'static RawHost>(),size_of::<&'static RawReader>(),
     size_of::<&'static RawTensor<'static>>(),
     layout_mul(2,size_of::<&'static RawRegistration>()),
@@ -575,7 +720,7 @@ const CLAIM_BOOTSTRAP_WORK: u64 = 1;
 const READ_BOOTSTRAP_WORK: u64 = 1;
 fn prepay_reader_bootstrap(payload: &RawRegistration, work: u64) -> Result<(),Error> {
     if work==0 { return Err(Error::Bounds); }
-    let header=&payload.header;
+    let header=payload.final_custody;
     // Existing bounded original-counter transition is the trusted base. It
     // uses the genuine retained controller directly, without host lock reentry,
     // allocation, inventory traversal or callback. Successful debits stay spent.
@@ -588,19 +733,12 @@ fn prepay_reader_bootstrap(payload: &RawRegistration, work: u64) -> Result<(),Er
 // Reserve against the actual original counter and debit the actual original
 // ledger before any search, read, zero-fill, copy or destination publication.
 fn admit_reader(payload: &RawRegistration, bytes: usize, work: u64) -> Result<OwnedExternalCharge,Error> {
-    let header=&payload.header;
+    let header=payload.final_custody;
     header.original.prepay_primitive_work(&header.controller,work).map_err(|_|Error::Bounds)?;
     let peak=plus(header.root.budget().used_bytes(),plus(bytes,size_of::<OwnedExternalCharge>())?)?;
     if peak>MAX_PROGRAM_BYTES { return Err(Error::Bounds); }
     header.root.budget().admit_peak(peak).map_err(|_|Error::Bounds)?;
     header.root.charge_external(bytes).map_err(|_|Error::Bounds)
-}
-
-fn reader_payload(state: &RawHostState) -> Result<&RawRegistration,Error> {
-    if state.stage!=HostStage::Sealed || state.retire_attempted || state.retire_reserved || !state.reader_live || state.reader_failed {
-        return Err(Error::Retired);
-    }
-    state.payload.as_ref().ok_or(Error::Retired)
 }
 
 // Original-admission slice: private DEMAND and immutable owner-derived identity,
@@ -622,15 +760,15 @@ fn primitive_admission_quote(payload: &RawRegistration, key: &OriginalOperationK
     demand: PrimitiveQuote) -> Result<PrimitiveQuote,Error> {
     #[cfg(test)]
     reader_probe(0);
-    let plan=payload.header.original.plan();
+    let plan=payload.final_custody.original.plan();
     let operations=match key.graph { RawGraph::Prefill=>plan.prefill.operations.len(),
         RawGraph::Decode=>plan.decode.operations.len() };
-    let premise=payload.header.raw_premise.as_ref().ok_or(Error::Binding)?;
+    let premise=&payload.physical.inventory;
     // Counts only, not traversals. Covers owner validation AND concrete lookup
     // revalidation, complete bounded inventory/backing scans and cleanup. Work
     // is logical original-ledger work, not measured native CPU instructions.
     let visits=[mul(operations,4*NAME+64)?,mul(premise.tensors.len(),NAME+1)?,
-        mul(payload.files.len(),64)?,1024].into_iter().try_fold(0,plus)?;
+        mul(payload.physical.files.len(),64)?,1024].into_iter().try_fold(0,plus)?;
     let work=u64::try_from(mul(2,visits)?).map_err(|_|Error::Bounds)?;
     let controls=PRIMITIVE_CONTROL_BYTES;
     let work=work.checked_add(PRIMITIVE_CONTROL_WORK).ok_or(Error::Bounds)?;
@@ -641,41 +779,42 @@ fn primitive_admission_quote(payload: &RawRegistration, key: &OriginalOperationK
 // producer; no callable path exports/re-attaches it as source authority.
 fn admit_primitive(reader: &RawReader, key: &OriginalOperationKey,
     demand: PrimitiveQuote) -> Result<OwnedExternalCharge,Error> {
-    let mut state=reader.root.state.lock().map_err(|_|Error::Binding)?;
-    reader_payload(&state)?; // reject an existing failure BEFORE changing latch
-    state.reader_failed=true;
-    let payload=state.payload.as_ref().ok_or(Error::Retired)?;
-    prepay_reader_bootstrap(payload,PRIMITIVE_BOOTSTRAP_WORK)?;
-    let quote=primitive_admission_quote(payload,key,demand)?;
+    let operation=reader.begin_operation()?;
+    let charge={
+    let inspection=operation.inspect()?;
+    let payload=inspection.parts();
+    prepay_reader_bootstrap(&payload,PRIMITIVE_BOOTSTRAP_WORK)?;
+    let quote=primitive_admission_quote(&payload,key,demand)?;
     // Work -> original peak/cap -> original charge, BEFORE semantic traversal.
-    let charge=admit_reader(payload,quote.resident_bytes,quote.work)?;
-    let name=original_weight(payload,key.graph,key.operation)?;
-    let premise=payload.header.raw_premise.as_ref().ok_or(Error::Binding)?;
+    let charge=admit_reader(&payload,quote.resident_bytes,quote.work)?;
+    let name=original_weight(&payload,key.graph,key.operation)?;
+    let premise=&payload.physical.inventory;
     let selected=premise.tensors.iter().position(|t|t.name==name).ok_or(Error::Binding)?;
     if selected!=key.tensor || premise.tensors.get(key.tensor).ok_or(Error::Binding)?.rank!=2
-        || payload.files.len()!=premise.files.len() { return Err(Error::Binding); }
-    for (backing,expected) in payload.files.iter().zip(&premise.files) {
+        || payload.physical.files.len()!=premise.files.len() { return Err(Error::Binding); }
+    for (backing,expected) in payload.physical.files.iter().zip(&premise.files) {
         let original=backing.original.upgrade().ok_or(Error::Binding)?;
         let file=backing.file.as_ref().ok_or(Error::Binding)?;
         if !Arc::ptr_eq(&original,file) || file.size()!=expected.size { return Err(Error::Binding); }
     }
     let expected=&premise.tensors[key.tensor];
-    let file=payload.files.get(expected.file).and_then(|b|b.file.as_ref()).ok_or(Error::Binding)?;
+    let file=payload.physical.files.get(expected.file).and_then(|b|b.file.as_ref()).ok_or(Error::Binding)?;
     // This actual 8-byte header read (one call + eight bytes) is included in
     // the existing 1024 validation allowance; bootstrap never replaces it.
     let start=data_start(file)?;
     let begin=start.checked_add(expected.begin).ok_or(Error::Bounds)?;
     let end=start.checked_add(expected.end).ok_or(Error::Bounds)?;
     if begin>=end || end>file.size() { return Err(Error::Bounds); }
-    state.reader_failed=false;
+    charge};
+    operation.commit()?;
     Ok(charge)
 }
 
-fn original_weight(payload: &RawRegistration, graph: RawGraph, operation: usize) -> Result<&str,Error> {
+fn original_weight<'p>(payload: &'p RawRegistration<'_>, graph: RawGraph, operation: usize) -> Result<&'p str,Error> {
     #[cfg(test)]
     reader_probe(2);
-    check_header(&payload.header,&payload.directory,&payload.identity)?;
-    let plan=payload.header.original.plan();
+    check_legacy_parts(payload.physical,payload.companion,payload.final_custody)?;
+    let plan=payload.final_custody.original.plan();
     let graph=match graph { RawGraph::Prefill=>&plan.prefill, RawGraph::Decode=>&plan.decode };
     let op=graph.operations.get(operation).ok_or(Error::Binding)?;
     if !matches!(op.operator,pllm_models::ModelOperator::TokenLookup
@@ -686,35 +825,38 @@ fn original_weight(payload: &RawRegistration, graph: RawGraph, operation: usize)
 }
 
 impl RawReader {
+    fn prepay_bootstrap(&self,work:u64)->Result<(),Error> {self.inner.prepay_reader_bootstrap(work).map_err(Error::from)}
+    fn inspect_idle(&self)->Result<LegacyReaderInspection<'_>,Error> {
+        let inspection=self.inner.inspect_idle()?;
+        check_legacy_reader(&inspection.parts())?;Ok(inspection)
+    }
+    fn begin_operation(&self)->Result<LegacyReaderOperation<'_>,Error> {
+        let inspection=self.inspect_idle()?;
+        Ok(LegacyReaderOperation {inner:inspection.begin_operation()?})
+    }
     pub(in crate::replicated_decoder) fn weight(&self, graph: RawGraph, operation: usize) -> Result<RawTensor<'_>,Error> {
-        let mut state=self.root.state.lock().map_err(|_|Error::Binding)?;
-        reader_payload(&state)?;
-        state.reader_failed=true;
-        let payload=state.payload.as_ref().ok_or(Error::Retired)?;
-        prepay_reader_bootstrap(payload,WEIGHT_BOOTSTRAP_WORK)?;
+        let token=self.begin_operation()?;
+        let (tensor,shape,charge)={
+        let inspection=token.inspect()?;
+        let payload=inspection.parts();
+        prepay_reader_bootstrap(&payload,WEIGHT_BOOTSTRAP_WORK)?;
         #[cfg(test)]
         reader_probe(1);
-        let count=payload.header.raw_premise.as_ref().ok_or(Error::Binding)?.tensors.len();
+        #[cfg(test)]
+        if WEIGHT_QUOTE_FAULT.with(|fault|fault.get()) {return Err(Error::Bounds);}
+        let count=payload.physical.inventory.tensors.len();
         // Scan at most the full sealed inventory, including long equal prefixes.
         let work=u64::try_from(plus(mul(count,NAME+1)?,128)?).map_err(|_|Error::Bounds)?;
-        let charge=admit_reader(payload,TENSOR_CONTROL_BYTES,work)?;
-        let name=original_weight(payload,graph,operation)?;
-        let tensors=&payload.header.raw_premise.as_ref().ok_or(Error::Binding)?.tensors;
+        let charge=admit_reader(&payload,TENSOR_CONTROL_BYTES,work)?;
+        let name=original_weight(&payload,graph,operation)?;
+        let tensors=&payload.physical.inventory.tensors;
         let tensor=tensors.iter().position(|t|t.name==name).ok_or(Error::Binding)?;
         let expected=&tensors[tensor];
         if expected.rank!=2 { return Err(Error::Shape); }
         let shape=expected.shape;
-        state.reader_failed=false;
+        (tensor,shape,charge)};
+        token.commit()?;
         Ok(RawTensor {reader:self,graph,operation,tensor,shape,charge})
-    }
-}
-
-impl Drop for RawReader {
-    fn drop(&mut self) {
-        // Poisoned mutex still owns its exact root. Drop may clear only liveness;
-        // it must not remove files, break the retention cycle or refund charges.
-        let mut state=self.root.state.lock().unwrap_or_else(|e|e.into_inner());
-        state.reader_live=false;
     }
 }
 
@@ -722,19 +864,17 @@ impl<'r> RawTensor<'r> {
     pub(in crate::replicated_decoder) fn shape(&self) -> [usize;2] { self.shape }
 
     pub(in crate::replicated_decoder) fn read(&self, offset: u64, len: usize) -> Result<RawWindow<'_, 'r>,Error> {
-        let mut state=self.reader.root.state.lock().map_err(|_|Error::Binding)?;
-        reader_payload(&state)?;
-        state.reader_failed=true;
-        let payload=state.payload.as_ref().ok_or(Error::Retired)?;
-        prepay_reader_bootstrap(payload,READ_BOOTSTRAP_WORK)?;
+        let operation=self.reader.begin_operation()?;
+        let window={
+        let inspection=operation.inspect()?;
+        let payload=inspection.parts();
+        prepay_reader_bootstrap(&payload,READ_BOOTSTRAP_WORK)?;
         // Full fixed window zero-fill, payload I/O, result/move overlap and full
         // Drop wipe are paid even on a late invalid extent or failed final read.
-        let charge=admit_reader(payload,raw_window_bytes()?,RAW_WINDOW_WORK)?;
-        let args=LockedReadArgs {payload,source:self,offset,len,charge};
-        match read_window_locked(args) {
-            Ok(window)=>{ state.reader_failed=false; Ok(window) }
-            Err(error)=>Err(error),
-        }
+        let charge=admit_reader(&payload,raw_window_bytes()?,RAW_WINDOW_WORK)?;
+        let args=LockedReadArgs {payload:&payload,source:self,offset,len,charge};
+        read_window_locked(args)?};
+        operation.commit()?;Ok(window)
     }
 }
 
@@ -751,7 +891,7 @@ impl<'r> RawTensor<'r> {
 // original-lock/admission/matching/publication transaction. Nothing is exported
 // to sibling modules of raw_owner. No lock, debit, or latch publication here.
 struct LockedReadArgs<'p,'t,'r> {
-    payload: &'p RawRegistration,
+    payload: &'p RawRegistration<'p>,
     source: &'t RawTensor<'r>,
     offset: u64,
     len: usize,
@@ -761,10 +901,9 @@ fn read_window_locked<'p,'t,'r>(args: LockedReadArgs<'p,'t,'r>) -> Result<RawWin
     let LockedReadArgs {payload,source,offset,len,charge}=args;
     if len==0 || len>FRAME { return Err(Error::Bounds); }
     let name=original_weight(payload,source.graph,source.operation)?;
-    let expected=payload.header.raw_premise.as_ref().ok_or(Error::Binding)?
-        .tensors.get(source.tensor).ok_or(Error::Binding)?;
+    let expected=payload.physical.inventory.tensors.get(source.tensor).ok_or(Error::Binding)?;
     if expected.name!=name || expected.rank!=2 || expected.shape!=source.shape { return Err(Error::Binding); }
-    let backing=payload.files.get(expected.file).ok_or(Error::Binding)?;
+    let backing=payload.physical.files.get(expected.file).ok_or(Error::Binding)?;
     let original=backing.original.upgrade().ok_or(Error::Binding)?;
     let file=backing.file.as_ref().ok_or(Error::Binding)?;
     if !Arc::ptr_eq(&original,file) { return Err(Error::Binding); }
@@ -823,7 +962,7 @@ const RAW_WINDOW_WORK: u64 = layout_work(layout_sum([layout_mul(8,FRAME),NAME,25
 const RAW_WINDOW_BYTES: usize = layout_sum([
     layout_mul(3,size_of::<RawWindow<'static,'static>>()),
     layout_mul(2,size_of::<Result<RawWindow<'static,'static>,Error>>()),
-    size_of::<std::sync::MutexGuard<'static,RawHostState>>(),
+    crate::original_import::owner_guard_bytes::<LegacyCompanion>(),
     size_of::<[u8;8]>(),layout_mul(2,size_of::<Arc<PublicFile>>()),
     layout_mul(4,size_of::<u64>()),
     // Demand owns both concrete argument move slots and one additional full
@@ -841,11 +980,11 @@ fn host_control_bytes() -> Result<usize, Error> {
     }
     // Named stack-to-owner move overlap, plus the actual Arc allocations and
     // whole-header custody handles. No anonymous capacity padding.
-    [mul(2, size_of::<RawRegistration>())?, mul(2, size_of::<RawHostState>())?,
+    [mul(2, size_of::<LegacyPayload>())?, mul(2, crate::original_import::owner_state_bytes::<LegacyCompanion>())?,
         mul(2, size_of::<RawHost>())?, mul(2, size_of::<RawPending>())?,
-        mul(2, size_of::<std::sync::MutexGuard<'_,RawHostState>>())?,
+        mul(2, crate::original_import::owner_guard_bytes::<LegacyCompanion>())?,
         mul(2, size_of::<Result<RetirementReadiness,Error>>())?,
-        arc_bytes::<RootedRawHost>()?, arc_bytes::<SourceHeaderEntry>()?]
+        arc_bytes::<RootedRawHost>()?]
         .into_iter().try_fold(0, plus)
 }
 
@@ -880,16 +1019,14 @@ fn lifecycle_storage_bytes() -> Result<usize, Error> {
 
 impl RawHost {
     pub(in crate::replicated_decoder) fn prepare(header: RawPending) -> Result<Self, Error> {
-        let payload = RawRegistration::prepare(header)?;
-        Ok(Self { root: Arc::new(RootedRawHost { state: std::sync::Mutex::new(RawHostState {
-            #[cfg(feature = "lifecycle-test-support")]
-            observations_left: LIFECYCLE_OBSERVATIONS,
-            #[cfg(feature = "lifecycle-test-support")]
-            fixture_chunks_left: LIFECYCLE_CHUNKS,
-            payload: Some(payload), retained: None, stage: HostStage::Pending,
-            retire_attempted: false, retire_reserved: false,
-            reader_claimed: false, reader_live: false, reader_failed: false,
-        }) }) })
+        header.check()?;
+        let payload=assemble_original_payload(header.preparation)?;
+        #[cfg(not(feature="lifecycle-test-support"))]
+        let root=LegacyRoot::publish(payload);
+        #[cfg(feature="lifecycle-test-support")]
+        let root=LegacyRoot::publish_observed(payload,crate::original_import::ObservationLimits {
+            observations:LIFECYCLE_OBSERVATIONS,fixture_chunks:LIFECYCLE_CHUNKS});
+        Ok(Self {root})
     }
 
     #[cfg(feature = "lifecycle-test-support")]
@@ -906,46 +1043,32 @@ impl RawHost {
     }
 
     #[cfg(feature = "lifecycle-test-support")]
-    fn observe_slot(state: &mut RawHostState) -> Result<(), Error> {
-        // Work prepaid at ORIGINAL registration preparation, never debited by
-        // Busy or by these observations. Limit calls rather than reset ledger.
-        state.observations_left = state.observations_left.checked_sub(1).ok_or(Error::Bounds)?;
-        Ok(())
-    }
-
-    #[cfg(feature = "lifecycle-test-support")]
     pub(in crate::replicated_decoder) fn test_snapshot(&self) -> Result<[usize; 10], Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        Self::observe_slot(&mut state)?;
-        let (used, collection, reader, files, descriptors) = match state.payload.as_ref() {
-            Some(p) => (p.header.root.budget().used_bytes(), p.header.collection_charge.charged_bytes(),
-                p.reader_charge.as_ref().map_or(0, |c| c.charged_bytes()), p.files.len(),
-                p.header.raw_premise.as_ref().ok_or(Error::Binding)?.tensors.len()),
+        let inspection=self.root.observe_host()?;
+        let (used, collection, reader, files, descriptors) = match inspection.optional_parts() {
+            Some(p) => (p.final_custody.root.budget().used_bytes(), p.final_custody.collection_charge.charged_bytes(),
+                p.companion.reader_charge.as_ref().map_or(0, |c| c.charged_bytes()), p.physical.files.len(),
+                p.physical.inventory.tensors.len()),
             None => (0, 0, 0, 0, 0),
         };
-        let stage = match state.stage { HostStage::Pending => 0, HostStage::Collecting => 1,
-            HostStage::Sealed => 2, HostStage::Failed => 3, HostStage::DirectoryRetired => 4, HostStage::Released => 5 };
-        Ok([stage, used, collection, reader, files, usize::from(state.reader_live),
-            usize::from(state.retire_reserved), usize::from(state.retire_attempted),
-            usize::from(state.retained.is_some()), descriptors])
+        let [stage,live,attempted,reserved,retained,_]=inspection.observations();
+        Ok([stage,used,collection,reader,files,live,reserved,attempted,retained,descriptors])
     }
 
     #[cfg(feature = "lifecycle-test-support")]
     pub(in crate::replicated_decoder) fn test_inventory(&self, file: usize) -> Result<(u64, [u8; 32], usize), Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        Self::observe_slot(&mut state)?;
-        let p = state.payload.as_ref().ok_or(Error::Retired)?;
-        let premise = p.header.raw_premise.as_ref().ok_or(Error::Binding)?;
+        let inspection=self.root.observe_host()?;
+        let p=inspection.optional_parts().ok_or(Error::Retired)?;
+        let premise=&p.physical.inventory;
         let f = premise.files.get(file).ok_or(Error::Bounds)?;
         Ok((f.size, f.digest, premise.tensors.len()))
     }
 
     #[cfg(feature = "lifecycle-test-support")]
     pub(in crate::replicated_decoder) fn test_chunk(&self, file: usize, offset: usize) -> Result<([u8; 17], usize), Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        state.fixture_chunks_left = state.fixture_chunks_left.checked_sub(1).ok_or(Error::Bounds)?;
-        let p = state.payload.as_ref().ok_or(Error::Retired)?;
-        let files = &p.header.fixture.as_ref().ok_or(Error::Binding)?.files;
+        let inspection=self.root.observe_chunk()?;
+        let p=inspection.parts();
+        let files = &p.companion.fixture.as_ref().ok_or(Error::Binding)?.files;
         let bytes = &files.get(file).ok_or(Error::Bounds)?.1;
         let remaining = bytes.get(offset..).ok_or(Error::Bounds)?;
         let n = remaining.len().min(17);
@@ -954,264 +1077,101 @@ impl RawHost {
     }
 
     pub(in crate::replicated_decoder) fn disk_bytes(&self) -> Result<usize, Error> {
-        let state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        let payload = state.payload.as_ref().ok_or(Error::Retired)?;
-        payload.header.raw_premise.as_ref().ok_or(Error::Binding)?.files.iter()
+        let inspection=self.root.inspect_host()?;
+        inspection.parts().physical.inventory.files.iter()
             .try_fold(0, |n, file| plus(n, usize::try_from(file.size).map_err(|_| Error::Bounds)?))
     }
 
     pub(in crate::replicated_decoder) fn disk_directory(&self) -> Result<&'static std::path::Path, Error> {
-        let state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        if state.payload.is_none() { return Err(Error::Retired); }
+        let _inspection=self.root.inspect_host()?;
         snapshot_directory::parent()
     }
 
     pub(in crate::replicated_decoder) fn start(&self, device: u64) -> Result<(), Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        if state.stage != HostStage::Pending || state.retire_attempted || state.retire_reserved {
-            self.reject_ingestion(&mut state);
-            return Err(Error::Retired);
+        let mut attempt=self.root.begin_start()?;
+        {
+            let (physical,companion,final_custody)=attempt.parts();
+            check_legacy_parts(physical,companion,final_custody)?;
+            companion.concrete_directory.as_ref().ok_or(Error::Binding)?.start(device)?;
         }
-        // Install the root BEFORE the first fallible filesystem operation. Even
-        // dropping the last external handle cannot invoke automatic cleanup.
-        state.retained = Some(Arc::clone(&self.root));
-        state.stage = HostStage::Failed;
-        state.payload.as_mut().ok_or(Error::Retired)?.start(device)?;
-        state.stage = HostStage::Collecting;
-        Ok(())
+        attempt.commit_started().map_err(Error::from)
     }
 
     pub(in crate::replicated_decoder) fn append(&self, file: usize, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-        self.append_with(|payload|payload.append(file,offset,bytes))
+        let mut attempt=self.root.begin_ingestion()?;
+        {let parts=attempt.inspect();check_legacy_parts(parts.physical,parts.companion,parts.final_custody)?;}
+        attempt.parts().0.append(file,offset,bytes)?;
+        attempt.commit().map_err(Error::from)
     }
 
     // Also lets unit fixtures borrow generated bytes under this SAME mutex and
     // covering header. No payload escapes while another handle could retire it.
-    fn append_with(&self, append:impl FnOnce(&mut RawRegistration)->Result<(),Error>) -> Result<(),Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        if state.stage != HostStage::Collecting || state.retire_attempted || state.retire_reserved {
-            self.reject_ingestion(&mut state);
-            return Err(Error::Retired);
+    #[cfg(any(test,feature="lifecycle-test-support"))]
+    fn append_fixture_slice(&self,file:usize,offset:usize,len:usize)->Result<(),Error> {
+        let mut attempt=self.root.begin_ingestion()?;
+        {let parts=attempt.inspect();check_legacy_parts(parts.physical,parts.companion,parts.final_custody)?;}
+        {
+            let (mut appender,companion,_)=attempt.parts();
+            let bytes=&companion.fixture.as_ref().ok_or(Error::Binding)?.files.get(file).ok_or(Error::Bounds)?.1;
+            let end=offset.checked_add(len).ok_or(Error::Bounds)?;
+            appender.append(file,offset as u64,bytes.get(offset..end).ok_or(Error::Bounds)?)?;
         }
-        state.stage = HostStage::Failed;
-        append(state.payload.as_mut().ok_or(Error::Retired)?)?;
-        state.stage = HostStage::Collecting;
-        Ok(())
+        attempt.commit().map_err(Error::from)
     }
 
     pub(in crate::replicated_decoder) fn finish(&self) -> Result<(), Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        if state.stage != HostStage::Collecting || state.retire_attempted || state.retire_reserved {
-            self.reject_ingestion(&mut state);
-            return Err(Error::Retired);
-        }
-        state.stage = HostStage::Failed;
-        state.payload.as_ref().ok_or(Error::Retired)?.finish()?;
-        state.stage = HostStage::Sealed;
-        Ok(())
+        LegacyFinishAttempt {inspection:self.root.finish_physical()?}.complete()
     }
 
     pub(in crate::replicated_decoder) fn claim_reader(&self) -> Result<RawReader,Error> {
-        let mut state=self.root.state.lock().map_err(|_|Error::Binding)?;
-        if state.stage!=HostStage::Sealed || state.retire_attempted || state.retire_reserved || state.reader_claimed {
-            return Err(Error::Retired);
+        let mut claim=self.root.inspect_claim()?;
+        if claim.parts().1.sealed.is_none() {return Err(Error::Retired);}
+        let mut admission=claim.begin_admission();
+        {
+            let (physical,companion,final_custody)=admission.parts();
+            let parts=RawRegistration {physical,companion:&*companion,final_custody};
+            prepay_reader_bootstrap(&parts,CLAIM_BOOTSTRAP_WORK)?;
+            let charge=admit_reader(&parts,reader_control_bytes()?,READER_CLAIM_WORK)?;
+            check_legacy_parts(physical,companion,final_custody)?;
+            companion.reader_charge=Some(charge);
         }
-        state.reader_claimed=true; // failure cannot reopen the consuming claim
-        let payload=state.payload.as_mut().ok_or(Error::Retired)?;
-        prepay_reader_bootstrap(payload,CLAIM_BOOTSTRAP_WORK)?;
-        let charge=admit_reader(payload,reader_control_bytes()?,READER_CLAIM_WORK)?;
-        check_header(&payload.header,&payload.directory,&payload.identity)?;
-        payload.reader_charge=Some(charge);
         #[cfg(test)]
         READER_FACTORIES.with(|n|n.set(n.get()+1));
-        state.reader_live=true;
-        Ok(RawReader {root:Arc::clone(&self.root)})
-    }
-
-    fn reject_ingestion(&self, state: &mut RawHostState) {
-        if matches!(state.stage, HostStage::Pending | HostStage::Collecting | HostStage::Sealed) {
-            state.retained = Some(Arc::clone(&self.root));
-            state.stage = HostStage::Failed;
-        }
+        Ok(RawReader {inner:admission.claim()})
     }
 
     pub(in crate::replicated_decoder) fn begin_retire(&self) -> Result<RetirementReadiness,Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        self.begin_retire_locked(&mut state)
-    }
-
-    fn begin_retire_locked(&self, state: &mut RawHostState) -> Result<RetirementReadiness,Error> {
-        if state.retire_reserved || state.retire_attempted
-            || matches!(state.stage,HostStage::DirectoryRetired|HostStage::Released) {
-            return Err(Error::Retired);
-        }
-        // SAME mutex as reader claim. Busy has no root, flag, stage, writer,
-        // file, directory, ledger or charge mutation; caller may retry later.
-        if state.reader_live { return Ok(RetirementReadiness::Busy); }
-        // Pending hosts have no start/rejection root yet. Retain custody before
-        // reservation publication. No allocation: clone the already charged Arc.
-        state.retained = Some(Arc::clone(&self.root));
-        state.retire_reserved = true;
-        state.stage = HostStage::Failed;
-        Ok(RetirementReadiness::Ready)
+        Ok(if self.root.begin_retire()? {RetirementReadiness::Ready}else{RetirementReadiness::Busy})
     }
 
     pub(in crate::replicated_decoder) fn retire(&self) -> Result<(), Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        if state.stage == HostStage::DirectoryRetired { return Ok(()); }
-        if state.retire_attempted || state.stage == HostStage::Released { return Err(Error::Retired); }
-        // Preserve direct-native cleanup: reserve AND consume under this same
-        // critical section. Never bypass Busy or permit claims between them.
-        if !state.retire_reserved && self.begin_retire_locked(&mut state)?==RetirementReadiness::Busy {
-            return Err(Error::Binding);
+        match self.root.inspect_retirement()? {
+            crate::original_import::RetirementAttempt::Retired=>Ok(()),
+            crate::original_import::RetirementAttempt::Active(mut attempt)=>{
+                // Shared owner has dropped writer FIRST and cleared files;
+                // inventory, canonical location, C and final guards stay rooted.
+                attempt.companion().concrete_directory.as_ref().ok_or(Error::Binding)?.retire()?;
+                attempt.commit_retired();Ok(())
+            }
         }
-        if state.reader_live { return Err(Error::Binding); }
-        state.retire_reserved = false; // consume once; failure cannot reopen it
-        state.retire_attempted = true;
-        state.stage = HostStage::Failed; // stop ingestion BEFORE dropping files
-        let payload = state.payload.as_mut().ok_or(Error::Retired)?;
-        drop(payload.writer.take()); // incomplete backing burn is permitted
-        payload.files.clear();
-        payload.directory.retire()?;
-        state.stage = HostStage::DirectoryRetired;
-        Ok(())
     }
 
     pub(in crate::replicated_decoder) fn release_final_charges(&self) -> Result<(), Error> {
-        let mut state = self.root.state.lock().map_err(|_| Error::Binding)?;
-        if state.stage != HostStage::DirectoryRetired { return Err(Error::Retired); }
-        // Future adapter must have exited the real lease BEFORE entering here.
-        // No consuming Result API can accidentally lose custody on Err.
-        drop(state.payload.take());
-        drop(state.retained.take());
-        state.stage = HostStage::Released;
-        Ok(())
-    }
-}
-struct RawBacking {
-    file: Option<Arc<PublicFile>>,
-    original: std::sync::Weak<PublicFile>,
-    #[cfg(test)]
-    observe: Option<(OwnedBudget, usize)>,
-}
-impl std::ops::Deref for RawBacking {
-    type Target=PublicFile;
-    fn deref(&self) -> &Self::Target { self.file.as_ref().expect("live private raw backing") }
-}
-impl Drop for RawBacking {
-    fn drop(&mut self) {
-        drop(self.file.take());
-        #[cfg(test)]
-        if let Some((counter,cover))=&self.observe {
-            BACKING_DROP.with(|s| s.set(Some((self.original.upgrade().is_none(),counter.budget().used_bytes(),*cover))));
-        }
+        self.root.release_final_charges().map_err(Error::from)
     }
 }
 #[cfg(test)]
-thread_local! { static BACKING_DROP:std::cell::Cell<Option<(bool,usize,usize)>>=const {std::cell::Cell::new(None)}; }
-#[cfg(test)]
-thread_local! { static WRITER_FACTORIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)}; }
+use crate::original_import::test_support::WRITER_FACTORIES;
 #[cfg(test)]
 thread_local! { static READER_FACTORIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)}; }
 #[cfg(test)]
 thread_local! { static WINDOW_FACTORIES:std::cell::Cell<usize>=const {std::cell::Cell::new(0)}; }
 #[cfg(test)]
 thread_local! { static WINDOW_DROP:std::cell::Cell<Option<(bool,usize)>>=const {std::cell::Cell::new(None)}; }
-#[cfg(test)]
-thread_local! {
-    static READER_PROBES: std::cell::Cell<[usize;7]>=const {std::cell::Cell::new([0;7])};
-    static READER_ALLOC_FAULT: std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
-    static READER_IO_FAULT: std::cell::Cell<Option<usize>>=const {std::cell::Cell::new(None)};
-}
-#[cfg(test)]
-fn reader_probe(i: usize) {
-    READER_PROBES.with(|n| {let mut v=n.get(); v[i]+=1; n.set(v);});
-}
 fn public_arc_bytes() -> Result<usize, Error> {
     let (layout,_) = std::alloc::Layout::new::<[std::sync::atomic::AtomicUsize;2]>()
         .extend(std::alloc::Layout::new::<PublicFile>()).map_err(|_| Error::Bounds)?;
     Ok(layout.pad_to_align().size())
-}
-impl RawRegistration {
-    fn prepare(header: RawPending) -> Result<Self, Error> {
-        header.check()?;
-        let premise = header.raw_premise.as_ref().ok_or(Error::Binding)?;
-        premise.check(&header)?;
-        let (bytes, work, count) = (premise.phase_bytes, premise.work, premise.files.len());
-        // Frozen capsule's covering charge is sized before freeze, work burns
-        // against its ORIGINAL source plan; never clone/refund prepared state.
-        if header.collection_charge.payload_bytes() < bytes { return Err(Error::Bounds); }
-        header.original.prepay_compiler_metadata(&header.controller, work).map_err(|_| Error::Bounds)?;
-        let files = exact_vec(count)?;
-        let directory = Arc::clone(&header.directory);
-        let identity=Arc::downgrade(&directory);
-        Ok(Self {
-            files, writer: None, cursor: 0, offset: 0, identity, directory, header, reader_charge: None })
-    }
-    fn start(&mut self, device: u64) -> Result<(), Error> {
-        self.header.check()?;
-        self.directory.start(device)?;
-        self.writer = Some(start_writer(&self.header, &self.directory, 0)?);
-        Ok(())
-    }
-    fn append(&mut self, file: usize, offset: u64, bytes: &[u8]) -> Result<(), Error> {
-        let premise = self.header.raw_premise.as_ref().ok_or(Error::Binding)?;
-        check_header(&self.header,&self.directory,&self.identity)?;
-        let expected = premise.files.get(self.cursor).ok_or(Error::Binding)?;
-        let end = offset.checked_add(bytes.len() as u64).ok_or(Error::Bounds)?;
-        if file != self.cursor || offset != self.offset || bytes.is_empty() || bytes.len() > public_file::MAX_CHUNK_BYTES || end > expected.size { return Err(Error::Binding); }
-        self.writer.as_mut().ok_or(Error::Retired)?.write(bytes).map_err(|_| Error::Binding)?;
-        self.offset = end;
-        if end == expected.size {
-            let file = self.writer.take().ok_or(Error::Retired)?.finish().map_err(|_| Error::Binding)?;
-            let file=Arc::new(file);
-            let original=Arc::downgrade(&file);
-            self.files.push(RawBacking { file:Some(file), original,
-                #[cfg(test)] observe:None,
-            }); // exact reserved inventory, no growth
-            self.cursor += 1; self.offset = 0;
-            if self.cursor < premise.files.len() { self.writer = Some(start_writer(&self.header, &self.directory, self.cursor)?); }
-        }
-        Ok(())
-    }
-    fn finish(&self) -> Result<(), Error> {
-        let premise = self.header.raw_premise.as_ref().ok_or(Error::Binding)?;
-        check_header(&self.header,&self.directory,&self.identity)?;
-        if self.cursor != premise.files.len() || self.offset != 0 || self.writer.is_some() || self.files.len()!=premise.files.len() { return Err(Error::Binding); }
-        // No tensor subrange has escaped. Every file, including unselected bytes,
-        // is now complete and independently expected-digest verified.
-        validate_backings(&self.header, &self.files)?;
-        validate_inventory(&self.header, &self.files)?;
-        Ok(())
-    }
-}
-
-fn check_header(header: &RawPending, directory: &Arc<snapshot_directory::RawSnapshotDirectory>, identity: &std::sync::Weak<snapshot_directory::RawSnapshotDirectory>) -> Result<(), Error> {
-    #[cfg(test)]
-    reader_probe(6); // actual retained-header validation entry
-    header.check()?;
-    let original=identity.upgrade().ok_or(Error::Binding)?;
-    if !Arc::ptr_eq(&original,directory) { return Err(Error::Binding); }
-    directory.check_budget(header.original.budget())
-}
-
-fn start_writer(header: &SourceHeaderEntry, directory: &Arc<snapshot_directory::RawSnapshotDirectory>, file: usize) -> Result<PublicFileWriter, Error> {
-    let p = header.raw_premise.as_ref().ok_or(Error::Binding)?; p.check(header)?;
-    let f = p.files.get(file).ok_or(Error::Binding)?;
-    let directory: Arc<dyn SnapshotDirectory> = Arc::clone(directory) as Arc<dyn SnapshotDirectory>;
-    #[cfg(test)]
-    WRITER_FACTORIES.with(|n| n.set(n.get()+1));
-    PublicFileWriter::new_in(f.size, f.digest, directory).map_err(|_| Error::Binding)
-}
-fn validate_backings(header: &SourceHeaderEntry, files: &[RawBacking]) -> Result<(), Error> {
-    let p = header.raw_premise.as_ref().ok_or(Error::Binding)?; p.check(header)?;
-    if files.len()!=p.files.len() { return Err(Error::Binding); }
-    for (file, expected) in files.iter().zip(&p.files) {
-        let original=file.original.upgrade().ok_or(Error::Binding)?;
-        if !Arc::ptr_eq(&original,file.file.as_ref().ok_or(Error::Binding)?) { return Err(Error::Binding); }
-        if file.size()!=expected.size || file.digest()!=expected.digest { return Err(Error::Binding); }
-    }
-    Ok(())
 }
 fn mul(a: usize, b: usize) -> Result<usize, Error> { a.checked_mul(b).ok_or(Error::Bounds) }
 fn exact_vec<T>(n: usize) -> Result<Vec<T>, Error> {
@@ -1229,18 +1189,13 @@ fn copy_text(s: &str) -> Result<String, Error> {
     if v.capacity()!=s.len() { return Err(Error::Bounds); } v.push_str(s); Ok(v)
 }
 fn semantic_identity(plan: &pllm_models::DecoderPlan) -> Result<[u8;32], Error> {
-    let limits = canonical::Limits {
-        canonical: StreamLimits { max_nodes: 1<<20, max_depth: 16, max_bytes: 1<<24, max_string_bytes: NAME,
-            max_key_bytes: NAME, max_total_string_bytes: 1<<20, max_work: CANONICAL_WORK,
-            max_stack_bytes: size_of::<[StreamFrame<'_>;16]>() },
-        max_operations: source_policy::DESCRIPTORS*2, max_states: source_policy::DESCRIPTORS*4,
-        max_inputs: source_policy::DESCRIPTORS*16, max_rank: 5, max_transformations: 0,
-        max_domain_bytes: pllm_models::DECODER_PLAN_SCHEMA_VERSION.len(),
-    };
-    canonical::bounded_plan_digest(plan, limits, &mut [StreamFrame::empty();16]).map_err(|_| Error::Binding)
+    crate::original_import::semantic_identity(plan).map_err(Error::from)
 }
 fn semantic_weight(header: &SourceHeaderEntry, operator: pllm_models::ModelOperator) -> Result<&str, Error> {
-    header.original.plan().prefill.operations.iter().find(|o| o.operator==operator)
+    semantic_weight_from_original(&header.original,operator)
+}
+fn semantic_weight_from_original(original:&OriginalSourcePlan,operator:pllm_models::ModelOperator)->Result<&str,Error> {
+    original.plan().prefill.operations.iter().find(|o| o.operator==operator)
         .and_then(|o| o.attributes.get("weight")).and_then(|s| s.as_str()).ok_or(Error::Binding)
 }
 fn parse_borrowed_configuration(header: &mut SourceHeaderEntry) -> Result<OwnedCharged<json::ImportedValue>, Error> {
@@ -1256,21 +1211,11 @@ fn parse_borrowed_configuration(header: &mut SourceHeaderEntry) -> Result<OwnedC
 /// guards. Check the actual quoted old/new peak against the unchanged program
 /// cap BEFORE its factories, in addition to the original-counter work prepay.
 fn import_raw_json(header: &SourceHeaderEntry, bytes: Vec<u8>) -> Result<OwnedCharged<json::ImportedValue>, Error> {
-    let members=source_members(&bytes);
-    let baseline=header.root.budget().used_bytes();
-    let bootstrap=json::bootstrap_bytes().map_err(|_| Error::Bounds)?;
-    let start=plus(baseline,plus(bytes.len(),plus(bootstrap,plus(size_of::<OwnedCharged<Vec<u8>>>(),size_of::<OwnedExternalCharge>())?)?)?)?;
-    if start>MAX_PROGRAM_BYTES { return Err(Error::Bounds); }
-    header.root.budget().admit_peak(start).map_err(|_| Error::Bounds)?;
-    let source=header.root.charge_external(bytes.len()).map_err(|_| Error::Bounds)?
-        .try_build(|_| Ok(bytes)).map_err(|_| Error::Bounds)?;
-    let quote=json::quote(source,header.root.charge_external(bootstrap).map_err(|_| Error::Bounds)?,json_limits()).map_err(|_| Error::Binding)?;
-    let peak=plus(baseline,quote.resources().original_owners_peak_bytes)?;
-    if peak>MAX_PROGRAM_BYTES { return Err(Error::Bounds); }
-    header.root.budget().admit_peak(peak).map_err(|_| Error::Bounds)?;
-    let value=quote.construct().map_err(|_| Error::Binding)?;
-    if members!=retained_members(value.payload().value()) { return Err(Error::Binding); }
-    Ok(value)
+    crate::original_import::import_json(&header.root,&physical_json_bounds(),bytes).map_err(Error::from)
+}
+
+fn physical_json_bounds() -> crate::original_import::PhysicalJsonBounds {
+    crate::original_import::PhysicalJsonBounds {limits:json_limits(),max_program_bytes:MAX_PROGRAM_BYTES,max_window_bytes:JSON_BYTES}
 }
 
 // C9 JSON intentionally has last-value-wins duplicate semantics. Keep that
@@ -1279,82 +1224,19 @@ fn import_raw_json(header: &SourceHeaderEntry, bytes: Vec<u8>) -> Result<OwnedCh
 // duplicate discards at least one member/subtree, so counts differ, even for
 // escaped equivalent keys or duplicates nested in arrays. Syntax is C9's job.
 fn source_members(bytes: &[u8]) -> usize {
-    let (mut string, mut escape, mut count) = (false,false,0);
-    for &b in bytes {
-        if string { if escape { escape=false; } else if b==b'\\' { escape=true; } else if b==b'"' { string=false; } }
-        else if b==b'"' { string=true; } else if b==b':' { count+=1; }
-    } count
+    crate::original_import::source_members(bytes)
 }
 fn retained_members(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Object(o) => o.len()+o.values().map(retained_members).sum::<usize>(),
-        serde_json::Value::Array(a) => a.iter().map(retained_members).sum(), _ => 0,
-    }
-}
-fn parse_window(header: &SourceHeaderEntry, file: &PublicFile, offset: u64, len: usize) -> Result<OwnedCharged<json::ImportedValue>, Error> {
-    if len==0 || len>JSON_BYTES { return Err(Error::Bounds); }
-    let mut bytes = exact_vec(len)?; bytes.resize(len,0);
-    file.read(offset,&mut bytes).map_err(|_| Error::Binding)?;
-    import_raw_json(header,bytes)
+    crate::original_import::retained_members(value)
 }
 fn data_start(file: &PublicFile) -> Result<u64, Error> {
     data_start_into(file,&mut [0;8])
 }
 fn data_start_into(file: &PublicFile, bytes: &mut [u8;8]) -> Result<u64, Error> {
-    #[cfg(test)]
-    {
-        reader_probe(3); // actual eight-byte provider-read call path
-        if READER_IO_FAULT.with(|n|n.get())==Some(0) { return Err(Error::Binding); }
-    }
-    match file.read_unformatted(0,bytes) {
-        Ok(())=>{},
-        Err(error)=>{ drop(error); return Err(Error::Binding); }
-    }
-    let n = u64::from_le_bytes(*bytes);
-    if n==0 || n>JSON_BYTES as u64 { return Err(Error::Bounds); }
-    n.checked_add(8).filter(|end| *end<file.size()).ok_or(Error::Bounds)
+    crate::original_import::data_start_into(file,bytes,JSON_BYTES).map_err(Error::from)
 }
-fn validate_inventory(header: &SourceHeaderEntry, files: &[RawBacking]) -> Result<(), Error> {
-    let p = header.raw_premise.as_ref().ok_or(Error::Binding)?;
-    // Verify original config using the SAME immutable completed file, not a path
-    // reopen or the caller's declaration of observed offsets.
+fn validate_numeric_inventory(original:&OriginalSourcePlan,p:&CheckedInventory,files:&[RawBacking])->Result<(),Error> {
     let mut frame = [0u8;FRAME];
-    for (offset, original) in header.original.raw_configuration().chunks(FRAME).enumerate() {
-        files[0].read((offset*FRAME) as u64,&mut frame[..original.len()]).map_err(|_| Error::Binding)?;
-        if &frame[..original.len()]!=original { return Err(Error::Binding); }
-    }
-    let index_owner = parse_window(header,&files[1],0,usize::try_from(files[1].size()).map_err(|_| Error::Bounds)?)?;
-    let index = index_owner.payload().value().as_object().ok_or(Error::Binding)?;
-    if index.keys().any(|k| k!="metadata" && k!="weight_map") { return Err(Error::Binding); }
-    let map = index.get("weight_map").and_then(|m| m.as_object()).ok_or(Error::Binding)?;
-    if map.len()!=p.tensors.len() { return Err(Error::Binding); }
-    for tensor in &p.tensors {
-        if map.get(&tensor.name).and_then(|v| v.as_str())!=Some(p.files[tensor.file].name.as_str()) { return Err(Error::Binding); }
-    }
-    drop(index_owner);
-    for (ordinal,file) in files.iter().enumerate().skip(2) {
-        let start = data_start(file)?;
-        let document = parse_window(header,file,8,(start-8) as usize)?;
-        let object = document.payload().value().as_object().ok_or(Error::Binding)?;
-        let expected = p.tensors.iter().filter(|t| t.file==ordinal);
-        let count = expected.clone().count();
-        if object.len()!=count+usize::from(object.contains_key("__metadata__")) { return Err(Error::Binding); }
-        if object.get("__metadata__").is_some_and(|m| m.as_object().is_none_or(|m| m.values().any(|v| !v.is_string()))) { return Err(Error::Binding); }
-        let mut end = 0;
-        for tensor in expected {
-            let record = object.get(&tensor.name).and_then(|v| v.as_object()).ok_or(Error::Binding)?;
-            if record.len()!=3 { return Err(Error::Binding); }
-            let dtype = match tensor.dtype { raw::RawScalarType::F32Le=>"F32", raw::RawScalarType::Bf16Le=>"BF16", raw::RawScalarType::E4m3Fn=>"F8_E4M3" };
-            let shape = record.get("shape").and_then(|v| v.as_array()).ok_or(Error::Binding)?;
-            let offsets = record.get("data_offsets").and_then(|v| v.as_array()).ok_or(Error::Binding)?;
-            if record.get("dtype").and_then(|v| v.as_str())!=Some(dtype) || shape.len()!=tensor.rank
-                || shape.iter().zip(tensor.shape).any(|(a,b)| a.as_u64()!=u64::try_from(b).ok())
-                || offsets.len()!=2 || offsets[0].as_u64()!=Some(tensor.begin) || offsets[1].as_u64()!=Some(tensor.end)
-                || tensor.begin!=end { return Err(Error::Binding); }
-            end=tensor.end;
-        }
-        if start.checked_add(end)!=Some(file.size()) { return Err(Error::Binding); }
-    }
     // Full finite/scale/Q8 validation, not just the subsequently selected range.
     let mut workspace = SourceDecodeWorkspace::new();
     for tensor in &p.tensors {
@@ -1375,8 +1257,8 @@ fn validate_inventory(header: &SourceHeaderEntry, files: &[RawBacking]) -> Resul
             raw::q8(value).map_err(|_| Error::Binding)?;
         }
     }
-    let head_name=semantic_weight(header,pllm_models::ModelOperator::OutputHead)?;
-    let embedding_name=semantic_weight(header,pllm_models::ModelOperator::TokenLookup)?;
+    let head_name=semantic_weight_from_original(original,pllm_models::ModelOperator::OutputHead)?;
+    let embedding_name=semantic_weight_from_original(original,pllm_models::ModelOperator::TokenLookup)?;
     let head=p.tensors.iter().find(|t| t.name==head_name).ok_or(Error::Binding)?;
     let embedding=p.tensors.iter().find(|t| t.name==embedding_name).ok_or(Error::Binding)?;
     if head.shape!=embedding.shape || head.rank!=2 || embedding.rank!=2 { return Err(Error::Shape); }

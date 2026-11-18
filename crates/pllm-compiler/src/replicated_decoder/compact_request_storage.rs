@@ -518,6 +518,19 @@ pub(in crate::replicated_decoder::program) fn context_bytes() -> Result<usize, E
     context_bytes_for::<OwnedExternalCharge>()
 }
 
+/// Additive future-entry controls, not a second copy of context/pending backing.
+/// Pure layouts before source admission; the unique source grant retains this
+/// floor even when the ordinary context controller shrinks during retirement.
+pub(in crate::replicated_decoder::program) fn request_entry_control_bytes() -> Result<usize, Error> {
+    [
+        4 * size_of::<Option<EmissionAttempt<'static, 'static>>>(),
+        4 * size_of::<Option<EmissionAttempt<'static, 'static, ControllerLoan<'static>>>>(),
+        4 * size_of::<std::cell::RefMut<'static, OwnedExternalCharge>>(),
+        4 * size_of::<std::cell::RefMut<'static, ControllerLoan<'static>>>(),
+        4 * size_of::<Result<(), Error>>(),
+    ].into_iter().try_fold(0, add)
+}
+
 fn context_bytes_for<G>() -> Result<usize, Error> {
     // Source context local/result/move slots; Arc clones reuse actual backing.
     [

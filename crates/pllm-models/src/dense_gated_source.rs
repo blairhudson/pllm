@@ -24,6 +24,11 @@ pub(super) fn default_rope_theta() -> u64 {
     10_000
 }
 
+pub(super) fn serialized_source_census(document: &Value)
+    -> Result<Option<crate::config_census::TypedSerializedCensus>, crate::config_census::CensusError> {
+    SourceConfig::serialized_source_census(document)
+}
+
 impl SourceConfig {
     fn validate(&self) -> Result<(u64, Option<Value>), ModelError> {
         if self.model_type != "llama" {

@@ -24,6 +24,17 @@ use pllm_garble::shared_allocation::Budget;
 use serde_json::Value;
 use std::{cell::Cell, mem::size_of};
 
+#[allow(dead_code)] // Disconnected length-only metadata; not startup admission.
+#[path = "json_original_intake_envelope.rs"]
+mod original_intake_envelope;
+
+#[allow(dead_code)] // Unissued until the rooted payer exists.
+#[path = "json_value_projection.rs"]
+mod projection;
+pub(crate) use projection::{ExperimentProjection, Projection};
+#[cfg(test)]
+pub(crate) use projection::{construct_for_test, first_field_for_test};
+
 /// Disjoint logical work slices, not CPU fuel or refundable credit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Work {
@@ -417,7 +428,13 @@ impl Run<'_> {
                 limit: self.work.numeric,
             }),
         };
+        // Only an active local projection test records this. On failure the
+        // recursive builder's initialized locals have already retired.
+        #[cfg(test)]
+        let mut partial = projection::AfterBuildFailure::new(self.original);
         let value = builder.json(0)?;
+        #[cfg(test)]
+        partial.disarm();
         let limits = census_limits(self.limits, self.counts, self.work.census)?;
         let backing = {
             let mut frames = CensusPool([const { NativeFrame::empty() }; CENSUS_SLOTS]);

@@ -1,5 +1,6 @@
-//! Genuine publisher -> manifest -> consumed source request only. No digest/B
-//! fixture is promoted to authority; all tests are authoring-only until run.
+//! Source tests use genuine publisher -> manifest -> consumed source requests.
+//! The explicitly labeled epsilon-one regression is primitive-only, not source
+//! authority. No digest/B fixture is promoted to authority; tests need execution.
 use super::*;
 use request_origin::compact_storage::{EmissionContext, EmissionScope};
 
@@ -28,6 +29,17 @@ fn with_embedding_geometry<T>(
     hidden_width: Option<usize>,
     run: impl for<'a> FnOnce(&'a Builder, &'a EmissionContext<'a>) -> Result<T, Error>,
 ) -> Result<T, Error> {
+    with_embedding_config(row, activation_cap, omit_statistic, hidden_width, None, run)
+}
+
+fn with_embedding_config<T>(
+    row: &[i64],
+    activation_cap: u32,
+    omit_statistic: bool,
+    hidden_width: Option<usize>,
+    epsilon: Option<&str>,
+    run: impl for<'a> FnOnce(&'a Builder, &'a EmissionContext<'a>) -> Result<T, Error>,
+) -> Result<T, Error> {
     assert!(!row.is_empty());
     let (mut config, _, clear) = crate::replicated_decoder::tests::fixture_sources("qwen2", false);
     if let Some(width) = hidden_width {
@@ -37,6 +49,13 @@ fn with_embedding_geometry<T>(
         geometry["hidden_size"] = serde_json::json!(width);
         geometry["head_dim"] = serde_json::json!(width / heads);
         config = serde_json::to_vec(&geometry).unwrap();
+    }
+    if let Some(epsilon) = epsilon {
+        // Change the original CONFIG boundary, never an admitted plan/op or an
+        // old commitment. Omission preserves every legacy fixture byte.
+        let mut original: serde_json::Value = serde_json::from_slice(&config).unwrap();
+        original["rms_norm_eps"] = serde_json::json!(epsilon);
+        config = serde_json::to_vec(&original).unwrap();
     }
     let mut publisher = Publisher::new_with_policy(
         &config, 4, 2, [1; 32], [2; 32], WeightMode::Public,
@@ -433,6 +452,13 @@ fn lookup_width6_threshold_integer_sums_f32_encoding_and_rms_bounds() {
 }
 
 fn assert_authentic_width6_threshold(equality: bool) {
+    observe_authentic_width6_threshold(equality, None);
+}
+
+fn observe_authentic_width6_threshold(
+    equality: bool,
+    epsilon: Option<&str>,
+) -> (Vec<u8>, [u8; 32]) {
     let mut embedding = THRESHOLD_R6.to_vec();
     embedding.extend_from_slice(if equality { &[THRESHOLD_C; 6] } else { &THRESHOLD_R6 });
     embedding.extend_from_slice(&[0; 6]);
@@ -441,7 +467,12 @@ fn assert_authentic_width6_threshold(equality: bool) {
     assert_eq!(source_bound, if equality { cap } else { cap - 1 });
     let expected_energy = if equality { None } else { Some(source_bound) };
     assert_eq!(ExecutionPolicy::default().max_abs_activation, 256);
-    with_embedding_geometry(&embedding, 256, false, Some(6), |builder, context| {
+    with_embedding_config(&embedding, 256, false, Some(6), epsilon, |builder, context| {
+        if let Some(epsilon) = epsilon {
+            let config: serde_json::Value =
+                serde_json::from_slice(&context.manifest().config).unwrap();
+            assert_eq!(config["rms_norm_eps"], epsilon);
+        }
         let mut graph = CompactGraph::from_source_request(builder, context, MAX_PROGRAM_BYTES)?;
         let view = graph.lower_next()?;
         let slot = view.slot.unwrap();
@@ -514,8 +545,67 @@ fn assert_authentic_width6_threshold(equality: bool) {
         // R6 exceeds C: actual checked execution can sticky-fail. This proves
         // compiler custody/routing only, not successful numeric runtime. Both
         // bounds exceed C^2, so no coordinate narrowing is claimed.
-        Ok(())
-    }).unwrap();
+        // Return observations only, not a Program/ticket detached from its root.
+        Ok((context.manifest().config.clone(), program.digest()))
+    }).unwrap()
+}
+
+#[test]
+fn epsilon_one_native_rms_recipe_preserves_both_energy_branches() {
+    // Primitive-only conditional public obligations, not source-derived lookup
+    // proofs. Some(B) requires caller-proved per-row E<=B (zero row satisfies
+    // it); None exercises the certified absent-input-energy factory. No source
+    // row is authenticated or executed; raw THRESHOLD_R6 exceeds these bounds.
+    // This does not prove cap equality routes to None: the original-source
+    // threshold tests retain that assertion, blocked by entry prepayment.
+    let width = 6;
+    let gamma = [ONE; 6];
+    let bounds = Interval::new(-THRESHOLD_C, THRESHOLD_C).unwrap();
+    for obligation in [Some(6_u128 * (1_u128 << 52) - 1), None] {
+        let (first, first_energy) =
+            rms_norm_program(true, width, bounds, &gamma, obligation).unwrap();
+        let (second, second_energy) =
+            rms_norm_program(true, width, bounds, &gamma, obligation).unwrap();
+        let (direct, direct_energy) = match obligation {
+            Some(bound) =>
+                tensor::Program::rms_norm_with_input_norm(1, width, bounds, &gamma, bound),
+            None => tensor::Program::rms_norm_certified(1, width, bounds, &gamma),
+        }.unwrap();
+        assert_eq!(first.digest(), second.digest());
+        assert_eq!(first.digest(), direct.digest());
+        assert_eq!(first.output_bounds(), second.output_bounds());
+        assert_eq!(first.output_bounds(), direct.output_bounds());
+        assert!(first_energy.is_some());
+        assert_eq!(first_energy, second_energy);
+        assert_eq!(first_energy, Some(direct_energy));
+        for program in [&first, &second, &direct] {
+            assert_eq!(program.lanes(), width);
+            assert_eq!(program.output_lanes(), width);
+            assert_eq!(program.numeric_profile(), tensor::RMS_NORM_PROFILE);
+            assert_eq!(program.validity_lanes(), None);
+        }
+    }
+
+    // Complementary source half: SDK source_epsilon_retained_under_checked_epsilon_one_contract
+    // checks changed valid epsilon changes canonical semantic identity. Epsilon
+    // is not a native factory argument; fixed arguments above reconstruct the
+    // epsilon-one recipe, not a source-to-factory routing edge or resident ticket.
+    // Independent scalar arithmetic through the existing core truncation
+    // oracle. This is NOT an observation of the private native instruction
+    // graph: that seam remains in core tensor_numeric's rms_previous_energy
+    // and rms_integer_graph tests, inaccessible from this compiler module.
+    let q = ONE as i64;
+    assert_eq!(q, 262_144);
+    assert_eq!(q / 6, 43_690);
+    let sum_upper = 6 * ((1_i64 << 52) / q);
+    let raw_mean = sum_upper * (q / 6);
+    assert_eq!(raw_mean, (1_i64 << 52) - (1_i64 << 36));
+    assert_eq!(tensor::RMS_NORM_EPSILON_Q18, 1);
+    for mask in [0, (q - 1) as u64] {
+        let mean = puma::oracle::truncate(raw_mean, 64, 18, mask).unwrap();
+        assert_eq!(mean, 17_179_607_040);
+        assert_eq!(mean + tensor::RMS_NORM_EPSILON_Q18, 17_179_607_041);
+    }
 }
 
 #[test]

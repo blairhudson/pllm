@@ -27,10 +27,10 @@ struct CompactPending {
     root: OwnedBudget,
 }
 #[cfg(test)]
-fn wrap_compact(pending: Pending, trace: Option<&Arc<Trace>>) -> CompactPending {
+fn wrap_compact(mut guard: PendingRetirementGuard, trace: Option<&Arc<Trace>>) -> PendingRetirementGuard<CompactPending> {
     let Pending { directory, importer, original, manifest, raw, limits, storage, registry, imports,
-        controller, root } = pending;
-    CompactPending {
+        controller, root } = guard.0.take().expect("compact adapter owner installed");
+    let destination = PendingRetirementGuard(Some(CompactPending {
         directory: observe(directory, trace, Event::DirectorySlot),
         importer,
         original: observe(original, trace, Event::OriginalSlot),
@@ -40,6 +40,23 @@ fn wrap_compact(pending: Pending, trace: Option<&Arc<Trace>>) -> CompactPending 
         registry, imports,
         controller: observe(controller, trace, Event::ControllerCharge),
         root,
+    }));
+    // observe only assembles markers, never invokes callbacks. Destination owns
+    // original imports before source's empty guard retires.
+    observe_parent_hold_for_tests(TestHoldPhase::AdapterBeforeEmpty, &destination.imports, &destination.root, false);
+    drop(guard);
+    observe_parent_hold_for_tests(TestHoldPhase::AdapterAfterEmpty, &destination.imports, &destination.root, false);
+    destination
+}
+
+#[cfg(test)]
+impl RetirementOwner for CompactPending {
+    fn retire_candidate(&mut self) {
+        observe_child_entry_for_tests(TestHoldPhase::RetireBefore, Some(&self.importer), self.root.budget());
+        observe_parent_hold_for_tests(TestHoldPhase::RetireBefore, &self.imports, &self.root, self.importer.is_empty_for_tests());
+        self.importer.retire_candidate_in_place();
+        observe_child_entry_for_tests(TestHoldPhase::RetireAfter, Some(&self.importer), self.root.budget());
+        observe_parent_hold_for_tests(TestHoldPhase::RetireAfter, &self.imports, &self.root, self.importer.is_empty_for_tests());
     }
 }
 
@@ -61,15 +78,25 @@ mod resident_input_tests;
 // failure and unwind retire importer payload BEFORE its ORIGINAL reservation.
 // Private staging only until the complete owning request publisher is wired.
 #[cfg_attr(not(test), allow(dead_code))]
-struct ImportStage {
-    importer: Option<PublicSourceImport>,
-    charge: Option<OwnedExternalCharge>,
+pub(super) struct ImportStage {
+    pub(super) importer: Option<PublicSourceImport>,
+    pub(super) charge: Option<OwnedExternalCharge>,
 }
 impl Drop for ImportStage {
     fn drop(&mut self) {
         #[cfg(test)]
         let had_importer = self.importer.is_some();
+        #[cfg(test)]
+        if let Some(charge) = self.charge.as_ref() {
+            observe_child_entry_for_tests(TestHoldPhase::StageBeforeRetire, self.importer.as_ref(), charge.budget());
+            observe_parent_budget_hold_for_tests(TestHoldPhase::StageBeforeRetire, charge, charge.budget(), self.importer.is_none());
+        }
         drop(self.importer.take());
+        #[cfg(test)]
+        if let Some(charge) = self.charge.as_ref() {
+            observe_child_entry_for_tests(TestHoldPhase::StageAfterRetire, self.importer.as_ref(), charge.budget());
+            observe_parent_budget_hold_for_tests(TestHoldPhase::StageAfterRetire, charge, charge.budget(), self.importer.is_none());
+        }
         #[cfg(test)]
         if had_importer {
             let charge = self
@@ -91,6 +118,7 @@ impl Drop for ImportStage {
 thread_local! {
     static IMPORT_DROP:std::cell::Cell<Option<(bool,usize,usize)>>=const{std::cell::Cell::new(None)};
     static PANIC_BEFORE_BOX:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static EMPTY_GUARD_HANDOFF:std::cell::Cell<Option<(usize,usize)>>=const{std::cell::Cell::new(None)};
 }
 #[cfg(test)]
 pub(in crate::replicated_decoder::program) fn test_drop_record() -> Option<(bool, usize, usize)> {
@@ -98,7 +126,12 @@ pub(in crate::replicated_decoder::program) fn test_drop_record() -> Option<(bool
 }
 #[cfg(test)]
 pub(in crate::replicated_decoder::program) fn test_panic_before_box() {
+    EMPTY_GUARD_HANDOFF.with(|record| record.set(None));
     PANIC_BEFORE_BOX.with(|flag| flag.set(true));
+}
+#[cfg(test)]
+pub(in crate::replicated_decoder::program) fn test_empty_guard_handoff() -> Option<(usize, usize)> {
+    EMPTY_GUARD_HANDOFF.with(|record| record.take())
 }
 #[cfg(test)]
 pub(in crate::replicated_decoder::program) fn test_hold_remaining(
@@ -223,7 +256,7 @@ impl<R, C: CustodyController> SourceCustody<R, C> {
             || !std::ptr::eq(self.original.budget(), budget)
             || !std::ptr::eq(self.manifest.budget(), budget)
             || !std::ptr::eq(self.raw.budget(), budget)
-            || !self.public.charge.guard.is_for(budget)
+            || self.public.check_budget(budget, self.directory.as_deref()).is_err()
             || !self.registry_charge.is_for(budget)
             || !self.manifest_box_charge.is_for(budget)
             || !self.catalog_charge.is_for(budget)
@@ -385,7 +418,7 @@ impl SourceRequestImport {
             &'s handles::SourceScope<'s>,
         ) -> Result<R, Error>,
     ) -> Result<SourceCustody<R, OwnedExternalCharge>, Error> {
-        consume_resident_transition(self.0.take().ok_or(Error::Retired)?, emit)
+        consume_resident_transition(PendingRetirementGuard(Some(self.0.take().ok_or(Error::Retired)?)), emit)
     }
     /// One consuming entry. Conversion sees the SAME genuine registry and all
     /// actual source/norm associations. HRTB prevents any lexical borrow escaping
@@ -403,7 +436,7 @@ impl SourceRequestImport {
             &'s handles::SourceScope<'s>,
         ) -> Result<R, Error>,
     ) -> Result<SourceCustody<R>, Error> {
-        let pending = self.0.take().ok_or(Error::Retired)?;
+        let pending = PendingRetirementGuard(Some(self.0.take().ok_or(Error::Retired)?));
         #[cfg(test)]
         let pending = wrap_compact(pending, None);
         consume_transition(pending, emit)
@@ -416,21 +449,67 @@ impl SourceRequestImport {
         emit: impl for<'s> FnOnce(CreatedInputs<'s>, OwnedExternalCharge,
             &'s SourceRegistry<'s>, &'s SourceCatalog, &'s handles::SourceScope<'s>) -> Result<R, Error>,
     ) -> Result<SourceCustody<R>, Error> {
-        let pending = self.0.take().ok_or(Error::Retired)?;
+        let pending = PendingRetirementGuard(Some(self.0.take().ok_or(Error::Retired)?));
         consume_transition(wrap_compact(pending, Some(trace)), emit)
+    }
+
+    // Explicit private source-only candidate. No seal/history/request entry uses
+    // it; old constructors and both legacy consuming adapters remain unchanged.
+    // Norm containment is required, not sufficient finalizer ENTRY funding.
+    pub(super) fn consume_compact_candidate<R>(
+        mut self,
+        emit: impl for<'s> FnOnce(CreatedInputs<'s>, OwnedExternalCharge,
+            &'s SourceRegistry<'s>, &'s SourceCatalog, &'s handles::SourceScope<'s>) -> Result<R, Error>,
+    ) -> Result<SourceCustody<R>, Error> {
+        let pending = PendingRetirementGuard(Some(self.0.take().ok_or(Error::Retired)?));
+        #[cfg(test)]
+        let pending = wrap_compact(pending, None);
+        consume_transition_mode(pending, emit, SourceSnapshotMode::Candidate)
+    }
+
+    pub(super) fn consume_resident_candidate<R>(
+        mut self,
+        emit: impl for<'s> FnOnce(compact::ResidentEmission<'s, 's>,
+            &'s SourceRegistry<'s>, &'s SourceCatalog, &'s handles::SourceScope<'s>) -> Result<R, Error>,
+    ) -> Result<SourceCustody<R, OwnedExternalCharge>, Error> {
+        consume_resident_transition_mode(PendingRetirementGuard(Some(self.0.take().ok_or(Error::Retired)?)), emit, SourceSnapshotMode::Candidate)
     }
 }
 
 fn consume_transition<R>(
-    pending: CompactPending,
+    pending: PendingRetirementGuard<CompactPending>,
     emit: impl for<'s> FnOnce(CreatedInputs<'s>, OwnedExternalCharge,
         &'s SourceRegistry<'s>, &'s SourceCatalog, &'s handles::SourceScope<'s>) -> Result<R, Error>,
 ) -> Result<SourceCustody<R>, Error> {
-        let mut pending = pending;
+    consume_transition_mode(pending, emit, SourceSnapshotMode::Legacy)
+}
+
+fn consume_transition_mode<R>(
+    mut guard: PendingRetirementGuard<CompactPending>,
+    emit: impl for<'s> FnOnce(CreatedInputs<'s>, OwnedExternalCharge,
+        &'s SourceRegistry<'s>, &'s SourceCatalog, &'s handles::SourceScope<'s>) -> Result<R, Error>,
+    mode: SourceSnapshotMode,
+) -> Result<SourceCustody<R>, Error> {
+        if matches!(mode, SourceSnapshotMode::Candidate) {
+            guard.importer.require_contained_norms(guard.root.budget())?;
+        }
+        #[cfg(test)]
+        let empty_before = EMPTY_GUARD_DROPS.with(|n| n.get());
+        let mut pending = guard.0.take().expect("compact retirement owner installed");
         let mut importing = ImportStage {
             importer: Some(pending.importer),
             charge: Some(pending.imports),
         };
+        #[cfg(test)]
+        {
+            observe_child_entry_for_tests(TestHoldPhase::CompactBeforeEmpty, importing.importer.as_ref(), pending.root.budget());
+            observe_parent_hold_for_tests(TestHoldPhase::CompactBeforeEmpty, importing.charge.as_ref().unwrap(), &pending.root, false);
+        }
+        drop(guard); // destination charge owns O; before fallible work/repricing
+        #[cfg(test)]
+        observe_parent_hold_for_tests(TestHoldPhase::CompactAfterEmpty, importing.charge.as_ref().unwrap(), &pending.root, false);
+        #[cfg(test)]
+        EMPTY_GUARD_HANDOFF.with(|record| record.set(Some((empty_before, EMPTY_GUARD_DROPS.with(|n| n.get())))));
         #[cfg(test)]
         PANIC_BEFORE_BOX.with(|flag| {
             if flag.replace(false) {
@@ -451,18 +530,19 @@ fn consume_transition<R>(
             .charge_external(boxed_bytes)
             .map_err(|_| Error::Bounds)?;
         let manifest = Box::new(slot_take(pending.manifest));
-        let outer = PublicSnapshotOwner::new(
+        let outer = PublicSnapshotOwner::finish_source(
+            mode,
             importing
                 .importer
                 .take()
-                .ok_or(Error::Retired)?
-                .finish()
-                .map_err(|_| Error::Binding)?,
+                .ok_or(Error::Retired)?,
+            slot_ref(&pending.original),
+            slot_ref(&pending.controller),
+            importing.charge.as_ref().ok_or(Error::Retired)?,
             &pending.root,
+            slot_ref(&pending.directory).as_deref(),
         )?;
-        if !outer.charge.guard.is_for(pending.root.budget()) {
-            return Err(Error::Binding);
-        }
+        outer.check_budget(pending.root.budget(), slot_ref(&pending.directory).as_deref())?;
         let context = add(
             request_origin::compact_storage::context_bytes()?,
             OriginalSourcePlan::compiler_metadata_control_bytes().map_err(|_| Error::Bounds)?,
@@ -664,7 +744,7 @@ fn resident_original_plan_backing_bytes() -> Result<usize, Error> {
 }
 
 fn consume_resident_transition<R>(
-    pending: Pending,
+    pending: PendingRetirementGuard,
     emit: impl for<'s> FnOnce(
         compact::ResidentEmission<'s, 's>,
         &'s SourceRegistry<'s>,
@@ -672,10 +752,24 @@ fn consume_resident_transition<R>(
         &'s handles::SourceScope<'s>,
     ) -> Result<R, Error>,
 ) -> Result<SourceCustody<R, OwnedExternalCharge>, Error> {
+    consume_resident_transition_mode(pending, emit, SourceSnapshotMode::Legacy)
+}
+
+fn consume_resident_transition_mode<R>(
+    mut guard: PendingRetirementGuard,
+    emit: impl for<'s> FnOnce(compact::ResidentEmission<'s, 's>,
+        &'s SourceRegistry<'s>, &'s SourceCatalog, &'s handles::SourceScope<'s>) -> Result<R, Error>,
+    mode: SourceSnapshotMode,
+) -> Result<SourceCustody<R, OwnedExternalCharge>, Error> {
+    if matches!(mode, SourceSnapshotMode::Candidate) {
+        guard.importer.require_contained_norms(guard.root.budget())?;
+    }
+    #[cfg(test)]
+    let empty_before = EMPTY_GUARD_DROPS.with(|n| n.get());
     let Pending {
         directory, importer, original, manifest, raw, limits: _, storage: _,
         registry, imports, controller, root,
-    } = pending;
+    } = guard.0.take().expect("resident retirement owner installed");
     let mut stage = ResidentStage {
         produced: None,
         importing: ImportStage { importer: Some(importer), charge: Some(imports) },
@@ -685,6 +779,16 @@ fn consume_resident_transition<R>(
         manifest_box_charge: None, catalog_charge: None,
         controller: Some(controller), root: Some(root),
     };
+    #[cfg(test)]
+    {
+        observe_child_entry_for_tests(TestHoldPhase::ResidentBeforeEmpty, stage.importing.importer.as_ref(), stage.root.as_ref().unwrap().budget());
+        observe_parent_hold_for_tests(TestHoldPhase::ResidentBeforeEmpty, stage.importing.charge.as_ref().unwrap(), stage.root.as_ref().unwrap(), false);
+    }
+    drop(guard); // stage.importing owns O before any fallible work/repricing
+    #[cfg(test)]
+    observe_parent_hold_for_tests(TestHoldPhase::ResidentAfterEmpty, stage.importing.charge.as_ref().unwrap(), stage.root.as_ref().unwrap(), false);
+    #[cfg(test)]
+    EMPTY_GUARD_HANDOFF.with(|record| record.set(Some((empty_before, EMPTY_GUARD_DROPS.with(|n| n.get())))));
     #[cfg(test)]
     PANIC_BEFORE_BOX.with(|flag| {
         if flag.replace(false) { panic!("ingress unwind before box reservation") }
@@ -699,13 +803,17 @@ fn consume_resident_transition<R>(
     }
     stage.manifest_box_charge = Some(root.charge_external(boxed_bytes).map_err(|_| Error::Bounds)?);
     stage.manifest = Some(Box::new(stage.unboxed_manifest.take().expect("resident manifest installed")));
-    stage.public = Some(PublicSnapshotOwner::new(
-        stage.importing.importer.take().expect("resident importer installed")
-            .finish().map_err(|_| Error::Binding)?,
+    stage.public = Some(PublicSnapshotOwner::finish_source(
+        mode,
+        stage.importing.importer.take().expect("resident importer installed"),
+        stage.original.as_ref().expect("resident original installed"),
+        stage.controller.as_ref().expect("resident controller installed"),
+        stage.importing.charge.as_ref().expect("resident import charge installed"),
         root,
+        stage.directory.as_ref().and_then(|directory| directory.as_deref()),
     )?);
     let outer = stage.public.as_ref().expect("resident public installed");
-    if !outer.charge.guard.is_for(root.budget()) { return Err(Error::Binding); }
+    outer.check_budget(root.budget(), stage.directory.as_ref().and_then(|directory| directory.as_deref()))?;
     let context = add(
         compact::context_bytes()?,
         OriginalSourcePlan::compiler_metadata_control_bytes().map_err(|_| Error::Bounds)?,

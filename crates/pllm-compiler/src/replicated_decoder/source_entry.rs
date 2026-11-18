@@ -20,6 +20,26 @@ fn bytes<T>(n: usize) -> Result<usize, Error> {
     n.checked_mul(size_of::<T>()).ok_or(Error::Bounds)
 }
 
+/// Allocation-free scalar/layout arguments, before admission. NO graph, source
+/// map or norm-set query: source_norms exposes only its private Block limits.
+fn request_source_limits(epochs: u64) -> Result<pllm_models::source_work::RequestSourceLimits, Error> {
+    let (per_record, total) = source_norms::quote_block_limits();
+    let control_bytes = add(
+        original_source::request_source_control_bytes().map_err(|_| Error::Bounds)?,
+        add(compact_lowering::request_entry_control_bytes()?,
+            request_origin::compact_storage::request_entry_control_bytes()?)?,
+    )?;
+    Ok(pllm_models::source_work::RequestSourceLimits {
+        epochs, control_bytes,
+        blocks_per_record: u64::try_from(per_record).map_err(|_| Error::Bounds)?,
+        blocks_total: u64::try_from(total).map_err(|_| Error::Bounds)?,
+        source_domain_bytes: b"pllm.replicated-decoder.source-descriptors.v1".len() as u64,
+        row_energy_domain_bytes: b"public-row-l1-energy/v1".len() as u64,
+        norm_domain_bytes: b"pllm.replicated-decoder.public-source-block-norms.v1".len() as u64,
+        combined_domain_bytes: b"pllm.replicated-decoder.norm-certified-source.v1".len() as u64,
+    })
+}
+
 fn prefix_bounds_error<T>(_: T) -> Error {
     Error::Bounds
 }
@@ -416,12 +436,14 @@ impl<'loan> InputReceiver<'loan> {
         controller: request_origin::compact_storage::ControllerLoan<'loan>,
         cap: usize,
     ) -> Self {
+        let attachment = original.attach_request();
+        let original = Arc::clone(attachment.plan());
         Self {
             builder: Some(Builder::default()), inputs: Some(BTreeMap::new()),
             pending_code: None, pending_map: PendingMap::default(),
-            declaration: request_origin::DeclarationReceiver::empty(),
+            declaration: request_origin::DeclarationReceiver::for_source(attachment),
             setup: Some(request_origin::compact_storage::ResidentSetup::empty(cap)), binding: None,
-            original: Arc::new(original), public, state: ReceiverState::Empty,
+            original, public, state: ReceiverState::Empty,
             imports: Some(imports), controller: Some(std::cell::RefCell::new(controller)),
         }
     }
@@ -811,17 +833,159 @@ struct Pending {
     root: OwnedBudget,
 }
 
-fn json_limits() -> json::Limits {
-    json::Limits {
-        max_source_bytes: 1 << 20,
-        max_nodes: 65536,
-        max_depth: 16,
-        max_string_bytes: 1 << 20,
-        max_number_bytes: 64,
-        max_number_work: 100_000_000,
-        max_work: 1_000_000_000,
-        max_payload_bytes: 8 << 20,
+trait RetirementOwner {
+    fn retire_candidate(&mut self);
+}
+impl RetirementOwner for Pending {
+    fn retire_candidate(&mut self) {
+        #[cfg(test)]
+        {
+            observe_child_entry_for_tests(TestHoldPhase::RetireBefore, Some(&self.importer), self.root.budget());
+            observe_parent_hold_for_tests(TestHoldPhase::RetireBefore, &self.imports, &self.root, self.importer.is_empty_for_tests());
+        }
+        self.importer.retire_candidate_in_place();
+        #[cfg(test)]
+        {
+            observe_child_entry_for_tests(TestHoldPhase::RetireAfter, Some(&self.importer), self.root.budget());
+            observe_parent_hold_for_tests(TestHoldPhase::RetireAfter, &self.imports, &self.root, self.importer.is_empty_for_tests());
+        }
     }
+}
+// No Drop on Pending: finalizers still move its fields. Guard owns whole outer
+// owner on refusal/unwind, including concrete directory and original imports.
+struct PendingRetirementGuard<T: RetirementOwner = Pending>(Option<T>);
+impl<T: RetirementOwner> Drop for PendingRetirementGuard<T> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.0.as_mut() { pending.retire_candidate(); }
+        #[cfg(test)]
+        if self.0.is_none() { EMPTY_GUARD_DROPS.with(|n| n.set(n.get() + 1)); }
+    }
+}
+#[cfg(test)]
+thread_local! { static EMPTY_GUARD_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+// Scalar testimony from borrowed, actual guards. Fixed test-only records neither
+// clone a lease/root nor allocate during unwind/Drop. Addresses identify budgets;
+// guard addresses are compared only across observations without an owner move.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestHoldPhase {
+    Baseline, AppendBefore, AppendRefusal, RetireBefore, RetireAfter,
+    AdapterBeforeEmpty, AdapterAfterEmpty, CompactBeforeEmpty, CompactAfterEmpty,
+    ResidentBeforeEmpty, ResidentAfterEmpty, ExpandedBeforeEmpty, ExpandedAfterEmpty,
+    ExpandedBeforeFinish, ExpandedFinishRefusal, StageBeforeRetire, StageAfterRetire,
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct TestParentHold {
+    phase: TestHoldPhase, guard_address: usize, budget_address: usize,
+    same_budget: bool, payload: usize, charged: usize, used: usize,
+    importer_empty: bool, sequence: usize, empty_guard_drops: usize,
+    terminals: (usize, usize),
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct TestChildHold {
+    phase: TestHoldPhase, budget_address: usize, payload: Option<usize>,
+    charged: Option<usize>, same_budget: Option<bool>, used: usize, sequence: usize,
+}
+#[cfg(test)]
+thread_local! {
+    static TEST_HOLD_SEQUENCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_PARENT_HOLDS: std::cell::Cell<[Option<TestParentHold>; 64]> = const { std::cell::Cell::new([None; 64]) };
+    static TEST_CHILD_HOLDS: std::cell::Cell<[Option<TestChildHold>; 64]> = const { std::cell::Cell::new([None; 64]) };
+    static TEST_EXPANDED_FINISH_UNWIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+fn next_test_hold_sequence() -> usize {
+    TEST_HOLD_SEQUENCE.with(|n| { let sequence = n.get(); n.set(sequence + 1); sequence })
+}
+#[cfg(test)]
+fn reset_parent_holds_for_tests() {
+    TEST_HOLD_SEQUENCE.with(|n| n.set(0));
+    TEST_PARENT_HOLDS.with(|n| n.set([None; 64]));
+    TEST_CHILD_HOLDS.with(|n| n.set([None; 64]));
+    TEST_EXPANDED_FINISH_UNWIND.with(|n| n.set(false));
+}
+#[cfg(test)]
+fn observe_parent_hold_for_tests(phase: TestHoldPhase, imports: &OwnedExternalCharge,
+    root: &OwnedBudget, importer_empty: bool) -> TestParentHold {
+    observe_parent_budget_hold_for_tests(phase, imports, root.budget(), importer_empty)
+}
+#[cfg(test)]
+fn observe_parent_budget_hold_for_tests(phase: TestHoldPhase, imports: &OwnedExternalCharge,
+    budget: &Budget, importer_empty: bool) -> TestParentHold {
+    let record = TestParentHold {
+        phase, guard_address: imports as *const _ as usize,
+        budget_address: imports.budget() as *const _ as usize, same_budget: imports.is_for(budget),
+        payload: imports.payload_bytes(), charged: imports.charged_bytes(), used: budget.used_bytes(),
+        importer_empty, sequence: next_test_hold_sequence(),
+        empty_guard_drops: EMPTY_GUARD_DROPS.with(|n| n.get()),
+        terminals: PublicSourceImport::key_terminals_for_tests(),
+    };
+    TEST_PARENT_HOLDS.with(|n| {
+        let mut records = n.get();
+        if let Some(slot) = records.get_mut(record.sequence) { *slot = Some(record); }
+        n.set(records);
+    });
+    record
+}
+#[cfg(test)]
+fn observe_child_entry_for_tests(phase: TestHoldPhase, importer: Option<&PublicSourceImport>, budget: &Budget) {
+    let charge = importer.and_then(PublicSourceImport::entry_charge_for_tests);
+    let record = TestChildHold {
+        phase, budget_address: budget as *const _ as usize,
+        payload: charge.map(OwnedExternalCharge::payload_bytes),
+        charged: charge.map(OwnedExternalCharge::charged_bytes),
+        same_budget: charge.map(|charge| charge.is_for(budget)),
+        used: budget.used_bytes(), sequence: next_test_hold_sequence(),
+    };
+    TEST_CHILD_HOLDS.with(|n| {
+        let mut records = n.get();
+        if let Some(slot) = records.get_mut(record.sequence) { *slot = Some(record); }
+        n.set(records);
+    });
+}
+#[cfg(test)]
+fn parent_holds_for_tests() -> Vec<TestParentHold> {
+    TEST_PARENT_HOLDS.with(|n| n.get().into_iter().flatten().collect())
+}
+#[cfg(test)]
+fn child_holds_for_tests() -> Vec<TestChildHold> {
+    TEST_CHILD_HOLDS.with(|n| n.get().into_iter().flatten().collect())
+}
+impl<T: RetirementOwner> std::ops::Deref for PendingRetirementGuard<T> {
+    type Target = T;
+    fn deref(&self) -> &T { self.0.as_ref().expect("retirement owner installed") }
+}
+impl<T: RetirementOwner> std::ops::DerefMut for PendingRetirementGuard<T> {
+    fn deref_mut(&mut self) -> &mut T { self.0.as_mut().expect("retirement owner installed") }
+}
+impl Drop for SourceRequestImport {
+    fn drop(&mut self) {
+        if let Some(pending) = self.0.as_mut() { pending.retire_candidate(); }
+        #[cfg(test)]
+        ingress::handoff_tests::observe_source_request_import_drop(self);
+    }
+}
+
+// O belongs to surviving parent imports, never child's ENTRY reservation.
+// Box/slice-free scalar layout: no array-sized const cycle through INNER.
+pub(in crate::replicated_decoder) const KEY_OUTER_LAYOUT: (usize, usize) = {
+    use crate::replicated_decoder::public_source::{norm_frame, norm_slot};
+    norm_frame([
+        norm_slot::<PendingRetirementGuard>(), norm_slot::<PendingRetirementGuard>(),
+        norm_slot::<Option<Pending>>(), norm_slot::<Option<Pending>>(),
+        norm_slot::<&'static mut PublicSourceImport>(), norm_slot::<&'static mut PublicSourceImport>(),
+        norm_slot::<&'static mut PendingRetirementGuard>(), norm_slot::<&'static mut PendingRetirementGuard>(),
+        norm_slot::<Option<&'static mut Pending>>(), norm_slot::<Option<&'static mut Pending>>(),
+        norm_slot::<Option<&'static mut PublicSourceImport>>(), norm_slot::<Option<&'static mut PublicSourceImport>>(),
+        norm_slot::<bool>(), norm_slot::<bool>(), norm_slot::<()>(), norm_slot::<()>(),
+    ])
+};
+
+fn json_limits() -> json::Limits {
+    original_source::byte_ingress_json_limits(1 << 20)
 }
 fn source_limits() -> original_source::Limits {
     original_source::Limits {
@@ -911,30 +1075,7 @@ fn test_policy_factory_trap() {
     });
 }
 fn import_json(root: &OwnedBudget, raw: &[u8]) -> Result<OwnedCharged<json::ImportedValue>, Error> {
-    let original = root
-        .charge_external(raw.len())
-        .map_err(|_| Error::Bounds)?
-        .try_build(|_| {
-            // Only the named borrowed slice participates in this COPY window;
-            // its caller's allocation capacity is unknown. The destination and
-            // owner control are ALREADY reserved on this same counter.
-            root.budget().admit_peak(
-                root.budget()
-                    .used_bytes()
-                    .checked_add(raw.len())
-                    .ok_or(pllm_garble::shared_allocation::Error::Resource)?,
-            )?;
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(raw.len())
-                .map_err(|_| pllm_garble::shared_allocation::Error::Resource)?;
-            if bytes.capacity() != raw.len() {
-                return Err(pllm_garble::shared_allocation::Error::Resource);
-            }
-            bytes.extend_from_slice(raw);
-            Ok(bytes)
-        })
-        .map_err(|_| Error::Bounds)?;
+    let original = original_source::acquire_raw(root, raw).map_err(|_| Error::Bounds)?;
     import_json_owner(root, original)
 }
 fn import_json_owner(
@@ -977,6 +1118,10 @@ pub(in crate::replicated_decoder) fn configure_bootstrap(
 #[cfg(test)]
 thread_local! {
     static PUBLIC_OWNER_DROP:std::cell::Cell<Option<(bool,usize,usize)>>=const{std::cell::Cell::new(None)};
+    // Copied fixed inventory inputs, NOT prepaid-work outputs or authority.
+    // Tests independently reconstruct both finalization quotes and compare
+    // their entire sum plus PUBLIC-only tail with the genuine ledger delta.
+    static PUBLIC_FINALIZE_INPUTS:std::cell::Cell<(usize,usize)>=const{std::cell::Cell::new((0,0))};
 }
 #[cfg(test)]
 pub(in crate::replicated_decoder::program) fn test_public_owner_drop(
@@ -988,6 +1133,29 @@ pub(in crate::replicated_decoder::program) fn test_public_owner_drop(
 // its independent same-counter reservation. No credit from request/import
 // guards, which may already have retired inside emit.
 // Staged private compact ingress; production dispatch waits for owning Storage.
+// Source-once logical cover only. No root/plan/context/callback reference and no
+// Clone: moving this scalar into the location cannot form a retention cycle or
+// grant any later request another work allowance. Minting remains gated on the
+// shared source-work quote and a successful original-ledger debit.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) struct SourceBackingTail {
+    prepaid_work: u64,
+}
+#[derive(Clone, Copy)]
+enum SourceSnapshotMode { Legacy, Candidate }
+impl SourceBackingTail {
+    fn prepay(original: &OriginalSourcePlan, controller: &OwnedExternalCharge, q_pub: usize, q_dir: usize) -> Result<Self, Error> {
+        let prepaid_work = pllm_models::source_work::source_backing_tail_quote(
+            pllm_models::source_work::SourceBackingBounds { q_pub, q_dir },
+        ).and_then(|quote| quote.total_work()).map_err(|_| Error::Bounds)?;
+        original.prepay_compiler_metadata(controller, prepaid_work).map_err(|_| Error::Bounds)?;
+        Ok(Self { prepaid_work })
+    }
+    pub(super) fn is_prepaid(&self) -> bool { self.prepaid_work != 0 }
+    #[cfg(test)]
+    pub(super) fn prepaid_work_for_tests(&self) -> u64 { self.prepaid_work }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 struct PublicSnapshotOwner {
     public: Arc<PublicSource>,
@@ -998,28 +1166,79 @@ struct PublicSnapshotOwner {
 struct PublicSnapshotCharge {
     #[cfg(test)]
     weak: std::sync::Weak<PublicSource>,
-    guard: OwnedExternalCharge,
+    guard: PublicSnapshotReservation,
+}
+enum PublicSnapshotReservation {
+    Legacy(OwnedExternalCharge),
+    // Reservation moved, not duplicated: the concrete directory owns it now.
+    Sponsored,
+}
+impl PublicSnapshotReservation {
+    fn is_for(&self, budget: &Budget) -> bool {
+        matches!(self, Self::Legacy(guard) if guard.is_for(budget))
+    }
 }
 #[cfg(test)]
 impl Drop for PublicSnapshotCharge {
     fn drop(&mut self) {
-        PUBLIC_OWNER_DROP.with(|state| {
+        if let PublicSnapshotReservation::Legacy(guard) = &self.guard { PUBLIC_OWNER_DROP.with(|state| {
             state.set(Some((
                 self.weak.upgrade().is_none(),
-                self.guard.budget().used_bytes(),
-                self.guard.charged_bytes(),
+                guard.budget().used_bytes(),
+                guard.charged_bytes(),
             )))
-        });
+        }); }
     }
 }
 impl PublicSnapshotOwner {
+    fn from_reserved(public: PublicSource, guard: PublicSnapshotReservation) -> Self {
+        let public = Arc::new(public);
+        #[cfg(test)]
+        let weak = match &guard {
+            PublicSnapshotReservation::Legacy(_) => Arc::downgrade(&public),
+            PublicSnapshotReservation::Sponsored => std::sync::Weak::new(),
+        };
+        Self { public, charge: PublicSnapshotCharge {
+            #[cfg(test)] weak,
+            guard,
+        } }
+    }
+    fn finish_source(
+        mode: SourceSnapshotMode, importer: PublicSourceImport,
+        original: &OriginalSourcePlan, controller: &OwnedExternalCharge,
+        imports: &OwnedExternalCharge, root: &OwnedBudget,
+        directory: Option<&snapshot_directory::OwnedSnapshotDirectory>,
+    ) -> Result<Self, Error> {
+        match mode {
+            SourceSnapshotMode::Legacy => Self::new(importer.finish().map_err(|_| Error::Binding)?, root),
+            SourceSnapshotMode::Candidate => Self::finish_candidate(
+                importer, original, controller, imports, root, directory.ok_or(Error::Binding)?,
+            ),
+        }
+    }
+    fn payload_bytes(public: &PublicSource) -> Result<usize, Error> {
+        let (layout, _) = std::alloc::Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
+            .extend(std::alloc::Layout::new::<PublicSource>()).map_err(|_| Error::Bounds)?;
+        let outside = public.resident_metadata_bytes()?.checked_sub(size_of::<PublicSource>()).ok_or(Error::Bounds)?;
+        add(add(outside, layout.pad_to_align().size())?, size_of::<Self>())
+    }
+    fn check_budget(&self, budget: &Budget, directory: Option<&snapshot_directory::OwnedSnapshotDirectory>) -> Result<(), Error> {
+        match &self.charge.guard {
+            PublicSnapshotReservation::Legacy(guard) => {
+                if !guard.is_for(budget) { return Err(Error::Binding); }
+            }
+            PublicSnapshotReservation::Sponsored => {
+                let directory = directory.ok_or(Error::Binding)?;
+                if !self.public.retains_directory(directory) { return Err(Error::Binding); }
+                directory.check_source_sponsor(budget)?;
+            }
+        }
+        Ok(())
+    }
     // Not a default-route factory: only the staged consuming ingress calls this.
     #[cfg_attr(not(test), allow(dead_code))]
     fn new(public: PublicSource, root: &OwnedBudget) -> Result<Self, Error> {
-        let payload = add(
-            add(public.resident_metadata_bytes()?, 2 * size_of::<usize>())?,
-            size_of::<Self>(),
-        )?;
+        let payload = Self::payload_bytes(&public)?;
         let phase = add(
             root.budget().used_bytes(),
             add(payload, size_of::<OwnedExternalCharge>())?,
@@ -1030,17 +1249,114 @@ impl PublicSnapshotOwner {
         let guard = root.charge_external(payload).map_err(|_| Error::Bounds)?;
         // Reservation precedes Arc allocation. Its peak is recorded by SAME
         // source counter; descriptor/file backing comes from actual finish.
-        let public = Arc::new(public);
+        Ok(Self::from_reserved(public, PublicSnapshotReservation::Legacy(guard)))
+    }
+
+    // Private source-only opt-in. Both consuming representations keep genuine
+    // original/controller/import reservation alive across this entire call.
+    // No request/history/ExtendedMetadata route selects this constructor.
+    // Still authoring-only: the norm marker does NOT close variable importer
+    // refusal, finalizer ENTRY or late-census funding. No activation permission.
+    fn finish_candidate(
+        importer: PublicSourceImport,
+        original: &OriginalSourcePlan,
+        controller: &OwnedExternalCharge,
+        imports: &OwnedExternalCharge,
+        root: &OwnedBudget,
+        directory: &snapshot_directory::OwnedSnapshotDirectory,
+    ) -> Result<Self, Error> {
+        // Concrete fixed header/result/move slots. The stage embeds its tail;
+        // no second token is added for that same embedded storage.
+        struct FinalizeStage {
+            public: Option<PublicSource>,
+            tail: Option<SourceBackingTail>,
+            sponsor: Option<snapshot_directory::SourceBackingSponsor>,
+        }
+        let slots = [
+            size_of::<FinalizeStage>(),
+            size_of::<PublicSourceImport>(),
+            size_of::<Result<PublicSource, String>>(),
+            size_of::<Result<Self, Error>>(),
+            size_of::<Self>(),
+            size_of::<PublicSource>(), // shared Arc factory's moved payload
+            size_of::<PublicSnapshotReservation>(), // moved factory argument
+            size_of::<OwnedExternalCharge>(),
+            size_of::<Result<OwnedExternalCharge, NativeError>>(),
+            size_of::<Result<SourceBackingTail, Error>>(),
+            size_of::<pllm_models::source_work::SourceFinalizeBounds>(),
+            size_of::<pllm_models::source_work::SourceBackingBounds>(),
+            2 * size_of::<pllm_models::source_work::SourceControlQuote>(),
+            size_of::<Result<pllm_models::source_work::SourceControlQuote, pllm_models::source_work::SourceWorkError>>(),
+            size_of::<Result<u64, pllm_models::source_work::SourceWorkError>>(),
+            size_of::<(&OriginalSourcePlan, &OwnedExternalCharge, &OwnedExternalCharge,
+                &OwnedBudget, &snapshot_directory::OwnedSnapshotDirectory)>(),
+            16 * size_of::<usize>(),
+            // finish's fixed diagnostic, including String backing on refusal.
+            "incomplete public source import".len(),
+            "public source importer is retired".len(),
+        ];
+        let fixed = slots.into_iter().try_fold(std::mem::size_of_val(&slots), add)?;
         #[cfg(test)]
-        let weak = Arc::downgrade(&public);
-        Ok(Self {
-            public,
-            charge: PublicSnapshotCharge {
-                #[cfg(test)]
-                weak,
-                guard,
+        PUBLIC_FINALIZE_INPUTS.with(|state| state.set((fixed, slots.len())));
+        let seed = pllm_models::source_work::source_finalize_seed_quote(
+            pllm_models::source_work::SourceFinalizeBounds {
+                // Fixed identity/Option/header checks, three quote/debit results,
+                // finish cursor/length/offset/writer checks and stage transport.
+                protected_header: pllm_models::source_work::SourceControlBounds { visits: 64, logical_slot_bytes: fixed },
+                quote: pllm_models::source_work::SourceControlBounds { visits: slots.len(), logical_slot_bytes: fixed },
+                debit_refusal: pllm_models::source_work::SourceControlBounds { visits: 16, logical_slot_bytes: fixed },
             },
-        })
+        ).and_then(|quote| quote.total_work()).map_err(|_| Error::Bounds)?;
+        original.prepay_compiler_metadata(controller, seed).map_err(|_| Error::Bounds)?;
+        if !std::ptr::eq(original.budget(), root.budget()) || !imports.is_for(root.budget()) {
+            return Err(Error::Binding);
+        }
+        directory.check_budget(root.budget())?;
+        directory.check_directory_sponsor(root.budget())?;
+        // New finalization/move/result slots need their own reservation too;
+        // the old importer/DTO reservation is only a borrowed size bound.
+        if add(root.budget().used_bytes(), add(fixed, size_of::<OwnedExternalCharge>())?)? > MAX_PROGRAM_BYTES {
+            return Err(Error::Bounds);
+        }
+        let _finalize_charge = root.charge_external(fixed).map_err(|_| Error::Bounds)?;
+        // The existing importer construction quote bounds its copied keys, map
+        // entries and file Arcs by this reservation. It is a size bound ONLY:
+        // pay fresh work here, never spend its old DTO/import work a second time.
+        // A map entry costs >= one byte, so 16 visits per admitted payload byte
+        // bounds the census loop's key/entry/Arc/checked-arithmetic transitions.
+        let import_bytes = imports.payload_bytes();
+        if import_bytes > MAX_PROGRAM_BYTES { return Err(Error::Bounds); }
+        let census_visits = import_bytes.checked_mul(16).ok_or(Error::Bounds)?;
+        let census = pllm_models::source_work::source_finalize_seed_quote(
+            pllm_models::source_work::SourceFinalizeBounds {
+                protected_header: pllm_models::source_work::SourceControlBounds { visits: 16, logical_slot_bytes: fixed },
+                quote: pllm_models::source_work::SourceControlBounds { visits: census_visits, logical_slot_bytes: add(import_bytes, fixed)? },
+                debit_refusal: pllm_models::source_work::SourceControlBounds { visits: 16, logical_slot_bytes: fixed },
+            },
+        ).and_then(|quote| quote.total_work()).map_err(|_| Error::Bounds)?;
+        original.prepay_compiler_metadata(controller, census).map_err(|_| Error::Bounds)?;
+        let mut stage = FinalizeStage { public: Some(importer.finish().map_err(|_| Error::Binding)?), tail: None, sponsor: None };
+        let public = stage.public.as_ref().ok_or(Error::Retired)?;
+        if !public.retains_directory(directory) { return Err(Error::Binding); }
+        let q_pub = Self::payload_bytes(public)?;
+        // Directory acquisition/retirement was paid before acquisition. This
+        // later PUBLIC-only obligation cannot remint its directory component.
+        stage.tail = Some(SourceBackingTail::prepay(original, controller, q_pub, 0)?);
+        if add(root.budget().used_bytes(), add(q_pub, size_of::<OwnedExternalCharge>())?)? > MAX_PROGRAM_BYTES {
+            return Err(Error::Bounds);
+        }
+        stage.sponsor = Some(snapshot_directory::SourceBackingSponsor {
+            tail: stage.tail.take().ok_or(Error::Retired)?,
+            charge: root.charge_external(q_pub).map_err(|_| Error::Bounds)?,
+        });
+        if let Err((error, sponsor)) = directory.install_source_sponsor(stage.sponsor.take().ok_or(Error::Retired)?) {
+            // Public payload first, intact failed candidate next; caller still
+            // holds original/controller/import guard/root. Keep original error.
+            stage.sponsor = Some(sponsor);
+            return Err(error);
+        }
+        // Install precedes public Arc creation/escape; directory backs F=0 too.
+        Ok(Self::from_reserved(stage.public.take().ok_or(Error::Retired)?, PublicSnapshotReservation::Sponsored))
     }
 }
 
@@ -1129,6 +1445,27 @@ impl SourceRequestImport {
     }
 
     fn new_inner(raw: &[u8], server: Option<(&[u8], &[u8])>) -> Result<Self, Error> {
+        Self::new_inner_mode(raw, server, None)
+    }
+
+    // Genuine directory-only candidate test ingress, selected BEFORE geometry
+    // or directory acquisition. Ordinary public constructors cannot select it.
+    // Importer remains Legacy here: genuine norm/key adapters separately enter
+    // into_pending_candidate; directory funding must not activate that profile.
+    #[cfg(test)]
+    fn new_checked_public_directory_candidate(
+        raw: &[u8], experiment: &[u8], config: &[u8], prepared: bool,
+    ) -> Result<Self, Error> {
+        if experiment.is_empty() || experiment.len() > 32 << 10
+            || config.is_empty() || config.len() > crate::replicated_decoder::source_policy::CONFIG_BYTES {
+            return Err(Error::Bounds);
+        }
+        Self::new_inner_mode(raw, Some((experiment, config)), Some(prepared))
+    }
+
+    fn new_inner_mode(
+        raw: &[u8], server: Option<(&[u8], &[u8])>, candidate_directory: Option<bool>,
+    ) -> Result<Self, Error> {
         use crate::replicated_decoder::source_policy;
         if raw.is_empty() || raw.len() > 1 << 20 {
             return Err(Error::Bounds);
@@ -1138,8 +1475,16 @@ impl SourceRequestImport {
         root.reserve_bootstrap(bootstrap).map_err(prefix_bounds_error)?;
         // Full actual Pending/control layouts, before all source factories.
         // SAME guard subsequently transfers into emission/finalization.
+        // Candidate issuer boundary precedes C9/original geometry. Storage is
+        // admitted for the whole opt-in ingress before policy knows Compact vs
+        // Expanded. Expanded leaves these optional directory slots unused and
+        // never creates a directory or debits a directory tail.
+        let controller_bytes = if candidate_directory.is_some() {
+            pending_controller_bytes().checked_add(snapshot_directory::DIRECTORY_ENTRY_BYTES)
+                .ok_or(Error::Bounds)?
+        } else { pending_controller_bytes() };
         let controller = root
-            .charge_external(pending_controller_bytes())
+            .charge_external(controller_bytes)
             .map_err(prefix_bounds_error)?;
         // Additional named server controller/return slots BEFORE C9 factories.
         // Caller CPython backing/allocator/RSS remains outside this logical
@@ -1230,18 +1575,25 @@ impl SourceRequestImport {
                 crate::replicated_decoder::sdk::SourceStorage::Expanded,
             )
         };
-        let bootstrap =
-            original_source::bootstrap_bytes(&config, limits).map_err(|_| Error::Bounds)?;
-        let quote = original_source::quote(
-            config,
-            root.charge_external(bootstrap).map_err(|_| Error::Bounds)?,
-            workload,
-            limits,
-        )
-        .map_err(|_| Error::Binding)?;
-        #[cfg(test)]
-        test_policy_factory_trap();
-        let original = quote.construct().map_err(|_| Error::Binding)?;
+        let original = if storage == crate::replicated_decoder::sdk::SourceStorage::Compact
+            && candidate_directory.is_none() {
+            let request = request_source_limits(workload.max_new_tokens)?;
+            let bootstrap = original_source::request_bootstrap_bytes(&config, limits, request)
+                .map_err(|_| Error::Bounds)?;
+            let quote = original_source::quote_request(config,
+                root.charge_external(bootstrap).map_err(|_| Error::Bounds)?, workload, limits, request,
+            ).map_err(|_| Error::Binding)?;
+            #[cfg(test)] test_policy_factory_trap();
+            quote.construct().map_err(|_| Error::Binding)?.into_transport()
+        } else {
+            // Generic Expanded/isolated and inactive Candidate stay generic.
+            let bootstrap = original_source::bootstrap_bytes(&config, limits).map_err(|_| Error::Bounds)?;
+            let quote = original_source::quote(config,
+                root.charge_external(bootstrap).map_err(|_| Error::Bounds)?, workload, limits,
+            ).map_err(|_| Error::Binding)?;
+            #[cfg(test)] test_policy_factory_trap();
+            quote.construct().map_err(|_| Error::Binding)?
+        };
         // Manifest DTO bound from the SAME admitted immutable C9 tree. Price a
         // complete typed tree node per JSON span (including staging/overwrite),
         // plus all decoded text. This is deliberately conservative, no MAX-cap
@@ -1280,16 +1632,29 @@ impl SourceRequestImport {
                     .map_err(|_| pllm_garble::shared_allocation::Error::Resource)
             })
             .map_err(|_| Error::Binding)?;
-        ingress::OwnedSourceIngress {
-            directory: None,
+        let directory = match (candidate_directory, storage) {
+            (Some(prepared), crate::replicated_decoder::sdk::SourceStorage::Compact) => {
+                let directory = if prepared {
+                    let directory = snapshot_directory::OwnedSnapshotDirectory::prepare_candidate(&original, &controller, &root)?;
+                    directory.start()?;
+                    directory
+                } else {
+                    snapshot_directory::OwnedSnapshotDirectory::create_candidate(&original, &controller, &root)?
+                };
+                Some(directory)
+            }
+            _ => None,
+        };
+        let ingress = ingress::OwnedSourceIngress {
+            directory,
             original,
             raw: SourceIngressRaw::Wire(imported),
             limits,
             storage,
             controller,
             root,
-        }
-        .into_pending(manifest)
+        };
+        ingress.into_pending(manifest)
     }
 
     pub fn session(&self) -> Result<[u8; 32], Error> {
@@ -1304,12 +1669,22 @@ impl SourceRequestImport {
     pub fn append(&mut self, key: &str, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         #[cfg(test)]
         test_policy_factory_trap();
-        let mut owner = self.0.take().ok_or(Error::Retired)?;
+        let mut owner = PendingRetirementGuard(Some(self.0.take().ok_or(Error::Retired)?));
+        #[cfg(test)]
+        {
+            observe_child_entry_for_tests(TestHoldPhase::AppendBefore, Some(&owner.importer), owner.root.budget());
+            observe_parent_hold_for_tests(TestHoldPhase::AppendBefore, &owner.imports, &owner.root, owner.importer.is_empty_for_tests());
+        }
         owner
             .importer
             .append(key, offset, bytes)
-            .map_err(|_| Error::Binding)?;
-        self.0 = Some(owner);
+            .map_err(|_| {
+                #[cfg(test)]
+                observe_parent_hold_for_tests(TestHoldPhase::AppendRefusal, &owner.imports, &owner.root, owner.importer.is_empty_for_tests());
+                Error::Binding
+            })?;
+        self.0 = owner.0.take();
+        drop(owner); // empty O retires while restored parent's imports cover it
         Ok(())
     }
     pub fn finish(mut self) -> Result<crate::replicated_decoder::sdk::SourceRequestProgram, Error> {
@@ -1318,8 +1693,12 @@ impl SourceRequestImport {
         {
             return crate::replicated_decoder::sdk::SourceRequestProgram::finish_compact(self);
         }
+        let mut owner = PendingRetirementGuard(Some(self.0.take().ok_or(Error::Retired)?));
+        owner.root.budget()
+            .admit_peak(owner.root.budget().used_bytes())
+            .map_err(|_| Error::Bounds)?;
         let Pending {
-            directory: _,
+            directory,
             importer,
             original,
             manifest,
@@ -1330,21 +1709,43 @@ impl SourceRequestImport {
             imports,
             controller,
             root,
-        } = self.0.take().ok_or(Error::Retired)?;
-        root.budget()
-            .admit_peak(root.budget().used_bytes())
-            .map_err(|_| Error::Bounds)?;
-        let public = Arc::new(importer.finish().map_err(|_| Error::Binding)?);
+        } = owner.0.take().expect("expanded retirement owner installed");
+        let mut importing = compact_pending::ImportStage {
+            importer: Some(importer), charge: Some(imports),
+        };
+        // Destination owns original imports BEFORE empty O is destroyed; no
+        // callbacks/fallible work or repricing intervene in this handoff.
+        #[cfg(test)]
+        {
+            observe_child_entry_for_tests(TestHoldPhase::ExpandedBeforeEmpty, importing.importer.as_ref(), root.budget());
+            observe_parent_hold_for_tests(TestHoldPhase::ExpandedBeforeEmpty, importing.charge.as_ref().unwrap(), &root, false);
+        }
+        drop(owner);
+        #[cfg(test)]
+        {
+            observe_parent_hold_for_tests(TestHoldPhase::ExpandedAfterEmpty, importing.charge.as_ref().unwrap(), &root, false);
+            observe_parent_hold_for_tests(TestHoldPhase::ExpandedBeforeFinish, importing.charge.as_ref().unwrap(), &root, false);
+            if TEST_EXPANDED_FINISH_UNWIND.with(|flag| flag.replace(false)) {
+                panic!("expanded unwind after empty guard, before importer finish");
+            }
+        }
+        let public = Arc::new(importing.importer.take().ok_or(Error::Retired)?
+            .finish().map_err(|_| {
+                #[cfg(test)]
+                observe_parent_hold_for_tests(TestHoldPhase::ExpandedFinishRefusal, importing.charge.as_ref().unwrap(), &root, importing.importer.is_none());
+                Error::Binding
+            })?);
         let result = crate::replicated_decoder::sdk::SourceRequestProgram::construct(
             original,
             manifest,
             public,
             registry,
-            imports,
+            importing.charge.take().ok_or(Error::Retired)?,
             controller,
             limits,
             MAX_PROGRAM_BYTES,
         );
+        drop(directory); // concrete keepalive spans importer finish/refusal
         drop(raw);
         drop(root);
         result
@@ -1517,6 +1918,30 @@ impl ingress::OwnedSourceIngress {
         }
     }
 
+    // Private source-only norm-check candidate. Legacy wrappers never select
+    // this mode; a norm completion is not finalizer ENTRY permission.
+    fn into_pending_candidate(mut self, manifest: OwnedCharged<Manifest>) -> Result<SourceRequestImport, Error> {
+        if self.storage == crate::replicated_decoder::sdk::SourceStorage::Compact {
+            if let Some(directory) = &self.directory {
+                directory.check_directory_sponsor(self.root.budget())?;
+            } else {
+                // Earlier issuer admission, before the directory helper. The
+                // actual surviving controller is resized; a numeric bound alone
+                // is not substituted for its reservation. Keep self intact.
+                snapshot_directory::admit_candidate_entry(
+                    &self.original, &mut self.controller, &self.root,
+                )?;
+            }
+        }
+        #[cfg(not(test))]
+        { pending_transition_mode(self, manifest, SourceSnapshotMode::Candidate) }
+        #[cfg(test)]
+        {
+            let (ingress, manifest) = wrap_handoff(self, manifest, None);
+            pending_transition_mode(ingress, manifest, SourceSnapshotMode::Candidate)
+        }
+    }
+
     #[cfg(test)]
     fn into_pending_observed(
         self,
@@ -1531,6 +1956,14 @@ impl ingress::OwnedSourceIngress {
 fn pending_transition(
     ingress: HandoffIngress,
     manifest: HandoffSlot<OwnedCharged<Manifest>>,
+) -> Result<SourceRequestImport, Error> {
+    pending_transition_mode(ingress, manifest, SourceSnapshotMode::Legacy)
+}
+
+fn pending_transition_mode(
+    ingress: HandoffIngress,
+    manifest: HandoffSlot<OwnedCharged<Manifest>>,
+    mode: SourceSnapshotMode,
 ) -> Result<SourceRequestImport, Error> {
     // Bind in this order so refusal/unwind retires manifest before intact
     // ingress. This makes no claim that moved-from parameter storage retires.
@@ -1547,15 +1980,21 @@ fn pending_transition(
     let new_directory = match (ingress.storage, slot_ref(&ingress.directory).as_ref()) {
         (crate::replicated_decoder::sdk::SourceStorage::Compact, Some(owner)) => {
             owner.check_budget(ingress.root.budget())?;
+            if matches!(mode, SourceSnapshotMode::Candidate) {
+                owner.check_directory_sponsor(ingress.root.budget())?;
+            }
             None
         }
-        (crate::replicated_decoder::sdk::SourceStorage::Compact, None) => Some(
-            snapshot_directory::OwnedSnapshotDirectory::create(
+        (crate::replicated_decoder::sdk::SourceStorage::Compact, None) => Some(match mode {
+            SourceSnapshotMode::Legacy => snapshot_directory::OwnedSnapshotDirectory::create(
                 slot_ref(&ingress.original),
                 slot_ref(&ingress.controller),
                 &ingress.root,
             )?,
-        ),
+            SourceSnapshotMode::Candidate => snapshot_directory::OwnedSnapshotDirectory::create_candidate(
+                slot_ref(&ingress.original), slot_ref(&ingress.controller), &ingress.root,
+            )?,
+        }),
         (crate::replicated_decoder::sdk::SourceStorage::Expanded, None) => None,
         _ => return Err(Error::Binding),
     };
@@ -1581,13 +2020,21 @@ fn pending_transition(
         registry
             .resize_payload(q.new_owned_peak_bytes)
             .map_err(|_| Error::Bounds)?;
+        // The new request constructor allowance is for VALIDATED records only.
+        // This existing funnel separately debits its actual semantic/source
+        // metadata visit envelope BEFORE source_shapes/validate_source_records.
+        // Its preceding admission/census scans are NOT funded retrospectively
+        // from the new postvalidation T/R/K/D/B bound.
         let descriptors = SourceRegistry::from_original_records_checked(
             slot_ref(&ingress.original),
             &owners,
             &registry,
             MAX_PROGRAM_BYTES,
         )?;
-        let q = PublicSourceImport::construction_quote(&descriptors, ingress.root.budget().used_bytes())?;
+        let q = match mode {
+            SourceSnapshotMode::Legacy => PublicSourceImport::construction_quote(&descriptors, ingress.root.budget().used_bytes())?,
+            SourceSnapshotMode::Candidate => PublicSourceImport::construction_quote_candidate(&descriptors, ingress.root.budget().used_bytes())?,
+        };
         q.admit(MAX_PROGRAM_BYTES)?;
         imports
             .resize_payload(q.new_owned_peak_bytes)
@@ -1595,17 +2042,23 @@ fn pending_transition(
         ingress.root.budget()
             .admit_peak(ingress.root.budget().used_bytes())
             .map_err(|_| Error::Bounds)?;
-        let importer = PublicSourceImport::new_checked_location(
-            &descriptors,
-            ingress.root.budget()
-                .used_bytes()
-                .checked_sub(imports.payload_bytes())
-                .ok_or(Error::Bounds)?,
-            MAX_PROGRAM_BYTES,
-            directory.map(|owner| {
-                Arc::clone(owner) as Arc<dyn pllm_core::public_file::SnapshotDirectory>
-            }),
-        )?;
+        let importer = match mode {
+            SourceSnapshotMode::Legacy => PublicSourceImport::new_checked_location(
+                &descriptors,
+                ingress.root.budget().used_bytes().checked_sub(imports.payload_bytes()).ok_or(Error::Bounds)?,
+                MAX_PROGRAM_BYTES,
+                directory.map(|owner| Arc::clone(owner) as Arc<dyn pllm_core::public_file::SnapshotDirectory>),
+            )?,
+            SourceSnapshotMode::Candidate => PublicSourceImport::new_checked_location_candidate(
+                &descriptors,
+                slot_ref(&ingress.original),
+                slot_ref(&ingress.controller),
+                &imports,
+                &ingress.root,
+                directory,
+                q.new_owned_peak_bytes,
+            )?,
+        };
         (importer, registry, imports)
     };
     // Commit only after the last fallible call and the preparation borrows.
@@ -1641,3 +2094,60 @@ fn pending_transition(
 #[cfg(test)]
 #[path = "source_entry_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod shared_raw_ingress_regression {
+    use super::*;
+    use pllm_garble::shared_allocation::MAX_ALLOCATION_BYTES;
+
+    #[test]
+    fn legacy_json_limits_remain_frozen_after_generic_extraction() {
+        let limits = json_limits();
+        assert_eq!((limits.max_source_bytes, limits.max_nodes, limits.max_depth),
+            (1 << 20, 65536, 16));
+        assert_eq!((limits.max_string_bytes, limits.max_number_bytes, limits.max_number_work),
+            (1 << 20, 64, 100_000_000));
+        assert_eq!((limits.max_work, limits.max_payload_bytes), (1_000_000_000, 8 << 20));
+        assert_eq!(original_source::bootstrap_json_limits().max_source_bytes, 16384);
+    }
+
+    #[test]
+    fn legacy_raw_import_and_shared_acquisition_retain_same_original_owners_and_work() {
+        let first = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let second = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let raw = br#"{"a":[1,true,"text"],"b":null}"#;
+        let legacy = import_json(&first, raw).unwrap();
+        let original = original_source::acquire_raw(&second, raw).unwrap();
+        let pointer = original.payload().as_ptr();
+        let shared = import_json_owner(&second, original).unwrap();
+        assert_eq!(legacy.payload().value(), shared.payload().value());
+        assert_eq!(shared.payload().raw().as_ptr(), pointer);
+        assert_eq!(shared.payload().raw(), raw);
+        assert!(std::ptr::eq(shared.payload().budget(), second.budget()));
+        let old = legacy.payload().resources();
+        let new = shared.payload().resources();
+        assert_eq!(old.work, new.work);
+        assert_eq!(old.incoming_owner_bytes, new.incoming_owner_bytes);
+        assert_eq!(old.required_working_payload, new.required_working_payload);
+        assert_eq!(old.working_charge_bytes, new.working_charge_bytes);
+        assert_eq!(old.original_owners_peak_bytes, new.original_owners_peak_bytes);
+        assert_eq!(first.budget().used_bytes(), second.budget().used_bytes());
+        assert_eq!(first.budget().admitted_peak_bytes(), second.budget().admitted_peak_bytes());
+    }
+
+    #[test]
+    fn legacy_raw_import_keeps_allocation_before_parser_refusal_and_error_mapping() {
+        let budget = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        assert!(matches!(import_json(&budget, b"{"), Err(Error::Binding)));
+        assert!(matches!(import_json(&budget, b""), Err(Error::Binding)));
+        let baseline = budget.budget().used_bytes();
+        // This is legacy's 1MiB ceiling, NOT either new private ceiling. Legacy
+        // still acquires the raw owner before JSON's max_source refusal.
+        let raw = vec![b' '; (1 << 20) + 1];
+        assert!(matches!(import_json(&budget, &raw), Err(Error::Binding)));
+        assert!(budget.budget().admitted_peak_bytes()
+            >= baseline + 2 * raw.len() + size_of::<OwnedCharged<Vec<u8>>>());
+        let small = OwnedBudget::new(baseline).unwrap();
+        assert!(matches!(import_json(&small, b"{"), Err(Error::Bounds)));
+    }
+}

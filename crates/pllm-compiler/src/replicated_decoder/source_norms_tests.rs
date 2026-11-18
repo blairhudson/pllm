@@ -386,6 +386,112 @@ fn source_projection1_successful_norm_component() {
 }
 
 #[test]
+fn storage_hull_covers_admissible_column_block_and_tail_boundaries() {
+    for columns in [1usize, pllm_core::integer_bounds::MAX_COLUMNS] {
+        let hull = BlockScan::storage_hull_bytes(columns).unwrap();
+        for block_rows in [1usize, 128] {
+            for blocks in [1usize, MAX_BLOCKS] {
+                let full_rows = blocks * block_rows;
+                assert!(BlockScan::payload_bytes(full_rows, columns, block_rows).unwrap() <= hull);
+                // A partial final block still retains the same block count.
+                let tail_rows = full_rows - (block_rows - 1);
+                assert_eq!(tail_rows.div_ceil(block_rows), blocks);
+                assert!(BlockScan::payload_bytes(tail_rows, columns, block_rows).unwrap() <= hull);
+            }
+        }
+        assert_eq!(BlockScan::payload_bytes(129, columns, 129), Err(Error::Shape));
+        assert_eq!(BlockScan::payload_bytes(MAX_BLOCKS + 1, columns, 1), Err(Error::Bounds));
+    }
+}
+
+#[test]
+fn storage_hull_large_vocabulary_is_not_square_geometry_admission() {
+    let hull = BlockScan::storage_hull_bytes(151_936).unwrap();
+    assert_eq!(151_936usize.div_ceil(64), 2374);
+    assert!(BlockScan::payload_bytes(151_936, 896, 64).unwrap() <= hull);
+    // Adapter column validation precedes source block-count validation.
+    assert_eq!(BlockScan::payload_bytes(151_936, 151_936, 1), Err(Error::Shape));
+    assert_eq!(BlockScan::payload_bytes(1, 16_385, 1), Err(Error::Shape));
+    assert_eq!(BlockScan::payload_bytes(0, 16_385, 1), Err(Error::Shape));
+}
+
+#[test]
+fn storage_hull_zero_refuses_and_huge_column_bounds_clamp_safely() {
+    assert_eq!(BlockScan::storage_hull_bytes(0), Err(Error::Bounds));
+    let maximum = BlockScan::storage_hull_bytes(pllm_core::integer_bounds::MAX_COLUMNS).unwrap();
+    assert_eq!(BlockScan::storage_hull_bytes(usize::MAX), Ok(maximum));
+    let fixed = STORAGE_HULL_FIXED_BYTES.unwrap();
+    assert_eq!(
+        BlockScan::storage_hull_bytes(1),
+        Ok(MatrixScan::payload_bytes(1, 1).unwrap() + fixed)
+    );
+    assert_eq!(
+        maximum,
+        MatrixScan::payload_bytes(1, pllm_core::integer_bounds::MAX_COLUMNS).unwrap() + fixed
+    );
+    assert!(fixed >= MAX_BLOCKS * std::mem::size_of::<Block>());
+    // One record backing, one maximum column backing, plus typed controls;
+    // neither the vocabulary square nor four heap copies enter this hull.
+    assert!(maximum < MAX_METADATA_BYTES);
+}
+
+#[test]
+fn storage_hull_private_const_calculator_propagates_multiply_and_add_overflow() {
+    const MULTIPLY_OVERFLOW: Option<usize> = storage_hull_fixed_bytes(usize::MAX);
+    // Multiplication fits, leaving fewer than sizeof(Block) bytes; typed
+    // controls then overflow checked addition. Both evaluations are const.
+    const ADD_OVERFLOW: Option<usize> =
+        storage_hull_fixed_bytes(usize::MAX / std::mem::size_of::<Block>());
+    assert_eq!(MULTIPLY_OVERFLOW, None);
+    assert_eq!(ADD_OVERFLOW, None);
+    assert_eq!(storage_hull_fixed_bytes(MAX_BLOCKS), STORAGE_HULL_FIXED_BYTES);
+}
+
+#[test]
+fn block_capacity_check_exact_excess_and_overflow_are_pure_arithmetic() {
+    let block_bytes = std::mem::size_of::<Block>();
+    assert_eq!(check_block_capacity(0, 0), Ok(()));
+    assert_eq!(check_block_capacity(3, 3 * block_bytes), Ok(()));
+    assert_eq!(check_block_capacity(3, 3 * block_bytes - 1), Err(Error::Allocation));
+    assert_eq!(check_block_capacity(4, 3 * block_bytes), Err(Error::Allocation));
+    assert_eq!(
+        check_block_capacity(usize::MAX / block_bytes + 1, usize::MAX),
+        Err(Error::Bounds)
+    );
+    // Arithmetic refusal coverage, not evidence an allocator overreserved.
+}
+
+#[test]
+fn block_scan_constructors_keep_actual_block_capacity_within_quoted_allowance() {
+    for (rows, columns, block_rows) in [(1usize, 1, 1), (7, 5, 3), (6, 2, 2)] {
+        let scan = BlockScan::new(rows, columns, block_rows).unwrap();
+        let blocks = &scan.0.as_ref().unwrap().blocks;
+        let planned = rows.div_ceil(block_rows);
+        let allowance = planned.checked_mul(std::mem::size_of::<Block>()).unwrap();
+        let actual = blocks.capacity().checked_mul(std::mem::size_of::<Block>()).unwrap();
+        assert!(blocks.is_empty());
+        assert!(blocks.capacity() >= planned);
+        assert!(actual <= allowance);
+    }
+}
+
+#[test]
+fn block_scan_constructor_preserves_geometry_refusal_before_reservation() {
+    for (rows, columns, block_rows) in [
+        (0, 1, 1),
+        (1, 1, 0),
+        (1, 0, 1),
+        (1, 16_385, 1),
+        (MAX_BLOCKS + 1, 1, 1),
+        (usize::MAX, 2, 1),
+    ] {
+        let expected = BlockScan::payload_bytes(rows, columns, block_rows).unwrap_err();
+        assert!(matches!(expected, Error::Bounds | Error::Shape));
+        assert!(matches!(BlockScan::new(rows, columns, block_rows), Err(error) if error == expected));
+    }
+}
+
+#[test]
 fn import_envelope_legacy_empty_and_exact_geometry_agree() {
     assert_eq!(
         import_envelope(&SourceNorms::new()).unwrap(),
@@ -554,4 +660,286 @@ fn source_norm_blocks_reject_substituted_geometry_and_unknown_metadata() {
     let mut json = serde_json::to_value(&norms).unwrap();
     json["ignored"] = serde_json::json!(true);
     assert!(serde_json::from_value::<BlockNorms>(json).is_err());
+}
+
+fn request_op(id: &str, operator: Op, inputs: &[&str], shape: &[u64]) -> ModelOperation {
+    ModelOperation {
+        id: id.into(), operator, layer: None, state_kind: None,
+        inputs: inputs.iter().map(|s| (*s).into()).collect(),
+        output_shape: shape.to_vec(), attributes: serde_json::json!({}),
+    }
+}
+
+fn request_graph(operations: Vec<ModelOperation>) -> DecoderGraph {
+    DecoderGraph {
+        mode: pllm_models::DecoderMode::Prefill, batch: 1, query_sequence: 1,
+        maximum_key_sequence: 1, operations, state_inputs: vec![], state_outputs: vec![], output: String::new(),
+    }
+}
+
+fn request_fixture() -> DecoderGraph {
+    let input = request_op("input", Op::GeluErf, &[], &[1, 5]);
+    let mut linear = request_op("linear", Op::Linear, &["input"], &[1, 6]);
+    linear.attributes = serde_json::json!({"weight":"w", "bias":"b"});
+    let reshape = request_op("reshape", Op::Reshape, &["linear"], &[1, 1, 2, 3]);
+    let rotary = request_op("rotary", Op::RotaryEmbedding, &["reshape"], &[1, 1, 2, 3]);
+    request_graph(vec![input, linear, reshape, rotary])
+}
+
+fn compare_requests(graph: &DecoderGraph) -> Result<BTreeMap<String, (usize, usize, usize)>, Error> {
+    let before = graph.clone();
+    let legacy = requests(graph);
+    let funded = requests_funded(graph);
+    assert_eq!(funded, legacy);
+    assert_eq!(graph, &before);
+    funded
+}
+
+#[test]
+fn funded_reverse_typed_formula() {
+    use std::{collections::TryReserveError, mem::size_of};
+    // Independent absolute oracle: actual types, no production arithmetic or
+    // rate helpers. Small bounds make ordinary oracle arithmetic safe.
+    type RC = (usize, usize, usize, usize, Link, MemoState, Result<usize, ResolveError>);
+    for (n, max_id) in [(0usize, 0usize), (1, 9), (7, 257)] {
+        let q = n;
+        let h = n + 2 * q;
+        let d = n * h;
+        let p = n + q;
+        let l = size_of::<Link>();
+        let m = size_of::<MemoState>();
+        let u = size_of::<usize>();
+        let backings = n * (l + m + u);
+        let a = backings + n*m + (n+q)*m + n*(m+u+l) + n*(u+m) + n*l;
+        let push_headers = 2*n*(size_of::<Vec<Link>>() + size_of::<Vec<MemoState>>() + size_of::<Vec<usize>>());
+        let builder_header_reads = n * size_of::<Vec<Link>>();
+        let search = size_of::<SearchCtl<'static>>();
+        let build = size_of::<BuildCtl>();
+        let fill = size_of::<FillCtl>();
+        let rc = size_of::<RC>();
+        let reservation_common = u + size_of::<Result<(), TryReserveError>>() + size_of::<Result<ScratchBuffers, Error>>();
+        let reservation = [
+            size_of::<Vec<Link>>() + reservation_common,
+            size_of::<Vec<MemoState>>() + reservation_common,
+            size_of::<Vec<usize>>() + reservation_common,
+        ];
+        let cleanup = size_of::<[usize; 3]>() + size_of::<Error>() + size_of::<Result<(), Error>>();
+        let control = |extent: usize, events: usize, instances: usize| {
+            events * (1 + 2*extent) + 2*instances*extent
+        };
+        let search_work = control(search, h + (d+h) + d+d+d+d+d + h+h, h);
+        let build_work = control(build, 1 + (n+1) + n+n+n+n+n+n+n+n + 1, 1);
+        let fill_work = control(fill, 3 + (3*n+3) + 3*n + 3*n + 3, 3);
+        let resolver_work = control(rc, 2*q + 2*q + 2*p + 5*n + (n+q) + 3*n + q+q, q);
+        let expected_work = a + push_headers + builder_header_reads + 2*max_id*d
+            + (n+d)*size_of::<ModelOperation>() + 2*d*size_of::<&str>()
+            + n*size_of::<String>() + backings
+            + search_work + build_work + fill_work + resolver_work
+            + control(size_of::<FundedQuery<'static>>(), 2, 1)
+            + control(cleanup, 3+1+1, 1)
+            + reservation.into_iter().map(|s| control(s, 1+1+1+1+1+1, 1)).sum::<usize>();
+        let quote = funded_reverse_quote(n, max_id).unwrap();
+        assert_eq!((quote.searches, quote.inspections, quote.probes), (h, d, p));
+        assert_eq!(quote.scratch_bytes, size_of::<ScratchBuffers>() + backings);
+        assert_eq!(quote.peak_bytes, quote.scratch_bytes + size_of::<FundedQuery<'static>>()
+            + search + build + 3*fill + rc + reservation.into_iter().sum::<usize>() + cleanup);
+        assert_eq!(quote.work, u64::try_from(expected_work).unwrap());
+    }
+}
+
+#[test]
+fn funded_reverse_zero_and_exact_capacity() {
+    for n in [0usize, 1, 3, 17] {
+        let buffers = ScratchBuffers::new(n, None).unwrap();
+        assert_eq!([buffers.links.capacity(), buffers.memo.capacity(), buffers.path.capacity()], [n; 3]);
+        assert_eq!([buffers.links.len(), buffers.memo.len(), buffers.path.len()], [n; 3]);
+        assert!(buffers.links.iter().all(|v| *v == Link::Reject));
+        assert!(buffers.memo.iter().all(|v| *v == MemoState::Unseen));
+        assert!(buffers.path.iter().all(|v| *v == 0));
+    }
+    let quote = funded_reverse_quote(0, 0).unwrap();
+    assert_eq!(quote.scratch_bytes, std::mem::size_of::<ScratchBuffers>());
+    assert_eq!((quote.searches, quote.inspections, quote.probes), (0, 0, 0));
+    assert!(quote.work > 0); // vector/control lifecycle, not phantom backing
+    assert_eq!(funded_reverse_quote(0, usize::MAX), Err(Error::Bounds));
+}
+
+#[test]
+fn funded_reverse_overflow() {
+    assert_eq!(reverse_sum([usize::MAX, 1]), Err(Error::Bounds));
+    assert_eq!(reverse_mul(usize::MAX, 2), Err(Error::Bounds));
+    assert_eq!(reverse_control(usize::MAX, usize::MAX, usize::MAX), Err(Error::Bounds));
+    for (n, l) in [(usize::MAX, 0), (usize::MAX / 3, 1), (1, usize::MAX)] {
+        assert_eq!(funded_reverse_quote(n, l), Err(Error::Bounds));
+    }
+    // D overflow after H fits; no huge arrays or reserve attempts.
+    let n = usize::MAX / 4;
+    assert!(n.checked_mul(3).is_some());
+    assert!(n.checked_mul(n.checked_mul(3).unwrap()).is_none());
+    assert_eq!(funded_reverse_quote(n, 1), Err(Error::Bounds));
+}
+
+#[test]
+fn funded_reverse_last_duplicate_and_long_ids() {
+    let mut graph = request_fixture();
+    let mut last = graph.operations[1].clone();
+    last.attributes = serde_json::json!({"weight":"last"});
+    graph.operations.push(last);
+    let long = "same-prefix-".repeat(1024);
+    graph.operations[2].id = long.clone();
+    graph.operations[3].inputs[0] = long.clone();
+    graph.operations.push(request_op(&(long + "different"), Op::Tanh, &[], &[]));
+    assert_eq!(reverse_lookup(&graph.operations, "linear"), Some(4));
+    assert_eq!(compare_requests(&graph).unwrap(), BTreeMap::from([("last".into(), (6, 5, 3))]));
+}
+
+#[test]
+fn funded_reverse_unreachable_missing_unsupported_and_cycles() {
+    let mut graph = request_fixture();
+    graph.operations.extend([
+        request_op("missing", Op::Reshape, &["absent"], &[]),
+        request_op("unsupported", Op::Tanh, &[], &[]),
+        request_op("cycle-a", Op::Reshape, &["cycle-b"], &[]),
+        request_op("cycle-b", Op::RmsNorm, &["cycle-a"], &[]),
+        request_op("empty-transform", Op::RmsNorm, &[], &[]),
+        request_op("bad-linear", Op::Linear, &[], &[]),
+    ]);
+    let mut scratch = ScratchBuffers::new(graph.operations.len(), None).unwrap();
+    scratch.build_links(&graph.operations);
+    assert_eq!(scratch.links[4], Link::Reject);
+    assert_eq!(scratch.links[5], Link::Reject);
+    assert_eq!(scratch.links[6], Link::Next(7));
+    assert_eq!(scratch.links[7], Link::Next(6));
+    assert_eq!(scratch.links[8], Link::Reject);
+    assert_eq!(scratch.links[9], Link::Terminal); // no eager Linear validation
+    assert_eq!(compare_requests(&graph).unwrap(), BTreeMap::from([
+        ("b".into(), (6, 1, 3)), ("w".into(), (6, 5, 3)),
+    ]));
+}
+
+#[test]
+fn funded_reverse_reached_failure_and_mixed_precedence() {
+    for operator in [Op::GeluErf, Op::Tanh, Op::AttentionMask, Op::RotaryEmbedding] {
+        let mut graph = request_fixture();
+        graph.operations[2].operator = operator;
+        // A rotary-kind predecessor also emits, but cannot be traversed as a
+        // projection transform by the following rotary.
+        assert_eq!(compare_requests(&graph), Err(Error::Binding));
+    }
+    let mut graph = request_fixture();
+    graph.operations[2].inputs[0] = "absent".into();
+    assert_eq!(compare_requests(&graph), Err(Error::Binding));
+    graph.operations[2].inputs[0] = "reshape".into();
+    assert_eq!(compare_requests(&graph), Err(Error::Binding));
+    graph.operations[3].output_shape.clear();
+    assert_eq!(compare_requests(&graph), Err(Error::Shape)); // rank before cycle
+    graph.operations[3].output_shape = vec![1, 1, 1, 0];
+    graph.operations[3].inputs.clear();
+    assert_eq!(compare_requests(&graph), Err(Error::Binding)); // first input before width validity
+    graph = request_fixture();
+    graph.operations[1].attributes = serde_json::json!({});
+    graph.operations[1].inputs.clear();
+    graph.operations[1].output_shape.clear();
+    assert_eq!(compare_requests(&graph), Err(Error::Binding)); // weight first
+    graph.operations[1].attributes = serde_json::json!({"weight":"w"});
+    assert_eq!(compare_requests(&graph), Err(Error::Binding)); // input before rows
+    graph.operations[1].inputs.push("input".into());
+    assert_eq!(compare_requests(&graph), Err(Error::Shape));
+    graph.operations[1].output_shape.push(5);
+    graph.operations[0].output_shape.clear();
+    assert_eq!(compare_requests(&graph), Err(Error::Shape)); // columns before divisibility
+    graph.operations[0].output_shape.push(5);
+    assert_eq!(compare_requests(&graph), Err(Error::Shape)); // divisibility before payload
+    graph.operations[1].output_shape[0] = 6;
+    graph.operations[3].output_shape[3] = 0;
+    assert_eq!(compare_requests(&graph), Err(Error::Shape)); // payload rejects zero width
+}
+
+#[test]
+fn funded_reverse_shared_chains() {
+    let mut graph = request_fixture();
+    let norm = request_op("norm", Op::RmsNorm, &["reshape"], &[]);
+    graph.operations.push(norm);
+    for index in 0..32 {
+        graph.operations.push(request_op(&format!("rotary-{index}"), Op::RotaryEmbedding, &["norm"], &[1, 1, 2, 3]));
+    }
+    assert_eq!(compare_requests(&graph).unwrap(), BTreeMap::from([
+        ("b".into(), (6, 1, 3)), ("w".into(), (6, 5, 3)),
+    ]));
+}
+
+#[test]
+fn funded_reverse_long_chain() {
+    let mut graph = request_fixture();
+    let mut predecessor = String::from("linear");
+    for index in 0..1024 {
+        let id = format!("chain-{index}");
+        graph.operations.push(request_op(&id, Op::Reshape, &[&predecessor], &[]));
+        predecessor = id;
+    }
+    graph.operations[3].inputs[0] = predecessor;
+    assert_eq!(compare_requests(&graph).unwrap(), BTreeMap::from([
+        ("b".into(), (6, 1, 3)), ("w".into(), (6, 5, 3)),
+    ]));
+}
+
+#[test]
+fn funded_reverse_geometry_lookup_preserves_legacy_quirks() {
+    let mut graph = request_fixture();
+    // Geometry input is a direct lookup, even with unsupported producer kind.
+    // Only last shape dimension matters; extra inputs and dtype are ignored.
+    graph.operations[0].output_shape = vec![999, 0, 7];
+    graph.operations[1].inputs.push("nonexistent-extra".into());
+    graph.operations[2].inputs.push("nonexistent-extra".into());
+    graph.operations[3].inputs.push("nonexistent-extra".into());
+    graph.operations[1].attributes = serde_json::json!({"weight":"w", "bias":17, "dtype":"not-a-dtype"});
+    assert_eq!(compare_requests(&graph).unwrap(), BTreeMap::from([("w".into(), (6, 7, 3))]));
+    graph.operations.push(request_op("input", Op::AttentionMask, &[], &[1, 11]));
+    assert_eq!(compare_requests(&graph).unwrap(), BTreeMap::from([("w".into(), (6, 11, 3))]));
+}
+
+#[test]
+fn funded_reverse_empty_and_all_shadow_rotaries() {
+    assert_eq!(compare_requests(&request_graph(vec![])).unwrap(), BTreeMap::new());
+    let mut graph = request_fixture();
+    // Both rotaries remain emitters even though the last ID match is nonrotary.
+    let mut duplicate = graph.operations[3].clone();
+    duplicate.output_shape[3] = 2;
+    graph.operations.push(duplicate);
+    graph.operations.push(request_op("rotary", Op::Tanh, &[], &[]));
+    assert_eq!(compare_requests(&graph), Err(Error::Binding)); // conflicting widths
+    graph.operations[4].output_shape[3] = 3;
+    assert_eq!(compare_requests(&graph).unwrap(), BTreeMap::from([
+        ("b".into(), (6, 1, 3)), ("w".into(), (6, 5, 3)),
+    ]));
+    graph.operations[3].output_shape.clear();
+    assert_eq!(compare_requests(&graph), Err(Error::Shape)); // shadowed first still checked
+}
+
+#[test]
+fn funded_reverse_weight_and_bias_conflicts() {
+    let mut graph = request_fixture();
+    graph.operations[1].attributes["bias"] = serde_json::json!("w");
+    assert_eq!(compare_requests(&graph), Err(Error::Binding)); // weight inserted before bias
+    graph.operations[0].output_shape = vec![1];
+    assert_eq!(compare_requests(&graph).unwrap(), BTreeMap::from([("w".into(), (6, 1, 3))]));
+}
+
+#[test]
+fn funded_reverse_partial_allocation_cleanup() {
+    let graph = request_fixture();
+    let before = graph.clone();
+    let n = graph.operations.len();
+    for fail_before in 1..=3 {
+        let mut fault = ReserveFault { fail_before, ..ReserveFault::default() };
+        assert!(matches!(ScratchBuffers::new(n, Some(&mut fault)), Err(Error::Allocation)));
+        assert_eq!(fault.attempts, fail_before);
+        let mut expected = [0; 3];
+        expected[..fail_before - 1].fill(n);
+        // Observation is written ONLY after explicit drop in the common real /
+        // injected error branch. No pointer or live owner escapes that branch.
+        assert_eq!(fault.retired, Some(expected));
+        assert_eq!(graph, before);
+    }
+    assert_eq!(compare_requests(&graph).unwrap().len(), 2);
 }

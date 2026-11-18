@@ -34,6 +34,11 @@ enum Kind {
         source: TensorHandle,
         plan: CompactTokenLookup,
     },
+    TrieLookup {
+        weight: usize,
+        source: TensorHandle,
+        plan: CompactTrie,
+    },
     Projection {
         weight: usize,
         source: TensorHandle,
@@ -395,7 +400,9 @@ fn resolve_recipe_sources<'r, C: SourceAccess>(
         bias_norms: None,
     };
     match &op.kind {
-        Kind::Lookup { source, .. } => result.primary = Some(custody.resolve_tensor(source)?),
+        Kind::Lookup { source, .. } | Kind::TrieLookup { source, .. } => {
+            result.primary = Some(custody.resolve_tensor(source)?);
+        }
         Kind::Projection {
             source,
             norms,
@@ -422,6 +429,21 @@ fn resolve_recipe_sources<'r, C: SourceAccess>(
     Ok(result)
 }
 impl OwnedEpoch {
+    /// Exact immutable descriptor loan. Imports, gathers, aliases and ordinals
+    /// from another epoch never acquire a native owner here.
+    pub(in crate::replicated_decoder::program) fn trie_owner(
+        &self,
+        ordinal: usize,
+    ) -> Result<&Arc<runtime::trie::Plan>, Error> {
+        if ordinal >= self.next { return Err(Error::Binding); }
+        let slot = self.ops.partition_point(|op| op.first <= ordinal)
+            .checked_sub(1).ok_or(Error::Binding)?;
+        let op = &self.ops[slot];
+        match &op.kind {
+            Kind::TrieLookup { plan, .. } => plan.plan_owner(ordinal),
+            _ => Err(Error::Binding),
+        }
+    }
     #[cfg(test)]
     pub(in crate::replicated_decoder::program) fn test_negative_programs(
         &self,
@@ -644,6 +666,11 @@ impl<'a, G: ControllerAccounting> FrozenRegion<'a, G> {
                 PublishedKind::CacheSuffix => Kind::CacheSuffix,
                 PublishedKind::KvInitialize { layer, state } => Kind::KvInitialize { layer, state },
                 PublishedKind::Rotary(rows) => Kind::Rotary(rows),
+                PublishedKind::TrieLookup { weight, source, plan } => Kind::TrieLookup {
+                    weight,
+                    source: scope.tensor(source)?,
+                    plan, // Move actual tiles/Plan Arcs once; never regenerate.
+                },
                 PublishedKind::TokenLookup {
                     weight,
                     source,

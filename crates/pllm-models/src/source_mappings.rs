@@ -2,7 +2,8 @@
 //! capability set; lowering modules never dispatch on a model family name.
 
 use super::source_budget::{
-    preflight_dense_readout_source, HeadWidth, ReadoutContract, SelectionFailure,
+    preflight_dense_readout_source, preflight_dense_readout_bounded, HeadWidth, ReadoutContract,
+    SelectionFailure, SourceQuoteRefusal,
 };
 use super::{
     absolute_position_decoder, dense_gated_source, fused_dense_decoder, hybrid_text_decoder,
@@ -353,6 +354,34 @@ pub(super) fn admitted_lowerer(
     Ok(lower)
 }
 
+/// Retain representation data from the very entry that selected the factory.
+macro_rules! define_admitted_representation_lowerer {
+    ($name:ident, $error:ident, $convert:ident, $check:ident) => {
+pub(super) fn $name(
+    document: &Value,
+    workload: DecoderWorkload,
+    budget: DecoderExpansionBudget,
+) -> Result<(AdmittedLowering, Option<(RepresentationRecipe, HeadWidth, ReadoutContract)>,
+    Option<crate::config_census::CensusCallback>), $error> {
+    let (mapping, lower, preflight) =
+        eligible_mapping(document).map_err(SelectionFailure::$convert)?;
+    preflight.$check(document, workload, budget)?;
+    let representation = match (mapping.preflight.and_then(SourcePreflight::metadata), preflight) {
+        (Some(recipe), SourcePreflight::Dense(width, readout)) =>
+            recipe.representation.map(|facts| (facts, width, readout)),
+        _ => None,
+    };
+    let serialized_census = mapping.preflight.and_then(SourcePreflight::metadata)
+        .and_then(|recipe| recipe.serialized_census);
+    Ok((lower, representation, serialized_census))
+}
+    };
+}
+define_admitted_representation_lowerer!(admitted_representation_lowerer, ModelError,
+    into_model_error, check);
+define_admitted_representation_lowerer!(admitted_representation_lowerer_bounded, SourceQuoteRefusal,
+    into_bounded_refusal, check_bounded);
+
 fn eligible_mapping(
     document: &Value,
 ) -> Result<(&'static SourceMapping, AdmittedLowering, SourcePreflight), SelectionFailure> {
@@ -373,28 +402,55 @@ fn eligible_mapping_from(
     let lower = mapping
         .lower_admitted
         .ok_or(SelectionFailure::NoAdmittedFactory)?;
-    let preflight = mapping.preflight.ok_or(SelectionFailure::NoExpansionContract)?;
+    let preflight = mapping.preflight.ok_or(SelectionFailure::NoExpansionContract)?.base();
     Ok((mapping, lower, preflight))
 }
 #[derive(Clone, Copy)]
 enum SourcePreflight {
     Dense(HeadWidth, ReadoutContract),
     Other(fn(&Value, DecoderWorkload, DecoderExpansionBudget) -> Result<(), ModelError>),
+    // Registry data travels with the existing preflight/constructor entry.
+    Metadata(&'static SourcePreflight, MetadataRecipe),
 }
-impl SourcePreflight {
-    fn check(
+macro_rules! define_source_preflight_check {
+    ($name:ident, $error:ident, $dense:ident, $document:ident, $workload:ident,
+        $budget:ident, $callback:ident => $other:expr) => {
+    fn $name(
         self,
-        document: &Value,
-        workload: DecoderWorkload,
-        budget: DecoderExpansionBudget,
-    ) -> Result<(), ModelError> {
+        $document: &Value,
+        $workload: DecoderWorkload,
+        $budget: DecoderExpansionBudget,
+    ) -> Result<(), $error> {
         match self {
             Self::Dense(width, readout) => {
-                preflight_dense_readout_source(document, workload, budget, width, readout)
+                $dense($document, $workload, $budget, width, readout)
             }
-            Self::Other(preflight) => preflight(document, workload, budget),
+            Self::Other($callback) => $other,
+            Self::Metadata(base, _) => base.$name($document, $workload, $budget),
         }
     }
+    };
+}
+
+impl SourcePreflight {
+    fn base(self) -> Self {
+        match self {
+            Self::Metadata(base, _) => base.base(),
+            other => other,
+        }
+    }
+
+    fn metadata(self) -> Option<MetadataRecipe> {
+        match self {
+            Self::Metadata(_, recipe) => Some(recipe),
+            _ => None,
+        }
+    }
+
+    define_source_preflight_check!(check, ModelError, preflight_dense_readout_source,
+        document, workload, budget, preflight => preflight(document, workload, budget));
+    define_source_preflight_check!(check_bounded, SourceQuoteRefusal, preflight_dense_readout_bounded,
+        document, workload, budget, _preflight => Err(SourceQuoteRefusal::NoExpansionContract));
 }
 
 pub(super) fn dense_scalar_summary(
@@ -410,7 +466,7 @@ pub(super) fn dense_scalar_summary(
         .ok_or(SourceScalarSummaryError::Unsupported)?;
     // Only EXISTING allocation-free admitted dense contracts qualify. GPT's
     // eager adapter and unsupported source formats remain untouched.
-    match (mapping.lower_admitted, mapping.preflight) {
+    match (mapping.lower_admitted, mapping.preflight.map(SourcePreflight::base)) {
         (Some(_), Some(SourcePreflight::Dense(width, readout))) => {
             super::source_budget::dense_scalar_summary(document, workload, width, readout)
         }
@@ -420,29 +476,57 @@ pub(super) fn dense_scalar_summary(
 
 /// Declarative expansion contracts for the builders that opt in to bounded
 /// metadata admission. No graph construction or family-specific execution here.
-pub(super) fn metadata_expansion(
-    document: &Value,
-) -> Result<(&'static str, u64, u64, u64), ModelError> {
-    metadata_expansion_entry(document).ok_or_else(|| {
-        ModelError::Unsupported("source has no bounded metadata expansion contract".into())
-    })
+#[derive(Clone, Copy)]
+pub(super) struct MetadataRecipe {
+    pub layer_key: &'static str,
+    pub operations_per_layer: u64,
+    pub attribute_nodes_per_layer: u64,
+    pub fixed_operations: u64,
+    // None preserves GPT's old metadata quotation without asserting an admitted
+    // request contract for its eager (non-admitted) factory.
+    pub max_operation_inputs: Option<usize>,
+    pub state_collections_per_graph: Option<usize>,
+    pub max_identifier_bytes: Option<usize>,
+    pub representation: Option<RepresentationRecipe>,
+    // Descriptive only, retained from the same entry as the actual constructor.
+    // Never invoked by selection, preflight, quotation, or factory dispatch.
+    pub serialized_census: Option<crate::config_census::CensusCallback>,
 }
 
-pub(super) fn metadata_expansion_entry(document: &Value) -> Option<(&'static str, u64, u64, u64)> {
-    // (source format, layer field, operations per layer, attribute nodes/layer).
-    // Ordinary dense views have six fixed ops, learned-position views eight;
-    // each has two KV states per layer. Counts are tested against graph builders.
-    const MAPPINGS: &[(&str, &str, u64, u64, u64)] = &[
-        ("gpt2", "n_layer", 25, 480, 8),
-        ("qwen2", "num_hidden_layers", 28, 352, 6),
-        ("qwen3", "num_hidden_layers", 30, 384, 6),
-        ("llama", "num_hidden_layers", 28, 352, 6),
-    ];
+#[derive(Clone, Copy)]
+pub(super) enum RepresentationRecipe {
+    SharedDenseUnscaled {
+        qk_norm: bool,
+        attention_bias: bool,
+        epsilon_default: Option<&'static str>,
+        family: &'static str,
+        adapter: &'static str,
+    },
+}
+
+macro_rules! define_metadata_expansion {
+    ($name:ident, $error:ident, $missing:expr) => {
+pub(super) fn $name(
+    document: &Value,
+) -> Result<MetadataRecipe, $error> {
+    metadata_expansion_entry(document).ok_or_else(|| {
+        $missing
+    })
+}
+    };
+}
+define_metadata_expansion!(metadata_expansion, ModelError,
+    ModelError::Unsupported("source has no bounded metadata expansion contract".into()));
+define_metadata_expansion!(metadata_expansion_bounded, SourceQuoteRefusal,
+    SourceQuoteRefusal::NoMetadataExpansionContract);
+
+pub(super) fn metadata_expansion_entry(document: &Value) -> Option<MetadataRecipe> {
     let source = document.get("model_type").and_then(Value::as_str);
-    MAPPINGS
+    SOURCE_MAPPINGS
         .iter()
-        .find(|m| Some(m.0) == source)
-        .map(|m| (m.1, m.2, m.3, m.4))
+        .find(|mapping| Some(mapping.model_type) == source)
+        .and_then(|mapping| mapping.preflight)
+        .and_then(SourcePreflight::metadata)
 }
 
 pub(super) struct HybridSource<'a> {
@@ -650,7 +734,13 @@ const SOURCE_MAPPING_ENTRIES: &[SourceMapping] = &[
         // Its existing preflight eagerly parses/clones the configuration and
         // builds a JSON adapter. Do not enter that factory before reservation.
         lower_admitted: None,
-        preflight: Some(SourcePreflight::Other(absolute_position_decoder::preflight)),
+        preflight: Some(SourcePreflight::Metadata(
+            &SourcePreflight::Other(absolute_position_decoder::preflight),
+            MetadataRecipe { layer_key: "n_layer", operations_per_layer: 25,
+                attribute_nodes_per_layer: 480, fixed_operations: 8,
+                max_operation_inputs: None, state_collections_per_graph: None,
+                max_identifier_bytes: None, representation: None, serialized_census: None },
+        )),
     },
     SourceMapping {
         model_type: "qwen2",
@@ -662,10 +752,17 @@ const SOURCE_MAPPING_ENTRIES: &[SourceMapping] = &[
             lower_qwen_decoder(&config, workload)
         }),
         // lower_qwen_decoder -> shared lower_graph: final_norm -> LastToken -> OutputHead.
-        preflight: Some(SourcePreflight::Dense(
+        preflight: Some(SourcePreflight::Metadata(&SourcePreflight::Dense(
             HeadWidth::HiddenPerHead,
             ReadoutContract::LastToken,
-        )),
+        ), MetadataRecipe { layer_key: "num_hidden_layers", operations_per_layer: 28,
+            attribute_nodes_per_layer: 352, fixed_operations: 6,
+            max_operation_inputs: Some(5), state_collections_per_graph: Some(2),
+             max_identifier_bytes: Some(64),
+             serialized_census: Some(QwenConfig::serialized_source_census),
+             representation: Some(RepresentationRecipe::SharedDenseUnscaled {
+                qk_norm: false, attention_bias: true, epsilon_default: None,
+                 family: "qwen2", adapter: "pllm.qwen2.v1" }) })),
     },
     SourceMapping {
         model_type: "qwen3",
@@ -677,10 +774,17 @@ const SOURCE_MAPPING_ENTRIES: &[SourceMapping] = &[
             lower_qwen3_decoder(&config, workload)
         }),
         // lower_qwen3_decoder uses the same last-token graph, with Q/K normalization.
-        preflight: Some(SourcePreflight::Dense(
+        preflight: Some(SourcePreflight::Metadata(&SourcePreflight::Dense(
             HeadWidth::SourceField,
             ReadoutContract::LastToken,
-        )),
+        ), MetadataRecipe { layer_key: "num_hidden_layers", operations_per_layer: 30,
+            attribute_nodes_per_layer: 384, fixed_operations: 6,
+            max_operation_inputs: Some(5), state_collections_per_graph: Some(2),
+             max_identifier_bytes: Some(64),
+             serialized_census: Some(Qwen3Config::serialized_source_census),
+             representation: Some(RepresentationRecipe::SharedDenseUnscaled {
+                qk_norm: true, attention_bias: false, epsilon_default: None,
+                family: "qwen3", adapter: "pllm.qwen3.v1" }) })),
     },
     SourceMapping {
         model_type: "llama",
@@ -688,10 +792,18 @@ const SOURCE_MAPPING_ENTRIES: &[SourceMapping] = &[
         lower: lower_dense_gated,
         lower_admitted: Some(dense_gated_source::lower_admitted_value),
         // dense_gated_source -> lower_dense_decoder -> the same last-token graph.
-        preflight: Some(SourcePreflight::Dense(
+        preflight: Some(SourcePreflight::Metadata(&SourcePreflight::Dense(
             HeadWidth::HiddenPerHead,
             ReadoutContract::LastToken,
-        )),
+        ), MetadataRecipe { layer_key: "num_hidden_layers", operations_per_layer: 28,
+            attribute_nodes_per_layer: 352, fixed_operations: 6,
+            max_operation_inputs: Some(5), state_collections_per_graph: Some(2),
+             max_identifier_bytes: Some(64),
+             serialized_census: Some(dense_gated_source::serialized_source_census),
+             representation: Some(RepresentationRecipe::SharedDenseUnscaled {
+                 qk_norm: false, attention_bias: false,
+                 epsilon_default: Some(dense_gated_source::DEFAULT_RMS_NORM_EPS),
+                family: "llama", adapter: "pllm.dense_gated_decoder.v1" }) })),
     },
     SourceMapping {
         model_type: "gemma4",
@@ -858,6 +970,188 @@ fn lower_hybrid(
     hybrid_text_decoder::lower_source_json(&document, workload, &HYBRID_TEXT)
 }
 
+mod bounded_quote_profile {
+    use super::*;
+    use crate::source_budget::{quote_layout::*, SourceScalarSummary, SourceScalarSummaryError};
+    type J = &'static Value;
+    type S = &'static str;
+    type M = &'static SourceMapping;
+    type MI = std::slice::Iter<'static, SourceMapping>;
+    type F = SelectionFailure;
+    type R = SourceQuoteRefusal;
+    type X = SourceScalarSummaryError;
+    type SS = SourceScalarSummary;
+    type Eligible = (M, AdmittedLowering, SourcePreflight);
+    type Representation = (RepresentationRecipe, HeadWidth, ReadoutContract);
+
+    // Three distinct lexical searches. Static registry backing is NOT an owner.
+    const SEARCH: Profile = union([
+        b::<(J, S), Option<J>>(), b::<(J,), Option<S>>(),
+        b::<(Option<J>,), Option<S>>(),
+        b::<(&'static [SourceMapping],), MI>(), v::<MI>(),
+        b::<(&'static mut MI,), Option<M>>(),
+        closure::<(&'static Option<S>,), (&'static M,), bool>(),
+        v::<Option<S>>(), b::<(Option<S>, Option<S>), bool>(), v::<Option<S>>(),
+    ]);
+    const BASE: Profile = union([
+        b::<(SourcePreflight,), SourcePreflight>(),
+        v::<&'static SourcePreflight>(), v::<SourcePreflight>(),
+    ]);
+    const SELECT: Profile = union([
+        c::<(J,), Eligible, F>(), map::<F, Eligible, R>(), v::<R>(),
+        c::<(SourcePreflight, J, DecoderWorkload, DecoderExpansionBudget), (), R>(),
+        b::<(SourcePreflight,), Option<MetadataRecipe>>().times(2),
+        b::<(Option<SourcePreflight>,), Option<MetadataRecipe>>().times(2),
+        v::<(Option<MetadataRecipe>, SourcePreflight)>(), v::<MetadataRecipe>(),
+        v::<HeadWidth>(), v::<ReadoutContract>(),
+        b::<(Option<RepresentationRecipe>,), Option<Representation>>(),
+        closure::<(&'static HeadWidth, &'static ReadoutContract), (RepresentationRecipe,), Representation>(),
+        b::<(Option<MetadataRecipe>,), Option<crate::config_census::CensusCallback>>(),
+        closure::<(), (MetadataRecipe,), Option<crate::config_census::CensusCallback>>(),
+        v::<M>(), v::<AdmittedLowering>(), v::<SourcePreflight>(),
+        v::<Option<Representation>>(), v::<Option<crate::config_census::CensusCallback>>(),
+        // eligible_mapping -> eligible_mapping_from, then three fallible fields.
+        c::<(J, &'static [SourceMapping]), Eligible, F>(),
+        e::<M, F>(), e::<AdmittedLowering, F>(), e::<SourcePreflight, F>(), v::<F>().times(3),
+        b::<(SourcePreflight,), SourcePreflight>(),
+        v::<M>(), v::<AdmittedLowering>(), v::<SourcePreflight>(),
+        // check_bounded: admitted Dense only; no reachable Other callback.
+        c::<(J, DecoderWorkload, DecoderExpansionBudget, HeadWidth, ReadoutContract), (), R>(),
+        v::<HeadWidth>(), v::<ReadoutContract>(),
+        // metadata accessor match/Some construction, body shared by all callers.
+        v::<MetadataRecipe>(), v::<Option<MetadataRecipe>>(),
+    ]);
+    const SCALAR: Profile = union([
+        e::<M, X>(), v::<X>(), v::<M>(), v::<(Option<AdmittedLowering>, Option<SourcePreflight>)>(),
+        b::<(Option<SourcePreflight>,), Option<SourcePreflight>>(),
+        b::<(SourcePreflight,), SourcePreflight>(),
+        v::<HeadWidth>(), v::<ReadoutContract>(),
+        c::<(J, DecoderWorkload, HeadWidth, ReadoutContract), SS, X>(),
+    ]);
+    const METADATA: Profile = union([
+        // Fixed fourth refusal is inline in the existing closure, no mapper.
+        b::<(J,), Option<MetadataRecipe>>(), e::<MetadataRecipe, R>(),
+        closure::<(), (), R>(),
+        // metadata_expansion_entry's two and_then packets and metadata call.
+        b::<(Option<M>,), Option<SourcePreflight>>(),
+        closure::<(), (M,), Option<SourcePreflight>>(),
+        b::<(Option<SourcePreflight>,), Option<MetadataRecipe>>(),
+        b::<(SourcePreflight,), Option<MetadataRecipe>>(),
+    ]);
+    pub(super) const PROFILE: Profile = union([SEARCH.times(3), SELECT, SCALAR, METADATA, BASE.times(2)]);
+
+    #[cfg(test)]
+    #[test]
+    fn bounded_mapping_private_owners_base_recursion_and_fixed_mapper_are_nominal() {
+        use std::{convert::Infallible, mem::size_of, ops::ControlFlow};
+        // One recursive B packet plus the two distinct branch bindings; the
+        // actual registry test freezes exactly two activations, not a guessed
+        // sizeof(SourceMapping) multiplier or a runtime depth measurement.
+        let base = 2 * size_of::<(SourcePreflight,)>() + 4 * size_of::<SourcePreflight>()
+            + 4 * size_of::<&SourcePreflight>() + 4 * size_of::<SourcePreflight>();
+        assert_eq!(BASE.bytes, base);
+        assert_eq!(PROFILE.bytes, 3 * SEARCH.bytes + SELECT.bytes + SCALAR.bytes + METADATA.bytes + 2 * base);
+        for size in [size_of::<SourcePreflight>(), size_of::<MetadataRecipe>(),
+            size_of::<RepresentationRecipe>(), size_of::<Option<crate::config_census::CensusCallback>>(),
+            size_of::<Result<Eligible, R>>(), size_of::<ControlFlow<Result<Infallible, R>, Eligible>>(),
+            size_of::<MI>(), size_of::<(&Option<S>,)>()] { assert!(PROFILE.max >= size); }
+        let source = serde_json::json!({});
+        let failure = eligible_mapping(&source).err().unwrap();
+        assert_eq!(failure.into_bounded_refusal(), R::NoAdmittedFactory);
+    }
+}
+
+pub const SOURCE_MAPPING_QUOTE_CONTROL_BYTES: usize = bounded_quote_profile::PROFILE.bytes;
+pub const SOURCE_MAPPING_QUOTE_LAYOUT_MAX: usize = bounded_quote_profile::PROFILE.max;
+
+#[cfg(test)]
+pub(crate) fn independent_quote_capacity() -> (usize, usize) {
+    independent_capacity::reconstruct()
+}
+
+#[cfg(test)]
+mod independent_capacity {
+    use super::*;
+    use crate::{quote_capacity_test_math::Inventory, source_budget::{SourceScalarSummary, SourceScalarSummaryError}};
+    type Dom = &'static Value;
+    type Text = &'static str;
+    type Entry = &'static SourceMapping;
+    type SearchIter = std::slice::Iter<'static, SourceMapping>;
+    type Eligible = (Entry, AdmittedLowering, SourcePreflight);
+    type Representation = (RepresentationRecipe, HeadWidth, ReadoutContract);
+
+    pub(super) fn reconstruct() -> (usize, usize) {
+        let mut out = Inventory::default();
+        // eligible_mapping_from, dense_scalar_summary, metadata_expansion_entry
+        // each own get/as_str, iter/find, predicate capture and source Option.
+        // No runtime registry clone or owned SourceMapping is materialized.
+        for _ in 0..3 {
+            out.plain::<(Dom, Text), Option<Dom>>(1); out.plain::<(Dom,), Option<Text>>(1);
+            out.plain::<(Option<Dom>,), Option<Text>>(1);
+            out.plain::<(&'static [SourceMapping],), SearchIter>(1); out.value::<SearchIter>(1);
+            out.plain::<(&'static mut SearchIter,), Option<Entry>>(1);
+            out.closure::<(&'static Option<Text>,), (&'static Entry,), bool>(1);
+            out.value::<Option<Text>>(2); // source resident and constructed Some(model_type)
+            out.plain::<(Option<Text>, Option<Text>), bool>(1);
+        }
+        // Selection's fixed failure mapper and reached Dense check.
+        out.call::<(Dom,), Eligible, SelectionFailure>(1);
+        out.mapped::<SelectionFailure, Eligible, SourceQuoteRefusal>(1); out.value::<SourceQuoteRefusal>(1);
+        out.call::<(SourcePreflight, Dom, DecoderWorkload, DecoderExpansionBudget), (), SourceQuoteRefusal>(1);
+        // Two metadata extractions; representation map's actual member captures;
+        // serialized-census and_then carries a function pointer, never calls it.
+        out.plain::<(SourcePreflight,), Option<MetadataRecipe>>(2);
+        out.plain::<(Option<SourcePreflight>,), Option<MetadataRecipe>>(2);
+        out.value::<(Option<MetadataRecipe>, SourcePreflight)>(1); out.value::<MetadataRecipe>(1);
+        out.value::<HeadWidth>(1); out.value::<ReadoutContract>(1);
+        out.plain::<(Option<RepresentationRecipe>,), Option<Representation>>(1);
+        out.closure::<(&'static HeadWidth, &'static ReadoutContract), (RepresentationRecipe,), Representation>(1);
+        out.plain::<(Option<MetadataRecipe>,), Option<crate::config_census::CensusCallback>>(1);
+        out.closure::<(), (MetadataRecipe,), Option<crate::config_census::CensusCallback>>(1);
+        out.value::<Entry>(1); out.value::<AdmittedLowering>(1); out.value::<SourcePreflight>(1);
+        out.value::<Option<Representation>>(1); out.value::<Option<crate::config_census::CensusCallback>>(1);
+        // eligible_mapping forwards once; search result, lowerer and preflight
+        // have three separate fixed error endpoints and three resident bindings.
+        out.call::<(Dom, &'static [SourceMapping]), Eligible, SelectionFailure>(1);
+        out.returned::<Entry, SelectionFailure>(1); out.returned::<AdmittedLowering, SelectionFailure>(1);
+        out.returned::<SourcePreflight, SelectionFailure>(1); out.value::<SelectionFailure>(3);
+        out.plain::<(SourcePreflight,), SourcePreflight>(1);
+        out.value::<Entry>(1); out.value::<AdmittedLowering>(1); out.value::<SourcePreflight>(1);
+        // check_bounded reaches only Dense; metadata accessor's pattern/Some.
+        out.call::<(Dom, DecoderWorkload, DecoderExpansionBudget, HeadWidth, ReadoutContract), (), SourceQuoteRefusal>(1);
+        out.value::<HeadWidth>(1); out.value::<ReadoutContract>(1);
+        out.value::<MetadataRecipe>(1); out.value::<Option<MetadataRecipe>>(1);
+        // Scalar selection has its own search-result endpoint, copied match
+        // tuple, Option map/base call and dense scalar query.
+        out.returned::<Entry, SourceScalarSummaryError>(1); out.value::<SourceScalarSummaryError>(1);
+        out.value::<Entry>(1); out.value::<(Option<AdmittedLowering>, Option<SourcePreflight>)>(1);
+        out.plain::<(Option<SourcePreflight>,), Option<SourcePreflight>>(1);
+        out.plain::<(SourcePreflight,), SourcePreflight>(1);
+        out.value::<HeadWidth>(1); out.value::<ReadoutContract>(1);
+        out.call::<(Dom, DecoderWorkload, HeadWidth, ReadoutContract), SourceScalarSummary, SourceScalarSummaryError>(1);
+        // metadata_expansion_bounded's fourth refusal is inline, not a mapper.
+        // Entry lookup's two and_then stages retain their distinct real types.
+        out.plain::<(Dom,), Option<MetadataRecipe>>(1); out.returned::<MetadataRecipe, SourceQuoteRefusal>(1);
+        out.closure::<(), (), SourceQuoteRefusal>(1);
+        out.plain::<(Option<Entry>,), Option<SourcePreflight>>(1);
+        out.closure::<(), (Entry,), Option<SourcePreflight>>(1);
+        out.plain::<(Option<SourcePreflight>,), Option<MetadataRecipe>>(1);
+        out.plain::<(SourcePreflight,), Option<MetadataRecipe>>(1);
+        // Two simultaneous base frames: recursive edge plus the two alternative
+        // branch bindings, not two copies of static metadata/registry backing.
+        for _ in 0..2 {
+            out.plain::<(SourcePreflight,), SourcePreflight>(1);
+            out.value::<&'static SourcePreflight>(1); out.value::<SourcePreflight>(1);
+        }
+        out.totals()
+    }
+
+    #[test]
+    fn bounded_mapping_every_site_bytes_and_private_nominal_max_independent() {
+        assert_eq!(reconstruct(), (SOURCE_MAPPING_QUOTE_CONTROL_BYTES, SOURCE_MAPPING_QUOTE_LAYOUT_MAX));
+    }
+}
+
 #[cfg(test)]
 #[path = "source_fixed_preflight_tests.rs"]
 mod source_fixed_preflight_tests;
@@ -868,6 +1162,94 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn admitted_dense_request_recipe_bounds_both_modes_bias_qk_norm_and_multidigit_layers() {
+        let budget = DecoderExpansionBudget { max_layers: 16, max_feature_width: 128,
+            max_attention_heads: 8, max_vocabulary: 128, max_tensor_elements: 32768 };
+        let workload = DecoderWorkload { batch: 1, max_input_tokens: 2, max_new_tokens: 2 };
+        for family in ["qwen2", "qwen3", "llama"] {
+            for layers in [1, 12] {
+                for tied in [false, true] {
+                    for bias in [false, true] {
+                        let source = json!({"model_type":family,"num_hidden_layers":layers,
+                            "hidden_size":4,"intermediate_size":8,"num_attention_heads":2,
+                            "num_key_value_heads":1,"head_dim":2,"vocab_size":7,
+                            "max_position_embeddings":16,"hidden_act":"silu","rms_norm_eps":0.000001,
+                            "rope_theta":10000,"tie_word_embeddings":tied,"attention_bias":bias,
+                            "attention_dropout":0.0,"use_sliding_window":false,"use_cache":true,
+                            "max_window_layers":layers});
+                        let bytes = serde_json::to_vec(&source).unwrap();
+                        let quote = crate::ConfigLowererQuote::new(&source, workload, budget,
+                            crate::ConfigLowererLimits { max_operations_per_phase: 1024,
+                                max_string_bytes: 1024, max_attribute_nodes: 32768,
+                                max_retained_strings: 1 << 20, max_factory_bytes: 64 << 20 }).unwrap();
+                        if bias && matches!(family, "qwen3" | "llama") {
+                            assert!(matches!(quote.construct(), Err(ModelError::Unsupported(_))));
+                            assert!(matches!(lower_json(&bytes, workload, None),
+                                Err(ModelError::Unsupported(_))));
+                            continue;
+                        }
+                        let bounds = quote.metadata();
+                        let plan = quote.construct().unwrap();
+                        let ordinary = lower_json(&bytes, workload, None).unwrap();
+                        assert_eq!(plan, ordinary);
+                        assert_eq!(plan.digest(), ordinary.digest());
+                        assert_eq!(bounds.max_identifier_bytes, 64);
+                        assert_eq!(bounds.input_references_per_phase,
+                            Some(5 * bounds.operations_per_phase));
+                        assert_eq!(bounds.state_records_per_phase, Some(4 * layers as usize));
+                        for graph in [&plan.prefill, &plan.decode] {
+                            assert!(graph.operations.len() <= bounds.operations_per_phase);
+                            assert!(graph.state_inputs.len() + graph.state_outputs.len()
+                                <= bounds.state_records_per_phase.unwrap());
+                            let refs: usize = graph.operations.iter().map(|op| op.inputs.len()).sum();
+                            assert!(refs <= bounds.input_references_per_phase.unwrap());
+                            for op in &graph.operations {
+                                assert!(op.id.len() <= 64 && op.inputs.len() <= 5);
+                                assert!(op.inputs.iter().all(|id| id.len() <= 64));
+                            }
+                            assert!(graph.state_inputs.iter().chain(&graph.state_outputs).all(|s| s.id.len() <= 64));
+                            for layer in 0..layers {
+                                for projection in ["q", "k", "v"] {
+                                    let id = format!("layer.{layer}.{projection}_linear");
+                                    let op = graph.operations.iter().find(|op| op.id == id).unwrap();
+                                    assert_eq!(op.operator, crate::ModelOperator::Linear);
+                                    if family == "qwen2" {
+                                        let expected = format!("model.layers.{layer}.self_attn.{projection}_proj.bias");
+                                        assert_eq!(op.attributes.get("bias").and_then(Value::as_str),
+                                            Some(expected.as_str()));
+                                    } else {
+                                        assert!(op.attributes.get("bias").is_some_and(Value::is_null));
+                                    }
+                                }
+                            }
+                            let norms: Vec<_> = graph.operations.iter().filter(|op|
+                                op.id.ends_with(".q_norm") || op.id.ends_with(".k_norm")).collect();
+                            assert_eq!(norms.len(), if family == "qwen3" { 2 * layers as usize } else { 0 });
+                            assert!(norms.iter().all(|op| op.operator == crate::ModelOperator::RmsNorm));
+                        }
+                        assert!(plan.decode.operations.iter().any(|op| op.inputs.len() == 5));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eager_gpt_recipe_has_no_request_scalar_proof_or_admitted_factory() {
+        let source = json!({"model_type":"gpt2","n_layer":1,"n_embd":4,"n_head":2,
+            "n_inner":8,"n_positions":8,"vocab_size":7});
+        let recipe = metadata_expansion_entry(&source).unwrap();
+        assert!(recipe.max_operation_inputs.is_none());
+        assert!(recipe.state_collections_per_graph.is_none());
+        assert!(recipe.max_identifier_bytes.is_none());
+        assert!(recipe.representation.is_none());
+        let budget = DecoderExpansionBudget { max_layers: 8, max_feature_width: 128,
+            max_attention_heads: 8, max_vocabulary: 128, max_tensor_elements: 32768 };
+        assert!(admitted_lowerer(&source,
+            DecoderWorkload { batch: 1, max_input_tokens: 2, max_new_tokens: 2 }, budget).is_err());
+    }
 
     #[test]
     fn metadata_recipe_counts_cover_valid_registered_views_without_changing_identity() {
