@@ -329,6 +329,230 @@ def runtime(experiment, history=None, **kwargs):
         experiment=experiment, **kwargs), dashboard.OTelStore(), history)
 
 
+@pytest.mark.parametrize("case,side,field,bad", [
+    (case, None, None, None) for case in (
+        "network", "client", "contract", "model", "runtime", "malformed-runtime", "valid")
+] + [
+    ("missing", side, field, None)
+    for side in ("expected", "advertised", "both")
+    for field in ("checkpoint_digest", "source_lock_digest", "tokenizer_digest")
+] + [
+    ("mismatch", None, field, None)
+    for field in ("checkpoint_digest", "source_lock_digest", "tokenizer_digest")
+] + [
+    ("malformed", side, field, bad)
+    for side in ("expected", "advertised")
+    for field in ("checkpoint_digest", "source_lock_digest", "tokenizer_digest")
+    for bad in ("A" * 64, "g" * 64, "a" * 63, 123)
+] + [
+    ("fingerprint", None, "model_fingerprint", bad)
+    for bad in (None, "A" * 64, "a" * 63, 123)
+])
+def test_delegated_discovery_identity_required(
+        experiment, native_contract, roles, case, side, field, bad, monkeypatch):
+    value = runtime(experiment)
+    contract, _ = delegated.inspect_runtime(experiment)
+    value._runtime_contract = dict(contract)
+    value._client = roles.client
+    advertised = {key: getattr(native_contract.source, key)
+                  for key in ("checkpoint_digest", "source_lock_digest", "tokenizer_digest")}
+    # An advertised fingerprint is deliberately not the admitted numeric identity.
+    advertised["body_fingerprint"] = "f" * 64
+    model = {"id": "gkm-unit", "runtime": advertised, "fingerprint": "e" * 64}
+    calls = []
+    original = OSError("discovery transport failed unchanged")
+
+    def discover():
+        calls.append("list")
+        if case == "network":
+            raise original
+        return {"data": [model]}
+
+    monkeypatch.setattr(roles.client.models, "list", discover)
+    if case == "client":
+        value._client = None
+    elif case == "contract":
+        value._runtime_contract = None
+    elif case == "model":
+        model["id"] = "another-model"
+    elif case == "runtime":
+        model.pop("runtime")
+    elif case == "malformed-runtime":
+        model["runtime"] = []
+    elif case == "missing":
+        if side in ("expected", "both"):
+            value._runtime_contract.pop(field)
+        if side in ("advertised", "both"):
+            advertised.pop(field)
+    elif case == "mismatch":
+        advertised[field] = "9" * 64
+    elif case == "malformed":
+        target = value._runtime_contract if side == "expected" else advertised
+        target[field] = bad
+        # Invalid equal labels must not masquerade as corroboration.
+        if side == "expected":
+            advertised[field] = bad
+    elif case == "fingerprint":
+        if bad is None:
+            value._runtime_contract.pop(field)
+        else:
+            value._runtime_contract[field] = bad
+
+    if case == "valid":
+        assert value._discover_model_identity() == (
+            contract["model_fingerprint"], native_contract.source.source_lock_digest)
+        assert contract["model_fingerprint"] not in ("f" * 64, "e" * 64)
+    else:
+        message = (field if case in ("missing", "mismatch", "malformed", "fingerprint")
+                   else "delegated model discovery")
+        with pytest.raises(OSError if case == "network" else ValueError,
+                           match="discovery transport failed unchanged" if case == "network" else message) as error:
+            value._discover_model_identity()
+        if case == "network":
+            assert error.value is original
+    assert calls == ([] if case in ("client", "contract") else ["list"])
+    assert len(native_contract.calls) == 1
+    assert not roles.client.closed and not roles.topology.closed
+
+
+@pytest.fixture
+def discovery_watchdog(roles, monkeypatch):
+    from pllm.runtime import benchmark_memory
+
+    events = []
+    guard = NS(started=False, closed=False, error=None,
+               minimum_available_bytes=None, maximum_swap_growth_bytes=None)
+
+    def start():
+        guard.started = True
+        events.append("guard-start")
+
+    def close():
+        guard.closed = True
+        events.append("guard-close")
+
+    guard.start, guard.close = start, close
+    monkeypatch.setattr(benchmark_memory, "MemoryWatchdog", lambda *_a, **_kw: guard)
+    return NS(guard=guard, events=events)
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+def test_delegated_discovery_tracked_startup(
+        experiment, native_contract, roles, discovery_watchdog, monkeypatch, outcome):
+    value = runtime(experiment)
+    events = discovery_watchdog.events
+    guard = discovery_watchdog.guard
+    original = OSError("tracked discovery network failure")
+    helper_errors = []
+    discover = value._discover_model_identity
+    listing = roles.client.models.list
+    sample_cpu = value._sample_lifetime_cpu
+    set_state = value._set
+
+    def list_models():
+        assert guard.started and not guard.closed
+        assert value._client is roles.client and not roles.client.closed
+        assert roles.topology.started and not roles.topology.closed
+        assert threading.current_thread() in value._background_threads
+        events.append("discovery")
+        if outcome == "failure":
+            raise original
+        return listing()
+
+    def tracked_discovery():
+        try:
+            return discover()
+        except OSError as exc:
+            helper_errors.append(exc)
+            raise
+
+    def cpu():
+        assert events == ["guard-start", "discovery"]
+        events.append("cpu")
+        return sample_cpu()
+
+    def state(**values):
+        if values.get("phase") == "ready":
+            events.append("ready")
+        return set_state(**values)
+
+    monkeypatch.setattr(roles.client.models, "list", list_models)
+    monkeypatch.setattr(value, "_discover_model_identity", tracked_discovery)
+    monkeypatch.setattr(value, "_sample_lifetime_cpu", cpu)
+    monkeypatch.setattr(value, "_set", state)
+
+    async def exercise():
+        try:
+            await value.start()  # Real registered _background_call, not a bypass.
+            assert not value._background_threads
+            assert len(native_contract.calls) == 1
+            assert not roles.client.closed and not roles.topology.closed and not guard.closed
+            if outcome == "success":
+                assert value._state["phase"] == "ready"
+                assert events == ["guard-start", "discovery", "cpu", "ready"]
+                assert value._model_fingerprint == value._runtime_contract["model_fingerprint"]
+                assert value.source_lock_digest == native_contract.source.source_lock_digest
+                assert not helper_errors
+            else:
+                assert value._state["phase"] == "error"
+                assert value._state["error"] == "startup failed: OSError: tracked discovery network failure"
+                assert events == ["guard-start", "discovery"]
+                assert helper_errors == [original]
+                assert value._startup_cpu is None and value._model_fingerprint is None
+            assert not roles.entered.is_set() and not value._has_started_run
+        finally:
+            await value.stop()
+
+    asyncio.run(exercise())
+    assert roles.client.closed and roles.topology.closed and guard.closed
+    assert events[-1] == "guard-close"
+    assert not value._background_threads and not value.has_live_worker()
+    assert not dashboard.Path(value._temporary.name).exists()
+
+
+@pytest.mark.parametrize("failure", ["network", "tokenizer-mismatch"])
+def test_ordinary_benchmark_discovery_failure(
+        experiment, roles, discovery_watchdog, monkeypatch, failure):
+    created, history_rows, reports, calls = [], [], [], []
+    create_app = dashboard.create_dashboard_app
+    listing = roles.client.models.list
+
+    def app(config):
+        result = create_app(config)
+        created.append(result.state.dashboard_runtime)
+        return result
+
+    def discover():
+        calls.append("list")
+        if failure == "network":
+            raise OSError("ordinary benchmark discovery network failure")
+        result = listing()
+        result["data"][0]["runtime"]["tokenizer_digest"] = "9" * 64
+        return result
+
+    def publish(**kwargs):
+        reports.append(kwargs)
+        pytest.fail("startup failure published a benchmark report")
+
+    monkeypatch.setattr(dashboard, "create_dashboard_app", app)
+    monkeypatch.setattr(roles.client.models, "list", discover)
+    monkeypatch.setattr(BenchmarkHistory, "add", lambda self, row: history_rows.append(row))
+    monkeypatch.setattr(benchmark_cli, "build_loopback_report", publish)
+    message = ("startup failed: OSError: ordinary benchmark discovery network failure"
+               if failure == "network" else "startup failed: ValueError: delegated model discovery tokenizer_digest mismatch")
+    with pytest.raises(benchmark_cli.LoopbackBenchmarkError, match=message):
+        benchmark_cli.run_loopback_benchmark(experiment=experiment, model="ignored",
+            model_id=None, tiny=False, prompt="hello", max_output_tokens=3,
+            warmups=0, repetitions=1, timeout_seconds=10)
+    assert calls == ["list"] and len(created) == 1
+    value = created[0]
+    assert not roles.entered.is_set() and not roles.emitted.is_set()
+    assert not value._has_started_run and not history_rows and not reports
+    assert roles.client.closed and roles.topology.closed and discovery_watchdog.guard.closed
+    assert not value._background_threads and not value.has_live_worker()
+    assert not dashboard.Path(value._temporary.name).exists()
+
+
 def test_dashboard_finish_gate_and_thread_cleanup(experiment, roles):
     history = BenchmarkHistory(":memory:")
     value = runtime(experiment, history)

@@ -120,6 +120,24 @@ def test_dashboard_origin_formats_ipv6() -> None:
     assert _http_origin("::1", 8791) == "http://[::1]:8791"
 
 
+@pytest.mark.parametrize("outcome", ["exception", "missing"])
+def test_discovery_identity_optional_nondelegated(outcome) -> None:
+    runtime = object.__new__(DashboardRuntime)
+    runtime._delegated = False
+    runtime.config = SimpleNamespace(model_id="model")
+    calls = []
+
+    def discover():
+        calls.append("list")
+        if outcome == "exception":
+            raise OSError("optional discovery unavailable")
+        return {"data": []}
+
+    runtime._client = SimpleNamespace(models=SimpleNamespace(list=discover))
+    assert runtime._discover_model_identity() == (None, None)
+    assert calls == ["list"]
+
+
 def test_otel_run_window_falls_back_to_local_client_process_samples() -> None:
     store = OTelStore()
     store.begin_run_window("run_missing")

@@ -743,6 +743,41 @@ class DashboardRuntime:
         )
 
     def _discover_model_identity(self) -> tuple[str | None, str | None]:
+        if self._delegated:
+            from collections.abc import Mapping
+
+            def canonical_digest(value: Any) -> bool:
+                return (
+                    isinstance(value, str)
+                    and len(value) == 64
+                    and all(char in "0123456789abcdef" for char in value)
+                )
+
+            if self._client is None:
+                raise ValueError("delegated model discovery requires a client")
+            contract = self._runtime_contract
+            if not isinstance(contract, Mapping):
+                raise ValueError("delegated model discovery requires an expected runtime contract")
+            # Discovery corroborates admission; advertised labels are not authority.
+            # Keep transport exceptions intact for the ordinary startup owner.
+            models = self._client.models.list().get("data", [])
+            for model in models:
+                if not isinstance(model, Mapping) or model.get("id") != self.config.model_id:
+                    continue
+                runtime = model.get("runtime")
+                if not isinstance(runtime, Mapping):
+                    raise ValueError("delegated model discovery requires runtime metadata")
+                for key in ("checkpoint_digest", "source_lock_digest", "tokenizer_digest"):
+                    expected, advertised = contract.get(key), runtime.get(key)
+                    if not canonical_digest(expected) or not canonical_digest(advertised):
+                        raise ValueError(f"delegated model discovery requires canonical {key}")
+                    if advertised != expected:
+                        raise ValueError(f"delegated model discovery {key} mismatch")
+                fingerprint = contract.get("model_fingerprint")
+                if not canonical_digest(fingerprint):
+                    raise ValueError("delegated model discovery requires canonical model_fingerprint")
+                return fingerprint, contract["source_lock_digest"]
+            raise ValueError("delegated model discovery did not find the selected model")
         if self._client is None:
             return None, None
         try:
@@ -754,12 +789,6 @@ class DashboardRuntime:
                 continue
             raw_runtime = model.get("runtime")
             runtime: dict[str, Any] = raw_runtime if isinstance(raw_runtime, dict) else {}
-            if self._delegated:
-                contract = self._runtime_contract
-                if contract is not None and all(runtime.get(key) == contract[key] for key in (
-                        "checkpoint_digest", "source_lock_digest", "tokenizer_digest")):
-                    return contract["model_fingerprint"], contract["source_lock_digest"]
-                return None, None
             lock = runtime.get("source_lock_digest")
             source_lock = (
                 lock
