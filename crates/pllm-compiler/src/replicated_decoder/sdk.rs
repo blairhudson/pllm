@@ -466,6 +466,111 @@ mod storage_tests {
     }
 
     #[test]
+    fn source_epsilon_retained_under_checked_epsilon_one_contract() {
+        let document: ExperimentDocument = serde_json::from_value(json!({
+            "schema":"pllm.experiment.v2", "name":"epsilon-adaptation",
+            "pipeline":{"model":{"source":"generated-epsilon-fixture"},"components":{
+                "linear":{"component":PROTOCOL,"params":{
+                    "weights":"public","range_policy":"checked","max_abs_activation":1}},
+                "topology":{"component":TOPOLOGY,"params":{}},
+                "state":{"component":STATE,"params":{}},
+                "kernels":{"component":"pllm/cpu","params":{"threads":1}}}},
+            "deployment":{"kind":"local","root":"."},
+            "budget":{"requests":1,"max_input_tokens":4,"max_new_tokens":2}
+        })).unwrap();
+        let experiment = canonical_bytes(&document);
+        crate::resolve_experiment(&experiment).unwrap();
+        validate(&document).unwrap();
+        let (weights, execution) = policy(&document).unwrap();
+        assert_eq!(weights, WeightMode::Public);
+        assert_eq!(execution.range_policy, RangePolicy::Checked);
+
+        // Generated full-depth, small-width source configuration only. No
+        // checkpoint, native body, admission ticket or source custody is made.
+        let base_config = json!({
+            "model_type":"qwen2", "hidden_size":2, "intermediate_size":2,
+            "num_hidden_layers":24, "num_attention_heads":1, "num_key_value_heads":1,
+            "head_dim":2, "vocab_size":3, "tie_word_embeddings":false,
+            "hidden_act":"silu", "attention_bias":true,
+            "max_position_embeddings":64, "rope_theta":10000,
+            "attention_dropout":0.0, "use_sliding_window":false,
+            "use_cache":true, "max_window_layers":24
+        });
+        let mut expected_weights = std::collections::BTreeSet::new();
+        expected_weights.insert("model.norm.weight".to_owned());
+        for layer in 0..24 {
+            for norm in ["input_layernorm", "post_attention_layernorm"] {
+                expected_weights.insert(format!("model.layers.{layer}.{norm}.weight"));
+            }
+        }
+        assert_eq!(expected_weights.len(), 49);
+        let mut observed = Vec::new();
+        for (epsilon, binary32, encoded) in [
+            ("0.000001", 0x3586_37bd, 0_i64),
+            ("0.000003814697038251324556767940521240234375", 0x367f_ffff, 0),
+            ("0.000003814697265625", 0x3680_0000, 1),
+            ("0.00000762939453125", 0x3700_0000, 2),
+        ] {
+            // Fresh configuration BEFORE lowering/commitment. These well-formed
+            // raw pins exercise SDK semantics/canonicalization only: this API
+            // does not authenticate a checkpoint or issue source custody.
+            let mut config = base_config.clone();
+            config["rms_norm_eps"] = json!(epsilon);
+            assert_eq!(epsilon.parse::<f32>().unwrap().to_bits(), binary32);
+            let mut without_epsilon = config.clone();
+            without_epsilon.as_object_mut().unwrap().remove("rms_norm_eps");
+            assert_eq!(without_epsilon, base_config);
+            let config_bytes = canonical_bytes(&config);
+            let bytes = source_contract(&experiment, &config_bytes, 4, 2,
+                &"1".repeat(64), &"2".repeat(64)).unwrap();
+            let contract: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(bytes, canonical_bytes(&contract));
+            assert_eq!(contract["numeric_profile"], CHECKED_NUMERIC);
+            assert_eq!(contract["input_rows"], 4);
+            assert_eq!(contract["decode_steps"], 1);
+            assert_eq!(contract["selection_prefix_rows"], json!([4, 5]));
+            assert_eq!(contract["configuration"], json!(crate::configuration_digest_bytes(&experiment)));
+            assert_eq!(contract["execution"], serde_json::to_value(execution).unwrap());
+            assert!(CHECKED_NUMERIC.contains("rmsnorm-epsilon1"));
+            assert!(!CHECKED_NUMERIC.contains("source-exact"));
+            // Source F32 encoding is independently checked by publisher scan
+            // tests. Even encoded 2 declares the same effective epsilon-one
+            // policy; retained source epsilon is not a native factory argument.
+            if encoded == 2 {
+                assert_ne!(encoded, 1);
+                assert_eq!(contract["numeric_profile"],
+                    "puma.public-q18.checked-range.rmsnorm-epsilon1.full-prefix.final-greedy-ids.v1");
+            }
+            let plan: pllm_models::DecoderPlan =
+                serde_json::from_value(contract["plan"].clone()).unwrap();
+            for phase in [&plan.prefill, &plan.decode] {
+                let norms = phase.operations.iter()
+                    .filter(|op| op.operator == pllm_models::ModelOperator::RmsNorm)
+                    .collect::<Vec<_>>();
+                assert_eq!(norms.len(), 49);
+                let mut weights = std::collections::BTreeSet::new();
+                for op in norms {
+                    let weight = op.attributes["weight"].as_str().unwrap();
+                    assert_eq!(op.attributes, json!({"epsilon":epsilon,
+                        "weight":weight,"weight_offset":0}));
+                    weights.insert(weight.to_owned());
+                }
+                assert_eq!(weights, expected_weights);
+            }
+            observed.push((config_bytes, bytes, plan.config_digest));
+        }
+        for (i, left) in observed.iter().enumerate() {
+            for right in &observed[i + 1..] {
+                assert_ne!(left.0, right.0);
+                assert_ne!(left.1, right.1);
+                assert_ne!(left.2, right.2);
+            }
+        }
+        // Existing unsupported_or_redundant_storage_choices_refuse covers real
+        // unsupported composition rejection; no source-exact policy is added.
+    }
+
+    #[test]
     fn storage_omission_preserves_canonical_component_bytes() {
         for params in [
             json!({}),
