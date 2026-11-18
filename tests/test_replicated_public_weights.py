@@ -869,9 +869,25 @@ def test_public_source_uses_admitted_header_geometry_and_bounded_frames(tmp_path
     source = admit_source(experiment)
     assert source.source_shapes == {k: tuple(v) for k, v in contract["source_shapes"].items()}
     monkeypatch.setattr(source_io, "_read_range", original)
+    # Derive the complete producer schedule from admitted geometry, independently
+    # of callback offsets/lengths. Exact multiples have no empty terminator.
+    declared = sorted(contract["source_shapes"].items())
+    expected_frames = [
+        (key, offset, min(4096, math.prod(shape) - offset))
+        for key, shape in declared
+        for offset in range(0, math.prod(shape), 4096)
+    ]
+    exact_multiples = {key for key, shape in declared if math.prod(shape) % 4096 == 0}
+    assert exact_multiples  # Existing 128x128 projections; no larger fixture needed.
+    expected_tails = [(key, math.prod(shape) % 4096) for key, shape in declared
+                      if math.prod(shape) % 4096]
+    assert ("model.embed_tokens.weight", 128) in expected_tails
     received, frames, tails = {}, [], []
 
     def append(key, offset, frame):
+        assert len(frames) < len(expected_frames), "unexpected producer callback"
+        expected_key, expected_offset, expected_words = expected_frames[len(frames)]
+        assert (key, offset, len(frame)) == (expected_key, expected_offset, 4 * expected_words)
         assert offset == received.get(key, 0)
         assert 0 < len(frame) <= 16384 and len(frame) % 4 == 0
         words = len(frame) // 4
@@ -886,10 +902,36 @@ def test_public_source_uses_admitted_header_geometry_and_bounded_frames(tmp_path
         if words < 4096:
             tails.append((key, words))
 
-    source._append_source(sorted(source.source_shapes.items()), append, lambda: False)
+    source._append_source(declared, append, lambda: False)
+    assert len(frames) == len(expected_frames)
     assert received == {k: math.prod(v) for k, v in source.source_shapes.items()}
     assert sum(frames) == source.source_float32_bytes
     assert max(frames) == 16384 and ("model.embed_tokens.weight", 128) in tails
+    assert tails == expected_tails
+    assert not exact_multiples.intersection(key for key, _ in tails)
+
+    # Re-enter the same real producer, failing inside a real callback after a
+    # bounded prefix. Observe cleanup without replacing source reads/conversion.
+    sentinel = RuntimeError("public producer callback failed")
+    prefix, cleared = [], []
+    original_clear = source_io._AdmittedTensorStore.clear_cache
+
+    def clear_cache(store):
+        result = original_clear(store)
+        cleared.append(len(prefix))
+        return result
+
+    def fail_append(key, offset, frame):
+        prefix.append((key, offset, len(frame) // 4))
+        if len(prefix) == 3:
+            raise sentinel
+
+    monkeypatch.setattr(source_io._AdmittedTensorStore, "clear_cache", clear_cache)
+    with pytest.raises(RuntimeError) as caught:
+        source._append_source(declared, fail_append, lambda: False)
+    assert caught.value is sentinel
+    assert prefix == expected_frames[:3]  # No callback after the failed callback.
+    assert cleared == [3]
 
 
 @pytest.mark.parametrize("change", ["shape", "dimension", "dtype", "range", "extra", "missing"])
