@@ -957,6 +957,29 @@ macro_rules! complete_append {
     };
 }
 
+// The legacy String boundary and the private test witness share these exact
+// statements. Only the metadata splice differs; no extra call frame or mode.
+macro_rules! string_append_statements {
+    ($self:ident, $pending:ident, $bytes:ident, [$($metadata:tt)*]) => {
+        let mut $pending = $self
+            .pending
+            .take()
+            .ok_or("public snapshot writer is closed")?;
+        if $bytes.is_empty()
+            || $bytes.len() > MAX_CHUNK_BYTES
+            || $pending
+                .written
+                .checked_add($bytes.len() as u64)
+                .is_none_or(|end| end > $pending.size)
+        {
+            return Err("public snapshot chunk exceeds bounds".into());
+        }
+        $pending.file.write_all($bytes).map_err(|e| e.to_string())?;
+        complete_append!($pending, $bytes, [$($metadata)*]);
+        $self.pending = Some($pending);
+    };
+}
+
 // Literal statement splice, not a callback, trait dispatch or runtime mode.
 // Empty metadata emits no call and no scalar metadata work in the byte writer.
 macro_rules! emit_write_typed {
@@ -1100,22 +1123,15 @@ impl PublicFileWriter {
         ).map_err(PublicFileCreateError::Directory)?, 0);
     /// Any failed append retires the incomplete file, including an invalid size.
     pub fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let mut pending = self
-            .pending
-            .take()
-            .ok_or("public snapshot writer is closed")?;
-        if bytes.is_empty()
-            || bytes.len() > MAX_CHUNK_BYTES
-            || pending
-                .written
-                .checked_add(bytes.len() as u64)
-                .is_none_or(|end| end > pending.size)
-        {
-            return Err("public snapshot chunk exceeds bounds".into());
-        }
-        pending.file.write_all(bytes).map_err(|e| e.to_string())?;
-        complete_append!(pending, bytes);
-        self.pending = Some(pending);
+        string_append_statements!(self, pending, bytes, [append_i8_stat!(pending, bytes);]);
+        Ok(())
+    }
+
+    #[cfg(all(unix, test))]
+    fn write_block_stat_for_tests(&mut self, bytes: &[u8]) -> Result<(), String> {
+        string_append_statements!(self, pending, bytes, [
+            pending.max_i8 = pending.max_i8.max(signed_i8_max_abs(bytes));
+        ]);
         Ok(())
     }
 
@@ -1369,6 +1385,11 @@ fn read_at_unformatted(file: &File, data: &mut [u8], offset: u64) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    mod block_stat_writer_tests {
+        include!("public_file_block_stat_writer_tests.rs");
+    }
 
     // Deliberately different arithmetic from both reducer paths: decode signed
     // bytes in i16 and negate only after widening. No SIMD or i8 abs is reused.
