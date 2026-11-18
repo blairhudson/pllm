@@ -211,7 +211,7 @@ fn silu_inner<'a>(
     let in_table = b.lt_unsigned(absolute, 1024)?;
     let cap = b.constant(50, 1023)?;
     let index = b.select(in_table, absolute, cap)?;
-    let correction = b.lookup(index, table)?;
+    let correction = b.bounded_table_lookup(index, table)?;
     let selected = b.select(negative, zero, original)?;
     let result = b.sub(selected, correction)?;
     finish(b, &[result], &[("floor", &[y]), ("index", &[index])])

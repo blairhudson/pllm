@@ -34,6 +34,10 @@ impl Plan<'_> {
     /// Lane-major inputs and outputs, with the original per-lane domain. No
     /// register, instruction, table or work ceiling is raised. Consumes on error.
     pub fn repeat(mut self, lanes: usize) -> Result<Self, Error> {
+        if self.lookup_chunks >= REFERENCE_MODE_TAG
+            && self.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
+            return Err(Error::Unsupported);
+        }
         if self.lanes != 0 || lanes == 0 || lanes > self.repetition_bound() {
             return Err(Error::Resource);
         }
@@ -65,8 +69,10 @@ impl Plan<'_> {
                 Instruction::Convert(a, op) => Instruction::Convert(v(a), op),
                 Instruction::Multiply(a, b) => Instruction::Multiply(v(a), v(b)),
                 Instruction::Predicate(a, s, t) => Instruction::Predicate(v(a), s, t),
+                Instruction::ReferenceComparison(..) => unreachable!("reference plans rejected as Unsupported before remapping"),
                 Instruction::Select(a, b, c) => Instruction::Select(v(a), v(b), v(c)),
                 Instruction::Lookup(a, t) => Instruction::Lookup(v(a), t),
+                Instruction::BoundedTableLookup(a, t) => Instruction::BoundedTableLookup(v(a), t),
                 Instruction::Gelu(a) => Instruction::Gelu(v(a)),
                 Instruction::CompactTokenOneHot(_) => unreachable!("atomic plans cannot repeat"),
             }
@@ -165,6 +171,10 @@ impl Plan<'_> {
     /// Consuming, exact template repetition. Registers remain private, distinct
     /// and fully priced for every lane; only immutable public metadata is shared.
     pub fn repeat_tensor(mut self, lanes: usize) -> Result<Self, Error> {
+        if self.lookup_chunks >= REFERENCE_MODE_TAG
+            && self.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
+            return Err(Error::Unsupported);
+        }
         if self.lanes != 0
             || self.is_atomic_vector()
             || lanes == 0
@@ -318,8 +328,10 @@ impl Plan<'_> {
             Instruction::Convert(a, op) => Instruction::Convert(v(a), op),
             Instruction::Multiply(a, b) => Instruction::Multiply(v(a), v(b)),
             Instruction::Predicate(a, s, t) => Instruction::Predicate(v(a), s, t),
+            Instruction::ReferenceComparison(..) => return Err(Error::Unsupported),
             Instruction::Select(a, b, c) => Instruction::Select(v(a), v(b), v(c)),
             Instruction::Lookup(a, t) => Instruction::Lookup(v(a), t),
+            Instruction::BoundedTableLookup(a, t) => Instruction::BoundedTableLookup(v(a), t),
             Instruction::Gelu(a) => Instruction::Gelu(v(a)),
             Instruction::CompactTokenOneHot(_) => return Err(Error::Domain),
         })

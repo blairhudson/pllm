@@ -6,7 +6,11 @@
 //! 32-byte public-context binding; 32-byte issuance nonce; u64 body length;
 //! body; SHA-256 of all preceding bytes. Integers are native little endian,
 //! without Rust padding, platform usize fields, optional counts or extensions.
-//! Kinds: 1 affine, 2 conversion, 3 public lookup, 4 Boolean predicates. Public
+//! Kinds: 1 affine, 2 conversion, 3 public lookup, 4 Boolean predicates,
+//! 5 one-hot, 6 isolated typed comparison (scalar interval key, output width 1).
+//! Kind 6 binds pllm.fusefss.typed-comparison.interval.v1, uses peer PLLMFT01,
+//! and contains one input-width mask word followed by the scalar u64 key codec
+//! (24 + 26k bytes), NOT a byte-valued Boolean key. Public
 //! geometry selects every key width/type/count; no serialized count allocates.
 //! Affine lanes contain own mask, triple, base pair and key(s). Conversions
 //! contain triples OR own mask/base and full/low scalar keys in that order.

@@ -207,6 +207,11 @@ impl<'a> Table<'a> {
         self.values.len()
     }
 
+    // Borrow the frozen originals, never lowered partitions or a copied row.
+    pub(super) fn values(&self) -> &[u64] {
+        &self.values
+    }
+
     fn intervals(&self, chunk: usize) -> usize {
         let start = chunk * CHUNK_ENTRIES;
         let end = (start + CHUNK_ENTRIES).min(self.entries());

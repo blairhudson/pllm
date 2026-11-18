@@ -3,7 +3,7 @@
 //! It never calls dealer issuance and does not alter historical plan resources
 //! or digests. Outer transport must authenticate packet recipient and issuance.
 use super::super::*;
-use super::{Material, Primitive};
+use super::{bounded_lookup_extra_bytes, BoundedLookup, BoundedTable, Material, Primitive};
 pub use crate::fusefss_backend::wire::{
     ImportGuard, ImportGuardLayout, IndexedFileResources, MaterialPacket,
 };
@@ -72,10 +72,12 @@ impl<'a> Material<'a> {
         match self.primitive {
             Primitive::Conversion(p) => p.export_material(),
             Primitive::Predicate(p) => p.export_material(),
+            Primitive::ReferenceComparison(adapter) => reference_comparison::export_reference(adapter),
             Primitive::Lookup(p) => p.export_material(),
             Primitive::Gelu(p, false) => p.export_material(),
             Primitive::Gelu(_, true) => Err(Error::Consumed),
             Primitive::OneHot(p) => (*p).export_material(),
+            Primitive::BoundedLookup(p) => p.party.export_material(),
         }
     }
 }
@@ -85,6 +87,20 @@ impl<'a> Plan<'a> {
     /// arithmetic steps cannot receive material and return Domain.
     pub fn step_transport_resources(&self, pc: usize) -> Result<StepTransportResources, Error> {
         match self.instruction(pc)? {
+            Instruction::ReferenceComparison(value, signed, threshold) => {
+                let n = predicates::typed_comparison::native_heap_safe_resources(
+                    predicates::typed_comparison::Spec {
+                        input_bits: self.register(value)?.bits, signed, threshold,
+                    })?;
+                let q = reference_comparison::layout_quote()?;
+                Ok(StepTransportResources {
+                    packet_bytes_bound: n.native.packet_bytes,
+                    decoded_party_reservation_bytes: add(q.retained, n.resident_bytes)?,
+                    import_temporary_bytes: add(n.native.import_reservation_bytes, n.delta_bytes)?,
+                    import_overlap_bytes: add(q.retained, n.import_bytes)?,
+                    export_overlap_bytes: add(q.retained, n.export_bytes)?,
+                })
+            }
             Instruction::Convert(..) | Instruction::Multiply(..) | Instruction::Select(..) => {
                 let r = conversions::resources(self.conversion_spec(pc)?)?;
                 step_cost(
@@ -135,6 +151,14 @@ impl<'a> Plan<'a> {
                 step_cost(
                     r.material_packet_bytes_per_party,
                     r.party_reservation_bytes,
+                    0,
+                )
+            }
+            Instruction::BoundedTableLookup(..) => {
+                let r = one_hot::resources(self.bounded_lookup_spec(pc)?)?;
+                step_cost(
+                    r.material_packet_bytes_per_party,
+                    add(r.party_reservation_bytes, bounded_lookup_extra_bytes())?,
                     0,
                 )
             }
@@ -361,6 +385,17 @@ impl<'a> Plan<'a> {
                     )?;
                     budget.allocation()?;
                     Primitive::OneHot(Box::new(party))
+                }
+                Instruction::BoundedTableLookup(_, table) => {
+                    let spec = self.bounded_lookup_spec(pc)?;
+                    let lease = budget.reserve(bounded_lookup_extra_bytes())?;
+                    budget.allocation()?;
+                    let table = BoundedTable::retain(&self.tables[table])?;
+                    dispatched = true;
+                    let party = one_hot::Party::import_material(
+                        spec, context, role, nonce, packet, guard, budget,
+                    )?;
+                    Primitive::BoundedLookup(Box::new(BoundedLookup::new(party, table, lease)))
                 }
                 _ => return Err(Error::Domain),
             };

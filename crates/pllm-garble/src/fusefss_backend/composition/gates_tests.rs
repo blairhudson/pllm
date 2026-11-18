@@ -325,6 +325,71 @@ fn protected_silu_negative_floor_and_original_phi() {
 }
 
 #[test]
+fn bounded_silu_cached_and_uncached_match_every_frozen_silu_fixture() {
+    use super::super::cache::{Limits, SourceTableCache};
+    let budget = full_budget();
+    let cache = SourceTableCache::new([81; 32], Limits {
+        max_entries: 1, max_retained_bytes: super::super::MAX_PLAN_BYTES,
+    }, &budget).unwrap();
+    let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+    )).unwrap();
+    for case in fixture["cases"].as_array().unwrap().iter()
+        .filter(|case| case["gate"] == "silu")
+    {
+        let x = case["args"][0].as_i64().unwrap();
+        let bounds = range(x, x);
+        let (plain, layout) = silu(bounds, &budget).unwrap();
+        let (cached, cached_layout) = silu_cached(bounds, &cache).unwrap();
+        assert_eq!(plain.digest(), cached.digest());
+        assert_eq!(layout, cached_layout);
+        let a = protected(&plain, &[x]);
+        let b = protected(&cached, &[x]);
+        assert_eq!(a, b);
+        assert_eq!(a[0], case["expected"]["output"].as_u64().unwrap());
+        for (name, slots) in &layout.intermediates {
+            let expected = match *name {
+                "floor" => case["expected"]["floor"].as_i64().unwrap() as u64 & ((1 << 50) - 1),
+                "index" => case["expected"]["index"].as_u64().unwrap(),
+                _ => unreachable!(),
+            };
+            assert_eq!(&a[slots.clone()], &[expected]);
+        }
+        assert_eq!(plain.code.iter().filter(|op| matches!(op,
+            super::super::Instruction::BoundedTableLookup(..))).count(), 1);
+        assert!(!plain.code.iter().any(|op| matches!(op,
+            super::super::Instruction::Lookup(..))));
+    }
+    drop(cache);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn bounded_silu_expanded_and_virtual_lanes_keep_original_floor_clamp_and_phi() {
+    let budget = full_budget();
+    const M: u64 = (1 << 50) - 1;
+    let xs = [-(1 << 37), -65, 65, (1 << 37) - 1];
+    // Independent fixed endpoint/floor controls. Test-build layout is final,
+    // floor, index for each lane, NOT grouped output fields across lanes.
+    let expected = [0, (-(1i64 << 31)) as u64 & M, 1023,
+        M - 62, (-2i64) as u64 & M, 2,
+        34, 1, 1,
+        (1 << 37) - 1, (1 << 31) - 1, 1023];
+    for tensor in [false, true] {
+        let (plan, _) = silu(range(-(1 << 37), (1 << 37) - 1), &budget).unwrap();
+        let plan = if tensor { plan.repeat_tensor(4) } else { plan.repeat(4) }.unwrap();
+        assert_eq!(protected(&plan, &xs), expected);
+        let specs: Vec<_> = plan.material_steps().filter_map(|pc|
+            plan.bounded_lookup_spec(pc).ok()).collect();
+        assert_eq!(specs.len(), 4);
+        for i in 0..4 {
+            for j in 0..i { assert_ne!(specs[i].digest().unwrap(), specs[j].digest().unwrap()); }
+        }
+    }
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
 fn protected_nexp_small_integer_control() {
     let budget = full_budget();
     let (plan, layout) = nexp(range(0, 65535), &budget).unwrap();

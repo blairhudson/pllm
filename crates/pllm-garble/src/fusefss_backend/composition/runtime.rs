@@ -10,11 +10,65 @@ pub mod wire;
 pub(super) enum Primitive<'a> {
     Conversion(conversions::Party<'a>),
     Predicate(predicates::Party<'a>),
+    ReferenceComparison(reference_comparison::Adapter<'a>),
     Lookup(lookup::Party<'a>),
     Gelu(super::super::Party<'a>, bool),
     // Keep the historical scalar runtime layout. Native resources already price
     // this boxed Party's entire owner; the adapter checks its allocation too.
     OneHot(Box<one_hot::Party<'a>>),
+    BoundedLookup(Box<BoundedLookup<'a>>),
+}
+
+pub(super) enum BoundedTable<'a> {
+    Shared(Arc<cache::SharedTable<'a>>),
+    Retained(Arc<RetainedTable<'a>>),
+}
+impl<'a> BoundedTable<'a> {
+    pub(super) fn retain(owner: &TableOwner<'a>) -> Result<Self, Error> {
+        match owner {
+            TableOwner::Shared(table) => Ok(Self::Shared(Arc::clone(table))),
+            TableOwner::Retained(table) => Ok(Self::Retained(Arc::clone(table))),
+            TableOwner::Local(_) => Err(Error::Domain),
+        }
+    }
+    fn values(&self) -> &[u64] {
+        match self {
+            Self::Shared(table) => table.table.values(),
+            Self::Retained(table) => table.table.values(),
+        }
+    }
+}
+pub(super) struct BoundedLookup<'a> {
+    pub(super) party: one_hot::Party<'a>,
+    table: BoundedTable<'a>,
+    // Native reservation already covers Party (now inside this Box), key,
+    // state, output and frames. Extra lease covers actual adapter owner delta
+    // plus its one zeroizing contraction accumulator; no second output Vec.
+    _lease: Lease<'a>,
+}
+pub(super) fn bounded_lookup_extra_bytes() -> usize {
+    size_of::<BoundedLookup<'_>>() - size_of::<one_hot::Party<'_>>()
+        + size_of::<Zeroizing<u64>>()
+}
+impl<'a> BoundedLookup<'a> {
+    pub(super) fn new(party: one_hot::Party<'a>, table: BoundedTable<'a>, lease: Lease<'a>) -> Self {
+        Self { party, table, _lease: lease }
+    }
+    fn finish(&mut self, peer: &[u8]) -> Result<Zeroizing<u64>, Error> {
+        let output = self.party.finish(peer)?;
+        let table = self.table.values();
+        if table.len() != 1024 || output.shares().len() != 1024 {
+            return Err(Error::Context);
+        }
+        let mut sum = Zeroizing::new(0u64);
+        for (&coefficient, &share) in table.iter().zip(output.shares()) {
+            *sum = sum.wrapping_add(coefficient.wrapping_mul(share)) & mask(50);
+        }
+        // Output retains its native lease through the FULL contraction; it
+        // zeroizes here, before caller retires the native/adapter owners.
+        drop(output);
+        Ok(sum)
+    }
 }
 
 /// Role-separated envelope. No public constructor, cloning, or key access.
@@ -47,18 +101,24 @@ impl<'a> Primitive<'a> {
                 p.start_phi(&operands[..1], &operands[1..2], &operands[2..])
             }
             (Self::Predicate(p), Instruction::Predicate(..)) => p.start(operands[0]),
+            (Self::ReferenceComparison(adapter), Instruction::ReferenceComparison(..)) =>
+                reference_comparison::start_reference(adapter, operands[0]),
             (Self::Lookup(p), Instruction::Lookup(..)) => p.start(&operands[..1]),
             (Self::Gelu(p, _), Instruction::Gelu(_)) => p.start(&operands[..1]),
             (Self::OneHot(p), Instruction::CompactTokenOneHot(_)) => p.start(operands[0]),
+            (Self::BoundedLookup(p), Instruction::BoundedTableLookup(..)) => p.party.start(operands[0]),
             _ => Err(Error::Context),
         }
     }
 
     pub(super) fn advance(&mut self, peer: &[u8]) -> Result<PrimitiveEvent<'a>, Error> {
         Ok(match self {
+            Self::ReferenceComparison(adapter) =>
+                return reference_comparison::finish_reference(adapter, peer),
             Self::Conversion(p) => PrimitiveEvent::Output(p.finish(peer)?),
             Self::Lookup(p) => PrimitiveEvent::Output(p.finish(peer)?),
             Self::OneHot(p) => PrimitiveEvent::Output(p.finish(peer)?),
+            Self::BoundedLookup(p) => PrimitiveEvent::Scalar(p.finish(peer)?),
             Self::Predicate(p) => match p.advance(peer)? {
                 predicates::Step::Frame(frame) => PrimitiveEvent::Frame(frame),
                 predicates::Step::Output(output) => PrimitiveEvent::Scalar(Zeroizing::new(
@@ -99,7 +159,9 @@ pub(super) fn operands(
     Ok(Zeroizing::new(match instruction {
         Instruction::Convert(a, _)
         | Instruction::Predicate(a, _, _)
+        | Instruction::ReferenceComparison(a, _, _)
         | Instruction::Lookup(a, _)
+        | Instruction::BoundedTableLookup(a, _)
         | Instruction::Gelu(a) => [values[a], 0, 0],
         Instruction::Multiply(a, b) => [values[a], values[b], 0],
         Instruction::Select(bit, yes, no) => [values[bit], values[yes], values[no]],
@@ -124,6 +186,11 @@ struct Execution<'a> {
 
 /// Exactly one party's additive/XOR registers. No dealer, sibling evaluator,
 /// reconstruction API, checkpoint load, or implicit preprocessing cache.
+/// Bounded logical source-slot qualification covers ordinary constructors with
+/// &Plan and standard Arc<Plan> only. Implicit imported Deref place projections
+/// are real Rust calls; their unnamed alias cells are outside that inventory,
+/// uniformly on legacy and reference paths. Explicit semantic API calls remain
+/// counted. This is not a full stdlib, physical-storage, or CPU-cost certificate.
 pub struct Engine<'a, P: Deref<Target = Plan<'a>>> {
     plan: P,
     context: Context,
@@ -140,6 +207,36 @@ pub(super) fn owner_bytes(registers: usize, outputs: usize) -> usize {
 }
 
 impl<'a> Plan<'a> {
+    pub(super) fn issue_bounded_lookup(
+        &self,
+        pc: usize,
+        context: Context,
+        issue: impl FnOnce(one_hot::Spec, Context, &'a Budget) -> Result<[one_hot::Party<'a>; 2], Error>,
+    ) -> Result<[Primitive<'a>; 2], Error> {
+        let Instruction::BoundedTableLookup(_, table) = self.instruction(pc)? else {
+            return Err(Error::Domain);
+        };
+        let spec = self.bounded_lookup_spec(pc)?;
+        let extra = bounded_lookup_extra_bytes();
+        let budget = self.lease.budget;
+        // Full adapter reservation and both fallible allocation admissions come
+        // before the native issuer (which admits its own complete native peak).
+        let mut reservation = budget.reserve(2 * extra)?;
+        budget.allocation()?;
+        budget.allocation()?;
+        let left_table = BoundedTable::retain(&self.tables[table])?;
+        let right_table = BoundedTable::retain(&self.tables[table])?;
+        let [left, right] = issue(spec, context, budget)?;
+        Ok([
+            Primitive::BoundedLookup(Box::new(BoundedLookup::new(
+                left, left_table, reservation.split(extra)?,
+            ))),
+            Primitive::BoundedLookup(Box::new(BoundedLookup::new(
+                right, right_table, reservation.split(extra)?,
+            ))),
+        ])
+    }
+
     /// Immutable public issuance order. Local instructions consume no dealer
     /// material; callers must not infer that distinction from execution errors.
     pub fn material_steps(&self) -> impl Iterator<Item = usize> + '_ {
@@ -150,7 +247,9 @@ impl<'a> Plan<'a> {
                     | Instruction::Multiply(..)
                     | Instruction::Select(..)
                     | Instruction::Predicate(..)
+                    | Instruction::ReferenceComparison(..)
                     | Instruction::Lookup(..)
+                    | Instruction::BoundedTableLookup(..)
                     | Instruction::Gelu(..)
                     | Instruction::CompactTokenOneHot(..)
             )
@@ -215,6 +314,7 @@ impl<'a> Plan<'a> {
                 one_hot::issue(spec, context, budget)?
                     .map(|party| Primitive::OneHot(Box::new(party)))
             }
+            Instruction::BoundedTableLookup(..) => self.issue_bounded_lookup(pc, context, one_hot::issue)?,
             _ => return Err(Error::Domain),
         };
         let [a, b] = pair;
@@ -322,6 +422,21 @@ impl<'a, P: Deref<Target = Plan<'a>>> Engine<'a, P> {
         for index in 0..self.plan.output_count() {
             values.push(execution.values[self.plan.output_index(index)?]);
         }
+        if self.plan.lookup_chunks >= REFERENCE_MODE_TAG
+            && self.plan.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
+            let qr = reference_comparison::layout_quote();
+            let quote = match qr { Ok(value) => value, Err(error) => return Err(error) };
+            let pm = self.plan.output_count().checked_mul(8);
+            let payload = match pm { Some(value) => value, None => return Err(Error::Resource) };
+            let ta = payload.checked_add(quote.output);
+            let total = match ta { Some(value) => value, None => return Err(Error::Resource) };
+            let sr = self.lease.split(total);
+            let output_lease = match sr { Ok(value) => value, Err(error) => return Err(error) };
+            let output = Output { values, _lease: output_lease };
+            let event = Event::Output(output);
+            let result = Ok(event);
+            return result;
+        }
         // Native Output declaration erases values before its split lease refunds.
         Ok(Event::Output(Output {
             values,
@@ -345,6 +460,19 @@ impl<'a, P: Deref<Target = Plan<'a>>> Engine<'a, P> {
         let mut primitive = material.primitive;
         let operands = operands(instruction, &execution.values)?;
         let frame = primitive.start(instruction, &operands)?;
+        if self.plan.lookup_chunks >= REFERENCE_MODE_TAG
+            && self.plan.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
+            let qr = reference_comparison::layout_quote();
+            let quote = match qr { Ok(value) => value, Err(error) => return Err(error) };
+            let mut frame = frame;
+            let attachment = reference_comparison::retain_frame(&mut frame, &mut self.lease, quote.frame);
+            match attachment { Ok(()) => {}, Err(error) => return Err(error) }
+            execution.active = Some(primitive);
+            self.state = Some(execution);
+            let event = Event::Frame(frame);
+            let result = Ok(event);
+            return result;
+        }
         execution.active = Some(primitive);
         self.state = Some(execution);
         Ok(Event::Frame(frame))
@@ -378,6 +506,19 @@ impl<'a, P: Deref<Target = Plan<'a>>> Engine<'a, P> {
         }
         let value = Zeroizing::new(match primitive.advance(peer)? {
             PrimitiveEvent::Frame(frame) => {
+                if self.plan.lookup_chunks >= REFERENCE_MODE_TAG
+                    && self.plan.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
+                    let qr = reference_comparison::layout_quote();
+                    let quote = match qr { Ok(value) => value, Err(error) => return Err(error) };
+                    let mut frame = frame;
+                    let attachment = reference_comparison::retain_frame(&mut frame, &mut self.lease, quote.frame);
+                    match attachment { Ok(()) => {}, Err(error) => return Err(error) }
+                    execution.active = Some(primitive);
+                    self.state = Some(execution);
+                    let event = Event::Frame(frame);
+                    let result = Ok(event);
+                    return result;
+                }
                 execution.active = Some(primitive);
                 self.state = Some(execution);
                 return Ok(Event::Frame(frame));
@@ -399,3 +540,7 @@ impl<'a, P: Deref<Target = Plan<'a>>> Engine<'a, P> {
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "reference_runtime_tests.rs"]
+mod reference_tests;

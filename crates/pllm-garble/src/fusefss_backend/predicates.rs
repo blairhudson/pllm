@@ -4,6 +4,8 @@
 //! generic parsing, input bytes and retained owner are OUTSIDE this reservation.
 //! No frozen-GELU identity or arithmetic/Phi execution is asserted here. Frames
 //! are context-bound local protocol messages, not authenticated transport.
+pub(crate) mod typed_comparison;
+
 use super::{allocate, primitive_error, random, Budget, Error, Frame, Lease, HEADER_BYTES};
 use crate::{
     compact_dcf::RingComparison,

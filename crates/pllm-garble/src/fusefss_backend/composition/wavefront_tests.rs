@@ -1,6 +1,58 @@
 use super::*;
 
 #[test]
+fn bounded_lookup_wavefront_scalar_expanded_and_tensor_preserve_dependencies() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    for lanes in [1, 4] {
+        for tensor in [false, true] {
+            let mut b = Builder::new([61; 32], b"bounded-wave-dependency", &[50], &budget).unwrap();
+            let row: Vec<_> = (0..1024u64).map(|i| 11 + 13 * i).collect();
+            let table = b.table(50, &row).unwrap();
+            let first = b.bounded_table_lookup(0, table).unwrap();
+            let zero = b.mul_public(first, 0).unwrap();
+            let second = b.bounded_table_lookup(zero, table).unwrap();
+            let out = b.add(first, second).unwrap();
+            let plan = b.finish(&[out]).unwrap();
+            let plan = if tensor { plan.repeat_tensor(lanes) } else { plan.repeat(lanes) }.unwrap();
+            let schedule = Schedule::new(&plan).unwrap();
+            assert_eq!(schedule.resources.rounds, 2);
+            assert_eq!(schedule.resources.primitive_frames, 2 * lanes);
+            let input = [0, 1, 1022, 1023];
+            let (actual, rounds) = evaluate(&schedule, &input[..lanes]).unwrap();
+            let expected: Vec<_> = input[..lanes].iter().map(|i| 22 + 13 * i).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(rounds, 2);
+            assert_eq!(plan.resources.dcf_keys_per_party, 2 * lanes);
+            assert_eq!(plan.stored_lookup_chunks(), 0);
+        }
+    }
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn bounded_silu_wavefront_cached_and_uncached_keep_frozen_endpoint_outputs() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let cache = cache::SourceTableCache::new([62; 32], cache::Limits {
+        max_entries: 1, max_retained_bytes: MAX_PLAN_BYTES,
+    }, &budget).unwrap();
+    let xs = [(-(1i64 << 37)) as u64 & MASK, (-65i64) as u64 & MASK, 65, (1 << 37) - 1];
+    let expected = [0, (-(1i64 << 31)) as u64 & MASK, 1023,
+        MASK - 62, (-2i64) as u64 & MASK, 2,
+        34, 1, 1, (1 << 37) - 1, (1 << 31) - 1, 1023];
+    for cached in [false, true] {
+        let range = gates::InputRange { min: -(1 << 37), max: (1 << 37) - 1 };
+        let plan = if cached { gates::silu_cached(range, &cache) }
+            else { gates::silu(range, &budget) }.unwrap().0.repeat_tensor(4).unwrap();
+        let schedule = Schedule::new(&plan).unwrap();
+        let (actual, rounds) = evaluate(&schedule, &xs).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(rounds, schedule.resources.rounds);
+    }
+    drop(cache);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
 fn mixed_width_lookup_wavefront_tensor_retains_output_domains() {
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let mut b = Builder::new([7; 32], b"neutral-mixed-width-wave", &[50], &budget).unwrap();

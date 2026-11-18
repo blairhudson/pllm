@@ -84,7 +84,9 @@ fn inputs(instruction: Instruction) -> [Option<Value>; 3] {
         | Narrow(a)
         | Convert(a, _)
         | Predicate(a, _, _)
+        | ReferenceComparison(a, _, _)
         | Lookup(a, _)
+        | BoundedTableLookup(a, _)
         | Gelu(a) => [Some(a), None, None],
         Select(a, b, c) => [Some(a), Some(b), Some(c)],
         CompactTokenOneHot(_) => [Some(0), None, None],
@@ -121,7 +123,11 @@ fn online_cost(plan: &Plan<'_>, pc: usize) -> Result<(usize, usize), Error> {
             )?;
             (2, gate.resources(1)?.issuance.total_peer_frame_bytes / 2)
         }
-        Instruction::CompactTokenOneHot(_) => return Err(Error::Unsupported),
+        Instruction::CompactTokenOneHot(_) | Instruction::ReferenceComparison(..) => return Err(Error::Unsupported),
+        Instruction::BoundedTableLookup(..) => {
+            let r = one_hot::resources(plan.bounded_lookup_spec(pc)?)?;
+            (1, r.frame_bytes_per_party)
+        }
     })
 }
 
@@ -130,6 +136,10 @@ impl<'p, 'a> Schedule<'p, 'a> {
     /// Tensor virtual lookup/group/hash work depends on actual spans and is still
     /// charged postconstruction; this prefix does not fund the whole constructor.
     pub fn backing_resources(plan: &Plan<'_>) -> Result<BackingResources, Error> {
+        if plan.lookup_chunks >= REFERENCE_MODE_TAG
+            && plan.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
+            return Err(Error::Unsupported);
+        }
         if plan.is_atomic_vector() {
             return Err(Error::Unsupported);
         }

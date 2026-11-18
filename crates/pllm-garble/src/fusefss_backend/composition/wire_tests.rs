@@ -10,6 +10,126 @@ fn context() -> Context {
         first_tensor_index: 7,
     }
 }
+
+fn bounded_transport_plan(budget: &Budget, bias: u64, old: bool) -> Plan<'_> {
+    let mut b = Builder::new([18; 32], b"bounded-transport-control", &[50], budget).unwrap();
+    // Nonzero PC exercises independent per-PC spec, not old atomic pc==0 path.
+    let _ = b.constant(50, 0).unwrap();
+    let row: Vec<_> = (0..1024u64).map(|i| bias + 17 * i).collect();
+    let table = b.table(50, &row).unwrap();
+    let out = if old { b.lookup(0, table) } else { b.bounded_table_lookup(0, table) }.unwrap();
+    b.finish(&[out]).unwrap()
+}
+
+#[test]
+fn bounded_lookup_actual_exported_material_is_strictly_below_old_four_chunks() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let old = bounded_transport_plan(&budget, 3, true);
+    let new = bounded_transport_plan(&budget, 3, false);
+    assert_eq!(old.resources.dcf_keys_per_party, 4);
+    assert_eq!(new.resources.dcf_keys_per_party, 1);
+    let [oa, ob] = old.issue_step(1, context()).unwrap();
+    let [na, nb] = new.issue_step(1, context()).unwrap();
+    let old_packets = [oa.export_packet().unwrap(), ob.export_packet().unwrap()];
+    let new_packets = [na.export_packet().unwrap(), nb.export_packet().unwrap()];
+    for role in 0..2 {
+        let old_bytes = old_packets[role].as_bytes().len();
+        let new_bytes = new_packets[role].as_bytes().len();
+        assert!(new_bytes < old_bytes);
+        // Native codec layouts: envelope120 + mask8 + (root24 + 10*26),
+        // versus envelope120 + four*(root24 + 50*26 + 24).
+        assert_eq!(new_bytes, 412);
+        assert_eq!(old_bytes, 5512);
+        assert_eq!(new_bytes, new.step_transport_resources(1).unwrap().packet_bytes_bound);
+        assert_eq!(old_bytes, old.step_transport_resources(1).unwrap().packet_bytes_bound);
+    }
+    assert!(new.one_hot_spec(1).is_err());
+    drop((old_packets, new_packets, old, new));
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn bounded_lookup_cross_table_lane_request_replay_and_failed_import_burn() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let plan = bounded_transport_plan(&budget, 3, false).repeat_tensor(2).unwrap();
+    let other = bounded_transport_plan(&budget, 4, false).repeat_tensor(2).unwrap();
+    let mut guard = ImportGuard::new(16, &budget).unwrap();
+    let [first, first_other] = plan.issue_step(1, context()).unwrap();
+    let [fresh, fresh_other] = plan.issue_step(1, context()).unwrap();
+    let first = first.export_packet().unwrap();
+    let fresh = fresh.export_packet().unwrap();
+    assert_ne!(first.nonce(), fresh.nonce());
+    assert_ne!(first.as_bytes(), fresh.as_bytes());
+    drop((first, fresh, first_other, fresh_other));
+    // Different table, virtual lane PC, session, operation and tensor request.
+    for kind in 0..5 {
+        let [a, b] = plan.issue_step(1, context()).unwrap();
+        drop(b);
+        let packet = a.export_packet().unwrap();
+        let nonce = packet.nonce();
+        let mut wrong_context = context();
+        if kind == 2 { wrong_context.session[0] ^= 1; }
+        if kind == 3 { wrong_context.operation[0] ^= 1; }
+        if kind == 4 { wrong_context.first_tensor_index += 1; }
+        let target = if kind == 0 { &other } else { &plan };
+        let pc = if kind == 1 { 3 } else { 1 };
+        assert!(target.import_step_bytes(pc, wrong_context, 0, nonce,
+            packet.as_bytes(), &mut guard).is_err());
+        // Even valid original packet/context cannot retry a failed claim.
+        assert!(plan.import_step_bytes(1, context(), 0, nonce,
+            packet.as_bytes(), &mut guard).is_err());
+    }
+    let [a, b] = plan.issue_step(1, context()).unwrap();
+    drop(b);
+    let packet = a.export_packet().unwrap();
+    let nonce = packet.nonce();
+    let material = plan.import_step_bytes(1, context(), 0, nonce,
+        packet.as_bytes(), &mut guard).unwrap();
+    assert!(plan.import_step_bytes(1, context(), 0, nonce,
+        packet.as_bytes(), &mut guard).is_err());
+    let mut runtime = other.runtime(0, context(), &[0, 0]).unwrap();
+    assert!(matches!(runtime.poll().unwrap(), Event::NeedMaterial { pc: 1 }));
+    assert!(runtime.feed(material).is_err());
+    assert!(runtime.is_consumed());
+    assert!(runtime.poll().is_err());
+    drop(runtime); drop((packet, guard)); drop((plan, other));
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn bounded_lookup_import_retains_cached_or_local_originals_through_contraction() {
+    use super::super::{PrimitiveEvent, Primitive};
+    for cached in [false, true] {
+        let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let cache = cache::SourceTableCache::new([92; 32], cache::Limits {
+            max_entries: 1, max_retained_bytes: MAX_PLAN_BYTES,
+        }, &budget).unwrap();
+        let bounds = gates::InputRange { min: -65, max: 65 };
+        let plan = if cached { gates::silu_cached(bounds, &cache) }
+            else { gates::silu(bounds, &budget) }.unwrap().0;
+        let pc = plan.material_steps().find(|&pc|
+            matches!(plan.instruction(pc).unwrap(), Instruction::BoundedTableLookup(..))).unwrap();
+        let instruction = plan.instruction(pc).unwrap();
+        let [a, b] = plan.issue_step(pc, context()).unwrap();
+        let pa = a.export_packet().unwrap();
+        let pb = b.export_packet().unwrap();
+        let mut guard = ImportGuard::new(2, &budget).unwrap();
+        let a = plan.import_step_bytes(pc, context(), 0, pa.nonce(), pa.as_bytes(), &mut guard).unwrap();
+        let b = plan.import_step_bytes(pc, context(), 1, pb.nonce(), pb.as_bytes(), &mut guard).unwrap();
+        assert!(matches!(&a.primitive, Primitive::BoundedLookup(_)));
+        drop((pa, pb, plan, cache));
+        let (mut a, mut b) = (a.primitive, b.primitive);
+        let fa = a.start(instruction, &[mask(50) - 19, 0, 0]).unwrap();
+        let fb = b.start(instruction, &[1u64.wrapping_sub(mask(50) - 19) & mask(50), 0, 0]).unwrap();
+        let PrimitiveEvent::Scalar(x) = a.advance(fb.as_bytes()).unwrap() else { panic!("scalar") };
+        let PrimitiveEvent::Scalar(y) = b.advance(fa.as_bytes()).unwrap() else { panic!("scalar") };
+        assert_eq!(x.wrapping_add(*y) & mask(50), 31); // Frozen T[1].
+        assert!(a.advance(fb.as_bytes()).is_err());
+        drop((a, b, fa, fb, x, y, guard));
+        assert_eq!(budget.used_bytes(), 0);
+    }
+}
+
 #[test]
 fn mixed_width_lookup_plan_transport_roundtrip_and_last_plan_drop() {
     let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
@@ -44,7 +164,6 @@ fn mixed_width_lookup_plan_transport_roundtrip_and_last_plan_drop() {
     drop((ra, rb)); drop((fa, fb, oa, ob, guard)); drop(wp);
     assert_eq!(worker.used_bytes(), 0);
 }
-
 fn mixed_plan(budget: &Budget) -> Plan<'_> {
     let mut b = Builder::new([8; 32], b"wire-mixed-plan", &[5, 5, 50], budget).unwrap();
     let product = b.multiply(0, 1).unwrap();

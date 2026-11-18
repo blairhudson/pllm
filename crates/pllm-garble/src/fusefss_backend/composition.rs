@@ -19,6 +19,7 @@ mod conformance;
 pub mod gates;
 pub mod kernels;
 mod lanes;
+mod reference_comparison;
 pub mod norm;
 pub mod provider;
 mod runtime;
@@ -35,6 +36,17 @@ mod compact_one_hot_tests;
 mod lookup_census_tests;
 
 pub(crate) type Value = usize;
+/// Reusable XOR-shared value handle, not preprocessing material or a proof of
+/// cross-Builder ownership. Each B2A use registers a separate conversion.
+#[derive(Clone, Copy)]
+pub(crate) struct XorValue(Value);
+
+#[derive(Clone, Copy)]
+enum ComparisonMode {
+    LegacySameWidth,
+    XorOnly,
+}
+
 pub const MAX_INSTRUCTIONS: usize = 32768;
 pub const MAX_REGISTERS: usize = 65536;
 pub const MAX_INPUTS: usize = 32768;
@@ -42,6 +54,8 @@ pub const MAX_TABLES: usize = 256;
 pub const MAX_CONTRACT_BYTES: usize = 4096;
 pub const MAX_PLAN_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WORK: usize = 1 << 26;
+const REFERENCE_MODE_TAG: usize = 1usize << (usize::BITS - 1);
+const _: () = assert!(MAX_WORK < REFERENCE_MODE_TAG);
 const DESCRIPTOR_SCRATCH: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,8 +79,14 @@ enum Instruction {
     Convert(Value, conversions::Operation),
     Multiply(Value, Value),
     Predicate(Value, bool, i64),
+    // V1 profile: kind6-private-key-mask-v1. Variant name, field order/types,
+    // and derived-Debug typed encoding bind this census through typed_hash.
+    // Different census semantics require a different encoded variant identifier.
+    ReferenceComparison(Value, bool, i64),
     Select(Value, Value, Value),
     Lookup(Value, usize),
+    // Internal only: lowering must first establish semantic index in [0,1023].
+    BoundedTableLookup(Value, usize),
     Gelu(Value),
     // Whole-plan tag. Builder rejects this variant; its vector output belongs to
     // the native one-hot owner, never to the scalar register/output arrays.
@@ -163,6 +183,43 @@ impl NativeCost {
     }
 }
 
+// Only Instruction::ReferenceComparison(Value, bool, i64), with its frozen
+// derived-Debug typed encoding, selects kind6-private-key-mask-v1. This counts
+// logical fresh private key/mask fields, not transport, entropy, or SourceWork.
+fn reference_cost(spec: predicates::typed_comparison::Spec) -> Result<NativeCost, Error> {
+    let n = predicates::typed_comparison::native_heap_safe_resources(spec)?;
+    let q = reference_comparison::layout_quote()?;
+    let k = usize::from(spec.input_bits);
+    let encoded = k.checked_mul(26)
+        .and_then(|v| v.checked_add(24)).ok_or(Error::Resource)?;
+    let private_per_party = encoded.checked_add(8).ok_or(Error::Resource)?;
+    let private_bytes_total = private_per_party.checked_mul(2).ok_or(Error::Resource)?;
+    let work = n.native.work.evaluations_per_party.checked_mul(k)
+        .and_then(|v| v.checked_add(n.native.work.triples_per_party))
+        .ok_or(Error::Resource)?;
+    if n.native.key.encoded_key_bytes != encoded
+        || n.native.body_bytes != private_per_party
+        || n.native.work.keys_per_party != 1
+        || n.native.work.evaluations_per_party != 2
+        || n.native.work.levels_per_party != work
+        || n.native.work.triples_per_party != 0
+        || n.native.work.openings_per_party != 1
+        || n.native.frame_bytes != super::HEADER_BYTES + 8
+        || n.native.output_bytes != 8
+    { return Err(Error::Resource); }
+    let peak = q.retained.checked_mul(2)
+        .and_then(|v| v.checked_add(q.dealer))
+        .and_then(|v| v.checked_add(n.pair_issue_bytes)).ok_or(Error::Resource)?;
+    if peak > MAX_ALLOCATION_BYTES { return Err(Error::Resource); }
+    Ok(NativeCost {
+        peak, keys: n.native.work.keys_per_party,
+        evaluations: n.native.work.evaluations_per_party,
+        triples: n.native.work.triples_per_party, frames: n.native.work.openings_per_party,
+        frame_bytes: n.native.frame_bytes, private_bytes_total,
+        public_copy_bytes_total: 0, work,
+    })
+}
+
 pub struct Builder<'a> {
     source: [u8; 32],
     hash: Sha256,
@@ -171,7 +228,8 @@ pub struct Builder<'a> {
     registers: Vec<Register>,
     outputs: Vec<Value>,
     tables: Vec<TableOwner<'a>>,
-    // Sum of chunks_per_lane per stored Lookup occurrence, not per table.
+    // Sum of chunks_per_lane per stored Lookup occurrence, not per table,
+    // with REFERENCE_MODE_TAG committed after a successful reference push.
     // Inline scalar is covered by new()'s existing Builder/Plan size maximum.
     lookup_chunks: usize,
     resources: Resources,
@@ -195,6 +253,15 @@ pub struct Plan<'a> {
 enum TableOwner<'a> {
     Local(lookup::Table<'a>),
     Shared(std::sync::Arc<cache::SharedTable<'a>>),
+    Retained(std::sync::Arc<RetainedTable<'a>>),
+}
+struct RetainedTable<'a> {
+    table: lookup::Table<'a>,
+    _lease: Lease<'a>,
+}
+fn retained_table_metadata_bytes() -> usize {
+    size_of::<RetainedTable<'_>>() - size_of::<lookup::Table<'_>>()
+        + 2 * size_of::<usize>()
 }
 impl<'a> std::ops::Deref for TableOwner<'a> {
     type Target = lookup::Table<'a>;
@@ -202,6 +269,7 @@ impl<'a> std::ops::Deref for TableOwner<'a> {
         match self {
             Self::Local(table) => table,
             Self::Shared(table) => &table.table,
+            Self::Retained(table) => &table.table,
         }
     }
 }
@@ -209,10 +277,10 @@ impl TableOwner<'_> {
     fn reservation_bytes(&self) -> Result<usize, Error> {
         let table = self.resources(1)?.table_reservation_bytes;
         Ok(table
-            + if matches!(self, Self::Shared(_)) {
-                cache::shared_metadata_bytes()
-            } else {
-                0
+            + match self {
+                Self::Shared(_) => cache::shared_metadata_bytes(),
+                Self::Retained(_) => retained_table_metadata_bytes(),
+                Self::Local(_) => 0,
             })
     }
 }
@@ -525,8 +593,40 @@ impl<'a> Builder<'a> {
             },
         )
     }
-    fn compare(&mut self, value: Value, signed: bool, threshold: i64) -> Result<Value, Error> {
-        self.room(2)?;
+    // Private opt-in only. Never selected by legacy comparison lowering.
+    fn reference_comparison(&mut self, value: Value, signed: bool, threshold: i64)
+        -> Result<XorValue, Error> {
+        let bytes = reference_comparison::builder_supplement_bytes()?;
+        let admission = self.lease.budget.reserve(bytes);
+        let mut cover = admission?;
+        let next_plan = self.resources.plan_reservation_bytes
+            .checked_add(bytes).ok_or(Error::Resource)?;
+        if next_plan > MAX_PLAN_BYTES { return Err(Error::Resource); }
+        let transfer = self.lease.transfer_from(&mut cover, bytes);
+        transfer?;
+        self.resources.plan_reservation_bytes = next_plan;
+        self.room(1)?;
+        let reg = self.arithmetic(value)?;
+        let spec = predicates::typed_comparison::Spec { input_bits: reg.bits, signed, threshold };
+        let cost = reference_cost(spec)?;
+        self.charge(cost)?;
+        let id = self.push(Instruction::ReferenceComparison(value, signed, threshold),
+            Register { bits: 1, domain: Domain::Xor })?;
+        self.lookup_chunks |= REFERENCE_MODE_TAG;
+        Ok(XorValue(id))
+    }
+    fn compare_xor_inner(
+        &mut self,
+        value: Value,
+        signed: bool,
+        threshold: i64,
+        mode: ComparisonMode,
+    ) -> Result<(XorValue, u8), Error> {
+        let instructions = match mode {
+            ComparisonMode::LegacySameWidth => 2,
+            ComparisonMode::XorOnly => 1,
+        };
+        self.room(instructions)?;
         let r = self.arithmetic(value)?;
         if if signed {
             threshold < -(1i64 << (r.bits - 1)) || threshold >= 1i64 << (r.bits - 1)
@@ -539,15 +639,27 @@ impl<'a> Builder<'a> {
         let descriptor =
             Descriptor::simple_comparison(r.bits, signed, threshold).map_err(descriptor_error)?;
         let c = predicates::resources(&descriptor)?;
-        let b = self.conversion_cost(1, r.bits, conversions::Operation::BooleanToArithmetic)?;
-        let work = c.dcf_evaluations_per_party * r.bits as usize
-            + descriptor.shape().vm_ops
-            + c.triples_per_party
-            + b.triples;
+        let (work, b2a_triples) = match mode {
+            ComparisonMode::LegacySameWidth => {
+                let b =
+                    self.conversion_cost(1, r.bits, conversions::Operation::BooleanToArithmetic)?;
+                let work = c.dcf_evaluations_per_party * r.bits as usize
+                    + descriptor.shape().vm_ops
+                    + c.triples_per_party
+                    + b.triples;
+                (work, b.triples)
+            }
+            ComparisonMode::XorOnly => (
+                c.dcf_evaluations_per_party * r.bits as usize
+                    + descriptor.shape().vm_ops
+                    + c.triples_per_party,
+                0,
+            ),
+        };
         if self
             .resources
             .cumulative_work
-            .checked_add(work + 2)
+            .checked_add(work + instructions)
             .ok_or(Error::Resource)?
             >= MAX_WORK
         {
@@ -577,7 +689,7 @@ impl<'a> Builder<'a> {
                     + bits * 8
                     + c.triples_per_party * crate::shared_wide_product::ring::TRIPLE_BYTES)
             },
-            work: work - b.triples,
+            work: work - b2a_triples,
             public_copy_bytes_total: 0,
         })?;
         let xor = self.push(
@@ -587,7 +699,34 @@ impl<'a> Builder<'a> {
                 domain: Domain::Xor,
             },
         )?;
-        self.convert(xor, conversions::Operation::BooleanToArithmetic, r.bits)
+        Ok((XorValue(xor), r.bits))
+    }
+    fn compare(&mut self, value: Value, signed: bool, threshold: i64) -> Result<Value, Error> {
+        let (xor, input_bits) =
+            self.compare_xor_inner(value, signed, threshold, ComparisonMode::LegacySameWidth)?;
+        self.convert(xor.0, conversions::Operation::BooleanToArithmetic, input_bits)
+    }
+    pub(crate) fn lt_signed_xor(
+        &mut self,
+        value: Value,
+        threshold: i64,
+    ) -> Result<XorValue, Error> {
+        self.compare_xor_inner(value, true, threshold, ComparisonMode::XorOnly)
+            .map(|(xor, _)| xor)
+    }
+    pub(crate) fn lt_unsigned_xor(
+        &mut self,
+        value: Value,
+        threshold: u64,
+    ) -> Result<XorValue, Error> {
+        if threshold > i64::MAX as u64 {
+            return Err(Error::Domain);
+        }
+        self.compare_xor_inner(value, false, threshold as i64, ComparisonMode::XorOnly)
+            .map(|(xor, _)| xor)
+    }
+    pub(crate) fn b2a(&mut self, value: XorValue, output_bits: u8) -> Result<Value, Error> {
+        self.convert(value.0, conversions::Operation::BooleanToArithmetic, output_bits)
     }
     pub(crate) fn lt_signed(&mut self, value: Value, threshold: i64) -> Result<Value, Error> {
         self.compare(value, true, threshold)
@@ -697,6 +836,64 @@ impl<'a> Builder<'a> {
         self.lookup_chunks = lookup_chunks;
         Ok(output)
     }
+    /// Caller-established semantic index [0,1023], NOT an unchecked public API.
+    /// Sharing modulo 1024 is exact because 1024 divides the A50 modulus.
+    fn bounded_table_lookup(&mut self, value: Value, table_index: usize) -> Result<Value, Error> {
+        self.room(1)?;
+        let register = self.arithmetic(value)?;
+        let table = self.tables.get(table_index).ok_or(Error::Domain)?;
+        if register.bits != 50 || table.bits() != 50 || table.output_bits() != 50
+            || table.entries() != 1024
+        {
+            return Err(Error::Domain);
+        }
+        let native = one_hot::resources(one_hot::Spec {
+            vocabulary: 1024,
+            source_digest: self.source,
+            profile_digest: table.digest(),
+        })?;
+        let extra = runtime::bounded_lookup_extra_bytes();
+        let work = native.dcf_evaluations_per_party
+            .checked_mul(usize::from(native.input_bits))
+            .and_then(|n| n.checked_add(native.prg_blocks_per_party))
+            .and_then(|n| n.checked_add(8 * native.derivative_rows_per_party))
+            // Exactly one multiply and one accumulate per public row.
+            .and_then(|n| n.checked_add(2 * 1024))
+            .ok_or(Error::Resource)?;
+        self.charge(NativeCost {
+            peak: native.combined_reservation_bytes.checked_add(2 * extra)
+                .ok_or(Error::Resource)?,
+            keys: native.dcf_keys_per_party,
+            evaluations: native.dcf_evaluations_per_party,
+            triples: 0,
+            frames: native.frames_per_party,
+            frame_bytes: native.frame_bytes_per_party,
+            private_bytes_total: native.private_material_bytes_total,
+            public_copy_bytes_total: 2 * size_of::<runtime::BoundedTable<'_>>(),
+            work,
+        })?;
+        if matches!(self.tables[table_index], TableOwner::Local(_)) {
+            // No payload copy: move original Table under an independently leased
+            // Arc. Issued/imported material may outlive both Plan and cache.
+            let bytes = retained_table_metadata_bytes();
+            let plan_bytes = self.resources.plan_reservation_bytes.checked_add(bytes)
+                .filter(|&n| n <= MAX_PLAN_BYTES).ok_or(Error::Resource)?;
+            let lease = self.lease.budget.reserve(bytes)?;
+            self.lease.budget.allocation()?;
+            let TableOwner::Local(table) = self.tables.remove(table_index) else {
+                unreachable!("checked local owner")
+            };
+            self.tables.insert(table_index, TableOwner::Retained(std::sync::Arc::new(
+                RetainedTable { table, _lease: lease },
+            )));
+            self.resources.plan_reservation_bytes = plan_bytes;
+            self.resources.public_table_reservation_bytes += bytes;
+        }
+        self.push(Instruction::BoundedTableLookup(value, table_index), Register {
+            bits: 50,
+            domain: Domain::Arithmetic,
+        })
+    }
     pub(crate) fn gelu(&mut self, value: Value) -> Result<Value, Error> {
         self.room(1)?;
         let register = self.arithmetic(value)?;
@@ -738,7 +935,19 @@ impl<'a> Builder<'a> {
         }
         self.resources.instructions = self.code.len();
         self.resources.registers = self.registers.len();
-        let owner = runtime::owner_bytes(self.registers.len(), outputs.len());
+        let owner = if self.lookup_chunks >= REFERENCE_MODE_TAG
+            && self.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
+            let base_owner = runtime::owner_bytes(self.registers.len(), outputs.len());
+            let qr = reference_comparison::layout_quote();
+            let quote = qr?;
+            let frames = self.resources.frames_per_party
+                .checked_mul(quote.frame).ok_or(Error::Resource)?;
+            let extra0 = quote.runtime.checked_add(frames).ok_or(Error::Resource)?;
+            let extra = extra0.checked_add(quote.output).ok_or(Error::Resource)?;
+            base_owner.checked_add(extra).ok_or(Error::Resource)?
+        } else {
+            runtime::owner_bytes(self.registers.len(), outputs.len())
+        };
         self.resources.register_owner_bytes_per_party = owner;
         let combined = self
             .resources
@@ -897,6 +1106,26 @@ impl<'a> Plan<'a> {
         })
     }
 
+    fn bounded_lookup_spec(&self, pc: usize) -> Result<one_hot::Spec, Error> {
+        let Instruction::BoundedTableLookup(index, table) = self.instruction(pc)? else {
+            return Err(Error::Domain);
+        };
+        let table = self.tables.get(table).ok_or(Error::Domain)?;
+        if self.register(index)?.bits != 50 || table.bits() != 50
+            || table.output_bits() != 50 || table.entries() != 1024
+        {
+            return Err(Error::Domain);
+        }
+        let profile_digest = Sha256::new()
+            .chain_update(b"pllm.fusefss.composition.bounded-public-table.a50.1024.v1\0")
+            .chain_update(self.source)
+            .chain_update(table.digest())
+            .chain_update(self.digest)
+            .chain_update((pc as u64).to_le_bytes())
+            .finalize().into();
+        Ok(one_hot::Spec { vocabulary: 1024, source_digest: self.source, profile_digest })
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         self.digest
     }
@@ -908,7 +1137,12 @@ impl<'a> Plan<'a> {
     /// A successful wavefront constructor visits these chunks twice; early
     /// failure visits at most twice. Other resource callers are not counted.
     pub fn stored_lookup_chunks(&self) -> usize {
-        self.lookup_chunks
+        if self.lookup_chunks >= REFERENCE_MODE_TAG
+            && self.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
+            self.lookup_chunks - REFERENCE_MODE_TAG
+        } else {
+            self.lookup_chunks
+        }
     }
     pub fn input_bits(&self) -> &[u8] {
         &self.inputs

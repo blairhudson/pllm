@@ -5,6 +5,115 @@ use zeroize::Zeroizing;
 
 const MASK: u64 = (1u64 << 50) - 1;
 
+fn bounded_plan(budget: &Budget) -> Plan<'_> {
+    let mut b = Builder::new([13; 32], b"bounded-independent-row", &[50], budget).unwrap();
+    let row: Vec<_> = (0..1024u64).map(|i| (MASK - 17 * i) & MASK).collect();
+    let table = b.table(50, &row).unwrap();
+    let result = b.bounded_table_lookup(0, table).unwrap();
+    b.finish(&[result]).unwrap()
+}
+
+#[test]
+fn bounded_lookup_exhausts_1024_indices_with_full_scalar_contraction() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let plan = bounded_plan(&budget);
+    assert!(!plan.is_atomic_vector());
+    assert_eq!(plan.output_count(), 1);
+    assert_eq!(plan.resources().dcf_keys_per_party, 1);
+    assert_eq!(plan.resources().dcf_evaluations_per_party, 1024);
+    assert_eq!(plan.resources().triples_per_party, 0);
+    assert_eq!(plan.stored_lookup_chunks(), 0);
+    assert!(plan.one_hot_spec(0).is_err()); // Old atomic namespace remains sealed.
+    for index in 0..1024 {
+        let pair = execute(&plan, index).unwrap();
+        assert_eq!(pair[0].shares().len(), 1);
+        assert_eq!(pair[1].shares().len(), 1);
+        assert_eq!(pair[0].shares()[0].wrapping_add(pair[1].shares()[0]) & MASK,
+            MASK - 17 * index as u64);
+    }
+    drop(plan);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn bounded_lookup_charges_actual_native_adapter_and_contraction_before_issue() {
+    use std::cell::Cell;
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let plan = bounded_plan(&budget);
+    let native = one_hot::resources(plan.bounded_lookup_spec(0).unwrap()).unwrap();
+    let extra = runtime::bounded_lookup_extra_bytes();
+    assert_eq!(plan.resources().largest_primitive_reservation_bytes,
+        native.combined_reservation_bytes + 2 * extra);
+    assert_eq!(plan.resources().cumulative_work,
+        native.dcf_evaluations_per_party * native.input_bits as usize
+            + native.prg_blocks_per_party + 8 * native.derivative_rows_per_party + 2048 + 1);
+    let transport = plan.step_transport_resources(0).unwrap();
+    assert_eq!(transport.decoded_party_reservation_bytes, native.party_reservation_bytes + extra);
+    assert_eq!(transport.import_overlap_bytes,
+        native.material_packet_bytes_per_party + native.party_reservation_bytes + extra);
+    let entered = Cell::new(false);
+    for fail_after in [0, 1] {
+        budget.fail_after.store(fail_after, Ordering::SeqCst);
+        assert!(matches!(plan.issue_bounded_lookup(0, context(), |_, _, _| {
+            entered.set(true);
+            Err(Error::Randomness)
+        }), Err(Error::Allocation)));
+        assert!(!entered.get()); // Cannot reach native issuer/entropy.
+    }
+    budget.fail_after.store(-1, Ordering::SeqCst);
+    let blocker = budget.reserve(MAX_ALLOCATION_BYTES - budget.used_bytes()).unwrap();
+    assert!(matches!(plan.issue_bounded_lookup(0, context(), |_, _, _| {
+        entered.set(true);
+        Err(Error::Randomness)
+    }), Err(Error::Resource)));
+    assert!(!entered.get());
+    drop(blocker);
+    drop(plan);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn bounded_lookup_material_retains_original_table_after_plan_retirement() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let plan = bounded_plan(&budget);
+    let [left, right] = plan.issue_step(0, context()).unwrap();
+    drop(plan);
+    let (mut left, mut right) = (left.primitive, right.primitive);
+    let instruction = Instruction::BoundedTableLookup(0, 0);
+    let a = left.start(instruction, &[MASK - 19, 0, 0]).unwrap();
+    let b = right.start(instruction, &[1023u64.wrapping_sub(MASK - 19) & MASK, 0, 0]).unwrap();
+    let runtime::PrimitiveEvent::Scalar(x) = left.advance(b.as_bytes()).unwrap() else {
+        panic!("scalar contraction")
+    };
+    let runtime::PrimitiveEvent::Scalar(y) = right.advance(a.as_bytes()).unwrap() else {
+        panic!("scalar contraction")
+    };
+    assert_eq!(x.wrapping_add(*y) & MASK, MASK - 17 * 1023);
+    assert!(left.advance(b.as_bytes()).is_err());
+    drop((left, right, a, b, x, y));
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn bounded_lookup_rejects_non_1024_a50_geometry_without_allocation() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    for (input_bits, table_bits, output_bits, entries) in [
+        (50, 50, 50, 1023), (50, 50, 50, 1025),
+        (50, 10, 50, 1024), (50, 50, 49, 1024), (49, 50, 50, 1024),
+    ] {
+        let mut b = Builder::new([13; 32], b"bounded-geometry", &[input_bits], &budget).unwrap();
+        let row = vec![0; entries];
+        let table = b.table_mixed(table_bits, output_bits, &row).unwrap();
+        let before = budget.used_bytes();
+        budget.fail_after.store(0, Ordering::SeqCst);
+        assert!(matches!(b.bounded_table_lookup(0, table), Err(Error::Domain)));
+        assert_eq!(budget.used_bytes(), before);
+        assert_eq!(b.resources.secret_steps, 0);
+        budget.fail_after.store(-1, Ordering::SeqCst);
+    }
+    assert_eq!(budget.used_bytes(), 0);
+}
+
 fn binding() -> kernels::Binding {
     kernels::Binding {
         source_digest: [13; 32],
