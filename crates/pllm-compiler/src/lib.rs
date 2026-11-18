@@ -1292,6 +1292,8 @@ struct ExperimentModel {
     model_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_checkpoint_digest: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     local_files_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1311,6 +1313,25 @@ fn is_false(value: &bool) -> bool {
 }
 
 fn validate_experiment_model(model: &ExperimentModel) -> Result<(), String> {
+    validate_experiment_model_with_checkpoint_pin(model, false)
+}
+
+// Only replicated source admission enforces this pre-import identity pin.
+// Every other model consumer retains fail-closed behavior through the default.
+fn validate_experiment_model_with_checkpoint_pin(
+    model: &ExperimentModel,
+    allow_checkpoint_pin: bool,
+) -> Result<(), String> {
+    if let Some(pin) = &model.expected_checkpoint_digest {
+        if pin.len() != 64
+            || !pin.bytes().all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
+        {
+            return Err("model.expected_checkpoint_digest must be 64 lowercase hexadecimal characters".into());
+        }
+        if !allow_checkpoint_pin || !matches!(model.kind.as_str(), "huggingface" | "safetensors") {
+            return Err("expected_checkpoint_digest requires replicated PUMA source admission".into());
+        }
+    }
     const KINDS: &[&str] = &[
         "huggingface",
         "safetensors",
@@ -2727,7 +2748,10 @@ pub fn resolve_experiment(bytes: &[u8]) -> Result<ResolvedExperimentComposition,
         return Err("Experiment must use canonical compact sorted JSON bytes".into());
     }
     validate_experiment(&document)?;
-    validate_experiment_model(&document.pipeline.model)?;
+    validate_experiment_model_with_checkpoint_pin(
+        &document.pipeline.model,
+        replicated_decoder::sdk::selected(&document.pipeline),
+    )?;
     if delegated_decoder::sdk::selected(&document.pipeline) {
         delegated_decoder::sdk::validate_experiment(&document)?;
     } else if replicated_decoder::sdk::selected(&document.pipeline) {

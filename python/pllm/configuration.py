@@ -239,6 +239,7 @@ class Model(_Configuration):
     kind: str
     model_id: str | None
     revision: str | None
+    expected_checkpoint_digest: str | None
     local_files_only: bool
     endpoint: str | None
 
@@ -249,6 +250,7 @@ class Model(_Configuration):
         kind: str = "huggingface",
         model_id: str | None = None,
         revision: str | None = None,
+        expected_checkpoint_digest: str | None = None,
         local_files_only: bool = False,
         endpoint: str | None = None,
     ) -> None:
@@ -260,6 +262,13 @@ class Model(_Configuration):
             model_id = _string(model_id, "model.model_id")
         if revision is not None:
             revision = _string(revision, "model.revision")
+        if expected_checkpoint_digest is not None:
+            if (type(expected_checkpoint_digest) is not str
+                    or len(expected_checkpoint_digest) != 64
+                    or any(c not in "0123456789abcdef" for c in expected_checkpoint_digest)):
+                raise ConfigurationError("model.expected_checkpoint_digest must be 64 lowercase hexadecimal characters")
+            if kind not in {"huggingface", "safetensors"}:
+                raise ConfigurationError("model.expected_checkpoint_digest requires an HF/Safetensors source")
         if type(local_files_only) is not bool:
             raise ConfigurationError("model.local_files_only must be a boolean")
         if endpoint is not None:
@@ -300,6 +309,7 @@ class Model(_Configuration):
         object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "model_id", model_id)
         object.__setattr__(self, "revision", revision)
+        object.__setattr__(self, "expected_checkpoint_digest", expected_checkpoint_digest)
         object.__setattr__(self, "local_files_only", local_files_only)
         object.__setattr__(self, "endpoint", endpoint)
 
@@ -310,12 +320,14 @@ class Model(_Configuration):
         *,
         model_id: str | None = None,
         revision: str | None = None,
+        expected_checkpoint_digest: str | None = None,
         local_files_only: bool = False,
     ) -> Model:
         return Model(
             repo_id,
             model_id=model_id,
             revision=revision,
+            expected_checkpoint_digest=expected_checkpoint_digest,
             local_files_only=local_files_only,
         )
 
@@ -358,6 +370,7 @@ class Model(_Configuration):
             "kind",
             "model_id",
             "revision",
+            "expected_checkpoint_digest",
             "local_files_only",
             "endpoint",
         }
@@ -368,11 +381,14 @@ class Model(_Configuration):
             raise ConfigurationError("model requires source")
         kind = value.get("kind", "huggingface")
         local_files_only = value.get("local_files_only", False)
+        if "expected_checkpoint_digest" in value and value["expected_checkpoint_digest"] is None:
+            raise ConfigurationError("model.expected_checkpoint_digest must be omitted rather than null")
         validated = Model(
             value["source"],
             kind=kind,
             model_id=value.get("model_id"),
             revision=value.get("revision"),
+            expected_checkpoint_digest=value.get("expected_checkpoint_digest"),
             local_files_only=local_files_only,
             endpoint=value.get("endpoint"),
         )
@@ -380,7 +396,8 @@ class Model(_Configuration):
             from pllm.sources import TinyModel
 
             return TinyModel(value["source"], model_id=value.get("model_id"))
-        if (local_files_only and value.get("revision") is None) or kind in {
+        if (local_files_only and value.get("revision") is None
+                and validated.expected_checkpoint_digest is None) or kind in {
             "mlx",
             "mlx-lm",
             "gguf",
@@ -407,6 +424,7 @@ class Model(_Configuration):
             "kind": self.kind,
             "model_id": self.model_id,
             "revision": self.revision,
+            "expected_checkpoint_digest": self.expected_checkpoint_digest,
             "local_files_only": self.local_files_only,
             "endpoint": self.endpoint,
         }
@@ -414,6 +432,8 @@ class Model(_Configuration):
             if "__" in name or name not in fields:
                 raise ConfigurationError(f"unknown parameter path: {name}")
             fields[name] = value
+        if fields["expected_checkpoint_digest"] is None:
+            del fields["expected_checkpoint_digest"]
         return Model.from_spec(fields)
 
     def __eq__(self, other: object) -> bool:
@@ -428,6 +448,7 @@ class Model(_Configuration):
                 self.kind,
                 self.model_id,
                 self.revision,
+                self.expected_checkpoint_digest,
                 self.local_files_only,
                 self.endpoint,
             )
@@ -509,6 +530,20 @@ class Pipeline(_Configuration):
                     create_component(component.component, component.params),
                 )
         object.__setattr__(self, "components", MappingProxyType(copied))
+        if self.model.expected_checkpoint_digest is not None:
+            # Only this exact composition reaches shared replicated admission.
+            # A declaration is not checkpoint authentication or import custody.
+            expected = {
+                "linear": "pllm/puma-three-party-decoder/v1",
+                "topology": "pllm/three-party-replicated/v1",
+                "state": "pllm/replicated-private-prefix/v1",
+                "kernels": "pllm/cpu",
+            }
+            if ({name: value.component for name, value in copied.items()} != expected
+                    or copied["topology"].to_spec()["params"]
+                    or copied["state"].to_spec()["params"]
+                    or copied["kernels"].to_spec()["params"] != {"threads": 1}):
+                raise ConfigurationError("expected_checkpoint_digest requires replicated PUMA source admission")
         binding_ids = {
             "pllm/two-share-input/v1", "pllm/verified-public-f32-lookup/v1",
             "pllm/client-f32-decoder-regions/v1", "pllm/q11-i16-ring64-boundary/v1",
@@ -767,7 +802,7 @@ def _spec_fields(value):
         yield "source", value.source
         if value.kind != "huggingface":
             yield "kind", value.kind
-        for key in ("model_id", "revision"):
+        for key in ("model_id", "revision", "expected_checkpoint_digest"):
             if getattr(value, key) is not None:
                 yield key, getattr(value, key)
         if value.local_files_only:

@@ -511,6 +511,11 @@ def admit_source(experiment: Experiment) -> ReplicatedSource:
     store, specs = source_io._store(root, identities, metadata)
     store.clear_cache()
     checkpoint, lock_digest, lock = source_io._locked(root, model, size, identities, capacity)
+    # Independent caller expectation binds live inventory before any native
+    # publisher/worker acquisition. Not authenticated later-frame custody,
+    # funding, activation, or permission to substitute a different source.
+    if model.expected_checkpoint_digest is not None and checkpoint != model.expected_checkpoint_digest:
+        raise ValueError("replicated source checkpoint differs from expected_checkpoint_digest")
     hashes = {row["path"]: row["sha256"] for row in lock["files"]}
     tokenizer = source_io._read_bounded(root / "tokenizer.json", (16 << 20) if capacity == "decoder" else (256 << 10))
     tokenizer_digest = hashlib.sha256(tokenizer).hexdigest()

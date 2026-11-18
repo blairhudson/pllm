@@ -346,6 +346,7 @@ def model_from_runtime_spec(value: Mapping[str, Any]) -> Model:
             "kind",
             "model_id",
             "revision",
+            "expected_checkpoint_digest",
             "local_files_only",
             "endpoint",
             "repo_id",
@@ -366,6 +367,7 @@ def model_from_runtime_spec(value: Mapping[str, Any]) -> Model:
                 "kind",
                 "model_id",
                 "revision",
+                "expected_checkpoint_digest",
                 "local_files_only",
                 "endpoint",
             )
@@ -394,6 +396,16 @@ def model_from_runtime_spec(value: Mapping[str, Any]) -> Model:
     return Model.from_spec(model)
 
 
+def _reject_unenforced_checkpoint_pin(model: Model) -> None:
+    """Refuse pins outside shared replicated admission, before source I/O.
+
+    Do not call from shared hashing/locking: replicated admission uses those
+    primitives to compare actual inventory against its independent expectation.
+    """
+    if model.expected_checkpoint_digest is not None:
+        raise ConfigurationError("expected_checkpoint_digest requires replicated PUMA source admission")
+
+
 def _resolve_model(
     value: Model | str | Mapping[str, Any],
     *,
@@ -403,6 +415,7 @@ def _resolve_model(
     allow_config_only: bool = False,
 ) -> ResolvedModel:
     model = coerce_model(value)
+    _reject_unenforced_checkpoint_pin(model)
     path: Path | None
     if model.kind in {"huggingface", "safetensors", "vllm"}:
         local = Path(model.source).expanduser()

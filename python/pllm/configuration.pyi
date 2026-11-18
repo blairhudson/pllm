@@ -29,6 +29,7 @@ class Model:
     kind: str
     model_id: str | None
     revision: str | None
+    expected_checkpoint_digest: str | None
     local_files_only: bool
     endpoint: str | None
     def __init__(
@@ -38,6 +39,7 @@ class Model:
         kind: str = "huggingface",
         model_id: str | None = None,
         revision: str | None = None,
+        expected_checkpoint_digest: str | None = None,
         local_files_only: bool = False,
         endpoint: str | None = None,
     ) -> None: ...
@@ -48,6 +50,7 @@ class Model:
         *,
         model_id: str | None = None,
         revision: str | None = None,
+        expected_checkpoint_digest: str | None = None,
         local_files_only: bool = False,
     ) -> Model: ...
     @classmethod

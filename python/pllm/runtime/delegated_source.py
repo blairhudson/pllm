@@ -952,6 +952,7 @@ def _admit_source(
         input_rows, decode_steps = experiment.budget.max_input_tokens, experiment.budget.max_new_tokens - 1
         model_or_experiment = experiment.pipeline.model
     model = model_loader.coerce_model(model_or_experiment)
+    model_loader._reject_unenforced_checkpoint_pin(model)
     if model.kind == "tiny":
         from pllm.sources import _tiny_model_config
 
