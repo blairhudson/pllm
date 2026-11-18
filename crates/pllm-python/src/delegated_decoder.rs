@@ -7,6 +7,9 @@ use pllm_compiler::{GkmDecoderContract, GkmDecoderSession, GkmRuntimeContract};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyTuple};
 
+#[path = "gkm_primitive.rs"]
+mod gkm_primitive;
+
 #[pyfunction]
 #[pyo3(signature = (config, input_rows, decode_steps, *, capacity="capsule", streamed=false))]
 fn gkm_decoder_contract<'py>(
@@ -246,6 +249,7 @@ fn retired() -> PyErr {
 }
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    gkm_primitive::register(module)?;
     module.add_class::<PySession>()?;
     module.add_function(wrap_pyfunction!(gkm_decoder_contract, module)?)?;
     module.add_function(wrap_pyfunction!(gkm_runtime_contract, module)?)

@@ -533,6 +533,7 @@ dependencies = [
 name = "pllm-python"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "getrandom 0.3.3",
  "pllm-assurance",
  "pllm-bench",
  "pllm-compiler",
