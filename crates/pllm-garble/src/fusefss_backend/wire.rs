@@ -9,7 +9,10 @@
 //! Kinds: 1 affine, 2 conversion, 3 public lookup, 4 Boolean predicates. Public
 //! geometry selects every key width/type/count; no serialized count allocates.
 //! Affine lanes contain own mask, triple, base pair and key(s). Conversions
-//! contain triples OR own mask/base and full/low vector keys in that order.
+//! contain triples OR own mask/base and full/low scalar keys in that order.
+//! Conversion scalar V2 retains kind 2/envelope PLLMFW01, binds geometry under
+//! pllm.fusefss.conversions.d8.scalar.v2 and uses peer magic PLLMFC03. Historical
+//! vector/version bindings are rejected before key parsing, not auto-detected.
 //! Lookup units contain own mask/base pair/universal scalar key, chunk-major.
 //! Predicates contain own mask; fixed-count (u64 width, u64 public shift, scalar
 //! key) queries; fixed-count (u64 opcode, u64 argument share) VM instructions;

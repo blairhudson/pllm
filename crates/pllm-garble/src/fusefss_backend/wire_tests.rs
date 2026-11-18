@@ -24,6 +24,149 @@ fn spec(operation: c::Operation, input_bits: u8, output_bits: u8) -> c::Spec {
 }
 
 #[test]
+fn conversion_scalar_v2_codec_lengths_and_fresh_roundtrip() {
+    let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let mut guard = ImportGuard::new(4, &worker).unwrap();
+    let mut bodies_per_party = [0; 2];
+    let mut envelopes_per_party = [0; 2];
+    for (s, expected_body) in [
+        (spec(c::Operation::Tr {
+            shift: 6, range: c::SignedRange::full_ring(38).unwrap(),
+        }, 38, 32), 196),
+        (spec(c::Operation::SignExtend {
+            range: c::SignedRange::full_ring(32).unwrap(),
+        }, 32, 50), 872),
+    ] {
+        let cost = c::resources(s).unwrap();
+        let dealer = Budget::new(cost.combined_reservation_bytes).unwrap();
+        let [a, b] = c::issue(s, context(), &dealer).unwrap();
+        let pa = a.export_material().unwrap();
+        let pb = b.export_material().unwrap();
+        for (role, packet) in [&pa, &pb].into_iter().enumerate() {
+            let body = u64::from_le_bytes(packet.as_bytes()[80..88].try_into().unwrap()) as usize;
+            assert_eq!(body, expected_body);
+            assert_eq!(body, cost.private_material_bytes_per_party);
+            assert_eq!(packet.as_bytes().len(), body + ENVELOPE_BYTES);
+            assert_eq!(packet.as_bytes()[8], 2); // Envelope kind stays conversion.
+            bodies_per_party[role] += body;
+            envelopes_per_party[role] += packet.as_bytes().len() - body;
+        }
+        let nonce = pa.nonce();
+        let mut a = c::Party::import_material(s, context(), 0, nonce, pa, &mut guard, &worker).unwrap();
+        let mut b = c::Party::import_material(s, context(), 1, nonce, pb, &mut guard, &worker).unwrap();
+        let fa = a.start(&[(1u64 << s.input_bits) - 1]).unwrap();
+        let fb = b.start(&[0]).unwrap();
+        assert_eq!(&fa.as_bytes()[..8], b"PLLMFC03");
+        let oa = a.finish(fb.as_bytes()).unwrap();
+        let ob = b.finish(fa.as_bytes()).unwrap();
+        let output_mask = (1u64 << s.output_bits) - 1;
+        assert_eq!(oa.shares()[0].wrapping_add(ob.shares()[0]) & output_mask, output_mask);
+        assert_eq!(dealer.used_bytes(), 0);
+    }
+    assert_eq!(bodies_per_party, [1068; 2]);
+    assert_eq!(envelopes_per_party, [2 * ENVELOPE_BYTES; 2]);
+    // Historical layout count, not a performance or resident-memory measurement.
+    let historical = (16 + 32 + 34 * 6) + (16 + 32 + 34 * 32);
+    assert_eq!(historical, 1388);
+    assert_eq!(historical - bodies_per_party[0], 320);
+    drop(guard);
+    assert_eq!(worker.used_bytes(), 0);
+}
+
+#[test]
+fn conversion_old_vector_and_version_refuse_before_key_parse_and_burn_claim() {
+    use std::sync::atomic::Ordering;
+    let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let s = spec(c::Operation::ZeroExtend, 5, 9);
+    let ctx = context();
+    // Independent exact binding equations for this public ZeroExtend geometry.
+    let bind = |domain: &[u8]| -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(domain);
+        hash.update(s.source_digest);
+        hash.update(s.profile_digest);
+        hash.update([5, 9, 0]);
+        hash.update(1u64.to_le_bytes());
+        hash.update([2]);
+        hash.update(ctx.plan);
+        hash.update(ctx.session);
+        hash.update(ctx.operation);
+        hash.update(ctx.first_tensor_index.to_le_bytes());
+        hash.finalize().into()
+    };
+    let current = bind(b"pllm.fusefss.conversions.d8.scalar.v2\0");
+    let historical = bind(b"pllm.fusefss.conversions.d8.v1\0");
+    for case in 0..3 {
+        let [a, b] = c::issue(s, ctx, &dealer).unwrap();
+        drop(b);
+        let fresh = a.export_material().unwrap();
+        assert_eq!(&fresh.as_bytes()[16..48], &current);
+        let nonce = fresh.nonce();
+        let bytes = if case == 0 {
+            // Old binding, scalar-size noncanonical body: binding must refuse
+            // before any attempt to interpret these bytes as scalar key data.
+            let mut bytes = Zeroizing::new(fresh.as_bytes().to_vec());
+            bytes[16..48].copy_from_slice(&historical);
+            bytes[88..96].fill(255);
+            reseal(&mut bytes);
+            bytes
+        } else {
+            // Fresh historical vector codec, never scalar keys reused across
+            // versions/plans. Current binding cannot legalize vector body size.
+            let [key, _] = crate::compact_dcf::VectorComparison::issue_with_reservation(
+                5, 9, 7, [32, 0], MAX_ALLOCATION_BYTES, |_| Ok(()),
+            ).unwrap();
+            let packet = packet(
+                2, 0, if case == 1 { historical } else { current }, nonce,
+                16 + 32 + 34 * 5, &dealer,
+                |out| {
+                    word(out, 3);
+                    word(out, 5);
+                    key.write_material(out);
+                    Ok(())
+                },
+            ).unwrap();
+            Zeroizing::new(packet.as_bytes().to_vec())
+        };
+        let received = MaterialPacket::from_bytes(&bytes, &worker).unwrap();
+        let replay = MaterialPacket::from_bytes(&bytes, &worker).unwrap();
+        let mut guard = ImportGuard::new(1, &worker).unwrap();
+        worker.fail_after.store(0, Ordering::SeqCst);
+        assert!(matches!(c::Party::import_material(
+            s, ctx, 0, nonce, received, &mut guard, &worker,
+        ), Err(Error::Context)));
+        assert_eq!(worker.fail_after.load(Ordering::SeqCst), 0);
+        assert!(matches!(c::Party::import_material(
+            s, ctx, 0, nonce, replay, &mut guard, &worker,
+        ), Err(Error::Consumed)));
+        worker.fail_after.store(-1, Ordering::SeqCst);
+    }
+    assert_eq!(dealer.used_bytes(), 0);
+    assert_eq!(worker.used_bytes(), 0);
+}
+
+#[test]
+fn conversion_old_peer_magic_burns_without_window_reset() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let s = spec(c::Operation::ZeroExtend, 5, 9);
+    for role in [0, 1] {
+        let [mut a, mut b] = c::issue(s, context(), &budget).unwrap();
+        let fa = a.start(&[31]).unwrap();
+        let fb = b.start(&[0]).unwrap();
+        let (party, peer) = if role == 0 { (&mut a, &fb) } else { (&mut b, &fa) };
+        let mut old = Zeroizing::new(peer.as_bytes().to_vec());
+        old[..8].copy_from_slice(b"PLLMFC02");
+        assert!(matches!(party.finish(&old), Err(Error::Context)));
+        assert!(party.is_consumed());
+        assert!(matches!(party.finish(peer.as_bytes()), Err(Error::Consumed)));
+        party.cancel();
+        assert!(matches!(party.start(&[0]), Err(Error::Consumed)));
+    }
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
 fn conversions_roundtrip_and_replay() {
     let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
@@ -264,7 +407,7 @@ fn corruption_context_role_nonce_type_length_burn_before_allocation() {
     let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let s = spec(c::Operation::ZeroExtend, 5, 9);
-    for mutation in 0..12 {
+    for mutation in 0..13 {
         let mut guard = ImportGuard::new(2, &worker).unwrap();
         let [a, b] = c::issue(s, context(), &dealer).unwrap();
         drop(b);
@@ -288,7 +431,8 @@ fn corruption_context_role_nonce_type_length_burn_before_allocation() {
             }
             9 => ctx.operation[0] ^= 1,
             10 => role = 1,
-            _ => expected_nonce[0] ^= 1,
+            11 => expected_nonce[0] ^= 1,
+            _ => ctx.plan[0] ^= 1,
         }
         let received = MaterialPacket::from_bytes(&bytes, &worker).unwrap();
         let replay = MaterialPacket::from_bytes(&bytes, &worker).unwrap();
@@ -371,7 +515,7 @@ fn canonical_body_preflight_precedes_any_import_allocation() {
     let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let s = spec(c::Operation::ZeroExtend, 5, 9);
-    for offset in [88, 96, 120, 152] {
+    for offset in [88, 96, 120, 144] {
         let [a, b] = c::issue(s, context(), &dealer).unwrap();
         drop(b);
         let packet = a.export_material().unwrap();
@@ -399,9 +543,9 @@ fn canonical_body_preflight_precedes_any_import_allocation() {
     let packet = a.export_material().unwrap();
     let nonce = packet.nonce();
     let mut bytes = Zeroizing::new(packet.as_bytes().to_vec());
-    // First vector correction controls: 88 header + 16 shares + 32 root/final
-    // + 16 seed + 16 vector payload.
-    bytes[168] = 2;
+    // First scalar correction controls: 88 header + 16 shares + 24 root/final
+    // + 16 seed + 8 scalar payload.
+    bytes[152] = 2;
     reseal(&mut bytes);
     let received = MaterialPacket::from_bytes(&bytes, &worker).unwrap();
     let mut guard = ImportGuard::new(1, &worker).unwrap();

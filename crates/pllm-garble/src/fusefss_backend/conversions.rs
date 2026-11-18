@@ -13,8 +13,8 @@
 //! This original decomposition is not an evaluated-source protocol identity or
 //! independently reviewed security claim. Transport authentication remains external.
 //!
-//! Admission counts private vector DCFs honestly (second coordinate is unused,
-//! but its key/correction bytes are charged). It excludes allocator metadata and
+//! Admission uses private scalar DCFs: only the reconstructed first coordinate
+//! of the historical vector payload was consumed. It excludes allocator metadata and
 //! RSS. `resources` includes both roles, dealer/evaluation scratch, frame and
 //! output coexistence; exported backend Frame/Output owners retain split leases.
 //! Supported Phi topology is deliberately bounded to one arithmetic-bit select
@@ -28,14 +28,27 @@ use super::{
     HEADER_BYTES, MAX_ALLOCATION_BYTES, MAX_LANES,
 };
 use crate::{
-    compact_dcf::VectorComparison as Key, shared_rescale_reference::Context,
+    compact_dcf::RingComparison as Key, shared_rescale_reference::Context,
     shared_wide_product::ring,
 };
 use sha2::{Digest, Sha256};
 use std::mem::size_of;
 use zeroize::Zeroizing;
 
-const MAGIC: &[u8; 8] = b"PLLMFC02";
+const MAGIC: &[u8; 8] = b"PLLMFC03";
+
+/// Public key geometry shared by pricing, issuance and canonical import. No
+/// parallel key implementation or conversion-specific correction layout.
+#[derive(Clone, Copy)]
+struct ScalarKeySpec {
+    input_bits: u8,
+    output_bits: u8,
+}
+impl ScalarKeySpec {
+    fn resources(self) -> Result<crate::compact_dcf::Resources, Error> {
+        Key::resources(self.input_bits, self.output_bits).map_err(primitive_error)
+    }
+}
 
 fn mask(bits: u8) -> u64 {
     u64::MAX >> (64 - bits)
@@ -229,7 +242,11 @@ pub fn resources(spec: Spec) -> Result<Resources, Error> {
             spec.shift(),
         ] {
             if bits != 0 {
-                let cost = Key::resources(bits, spec.output_bits).map_err(primitive_error)?;
+                let cost = ScalarKeySpec {
+                    input_bits: bits,
+                    output_bits: spec.output_bits,
+                }
+                .resources()?;
                 keys += 1;
                 encoded += cost.encoded_key_bytes;
                 capacity += cost.key_capacity_bytes;
@@ -246,10 +263,6 @@ pub fn resources(spec: Spec) -> Result<Resources, Error> {
         + frame
         + 8 * spec.lanes
         + 4096;
-    let combined = 2 * party + scratch + 2 * size_of::<Vec<Lane>>();
-    if combined > MAX_ALLOCATION_BYTES {
-        return Err(Error::Resource);
-    }
     let private = spec.lanes
         * (encoded
             + if spec.product() {
@@ -257,6 +270,13 @@ pub fn resources(spec: Spec) -> Result<Resources, Error> {
             } else {
                 16
             });
+    // Export allocates a canonical packet while the consuming key owner is
+    // still alive. Count both roles' packet overlap separately from key storage.
+    let export_overlap = 2 * (private + super::wire::ENVELOPE_BYTES);
+    let combined = 2 * party + scratch + 2 * size_of::<Vec<Lane>>() + export_overlap;
+    if combined > MAX_ALLOCATION_BYTES {
+        return Err(Error::Resource);
+    }
     Ok(Resources {
         dcf_keys_per_party: keys * spec.lanes,
         dcf_evaluations_per_party: keys * spec.lanes,
@@ -296,7 +316,7 @@ pub struct Party<'a> {
 
 fn binding(spec: Spec, context: Context) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"pllm.fusefss.conversions.d8.v1\0");
+    hash.update(b"pllm.fusefss.conversions.d8.scalar.v2\0");
     hash.update(spec.source_digest);
     hash.update(spec.profile_digest);
     hash.update([spec.input_bits, spec.output_bits, spec.shift()]);
@@ -440,13 +460,17 @@ fn issue_key(
     payload: u64,
     budget: &Budget,
 ) -> Result<[Key; 2], Error> {
-    let cost = Key::resources(bits, output).map_err(primitive_error)?;
+    let cost = ScalarKeySpec {
+        input_bits: bits,
+        output_bits: output,
+    }
+    .resources()?;
     let mut allocation_failed = false;
     let result = Key::issue_with_reservation(
         bits,
         output,
         threshold,
-        [payload, 0],
+        payload,
         cost.combined_allocation_bytes,
         |_| {
             budget.allocation().map_err(|_| {
@@ -545,9 +569,12 @@ impl<'a> Party<'a> {
                     spec.shift(),
                 ] {
                     if bits != 0 {
-                        let len = Key::resources(bits, spec.output_bits)
-                            .map_err(primitive_error)?
-                            .encoded_key_bytes;
+                        let len = ScalarKeySpec {
+                            input_bits: bits,
+                            output_bits: spec.output_bits,
+                        }
+                        .resources()?
+                        .encoded_key_bytes;
                         Key::validate_material(scan.take(len)?, bits, spec.output_bits)?;
                     }
                 }
@@ -569,9 +596,12 @@ impl<'a> Party<'a> {
                     if bits == 0 {
                         return Ok(None);
                     }
-                    let bytes = Key::resources(bits, spec.output_bits)
-                        .map_err(primitive_error)?
-                        .encoded_key_bytes;
+                    let bytes = ScalarKeySpec {
+                        input_bits: bits,
+                        output_bits: spec.output_bits,
+                    }
+                    .resources()?
+                    .encoded_key_bytes;
                     Ok(Some(Key::read_material(
                         input.take(bytes)?,
                         bits,
@@ -771,14 +801,14 @@ impl<'a> Party<'a> {
                     }
                     if let Some(key) = full {
                         let v = Zeroizing::new(key.eval(self.id, *u).map_err(primitive_error)?);
-                        *result = result.wrapping_add(v[0]);
+                        *result = result.wrapping_add(*v);
                     }
                     if let Some(key) = low {
                         let v = Zeroizing::new(
                             key.eval(self.id, *u & mask(self.spec.shift()))
                                 .map_err(primitive_error)?,
                         );
-                        *result = result.wrapping_add(v[0]);
+                        *result = result.wrapping_add(*v);
                     }
                     *result
                 }

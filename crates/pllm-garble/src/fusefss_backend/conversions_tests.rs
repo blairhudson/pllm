@@ -51,6 +51,55 @@ fn run(s: Spec, x: u64, share: u64) -> u64 {
     result
 }
 
+// Retained historical vector mechanism, with fresh legitimate keys for every
+// spec/mask. Compare reconstructed outputs only, never independent private shares.
+fn old_vector_keys(s: Spec, r: u64) -> [Option<[crate::compact_dcf::VectorComparison; 2]>; 2] {
+    let signed = !matches!(s.operation, Operation::ZeroExtend);
+    let threshold = if signed {
+        r.wrapping_add(1 << (s.input_bits - 1)) & mask(s.input_bits)
+    } else {
+        r
+    };
+    let low_threshold = if s.shift() == 0 { 0 } else { r & mask(s.shift()) };
+    [
+        (s.input_bits, threshold, s.weight(), s.weight() != 0),
+        (s.shift(), low_threshold, mask(s.output_bits), s.shift() != 0),
+    ]
+        .map(|(bits, threshold, payload, enabled)| {
+            if !enabled {
+                None
+            } else {
+                Some(crate::compact_dcf::VectorComparison::issue_with_reservation(
+                    bits, s.output_bits, threshold, [payload, 0],
+                    MAX_ALLOCATION_BYTES, |_| Ok(()),
+                ).unwrap())
+            }
+        })
+}
+
+fn old_vector_opened(
+    s: Spec,
+    r: u64,
+    u: u64,
+    keys: &[Option<[crate::compact_dcf::VectorComparison; 2]>; 2],
+) -> u64 {
+    let mut result = (u >> s.shift()).wrapping_sub(r >> s.shift());
+    if !matches!(s.operation, Operation::ZeroExtend) && r < 1 << (s.input_bits - 1) {
+        result = result.wrapping_sub(s.weight());
+    }
+    for (index, pair) in keys.iter().enumerate() {
+        if let Some(pair) = pair {
+            let input = if index == 0 { u } else { u & mask(s.shift()) };
+            let a = Zeroizing::new(pair[0].eval(0, input).unwrap());
+            let b = Zeroizing::new(pair[1].eval(1, input).unwrap());
+            // Only reconstructed coordinate 1 is zero; each share is private.
+            assert_eq!(a[1].wrapping_add(b[1]) & mask(s.output_bits), 0);
+            result = result.wrapping_add(a[0]).wrapping_add(b[0]);
+        }
+    }
+    result & mask(s.output_bits)
+}
+
 #[test]
 fn exhaustive_small_rings_all_shifts_and_extensions() {
     for bits in 1..=5 {
@@ -110,6 +159,7 @@ fn exhaustive_every_mask_and_opened_input_dcf_decomposition() {
                 };
                 let s = spec(bits, output, op);
                 for r in 0..=mask(bits) {
+                    let old = old_vector_keys(s, r);
                     let [a, b] = issue_inner(s, context(), &budget, || Ok(r)).unwrap();
                     let (Some(State::Ready(ka)), Some(State::Ready(kb))) = (&a.state, &b.state)
                     else {
@@ -126,11 +176,11 @@ fn exhaustive_every_mask_and_opened_input_dcf_decomposition() {
                             };
                             value = value.wrapping_add(**base);
                             if let Some(k) = full {
-                                value = value.wrapping_add(k.eval(id, u).unwrap()[0]);
+                                value = value.wrapping_add(k.eval(id, u).unwrap());
                             }
                             if let Some(k) = low {
                                 value =
-                                    value.wrapping_add(k.eval(id, u & mask(s.shift())).unwrap()[0]);
+                                    value.wrapping_add(k.eval(id, u & mask(s.shift())).unwrap());
                             }
                         }
                         let x = u.wrapping_sub(r) & mask(bits);
@@ -144,12 +194,94 @@ fn exhaustive_every_mask_and_opened_input_dcf_decomposition() {
                             expected,
                             "bits={bits} r={r} u={u} op={op:?}"
                         );
+                        assert_eq!(old_vector_opened(s, r, u, &old), expected);
                     }
                 }
             }
         }
     }
     assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn scalar_vector_boundary_reconstruction_with_high_input_share_bits() {
+    for bits in [32, 38, 50] {
+        let range = SignedRange::full_ring(bits).unwrap();
+        for shift in [0, 1, 6, bits - 1] {
+            for (output, operation) in [
+                (bits - shift, Operation::Tr { shift, range }),
+                (bits, Operation::Ars { shift, range }),
+                (50, Operation::ZeroExtend),
+                (50, Operation::SignExtend { range }),
+            ] {
+                let s = spec(bits, output, operation);
+                for r in [0, 1, 1 << (bits - 1), mask(bits)] {
+                    let old = old_vector_keys(s, r);
+                    for x in [0, 1, (1 << (bits - 1)) - 1, 1 << (bits - 1), mask(bits)] {
+                        let expected = if matches!(operation, Operation::ZeroExtend) {
+                            x
+                        } else {
+                            floor_oracle(x, bits, s.shift(), output)
+                        };
+                        let u = x.wrapping_add(r) & mask(bits);
+                        assert_eq!(old_vector_opened(s, r, u, &old), expected);
+                        for share in [mask(bits), 1 << (bits - 1)] {
+                            assert_eq!(run(s, x, share), expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn aggregate_one_short_precedes_nonce_entropy() {
+    let s = spec(38, 32, Operation::Tr {
+        shift: 6, range: SignedRange::full_ring(38).unwrap(),
+    });
+    let cost = resources(s).unwrap();
+    let budget = Budget::new(cost.combined_reservation_bytes - 1).unwrap();
+    let mut nonce_draws = 0;
+    assert!(matches!(issue_inner(s, context(), &budget, || {
+        nonce_draws += 1;
+        Ok(0)
+    }), Err(Error::Resource)));
+    assert_eq!(nonce_draws, 0);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn aggregate_one_short_precedes_mask_entropy() {
+    let s = spec(32, 50, Operation::SignExtend {
+        range: SignedRange::full_ring(32).unwrap(),
+    });
+    let cost = resources(s).unwrap();
+    let budget = Budget::new(cost.combined_reservation_bytes - 1).unwrap();
+    let (mut nonce_draws, mut mask_draws) = (0, 0);
+    assert!(matches!(issue_inner(s, context(), &budget, || {
+        if nonce_draws < 4 { nonce_draws += 1; } else { mask_draws += 1; }
+        Ok(0)
+    }), Err(Error::Resource)));
+    assert_eq!((nonce_draws, mask_draws), (0, 0));
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn scalar_key_callback_refusal_does_not_rewind_nonce_or_mask_draws() {
+    let s = spec(32, 50, Operation::ZeroExtend);
+    let budget = Budget::new(resources(s).unwrap().combined_reservation_bytes).unwrap();
+    // Two lane Vec allocations succeed; either correction allocation may fail.
+    for fail in [2, 3] {
+        budget.fail_after.store(fail, Ordering::SeqCst);
+        let mut draws = 0;
+        assert!(matches!(issue_inner(s, context(), &budget, || {
+            draws += 1;
+            Ok(9)
+        }), Err(Error::Allocation)));
+        assert_eq!(draws, 7); // Four nonce, mask, mask split, base split.
+        assert_eq!(budget.used_bytes(), 0); // Storage lease refund, NOT RNG refund.
+    }
 }
 
 #[test]
