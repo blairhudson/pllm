@@ -10,6 +10,41 @@ fn context() -> Context {
         first_tensor_index: 7,
     }
 }
+#[test]
+fn mixed_width_lookup_plan_transport_roundtrip_and_last_plan_drop() {
+    let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    fn make(budget: &Budget) -> Plan<'_> {
+        let mut b = Builder::new([7; 32], b"neutral-mixed-transport", &[10], budget).unwrap();
+        let t = b.table_mixed(10, 50, &[17, (1u64 << 50) - 1]).unwrap();
+        let o = b.lookup(0, t).unwrap();
+        b.finish(&[o]).unwrap()
+    }
+    let dp = make(&dealer);
+    let wp = make(&worker);
+    assert_eq!(dp.digest(), wp.digest());
+    let pc = dp.material_steps().next().unwrap();
+    let [a, b] = dp.issue_step(pc, context()).unwrap();
+    let pa = a.export_packet().unwrap();
+    let pb = b.export_packet().unwrap();
+    let mut guard = ImportGuard::new(2, &worker).unwrap();
+    let a = wp.import_step_bytes(pc, context(), 0, pa.nonce(), pa.as_bytes(), &mut guard).unwrap();
+    let b = wp.import_step_bytes(pc, context(), 1, pb.nonce(), pb.as_bytes(), &mut guard).unwrap();
+    drop((pa, pb, dp));
+    assert_eq!(dealer.used_bytes(), 0);
+    let mut ra = wp.runtime(0, context(), &[1023]).unwrap();
+    let mut rb = wp.runtime(1, context(), &[2]).unwrap();
+    assert!(matches!(ra.poll().unwrap(), Event::NeedMaterial { .. }));
+    assert!(matches!(rb.poll().unwrap(), Event::NeedMaterial { .. }));
+    let Event::Frame(fa) = ra.feed(a).unwrap() else { panic!("frame") };
+    let Event::Frame(fb) = rb.feed(b).unwrap() else { panic!("frame") };
+    let Event::Output(oa) = ra.advance(fb.as_bytes()).unwrap() else { panic!("output") };
+    let Event::Output(ob) = rb.advance(fa.as_bytes()).unwrap() else { panic!("output") };
+    assert_eq!((oa.shares()[0] + ob.shares()[0]) & ((1u64 << 50) - 1), (1u64 << 50) - 1);
+    drop((ra, rb)); drop((fa, fb, oa, ob, guard)); drop(wp);
+    assert_eq!(worker.used_bytes(), 0);
+}
+
 fn mixed_plan(budget: &Budget) -> Plan<'_> {
     let mut b = Builder::new([8; 32], b"wire-mixed-plan", &[5, 5, 50], budget).unwrap();
     let product = b.multiply(0, 1).unwrap();

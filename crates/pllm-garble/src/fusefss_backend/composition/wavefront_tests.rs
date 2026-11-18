@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn mixed_width_lookup_wavefront_tensor_retains_output_domains() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let mut b = Builder::new([7; 32], b"neutral-mixed-width-wave", &[50], &budget).unwrap();
+    let input = b.narrow(0, 10).unwrap();
+    let wide = b.table_mixed(10, 50, &[MASK, 17, 3, 9]).unwrap();
+    let small = b.table_mixed(10, 2, &[3, 1, 0, 2]).unwrap();
+    let wide = b.lookup(input, wide).unwrap();
+    let small = b.lookup(input, small).unwrap();
+    let plan = b.finish(&[wide, small]).unwrap().repeat_tensor(3).unwrap();
+    let schedule = Schedule::new(&plan).unwrap();
+    let (actual, _) = evaluate(&schedule, &[0, 3, 1023]).unwrap();
+    assert_eq!(actual, [MASK, 3, 9, 2, 0, 0]);
+    for (i, ell) in [50, 2, 50, 2, 50, 2].into_iter().enumerate() {
+        assert_eq!(plan.output_bits(i).unwrap(), ell);
+    }
+    drop(schedule); drop(plan);
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
 fn allocation_failure_after_first_window_import_consumes_runtime_without_early_window_refund() {
     use crate::fusefss_backend::composition::provider::ReplyWindow;
     use std::sync::atomic::Ordering;

@@ -26,8 +26,27 @@ pub const MAX_TABLE_ENTRIES: usize = 1 << 17;
 /// copies are larger and are charged separately; this is not a memory estimate.
 pub const CHUNK_ENTRIES: usize = 256;
 const MAGIC: &[u8; 8] = b"PLLMFL01";
+const MAGIC_V2: &[u8; 8] = b"PLLMFL02";
 const FIXED_BYTES: usize = 4096;
 const TABLE_DOMAIN: &[u8] = b"pllm.fusefss.zero-extended-public-table.v1\0";
+const TABLE_DOMAIN_V2: &[u8] = b"pllm.fusefss.zero-extended-public-table.v2\0";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    V1,
+    V2,
+}
+impl Version {
+    fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::V1 => MAGIC,
+            Self::V2 => MAGIC_V2,
+        }
+    }
+    fn metadata(self, bits: u8, output_bits: u8, role: u8) -> [u8; 4] {
+        [bits, if self == Self::V1 { 0 } else { output_bits }, role, 0]
+    }
+}
 
 /// Immutable original public table, with its own live logical reservation.
 /// Caller buffers and delivery remain separate owners. The source digest is a
@@ -35,6 +54,8 @@ const TABLE_DOMAIN: &[u8] = b"pllm.fusefss.zero-extended-public-table.v1\0";
 pub struct Table<'a> {
     values: Vec<u64>,
     bits: u8,
+    output_bits: u8,
+    version: Version,
     source_digest: [u8; 32],
     digest: [u8; 32],
     lowered: Option<Arc<Lowered<'a>>>,
@@ -90,11 +111,35 @@ impl<'a> Table<'a> {
         source_digest: [u8; 32],
         budget: &'a Budget,
     ) -> Result<Self, Error> {
+        Self::new_versioned(bits, bits, Version::V1, values, source_digest, budget)
+    }
+
+    /// Explicit V2 even when widths coincide. Constant selection only; no lift,
+    /// rescale, source formula acquisition or input range certificate.
+    pub fn new_zero_extended_mixed(
+        bits: u8,
+        output_bits: u8,
+        values: &[u64],
+        source_digest: [u8; 32],
+        budget: &'a Budget,
+    ) -> Result<Self, Error> {
+        Self::new_versioned(bits, output_bits, Version::V2, values, source_digest, budget)
+    }
+
+    fn new_versioned(
+        bits: u8,
+        output_bits: u8,
+        version: Version,
+        values: &[u64],
+        source_digest: [u8; 32],
+        budget: &'a Budget,
+    ) -> Result<Self, Error> {
         if !(1..=50).contains(&bits)
+            || !(1..=50).contains(&output_bits)
             || values.is_empty()
             || values.len() > MAX_TABLE_ENTRIES
             || values.len() as u64 > 1u64 << bits
-            || values.iter().any(|&v| v >= 1u64 << bits)
+            || values.iter().any(|&v| v >= 1u64 << output_bits)
         {
             return Err(Error::Domain);
         }
@@ -105,9 +150,12 @@ impl<'a> Table<'a> {
         let mut copy = exact(values.len(), budget)?;
         copy.extend_from_slice(values);
         let mut hash = Sha256::new();
-        hash.update(TABLE_DOMAIN);
+        hash.update(if version == Version::V1 { TABLE_DOMAIN } else { TABLE_DOMAIN_V2 });
         hash.update(source_digest);
         hash.update([bits]);
+        if version == Version::V2 {
+            hash.update([output_bits]);
+        }
         hash.update((values.len() as u64).to_le_bytes());
         hash.update((CHUNK_ENTRIES as u64).to_le_bytes());
         for value in values {
@@ -116,6 +164,8 @@ impl<'a> Table<'a> {
         Ok(Self {
             values: copy,
             bits,
+            output_bits,
+            version,
             source_digest,
             digest: hash.finalize().into(),
             lowered: None,
@@ -131,12 +181,26 @@ impl<'a> Table<'a> {
         self.source_digest
     }
 
-    pub(crate) fn construction_hash_bytes(entries: usize) -> usize {
-        TABLE_DOMAIN.len() + 32 + 1 + 8 + 8 + 8 * entries
+    pub(crate) fn construction_hash_bytes(&self) -> usize {
+        let domain = if self.version == Version::V1 { TABLE_DOMAIN } else { TABLE_DOMAIN_V2 };
+        domain.len() + 32 + 1 + usize::from(self.version == Version::V2)
+            + 8 + 8 + 8 * self.entries()
     }
 
+    /// Input-domain width. Output residues may have a different width in V2.
     pub fn bits(&self) -> u8 {
         self.bits
+    }
+
+    pub fn output_bits(&self) -> u8 {
+        self.output_bits
+    }
+
+    pub(crate) fn version(&self) -> u8 {
+        match self.version {
+            Version::V1 => 1,
+            Version::V2 => 2,
+        }
     }
 
     pub fn entries(&self) -> usize {
@@ -216,8 +280,9 @@ impl<'a> Table<'a> {
         let mut chunks = exact(count, budget)?;
         for chunk in 0..count {
             let (boundaries, coefficients) = self.chunk_buffers(chunk)?;
-            let table = RingTable::from_owned(
+            let table = RingTable::from_owned_mixed(
                 self.bits,
+                self.output_bits,
                 boundaries,
                 coefficients,
                 size_of::<RingTable>() + self.intervals(chunk) * 24 + 8,
@@ -246,10 +311,23 @@ impl<'a> Table<'a> {
         if !(1..=MAX_LANES).contains(&lanes) {
             return Err(Error::Domain);
         }
+        // FIXED_BYTES includes inline owners, not just hash scratch. Each of
+        // the two fixed issuance slots covers a Party/State, source Table,
+        // transient RingTable/Unit, resource record, SHA-256 state and 128
+        // bytes of nonce/width/control temporaries simultaneously. Dynamic
+        // key capacities, payloads, Arc controls/handles are charged separately.
+        // Width/version fields must remain inside this unchanged allowance.
+        if size_of::<Party<'_>>() + size_of::<State>() + size_of::<Table<'_>>()
+            + size_of::<RingTable>() + size_of::<Unit>() + size_of::<Resources>()
+            + size_of::<Sha256>() + 128
+            > FIXED_BYTES
+        {
+            return Err(Error::Resource);
+        }
         let geometry = self.geometry()?;
         let chunks = geometry.chunks;
         let keys = checked_mul(chunks, lanes)?;
-        let dcf = RingComparison::resources(self.bits, self.bits).map_err(primitive_error)?;
+        let dcf = RingComparison::resources(self.bits, self.output_bits).map_err(primitive_error)?;
         let public_bytes = if self.lowered.is_some() {
             checked_add(
                 checked_mul(keys, size_of::<Arc<RingTable>>())?,
@@ -306,8 +384,9 @@ impl<'a> Table<'a> {
     fn chunk(&self, index: usize) -> Result<RingTable, Error> {
         let (boundaries, coefficients) = self.chunk_buffers(index)?;
         self.lease.budget.allocation()?;
-        RingTable::new(
+        RingTable::new_mixed(
             self.bits,
+            self.output_bits,
             &boundaries,
             &coefficients,
             size_of::<RingTable>() + boundaries.len() * 8 + coefficients.len() * 16,
@@ -396,6 +475,8 @@ impl<'a> Table<'a> {
             Party {
                 id: 0,
                 bits: self.bits,
+                output_bits: self.output_bits,
+                version: self.version,
                 lanes,
                 binding,
                 nonce,
@@ -407,6 +488,8 @@ impl<'a> Table<'a> {
             Party {
                 id: 1,
                 bits: self.bits,
+                output_bits: self.output_bits,
+                version: self.version,
                 lanes,
                 binding,
                 nonce,
@@ -422,7 +505,12 @@ impl<'a> Table<'a> {
 impl Table<'_> {
     fn binding(&self, lanes: usize, context: Context) -> [u8; 32] {
         let mut hash = Sha256::new();
-        hash.update(b"pllm.fusefss.chunked-public-lookup.v1\0");
+        if self.version == Version::V1 {
+            hash.update(b"pllm.fusefss.chunked-public-lookup.v1\0");
+        } else {
+            hash.update(b"pllm.fusefss.chunked-public-lookup.v2\0");
+            hash.update([self.bits, self.output_bits]);
+        }
         hash.update(self.digest);
         hash.update(self.source_digest);
         hash.update(context.plan);
@@ -471,6 +559,8 @@ enum State {
 pub struct Party<'a> {
     id: u8,
     bits: u8,
+    output_bits: u8,
+    version: Version,
     lanes: usize,
     binding: [u8; 32],
     nonce: [u8; 32],
@@ -528,17 +618,17 @@ impl<'a> Party<'a> {
             r.private_key_bytes_per_party,
         )?;
         let mut scan = input.fork();
-        let key_bytes = crate::compact_dcf::RingComparison::resources(table.bits, table.bits)
+        let key_bytes = crate::compact_dcf::RingComparison::resources(table.bits, table.output_bits)
             .map_err(primitive_error)?
             .encoded_key_bytes;
         for _ in 0..r.dcf_keys_per_party {
-            for _ in 0..3 {
-                let _ = Zeroizing::new(scan.word(table.bits)?);
-            }
+            let _ = Zeroizing::new(scan.word(table.bits)?);
+            let _ = Zeroizing::new(scan.word(table.output_bits)?);
+            let _ = Zeroizing::new(scan.word(table.output_bits)?);
             crate::compact_dcf::RingComparison::validate_material(
                 scan.take(key_bytes)?,
                 table.bits,
-                table.bits,
+                table.output_bits,
             )?;
         }
         scan.finish()?;
@@ -577,6 +667,8 @@ impl<'a> Party<'a> {
         Ok(Self {
             id: role,
             bits: table.bits,
+            output_bits: table.output_bits,
+            version: table.version,
             lanes,
             binding,
             nonce,
@@ -613,10 +705,10 @@ impl<'a> Party<'a> {
             self.resources.peer_frame_bytes_per_party,
             self.lease.budget,
         )?);
-        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(self.version.magic());
         bytes.extend_from_slice(&self.binding);
         bytes.extend_from_slice(&self.nonce);
-        bytes.extend_from_slice(&[self.bits, 0, self.id, 0]);
+        bytes.extend_from_slice(&self.version.metadata(self.bits, self.output_bits, self.id));
         bytes.extend_from_slice(&(self.lanes as u32).to_le_bytes());
         for word in opened.iter() {
             bytes.extend_from_slice(&word.to_le_bytes());
@@ -639,10 +731,10 @@ impl<'a> Party<'a> {
         };
         let mask = (1u64 << self.bits) - 1;
         if peer.len() != self.resources.peer_frame_bytes_per_party
-            || &peer[..8] != MAGIC
+            || &peer[..8] != self.version.magic()
             || peer[8..40] != self.binding
             || peer[40..72] != self.nonce
-            || peer[72..76] != [self.bits, 0, 1 - self.id, 0]
+            || peer[72..76] != self.version.metadata(self.bits, self.output_bits, 1 - self.id)
             || peer[76..80] != (self.lanes as u32).to_le_bytes()
             || peer[HEADER_BYTES..]
                 .chunks_exact(8)
@@ -652,12 +744,13 @@ impl<'a> Party<'a> {
         }
         let mut values = Zeroizing::new(exact(self.lanes, self.lease.budget)?);
         values.resize(self.lanes, 0u64);
+        let output_mask = (1u64 << self.output_bits) - 1;
         for (i, key) in keys.into_iter().enumerate() {
             let other = super::read_word(peer, i);
             let input = Zeroizing::new(opened[i].wrapping_add(other) & mask);
             let contribution = key.lookup.evaluate(*input).map_err(primitive_error)?;
             let lane = i % self.lanes;
-            values[lane] = values[lane].wrapping_add(contribution[0]) & mask;
+            values[lane] = values[lane].wrapping_add(contribution[0]) & output_mask;
         }
         Ok(Output {
             values,

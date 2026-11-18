@@ -47,6 +47,9 @@ pub struct Identity {
     pub source_digest: [u8; 32],
     pub kind: Kind,
     pub bits: u8,
+    pub output_bits: u8,
+    /// Source formulas remain V1/50/50; V2 is never acquired by this cache.
+    pub version: u8,
     pub entries: usize,
     pub table_digest: [u8; 32],
 }
@@ -183,6 +186,8 @@ impl<'a> SourceTableCache<'a> {
             source_digest,
             kind,
             bits: table.table.bits(),
+            output_bits: table.table.output_bits(),
+            version: table.table.version(),
             entries: table.table.entries(),
             table_digest: table.table.digest(),
         })
@@ -206,15 +211,30 @@ impl<'a> SourceTableCache<'a> {
     }
 
     fn check(&self, entry: &Entry<'_>, kind: Kind, source: [u8; 32]) -> Result<(), Error> {
+        // Compiler quote audit (resource_quote.rs:253..280,330..357): bootstrap
+        // charges actual sizeof Entry/Self, times three, before allocation.
+        // Identity adds two scalar fields (six width/version comparisons across
+        // identity equality and resident validation) and two copied bytes;
+        // even allowing one 8-byte alignment increment, raw miss metadata stays
+        // below 512 bytes and per-entry check work below 64 scalar operations.
+        // Per-reference allowance is 4096 + 64*retained_entries (times three).
+        // Source-cache hashing stays V1 (zero hash-byte delta). Generic V2 adds
+        // one table-hash byte and two context-hash bytes, no extra digest or
+        // content pass. Table/lowered sizeof charges and retained_bytes*48 plus
+        // lowered metadata*3 cover owner deltas, not serialized DCF lengths.
         let id = entry.identity;
         if id.namespace != self.namespace
             || id.numeric_revision != self.numeric_revision
             || id.kind != kind
             || id.source_digest != source
             || id.bits != 50
+            || id.output_bits != 50
+            || id.version != 1
             || id.entries != kind.entries()?
             || id.table_digest != entry.table.table.digest()
             || entry.table.table.bits() != id.bits
+            || entry.table.table.output_bits() != id.output_bits
+            || entry.table.table.version() != id.version
             || entry.table.table.entries() != id.entries
             || entry.table.table.source_digest() != source
         {
@@ -286,7 +306,7 @@ impl<'a> SourceTableCache<'a> {
         // fails later. Failed attempts never publish retained owners or hits.
         state.stats.table_constructions += 1;
         state.stats.table_hashes += 1;
-        state.stats.table_hash_bytes += lookup::Table::construction_hash_bytes(count);
+        state.stats.table_hash_bytes += table.construction_hash_bytes();
         state.stats.table_payload_copy_bytes += count * 8;
         let lowered_retained = table.lowered_reservation_bytes();
         retained = retained
@@ -316,6 +336,8 @@ impl<'a> SourceTableCache<'a> {
             source_digest: source,
             kind,
             bits: 50,
+            output_bits: 50,
+            version: 1,
             entries: count,
             table_digest: table.digest(),
         };

@@ -304,6 +304,8 @@ fn hit_uses_existing_owner_without_generation_hash_copy_or_allocation() {
             ..id
         },
         Identity { bits: 49, ..id },
+        Identity { output_bits: 49, ..id },
+        Identity { version: 2, ..id },
         Identity { entries: 1, ..id },
         Identity {
             table_digest: [2; 32],

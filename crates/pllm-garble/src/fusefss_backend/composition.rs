@@ -274,6 +274,8 @@ impl<'a> Builder<'a> {
             + MAX_TABLES * size_of::<lookup::Table<'_>>();
         // Shared handles add one enum tag per slot. Existing 4096-byte owner
         // slack covers all tags; preserve default F2 reservation identities.
+        // Table width/version fields are included in the sizeof Table slot
+        // above; cache Identity/Entry changes use bootstrap's sizeof charges.
         if MAX_TABLES * (size_of::<TableOwner<'_>>() - size_of::<lookup::Table<'_>>()) > 4096 {
             return Err(Error::Resource);
         }
@@ -627,6 +629,20 @@ impl<'a> Builder<'a> {
         let table = lookup::Table::new_zero_extended(bits, values, self.source, self.lease.budget)?;
         self.retain_table(TableOwner::Local(table))
     }
+    pub(crate) fn table_mixed(
+        &mut self,
+        bits: u8,
+        output_bits: u8,
+        values: &[u64],
+    ) -> Result<usize, Error> {
+        if self.tables.len() == MAX_TABLES {
+            return Err(Error::Resource);
+        }
+        let table = lookup::Table::new_zero_extended_mixed(
+            bits, output_bits, values, self.source, self.lease.budget,
+        )?;
+        self.retain_table(TableOwner::Local(table))
+    }
     fn source_table(
         &mut self,
         cache: &cache::SourceTableCache<'a>,
@@ -666,6 +682,7 @@ impl<'a> Builder<'a> {
         if table.bits() != r.bits {
             return Err(Error::Domain);
         }
+        let output_bits = table.output_bits();
         let c = table.resources(1)?;
         let lookup_chunks = self.lookup_chunks.checked_add(c.chunks_per_lane)
             .ok_or(Error::Resource)?;
@@ -674,7 +691,7 @@ impl<'a> Builder<'a> {
             Instruction::Lookup(value, table_index),
             Register {
                 domain: Domain::Arithmetic,
-                ..r
+                bits: output_bits,
             },
         )?;
         self.lookup_chunks = lookup_chunks;

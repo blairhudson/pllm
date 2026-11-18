@@ -10,6 +10,262 @@ fn context() -> Context {
     }
 }
 
+fn evaluate_mixed<'a>(parties: &mut [Party<'a>; 2], inputs: &[u64], left_share: u64) -> [Output<'a>; 2] {
+    let input_mask = (1u64 << parties[0].bits) - 1;
+    let left = vec![left_share; inputs.len()];
+    let right: Vec<_> = inputs.iter().map(|x| x.wrapping_sub(left_share) & input_mask).collect();
+    let a = parties[0].start(&left).unwrap();
+    let b = parties[1].start(&right).unwrap();
+    assert_eq!(&a.as_bytes()[..8], b"PLLMFL02");
+    assert_eq!(a.as_bytes()[72..76], [parties[0].bits, parties[0].output_bits, 0, 0]);
+    [parties[0].finish(b.as_bytes()).unwrap(), parties[1].finish(a.as_bytes()).unwrap()]
+}
+
+#[test]
+fn mixed_width_chunk_edges_local_shared_import_same_shares_and_index_oracle() {
+    use super::super::wire::{ImportGuard, MaterialPacket};
+    for (k, ell, entries) in [(10, 50, 1024), (10, 50, 769), (4, 2, 11)] {
+        let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let output_mask = (1u64 << ell) - 1;
+        let input_mask = (1u64 << k) - 1;
+        let values: Vec<_> = (0..entries).map(|i| output_mask.wrapping_sub(i as u64 * 19) & output_mask).collect();
+        let source = Table::new_zero_extended_mixed(k, ell, &values, [7; 32], &dealer).unwrap();
+        let local = Table::new_zero_extended_mixed(k, ell, &values, [7; 32], &worker).unwrap();
+        let shared = Table::new_zero_extended_mixed(k, ell, &values, [7; 32], &worker).unwrap().with_shared_chunks().unwrap();
+        let edges: &[u64] = if k == 10 { &[0, 255, 256, 511, 512, 767, 768, 1023] } else { &[0, 3, 10, 15] };
+        let mut local_guard = ImportGuard::new(16, &worker).unwrap();
+        let mut shared_guard = ImportGuard::new(16, &worker).unwrap();
+        for inputs in edges.chunks(4) {
+            for left_share in [0, input_mask] {
+                let [a, b] = source.issue(inputs.len(), context()).unwrap();
+                let pa = a.export_material().unwrap();
+                let pb = b.export_material().unwrap();
+                let nonce = pa.nonce();
+                let qa = MaterialPacket::from_bytes(pa.as_bytes(), &worker).unwrap();
+                let qb = MaterialPacket::from_bytes(pb.as_bytes(), &worker).unwrap();
+                let replay = MaterialPacket::from_bytes(pa.as_bytes(), &worker).unwrap();
+                let mut old = [
+                    Party::import_material(&local, inputs.len(), context(), 0, nonce, pa, &mut local_guard).unwrap(),
+                    Party::import_material(&local, inputs.len(), context(), 1, nonce, pb, &mut local_guard).unwrap(),
+                ];
+                let mut new = [
+                    Party::import_material(&shared, inputs.len(), context(), 0, nonce, qa, &mut shared_guard).unwrap(),
+                    Party::import_material(&shared, inputs.len(), context(), 1, nonce, qb, &mut shared_guard).unwrap(),
+                ];
+                assert!(matches!(Party::import_material(&local, inputs.len(), context(), 0, nonce, replay, &mut local_guard), Err(Error::Consumed)));
+                let expected = evaluate_mixed(&mut old, inputs, left_share);
+                let actual = evaluate_mixed(&mut new, inputs, left_share);
+                for role in 0..2 { assert_eq!(actual[role].shares(), expected[role].shares()); }
+                for (lane, &x) in inputs.iter().enumerate() {
+                    assert_eq!((actual[0].shares()[lane] + actual[1].shares()[lane]) & output_mask, values.get(x as usize).copied().unwrap_or(0));
+                }
+                // Dealer-local issuance is checked independently (different keys).
+                let mut fresh = source.issue(inputs.len(), context()).unwrap();
+                let fresh = evaluate_mixed(&mut fresh, inputs, left_share);
+                for (lane, &x) in inputs.iter().enumerate() {
+                    assert_eq!((fresh[0].shares()[lane] + fresh[1].shares()[lane]) & output_mask, values.get(x as usize).copied().unwrap_or(0));
+                }
+            }
+        }
+        drop((source, local, shared, local_guard, shared_guard));
+        assert_eq!(dealer.used_bytes(), 0);
+        assert_eq!(worker.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn mixed_width_v1_frozen_hash_frame_oracle_and_explicit_v2_equal_separation() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let source = [7; 32];
+    let values = [7u64, 0, 5];
+    let old = Table::new_zero_extended(3, &values, source, &budget).unwrap();
+    let new = Table::new_zero_extended_mixed(3, 3, &values, source, &budget).unwrap();
+    // Frozen legacy algorithm, independent literals and field order. No new
+    // constructor is used to manufacture expected commitments or frame bytes.
+    let mut h = Sha256::new();
+    h.update(b"pllm.fusefss.zero-extended-public-table.v1\0");
+    h.update(source);
+    h.update([3]);
+    h.update(3u64.to_le_bytes());
+    h.update(256u64.to_le_bytes());
+    for value in values { h.update(value.to_le_bytes()); }
+    let digest: [u8; 32] = h.finalize().into();
+    assert_eq!(old.digest(), digest);
+    let c = context();
+    let mut h = Sha256::new();
+    h.update(b"pllm.fusefss.chunked-public-lookup.v1\0");
+    h.update(digest);
+    h.update(source);
+    h.update(c.plan);
+    h.update(c.session);
+    h.update(c.operation);
+    h.update(c.first_tensor_index.to_le_bytes());
+    h.update(1u64.to_le_bytes());
+    let binding: [u8; 32] = h.finalize().into();
+    assert_eq!(old.binding(1, c), binding);
+    assert_ne!(old.digest(), new.digest());
+    assert_ne!(old.binding(1, c), new.binding(1, c));
+    assert_eq!(new.construction_hash_bytes(), old.construction_hash_bytes() + 1);
+    let [mut a, b] = old.issue(1, c).unwrap();
+    let Some(State::Ready(units)) = &a.state else { panic!("ready") };
+    let mut frame = Vec::new();
+    frame.extend_from_slice(b"PLLMFL01");
+    frame.extend_from_slice(&binding);
+    frame.extend_from_slice(&a.nonce);
+    frame.extend_from_slice(&[3, 0, 0, 0]);
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    for unit in units { frame.extend_from_slice(&((2 + *unit.mask) & 7).to_le_bytes()); }
+    assert_eq!(a.start(&[2]).unwrap().as_bytes(), frame);
+    drop((a, b));
+}
+
+#[test]
+fn mixed_width_v2_ordered_width_commitment_and_frame_encoding_oracle() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let source = [7; 32];
+    let values = [3u64, 0, 1, 2];
+    for (k, ell) in [(2, 4), (4, 2), (2, 2)] {
+        let table = Table::new_zero_extended_mixed(k, ell, &values, source, &budget).unwrap();
+        let mut h = Sha256::new();
+        h.update(b"pllm.fusefss.zero-extended-public-table.v2\0");
+        h.update(source);
+        h.update([k, ell]);
+        h.update(4u64.to_le_bytes());
+        h.update(256u64.to_le_bytes());
+        for value in values { h.update(value.to_le_bytes()); }
+        let digest: [u8; 32] = h.finalize().into();
+        assert_eq!(table.digest(), digest);
+        let c = context();
+        let mut h = Sha256::new();
+        h.update(b"pllm.fusefss.chunked-public-lookup.v2\0");
+        h.update([k, ell]);
+        h.update(digest);
+        h.update(source);
+        h.update(c.plan);
+        h.update(c.session);
+        h.update(c.operation);
+        h.update(c.first_tensor_index.to_le_bytes());
+        h.update(1u64.to_le_bytes());
+        let binding: [u8; 32] = h.finalize().into();
+        assert_eq!(table.binding(1, c), binding);
+        let [mut a, b] = table.issue(1, c).unwrap();
+        let Some(State::Ready(units)) = &a.state else { panic!("ready") };
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"PLLMFL02");
+        frame.extend_from_slice(&binding);
+        frame.extend_from_slice(&a.nonce);
+        frame.extend_from_slice(&[k, ell, 0, 0]);
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        for unit in units { frame.extend_from_slice(&((2 + *unit.mask) & ((1u64 << k) - 1)).to_le_bytes()); }
+        assert_eq!(a.start(&[2]).unwrap().as_bytes(), frame);
+        drop((a, b));
+    }
+    let a = Table::new_zero_extended_mixed(2, 4, &values, source, &budget).unwrap();
+    let b = Table::new_zero_extended_mixed(4, 2, &values, source, &budget).unwrap();
+    assert_ne!(a.digest(), b.digest());
+    assert_ne!(a.binding(1, context()), b.binding(1, context()));
+}
+
+#[test]
+fn mixed_width_frames_reject_width_role_reserved_length_and_noncanonical_opening() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let table = Table::new_zero_extended_mixed(3, 50, &[1, (1u64 << 50) - 1], [7; 32], &budget).unwrap();
+    for position in [0, 8, 40, 72, 73, 74, 75, 76, 80, usize::MAX] {
+        let [mut a, mut b] = table.issue(1, context()).unwrap();
+        let _fa = a.start(&[0]).unwrap();
+        let fb = b.start(&[1]).unwrap();
+        let mut bad = fb.as_bytes().to_vec();
+        if position == usize::MAX { bad.pop(); }
+        else if position == 80 { bad[80..88].copy_from_slice(&8u64.to_le_bytes()); }
+        else { bad[position] ^= 1; }
+        assert!(matches!(a.finish(&bad), Err(Error::Context)));
+        assert!(a.is_consumed());
+        assert!(matches!(a.finish(fb.as_bytes()), Err(Error::Consumed)));
+    }
+    let [mut a, b] = table.issue(1, context()).unwrap();
+    assert!(matches!(a.start(&[8]), Err(Error::Domain)));
+    assert!(a.is_consumed());
+    drop((a, b));
+}
+
+#[test]
+fn mixed_width_import_prescan_refusal_priority_and_guard_burn() {
+    use super::super::wire::{ImportGuard, MaterialPacket};
+    let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let table = Table::new_zero_extended_mixed(10, 2, &[3, 1], [7; 32], &dealer).unwrap();
+    let receiving = Table::new_zero_extended_mixed(10, 2, &[3, 1], [7; 32], &worker).unwrap();
+    let wrong_width = Table::new_zero_extended_mixed(10, 3, &[3, 1], [7; 32], &worker).unwrap();
+    let mut guard = ImportGuard::new(16, &worker).unwrap();
+    for offset in [0, 8, 16, 40, usize::MAX] {
+        let [a, b] = table.issue(1, context()).unwrap();
+        drop(b);
+        let packet = a.export_material().unwrap();
+        let nonce = packet.nonce();
+        let replay = MaterialPacket::from_bytes(packet.as_bytes(), &dealer).unwrap();
+        let mut bytes = packet.as_bytes().to_vec();
+        if offset != usize::MAX {
+            // Frozen envelope: body starts at 88. Unit mask, two bases, then
+            // scalar key (16-byte seed followed by output-ring final word).
+            let invalid = if offset == 0 { 1024u64 } else { 4u64 };
+            bytes[88 + offset..96 + offset].copy_from_slice(&invalid.to_le_bytes());
+            let end = bytes.len() - 32;
+            let checksum = Sha256::digest(&bytes[..end]);
+            bytes[end..].copy_from_slice(&checksum);
+        }
+        let bad = MaterialPacket::from_bytes(&bytes, &dealer).unwrap();
+        let before = worker.used_bytes();
+        worker.fail_after.store(0, Ordering::SeqCst);
+        let owner = if offset == usize::MAX { &wrong_width } else { &receiving };
+        assert!(matches!(Party::import_material(owner, 1, context(), 0, nonce, bad, &mut guard), Err(Error::Context)));
+        assert_eq!(worker.used_bytes(), before);
+        assert!(matches!(Party::import_material(&receiving, 1, context(), 0, nonce, replay, &mut guard), Err(Error::Consumed)));
+        worker.fail_after.store(-1, Ordering::SeqCst);
+    }
+    let [a, b] = table.issue(1, context()).unwrap();
+    drop(b);
+    let packet = a.export_material().unwrap();
+    let nonce = packet.nonce();
+    worker.fail_after.store(0, Ordering::SeqCst);
+    assert!(matches!(Party::import_material(&receiving, 1, context(), 0, nonce, packet, &mut guard), Err(Error::Allocation)));
+    worker.fail_after.store(-1, Ordering::SeqCst);
+}
+
+#[test]
+fn mixed_width_backing_last_party_and_allocation_failure_cleanup() {
+    for shared in [false, true] {
+        let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let table = Table::new_zero_extended_mixed(10, 50, &[17; 513], [7; 32], &budget).unwrap();
+        let table = if shared { table.with_shared_chunks().unwrap() } else { table };
+        let baseline = budget.used_bytes();
+        let cost = table.resources(1).unwrap();
+        assert_eq!(cost, explicit_resources(&table, 1, explicit_chunk_census(&table)));
+        let dcf = RingComparison::resources(10, 50).unwrap();
+        assert_eq!(cost.private_key_bytes_per_party, 3 * (24 + 26 * 10 + 24));
+        assert_eq!(cost.peer_frame_bytes_per_party, 80 + 8 * 3);
+        assert_eq!(cost.dcf_evaluations_per_party, 513 + 2 * 2 + 1);
+        assert!(cost.party_reservation_bytes >= 3 * (size_of::<Unit>() + dcf.key_capacity_bytes));
+        for allowance in 0..12 {
+            budget.fail_after.store(allowance, Ordering::SeqCst);
+            let result = table.issue(1, context());
+            drop(result);
+            assert_eq!(budget.used_bytes(), baseline);
+        }
+        budget.fail_after.store(-1, Ordering::SeqCst);
+        let [mut a, mut b] = table.issue(1, context()).unwrap();
+        let weak = table.lowered.as_ref().map(Arc::downgrade);
+        drop(table);
+        if let Some(weak) = &weak { assert!(weak.upgrade().is_some()); }
+        a.cancel();
+        if let Some(weak) = &weak { assert!(weak.upgrade().is_some()); }
+        b.cancel();
+        if let Some(weak) = &weak { assert!(weak.upgrade().is_none()); }
+        drop((a, b));
+        assert_eq!(budget.used_bytes(), 0);
+    }
+}
+
 // Independent encoding oracle: enumerate actual boundary and coefficient rows,
 // not Table::intervals or the constant-time census. No private keys are needed.
 fn explicit_chunk_census(table: &Table<'_>) -> (usize, usize, usize, usize) {
@@ -57,7 +313,7 @@ fn explicit_resources(
     census: (usize, usize, usize, usize),
 ) -> Resources {
     let (chunks, intervals, payload, largest) = census;
-    let dcf = RingComparison::resources(table.bits, table.bits).unwrap();
+    let dcf = RingComparison::resources(table.bits, table.output_bits).unwrap();
     let keys = chunks * lanes;
     let public = if table.lowered.is_some() {
         keys * size_of::<Arc<RingTable>>() + size_of::<Arc<Lowered<'_>>>()

@@ -64,6 +64,55 @@ fn reconstruct(plan: &Plan<'_>, pair: &[Output<'_>; 2]) -> Vec<u64> {
 }
 
 #[test]
+fn mixed_width_lookup_register_runtime_and_repeated_lane_oracle() {
+    for (k, ell) in [(3, 50), (4, 2), (3, 3)] {
+        let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let m = mask(ell);
+        let values = [m, 0, 1, m - 1];
+        let mut b = builder(&[k], &budget);
+        let table = b.table_mixed(k, ell, &values).unwrap();
+        let out = b.lookup(0, table).unwrap();
+        assert_eq!(b.registers[out].bits, ell);
+        assert_eq!(b.registers[out].domain, Domain::Arithmetic);
+        let plan = b.finish(&[out]).unwrap();
+        assert_eq!(plan.output_bits(0).unwrap(), ell);
+        for x in 0..1u64 << k {
+            let a = [mask(k)];
+            let c = [x.wrapping_sub(a[0]) & mask(k)];
+            let result = execute(&plan, [&a, &c]).unwrap();
+            assert_eq!(reconstruct(&plan, &result), [values.get(x as usize).copied().unwrap_or(0)]);
+        }
+        let repeated = plan.repeat(2).unwrap();
+        assert_eq!(repeated.output_bits(1).unwrap(), ell);
+        let result = execute(&repeated, [&[0, 0], &[0, 3]]).unwrap();
+        assert_eq!(reconstruct(&repeated, &result), [m, m - 1]);
+        drop((result, repeated));
+        assert_eq!(budget.used_bytes(), 0);
+    }
+}
+
+#[test]
+fn mixed_width_builder_rejects_input_mismatch_and_v2_equal_plan_is_distinct() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let mut wrong = builder(&[4], &budget);
+    let t = wrong.table_mixed(3, 50, &[1]).unwrap();
+    let before = (wrong.code.len(), wrong.registers.len(), wrong.lookup_chunks);
+    assert!(matches!(wrong.lookup(0, t), Err(Error::Domain)));
+    assert_eq!((wrong.code.len(), wrong.registers.len(), wrong.lookup_chunks), before);
+    let mut old = builder(&[3], &budget);
+    let t = old.table(3, &[1, 2]).unwrap();
+    let o = old.lookup(0, t).unwrap();
+    let old = old.finish(&[o]).unwrap();
+    let mut new = builder(&[3], &budget);
+    let t = new.table_mixed(3, 3, &[1, 2]).unwrap();
+    let o = new.lookup(0, t).unwrap();
+    let new = new.finish(&[o]).unwrap();
+    assert_ne!(old.digest(), new.digest());
+    assert_eq!(format!("{:?}", old.code), format!("{:?}", new.code));
+    assert_eq!(format!("{:?}", old.registers), format!("{:?}", new.registers));
+}
+
+#[test]
 fn local_ring_widths_constants_and_native_output_leases() {
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let mut b = builder(&[8, 8], &budget);

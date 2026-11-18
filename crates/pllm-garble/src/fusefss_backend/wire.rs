@@ -14,6 +14,10 @@
 //! pllm.fusefss.conversions.d8.scalar.v2 and uses peer magic PLLMFC03. Historical
 //! vector/version bindings are rejected before key parsing, not auto-detected.
 //! Lookup units contain own mask/base pair/universal scalar key, chunk-major.
+//! Lookup V2 keeps kind 3 and this unit order: mask uses input width, both bases
+//! use output width, scalar DCF uses (input, output). Independently supplied
+//! public table and versioned context binding select these widths, never packet
+//! metadata. Peer frames use PLLMFL02; material envelope remains PLLMFW01.
 //! Predicates contain own mask; fixed-count (u64 width, u64 public shift, scalar
 //! key) queries; fixed-count (u64 opcode, u64 argument share) VM instructions;
 //! fixed-count Boolean triples. Their public descriptor bounds and validates VM
