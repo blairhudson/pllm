@@ -34,6 +34,43 @@ def fixture_experiment(path, *, requests=8):
     return experiment(path, requests=requests)
 
 
+@pytest.mark.parametrize("dense", [False, True], ids=["f3", "dense"])
+def test_generated_fixture_default_prompt_token_contract(tmp_path, dense):
+    from examples.papers.fusefss_smoke import dense_experiment
+    from pllm.runtime.responses import _render_prompt, normalize_input
+    from pllm.runtime.tokenizer_admission import _DescriptorPolicy, _source_descriptor
+    from pllm.runtime.transformer_client import TokenizersJSONTokenizer
+    from tokenizers import Tokenizer
+
+    factory = dense_experiment if dense else fixture_experiment
+    factory(tmp_path)
+    source_root = tmp_path / "source"
+    config = json.loads((source_root / "config.json").read_bytes())
+    tokenizer_raw = (source_root / "tokenizer.json").read_bytes()
+    options = json.loads((source_root / "tokenizer_config.json").read_bytes())
+    descriptor = _source_descriptor(tokenizer_raw, config, options, policy=_DescriptorPolicy.FSS,
+        vocabulary=3, max_entries=3, allow_model_padding=True, manifest_template=None,
+        error=ValueError, label="generated fixture prompt contract")
+    assert config["bos_token_id"] == 1 and config["eos_token_id"] == 0
+    assert options["add_bos_token"] is False
+    assert descriptor["chat_template"] is None and descriptor["add_bos_token"] is False
+    assert descriptor["eos_token_id"] == 0
+    inner = Tokenizer.from_buffer(tokenizer_raw)
+    assert inner.pre_tokenizer is None and inner.post_processor is None
+    prompt_token = "user: hello" if dense else "user: hello\nassistant:"
+    vocabulary = inner.get_vocab()
+    assert vocabulary == {"zero": 0, prompt_token: 1, "<unk>": 2}
+    assert len(vocabulary) == len(set(vocabulary.values())) == 3
+    tokenizer = TokenizersJSONTokenizer(inner, descriptor["bos_token_id"], descriptor["eos_token_id"])
+    messages = normalize_input("hello")
+    rendered = _render_prompt(messages, descriptor)
+    assert rendered == "user: hello\nassistant:"
+    assert tokenizer.encode(rendered) == ([2] if dense else [1])
+    if dense:
+        unsuffixed = _render_prompt(messages, descriptor, add_generation_prompt=False)
+        assert unsuffixed == "user: hello" and tokenizer.encode(unsuffixed) == [1]
+
+
 def active_sessions(core):
     counts = []
     for role in ROLES:

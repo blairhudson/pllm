@@ -74,9 +74,10 @@ def _experiment(path, *, requests, dense):
                   "rms_norm_eps": 1e-6, "rope_theta": 10000, "tie_word_embeddings": True,
                   "bos_token_id": 1, "eos_token_id": 0}
     (root / "config.json").write_text(json.dumps(config))
-    # The complete ordinary prompt rendering is one token. EOS=0 must not
-    # truncate the two private selections; expected final text is "zero zero".
-    tokenizer = Tokenizer(WordLevel({"zero": 0, "user: hello": 1, "<unk>": 2}, unk_token="<unk>"))
+    # Legacy F3 keeps known input 1; dense keeps default input 2 / unsuffixed 1.
+    # EOS=0 must not truncate the two private selections.
+    prompt_token = "user: hello" if dense else "user: hello\nassistant:"
+    tokenizer = Tokenizer(WordLevel({"zero": 0, prompt_token: 1, "<unk>": 2}, unk_token="<unk>"))
     tokenizer.save(str(root / "tokenizer.json"))
     (root / "tokenizer_config.json").write_text(json.dumps({"add_bos_token": False, "model_max_length": 4}))
     tensors = {
