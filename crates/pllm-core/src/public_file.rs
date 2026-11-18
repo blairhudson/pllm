@@ -883,6 +883,56 @@ pub fn public_byte_file_lifecycle_logical_quote_v1() -> Option<PublicFileLifecyc
     })
 }
 
+// Experimental leaf only: no production writer, statistic consumer or v1 quote
+// uses this reducer. The input remains a borrowed view of the original bytes.
+#[cfg(test)]
+fn signed_i8_max_abs(bytes: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        signed_i8_max_abs_neon(bytes)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        bytes.iter().fold(0, |max, &byte| {
+            max.max((byte as i8 as i32).unsigned_abs())
+        })
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_feature = "neon"))]
+fn signed_i8_max_abs_neon(bytes: &[u8]) -> u32 {
+    use std::arch::aarch64::{
+        vabsq_s8, vdupq_n_u8, vld1q_s8, vmaxq_u8, vmaxvq_u8, vreinterpretq_u8_s8,
+    };
+
+    let mut blocks = bytes.chunks_exact(16);
+    // SAFETY: compile-time cfg requires AArch64 NEON; no memory is accessed.
+    let mut lanes = unsafe { vdupq_n_u8(0) };
+    for block in &mut blocks {
+        // SAFETY: chunks_exact yields 16 initialized bytes within the original
+        // live shared slice. vld1q_s8 accepts unaligned pointers; casting to i8
+        // preserves byte layout/alignment and every bit pattern is valid.
+        // No lookahead or access to the next block/sentinel is performed.
+        let signed = unsafe { vld1q_s8(block.as_ptr().cast::<i8>()) };
+        // SAFETY: compile-time cfg supplies NEON; register-only operation.
+        // Non-saturating abs leaves -128 as 0x80, not the incorrect 0x7f.
+        let magnitude = unsafe { vabsq_s8(signed) };
+        // SAFETY: NEON is enabled; register-only bit reinterpretation preserves
+        // 0x80 as unsigned magnitude 128, without a signed numeric conversion.
+        let magnitude = unsafe { vreinterpretq_u8_s8(magnitude) };
+        // SAFETY: NEON is enabled; unsigned register-only max includes 128.
+        lanes = unsafe { vmaxq_u8(lanes, magnitude) };
+    }
+    // SAFETY: NEON is enabled; register-only horizontal unsigned reduction.
+    // Reduce once after all full blocks (zero lanes also cover an empty prefix).
+    let mut max = u32::from(unsafe { vmaxvq_u8(lanes) });
+    for &byte in blocks.remainder() {
+        // Widen before abs, so the scalar tail also represents abs(-128).
+        max = max.max((byte as i8 as i32).unsigned_abs());
+    }
+    max
+}
+
 // Statement-only sharing preserves legacy bookkeeping, without another frame,
 // argument slots, bindings, or cloning write authority.
 macro_rules! append_i8_stat {
@@ -1319,6 +1369,111 @@ fn read_at_unformatted(file: &File, data: &mut [u8], offset: u64) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Deliberately different arithmetic from both reducer paths: decode signed
+    // bytes in i16 and negate only after widening. No SIMD or i8 abs is reused.
+    fn signed_i8_max_abs_oracle(bytes: &[u8]) -> u32 {
+        let mut max = 0;
+        for &byte in bytes {
+            let value = if byte < 128 { i16::from(byte) } else { i16::from(byte) - 256 };
+            let magnitude = if value < 0 { -value } else { value };
+            max = max.max(u32::try_from(magnitude).unwrap());
+        }
+        max
+    }
+
+    #[test]
+    fn signed_i8_reducer_empty_and_lone_minimum_in_every_lane_and_tail() {
+        assert_eq!(signed_i8_max_abs(&[]), 0);
+        for len in 1..=80 {
+            let mut bytes = vec![0; len];
+            assert_eq!(signed_i8_max_abs(&bytes), 0);
+            for position in 0..len {
+                bytes[position] = 0x80;
+                assert_eq!(signed_i8_max_abs_oracle(&bytes), 128);
+                assert_eq!(signed_i8_max_abs(&bytes), 128, "len={len}, position={position}");
+                bytes[position] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn signed_i8_reducer_all_bytes_in_every_lane_and_tail_match_widened_oracle() {
+        // Full blocks plus each possible tail lane, including block boundaries.
+        for len in [1, 15, 16, 17, 31, 32, 33, 47, 48, 49] {
+            let mut bytes = vec![0; len];
+            for position in 0..len {
+                for byte in 0..=u8::MAX {
+                    bytes[position] = byte;
+                    assert_eq!(signed_i8_max_abs(&bytes), signed_i8_max_abs_oracle(&bytes),
+                        "len={len}, position={position}, byte={byte}");
+                }
+                bytes[position] = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn signed_i8_reducer_borrowed_alignment_and_outside_sentinels() {
+        for offset in 0..32 {
+            for len in 0..=80 {
+                // Stronger outside values must not contaminate this sub-slice.
+                // These value checks are not a claim to detect every overread.
+                let start = 16 + offset;
+                let mut storage = vec![0x80; start + len + 32];
+                for (index, byte) in storage[start..start + len].iter_mut().enumerate() {
+                    *byte = ((index * 37 + offset) % 127) as u8;
+                }
+                let before = storage.clone();
+                let bytes = &storage[start..start + len];
+                assert_eq!(signed_i8_max_abs(bytes), signed_i8_max_abs_oracle(bytes),
+                    "offset={offset}, len={len}");
+                assert_eq!(storage, before);
+            }
+        }
+    }
+
+    #[test]
+    fn signed_i8_reducer_competing_blocks_and_all_split_controls() {
+        // Force each full block and the tail to win against other nonzero blocks.
+        for winner in [0, 16, 32, 48, 64] {
+            let mut bytes = [3u8; 79];
+            for (position, value) in [(0, 63), (16, 192), (32, 95), (48, 160), (64, 127)] {
+                bytes[position] = value;
+            }
+            bytes[winner] = 0x80;
+            assert_eq!(signed_i8_max_abs(&bytes), 128);
+            for split in 0..=bytes.len() {
+                let combined = signed_i8_max_abs(&bytes[..split])
+                    .max(signed_i8_max_abs(&bytes[split..]));
+                assert_eq!(combined, signed_i8_max_abs_oracle(&bytes),
+                    "winner={winner}, split={split}");
+            }
+            bytes[winner] = 0;
+            let expected = signed_i8_max_abs_oracle(&bytes);
+            assert!(expected < 128);
+            assert_eq!(signed_i8_max_abs(&bytes), expected);
+        }
+    }
+
+    // Compiles and calls the NEON helper directly on a NEON target: this cannot
+    // quietly pass by testing only the portable fallback behind the dispatcher.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[test]
+    fn signed_i8_reducer_neon_helper_direct_all_lanes_and_tail() {
+        let mut bytes = [0; 47];
+        for position in 0..bytes.len() {
+            for byte in 0..=u8::MAX {
+                bytes[position] = byte;
+                let expected = signed_i8_max_abs_oracle(&bytes);
+                assert_eq!(signed_i8_max_abs_neon(&bytes), expected,
+                    "position={position}, byte={byte}");
+                assert_eq!(signed_i8_max_abs(&bytes), expected);
+            }
+            bytes[position] = 0;
+        }
+    }
+
     struct Location {
         directory: tempfile::TempDir,
         reject: bool,
