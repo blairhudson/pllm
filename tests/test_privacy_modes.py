@@ -26,6 +26,26 @@ from pllm.runtime.transformer_engine import MaskedTransformerEngine
 PYDEPS = os.environ.get("PLLM_TENSEAL_PATH", "")
 
 
+def test_native_inert_fileno_preserves_handled_exception_context():
+    from pllm import _native
+
+    owner = _native._ReadonlyFD()
+    try:
+        raise ValueError("prior handled exception")
+    except ValueError as prior:
+        with pytest.raises(RuntimeError) as caught:
+            owner.fileno()
+        error = caught.value
+        message = "descriptor alias requires validated OPEN owner"
+        assert type(error) is RuntimeError
+        assert str(error) == message
+        assert error.args == (message,)
+        assert error.__context__ is prior
+        assert error.__cause__ is None
+        assert error.__suppress_context__ is False
+    assert owner.state == _native._ReadonlyFD.INERT
+
+
 def run(value):
     return asyncio.run(value)
 

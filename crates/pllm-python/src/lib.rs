@@ -17,6 +17,7 @@ mod fss_source;
 mod fss_transport;
 mod forward;
 mod source_json;
+mod readonly_fd;
 mod head_index;
 mod logrow;
 mod logrow_product;
@@ -1835,6 +1836,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     continuation::register(module)?;
     forward::initialize_publication_abi(module.py());
     source_json::register(module)?;
+    readonly_fd::register(module)?;
     forward::register(module)?;
     execution_capsule::register(module)?;
     stage_kernel_plan::register(module)?;
