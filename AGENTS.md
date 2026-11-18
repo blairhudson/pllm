@@ -10,6 +10,12 @@
   Use Git history for old source and change history.
 - Simplify legacy evidence machinery when touching it. Preserve useful experiment
   definitions, benchmark results, numerical contracts, and regression tests.
+- Commit completed changes regularly in focused, validated batches. When
+  reviewing the worktree, catch up on completed uncommitted changes and leave
+  active edits unstaged. Do not push without explicit authorization.
+- For delegated work, check the available model catalog and use the latest
+  stable Sol for implementation and the latest stable Astra for planning and
+  independent review.
 
 ## Reusable implementation
 
