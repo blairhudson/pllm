@@ -13,6 +13,7 @@ pub(crate) const MAX_INTERVALS: usize = 513;
 /// generation, interpolation, clipping, conversion or rescaling takes place.
 pub(crate) struct RingTable {
     bits: u8,
+    output_bits: u8,
     boundaries: Vec<u64>,
     coefficients: Vec<[u64; 2]>,
 }
@@ -26,12 +27,24 @@ impl RingTable {
         coefficients: &[[u64; 2]],
         allocation_limit: usize,
     ) -> Result<Self, Error> {
-        Self::validate(bits, boundaries, coefficients)?;
-        copy_public(bits, boundaries, coefficients, allocation_limit)
+        Self::new_mixed(bits, bits, boundaries, coefficients, allocation_limit)
     }
 
-    fn validate(bits: u8, boundaries: &[u64], coefficients: &[[u64; 2]]) -> Result<(), Error> {
-        if !(1..=50).contains(&bits) {
+    /// Select two independent coefficient channels in Z/(2^output_bits), using
+    /// one scalar DCF over Z/(2^bits). This is not affine continuation or lifting.
+    pub(crate) fn new_mixed(
+        bits: u8,
+        output_bits: u8,
+        boundaries: &[u64],
+        coefficients: &[[u64; 2]],
+        allocation_limit: usize,
+    ) -> Result<Self, Error> {
+        Self::validate(bits, output_bits, boundaries, coefficients)?;
+        copy_public(bits, output_bits, boundaries, coefficients, allocation_limit)
+    }
+
+    fn validate(bits: u8, output_bits: u8, boundaries: &[u64], coefficients: &[[u64; 2]]) -> Result<(), Error> {
+        if !(1..=50).contains(&bits) || !(1..=50).contains(&output_bits) {
             return Err(Error::Domain);
         }
         if coefficients.len() > MAX_INTERVALS {
@@ -43,7 +56,7 @@ impl RingTable {
             || boundaries.first() != Some(&0)
             || boundaries.last() != Some(&n)
             || boundaries.windows(2).any(|w| w[0] >= w[1])
-            || coefficients.iter().flatten().any(|&v| v >= n)
+            || coefficients.iter().flatten().any(|&v| v >= 1u64 << output_bits)
         {
             return Err(Error::Domain);
         }
@@ -58,9 +71,20 @@ impl RingTable {
         coefficients: Vec<[u64; 2]>,
         allocation_limit: usize,
     ) -> Result<Self, Error> {
-        Self::validate(bits, &boundaries, &coefficients)?;
+        Self::from_owned_mixed(bits, bits, boundaries, coefficients, allocation_limit)
+    }
+
+    pub(crate) fn from_owned_mixed(
+        bits: u8,
+        output_bits: u8,
+        boundaries: Vec<u64>,
+        coefficients: Vec<[u64; 2]>,
+        allocation_limit: usize,
+    ) -> Result<Self, Error> {
+        Self::validate(bits, output_bits, &boundaries, &coefficients)?;
         let table = Self {
             bits,
+            output_bits,
             boundaries,
             coefficients,
         };
@@ -70,8 +94,12 @@ impl RingTable {
         Ok(table)
     }
 
+    /// Input-domain width, independent of the two coefficient channels' width.
     pub(crate) fn bits(&self) -> u8 {
         self.bits
+    }
+    pub(crate) fn output_bits(&self) -> u8 {
+        self.output_bits
     }
     pub(crate) fn boundaries(&self) -> &[u64] {
         &self.boundaries
@@ -84,7 +112,7 @@ impl RingTable {
     }
 
     pub(crate) fn resources(&self) -> Result<RingResources, Error> {
-        let dcf = interval_fss::RingComparison::resources(self.bits, self.bits)?;
+        let dcf = interval_fss::RingComparison::resources(self.bits, self.output_bits)?;
         Ok(account(self, [self.payload_bytes(); 2], [dcf; 2]))
     }
 
@@ -109,6 +137,7 @@ impl RingTable {
 /// actual Vec capacities, not encoded lengths, determine the ownership bound.
 fn copy_public(
     bits: u8,
+    output_bits: u8,
     boundaries: &[u64],
     coefficients: &[[u64; 2]],
     limit: usize,
@@ -146,6 +175,7 @@ fn copy_public(
     c.extend_from_slice(coefficients);
     Ok(RingTable {
         bits,
+        output_bits,
         boundaries: b,
         coefficients: c,
     })
@@ -260,6 +290,7 @@ impl RingParty {
             party,
             table: RingTable {
                 bits: table.bits,
+                output_bits: table.output_bits,
                 boundaries,
                 coefficients,
             },
@@ -298,14 +329,14 @@ fn read_private(
     if party > 1 {
         return Err(E::Domain);
     }
-    let base = Zeroizing::new([input.word(table.bits)?, input.word(table.bits)?]);
-    let bytes = interval_fss::RingComparison::resources(table.bits, table.bits)
+    let base = Zeroizing::new([input.word(table.output_bits)?, input.word(table.output_bits)?]);
+    let bytes = interval_fss::RingComparison::resources(table.bits, table.output_bits)
         .map_err(primitive_error)?
         .encoded_key_bytes;
     let comparison = interval_fss::RingComparison::read_material(
         input.take(bytes)?,
         table.bits,
-        table.bits,
+        table.output_bits,
         budget,
     )?;
     Ok((base, comparison))
@@ -318,7 +349,7 @@ impl<T: Borrow<RingTable>> RingParty<T> {
         if opened >= n {
             return Err(Error::Domain);
         }
-        let mask = n - 1;
+        let mask = (1u64 << table.output_bits) - 1;
         let zero = Zeroizing::new(self.comparison.eval(self.party, opened, 0)?);
         let mut result = Zeroizing::new(*self.base);
         for (j, pair) in table.coefficients.windows(2).enumerate() {
@@ -374,12 +405,14 @@ fn issue_inner(
         || {
             let a = copy_public(
                 table.bits,
+                table.output_bits,
                 &table.boundaries,
                 &table.coefficients,
                 allocation_limit,
             )?;
             let b = copy_public(
                 table.bits,
+                table.output_bits,
                 &table.boundaries,
                 &table.coefficients,
                 allocation_limit,
@@ -432,7 +465,7 @@ fn issue_with_tables<T: Borrow<RingTable>>(
     // acquired BEFORE DCF issuance. DCF reserves both correction owners before RNG.
     // No dynamic allocation follows that first entropy request in this module.
     let ([a_table, b_table], copies) = tables()?;
-    let dcf_cost = interval_fss::RingComparison::resources(table.bits, table.bits)?;
+    let dcf_cost = interval_fss::RingComparison::resources(table.bits, table.output_bits)?;
     let actual_tables = account(table, copies, [dcf_cost; 2]);
     if actual_tables.peak_logical_allocation_bytes > allocation_limit {
         return Err(Error::Resource);
@@ -448,7 +481,7 @@ fn issue_with_tables<T: Borrow<RingTable>>(
         .saturating_sub(actual_tables.construction_peak_bytes);
     let [a_key, b_key] = issue_dcf(
         table.bits,
-        table.bits,
+        table.output_bits,
         *input_mask,
         allocation_limit - non_dcf - extra_eval,
     )?;
@@ -458,12 +491,12 @@ fn issue_with_tables<T: Borrow<RingTable>>(
     // before RNG by its issuer. No post-entropy allocation or admission change.
     debug_assert!(cost.peak_logical_allocation_bytes <= allocation_limit);
 
-    let mask = n - 1;
+    let mask = (1u64 << table.output_bits) - 1;
     let mut corrected = Zeroizing::new(*table.coefficients.last().unwrap());
     for (j, pair) in table.coefficients.windows(2).enumerate() {
         let correction = Zeroizing::new(interval_fss::RingComparison::lt_correction(
             table.bits,
-            table.bits,
+            table.output_bits,
             *input_mask,
             table.boundaries[j + 1],
         )?);

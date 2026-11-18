@@ -10,6 +10,89 @@ fn oracle(table: &RingTable, x: u64) -> [u64; 2] {
     panic!("input outside independently scanned complete partition");
 }
 
+#[test]
+fn mixed_width_exhaustive_integer_index_oracle_two_channels() {
+    // Exhaust every partition, mask and input for small independent widths,
+    // including k > ell. Negative coefficients are explicit output residues.
+    for k in 1..=3 {
+        let n = 1u64 << k;
+        for ell in 1..=3 {
+            let m = 1u64 << ell;
+            for cuts in 0..1u64 << (n - 1) {
+                let mut boundaries = vec![0];
+                boundaries.extend((1..n).filter(|x| cuts & (1u64 << (x - 1)) != 0));
+                boundaries.push(n);
+                let coefficients: Vec<_> = (0..boundaries.len() - 1)
+                    .map(|i| [((i as u64 * 3) + 1) % m, (m - 1 - (i as u64 % m)) % m])
+                    .collect();
+                let table = RingTable::new_mixed(k, ell, &boundaries, &coefficients, usize::MAX).unwrap();
+                assert_eq!((table.bits(), table.output_bits()), (k, ell));
+                let cost = table.resources().unwrap();
+                assert_eq!(cost.party_private_key_payload_bytes, [24 + 26 * k as usize + 16; 2]);
+                assert_eq!(cost.dcf_path_levels_per_party, coefficients.len() * k as usize);
+                assert_eq!(cost.coefficient_multiplications_per_party, 2 * (coefficients.len() - 1));
+                for r in 0..n {
+                    for x in 0..n {
+                        // Integer indexing of original intervals, no FSS identity.
+                        let index = boundaries.iter().skip(1).position(|&b| x < b).unwrap();
+                        let ([a, b], _) = issue_ring(&table, r, cost.peak_logical_allocation_bytes).unwrap();
+                        let a = a.evaluate((x + r) % n).unwrap();
+                        let b = b.evaluate((x + r) % n).unwrap();
+                        assert_eq!([(a[0] + b[0]) % m, (a[1] + b[1]) % m], coefficients[index]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_width_owned_shared_and_admission_geometry() {
+    use std::sync::Arc;
+    for (k, ell) in [(2, 50), (4, 1), (50, 2)] {
+        let n = 1u64 << k;
+        let m = 1u64 << ell;
+        let table = Arc::new(RingTable::from_owned_mixed(
+            k, ell, vec![0, 1, n], vec![[m - 1, 1], [0, m - 1]], usize::MAX,
+        ).unwrap());
+        let cost = table.resources().unwrap();
+        assert!(matches!(issue_ring(&table, 0, cost.peak_logical_allocation_bytes - 1), Err(Error::Resource)));
+        assert!(matches!(issue_ring(&table, n, usize::MAX), Err(Error::Domain)));
+        for r in [0, n - 1] {
+            for x in [0, 1, n - 1] {
+                let ([a, b], actual) = table.issue_shared(r, usize::MAX).unwrap();
+                assert!(Arc::ptr_eq(&a.table, &table));
+                assert_eq!(actual.party_table_capacity_bytes, [0; 2]);
+                let a = a.evaluate((x + r) % n).unwrap();
+                let b = b.evaluate((x + r) % n).unwrap();
+                assert_eq!([(a[0] + b[0]) % m, (a[1] + b[1]) % m], oracle(&table, x));
+            }
+        }
+        assert_eq!(Arc::strong_count(&table), 1);
+    }
+    for (k, ell) in [(0, 1), (1, 0), (51, 1), (1, 51)] {
+        assert!(matches!(RingTable::new_mixed(k, ell, &[0, 2], &[[0, 0]], usize::MAX), Err(Error::Domain)));
+    }
+    assert!(matches!(RingTable::new_mixed(3, 1, &[0, 8], &[[2, 0]], usize::MAX), Err(Error::Domain)));
+}
+
+#[test]
+fn mixed_width_10_to_50_edges_and_extreme_input_masks() {
+    let boundaries = [0, 255, 256, 511, 512, 767, 768, 1023, 1024];
+    let m = 1u64 << 50;
+    let coefficients: Vec<_> = (0..8u64).map(|i| [m - 1 - i * 17, (i * 31 + 7) % m]).collect();
+    let table = RingTable::new_mixed(10, 50, &boundaries, &coefficients, usize::MAX).unwrap();
+    for r in [0, 1023] {
+        for x in [0, 255, 256, 511, 512, 767, 768, 1023] {
+            let expected = oracle(&table, x);
+            let ([a, b], _) = issue_ring(&table, r, usize::MAX).unwrap();
+            let a = a.evaluate((x + r) % 1024).unwrap();
+            let b = b.evaluate((x + r) % 1024).unwrap();
+            assert_eq!([(a[0] + b[0]) % m, (a[1] + b[1]) % m], expected);
+        }
+    }
+}
+
 fn check(table: &RingTable, r: u64, x: u64) -> RingResources {
     let expected = oracle(table, x);
     let budget = table.resources().unwrap();
