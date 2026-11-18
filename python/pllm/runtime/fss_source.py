@@ -257,12 +257,15 @@ def _store(root, identities, contract, *, _custody=None):
             end = stop
         if end + 8 + size != identity[9]:
             raise FssSourceError("FuseFSS source payload differs from header")
+        # Retire parsed containers before the next header/index or shared store.
+        del header, metadata, spans, item, offsets
     if set(specs) != set(shapes) or len(indexes) > 1:
         raise FssSourceError("FuseFSS source tensor inventory differs")
     if indexes:
         index = _document(io._read_bounded(root / indexes[0], header_limit), "tensor index", header_limit)
         if index.get("weight_map") != locations:
             raise FssSourceError("FuseFSS shard index differs from headers")
+        del index
     if _custody is not None:
         _custody.begin()
     store = io._AdmittedTensorStore(root, identities, specs)

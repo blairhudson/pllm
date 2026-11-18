@@ -660,6 +660,133 @@ def write_tensor_file(path, header, payload):
     path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)
 
 
+@pytest.mark.parametrize("with_index", [False, True])
+def test_store_retires_document_roots_before_next_read_and_store(tmp_path, monkeypatch, with_index):
+    """Observe root death and CPython 3.11–3.13 nested production-ref retirement."""
+    import sys
+    import weakref
+
+    shards = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
+    tensors = (("first.weight", [2, 3], "F32", 24), ("last.weight", [3], "BF16", 6))
+    locations, expected_specs, identities = {}, {}, []
+    for filename, (name, shape, dtype, size) in zip(shards, tensors):
+        header = {"__metadata__": {"format": "pt"},
+                  name: {"shape": shape, "dtype": dtype, "data_offsets": [0, size]}}
+        write_tensor_file(tmp_path / filename, header, b"\0" * size)
+        identity = source.io._identity(tmp_path / filename)
+        identities.append((filename, identity))
+        expected_specs[name] = (filename, tuple(shape), dtype, identity[9] - size, size)
+        locations[name] = filename
+    index_name = "model.safetensors.index.json"
+    if with_index:
+        (tmp_path / index_name).write_bytes(canonical({
+            "weight_map": locations, "unknown_extra": {"nested": ["accepted", {"version": 1}]}}))
+        identities.append((index_name, source.io._identity(tmp_path / index_name)))
+    identities = tuple(identities)
+    contract = {"source_shapes": {name: shape for name, shape, _, _ in tensors}}
+    document, read_range = source._document, source.io._read_range
+    read_bounded, admitted_store = source.io._read_bounded, source.io._AdmittedTensorStore
+    shard_refs, shard_bundles, index_refs, events = [], [], [], []
+
+    class TrackedDict(dict):
+        pass
+
+    def observer_bundle(root):
+        # Helper locals retire before any boundary measurement.
+        last_name = next(name for name in reversed(root) if name != "__metadata__")
+        item = root[last_name]
+        return {"metadata": root["__metadata__"], "item": item, "offsets": item["data_offsets"]}
+
+    def assert_shards_retired():
+        assert all(ref() is None for ref in shard_refs)
+        for bundle in shard_bundles:
+            if not bundle:
+                continue
+            # Strong observer ownership deliberately delays nested object death.
+            # Direct subscripts: only bundle ownership plus getrefcount argument.
+            # Save counts before assert rewriting can introduce operand aliases.
+            metadata_refs = sys.getrefcount(bundle["metadata"])
+            item_refs = sys.getrefcount(bundle["item"])
+            assert metadata_refs == 2
+            assert item_refs == 2
+            del bundle["item"]
+            offsets_refs = sys.getrefcount(bundle["offsets"])
+            assert offsets_refs == 2
+            bundle.clear()
+
+    def track_document(payload, label, limit=source._METADATA):
+        parsed = document(payload, label, limit)
+        assert_shards_retired()
+        root = TrackedDict(parsed)
+        if label == "Safetensors header":
+            assert len(shard_refs) < 2
+            # Exact builtin nested containers remain untouched for validation.
+            shard_refs.append(weakref.ref(root))
+            shard_bundles.append(observer_bundle(root))
+            events.append(f"shard{len(shard_refs)}-parse")
+        else:
+            assert with_index and label == "tensor index" and len(shard_refs) == 2
+            assert root["weight_map"] == locations
+            extra = TrackedDict(root["unknown_extra"])
+            root["unknown_extra"] = extra
+            index_refs.extend((weakref.ref(root), weakref.ref(extra)))
+            events.append("index-parse")
+        return root
+
+    def track_range(path, identity, offset, size, **kwargs):
+        assert_shards_retired()
+        if path.name in shards:
+            shard = shards.index(path.name) + 1
+            assert len(shard_refs) == shard - 1
+            assert (offset, size) == ((0, 8) if offset == 0 else (8, identity[9] - 8 - tensors[shard - 1][3]))
+            events.append(f"shard{shard}-{'prefix' if offset == 0 else 'header'}")
+        else:
+            assert with_index and path.name == index_name and len(shard_refs) == 2
+        return read_range(path, identity, offset, size, **kwargs)
+
+    def track_bounded(path, limit):
+        assert with_index and path.name == index_name and len(shard_refs) == 2
+        assert_shards_retired()
+        events.append("index-read")
+        return read_bounded(path, limit)
+
+    def construct_store(root, actual_identities, specs):
+        assert_shards_retired()
+        assert len(shard_refs) == 2
+        assert len(index_refs) == (2 if with_index else 0)
+        assert all(ref() is None for ref in index_refs)
+        assert root == tmp_path and actual_identities == identities
+        assert specs == expected_specs
+        events.append("store")
+        return admitted_store(root, actual_identities, specs)
+
+    monkeypatch.setattr(source, "_document", track_document)
+    monkeypatch.setattr(source.io, "_read_range", track_range)
+    monkeypatch.setattr(source.io, "_read_bounded", track_bounded)
+    monkeypatch.setattr(source.io, "_AdmittedTensorStore", construct_store)
+    store, specs = source._store(tmp_path, identities, contract)
+    assert len(shard_bundles) == 2 and all(not bundle for bundle in shard_bundles)
+    assert type(store) is admitted_store
+    assert specs == tuple(sorted(expected_specs.items()))
+    assert {name: row[0] for name, row in specs} == locations
+    for name, shape, dtype, _ in tensors:
+        assert store.tensor_shape(name) == tuple(shape)
+        assert store.tensor_dtype(name) == dtype
+    assert events == ["shard1-prefix", "shard1-header", "shard1-parse",
+                      "shard2-prefix", "shard2-header", "shard2-parse"] + (
+                          ["index-read", "index-parse"] if with_index else []) + ["store"]
+
+
+@pytest.mark.parametrize("header", [{}, {"__metadata__": {"format": "pt"}}])
+def test_store_empty_header_rejects_before_container_retirement(tmp_path, monkeypatch, header):
+    path = tmp_path / "model.safetensors"
+    write_tensor_file(path, header, b"")
+    identities = ((path.name, source.io._identity(path)),)
+    monkeypatch.setattr(source.io, "_AdmittedTensorStore", forbidden)
+    with pytest.raises(source.FssSourceError, match="^FuseFSS source tensor cardinality differs$"):
+        source._store(tmp_path, identities, {"source_shapes": {"weight": [1]}})
+
+
 def experiment(root, profile=GPT, rows=3, outputs=3, capacity="capsule", material_delivery="single", online_schedule="serial"):
     return Experiment(name="generated-fss-source", pipeline=FuseFssSourceCpu(Model.path(str(root)),
                       numeric_profile=profile, capacity=capacity, material_delivery=material_delivery,
