@@ -66,6 +66,481 @@ def assert_drained(owner):
     assert c["reserved_bytes"] == c["requests"] == c["nodes"] == c["active_producers"] == 0
 
 
+class _CleanupInterrupted(BaseException):
+    """An interruption at an explicit Python ownership boundary."""
+
+
+def _interrupt_once_before(function, statement, *, predicate):
+    """Interrupt one matching LINE event; never replace array implementations."""
+    code = getattr(function, "__func__", function).__code__
+    source = Path(code.co_filename).read_text().splitlines()
+    lines = {line for _, _, line in code.co_lines() if line is not None}
+    matches = [line for line in lines if source[line - 1].strip() == statement]
+    assert len(matches) == 1, (code.co_name, statement, matches)
+    target = matches[0]
+
+    class Boundary:
+        fired = False
+        locals = None
+
+        def trace(self, frame, event, arg):
+            if (not self.fired and event == "line" and frame.f_code is code
+                    and frame.f_lineno == target and predicate(frame)):
+                self.fired = True
+                self.locals = dict(frame.f_locals)
+                raise _CleanupInterrupted(statement)
+            return self.trace
+
+        def __enter__(self):
+            self.previous = sys.gettrace()
+            sys.settrace(self.trace)
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            try:
+                if exc_type is None:
+                    assert self.fired, (code.co_name, statement)
+            finally:
+                sys.settrace(self.previous)
+            return False
+
+    return Boundary()
+
+
+def _assert_zero_roots(arrays):
+    for array in arrays:
+        assert type(array) is np.ndarray
+        assert array.flags.owndata and array.flags.c_contiguous
+        assert not np.any(array)
+
+
+def test_retirement_readonly_roots_and_producer_ack():
+    client, owner = make()
+    with ExitStack() as cleanup:
+        cleanup.callback(owner.close, wait=False)
+        producer = register(owner, client)
+        cleanup.callback(producer.release)
+        cleanup.callback(producer.finish_producer)
+        producer.publish(*result(), validate_snapshot=validate)
+        publication = producer._node.owned_arrays
+        lease = producer.wait(timeout=0)
+        branch = lease._owned_arrays
+        tokens = producer._node.tokens
+        for array in (*publication, *branch):
+            array.setflags(write=False)
+        assert all(not array.flags.writeable for array in (*publication, *branch))
+        assert not producer.retired
+        with pytest.raises(AttributeError):
+            producer.retired = True
+        with pytest.raises(RuntimeError) as pending:
+            producer.close()
+        assert str(pending.value) == "in-flight request retirement pending"
+        assert not producer.retired and producer._released
+        _assert_zero_roots(branch)
+        assert publication[-1][1] == 1
+        assert owner.counters()["reserved_bytes"] == RESOURCES.producer_bytes(2)
+        assert owner.counters()["requests"] == 0
+        with pytest.raises(InflightCancelled):
+            producer.wait(timeout=0)
+        assert producer.finish_producer() is None
+        assert producer.close() is True
+        assert producer.release() is None
+        assert producer.retired
+        _assert_zero_roots((*publication, *branch, tokens))
+        assert_drained(owner)
+
+
+@pytest.mark.parametrize("statement", [
+    "request._branch_erased = True",
+    "node.requests.discard(request)",
+    "if not node.requests:",
+])
+@pytest.mark.parametrize("leased", [False, True])
+@pytest.mark.parametrize("bounded", [False, True])
+def test_release_interruption_preserves_accounting_and_burns_join(statement, leased, bounded):
+    client, owner = make(max_nodes=1 if bounded else 2)
+    with ExitStack() as cleanup:
+        cleanup.callback(owner.close, wait=False)
+        producer = register(owner, client)
+        cleanup.callback(producer.release)
+        cleanup.callback(producer.finish_producer)
+        node = producer._node
+        roots = ()
+        publication = ()
+        if leased:
+            producer.publish(*result(), validate_snapshot=validate)
+            publication = node.owned_arrays
+            roots = producer.wait(timeout=0)._owned_arrays
+        with _interrupt_once_before(
+            owner._release, statement,
+            predicate=lambda frame: frame.f_locals["request"] is producer,
+        ):
+            with pytest.raises(_CleanupInterrupted):
+                producer.release()
+        present = statement != "if not node.requests:"
+        assert producer._released and not producer.retired
+        assert (producer in node.requests) is present
+        assert producer._branch_erased is (statement != "request._branch_erased = True")
+        counts = owner.counters()
+        assert counts["requests"] == int(present)
+        assert counts["reserved_bytes"] == (
+            RESOURCES.producer_bytes(2) + int(present) * RESOURCES.branch_bytes(2))
+        _assert_zero_roots(roots)
+        with pytest.raises(InflightCancelled):
+            producer.wait(timeout=0)
+        rejections = counts["bound_rejections"]
+        fresh = register(owner, client)
+        if bounded:
+            assert fresh is None
+            assert owner.counters()["bound_rejections"] == rejections + 1
+        else:
+            assert fresh.is_producer and fresh._node is not node
+            cleanup.callback(fresh.release)
+            cleanup.callback(fresh.finish_producer)
+            fresh.finish_producer()
+            fresh.release()
+        producer.release()
+        producer.release()
+        assert owner.counters()["requests"] == 0
+        assert owner.counters()["reserved_bytes"] == RESOURCES.producer_bytes(2)
+        assert producer.producer_cancel.is_set()
+        producer.finish_producer()
+        assert producer.close() is True
+        _assert_zero_roots((*roots, *publication, node.tokens))
+        assert_drained(owner)
+
+    # Logical departure of the producer must not burn living pending siblings.
+    client, owner = make()
+    with ExitStack() as cleanup:
+        cleanup.callback(owner.close, wait=False)
+        producer = register(owner, client)
+        survivor = register(owner, client)
+        cleanup.callback(producer.release)
+        cleanup.callback(producer.finish_producer)
+        cleanup.callback(survivor.release)
+        with _interrupt_once_before(
+            owner._release, statement,
+            predicate=lambda frame: frame.f_locals["request"] is producer,
+        ):
+            with pytest.raises(_CleanupInterrupted):
+                producer.release()
+        joined = register(owner, client)
+        cleanup.callback(joined.release)
+        assert not joined.is_producer and joined._node is survivor._node
+        assert not producer.producer_cancel.is_set()
+        publish(producer)
+        producer.release()
+        for request in (survivor, joined):
+            lease = request.wait(timeout=0)
+            assert lease.logits[1] == 1
+            assert lease.snapshot.caches[0].key[0, 0, 0] == 1
+            lease.close()
+        assert producer.retired and survivor.retired and joined.retired
+        assert_drained(owner)
+
+
+@pytest.mark.parametrize("statement", [
+    "node._payload_erased = True",
+    "node._tokens_erased = True",
+    "if not node._retired:",
+])
+def test_finish_and_last_node_interruption_retry(statement):
+    client, owner = make()
+    with ExitStack() as cleanup:
+        cleanup.callback(owner.close, wait=False)
+        producer = register(owner, client)
+        cleanup.callback(producer.release)
+        cleanup.callback(producer.finish_producer)
+        snapshot, logits = result()
+        producer.publish(snapshot, logits, validate_snapshot=validate)
+        node = producer._node
+        roots = node.owned_arrays
+        tokens = node.tokens
+        producer.release()
+        assert not producer.retired
+        with _interrupt_once_before(
+            owner._retire, statement,
+            predicate=lambda frame: frame.f_locals["node"] is node,
+        ):
+            with pytest.raises(_CleanupInterrupted):
+                producer.finish_producer()
+        assert not node.active and not node.requests
+        _assert_zero_roots(roots)
+        if statement == "if not node._retired:":
+            assert not node._retired
+            assert node._payload_erased and node._tokens_erased
+            assert node not in owner._nodes and producer.retired
+            assert_drained(owner)
+            assert owner.close(wait=False)
+        else:
+            assert node in owner._nodes and not producer.retired
+            assert owner.counters()["requests"] == 0
+            assert owner.counters()["reserved_bytes"] == RESOURCES.producer_bytes(2)
+            assert node._payload_erased is (statement == "node._tokens_erased = True")
+            assert not node._tokens_erased
+            if statement == "node._payload_erased = True":
+                assert tokens[0] == 1
+            else:
+                _assert_zero_roots((tokens,))
+        with pytest.raises((InflightCancelled, RuntimeError)):
+            producer.publish(snapshot, logits, validate_snapshot=validate)
+        producer.finish_producer()
+        producer.finish_producer()
+        assert producer.close() is True
+        assert node._retired and producer.retired
+        _assert_zero_roots((*roots, tokens))
+        assert owner.close(timeout=0)
+        assert_drained(owner)
+
+
+def test_retired_witness_allows_sibling_then_tracks_last_cleanup():
+    client, owner = make()
+    with ExitStack() as cleanup:
+        cleanup.callback(owner.close, wait=False)
+        producer = register(owner, client)
+        sibling = register(owner, client)
+        cleanup.callback(producer.release)
+        cleanup.callback(producer.finish_producer)
+        cleanup.callback(sibling.release)
+        publish(producer)
+        node = producer._node
+        publication = node.owned_arrays
+        assert producer.close() is True
+        assert producer.retired and not sibling.retired
+        lease = sibling.wait(timeout=0)
+        branch = lease._owned_arrays
+        assert lease.logits[1] == publication[-1][1] == 1
+        with _interrupt_once_before(
+            owner._retire, "node._payload_erased = True",
+            predicate=lambda frame: frame.f_locals["node"] is node,
+        ):
+            with pytest.raises(_CleanupInterrupted):
+                sibling.release()
+        assert not producer.retired and not sibling.retired
+        assert not node.requests and not node.active and node in owner._nodes
+        assert owner.counters()["requests"] == 0
+        assert owner.counters()["reserved_bytes"] == RESOURCES.producer_bytes(2)
+        _assert_zero_roots((*publication, *branch))
+        assert sibling.close() is True
+        assert producer.close() is True
+        assert producer.retired and sibling.retired
+        _assert_zero_roots((*publication, *branch, node.tokens))
+        assert_drained(owner)
+
+
+@pytest.mark.parametrize("phase,statement,layer,destination,root_count,unattached", [
+    (phase, *case)
+    for phase in ("publication", "branch")
+    for case in [
+        ("setattr(owner, roots, getattr(owner, roots) + (key,))", 0, "key", 0, True),
+        ("setattr(owner, roots, getattr(owner, roots) + (key,))", 1, "key", 2, True),
+        ("setattr(owner, roots, getattr(owner, roots) + (value,))", 0, "value", 1, True),
+        ("setattr(owner, roots, getattr(owner, roots) + (value,))", 1, "value", 3, True),
+        ("setattr(owner, roots, getattr(owner, roots) + (scores,))", None, "scores", 4, True),
+        ('value = np.zeros(row.value.shape, dtype=row.value.dtype, order="C")', 0, "key", 1, False),
+        ('value = np.zeros(row.value.shape, dtype=row.value.dtype, order="C")', 1, "key", 3, False),
+        ("caches.append(LayerCache(key, value, row.length))", 0, "value", 2, False),
+        ("caches.append(LayerCache(key, value, row.length))", 1, "value", 4, False),
+        ("return RuntimeSnapshot(snapshot.position, caches, {}, snapshot.semantic_binding_digest,",
+         None, "scores", 5, False),
+    ]
+] + [
+    ("lease", "InflightLease.__init__(lease, request, *saved)", None, None, 5, False),
+])
+def test_partial_copy_and_lease_constructor_roots_survive(
+        phase, statement, layer, destination, root_count, unattached):
+    client, owner = make()
+    with ExitStack() as cleanup:
+        cleanup.callback(owner.close, wait=False)
+        producer = register(owner, client)
+        cleanup.callback(producer.release)
+        cleanup.callback(producer.finish_producer)
+        failed = producer if phase == "publication" else register(owner, client)
+        survivor = register(owner, client)
+        cleanup.callback(failed.release)
+        cleanup.callback(survivor.release)
+        snapshot, logits = result()
+        caller_roots = tuple(a for row in snapshot.caches for a in (row.key, row.value)) + (logits,)
+        golden_snapshot, golden_logits = result()
+        golden_roots = tuple(a for row in golden_snapshot.caches for a in (row.key, row.value)) + (golden_logits,)
+        if phase != "publication":
+            producer.publish(snapshot, logits, validate_snapshot=validate)
+            producer.finish_producer()
+        node = producer._node
+        publication = node.owned_arrays
+        source_snapshot = snapshot if phase == "publication" else node.result[0]
+        captured = []
+        detached = []
+
+        def boundary(frame):
+            local = frame.f_locals
+            if phase == "lease":
+                if local["request"] is not failed:
+                    return False
+                roots = local["lease"]._owned_arrays
+            else:
+                storage = node if phase == "publication" else failed._lease
+                if local["owner"] is not storage:
+                    return False
+                if layer is not None and local["row"] is not source_snapshot.caches[layer]:
+                    return False
+                roots = getattr(storage, local["roots"])
+            assert len(roots) == root_count
+            for actual, expected in zip(roots, golden_roots):
+                assert type(actual) is np.ndarray and actual.dtype == np.float32
+                assert actual.flags.owndata and actual.flags.c_contiguous
+                assert actual.shape == expected.shape and actual.dtype == expected.dtype
+                assert np.array_equal(actual, expected)
+            captured.extend(roots)
+            if unattached:
+                array = local[destination]
+                expected = local["logits"] if destination == "scores" else getattr(local["row"], destination)
+                assert array.dtype == expected.dtype == np.float32
+                assert array.shape == expected.shape
+                _assert_zero_roots((array,))
+                assert all(array is not root for root in roots)
+                detached.append(array)
+            elif destination is not None:
+                assert any(local[destination] is root for root in roots)
+            return True
+
+        target = owner._wait if phase == "lease" else owner._copy
+        with _interrupt_once_before(target, statement, predicate=boundary):
+            with pytest.raises(_CleanupInterrupted):
+                if phase == "publication":
+                    producer.publish(snapshot, logits, validate_snapshot=validate)
+                else:
+                    failed.wait(timeout=0)
+        assert not failed._lease_ready
+        assert all(np.array_equal(actual, expected)
+                   for actual, expected in zip(caller_roots, golden_roots))
+        if phase == "publication":
+            assert failed._lease is None and node.result is None and node.status == "failed"
+            assert len(node.owned_arrays) == root_count
+            assert all(actual is expected for actual, expected in zip(node.owned_arrays, captured))
+            assert owner.counters()["reserved_bytes"] == (
+                RESOURCES.producer_bytes(2) + 2 * RESOURCES.branch_bytes(2))
+            with pytest.raises(InflightProducerFailed):
+                survivor.wait(timeout=0)
+        else:
+            assert failed._released and failed not in node.requests
+            assert node.status == "published" and node.result is not None
+            _assert_zero_roots(captured)
+            assert all(np.array_equal(actual, expected)
+                       for actual, expected in zip(publication, caller_roots))
+            with pytest.raises(InflightCancelled):
+                failed.wait(timeout=0)
+            surviving_lease = survivor.wait(timeout=0)
+            assert surviving_lease.logits[1] == 1
+            assert surviving_lease.snapshot.caches[0].key[0, 0, 0] == 1
+            surviving_lease.close()
+        failed.release()
+        failed.release()
+        producer.finish_producer()
+        producer.release()
+        survivor.release()
+        assert producer.retired and failed.retired and survivor.retired
+        _assert_zero_roots((*captured, *detached, *publication, node.tokens))
+        assert_drained(owner)
+
+
+@pytest.mark.parametrize("scenario", ["acquisition", "orphan", "release", "live"])
+def test_owner_close_recovers_orphans_and_failed_acquisition(scenario):
+    client, owner = make()
+    with ExitStack() as cleanup:
+        cleanup.callback(owner.close, wait=False)
+        requests = []
+        roots = ()
+        if scenario == "acquisition":
+            retire = owner._retire
+
+            def interrupted_retirement(node):
+                # A trace exception disables tracing. Rearm at the independently
+                # entered cleanup stage to interrupt failed acquisition cleanup.
+                with _interrupt_once_before(
+                    retire, "node._payload_erased = True",
+                    predicate=lambda frame: frame.f_locals["node"] is node,
+                ):
+                    retire(node)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(owner, "_retire", interrupted_retirement)
+                with _interrupt_once_before(
+                    owner.lookup_or_register,
+                    "request = InflightRequest(self, node, bool(producer), branch)",
+                    predicate=lambda frame: frame.f_locals["self"] is owner,
+                ) as fault:
+                    with pytest.raises(_CleanupInterrupted):
+                        register(owner, client)
+            node = fault.locals["node"]
+            assert not node.active and not node.requests and node in owner._nodes
+            assert not node._payload_erased and not node._tokens_erased
+            assert node.tokens[0] == 1
+            assert owner.counters()["requests"] == 0
+            assert owner.counters()["reserved_bytes"] == RESOURCES.producer_bytes(2)
+        else:
+            producer = register(owner, client)
+            requests.append(producer)
+            cleanup.callback(producer.release)
+            cleanup.callback(producer.finish_producer)
+            if scenario == "live":
+                sibling = register(owner, client)
+                requests.append(sibling)
+                cleanup.callback(sibling.release)
+            producer.publish(*result(), validate_snapshot=validate)
+            node = producer._node
+            roots = node.owned_arrays
+            if scenario == "orphan":
+                producer.release()
+                with _interrupt_once_before(
+                    owner._retire, "node._payload_erased = True",
+                    predicate=lambda frame: frame.f_locals["node"] is node,
+                ):
+                    with pytest.raises(_CleanupInterrupted):
+                        producer.finish_producer()
+                assert not node.active and not node.requests and node in owner._nodes
+                assert not producer.retired
+                assert owner.counters()["reserved_bytes"] == RESOURCES.producer_bytes(2)
+            elif scenario == "release":
+                producer.finish_producer()
+                lease = producer.wait(timeout=0)
+                roots += lease._owned_arrays
+                with _interrupt_once_before(
+                    owner._release, "request._branch_erased = True",
+                    predicate=lambda frame: frame.f_locals["request"] is producer,
+                ):
+                    with pytest.raises(_CleanupInterrupted):
+                        producer.release()
+                assert producer._released and producer in node.requests
+                assert not producer._branch_erased and not producer.retired
+                assert owner.counters()["reserved_bytes"] == (
+                    RESOURCES.producer_bytes(2) + RESOURCES.branch_bytes(2))
+            else:
+                lease = sibling.wait(timeout=0)
+                roots += lease._owned_arrays
+                assert not owner.close(wait=False)
+                assert not owner.close(timeout=0)
+                assert node.active and sibling in node.requests
+                assert lease.logits[1] == node.result[1][1] == 1
+                assert owner.counters()["reserved_bytes"] == (
+                    RESOURCES.producer_bytes(2) + RESOURCES.branch_bytes(2))
+                with pytest.raises(InflightCancelled):
+                    register(owner, client)
+                sibling.release()
+                assert not owner.close(wait=False)
+                assert not owner.close(timeout=0)
+                assert not producer.retired
+                producer.finish_producer()
+        assert owner.close(wait=False)
+        assert owner.close(timeout=0)
+        assert all(request.retired and request.close() is True for request in requests)
+        _assert_zero_roots((*roots, node.tokens))
+        assert not any(owner._secret)
+        assert_drained(owner)
+        with pytest.raises(InflightCancelled):
+            register(owner, client)
+
+
 def test_many_threads_join_one_pending_producer_independent_branches():
     client, owner = make(max_requests=32)
     gate = threading.Barrier(17)
@@ -443,9 +918,17 @@ def test_native_validator_rejects_and_producer_copy_is_cleaned():
             raise ValueError("native shape/source rejection")
     with pytest.raises(ValueError, match="native shape"):
         producer.publish(*result(), validate_snapshot=reject_copy)
-    assert all(not a.any() for row in calls[1].caches for a in (row.key, row.value))
+    assert len(calls) == 2
+    roots = producer._node.owned_arrays
+    assert len(roots) == 2 * RESOURCES.layers + 1
+    assert not producer.retired
+    assert owner.counters()["reserved_bytes"] == RESOURCES.producer_bytes(2) + RESOURCES.branch_bytes(2)
     producer.finish_producer()
-    producer.release()
+    assert not producer.retired
+    assert producer.close() is True
+    assert producer.retired
+    assert all(not a.any() for row in calls[1].caches for a in (row.key, row.value))
+    _assert_zero_roots(roots)
     assert_drained(owner)
 
 

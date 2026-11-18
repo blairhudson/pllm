@@ -233,6 +233,9 @@ class _Node:
     result: tuple[RuntimeSnapshot, np.ndarray] | None = None
     commitment: bytes | None = None
     owned_arrays: tuple[np.ndarray, ...] = ()
+    _payload_erased: bool = False
+    _tokens_erased: bool = False
+    _retired: bool = False
 
 
 def _arrays(snapshot: RuntimeSnapshot, logits: np.ndarray) -> tuple[np.ndarray, ...]:
@@ -287,6 +290,23 @@ class InflightRequest:
         self._reservation = reservation
         self._released = self._cancelled = False
         self._lease = None
+        self._lease_ready = False
+        self._branch_erased = False
+
+    @property
+    def retired(self) -> bool:
+        """Current ownership predicate, not a monotonic retirement receipt.
+
+        Siblings may still own the shared publication. If they leave, an inactive
+        node must physically retire before this predicate can be true again.
+        """
+        with self._owner._condition:
+            node = self._node
+            return (self._branch_erased and self not in node.requests
+                    and (not self.is_producer or not node.active)
+                    and (bool(node.requests) or node.active
+                         or (node._payload_erased and node._tokens_erased
+                             and node not in self._owner._nodes)))
 
     @property
     def producer_cancel(self) -> threading.Event:
@@ -318,8 +338,15 @@ class InflightRequest:
         self._owner._cancel(self)
 
     def release(self) -> None:
-        """Idempotent; erase owned branch, release reservation, possibly retire node."""
+        """Burn use immediately; retry unacknowledged cleanup on every call."""
         self._owner._release(self)
+
+    def close(self) -> bool:
+        """Release this scope and require current physical retirement proof."""
+        self.release()
+        if not self.retired:
+            raise RuntimeError("in-flight request retirement pending")
+        return True
 
 
 class InflightPrefixOwner:
@@ -353,8 +380,16 @@ class InflightPrefixOwner:
     def counters(self) -> dict[str, int]:
         """Public counts only: never keys, tokens, digests, logits or exceptions."""
         with self._condition:
-            return dict(self._stats, nodes=len(self._nodes), pending_nodes=len(self._pending),
+            requests, reserved = self._accounting()
+            return dict(self._stats, requests=requests, reserved_bytes=reserved,
+                        nodes=len(self._nodes), pending_nodes=len(self._pending),
                         active_producers=sum(n.active for n in self._nodes))
+
+    def _accounting(self) -> tuple[int, int]:
+        """Registry membership is the accounting commit; caller holds the lock."""
+        return (sum(len(n.requests) for n in self._nodes),
+                sum(n.reservation + sum(r._reservation for r in n.requests)
+                    for n in self._nodes))
 
     def _key(self, binding: InflightBinding, tokens: np.ndarray) -> bytes:
         digest = hmac.new(self._secret, b"pllm.client.inflight-prefix.v1\0", "sha256")
@@ -386,9 +421,10 @@ class InflightPrefixOwner:
                or not 0 <= int(t) < min(resources.vocab_size, 1 << 32) for t in token_ids):
             raise ValueError("invalid in-flight token IDs")
         values = np.array(token_ids, dtype="<i8", copy=True)
-        if values.ndim != 1:
-            raise ValueError("invalid in-flight token shape")
+        token_owner = None
         try:
+            if values.ndim != 1:
+                raise ValueError("invalid in-flight token shape")
             with self._condition:
                 if self._closed:
                     raise InflightCancelled("in-flight client closed")
@@ -396,35 +432,57 @@ class InflightPrefixOwner:
                     self._stats["cache_bypasses"] += 1
                     return None
                 # O(max_nodes * tokens), no unbounded prefix-key namespace.
-                candidates = [n for n in self._pending.values() if n.binding == binding
+                candidates = [n for n in self._pending.values()
+                              if n in self._nodes and n.active and n.status == "pending"
+                              and any(not req._released for req in n.requests)
+                              and not n.cancel.is_set() and n.binding == binding
                               and n.resources == resources and n.tokens.size <= values.size
                               and np.array_equal(n.tokens, values[:n.tokens.size])]
                 node = max(candidates, key=lambda n: n.tokens.size, default=None)
                 prefix = int(node.tokens.size) if node else int(values.size)
                 branch = resources.branch_bytes(prefix)
                 producer = resources.producer_bytes(prefix) if node is None else 0
-                if (self._stats["requests"] >= self.max_requests
+                requests, reserved = self._accounting()
+                if (requests >= self.max_requests
                         or node is None and len(self._nodes) >= self.max_nodes
-                        or self._stats["reserved_bytes"] + branch + producer > self.max_bytes):
+                        or reserved + branch + producer > self.max_bytes):
                     self._stats["bound_rejections"] += 1
                     return None
                 admit(prefix, int(values.size) - prefix)
-                if node is None:
-                    key = self._key(binding, values)
-                    node = _Node(key, binding, resources, values.copy(), producer)
-                    self._nodes.add(node)
-                    self._pending[key] = node
-                    self._stats["producer_registrations"] += 1
-                else:
-                    self._stats["joins"] += 1
-                request = InflightRequest(self, node, bool(producer), branch)
-                node.requests.add(request)
-                self._stats["requests"] += 1
-                self._stats["reserved_bytes"] += producer + branch
-                self._stats["peak_reserved_bytes"] = max(self._stats["peak_reserved_bytes"], self._stats["reserved_bytes"])
-                return request
+                request = None
+                try:
+                    if node is None:
+                        key = self._key(binding, values)
+                        # Transfer the token root, rather than making an unrooted
+                        # second copy. Registry ownership precedes publication.
+                        node = _Node(key, binding, resources, values, producer)
+                        token_owner = node
+                        self._nodes.add(node)
+                        self._pending[key] = node
+                        self._stats["producer_registrations"] += 1
+                    else:
+                        self._stats["joins"] += 1
+                    request = InflightRequest(self, node, bool(producer), branch)
+                    node.requests.add(request)
+                    self._stats["peak_reserved_bytes"] = max(
+                        self._stats["peak_reserved_bytes"], self._accounting()[1])
+                    return request
+                except BaseException:
+                    # No producer was handed to a worker. Do not leave an
+                    # unfinishable active registration on failed acquisition.
+                    if producer and node is not None:
+                        node.active = False
+                        self._mark_failed(node)
+                    if request is not None:
+                        self._release(request)
+                    elif producer and node is not None:
+                        self._retire(node)
+                    raise
         finally:
-            values.fill(0)
+            # Transferred roots belong to the node's acknowledged token stage,
+            # even if another thread already retired it before this finally.
+            if token_owner is None:
+                values.fill(0)
 
     def _producer(self, request) -> _Node:
         if request._owner is not self or not request.is_producer or request._node not in self._nodes:
@@ -481,28 +539,26 @@ class InflightPrefixOwner:
         return digest.digest()
 
     @staticmethod
-    def _copy(snapshot, logits):
+    def _copy(snapshot, logits, owner, roots):
+        """Root zeroed destinations before copying any sensitive payload.
+
+        An interruption before root attachment can leave only zeroed storage.
+        Cleanup belongs to the registered node/request, including partial copies.
+        """
         caches = []
-        scores = None
-        try:
-            for row in snapshot.caches:
-                key = row.key.copy()
-                try:
-                    value = row.value.copy()
-                except BaseException:
-                    key.fill(0)
-                    raise
-                caches.append(LayerCache(key, value, row.length))
-            scores = logits.copy()
-            return RuntimeSnapshot(snapshot.position, caches, {}, snapshot.semantic_binding_digest,
-                                   snapshot.state_basis), scores
-        except BaseException:
-            for row in caches:
-                row.key.fill(0)
-                row.value.fill(0)
-            if scores is not None:
-                scores.fill(0)
-            raise
+        for row in snapshot.caches:
+            key = np.zeros(row.key.shape, dtype=row.key.dtype, order="C")
+            setattr(owner, roots, getattr(owner, roots) + (key,))
+            np.copyto(key, row.key)
+            value = np.zeros(row.value.shape, dtype=row.value.dtype, order="C")
+            setattr(owner, roots, getattr(owner, roots) + (value,))
+            np.copyto(value, row.value)
+            caches.append(LayerCache(key, value, row.length))
+        scores = np.zeros(logits.shape, dtype=logits.dtype, order="C")
+        setattr(owner, roots, getattr(owner, roots) + (scores,))
+        np.copyto(scores, logits)
+        return RuntimeSnapshot(snapshot.position, caches, {}, snapshot.semantic_binding_digest,
+                               snapshot.state_basis), scores
 
     def _unindex(self, node) -> None:
         # A newer same-key producer can exist while this node drains.
@@ -521,13 +577,15 @@ class InflightPrefixOwner:
             node = self._producer(request)
             if not node.active or node.status != "pending" or node.cancel.is_set():
                 raise InflightCancelled("in-flight producer no longer publishable")
-            saved = None
             try:
+                # Burn retry before any copy can become owned. Even interruption
+                # of failure signalling must not permit appending a second payload.
+                node.status = "publishing"
                 if not callable(validator):
                     raise ValueError("native snapshot validator required")
                 self._validate(node, snapshot, logits, validator)
                 before = self._commit(snapshot, logits)
-                saved = self._copy(snapshot, logits)
+                saved = self._copy(snapshot, logits, node, "owned_arrays")
                 self._validate(node, *saved, validator)
                 if not hmac.compare_digest(before, self._commit(*saved)) or not hmac.compare_digest(before, self._commit(snapshot, logits)):
                     raise ValueError("in-flight snapshot mutated during publication")
@@ -536,15 +594,13 @@ class InflightPrefixOwner:
                     row.value.setflags(write=False)
                 saved[1].setflags(write=False)
                 node.result, node.commitment = saved, before
-                node.owned_arrays = _arrays(*saved)
                 node.status = "published"
                 self._unindex(node)
                 self._stats["publications"] += 1
                 self._stats["copy_bytes"] += node.resources.payload_bytes(int(node.tokens.size))
                 self._condition.notify_all()
             except BaseException:
-                if saved is not None:
-                    _erase(*saved)
+                # Keep partial roots and their reservation until node retirement.
                 self._mark_failed(node)
                 raise
 
@@ -561,14 +617,17 @@ class InflightPrefixOwner:
             if request._owner is not self or not request.is_producer:
                 raise RuntimeError("not an in-flight producer")
             node = request._node
-            if not node.active:
-                return
-            if node.status == "pending":
-                self._mark_failed(node)
-            node.active = False
-            # Keep publication reservation until retirement: it owns saved arrays.
-            self._retire(node)
-            self._condition.notify_all()
+            try:
+                # This acknowledgement is irrevocable, including when a later
+                # stage is interrupted. An inactive producer can never publish.
+                node.active = False
+                if node.status in {"pending", "publishing"}:
+                    self._mark_failed(node)
+                self._unindex(node)
+                # Keep publication reservation until its roots are erased.
+                self._retire(node)
+            finally:
+                self._condition.notify_all()
 
     def _wait(self, request, timeout) -> InflightLease:
         if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
@@ -578,8 +637,13 @@ class InflightPrefixOwner:
             node = request._node
             if request._released or request._cancelled or self._closed:
                 raise InflightCancelled("in-flight request cancelled")
-            if request._lease is not None:
+            if request._lease_ready:
                 return request._lease
+            if request._lease is not None:
+                # Retain a previous incomplete construction until release has
+                # erased it; never replace its rooted partial allocations.
+                self._release(request)
+                raise InflightCancelled("in-flight request cancelled")
             ready = self._condition.wait_for(lambda: node.status != "pending" or request._cancelled
                                              or request._released or self._closed, timeout)
             if not ready:
@@ -587,8 +651,11 @@ class InflightPrefixOwner:
                 raise TimeoutError("in-flight prefix wait timed out")
             if request._released or request._cancelled or self._closed:
                 raise InflightCancelled("in-flight request cancelled")
-            if request._lease is not None:
+            if request._lease_ready:
                 return request._lease
+            if request._lease is not None:
+                self._release(request)
+                raise InflightCancelled("in-flight request cancelled")
             if node.status == "failed":
                 self._release(request)
                 raise InflightProducerFailed("in-flight prefix producer failed")
@@ -599,17 +666,20 @@ class InflightPrefixOwner:
                 self._mark_failed(node)
                 self._release(request)
                 raise
-            saved = None
             try:
-                saved = self._copy(*node.result)
+                # Install cleanup storage before copying or constructing public
+                # descriptors. An incomplete lease is never returned by wait.
+                lease = InflightLease.__new__(InflightLease)
+                lease._owned_arrays = ()
+                request._lease = lease
+                saved = self._copy(*node.result, lease, "_owned_arrays")
                 if not hmac.compare_digest(node.commitment, self._commit(*saved)):
                     raise ValueError("in-flight branch copy mutated")
-                request._lease = InflightLease(request, *saved)
+                InflightLease.__init__(lease, request, *saved)
+                request._lease_ready = True
                 self._stats["copy_bytes"] += node.resources.payload_bytes(request.prefix_tokens)
                 return request._lease
             except BaseException:
-                if saved is not None:
-                    _erase(*saved)
                 # A private branch allocation/copy failure does not poison other
                 # requests or erase their valid published producer state.
                 self._release(request)
@@ -617,47 +687,56 @@ class InflightPrefixOwner:
 
     def _cancel(self, request) -> None:
         with self._condition:
-            if request._released or request._cancelled:
-                return
-            request._cancelled = True
-            self._stats["cancellations"] += 1
-            if request._lease is None:
-                self._release(request)
-            self._condition.notify_all()
+            try:
+                if not request._released and not request._cancelled:
+                    request._cancelled = True
+                    self._stats["cancellations"] += 1
+                if request._released or request._lease is None:
+                    self._release(request)
+            finally:
+                self._condition.notify_all()
 
     def _release(self, request) -> None:
         with self._condition:
-            if request._released:
-                return
-            request._released = True
             node = request._node
-            if request._lease is not None:
-                _erase_arrays(request._lease._owned_arrays)
-            node.requests.remove(request)
-            self._stats["requests"] -= 1
-            self._stats["reserved_bytes"] -= request._reservation
-            if not node.requests:
-                self._unindex(node)
-                if node.active and not node.cancel.is_set():
-                    node.cancel.set()
-                    self._stats["cancelled_producers"] += 1
-            self._retire(node)
-            self._condition.notify_all()
+            try:
+                request._released = True
+                if not request._branch_erased:
+                    if request._lease is not None:
+                        _erase_arrays(request._lease._owned_arrays)
+                    request._branch_erased = True
+                # Discard is the reservation commit. Never debit a separate
+                # counter before an acknowledgement that might be interrupted.
+                node.requests.discard(request)
+                if not node.requests:
+                    self._unindex(node)
+                    if node.active and not node.cancel.is_set():
+                        node.cancel.set()
+                        self._stats["cancelled_producers"] += 1
+                self._retire(node)
+            finally:
+                self._condition.notify_all()
 
     def _retire(self, node) -> None:
-        if node.requests or node.active or node not in self._nodes:
+        if node.requests or node.active:
             return
         self._unindex(node)
-        if node.result is not None:
+        if not node._payload_erased:
             _erase_arrays(node.owned_arrays)
-            node.result = None
-            node.owned_arrays = ()
-        node.tokens.fill(0)
+            node._payload_erased = True
+        if not node._tokens_erased:
+            node.tokens.fill(0)
+            node._tokens_erased = True
+        node.result = None
+        node.owned_arrays = ()
         node.commitment = None
         node.key = b""
-        self._stats["reserved_bytes"] -= node.reservation
-        self._nodes.remove(node)
-        self._stats["retired"] += 1
+        # Reconcile even a prior interruption after registry removal but before
+        # the final receipt. Membership, not telemetry, commits accounting.
+        self._nodes.discard(node)
+        if not node._retired:
+            node._retired = True
+            self._stats["retired"] += 1
         if self._closed and not self._nodes:
             self._secret[:] = bytes(len(self._secret))
 
@@ -674,20 +753,28 @@ class InflightPrefixOwner:
             raise ValueError("invalid in-flight close options")
         with self._condition:
             self._closed = True
-            for node in list(self._nodes):
-                if node.active and not node.cancel.is_set():
-                    node.cancel.set()
-                    self._stats["cancelled_producers"] += 1
-                self._unindex(node)
-                for request in list(node.requests):
-                    self._cancel(request)
-            self._condition.notify_all()
-            drained = not self._nodes
-            if wait and not drained:
-                drained = self._condition.wait_for(lambda: not self._nodes, timeout)
-            if drained:
-                self._secret[:] = bytes(len(self._secret))
-            return drained
+            try:
+                for node in list(self._nodes):
+                    if node.active and not node.cancel.is_set():
+                        node.cancel.set()
+                        self._stats["cancelled_producers"] += 1
+                    self._unindex(node)
+                    for request in list(node.requests):
+                        # Only an explicit release permits live branch erasure.
+                        if request._released:
+                            self._release(request)
+                        else:
+                            self._cancel(request)
+                    self._retire(node)
+                self._condition.notify_all()
+                drained = not self._nodes
+                if wait and not drained:
+                    drained = self._condition.wait_for(lambda: not self._nodes, timeout)
+                if drained:
+                    self._secret[:] = bytes(len(self._secret))
+                return drained
+            finally:
+                self._condition.notify_all()
 
 
 __all__ = ["InflightBinding", "InflightResources", "InflightPrefixOwner", "InflightRequest",
