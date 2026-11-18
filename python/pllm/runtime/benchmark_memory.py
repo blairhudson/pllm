@@ -702,12 +702,13 @@ def _replicated_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound
         raise BenchmarkMemoryError("replicated source exceeds native admission") from error
     role = _slack(_PROCESS_BYTES + contract["execution_payload_estimate_bytes"] + RAW_PEAK_BYTES,
                   memory_safety_margin_percent)
-    from .replicated_protocol import execution_policy, STREAM_MEMORY
+    from .replicated_protocol import execution_policy, storage_policy, STREAM_MEMORY
     selected = execution_policy(experiment)["peer_transport"] == "streams"
     stream_memory = STREAM_MEMORY if selected else 0
     worker = _slack(_PROCESS_BYTES + contract["execution_payload_estimate_bytes"] + stream_memory,
                     memory_safety_margin_percent)
     public_weights = contract.get("weights") == "public"
+    compact = public_weights and storage_policy(experiment) == "compact"
     return {
         "scope": "conservative allocation estimate; not measured peak RSS",
         "model_plan_digest": None, "model_config_digest": contract["plan"]["config_digest"],
@@ -726,8 +727,18 @@ def _replicated_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound
             "checkpoint_bytes": checkpoint_bytes,
             "per_engine_compiled_disk_bytes": contract.get("public_weight_snapshot_bytes_per_worker", 0),
             "public_weight_read_buffer_bytes": contract.get("public_weight_read_buffer_bytes", 0),
+            # Native compact publisher snapshots total 20W for a 4W-byte
+            # float32 source, separate from the three worker Q18 files.
+            **({"client_publisher_snapshot_disk_bytes": 5 * contract["source_float32_bytes"]}
+               if compact else {}),
             **({"peer_stream_workspace_bytes_per_worker": stream_memory} if stream_memory else {}),
             "raw_client_bundle_bytes": 0},
+        # Informational, unlike admission-blocking `limitations` below.
+        **({"disk_estimate_limitations": [
+            "HostMemory.disk_free samples the home volume only; it represents publisher snapshot "
+            "disk headroom only on the same device. No snapshot prepayment, disk lease or "
+            "capacity guarantee across mounts; existing hard lease behavior is unchanged."]}
+           if compact else {}),
         "limitations": [],
     }
 
@@ -1298,6 +1309,7 @@ def admit_memory(estimate, host: HostMemory, *, backend="native", docker_capacit
                          + estimate["components"].get("client_additional_paged_disk_bytes", 0))
         disk_required += estimate["components"].get("preparation_additional_paged_disk_bytes", 0)
         disk_required += estimate["components"].get("client_tokenizer_snapshot_disk_bytes", 0)
+        disk_required += estimate["components"].get("client_publisher_snapshot_disk_bytes", 0)
         disk_required += sum(estimate["components"].get("provider_artifact_cache_disk_bytes", {}).values())
         disk_required += estimate["components"].get("fss_tape_disk_bytes", 0)
         if host.disk_free < disk_required:

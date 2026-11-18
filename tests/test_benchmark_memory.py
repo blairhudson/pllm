@@ -265,6 +265,98 @@ def _host(**changes):
     return replace(HostMemory(32 * GiB, 24 * GiB, 0, 100 * GiB), **changes)
 
 
+@pytest.mark.parametrize("shapes", [((5, 2), (2, 2), (2,)), ((7, 4), (4, 8), (4,))])
+@pytest.mark.parametrize("margin", [0, 25])
+@pytest.mark.parametrize("route", ["public-compact", "public-expanded", "private-expanded"])
+def test_replicated_publisher_snapshot_disk_charge_and_threshold(monkeypatch, shapes, margin, route):
+    """Metadata double of native 4W source / 8W worker / 20W publisher contract.
+
+    Independent synthetic tensor shapes define W; no checkpoint values, source
+    publication, worker launch or real disk reservation occurs here.
+    """
+    from math import prod
+    from pllm import _native
+    from pllm.profiles import PumaThreePartyCpu, resolve_runtime_composition
+    from pllm.protocols import PumaThreePartyDecoder
+    from pllm.runtime.replicated_protocol import execution_binding
+
+    public = route.startswith("public")
+    compact = route.endswith("compact")
+    experiment = Experiment("snapshot-price", PumaThreePartyCpu(Model.path("/not-read/source"),
+        linear=PumaThreePartyDecoder(weights="public" if public else "private",
+            **({"range_policy": "checked", "storage": "compact" if compact else "expanded"}
+               if public else {}))), Deployment.local(root="/not-started/roles"),
+        ExecutionBudget(requests=1, max_input_tokens=2, max_new_tokens=2))
+    words = sum(prod(shape) for shape in shapes)
+    record = {
+        "numeric_profile": resolve_runtime_composition(experiment.pipeline).numeric_profile,
+        "source_float32_bytes": 4 * words,
+        "execution_payload_estimate_bytes": 12345,
+        "plan": {"config_digest": "a" * 64},
+        # Deliberately misleading echo: canonical Experiment alone selects storage.
+        "storage": "expanded" if compact else "compact",
+    }
+    if public:
+        record.update(weights="public", public_weight_snapshot_bytes_per_worker=8 * words,
+                      public_weight_read_buffer_bytes=65536)
+    if execution_binding(experiment) is not None:
+        record["execution"] = execution_binding(experiment)
+    encoded = json.dumps(record).encode()
+    calls = []
+
+    def native_contract(actual, config, rows, outputs, source_pin, tokenizer_pin):
+        restored = Experiment.from_spec(json.loads(actual))
+        assert restored.pipeline == experiment.pipeline
+        assert json.loads(config) == {"test_tensor_shapes": [list(shape) for shape in shapes]}
+        assert (rows, outputs, source_pin, tokenizer_pin) == (2, 2, "0" * 64, "0" * 64)
+        calls.append(actual)
+        return encoded
+
+    monkeypatch.setattr(_native, "replicated_source_contract", native_contract)
+    config = {"test_tensor_shapes": shapes}
+    geometry = memory.estimate_memory(config, experiment.pipeline, max_input_tokens=2,
+        max_output_tokens=2, memory_safety_margin_percent=margin)
+    bound = memory._replicated_memory(config, experiment.pipeline, 2, 2, 0, None, 0,
+        memory_safety_margin_percent=margin, runtime_contract=encoded, experiment=experiment)
+    assert len(calls) == 1 and bound == geometry
+    components = geometry["components"]
+    assert components["source_float32_bytes"] == 4 * words
+    assert components["raw_client_bundle_bytes"] == 0
+    publisher = 20 * words if compact else 0
+    if compact:
+        assert components["client_publisher_snapshot_disk_bytes"] == publisher
+        note, = geometry["disk_estimate_limitations"]
+        assert "home volume only" in note and "same device" in note
+        assert "No snapshot prepayment, disk lease" in note and "across mounts" in note
+    else:
+        assert "client_publisher_snapshot_disk_bytes" not in components
+        assert "disk_estimate_limitations" not in geometry
+    assert geometry["limitations"] == []
+    # Three worker Q18 files plus one publisher snapshot set, never 3 * 20W.
+    required = 2 * GiB + (3 * 8 * words if public else 0) + publisher
+    before = deepcopy(geometry)
+    exact = memory.admit_memory(geometry, _host(disk_free=required))
+    short = memory.admit_memory(geometry, _host(disk_free=required - 1))
+    assert exact["admitted"] and exact["selected_backend"] == "native"
+    assert not short["admitted"]
+    assert short["candidates"]["native"]["reasons"] == [
+        "insufficient disk headroom for compiled caches, bundles and 2 GiB reserve"]
+    for kind in ("native", "docker"):
+        assert exact["candidates"][kind]["required_disk_bytes"] == required
+        assert short["candidates"][kind]["required_disk_bytes"] == required
+    if compact:
+        control = deepcopy(geometry)
+        del control["components"]["client_publisher_snapshot_disk_bytes"]
+        old = memory.admit_memory(control, _host(disk_free=required - publisher))
+        assert old["admitted"]
+        for kind in ("native", "docker"):
+            candidate, previous = exact["candidates"][kind], old["candidates"][kind]
+            assert candidate["required_disk_bytes"] - previous["required_disk_bytes"] == 20 * words
+            assert candidate["required_host_bytes"] == previous["required_host_bytes"]
+            assert candidate["expected_peak_bytes"] == previous["expected_peak_bytes"]
+    assert geometry == before
+
+
 @pytest.mark.parametrize(("total", "reserve", "runtime_floor"), [
     (4 * GiB, GiB, GiB),
     (32 * GiB, 4 * GiB, 2 * GiB),
