@@ -525,6 +525,67 @@ def test_reference_rope_rejects_invalid_rotary_geometry(shape, positions):
                           np.array(positions, dtype=np.int64))
 
 
+@pytest.mark.parametrize("epsilon", [1e-6, 1e-3])
+@pytest.mark.parametrize("continuation", [None, (6, 7)])
+@pytest.mark.parametrize("factor", [8, 3, 5])
+def test_scaled_complete_decoder_supplied_bos_logits_kv_history_and_pending_final(
+    epsilon, continuation, factor,
+):
+    cfg = _wavelength_config()
+    cfg["rope_scaling"]["factor"] = factor
+    cfg.update(bos_token_id=5, rms_norm_eps=epsilon, rope_theta=2)
+    contract, arrays, source = fixture(cfg)
+    tokens = (5, 4, 9)
+    observed = []
+
+    def observe(logits, caches, token, executed, position):
+        observed.append((executed, position, tuple(len(key) for key, _ in caches)))
+
+    expected = clear_oracle(cfg, arrays, tokens, 2, decode_tokens=continuation,
+                            selection_observer=observe)
+    for seeded in (False, True):
+        if continuation is None:
+            result = decoder.execute_gkm_reference(cfg, source, tokens, decode_steps=2,
+                                                   seeded=seeded)
+        else:
+            native = _native._GkmDecoderSession(json.dumps(cfg).encode(), 3, 2, source,
+                                                seeded=seeded)
+            result = decoder._execute_verified_window(native, contract, tokens,
+                                                       decode_tokens=continuation)
+        assert (result.logits, result.kv, result.selected, result.executed, result.position) == expected
+    executed_decode = expected[2][:-1] if continuation is None else continuation
+    assert observed == [(tokens, 3, (3, 3)), (tokens + executed_decode[:1], 4, (4, 4)),
+                        (tokens + executed_decode, 5, (5, 5))]
+    assert expected[3] == tokens + executed_decode
+    assert expected[4] == 5
+    assert len(expected[0]) == len(expected[2]) == 3
+    # BOS already occupies ordinary position zero; final selection adds no row.
+    assert all(shape == (5, 1, 4) for shape, _, _ in expected[1])
+    unscaled = clear_oracle({**cfg, "rope_scaling": None}, arrays, tokens, 2,
+                            decode_tokens=continuation)
+    assert expected[1] != unscaled[1]
+
+
+def test_bounded_clear_decoder_forwards_whole_scaled_config_and_matches_oracle(monkeypatch):
+    from gkm_decoder_oracle import clear_decoder
+
+    cfg = _wavelength_config()
+    cfg.update(bos_token_id=5, rms_norm_eps=1e-3, rope_theta=2)
+    _, arrays, _ = fixture(cfg)
+    expected = clear_oracle(cfg, arrays, (5, 4, 9), 2, decode_tokens=(6, 7))
+    seen = []
+    original = clear_oracle
+
+    def forwarded(config, *args, **kwargs):
+        assert config is cfg
+        seen.append(config)
+        return original(config, *args, **kwargs)
+
+    monkeypatch.setitem(clear_oracle.__globals__, "clear_oracle", forwarded)
+    assert clear_decoder(cfg, arrays, (5, 4, 9), 2, decode_tokens=(6, 7), row_block=2) == expected
+    assert seen == [cfg]
+
+
 @pytest.mark.parametrize("family", ["qwen2", "qwen3", "llama"])
 @pytest.mark.parametrize("tied", [False, True])
 def test_complete_prefill_decode_matches_independent_integer_float32_oracle(family, tied):
