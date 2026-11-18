@@ -3,6 +3,24 @@ from typing import Literal, Self
 
 from pllm.configuration import ComponentDescriptor, ComponentRef
 
+class FieldFloatLinear(ComponentRef):
+    descriptor: ComponentDescriptor
+    def __init__(self, *, mode: Literal["fp8", "bf16"]) -> None: ...
+    @classmethod
+    def from_params(cls, params: Mapping[str, object]) -> Self: ...
+    def get_params(self, deep: bool = True) -> dict[str, object]: ...
+    @classmethod
+    def describe(cls) -> ComponentDescriptor: ...
+
+class PolynomialSoftmaxReference(ComponentRef):
+    descriptor: ComponentDescriptor
+    def __init__(self, *, mode: Literal["normalized_squaring"] = "normalized_squaring") -> None: ...
+    @classmethod
+    def from_params(cls, params: Mapping[str, object]) -> Self: ...
+    def get_params(self, deep: bool = True) -> dict[str, object]: ...
+    @classmethod
+    def describe(cls) -> ComponentDescriptor: ...
+
 class F32RmsNorm(ComponentRef):
     descriptor: ComponentDescriptor
     def __init__(self, *, epsilon: Literal["source"] = "source",
@@ -93,6 +111,8 @@ class PublicF32Lookup(ComponentRef):
     def describe(cls) -> ComponentDescriptor: ...
 
 __all__ = [
+    "PolynomialSoftmaxReference",
+    "FieldFloatLinear",
     "F32RmsNorm", "F32Rotary", "F32CausalAttention", "F32Multiply", "F32Add",
     "F32AddBias", "FullVocabularyHead", "GreedySelection",
     "PublicF32Lookup",

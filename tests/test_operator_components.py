@@ -13,6 +13,48 @@ from pllm.nonlinear import CurlWaveletGatedMultiplyQ9, LogRowGatedMultiplyQ9, Ma
 from pllm.profiles import MaskedLinearCpu
 
 
+def test_polynomial_reference_discovery_is_benchmark_only():
+    from pllm.operators import PolynomialSoftmaxReference
+
+    component = PolynomialSoftmaxReference()
+    assert component.component == "pllm/polynomial-softmax-reference/v1"
+    assert get(component.component) is PolynomialSoftmaxReference
+    assert component.describe() in list_components()
+    assert create_component(component.component, component.params) == component
+    assert PolynomialSoftmaxReference.from_params(component.get_params()) == component
+    descriptor = component.describe()
+    assert descriptor.lifecycle_phase == "benchmark"
+    assert descriptor.capabilities == ("bounded-public-numeric-benchmark",)
+    assert not descriptor.role_eligibility and not descriptor.artifacts and not descriptor.evidence
+    for params in ({"mode": True}, {"mode": "repeated_squaring"},
+                   {"mode": "normalized_squaring", "provider": "thor"}, {}):
+        with pytest.raises((ConfigurationError, TypeError)):
+            create_component(component.component, params)
+
+
+def test_polynomial_reference_real_production_resolution_refuses_with_valid_baselines():
+    from pllm.numeric import SourceFloat32
+    from pllm.operators import PolynomialSoftmaxReference
+    from pllm.profiles import ClientOnlyCpu, resolve_forward_runtime_composition, resolve_runtime_composition
+
+    component = PolynomialSoftmaxReference()
+    baseline = MaskedLinearCpu(model=Model.tiny())
+    assert resolve_runtime_composition(baseline) is not None
+    options = dict(name="polynomial-production-refusal",
+                   deployment=Deployment.local(root="local://polynomial-refusal"),
+                   budget=ExecutionBudget(requests=1, max_input_tokens=2, max_new_tokens=1))
+    assert Experiment(pipeline=baseline, **options).resolve() is not None
+    for slot in ("linear", "nonlinear"):
+        replacement = Pipeline(model=baseline.model, components={**baseline.components, slot: component})
+        assert resolve_runtime_composition(replacement) is None
+        with pytest.raises(ConfigurationError):
+            Experiment(pipeline=replacement, **options).resolve()
+    forward = ClientOnlyCpu(model=Model.tiny(), numeric=SourceFloat32())
+    assert resolve_forward_runtime_composition(forward).runtime_kind == "client_only_source_f32"
+    with pytest.raises(ConfigurationError, match="forward requires SourceFloat32"):
+        Pipeline(model=forward.model, components={**forward.components, "numeric": component})
+
+
 @pytest.mark.parametrize("component", [MaskedWireGatedMultiplyQ12(), MaskedWireGatedMultiplyQ12(layout="fused"), MaskedWireGatedMultiplyQ12(material_encoding="seeded"), SharedRescale(), CurlWaveletGatedMultiplyQ9(), LogRowGatedMultiplyQ9()])
 def test_components_round_trip_through_discovery_and_experiment(component):
     assert isinstance(component, NonlinearProtocol)

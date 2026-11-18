@@ -76,6 +76,8 @@ def _builtin_classes() -> tuple[type[ComponentRef], ...]:
         PackedEncryptedSoftmax,
     )
     from pllm.operators import (
+        PolynomialSoftmaxReference,
+        FieldFloatLinear,
         F32RmsNorm,
         F32Rotary,
         F32CausalAttention,
@@ -97,6 +99,7 @@ def _builtin_classes() -> tuple[type[ComponentRef], ...]:
     )
     from pllm.quantization import PublicPerChannelEqualized, SymmetricPerRow
     from pllm.protocols import (
+        TorusLweIdentityKeySwitch,
         PrivateTokenShare, CoefficientPrivateLookup, CoefficientObliviousLinearTransform,
         SimdBilinearOle, ArithmeticToHomomorphic, TraceInterleaveRepacking,
         CoefficientHomomorphicToArithmetic, FloodedSimdHomomorphicToArithmetic,
@@ -180,6 +183,9 @@ def _builtin_classes() -> tuple[type[ComponentRef], ...]:
     from pllm.verification import TwoLevelCodedBatchVerification, ValidatedMatrixCodePublication, OriginalDotWindow
 
     classes = (
+        TorusLweIdentityKeySwitch,
+        PolynomialSoftmaxReference,
+        FieldFloatLinear,
         TwoShareInput,
         VerifiedPublicF32Lookup,
         ClientF32DecoderRegions,

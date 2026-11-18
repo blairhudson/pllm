@@ -99,6 +99,13 @@ from typing import Literal
 from collections.abc import Sequence
 from pllm.configuration import ComponentDescriptor, ComponentRef
 
+class TorusLweIdentityKeySwitch(ComponentRef):
+    descriptor: ComponentDescriptor
+    def __init__(self) -> None: ...
+    def get_params(self, deep: bool = True) -> dict[str, object]: ...
+    @classmethod
+    def describe(cls) -> ComponentDescriptor: ...
+
 class TwoShareInput(ComponentRef):
     descriptor: ComponentDescriptor
     def __init__(self) -> None: ...

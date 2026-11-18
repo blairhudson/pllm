@@ -101,6 +101,7 @@ __all__ = [
     "PublicFieldMatvec",
     "AuthenticatedConfidentialRoleTransport",
     "TwoShareInput",
+    "TorusLweIdentityKeySwitch",
     "VerifiedPublicF32Lookup",
     "ClientF32DecoderRegions",
     "BlindedLinear",
@@ -118,6 +119,30 @@ __all__ = [
     "prepare_logrow_q7_session_reference",
     "prepare_logrow_q7_tensor_reference",
 ]
+
+
+class TorusLweIdentityKeySwitch(ComponentRef):
+    """NONSECURE fixed public toy; benchmark only, never production execution."""
+
+    __slots__ = ()
+    descriptor = ComponentDescriptor(
+        component="pllm/torus-lwe-identity-key-switch/v1",
+        provider="pllm", distribution="pllm.run", version="1",
+        category="pllm/protocol", category_version="1", lifecycle_phase="benchmark",
+        parameter_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        capabilities=("bounded-public-toy-key-switch-benchmark",),
+        required_host_features=("native-core",), role_eligibility=(),
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.descriptor.component, {})
+
+    def get_params(self, deep: bool = True) -> dict[str, object]:
+        return {}
+
+    @classmethod
+    def describe(cls) -> ComponentDescriptor:
+        return cls.descriptor
 
 
 class TwoShareInput(ComponentRef):

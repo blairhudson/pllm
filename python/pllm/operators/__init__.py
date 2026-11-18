@@ -1,4 +1,4 @@
-"""Typed operator declarations requiring compiler/runtime binding, not executors."""
+"""Typed operator declarations; bounded benchmarks do not grant runtime binding."""
 
 from __future__ import annotations
 
@@ -27,6 +27,72 @@ def _owner(params: dict[str, object], execution_owner: object) -> dict[str, obje
         _literal("execution_owner", execution_owner, "client")
         params["execution_owner"] = execution_owner
     return params
+
+
+class FieldFloatLinear(ComponentRef):
+    """Bounded public FP8/BF16 numeric benchmark, not production execution.
+
+    No cryptographic, scheduler, profile or source-authority claim is implied.
+    """
+
+    __slots__ = ()
+    descriptor = ComponentDescriptor(
+        component="pllm/field-float-linear/v1", provider="pllm", distribution="pllm.run",
+        version="1", category="pllm/operators", category_version="1", lifecycle_phase="benchmark",
+        parameter_schema={
+            "type": "object", "properties": {
+                "mode": {"type": "string", "enum": ["fp8", "bf16"]},
+            }, "required": ["mode"], "additionalProperties": False,
+        },
+        capabilities=("bounded-public-numeric-benchmark",),
+    )
+
+    def __init__(self, *, mode: Literal["fp8", "bf16"]) -> None:
+        if type(mode) is not str or mode not in ("fp8", "bf16"):
+            raise ConfigurationError("mode must be exact literal fp8 or bf16")
+        super().__init__(self.descriptor.component, {"mode": mode})
+
+    @classmethod
+    def from_params(cls, params: Mapping[str, object]) -> Self:
+        return cast(Self, super().from_params(params))
+
+    def get_params(self, deep: bool = True) -> dict[str, object]:
+        return dict(self.params)
+
+    @classmethod
+    def describe(cls) -> ComponentDescriptor:
+        return cls.descriptor
+
+
+class PolynomialSoftmaxReference(ComponentRef):
+    """Bounded CLEAR numeric reference; no production or source-fidelity binding."""
+
+    __slots__ = ()
+    descriptor = ComponentDescriptor(
+        component="pllm/polynomial-softmax-reference/v1", provider="pllm", distribution="pllm.run",
+        version="1", category="pllm/operators", category_version="1", lifecycle_phase="benchmark",
+        parameter_schema={
+            "type": "object", "properties": {
+                "mode": {"type": "string", "enum": ["normalized_squaring"]},
+            }, "required": ["mode"], "additionalProperties": False,
+        },
+        capabilities=("bounded-public-numeric-benchmark",),
+    )
+
+    def __init__(self, *, mode: Literal["normalized_squaring"] = "normalized_squaring") -> None:
+        _literal("mode", mode, "normalized_squaring")
+        super().__init__(self.descriptor.component, {"mode": mode})
+
+    @classmethod
+    def from_params(cls, params: Mapping[str, object]) -> Self:
+        return cast(Self, super().from_params(params))
+
+    def get_params(self, deep: bool = True) -> dict[str, object]:
+        return dict(self.params)
+
+    @classmethod
+    def describe(cls) -> ComponentDescriptor:
+        return cls.descriptor
 
 
 class F32RmsNorm(ComponentRef):
@@ -336,6 +402,8 @@ class PublicF32Lookup(ComponentRef):
 
 
 __all__ = [
+    "PolynomialSoftmaxReference",
+    "FieldFloatLinear",
     "F32RmsNorm", "F32Rotary", "F32CausalAttention", "F32Multiply", "F32Add",
     "F32AddBias", "FullVocabularyHead", "GreedySelection",
     "PublicF32Lookup",
