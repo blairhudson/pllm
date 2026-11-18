@@ -318,6 +318,9 @@ mod tests {
             .all(|op| op.output.shape[2..] == [ForwardDimension::Sequence, ForwardDimension::Sequence]));
         schedule.validate(&plan, &composition()).unwrap();
         let mut tampered = schedule.clone();
+        tampered.protected_execution = true;
+        assert!(tampered.validate(&plan, &composition()).is_err());
+        let mut tampered = schedule.clone();
         tampered.steps[0].executor = "remote_stage".into();
         assert!(tampered.validate(&plan, &composition()).is_err());
         let mut tampered = schedule.clone();
