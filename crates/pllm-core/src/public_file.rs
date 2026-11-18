@@ -76,29 +76,60 @@ impl std::ops::Deref for PublicFileBacking<File> {
         &self.file
     }
 }
+/// Pure logical shared-backing byte quote, including the optional location handle.
+/// Uses actual target layouts; grants no authority, allocator or resource guarantee.
+pub const BACKING_BYTES: Result<usize, std::alloc::LayoutError> =
+    match std::alloc::Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
+        .extend(std::alloc::Layout::new::<PublicFileBacking<File>>())
+    {
+        Ok((layout, _)) => Ok(layout.pad_to_align().size()),
+        Err(error) => Err(error),
+    };
+
 /// Actual shared backing layout, including the retained optional location handle.
 pub fn backing_bytes() -> Result<usize, String> {
-    let (layout, _) = std::alloc::Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
-        .extend(std::alloc::Layout::new::<PublicFileBacking<File>>())
-        .map_err(|e| e.to_string())?;
-    Ok(layout.pad_to_align().size())
+    BACKING_BYTES.map_err(|e| e.to_string())
 }
 
-/// Explicit-directory setup/return/path-copy overlap, not coefficient backing.
-pub fn writer_creation_bytes() -> Result<usize, String> {
-    let mut bytes = 8usize
-        .checked_mul(MAX_DIRECTORY_PATH_BYTES)
-        .ok_or("file setup quote overflow")?;
-    for n in [
+/// Arithmetic overflow in the logical writer-creation byte quote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriterQuoteOverflow;
+
+/// Pure logical explicit-directory setup/return/path-copy byte quote.
+/// Includes the live legacy `Result<PublicFileWriter, String>` layout, not
+/// coefficient backing. Grants no authority, allocator or resource guarantee.
+pub const WRITER_CREATION_BYTES: Result<usize, WriterQuoteOverflow> = {
+    let parts = [
         std::mem::size_of::<Pending<File>>(),
         std::mem::size_of::<PublicFileWriter>(),
         std::mem::size_of::<Result<PublicFileWriter, String>>(),
         std::mem::size_of::<Result<File, std::io::Error>>(),
         2 * std::mem::size_of::<std::path::PathBuf>(),
-    ] {
-        bytes = bytes.checked_add(n).ok_or("file setup quote overflow")?;
+    ];
+    match 8usize.checked_mul(MAX_DIRECTORY_PATH_BYTES) {
+        Some(mut bytes) => {
+            let mut i = 0;
+            let mut result = Ok(bytes);
+            while i < parts.len() {
+                match bytes.checked_add(parts[i]) {
+                    Some(sum) => bytes = sum,
+                    None => {
+                        result = Err(WriterQuoteOverflow);
+                        break;
+                    }
+                }
+                i += 1;
+                result = Ok(bytes);
+            }
+            result
+        }
+        None => Err(WriterQuoteOverflow),
     }
-    Ok(bytes)
+};
+
+/// Explicit-directory setup/return/path-copy overlap, not coefficient backing.
+pub fn writer_creation_bytes() -> Result<usize, String> {
+    WRITER_CREATION_BYTES.map_err(|_| "file setup quote overflow".into())
 }
 pub const MAX_DIRECTORY_PATH_BYTES: usize = 256;
 pub const MAX_BYTES: u64 = 4 << 30;

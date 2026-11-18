@@ -440,9 +440,13 @@ fn legacy_typed_layout_inventory_stays_file_specialized() {
     assert_eq!(offset_of!(PublicFile, max_i8), offset_of!(LegacySnapshot, max_i8));
     let (layout, _) = std::alloc::Layout::new::<[std::sync::atomic::AtomicUsize; 2]>()
         .extend(std::alloc::Layout::new::<LegacyBacking>()).unwrap();
+    const BACKING_QUOTE: Result<usize, std::alloc::LayoutError> = BACKING_BYTES;
+    const WRITER_QUOTE: Result<usize, WriterQuoteOverflow> = WRITER_CREATION_BYTES;
+    assert_eq!(BACKING_QUOTE.unwrap(), layout.pad_to_align().size());
     assert_eq!(backing_bytes().unwrap(), layout.pad_to_align().size());
     let expected = 8 * MAX_DIRECTORY_PATH_BYTES + size_of::<LegacyPending>()
         + size_of::<LegacyWriter>() + size_of::<Result<LegacyWriter, String>>()
         + size_of::<Result<File, io::Error>>() + 2 * size_of::<std::path::PathBuf>();
+    assert_eq!(WRITER_QUOTE, Ok(expected));
     assert_eq!(writer_creation_bytes().unwrap(), expected);
 }
