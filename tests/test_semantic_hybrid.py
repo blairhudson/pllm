@@ -164,3 +164,90 @@ def test_missing_source_bos_requires_explicit_non_adding_tokenizer() -> None:
             _runtime_config(transport, nested_source=True, tokenizer_descriptor=forged)
     with pytest.raises(RuntimeBindingError, match="BOS"):
         _runtime_config({**transport, "bos_token_policy": "ignored"}, nested_source=True, tokenizer_descriptor=descriptor)
+
+
+def _sol15_inputs(tokens=1):
+    # Same seed, layout, and finite float32 domain as test_owned_recurrence.inputs.
+    rng = np.random.default_rng(617)
+    q = rng.normal(size=(1, tokens, 1, 2)).astype(np.float32)
+    k = rng.normal(size=q.shape).astype(np.float32)
+    v = rng.normal(size=(1, tokens, 1, 2)).astype(np.float32)
+    decay = -rng.random((1, tokens, 1), dtype=np.float32)
+    beta = rng.random(decay.shape, dtype=np.float32)
+    return q, k, v, decay, beta
+
+
+@pytest.mark.parametrize("case", ["invalid_beta", "exhausted_limit", "valid_control"])
+def test_sol15_rejection_preserves_numeric_owner(case):
+    from pllm.state import BoundedGatedDeltaRecurrence, OwnedGatedDeltaRecurrence
+
+    ordered = _sol15_inputs(tokens=3)
+    data = tuple(array[:, :1] for array in ordered)
+    reference = BoundedGatedDeltaRecurrence(1, 1, 2, 2)
+    state = reference.initial_state()
+    owner = OwnedGatedDeltaRecurrence(1, 1, 2, 2, maximum_tokens=3)
+    workspace = owner._workspace
+    roots = (owner._state, workspace.q, workspace.k, workspace.delta, workspace.outer)
+    byte_counts = owner.state_bytes, owner.workspace_bytes
+    outputs = []
+
+    def valid_step():
+        nonlocal state
+        rows = tuple(array[:, owner.position:owner.position + 1] for array in ordered)
+        expected, state = reference.evaluate(*rows, state, mode="decode")
+        actual = owner.evaluate(*rows, mode="decode")
+        np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+        np.testing.assert_array_equal(owner.snapshot().view(np.uint32), state.view(np.uint32))
+        outputs.append((actual, actual.copy()))
+
+    def unchanged(saved, position):
+        assert owner.position == position
+        assert owner._workspace is workspace and owner._state is roots[0]
+        assert all(getattr(workspace, name) is root
+                   for name, root in zip(("q", "k", "delta", "outer"), roots[1:]))
+        assert (owner.state_bytes, owner.workspace_bytes) == byte_counts
+        np.testing.assert_array_equal(owner.snapshot().view(np.uint32), saved.view(np.uint32))
+
+    valid_step()
+    if case == "invalid_beta":
+        saved = owner.snapshot()
+        with pytest.raises(HybridStateError):
+            owner.evaluate(*data[:-1], data[-1] + np.float32(2))
+        unchanged(saved, 1)
+        valid_step()  # Invalid beta consumed no token; budget still remains.
+        assert owner.position == 2
+    elif case == "exhausted_limit":
+        valid_step()
+        valid_step()
+        saved = owner.snapshot()
+        for _ in range(2):
+            with pytest.raises(HybridStateError, match="token bound"):
+                owner.evaluate(*data)
+            unchanged(saved, 3)
+        with owner as entered:
+            assert entered is owner
+            unchanged(saved, 3)
+            with pytest.raises(HybridStateError, match="token bound"):
+                owner.evaluate(*data)
+    else:
+        snapshot = owner.snapshot()
+        snapshot[...] = np.float32(123)
+        np.testing.assert_array_equal(owner.snapshot().view(np.uint32), state.view(np.uint32))
+        second = OwnedGatedDeltaRecurrence(1, 1, 2, 2, maximum_tokens=3)
+        second_workspace = second._workspace
+        other_roots = (second._state, second_workspace.q, second_workspace.k,
+                       second_workspace.delta, second_workspace.outer)
+        for root in roots:
+            for other in other_roots:
+                assert root is not other and not np.shares_memory(root, other)
+        second.evaluate(*data)
+        second.close()
+        valid_step()
+        valid_step()
+        unchanged(state, 3)
+    owner.close()
+    assert owner.state_bytes == owner.workspace_bytes == 0
+    for root in roots:
+        assert not np.any(root)
+    for output, saved in outputs:
+        np.testing.assert_array_equal(output.view(np.uint32), saved.view(np.uint32))
