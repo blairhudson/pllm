@@ -153,12 +153,20 @@ pub(super) fn binding_workspace_bytes() -> Result<usize, Error> {
     )
 }
 
+fn add_shape_entry_bytes(
+    total: usize,
+    key_bytes: usize,
+    dimension_slots: usize,
+) -> Result<usize, Error> {
+    let total = add_bytes(total, tree_entry_bytes::<(String, Vec<usize>)>()?)?;
+    let total = add_bytes(total, key_bytes)?;
+    add_bytes(total, array_bytes::<usize>(dimension_slots)?)
+}
+
 fn shape_metadata_bytes(shapes: &BTreeMap<String, Vec<usize>>) -> Result<usize, Error> {
     let mut bytes = size_of::<BTreeMap<String, Vec<usize>>>();
     for (key, shape) in shapes {
-        bytes = add_bytes(bytes, tree_entry_bytes::<(String, Vec<usize>)>()?)?;
-        bytes = add_bytes(bytes, key.capacity())?;
-        bytes = add_bytes(bytes, array_bytes::<usize>(shape.capacity())?)?;
+        bytes = add_shape_entry_bytes(bytes, key.capacity(), shape.capacity())?;
     }
     Ok(bytes)
 }
@@ -416,10 +424,7 @@ impl<'a> SourceRegistry<'a> {
             shape_bytes = add_bytes(shape_bytes, op.id.capacity())?;
             for field in ["weight", "bias"] {
                 if let Some(key) = op.attributes.get(field).and_then(|v| v.as_str()) {
-                    shape_bytes =
-                        add_bytes(shape_bytes, tree_entry_bytes::<(String, Vec<usize>)>()?)?;
-                    shape_bytes = add_bytes(shape_bytes, key.len())?;
-                    shape_bytes = add_bytes(shape_bytes, array_bytes::<usize>(2)?)?;
+                    shape_bytes = add_shape_entry_bytes(shape_bytes, key.len(), 2)?;
                 }
             }
         }
