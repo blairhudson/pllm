@@ -351,3 +351,86 @@ def test_token_context_identity_cannot_collide_with_literal_legacy_json_text():
         context_bytes(admitted).decode("utf-8")
     with pytest.raises(ValueError, match="owned"):
         context_bytes({"kind": "token_ids", "ids": [1]})
+
+
+def test_absolute_hf_valid_config_only_path_preserves_original_model_lock_inputs(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pllm import model_loader
+    root = tmp_path / "local"
+    root.mkdir()
+    (root / "config.json").write_text('{"vocab_size":8}')
+    model = pllm.Model.hf(str(root), model_id="m", revision="pinned", local_files_only=True)
+    seen = []
+    manifest = SimpleNamespace(metadata={})
+    def load(path, **kwargs):
+        seen.append(("manifest", path, kwargs))
+        return manifest
+    def lock(path, original):
+        assert original is model
+        seen.append(("lock", path, original))
+        return "a" * 64, "b" * 64, {"files": [{"path": "config.json", "size": 16}]}
+    monkeypatch.setattr(model_loader, "load_hf_directory", load)
+    monkeypatch.setattr(model_loader, "_source_lock", lock)
+    monkeypatch.setattr(model_loader, "resolve_huggingface_source", lambda *a, **k: pytest.fail("Hub on absolute locator"))
+    resolved = model_loader.resolve_model(model, allow_config_only=True)
+    assert resolved.model is model and resolved.path == root.resolve()
+    assert seen[0][2] == {"model_id": "m", "source_format": "huggingface"}
+    assert manifest.metadata["model_spec"] == model.to_spec() and manifest.metadata["config_only"] is True
+
+
+def test_relative_hf_ordinary_loader_keeps_legacy_hub_dispatch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from pllm import model_loader
+    model = pllm.Model.hf("org/model", model_id="m", revision="pinned", local_files_only=True)
+    seen = []
+    def hub(locator, **kwargs):
+        seen.append((locator, kwargs))
+        return SimpleNamespace(path=tmp_path, model_id="m")
+    monkeypatch.setattr(model_loader, "resolve_huggingface_source", hub)
+    monkeypatch.setattr(model_loader, "load_hf_directory", lambda *a, **k: SimpleNamespace(metadata={}))
+    monkeypatch.setattr(model_loader, "_source_lock", lambda *a: ("a" * 64, "b" * 64, {"files": []}))
+    model_loader.resolve_model(model, token="credential", allow_config_only=False)
+    assert seen == [("org/model", {"model_id": "m", "revision": "pinned", "token": "credential",
+                                 "cache_dir": None, "local_files_only": True})]
+
+
+@pytest.mark.parametrize("indexed,complete", [(False, False), (True, False), (False, True), (True, True)])
+def test_absolute_hf_full_load_reuses_existing_completeness_gate_before_manifest_or_lock(
+        tmp_path, monkeypatch, indexed, complete):
+    from types import SimpleNamespace
+    from pllm import model_loader
+    from pllm.runtime import hf_hub
+    root = tmp_path / "local"
+    root.mkdir()
+    (root / "config.json").write_text('{"vocab_size":8}')
+    if indexed:
+        (root / "model.safetensors.index.json").write_text('{"weight_map":{"w":"missing.safetensors"}}')
+    if complete:
+        (root / ("missing.safetensors" if indexed else "model.safetensors")).write_bytes(b"")
+    model = pllm.Model.hf(str(root), model_id="m", revision="pinned", local_files_only=False)
+    calls = []
+    completeness = hf_hub._is_complete_snapshot
+    def gate(path, **kwargs):
+        calls.append("completeness")
+        return completeness(path, **kwargs)
+    monkeypatch.setattr(hf_hub, "_is_complete_snapshot", gate)
+    monkeypatch.setattr(model_loader, "resolve_huggingface_source", lambda *a, **k: pytest.fail("absolute HF Hub fallback"))
+    manifest = SimpleNamespace(metadata={})
+    def load(path, **kwargs):
+        assert complete
+        calls.append("manifest")
+        return manifest
+    def lock(path, original):
+        assert complete and original is model and path == root.resolve()
+        calls.append("lock")
+        return "a" * 64, "b" * 64, {"files": [{"path": "model.safetensors", "size": 0}]}
+    monkeypatch.setattr(model_loader, "load_hf_directory", load)
+    monkeypatch.setattr(model_loader, "_source_lock", lock)
+    if complete:
+        resolved = model_loader.resolve_model(model, allow_config_only=False)
+        assert resolved.model is model and manifest.metadata["model_spec"] == model.to_spec()
+        assert calls == ["completeness", "manifest", "lock"]
+    else:
+        with pytest.raises(model_loader.ModelLoadError, match="incomplete"):
+            model_loader.resolve_model(model, allow_config_only=False)
+        assert calls == ["completeness"]

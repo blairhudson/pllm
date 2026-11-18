@@ -419,8 +419,17 @@ def _resolve_model(
     path: Path | None
     if model.kind in {"huggingface", "safetensors", "vllm"}:
         local = Path(model.source).expanduser()
-        if allow_config_only and local.is_dir() and (local / "config.json").is_file():
+        absolute_hf = model.kind == "huggingface" and Path(model.source).is_absolute()
+        if absolute_hf or allow_config_only and local.is_dir() and (local / "config.json").is_file():
+            # An absolute HF locator is local even if it vanishes between callers.
+            # Keep the original Model for manifest/lock association; never retry Hub.
+            if not local.is_dir() or not (local / "config.json").is_file():
+                raise ModelLoadError("absolute local Hugging Face source requires a directory and config.json")
             path = local.resolve()
+            if absolute_hf and not allow_config_only:
+                from .runtime.hf_hub import _is_complete_snapshot
+                if not _is_complete_snapshot(path):
+                    raise ModelLoadError("absolute local Hugging Face source is incomplete or has no Safetensors weights")
             model_id = expected_model_id(model)
             manifest = load_hf_directory(
                 path,
