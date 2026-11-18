@@ -885,8 +885,13 @@ def _validate_contract(contract):
 def _experiment_bytes(experiment: Experiment) -> bytes:
     if not isinstance(experiment, Experiment):
         raise TypeError("GKM runtime requires an Experiment")
+    from pllm.configuration import ConfigurationError, _bounded_canonical_preflight
+    try:
+        census = _bounded_canonical_preflight(experiment, max_bytes=_MAX_EXPERIMENT_BYTES)
+    except ConfigurationError as error:
+        raise DelegatedSourceError("GKM Experiment exceeds its 32 KiB limit") from error
     encoded = experiment.canonical_bytes()
-    if not 0 < len(encoded) <= _MAX_EXPERIMENT_BYTES:
+    if not 0 < len(encoded) <= _MAX_EXPERIMENT_BYTES or len(encoded) != census.encoded_bytes:
         raise DelegatedSourceError("GKM Experiment exceeds its 32 KiB limit")
     # Native canonical/composition/deployment/budget validation is mandatory,
     # including when Python's broader runtime resolver would accept a profile.
