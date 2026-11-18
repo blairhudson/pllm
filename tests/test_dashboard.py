@@ -172,21 +172,33 @@ def test_dashboard_defaults_to_real_qwen_and_keeps_tiny_explicit() -> None:
 
 
 @pytest.mark.parametrize("request_timeout", [300, 1200])
-def test_dashboard_launches_internal_runtime_services(monkeypatch, request_timeout) -> None:
-    from pllm import Model
+@pytest.mark.parametrize("composition", ["ordinary", "selected-fss"])
+def test_dashboard_launches_internal_runtime_services(monkeypatch, request_timeout, composition, tmp_path) -> None:
+    from pllm import Model, Experiment
     from pllm.runtime import benchmark_memory as memory
     monkeypatch.setattr(memory, "host_memory", lambda: memory.HostMemory(
         32 * memory.GiB, 24 * memory.GiB, 0, 100 * memory.GiB))
     admission = memory.benchmark_memory(Model.tiny())
     monkeypatch.setattr(memory, "benchmark_memory", lambda *_args, **_kwargs: admission)
+    experiment = None
+    if composition == "selected-fss":
+        from pllm.profiles import resolve_runtime_composition
+        from pllm.runtime import benchmark_delegated
+        from test_fss_source import selected_experiment
+        experiment = selected_experiment(tmp_path, rows=2, outputs=3)
+        monkeypatch.setattr(Experiment, "resolve", lambda self: resolve_runtime_composition(self.pipeline))
+        # Classification only: no source, qualification, live roles or benchmark.
+        monkeypatch.setattr(memory, "execution_memory_admission", lambda *a, **k: admission)
+        monkeypatch.setattr(benchmark_delegated, "inspect_runtime", lambda exp: ({}, {}))
     runtime = DashboardRuntime(
         DashboardConfig(
             host="127.0.0.1",
             port=7777,
             model_path="/tmp/model",
             model_id="model",
-            default_max_output_tokens=8,
+            default_max_output_tokens=3 if experiment is not None else 8,
             request_timeout_seconds=request_timeout,
+            experiment=experiment,
         ),
         OTelStore(),
     )
@@ -227,13 +239,20 @@ def test_dashboard_launches_internal_runtime_services(monkeypatch, request_timeo
     asyncio.run(runtime.start())
 
     assert captured["started"] is True
-    assert captured["model"].source == "/tmp/model"
-    assert captured["model"].kind == "huggingface"
+    if experiment is None:
+        assert captured["model"].source == "/tmp/model"
+        assert captured["model"].kind == "huggingface"
+    else:
+        assert captured["model"] is experiment
     assert captured["roles"]["model_id"] == "model"
     assert captured["roles"]["credential_prefix"] == "dash"
     assert captured["roles"]["startup_timeout"] == request_timeout
-    assert captured["client"]["prepared_inventory_rows"] == 64
-    assert captured["client"]["timeout"] == request_timeout
+    if experiment is None:
+        assert captured["client"]["prepared_inventory_rows"] == 64
+        assert captured["client"]["timeout"] == request_timeout
+    else:
+        from pllm.runtime.fss_transport import timeout_limit
+        assert captured["client"] == {"timeout": min(request_timeout, timeout_limit("decoder"))}
     runtime._memory_guard.close()
     runtime._temporary.cleanup()
 

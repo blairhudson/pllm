@@ -219,10 +219,12 @@ def _inspect_fss(experiment):
     from pllm._benchmark_contract import digest
     from .fss_source import resolve_client_source, _material_delivery
     from .fss_protocol import ROLES
+    from pllm.profiles import _fss_policy
     source = resolve_client_source(experiment)
     contract = source.contract
     delivery = _material_delivery(contract)
-    if delivery != _material_delivery(experiment.pipeline.components["linear"].params):
+    policy = _fss_policy(experiment.pipeline)
+    if policy is None or delivery != policy.material_delivery:
         raise ValueError("FuseFSS source material delivery differs from benchmark Experiment")
     numeric = {"numeric_profile": contract["numeric_profile"], "ring_bits": 50,
                "fractional_bits": 12, "external_encoding": "exact_ieee_nearest_even_q12",

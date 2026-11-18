@@ -49,7 +49,7 @@ class TargetUnavailable(Exception):
         self.code, self.status, self.details = code, status, details or {}
 
 
-def _model(experiment, config):
+def _model(experiment, config, *, local_input=False):
     from pllm.configuration import Experiment
 
     if not isinstance(experiment, Experiment):
@@ -60,9 +60,49 @@ def _model(experiment, config):
         raise TypeError("config must be a public model configuration mapping")
     value = {"experiment": experiment.to_spec(), "profile": experiment.pipeline.profile,
              "config": None if config is None else json.loads(canonical(dict(config)))}
+    if local_input:
+        value["_input_identity"] = {"canonical": experiment.canonical_bytes().decode("utf-8"),
+                                     "profile": experiment.pipeline.profile}
     if len(canonical(value)) > 2 << 20:
         raise ValueError("model target metadata exceeds 2 MiB")
     return value
+
+
+RESOURCE_AVAILABILITY = "pllm.darwin.HOST_VM_INFO64.rev1.free_count+inactive_count.v1"
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkResourcePolicy:
+    """Explicit host/process observation limits, not an allocator reservation.
+
+    No named qualification is inferred from these generic limits. In particular,
+    ``Sampling.memory_bytes`` remains the independent topology admission budget.
+    """
+
+    launch_available_bytes: int
+    ongoing_available_bytes: int
+    aggregate_rss_bytes: int
+    allowed_swap_growth_bytes: int
+    interval_seconds: float
+    availability_identity: str
+
+    def __post_init__(self):
+        for name in ("launch_available_bytes", "ongoing_available_bytes",
+                     "aggregate_rss_bytes", "allowed_swap_growth_bytes"):
+            bounded_int(getattr(self, name), 0, (1 << 63) - 1, name)
+        if not self.aggregate_rss_bytes:
+            raise ValueError("aggregate_rss_bytes must be positive")
+        if self.launch_available_bytes < self.ongoing_available_bytes:
+            raise ValueError("launch floor must cover ongoing floor")
+        if (type(self.interval_seconds) not in {int, float}
+                or not 0.01 <= self.interval_seconds <= 1
+                or not math.isfinite(self.interval_seconds)):
+            raise ValueError("interval_seconds must be finite and in [0.01, 1]")
+        object.__setattr__(self, "interval_seconds", float(self.interval_seconds))
+        choice(self.availability_identity, {RESOURCE_AVAILABILITY}, "availability identity")
+
+    def to_spec(self):
+        return asdict(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +116,7 @@ class Sampling:
     order: str = "balanced"
     threads: int = 1
     memory_bytes: int = 512 << 20
+    resource_policy: BenchmarkResourcePolicy | None = None
 
     def __post_init__(self):
         for name, low, high in (("processes", 1, 32), ("repetitions", 1, 64),
@@ -87,9 +128,21 @@ class Sampling:
                 or not 0 < self.timeout_seconds <= 86400):
             raise ValueError("timeout_seconds must be finite and in (0, 86400]")
         choice(self.order, {"balanced", "ordered"}, "sample order")
+        policy = self.resource_policy
+        if isinstance(policy, Mapping):
+            try:
+                policy = BenchmarkResourcePolicy(**dict(policy))
+            except TypeError as exc:
+                raise ValueError("invalid resource policy fields") from exc
+            object.__setattr__(self, "resource_policy", policy)
+        if policy is not None and type(policy) is not BenchmarkResourcePolicy:
+            raise ValueError("resource_policy must be a BenchmarkResourcePolicy or mapping")
 
     def to_spec(self):
-        return asdict(self)
+        spec = asdict(self)
+        if self.resource_policy is None:
+            del spec["resource_policy"]
+        return spec
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,8 +277,11 @@ class BenchmarkTarget:
                 raise ValueError("this target has no Experiment")
             from pllm.configuration import Experiment
             model = params["model"]
+            local_input = document["kind"] == "response" and params.get("local_dispatch") is True
+            label = (model["_input_identity"]["profile"] if local_input and "_input_identity" in model
+                     else model["profile"])
             experiment = Experiment.from_spec(model["experiment"]).with_params(
-                pipeline__profile=model["profile"])
+                pipeline__profile=label)
             # Serialized pipelines retain their component contract, not the
             # original Python subclass. Preserve public slot aliases on replay.
             normalized = {}
@@ -254,7 +310,7 @@ class BenchmarkTarget:
             if removed:
                 experiment = experiment.with_params(pipeline__components={
                     key: value for key, value in experiment.pipeline.components.items() if key not in removed})
-            params["model"] = _model(experiment, model["config"])
+            params["model"] = _model(experiment, model["config"], local_input=local_input)
         for key, value in changes.items():
             if key in model_changes:
                 continue
@@ -354,7 +410,8 @@ class BenchmarkTarget:
     @classmethod
     def response(cls, experiment, *, scenario=None, backend="native", wan=None, client_stage=None,
                  client_mlp=None, client_metadata=False, concurrent_requests=1, client_attention=None,
-                 state_audit=False, expected_input_tokens=None, expected_output_tokens=None):
+                  state_audit=False, expected_input_tokens=None, expected_output_tokens=None,
+                  local_dispatch=False):
         """Ordinary responses with optional exact authoritative usage checks.
 
         Expectations describe public per-request counts, not forced generation
@@ -365,9 +422,13 @@ class BenchmarkTarget:
             scenario = Scenario.cold()
         if not isinstance(scenario, Scenario):
             raise TypeError("scenario must be a Scenario")
-        parameters = {"model": _model(experiment, None),
+        parameters = {"model": _model(experiment, None, local_input=local_dispatch is True),
             "scenario": scenario.to_spec(), "backend": backend,
             "wan": None if wan is None else wan.to_spec()}
+        if type(local_dispatch) is not bool:
+            raise ValueError("local dispatch must be a boolean")
+        if local_dispatch:
+            parameters["local_dispatch"] = True
         bounded_int(concurrent_requests, 1, 8, "concurrent requests")
         # Omit the serial default to preserve existing target identities.
         if concurrent_requests != 1:
@@ -434,6 +495,8 @@ def _validate_target(document):
         fields[kind] = fields[kind] | {"state_audit"}
     if kind == "response":
         fields[kind] |= {key for key in ("expected_input_tokens", "expected_output_tokens") if key in p}
+        if "local_dispatch" in p:
+            fields[kind].add("local_dispatch")
     if kind == "preparation" and "output_columns" in p:
         fields[kind] = fields[kind] | {"output_columns"}
         if "credit_window" in p:
@@ -444,8 +507,18 @@ def _validate_target(document):
         raise ValueError("benchmark target fields differ from its contract")
     if "model" in p:
         m = p["model"]
-        if not isinstance(m, dict) or set(m) != {"experiment", "profile", "config"}:
+        model_fields = {"experiment", "profile", "config"}
+        if (kind == "response" and p.get("local_dispatch") is True
+                and isinstance(m, dict) and "_input_identity" in m):
+            model_fields.add("_input_identity")
+        if not isinstance(m, dict) or set(m) != model_fields:
             raise ValueError("invalid target model declaration")
+        if "_input_identity" in m:
+            original = m["_input_identity"]
+            if (type(original) is not dict or set(original) != {"canonical", "profile"}
+                    or type(original["canonical"]) is not str
+                    or original["profile"] is not None and type(original["profile"]) is not str):
+                raise ValueError("invalid local input construction identity")
         from pllm.configuration import Experiment
         _model(Experiment.from_spec(m["experiment"]).with_params(pipeline__profile=m["profile"]), m["config"])
         forward = m["experiment"].get("schema") == "pllm.experiment.forward.v1"
@@ -516,6 +589,8 @@ def _validate_target(document):
                 raise ValueError("recurrence requires local memory storage")
     elif kind == "response":
         Scenario(**p["scenario"])
+        if "local_dispatch" in p and p["local_dispatch"] is not True:
+            raise ValueError("local dispatch requires explicit opt-in")
         # ExecutionBudget/Scenario are ceilings; these optional fields instead
         # require observed authoritative equality for every completed request.
         expected = {key for key in ("expected_input_tokens", "expected_output_tokens") if key in p}

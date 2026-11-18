@@ -40,7 +40,6 @@ from pllm.runtime.benchmark_history import (
     MAX_LIMIT,
     SCHEMA_VERSION,
     BenchmarkHistory,
-    BenchmarkRun,
 )
 
 
@@ -460,10 +459,535 @@ class _RunCapture:
     first_token_monotonic_ns: int | None = None
     last_token_monotonic_ns: int | None = None
     finished_monotonic_ns: int | None = None
+    private_input: bool = False
+    report_attempted: bool = False
+    window_attempted: bool = False
+    window_retired: bool = False
 
 
 class _IncompleteResponseError(RuntimeError):
     pass
+
+
+class _AsyncLaunchControl:
+    """Neutral launch state. No private owner or payload exists before publish."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.scheduling = False
+        self.creation_finished = False
+        self.creation = None
+        self.returned_task = None
+        self.coroutine = None
+        self.task = None
+        self.entry_claimed = False
+        self.entered = False
+        self.published = False
+        self.aborted = False
+        self.payload = None
+        self.driver_exited = False
+        self.result = None
+        self.body_transport_cache = _DashboardTransportCache()
+        self.transport_cache = _DashboardTransportCache()
+
+
+def _neutral_schedule_entry(control):
+    """Queue target has only neutral control, never a parent-bound callback."""
+    from contextvars import Context
+    from .planned_client import (_NeutralBoundaryResult, _neutral_boundary_call,
+                                 _neutral_empty_context_method_call, _neutral_identity)
+    try:
+        with control.lock:
+            if control.scheduling:
+                return
+            control.scheduling = True
+            control.coroutine = _neutral_task_entry(control)
+            coroutine = control.coroutine
+        created = _neutral_boundary_call(_neutral_empty_context_method_call,
+            (asyncio, "create_task", (coroutine,), {"context": Context()}), {})
+    except BaseException as error:
+        created = _neutral_boundary_call(_neutral_identity, (error,), {})
+    with control.lock:
+        control.creation = created
+        if created.role == "value":
+            control.returned_task = created.value
+        control.creation_finished = True
+
+
+async def _neutral_task_entry(control):
+    """Outermost neutral supervisor: no naked BaseException reaches Task machinery."""
+    from .planned_client import (_NeutralBoundaryResult, _neutral_boundary_call, _neutral_identity)
+    try:
+        await _neutral_task_driver(control)
+    except BaseException as error:
+        exported = _neutral_boundary_call(_neutral_identity, (error,), {})
+        with control.lock:
+            control.payload = None
+            control.result = exported
+            control.driver_exited = True
+
+
+async def _neutral_task_driver(control):
+    """Nonblocking gate; adopt policy IN this Task, then sanitize its result."""
+    from .planned_client import (_NeutralBoundaryResult, _WorkerOutcome, _capture_async,
+        _capture_worker, _neutral_boundary_call, _neutral_empty_context_method_call,
+        _neutral_identity, _resolve_owned, _settle_owned)
+    payload = context = callback = args = kwargs = outcome = resolved = None
+    tokens, resets = [], []
+    exported = _NeutralBoundaryResult("value", None)
+    entered = False
+    try:
+        with control.lock:
+            if control.entry_claimed:
+                return
+            control.entry_claimed = entered = True
+        current = _neutral_boundary_call(_neutral_empty_context_method_call,
+            (asyncio, "current_task", (), {}), {})
+        if current.role != "value" or current.value is None:
+            exported = current if current.role != "value" else _NeutralBoundaryResult("sanitizeFailed", None)
+            return
+        with control.lock:
+            control.entered = True
+            control.task = current.value
+        while True:
+            with control.lock:
+                if control.aborted:
+                    break
+                if control.published:
+                    payload, control.payload = control.payload, None
+                    break
+            sleeping = _neutral_boundary_call(_neutral_empty_context_method_call,
+                (asyncio, "sleep", (0.01,), {}), {})
+            if sleeping.role != "value":
+                exported = sleeping
+                return
+            await sleeping.value
+        if payload is None:
+            return
+        context, callback, args, kwargs = payload
+        for variable, value in context.items():
+            tokens.append((variable, variable.set(value)))
+
+        async def invoke():
+            return await callback(*args, **kwargs)
+        outcome = _lifecycle_carrier(await _capture_async(invoke()),
+                                     cache=control.body_transport_cache)
+    except BaseException as error:
+        outcome = _WorkerOutcome(error=error)
+    finally:
+        for variable, token in reversed(tokens):
+            resets.append(_capture_worker(lambda: variable.reset(token)))
+        if outcome is not None or resets:
+            control.transport_cache.raw = (outcome, tuple(resets))
+            outcome = _settle_owned(outcome or _WorkerOutcome(), secondary=resets)
+            if control.body_transport_cache.started and not control.body_transport_cache.sanitized:
+                # Retain reset failures privately too; no dirty payload escapes.
+                control.transport_cache.raw = outcome
+                exported = _NeutralBoundaryResult("sanitizeFailed", None)
+            else:
+                exported = _export_dashboard_outcome(outcome, cache=control.transport_cache)
+        payload = context = callback = args = kwargs = outcome = resolved = None
+        variable = value = token = current = sleeping = None
+        tokens.clear()
+        resets.clear()
+        if entered:
+            with control.lock:
+                control.payload = None
+                control.result = exported
+                control.driver_exited = True
+    # Task's own return is neutral None, never a private carrier or fatal error.
+
+
+class _AsyncTaskOwner:
+    """Parent-private custody, separate publication and actual Task retirement."""
+
+    def __init__(self, callback, args=(), kwargs=None):
+        from contextvars import copy_context
+        from .planned_client import _OwnedWaitState, _capture_worker
+        self.control = _AsyncLaunchControl()
+        self.callback, self.args, self.kwargs = callback, args, kwargs or {}
+        self.state = _OwnedWaitState(self._cancel_published)
+        copied = _capture_worker(copy_context)
+        self.state.fail(copied if copied.error is not None else None)
+        self.context = copied.value
+        self.loop = None
+        self.submitted = self.scheduled = self.creation_seen = False
+        self.creation_ok = False
+        self.driver_result_seen = False
+        self.driver_value = None
+        self.task_results = []
+        # At most actual Task + distinct returned Task. These and the two
+        # control caches share cached_final's owner lifetime, including recovery;
+        # take_once/task_retired must not release their physical-only custody.
+        self.task_transport_caches = []
+        self.returned_task = self.coroutine = None
+        self.task_retired = self.consumed = False
+        self.cached_final = None
+        self.supervised = False
+        self.stop_dependent = False
+        self.selected_failure = None
+
+    def _boundary(self, result):
+        from .planned_client import _WorkerOutcome
+        value = self.state.boundary(result)
+        if result.role != "value" and self.selected_failure is None and self.state.primary is None:
+            self.selected_failure = _launch_primary(self.state.settle(_WorkerOutcome()))
+        return value
+
+    def submit(self):
+        from contextvars import Context
+        from .planned_client import (_capture_worker, _neutral_boundary_call,
+                                     _neutral_empty_context_method_call)
+        if self.submitted:
+            return
+        self.submitted = True
+        if self.loop is None:
+            acquired = _capture_worker(asyncio.get_running_loop)
+            self.state.fail(acquired if acquired.error is not None else None)
+            self.loop = acquired.value
+        if self.loop is None or self.state.failures:
+            self.abort_unpublished()
+            return
+        queued = _neutral_boundary_call(_neutral_empty_context_method_call,
+            (self.loop, "call_soon_threadsafe", (_neutral_schedule_entry, self.control),
+             {"context": Context()}), {})
+        self._boundary(queued)
+        self.scheduled = queued.role == "value"
+        if not self.scheduled:
+            self.abort_unpublished()
+
+    def _creation(self):
+        with self.control.lock:
+            finished, created = self.control.creation_finished, self.control.creation
+            self.coroutine = self.control.coroutine
+            exited, result = self.control.driver_exited, self.control.result
+        if finished and not self.creation_seen:
+            self.creation_seen = True
+            self.returned_task = self._boundary(created)
+            self.creation_ok = created.role == "value" and self.returned_task is not None
+            if not self.creation_ok:
+                self.abort_unpublished()
+        if exited and not self.driver_result_seen:
+            self.driver_result_seen = True
+            self.driver_value = self._boundary(result)
+            if not self.control.published:
+                self.abort_unpublished()
+
+    def abort_unpublished(self):
+        with self.control.lock:
+            if self.control.published:
+                return False
+            self.control.aborted = True
+        self.callback = self.args = self.kwargs = self.context = None
+        return True  # Rejection of payload ONLY; no retirement assertion.
+
+    def _cancel_published(self):
+        from .planned_client import _neutral_boundary_call, _neutral_empty_context_method_call
+        if self.task_retired:
+            return
+        if self.abort_unpublished():
+            return
+        with self.control.lock:
+            task = self.control.task
+        if task is not None:
+            self.state.boundary(_neutral_boundary_call(_neutral_empty_context_method_call,
+                (task, "cancel", (), {}), {}))
+
+    async def publish_after_checkpoint(self, waiting=None):
+        from .planned_client import _YIELDED
+        self._creation()
+        with self.control.lock:
+            ready = self.control.entered and not self.control.driver_exited
+            decided = self.control.published or self.control.aborted
+        if decided:
+            return self.control.published
+        if self.state.primary is not None or self.state.failures:
+            self.abort_unpublished()
+            return False
+        if not (self.scheduled and self.creation_ok and ready):
+            return False
+        checkpoint = self.state if waiting is None else waiting
+        checked = await checkpoint.checkpoint(0)
+        self._creation()
+        with self.control.lock:
+            if (checked is _YIELDED and not self.state.failures and self.state.primary is None
+                    and not checkpoint.failures and checkpoint.primary is None
+                    and self.control.entered and not self.control.driver_exited
+                    and not self.control.aborted and not self.control.published):
+                self.control.payload = (self.context, self.callback, self.args, self.kwargs)
+                self.control.published = True
+                self.context = self.callback = self.args = self.kwargs = None
+                return True
+        self.abort_unpublished()
+        return False
+
+    def poll_retirement(self):
+        from .planned_client import (_NeutralBoundaryResult, _neutral_boundary_call,
+                                     _neutral_empty_context_method_call)
+        if self.task_retired:
+            return True
+        self._creation()
+        with self.control.lock:
+            actual, exited = self.control.task, self.control.driver_exited
+        if actual is None or not exited:
+            return False  # Unknown + abort is always PENDING.
+        tasks = (actual,) if self.returned_task is None or self.returned_task is actual else (actual, self.returned_task)
+        for task in tasks:
+            done = _neutral_boundary_call(_neutral_empty_context_method_call, (task, "done", (), {}), {})
+            self.state.boundary(done)
+            if done.role != "value" or not done.value:
+                return False
+        for task in tasks:
+            if not any(task is previous for previous, _result in self.task_results):
+                # Read and normalize carriers INSIDE the neutral boundary. A
+                # returned Task may carry a private failure even when done().
+                cache = next((item for item in self.task_transport_caches if item.task is task), None)
+                if cache is None:
+                    cache = _DashboardTransportCache()
+                    cache.task = task
+                    # Publish custody before any irreversible consumption. A
+                    # later task_results append failure reuses this same slot.
+                    self.task_transport_caches.append(cache)
+                index = len(self.task_results)
+                self.task_results.append((task, _NeutralBoundaryResult("sanitizeFailed", None)))
+                inspected = _neutral_boundary_call(_neutral_dashboard_task_result, (task, cache), {})
+                if not cache.sanitized:
+                    inspected = _NeutralBoundaryResult("sanitizeFailed", None)
+                self.task_results[index] = (task, inspected)
+                self._boundary(inspected)
+        self.task_retired = True
+        return True
+
+    def _cache_final(self):
+        from .planned_client import _WorkerOutcome, _settle_owned
+        if self.cached_final is not None:
+            return self.cached_final
+        if not self.poll_retirement():
+            return None
+        self.cached_final = _settle_owned(self.state.settle(_WorkerOutcome(value=self.driver_value)),
+            primary=self.selected_failure)
+        return self.cached_final
+
+    def take_once(self):
+        if self.consumed:
+            return None
+        outcome = self._cache_final()
+        if outcome is None:
+            return None
+        with self.control.lock:
+            self.control.result = None
+            self.control.task = self.control.returned_task = self.control.coroutine = None
+        self.consumed = True
+        self.returned_task = self.coroutine = None
+        return self.cached_final
+
+    async def wait(self, *, deadline=None):
+        from .planned_client import _OwnedWaitState
+        # Cancellation belongs to this waiter, not the shared final result.
+        waiting = _OwnedWaitState(self._cancel_published)
+        self.submit()
+        timed_out = False
+        while not self.poll_retirement():
+            if deadline is not None and not timed_out and time.monotonic() >= deadline:
+                timed_out = True
+                waiting.fail(TimeoutError("owned async operation timed out"))
+                self._cancel_published()
+            await self.publish_after_checkpoint(waiting)
+            await waiting.checkpoint(0.01)
+        # Finalization has no await: competing waiters reuse the same settlement.
+        outcome = self.take_once() or self.cached_final
+        await waiting.completion_checkpoint()
+        return waiting.settle(outcome) if waiting.primary is not None or waiting.failures else outcome
+
+    def done(self):
+        return self.poll_retirement()
+
+    def result(self):
+        outcome = self.take_once() or self.cached_final
+        if outcome is None:
+            raise RuntimeError("owned async operation has not retired")
+        return outcome
+
+
+class _RunJob:
+    """Stable request handle; completion means executor request retirement."""
+
+    def __init__(self, runtime, capture, prompt, max_output_tokens):
+        self.runtime = runtime
+        self.capture = capture
+        self.payload = (capture.run_id, prompt, max_output_tokens)
+        self.retired = threading.Event()
+        self.task = None
+        self.orchestration = None
+        self.recovering = False
+        self.claimed = False
+        self.launch = None
+        self.outcome = None
+        self.submitted = threading.Event()
+        self.scheduling = False
+        self.orchestration_outcome = None
+        self.completion_phase = "waiting"
+        self.completion_failures = []
+        self.completion_outcome = None
+        self.completion_owner = None
+        self.completion_release = None
+
+    def is_alive(self):
+        return not self.retired.is_set()
+
+    def join(self, timeout=None):
+        if threading.get_ident() == self.runtime._asgi_thread:
+            raise RuntimeError("cannot wait for a request on its event loop")
+        if getattr(self.runtime._request_context, "active", False):
+            raise RuntimeError("cannot nest a request wait in its executor")
+        self.retired.wait(timeout)
+
+
+class _DashboardTransportCache:
+    """One ingestion's private custody, owned by the ordinary result cache."""
+
+    __slots__ = ("started", "raw", "current", "histories", "consumed", "seen",
+                 "normalized", "projection", "sanitized", "outcome", "custody_root", "task")
+
+    def __init__(self):
+        self.started = False
+        self.raw = self.current = None
+        self.histories, self.consumed, self.seen = [], [], []
+        self.normalized = self.projection = self.outcome = None
+        self.sanitized = False
+        self.custody_root = None
+        self.task = None
+
+    def __repr__(self):
+        return "<private dashboard transport cache>"
+
+    def __reduce__(self):
+        return (_DashboardTransportCache, ())
+
+
+def _lifecycle_carrier(outcome, *, cache):
+    """Project live transport first; histories never authorize another take."""
+    from .planned_client import (_OwnedFatalCapsule, _WorkerOutcome,
+        _owned_parent_transport_envelope, _project_owned_transport,
+        _sanitize_owned_transport, _take_owned_fatal)
+    if cache.started:
+        return cache.outcome
+    cache.raw = cache.current = outcome
+    # A later unexpected failure must never retry a partially consumed input.
+    cache.outcome = _WorkerOutcome(error=RuntimeError("owned transport construction failed"))
+    cache.started = True
+    try:
+        while True:
+            outcome = cache.current
+            if type(outcome) is not _WorkerOutcome:
+                raise RuntimeError("owned dashboard carrier unsupported")
+            if any(outcome is previous for previous in cache.seen):
+                cache.current = _WorkerOutcome(error=RuntimeError("owned dashboard carrier cycle"))
+                break
+            cache.seen.append(outcome)
+            nested = outcome.error is None and type(outcome.value) is _WorkerOutcome
+            capsule = outcome.error
+            if capsule is None and type(outcome.value) is _OwnedFatalCapsule:
+                capsule = outcome.value
+            if not nested and type(capsule) is not _OwnedFatalCapsule:
+                if outcome.error is None and isinstance(outcome.value, BaseException):
+                    if outcome._ledger is not None:
+                        cache.histories.append(outcome._ledger)
+                    cache.current = _WorkerOutcome(error=outcome.value)
+                break
+            if outcome._ledger is not None:
+                cache.histories.append(outcome._ledger)
+            if nested:
+                cache.current = outcome.value
+                continue
+            if any(capsule is previous for previous in cache.seen):
+                cache.current = _WorkerOutcome(error=RuntimeError("owned dashboard carrier cycle"))
+                break
+            cache.seen.append(capsule)
+            cache.current = _take_owned_fatal(capsule, trusted_boundary=True)
+            # Only a successful take of this exact module class grants authority.
+            # Store the extracted carrier BEFORE the fallible identity append.
+            # This does not promise arbitrary asynchronous bytecode atomicity.
+            cache.consumed.append(capsule)
+        cache.normalized, cache.projection = _project_owned_transport(
+            cache.current, histories=tuple(cache.histories), consumed=tuple(cache.consumed))
+        sanitized = _sanitize_owned_transport(cache.projection)
+        if sanitized.role != "value" or sanitized.value is not None:
+            return cache.outcome
+        cache.sanitized = True
+        cache.outcome = _owned_parent_transport_envelope(
+            cache.projection, value=cache.normalized.value)
+    except BaseException:
+        # Neither an internal error nor dirty input becomes a public payload.
+        # Raw custody and successful-take identities remain in the cache.
+        pass
+    return cache.outcome
+
+
+def _resolve_dashboard_transport(outcome, cache):
+    """Private normalization and full-history sanitation before parent transfer."""
+    from .planned_client import _resolve_owned
+    outcome = _lifecycle_carrier(outcome, cache=cache)
+    if not cache.sanitized:
+        return None  # Caller publishes only fixed sanitizeFailed/None.
+    return _resolve_owned(outcome)
+
+
+def _export_dashboard_outcome(outcome, *, cache):
+    from .planned_client import (_NeutralBoundaryResult, _capture_worker,
+                                 _neutral_boundary_call, _neutral_identity)
+    resolved = _capture_worker(_resolve_dashboard_transport, outcome, cache)
+    if not cache.sanitized:
+        return _NeutralBoundaryResult("sanitizeFailed", None)
+    value = resolved.error if resolved.error is not None else resolved.value
+    return _neutral_boundary_call(_neutral_identity, (value,), {})
+
+
+def _neutral_dashboard_task_result(task, cache):
+    from .planned_client import _capture_worker, _neutral_empty_context_method_call
+    outcome = _capture_worker(_neutral_empty_context_method_call, task, "result", (), {})
+    return _resolve_dashboard_transport(outcome, cache)
+
+
+def _launch_primary(outcome):
+    if outcome is None:
+        return None
+    return outcome._ledger.primary if outcome._ledger is not None else outcome.error
+
+
+def _dashboard_transport_disposition(outcome):
+    from . import planned_client
+    disposition = planned_client._owned_transport_disposition(outcome)
+    return disposition.kind, disposition.exit_code
+
+
+def _dashboard_has_control_flow(outcome):
+    kind, _code = _dashboard_transport_disposition(outcome)
+    return kind != "ordinary"
+
+
+def _raise_dashboard_boundary(outcome, *, cache, ordinary_error=RuntimeError):
+    """Trusted CLI owner: preserve control disposition, never format originals."""
+    from .response_execution import _raise_owned_presentation
+    if cache.custody_root is None or not any(cache is item for item in cache.custody_root):
+        _raise_owned_presentation(RuntimeError("owned dashboard boundary custody unavailable"))
+    outcome = _lifecycle_carrier(outcome, cache=cache)
+    if outcome.error is None:
+        return outcome.value
+    kind, code = _dashboard_transport_disposition(outcome)
+    if kind == "cancel":
+        disposition = asyncio.CancelledError()
+    elif kind == "interrupt":
+        disposition = KeyboardInterrupt()
+    elif kind == "exit":
+        disposition = SystemExit(code)
+    else:
+        disposition = ordinary_error("owned dashboard operation failed")
+    # Private custody survives classification; ordinary traceback formatting
+    # sees only the fixed object, never raw children or args.
+    disposition._pllm_private_outcome = outcome
+    disposition._pllm_private_transport_cache = cache
+    _raise_owned_presentation(disposition)
 
 
 class DashboardRuntime:
@@ -523,6 +1047,10 @@ class DashboardRuntime:
         self.store = store
         self.history = history
         self._lock = threading.Lock()
+        # Runtime-private custody survives result delivery and stop/recovery.
+        # Never cleared by task retirement, take_once, or lifecycle draining.
+        self._transport_custody = []
+        self._transport_custody_lock = threading.Lock()
         self._temporary: tempfile.TemporaryDirectory[str] | None = None
         self._topology: LocalTopology | None = None
         self._topology_close_identity: int | None = None
@@ -595,13 +1123,76 @@ class DashboardRuntime:
         self._memory_guard = None
         self._benchmark_failure_diagnostics = None
         self._stop_started = False
+        self._stop_finished = threading.Event()
+        self._stop_active = False
+        self._stop_phase = "unblock"
+        self._stop_outcome = None
+        self._stop_primary = None
+        self._stop_failures = []
+        self._stop_resources = None
+        self._supervisor_outcome = None
+        self._loop_jobs = []
         self._background_threads: set[threading.Thread] = set()
+        self._background_jobs = []
+        self._lifecycle_outcomes = []
+        self._run_outcomes = {}
+        self._run_workers = {}
+        self._request_shutdown = None
+        self._asgi_loop = None
+        self._asgi_thread = None
+        self._request_context = threading.local()
+        self._supervisor_stopped = False
+        self._startup_owner = None
+        self._startup_outcome = None
         self._last_privacy_delta: dict[str, int] = {}
         self._initial_preparation_audit: dict[str, int] | None = None
         self._cold_cpu_start_ns: int | None = None
         self._role_births: dict[str, tuple[int, float]] = {}
         self._startup_cpu: dict[str, float | None] | None = None
         self._cold_first_response_cpu: dict[str, float | None] | None = None
+
+    def _retain_transport_cache(self, cache):
+        with self._transport_custody_lock:
+            # A CLI presentation retaining its cache also retains the runtime's
+            # other physical-only histories after the calling frame has gone.
+            cache.custody_root = self._transport_custody
+            if not any(cache is previous for previous in self._transport_custody):
+                self._transport_custody.append(cache)
+        return cache
+
+    def _new_transport_cache(self):
+        return self._retain_transport_cache(_DashboardTransportCache())
+
+    def _retain_async_transport(self, owner):
+        # Call BEFORE removing any owner root. Partial transfer is retryable:
+        # identity dedup keeps completed inserts, and the caller keeps owner.
+        if owner is not None:
+            self._retain_transport_cache(owner.control.body_transport_cache)
+            self._retain_transport_cache(owner.control.transport_cache)
+            for cache in owner.task_transport_caches:
+                self._retain_transport_cache(cache)
+
+    def _retain_run_job_transport(self, job):
+        self._retain_async_transport(job.orchestration)
+        self._retain_async_transport(job.completion_owner)
+
+    def _release_empty_transport_poll(self, cache, outcome):
+        # Only explicit poll consumers call this AFTER using the returned value.
+        # Meaningful history and every failure remain rooted for runtime life.
+        projection = cache.projection
+        if (not cache.sanitized or cache.histories or cache.consumed
+                or projection is None or projection.primary is not None
+                or projection.originals or projection.generated or projection.consumed
+                or projection.custody or cache.normalized is None
+                or cache.normalized.error is not None or cache.outcome is not outcome
+                or outcome.error is not None):
+            return
+        with self._transport_custody_lock:
+            for index, previous in enumerate(self._transport_custody):
+                if previous is cache:
+                    del self._transport_custody[index]
+                    cache.custody_root = None
+                    break
 
     def initial_preparation_audit(self) -> dict[str, int] | None:
         """Only numeric startup deltas; no prompt, token or correction payloads."""
@@ -686,42 +1277,321 @@ class DashboardRuntime:
     async def _background_call(
         self, callback: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[Any] = loop.create_future()
+        from .planned_client import (_WorkerOutcome, _capture_async, _capture_worker,
+                                     _owned_thread, _settle_owned)
+        from .telemetry import private_input_job
 
-        def deliver(result: Any, error: BaseException | None) -> None:
-            if future.done():
-                return
-            if error is None:
-                future.set_result(result)
-            else:
-                future.set_exception(error)
+        job = {"completion": None, "delivered": None, "consumed": False}
+        body = _WorkerOutcome()
+        executed = _WorkerOutcome()
 
-        def invoke() -> None:
-            result: Any = None
-            error: BaseException | None = None
-            try:
-                result = callback(*args, **kwargs)
-            except BaseException as exc:
-                error = exc
-            finally:
-                with self._lock:
-                    self._background_threads.discard(thread)
-            with suppress(RuntimeError):
-                loop.call_soon_threadsafe(deliver, result, error)
+        def call():
+            nonlocal body
+            body = _capture_worker(callback, *args, **kwargs)
 
-        thread = threading.Thread(target=invoke, name="pllm-dashboard-call", daemon=True)
+        # Construction captures the caller policy; body is captured INSIDE that
+        # policy, so an exit failure cannot erase its original control flow.
+        wrapper = _capture_worker(private_input_job, call)
+
+        def invoke():
+            nonlocal executed
+            outcome = wrapper
+            if wrapper.error is None:
+                policy = _capture_worker(wrapper.value)
+                outcome = _settle_owned(body, secondary=(policy,))
+            executed = outcome
+            return outcome
+
+        async def supervise():
+            transported = await _capture_async(_owned_thread(invoke, cancel=lambda: None))
+            if transported.error is not None:
+                return _settle_owned(transported, secondary=(executed, body, wrapper))
+            return transported.value
+
+        owner = _AsyncTaskOwner(supervise)
+        job["completion"] = owner
         with self._lock:
-            self._background_threads.add(thread)
-        thread.start()
-        return await future
+            self._background_jobs.append(job)
+            self._loop_jobs.append(owner)
+        # The waiting parent pumps publication/checkpoints, never awaits a child
+        # Task or closes an ambiguously accepted coroutine.
+        outcome = await owner.wait()
+        job["delivered"] = outcome
+        return outcome
+
+    def _background_result(self, outcome):
+        """Inspect carriers in async consumers; fatal delivery belongs to owner."""
+        from .planned_client import _OwnedFatalCapsule, _resolve_owned
+        with self._lock:
+            for job in self._background_jobs:
+                if job.get("delivered") is outcome:
+                    self._retain_async_transport(job["completion"])
+                    job["consumed"] = True
+                    break
+            self._background_jobs[:] = [job for job in self._background_jobs if not job["consumed"]]
+        if outcome.error is not None:
+            with self._lock:
+                self._lifecycle_outcomes.append(outcome)
+            self._stopping.set()
+            shutdown = self._request_shutdown
+            if shutdown is not None:
+                from .planned_client import _capture_worker, _settle_owned
+                notified = _capture_worker(shutdown)
+                outcome = _settle_owned(outcome, secondary=(notified,))
+            from .response_execution import _raise_owned_presentation
+            _raise_owned_presentation(_OwnedFatalCapsule(outcome))
+        return _resolve_owned(outcome)
+
+    def _take_lifecycle_outcome(self):
+        """Only after stable joins; never expose these private values in snapshots."""
+        from .planned_client import _WorkerOutcome, _settle_owned
+        with self._lock:
+            jobs = tuple(self._background_jobs)
+            workers = tuple(self._run_workers.values())
+        for worker in workers:
+            worker.join()
+        for job in jobs:
+            completion = job["completion"]
+            if not job["consumed"] and job["delivered"] is None and (
+                    completion is None or not completion.done()):
+                raise RuntimeError("dashboard lifecycle has pending requests")
+        with self._lock:
+            for worker in workers:
+                self._retain_run_job_transport(worker)
+            for job in jobs:
+                self._retain_async_transport(job["completion"])
+            outcomes, self._lifecycle_outcomes = self._lifecycle_outcomes, []
+            outcomes.extend(self._run_outcomes.values())
+            self._run_outcomes.clear()
+            self._run_workers.clear()
+            for job in jobs:
+                if not job["consumed"]:
+                    outcome = job["delivered"] or job["completion"].result()
+                    outcomes.append(outcome)
+                    job["consumed"] = True
+            self._background_jobs[:] = [job for job in self._background_jobs if not job["consumed"]]
+        return _settle_owned(_WorkerOutcome(), secondary=outcomes)
+
+    async def _retire_lifecycle(self, *, take=True):
+        # Bounded shutdown waits are not worker-retirement evidence. Embedded
+        # owners wait for actual completion before grouped control-flow delivery.
+        from .planned_client import _OwnedWaitState, _WorkerOutcome, _capture_async
+        state = _OwnedWaitState()
+        while True:
+            await self._recover_lifecycle_jobs()
+            with self._lock:
+                owners = tuple(self._loop_jobs)
+            for owner in owners:
+                async def pump(owner=owner):
+                    owner.submit()
+                    await owner.publish_after_checkpoint(state)
+                    if owner.poll_retirement():
+                        with self._lock:
+                            request_owner = any(job.orchestration is owner for job in self._run_workers.values())
+                        if request_owner:
+                            return  # Same Root recovery owns consumption and handoff.
+                        self._retain_async_transport(owner)
+                        if not owner.consumed:
+                            result = owner.take_once()
+                            with self._lock:
+                                self._lifecycle_outcomes.append(result)
+                        with self._lock:
+                            if owner in self._loop_jobs:
+                                self._loop_jobs.remove(owner)
+                poll_cache = self._new_transport_cache()
+                pumped = _lifecycle_carrier(await _capture_async(pump()), cache=poll_cache)
+                if pumped.error is not None:
+                    state.fail(pumped)
+                    with self._lock:
+                        self._lifecycle_outcomes.append(pumped)
+                self._release_empty_transport_poll(poll_cache, pumped)
+            with self._lock:
+                pending = bool(self._loop_jobs) or any(job.is_alive() for job in self._run_workers.values()) or any(
+                    not job["consumed"] and job["delivered"] is None and (
+                        job["completion"] is None or not job["completion"].done())
+                    for job in self._background_jobs)
+            if not pending:
+                if not take:
+                    return state.settle(_WorkerOutcome())
+                return state.settle(self._take_retired_lifecycle_outcome())
+            await state.checkpoint(0.01)
+
+    def _take_retired_lifecycle_outcome(self):
+        # Async owner already verified retirement; never block its own loop.
+        with self._lock:
+            for job in self._run_workers.values():
+                self._retain_run_job_transport(job)
+            workers, self._run_workers = self._run_workers, {}
+        try:
+            return self._take_lifecycle_outcome()
+        finally:
+            workers.clear()
+
+    async def _recover_run_job(self, job):
+        from .planned_client import _capture_async, _settle_owned
+        with self._lock:
+            if job.recovering or job.retired.is_set() or job.completion_phase == "blocked":
+                return
+            owner = job.orchestration
+            if job.orchestration_outcome is None:
+                if owner is None:
+                    if job.launch is None or job.scheduling or not job.submitted.is_set():
+                        return
+                    job.orchestration_outcome = job.launch
+                else:
+                    if not owner.poll_retirement():
+                        return
+                    # Root caches the final BEFORE consuming owner custody.
+                    # Already-consumed owners still expose the same cached final.
+                    self._retain_async_transport(owner)
+                    job.orchestration_outcome = owner._cache_final()
+                    owner.take_once()
+                job.claimed = True
+            job.recovering = True
+        try:
+            completion_cache = self._new_transport_cache()
+            completed = _lifecycle_carrier(await _capture_async(
+                self._complete_run_job(job, job.orchestration_outcome)), cache=completion_cache)
+            if completed.error is not None and not job.retired.is_set():
+                job.completion_failures.append(completed)
+                with self._lock:
+                    self._lifecycle_outcomes.append(completed)
+            self._release_empty_transport_poll(completion_cache, completed)
+        finally:
+            with self._lock:
+                job.recovering = False
+                if owner is not None and owner.consumed and owner in self._loop_jobs:
+                    self._retain_async_transport(owner)
+                    self._loop_jobs.remove(owner)
+
+    async def _recover_lifecycle_jobs(self):
+        from .planned_client import _capture_async, _capture_worker
+        with self._lock:
+            jobs = tuple(self._run_workers.values())
+        for job in jobs:
+            recovery_cache = self._new_transport_cache()
+            recovered = _lifecycle_carrier(await _capture_async(self._recover_run_job(job)),
+                                           cache=recovery_cache)
+            if recovered.error is not None:
+                with self._lock:
+                    job.completion_failures.append(recovered)
+                    self._lifecycle_outcomes.append(recovered)
+                self._stopping.set()
+                if self._request_shutdown is not None:
+                    requested = _capture_worker(self._request_shutdown)
+                    with self._lock:
+                        self._lifecycle_outcomes.append(requested)
+            self._release_empty_transport_poll(recovery_cache, recovered)
+
+    async def _supervise_lifecycle(self):
+        from .planned_client import _OwnedWaitState, _WorkerOutcome, _capture_async, _capture_worker, _settle_owned
+        supervisor_cache = self._new_transport_cache()
+        outcome = _lifecycle_carrier(await _capture_async(self._supervise_lifecycle_body()),
+                                     cache=supervisor_cache)
+        if outcome.error is not None:
+            self._stopping.set()
+            requested = _capture_worker(lambda: self._request_shutdown() if self._request_shutdown is not None else None)
+            outcome = _settle_owned(outcome, secondary=(requested,))
+            with self._lock:
+                self._lifecycle_outcomes.append(outcome)
+                self._supervisor_outcome = outcome
+            if self._request_shutdown is None:
+                # Embedded runtimes have no server shutdown callback. The same
+                # shared coordinator must recover pending requests/resources;
+                # this supervisor remains rooted, but is not its own prerequisite.
+                recovery = _OwnedWaitState()
+                while True:
+                    stop_cache = self._new_transport_cache()
+                    stopped = _lifecycle_carrier(await _capture_async(self.stop()), cache=stop_cache)
+                    outcome = _settle_owned(outcome, primary=_launch_primary(outcome), secondary=(stopped,))
+                    self._supervisor_outcome = outcome
+                    if self._stop_phase in {"completed", "blocked"}:
+                        break
+                    await recovery.checkpoint(0.01)
+                outcome = _settle_owned(outcome, primary=_launch_primary(outcome),
+                    secondary=(recovery.settle(_WorkerOutcome()),))
+        self._supervisor_outcome = outcome
+        return outcome
+
+    async def _supervise_lifecycle_body(self):
+        from .planned_client import _WorkerOutcome, _capture_async, _capture_worker, _settle_owned
+
+        shutdown_requested = False
+        while True:
+            if self._supervisor_stopped:
+                return _WorkerOutcome()
+            with self._lock:
+                jobs = tuple(self._run_workers.values())
+                loop_jobs = tuple(self._loop_jobs)
+            # Parent-only publication. Queues and child Tasks see control only.
+            for owner in loop_jobs:
+                async def pump(owner=owner):
+                    if owner.supervised:
+                        owner.submit()
+                        await owner.publish_after_checkpoint()
+                    owner.poll_retirement()
+                    if owner.consumed:
+                        with self._lock:
+                            if owner in self._loop_jobs:
+                                self._retain_async_transport(owner)
+                                self._loop_jobs.remove(owner)
+                poll_cache = self._new_transport_cache()
+                pumped = _lifecycle_carrier(await _capture_async(pump()), cache=poll_cache)
+                if pumped.error is not None:
+                    with self._lock:
+                        self._lifecycle_outcomes.append(pumped)
+                self._release_empty_transport_poll(poll_cache, pumped)
+            def take_startup():
+                startup = self._startup_owner
+                if startup is not None and startup.poll_retirement() and self._startup_outcome is None:
+                    self._retain_async_transport(startup)
+                    self._startup_outcome = startup.take_once() or startup.cached_final
+                    with self._lock:
+                        self._lifecycle_outcomes.append(self._startup_outcome)
+            started = _capture_worker(take_startup)
+            if started.error is not None:
+                with self._lock:
+                    self._lifecycle_outcomes.append(started)
+            await self._recover_lifecycle_jobs()
+            with self._lock:
+                fatal = any(item.error is not None for item in self._lifecycle_outcomes) or any(
+                    item.error is not None and _dashboard_has_control_flow(item)
+                    for item in self._run_outcomes.values())
+                background = tuple(self._background_jobs)
+            for job in background:
+                def inspect(job=job):
+                    owner = job["completion"]
+                    if job["consumed"] or owner is None or not owner.done():
+                        return False
+                    self._retain_async_transport(owner)
+                    outcome = owner.result()
+                    return outcome.error is not None and _dashboard_has_control_flow(outcome)
+                inspected = _capture_worker(inspect)
+                if inspected.error is not None:
+                    with self._lock:
+                        self._lifecycle_outcomes.append(inspected)
+                fatal |= inspected.error is not None or bool(inspected.value)
+            if fatal:
+                self._stopping.set()
+                if self._request_shutdown is not None and not shutdown_requested:
+                    shutdown_requested = True
+                    requested = _capture_worker(self._request_shutdown)
+                    with self._lock:
+                        self._lifecycle_outcomes.append(requested)
+                elif self._request_shutdown is None and not any(job.is_alive() for job in jobs):
+                    stop_cache = self._new_transport_cache()
+                    stopped = _lifecycle_carrier(await _capture_async(self.stop()), cache=stop_cache)
+                    with self._lock:
+                        self._lifecycle_outcomes.append(stopped)
+                    return _settle_owned(_WorkerOutcome(), secondary=(stopped,))
+            await asyncio.sleep(0.01)
 
     def _set(self, **values: Any) -> None:
         with self._lock:
             self._state.update(values)
 
-    def _audit_snapshot(self) -> dict[str, int]:
-        client = self._client
+    def _audit_snapshot(self, *, _client=...) -> dict[str, int]:
+        client = self._client if _client is Ellipsis else _client
         audit = client.privacy_audit if client is not None else None
         if audit is None:
             return {}
@@ -813,6 +1683,13 @@ class DashboardRuntime:
         return None, None
 
     async def start(self) -> None:
+        self._asgi_loop = asyncio.get_running_loop()
+        self._asgi_thread = threading.get_ident()
+        from .telemetry import private_input_telemetry
+        with private_input_telemetry(bool(getattr(self, "_input_bindings", ()))):
+            await self._start_with_policy()
+
+    async def _start_with_policy(self) -> None:
         try:
             self._cold_cpu_start_ns = time.process_time_ns()
             self._temporary = tempfile.TemporaryDirectory(prefix="pllm-dashboard-")
@@ -835,7 +1712,10 @@ class DashboardRuntime:
             from .benchmark_memory import execution_memory_admission, require_admission, MemoryWatchdog
 
             self._set(startup_step="memory preflight")
-            self.memory_preflight = await asyncio.to_thread(
+            input_preflight = getattr(self, "_input_preflight", None)
+            if input_preflight is not None:
+                input_preflight()
+            self.memory_preflight = self._background_result(await self._background_call(
                 execution_memory_admission, topology_source,
                 max_input_tokens=self.config.memory_input_tokens,
                 max_output_tokens=self.config.default_max_output_tokens,
@@ -846,15 +1726,19 @@ class DashboardRuntime:
                 enforced_wan=self.config.wan is not None or self.config.docker_network is not None,
                 memory_budget_bytes=self.config.memory_budget_bytes,
                 memory_safety_margin_percent=self.config.memory_safety_margin_percent,
-            )
+            ))
             require_admission(self.memory_preflight)
+            if input_preflight is not None:
+                input_preflight()
             if self._delegated:
                 from .benchmark_delegated import inspect_runtime
 
-                self._runtime_contract, _ = await asyncio.to_thread(inspect_runtime, experiment)
+                self._runtime_contract, _ = self._background_result(await self._background_call(inspect_runtime, experiment))
             if self._stopping.is_set():
                 return
             use_docker = self.memory_preflight["selected_backend"] == "docker"
+            if input_preflight is not None:
+                input_preflight()
             self._topology = build_roles(
                 topology_source,
                 model_id=self.config.model_id,
@@ -893,7 +1777,13 @@ class DashboardRuntime:
                 self._topology._failure_observer = lambda: capture_failure(self)
             self._memory_guard = MemoryWatchdog(self.memory_preflight, memory_abort)
             self._memory_guard.start()
-            await asyncio.to_thread(self._topology.start)
+            if input_preflight is not None:
+                input_preflight()
+            self._background_result(await self._background_call(self._topology.start))
+            if self._stopping.is_set():
+                return
+            if input_preflight is not None:
+                input_preflight()
             complete_admission = getattr(self._topology, "memory_admission", None)
             if self._fss and complete_admission is not None:
                 require_admission(complete_admission)
@@ -921,8 +1811,9 @@ class DashboardRuntime:
             request_timeout = self.config.request_timeout_seconds
             if self._fss:
                 from .fss_transport import timeout_limit
+                from pllm.profiles import _fss_policy
 
-                capacity = experiment.pipeline.components["linear"].params.get("capacity", "capsule")
+                capacity = _fss_policy(experiment.pipeline).capacity
                 request_timeout = min(request_timeout, timeout_limit(capacity))
             client_options: dict[str, Any] = {"timeout": request_timeout}
             if not self._delegated:
@@ -946,7 +1837,11 @@ class DashboardRuntime:
                 )
             if hasattr(self._topology, "_startup_step"):
                 self._topology._startup_step("client_startup", "client")
+            if input_preflight is not None:
+                input_preflight()
             self._client = self._topology.client(**client_options)
+            if input_preflight is not None:
+                input_preflight()
             # Bind the existing benchmark owner at the actual in-process client
             # creator, before its prewarm/paging/refill work. No extra sampler.
             from .client_memory_scope import declare_builtin_client_lifetime
@@ -976,20 +1871,26 @@ class DashboardRuntime:
             if self._topology.requires_preparation and not self._fss:
                 before_preparation = self._audit_snapshot()
                 if not self._defer_inventory:
-                    await self._background_call(
+                    if input_preflight is not None:
+                        input_preflight()
+                    self._background_result(await self._background_call(
                         self._client.preprocess,
                         self.config.model_id,
                         count=self._inventory_rows,
-                    )
+                    ))
+                    if input_preflight is not None:
+                        input_preflight()
                 after_preparation = self._audit_snapshot()
                 with self._lock:
                     self._initial_preparation_audit = {
                         key: max(0, count - before_preparation.get(key, 0))
                         for key, count in after_preparation.items()
                     }
-            self._model_fingerprint, self.source_lock_digest = await self._background_call(
+            if input_preflight is not None:
+                input_preflight()
+            self._model_fingerprint, self.source_lock_digest = self._background_result(await self._background_call(
                 self._discover_model_identity
-            )
+            ))
             if before_offset_startup is not None:
                 after_offset_startup = self._audit_snapshot()
                 with self._lock:
@@ -1027,9 +1928,19 @@ class DashboardRuntime:
                 ),
             )
         except Exception as exc:
+            from .planned_client import _OwnedFatalCapsule, _WorkerOutcome, _capture_worker, _settle_owned
             from .benchmark_failure import capture_failure
-            capture_failure(self)
-            self._set(phase="error", error=f"startup failed: {type(exc).__name__}: {exc}")
+            diagnosed = _capture_worker(lambda: capture_failure(self))
+            def display():
+                private = bool(getattr(self, "_input_bindings", ()))
+                self._set(phase="error", error="local input startup failed" if private
+                          else f"startup failed: {type(exc).__name__}: {exc}")
+            displayed = _capture_worker(display)
+            outcome = _settle_owned(_WorkerOutcome(error=exc), secondary=(diagnosed, displayed))
+        else:
+            return
+        from .response_execution import _raise_owned_presentation
+        _raise_owned_presentation(_OwnedFatalCapsule(outcome))
 
     def begin(
         self,
@@ -1039,6 +1950,14 @@ class DashboardRuntime:
         *,
         temperature: float | None = None,
     ) -> str:
+        run_id, _ = self._begin_run(prompt, max_output_tokens, request_id, temperature=temperature)
+        return run_id
+
+    def _begin_run(self, prompt, max_output_tokens, request_id=None, *, temperature=None):
+        """Return the launched run's stable handle; public begin still returns its ID."""
+        from .prompt_input import is_token_input, reject_prepared_input
+        reject_prepared_input(prompt)
+        private_input = is_token_input(prompt)
         admission = getattr(self, "memory_preflight", None)
         if admission is not None and max_output_tokens > admission["estimate"]["max_output_tokens"]:
             raise ValueError("output cap exceeds the memory-admitted workload")
@@ -1054,10 +1973,15 @@ class DashboardRuntime:
         run_id = request_id or "run_" + secrets.token_hex(16)
         if not _RUN_ID.fullmatch(run_id):
             raise ValueError("request_id is invalid")
+        if self._asgi_loop is None or self._asgi_loop.is_closed():
+            raise RuntimeError("dashboard request loop is unavailable")
         with self._lock:
+            for previous_id, previous in tuple(self._run_workers.items()):
+                if not previous.is_alive() and previous_id not in self._run_outcomes:
+                    self._run_workers.pop(previous_id)
             if self.history is not None and self.history.contains(run_id):
                 raise RuntimeError("request_id already belongs to a completed run")
-            if self._state["phase"] != "ready":
+            if self._active_run is not None or self._state["phase"] != "ready":
                 raise RuntimeError("prepared inventory is not ready")
             if self._stopping.is_set() or not self._services_healthy():
                 raise RuntimeError("benchmark services are not healthy")
@@ -1066,30 +1990,19 @@ class DashboardRuntime:
                 max_output_tokens=max_output_tokens,
                 cold=not self._has_started_run,
                 started_at_ns=started_at_ns,
-                audit_before=self._audit_snapshot(),
+                audit_before={},
                 started_monotonic_ns=started_monotonic_ns,
-                protocol_start_cursor=self.store.protocol_cursor(),
+                protocol_start_cursor=0,
                 temperature=temperature,
+                private_input=private_input,
             )
-            if self._topology is not None and {
-                status.role for status in self._topology.statuses
-            } in ({"worker_a", "worker_b"}, {"worker_a", "worker_b", "worker_c"}, {"worker_a", "worker_b", "dealer"}):
-                try:
-                    capture.worker_metrics_before = self._topology.worker_process_metrics()
-                except (httpx.HTTPError, ValueError, RuntimeError):
-                    capture.worker_metrics_before = None
-            roles = (
-                ("client", *(status.role for status in self._topology.statuses))
-                if self._topology is not None
-                else ("client",)
-            )
-            self.store.begin_run_window(run_id, roles=roles)
             self._has_started_run = True
             self._active_run = capture
             self._state.update(
                 phase="preparing",
                 run_id=run_id,
-                prompt=prompt,
+                # Only the owned worker closure receives local token input.
+                prompt=None if private_input else prompt,
                 text="",
                 tokens=0,
                 started_at=None,
@@ -1111,311 +2024,155 @@ class DashboardRuntime:
             self._preparation_online_cpu_final = None
             self._preparation_online_operations = 0
             self._last_privacy_delta = {}
-            worker = threading.Thread(
-                target=self._execute_run,
-                args=(run_id, prompt, max_output_tokens),
-                daemon=True,
-                name="pllm-dashboard-chat",
-            )
+            worker = _RunJob(self, capture, prompt, max_output_tokens)
             self._worker = worker
-            worker.start()
-        return run_id
+            self._run_workers[run_id] = worker
+        from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
+        # Only a neutral module entry/control pair is queued. The supervisor
+        # retains the association between this private owner and the same Root.
+        scheduled = _capture_worker(lambda: self._schedule_run(worker))
+        if scheduled.error is not None:
+            with self._lock:
+                worker.launch = _settle_owned(scheduled, secondary=(worker.launch or _WorkerOutcome(),))
+        worker.submitted.set()
+        return run_id, worker
+
+    def _schedule_run(self, job):
+        with self._lock:
+            if job.claimed or job.scheduling or job.task is not None or job.retired.is_set():
+                return
+            job.scheduling = True
+        owner = _AsyncTaskOwner(self._drive_run, (job,))
+        owner.supervised = True
+        owner.loop = self._asgi_loop
+        with self._lock:
+            job.orchestration = owner
+            self._loop_jobs.append(owner)
+        owner.submit()
+        with self._lock:
+            job.scheduling = False
+
+    async def _drive_run(self, job):
+        from .planned_client import (_OwnedWaitState, _WorkerOutcome, _capture_async, _capture_worker,
+                                     _owned_thread, _settle_owned)
+        launch_wait = _OwnedWaitState()
+        while not job.submitted.is_set():
+            await launch_wait.checkpoint(0.01)
+        original_launch = job.launch
+        waited = launch_wait.settle(_WorkerOutcome())
+        job.launch = _settle_owned(original_launch or _WorkerOutcome(),
+            primary=_launch_primary(original_launch),
+            secondary=(waited,))
+        with self._lock:
+            if job.claimed:
+                return _WorkerOutcome()
+            job.claimed = True
+
+        executed = _WorkerOutcome()
+
+        def invoke():
+            nonlocal executed
+            self._request_context.active = True
+            try:
+                from .response_execution import execute_run
+                executed = execute_run(self, *job.payload, initial=job.launch)
+                return executed
+            finally:
+                self._request_context.active = False
+
+        transported = await _capture_async(_owned_thread(invoke, cancel=self._stopping.set))
+        outcome = transported if transported.error is not None else transported.value
+        if not isinstance(outcome, _WorkerOutcome):
+            outcome = _WorkerOutcome(error=RuntimeError("response completion missing"))
+        outcome = _settle_owned(outcome,
+            primary=_launch_primary(original_launch),
+            secondary=(executed, job.launch))
+        return outcome
+
+    async def _complete_run_job(self, job, outcome):
+        """Same Root completion owner, AFTER the request Task has been taken."""
+        from .planned_client import _OwnedWaitState, _WorkerOutcome, _capture_async, _capture_worker, _settle_owned
+        if job.completion_phase == "waiting":
+            waiting = _OwnedWaitState()
+            while not job.submitted.is_set():
+                await waiting.checkpoint(0.01)
+            job.completion_outcome = _settle_owned(outcome,
+                primary=_launch_primary(job.launch),
+                secondary=(job.launch or _WorkerOutcome(), waiting.settle(_WorkerOutcome())))
+            job.completion_phase = "fallback"
+        outcome = _settle_owned(job.completion_outcome, secondary=job.completion_failures)
+        # Pre-publication failure still belongs to this reserved Root. No
+        # request ran in the executor; complete its acquisition/report handoff.
+        if job.completion_phase == "fallback" and self._active_run is job.capture and not job.capture.report_attempted:
+            from .response_execution import execute_run
+            def complete_failed_launch():
+                return execute_run(self, *job.payload, initial=outcome)
+            if job.completion_owner is None:
+                job.completion_owner = _AsyncTaskOwner(self._background_call, (complete_failed_launch,))
+                with self._lock:
+                    self._loop_jobs.append(job.completion_owner)
+            fallback = await job.completion_owner.wait()
+            outcome = _settle_owned(outcome, secondary=(fallback,
+                fallback.value if isinstance(fallback.value, _WorkerOutcome) else _WorkerOutcome()))
+            job.completion_outcome = outcome
+            job.completion_phase = "report"
+        elif job.completion_phase == "fallback":
+            job.completion_phase = "report"
+        if job.completion_phase == "report":
+            from .response_execution import execute_run
+            job.completion_phase = "release"
+            if not job.capture.report_attempted:
+                # The executor rejected the completion callback. This failed-
+                # launch path cannot execute a request body; attempt its report
+                # and independent cleanup on the existing loop instead.
+                direct = _capture_worker(lambda: execute_run(self, *job.payload, initial=outcome))
+                outcome = _settle_owned(outcome, secondary=(direct,
+                    direct.value if isinstance(direct.value, _WorkerOutcome) else _WorkerOutcome()))
+            job.completion_outcome = outcome
+        if job.completion_phase == "release" and job.capture.report_attempted:
+            from .response_execution import execute_run
+            job.completion_phase = "releasing"
+            job.completion_release = _capture_worker(lambda: execute_run(self, *job.payload, _retired=outcome))
+        if job.completion_phase == "releasing":
+            # The invocation is irreversible; only settlement may resume. Cache
+            # survives a settlement failure without replaying execute_run.
+            if job.completion_release is None:
+                job.completion_release = _WorkerOutcome(error=RuntimeError("dashboard release result unavailable"))
+            released = job.completion_release
+            outcome = _settle_owned(outcome, secondary=(released,
+                released.value if isinstance(released.value, _WorkerOutcome) else _WorkerOutcome()))
+            job.completion_outcome = outcome
+            job.completion_phase = "handoff" if released.error is None else "blocked"
+        if job.completion_phase == "release":
+            job.completion_phase = "blocked"
+        with self._lock:
+            job.outcome = outcome
+            self._run_outcomes[job.capture.run_id] = outcome
+            if job.completion_phase == "handoff":
+                job.payload = None
+                job.retired.set()
+            else:
+                self._lifecycle_outcomes.append(outcome)
+            if outcome.error is not None and _dashboard_has_control_flow(outcome):
+                self._stopping.set()
+        return outcome
 
     def _execute_run(self, run_id: str, prompt: str | list[dict[str, str]], max_output_tokens: int) -> None:
-        assert self._client is not None
-        capture = self._active_run
-        if capture is None or capture.run_id != run_id:
-            return
-        # Counting owns and retires its own tokenizer before execution borrows one.
-        # One worker still owns admission through stream closure.
-        preflight_complete = False
-        try:
-            admission = getattr(self, "memory_preflight", None)
-            if admission is not None:
-                from .client import ProtocolError
-
-                try:
-                    count = self._client._core._response_input_tokens(self.config.model_id, prompt)
-                except ProtocolError as exc:
-                    exc.annotate_request_failure({"stage": "input_count", "role": "client",
-                                                 "code": "input_count_failed", "http_status": None})
-                    raise
-                if count > admission["estimate"]["max_input_tokens"]:
-                    raise ValueError("input exceeds the memory-admitted workload")
-            preflight_complete = True
-            with self._client.tokenizer_scope():
-                self._execute_scoped_run(run_id, prompt, max_output_tokens)
-        except Exception as exc:
-            from .benchmark_failure import capture_failure
-            capture_failure(self, phase="request", error=exc)
-            capture = self._active_run
-            if capture is not None and capture.run_id == run_id:
-                if not preflight_complete:
-                    if capture.preparation_finished_at_ns is None:
-                        capture.preparation_finished_at_ns = time.time_ns()
-                    capture.finished_at_ns = time.time_ns()
-                    capture.finished_monotonic_ns = time.monotonic_ns()
-                self._finish_run(capture, "failed", exc)
+        from .response_execution import execute_run
+        execute_run(self, run_id, prompt, max_output_tokens)
 
     def _execute_scoped_run(self, run_id: str, prompt: str | list[dict[str, str]], max_output_tokens: int) -> None:
-        assert self._client is not None
-        capture = self._active_run
-        if capture is None or capture.run_id != run_id:
-            return
-        try:
-            if self._topology is not None and self._topology.requires_preparation and not getattr(self, "_fss", False):
-                capture.preparation_started_at_ns = time.time_ns()
-                capture.preparation_started_monotonic_ns = time.monotonic_ns()
-                self._set(preparation_started_at=capture.preparation_started_at_ns / 1_000_000_000)
-                previous_inventory = self._client.prepared_inventory_status(self.config.model_id)
-                (
-                    capture.inventory_consumed_before,
-                    capture.inventory_burned_before,
-                ) = self._inventory_totals(previous_inventory)
-                required = self._client.prepared_rows_for_response(
-                    prompt,
-                    max_output_tokens,
-                    model=self.config.model_id,
-                )
-                capture.inventory_required = int(required)
-                capture.input_tokens = max(0, required - max(0, max_output_tokens - 1))
-                admission = getattr(self, "memory_preflight", None)
-                if admission is not None and capture.input_tokens > admission["estimate"]["max_input_tokens"]:
-                    raise ValueError("input exceeds the memory-admitted workload")
-                preparation = self._client.prepare_response(prompt, max_output_tokens, model=self.config.model_id) or {}
-                capture.inventory_generated = max(0, int(preparation.get("generated", 0)))
-                current_inventory = self._client.prepared_inventory_status(self.config.model_id)
-                same_inventory = current_inventory.get("id") == previous_inventory.get("id")
-                if not same_inventory:
-                    self._inventory_burned_total += int(previous_inventory.get("burned", 0))
-                    self._inventory_consumed_total += int(previous_inventory.get("consumed", 0))
-                if same_inventory:
-                    capture.inventory_reused = min(
-                        required,
-                        max(0, int(previous_inventory.get("available", 0))),
-                    )
-                (
-                    capture.inventory_consumed_before,
-                    capture.inventory_burned_before,
-                ) = self._inventory_totals(current_inventory)
-                capture.preparation_finished_at_ns = time.time_ns()
-                capture.preparation_finished_monotonic_ns = time.monotonic_ns()
-                self._set(
-                    preparation_finished_at=(capture.preparation_finished_at_ns / 1_000_000_000)
-                )
-            else:
-                current_inventory = {"required": False}
-
-            time.sleep(0.6)
-            telemetry = self.store.snapshot()
-            capture.online_started_at_ns = time.time_ns()
-            capture.online_started_monotonic_ns = time.monotonic_ns()
-            audit = self._audit_snapshot()
-            preparation_cpu = telemetry["services"]["pllm-preparation"].get("cpu_seconds")
-            with self._lock:
-                self._online_traffic_baseline = dict(telemetry["traffic"])
-                self._preparation_cpu_baseline = (
-                    None if preparation_cpu is None else float(preparation_cpu)
-                )
-                self._preparation_attempts_baseline = audit.get("preparation_attempts", 0)
-                self._online_traffic_final = None
-                self._preparation_online_cpu_final = None
-                self._preparation_online_operations = 0
-                self._state.update(
-                    phase="online",
-                    started_at=capture.online_started_at_ns / 1_000_000_000,
-                    inventory=current_inventory,
-                )
-        except Exception as exc:
-            from .benchmark_failure import capture_failure
-            capture_failure(self, phase="request", error=exc)
-            if capture.preparation_finished_at_ns is None:
-                capture.preparation_finished_at_ns = time.time_ns()
-            capture.finished_at_ns = time.time_ns()
-            capture.finished_monotonic_ns = time.monotonic_ns()
-            self._finish_run(capture, "failed", exc)
-            return
-        self._run_chat(prompt, max_output_tokens)
+        from .response_execution import execute_prepared_run
+        return execute_prepared_run(self, run_id, prompt, max_output_tokens)
 
     @staticmethod
     def _completed_usage(event: Any) -> tuple[int, int] | None:
-        response = (
-            event.get("response") if isinstance(event, dict) else getattr(event, "response", None)
-        )
-        if response is None:
-            return None
-        usage = (
-            response.get("usage")
-            if isinstance(response, dict)
-            else getattr(response, "usage", None)
-        )
-        if usage is None:
-            return None
-        try:
-            if isinstance(usage, dict):
-                input_tokens = int(usage["input_tokens"])
-                output_tokens = int(usage["output_tokens"])
-            else:
-                input_tokens = int(usage.input_tokens)
-                output_tokens = int(usage.output_tokens)
-        except (AttributeError, KeyError, TypeError, ValueError):
-            return None
-        if input_tokens < 0 or output_tokens < 0:
-            return None
-        return input_tokens, output_tokens
+        from .response_execution import completed_usage
+        return completed_usage(event)
 
     def _run_chat(self, prompt: str | list[dict[str, str]], max_output_tokens: int) -> None:
-        assert self._client is not None
-        capture = getattr(self, "_active_run", None)
-        delta_count = 0
-        authoritative_usage: tuple[int, int] | None = None
-        completed_at_ns: int | None = None
-        completed_monotonic_ns: int | None = None
-        saw_completed = False
-        response_id = None
-        stream = None
-        temperature = _validate_request_temperature(
-            capture.temperature
-            if capture is not None
-            else getattr(self.config, "temperature", None)
-        )
-        if getattr(self, "_delegated", False):
-            temperature = 0.0 if temperature is None else temperature
-        capture_output_digest = _validate_output_digest_capture(
-            getattr(self.config, "capture_output_digest", False)
-        )
-        self._set(
-            sampling=_sampling_choice(temperature), capture_output_digest=capture_output_digest
-        )
-        try:
-            from opentelemetry import trace
-
-            with trace.get_tracer("pllm.dashboard").start_as_current_span("pllm.chat") as span:
-                span.set_attribute("gen_ai.request.model", self.config.model_id)
-                span.set_attribute("gen_ai.request.max_tokens", max_output_tokens)
-                sampling_options = {"temperature": temperature} if temperature is not None else {}
-                stream = self._client.responses.create(
-                    model=self.config.model_id,
-                    input=prompt,
-                    max_output_tokens=max_output_tokens,
-                    stream=True,
-                    **sampling_options,
-                )
-                for event in cast(Iterable[Any], stream):
-                    event_type = event.get("type") if isinstance(event, dict) else event.type
-                    now_ns = time.time_ns()
-                    if event_type in {"response.created", "response.completed", "response.incomplete"}:
-                        response_value = event.get("response") if isinstance(event, dict) else event.response
-                        response_id = (response_value.get("id") if isinstance(response_value, dict)
-                                       else getattr(response_value, "id", None)) or response_id
-                    if event_type in {"response.completed", "response.incomplete"}:
-                        saw_completed = True
-                        authoritative_usage = self._completed_usage(event)
-                        completed_at_ns = now_ns
-                        completed_monotonic_ns = time.monotonic_ns()
-                        response = (
-                            event.get("response") if isinstance(event, dict) else event.response
-                        )
-                        if isinstance(response, dict):
-                            terminal_status = response.get(
-                                "status",
-                                "incomplete"
-                                if event_type == "response.incomplete"
-                                else "completed",
-                            )
-                        else:
-                            terminal_status = getattr(response, "status", None)
-                        generation = {"response_status": terminal_status}
-                        if event_type == "response.incomplete" and terminal_status == "incomplete":
-                            details = (response.get("incomplete_details") if isinstance(response, dict)
-                                       else getattr(response, "incomplete_details", None))
-                            reason = details.get("reason") if isinstance(details, dict) else None
-                            # Snapshot the terminal issuer's public enum now; do
-                            # not retain its mutable dict, callbacks or payloads.
-                            if type(reason) is str and reason in {"max_output_tokens", "content_filter"}:
-                                generation["incomplete_details"] = {"reason": reason}
-                        if capture_output_digest:
-                            # Public-task verification only; ordinary runs never fingerprint output.
-                            text = (
-                                "".join(
-                                    str(content.get("text", ""))
-                                    for item in response.get("output", [])
-                                    if item.get("type") == "message"
-                                    for content in item.get("content", [])
-                                    if content.get("type") == "output_text"
-                                )
-                                if isinstance(response, dict)
-                                else getattr(response, "output_text", None)
-                            )
-                            generation["output_text_digest"] = (
-                                hashlib.sha256(
-                                    json.dumps(text, sort_keys=True).encode()
-                                ).hexdigest()
-                                if isinstance(text, str)
-                                else None
-                            )
-                        self._set(generation=generation)
-                        continue
-                    if event_type != "response.output_text.delta":
-                        continue
-                    delta_count += 1
-                    if capture is not None:
-                        capture.first_token_at_ns = capture.first_token_at_ns or now_ns
-                        capture.last_token_at_ns = now_ns
-                        token_monotonic_ns = time.monotonic_ns()
-                        capture.first_token_monotonic_ns = (
-                            capture.first_token_monotonic_ns or token_monotonic_ns
-                        )
-                        capture.last_token_monotonic_ns = token_monotonic_ns
-                    delta = event.get("delta") if isinstance(event, dict) else event.delta
-                    with self._lock:
-                        self._state["text"] += delta or ""
-                        self._state["tokens"] = delta_count
-                        self._state["first_token_at"] = (
-                            self._state["first_token_at"] or now_ns / 1_000_000_000
-                        )
-                        self._state["last_token_at"] = now_ns / 1_000_000_000
-            if not saw_completed:
-                raise _IncompleteResponseError("response stream ended before a terminal response")
-        except Exception as exc:
-            from .benchmark_failure import capture_failure
-            capture_failure(self, phase="request", error=exc)
-            finished_at_ns = time.time_ns()
-            if capture is None:
-                self._finish_legacy_run(finished_at_ns, exc)
-                return
-            capture.finished_at_ns = finished_at_ns
-            capture.finished_monotonic_ns = time.monotonic_ns()
-            capture.output_tokens = delta_count
-            self._finish_run(capture, "failed", exc)
-            return
-        finally:
-            # Dashboard requests supply complete contexts, never a previous
-            # response ID. Retire response-owned KV/history after collecting the
-            # result; qualified prefix-cache blocks have independent ownership.
-            if stream is not None and callable(getattr(stream, "close", None)):
-                with suppress(Exception):
-                    stream.close()
-            core = getattr(self._client, "_core", None)
-            if response_id and callable(getattr(core, "evict_response", None)):
-                core.evict_response(response_id)
-
-        finished_at_ns = completed_at_ns or time.time_ns()
-        if capture is None:
-            self._finish_legacy_run(finished_at_ns, None)
-            return
-        capture.finished_at_ns = finished_at_ns
-        capture.finished_monotonic_ns = completed_monotonic_ns or time.monotonic_ns()
-        if authoritative_usage is not None:
-            capture.input_tokens, capture.output_tokens = authoritative_usage
-            capture.token_usage_authoritative = True
-        else:
-            capture.output_tokens = delta_count
-        self._set(
-            tokens=capture.output_tokens,
-            finished_at=finished_at_ns / 1_000_000_000,
-        )
-        self._finish_run(capture, "completed", None)
+        from .response_execution import run_chat
+        return run_chat(self, prompt, max_output_tokens)
 
     def _capture_online_telemetry(self) -> None:
         from pllm.runtime.telemetry import force_flush_telemetry
@@ -1485,202 +2242,8 @@ class DashboardRuntime:
         status: str,
         error: Exception | None,
     ) -> None:
-        from .benchmark_failure import capture_failure
-
-        failure_diagnostics = (capture_failure(self, phase="request", error=error)
-                               if error is not None else None)
-        if capture.finished_at_ns is None:
-            capture.finished_at_ns = time.time_ns()
-        if capture.finished_monotonic_ns is None:
-            capture.finished_monotonic_ns = time.monotonic_ns()
-        display_error = f"{type(error).__name__}: {error}" if error is not None else None
-        self._set(
-            finished_at=capture.finished_at_ns / 1_000_000_000,
-            error=display_error,
-        )
-        try:
-            time.sleep(0.6)
-            if capture.online_started_at_ns is not None:
-                self._capture_online_telemetry()
-        except Exception as telemetry_error:
-            if display_error is None:
-                display_error = f"telemetry failed: {type(telemetry_error).__name__}"
-
-        try:
-            capture.process_metrics = self.store.finish_run_window(capture.run_id)
-            if self._topology is not None and (not self._topology.requires_preparation or getattr(self, "_fss", False)):
-                capture.process_metrics.pop("preparation", None)
-            if self._topology is not None and {
-                status.role for status in self._topology.statuses
-            } in ({"worker_a", "worker_b"}, {"worker_a", "worker_b", "worker_c"}, {"worker_a", "worker_b", "dealer"}):
-                try:
-                    after = self._topology.worker_process_metrics()
-                except (httpx.HTTPError, ValueError, RuntimeError):
-                    after = {}
-                for role in (status.role for status in self._topology.statuses):
-                    before_value = (capture.worker_metrics_before or {}).get(role, {})
-                    after_value = after.get(role, {})
-                    before_cpu = before_value.get("cpu_ns")
-                    after_cpu = after_value.get("cpu_ns")
-                    capture.process_metrics[role] = {
-                        "cpu_seconds": (
-                            max(0.0, (after_cpu - before_cpu) / 1_000_000_000)
-                            if before_cpu is not None
-                            and after_cpu is not None
-                            and after_cpu >= before_cpu
-                            else None
-                        ),
-                        "rss_peak_bytes": after_value.get("peak_rss_bytes"),
-                    }
-                    if getattr(self, "_fss", False):
-                        from .benchmark_delegated import fss_phase_timing_delta
-
-                        timing = fss_phase_timing_delta(
-                            before_value.get("phase_timing"), after_value.get("phase_timing"))
-                        if timing is not None:
-                            capture.process_metrics[role]["phase_timing"] = timing
-        except Exception as telemetry_error:
-            capture.process_metrics = {}
-            if display_error is None:
-                display_error = f"telemetry failed: {type(telemetry_error).__name__}"
-        inventory: dict[str, Any] = {}
-        client = self._client
-        if client is not None and getattr(self, "_fss", False) and status == "completed":
-            from .benchmark_delegated import completed_fss_contract
-
-            manifest = getattr(client._core, "_completed_program", None)
-            if manifest is not None:
-                self._runtime_contract = completed_fss_contract(self._runtime_contract, manifest)
-        if client is not None and not getattr(self, "_fss", False) and (self._topology is None or self._topology.requires_preparation):
-            try:
-                inventory = client.prepared_inventory_status(self.config.model_id)
-            except Exception:
-                pass
-        try:
-            consumed, burned = self._inventory_totals(inventory)
-        except (TypeError, ValueError):
-            consumed = capture.inventory_consumed_before
-            burned = capture.inventory_burned_before
-            if display_error is None:
-                display_error = "inventory metrics were invalid"
-        try:
-            audit_after = self._audit_snapshot()
-            privacy_delta = {
-                key: max(0, value - capture.audit_before.get(key, 0))
-                for key, value in audit_after.items()
-            }
-            self._last_privacy_delta = privacy_delta
-            from .topology_accounting import measured_decode_window
-
-            roles = (
-                ("client", *(item.role for item in self._topology.statuses))
-                if self._topology is not None else ("client", "preparation", "inference")
-            )
-            decode_measured = (
-                not getattr(self, "_fss", False) and status == "completed" and capture.token_usage_authoritative
-                and capture.output_tokens is not None and capture.output_tokens > 0
-            )
-            decode_bytes = decode_tokens = None
-            if decode_measured:
-                assert capture.output_tokens is not None
-                window = measured_decode_window(privacy_delta, output_tokens=capture.output_tokens, roles=roles)
-                if window is not None:
-                    decode_bytes, decode_tokens = window
-            run = BenchmarkRun(
-                run_id=capture.run_id,
-                status=status,
-                model_id=self.config.model_id,
-                model_fingerprint=self._model_fingerprint,
-                max_output_tokens=capture.max_output_tokens,
-                cold=capture.cold,
-                warm=not capture.cold,
-                started_at_ns=capture.started_at_ns,
-                preparation_started_at_ns=capture.preparation_started_at_ns,
-                preparation_finished_at_ns=capture.preparation_finished_at_ns,
-                online_started_at_ns=capture.online_started_at_ns,
-                first_token_at_ns=capture.first_token_at_ns,
-                last_token_at_ns=capture.last_token_at_ns,
-                finished_at_ns=capture.finished_at_ns,
-                full_seconds=(capture.finished_monotonic_ns - capture.started_monotonic_ns)
-                / 1_000_000_000,
-                preparation_seconds=(
-                    (
-                        capture.preparation_finished_monotonic_ns
-                        - capture.preparation_started_monotonic_ns
-                    )
-                    / 1_000_000_000
-                    if capture.preparation_started_monotonic_ns is not None
-                    and capture.preparation_finished_monotonic_ns is not None
-                    else None
-                ),
-                transition_seconds=(
-                    (
-                        capture.online_started_monotonic_ns
-                        - capture.preparation_finished_monotonic_ns
-                    )
-                    / 1_000_000_000
-                    if capture.preparation_finished_monotonic_ns is not None
-                    and capture.online_started_monotonic_ns is not None
-                    else None
-                ),
-                online_seconds=(
-                    (capture.finished_monotonic_ns - capture.online_started_monotonic_ns)
-                    / 1_000_000_000
-                    if capture.online_started_monotonic_ns is not None
-                    else None
-                ),
-                ttft_seconds=(
-                    (capture.first_token_monotonic_ns - capture.online_started_monotonic_ns)
-                    / 1_000_000_000
-                    if capture.online_started_monotonic_ns is not None
-                    and capture.first_token_monotonic_ns is not None
-                    else None
-                ),
-                generation_seconds=(
-                    (capture.last_token_monotonic_ns - capture.first_token_monotonic_ns)
-                    / 1_000_000_000
-                    if capture.first_token_monotonic_ns is not None
-                    and capture.last_token_monotonic_ns is not None
-                    else None
-                ),
-                input_tokens=capture.input_tokens,
-                output_tokens=capture.output_tokens,
-                token_usage_authoritative=capture.token_usage_authoritative,
-                decode_online_body_bytes=decode_bytes,
-                decode_output_tokens=decode_tokens,
-                inventory_required=capture.inventory_required,
-                inventory_generated=capture.inventory_generated,
-                inventory_reused=capture.inventory_reused,
-                inventory_consumed=max(0, consumed - capture.inventory_consumed_before),
-                inventory_burned=max(0, burned - capture.inventory_burned_before),
-                privacy_delta=privacy_delta,
-                process_metrics=capture.process_metrics,
-                failure_type=type(error).__name__ if error is not None else None,
-                failure_diagnostics=failure_diagnostics,
-                output_delivery=self._state.get("output_delivery", "incremental"),
-            )
-            if self.history is not None:
-                self.history.add(run)
-            if getattr(self, "_fss", False):
-                from .benchmark_delegated import fss_body_accounting
-                self._set(body_accounting=fss_body_accounting({"privacy": privacy_delta, "processes": capture.process_metrics}),
-                          preparation_roles=["dealer"], ttft_scope="sdk_call_to_final_disclosure_including_preprocessing")
-        except Exception as history_error:
-            if display_error is None:
-                display_error = f"history write failed: {type(history_error).__name__}"
-        if capture.cold:
-            cold_cpu = self._sample_lifetime_cpu()
-            with self._lock:
-                self._cold_first_response_cpu = cold_cpu
-        with self._lock:
-            if self._active_run is capture:
-                self._active_run = None
-            self._worker = None
-            self._state.update(
-                phase="ready" if self._services_healthy() else "error",
-                inventory=inventory,
-                error=display_error,
-            )
+        from .response_execution import finish_run
+        return finish_run(self, capture, status, error)
 
     def snapshot(self, protocol_after: int = 0) -> dict[str, Any]:
         with self._lock:
@@ -1775,68 +2338,287 @@ class DashboardRuntime:
         except BaseException:
             return report(UNAVAILABLE)
 
+    def _settle_stop_outcome(self, outcome):
+        """Shared stop primary is sticky; later faults only add lifetime history."""
+        from .planned_client import _WorkerOutcome, _settle_owned
+        if self._stop_primary is None:
+            for previous in (self._stop_outcome, *self._stop_failures, outcome):
+                selected = _launch_primary(previous)
+                if selected is not None:
+                    self._stop_primary = selected
+                    break
+        settled = _settle_owned(self._stop_outcome or _WorkerOutcome(),
+            primary=self._stop_primary, secondary=(*self._stop_failures, outcome))
+        # Preserve the selected transport envelope if historical originals were
+        # imported; never promote an external original over that fresh envelope.
+        selected = _launch_primary(settled)
+        if selected is not None:
+            self._stop_primary = selected
+        return settled
+
     async def stop(self) -> None:
-        with self._lock:
-            if self._stop_started:
-                return
-            self._stop_started = True
-            self._stopping.set()
-            worker = self._worker
-        guard = getattr(self, "_memory_guard", None)
-        if self._client is not None:
+        from .planned_client import (_OwnedFatalCapsule, _OwnedWaitState, _WorkerOutcome,
+                                     _capture_async, _settle_owned)
+        waiting = _OwnedWaitState()
+        while True:
+            with self._lock:
+                self._stopping.set()
+                if not self._stop_active and self._stop_phase in {"completed", "blocked"}:
+                    outcome = self._stop_outcome or _WorkerOutcome()
+                    break
+                leader = not self._stop_active
+                if leader:
+                    # An idle unfinished phase is recoverable. Followers claim
+                    # custody atomically, rather than treating a failed attempt
+                    # as completed resource shutdown.
+                    self._stop_active = True
+                    self._stop_started = True
+            if not leader:
+                await waiting.checkpoint(0.01)
+                continue
             try:
-                await asyncio.wait_for(
-                    self._background_call(self._client.close),
-                    timeout=self._CLIENT_CLOSE_TIMEOUT_SECONDS,
-                )
-            except Exception:
-                pass
-        topology = getattr(self, "_topology", None)
-        if topology is not None:
-            try:
+                stop_cache = self._new_transport_cache()
+                outcome = _lifecycle_carrier(await _capture_async(self._stop_owned_resources(waiting)),
+                                             cache=stop_cache)
+                outcome = self._settle_stop_outcome(outcome)
+                self._stop_outcome = outcome
+                if outcome.error is not None:
+                    with self._lock:
+                        self._lifecycle_outcomes.append(outcome)
+                    self._stop_failures.append(outcome)
+            except BaseException as error:
+                # Settlement/bookkeeping failures also become a shared attempt
+                # result; the finally below always relinquishes coordination.
+                failed = _WorkerOutcome(error=error)
+                self._stop_failures.append(failed)
+                outcome = self._settle_stop_outcome(failed)
+                self._stop_outcome = outcome
+                self._stop_failures.append(outcome)
                 with self._lock:
-                    self._topology_close_identity = id(topology)
+                    self._lifecycle_outcomes.append(outcome)
+            finally:
+                # Relinquish coordination, not responsibility for recoverable
+                # phases. Yield below so a waiting follower can claim custody.
+                with self._lock:
+                    self._stop_active = False
+                    self._stop_started = self._stop_phase == "completed"
+            if self._stop_phase not in {"completed", "blocked"}:
+                await waiting.checkpoint(0.01)
+        await waiting.completion_checkpoint()
+        outcome = waiting.settle(outcome) if waiting.primary is not None or waiting.failures else outcome
+        if outcome.error is not None:
+            from .response_execution import _raise_owned_presentation
+            _raise_owned_presentation(_OwnedFatalCapsule(outcome))
+
+    async def _stop_owned_resources(self, state):
+        from .planned_client import (_OwnedFatalCapsule, _OwnedWaitState, _WorkerOutcome,
+                                     _capture_async, _capture_worker, _owned_thread,
+                                     _settle_owned)
+        failures = self._stop_failures
+        # Unblock startup first. Cancellation is a request, never quiescence.
+        startup = self._startup_owner
+        if self._stop_phase == "unblock":
+            self._stop_phase = "inventory"
+            if startup is not None and self._startup_outcome is None:
+                failures.append(_capture_worker(startup._cancel_published))
+        if self._stop_resources is None:
+            self._stop_resources = ({}, [], set(), {})
+        acquired, entries, reconciled, dependent = self._stop_resources
+        if self._stop_phase == "inventory":
+            # Each getter is an independent acquisition; failed custody stays rooted.
+            for name in ("_memory_guard", "_topology", "_client", "_temporary"):
+                if name not in acquired:
+                    item = _capture_worker(lambda name=name: getattr(self, name, None))
+                    acquired[name] = item
+                    failures.append(item)
+            self._stop_phase = "initial_closes"
+
+        async def close_owner(entry):
+            # Method lookup belongs INSIDE capture, not argument evaluation.
+            def close():
+                with entry["lock"]:
+                    if entry["rejected"] or entry["attempted"]:
+                        return None
+                    entry["attempted"] = True
+                value = entry["owner"].close()
+                entry["closed"] = True
+                return value
+            async def launch():
+                return await _owned_thread(close, cancel=lambda: None)
+            close_cache = self._new_transport_cache()
+            result = _lifecycle_carrier(await _capture_async(launch()), cache=close_cache)
+            with entry["lock"]:
+                fallback = not entry["attempted"]
+                if fallback:
+                    # Revoke the callback before any direct call. An ambiguously
+                    # accepted executor callback can no longer call owner.close.
+                    entry["rejected"] = True
+                    entry["attempted"] = True
+            if fallback:
+                def direct_close():
+                    value = entry["owner"].close()
+                    entry["closed"] = True
+                    return value
+                direct = _capture_worker(direct_close)
+                result = _settle_owned(result, secondary=(direct,))
+            entry["outcome"] = result
+            if entry["provider"]:
+                self._topology_close_outcome = "completed" if entry["closed"] else "error"
+                def retain_snapshot():
+                    from ._retirement_observation import MAX_SUMMARY_BYTES
+                    snapshot = getattr(entry["owner"], "_retirement_snapshot", None)
+                    self._topology_close_snapshot = (snapshot if type(snapshot) is bytes
+                        and len(snapshot) <= MAX_SUMMARY_BYTES else None)
+                result = _settle_owned(result, secondary=(_capture_worker(retain_snapshot),))
+            return result
+
+        async def launch_closes(inventory):
+            added = []
+            for name, provider in (("_topology", True), ("_client", False)):
+                acquisition = inventory[name]
+                if acquisition.error is not None or acquisition.value is None:
+                    continue
+                owner = acquisition.value
+                if any(entry["owner"] is owner for entry in entries):
+                    continue
+                entry = dict(owner=owner, provider=provider, attempted=False,
+                             closed=False, outcome=None, task=None,
+                             lock=threading.Lock(), rejected=False)
+                entries.append(entry)
+                if provider:
+                    self._topology_close_identity = id(owner)
                     self._topology_close_outcome = "incomplete"
                     self._topology_close_snapshot = None
-            except BaseException:
-                self._topology_close_snapshot = None
-            outcome = "error"
-            try:
-                await asyncio.to_thread(topology.close)
-            except Exception:
-                pass
-            else:
-                outcome = "completed"
-            finally:
-                # Retain bounded metadata, not another topology/process root.
-                # Its identity also rules out reuse of an old topology's id().
-                try:
-                    from ._retirement_observation import MAX_SUMMARY_BYTES
-                    snapshot = getattr(topology, "_retirement_snapshot", None)
-                    if type(snapshot) is not bytes or len(snapshot) > MAX_SUMMARY_BYTES:
-                        snapshot = None
-                except BaseException:
-                    snapshot = None
-                try:
-                    with self._lock:
-                        self._topology_close_outcome = outcome
-                        self._topology_close_snapshot = snapshot
-                except BaseException:
-                    self._topology_close_snapshot = None
-        if worker is not None and worker.is_alive():
-            await asyncio.to_thread(worker.join, self._WORKER_JOIN_TIMEOUT_SECONDS)
-        worker_alive = worker is not None and worker.is_alive()
+                added.append(entry)
+            # Resume publication of previously rooted entries after a fault.
+            added = [entry for entry in entries if not entry.get("publication_finished")]
+            for entry in added:
+                if entry["task"] is None:
+                    entry["task"] = _AsyncTaskOwner(close_owner, (entry,))
+                task = entry["task"]
+                with self._lock:
+                    if task not in self._loop_jobs:
+                        self._loop_jobs.append(task)
+                task.submit()
+            # Pump EVERY independent close before waiting for any retirement.
+            while True:
+                undecided = False
+                for entry in added:
+                    task = entry["task"]
+                    await task.publish_after_checkpoint(state)
+                    with task.control.lock:
+                        undecided |= not (task.control.published or task.control.aborted)
+                if not undecided:
+                    break
+                await state.checkpoint(0.01)
+            for entry in added:
+                task = entry["task"]
+                with task.control.lock:
+                    aborted = task.control.aborted
+                if aborted and not entry["attempted"]:
+                    # Aborted payload cannot run later. Actual ambiguous Task
+                    # custody remains rooted; this is NOT its retirement proof.
+                    fallback_cache = self._new_transport_cache()
+                    failures.append(_lifecycle_carrier(await _capture_async(close_owner(entry)),
+                                                        cache=fallback_cache))
+                entry["publication_finished"] = True
+
+        if self._stop_phase == "initial_closes":
+            await launch_closes(acquired)
+            self._stop_phase = "startup"
+        if self._stop_phase == "startup":
+            if startup is not None:
+                # Cached outcome alone never substitutes for actual Task retirement.
+                started = await startup.wait()
+                if started is not startup.cached_final and started.error is not None:
+                    state.fail(started)
+                if self._startup_outcome is None:
+                    self._startup_outcome = startup.cached_final or started
+                    self._lifecycle_outcomes.append(self._startup_outcome)
+            self._stop_phase = "final_inventory"
+        # Startup is now physically quiescent. Reconcile successful acquisitions
+        # for late handoff; a failed getter is never implicitly retried.
+        if self._stop_phase == "final_inventory":
+            for name, previous in tuple(acquired.items()):
+                if previous.error is None and name not in reconciled:
+                    current = _capture_worker(lambda name=name: getattr(self, name, None))
+                    failures.append(current)
+                    acquired[name] = current
+                    reconciled.add(name)
+            self._stop_phase = "late_closes"
+        if self._stop_phase == "late_closes":
+            await launch_closes(acquired)
+            self._stop_phase = "close_retirement"
+        if self._stop_phase == "close_retirement":
+            for entry in entries:
+                if not entry.get("collected"):
+                    result = await entry["task"].wait()
+                    self._retain_async_transport(entry["task"])
+                    if result is not entry["task"].cached_final and result.error is not None:
+                        state.fail(result)
+                    failures.append(entry["task"].cached_final or result)
+                    entry["collected"] = True
+            self._stop_phase = "requests"
+
+        # Cancellation never authorizes dependent directory/guard release.
+        while self._stop_phase == "requests":
+            # Shutdown drives recovery even after supervisor has failed.
+            await self._recover_lifecycle_jobs()
+            with self._lock:
+                owners = tuple(self._loop_jobs)
+            pending_owners = False
+            for owner in owners:
+                if owner is startup:
+                    continue
+                async def pump(owner=owner):
+                    owner.submit()
+                    await owner.publish_after_checkpoint(state)
+                    return owner.poll_retirement()
+                poll_cache = self._new_transport_cache()
+                pumped = _lifecycle_carrier(await _capture_async(pump()), cache=poll_cache)
+                if pumped.error is not None:
+                    failures.append(pumped)
+                # Coordination owners await stop itself. Keep them rooted and
+                # pump publication, but join them only in the final drain.
+                if not owner.stop_dependent:
+                    pending_owners |= pumped.error is not None or not pumped.value
+                self._release_empty_transport_poll(poll_cache, pumped)
+            with self._lock:
+                blocked = (any(item.error is not None for item in acquired.values())
+                    or any(not entry["closed"] for entry in entries)
+                    or any(job.completion_phase == "blocked" for job in self._run_workers.values()))
+                pending = (pending_owners or any(job.is_alive() for job in self._run_workers.values()) or any(
+                    not job["consumed"] and job["delivered"] is None and (
+                        job["completion"] is None or not job["completion"].done())
+                    for job in self._background_jobs))
+            if blocked:
+                self._stop_phase = "blocked"
+                return self._settle_stop_outcome(_WorkerOutcome(
+                    error=RuntimeError("dashboard stop retains unretired resources")))
+            if not pending:
+                self._stop_phase = "dependent"
+                break
+            await state.checkpoint(0.01)
+        temporary = acquired["_temporary"].value
+        guard = acquired["_memory_guard"].value
+        if temporary is not None and (acquired["_topology"].value is None
+                or self._topology_close_outcome == "completed"):
+            if "temporary" not in dependent:
+                dependent["temporary"] = _capture_worker(lambda: temporary.cleanup())
+                failures.append(dependent["temporary"])
+        if guard is not None and "guard" not in dependent:
+            dependent["guard"] = _capture_worker(lambda: guard.close())
+            failures.append(dependent["guard"])
+        # An unsuccessful dependent retirement is still owned, not a finished
+        # stop. Do not retry a failed getter/call or advertise a refunded owner.
+        if any(item.error is not None for item in dependent.values()):
+            self._stop_phase = "blocked"
+            return self._settle_stop_outcome(_WorkerOutcome())
+        outcome = self._settle_stop_outcome(_WorkerOutcome())
         with self._lock:
-            background_threads = list(self._background_threads)
-        for thread in background_threads:
-            await asyncio.to_thread(thread.join, self._BACKGROUND_JOIN_TIMEOUT_SECONDS)
-        background_alive = any(thread.is_alive() for thread in background_threads)
-        try:
-            if self._temporary is not None and not worker_alive and not background_alive:
-                self._temporary.cleanup()
-        finally:
-            if guard is not None:
-                guard.close()
+            self._stop_phase = "completed"
+            self._stop_finished.set()
+        return outcome
 
     def has_live_worker(self) -> bool:
         with self._lock:
@@ -1889,19 +2671,82 @@ def create_dashboard_app(config: DashboardConfig) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
-        startup = asyncio.create_task(runtime.start())
-        try:
-            yield
-        finally:
+        from .planned_client import (_OwnedFatalCapsule, _OwnedWaitState, _WorkerOutcome, _capture_async,
+                                     _capture_worker, _drain_owned, _settle_owned)
+
+        async def start():
+            async def invoke():
+                return await runtime.start()
+            startup_cache = runtime._new_transport_cache()
+            outcome = _lifecycle_carrier(await _capture_async(invoke()), cache=startup_cache)
+            if outcome.error is not None:
+                displayed = _capture_worker(lambda: runtime._set(phase="error", error="dashboard startup failed"))
+                outcome = _settle_owned(outcome, secondary=(displayed,))
+            return outcome
+
+        # Each neutral owner is durable before creation. Its trampoline captures
+        # the WHOLE coroutine, including startup bookkeeping/getter failures.
+        startup = _AsyncTaskOwner(start)
+        runtime._loop_jobs.append(startup)
+        runtime._startup_owner = startup
+        supervisor = _AsyncTaskOwner(lambda: runtime._supervise_lifecycle())
+        supervisor.stop_dependent = True
+        runtime._supervisor_owner = supervisor
+        runtime._loop_jobs.append(supervisor)
+        startup.submit()
+        supervisor.submit()
+        boot = _OwnedWaitState()
+        while True:
+            await startup.publish_after_checkpoint()
+            await supervisor.publish_after_checkpoint()
+            if boot.primary is not None or boot.failures:
+                startup._cancel_published()
+                supervisor._cancel_published()
+            with startup.control.lock:
+                start_decided = startup.control.published or startup.control.aborted
+            with supervisor.control.lock:
+                supervise_decided = supervisor.control.published or supervisor.control.aborted
+            if start_decided and supervise_decided:
+                break
+            await boot.checkpoint(0.01)
+        creation_failed = startup.control.aborted or supervisor.control.aborted
+        body = _WorkerOutcome()
+        if not creation_failed:
             try:
-                await runtime.stop()
-                await asyncio.wait_for(asyncio.shield(startup), timeout=10)
-            except TimeoutError:
-                startup.cancel()
-            except Exception:
-                pass
-            if not runtime.has_live_worker():
-                history.close()
+                yield
+            except BaseException as error:
+                body_cache = runtime._new_transport_cache()
+                body = _lifecycle_carrier(_WorkerOutcome(error=error), cache=body_cache)
+        # All framework delivery happens below, OUTSIDE active handlers. Child
+        # Tasks only ever return private carriers, including KeyboardInterrupt.
+        cancelled = _capture_worker(startup._cancel_published)
+        stop_cache = runtime._new_transport_cache()
+        stopped = _lifecycle_carrier(await _capture_async(runtime.stop()), cache=stop_cache)
+        started = runtime._startup_outcome
+        runtime._supervisor_stopped = True
+        supervised = await supervisor.wait()
+        with runtime._lock:
+            runtime._lifecycle_outcomes.extend((boot.settle(body), stopped, cancelled, supervised))
+        drain_cache = runtime._new_transport_cache()
+        drained = _lifecycle_carrier(await _capture_async(runtime._retire_lifecycle(take=False)),
+                                     cache=drain_cache)
+        closed = _capture_worker(lambda: history.close())
+        with runtime._lock:
+            runtime._lifecycle_outcomes.extend((drained, closed))
+        if creation_failed:
+            # Never reach ASGI's "generator did not yield" presentation, and
+            # never consume the private lifecycle owner's originals here.
+            outcome = _settle_owned(_WorkerOutcome(), secondary=(boot.settle(body),
+                stopped, started or _WorkerOutcome(), cancelled, supervised, drained, closed))
+            from .response_execution import _raise_owned_presentation
+            _raise_owned_presentation(_OwnedFatalCapsule(outcome))
+        if runtime._request_shutdown is None:
+            retired_cache = runtime._new_transport_cache()
+            retired = await _capture_async(runtime._retire_lifecycle())
+            outcome = _lifecycle_carrier(retired, cache=retired_cache)
+            if outcome.error is not None:
+                from .response_execution import _raise_owned_presentation
+                _raise_owned_presentation(_OwnedFatalCapsule(outcome))
 
     app = FastAPI(title="PLLM Live Protocol", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.dashboard_runtime = runtime
@@ -2130,23 +2975,51 @@ def run_dashboard(args: Any) -> None:
 
     class DashboardServer(uvicorn.Server):
         _flushing = False
+        _flush_task = None
+        _flush_outcome = None
 
         def handle_exit(self, sig: int, frame: Any) -> None:
+            from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
             if self._flushing:
-                super().handle_exit(sig, frame)
+                repeated = _capture_worker(lambda: super(DashboardServer, self).handle_exit(sig, frame))
+                self._flush_outcome = _settle_owned(self._flush_outcome or _WorkerOutcome(), secondary=(repeated,))
                 return
             self._flushing = True
-            asyncio.get_running_loop().create_task(self._flush_then_exit(sig, frame))
+            # Unblock ASGI shutdown now; synchronous signal code only registers
+            # a private owner. Its supervisor later queues neutral control.
+            exited = _capture_worker(lambda: super(DashboardServer, self).handle_exit(sig, frame))
+            def register():
+                owner = _AsyncTaskOwner(self._flush_then_exit, (sig, None))
+                owner.supervised = True
+                owner.stop_dependent = True
+                self._flush_task = owner
+                dashboard_app.state.dashboard_runtime._loop_jobs.append(owner)
+            registered = _capture_worker(register)
+            self._flush_outcome = _settle_owned(self._flush_outcome or _WorkerOutcome(),
+                secondary=(exited, registered))
 
         async def _flush_then_exit(self, sig: int, frame: Any) -> None:
+            from .planned_client import _WorkerOutcome, _capture_async, _capture_worker, _settle_owned
             runtime = dashboard_app.state.dashboard_runtime
+            outcome = _WorkerOutcome()
             try:
-                with suppress(Exception):
-                    await runtime.stop()
-                with suppress(Exception, asyncio.CancelledError):
-                    await asyncio.wait_for(runtime._background_call(shutdown_telemetry), timeout=5)
+                stop_cache = runtime._new_transport_cache()
+                stopped = _lifecycle_carrier(await _capture_async(runtime.stop()), cache=stop_cache)
+                outcome = _settle_owned(outcome, secondary=(stopped,))
+                telemetry_owner = _AsyncTaskOwner(runtime._background_call, (shutdown_telemetry,))
+                runtime._loop_jobs.append(telemetry_owner)
+                flushed = await _capture_async(telemetry_owner.wait(deadline=time.monotonic() + 5))
+                if flushed.error is None:
+                    # Carrier inspection only: never raise fatal in detached task.
+                    outcome = _settle_owned(outcome, secondary=(flushed.value,))
+                else:
+                    outcome = _settle_owned(outcome, secondary=(flushed,))
             finally:
-                super().handle_exit(sig, frame)
+                # First signal already reached Uvicorn. Repeating it here would
+                # incorrectly turn one SIGINT into force_exit.
+                self._flush_outcome = _settle_owned(outcome,
+                    secondary=(self._flush_outcome or _WorkerOutcome(),))
+            return self._flush_outcome
 
     server = DashboardServer(
         uvicorn.Config(
@@ -2156,7 +3029,18 @@ def run_dashboard(args: Any) -> None:
             log_level="warning",
         )
     )
+    runtime = dashboard_app.state.dashboard_runtime
+    runtime._request_shutdown = lambda: setattr(server, "should_exit", True)
+    from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
+    primary = None
     try:
         server.run()
-    except KeyboardInterrupt:
-        pass
+    except BaseException as error:
+        primary = error
+    retired_cache = runtime._new_transport_cache()
+    retired = _capture_worker(runtime._take_lifecycle_outcome)
+    outcome = _lifecycle_carrier(retired, cache=retired_cache)
+    flush = server._flush_outcome or _WorkerOutcome()
+    boundary_cache = runtime._new_transport_cache()
+    _raise_dashboard_boundary(_settle_owned(outcome, primary=primary, secondary=(flush,)),
+                               cache=boundary_cache)

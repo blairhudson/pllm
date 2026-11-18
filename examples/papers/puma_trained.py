@@ -11,8 +11,18 @@ the existing norm2048, backing/original-root, and fresh exact native-slot rules.
 Model/budget overrides are unqualified configurations, not trained candidates.
 """
 
+from pathlib import Path
+
 from pllm import ConfigurationError, Deployment, ExecutionBudget, Experiment, Model, Pipeline
 from pllm.kernels import Cpu
+from pllm.metrics import (
+    BenchmarkCase,
+    BenchmarkResourcePolicy,
+    BenchmarkSuite,
+    BenchmarkTarget,
+    Sampling,
+    Scenario,
+)
 from pllm.protocols import PumaThreePartyDecoder
 from pllm.roles import ThreePartyReplicatedRoles
 from pllm.sources import ModelSource
@@ -50,3 +60,84 @@ def experiment(model=MODEL, budget=BUDGET):
         Deployment.local(root=".pllm/papers/puma-trained"),
         budget,
     )
+
+
+def benchmark():
+    """Declare one bounded native response trial without resolving its source."""
+    return BenchmarkSuite(
+        cases=(
+            BenchmarkCase(
+                "puma-trained",
+                BenchmarkTarget.response(
+                    experiment(), scenario=Scenario.cold(max_output_tokens=2), backend="native"
+                ),
+            ),
+        ),
+        sampling=Sampling(
+            processes=1,
+            repetitions=1,
+            warmups=0,
+            timeout_seconds=300,
+            # Topology reservation is separate from sampled aggregate RSS.
+            memory_bytes=8 << 30,
+            resource_policy=BenchmarkResourcePolicy(
+                launch_available_bytes=24 << 30,
+                ongoing_available_bytes=16 << 30,
+                aggregate_rss_bytes=8 << 30,
+                allowed_swap_growth_bytes=0,
+                interval_seconds=0.1,
+                # Darwin-only observation identity; unsupported platforms fail closed.
+                availability_identity=(
+                    "pllm.darwin.HOST_VM_INFO64.rev1.free_count+inactive_count.v1"
+                ),
+            ),
+        ),
+        name="puma-trained",
+    )
+
+
+def exact_token_recipe(snapshot_path):
+    """Declare an opt-in four-token + two-output candidate; never execute it.
+
+    After explicit user confirmation, invoke the ordinary installed SDK with::
+
+        from pllm.metrics import benchmark_target
+        benchmark_target(**exact_token_recipe("/absolute/local/snapshot"))
+
+    Returns target/sampling/inputs keyword arguments, not a global benchmark.
+    The locator is checked only for absolute local syntax: no files are opened,
+    no live snapshot identity is endorsed, and no runtime is resolved here. The
+    independent seven-file checkpoint pin for MODEL.revision is checked against
+    live inventory by replicated source admission before source acquisition.
+    This is pre-import identity, not authenticated later-frame custody. Runtime
+    source-lock validation and existing norm2048, backing/original-root, fresh
+    exact native-slot, numeric and resource admission remain authoritative.
+    Full head, actual norm and attention are unchanged; this is not acceptance
+    evidence or 64+8 capacity. The original 32+2 ChatML recipe stays the default.
+    """
+    if not isinstance(snapshot_path, (str, Path)):
+        raise ConfigurationError("snapshot_path must be an absolute local snapshot locator")
+    locator = str(snapshot_path)
+    if not Path(locator).is_absolute() or locator.startswith("//"):
+        raise ConfigurationError("snapshot_path must be an absolute local snapshot locator")
+    model = Model.hf(
+        locator,
+        model_id=MODEL.model_id or MODEL.source,
+        revision=MODEL.revision,
+        expected_checkpoint_digest="f69322057253c4fb853c10e73da5d84111262e0fb1edba33933b9e5b8caf59fd",
+        local_files_only=MODEL.local_files_only,
+    )
+    candidate = experiment(
+        model=model,
+        budget=ExecutionBudget(requests=1, max_input_tokens=4, max_new_tokens=2),
+    ).with_params(name="puma-trained-exact-token-candidate")
+    return {
+        "target": BenchmarkTarget.response(
+            candidate,
+            scenario=Scenario.cold(max_output_tokens=2),
+            backend="native",
+            local_dispatch=True,
+        ),
+        "sampling": benchmark().sampling,
+        "inputs": {"prompt": {"kind": "token_ids", "ids": [1, 2, 3, 4]}},
+    }

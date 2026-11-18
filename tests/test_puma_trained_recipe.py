@@ -20,7 +20,7 @@ with pytest.MonkeyPatch.context() as _example_path:
     _example_path.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     from examples.papers.common import BUDGET as PAPER_BUDGET, MODEL
     from examples.papers.puma import experiment as original_experiment
-    from examples.papers.puma_trained import BUDGET, experiment
+    from examples.papers.puma_trained import BUDGET, benchmark, exact_token_recipe, experiment
 
 
 class StructuralModelSource:
@@ -91,6 +91,81 @@ class TestPureRecipe:
         assert restored.canonical_bytes() == candidate.canonical_bytes()
         assert restored.configuration_digest() == candidate.configuration_digest()
         assert restored.pipeline.components == candidate.pipeline.components
+
+    def test_exact_token_recipe_is_inline_declaration_with_unchanged_guards(self, monkeypatch):
+        def forbidden(*args, **kwargs):
+            pytest.fail("recipe declaration must not inspect sources or execute benchmarks")
+
+        # A nonexistent locator must suffice: construction is not source admission.
+        with monkeypatch.context() as declaration_only:
+            declaration_only.setattr(Path, "open", forbidden)
+            declaration_only.setattr(Path, "stat", forbidden)
+            declaration_only.setattr(Path, "resolve", forbidden)
+            declaration_only.setattr("pllm.metrics.benchmark_target", forbidden)
+            recipe = exact_token_recipe("/nonexistent/puma-local-snapshot")
+        assert set(recipe) == {"target", "sampling", "inputs"}
+        assert recipe["inputs"] == {"prompt": {"kind": "token_ids", "ids": [1, 2, 3, 4]}}
+        target = recipe["target"]
+        assert target.kind == "response"
+        parameters = target.to_spec()["parameters"]
+        assert parameters["backend"] == "native"
+        assert parameters["local_dispatch"] is True
+        from pllm.metrics import BenchmarkTarget, Scenario
+
+        assert parameters["scenario"] == Scenario.cold(max_output_tokens=2).to_spec()
+        inline = parameters["model"]["experiment"]
+        assert "factory" not in inline
+        candidate = Experiment.from_spec(inline)
+        assert candidate.name == "puma-trained-exact-token-candidate"
+        assert parameters["model"]["_input_identity"] == {
+            "canonical": candidate.canonical_bytes().decode("utf-8"),
+            "profile": experiment().pipeline.profile,
+        }
+        assert BenchmarkTarget.from_spec(target.to_spec()).to_spec() == target.to_spec()
+        assert candidate.pipeline.model.to_spec() == {
+            "source": "/nonexistent/puma-local-snapshot",
+            "expected_checkpoint_digest": "f69322057253c4fb853c10e73da5d84111262e0fb1edba33933b9e5b8caf59fd",
+            "model_id": MODEL.model_id or MODEL.source,
+            "revision": MODEL.revision,
+            "local_files_only": True,
+        }
+        assert candidate.budget.to_spec() == {
+            "requests": 1, "max_input_tokens": 4, "max_new_tokens": 2,
+        }
+        assert candidate.pipeline.components == experiment().pipeline.components
+        # Profile label is retained alongside, not inside canonical Experiment.
+        assert parameters["model"]["profile"] == experiment().pipeline.profile
+        assert candidate.deployment == experiment().deployment
+        assert recipe["sampling"] == benchmark().sampling
+        assert recipe["sampling"].resource_policy.to_spec() == {
+            "launch_available_bytes": 24 << 30,
+            "ongoing_available_bytes": 16 << 30,
+            "aggregate_rss_bytes": 8 << 30,
+            "allowed_swap_growth_bytes": 0,
+            "interval_seconds": 0.1,
+            "availability_identity": "pllm.darwin.HOST_VM_INFO64.rev1.free_count+inactive_count.v1",
+        }
+        assert recipe["sampling"].memory_bytes == 8 << 30
+        assert recipe["sampling"].processes == recipe["sampling"].repetitions == 1
+        assert recipe["sampling"].warmups == 0
+        assert experiment().budget is BUDGET
+        assert BUDGET.max_input_tokens == 32
+        assert "local_dispatch" not in benchmark().cases[0].target.to_spec()["parameters"]
+
+    @pytest.mark.parametrize("locator", [
+        "", ".", "relative/snapshot", "~/snapshot", "Qwen/Qwen2.5-0.5B-Instruct",
+        "https://example.com/snapshot", "hf://Qwen/snapshot", "file:///snapshot",
+        "//server/snapshot", None,
+    ])
+    def test_exact_token_recipe_rejects_nonabsolute_or_remote_locator(self, locator):
+        with pytest.raises(ConfigurationError, match="absolute local snapshot locator"):
+            exact_token_recipe(locator)
+
+    def test_exact_token_recipe_accepts_path_without_reusing_mutable_inputs(self):
+        first = exact_token_recipe(Path("/nonexistent/puma-local-snapshot"))
+        first["inputs"]["prompt"]["ids"].append(5)
+        second = exact_token_recipe("/nonexistent/puma-local-snapshot")
+        assert second["inputs"] == {"prompt": {"kind": "token_ids", "ids": [1, 2, 3, 4]}}
 
     @pytest.mark.parametrize("override", ["model", "budget", "both"])
     def test_overrides_are_not_qualified_trained_candidates(self, override):

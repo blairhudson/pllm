@@ -108,59 +108,76 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
 
     if type(suite) is not BenchmarkSuite:
         raise TypeError("suite factory must produce a BenchmarkSuite")
-    parameters = [case.target.to_spec()["parameters"] for case in suite.cases]
     responses = all(case.target.kind == "response" for case in suite.cases)
     forwards = all(case.target.kind == "forward" for case in suite.cases)
-    if any(case.target.kind == "forward" for case in suite.cases) and not forwards:
-        raise ResolutionError("BENCHMARK_SUITE_INPUTS", "CLI forward suites must contain only forward targets")
-    explicit = set(getattr(args, "benchmark_explicit_options", ()))
-    common = {"warmups": suite.sampling.warmups, "repetitions": suite.sampling.repetitions,
-              "timeout": suite.sampling.timeout_seconds}
-    if responses:
-        common["temperature"] = 0  # Ordinary response executor's fixed greedy policy.
-        for option, field in (("max_output_tokens", "scenario"), ("backend", "backend")):
-            values = [p[field]["max_output_tokens"] if field == "scenario" else p.get(field) for p in parameters]
-            if all(value == values[0] for value in values):
-                common[option] = values[0]
-    allowed = {"output", "input_file"} if forwards else {"output", "prompt", "prompt_file"}
-    if forwards:
-        allowed.add("preflight_only")
-    conflicts = explicit - allowed - common.keys()
-    conflicts.update(key for key in explicit & common.keys() if getattr(args, key) != common[key])
-    conflicts.update(key for key in (
-        "compare_feasible", "capture_output_digest", "compare_kernels", "isolate_candidates",
-        "docker", "wan", "wan_estimate", "show_dashboard", "wan_party", "tiny",
-    ) if getattr(args, key, None))
-    if not forwards and getattr(args, "preflight_only", False):
-        conflicts.add("preflight_only")
-    if not forwards and getattr(args, "input_file", None) is not None:
-        conflicts.add("input_file")
-    if getattr(args, "benchmark_model_override", False):
-        conflicts.add("model")
-    if not responses and explicit & {"prompt", "prompt_file"}:
-        conflicts.add("prompt")
-    if conflicts:
-        raise ResolutionError("BENCHMARK_SUITE_OVERRIDE", "declare suite options in the factory; conflicting CLI options: "
-                              + ", ".join(sorted(key.replace("_", "-") for key in conflicts)))
-    inputs = None
-    if responses:
-        if any(p["scenario"]["kind"] == "sequence" for p in parameters):
-            raise ResolutionError("BENCHMARK_SUITE_INPUTS", "sequence suites require explicit per-case SDK inputs")
-        try:
-            prompt = args.prompt
-            if args.prompt_file is not None:
-                with args.prompt_file.expanduser().open("rb") as source:
-                    prompt = source.read(16385).decode("utf-8")
-            prompt = validate_context(prompt)
-        except OSError as exc:
-            raise LocalIOError("BENCHMARK_PROMPT_READ", "cannot read suite prompt file") from exc
-        except (ValueError, UnicodeError) as exc:
-            raise ResolutionError("BENCHMARK_PROMPT", "suite prompt must contain 1 to 16384 UTF-8 bytes") from exc
-        inputs = {case.name: {"prompt": prompt} for case in suite.cases}
-    if forwards:
-        inputs = _forward_suite_inputs(suite, args)
-    output = args.output.expanduser() if args.output is not None else None
-    if output is not None and output.exists() and not args.force:
+    controlled = suite.sampling.resource_policy is not None
+    controlled_run = controlled and not dry_run and not (forwards and getattr(args, "preflight_only", False))
+    parameters = inputs = output = None
+
+    def prepare_declaration():
+        parameters = [case.target.to_spec()["parameters"] for case in suite.cases]
+        if any(case.target.kind == "forward" for case in suite.cases) and not forwards:
+            raise ResolutionError("BENCHMARK_SUITE_INPUTS", "CLI forward suites must contain only forward targets")
+        explicit = set(getattr(args, "benchmark_explicit_options", ()))
+        common = {"warmups": suite.sampling.warmups, "repetitions": suite.sampling.repetitions,
+                  "timeout": suite.sampling.timeout_seconds}
+        if responses:
+            common["temperature"] = 0
+            for option, field in (("max_output_tokens", "scenario"), ("backend", "backend")):
+                values = [p[field]["max_output_tokens"] if field == "scenario" else p.get(field) for p in parameters]
+                if all(value == values[0] for value in values):
+                    common[option] = values[0]
+        allowed = {"output", "input_file"} if forwards else {"output", "prompt", "prompt_file"}
+        if forwards:
+            allowed.add("preflight_only")
+        conflicts = explicit - allowed - common.keys()
+        conflicts.update(key for key in explicit & common.keys() if getattr(args, key) != common[key])
+        conflicts.update(key for key in (
+            "compare_feasible", "capture_output_digest", "compare_kernels", "isolate_candidates",
+            "docker", "wan", "wan_estimate", "show_dashboard", "wan_party", "tiny",
+        ) if getattr(args, key, None))
+        if not forwards and getattr(args, "preflight_only", False):
+            conflicts.add("preflight_only")
+        if not forwards and getattr(args, "input_file", None) is not None:
+            conflicts.add("input_file")
+        if getattr(args, "benchmark_model_override", False):
+            conflicts.add("model")
+        if not responses and explicit & {"prompt", "prompt_file"}:
+            conflicts.add("prompt")
+        if conflicts:
+            raise ResolutionError("BENCHMARK_SUITE_OVERRIDE", "declare suite options in the factory; conflicting CLI options: "
+                                  + ", ".join(sorted(key.replace("_", "-") for key in conflicts)))
+        return parameters
+
+    if not controlled_run:
+        parameters = prepare_declaration()
+
+    def prepare_inputs(entry=None):
+        if responses:
+            if any(p["scenario"]["kind"] == "sequence" for p in parameters):
+                raise ResolutionError("BENCHMARK_SUITE_INPUTS", "sequence suites require explicit per-case SDK inputs")
+            try:
+                prompt = args.prompt
+                if entry is not None:
+                    prompt = _controlled_suite_prompt(entry, args.prompt_file, prompt, validate_context)
+                elif args.prompt_file is not None:
+                    with args.prompt_file.expanduser().open("rb") as source:
+                        prompt = source.read(16385).decode("utf-8")
+                if entry is None:
+                    prompt = validate_context(prompt)
+            except OSError as exc:
+                raise LocalIOError("BENCHMARK_PROMPT_READ", "cannot read suite prompt file") from exc
+            except (ValueError, UnicodeError) as exc:
+                raise ResolutionError("BENCHMARK_PROMPT", "suite prompt must contain 1 to 16384 UTF-8 bytes") from exc
+            return {case.name: {"prompt": prompt} for case in suite.cases}
+        if forwards:
+            return _forward_suite_inputs(suite, args)
+        return None
+
+    if not controlled_run:
+        inputs = prepare_inputs()
+        output = args.output.expanduser() if args.output is not None else None
+    if not controlled_run and output is not None and output.exists() and not args.force:
         raise LocalIOError("OUTPUT_EXISTS", f"output already exists; use --force to replace it: {output}")
     if dry_run:
         data = {"dry_run": True, "suite": suite.to_spec(), "output": str(output) if output else None,
@@ -173,22 +190,77 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
     if forwards and getattr(args, "preflight_only", False):
         _forward_suite_preflight(suite, args, output_format, output)
         return
+    def render(run):
+        report = run.to_dict()  # Ordinary public projection, never a live scope.
+        if output_format == "human":
+            print(f"Recorded {len(report['results'])} trials in suite cohort {report['cohort']}")
+            for row in report["results"]:
+                print(f"{row['execution']['case']['name']}: {row['status']}")
+            print("No ranking inferred; use BenchmarkRun.compare with a matched metric contract")
+            if output is not None:
+                print(f"Wrote {output}")
+        else:
+            emit_machine("benchmark.run", {"output": str(output) if output else None, "report": report}, output_format)
+
+    def publish(run, remaining):
+        # PRIVATE trusted synchronous/non-reentrant CLI renderer. No launches,
+        # ownership transfers or independent lifecycle; blocking output cannot
+        # be preempted by the scope's cooperative deadline checks.
+        import sys
+        render(run)
+        remaining()
+        sys.stdout.flush()  # Still inside the runner's sole resource lifetime.
+
+    def controlled_setup(entry):
+        from pllm.metrics.benchmark_runner import _ControlledSetup
+        nonlocal parameters, output
+        parameters = prepare_declaration()
+        output = args.output.expanduser() if args.output is not None else None
+        return _ControlledSetup(prepare_inputs(entry), output)
+
     try:
-        if output is not None and args.force:
+        if not controlled and output is not None and args.force:
             output.unlink(missing_ok=True)
-        run = benchmark_suite(suite, inputs=inputs, output=output)
+        if controlled:
+            benchmark_suite(suite, output=output, _publication=publish,
+                _private_force=args.force, _private_setup=controlled_setup)
+        else:
+            run = benchmark_suite(suite, inputs=inputs, output=output)
     except OSError as exc:
         raise LocalIOError("OUTPUT_WRITE", "cannot write suite checkpoint") from exc
-    report = run.to_dict()  # Public serializer, including failed/blocked/unavailable evidence.
-    if output_format == "human":
-        print(f"Recorded {len(report['results'])} trials in suite cohort {report['cohort']}")
-        for row in report["results"]:
-            print(f"{row['execution']['case']['name']}: {row['status']}")
-        print("No ranking inferred; use BenchmarkRun.compare with a matched metric contract")
-        if output is not None:
-            print(f"Wrote {output}")
-    else:
-        emit_machine("benchmark.run", {"output": str(output) if output else None, "report": report}, output_format)
+    if not controlled:
+        render(run)
+
+
+def _controlled_suite_prompt(entry, path, prompt, validate):
+    """Use caller's exact entry capability; no global input/recovery service."""
+    acquire = entry.records["prompt_acquire"]
+    body = entry.records["prompt_body"]
+    close = entry.records["prompt_close"]
+
+    def acquire_stream():
+        stream = path.expanduser().open("rb")
+        entry.prompt_stream = stream  # BEFORE return/carrier allocation.
+        acquire.raw_value, acquire.action_ack = stream, True
+        return stream
+
+    def read_decode_validate():
+        value = prompt if path is None else entry.prompt_stream.read(16385).decode("utf-8")
+        return validate(value)
+
+    acquire.bind(acquire_stream)
+    body.bind(read_decode_validate)
+    try:
+        if path is not None:
+            entry.run(acquire)
+        value = entry.run(body)
+    except BaseException:
+        # Original body/acquisition S already rooted/captured. Independent close
+        # M cannot replace cancellation identity or legacy validation wrappers.
+        entry.attempt(close)
+        raise
+    entry.run(close)
+    return value
 
 
 def accounted_benchmark_body_totals(accounting: Mapping[str, Any]) -> dict[str, int | None]:
@@ -303,9 +375,365 @@ _DASHBOARD_TOKEN: str | None = None
 _DASHBOARD_LOCK = threading.Lock()
 
 
+class _BenchmarkRecoveryPass:
+    """Pre-rooted full captures for one cleanup retry and its pacing attempt."""
+
+    __slots__ = ("previous", "next", "resumed", "paused", "ready", "adoption_stage")
+
+    def __init__(self):
+        self.previous = self.next = self.resumed = self.paused = None
+        self.ready = False
+        self.adoption_stage = 0
+
+    def __repr__(self):
+        return "<private benchmark recovery pass>"
+
+    def __reduce__(self):
+        return (_BenchmarkRecoveryPass, ())
+
+
+class _BenchmarkCleanupOwner:
+    """Private custody for this benchmark's existing cleanup/recovery lifetime."""
+
+    __slots__ = ("_transport_custody", "_transport_custody_lock", "handle",
+                 "runtime", "memory_sampler", "operation", "failures", "outcome",
+                 "progress", "previous_sigterm", "observation", "teardown",
+                 "fallback", "close_attempted", "active_close_cache",
+                 "active_progress", "active_closed", "active_close_stage",
+                 "adoption_stage", "consumed", "wait_history", "wait_index",
+                 "sampled", "sampler_launch_attempted", "sampler_join_outcome",
+                 "sampler_retired", "signal_restored", "cleanup_complete",
+                 "captured_outcome", "escaped_outcome", "recovery_head",
+                 "recovery_tail", "recovery_cursor", "recovery_history",
+                 "recovery_snapshot_count", "presentation_outcome")
+
+    def __init__(self):
+        # A terminal cache retains this owner too, including partially adopted
+        # handles. No global registry or additional operational cleanup phase.
+        self._transport_custody = [self]
+        self._transport_custody_lock = threading.Lock()
+        self.handle = self.runtime = self.memory_sampler = None
+        self.operation = self.outcome = None
+        self.failures = []
+        self.progress = self.previous_sigterm = None
+        self.observation = self.teardown = self.fallback = None
+        self.close_attempted = False
+        self.active_close_cache = self.active_progress = self.active_closed = None
+        self.active_close_stage = self.adoption_stage = self.wait_index = 0
+        self.consumed = self.wait_history = None
+        self.sampled = self.signal_restored = None
+        self.sampler_launch_attempted = False
+        self.sampler_join_outcome = None
+        self.sampler_retired = False
+        self.cleanup_complete = False
+        self.captured_outcome = self.escaped_outcome = None
+        self.recovery_head = self.recovery_tail = self.recovery_cursor = None
+        self.recovery_history = []
+        self.recovery_snapshot_count = 0
+        self.presentation_outcome = None
+
+    def __repr__(self):
+        return "<private benchmark cleanup owner>"
+
+    def __reduce__(self):
+        return (_BenchmarkCleanupOwner, ())
+
+    def _retain_transport_cache(self, cache):
+        with self._transport_custody_lock:
+            cache.custody_root = self._transport_custody
+            if not any(cache is previous for previous in self._transport_custody):
+                self._transport_custody.append(cache)
+        return cache
+
+    def _new_transport_cache(self):
+        from .dashboard import _DashboardTransportCache
+        return self._retain_transport_cache(_DashboardTransportCache())
+
+    def _record_failure(self, outcome):
+        # An append which completed before later bookkeeping failed is already
+        # committed. Retrying that stage must not duplicate its full history.
+        if outcome is not None and not any(outcome is old for old in self.failures):
+            self.failures.append(outcome)
+
+    def _new_recovery_pass(self):
+        record = _BenchmarkRecoveryPass()
+        record.previous = self.recovery_tail
+        # Link BEFORE either capture. Every older node remains rooted through
+        # recovery/result life, even if adopting it raises in _record_failure.
+        if self.recovery_tail is None:
+            self.recovery_head = record
+        else:
+            self.recovery_tail.next = record
+        self.recovery_tail = record
+        if self.recovery_cursor is None:
+            self.recovery_cursor = record
+        return record
+
+    def _adopt_recovery_history(self):
+        record = self.recovery_cursor
+        while record is not None and record.ready:
+            if record.adoption_stage == 0:
+                if record.resumed.error is not None:
+                    self._record_recovery_failure(record.resumed)
+                record.adoption_stage = 1
+            if record.adoption_stage == 1:
+                if record.paused is not None and record.paused.error is not None:
+                    self._record_recovery_failure(record.paused)
+                record.adoption_stage = 2
+            # Advance only after both identity-deduplicated adoptions commit.
+            # A failed append is captured in a NEW already-rooted pass, never
+            # written over either pending full carrier in this one.
+            self.recovery_cursor = record.next
+            record = self.recovery_cursor
+
+    def _record_recovery_failure(self, outcome):
+        self._record_failure(outcome)
+        if not any(outcome is old for old in self.recovery_history):
+            self.recovery_history.append(outcome)
+
+    def _close_owned(self):
+        from .dashboard import DashboardRuntime, _lifecycle_carrier
+        from .planned_client import _capture_worker
+        if self.handle is None:
+            return
+        if self.active_close_cache is None:
+            self.active_close_cache = self._new_transport_cache()
+            self.active_close_stage = 0
+        if self.active_close_stage == 0:
+            if self.active_progress is None:
+                self.active_progress = _capture_worker(
+                    lambda: self.progress("Stopping benchmark roles") if self.progress is not None else None)
+            self._record_failure(self.active_progress)
+            self.active_close_stage = 1
+        if self.active_close_stage == 1:
+            if self.active_closed is None:
+                if self.active_close_cache.started:
+                    self.active_closed = self.active_close_cache.outcome
+                else:
+                    self.active_closed = _lifecycle_carrier(_capture_worker(self.handle.close),
+                                                            cache=self.active_close_cache)
+            self._record_failure(self.active_closed)
+            self.active_close_stage = 2
+        if self.active_close_stage == 2:
+            # Explicit immediate-consumer handoff completed above. Reuse only
+            # the frozen empty-success guard; meaningful custody stays rooted.
+            DashboardRuntime._release_empty_transport_poll(
+                self, self.active_close_cache, self.active_closed)
+            self.active_close_stage = 3
+        self.active_progress = self.active_closed = None
+        self.active_close_cache = None
+
+    def _teardown(self):
+        from .shutdown import defer_termination_signals
+        with defer_termination_signals():
+            self.close_attempted = True
+            self._close_owned()
+
+    def _adopt_completed_history(self):
+        from .planned_client import _WorkerOutcome
+        handle = self.handle
+        if self.adoption_stage == 0:
+            self._adopt_handle_transport()
+            self.adoption_stage = 1
+        if self.adoption_stage == 1:
+            self.consumed = handle._consumed_outcome
+            self.adoption_stage = 2
+        if self.adoption_stage == 2:
+            self._record_failure(self.consumed)
+            self.adoption_stage = 3
+        if self.adoption_stage == 3:
+            if self.consumed is not None and isinstance(self.consumed.value, _WorkerOutcome):
+                self._record_failure(self.consumed.value)
+            self.adoption_stage = 4
+        if self.adoption_stage == 4:
+            self.wait_history = tuple(handle._wait.failures)
+            self.adoption_stage = 5
+        if self.adoption_stage == 5:
+            while self.wait_index < len(self.wait_history):
+                self._record_failure(self.wait_history[self.wait_index])
+                self.wait_index += 1
+            self.adoption_stage = 6
+        if self.adoption_stage == 6:
+            # The original cached carrier stays on handle through ALL adoption,
+            # including wait history. The owner keeps that exact snapshot too.
+            handle._consumed_outcome = None
+            self.adoption_stage = 7
+
+    def _retire_sampler(self):
+        from .planned_client import _WorkerOutcome, _capture_worker
+        while not self.sampler_retired:
+            if not self.sampler_launch_attempted:
+                # Only DEFINITELY unattempted launch permits vacuous retirement.
+                if self.sampled is None:
+                    self.sampled = _WorkerOutcome()
+                self._record_failure(self.sampled)
+                self.sampler_retired = True
+                break
+            if self.sampled is None:
+                self.sampled = _capture_worker(
+                    lambda: self.memory_sampler.stop() if self.memory_sampler is not None else None)
+            self._record_failure(self.sampled)
+            # This is the sampler's own dedicated Thread, never a default-pool
+            # worker. stop()'s bounded join alone is not physical retirement.
+            thread = self.memory_sampler.thread
+            alive = _capture_worker(thread.is_alive)
+            if alive.error is not None:
+                self._record_failure(alive)
+            elif not alive.value or self.sampler_join_outcome is not None:
+                # is_alive is only a hint for attempting the actual join.
+                # ident=None/false liveness never authorizes retirement; an
+                # ambiguous attempted start stays pending if join is premature.
+                if self.sampler_join_outcome is None:
+                    self.sampler_join_outcome = _capture_worker(thread.join)
+                self._record_failure(self.sampler_join_outcome)
+                if self.sampler_join_outcome.error is None:
+                    self.sampler_retired = True
+                    break
+                self.sampler_join_outcome = None
+            else:
+                joined = _capture_worker(thread.join, 0.01)
+                self._record_failure(joined)
+            # Keep a failed full attempt committed before retrying stop on the
+            # same still-live sampler. A retired sampler needs no second stop.
+            if self.sampled.error is not None:
+                self.sampled = None
+            self._record_failure(_capture_worker(time.sleep, 0.01))
+
+    def _resume_cleanup(self):
+        """Same cleanup owner resumes failed bookkeeping, not a terminal escape."""
+        global _DASHBOARD_PORT
+        from .benchmark_failure import observe_failure
+        from .dashboard import _launch_primary
+        from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
+        self._adopt_recovery_history()
+        if self.escaped_outcome is not None and self.escaped_outcome.error is not None:
+            self._record_failure(self.escaped_outcome)
+        if self.cleanup_complete:
+            return self.outcome
+        if self.observation is None:
+            self.observation = (_capture_worker(observe_failure, self.runtime)
+                                if self.runtime is not None else _WorkerOutcome())
+        self._record_failure(self.observation)
+        if self.teardown is None:
+            self.teardown = _capture_worker(self._teardown)
+        self._record_failure(self.teardown)
+        if not self.close_attempted:
+            if self.fallback is None:
+                self.fallback = _capture_worker(self._close_owned)
+            self._record_failure(self.fallback)
+        while self.handle is not None:
+            if self.active_close_cache is not None:
+                self._record_failure(_capture_worker(self._close_owned))
+            retired = _capture_worker(lambda: self.handle._physically_retired)
+            if retired.error is None and retired.value and self.active_close_cache is None:
+                adopted = _capture_worker(self._adopt_completed_history)
+                if adopted.error is None:
+                    break
+                self._record_failure(adopted)
+            else:
+                self._record_failure(retired)
+            self._record_failure(_capture_worker(time.sleep, 0.01))
+            if retired.error is not None or not retired.value:
+                self._record_failure(_capture_worker(self._close_owned))
+        self._retire_sampler()
+        _DASHBOARD_PORT = None
+        while self.previous_sigterm is not None:
+            if self.signal_restored is None:
+                self.signal_restored = _capture_worker(signal.signal, signal.SIGTERM, self.previous_sigterm)
+            self._record_failure(self.signal_restored)
+            if self.signal_restored.error is None:
+                break
+            self.signal_restored = None
+            self._record_failure(_capture_worker(time.sleep, 0.01))
+        if self.outcome is None:
+            operation = self.operation if self.operation is not None else _WorkerOutcome()
+            self.recovery_snapshot_count = len(self.recovery_history)
+            self.outcome = _settle_owned(operation, primary=_launch_primary(operation),
+                                         secondary=self.failures)
+        self.cleanup_complete = True
+        return self.outcome
+
+    def _adopt_handle_transport(self):
+        handle = self.handle
+        if handle is None or not handle._physically_retired:
+            raise RuntimeError("benchmark dashboard custody is not retired")
+        runtime = handle.runtime
+        # Frozen dashboard's own handoff methods collect both control caches
+        # and every task cache, including owners still rooted after a failure.
+        with runtime._lock:
+            owners = tuple(runtime._loop_jobs)
+            workers = tuple(runtime._run_workers.values())
+            background = tuple(runtime._background_jobs)
+        for owner in owners:
+            runtime._retain_async_transport(owner)
+        runtime._retain_async_transport(runtime._startup_owner)
+        runtime._retain_async_transport(getattr(runtime, "_supervisor_owner", None))
+        for worker in workers:
+            runtime._retain_run_job_transport(worker)
+        for job in background:
+            runtime._retain_async_transport(job["completion"])
+        for cache in handle._transport_custody:
+            self._retain_transport_cache(cache)
+        with runtime._transport_custody_lock:
+            caches = tuple(runtime._transport_custody)
+        for cache in caches:
+            self._retain_transport_cache(cache)
+        # Never clear the handle here. Partial adoption keeps the original
+        # owner rooted and identity-deduplicated inserts are safe to retry.
+
+
+class _BenchmarkReport(dict):
+    """Report plus custody; explicit dict/JSON/EvidenceReport are public projections.
+
+    Public projections carry no private recovery authority. The original owner
+    must stay live for any continuing recovery/diagnostics lifetime. Successful
+    reports are created only after required cleanup and retirement complete.
+    """
+
+    __slots__ = ("_transport_custody",)
+
+    def __init__(self, report, custody):
+        super().__init__(report)
+        self._transport_custody = custody
+
+    def __reduce__(self):
+        # Public mapping data keeps its ordinary pickle contract; private
+        # histories/owners never become serialized report fields or payloads.
+        return (dict, (dict(self),))
+
+    def copy(self):
+        return type(self)(self, self._transport_custody)
+
+    def __copy__(self):
+        return self.copy()
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        copied = type(self)({}, self._transport_custody)
+        memo[id(self)] = copied
+        for key, value in self.items():
+            copied[deepcopy(key, memo)] = deepcopy(value, memo)
+        return copied
+
+
 class _DashboardHandle:
     def __init__(self, app: Any, port: int) -> None:
+        from .dashboard import _DashboardTransportCache
+        from .planned_client import (_OwnedTicket, _OwnedWaitState, _neutral_boundary_call,
+                                     _neutral_empty_context_method_call)
         self.error: BaseException | None = None
+        self._ticket = _OwnedTicket()
+        self._wait = _OwnedWaitState()
+        self._launch_attempted = False
+        self._joined = False
+        self._taken = False
+        self._consumed_outcome = None
+        self._outcome = None
+        self._transport_custody = []
+        self._server_transport_cache = _DashboardTransportCache()
+        self._server_transport_cache.custody_root = self._transport_custody
+        self._transport_custody.append(self._server_transport_cache)
+        self.runtime = app.state.dashboard_runtime
         self.server = uvicorn.Server(
             uvicorn.Config(
                 app,
@@ -315,39 +743,119 @@ class _DashboardHandle:
                 access_log=False,
             )
         )
-        self.thread = threading.Thread(
-            target=self._run,
-            name="pllm-benchmark-dashboard",
-            daemon=True,
-        )
+        # Thread target and construction operands contain no app/request state.
+        created = _neutral_boundary_call(_neutral_empty_context_method_call,
+            (threading, "Thread", (), {"target": self._ticket.driver,
+                "name": "pllm-benchmark-dashboard", "daemon": True}), {})
+        self.thread = self._wait.boundary(created)
+        self.runtime._request_shutdown = lambda: setattr(self.server, "should_exit", True)
 
-    def _run(self) -> None:
-        try:
-            self.server.run()
-        except BaseException as exc:
-            self.error = exc
+    def _run(self):
+        from .dashboard import _lifecycle_carrier
+        from .planned_client import _capture_worker, _settle_owned
+        served = _lifecycle_carrier(_capture_worker(lambda: self.server.run()),
+                                    cache=self._server_transport_cache)
+        retired = _capture_worker(self.runtime._take_lifecycle_outcome)
+        outcome = _settle_owned(served, secondary=(retired,
+            retired.value if retired.error is None else served))
+        self._outcome = outcome
+        self.error = outcome.error
+        return outcome
 
-    def start(self) -> None:
-        self.thread.start()
+    def start(self, deadline=None) -> None:
+        from .response_execution import _raise_owned_presentation
+        from contextvars import copy_context
+        from .planned_client import (_OwnedFatalCapsule, _WorkerOutcome, _capture_worker,
+            _neutral_boundary_call, _neutral_empty_context_method_call)
+        if self.thread is None:
+            _raise_owned_presentation(_OwnedFatalCapsule(self._wait.settle(_WorkerOutcome())))
+        self._launch_attempted = True  # Retain the actual Thread BEFORE lookup/start.
+        started = _neutral_boundary_call(_neutral_empty_context_method_call,
+            (self.thread, "start", (), {}), {})
+        self._wait.boundary(started)
+        if started.role != "value":
+            aborted = _capture_worker(self._ticket.abort)
+            self._wait.fail(aborted)
+            # Abort only rejects UNPUBLISHED payload. It never proves that this
+            # actual Thread has retired, or that its launcher may be refunded.
+            _raise_owned_presentation(_OwnedFatalCapsule(self._wait.settle(_WorkerOutcome())))
+        while True:
+            snapshot = self._ticket.snapshot()
+            if snapshot["retired"]:
+                self._wait.fail(RuntimeError("benchmark dashboard bootstrap retired"))
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                self._wait.fail(TimeoutError("benchmark dashboard did not start before timeout"))
+                self._ticket.abort()
+                break
+            if snapshot["started"]:
+                if self._ticket.publish(copy_context(), self._run, ()):
+                    return
+                self._wait.fail(RuntimeError("benchmark dashboard publication rejected"))
+                self._ticket.abort()
+                break
+            time.sleep(0.01)
+        _raise_owned_presentation(_OwnedFatalCapsule(self._wait.settle(_WorkerOutcome())))
 
     def poll(self) -> int | None:
-        if self.thread.is_alive():
+        if self._launch_attempted and not self._ticket.snapshot()["retired"]:
             return None
         return 1 if self.error is not None else 0
 
+    @property
+    def _physically_retired(self) -> bool:
+        if self.thread is None or not self._launch_attempted:
+            return True
+        return self._joined and self._taken and self._ticket.snapshot()["retired"]
+
     def close(self) -> None:
+        from .response_execution import _raise_owned_presentation
+        from .planned_client import (_OwnedFatalCapsule, _WorkerOutcome, _capture_worker,
+            _neutral_boundary_call, _neutral_empty_context_method_call, _settle_owned)
         self.server.should_exit = True
-        if self.thread.ident is None:
+        if self._taken:
             return
-        self.thread.join(timeout=20)
-        if self.thread.is_alive():
-            self.server.force_exit = True
-            self.thread.join(timeout=5)
-        if self.thread.is_alive():
-            raise LoopbackBenchmarkError("benchmark dashboard did not stop")
+        if self.thread is None or not self._launch_attempted:
+            return
+        if not self._ticket.snapshot()["published"]:
+            aborted = _capture_worker(self._ticket.abort)
+            self._wait.fail(aborted)
+        # The existing lifecycle owner retains launcher, sampler and admission
+        # lock beyond request deadline. Ambiguous nonretirement stays PENDING;
+        # only the unchanged external watchdog may end an unretired process.
+        while True:
+            waited = _capture_worker(self._ticket.wait_retired, 0.01)
+            if waited.error is None and waited.value:
+                break
+            if waited.error is not None:
+                self._wait.fail(waited)
+                # Normal wait supplies the checkpoint. If it fails immediately,
+                # pacing requires this pause (or the next wait) to function.
+                paused = _capture_worker(time.sleep, 0.01)
+                if paused.error is not None:
+                    self._wait.fail(paused)
+        while not self._joined:
+            joined = _neutral_boundary_call(_neutral_empty_context_method_call,
+                (self.thread, "join", (), {}), {})
+            self._wait.boundary(joined)
+            if joined.role == "value":
+                self._joined = True
+            else:
+                paused = _capture_worker(time.sleep, 0.01)
+                if paused.error is not None:
+                    self._wait.fail(paused)
+        delivered = self._ticket.take_outcome()
+        # Preserve the full consumed carrier before any fallible settlement.
+        self._consumed_outcome = delivered
+        self._taken = True
+        outcome = delivered.value if isinstance(delivered.value, _WorkerOutcome) else delivered
+        self._outcome = self._wait.settle(_settle_owned(outcome, secondary=(delivered,
+            self._outcome if self._outcome is not None else _WorkerOutcome())))
+        if self._outcome.error is not None:
+            _raise_owned_presentation(_OwnedFatalCapsule(self._outcome))
 
     def diagnostic(self) -> str:
-        return "" if self.error is None else f"{type(self.error).__name__}: {self.error}"
+        return "" if self.error is None else "benchmark dashboard stopped"
 
 
 def _wait_for_dashboard_listener(handle: _DashboardHandle, origin: str, deadline: float) -> None:
@@ -1104,8 +1612,13 @@ def _run_once(
     progress_label: str = "Benchmark run",
     temperature: float | None = None,
     capture_output_digest: bool = False,
+    local_runtime=None,
 ) -> dict[str, Any]:
     from .dashboard import _validate_output_digest_capture, _validate_request_temperature
+    from .prompt_input import is_token_input, reject_prepared_input
+    reject_prepared_input(prompt)
+    if local_runtime is None and is_token_input(prompt):
+        raise LoopbackBenchmarkError("token IDs cannot use HTTP dispatch")
 
     capture_output_digest = _validate_output_digest_capture(capture_output_digest)
     temperature = _validate_request_temperature(temperature)
@@ -1119,6 +1632,15 @@ def _run_once(
         payload["temperature"] = temperature
     started = time.monotonic()
     deadline = started + timeout_seconds
+    if local_runtime is not None:
+        from .response_execution import run_local
+        try:
+            snapshot, record = run_local(local_runtime, prompt=prompt,
+                max_output_tokens=max_output_tokens, run_id=run_id, temperature=temperature, deadline=deadline)
+        except TimeoutError as exc:
+            raise LoopbackBenchmarkError(str(exc)) from exc
+        return _accepted_response_record(record, _run_state(snapshot),
+                                         capture_output_digest=capture_output_digest)
     response = client.post(
         "/api/run",
         json=payload,
@@ -1159,28 +1681,32 @@ def _run_once(
                 ) from exc
             raise LoopbackBenchmarkError("benchmark record could not be read") from exc
         if record.get("status") != "completed":
-            from .benchmark_history import _SAFE_FAILURE
-
-            failure_record = record.get("failure")
-            failure_record = failure_record if type(failure_record) is dict else {}
-            failure = failure_record.get("type")
-            if type(failure) is not str or not _SAFE_FAILURE.fullmatch(failure):
-                failure = "unknown failure"
-            raise LoopbackBenchmarkError(f"benchmark run failed: {failure}",
-                failure_diagnostics=failure_record.get("diagnostics"))
+            return _accepted_response_record(record, run, capture_output_digest=capture_output_digest)
         if time.monotonic() >= deadline:
             break
-        # Ephemeral metadata stays outside the immutable history schema. Text-free.
-        if isinstance(run.get("sampling"), dict):
-            record["sampling"] = run["sampling"]
-        if isinstance(run.get("generation"), dict):
-            record["generation"] = run["generation"]
-        return _report_record(record, capture_output_digest=capture_output_digest)
+        return _accepted_response_record(record, run, capture_output_digest=capture_output_digest)
     raise LoopbackBenchmarkError("benchmark run did not complete before timeout")
+
+
+def _accepted_response_record(record, run, *, capture_output_digest):
+    if record.get("status") != "completed":
+        from .benchmark_history import _SAFE_FAILURE
+        failure_record = record.get("failure")
+        failure_record = failure_record if type(failure_record) is dict else {}
+        failure = failure_record.get("type")
+        if type(failure) is not str or not _SAFE_FAILURE.fullmatch(failure):
+            failure = "unknown failure"
+        raise LoopbackBenchmarkError(f"benchmark run failed: {failure}",
+                                     failure_diagnostics=failure_record.get("diagnostics"))
+    for key in ("sampling", "generation"):
+        if isinstance(run.get(key), dict):
+            record[key] = run[key]
+    return _report_record(record, capture_output_digest=capture_output_digest)
 
 
 def _run_loopback_benchmark(
     *,
+    _cleanup_owner,
     model: str,
     model_id: str | None,
     tiny: bool,
@@ -1210,9 +1736,17 @@ def _run_loopback_benchmark(
     backend: str | None = None,
     memory_budget_bytes: int | None = None,
     memory_safety_margin_percent: int = 25,
+    local_dispatch: bool = False,
+    _input_bindings=None,
 ) -> dict[str, Any]:
     from pllm.deployment import WanConditions
     from .benchmark_delegated import admit_options, is_buffered
+    from .prompt_input import admit_benchmark_prompts
+    from .response_execution import preflight_token_source
+    prompt, prompt_sequence, warmup_prompt = admit_benchmark_prompts(
+        prompt, prompt_sequence, warmup_prompt, experiment=experiment, local_dispatch=local_dispatch,
+        outputs=max_output_tokens, warmups=warmups, repetitions=repetitions)
+    source_input = preflight_token_source(experiment, (prompt, warmup_prompt, *(prompt_sequence or ())))
 
     delegated = is_buffered(experiment)
     if delegated:
@@ -1252,7 +1786,9 @@ def _run_loopback_benchmark(
             and warmups + repetitions * len(prompt_sequence) > experiment.budget.requests
         ):
             raise ValueError("prompt sequence exceeds the Experiment request budget")
-        prompt_sequence = tuple(validate_context(value) for value in prompt_sequence)
+        prompt_sequence = tuple(validate_context(value, budget=None if experiment is None else experiment.budget,
+            output_tokens=max_output_tokens, requests=warmups + repetitions * len(prompt_sequence))
+            for value in prompt_sequence)
         prompt = prompt_sequence[0]
     selected_inventory_rows = None
     if experiment is not None:
@@ -1298,7 +1834,9 @@ def _run_loopback_benchmark(
         if not warmups:
             raise ValueError("distinct warmup prompt requires at least one warmup")
         try:
-            warmup_prompt = validate_context(warmup_prompt)
+            warmup_prompt = validate_context(warmup_prompt,
+                budget=None if experiment is None else experiment.budget, output_tokens=max_output_tokens,
+                requests=warmups + repetitions * (len(prompt_sequence) if prompt_sequence is not None else 1))
         except ValueError as exc:
             raise ValueError("warmup context is invalid") from exc
     if _cohort_salt is None:
@@ -1373,13 +1911,37 @@ def _run_loopback_benchmark(
     )
     origin = f"http://127.0.0.1:{port}"
     dashboard_app = create_dashboard_app(config)
+    from .prompt_input import bind_input, check_input_binding, is_token_input, retain_source_preview
+    contexts = (prompt, warmup_prompt, *(prompt_sequence or ()))
+    bindings = tuple(_input_bindings) if _input_bindings is not None else tuple(
+        bind_input(experiment, experiment, value) for value in contexts if is_token_input(value))
+    if source_input is not None:
+        bindings = tuple(item if item.source_preview is not None else retain_source_preview(item, source_input)
+                         for item in bindings)
+    for value in contexts:
+        if is_token_input(value):
+            binding = next((item for item in bindings if item.ids is value["ids"]), None)
+            if binding is None:
+                raise ValueError("token input lost original Experiment custody")
+            check_input_binding(value, experiment, binding)
+    dashboard_app.state.dashboard_runtime._input_bindings = bindings
+    if source_input is not None:
+        def recheck_input():
+            selected = dashboard_app.state.dashboard_runtime.config.experiment
+            for binding in bindings:
+                check_input_binding({"kind": "token_ids", "ids": binding.ids}, selected, binding)
+            source_input[2]()
+        dashboard_app.state.dashboard_runtime._input_preflight = recheck_input
     from .benchmark_resources import ProcessMemorySampler
     from .shutdown import defer_termination_signals
     memory_sampler = ProcessMemorySampler(dashboard_app.state.dashboard_runtime) if not docker else None
+    _cleanup_owner.runtime = dashboard_app.state.dashboard_runtime
+    _cleanup_owner.memory_sampler = memory_sampler
     from .benchmark_failure import FailureDiagnostics, capture_failure, observe_failure
     dashboard_app.state.dashboard_runtime._benchmark_failure_diagnostics = FailureDiagnostics(
         dashboard_app.state.dashboard_runtime, memory_sampler)
     if memory_sampler is not None:
+        _cleanup_owner.sampler_launch_attempted = True
         memory_sampler.start()
 
     def stage_snapshot() -> dict[tuple[str, str, str], int]:
@@ -1388,6 +1950,8 @@ def _run_loopback_benchmark(
         )
 
     handle = _DashboardHandle(dashboard_app, port)
+    _cleanup_owner.handle = handle
+    _cleanup_owner.progress = progress
     previous_sigterm: Any = None
 
     def terminate(_signum: int, _frame: Any) -> None:
@@ -1395,10 +1959,18 @@ def _run_loopback_benchmark(
 
     if threading.current_thread() is threading.main_thread():
         previous_sigterm = signal.getsignal(signal.SIGTERM)
+        _cleanup_owner.previous_sigterm = previous_sigterm
         signal.signal(signal.SIGTERM, terminate)
+    from .dashboard import _lifecycle_carrier
+    from .planned_client import _OwnedFatalCapsule, _WorkerOutcome, _capture_worker, _settle_owned
+    operation = _WorkerOutcome()
+    _cleanup_owner.operation = operation
+    operation_cache = _cleanup_owner._new_transport_cache()
     try:
         startup_deadline = time.monotonic() + timeout_seconds
-        handle.start()
+        if source_input is not None:
+            source_input[2]()
+        handle.start(startup_deadline)
         _wait_for_dashboard_listener(handle, origin, startup_deadline)
         if show_dashboard:
             webbrowser.open(origin)
@@ -1415,6 +1987,8 @@ def _run_loopback_benchmark(
                 progress,
             )
             runtime = dashboard_app.state.dashboard_runtime
+            if source_input is not None:
+                source_input[2]()
             if runtime.memory_preflight is not None:
                 docker = runtime.memory_preflight["selected_backend"] == "docker"
             inventory_audit = (runtime._client.privacy_audit if runtime._client is not None else None)
@@ -1451,6 +2025,7 @@ def _run_loopback_benchmark(
                     progress_label=f"Warmup {index + 1}/{warmups} running",
                     temperature=temperature,
                     capture_output_digest=capture_output_digest,
+                    local_runtime=runtime if local_dispatch else None,
                 )
                 warmup_runs.append(run)
                 if docker_samples is not None:
@@ -1478,6 +2053,7 @@ def _run_loopback_benchmark(
                     progress_label=f"Measurement {index + 1}/{repetitions * len(measured_prompts)} running",
                     temperature=temperature,
                     capture_output_digest=capture_output_digest,
+                    local_runtime=runtime if local_dispatch else None,
                 )
                 if prompt_sequence is not None:
                     run["context_index"] = index % len(measured_prompts)
@@ -1490,43 +2066,20 @@ def _run_loopback_benchmark(
                     stage_snapshots["runs"].append((before, after))
             cold_process_cpu = dashboard_app.state.dashboard_runtime.cold_process_cpu()
             client_body_placement = dashboard_app.state.dashboard_runtime.client_body_placement()
-    except KeyboardInterrupt as exc:
-        raise LoopbackBenchmarkError("benchmark interrupted",
-            failure_diagnostics=capture_failure(dashboard_app.state.dashboard_runtime)) from exc
-    except LoopbackBenchmarkError as exc:
-        from .benchmark_failure import merge_failure_diagnostics
-
-        diagnostic = handle.diagnostic()
-        suffix = f"\n{diagnostic}" if diagnostic else ""
-        raise LoopbackBenchmarkError(f"{exc}{suffix}",
-            failure_diagnostics=merge_failure_diagnostics(
-                capture_failure(dashboard_app.state.dashboard_runtime), exc.failure_diagnostics)) from exc
     except BaseException as exc:
-        from .benchmark_failure import merge_failure_diagnostics
-
-        # Preserve existing failure type/message, adding only the bounded record.
-        exc.failure_diagnostics = merge_failure_diagnostics(
-            capture_failure(dashboard_app.state.dashboard_runtime, error=exc),
-            getattr(exc, "failure_diagnostics", None))
-        raise
-    finally:
-        # Final privacy/runtime checks intentionally remain after ordinary teardown.
-        # Keep a separate fallback now, without consuming the first-failure slot.
-        pre_teardown_diagnostics = observe_failure(dashboard_app.state.dashboard_runtime)
-        try:
-            with defer_termination_signals():
-                try:
-                    native_memory = memory_sampler.stop() if memory_sampler is not None else None
-                    if progress is not None:
-                        progress("Stopping benchmark roles")
-                finally:
-                    try:
-                        handle.close()
-                    finally:
-                        _DASHBOARD_PORT = None
-        finally:
-            if previous_sigterm is not None:
-                signal.signal(signal.SIGTERM, previous_sigterm)
+        # Register the semantic operation carrier before fallible normalization;
+        # physical custody alone is never permission to import that failure.
+        _cleanup_owner.operation = _WorkerOutcome(error=exc)
+        operation = _lifecycle_carrier(_cleanup_owner.operation, cache=operation_cache)
+        _cleanup_owner.operation = operation
+    # Leave original handlers before any formatting/framework transport. Every
+    # independent teardown attempt contributes its FULL carrier to this owner.
+    settled = _cleanup_owner._resume_cleanup()
+    pre_teardown_diagnostics = _cleanup_owner.observation.value
+    native_memory = _cleanup_owner.sampled.value
+    if settled.error is not None:
+        from .response_execution import _raise_owned_presentation
+        _raise_owned_presentation(_OwnedFatalCapsule(settled))
 
     report = build_loopback_report(
         model_id=resolved_model_id,
@@ -1648,7 +2201,9 @@ def _run_loopback_benchmark(
         raise LoopbackBenchmarkError("benchmark runtime or privacy checks failed",
             failure_diagnostics=capture_failure(dashboard_app.state.dashboard_runtime,
                                                 observation=pre_teardown_diagnostics))
-    return report
+    if not _cleanup_owner.cleanup_complete:
+        raise RuntimeError("benchmark cleanup remains pending")
+    return _BenchmarkReport(report, _cleanup_owner._transport_custody)
 
 
 def run_loopback_benchmark(
@@ -1682,17 +2237,29 @@ def run_loopback_benchmark(
     backend: str | None = None,
     memory_budget_bytes: int | None = None,
     memory_safety_margin_percent: int = 25,
+    local_dispatch: bool = False,
+    _input_bindings=None,
 ) -> dict[str, Any]:
     """Run ordinary loopback roles; None preserves SDK sampling, 0 requests greedy."""
+    from .prompt_input import admit_benchmark_prompts
+    prompt, prompt_sequence, warmup_prompt = admit_benchmark_prompts(
+        prompt, prompt_sequence, warmup_prompt, experiment=experiment, local_dispatch=local_dispatch,
+        outputs=max_output_tokens, warmups=warmups, repetitions=repetitions)
     if experiment is not None:
         from pllm._decoder_admission import require_decoder_experiment
         require_decoder_experiment(experiment)
     validate_benchmark_timeout(timeout_seconds, experiment=experiment)
     with _DASHBOARD_LOCK:
+        from .dashboard import _launch_primary, _lifecycle_carrier, _raise_dashboard_boundary
+        from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
         # Retired dashboards can retain native arrays through Python cycles.
         # Release them before pricing another candidate's live host headroom.
         gc.collect()
-        return _run_loopback_benchmark(
+        cleanup_owner = _BenchmarkCleanupOwner()
+        escaped_cache = cleanup_owner._new_transport_cache()
+        terminal_cache = cleanup_owner._new_transport_cache()
+        cleanup_owner.captured_outcome = _capture_worker(_run_loopback_benchmark,
+            _cleanup_owner=cleanup_owner,
             model=model,
             model_id=model_id,
             tiny=tiny,
@@ -1722,4 +2289,29 @@ def run_loopback_benchmark(
             _cohort_salt=_cohort_salt,
             temperature=temperature,
             capture_output_digest=capture_output_digest,
+            local_dispatch=local_dispatch,
+            _input_bindings=_input_bindings,
         )
+        cleanup_owner.escaped_outcome = _lifecycle_carrier(
+            cleanup_owner.captured_outcome, cache=escaped_cache)
+        # Keep the admission lock and the ACTUAL handle/sampler until this same
+        # coordinator finishes. Escaped bookkeeping does not end recovery.
+        while True:
+            recovery = cleanup_owner._new_recovery_pass()
+            recovery.resumed = _capture_worker(cleanup_owner._resume_cleanup)
+            if recovery.resumed.error is not None:
+                recovery.paused = _capture_worker(time.sleep, 0.01)
+            recovery.ready = True
+            if cleanup_owner.cleanup_complete and recovery.resumed.error is None:
+                break
+        prior = cleanup_owner.outcome
+        # Only explicit semantic carriers participate. Never infer/import
+        # originals from transport custody. Preserve the prior full snapshot
+        # and its selected primary; escaped bookkeeping is secondary.
+        cleanup_owner.presentation_outcome = _settle_owned(
+            _WorkerOutcome(value=cleanup_owner.escaped_outcome.value),
+            primary=_launch_primary(prior),
+            secondary=(prior, cleanup_owner.escaped_outcome,
+                *cleanup_owner.recovery_history[cleanup_owner.recovery_snapshot_count:]))
+    return _raise_dashboard_boundary(cleanup_owner.presentation_outcome, cache=terminal_cache,
+                                       ordinary_error=LoopbackBenchmarkError)

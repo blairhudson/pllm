@@ -168,6 +168,7 @@ def main():
                 "Native quotes describe logical storage and declared scratch plus bounded overhead, not exact RSS or zero internal iterator allocation; backend identity assumes the ordinary recorded NumPy build.",
             ]
         status, failure = "completed", None
+        primary_error = None
         try:
             if target.kind == "runtime":
                 _runtime(target, m)
@@ -175,43 +176,52 @@ def main():
                 from pllm.runtime.benchmark_targets import execute_target
                 execute_target(target, m)
         except TargetUnavailable as exc:
+            if exc.status == "blocked" and exc.code == "source_pre_admission_unavailable":
+                primary_error = exc
             status, failure = exc.status, exc.code
-            m.details.update(exc.details)
+            if primary_error is None:
+                m.details.update(exc.details)
         except KeyboardInterrupt:
             status, failure = "cancelled", "cancelled"
         except BaseException:
             # Exception strings may contain prompts, keys or caller-owned values.
             status, failure = "failed", "target_execution_failed"
-        observed_peak = m.details.pop("target_peak_rss_bytes", peak_rss())
-        cpu_birth = m.details.pop("target_cpu_from_birth_seconds", time.process_time())
-        import statistics
-        timings = m.details.get("timings", {})
-        role = "preparation" if target.kind == "preparation" or target.kind == "runtime" and target.to_spec()["parameters"]["role"] == "preparation" else "client"
-        latency_scope = {"scope": "complete_forward_excluding_compile_import"} if target.kind == "forward" else {}
-        m.metric("target.latency", statistics.median(timings["wall_seconds"]) if timings.get("wall_seconds") else None,
-                 role=role, count=len(timings.get("wall_seconds", [])), **latency_scope)
-        m.metric("target.cpu", statistics.median(timings["cpu_seconds"]) if timings.get("cpu_seconds") else None,
-                 kind="cpu", role=role, count=len(timings.get("cpu_seconds", [])),
-                 owners=m.details.get("target_cpu_owners"))
-        m.metric("process.peak_rss", observed_peak, kind="memory", role=role, window="process_birth_through_target",
-                  scope="process_lifetime_high_water")
-        m.metric("process.cpu", cpu_birth, kind="cpu", role=role, window="process_birth_through_target")
-        try:
-            m.finalize_workload(target, completed=status == "completed")
-        except BaseException:
-            # Binding errors must not disclose an input-bearing exception string or
-            # leave apparently completed evidence. Preserve ordinary failure framing.
-            status, failure = "failed", "workload_binding_failed"
-            m.finalize_workload(target, completed=False)
-        from pllm._benchmark_build import hardware_identity
-        environment = {"platform": sys.platform, "machine": os.uname().machine,
-                       "release": os.uname().release, "threads": m.sampling.threads,
-                       "hardware": hardware_identity()}
-        result = {"protocol": PROTOCOL, "status": status, "failure_code": failure,
-                  "metrics": m.metrics, "samples": m.samples, "fixture": m.fixture,
-                  "oracle": m.oracle, "admission": m.admission, "comparison": m.comparison,
-                   "details": m.details, "limitations": m.limitations, "environment": environment,
-                   "sample_owners": m.details.get("sample_owners", ["benchmark_worker"])}
+        if primary_error is not None:
+            # Refusal precedes owned execution resources. Keep its raw exception
+            # local through the common write/close tail; publish only static code.
+            result = {"protocol": PROTOCOL, "status": "blocked",
+                      "failure_code": "source_pre_admission_unavailable"}
+        else:
+            observed_peak = m.details.pop("target_peak_rss_bytes", peak_rss())
+            cpu_birth = m.details.pop("target_cpu_from_birth_seconds", time.process_time())
+            import statistics
+            timings = m.details.get("timings", {})
+            role = "preparation" if target.kind == "preparation" or target.kind == "runtime" and target.to_spec()["parameters"]["role"] == "preparation" else "client"
+            latency_scope = {"scope": "complete_forward_excluding_compile_import"} if target.kind == "forward" else {}
+            m.metric("target.latency", statistics.median(timings["wall_seconds"]) if timings.get("wall_seconds") else None,
+                     role=role, count=len(timings.get("wall_seconds", [])), **latency_scope)
+            m.metric("target.cpu", statistics.median(timings["cpu_seconds"]) if timings.get("cpu_seconds") else None,
+                      kind="cpu", role=role, count=len(timings.get("cpu_seconds", [])),
+                      owners=m.details.get("target_cpu_owners"))
+            m.metric("process.peak_rss", observed_peak, kind="memory", role=role, window="process_birth_through_target",
+                       scope="process_lifetime_high_water")
+            m.metric("process.cpu", cpu_birth, kind="cpu", role=role, window="process_birth_through_target")
+            try:
+                m.finalize_workload(target, completed=status == "completed")
+            except BaseException:
+                # Binding errors must not disclose an input-bearing exception string or
+                # leave apparently completed evidence. Preserve ordinary failure framing.
+                status, failure = "failed", "workload_binding_failed"
+                m.finalize_workload(target, completed=False)
+            from pllm._benchmark_build import hardware_identity
+            environment = {"platform": sys.platform, "machine": os.uname().machine,
+                           "release": os.uname().release, "threads": m.sampling.threads,
+                           "hardware": hardware_identity()}
+            result = {"protocol": PROTOCOL, "status": status, "failure_code": failure,
+                      "metrics": m.metrics, "samples": m.samples, "fixture": m.fixture,
+                      "oracle": m.oracle, "admission": m.admission, "comparison": m.comparison,
+                       "details": m.details, "limitations": m.limitations, "environment": environment,
+                       "sample_owners": m.details.get("sample_owners", ["benchmark_worker"])}
     output.write(json.dumps(result, sort_keys=True, allow_nan=False))
     output.close()
 

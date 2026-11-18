@@ -228,6 +228,11 @@ def _expected_token_count_checks(parameters, report):
 
 
 def execute_response(p, m):
+    from .response_execution import preflight_response_inputs as preflight_response
+    try:
+        inputs = preflight_response(p, m.inputs)
+    except ValueError:
+        raise TargetUnavailable("response_input_contract") from None
     from pllm.configuration import Experiment
     from pllm.deployment import WanConditions
     from pllm.metrics import benchmark_memory
@@ -240,18 +245,42 @@ def execute_response(p, m):
     field = "prompts" if scenario.kind == "sequence" else "prompt"
     if set(m.inputs) != {field}:
         raise TargetUnavailable("response_input_contract")
-    prompt = m.inputs[field]
+    prompt = inputs[field]
+    budget = p["model"]["experiment"].get("budget")
     try:
         if scenario.kind == "sequence":
             if not isinstance(prompt, list) or len(prompt) != scenario.count:
                 raise ValueError("sequence length differs from scenario")
-            prompt = [validate_context(context) for context in prompt]
+            prompt = [validate_context(context, budget=budget, output_tokens=scenario.max_output_tokens,
+                                      requests=scenario.count) for context in prompt]
         else:
-            prompt = validate_context(prompt)
+            prompt = validate_context(prompt, budget=budget, output_tokens=scenario.max_output_tokens,
+                                      requests=scenario.count)
     except ValueError:
         raise TargetUnavailable("response_input_contract") from None
     declared = p["model"]
-    experiment = Experiment.from_spec(declared["experiment"]).with_params(pipeline__profile=declared["profile"])
+    from .prompt_input import _ResponseInputs, bind_input, retain_source_preview
+    original = inputs.experiment if type(inputs) is _ResponseInputs else None
+    experiment = (original if original is not None else
+        Experiment.from_spec(declared["experiment"]).with_params(pipeline__profile=declared["profile"]))
+    from .prompt_input import is_token_input
+    if any(is_token_input(value) for value in (prompt if scenario.kind == "sequence" else (prompt,))):
+        # Bind the complete declaration, not merely matching token ceilings.
+        if (experiment.canonical_bytes() != inputs.canonical
+                or experiment.pipeline.profile != inputs.label):
+            raise TargetUnavailable("token_input_experiment_identity_changed", status="blocked")
+    if m.sampling.resource_policy is not None and p["backend"] == "native":
+        from pllm.profiles import resolve_runtime_composition
+        composition = resolve_runtime_composition(experiment.pipeline)
+        if (composition is not None and composition.client_runtime == "masked_transformer_v1"
+                and experiment.pipeline.model.kind in {"huggingface", "safetensors", "vllm"}):
+            # Temporary refusal for controlled native prepared execution: source
+            # metadata parsing and native lowering precede the existing metadata
+            # size/topology checks. Static admission is not allocator enforcement.
+            raise TargetUnavailable("source_pre_admission_unavailable", status="blocked")
+    from .response_execution import preflight_token_source
+    source_input = preflight_token_source(experiment,
+        prompt if scenario.kind == "sequence" else (prompt,))
     from .benchmark_delegated import admit_options, is_buffered, is_replicated, is_fss
 
     delegated = is_buffered(experiment)
@@ -267,17 +296,26 @@ def execute_response(p, m):
         except ValueError:
             raise TargetUnavailable(f"{runtime_kind}_response_contract", status="blocked") from None
     if p.get("concurrent_requests", 1) > 1:
+        if any(is_token_input(value) for value in (prompt if scenario.kind == "sequence" else (prompt,))):
+            raise TargetUnavailable("token_input_concurrent_group_unsupported")
         from .benchmark_response_group import execute_group
         return execute_group(p, m, prompt)
     if experiment.budget.requests < scenario.count or experiment.budget.max_new_tokens < scenario.max_output_tokens:
         raise TargetUnavailable("scenario_exceeds_experiment_budget", status="blocked")
     # Only owned caches are reset; the shared checkpoint/compiled cache is explicit.
     experiment = experiment.with_params(deployment__root=str(m.directory / "roles"))
+    bindings = (() if original is None else tuple(retain_source_preview(
+        bind_input(original, experiment, value), source_input)
+        for value in (prompt if scenario.kind == "sequence" else (prompt,)) if is_token_input(value)))
     wan = None if p["wan"] is None else WanConditions.from_spec(p["wan"])
     if runtime_kind == "fss":
         from .benchmark_memory import execution_memory_admission as benchmark_memory
+    if source_input is not None:
+        source_input[2]()
     admission = benchmark_memory(experiment, backend=p["backend"], enforced_wan=wan is not None,
-                                 memory_budget_bytes=m.sampling.memory_bytes)
+                                  memory_budget_bytes=m.sampling.memory_bytes)
+    if source_input is not None:
+        source_input[2]()
     if p.get("client_attention") is not None:
         from .benchmark_client_attention import attention_memory_admission
         admission = attention_memory_admission(admission, m.sampling.memory_bytes, enforced_wan=wan is not None)
@@ -289,6 +327,8 @@ def execute_response(p, m):
         raise TargetUnavailable("topology_memory_limit", status="blocked")
     m.admit(128 << 20)
     def execute(_):
+        if source_input is not None:
+            source_input[2]()
         return run_loopback_benchmark(model=experiment.pipeline.model.source,
             model_id=expected_model_id(experiment.pipeline.model), tiny=False,
             experiment=experiment, prompt=prompt[0] if scenario.kind == "sequence" else prompt,
@@ -297,7 +337,8 @@ def execute_response(p, m):
             max_output_tokens=scenario.max_output_tokens, timeout_seconds=m.sampling.timeout_seconds,
             temperature=0, capture_output_digest=True, _cohort_salt=m.salt,
             backend=p["backend"], wan=wan, emulate_wan=wan is not None,
-            memory_budget_bytes=m.sampling.memory_bytes)
+            memory_budget_bytes=m.sampling.memory_bytes,
+            local_dispatch=p.get("local_dispatch", False), _input_bindings=bindings)
     selected = p.get("client_stage")
     stage_scope = nullcontext([])
     if selected is not None:

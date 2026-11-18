@@ -37,6 +37,49 @@ def host_reserve_bytes(total: int) -> int:
     return max(GiB, total // 8)
 
 
+class ResourcePolicyReadings:
+    """Opt-in policy state; never changes HostMemory's estimator semantics."""
+
+    def __init__(self, policy):
+        self.policy = policy
+        self.first = self.previous = None
+        self.minimum_used = None
+        self.maximum_used_growth = 0
+        self.maximum_swapout_growth = 0
+        self.minimum_available = None
+
+    def observe(self, row, *, launch=False):
+        from .host_swap import validate_observation, validate_counter_identity
+
+        validate_observation(row)
+        if row["available_estimate_source"] != self.policy.availability_identity:
+            raise BenchmarkMemoryError("policy availability identity differs")
+        if self.previous is not None:
+            validate_counter_identity(row, self.previous)
+        if self.first is None:
+            self.first = dict(row)
+            self.minimum_used = row["swap_used_bytes"]
+        self.previous = dict(row)
+        self.minimum_used = min(self.minimum_used, row["swap_used_bytes"])
+        # Running minimum, not initial used: a legitimate drop never licenses a
+        # subsequent positive increment under zero tolerance.
+        growth = row["swap_used_bytes"] - self.minimum_used
+        swapouts = row["swapout_bytes"] - self.first["swapout_bytes"]
+        self.maximum_used_growth = max(self.maximum_used_growth, growth)
+        self.maximum_swapout_growth = max(self.maximum_swapout_growth, swapouts)
+        available = row["available_estimate_bytes"]
+        self.minimum_available = (available if self.minimum_available is None
+                                  else min(self.minimum_available, available))
+        floor = (self.policy.launch_available_bytes if launch
+                 else self.policy.ongoing_available_bytes)
+        if row["pressure"] != "normal":
+            raise BenchmarkMemoryError("resource policy memory pressure refusal")
+        if available < floor:
+            raise BenchmarkMemoryError("resource policy available floor violated")
+        if max(growth, swapouts) > self.policy.allowed_swap_growth_bytes:
+            raise BenchmarkMemoryError("resource policy swap growth violated")
+
+
 @dataclass(frozen=True)
 class HostMemory:
     total: int
@@ -415,8 +458,8 @@ def private_boundary_memory(vocabulary, hidden, *, lookup_rows, head_calls,
 
 
 def estimate_memory(config, pipeline, *, max_input_tokens, max_output_tokens,
-                     inventory_rows=64, cache_bytes=0, cache_bound_tokens=None, checkpoint_bytes=0, store=None,
-                     memory_safety_margin_percent=25):
+                      inventory_rows=64, cache_bytes=0, cache_bound_tokens=None, checkpoint_bytes=0, store=None,
+                      memory_safety_margin_percent=25, experiment=None):
     """Model-neutral graph geometry; no arrays or checkpoint tensor reads."""
     from pllm.modeling import lower_model
     from pllm.profiles import resolve_runtime_composition
@@ -427,7 +470,8 @@ def estimate_memory(config, pipeline, *, max_input_tokens, max_output_tokens,
         raise BenchmarkMemoryError("memory estimation requires an implemented composition")
     if options.client_runtime == "compiled_fss_v1":
         return _fss_memory(config, pipeline, max_input_tokens, max_output_tokens,
-            cache_bytes, cache_bound_tokens, checkpoint_bytes, memory_safety_margin_percent)
+            cache_bytes, cache_bound_tokens, checkpoint_bytes, memory_safety_margin_percent,
+            experiment=experiment)
     if options.client_runtime == "compiled_replicated_v1":
         return _replicated_memory(config, pipeline, max_input_tokens, max_output_tokens,
             cache_bytes, cache_bound_tokens, checkpoint_bytes, memory_safety_margin_percent)
@@ -454,44 +498,63 @@ def _fss_raw_client(client_work):
 
 
 def _fss_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound, checkpoint_bytes,
-                memory_safety_margin_percent=25, *, contract=None, source_pins=None,
-                transport_admission=None, _qualification_control_bytes=0):
+                 memory_safety_margin_percent=25, *, contract=None, source_pins=None,
+                 transport_admission=None, _qualification_control_bytes=0, experiment=None):
     """Bounded metadata/owner estimate; never admits numeric/program resources."""
     from .fss_protocol import ROLE_MEMORY, FRAME_LIMIT, ADMISSION_LIMIT, CONTROL_LIMIT, ROLES
     from .fss_tape import MAX_PACKET_BYTES, capacity_limits
     from .fss_transport import client_memory_bytes, price_transport, transport_capacity, MAX_GUARD_DISK_BYTES
     from . import delegated_source as source_io
-    from .fss_source import _FRAME, _material_delivery
-    from .tokenizer_admission import DECODER_METADATA_MEMORY_BYTES
+    from .fss_source import _FRAME, _check_contract_policy, _RESOLVED_DESCRIPTOR_BACKING_BYTES
+    from .tokenizer_admission import DECODER_METADATA_MEMORY_BYTES, reserve_decoder_metadata
     from .fss_child_status import (SUPERVISOR_MEMORY_BYTES, WORKER_MEMORY_BYTES,
                                    PROGRESS_WORKER_BYTES, PROGRESS_SUPERVISOR_BYTES)
     from pllm.configuration import Deployment, ExecutionBudget, Experiment
+    from pllm.profiles import _fss_policy
+    from pllm import _native
     _validate_workload(rows, outputs, 1, cache_bytes, cache_bound)
     if cache_bytes or cache_bound is not None or outputs > 4 or rows + outputs - 1 > 16:
         raise BenchmarkMemoryError("FuseFSS requires bounded fixed-count complete-prefix recomputation")
     try:
-        capacity = pipeline.components["linear"].params.get("capacity", "capsule")
-        delivery = _material_delivery(pipeline.components["linear"].params)
+        policy = _fss_policy(pipeline)
+        if policy is None:
+            raise ValueError("FuseFSS requires its complete policy")
+        if experiment is not None and (not isinstance(experiment, Experiment)
+                or experiment.pipeline != pipeline):
+            raise ValueError("FuseFSS memory Experiment differs from pipeline")
+        capacity, delivery = policy.capacity, policy.material_delivery
         expanded = capacity == "decoder"
         total_packet_limit, tape_limit = capacity_limits(capacity)
+        metadata_extra = (_native.resolved_experiment_fixed_owner_bytes()
+                          + _RESOLVED_DESCRIPTOR_BACKING_BYTES)
         raw = json.dumps(config, separators=(",", ":"), allow_nan=False).encode()
         if len(raw) > 16384:
             raise ValueError("config exceeds native metadata bound")
         if contract is None:
-            from .fss_source import _contract, _geometry
-            experiment = Experiment("fss-memory-estimate", pipeline, Deployment.local(root="."),
-                budget=ExecutionBudget(requests=1, max_input_tokens=rows, max_new_tokens=outputs))
-            _geometry(raw, rows, outputs, pipeline.components["linear"].params["numeric_profile"],
-                      **({"capacity": capacity} if expanded else {}))
-            # Native requires nonzero pins. These intentionally synthetic pins
-            # are never represented as source verification or serving admission.
-            _, contract = _contract(experiment, experiment.canonical_bytes(), raw, rows, outputs,
-                                    "1" * 64, "2" * 64)
+            from .fss_source import _contract, _geometry, _resolved_experiment
+            with reserve_decoder_metadata(extra_bytes=metadata_extra):
+                admission = None
+                try:
+                    estimate_experiment = experiment if experiment is not None else Experiment(
+                        "fss-memory-estimate", pipeline, Deployment.local(root="."),
+                        budget=ExecutionBudget(requests=1, max_input_tokens=rows, max_new_tokens=outputs))
+                    admission = _resolved_experiment(estimate_experiment)
+                    _geometry(raw, rows, outputs, admission)
+                    # Synthetic pins grant neither source verification nor serving.
+                    # Geometry closes its temporary builder before contract clones.
+                    _, contract = _contract(estimate_experiment, admission.encoded, raw, rows, outputs,
+                                            "1" * 64, "2" * 64, admission=admission)
+                finally:
+                    # Drop the original resolver owner before metadata lease exit,
+                    # including exceptions retained by callers through tracebacks.
+                    if admission is not None:
+                        admission.resolved = None
+                    admission = None
+        _check_contract_policy(contract, policy)
         if (contract["schema_version"] != "pllm.fss.sdk-contract.v1"
                 or contract["runtime_kind"] != "fss" or contract["ring_bits"] != 50
                 or contract["fractional_bits"] != 12 or contract["input_rows"] != rows
-                or contract["output_tokens"] != outputs or transport_capacity(contract) != capacity
-                or _material_delivery(contract) != delivery):
+                or contract["output_tokens"] != outputs or transport_capacity(contract) != capacity):
             raise ValueError("native metadata identity differs")
         source = contract["source_float32_bytes"]
         minimum = contract["admission"]["source_minimum_owner_bytes"]
@@ -513,7 +576,7 @@ def _fss_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound, check
         disk_scope = "capacity ceilings before native import"
         python_batch, native_batch = 0, None
         from .fss_tape import MATERIAL_RECEIVE_PYTHON_BYTES
-        schedule = pipeline.components["linear"].params.get("online_schedule", "serial")
+        schedule = policy.online_schedule
         if contract.get("online_schedule", "serial") != schedule:
             raise ValueError("native online schedule differs")
         python_receive = (MATERIAL_RECEIVE_PYTHON_BYTES
@@ -570,7 +633,7 @@ def _fss_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound, check
     # Source metadata preflight precedes role import/execution. Price its shared
     # transient JSON/reverse-index reservation as a separate peak, not another
     # live copy of the checkpoint or an increase to the native primitive bound.
-    metadata_preflight = DECODER_METADATA_MEMORY_BYTES if expanded else 0
+    metadata_preflight = DECODER_METADATA_MEMORY_BYTES + metadata_extra if expanded else 0
     client_work, role_work, holder_work = (max(client_work, metadata_preflight),
         max(role_work, metadata_preflight), max(holder_work, metadata_preflight))
     margin = memory_safety_margin_percent
@@ -596,6 +659,8 @@ def _fss_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound, check
         "tensor_storage": "private complete-prefix recomputation; no persistent KV",
         "fss_admission": {"source_pins": source_pins, "source_pins_verified": source_pins is not None,
             "synthetic_nonzero_pins_used": source_pins is None, "metadata_only": True,
+            "experiment_identity_scope": ("original_experiment" if experiment is not None
+                                          else "pipeline_only_estimate; no_original_experiment_authority"),
             "numeric_admission": "not_performed", "complete_program_resources": None,
             "transport_admission": transport_admission, "disk_price_scope": disk_scope,
             **({"material_delivery": delivery, "material_batch_memory_scope": batch_scope,
@@ -1433,7 +1498,8 @@ def benchmark_memory(model, *, max_input_tokens=None, max_output_tokens=None, in
         estimate = _fss_memory(json.loads(admitted.config_bytes), pipeline,
             contract["input_rows"], contract["output_tokens"], cache_bytes, cache_bound_tokens,
             contract["source_float32_bytes"], memory_safety_margin_percent,
-            contract=contract, source_pins=admitted.snapshot_pins, transport_admission=pricing)
+            contract=contract, source_pins=admitted.snapshot_pins, transport_admission=pricing,
+            experiment=model)
         if program_resources is not None:
             estimate["fss_admission"].update(metadata_only=False,
                 numeric_admission="native_imported_program", complete_program_resources=program_resources,
@@ -1571,15 +1637,14 @@ def execution_memory_admission(model, *, max_input_tokens=None, max_output_token
     from pllm.configuration import Experiment
     from pllm.metrics import benchmark_memory as inspect_memory
     from .benchmark_delegated import is_fss
+    from pllm.profiles import _fss_policy
 
     report = inspect_memory(model, max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens,
         inventory_rows=inventory_rows, cache_bytes=cache_bytes, cache_bound_tokens=cache_bound_tokens,
         backend=backend, enforced_wan=enforced_wan, memory_budget_bytes=memory_budget_bytes,
         memory_safety_margin_percent=memory_safety_margin_percent)
-    if (not isinstance(model, Experiment)
-            or model.pipeline.components.get("linear") is None
-            or model.pipeline.components["linear"].params.get("capacity", "capsule") != "decoder"
-            or not is_fss(model)):
+    policy = _fss_policy(model.pipeline) if isinstance(model, Experiment) else None
+    if policy is None or policy.capacity != "decoder" or not is_fss(model):
         return report
     estimate = _fss_source_qualification_estimate(report["estimate"])
     report = admit_memory(estimate, host_memory(), backend=backend, enforced_wan=enforced_wan,

@@ -13,6 +13,7 @@ from pllm.runtime import benchmark_memory as memory
 from pllm.runtime.benchmark_memory import BenchmarkMemoryError, GiB, HostMemory, MiB
 from pllm.sources import _tiny_model_config
 from test_fss_benchmark import contract as retirement_contract
+from test_fss_benchmark import metadata_price
 
 
 @pytest.mark.parametrize("margin", [0, 25])
@@ -47,8 +48,8 @@ def test_fss_qualification_controls_enter_raw_client_only(
     normalized["native_total_peak_bytes"] = default["native_total_peak_bytes"]
     assert normalized == default
     assert default["components"]["owned_provider_retirement_raw_peak_bytes"] == 1 << 20
-    assert default["incremental_owner_bounds"]["per_role"] == 384 * MiB
-    assert work >= default["incremental_owner_bounds"]["source_metadata_preflight"] == 384 * MiB
+    assert default["incremental_owner_bounds"]["per_role"] == metadata_price()
+    assert work >= default["incremental_owner_bounds"]["source_metadata_preflight"] == metadata_price()
     assert default["incremental_owner_bounds"]["per_role"] <= raw
     host = _host()
     report = memory.admit_memory(charged, host)
@@ -69,6 +70,174 @@ def test_fss_qualification_control_validation_is_not_truthiness(retirement_contr
     with pytest.raises(ValueError, match="bounded nonnegative"):
         memory._fss_memory({}, pipeline, 2, 3, 0, None, 0, contract=contract,
                            _qualification_control_bytes=control)
+
+
+@pytest.fixture
+def selected_memory_controls(tmp_path, monkeypatch, retirement_contract):
+    """Real estimator/admission adapters; explicit inert native/resource doubles."""
+    from contextlib import contextmanager
+    import hashlib
+    from types import SimpleNamespace
+    import weakref
+    from pllm import _native
+    from pllm.configuration import _DIGEST_DOMAIN
+    from pllm.runtime import fss_source, tokenizer_admission
+    from test_fss_source import selected_experiment
+
+    exp = selected_experiment(tmp_path, rows=2, outputs=3)
+    contract = deepcopy(retirement_contract)
+    contract.update(numeric_profile="fusefss.dense-rope-ring50-q12.v1", capacity="decoder",
+        source_disk_bytes=448, source_resident_bound_bytes=1024, rotary_shapes={},
+        weights="public", composition=exp.pipeline.digest())
+    contract["plan"]["prefill"] = {"operations": []}
+    state = SimpleNamespace(experiment=exp, contract=contract, events=[], live=False,
+                            owner=None, builders=[], fail=None, encoded=None)
+    original = Experiment.canonical_bytes
+
+    def canonical(actual):
+        assert state.live and actual is exp
+        state.events.append("serialize")
+        state.encoded = original(actual)
+        contract["configuration"] = hashlib.sha256(
+            _DIGEST_DOMAIN + state.encoded).hexdigest()
+        return state.encoded
+
+    class Resolved:
+        pass
+
+    def resolve(encoded):
+        assert state.live and encoded is state.encoded
+        state.events.append("resolve")
+        owner = Resolved()
+        state.owner = weakref.ref(owner)
+        return owner
+
+    class Builder:
+        def __init__(self, *args, **kwargs):
+            pytest.fail("selected estimator used legacy native constructor")
+
+        @classmethod
+        def from_resolved(cls, owner, raw, rows, outputs):
+            assert state.live and owner is state.owner()
+            assert all(builder.closed for builder in state.builders)
+            assert (rows, outputs) == (2, 3)
+            state.events.append("builder")
+            builder = object.__new__(cls)
+            builder.closed = False
+            state.builders.append(builder)
+            return builder
+
+        def source_contract(self, sourcepin, tokenizerpin):
+            state.events.append("contract")
+            if state.fail == "contract":
+                raise ValueError("injected contract refusal")
+            contract.update(source_lock=sourcepin, tokenizer=tokenizerpin)
+            return json.dumps(contract).encode()
+
+        def close(self):
+            assert not self.closed and state.live
+            self.closed = True
+            state.events.append("close")
+
+    @contextmanager
+    def reserve(*, extra_bytes):
+        assert extra_bytes == 128 + 6144 and not state.live
+        state.live = True
+        state.events.append("reserve")
+        try:
+            yield
+        finally:
+            assert state.owner is None or state.owner() is None
+            assert all(builder.closed for builder in state.builders)
+            state.events.append("retire")
+            state.live = False
+
+    monkeypatch.setattr(Experiment, "canonical_bytes", canonical)
+    monkeypatch.setattr(_native, "resolve_experiment", resolve)
+    monkeypatch.setattr(_native, "resolved_experiment_fixed_owner_bytes", lambda: 128, raising=False)
+    monkeypatch.setattr(_native, "FssSourceBuilder", Builder)
+    monkeypatch.setattr(_native, "fss_source_contract", lambda *a: pytest.fail("legacy contract"))
+    monkeypatch.setattr(tokenizer_admission, "reserve_decoder_metadata", reserve)
+    geometry = fss_source._geometry
+
+    def checked_geometry(*args):
+        geometry(*args)
+        if state.fail == "geometry":
+            raise ValueError("injected geometry refusal")
+
+    monkeypatch.setattr(fss_source, "_geometry", checked_geometry)
+    return state
+
+
+def test_selected_estimator_reuses_original_admission_and_matches_supplied_contract(selected_memory_controls):
+    state = selected_memory_controls
+    exp = state.experiment
+    result = memory.estimate_memory({}, exp.pipeline, max_input_tokens=2, max_output_tokens=3,
+                                    experiment=exp)
+    assert state.events == ["reserve", "serialize", "resolve", "builder", "close",
+                            "builder", "contract", "close", "retire"]
+    assert result["pipeline_digest"] == exp.pipeline.digest()
+    assert result["fss_admission"]["experiment_identity_scope"] == "original_experiment"
+    assert result["incremental_owner_bounds"]["source_metadata_preflight"] == (384 << 20) + 128 + 6144
+    before = list(state.events)
+    supplied = memory._fss_memory({}, exp.pipeline, 2, 3, 0, None, 0,
+                                 contract=state.contract, experiment=exp)
+    assert supplied == result and state.events == before
+
+
+@pytest.mark.parametrize("failure", ["geometry", "contract"])
+def test_selected_estimator_retires_resolved_owner_before_exception_lease_exit(selected_memory_controls, failure):
+    state = selected_memory_controls
+    state.fail = failure
+    with pytest.raises(BenchmarkMemoryError) as caught:
+        memory.estimate_memory({}, state.experiment.pipeline, max_input_tokens=2,
+                               max_output_tokens=3, experiment=state.experiment)
+    assert f"injected {failure} refusal" in str(caught.value.__cause__)
+    assert not state.live and state.owner() is None
+    assert state.events[-1] == "retire"
+    assert state.events.count("serialize") == state.events.count("resolve") == 1
+
+
+@pytest.mark.parametrize("field,value", [
+    ("numeric_profile", "fusefss.gpt2-complete-ring50-q12.v1"), ("capacity", "capsule"),
+    ("material_delivery", "batch-v1"), ("online_schedule", "wavefront-v1"),
+])
+def test_selected_supplied_contract_policy_mismatch_needs_no_owner(selected_memory_controls, field, value):
+    state = selected_memory_controls
+    bad = deepcopy(state.contract)
+    bad[field] = value
+    with pytest.raises(BenchmarkMemoryError):
+        memory._fss_memory({}, state.experiment.pipeline, 2, 3, 0, None, 0, contract=bad)
+    assert state.events == [] and state.owner is None
+
+
+def test_selected_pipeline_only_estimate_keeps_twenty_slots_without_original_authority(
+        tmp_path, monkeypatch, retirement_contract):
+    from pllm.profiles import _fss_policy
+    from pllm.runtime import fss_source
+    from test_fss_source import selected_experiment
+
+    exp = selected_experiment(tmp_path, rows=2, outputs=3)
+    record = deepcopy(retirement_contract) | {"numeric_profile": _fss_policy(exp.pipeline).numeric_profile,
+        "capacity": "decoder", "source_disk_bytes": 448, "source_resident_bound_bytes": 1024}
+    seen = []
+
+    def resolve(actual):
+        assert actual is not exp and actual.pipeline is exp.pipeline
+        assert len(actual.pipeline.components) == 20
+        seen.append(actual)
+        return fss_source._FssAdmission(actual.canonical_bytes(), actual.pipeline.model,
+                                        _fss_policy(actual.pipeline), None)
+
+    monkeypatch.setattr(fss_source, "_resolved_experiment", resolve)
+    monkeypatch.setattr(fss_source, "_geometry", lambda *a: None)
+    monkeypatch.setattr(fss_source, "_contract", lambda *a, **k: (b"", record))
+    value = memory.estimate_memory({}, exp.pipeline, max_input_tokens=2, max_output_tokens=3)
+    assert len(seen) == 1 and value["pipeline_digest"] == exp.pipeline.digest()
+    assert value["fss_admission"]["experiment_identity_scope"] == (
+        "pipeline_only_estimate; no_original_experiment_authority")
+    assert value["fss_admission"]["synthetic_nonzero_pins_used"]
+    assert not value["fss_admission"]["serving_qualified"]
 
 
 @pytest.mark.parametrize("margin", [0, 25])
@@ -104,6 +273,9 @@ def test_retirement_raw_estimate_is_client_only_once_on_every_pricing_route(
             quote = batch_quote("capsule")  # Explicit native-price double, real shared repricing.
         monkeypatch.setattr(fss_source, "_geometry", lambda *a, **k: None)
         monkeypatch.setattr(fss_source, "_contract", lambda *a, **k: (b"", contract))
+        from pllm.profiles import _fss_policy
+        monkeypatch.setattr(fss_source, "_resolved_experiment", lambda exp: fss_source._FssAdmission(
+            exp.canonical_bytes(), exp.pipeline.model, _fss_policy(exp.pipeline), None))
     elif route.startswith(("gkm", "replicated")):
         case = ("puma-public" if route.startswith("replicated") else
                 "gkm-capsule-full-batch" if "batch" in route else "gkm-capsule-full")

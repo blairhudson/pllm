@@ -110,16 +110,20 @@ def _source_ids(source, prompts, *, runtime=None):
 def _fss_numeric(experiment, source):
     """Check native source identity, never substitute replicated/Q12 oracles."""
     contract = source.contract
-    profile = experiment.pipeline.components["linear"].params.get("numeric_profile")
+    from pllm.profiles import _fss_policy
+    policy = _fss_policy(experiment.pipeline)
+    profile = policy.numeric_profile if policy is not None else None
     expected = {"schema_version": "pllm.fss.sdk-contract.v1", "weights": "public",
         "configuration": experiment.configuration_digest(), "composition": experiment.pipeline.digest(),
         "input_rows": experiment.budget.max_input_tokens, "output_tokens": experiment.budget.max_new_tokens,
         "source_lock": source.source_lock_digest, "tokenizer": source.tokenizer_digest}
-    if (profile not in FuseFssSourceDecoder.NUMERIC_PROFILES
+    if (policy is None or profile not in FuseFssSourceDecoder.NUMERIC_PROFILES
             or any(type(contract.get(key)) is not type(value) or contract.get(key) != value
                    for key, value in expected.items())
             or contract.get("numeric_profile") != profile
-            or contract.get("capacity", "capsule") != experiment.pipeline.components["linear"].params.get("capacity", "capsule")
+            or contract.get("capacity", "capsule") != policy.capacity
+            or contract.get("material_delivery", "single") != policy.material_delivery
+            or contract.get("online_schedule", "serial") != policy.online_schedule
             or contract.get("runtime_kind") != "fss" or contract.get("client_runtime") != "compiled_fss_v1"
             or type(contract.get("ring_bits")) is not int or contract["ring_bits"] != 50
             or type(contract.get("fractional_bits")) is not int or contract["fractional_bits"] != 12):
@@ -397,8 +401,9 @@ def _final_token_candidate(experiment, prompts, source, decode_steps, continuati
                                                for token in row) for row in continuations)
     ):
         raise ReferenceBenchmarkError("quality continuation does not match the bounded token cohort")
-    decoder = (runtime == "compiled_fss_v1"
-               and experiment.pipeline.components["linear"].params.get("capacity") == "decoder")
+    from pllm.profiles import _fss_policy
+    fss_policy = _fss_policy(experiment.pipeline) if runtime == "compiled_fss_v1" else None
+    decoder = fss_policy is not None and fss_policy.capacity == "decoder"
     inspect_memory = execution_memory_admission if decoder else benchmark_memory
     report = inspect_memory(experiment, backend="native",
                             memory_safety_margin_percent=memory_safety_margin_percent)

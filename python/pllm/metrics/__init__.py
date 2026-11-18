@@ -475,7 +475,7 @@ _LAZY_MODULES = {
 _LAZY_EXPORTS = {name: f"pllm.metrics.{module}" for module, names in _LAZY_MODULES.items()
                  for name in names}
 _LAZY_EXPORTS.update({name: "pllm._benchmark_contract" for name in (
-    "BenchmarkTarget", "BenchmarkCase", "BenchmarkSuite", "BuildRef", "Sampling",
+    "BenchmarkTarget", "BenchmarkCase", "BenchmarkSuite", "BuildRef", "Sampling", "BenchmarkResourcePolicy",
     "Scenario", "TargetBudget")})
 _LAZY_EXPORTS.update({name: "pllm._benchmark_evidence" for name in (
     "MetricSpec", "client_memory_metric_specs")})
@@ -509,7 +509,7 @@ def benchmark_memory(model, *, max_input_tokens=None, max_output_tokens=None, in
 __all__ = [
     "MetricSpec", "client_memory_metric_specs",
     "BenchmarkRequirement", "benchmark_capabilities", "benchmark_coverage",
-    "BenchmarkTarget", "BenchmarkCase", "BenchmarkSuite", "BuildRef", "Sampling",
+    "BenchmarkTarget", "BenchmarkCase", "BenchmarkSuite", "BuildRef", "Sampling", "BenchmarkResourcePolicy",
     "Scenario", "TargetBudget", "benchmark_target", "benchmark_suite", "BenchmarkRun",
     "CpuTime",
     "benchmark_operator",

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from collections import defaultdict
 from typing import Any
 
@@ -16,6 +18,107 @@ _stage_body_totals: dict[tuple[str, str, str], int] = defaultdict(int)
 _MAX_STAGE_BODY_KEYS = 1024
 _stage_body_overflow = False
 _STAGE_BODY_OVERFLOW = ("telemetry", "overflow", "stage")
+_private_input = ContextVar("pllm_private_input_telemetry", default=False)
+
+
+def _private_http_suppression():
+    """Lazy public API selection; a broken installation is not absence."""
+    from importlib import import_module
+    from importlib.util import find_spec
+    try:
+        if find_spec("opentelemetry") is None or find_spec("opentelemetry.instrumentation") is None:
+            return nullcontext
+        utilities = import_module("opentelemetry.instrumentation.utils")
+        for name in ("suppress_http_instrumentation", "suppress_instrumentation"):
+            helper = getattr(utilities, name, None)
+            if callable(helper):
+                return helper
+    except Exception:
+        raise RuntimeError("private input telemetry compatibility unavailable") from None
+    raise RuntimeError("private input telemetry compatibility unavailable")
+
+
+@contextmanager
+def private_input_telemetry(private=True):
+    """Request privacy only; never transfers admission or material authority."""
+    if not private and not _private_input.get():
+        yield
+        return
+    suppression = _private_http_suppression()
+    token = _private_input.set(True)
+    try:
+        from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned, _resolve_owned
+
+        try:
+            manager = suppression()
+            exit_suppression = type(manager).__exit__
+            type(manager).__enter__(manager)
+        except Exception:
+            raise RuntimeError("private input telemetry compatibility unavailable") from None
+        body = _WorkerOutcome()
+        try:
+            yield
+        except BaseException as error:
+            body = _WorkerOutcome(error=error)
+        exit_args = ((None, None, None) if body.error is None else
+                     (type(body.error), body.error,
+                      BaseException.__traceback__.__get__(body.error, type(body.error))))
+        exited = _capture_worker(exit_suppression, manager, *exit_args)
+        if body.error is None and exited.error is not None:
+            body = _WorkerOutcome(error=RuntimeError("private input telemetry compatibility unavailable"))
+        _resolve_owned(_settle_owned(body, secondary=(exited,)))
+    finally:
+        _private_input.reset(token)
+
+
+def private_input_job(function):
+    """Capture one job's policy without copying unrelated owner contexts."""
+    private = _private_input.get()
+    def run(*args, **kwargs):
+        with private_input_telemetry(private):
+            return function(*args, **kwargs)
+    return run
+
+
+@contextmanager
+def private_span_errors(span, private):
+    try:
+        yield
+    except Exception:
+        if private:
+            try:
+                _PrivateProtocolSpan(span).record_exception(None)
+            except Exception:
+                pass
+        raise
+
+
+class _PrivateProtocolSpan:
+    """Creation-bound policy, including explicit recording in later threads."""
+    _accounting = frozenset(("pllm.client_preparation.bytes", "pllm.client_inference.bytes",
+        "pllm.preparation_inference.bytes", "pllm.preparation_client.bytes", "pllm.inference_client.bytes"))
+
+    def __init__(self, span):
+        self._span = span
+
+    def record_exception(self, exception, attributes=None, timestamp=None, escaped=False):
+        from opentelemetry.trace import Status, StatusCode
+        self._span.add_event("exception", {"exception.type": "private_input_error",
+            "exception.message": "local input request failed"})
+        self._span.set_status(Status(StatusCode.ERROR, "local input request failed"))
+
+    def set_attribute(self, key, value):
+        if type(key) is str and key in self._accounting and type(value) is int and 0 <= value < 1 << 63:
+            self._span.set_attribute(key, value)
+
+    def set_status(self, status, description=None):
+        from opentelemetry.trace import Status, StatusCode
+        code = getattr(status, "status_code", status)
+        if isinstance(code, StatusCode):
+            self._span.set_status(Status(code))
+
+    def end(self, end_time=None):
+        self._span.end(end_time=end_time if type(end_time) is int and 0 <= end_time < 1 << 64 else None)
 
 
 def configure_telemetry(service_name: str | None = None, *, shutdown_on_exit: bool = True) -> bool:
@@ -150,12 +253,18 @@ def start_protocol_span(
 ) -> Any:
     from opentelemetry import trace
 
-    return trace.get_tracer("pllm.protocol").start_span(
+    private = _private_input.get()
+    attributes = {
+        "pllm.stage": "private" if private else stage,
+        "pllm.phase": (phase if not private or type(phase) is str and phase in ("online", "preparation") else "private"),
+        "pllm.client_preparation.bytes": preparation_bytes,
+        "pllm.client_inference.bytes": inference_bytes,
+    }
+    if private:
+        attributes = {key: value for key, value in attributes.items()
+                      if key in ("pllm.stage", "pllm.phase") or type(value) is int and 0 <= value < 1 << 63}
+    span = trace.get_tracer("pllm.protocol").start_span(
         "pllm.prepared_linear",
-        attributes={
-            "pllm.stage": stage,
-            "pllm.phase": phase,
-            "pllm.client_preparation.bytes": preparation_bytes,
-            "pllm.client_inference.bytes": inference_bytes,
-        },
+        attributes=attributes,
     )
+    return _PrivateProtocolSpan(span) if private else span
