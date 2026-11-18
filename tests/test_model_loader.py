@@ -21,6 +21,105 @@ from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
 from pllm.sources import TinyModel
 
 
+def test_root_slots_and_payload_cleanup_failures_keep_all_originals():
+    from pllm.model_loader import _SourceStorageCustody
+    custody = _SourceStorageCustody()
+    owner = custody.owner
+    primary, first, second, payload_error = (RuntimeError(name) for name in
+                                            ("source", "root-a", "root-b", "payload"))
+    events = []
+
+    class FakeFD:
+        INERT, OPEN, OPEN_FAILED, OPEN_ERROR, CLOSE_ACTIVE, CLOSED, UNKNOWN = range(7)
+
+        def __init__(self, name, error):
+            self.state = self.OPEN
+            self.name, self.error = name, error
+
+        def close(self):
+            events.append(self.name)
+            self.state = self.UNKNOWN
+            raise self.error
+
+    class Payload:
+        _source_state = "open"
+        _source_close_error = _source_unlink_error = None
+
+        def close(self):
+            events.append("payload")
+            self._source_close_error = payload_error
+            self._source_state = "close_unknown"
+            raise payload_error
+
+    class Funding:
+        def release(self, size):
+            raise AssertionError("unresolved charge released")
+
+    owner._root_fd_a = FakeFD("a", first)
+    owner._root_fd_b = FakeFD("b", second)
+    owner._root_walk_state = "unresolved"
+    owner.handles["payload"] = Payload()
+    owner._funding, owner._charge = Funding(), 123
+    owner.primary, owner._entry_failed = primary, True
+    with pytest.raises(RuntimeError) as caught:
+        owner.close()
+    assert caught.value is first
+    assert events == ["a", "b", "payload"]
+    assert owner._root_fd_a_close_error is first
+    assert owner._root_fd_b_close_error is second
+    assert owner.handles["payload"]._source_close_error is payload_error
+    assert owner.cleanup_failure is first and owner.primary is primary
+    assert owner._charge == 123 and custody.owner is owner
+    # Old raw originals are evidence, not exceptions to replay at later boundary.
+    with pytest.raises(ModelLoadError, match="unresolved") as later:
+        owner.close()
+    assert later.value not in (first, second, payload_error)
+    assert events == ["a", "b", "payload"] and owner._charge == 123
+    assert owner._root_fd_a_close_error is first and owner._root_fd_b_close_error is second
+
+
+def test_root_slot_cleanup_preserves_existing_failure_selection():
+    from pllm.model_loader import _OwnedModelSource, _source_close_root_slots
+    owner = _OwnedModelSource()
+    existing, original = RuntimeError("existing"), RuntimeError("new raw original")
+
+    class FakeFD:
+        INERT, OPEN, OPEN_FAILED, OPEN_ERROR, CLOSE_ACTIVE, CLOSED, UNKNOWN = range(7)
+        state = OPEN_FAILED
+
+        def close(self):
+            self.state = self.UNKNOWN
+            raise original
+
+    owner.cleanup_failure = existing
+    owner._root_fd_b = FakeFD()
+    with pytest.raises(RuntimeError) as caught:
+        _source_close_root_slots(owner)
+    assert caught.value is original
+    assert owner._root_fd_b_close_error is original
+    assert owner.cleanup_failure is existing
+
+
+@pytest.mark.parametrize("state", [0, 3, 4, 6])
+def test_root_slot_non_ack_states_never_close_or_retire(state):
+    from pllm.model_loader import _OwnedModelSource, _source_close_root_slots
+    owner = _OwnedModelSource()
+
+    class FakeFD:
+        INERT, OPEN, OPEN_FAILED, OPEN_ERROR, CLOSE_ACTIVE, CLOSED, UNKNOWN = range(7)
+
+        def close(self):
+            raise AssertionError("ineligible close")
+
+    handle = FakeFD()
+    handle.state = state
+    owner._root_fd_a = handle
+    owner._root_walk_state = "unresolved"
+    with pytest.raises(ModelLoadError, match="unresolved"):
+        _source_close_root_slots(owner)
+    assert owner._root_fd_a is handle and owner._root_walk_state == "unresolved"
+
+
 def test_public_loader_locks_checkpoint_contents_without_path_identity(tmp_path: Path) -> None:
     roots = [
         create_tiny_llama_checkpoint(tmp_path / name / "model", seed=31)

@@ -8,11 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import shutil
 import sys
 import tempfile
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -21,8 +20,16 @@ from typing import Mapping
 import numpy as np
 from filelock import FileLock
 
-from .bundle_storage import CHUNK_BYTES, FilePayload, f32_chunks, immutable_f32_array
-from .source_io import SourceReadPolicy, _JSONCensus, _json_frames_supported
+from .bundle_storage import (
+    CHUNK_BYTES, FilePayload, _authenticated_copy, _disk_admit as _storage_disk_admit,
+    _private_basename, binary_digest,
+    f32_chunks, immutable_f32_array,
+)
+from .source_io import (
+    SourceReadPolicy, _JSONCensus, _json_frames_supported,
+    _MetadataAdmission as _SourceMetadataAdmission,
+    _source_lock_storage as _storage_source_lock_storage,
+)
 
 
 class ForwardBindingError(ValueError):
@@ -131,76 +138,22 @@ def _source_path(model, policy):
 
 
 def _source_lock_storage(lock):
-    """Known SourceLock backing/records only; no generic object hook traversal."""
-    fields = {"schema", "kind", "repo_id", "revision", "commit", "files", "checkpoint_digest"}
-    if type(lock) is not dict or set(lock) != fields or type(lock["files"]) is not list:
-        raise ForwardBindingError("invalid retained SourceLock structure")
-    def scalar(value):
-        if type(value) is str:
-            # Unicode backing needs at most four bytes/code point. Do not first
-            # allocate an encoded copy of potentially large resolver identities.
-            return 4 * len(value) + 256
-        if value is None or type(value) is int:
-            return 256
-        raise ForwardBindingError("invalid retained SourceLock scalar")
-    size = 256 * (2 + len(fields) + len(lock["files"]))
-    for name in ("schema", "kind", "repo_id", "revision", "commit", "checkpoint_digest"):
-        size += scalar(lock[name])
-    for row in lock["files"]:
-        if type(row) is not dict or set(row) != {"path", "size", "sha256"}:
-            raise ForwardBindingError("invalid retained SourceLock file record")
-        size += 4 * 256 + scalar(row["path"]) + scalar(row["size"]) + scalar(row["sha256"])
-    if size > sys.maxsize:
-        raise ForwardBindingError("SourceLock storage exceeds addressable byte envelope")
-    return size
+    return _storage_source_lock_storage(lock, error_type=ForwardBindingError)
 
 
-@dataclass(slots=True)
-class _MetadataAdmission:
-    """Observed logical phase storage; no nominal cap-sized extrapolation."""
-    memory_bytes: int
-    held_bytes: int = 0
-    peak_bytes: int = 0
-    lock_scratch: int | None = None
+class _MetadataAdmission(_SourceMetadataAdmission):
+    """Mechanical Forward adapter: same phase, error type and admission margin."""
+    __slots__ = ()
 
-    def admit(self, scratch):
-        if type(scratch) is not int or not 0 <= scratch <= sys.maxsize:
-            raise ForwardBindingError("metadata scratch exceeds addressable byte envelope")
-        if self.lock_scratch is not None:
-            # The resolver DOM remains live inside _source_lock while later
-            # descriptor hashes/serialization run. Retain its actually observed
-            # read/parse allowance until that entire source-lock phase ends.
-            self.lock_scratch = max(self.lock_scratch, scratch)
-            scratch = self.lock_scratch
-        required = self.held_bytes + scratch + _METADATA_PHASE_BYTES
-        if required > sys.maxsize:
-            raise ForwardBindingError("metadata phase exceeds addressable byte envelope")
-        self.peak_bytes = max(self.peak_bytes, required)
-        _admit(required, self.memory_bytes)
-
-    def hold(self, size):
-        if type(size) is not int or not 0 <= size <= sys.maxsize - self.held_bytes:
-            raise ForwardBindingError("retained metadata exceeds addressable byte envelope")
-        self.held_bytes += size
-        self.admit(0)
-
-    @contextmanager
-    def source_lock(self, root, model, policy):
-        from pllm.model_loader import _source_lock
-        previous = self.lock_scratch
-        self.lock_scratch = 0
-        try:
-            yield _source_lock(root, model, read_policy=policy)
-        finally:
-            self.lock_scratch = previous
+    def __init__(self, memory_bytes):
+        super().__init__(memory_bytes, admit_peak=lambda required: _admit(required, memory_bytes),
+                         phase_bytes=_METADATA_PHASE_BYTES, error_type=ForwardBindingError,
+                         _legacy_lock=True)
 
 
 def _disk_admit(directory, expected_identity, required):
-    sample = directory.stat()
-    if (directory.resolve() != directory or (sample.st_dev, sample.st_ino) != expected_identity):
-        raise ForwardBindingError("snapshot destination changed")
-    if required + 64 * CHUNK_BYTES > shutil.disk_usage(directory).free:
-        raise ForwardBindingError("insufficient disk for authenticated checkpoint snapshots")
+    return _storage_disk_admit(directory, expected_identity, required,
+                               error_type=ForwardBindingError, disk_reserve=64 * CHUNK_BYTES)
 
 
 def _headers(root, files, stack, policy, admission):
@@ -219,13 +172,10 @@ def _headers(root, files, stack, policy, admission):
         # Hash the exact bytes copied to a private snapshot, not the pathname
         # before/after an unrelated tensor read. Even transient source rewrites
         # cannot substitute unauthenticated tensor contents between those reads.
-        _disk_admit(directory, directory_identity, remaining)
-        snapshot = FilePayload(policy.chunks(root / name), size=row["size"],
-                               digest=row["sha256"], temp_directory=directory)
+        snapshot = _authenticated_copy(root, name, row, policy=policy, directory=directory,
+            directory_identity=directory_identity, remaining=remaining,
+            error_type=ForwardBindingError, disk_reserve=64 * CHUNK_BYTES)
         stack.callback(snapshot.close)
-        if Path(snapshot.path).parent.resolve() != directory:
-            raise ForwardBindingError("snapshot escaped admitted destination")
-        _disk_admit(directory, directory_identity, 0)
         remaining -= row["size"]
         prefix = snapshot.read_at(0, min(8, row["size"]))
         size = int.from_bytes(prefix, "little")
@@ -701,6 +651,13 @@ _FORWARD_JSON_FRAME_FUNCTIONS = (
     _freeze, _quote, _validate_native_quote, _native_bootstrap_budget,
     _MetadataAdmission.admit, _MetadataAdmission.hold, _admit,
     _MetadataAdmission.source_lock, _MetadataAdmission.source_lock.__wrapped__,
+    _MetadataAdmission.__init__, _SourceMetadataAdmission.__init__,
+    _SourceMetadataAdmission.release, _storage_source_lock_storage,
+    _authenticated_copy, _storage_disk_admit, _disk_admit,
+    FilePayload.__init__, FilePayload.__len__, FilePayload.__bytes__,
+    FilePayload.chunks, FilePayload.read_at, FilePayload.close,
+    FilePayload.path.fget, FilePayload.digest.fget, _private_basename, binary_digest,
+    FilePayload._source_read, FilePayload._source_close,
     _source_path, _source_lock_storage, _verify_source,
     _preload, _headers, _reservation, describe_forward_source,
     CompiledForwardModel._from_experiment.__func__,

@@ -15,6 +15,7 @@ import os
 import stat
 import sys
 from dataclasses import dataclass, field
+from contextlib import contextmanager
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FrameType, FunctionType, ModuleType, TracebackType
 from typing import Any, Callable, Iterator
@@ -25,6 +26,354 @@ from .bundle_storage import CHUNK_BYTES
 
 class SourceReadError(ValueError):
     pass
+
+
+def _source_lock_storage(lock, *, error_type=SourceReadError):
+    """Known SourceLock backing/records only; no object hook traversal."""
+    fields = {"schema", "kind", "repo_id", "revision", "commit", "files", "checkpoint_digest"}
+    if type(lock) is not dict or set(lock) != fields or type(lock["files"]) is not list:
+        raise error_type("invalid retained SourceLock structure")
+    def scalar(value):
+        if type(value) is str:
+            return 4 * len(value) + 256
+        if value is None or type(value) is int:
+            return 256
+        raise error_type("invalid retained SourceLock scalar")
+    size = 256 * (2 + len(fields) + len(lock["files"]))
+    for name in ("schema", "kind", "repo_id", "revision", "commit", "checkpoint_digest"):
+        size += scalar(lock[name])
+    for row in lock["files"]:
+        if type(row) is not dict or set(row) != {"path", "size", "sha256"}:
+            raise error_type("invalid retained SourceLock file record")
+        size += 4 * 256 + scalar(row["path"]) + scalar(row["size"]) + scalar(row["sha256"])
+    if size > sys.maxsize:
+        raise error_type("SourceLock storage exceeds addressable byte envelope")
+    return size
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceStorageQuote:
+    """Logical supported-ABI source owners, not allocator/RSS/OS sealing proof."""
+    policy_limits: tuple
+    root: Path
+    destination: Path
+    model_fields: tuple
+    components: tuple
+    lock_bytes: int
+
+    @property
+    def total_bytes(self):
+        return sum(size for _, size in self.components)
+
+
+def _source_storage_controls():
+    """Size actual bounded EMPTY control owners, before input-owned actions.
+
+    Logical builtin/provider object sizes only, not allocator arenas, provider
+    internals, machine stacks or arbitrary host callbacks. No sample input or
+    maximum dummy inventory is constructed. File buffers are disabled on strict
+    paths; handle/table per-entry allowances are separate from these controls.
+    """
+    from .bundle_storage import FilePayload, _authenticated_copy, _disk_admit, _private_basename, binary_digest
+    functions = (_source_storage_quote, _source_storage_controls, _source_storage_handle_bytes, _source_lock_storage,
+        _source_absolute_text,
+        _MetadataAdmission.__init__, _MetadataAdmission.admit, _MetadataAdmission.hold,
+        _MetadataAdmission.release, _MetadataAdmission.source_lock.__wrapped__,
+        SourceReadPolicy.chunks, SourceReadPolicy.read_bytes, SourceReadPolicy.directory_files,
+        SourceReadPolicy.hash_file, FilePayload.__init__, FilePayload.close,
+        FilePayload.chunks, FilePayload.read_at, FilePayload.__len__, FilePayload.__bytes__,
+        FilePayload.path.fget, FilePayload.digest.fget, FilePayload._attach_readonly.__func__,
+        FilePayload._inert_source.__func__, FilePayload._source_parameters,
+        FilePayload._initialize_named_source, FilePayload._initialize_readonly_source,
+        FilePayload._source_write, FilePayload._source_read, FilePayload._source_identity,
+        FilePayload._source_cleanup_failure, FilePayload._source_close,
+        _SourceStorageQuote.total_bytes.fget, _private_basename,
+        _authenticated_copy, _disk_admit, binary_digest)
+    if not _json_frames_supported(functions):
+        raise SourceReadError("source storage frame layout unsupported")
+    objects = ([], {}, set(), (), bytearray(), memoryview(b""), memoryview(b"")[:],
+               hashlib.sha256(), hashlib.sha256(), hashlib.sha1(),
+               {8: b"\\b", 9: b"\\t", 10: b"\\n", 12: b"\\f", 13: b"\\r", 34: b'\\"', 92: b"\\\\"},
+               ValueError("invalid owned source storage"),
+               SourceReadError("invalid owned source storage"),
+               "source storage requires bounded JSON and explicit unbuffered policy",
+               b"\\u001f", "\U0010ffff", "9223372036854775807", b"9223372036854775807")
+    fixed = sum(_reported_owner_bytes(value) for value in objects)
+    # Canonical fixed objects have <=32 fields. A sorted key array has a list
+    # header and at most 32 pointer slots; tuple-size difference is the measured
+    # supported-ABI pointer width, not an allocator/RSS extrapolation.
+    fixed += _reported_owner_bytes([]) + 32 * (_reported_owner_bytes((None,)) - _reported_owner_bytes(()))
+    # One fixed control set per schema recursion level; actual code object/frame
+    # inventory includes comprehension/generator bodies, no handpicked count.
+    return 18 * fixed + 32768 * len(_code_slot_inventory(functions))
+
+
+def _source_storage_handle_bytes():
+    """Supported raw FD, payload/lock/digest and table-entry logical owners."""
+    import threading
+    from .bundle_storage import FilePayload
+    # Strict payloads own RAW descriptors, not FileIO wrappers. Fixed per-file
+    # primary/close/unlink record slots live in FilePayload's actual basicsize.
+    # Error/traceback frames are independently covered by control inventories.
+    return (FilePayload.__basicsize__ + 16
+            + 2 * 256 + _reported_owner_bytes(threading.Lock())
+            + _reported_owner_bytes(sys.maxsize) + _reported_owner_bytes("0" * 64))
+
+
+def _source_storage_quote(policy, *, model, root, destination):
+    """Logical layout calculation, NOT qualified strict entry/root/parser proof.
+
+    Names total <=M UTF-8 bytes, files <=F. Each JSON occurrence/container <=N;
+    strings' AGGREGATE backing is bounded by M, not by the string count. Existing
+    lexical scanner enforces depth <=17 and scalar token length <=1024 in bounded
+    mode, including malformed inputs. This is its actual _JSONCensus field order.
+
+    256 is the existing SourceLock header/edge allowance: a three-field row's
+    dict/table plus list slot, scalar header and hash/name backing are separately
+    counted by _source_lock_storage. No alias credits between representations.
+    Paths additionally pay every root-part reference, name, cached joined text
+    and string temporary. Streaming canonical encoding avoids json.dumps' writer
+    and fragment-list storage entirely; output buffers have exact capacity M,
+    with one separately charged scalar UTF-8 backing of at most 4M+33 bytes.
+    """
+    if type(policy) is not SourceReadPolicy or not policy.bounded_json or not policy._unbuffered:
+        raise SourceReadError("source storage requires bounded JSON and explicit unbuffered policy")
+    policy._require_bounded_backend()
+    m, n, f = policy.metadata_bytes, policy.inventory_nodes, policy.max_files
+    if not 0 < m <= sys.maxsize or not 0 < n <= sys.maxsize:
+        raise SourceReadError("source limits exceed addressable envelope")
+    from pllm.configuration import Model
+    from pllm.sources import BundleModel
+    if type(model) not in (Model, BundleModel):
+        raise SourceReadError("source layout requires exact supported immutable model")
+    fields = tuple(getattr(model, name) for name in
+                   ("source", "kind", "model_id", "revision", "local_files_only", "endpoint"))
+    if (any(type(value) is not str or len(value) > m for value in fields[:2])
+            or any(value is not None and (type(value) is not str or len(value) > m)
+                   for value in (fields[2], fields[3], fields[5]))
+            or type(fields[4]) is not bool):
+        raise SourceReadError("declared source identities exceed metadata envelope")
+    # Do not coerce arbitrary path-like owners or encode unbounded root text.
+    for value in (root, destination):
+        if type(value) is str:
+            _source_absolute_text(value, m)
+        elif type(value) is not type(Path()):
+            raise SourceReadError("source storage requires exact immutable roots")
+        else:
+            if sum(len(part) + 1 for part in value.parts) > m:
+                raise SourceReadError("source root exceeds metadata envelope")
+            _source_absolute_text(str(value), m)
+    root, destination = Path(root), Path(destination)
+    if any(not path.is_absolute() or len(str(path)) > m for path in (root, destination)):
+        raise SourceReadError("source storage requires bounded absolute roots")
+    identity_chars = sum(len(value) for value in fields if type(value) is str)
+    path_chars = len(str(root)) + len(str(destination))
+    census = _JSONCensus(m, n, n, n, n, 17, 1024)
+    # Path/reference arrays, sorted lists, resolver recorded dictionary, actual
+    # and missing sets, row dictionaries, hash/path temporaries: eight separate
+    # collections, each <=F entries. Cache one full joined path per Path, with
+    # BOTH original and private paths and their transient copies; no sharing.
+    path_owner = 256 * (len(root.parts) + len(destination.parts) + 4) + 4 * path_chars
+    inventory = 8 * f * (256 + path_owner) + 8 * 4 * m
+    # Original and revalidation rows: row dict (4*256), three scalar allowances
+    # (3*256), outer list slot (256), path backing (4M), digest backing (4*64/file).
+    rows = 2 * (f * (8 * 256 + 4 * 64) + 4 * m)
+    # Resolver identities can each occupy M decoded characters; model fields
+    # and root encodings are independently bounded above. SourceLock has six
+    # scalar values, a file list, and its fixed seven-field root dictionary.
+    lock = (census.retained_bytes + inventory + rows + 4 * (3 * m + identity_chars)
+            + 9 * 256 + 4 * m + 33)
+    # Three exact-capacity buffers while returning canonical descriptor bytes:
+    # bytearray(M), temporary memoryview, bytes(M). A second immutable descriptor
+    # can coexist during attachment/re-encoding validation. Each bytes header is
+    # separately covered; parsed descriptor retention uses its own census owner.
+    descriptor = 3 * (m + 256) + census.retained_bytes
+    # Unbuffered source+destination: existing three-chunk component, three bytes
+    # headers, two simultaneous memoryview slices. Persistent handles/table pay
+    # FilePayload, raw FD, lock, Path, dictionary/slot and hash scalar owners.
+    handle_bytes = _source_storage_handle_bytes()
+    handles = f * (path_owner + handle_bytes)
+    stream = 3 * (CHUNK_BYTES + 33) + 2 * 256 + handle_bytes
+    # Source-owned Python frames: fixed nonrecursive call graph is guarded by
+    # actual code inventory at source entry. Canonical recursion is schema-only,
+    # capped at 17; generator+caller frames each <=32KiB by the same ABI guard.
+    controls = _source_storage_controls()
+    components = (("source_lock", lock), ("canonical_scalar_utf8", 4 * m + 33),
+                  ("inventory", inventory), ("rows", rows),
+                  ("descriptor", descriptor), ("retained_handles", handles),
+                  ("copy_stream", stream), ("control", controls))
+    quote = _SourceStorageQuote((m, policy.file_bytes, n), root, destination, fields,
+                                components, lock)
+    if quote.total_bytes > sys.maxsize:
+        raise SourceReadError("source storage quote exceeds addressable envelope")
+    return quote
+
+
+def _source_absolute_text(value, limit):
+    """Bound exact absolute text BEFORE encoding/Path; not root qualification."""
+    if (type(value) is not str or not 0 < len(value) <= limit
+            or not value.startswith("/") or value.startswith("//") or "\0" in value
+            or "//" in value or "/./" in value or "/../" in value
+            or value.endswith(("/.", "/..")) or (len(value) > 1 and value.endswith("/"))
+            or any(0xD800 <= ord(char) <= 0xDFFF for char in value)):
+        raise SourceReadError("invalid bounded absolute source text")
+
+
+def _cached_pin_root_controls():
+    """Actual unqualified inventory, to run ONLY under future startup funding.
+
+    Not C_entry: running this inventory already allocates helper frames/owners.
+    No startup grant, native base/error-path price or control qualification is
+    available. Missing facts stay None, never invented zero/constant authority.
+    """
+    from .hf_hub import (HuggingFaceSourceError, _validate_cached_pin_request,
+                         _open_cached_pin_root, _walk_cached_pin_root)
+    from pllm.model_loader import (_OwnedModelSource, _source_close_root_slots,
+                                   _source_close_handles)
+    try:
+        from pllm import _native
+        native = _native._ReadonlyFD
+    except (ImportError, AttributeError) as exc:
+        raise SourceReadError("cached-pin root native inventory unavailable") from exc
+    functions = (_cached_pin_root_controls, _cached_pin_root_peak,
+                 _validate_cached_pin_request, _open_cached_pin_root,
+                 _walk_cached_pin_root, _source_close_root_slots,
+                 _source_close_handles, _OwnedModelSource.__init__,
+                 _OwnedModelSource.close, _MetadataAdmission.admit)
+    if not _json_frames_supported(functions):
+        raise SourceReadError("cached-pin root control frame layout unavailable")
+    pointer = _reported_owner_bytes((None,)) - _reported_owner_bytes(())
+    error = HuggingFaceSourceError("strict bounded source root producer unavailable")
+    # Frame count includes nested code; each <=32KiB includes two tracebacks,
+    # under the existing supported-ABI guard, not a machine-stack/RSS claim.
+    return {
+        "helpers": sum(_reported_owner_bytes(function) for function in functions),
+        "code": sum(_reported_owner_bytes(function.__code__)
+                    + _reported_owner_bytes(function.__code__.co_consts) for function in functions),
+        "frames_tracebacks": 32768 * len(_code_slot_inventory(functions)),
+        "owner": _reported_owner_bytes(_OwnedModelSource()),
+        "slots_and_exception_refs": 6 * pointer,
+        "error": 2 * (_reported_owner_bytes(error) + _reported_owner_bytes(error.args)
+                      + _reported_owner_bytes(error.__dict__)),
+        "native_wrapper_overlap": 3 * native.__basicsize__,
+        # Actual five-field result includes its five tuple reference slots.
+        # Three retained input edges are separate; input backing pays below in
+        # _cached_pin_root_peak, not hypothetical extra pair-tuples or copies.
+        "result_and_provenance": _reported_owner_bytes((None, None, None, None, None)) + 3 * pointer,
+        "startup_base": None,
+        "native_error_controls": None,
+        "inventory_control_storage": None,
+    }
+
+
+def _cached_pin_root_peak(policy, cache_root, repo_id, revision):
+    """Checked logical dynamic overlap, NOT entry funding or V+W storage.
+
+    No caller layout/control bytes/qualification accepted. Every operation in
+    the future walker must be preceded by admission of its peak. Root strings
+    and caller provenance remain live alongside Unicode component + UTF-8 and
+    models-- concatenation/slice temporaries; replacement retains old+new native
+    wrappers. Refuse until trusted startup supplies currently absent prices.
+    """
+    from .hf_hub import _validate_cached_pin_request
+    _validate_cached_pin_request(cache_root, repo_id, revision, policy)
+    inventory = _cached_pin_root_controls()
+    required = ("helpers", "code", "frames_tracebacks", "owner",
+                "slots_and_exception_refs", "error", "native_wrapper_overlap",
+                "result_and_provenance", "startup_base", "native_error_controls",
+                "inventory_control_storage")
+    total = 0
+    for name in required:
+        value = inventory.get(name)
+        if type(value) is not int or not 0 < value <= sys.maxsize:
+            raise SourceReadError("cached-pin root control pricing unavailable")
+        if value > sys.maxsize - total:
+            raise SourceReadError("cached-pin root peak exceeds addressable byte envelope")
+        total += value
+    derived = len(repo_id) + 9
+    component = max(len(cache_root), derived, 40)
+    # Existing source logical string/header arithmetic; no UTF-8 allocation or
+    # derived pathname is constructed by this calculation. Original inputs pay
+    # independently (no alias credits). Up to three concatenation intermediates
+    # and slices coexist, as do component Unicode, UTF-8, and prior loop values.
+    dynamic = (4 * (len(cache_root) + len(repo_id) + len(revision)) + 3 * 256
+               + 4 * (4 * derived + 2 * len(repo_id)) + 6 * 256
+               + 2 * (8 * component + 256 + 33))
+    if dynamic > sys.maxsize - total:
+        raise SourceReadError("cached-pin root peak exceeds addressable byte envelope")
+    return total + dynamic
+
+
+class _MetadataAdmission:
+    """Inject one live topology authority; never grant an independent RAM cap.
+
+    ``admit_peak`` receives UNMARGINED source-held + scratch + phase bytes.
+    Its caller owns other live owners and applies the existing margin once.
+    ``lock_scratch`` exists solely for the mechanical legacy Forward adapter;
+    strict storage instead holds each simultaneous owner explicitly.
+    """
+    __slots__ = ("memory_bytes", "held_bytes", "peak_bytes", "lock_scratch",
+                 "_admit_peak", "phase_bytes", "error_type", "_legacy_lock")
+
+    def __init__(self, memory_bytes, *, admit_peak, phase_bytes=0,
+                 error_type=SourceReadError, _legacy_lock=False):
+        if (type(memory_bytes) is not int or not 0 < memory_bytes <= sys.maxsize
+                or type(phase_bytes) is not int or not 0 <= phase_bytes <= sys.maxsize
+                or not callable(admit_peak)):
+            raise error_type("source storage requires live admission authority")
+        self.memory_bytes, self.phase_bytes = memory_bytes, phase_bytes
+        self._admit_peak, self.error_type = admit_peak, error_type
+        self.held_bytes = self.peak_bytes = 0
+        self.lock_scratch = None
+        self._legacy_lock = _legacy_lock
+
+    def admit(self, scratch):
+        if type(scratch) is not int or not 0 <= scratch <= sys.maxsize:
+            raise self.error_type("metadata scratch exceeds addressable byte envelope")
+        if self.lock_scratch is not None:
+            self.lock_scratch = max(self.lock_scratch, scratch)
+            scratch = self.lock_scratch
+        required = self.held_bytes + scratch + self.phase_bytes
+        if required > sys.maxsize:
+            raise self.error_type("metadata phase exceeds addressable byte envelope")
+        if not self._legacy_lock and required > self.memory_bytes:
+            raise self.error_type("source storage exceeds shared byte budget")
+        self.peak_bytes = max(self.peak_bytes, required)
+        self._admit_peak(required)
+
+    admit_scratch = admit
+
+    def hold(self, size):
+        if type(size) is not int or not 0 <= size <= sys.maxsize - self.held_bytes:
+            raise self.error_type("retained metadata exceeds addressable byte envelope")
+        self.held_bytes += size
+        # Stage ownership before admission callback. Failure does not establish
+        # frame retirement or authorize a strict caller to discard its charge.
+        self.admit(0)
+
+    def release(self, size):
+        if type(size) is not int or not 0 <= size <= self.held_bytes:
+            raise self.error_type("invalid retained metadata release")
+        self.held_bytes -= size
+
+    @contextmanager
+    def source_lock(self, root, model, policy, *, owner_quote=None, resolved_source=None):
+        if not self._legacy_lock:
+            # Exact dataclass type never proves derived components/lock_bytes.
+            # No qualified root/parser seam exists in which to recompute them;
+            # refuse, including caller-supplied all-zero quotes. No finally
+            # release may claim that an exceptional frame has retired.
+            raise self.error_type("strict SourceLock entry/root/parser bindings unavailable")
+        from pllm.model_loader import _source_lock
+        previous = self.lock_scratch
+        self.lock_scratch = 0
+        try:
+            if resolved_source is None:
+                yield _source_lock(root, model, read_policy=policy)
+            else:
+                yield _source_lock(root, model, read_policy=policy, resolved_source=resolved_source)
+        finally:
+            self.lock_scratch = previous
 
 
 def _identity(sample):
@@ -634,10 +983,13 @@ class SourceReadPolicy:
     # Optional ordinary RAM admission, never protected-source authorization.
     # Receives a conservative byte estimate before allocation, not an owner.
     metadata_admit: Callable[[int], None] | None = field(default=None, repr=False, compare=False)
+    _unbuffered: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self):
         if type(self.bounded_json) is not bool:
             raise SourceReadError("invalid bounded source JSON mode")
+        if type(self._unbuffered) is not bool:
+            raise SourceReadError("invalid source buffering mode")
         for name, ceiling in (("metadata_bytes", 16 * CHUNK_BYTES),
                               ("file_bytes", 4 << 30), ("inventory_nodes", 65536)):
             value = getattr(self, name)
@@ -680,7 +1032,7 @@ class SourceReadPolicy:
             raise SourceReadError("invalid source metadata read limit")
         return min(limit, self.metadata_bytes)
 
-    def chunks(self, path: str | Path) -> Iterator[bytes]:
+    def chunks(self, path: str | Path, *, _unbuffered=None) -> Iterator[bytes]:
         """One bounded regular-file descriptor; identity/length checked at EOF.
 
         Consumers must exhaust this iterator before accepting its contents.
@@ -688,7 +1040,8 @@ class SourceReadPolicy:
         """
         self._require_bounded_backend()
         path = Path(path)
-        with path.open("rb") as stream:
+        unbuffered = self._unbuffered if _unbuffered is None else _unbuffered
+        with path.open("rb", buffering=0 if unbuffered else -1) as stream:
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode) or not 0 <= before.st_size <= self.file_bytes:
                 raise SourceReadError("source file exceeds regular-file snapshot envelope")
@@ -710,7 +1063,7 @@ class SourceReadPolicy:
         self._require_bounded_backend()
         limit = self._limit(limit)
         path = Path(path)
-        with path.open("rb") as stream:
+        with path.open("rb", buffering=0 if self._unbuffered else -1) as stream:
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode) or not 0 <= before.st_size <= min(limit, self.file_bytes):
                 raise SourceReadError("source metadata exceeds bounded regular-file envelope")
@@ -781,12 +1134,14 @@ class SourceReadPolicy:
         # scratch lives only inside loads, covered by the admitted phase peak.
         return value, census
 
-    def parse_json(self, raw: bytes, *, limit: int | None = None) -> Any:
+    def parse_json(self, raw: bytes, *, limit: int | None = None,
+                   retain: Callable[[int], None] | None = None) -> Any:
         """Parse exact bytes; only bounded_json=True selects the C-path proof."""
-        return self._parse_json(raw, limit=limit)[0]
+        return self._parse_json(raw, limit=limit, retain=retain)[0]
 
-    def read_json(self, path: str | Path, *, limit: int | None = None) -> Any:
-        return self.parse_json(self.read_bytes(path, limit=limit), limit=limit)
+    def read_json(self, path: str | Path, *, limit: int | None = None,
+                  retain: Callable[[int], None] | None = None) -> Any:
+        return self.parse_json(self.read_bytes(path, limit=limit), limit=limit, retain=retain)
 
     def hash_file(self, path: str | Path) -> str:
         digest = hashlib.sha256()

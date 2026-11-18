@@ -214,6 +214,22 @@ class _OperatorController(_Uncopyable):
             self._launch = (launch, parent, lengths)
             return launch
 
+    def _abandon_preparation(self, parent):
+        """Retire only a fresh preparation owner's launch, even if undelivered.
+
+        Preparation may fail before receiving its launch handle. Its fresh parent
+        identity still identifies exact custody; do not allocate a lengths set or
+        require another binding allocation while unwinding allocation failure.
+        No SQL, seat revocation or refund; a different parent is never cancelled.
+        """
+        self._process()
+        with self._lock:
+            live = self._launch
+            if live is None or live[1] is not parent:
+                return False
+            self._launch = self._pending = None
+            return True
+
     def approve(self, launch, parent, allowed_lengths, chosen_work):
         self._process()
         with self._lock:
@@ -233,6 +249,23 @@ class _OperatorController(_Uncopyable):
             approval = object.__new__(_Approval)
             self._pending = (approval, launch, parent, lengths, work, account)
             return approval
+
+    def cancel(self, launch, parent, allowed_lengths):
+        """Abandon only this exact live launch and its pending approval.
+
+        No SQL, seat revocation or refund. A late/foreign abort cannot cancel a
+        newer launch. Once issue owns the controller lock, cancellation cannot
+        interrupt its transaction or claim that a committed debit was undone.
+        """
+        self._process()
+        with self._lock:
+            lengths = _lengths(allowed_lengths)
+            live = self._launch
+            if (live is None or live[0] is not launch or live[1] is not parent
+                    or live[2] != lengths):
+                return False
+            self._launch = self._pending = None
+            return True
 
     def issue(self, launch, parent, approval, allowed_lengths, chosen_work):
         self._process()

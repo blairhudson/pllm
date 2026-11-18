@@ -29,6 +29,7 @@ from pllm.configuration import Experiment, Model, Pipeline
 from pllm.runtime.process_usage import UsagePopen, provider_popen_factory
 from pllm.runtime.shutdown import defer_termination_signals
 from pllm.runtime._retirement_observation import Observation, UNAVAILABLE
+from pllm.runtime._operator_source_work import _OperatorController, _Uncopyable
 
 
 class TopologyError(RuntimeError):
@@ -257,7 +258,7 @@ def _fss_qualification_price(experiment, source, pins, control, margin):
     estimate = _fss_memory(json.loads(source.config_bytes), experiment.pipeline,
         experiment.budget.max_input_tokens, experiment.budget.max_new_tokens,
         0, None, contract["source_float32_bytes"], margin, contract=contract,
-        source_pins=pins, _qualification_control_bytes=control)
+        source_pins=pins, _qualification_control_bytes=control, experiment=experiment)
     work = max(sum(estimate["allocation_owners"]["client"].values()),
                estimate["incremental_owner_bounds"]["source_metadata_preflight"])
     return (_fss_source_qualification_estimate(estimate), _fss_raw_client(work),
@@ -475,6 +476,90 @@ class RoleStatus:
     running: bool
 
 
+# Preallocated opt-in tombstone: preparation can fail before any binding exists.
+# Non-None blocks ordinary startup; exact-binding guards reject this marker.
+_SOURCE_WORK_PREPARING = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _TopologySourceWork(_Uncopyable):
+    """Same-process debit custody, never executable or source-read authority."""
+
+    topology: LocalTopology
+    pid: int
+    controller: _OperatorController
+    parent: object
+    allowed_lengths: tuple[int, ...]
+    launch: object | None = None
+    phase: str = "preparing"
+    chosen_work: int | None = None
+    consumed_work: int | None = None
+    experiment: Experiment | None = None
+    experiment_bytes: bytes | None = None
+    numeric_profile: str | None = None
+    declared_profile: str | None = None
+
+
+def _source_work_declaration(topology, lengths):
+    """Pure, deliberately narrow declaration cut; never runtime/source admission.
+
+    Lengths mean permitted input sequence lengths, not output counts or work.
+    Every length must fit the exact declared input ceiling. No native profile
+    resolution, checkpoint authentication, or executable grant happens here.
+    """
+    from pllm.configuration import Deployment, ExecutionBudget
+    from pllm.profiles import PumaThreePartyCpu, resolve_runtime_composition
+    from pllm.protocols import PumaThreePartyDecoder
+    from pllm.sources import BundleModel
+    from ._operator_source_work import _lengths
+
+    experiment = topology._experiment
+    if (type(experiment) is not Experiment or type(experiment.pipeline) is not Pipeline
+            or type(experiment.pipeline.model) not in (Model, BundleModel)
+            or type(experiment.deployment) is not Deployment
+            or experiment.deployment.kind != "local"
+            or type(experiment.budget) is not ExecutionBudget):
+        raise TopologyError("source work requires exact immutable local PUMA declaration")
+    pipeline = experiment.pipeline
+    # Model.path()/ordinary local canonical roundtrips use exact BundleModel.
+    # The pinned Model.hf() exact-token recipe instead retains exact Model.
+    # Neither permits arbitrary subclasses, tiny materialization or foreign
+    # bundle formats to enter this HF/Safetensors-only private cut.
+    if (pipeline.model.kind not in {"huggingface", "safetensors"}
+            or pipeline.model.local_files_only is not True or pipeline.model.endpoint is not None):
+        raise TopologyError("source work requires supported immutable local HF/Safetensors model")
+    options = resolve_runtime_composition(pipeline)  # Pure composition recognizer.
+    linear = pipeline.components.get("linear")
+    selected = (PumaThreePartyDecoder.from_params(linear.params)
+                if linear is not None and linear.component == PumaThreePartyDecoder.descriptor.component
+                else None)
+    if (pipeline.profile not in (None, PumaThreePartyCpu.PROFILE)
+            or options is None or options.client_runtime != "compiled_replicated_v1"
+            or options.numeric_profile != PumaThreePartyDecoder.CHECKED_NUMERIC_PROFILE
+            or selected is None or selected.get_params() != {
+                "weights": "public", "range_policy": "checked", "max_abs_activation": 256,
+                "lookup": "per_token", "selection": "expanded", "peer_transport": "http",
+                "storage": "compact"}):
+        raise TopologyError("source work requires locked compact public checked PUMA profile")
+    if (topology._privacy_mode != "replicated_public"
+            or topology._role_ids != ("worker_a", "worker_b", "worker_c")
+            or topology._model != pipeline.model):
+        raise TopologyError("source work topology differs from exact PUMA declaration")
+    lengths = _lengths(lengths)
+    for value in (experiment.budget.requests, experiment.budget.max_input_tokens,
+                  experiment.budget.max_new_tokens):
+        if type(value) is not int or not 0 < value <= (1 << 63) - 1:
+            raise TopologyError("source work requires finite declared decoder budget")
+    if any(length > experiment.budget.max_input_tokens for length in lengths):
+        raise TopologyError("source work lengths exceed declared input ceiling")
+    canonical = experiment.canonical_bytes()
+    # Reconstruct through standard constructors: reject structural/serialized
+    # impostors, while keeping all validation entirely source-free.
+    if Experiment.from_spec(json.loads(canonical)).canonical_bytes() != canonical:
+        raise TopologyError("source work requires canonical PUMA declaration")
+    return experiment, canonical, options.numeric_profile, pipeline.profile
+
+
 class LocalTopology:
     __slots__ = (
         "_activation_bits",
@@ -526,6 +611,9 @@ class LocalTopology:
         "_role_urls",
         "_source_pins",
         "_source_qualification",
+        "_operator_source_work",
+        "_operator_source_work_pid",
+        "_operator_source_work_lock",
         "_started",
         "_starting",
         "_startup_timeout",
@@ -615,6 +703,9 @@ class LocalTopology:
         self._source_pins: dict[str, str] | None = None
         self._memory_admission = None
         self._source_qualification = None
+        self._operator_source_work = None
+        self._operator_source_work_pid = os.getpid()
+        self._operator_source_work_lock = threading.Lock()
         self._failure_observer = None
         self._child_source_status = {}
         self._startup_breadcrumbs = {"phase": "memory_preflight", "role": None,
@@ -694,8 +785,14 @@ class LocalTopology:
             self._process_lock.release()
 
     def request_stop(self) -> None:
-        """Publish cancellation without waiting for locks or starting teardown."""
-        self._stopping.set()
+        """Publish cancellation without waiting for SQL/spawn/teardown locks."""
+        lock = getattr(self, "_operator_source_work_lock", None)
+        if lock is None:
+            self._stopping.set()
+        else:
+            # Only a short claim lock, NEVER held during SQL, spawn or teardown.
+            with lock:
+                self._stopping.set()
 
     def _startup_step(self, phase: str, role: str | None = None) -> None:
         from .benchmark_failure import PHASES, ROLES
@@ -1420,15 +1517,148 @@ class LocalTopology:
                 self._memory_admission["source_qualification"] = dict(self._source_qualification)
                 self._memory_admission["full_topology_admitted"] = completed
 
+    def _prepare_source_work(self, controller: _OperatorController, *,
+                             allowed_lengths: tuple[int, ...]) -> tuple[object, object]:
+        """Bind a fresh topology before the trusted caller explicitly approves.
+
+        Caller retains its already provisioned controller and calls approve with
+        the returned (launch, parent), exact lengths and its chosen finite work.
+        No issuer is opened or provisioned here. Even preparation failure leaves
+        this topology opted in and unavailable to ordinary startup.
+        """
+        if type(self) is not LocalTopology or type(controller) is not _OperatorController:
+            raise TopologyError("source work requires exact local topology and operator controller")
+        if self._operator_source_work_pid != os.getpid():
+            raise TopologyError("source work requires same-process topology")
+        controller._process()  # Refuse fork inheritance before any topology lock.
+        with self._process_lock:
+            if (self._operator_source_work is not None or self._started or self._starting
+                    or self._closed or self._stopping.is_set() or self._retirement_generation):
+                raise TopologyError("source work requires a fresh unstarted topology")
+            # Validated fresh-entry linearization, before parent/binding allocation.
+            # No launch exists yet, so failure here needs no controller cleanup.
+            self._operator_source_work = _SOURCE_WORK_PREPARING
+            binding = _TopologySourceWork(self, os.getpid(), controller, object(), allowed_lengths)
+            self._operator_source_work = binding
+            experiment, canonical, numeric, profile = _source_work_declaration(self, allowed_lengths)
+            binding = replace(binding, experiment=experiment, experiment_bytes=canonical,
+                              numeric_profile=numeric, declared_profile=profile)
+            self._operator_source_work = binding
+            try:
+                launch = controller.launch(binding.parent, binding.allowed_lengths)
+                self._operator_source_work = replace(binding, launch=launch, phase="pending")
+                return launch, binding.parent
+            except BaseException:
+                # The scope has no prepared pair yet. Keep opt-in sticky and
+                # unwind by fresh parent identity even if launch delivery failed.
+                # Neither cleanup step allocates another binding or lengths set.
+                self._operator_source_work = binding
+                controller._abandon_preparation(binding.parent)
+                raise
+
+    def _abort_source_work(self) -> bool:
+        """Abandon pending approval, not an already claimed/committed withdrawal.
+
+        Returns false once issue has claimed its attempt. Stop remains observable
+        but cannot interrupt SQLite or retroactively refund it. Opt-in is sticky.
+        """
+        binding = self._operator_source_work
+        if (type(self) is not LocalTopology or type(binding) is not _TopologySourceWork
+                or binding.topology is not self or binding.pid != os.getpid()):
+            raise TopologyError("source work requires exact same-process topology binding")
+        binding.controller._process()
+        with self._process_lock:
+            binding = self._operator_source_work
+            if binding.phase not in ("preparing", "pending"):
+                return False
+            self._operator_source_work = replace(binding, phase="aborted")
+            if binding.launch is not None:
+                binding.controller.cancel(binding.launch, binding.parent, binding.allowed_lengths)
+            return True
+
+    @contextmanager
+    def _source_work_approval(self, controller: _OperatorController, *,
+                              allowed_lengths: tuple[int, ...]):
+        """Structured private approval lifetime; exceptions/escape abandon pending.
+
+        Accept must occur inside this scope. An exception after accept cannot undo
+        its debit. Trusted code must not leak approval to concurrent consumers.
+        """
+        prepared = None
+        try:
+            prepared = self._prepare_source_work(controller, allowed_lengths=allowed_lengths)
+            yield prepared
+        finally:
+            binding = self._operator_source_work
+            if (prepared is not None and type(binding) is _TopologySourceWork
+                    and binding.topology is self and binding.pid == os.getpid()
+                    and binding.launch is prepared[0] and binding.parent is prepared[1]):
+                self._abort_source_work()
+
+    def _accept_source_work(self, approval: object, *, chosen_work: int) -> None:
+        """Issue and consume one exact approved debit into private topology custody.
+
+        Any attempt is terminal, including ambiguous COMMIT or seat delivery.
+        Work count alone is never authority; the controller checks its approval
+        registry and consumes its genuine one-use seat. No refund path exists.
+        """
+        if type(self) is not LocalTopology:
+            raise TopologyError("source work requires exact local topology")
+        binding = self._operator_source_work
+        if (type(binding) is not _TopologySourceWork or binding.topology is not self
+                or binding.pid != os.getpid()):
+            raise TopologyError("source work requires exact same-process topology binding")
+        binding.controller._process()
+        with self._process_lock:
+            if (self._operator_source_work is not binding or binding.phase != "pending"
+                    or self._started or self._starting or self._closed
+                    or self._retirement_generation):
+                raise TopologyError("source work handoff unavailable")
+            try:
+                experiment, canonical, numeric, profile = _source_work_declaration(self, binding.allowed_lengths)
+                if (experiment is not binding.experiment or canonical != binding.experiment_bytes
+                        or numeric != binding.numeric_profile or profile != binding.declared_profile):
+                    raise TopologyError("source work declaration changed after approval binding")
+            except BaseException:
+                self._operator_source_work = replace(binding, phase="aborted")
+                binding.controller.cancel(binding.launch, binding.parent, binding.allowed_lengths)
+                raise
+            with self._operator_source_work_lock:
+                if self._stopping.is_set():
+                    self._operator_source_work = replace(binding, phase="aborted")
+                else:
+                    binding = replace(binding, phase="attempted", chosen_work=chosen_work)
+                    self._operator_source_work = binding  # Issue linearization, before SQL.
+            if self._operator_source_work.phase == "aborted":
+                binding.controller.cancel(binding.launch, binding.parent, binding.allowed_lengths)
+                raise TopologyError("source work stopped before issue claim")
+        # No topology/stop lock spans SQLite. Stop after claim cannot undo SQL.
+        try:
+            seat = binding.controller.issue(binding.launch, binding.parent, approval,
+                                            binding.allowed_lengths, chosen_work)
+            consumed = binding.controller.consume(seat, binding.launch, binding.parent,
+                                                  binding.allowed_lengths, chosen_work)
+            with self._process_lock:
+                self._operator_source_work = replace(binding, phase="consumed", consumed_work=consumed)
+        finally:
+            binding.controller.cancel(binding.launch, binding.parent, binding.allowed_lengths)
+
     def start(self) -> LocalTopology:
         with self._process_lock:
             if self._started or self._starting or self._closed:
                 raise TopologyError("local topology cannot be started again")
             self._starting = True
         try:
+            if getattr(self, "_operator_source_work", None) is not None:
+                # No funded source ingress exists yet. Pending, failed and
+                # consumed handoffs all fail before any source observation.
+                # Existing rollback closes topology owners, never this debit.
+                raise TopologyError("operator source work funded ingress is unavailable")
             self._startup_step("source_inspection")
+            from pllm.profiles import _fss_policy
+
             if (self._privacy_mode == "fss_public"
-                    and self._experiment.pipeline.components["linear"].params.get("capacity", "capsule") == "decoder"):
+                    and _fss_policy(self._experiment.pipeline).capacity == "decoder"):
                 self._qualify_fss_decoder()
             elif self._privacy_mode in {"gkm_public", "replicated_public", "fss_public"}:
                 # Source/numerical admission must precede ordinary model lowering,
@@ -1446,7 +1676,8 @@ class LocalTopology:
                 config = json.loads(source.config_bytes) if self._privacy_mode == "fss_public" else source.config
                 estimate = estimate_memory(config, self._experiment.pipeline,
                     max_input_tokens=budget.max_input_tokens,
-                    max_output_tokens=budget.max_new_tokens)
+                    max_output_tokens=budget.max_new_tokens,
+                    **({"experiment": self._experiment} if self._privacy_mode == "fss_public" else {}))
                 admission = admit_memory(estimate, host_memory(), backend="native")
                 self._memory_admission = admission
                 if not admission["admitted"]:

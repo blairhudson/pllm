@@ -318,6 +318,102 @@ def forbid_placeholder_regeneration(monkeypatch, experiment):
     monkeypatch.setattr(delegated_decoder, "decoder_contract", decoder)
 
 
+@pytest.mark.parametrize("case", ["puma-public-compact"])
+@pytest.mark.parametrize("margin", [0, 25])
+def test_compact_saved_source_disk_threshold_and_smaller_request(tmp_path, monkeypatch, case, margin):
+    """Compose real saved native metadata with disk admission, not a disk lease."""
+    _, _, arrays, _ = write_source_fixture(tmp_path / "source", tied=False, vocabulary=5,
+        config_overrides={"hidden_size": 2, "intermediate_size": 2,
+            "num_hidden_layers": 1, "num_attention_heads": 1,
+            "num_key_value_heads": 1, "head_dim": 2,
+            "attention_bias": True, "max_position_embeddings": 64})
+    # Count generated original tensor elements, independently of native prices.
+    words = sum(array.size for array in arrays.values())
+    experiment = Experiment("compact-source-memory",
+        PumaThreePartyCpu(Model.path(str(tmp_path / "source")),
+            linear=PumaThreePartyDecoder(weights="public", range_policy="checked",
+                max_abs_activation=128, storage="compact")),
+        Deployment.local(root=str(tmp_path / "roles")),
+        ExecutionBudget(requests=2, max_input_tokens=4, max_new_tokens=2))
+    source = replicated_source.admit_source(experiment)
+    saved = source.runtime_contract_bytes
+    assert source.experiment_bytes == experiment.canonical_bytes()
+    assert source.runtime_contract(experiment, 4, 2) == saved
+    monkeypatch.setattr(replicated_source, "admit_source", lambda *a, **kw: source)
+    forbid_placeholder_regeneration(monkeypatch, experiment)
+
+    calls = []
+    binder = type(source).runtime_contract
+
+    def recording(self, actual, rows, outputs):
+        assert self is source and actual is experiment
+        calls.append((rows, outputs))
+        return binder(self, actual, rows, outputs)
+
+    monkeypatch.setattr(type(source), "runtime_contract", recording)
+
+    # One 20W publisher snapshot set, three 8W worker files, fixed reserve.
+    required = 2 * memory.GiB + 20 * words + 3 * 8 * words
+    reports = {}
+    for shortfall in (0, 1):
+        host = replace(HOST, disk_free=required - shortfall)
+        monkeypatch.setattr(memory, "host_memory", lambda host=host: host)
+        for request in ({}, {"max_input_tokens": 2, "max_output_tokens": 1}):
+            calls.clear()
+            report = memory.benchmark_memory(experiment, backend="native",
+                memory_safety_margin_percent=margin, **request)
+            assert calls == ([(4, 2), (2, 1)] if request else [(4, 2)])
+            assert type(report) is dict
+            estimate = report["estimate"]
+            assert type(estimate) is dict
+            assert type(estimate["max_input_tokens"]) is int
+            assert type(estimate["max_output_tokens"]) is int
+            assert estimate["max_input_tokens"] == 4
+            assert estimate["max_output_tokens"] == 2
+            components = estimate["components"]
+            assert type(components) is dict
+            for key in ("source_float32_bytes", "client_publisher_snapshot_disk_bytes",
+                        "per_engine_compiled_disk_bytes", "raw_client_bundle_bytes"):
+                assert type(components[key]) is int
+            assert components["source_float32_bytes"] == 4 * words
+            assert components["client_publisher_snapshot_disk_bytes"] == 20 * words
+            assert components["per_engine_compiled_disk_bytes"] == 8 * words
+            assert components["raw_client_bundle_bytes"] == 0
+            providers = estimate["provider_peak_bytes"]
+            assert type(providers) is dict
+            assert set(providers) == {"worker_a", "worker_b", "worker_c"}
+            assert all(type(value) is int for value in providers.values())
+            assert type(estimate["limitations"]) is list
+            assert estimate["limitations"] == []
+            assert type(estimate["disk_estimate_limitations"]) is list
+            assert all(type(value) is str for value in estimate["disk_estimate_limitations"])
+            note, = estimate["disk_estimate_limitations"]
+            assert "home volume only" in note and "same device" in note
+            assert "No snapshot prepayment, disk lease" in note and "across mounts" in note
+            assert report["admitted"] is (shortfall == 0)
+            assert (report["selected_backend"] is None if shortfall
+                    else type(report["selected_backend"]) is str)
+            assert report["selected_backend"] == (None if shortfall else "native")
+            assert type(report["candidates"]) is dict
+            for kind in ("native", "docker"):
+                candidate = report["candidates"][kind]
+                assert type(candidate) is dict
+                assert type(candidate["required_disk_bytes"]) is int
+                assert type(candidate["reasons"]) is list
+                assert all(type(reason) is str for reason in candidate["reasons"])
+                assert candidate["required_disk_bytes"] == required
+            assert report["candidates"]["native"]["reasons"] == ([
+                "insufficient disk headroom for compiled caches, bundles and 2 GiB reserve"
+            ] if shortfall else [])
+            if request:
+                assert report == reports[shortfall]
+            else:
+                reports[shortfall] = report
+    assert reports[0]["estimate"] == reports[1]["estimate"]
+    assert source.runtime_contract_bytes is saved
+    assert source.runtime_contract(experiment, 4, 2) == saved
+
+
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("margin", [0, 25])
 def test_bound_and_smaller_request_match_every_legacy_report_field(tmp_path, monkeypatch, case, margin):

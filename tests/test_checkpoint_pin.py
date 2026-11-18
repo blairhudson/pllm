@@ -135,6 +135,24 @@ def test_generic_model_loader_rejects_checkpoint_pin_before_io(monkeypatch, entr
             getattr(model_loader, entry)(value, **kwargs)
 
 
+def test_owned_source_projection_rejects_checkpoint_pin_before_io(monkeypatch):
+    from types import SimpleNamespace
+    from pllm import model_loader
+
+    model = Model.hf("/nonexistent/pinned-snapshot", expected_checkpoint_digest=PIN)
+    policy = SimpleNamespace(metadata_bytes=1 << 20)
+    with monkeypatch.context() as guarded:
+        _forbid_source_io(guarded)
+        with pytest.raises(ConfigurationError, match="expected_checkpoint_digest requires replicated PUMA source admission"):
+            model_loader._source_declared_fields(model, policy)
+        legacy = model.with_params(expected_checkpoint_digest=None)
+        declared = model_loader._source_declared_fields(legacy, policy)
+    assert model_loader._canonical(declared) == (
+        b'{"endpoint":null,"kind":"huggingface","local_files_only":false,'
+        b'"model_id":null,"revision":null,"source":"/nonexistent/pinned-snapshot"}'
+    )
+
+
 @pytest.mark.rust
 @pytest.mark.parametrize("as_spec", [False, True])
 def test_bare_gkm_probe_rejects_checkpoint_pin_before_io(monkeypatch, as_spec):

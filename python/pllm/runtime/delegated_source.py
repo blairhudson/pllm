@@ -1040,7 +1040,8 @@ def admit_source(model_or_experiment, *, input_rows=None, decode_steps=None) -> 
         # tokenizer construction, source graph copies and retained raw bytes are
         # real metadata owners. Capacity failure may precede an invalid Experiment,
         # intentionally before source I/O.
-        with tokenizer_admission.reserve_decoder_metadata():
+        fixed_owner = _native.resolved_experiment_fixed_owner_bytes()
+        with tokenizer_admission.reserve_decoder_metadata(extra_bytes=fixed_owner):
             _experiment_bytes(model_or_experiment)
             return _admit_source(model_or_experiment, input_rows=input_rows, decode_steps=decode_steps)
     return _admit_source(model_or_experiment, input_rows=input_rows, decode_steps=decode_steps)

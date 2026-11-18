@@ -214,8 +214,9 @@ def outer_source_fakes(monkeypatch, expected, *, decoder=True, transform_failure
             active.pop()
             return False  # Propagate the actual exception without replacing it.
 
-    def reserve():
+    def reserve(*, extra_bytes=0):
         assert decoder, "direct branch must not reserve outer metadata"
+        assert extra_bytes == 96
         return Reservation()
 
     def transform(value):
@@ -245,6 +246,7 @@ def outer_source_fakes(monkeypatch, expected, *, decoder=True, transform_failure
         monkeypatch.setattr(source, name, forbidden)
     monkeypatch.setattr("tokenizers.Tokenizer", forbidden)
     monkeypatch.setattr(model_loader, "resolve_model", forbidden)
+    monkeypatch.setattr(_native, "resolved_experiment_fixed_owner_bytes", lambda: 96, raising=False)
     monkeypatch.setattr(source.tokenizer_admission, "reserve_decoder_metadata", reserve)
     monkeypatch.setattr(source, "_experiment_bytes", transform)
     monkeypatch.setattr(source, "_admit_source", admit)
