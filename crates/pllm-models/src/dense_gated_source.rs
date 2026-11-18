@@ -9,15 +9,18 @@ use serde_json::Value;
 
 EMIT_LLAMA_CONFIG!();
 
+pub(super) const DEFAULT_HIDDEN_ACT: &str = "silu";
+pub(super) const DEFAULT_RMS_NORM_EPS: &str = "0.000001";
+
 fn default_hidden_act() -> String {
-    "silu".into()
+    DEFAULT_HIDDEN_ACT.into()
 }
 
 fn default_rms_norm_eps() -> String {
-    "0.000001".into()
+    DEFAULT_RMS_NORM_EPS.into()
 }
 
-fn default_rope_theta() -> u64 {
+pub(super) fn default_rope_theta() -> u64 {
     10_000
 }
 

@@ -30,6 +30,7 @@ use std::fmt;
 
 #[macro_use]
 mod config_schema;
+mod config_census;
 
 // One closed schema set, in source-role order. Defaults name existing functions
 // at the eventual struct invocation site; no default values live in this data.
@@ -85,9 +86,9 @@ config_schema! {
     emit EMIT_LLAMA_CONFIG; derives config; struct SourceConfig;
     field_ids SourceConfigField;
     defaults {
-        default_hidden_act => "default_hidden_act": Text = existing;
-        default_rms_norm_eps => "default_rms_norm_eps": Decimal = existing;
-        default_rope_theta => "default_rope_theta": Integral = existing;
+        default_hidden_act => "default_hidden_act": Text = existing(crate::dense_gated_source::DEFAULT_HIDDEN_ACT);
+        default_rms_norm_eps => "default_rms_norm_eps": Decimal = existing(crate::dense_gated_source::DEFAULT_RMS_NORM_EPS);
+        default_rope_theta => "default_rope_theta": Integral = existing(crate::dense_gated_source::default_rope_theta());
     }
     fields {
         model_type: required(Text);
@@ -4730,20 +4731,26 @@ where
     D: Deserializer<'de>,
 {
     match Value::deserialize(deserializer)? {
-        Value::Number(value) => value
-            .as_u64()
-            .or_else(|| {
-                value.as_f64().and_then(|item| {
-                    (item.is_finite()
-                        && item >= 0.0
-                        && item < u64::MAX as f64
-                        && item.fract() == 0.0)
-                        .then_some(item as u64)
-                })
-            })
+        Value::Number(value) => borrowed_integral_number(&value)
             .ok_or_else(|| de::Error::custom("expected a nonnegative integral number")),
         _ => Err(de::Error::custom("expected a nonnegative integral number")),
     }
+}
+
+// Literal extraction of the legacy Number conversion. Preserve as_u64 first,
+// floating-point rounding, strict upper bound, and negative-zero behavior.
+fn borrowed_integral_number(value: &serde_json::Number) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| {
+            value.as_f64().and_then(|item| {
+                (item.is_finite()
+                    && item >= 0.0
+                    && item < u64::MAX as f64
+                    && item.fract() == 0.0)
+                    .then_some(item as u64)
+            })
+        })
 }
 
 #[derive(Debug, Eq, PartialEq)]

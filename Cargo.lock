@@ -514,6 +514,7 @@ dependencies = [
 name = "pllm-models"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "pllm-core",
  "pllm-types",
  "serde",
  "serde_json",

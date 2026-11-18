@@ -322,3 +322,306 @@ fn llama_defaulted_scalar_null_is_not_missing_and_f64_is_not_decimal_text() {
     document["attention_dropout"] = json!("0.125");
     assert!(serde_json::from_value::<SourceConfig>(document).is_err());
 }
+
+fn source_census(role: usize, document: &Value)
+    -> Result<Option<crate::config_census::TypedSerializedCensus>, crate::config_census::CensusError> {
+    match role {
+        0 => QwenConfig::serialized_source_census(document),
+        1 => Qwen3Config::serialized_source_census(document),
+        2 => SourceConfig::serialized_source_census(document),
+        _ => panic!("unknown test role"),
+    }
+}
+
+fn actual_typed_serialized(role: usize, document: &Value) -> Result<Value, serde_json::Error> {
+    fn serialized<T: Serialize>(typed: T) -> Result<Value, serde_json::Error> {
+        let value = serde_json::to_value(&typed)?;
+        // Exercise the actual canonical digest route as well as Serde's Value
+        // route. Key ordering cannot change the census's complete encoded length.
+        assert_eq!(pllm_types::canonical_digest("census.parity", &typed),
+            pllm_types::canonical_digest("census.parity", &value));
+        Ok(value)
+    }
+    match role {
+        0 => serialized(QwenConfig::deserialize(document)?),
+        1 => serialized(Qwen3Config::deserialize(document)?),
+        2 => serialized(SourceConfig::deserialize(document)?),
+        _ => panic!("unknown test role"),
+    }
+}
+
+fn assert_serialized_census_parity(role: usize, document: &Value)
+    -> crate::config_census::TypedSerializedCensus {
+    let typed = actual_typed_serialized(role, document).unwrap();
+    let mut expected = crate::config_census::TypedSerializedCensus {
+        root_fields: typed.as_object().unwrap().len(), objects: 1, values: 1,
+        encoded_len: serde_json::to_vec(&typed).unwrap().len(), ..Default::default()
+    };
+    // Independent actual-serialization oracle: no schema field IDs, policies,
+    // accumulator, source normalizers, or caller-provided layout in this walk.
+    for (key, value) in typed.as_object().unwrap() {
+        let encoded_key = serde_json::to_vec(key).unwrap().len();
+        expected.key_utf8_bytes += key.len();
+        expected.escaped_key_encoded_bytes += encoded_key;
+        expected.max_token_bytes = expected.max_token_bytes.max(encoded_key);
+        expected.values += 1;
+        match value {
+            Value::String(text) => {
+                let encoded = serde_json::to_vec(text).unwrap().len();
+                expected.scalar_string_values += 1;
+                expected.scalar_string_payload_bytes += text.len();
+                expected.string_values += 1;
+                expected.escaped_string_encoded_bytes += encoded;
+                expected.max_token_bytes = expected.max_token_bytes.max(encoded);
+            }
+            Value::Array(elements) => {
+                expected.arrays += 1;
+                expected.present_string_lists += 1;
+                for element in elements {
+                    let text = element.as_str().unwrap();
+                    let encoded = serde_json::to_vec(text).unwrap().len();
+                    expected.values += 1;
+                    expected.list_elements += 1;
+                    expected.list_string_payload_bytes += text.len();
+                    expected.string_values += 1;
+                    expected.escaped_string_encoded_bytes += encoded;
+                    expected.max_token_bytes = expected.max_token_bytes.max(encoded);
+                }
+            }
+            Value::Null => {
+                expected.null_values += 1;
+                expected.max_token_bytes = expected.max_token_bytes.max(4);
+            }
+            Value::Bool(boolean) => {
+                expected.bool_values += 1;
+                expected.max_token_bytes = expected.max_token_bytes.max(if *boolean { 4 } else { 5 });
+            }
+            Value::Number(_) => {
+                let encoded = serde_json::to_vec(value).unwrap().len();
+                expected.number_values += 1;
+                expected.max_numeric_rendered_bytes = expected.max_numeric_rendered_bytes.max(encoded);
+                expected.max_token_bytes = expected.max_token_bytes.max(encoded);
+            }
+            Value::Object(_) => panic!("opaque JSON outside supported census"),
+        }
+    }
+    // Decimal Number Display is a numeric rendering, but its normalized TYPE is
+    // String. Independently include that source rendering in this one maximum.
+    for key in ["rms_norm_eps", "attention_dropout"] {
+        if key == "attention_dropout" && role != 1 { continue; }
+        if let Some(Value::Number(number)) = document.get(key) {
+            expected.max_numeric_rendered_bytes = expected.max_numeric_rendered_bytes.max(number.to_string().len());
+        }
+    }
+    let actual = source_census(role, document).unwrap().unwrap();
+    assert_eq!(actual, expected, "role {role}");
+    assert_eq!(actual.values, actual.objects + actual.arrays + actual.null_values
+        + actual.bool_values + actual.number_values + actual.string_values);
+    assert_eq!(actual.string_values, actual.scalar_string_values + actual.list_elements);
+    actual
+}
+
+#[test]
+fn serialized_census_matches_typed_defaults_and_optional_policies() {
+    for (role, base) in [qwen2(), qwen3(), llama()].into_iter().enumerate() {
+        let omitted = assert_serialized_census_parity(role, &base);
+        let optional: &[&str] = match role {
+            0 => &["sliding_window", "use_sliding_window"],
+            1 => &["rope_scaling", "sliding_window", "layer_types"],
+            _ => &["num_key_value_heads", "head_dim", "rope_scaling", "sliding_window", "use_cache", "pretraining_tp"],
+        };
+        let mut nulls = base.clone();
+        for key in optional { nulls[*key] = Value::Null; }
+        assert_eq!(assert_serialized_census_parity(role, &nulls), omitted);
+        let mut populated = base;
+        populated["sliding_window"] = json!(16);
+        if role == 0 { populated["use_sliding_window"] = json!(false); }
+        if role == 1 { populated["layer_types"] = json!([]); }
+        if role == 2 {
+            for (key, value) in [("num_key_value_heads", json!(2)), ("head_dim", json!(8)),
+                ("use_cache", json!(true)), ("pretraining_tp", json!(1))] {
+                populated[key] = value;
+            }
+        }
+        assert_serialized_census_parity(role, &populated);
+    }
+}
+
+#[test]
+fn serialized_census_matches_escaped_strings_and_qwen3_lists() {
+    let text = "\"\\\n\r\t\u{0000}é🦀".repeat(128);
+    for (role, mut document) in [qwen2(), qwen3(), llama()].into_iter().enumerate() {
+        document["hidden_act"] = json!(&text);
+        document["rms_norm_eps"] = json!(&text);
+        if role == 1 { document["layer_types"] = json!(["", &text, "full_attention"]); }
+        let census = assert_serialized_census_parity(role, &document);
+        assert!(census.max_token_bytes > text.len());
+        assert!(census.escaped_string_encoded_bytes > census.scalar_string_payload_bytes
+            + census.list_string_payload_bytes);
+        assert_eq!(census.present_string_lists, usize::from(role == 1));
+        assert_eq!(census.list_elements, if role == 1 { 3 } else { 0 });
+    }
+    // Escaped field keys also use the real Serializer, not a handwritten codec.
+    let document = json!({});
+    let mut census = crate::config_census::Accumulator::new(&document).unwrap();
+    census.text("a\"\\\n🦀", &text).unwrap();
+    let facts = census.finish().unwrap().unwrap();
+    let actual = json!({"a\"\\\n🦀": text});
+    assert_eq!(facts.encoded_len, serde_json::to_vec(&actual).unwrap().len());
+    assert_eq!(facts.escaped_key_encoded_bytes, serde_json::to_vec("a\"\\\n🦀").unwrap().len());
+}
+
+#[test]
+fn serialized_census_required_null_and_malformed_fields_match_serde() {
+    for (role, base) in [qwen2(), qwen3(), llama()].into_iter().enumerate() {
+        for key in base.as_object().unwrap().keys() {
+            for absent in [false, true] {
+                let mut document = base.clone();
+                if absent { document.as_object_mut().unwrap().remove(key); }
+                else { document[key] = Value::Null; }
+                assert!(actual_typed_serialized(role, &document).is_err());
+                assert_eq!(source_census(role, &document), Err(crate::config_census::CensusError::InvalidField));
+            }
+        }
+        for (key, value) in [("hidden_size", json!(true)), ("num_hidden_layers", json!(1.5)),
+            ("hidden_act", json!([])), ("rms_norm_eps", json!({})), ("sliding_window", json!("1"))] {
+            let mut document = base.clone();
+            document[key] = value;
+            assert!(actual_typed_serialized(role, &document).is_err());
+            assert_eq!(source_census(role, &document), Err(crate::config_census::CensusError::InvalidField));
+        }
+    }
+    for key in ["hidden_act", "rms_norm_eps", "rope_theta", "tie_word_embeddings",
+        "attention_bias", "mlp_bias", "attention_dropout"] {
+        let mut document = llama();
+        document[key] = Value::Null;
+        assert!(actual_typed_serialized(2, &document).is_err());
+        assert_eq!(source_census(2, &document), Err(crate::config_census::CensusError::InvalidField));
+    }
+    for value in [json!(false), json!(["valid", 7]), json!([null])] {
+        let mut document = qwen3();
+        document["layer_types"] = value;
+        assert!(actual_typed_serialized(1, &document).is_err());
+        assert_eq!(source_census(1, &document), Err(crate::config_census::CensusError::InvalidField));
+    }
+    for document in [Value::Null, json!([]), json!(1)] {
+        assert_eq!(source_census(0, &document), Err(crate::config_census::CensusError::InvalidField));
+    }
+}
+
+#[test]
+fn serialized_census_preserves_integral_and_ordinary_numeric_domains() {
+    for (role, base) in [qwen2(), qwen3(), llama()].into_iter().enumerate() {
+        for raw in ["0", "-0.0", "1.0", "10000.0", "18446744073709551615", "18446744073709549568.0"] {
+            let mut document = base.clone();
+            document["rope_theta"] = serde_json::from_str(raw).unwrap();
+            assert_serialized_census_parity(role, &document);
+        }
+        for raw in ["18446744073709551616.0", "18446744073709551615.0", "1.5", "-1", "true", "\"10000\"", "null"] {
+            let mut document = base.clone();
+            document["rope_theta"] = serde_json::from_str(raw).unwrap();
+            assert!(actual_typed_serialized(role, &document).is_err(), "role {role}, {raw}");
+            assert_eq!(source_census(role, &document), Err(crate::config_census::CensusError::InvalidField));
+        }
+        for key in ["hidden_size", "num_hidden_layers"] {
+            for raw in ["1.0", "-0.0", "-1"] {
+                let mut document = base.clone();
+                document[key] = serde_json::from_str(raw).unwrap();
+                assert!(actual_typed_serialized(role, &document).is_err());
+                assert_eq!(source_census(role, &document), Err(crate::config_census::CensusError::InvalidField));
+            }
+        }
+        let mut document = base;
+        document["hidden_size"] = json!(u64::MAX);
+        document["num_hidden_layers"] = json!(u32::MAX);
+        assert_serialized_census_parity(role, &document);
+        document["num_hidden_layers"] = json!(u64::from(u32::MAX) + 1);
+        assert!(actual_typed_serialized(role, &document).is_err());
+        assert_eq!(source_census(role, &document), Err(crate::config_census::CensusError::InvalidField));
+    }
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(serde_json::Number::from_f64(value).is_none());
+        let mut document = qwen2();
+        document["rope_theta"] = json!(value); // Value route represents nonfinite as null.
+        assert!(actual_typed_serialized(0, &document).is_err());
+        assert_eq!(source_census(0, &document), Err(crate::config_census::CensusError::InvalidField));
+    }
+    assert!(serde_json::from_str::<Value>("1e400").is_err());
+}
+
+#[test]
+fn serialized_census_preserves_decimal_and_f64_renderings() {
+    for (role, base) in [qwen2(), qwen3(), llama()].into_iter().enumerate() {
+        for value in [json!("1e-6"), json!("arbitrary\"\\\n"), json!(0.0), json!(-0.0),
+            json!(u64::MAX), json!(1e200), json!(1e-200)] {
+            let mut document = base.clone();
+            document["rms_norm_eps"] = value.clone();
+            if role == 1 { document["attention_dropout"] = value; }
+            assert_serialized_census_parity(role, &document);
+            let serialized = actual_typed_serialized(role, &document).unwrap();
+            assert!(serialized["rms_norm_eps"].is_string());
+            if role == 1 { assert!(serialized["attention_dropout"].is_string()); }
+        }
+    }
+    for raw in ["0.0", "-0.0", "0", "1", "0.125", "1e-200", "1e200"] {
+        let mut document = llama();
+        document["attention_dropout"] = serde_json::from_str(raw).unwrap();
+        assert_serialized_census_parity(2, &document);
+        let typed = SourceConfig::deserialize(&document).unwrap();
+        if raw == "-0.0" { assert_eq!(typed.attention_dropout.to_bits(), (-0.0f64).to_bits()); }
+        if raw == "0.0" { assert_eq!(typed.attention_dropout.to_bits(), 0.0f64.to_bits()); }
+    }
+    for value in [json!("0.0"), json!(false), Value::Null] {
+        let mut document = llama();
+        document["attention_dropout"] = value;
+        assert!(actual_typed_serialized(2, &document).is_err());
+        assert_eq!(source_census(2, &document), Err(crate::config_census::CensusError::InvalidField));
+    }
+}
+
+#[test]
+fn serialized_census_ignores_metadata_and_declines_opaque_json() {
+    for (role, base) in [qwen2(), qwen3(), llama()].into_iter().enumerate() {
+        let baseline = assert_serialized_census_parity(role, &base);
+        let mut document = base.clone();
+        document["ignored_metadata"] = json!({"hidden_size": null, "unused": "x".repeat(16384)});
+        assert_eq!(assert_serialized_census_parity(role, &document), baseline);
+        for value in [json!({"rope_type":"default"}), json!([null, {}]), json!(false), json!(17), json!("unused")] {
+            document["rope_scaling"] = value;
+            assert!(actual_typed_serialized(role, &document).is_ok());
+            if role == 0 { assert_eq!(source_census(role, &document).unwrap(), Some(baseline)); }
+            else { assert_eq!(source_census(role, &document).unwrap(), None); }
+        }
+        // Unsupported JSON is not an early exit that hides malformed known fields.
+        document["hidden_size"] = json!(false);
+        assert_eq!(source_census(role, &document), Err(crate::config_census::CensusError::InvalidField));
+    }
+}
+
+#[test]
+fn serialized_census_checked_overflow_without_large_allocation() {
+    assert_eq!(crate::config_census::checked_add(usize::MAX, 0).unwrap(), usize::MAX);
+    assert_eq!(crate::config_census::checked_add(usize::MAX, 1), Err(crate::config_census::CensusError::Overflow));
+    let document = json!({});
+    let mut census = crate::config_census::Accumulator::new(&document).unwrap();
+    census.stats.root_fields = usize::MAX;
+    assert_eq!(census.text("a", "b"), Err(crate::config_census::CensusError::Overflow));
+    let mut census = crate::config_census::Accumulator::new(&document).unwrap();
+    census.stats.encoded_len = usize::MAX;
+    assert_eq!(census.u64("a", 0), Err(crate::config_census::CensusError::Overflow));
+    let mut census = crate::config_census::Accumulator::new(&document).unwrap();
+    census.stats.escaped_key_encoded_bytes = usize::MAX;
+    assert_eq!(census.null("a"), Err(crate::config_census::CensusError::Overflow));
+    let mut census = crate::config_census::Accumulator::new(&document).unwrap();
+    census.stats.scalar_string_payload_bytes = usize::MAX;
+    assert_eq!(census.text("a", "b"), Err(crate::config_census::CensusError::Overflow));
+    let mut census = crate::config_census::Accumulator::new(&document).unwrap();
+    census.stats.bool_values = usize::MAX;
+    assert_eq!(census.boolean("a", false), Err(crate::config_census::CensusError::Overflow));
+    let mut census = crate::config_census::Accumulator::new(&document).unwrap();
+    census.stats.list_elements = usize::MAX;
+    assert_eq!(census.string_list("a", &json!(["b"])), Err(crate::config_census::CensusError::Overflow));
+    let mut census = crate::config_census::Accumulator::new(&document).unwrap();
+    census.stats.arrays = usize::MAX;
+    assert_eq!(census.string_list("a", &json!([])), Err(crate::config_census::CensusError::Overflow));
+}

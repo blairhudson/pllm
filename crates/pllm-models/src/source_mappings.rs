@@ -640,7 +640,7 @@ struct SourceMapping {
     preflight: Option<SourcePreflight>,
 }
 
-const SOURCE_MAPPINGS: &[SourceMapping] = &[
+const SOURCE_MAPPING_ENTRIES: &[SourceMapping] = &[
     SourceMapping {
         model_type: "gpt2",
         semantic_family: "gpt2",
@@ -715,6 +715,25 @@ const SOURCE_MAPPINGS: &[SourceMapping] = &[
         preflight: None,
     },
 ];
+
+// Production retains the ordinary const registry. Only the private test mount
+// needs stable nominal identity, without changing registry/preflight layouts.
+#[cfg(not(test))]
+const SOURCE_MAPPINGS: &[SourceMapping] = SOURCE_MAPPING_ENTRIES;
+#[cfg(test)]
+static SOURCE_MAPPINGS: &[SourceMapping] = SOURCE_MAPPING_ENTRIES;
+
+// Deliberately test-only: not a new dispatch, quote, allocation qualification,
+// admission permit, or replacement for the existing builder/digest authority.
+// Nominal sidecar belongs to the actual Qwen2 registration (second entry), not
+// to its label, recipe, or either callback. A copied/shadow entry has no marker.
+#[cfg(test)]
+static QWEN2_CONSUMED_REGISTRATION: consumed_input::Qwen2Registration =
+    consumed_input::Qwen2Registration::REAL;
+
+#[cfg(test)]
+#[path = "config_consumed_input_tests.rs"]
+mod consumed_input;
 
 pub(super) const ABSOLUTE_POSITION: FusedDenseSource<'static> = FusedDenseSource {
     model_type: "gpt2",

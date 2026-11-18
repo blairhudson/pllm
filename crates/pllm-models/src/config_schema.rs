@@ -8,9 +8,10 @@
 /// ```
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// fn label() -> String { String::new() }
 /// config_schema! { $; emit EMIT; derives config; struct Fixture; field_ids Field;
-///     defaults { label => "label": Text = existing; }
+///     defaults { label => "label": Text = existing(""); }
 ///     fields { value: named(label); } }
 /// EMIT!();
 /// # fn main() {
@@ -21,6 +22,7 @@
 /// ```compile_fail
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// config_schema! { $; emit EMIT; derives config; struct Fixture; field_ids Field;
 ///     defaults {} fields { value: named(missing); } }
 /// EMIT!();
@@ -31,9 +33,10 @@
 /// ```
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// fn label() -> String { String::new() }
 /// config_schema! { $; emit EMIT; derives config; struct Fixture; field_ids Field;
-///     defaults { label => "label": Text = existing; }
+///     defaults { label => "label": Text = existing(""); }
 ///     fields { value: named(label); } }
 /// EMIT!();
 /// # fn main() {
@@ -43,9 +46,10 @@
 /// ```compile_fail,E0428
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// fn label() -> String { String::new() }
 /// config_schema! { $; emit EMIT; derives config; struct Fixture; field_ids Field;
-///     defaults { label => "label": Text = existing; label => "label": Text = existing; }
+///     defaults { label => "label": Text = existing(""); label => "label": Text = existing(""); }
 ///     fields { value: named(label); } }
 /// EMIT!();
 /// # fn main() {
@@ -55,6 +59,7 @@
 /// ```
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// config_schema! { $;
 ///     emit FIRST; derives config; struct First; field_ids FirstField;
 ///     defaults {} fields { value: required(U64); }
@@ -68,6 +73,7 @@
 /// ```compile_fail,E0428
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// config_schema! { $;
 ///     emit EMIT; derives config; struct First; field_ids FirstField;
 ///     defaults {} fields { value: required(U64); }
@@ -81,10 +87,11 @@
 /// ```
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// fn label() -> String { String::new() }
 /// fn other() -> String { String::new() }
 /// config_schema! { $; emit EMIT; derives config; struct Fixture; field_ids Field;
-///     defaults { label => "label": Text = existing; }
+///     defaults { label => "label": Text = existing(""); }
 ///     fields { value: named(label); } }
 /// EMIT!();
 /// # fn main() {
@@ -94,10 +101,11 @@
 /// ```compile_fail,E0080
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// fn label() -> String { String::new() }
 /// fn other() -> String { String::new() }
 /// config_schema! { $; emit EMIT; derives config; struct Fixture; field_ids Field;
-///     defaults { label => "other": Text = existing; }
+///     defaults { label => "other": Text = existing(""); }
 ///     fields { value: named(label); } }
 /// EMIT!();
 /// # fn main() {
@@ -107,6 +115,7 @@
 /// ```
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// config_schema! { $; emit EMIT; derives config; struct Fixture; field_ids Field;
 ///     defaults {} fields { value: optional(U64, implicit, keep); } }
 /// EMIT!();
@@ -117,6 +126,7 @@
 /// ```compile_fail
 /// # use serde::{Deserialize, Serialize};
 /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_schema.rs"));
+/// # mod config_census { include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config_census.rs")); }
 /// config_schema! { $; emit EMIT; derives config; struct Fixture; field_ids Field;
 ///     defaults {} fields { value: optional(Text, implicit, keep); } }
 /// EMIT!();
@@ -150,7 +160,7 @@ macro_rules! config_schema {
     (@next $d:tt;
         emit $e:ident; derives $derive:ident; struct $v:vis $s:ident;
         field_ids $f:ident;
-        defaults { $($default:ident => $path:literal : $kind:ident = existing;)* }
+        defaults { $($default:ident => $path:literal : $kind:ident = existing($borrowed:expr);)* }
         fields { $($fields:tt)* }
         $($entries:tt)*
     ) => {
@@ -180,7 +190,7 @@ macro_rules! config_schema {
         macro_rules! $s {
             $(
                 (@lookup $default; $d($d rest:tt)*) => {
-                    config_schema! { @named $kind $default $path existing $d($d rest)* }
+                    config_schema! { @named $kind $default $path ($borrowed) $d($d rest)* }
                 };
             )*
             (@lookup $d unknown:ident; $d($d rest:tt)*) => {
@@ -225,65 +235,76 @@ macro_rules! config_schema {
         { $($policy:ident ($($args:tt)*) => [$ty:ty] [$($attrs:tt)*];)* }
     ) => {
         macro_rules! $f {
-            ($d dollar:tt; [$d($d out:tt)*] [$d($d ids:ident)*] []) => {
+            ($d dollar:tt; [$d($d out:tt)*] [$d($d ids:ident)*] [$d($d census:tt)*] []) => {
                 config_schema! { @done $d dollar $e [$derive $v $s $f]
-                    [$($entries)*] [$d($d out)*] [$d($d ids)*] }
+                    [$($entries)*] [$d($d out)*] [$d($d ids)*] [$d($d census)*] }
             };
             $(
-                ($d dollar:tt; [$d($d out:tt)*] [$d($d ids:ident)*] [
+                ($d dollar:tt; [$d($d out:tt)*] [$d($d ids:ident)*] [$d($d census:tt)*] [
                     $d fv:vis $d name:ident : $policy($($args)*); $d($d todo:tt)*
                 ]) => {
                     $f! { $d dollar;
                         [$d($d out)* $($attrs)* $d fv $d name: $ty,]
-                        [$d($d ids)* $d name] [$d($d todo)*] }
+                        [$d($d ids)* $d name]
+                        [$d($d census)* [ordinary $d name $policy($($args)*)]]
+                        [$d($d todo)*] }
                 };
             )*
-            ($d dollar:tt; [$d($d out:tt)*] [$d($d ids:ident)*] [
+            ($d dollar:tt; [$d($d out:tt)*] [$d($d ids:ident)*] [$d($d census:tt)*] [
                 $d fv:vis $d name:ident : named($d key:ident); $d($d todo:tt)*
             ]) => {
                 $s! { @lookup $d key; [$d dollar $f
-                    [$d($d out)*] [$d($d ids)*] [$d($d todo)*] [$d fv $d name]] }
+                    [$d($d out)*] [$d($d ids)*] [$d($d census)*]
+                    [$d($d todo)*] [$d fv $d name]] }
             };
             ($d($d rest:tt)*) => {
                 compile_error!("unsupported config field policy");
             };
         }
-        $f! { $d; [] [] [$($fields)*] }
+        $f! { $d; [] [] [] [$($fields)*] }
     };
     (@default_kind Text) => {};
     (@default_kind Decimal) => {};
     (@default_kind Integral) => {};
-    (@named Text $default:ident $path:literal existing $cx:tt) => {
-        config_schema! { @field $cx [::std::string::String] [#[serde(default = $path)]] }
+    (@named Text $default:ident $path:literal ($borrowed:expr) $cx:tt) => {
+        config_schema! { @field $cx [::std::string::String] [#[serde(default = $path)]]
+            Text ($borrowed) }
     };
-    (@named Decimal $default:ident $path:literal existing $cx:tt) => {
+    (@named Decimal $default:ident $path:literal ($borrowed:expr) $cx:tt) => {
         config_schema! { @field $cx [::std::string::String]
-            [#[serde(default = $path, deserialize_with = "decimal_string")]] }
+            [#[serde(default = $path, deserialize_with = "decimal_string")]] Decimal ($borrowed) }
     };
-    (@named Integral $default:ident $path:literal existing $cx:tt) => {
+    (@named Integral $default:ident $path:literal ($borrowed:expr) $cx:tt) => {
         config_schema! { @field $cx [::core::primitive::u64]
-            [#[serde(default = $path, deserialize_with = "integral_u64")]] }
+            [#[serde(default = $path, deserialize_with = "integral_u64")]] Integral ($borrowed) }
     };
     (@field [$d:tt $f:ident [$($out:tt)*] [$($ids:ident)*]
-        $todo:tt [$v:vis $name:ident]] [$ty:ty] [$($attrs:tt)*]
+        [$($census:tt)*]
+        $todo:tt [$v:vis $name:ident]] [$ty:ty] [$($attrs:tt)*] $kind:ident ($borrowed:expr)
     ) => {
-        $f! { $d; [$($out)* $($attrs)* $v $name: $ty,] [$($ids)* $name] $todo }
+        $f! { $d; [$($out)* $($attrs)* $v $name: $ty,] [$($ids)* $name]
+            [$($census)* [named $name $kind ($borrowed)]]
+            $todo }
     };
-    (@done $d:tt $e:ident [eq_config $v:vis $s:ident $f:ident] $entries:tt $out:tt $ids:tt) => {
-        config_schema! { @emit $d $e [$v $s $f] $entries $out $ids
+    (@done $d:tt $e:ident [eq_config $v:vis $s:ident $f:ident] $entries:tt $out:tt $ids:tt $census:tt) => {
+        config_schema! { @emit $d $e [$v $s $f] $entries $out $ids $census
             [Clone, Debug, Deserialize, Eq, PartialEq, Serialize] }
     };
-    (@done $d:tt $e:ident [config $v:vis $s:ident $f:ident] $entries:tt $out:tt $ids:tt) => {
-        config_schema! { @emit $d $e [$v $s $f] $entries $out $ids
+    (@done $d:tt $e:ident [config $v:vis $s:ident $f:ident] $entries:tt $out:tt $ids:tt $census:tt) => {
+        config_schema! { @emit $d $e [$v $s $f] $entries $out $ids $census
             [Clone, Debug, Deserialize, Serialize] }
     };
     (@emit $d:tt $e:ident [$v:vis $s:ident $f:ident] [$($entries:tt)*]
-        [$($out:tt)*] [$($ids:ident)*] [$($derive:ident),*]
+        [$($out:tt)*] [$($ids:ident)*] [$($census:tt)*] [$($derive:ident),*]
     ) => {
         macro_rules! $e {
+            (consumed $d view:ident) => {
+                config_schema! { @consumed $d view $s [$($census)*] }
+            };
             () => {
                 #[derive($($derive),*)]
                 $v struct $s { $($out)* }
+                config_schema! { @census_impl $s [$($census)*] }
                 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
                 #[allow(non_camel_case_types)]
                 enum $f { $($ids,)* }
@@ -296,6 +317,185 @@ macro_rules! config_schema {
         }
         config_schema! { @next $d; $($entries)* }
     };
+    // Opt-in test emitter. The original emitter and its serde contract above
+    // remain independent. Only consumed scalar policies have implementations.
+    (@consumed $view:ident $owned:ident $policies:tt) => {
+        config_schema! { @consumed_fields $view $owned [document 'a this] [] [] [] $policies }
+    };
+    (@consumed_fields $view:ident $owned:ident [$doc:ident $lt:lifetime $this:ident]
+        [$($fields:tt)*] [$($read:tt)*] [$($name:ident $kind:ident)*] []) => {
+        #[cfg(test)]
+        #[derive(Debug, serde::Serialize)]
+        struct $view<$lt> { $($fields)* }
+        #[cfg(test)]
+        impl<$lt> $view<$lt> {
+            fn borrow($doc: &$lt serde_json::Value) -> Result<Self, crate::config_census::CensusError> {
+                if !$doc.is_object() { return Err(crate::config_census::CensusError::InvalidField); }
+                Ok(Self { $($read)* })
+            }
+            fn materialize(&self) -> Result<$owned, MaterializeError> {
+                let $this = self;
+                // Stack-only plan follows declaration order. Validate every
+                // layout and the total before acquiring any new backing.
+                let lengths = [$(config_schema! { @consumed_len $kind $this.$name }?,)*];
+                checked_materialization_total(&lengths)?;
+                let mut lengths = lengths.into_iter();
+                Ok($owned { $($name: config_schema! { @consumed_owned $kind
+                    $this.$name, lengths.next().ok_or(MaterializeError::Length)? },)* })
+            }
+        }
+    };
+    (@consumed_fields $view:ident $owned:ident [$doc:ident $lt:lifetime $this:ident]
+        $fields:tt $read:tt $own:tt
+        [[ordinary $name:ident required($kind:ident)] $($todo:tt)*]) => {
+        config_schema! { @consumed_add $view $owned [$doc $lt $this] $fields $read $own
+            [$($todo)*] $name $kind []
+            (config_schema! { @consumed_value $kind crate::config_census::required($doc, stringify!($name))? }) }
+    };
+    (@consumed_fields $view:ident $owned:ident [$doc:ident $lt:lifetime $this:ident]
+        $fields:tt $read:tt $own:tt
+        [[named $name:ident $kind:ident ($default:expr)] $($todo:tt)*]) => {
+        config_schema! { @consumed_add $view $owned [$doc $lt $this] $fields $read $own
+            [$($todo)*] $name $kind []
+            (match $doc.get(stringify!($name)) {
+                Some(value) => config_schema! { @consumed_value $kind value },
+                None => config_schema! { @consumed_default $kind $default },
+            }) }
+    };
+    (@consumed_fields $view:ident $owned:ident [$doc:ident $lt:lifetime $this:ident]
+        $fields:tt $read:tt $own:tt
+        [[ordinary $name:ident optional($kind:ident, $presence:ident, skip_none)] $($todo:tt)*]) => {
+        config_schema! { @consumed_kind $kind $lt [optional $view $owned [$doc $lt $this]
+            $fields $read $own [$($todo)*] $name $kind
+            [#[serde(skip_serializing_if = "Option::is_none")]]] }
+    };
+    (@consumed_fields $view:ident $owned:ident [$doc:ident $lt:lifetime $this:ident]
+        $fields:tt $read:tt $own:tt
+        [[ordinary $name:ident optional($kind:ident, $presence:ident, keep)] $($todo:tt)*]) => {
+        config_schema! { @consumed_kind $kind $lt [optional $view $owned [$doc $lt $this]
+            $fields $read $own [$($todo)*] $name $kind []] }
+    };
+    (@consumed_typed [optional $view:ident $owned:ident [$doc:ident $lt:lifetime $this:ident]
+        [$($fields:tt)*] [$($read:tt)*] [$($own:tt)*] [$($todo:tt)*]
+        $name:ident $kind:ident [$($attrs:tt)*]] $ty:ty) => {
+        config_schema! { @consumed_fields $view $owned [$doc $lt $this]
+            [$($fields)* $($attrs)* $name: Option<$ty>,]
+            [$($read)* $name: match $doc.get(stringify!($name)) {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(config_schema! { @consumed_value $kind value }),
+            },]
+            [$($own)* $name Scalar] [$($todo)*] }
+    };
+    (@consumed_add $view:ident $owned:ident [$doc:ident $lt:lifetime $this:ident]
+        $fields:tt $read:tt $own:tt $todo:tt
+        $name:ident $kind:ident $attrs:tt ($value:expr)) => {
+        config_schema! { @consumed_kind $kind $lt [required $view $owned [$doc $lt $this]
+            $fields $read $own $todo $name $kind $attrs ($value)] }
+    };
+    (@consumed_typed [required $view:ident $owned:ident [$doc:ident $lt:lifetime $this:ident]
+        [$($fields:tt)*] [$($read:tt)*] [$($own:tt)*] $todo:tt
+        $name:ident $kind:ident [$($attrs:tt)*] ($value:expr)] $ty:ty) => {
+        config_schema! { @consumed_fields $view $owned [$doc $lt $this]
+            [$($fields)* $($attrs)* $name: $ty,]
+            [$($read)* $name: $value,]
+            [$($own)* $name $kind] $todo }
+    };
+    (@consumed_kind Text $lt:lifetime $cx:tt) => { config_schema! { @consumed_typed $cx &$lt str } };
+    (@consumed_kind Decimal $lt:lifetime $cx:tt) => { config_schema! { @consumed_typed $cx Decimal<$lt> } };
+    (@consumed_kind Integral $lt:lifetime $cx:tt) => { config_schema! { @consumed_typed $cx u64 } };
+    (@consumed_kind U64 $lt:lifetime $cx:tt) => { config_schema! { @consumed_typed $cx u64 } };
+    (@consumed_kind U32 $lt:lifetime $cx:tt) => { config_schema! { @consumed_typed $cx u32 } };
+    (@consumed_kind Bool $lt:lifetime $cx:tt) => { config_schema! { @consumed_typed $cx bool } };
+    (@consumed_value Text $value:expr) => {
+        ($value).as_str().ok_or(crate::config_census::CensusError::InvalidField)?
+    };
+    (@consumed_value Decimal $value:expr) => { Decimal::borrow($value)? };
+    (@consumed_value Integral $value:expr) => {
+        ($value).as_number().and_then(crate::borrowed_integral_number)
+            .ok_or(crate::config_census::CensusError::InvalidField)?
+    };
+    (@consumed_value U64 $value:expr) => { crate::config_census::scalar_u64($value)? };
+    (@consumed_value U32 $value:expr) => { crate::config_census::scalar_u32($value)? };
+    (@consumed_value Bool $value:expr) => { crate::config_census::scalar_bool($value)? };
+    (@consumed_default Text $value:expr) => { $value };
+    (@consumed_default Decimal $value:expr) => { Decimal::Text($value) };
+    (@consumed_default Integral $value:expr) => { $value };
+    (@consumed_len Text $value:expr) => { Ok::<usize, MaterializeError>(($value).len()) };
+    (@consumed_len Decimal $value:expr) => { ($value).payload_len() };
+    (@consumed_len $kind:ident $value:expr) => { Ok::<usize, MaterializeError>(0) };
+    (@consumed_owned Text $value:expr, $len:expr) => { exact_text($value, $len)? };
+    (@consumed_owned Decimal $value:expr, $len:expr) => { ($value).materialize($len)? };
+    (@consumed_owned $kind:ident $value:expr, $len:expr) => { { let _ = $len; $value } };
+    // The walker retains only ordered tagged policies, never local identifier
+    // references. Introduce bindings after the zero-argument emitter expands,
+    // then forward the same captured identifiers to declarations and all uses.
+    (@census_impl $s:ident $policies:tt) => {
+        config_schema! { @census_impl $s [document census] $policies }
+    };
+    (@census_impl $s:ident [$doc:ident $acc:ident] [$($policy:tt)*]) => {
+        impl $s {
+            #[allow(dead_code)]
+            pub(crate) fn serialized_source_census($doc: &::serde_json::Value)
+                -> ::core::result::Result<::core::option::Option<crate::config_census::TypedSerializedCensus>,
+                    crate::config_census::CensusError> {
+                let mut $acc = crate::config_census::Accumulator::new($doc)?;
+                $(config_schema! { @census_dispatch $acc $doc $policy };)*
+                $acc.finish()
+            }
+        }
+    };
+    (@census_dispatch $acc:ident $doc:ident [ordinary $name:ident $policy:ident($($args:tt)*)]) => {
+        config_schema! { @census $acc $doc $name $policy($($args)*) }
+    };
+    (@census_dispatch $acc:ident $doc:ident [named $name:ident $kind:ident ($borrowed:expr)]) => {
+        config_schema! { @census_named $acc $doc $name $kind ($borrowed) }
+    };
+    (@census $acc:ident $doc:ident $name:ident required($kind:ident)) => {
+        config_schema! { @value $acc stringify!($name), $kind,
+            crate::config_census::required($doc, stringify!($name))? }
+    };
+    (@census $acc:ident $doc:ident $name:ident default(Bool)) => {
+        match $doc.get(stringify!($name)) {
+            Some(value) => config_schema! { @value $acc stringify!($name), Bool, value },
+            None => $acc.boolean(stringify!($name), false)?,
+        }
+    };
+    (@census $acc:ident $doc:ident $name:ident default(F64)) => {
+        match $doc.get(stringify!($name)) {
+            Some(value) => $acc.f64(stringify!($name), crate::config_census::scalar_f64(value)?)?,
+            None => $acc.f64(stringify!($name), 0.0)?,
+        }
+    };
+    (@census $acc:ident $doc:ident $name:ident optional($kind:ident, $presence:ident, $none:ident)) => {
+        match $doc.get(stringify!($name)) {
+            None | Some(::serde_json::Value::Null) => config_schema! { @none $acc stringify!($name), $none },
+            Some(value) => config_schema! { @value $acc stringify!($name), $kind, value },
+        }
+    };
+    (@census_named $acc:ident $doc:ident $name:ident $kind:ident ($borrowed:expr)) => {
+        match $doc.get(stringify!($name)) {
+            Some(value) => config_schema! { @value $acc stringify!($name), $kind, value },
+            None => config_schema! { @default_value $acc stringify!($name), $kind, $borrowed },
+        }
+    };
+    (@none $acc:ident $key:expr, keep) => { $acc.null($key)? };
+    (@none $acc:ident $key:expr, skip_none) => { () };
+    (@default_value $acc:ident $key:expr, Text, $value:expr) => { $acc.text($key, $value)? };
+    (@default_value $acc:ident $key:expr, Decimal, $value:expr) => { $acc.text($key, $value)? };
+    (@default_value $acc:ident $key:expr, Integral, $value:expr) => { $acc.u64($key, $value)? };
+    (@value $acc:ident $key:expr, Text, $value:expr) => {
+        $acc.text($key, ($value).as_str().ok_or(crate::config_census::CensusError::InvalidField)?)?
+    };
+    (@value $acc:ident $key:expr, Decimal, $value:expr) => { $acc.decimal($key, $value)? };
+    (@value $acc:ident $key:expr, Integral, $value:expr) => {
+        $acc.u64($key, ($value).as_number().and_then(crate::borrowed_integral_number)
+            .ok_or(crate::config_census::CensusError::InvalidField)?)?
+    };
+    (@value $acc:ident $key:expr, U64, $value:expr) => { $acc.u64($key, crate::config_census::scalar_u64($value)?)? };
+    (@value $acc:ident $key:expr, U32, $value:expr) => { $acc.u32($key, crate::config_census::scalar_u32($value)?)? };
+    (@value $acc:ident $key:expr, Bool, $value:expr) => { $acc.boolean($key, crate::config_census::scalar_bool($value)?)? };
+    (@value $acc:ident $key:expr, Json, $value:expr) => { $acc.json($key, $value)? };
+    (@value $acc:ident $key:expr, StringList, $value:expr) => { $acc.string_list($key, $value)? };
     ($($unsupported:tt)*) => {
         compile_error!("unsupported config schema declaration or policy");
     };
