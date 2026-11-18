@@ -228,6 +228,76 @@ pub struct SourceCounts {
     scan_work: u128,
 }
 
+/// Inert whole-history bounds for the ordinary original-byte Builder::json path.
+/// Input must be actual completed Scanner::<DEPTH, false, u8> counts after the
+/// ordinary UTF-8 gate, never post-dedup Value counts or point-policy counts.
+/// Structural checks below reject inconsistencies, but do not prove provenance.
+///
+/// Each source Value, key owner and initialized child retires at most once across
+/// replacement, uninserted temporaries, partial/error cleanup OR final success
+/// drop. These are alternative endpoints, not separately replenished allowances.
+/// A failed array/string build may own only a prefix of its initialized elements
+/// while still owning its full requested backing. Empty owners still count.
+/// No traversal, drop implementation, meter debit, funding or admission authority.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct OrdinaryValueRetirementInventory {
+    value_dispatches: usize,
+    array_child_retirements: usize,
+    string_owners: usize,
+    decoded_string_bytes: usize,
+    array_element_slots: usize,
+    map_owners: usize,
+    drained_map_entries: usize,
+    duplicate_incoming_key_events: usize,
+    duplicate_old_value_events: usize,
+}
+
+#[allow(dead_code)]
+fn ordinary_value_retirement_inventory(
+    counts: SourceCounts,
+) -> Result<OrdinaryValueRetirementInventory, Error> {
+    // Root plus every array edge and object value edge; keys add one extra span
+    // per source member, including duplicate escaped keys and overwritten trees.
+    let values = add(add(1, counts.array_children)?, counts.map_entries)?;
+    let spans = add(values, counts.map_entries)?;
+    if spans != counts.spans {
+        return Err(Error::Schema);
+    }
+    // SourceCounts has no string-occurrence counter. Every non-object/non-number
+    // span is a safe string-owner bound (array/bool/null spans overcount). Keys
+    // are included, even empty keys, whether drained, rejected before insertion,
+    // or discarded by BTreeMap's equal-key insertion retaining the original key.
+    let non_strings = add(counts.objects, counts.numbers)?;
+    let string_owners = spans.checked_sub(non_strings).ok_or(Error::Schema)?;
+    if non_strings > values || string_owners < counts.map_entries
+        || counts.largest_string > counts.decoded_string_bytes
+        || counts.number_bytes < counts.numbers
+    {
+        return Err(Error::Schema);
+    }
+    Ok(OrdinaryValueRetirementInventory {
+        value_dispatches: values,
+        array_child_retirements: counts.array_children,
+        string_owners,
+        decoded_string_bytes: counts.decoded_string_bytes,
+        array_element_slots: counts.array_children,
+        map_owners: counts.objects,
+        drained_map_entries: counts.map_entries,
+        // Duplicate detection is deliberately absent: each member can contribute
+        // at most one incoming-key discard and one displaced Value root. The
+        // displaced subtree's descendants already belong to value_dispatches.
+        duplicate_incoming_key_events: counts.map_entries,
+        duplicate_old_value_events: counts.map_entries,
+    })
+}
+
+// Dimensions overlap: not an additive work tariff. Decoded bytes and array slots
+// bound requested backing/initialized extents, not byte wiping or spare capacity.
+// Candidate std BTreeMap node walks, drain/drop glue, allocator/deallocation and
+// native stack internals remain UNPRICED, not zero. Numeric helper/error owners
+// retain their separate contract. Raw source Vec retirement is separate too.
+
 // The default policy retains C9's container-count depth semantics and 32 slots.
 // Lexical snapshots count VALUE depth from root zero (keys are not values).
 // A container at depth 64 needs slot 65 even when it is empty.
@@ -1564,6 +1634,10 @@ pub(crate) fn allocation_factories_for_test() -> usize {
 #[cfg(test)]
 #[path = "plan_input_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plan_input_value_retirement_tests.rs"]
+mod value_retirement_tests;
 
 /// Model-neutral immutable JSON import; same scanner, builder and qualifications.
 #[path = "json_value_input.rs"]
