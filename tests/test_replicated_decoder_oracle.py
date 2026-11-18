@@ -2644,7 +2644,8 @@ def test_source_cut_complete_mixed_sign_contraction_one_negative_truncation():
     assert (-131073)//Q + 131074//Q == -1
 
 
-def _source_scalar_qwen2(cfg, weights, original_ids, rotary, *, mixed_trace=False, epsilon=1):
+def _source_scalar_qwen2(cfg, weights, original_ids, rotary, *, mixed_trace=False, epsilon=1,
+                         residue_provider=None):
     """Independent complete small decoder: lists/scalar dots, no adapter helpers.
 
     Reuses preexisting standalone scalar HAL norm/reciprocal. Fixed zero low
@@ -2652,7 +2653,9 @@ def _source_scalar_qwen2(cfg, weights, original_ids, rotary, *, mixed_trace=Fals
     Returns every logit, last hidden and feedback for both selections.
     """
     if mixed_trace:
-        return _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, epsilon=epsilon)
+        return _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary,
+            epsilon=epsilon, residue_provider=residue_provider)
+    assert residue_provider is None, "residue attachment requires named mixed trace"
     shared = offline_module("shared_profile_oracle.py")
     w = {name: value.tolist() for name, value in weights.items()}
     if cfg["tie_word_embeddings"]:
@@ -2718,12 +2721,62 @@ def _source_scalar_qwen2(cfg, weights, original_ids, rotary, *, mixed_trace=Fals
     return result
 
 
-def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsilon=1):
+class _IndexedScalarResidues:
+    """Test-only ordered draws: selection, operation, shift, shape, C lane, low.
+
+    Attach independently replayed/mapped draws, never compared tensor values.
+    This validates semantic consumption, not the origin of a supplied draw.
+    """
+
+    def __init__(self, draws):
+        self.draws = iter(draws)
+        self.consumed = 0
+
+    def __call__(self, name, shift, shape):
+        selection, operation = name.split("/", 1)
+        selection = int(selection[1:])
+        lows = []
+        for lane in range(int(np.prod(shape))):
+            try:
+                draw = next(self.draws)
+            except StopIteration as error:
+                raise OracleError(f"missing indexed scalar draw: {name}") from error
+            if (type(draw) is not tuple or len(draw) != 6
+                    or type(draw[0]) is not int or type(draw[1]) is not str
+                    or type(draw[2]) is not int or type(draw[3]) is not tuple
+                    or any(type(n) is not int for n in draw[3])
+                    or type(draw[4]) is not int
+                    or draw[:5] != (selection, operation, shift, shape, lane)):
+                raise OracleError(f"indexed scalar draw binding: {name}")
+            low = draw[5]
+            if type(low) is not int or not 0 <= low < 1 << shift:
+                raise OracleError(f"indexed scalar draw residue: {name}")
+            lows.append(low)
+            self.consumed += 1
+        return lows
+
+    def finish(self):
+        sentinel = object()
+        if next(self.draws, sentinel) is not sentinel:
+            raise OracleError("excess indexed scalar draws")
+
+
+def _indexed_scalar_draws(batches):
+    for name, batch in batches.items():
+        selection, operation = name.split("/", 1)
+        residues = batch["residues"]
+        for lane, low in enumerate(residues.flat):
+            yield (int(selection[1:]), operation, batch["shift"], residues.shape, lane, int(low))
+
+
+def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsilon=1,
+                                     residue_provider=None):
     """Generated narrow Qwen2 specification, not a trace/tape authoring replay.
 
     Only container shaping uses NumPy. Dots, HAL recipes and signed rounding use
-    Python integers. No decoder, Tape, oracle primitive or emitted value supplies
-    expectations. The fixed name/lane residue rule is public mock data, not PRSS.
+    Python integers. No decoder, Tape arithmetic, oracle primitive or emitted
+    value supplies expected arithmetic. Default residues are mock data, not PRSS.
+    Optional indexed attachment supplies only lows; all arithmetic stays scalar.
     """
     assert (cfg["hidden_size"], cfg["intermediate_size"], cfg["num_attention_heads"],
             cfg["num_key_value_heads"], cfg["head_dim"]) == (2, 3, 1, 1, 2)
@@ -2740,8 +2793,11 @@ def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsi
         values = np.asarray(raw, dtype=object)
         assert name not in batches
         modulus = 1 << shift
-        seed = sum((i+1)*ord(char) for i, char in enumerate(name))
-        lows = [(seed+lane*104729) % modulus for lane in range(values.size)]
+        if residue_provider is None:
+            seed = sum((i+1)*ord(char) for i, char in enumerate(name))
+            lows = [(seed+lane*104729) % modulus for lane in range(values.size)]
+        else:
+            lows = residue_provider(name, shift, values.shape)
         batches[name] = {"shift": shift,
                          "residues": np.array(lows, dtype=object).reshape(values.shape)}
         rounded = []
@@ -2885,7 +2941,109 @@ def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsi
         ids.append(token)
         emit(root+"feedback", list(ids))
         outputs.append(token)
+    if residue_provider is not None:
+        residue_provider.finish()
     return trace, batches, outputs, negative_rounds
+
+
+@pytest.mark.parametrize("field,bad", [(0, 1), (0, False), (1, "other"), (2, 5),
+    (3, (1, 2)), (3, (True,)), (4, 1), (4, False), (5, -1), (5, Q), (5, True)])
+def test_scalar_indexed_residues_strict_draw_binding(field, bad):
+    draw = [0, "head", 18, (1,), 0, 17]
+    draw[field] = bad
+    provider = _IndexedScalarResidues([tuple(draw)])
+    with pytest.raises(OracleError, match="indexed scalar draw (binding|residue)"):
+        provider("s0/head", 18, (1,))
+    assert provider.consumed == 0
+
+
+def test_scalar_indexed_residues_exact_consumption():
+    draws = [(0, "head", 18, (2,), lane, low) for lane, low in enumerate((0, Q-1))]
+    provider = _IndexedScalarResidues(draws)
+    assert provider("s0/head", 18, (2,)) == [0, Q-1]
+    provider.finish()
+    assert provider.consumed == 2
+    with pytest.raises(OracleError, match="missing indexed scalar draw"):
+        provider("s0/head", 18, (2,))
+    provider = _IndexedScalarResidues(draws + [draws[0]])
+    provider("s0/head", 18, (2,))
+    with pytest.raises(OracleError, match="excess indexed scalar draws"):
+        provider.finish()
+    provider = _IndexedScalarResidues(list(reversed(draws)))
+    with pytest.raises(OracleError, match="indexed scalar draw binding"):
+        provider("s0/head", 18, (2,))
+
+
+@pytest.mark.parametrize("displaced", [False, True])
+def test_scalar_indexed_generated_24_layer_draw_displacement(displaced):
+    """Generated-only mapped draw control; no native execution/source evidence.
+
+    Layout below is synthetic, NOT generated_native_layout/native scheduling.
+    Reuse real lane mapper; independent scalar expectations never use decoder
+    results. A repeated wrong consumer can agree while named values are wrong.
+    """
+    cfg, _, view, integers = _source_fixture(tied=True, dtype="BF16",
+        layers=24, input_rows=4, generated_24=True)
+    view.owner.close()  # Only generated integer coefficients are used here.
+    ids = [4, 2, 4, 7]
+    rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
+              2: ([-109090], [238366]), 3: ([-259520], [36994]),
+              4: ([-171347], [-198386])}
+    _, schedule, _, _ = _source_scalar_qwen2_mixed_trace(cfg, integers, ids, rotary)
+    physical, layout = {}, {}
+    for index, (name, batch) in enumerate(schedule.items()):
+        residues, shift = batch["residues"], batch["shift"]
+        # Indexed synthetic full masks, not name/lane default lows or PRSS.
+        physical[index] = {"shift": shift, "masks": [
+            ((index+1)*65537+lane*8191) % (1 << shift) + (7 << shift)
+            for lane in range(residues.size)]}
+        layout[name] = {"shift": shift, "shape": list(residues.shape),
+                        "lanes": [[index, lane] for lane in range(residues.size)]}
+
+    def expected_from(mapped):
+        provider = _IndexedScalarResidues(_indexed_scalar_draws(mapped.batches))
+        result = _source_scalar_qwen2_mixed_trace(cfg, integers, ids, rotary,
+                                                 residue_provider=provider)
+        assert provider.consumed == sum(b["residues"].size for b in mapped.batches.values())
+        return result
+
+    preliminary, _, _, _ = expected_from(adapt_tapes(physical, layout))
+    # Displace only final-selection nonwinning head draws. Signed dot remainder
+    # proves a changed named word; >2 margin proves IDs cannot discriminate.
+    last = preliminary["s1/last_hidden"].tolist()
+    raw = [sum(int(a)*int(b) for a, b in zip(last, row))
+           for row in integers["model.embed_tokens.weight"].tolist()]
+    peak = max(preliminary["s1/logits"])
+    candidates = [lane for lane, value in enumerate(raw)
+                  if value % Q and peak-preliminary["s1/logits"][lane] > 2]
+    assert len(candidates) >= 2, "fixture must discriminate displaced lows without changing IDs"
+    left, right = candidates[:2]
+    binding = layout["s1/head"]["lanes"][left][0]
+    physical[binding]["masks"][left], physical[binding]["masks"][right] = 0, Q-1
+    mapped = adapt_tapes(physical, layout)
+    expected, batches, tokens, _ = expected_from(mapped)
+    assert len(expected) == 1262 and len(batches) == 5950
+    if displaced:
+        # Preserve binding IDs and lane metadata; move only draw payloads.
+        masks = physical[binding]["masks"]
+        masks[left], masks[right] = masks[right], masks[left]
+    weights = {**integers, "lm_head.weight": integers["model.embed_tokens.weight"]}
+    tape = adapt_tapes(physical, layout)
+    actual = run_decoder(cfg, weights, ids, 2, tape, rotary)
+    tape.finish()
+    assert tape.used == batches.keys()
+    assert actual.accepted and actual.tokens == tokens
+    if not displaced:
+        compare_trace(expected, actual.trace)
+    else:
+        assert actual.trace["s1/logits"][left] == expected["s1/logits"][left]+1
+        with pytest.raises(OracleError, match="trace mismatch: s1/logits"):
+            compare_trace(expected, actual.trace)
+        repeat_tape = adapt_tapes(physical, layout)
+        repeated = run_decoder(cfg, weights, ids, 2, repeat_tape, rotary)
+        repeat_tape.finish()
+        assert repeated.accepted and repeated.tokens == tokens
+        compare_trace(actual.trace, repeated.trace)  # Repeat equality masks error.
 
 
 def _source_expected_reads(view, tied, *, layers=1):
