@@ -78,7 +78,7 @@ module-name = "pllm._native"
 bindings = "pyo3"
 features = ["extension-module"]
 profile = "release"
-strip = true
+strip = false
 include = [
   { path = "crates/**/*.rs", format = "sdist" },
   { path = "crates/**/*.h", format = "sdist" },
