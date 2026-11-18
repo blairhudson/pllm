@@ -13,6 +13,7 @@ use std::ops::{Deref, DerefMut};
 use zeroize::Zeroize;
 
 pub(crate) mod raw;
+pub(crate) mod window_linear;
 
 /// Internal failures borrow static messages: no owned error metadata or allocator
 /// call. Public compatibility APIs allocate String only at their outer boundary.
@@ -101,12 +102,14 @@ pub const SELECTED_SOURCE_BYTE_CAPACITY: usize = 1024;
 pub enum SourceDtype {
     Bf16,
     F32,
+    E4m3Fn,
 }
 impl SourceDtype {
     pub fn bytes(self) -> usize {
         match self {
             Self::Bf16 => 2,
             Self::F32 => 4,
+            Self::E4m3Fn => 1,
         }
     }
 }
@@ -465,6 +468,7 @@ fn checked_decode_with_workspace(
     let dtype = match dtype {
         SourceDtype::Bf16 => raw::RawScalarType::Bf16Le,
         SourceDtype::F32 => raw::RawScalarType::F32Le,
+        SourceDtype::E4m3Fn => raw::RawScalarType::E4m3Fn,
     };
     raw::decode_finite(dtype, bytes, workspace).map(f64::from)
 }
@@ -583,6 +587,7 @@ fn source_commitment_with_workspace(
         match expected.tuple.dtype {
             SourceDtype::Bf16 => 0,
             SourceDtype::F32 => 1,
+            SourceDtype::E4m3Fn => 2,
         },
         0,
         1,

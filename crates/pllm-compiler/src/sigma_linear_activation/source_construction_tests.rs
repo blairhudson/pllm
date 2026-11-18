@@ -1,4 +1,4 @@
-//! Metadata-only fixtures: no Python, plan parsing, native execution or source I/O.
+//! Source construction/import fixtures: no Python, plan parsing, native execution or source I/O.
 use super::*;
 
 #[derive(Clone)]
@@ -425,4 +425,186 @@ fn selected_byte_and_metadata_capacity_limits_keep_shared_authority() {
         input.admitted(0, usize::MAX).err(),
         Some("source metadata capacity limit exceeded")
     );
+}
+
+fn dtype_inputs(dtype: SourceDtype, bytes: &[u8]) -> Inputs {
+    let mut input = Inputs::new();
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    input.dtype = dtype;
+    input.selected_bytes = bytes.len();
+    input.artifact.digest = Digest::from_sha256(digest);
+    input.selection.content_sha256 = digest;
+    input
+}
+
+fn generic_expected(input: &Inputs) -> ExpectedSelectedSource {
+    ExpectedSelectedSource::from_trusted_publisher(
+        input.artifact.clone(),
+        SelectedSourceTuple {
+            checkpoint: input.selection.checkpoint.clone(),
+            immutable_revision: input.selection.immutable_revision.clone(),
+            tensor: input.selection.tensor.clone(),
+            original_shape: input.selection.original_weight_shape,
+            output_coordinates: input.selection.output_coordinates.clone(),
+            inner_coordinates: input.selection.inner_coordinates.clone(),
+            output_input_row_major: true,
+            dtype: input.dtype,
+            endian: input.endian,
+            tensor_offset: input.tensor_offset,
+            expected_config: [7; 32],
+            expected_semantic_plan: [9; 32],
+        },
+        input.selected_bytes,
+    ).unwrap()
+}
+
+fn independent_offsets(input: &Inputs) -> [u64; 4] {
+    // Literal original linear indices for [3,1] x [7,2] in original [4,8].
+    [31, 26, 15, 10].map(|index| input.tensor_offset + index * input.dtype.bytes() as u64)
+}
+
+fn independent_source_binding(input: &Inputs, bytes: &[u8]) -> [u8; 32] {
+    let mut transcript = b"pllm.verified-selected-source.v1\0".to_vec();
+    for text in [
+        &input.artifact.id,
+        &input.selection.checkpoint,
+        &input.selection.immutable_revision,
+        &input.selection.tensor,
+    ] {
+        transcript.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        transcript.extend_from_slice(text.as_bytes());
+    }
+    transcript.extend_from_slice(&Sha256::digest(bytes));
+    transcript.extend_from_slice(&[7; 32]);
+    transcript.extend_from_slice(&[9; 32]);
+    // Original shape, then count-prefixed original-coordinate selections.
+    for word in [4u64, 8, 2, 3, 1, 2, 7, 2] {
+        transcript.extend_from_slice(&word.to_le_bytes());
+    }
+    let tag = match input.dtype {
+        SourceDtype::Bf16 => 0,
+        SourceDtype::F32 => 1,
+        SourceDtype::E4m3Fn => 2,
+    };
+    transcript.extend_from_slice(&[tag, 0, 1]);
+    transcript.extend_from_slice(&input.tensor_offset.to_le_bytes());
+    transcript.extend_from_slice(bytes);
+    Sha256::digest(transcript).into()
+}
+
+fn generic_verified(input: &Inputs, bytes: &[u8]) -> VerifiedSelectedSource {
+    let expected = generic_expected(input);
+    let tuple = expected.tuple().clone();
+    let offsets = independent_offsets(input);
+    let verified = crate::verified_source::verify_selected_source(
+        expected,
+        crate::verified_source::SelectedSourceBytes {
+            artifact_name: &input.artifact.id,
+            tuple: &tuple,
+            scalar_artifact_offsets: &offsets,
+            bytes,
+        },
+    ).unwrap();
+    assert_eq!(verified.bytes(), bytes);
+    assert_eq!(verified.source_binding(), independent_source_binding(input, bytes));
+    verified
+}
+
+#[test]
+fn sigma_dtype_policy_rejects_finite_e4m3fn_before_constructor_copies() {
+    let bytes = [0x28, 0xa8, 0x01, 0x81];
+    let input = dtype_inputs(SourceDtype::E4m3Fn, &bytes);
+    let generic = generic_verified(&input, &bytes);
+    assert_eq!(generic.scalar_count(), 4);
+    assert_eq!(generic.finite_value(0).unwrap(), 0.25);
+    assert_eq!(independent_offsets(&input), [159, 154, 143, 138]);
+
+    reset_copies();
+    // Even an overflowing baseline/zero cap cannot precede dtype rejection.
+    assert_eq!(input.clone().admitted(usize::MAX, 0).err(),
+        Some("unsupported Sigma source dtype"));
+    assert_eq!(copies(), 0);
+    assert_eq!(input.clone().legacy().err(), Some("unsupported Sigma source dtype"));
+    assert_eq!(copies(), 0);
+    let public = ExpectedSigmaSourcePin::from_trusted_publisher(
+        input.artifact, input.selected_bytes, input.selection, input.dtype,
+        input.endian, input.tensor_offset, &input.config, &input.semantic_plan,
+    );
+    assert_eq!(public.err().as_deref(), Some("unsupported Sigma source dtype"));
+    assert_eq!(copies(), 0);
+}
+
+#[test]
+fn sigma_dtype_policy_rejects_private_pin_bypass_before_import() {
+    let bytes = [0x28, 0xa8, 0x01, 0x81];
+    let input = dtype_inputs(SourceDtype::E4m3Fn, &bytes);
+    let generic = generic_verified(&input, &bytes);
+    assert_eq!(generic.source_binding(), independent_source_binding(&input, &bytes));
+    let offsets = independent_offsets(&input);
+    let packet = || SigmaSourceBytes {
+        artifact_name: &input.artifact.id,
+        selection: &input.selection,
+        dtype: SourceDtype::E4m3Fn,
+        endian: SourceEndian::Little,
+        tensor_offset: input.tensor_offset,
+        scalar_artifact_offsets: &offsets,
+        bytes: &bytes,
+    };
+    for path in 0..3 {
+        // Test descendant may assemble a private Sigma pin from a GENUINE
+        // generic expectation. No verified owner or source authority is forged.
+        let pin = ExpectedSigmaSourcePin {
+            selected: generic_expected(&input),
+            selection: input.selection.clone(),
+        };
+        let coefficients = [1024, -1024, 8, -8];
+        let error = match path {
+            0 => checked_import_sigma_source_bytes_with_workspace(
+                pin, packet(), &coefficients, &mut SigmaSourceWorkspace::new(),
+            ).err(),
+            1 => checked_import_sigma_source_bytes(pin, packet(), &coefficients).err(),
+            _ => {
+                let error = import_sigma_source_bytes(pin, packet(), &coefficients).err();
+                assert_eq!(error.as_deref(), Some("unsupported Sigma source dtype"));
+                continue;
+            }
+        };
+        assert_eq!(error, Some("unsupported Sigma source dtype"));
+    }
+}
+
+#[test]
+fn sigma_dtype_policy_preserves_bf16_f32_imports() {
+    let f32_bytes: Vec<_> = [0.25f32, -0.25, -0.0001220703125, 0.0001220703125]
+        .into_iter().flat_map(f32::to_le_bytes).collect();
+    for (dtype, bytes) in [(SourceDtype::Bf16, raw().to_vec()), (SourceDtype::F32, f32_bytes)] {
+        let input = dtype_inputs(dtype, &bytes);
+        let generic = generic_verified(&input, &bytes);
+        let binding = independent_source_binding(&input, &bytes);
+        let offsets = independent_offsets(&input);
+        let packet = || SigmaSourceBytes {
+            artifact_name: &input.artifact.id,
+            selection: &input.selection,
+            dtype,
+            endian: SourceEndian::Little,
+            tensor_offset: input.tensor_offset,
+            scalar_artifact_offsets: &offsets,
+            bytes: &bytes,
+        };
+        let quote = input.quote(0).unwrap();
+        let pins = [input.clone().admitted(0, quote.peak_bytes).unwrap(),
+            input.clone().legacy().unwrap(),
+            ExpectedSigmaSourcePin::from_trusted_publisher(
+                input.artifact.clone(), input.selected_bytes, input.selection.clone(),
+                dtype, input.endian, input.tensor_offset, &input.config, &input.semantic_plan,
+            ).unwrap()];
+        for pin in pins {
+            let checked = import_sigma_source_bytes(pin, packet(), &[1024, -1024, -1, 0]).unwrap();
+            assert_eq!(checked.verified.bytes(), bytes);
+            assert_eq!(checked.source_binding(), binding);
+            assert_eq!(checked.source_binding(), generic.source_binding());
+            assert_eq!(checked.encoded_private_coefficients(), [1024, -1024, -1, 0]);
+            assert_eq!(checked.source_byte_count(), bytes.len());
+        }
+    }
 }

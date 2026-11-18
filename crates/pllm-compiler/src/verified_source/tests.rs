@@ -46,7 +46,7 @@ fn static_capacity_digest_and_decode_errors_match_legacy_contracts() {
 
 // Independent framed transcript, not another call through the production hash
 // helper. Test-owned Vec is not part of admitted source storage.
-fn independent_binding(expected: &ExpectedSelectedSource, raw: &[u8]) -> [u8; 32] {
+pub(super) fn independent_binding(expected: &ExpectedSelectedSource, raw: &[u8]) -> [u8; 32] {
     let mut transcript = b"pllm.verified-selected-source.v1\0".to_vec();
     for text in [
         expected.artifact_name(),
@@ -76,6 +76,7 @@ fn independent_binding(expected: &ExpectedSelectedSource, raw: &[u8]) -> [u8; 32
         match expected.tuple().dtype {
             SourceDtype::Bf16 => 0,
             SourceDtype::F32 => 1,
+            SourceDtype::E4m3Fn => 2,
         },
         0,
         1,
@@ -488,8 +489,27 @@ fn finite_f32_overflow_is_not_a_generic_quantization_policy() {
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
+    let pin = expected(tuple.clone(), &raw);
+    // Independent legacy F32 transcript: tag 1 is literal, not selected by the
+    // production discriminator or a call to the production commitment helper.
+    let mut transcript = b"pllm.verified-selected-source.v1\0".to_vec();
+    for text in ["test.safetensors", &tuple.checkpoint, &tuple.immutable_revision, &tuple.tensor] {
+        transcript.extend_from_slice(&(text.len() as u64).to_le_bytes());
+        transcript.extend_from_slice(text.as_bytes());
+    }
+    transcript.extend_from_slice(&Sha256::digest(&raw));
+    transcript.extend_from_slice(&[1; 32]);
+    transcript.extend_from_slice(&[2; 32]);
+    // Original shape [2,2], selected output [1], selected input [0,1].
+    for word in [2u64, 2, 1, 1, 2, 0, 1] {
+        transcript.extend_from_slice(&word.to_le_bytes());
+    }
+    transcript.extend_from_slice(&[1, 0, 1]);
+    transcript.extend_from_slice(&128u64.to_le_bytes());
+    transcript.extend_from_slice(&raw);
+    let legacy_binding: [u8; 32] = Sha256::digest(&transcript).into();
     let owner = verify_selected_source(
-        expected(tuple.clone(), &raw),
+        pin,
         SelectedSourceBytes {
             artifact_name: "test.safetensors",
             tuple: &tuple,
@@ -498,6 +518,7 @@ fn finite_f32_overflow_is_not_a_generic_quantization_policy() {
         },
     )
     .unwrap();
+    assert_eq!(owner.source_binding(), legacy_binding);
     assert_eq!(owner.finite_value(0).unwrap(), f64::from(f32::MAX));
 }
 
@@ -588,4 +609,76 @@ fn fixed_backing_wipes_before_field_deallocation_and_external_guard_refund() {
         size_of::<ZeroizingFixed<i64, 256>>(),
         size_of::<Box<[i64; 256]>>()
     );
+}
+
+#[test]
+fn e4m3fn_all_encodings_commitment_zero_sign_and_selection_cap() {
+    for byte in 0u8..=255 {
+        let mut declaration = tuple();
+        declaration.dtype = SourceDtype::E4m3Fn;
+        declaration.output_coordinates = vec![0];
+        declaration.inner_coordinates = vec![0];
+        let pin = expected(declaration.clone(), &[byte]);
+        let binding = independent_binding(&pin, &[byte]);
+        let owner = verify_selected_source(pin, SelectedSourceBytes {
+            artifact_name: "test.safetensors",
+            tuple: &declaration,
+            scalar_artifact_offsets: &[128],
+            bytes: &[byte],
+        });
+        if byte & 0x7f == 0x7f {
+            assert!(owner.is_err());
+            continue;
+        }
+        let owner = owner.unwrap();
+        assert_eq!(owner.source_binding(), binding);
+        // Independent integer units of 1/512, no production raw decoder.
+        let exponent = (byte >> 3) & 15;
+        let fraction = byte & 7;
+        let units = if exponent == 0 { u32::from(fraction) }
+            else { u32::from(8 + fraction) << (exponent - 1) };
+        let sign = if byte & 128 == 0 { 1.0 } else { -1.0 };
+        assert_eq!(owner.finite_value(0).unwrap().to_bits(),
+            (sign * f64::from(units) / 512.0).to_bits());
+        assert_eq!(owner.resources().unwrap().source_byte_capacity, 1024);
+    }
+    for dtype in [SourceDtype::Bf16, SourceDtype::F32, SourceDtype::E4m3Fn] {
+        let mut declaration = tuple();
+        declaration.dtype = dtype;
+        declaration.original_shape = [1, 257];
+        declaration.output_coordinates = vec![0];
+        declaration.inner_coordinates = (0..256).collect();
+        assert_eq!(declaration.checked_count(), Ok(256));
+        declaration.inner_coordinates.push(256);
+        assert!(declaration.checked_count().is_err());
+    }
+}
+
+#[test]
+fn e4m3fn_expected_pin_rejects_all_identity_offset_and_hash_tampering() {
+    let mut original = tuple();
+    original.dtype = SourceDtype::E4m3Fn;
+    let bytes = [0x38, 0xb8];
+    for case in 0..9 {
+        let mut supplied = original.clone();
+        let mut offsets = [130, 131];
+        let mut changed = bytes;
+        match case {
+            0 => supplied.checkpoint.push('x'),
+            1 => supplied.immutable_revision = "f".repeat(40),
+            2 => supplied.expected_config[0] ^= 1,
+            3 => supplied.expected_semantic_plan[0] ^= 1,
+            4 => supplied.tensor.push('x'),
+            5 => supplied.tensor_offset += 1,
+            6 => offsets[0] += 1,
+            7 => changed[0] ^= 1,
+            _ => supplied.inner_coordinates.swap(0, 1),
+        }
+        assert!(verify_selected_source(expected(original.clone(), &bytes), SelectedSourceBytes {
+            artifact_name: "test.safetensors",
+            tuple: &supplied,
+            scalar_artifact_offsets: &offsets,
+            bytes: &changed,
+        }).is_err(), "case {case}");
+    }
 }

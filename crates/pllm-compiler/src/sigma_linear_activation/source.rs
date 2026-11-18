@@ -10,6 +10,15 @@ use crate::verified_source::{
 pub use crate::verified_source::{SourceDtype, SourceEndian};
 use pllm_types::{Digest, NamedDigest};
 
+// Shared codec support is not Sigma floor-Q12 profile activation. Preserve
+// Sigma's preexisting BF16/F32 domain at construction and the sole import path.
+fn checked_sigma_source_dtype(dtype: SourceDtype) -> Result<(), &'static str> {
+    match dtype {
+        SourceDtype::Bf16 | SourceDtype::F32 => Ok(()),
+        SourceDtype::E4m3Fn => Err("unsupported Sigma source dtype"),
+    }
+}
+
 /// Concrete reusable source verification/decoding and certificate-commitment
 /// state. Construct only after caller reservation in a bounded operation. Both
 /// import and certification accept the SAME workspace; no source owner escapes.
@@ -100,6 +109,7 @@ impl ExpectedSigmaSourcePin {
         retained_baseline_bytes: usize,
         cap: usize,
     ) -> Result<Self, &'static str> {
+        checked_sigma_source_dtype(dtype)?;
         Self::checked_construction_quote(
             &artifact,
             &selection,
@@ -181,6 +191,7 @@ impl ExpectedSigmaSourcePin {
         expected_config: &Digest,
         expected_semantic_plan: &Digest,
     ) -> Result<Self, &'static str> {
+        checked_sigma_source_dtype(dtype)?;
         geometry(&selection)?;
         if checked_digest_identity(&artifact.digest)? != selection.content_sha256 {
             return Err("inconsistent expected source digest");
@@ -649,6 +660,7 @@ pub(super) fn checked_import_sigma_source_bytes_with_workspace(
     canonical_issuance_coefficients: &[i64],
     workspace: &mut SigmaSourceWorkspace,
 ) -> Result<CheckedSigmaSource, &'static str> {
+    checked_sigma_source_dtype(expected.selected.tuple().dtype)?;
     // Quote records need not be constructed inside the admitted import. Reuse
     // exactly the same capacity policy with a scalar-only checked metadata sum.
     let source_metadata_bytes = expected.selected.checked_metadata_backing_bytes()?;
