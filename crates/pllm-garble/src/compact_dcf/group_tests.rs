@@ -1,6 +1,113 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+#[test]
+fn scalar_reservation_invalid_domain_and_limit_precede_key_entropy() {
+    use std::cell::Cell;
+    let callbacks = Cell::new(0);
+    let draws = Cell::new(0);
+    for (n, g, threshold, payload, limit, expected) in [
+        (0, 32, 0, 0, usize::MAX, Error::Domain),
+        (51, 32, 0, 0, usize::MAX, Error::Domain),
+        (6, 0, 0, 0, usize::MAX, Error::Domain),
+        (6, 51, 0, 0, usize::MAX, Error::Domain),
+        (6, 32, 64, 0, usize::MAX, Error::Domain),
+        (6, 32, 0, 1u64 << 32, usize::MAX, Error::Domain),
+        (6, 32, 0, 0, 0, Error::Resource),
+    ] {
+        assert!(matches!(
+            RingComparison::issue_with_reserved_entropy(
+                n, g, threshold, payload, limit,
+                |_| { callbacks.set(callbacks.get() + 1); Ok(()) },
+                |_| { draws.set(draws.get() + 1); Ok(()) },
+            ),
+            Err(error) if error == expected
+        ));
+    }
+    assert_eq!(callbacks.get(), 0);
+    assert_eq!(draws.get(), 0);
+}
+
+#[test]
+fn scalar_reservation_each_callback_failure_precedes_key_entropy() {
+    use std::cell::Cell;
+    let cost = RingComparison::resources(32, 50).unwrap();
+    for fail in 0..2 {
+        let callbacks = Cell::new(0);
+        let draws = Cell::new(0);
+        assert!(matches!(
+            RingComparison::issue_with_reserved_entropy(
+                32, 50, 17, 1, cost.combined_allocation_bytes,
+                |bytes| {
+                    assert_eq!(bytes, cost.key_capacity_bytes);
+                    let index = callbacks.get();
+                    callbacks.set(index + 1);
+                    if index == fail { Err(Error::Resource) } else { Ok(()) }
+                },
+                |_| { draws.set(draws.get() + 1); Ok(()) },
+            ),
+            Err(Error::Resource)
+        ));
+        assert_eq!(callbacks.get(), fail + 1);
+        assert_eq!(draws.get(), 0);
+    }
+}
+
+#[test]
+fn scalar_reservation_exact_capacity_and_one_short_limit() {
+    for (n, g) in [(1, 1), (6, 32), (32, 50), (50, 50)] {
+        let cost = RingComparison::resources(n, g).unwrap();
+        let mut callbacks = 0;
+        let mut draws = 0;
+        let keys = RingComparison::issue_with_reserved_entropy(
+            n, g, 0, 0, cost.combined_allocation_bytes,
+            |bytes| { assert_eq!(bytes, cost.key_capacity_bytes); callbacks += 1; Ok(()) },
+            |bytes| { draws += 1; bytes.fill(draws); Ok(()) },
+        ).unwrap();
+        assert_eq!(callbacks, 2);
+        assert_eq!(draws, 2);
+        for key in keys {
+            assert_eq!(key.allocation(), cost);
+            assert_eq!(key.key.words.capacity(), usize::from(n));
+            let mut body = Zeroizing::new(Vec::new());
+            key.write_material(&mut body);
+            assert_eq!(body.len(), 24 + 26 * usize::from(n));
+        }
+        assert!(matches!(
+            RingComparison::issue_with_reserved_entropy(
+                n, g, 0, 0, cost.combined_allocation_bytes - 1,
+                |_| panic!("one-short limit must precede allocation"),
+                |_| panic!("one-short limit must precede key entropy"),
+            ),
+            Err(Error::Resource)
+        ));
+    }
+}
+
+#[test]
+fn scalar_reservation_key_entropy_failures_follow_both_allocations() {
+    use std::cell::Cell;
+    for fail in 0..2 {
+        let callbacks = Cell::new(0);
+        let draws = Cell::new(0);
+        assert!(matches!(
+            RingComparison::issue_with_reserved_entropy(
+                6, 32, 17, 1, usize::MAX,
+                |_| { callbacks.set(callbacks.get() + 1); Ok(()) },
+                |bytes| {
+                    assert_eq!(callbacks.get(), 2);
+                    let index = draws.get();
+                    draws.set(index + 1);
+                    bytes.fill(0);
+                    if index == fail { Err(Error::Randomness) } else { Ok(()) }
+                },
+            ),
+            Err(Error::Randomness)
+        ));
+        assert_eq!(draws.get(), fail + 1);
+    }
+}
+
 fn deterministic() -> impl FnMut(&mut [u8]) -> Result<(), Error> {
     let mut next = 0u8;
     move |bytes| {

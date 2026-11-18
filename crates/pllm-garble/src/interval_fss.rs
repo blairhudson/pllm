@@ -58,6 +58,60 @@ pub(crate) struct RingComparison {
 }
 
 impl RingComparison {
+    pub(crate) fn clear_secret_fields(&mut self) {
+        self.key.clear_secret_fields();
+    }
+    pub(crate) fn take_cleared(&mut self) -> Self {
+        Self { bits: self.bits, output_bits: self.output_bits,
+            key: self.key.take_cleared() }
+    }
+    #[cfg(test)]
+    pub(crate) fn heap_safe_fields_cleared(&self, transferred: bool) -> bool {
+        self.key.heap_safe_fields_cleared(transferred)
+    }
+    /// Includes the compact ledger and this forwarding method's return/receive
+    /// staging and receiver reference; no private correction layout duplicated.
+    pub(crate) fn heap_safe_transfer_staging_bytes() -> Result<usize, Error> {
+        compact_dcf::heap_safe_transfer_staging_bytes()?
+            .checked_add(std::mem::size_of::<Self>().checked_mul(2).ok_or(Error::Resource)?)
+            .and_then(|n| n.checked_add(std::mem::size_of::<&mut Self>()))
+            .ok_or(Error::Resource)
+    }
+
+    /// Uniform mask r = gamma + 1, with its additive split kept by the enclosing
+    /// one-use owner. This algebra helper creates no lease or online authority;
+    /// callers remain responsible for reservations and private key ownership.
+    /// Resource accounting retains the existing four-owner wrapper delta, not
+    /// a new physical stack or RSS bound.
+    pub(crate) fn issue_uniform_split(
+        bits: u8,
+        output_bits: u8,
+        allocation_limit: usize,
+        random: impl FnMut(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<([Self; 2], [u64; 2]), Error> {
+        let cost = Self::resources(bits, output_bits)?;
+        if cost.combined_allocation_bytes > allocation_limit {
+            return Err(Error::Resource);
+        }
+        let extra = std::mem::size_of::<Self>()
+            .checked_sub(std::mem::size_of::<compact_dcf::RingComparison>())
+            .and_then(|delta| delta.checked_mul(4))
+            .ok_or(Error::Resource)?;
+        let limit = allocation_limit.checked_sub(extra).ok_or(Error::Resource)?;
+        let (keys, shares) =
+            compact_dcf::RingComparison::issue_uniform_split(bits, output_bits, limit, random)?;
+        let mut shares = zeroize::Zeroizing::new(shares);
+        shares[0] = shares[0].wrapping_add(1) & ((1u64 << bits) - 1);
+        Ok((
+            keys.map(|key| Self {
+                bits,
+                output_bits,
+                key,
+            }),
+            *shares,
+        ))
+    }
+
     pub(crate) fn write_material(&self, out: &mut Vec<u8>) {
         self.key.write_material(out);
     }
@@ -127,6 +181,29 @@ impl RingComparison {
             & ((1u64 << self.output_bits) - 1))
     }
 
+    /// Share of [((x - start) mod N) < length], for opened = x + r mod N.
+    /// Public cyclic endpoints need no additional dealer correction. Exactly
+    /// two evaluations also cover empty/full intervals; no allocation or state.
+    pub(crate) fn eval_public_cyclic_interval(
+        &self,
+        party: u8,
+        opened: u64,
+        start: u64,
+        length: u64,
+    ) -> Result<u64, Error> {
+        let n = 1u64 << self.bits;
+        if party > 1 || opened >= n || start >= n || length > n {
+            return Err(Error::Domain);
+        }
+        let u = opened.wrapping_sub(start) & (n - 1);
+        let at_length = self.eval(party, u, length & (n - 1))?;
+        let at_zero = self.eval(party, u, 0)?;
+        Ok(at_length
+            .wrapping_sub(at_zero)
+            .wrapping_add(u64::from(party == 0 && length == n))
+            & ((1u64 << self.output_bits) - 1))
+    }
+
     /// Shares of the masked comparison difference; dealer keeps the remaining
     /// correction secret-shared. No selected interval or correction is opened.
     #[cfg(test)]
@@ -176,6 +253,72 @@ impl RingComparison {
 
 #[cfg(test)]
 mod ring_tests;
+
+#[cfg(test)]
+mod heap_safe_lifecycle_tests {
+    use super::*;
+    use crate::fusefss_backend::{Budget, MAX_ALLOCATION_BYTES};
+
+    #[test]
+    fn mutable_forward_transfer_preserves_wire_and_interval_evaluations() {
+        compact_dcf::heap_safe_retirement_reset();
+        let [mut original, sibling] = RingComparison::issue(5, 7, 19, MAX_ALLOCATION_BYTES).unwrap();
+        let before: Vec<_> = (0..32).map(|opened| original
+            .eval_public_cyclic_interval(0, opened, 29, 7).unwrap()).collect();
+        let mut encoded = Vec::new();
+        original.write_material(&mut encoded);
+        let destination = original.take_cleared();
+        assert!(original.heap_safe_fields_cleared(true));
+        let mut after = Vec::new();
+        destination.write_material(&mut after);
+        assert!(encoded == after);
+        assert!((0..32).all(|opened| destination
+            .eval_public_cyclic_interval(0, opened, 29, 7).unwrap() == before[opened as usize]));
+        let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let imported = RingComparison::read_material(&after, 5, 7, &budget).unwrap();
+        assert!((0..32).all(|opened| imported
+            .eval_public_cyclic_interval(0, opened, 29, 7).unwrap() == before[opened as usize]));
+        let before = compact_dcf::heap_safe_retirement_snapshot().0;
+        drop(destination);
+        assert_eq!(compact_dcf::heap_safe_retirement_snapshot(), (before + 5, true));
+        let before = compact_dcf::heap_safe_retirement_snapshot().0;
+        drop(original);
+        assert_eq!(compact_dcf::heap_safe_retirement_snapshot(), (before, true));
+        drop((imported, sibling)); // unrelated correction drops outside windows
+    }
+
+    #[test]
+    fn terminal_forward_clear_preserves_encoded_shape_and_is_idempotent() {
+        let [mut original, _] = RingComparison::issue(5, 7, 19, MAX_ALLOCATION_BYTES).unwrap();
+        let allocation = original.allocation();
+        original.clear_secret_fields();
+        assert!(original.heap_safe_fields_cleared(false));
+        assert_eq!(original.allocation(), allocation);
+        original.clear_secret_fields();
+        assert!(original.heap_safe_fields_cleared(false));
+        let mut encoded = Vec::new();
+        original.write_material(&mut encoded);
+        assert_eq!(encoded.len(), 24 + 26 * 5);
+        assert!(encoded.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn typed_ledger_adds_actual_forwarding_owners_and_receiver_only() {
+        use std::mem::{align_of, size_of};
+        assert_eq!(RingComparison::heap_safe_transfer_staging_bytes().unwrap(),
+            compact_dcf::heap_safe_transfer_staging_bytes().unwrap()
+                + 2 * size_of::<RingComparison>() + size_of::<&mut RingComparison>());
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!((size_of::<RingComparison>(), align_of::<RingComparison>()), (64, 8));
+        // Original resource contract remains the same wrapper delta, not Delta.
+        let compact = compact_dcf::RingComparison::resources(5, 7).unwrap();
+        let native = RingComparison::resources(5, 7).unwrap();
+        let extra = size_of::<RingComparison>() - size_of::<compact_dcf::RingComparison>();
+        assert_eq!(native.key_owner_bytes, compact.key_owner_bytes + extra);
+        assert_eq!(native.issuance_scratch_bytes, compact.issuance_scratch_bytes + 2 * extra);
+        assert_eq!(native.combined_allocation_bytes, compact.combined_allocation_bytes + 4 * extra);
+    }
+}
 
 #[cfg(test)]
 mod tests {

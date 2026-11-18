@@ -35,6 +35,9 @@ impl<W: Word> Drop for Correction<W> {
         self.seed.zeroize();
         self.value.zeroize();
         self.control.zeroize();
+        #[cfg(test)]
+        heap_safe_lifecycle_tests::observe_correction_retired(
+            &self.seed, self.value.heap_safe_value_is_zero(), &self.control);
     }
 }
 
@@ -61,10 +64,76 @@ impl<W: Word> Drop for Key<W> {
 
 pub(crate) type Comparison = Key<u32>;
 
+impl Key<u64> {
+    /// Terminal retirement preserves every live correction slot and allocation.
+    pub(crate) fn clear_secret_fields(&mut self) {
+        self.root.zeroize();
+        self.final_word.zeroize();
+        for correction in self.words.iter_mut() {
+            correction.seed.zeroize();
+            correction.value.zeroize();
+            correction.control.zeroize();
+        }
+    }
+
+    /// Transfer only vector indirection. Inline secrets enter zeroizing owners
+    /// directly; the original inline fields are cleared before any next step.
+    pub(crate) fn take_cleared(&mut self) -> Self {
+        let mut destination = Self {
+            root: Zeroizing::new([0; 16]),
+            words: Vec::new(),
+            final_word: Zeroizing::new(0),
+        };
+        *destination.root = *self.root;
+        self.root.zeroize();
+        #[cfg(test)]
+        heap_safe_lifecycle_tests::transfer_point(self, 1);
+        *destination.final_word = *self.final_word;
+        self.final_word.zeroize();
+        #[cfg(test)]
+        heap_safe_lifecycle_tests::transfer_point(self, 2);
+        destination.words = std::mem::take(&mut self.words);
+        #[cfg(test)]
+        heap_safe_lifecycle_tests::transfer_point(self, 3);
+        destination
+    }
+
+    #[cfg(test)]
+    fn heap_safe_fields_cleared(&self, transferred: bool) -> bool {
+        self.root.iter().all(|byte| *byte == 0) && *self.final_word == 0
+            && (!transferred || self.words.is_empty())
+            && self.words.iter().all(|word| word.seed == [0; 16]
+                && word.value == 0 && word.control == [0; 2])
+    }
+}
+
+/// Private-type ledger lives beside its actual types, never a layout replica.
+/// Three Key slots: destination, return staging, caller receive. Iterator and
+/// current correction reference and Option returned by loop advance are separate,
+/// not embedded in those owners. Source slots count named forwarding bindings
+/// separately; every new source-return boundary has return/Rx slots. Embedded
+/// fields stay inside their owner. Stdlib Option/Result expressions count their
+/// concrete control records, not an invented full stdlib call tree. Query and
+/// cfg(test) slots are outside this production ledger.
+pub(crate) fn heap_safe_transfer_staging_bytes() -> Result<usize, Error> {
+    [
+        std::mem::size_of::<Key<u64>>().checked_mul(3).ok_or(Error::Resource)?,
+        std::mem::size_of::<RingComparison>().checked_mul(2).ok_or(Error::Resource)?,
+        std::mem::size_of::<&mut Key<u64>>(),
+        std::mem::size_of::<&mut RingComparison>(),
+        std::mem::size_of::<Vec<Correction<u64>>>(),
+        std::mem::size_of::<std::slice::IterMut<'_, Correction<u64>>>(),
+        std::mem::size_of::<&mut Correction<u64>>(),
+        std::mem::size_of::<Option<&mut Correction<u64>>>(),
+    ].iter().try_fold(0usize, |total, bytes| total.checked_add(*bytes).ok_or(Error::Resource))
+}
+
 // Scalar and vector layouts use one PRG, correction and traversal algorithm.
 // Group operations are coordinatewise modulo the public power-of-two mask.
 // Scalar Convert and the PRG domain preserve historical u32/u64 identities.
 pub(crate) trait Word: Copy + Zeroize {
+    #[cfg(test)]
+    fn heap_safe_value_is_zero(&self) -> bool;
     fn zero() -> Self;
     fn convert(seed: &[u8], mask: u64) -> Self;
     fn add(self, other: Self, mask: u64) -> Self;
@@ -74,6 +143,8 @@ pub(crate) trait Word: Copy + Zeroize {
 macro_rules! scalar_word {
     ($word:ty) => {
         impl Word for $word {
+            #[cfg(test)]
+            fn heap_safe_value_is_zero(&self) -> bool { *self == 0 }
             fn zero() -> Self {
                 0
             }
@@ -95,6 +166,8 @@ macro_rules! scalar_word {
 scalar_word!(u32);
 scalar_word!(u64);
 impl Word for [u64; 2] {
+    #[cfg(test)]
+    fn heap_safe_value_is_zero(&self) -> bool { self.iter().all(|value| *value == 0) }
     fn zero() -> Self {
         [0; 2]
     }
@@ -433,6 +506,18 @@ pub(crate) struct RingComparison {
     output_bits: u8,
 }
 impl RingComparison {
+    pub(crate) fn clear_secret_fields(&mut self) {
+        self.key.clear_secret_fields();
+    }
+    pub(crate) fn take_cleared(&mut self) -> Self {
+        Self { key: self.key.take_cleared(), input_bits: self.input_bits,
+            output_bits: self.output_bits }
+    }
+    #[cfg(test)]
+    pub(crate) fn heap_safe_fields_cleared(&self, transferred: bool) -> bool {
+        self.key.heap_safe_fields_cleared(transferred)
+    }
+
     /// Uniform raw threshold and independent additive threshold-mask split.
     /// Both correction allocations complete before this method requests entropy.
     /// Only the enclosing one-use operator receives the split; neither threshold
@@ -587,21 +672,67 @@ impl RingComparison {
         allocation_limit: usize,
         random: impl FnMut(&mut [u8]) -> Result<(), Error>,
     ) -> Result<[Self; 2], Error> {
+        Self::issue_with_reserved_entropy(
+            input_bits,
+            output_bits,
+            threshold,
+            payload,
+            allocation_limit,
+            |_| Ok(()),
+            random,
+        )
+    }
+
+    /// Enclosing owner retains aggregate admission. Callback runs before EACH
+    /// correction Vec allocation; actual capacities are checked before key RNG.
+    /// This does not rewind entropy already consumed by the enclosing dealer.
+    pub(crate) fn issue_with_reservation(
+        input_bits: u8,
+        output_bits: u8,
+        threshold: u64,
+        payload: u64,
+        allocation_limit: usize,
+        before_reserve: impl FnMut(usize) -> Result<(), Error>,
+    ) -> Result<[Self; 2], Error> {
+        Self::issue_with_reserved_entropy(
+            input_bits,
+            output_bits,
+            threshold,
+            payload,
+            allocation_limit,
+            before_reserve,
+            |bytes| getrandom::fill(bytes).map_err(|_| Error::Randomness),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue_with_reserved_entropy(
+        input_bits: u8,
+        output_bits: u8,
+        threshold: u64,
+        payload: u64,
+        allocation_limit: usize,
+        before_reserve: impl FnMut(usize) -> Result<(), Error>,
+        random: impl FnMut(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<[Self; 2], Error> {
+        let threshold = Zeroizing::new(threshold);
+        let payload = Zeroizing::new(payload);
         let cost = Self::resources(input_bits, output_bits)?;
-        if threshold >= 1u64 << input_bits || payload >= 1u64 << output_bits {
+        if *threshold >= 1u64 << input_bits || *payload >= 1u64 << output_bits {
             return Err(Error::Domain);
         }
         if cost.combined_allocation_bytes > allocation_limit {
             return Err(Error::Resource);
         }
         // Recheck actual reserved capacities and full wrapper storage before RNG.
-        let keys = generate(
+        let keys = generate_with_reservation::<u64>(
             input_bits,
-            threshold,
-            payload,
+            *threshold,
+            *payload,
             (1u64 << output_bits) - 1,
             std::mem::size_of::<Self>(),
             allocation_limit,
+            before_reserve,
             random,
         )?;
         Ok(keys.map(|key| Self {
@@ -1005,6 +1136,168 @@ impl VectorComparison {
 
 #[cfg(test)]
 mod ring_tests;
+
+#[cfg(test)]
+pub(crate) fn heap_safe_transfer_panic_at(point: u8) {
+    heap_safe_lifecycle_tests::PANIC_AT.with(|slot| slot.set(point));
+}
+
+#[cfg(test)]
+pub(crate) fn heap_safe_retirement_snapshot() -> (usize, bool) {
+    heap_safe_lifecycle_tests::retirement_snapshot()
+}
+
+#[cfg(test)]
+pub(crate) fn heap_safe_retirement_reset() {
+    heap_safe_lifecycle_tests::reset();
+}
+
+#[cfg(test)]
+pub(crate) fn heap_safe_transfer_panic_pending() -> u8 {
+    heap_safe_lifecycle_tests::PANIC_AT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod heap_safe_lifecycle_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static PANIC_AT: Cell<u8> = const { Cell::new(0) };
+        static OLD_INLINE_ZERO: Cell<bool> = const { Cell::new(false) };
+        static OLD_EMPTY: Cell<bool> = const { Cell::new(false) };
+        static CORRECTIONS_RETIRED: Cell<usize> = const { Cell::new(0) };
+        static CORRECTIONS_ZERO: Cell<bool> = const { Cell::new(true) };
+    }
+    pub(super) fn reset() {
+        PANIC_AT.with(|v| v.set(0));
+        OLD_INLINE_ZERO.with(|v| v.set(false)); OLD_EMPTY.with(|v| v.set(false));
+        CORRECTIONS_RETIRED.with(|v| v.set(0)); CORRECTIONS_ZERO.with(|v| v.set(true));
+    }
+    pub(super) fn observe_correction_retired(seed: &[u8; 16], value_zero: bool, control: &[u8; 2]) {
+        // Called after all THREE fields' zeroize operations, while still live.
+        CORRECTIONS_RETIRED.with(|v| v.set(v.get().saturating_add(1)));
+        CORRECTIONS_ZERO.with(|v| v.set(v.get() && *seed == [0; 16]
+            && value_zero && *control == [0; 2]));
+    }
+    pub(super) fn retirement_snapshot() -> (usize, bool) {
+        (CORRECTIONS_RETIRED.with(Cell::get), CORRECTIONS_ZERO.with(Cell::get))
+    }
+    pub(super) fn transfer_point(key: &Key<u64>, point: u8) {
+        if point == 2 {
+            OLD_INLINE_ZERO.with(|seen| seen.set(key.root.iter().all(|b| *b == 0)
+                && *key.final_word == 0 && !key.words.is_empty()));
+        }
+        if point == 3 {
+            OLD_EMPTY.with(|seen| seen.set(key.heap_safe_fields_cleared(true)));
+        }
+        let panic = PANIC_AT.with(|slot| {
+            if slot.get() == point { slot.set(0); true } else { false }
+        });
+        if panic { panic!("cleared-transfer failpoint"); }
+    }
+
+    #[test]
+    fn transfer_preserves_wire_eval_and_all_correction_indirection() {
+        use crate::fusefss_backend::MAX_ALLOCATION_BYTES;
+        reset();
+        let [mut original, sibling] = RingComparison::issue(5, 7, 17, 93, MAX_ALLOCATION_BYTES).unwrap();
+        let before: Vec<_> = (0..32).map(|x| original.eval(0, x).unwrap()).collect();
+        let mut wire = Vec::new();
+        original.write_material(&mut wire);
+        let pointer = original.key.words.as_ptr();
+        let len = original.key.words.len();
+        let capacity = original.key.words.capacity();
+        let destination = original.take_cleared();
+        assert!(original.heap_safe_fields_cleared(true));
+        assert_eq!(original.key.words.capacity(), 0);
+        // Allocation remains LIVE in destination; pointer is never dereferenced.
+        assert_eq!(destination.key.words.as_ptr(), pointer);
+        assert_eq!((destination.key.words.len(), destination.key.words.capacity()), (len, capacity));
+        let mut after = Vec::new();
+        destination.write_material(&mut after);
+        assert!(wire == after);
+        assert!((0..32).all(|x| destination.eval(0, x).unwrap() == before[x as usize]));
+        assert!(OLD_INLINE_ZERO.with(Cell::get));
+        assert!(OLD_EMPTY.with(Cell::get));
+        let before = retirement_snapshot().0;
+        drop(destination);
+        assert_eq!(retirement_snapshot(), (before + len, true));
+        let before = retirement_snapshot().0;
+        drop(original);
+        assert_eq!(retirement_snapshot(), (before, true));
+        drop(sibling); // outside both measured windows
+    }
+
+    #[test]
+    fn terminal_clear_zeros_every_live_correction_without_changing_vec_identity() {
+        use crate::fusefss_backend::MAX_ALLOCATION_BYTES;
+        reset();
+        let scalar32 = Correction { seed: [7; 16], value: 9u32, control: [1; 2] };
+        let scalar64 = Correction { seed: [7; 16], value: 9u64, control: [1; 2] };
+        let vector = Correction { seed: [7; 16], value: [9u64, 11], control: [1; 2] };
+        assert!(!scalar32.value.heap_safe_value_is_zero());
+        assert!(!scalar64.value.heap_safe_value_is_zero());
+        assert!(!vector.value.heap_safe_value_is_zero());
+        let before = retirement_snapshot().0;
+        drop(scalar32); drop(scalar64); drop(vector);
+        assert_eq!(retirement_snapshot(), (before + 3, true));
+        let [mut key, _] = RingComparison::issue(5, 7, 17, 93, MAX_ALLOCATION_BYTES).unwrap();
+        let pointer = key.key.words.as_ptr();
+        let shape = (key.key.words.len(), key.key.words.capacity());
+        key.clear_secret_fields();
+        assert!(key.heap_safe_fields_cleared(false));
+        assert_eq!(key.key.words.as_ptr(), pointer);
+        assert_eq!((key.key.words.len(), key.key.words.capacity()), shape);
+        key.clear_secret_fields();
+        assert!(key.heap_safe_fields_cleared(false));
+        assert_eq!(key.key.words.as_ptr(), pointer);
+        assert_eq!((key.key.words.len(), key.key.words.capacity()), shape);
+    }
+
+    #[test]
+    fn partial_transfer_parent_cleanup_clears_still_live_original() {
+        use crate::fusefss_backend::MAX_ALLOCATION_BYTES;
+        for point in 1..=3 {
+            reset();
+            let [mut key, sibling] = RingComparison::issue(5, 7, 17, 93, MAX_ALLOCATION_BYTES).unwrap();
+            struct Guard<'a>(&'a mut RingComparison);
+            impl Drop for Guard<'_> {
+                fn drop(&mut self) { self.0.clear_secret_fields(); }
+            }
+            heap_safe_transfer_panic_at(point);
+            let before = retirement_snapshot().0;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let guard = Guard(&mut key);
+                let _destination = guard.0.take_cleared();
+            }));
+            assert!(result.is_err());
+            assert!(key.heap_safe_fields_cleared(point == 3));
+            assert_eq!(PANIC_AT.with(Cell::get), 0);
+            assert_eq!(retirement_snapshot(), (before + if point == 3 { 5 } else { 0 }, true));
+            let before = retirement_snapshot().0;
+            drop(key);
+            assert_eq!(retirement_snapshot(), (before + if point == 3 { 0 } else { 5 }, true));
+            drop(sibling); // kept alive throughout both measured windows
+        }
+    }
+
+    #[test]
+    fn typed_ledger_uses_actual_key_iterator_and_control_layout() {
+        use std::mem::size_of;
+        let expected = 3 * size_of::<Key<u64>>() + 2 * size_of::<RingComparison>()
+            + size_of::<&mut Key<u64>>() + size_of::<&mut RingComparison>()
+            + size_of::<Vec<Correction<u64>>>()
+            + size_of::<std::slice::IterMut<'_, Correction<u64>>>()
+            + size_of::<&mut Correction<u64>>() + size_of::<Option<&mut Correction<u64>>>();
+        assert_eq!(heap_safe_transfer_staging_bytes().unwrap(), expected);
+        assert_eq!(size_of::<[u8; 2]>(), std::mem::size_of_val(&Correction::<u64> {
+            seed: [0; 16], value: 0, control: [0; 2],
+        }.control));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!((size_of::<Key<u64>>(), std::mem::align_of::<Key<u64>>()), (48, 8));
+    }
+}
 
 #[cfg(test)]
 mod group_tests;
