@@ -871,12 +871,16 @@ def resolve_forward_runtime_composition(pipeline: Pipeline) -> ForwardRuntimeCom
 
 
 def resolve_decoder_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None:
+    if any(value.component == SourceFloat32.descriptor.component
+           for value in pipeline.components.values()):
+        raise ConfigurationError("SourceFloat32 is forward-only, not a decoder numeric mode")
     composition = _resolve_gkm_composition(pipeline)
     if composition is not None:
         return composition
-    if "numeric" in pipeline.components or any(
-        value.component == SourceFloat32.descriptor.component for value in pipeline.components.values()
-    ):
+    policy = _fss_components_policy(pipeline.model.kind, pipeline.components)
+    if policy is not None and policy.selected:
+        return resolve_runtime_composition(pipeline)
+    if "numeric" in pipeline.components:
         raise ConfigurationError("SourceFloat32 is forward-only, not a decoder numeric mode")
     return resolve_runtime_composition(pipeline)
 
@@ -935,18 +939,110 @@ class RuntimeComposition:
     delegation_capacity: str = "capsule"
 
 
+def _borrowed_component_records(components):
+    """Small record views; never serialize/thaw caller-owned parameter maps."""
+    from pllm.configuration import ComponentRef
+    if not isinstance(components, Mapping):
+        return None
+    records = {}
+    for name, value in components.items():
+        if isinstance(value, ComponentRef):
+            identity, params = value.component, value.params
+        elif isinstance(value, Mapping) and set(value) == {"component", "params"}:
+            identity, params = value["component"], value["params"]
+        else:
+            return None
+        if type(name) is not str or type(identity) is not str or not isinstance(params, Mapping):
+            return None
+        records[name] = {"component": identity, "params": params}
+    return records
+
+
+def _closed_component_records_match(records, expected):
+    if records is None or set(records) != set(expected):
+        return False
+    for name, declaration in expected.items():
+        canonical = declaration.to_spec()
+        actual = records[name]
+        params = actual["params"]
+        if actual["component"] != canonical["component"] or set(params) != set(canonical["params"]):
+            return False
+        if any(type(params[key]) is not type(value) or params[key] != value
+               for key, value in canonical["params"].items()):
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class _FssPolicy:
+    selected: bool
+    numeric_profile: str
+    capacity: str
+    online_schedule: str
+    material_delivery: str
+
+
+def _fss_components_policy(model_kind, components):
+    """Recognize exact legacy four or native selected twenty, not admission."""
+    if not isinstance(components, Mapping) or len(components) not in {4, 20}:
+        return None
+    records = _borrowed_component_records(components)
+    if records is None:
+        return None
+    if len(records) == 4:
+        try:
+            linear = FuseFssSourceDecoder.from_params(records["linear"]["params"])
+            kernels = Cpu.from_params(records["kernels"]["params"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        expected = {"linear": linear, "kernels": kernels,
+                    "topology": TrustedDealerTwoShareRoles(), "state": FixedCountPrivatePrefix()}
+        if not _closed_component_records_match(records, expected):
+            return None
+        params = linear.params
+        return _FssPolicy(False, params["numeric_profile"], params.get("capacity", "capsule"),
+                          params.get("online_schedule", "serial"), params.get("material_delivery", "single"))
+    if len(records) != 20 or type(model_kind) is not str or model_kind not in {"huggingface", "safetensors"}:
+        return None
+    from pllm.nonlinear import (FSSSignedFloorRescale, FSSSigned38InputSiLU,
+        FSSSumSquaresTableRMSNorm, FSSProductFloorRotary, FSSSourceTableSoftmax)
+    from pllm.numeric import Ring50Q12Edges
+    from pllm.preparation import TrustedDealerOneUseFSSMaterial
+    from pllm.protocols import (FSSPublicTableLookup, FSSPublicDot, FSSPrivateDot,
+        FSSSecretMultiply, FSSAdd, FSSArgmax, FSSAuthenticatedRoleTransport)
+    from pllm.schedulers import FSSOnlineSchedule
+    from pllm.sources import FSSSourceBinding
+    revision = "fusefss.dense-rope-ring50-q12.v1"
+    expected = dict(embedding=FSSPublicTableLookup(), linear=FSSPublicDot(),
+        rescale=FSSSignedFloorRescale(), activation=FSSSigned38InputSiLU(),
+        normalization=FSSSumSquaresTableRMSNorm(), rotary=FSSProductFloorRotary(),
+        private_dot=FSSPrivateDot(), softmax=FSSSourceTableSoftmax(),
+        gated_multiply=FSSSecretMultiply(), residual=FSSAdd(),
+        head=FSSPublicDot(capacity="full-vocabulary"), selection=FSSArgmax(),
+        material=TrustedDealerOneUseFSSMaterial(material_delivery="single"),
+        source=FSSSourceBinding(capacity="decoder"),
+        numeric=Ring50Q12Edges(revision=revision, ranges="source-derived"),
+        schedule=FSSOnlineSchedule(online_schedule="serial"),
+        transport=FSSAuthenticatedRoleTransport(), topology=TrustedDealerTwoShareRoles(),
+        state=FixedCountPrivatePrefix(), kernels=Cpu())
+    if not _closed_component_records_match(records, expected):
+        return None
+    return _FssPolicy(True, revision, "decoder", "serial", "single")
+
+
+def _fss_policy(pipeline):
+    return _fss_components_policy(pipeline.model.kind, pipeline.components)
+
+
 def _matches_gkm_components(
     model_kind: str, components: Mapping[str, Mapping[str, object]],
 ) -> bool:
     """Recognize complete canonical declarations, not native execution admission."""
     if not isinstance(components, Mapping) or len(components) not in {5, 9, 17}:
         return False
-    for name, record in components.items():
-        if (type(name) is not str or not isinstance(record, Mapping)
-                or set(record) != {"component", "params"}
-                or type(record["component"]) is not str
-                or not isinstance(record["params"], Mapping)):
-            return False
+    components = _borrowed_component_records(components)
+    if components is None:
+        return False
     linear = components.get("linear")
     if linear is None:
         return False
@@ -994,26 +1090,16 @@ def _matches_gkm_components(
             add=F32Add(), head=FullVocabularyHead(rows="last-prefill-and-each-decode"),
             selection=GreedySelection(logits="complete"),
         )
-    if set(components) != set(expected):
-        return False
     # These bounded parameter maps contain only scalars. Type checks prevent
     # Python equality from accepting CPU threads=True or threads=1.0 as int 1.
-    for name, declaration in expected.items():
-        record = components[name]
-        canonical = declaration.to_spec()
-        actual_params = record["params"]
-        expected_params = canonical["params"]
-        if record["component"] != canonical["component"] or set(actual_params) != set(expected_params):
-            return False
-        if any(type(actual_params[key]) is not type(value) or actual_params[key] != value
-               for key, value in expected_params.items()):
-            return False
-    return True
+    return _closed_component_records_match(components, expected)
 
 
 def _resolve_gkm_composition(pipeline: Pipeline) -> RuntimeComposition | None:
     """Describe the exact bounded contract; native capability still gates execution."""
-    components = {name: value.to_spec() for name, value in pipeline.components.items()}
+    components = _borrowed_component_records(pipeline.components)
+    if components is None:
+        return None
     if not _matches_gkm_components(pipeline.model.kind, components):
         return None
     params = components["linear"]["params"]
@@ -1045,12 +1131,23 @@ def _resolve_gkm_composition(pipeline: Pipeline) -> RuntimeComposition | None:
 
 
 def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None:
+    if any(value.component == SourceFloat32.descriptor.component for value in pipeline.components.values()):
+        return None
     composition = _resolve_gkm_composition(pipeline)
     if composition is not None:
         return composition
-    if "numeric" in pipeline.components or any(
-        value.component == SourceFloat32.descriptor.component for value in pipeline.components.values()
-    ):
+    fss = _fss_policy(pipeline)
+    if fss is not None:
+        return RuntimeComposition(
+            privacy_mode="fss_public", proprietary_protocol="none", requires_preparation=True,
+            correlation_mode="trusted_dealer", client_runtime="compiled_fss_v1",
+            privacy_protocol="fss_ring50_q12", weight_bits=FuseFssSourceDecoder.RING_BITS,
+            activation_bits=FuseFssSourceDecoder.RING_BITS,
+            inventory_policy="none", prepared_inventory_rows=0, background_inventory_refill=False,
+            runtime_kind="fss", numeric_profile=fss.numeric_profile,
+            sharing="additive_two_share", generation_policy="fixed_length_greedy", setup_owner="dealer",
+            delegation_capacity=fss.capacity if fss.selected else "capsule")
+    if "numeric" in pipeline.components:
         return None
     identities = {name: component.component for name, component in pipeline.components.items()}
     if set(identities.values()) & {
@@ -1058,23 +1155,7 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             FixedCountPrivatePrefix.descriptor.component}:
         # Pure configuration recognition, never a substitute for resolve_experiment
         # or complete native source/model/dealer/channel/range admission.
-        try:
-            linear = FuseFssSourceDecoder.from_params(pipeline.components["linear"].params)
-            kernels = Cpu.from_params(pipeline.components["kernels"].params)
-            expected = FuseFssSourceCpu(pipeline.model, linear=linear, kernels=kernels)
-        except (KeyError, TypeError, ValueError):
-            return None
-        if pipeline.components != expected.components:
-            return None
-        return RuntimeComposition(
-            privacy_mode="fss_public", proprietary_protocol="none", requires_preparation=True,
-            correlation_mode="trusted_dealer", client_runtime="compiled_fss_v1",
-            privacy_protocol="fss_ring50_q12", weight_bits=FuseFssSourceDecoder.RING_BITS,
-            activation_bits=FuseFssSourceDecoder.RING_BITS,
-            inventory_policy="none", prepared_inventory_rows=0, background_inventory_refill=False,
-            runtime_kind="fss", numeric_profile=linear.params["numeric_profile"],
-            sharing="additive_two_share", generation_policy="fixed_length_greedy", setup_owner="dealer",
-        )
+        return None
     if set(identities.values()) & {PumaThreePartyDecoder.descriptor.component,
                                    ThreePartyReplicatedRoles.descriptor.component, ReplicatedPrivatePrefix.descriptor.component}:
         try:

@@ -264,6 +264,76 @@ pub struct Program {
     pub(super) resources: Resources,
     pub(super) limits: Limits,
     pub(super) energy: Option<super::energy::Ledger>,
+    pub(super) original: Option<super::sdk::OriginalIdentity>,
+}
+
+impl super::sdk::CompleteSelection {
+    /// Operation-local selection during the existing lowering traversal. Return
+    /// value is the Code retained in Node and dispatched by the ordinary runtime.
+    /// No whole-decoder authorization or second instruction table is produced.
+    fn lower(&self, op: &ModelOperation, code: Code, nodes: &[Node]) -> Result<Code, Error> {
+        use super::sdk::SelectedKernel as K;
+        let require = |kernel| self.require(kernel);
+        match (op.operator, code) {
+            (Op::TokenLookup, Code::Embedding { weight, positions: false }) => {
+                require(K::Embedding)?; require(K::Source)?;
+                Ok(Code::Embedding { weight, positions: false })
+            }
+            (Op::Linear | Op::OutputHead, Code::Linear { input, weight, bias, input_output: false }) => {
+                require(if op.operator == Op::OutputHead { K::Head } else { K::Linear })?;
+                require(K::Rescale)?;
+                if op.operator == Op::OutputHead && !matches!(nodes.get(input).map(|n| n.code), Some(Code::Last(_))) {
+                    return Err(Error::Unsupported);
+                }
+                // The body contracts public Q12 weights in Q24, floors ONCE,
+                // then adds Q12 bias. No extra standalone rescale is emitted.
+                Ok(Code::Linear { input, weight, bias, input_output: false })
+            }
+            (Op::RmsNorm, Code::Norm { input, gamma, beta, layer: false }) => {
+                require(K::Rms)?; require(K::Rescale)?;
+                Ok(Code::Norm { input, gamma, beta, layer: false })
+            }
+            (Op::ResidualAdd, Code::Add(a, b)) => { require(K::Add)?; Ok(Code::Add(a, b)) }
+            (Op::Multiply, Code::Product(a, b)) => {
+                require(K::Product)?; require(K::PrivateDot)?; require(K::Rescale)?;
+                // Existing Product is exactly a length-one private_dot whose
+                // output already discharges its sole Q24 -> Q12 obligation.
+                Ok(Code::Product(a, b))
+            }
+            (Op::Silu, Code::Activation { input, silu: true }) => {
+                require(K::Silu)?;
+                let range = nodes.get(input).ok_or(Error::Domain)?.range;
+                if range.lo < -(1i64 << 37) || range.hi >= 1i64 << 37 { return Err(Error::Domain); }
+                Ok(Code::Activation { input, silu: true })
+            }
+            (Op::RotaryEmbedding, Code::Rotary { input, descriptor }) => {
+                require(K::Rotary)?; require(K::Rescale)?;
+                Ok(Code::Rotary { input, descriptor })
+            }
+            (Op::AttentionScores, Code::Scores { left, right, group }) => {
+                require(K::PrivateDot)?; require(K::Rescale)?;
+                Ok(Code::Scores { left, right, group })
+            }
+            (Op::AttentionValues, Code::Values { left, right, group }) => {
+                require(K::PrivateDot)?; require(K::Rescale)?;
+                Ok(Code::Values { left, right, group })
+            }
+            (Op::AttentionScale, Code::Scale { input, coefficient }) => {
+                require(K::Rescale)?; Ok(Code::Scale { input, coefficient })
+            }
+            (Op::Softmax, Code::Softmax(input)) => { require(K::Softmax)?; Ok(Code::Softmax(input)) }
+            (Op::GreedyTokenSelection, Code::Argmax(input)) => { require(K::Argmax)?; Ok(Code::Argmax(input)) }
+            // These structural rules retain the operand/shape/layout/range
+            // checks immediately above their existing Code constructors.
+            (Op::Slice, Code::Slice { input, start }) => { require(K::Source)?; Ok(Code::Slice { input, start }) }
+            (Op::Reshape, Code::Heads { input, split }) => { require(K::Source)?; Ok(Code::Heads { input, split }) }
+            (Op::KvCacheAppend | Op::CacheSuffix, Code::Identity(input)) => { require(K::State)?; Ok(Code::Identity(input)) }
+            (Op::TokenFeedback, Code::Identity(input)) => { require(K::State)?; Ok(Code::Identity(input)) }
+            (Op::CausalMask, Code::Mask(input)) => { require(K::Softmax)?; Ok(Code::Mask(input)) }
+            (Op::LastToken, Code::Last(input)) => { require(K::Head)?; Ok(Code::Last(input)) }
+            _ => Err(Error::Unsupported),
+        }
+    }
 }
 
 pub(super) fn graph_elements(capacity: Capacity, shape: &[usize]) -> Result<usize, Error> {
@@ -530,6 +600,21 @@ impl Program {
         Ok(program)
     }
 
+    pub(super) fn compile_selected_context(
+        plan: &DecoderPlan, source: Source, selections: usize, limits: Limits,
+        online: OnlineSchedule, selection: super::sdk::CompleteSelection,
+        original: super::sdk::OriginalIdentity,
+    ) -> Result<Self, AdmissionFailure<Error>> {
+        original.check_schedule(online)?;
+        let context = AdmissionContext::new(AdmissionStage::SourceCompile, AdmissionGate::ProgramConstruction);
+        let mut program = Self::construct_selected(plan, source, selections, limits, online,
+            super::import::SourceDescriptionWorkPolicy::Default, Some((selection, original)))
+            .map_err(|error| AdmissionFailure::from(error).with_context_if_absent(context))?;
+        super::runtime::preflight_context(&mut program)
+            .map_err(|failure| failure.with_context_if_absent(context))?;
+        Ok(program)
+    }
+
     // Consumes authentic Source custody but never returns an admitted Program.
     // Default construction retains the normal hard ceilings and structural checks.
     pub(super) fn diagnose_with_schedule(
@@ -581,7 +666,24 @@ impl Program {
         limits: Limits, online: OnlineSchedule,
         policy: super::import::SourceDescriptionWorkPolicy,
     ) -> Result<Self, Error> {
+        Self::construct_selected(plan, source, selections, limits, online, policy, None)
+    }
+
+    fn construct_selected(
+        plan: &DecoderPlan, source: Source, selections: usize,
+        limits: Limits, online: OnlineSchedule,
+        policy: super::import::SourceDescriptionWorkPolicy,
+        selected: Option<(super::sdk::CompleteSelection, super::sdk::OriginalIdentity)>,
+    ) -> Result<Self, Error> {
         let capacity = source.capacity();
+        if let Some((selection, original)) = selected.as_ref() {
+            use super::sdk::SelectedKernel as K;
+            for kernel in [K::Source, K::Numeric, K::Material, K::Schedule, K::Transport, K::Topology, K::State, K::Cpu] {
+                selection.require(kernel)?;
+            }
+            original.check_schedule(online)?;
+            if capacity != Capacity::Decoder || source.checked_ranges() { return Err(Error::Context); }
+        }
         let mut hard = Limits::for_capacity(capacity);
         hard.max_work = policy.ceiling(hard.max_work)?;
         if plan.schema_version.capacity() > 1024
@@ -656,6 +758,9 @@ impl Program {
                     return Err(Error::Resource);
                 }
                 borrowed_dimensions(&op.output_shape, capacity)?;
+                if let Some((selection, _)) = selected.as_ref() {
+                    selection.check_declaration(op)?;
+                }
                 metadata(&op.attributes, 0, &mut meta_nodes, &mut meta_bytes)?;
             }
         }
@@ -1421,6 +1526,9 @@ impl Program {
                 }
                 _ => return Err(Error::Unsupported),
             };
+            let code = if let Some((selection, _)) = selected.as_ref() {
+                selection.lower(op, code, &nodes)?
+            } else { code };
             graph_elements(capacity, &shape)?;
             let range = if let Some(proofs) = &mut energy {
                 proofs.record(code, &shape, range, derived_energy, dot_proof, affine_proof)?
@@ -1501,6 +1609,7 @@ impl Program {
             hash.update(energy.as_ref().ok_or(Error::Context)?.digest());
         }
         hash.update(source.digest());
+        if let Some((_, original)) = selected { original.commit(&mut hash); }
         if online == OnlineSchedule::WavefrontV1 {
             hash.update(b"online=wavefront-v1;independent-lanes;balanced-stable-selection\0");
         }
@@ -1524,6 +1633,7 @@ impl Program {
             resources: Resources::default(),
             limits,
             energy,
+            original: selected.map(|(_, identity)| identity),
         };
         // Include admitted input metadata and public validation/compiler scratch,
         // even though the finished Program retains neither graph nor its names.

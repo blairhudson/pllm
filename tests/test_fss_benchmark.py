@@ -20,6 +20,12 @@ from pllm.runtime.fss_protocol import ROLES, PEER_COUNTERS, CLIENT_MEMORY, ROLE_
 PROFILE = "fusefss.gpt2-complete-ring50-q12.v1"
 
 
+def metadata_price():
+    from pllm import _native
+    # Original descriptor plus one sequential owned clone; never two builders.
+    return (384 << 20) + _native.resolved_experiment_fixed_owner_bytes() + 6144
+
+
 @pytest.fixture
 def experiment(tmp_path, monkeypatch):
     value = Experiment("fss-benchmark-double", FuseFssSourceCpu(
@@ -77,10 +83,16 @@ def test_unsupported_options_reject_before_source(experiment, monkeypatch, kwarg
         delegated.admit_options(experiment, **({"output_tokens": 3} | kwargs))
 
 
-def test_metadata_not_numeric_or_complete_program_admission(experiment, source):
+@pytest.mark.parametrize("composition", ["legacy", "selected"])
+def test_metadata_not_numeric_or_complete_program_admission(experiment, source, composition, tmp_path):
+    if composition == "selected":
+        from test_fss_source import selected_experiment
+        experiment = selected_experiment(tmp_path, rows=2, outputs=3)
+        source.contract.update(numeric_profile="fusefss.dense-rope-ring50-q12.v1", capacity="decoder")
+        source.contract_bytes = json.dumps(source.contract).encode()
     metadata, contract = delegated.inspect_runtime(experiment)
     assert contract is source.contract
-    assert metadata["numeric"]["numeric_profile"] == PROFILE
+    assert metadata["numeric"]["numeric_profile"] == source.contract["numeric_profile"]
     assert metadata["preparation_roles"] == ["dealer"]
     assert metadata["execution_payload_estimate_bytes"] is None
     assert metadata["complete_program_admitted"] is False
@@ -91,6 +103,15 @@ def test_metadata_not_numeric_or_complete_program_admission(experiment, source):
     assert metadata["admission_scope"].startswith("metadata_preflight_only;")
     assert not metadata["cross_numeric_rankings_supported"]
     assert not metadata["source_checkpoint_delivery_measured"]
+
+
+def test_selected_metadata_delivery_mismatch_rejected(experiment, source, tmp_path):
+    from test_fss_source import selected_experiment
+    experiment = selected_experiment(tmp_path, rows=2, outputs=3)
+    source.contract.update(numeric_profile="fusefss.dense-rope-ring50-q12.v1",
+                           capacity="decoder", material_delivery="batch-v1")
+    with pytest.raises(ValueError, match="material delivery differs"):
+        delegated.inspect_runtime(experiment)
 
 
 def test_all_body_links_conserve_and_disk_is_separate():
@@ -249,9 +270,14 @@ def test_source_failure_blocks_before_generic_model_loading(experiment, monkeypa
 
 def test_bare_metadata_estimate_uses_geometry_first_unverified_pins(experiment, contract, monkeypatch):
     calls = []
+    monkeypatch.setattr(fss_source, "_resolved_experiment", lambda exp: fss_source._FssAdmission(
+        exp.canonical_bytes(), exp.pipeline.model,
+        NS(selected=False, numeric_profile=PROFILE, capacity="capsule",
+           online_schedule="serial", material_delivery="single"), None))
     monkeypatch.setattr(fss_source, "_geometry", lambda *args: calls.append("geometry"))
-    def native_double(exp, encoded, config, rows, outputs, sourcepin, tokenizerpin):
+    def native_double(exp, encoded, config, rows, outputs, sourcepin, tokenizerpin, *, admission):
         assert calls == ["geometry"]
+        assert encoded is admission.encoded and exp.pipeline is experiment.pipeline
         assert sourcepin == "1" * 64 and tokenizerpin == "2" * 64
         return json.dumps(contract).encode(), contract
     monkeypatch.setattr(fss_source, "_contract", native_double)
@@ -286,12 +312,12 @@ def test_decoder_memory_prices_separate_metadata_peak_and_exact_topology_disk(ex
     estimate = memory._fss_memory({}, pipeline, 2, 3, 0, None, 0,
         contract=decoder_contract(contract), transport_admission=quote)
     owners, bounds, parts = estimate["allocation_owners"], estimate["incremental_owner_bounds"], estimate["components"]
-    assert owners["source_metadata_preflight_bytes_per_process"] == 384 << 20
+    assert owners["source_metadata_preflight_bytes_per_process"] == metadata_price()
     assert owners["each_role"]["native_kernel_owner"] == 64 << 20
     assert owners["each_role"]["native_source_program_owner"] == 8 << 20
     assert owners["client"]["tokenizer_parse_copies"] == owners["each_role"]["tokenizer_parse_copies"] == 64 << 20
     assert owners["each_role"]["source_import_scratch"] < 5 << 20
-    assert bounds["client"] == bounds["per_role"] == 384 << 20
+    assert bounds["client"] == bounds["per_role"] == metadata_price()
     assert bounds["client_execution"] == 128 << 20 and bounds["per_role_execution"] == ROLE_MEMORY
     assert estimate["fss_admission"]["disk_price_scope"] == "native transport admission after import"
     tape = 4097 * (512 + 40)

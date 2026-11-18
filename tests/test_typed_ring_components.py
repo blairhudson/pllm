@@ -91,6 +91,10 @@ VARIANTS = (
     }, "pllm/numeric"),
     (protocols.FSSPublicDot, "pllm/fss-public-dot/v1", {"capacity": "full-vocabulary"}, "pllm/protocols"),
     (protocols.RingPublicCoefficientDot, "pllm/ring-public-coefficient-dot/v1", {"capacity": "full-vocabulary"}, "pllm/protocols"),
+    (sources.FSSSourceBinding, "pllm/fss-source-binding/v1", {"capacity": "capsule"}, "pllm/sources"),
+    (sources.FSSSourceBinding, "pllm/fss-source-binding/v1", {"capacity": "decoder"}, "pllm/sources"),
+    (preparation.TrustedDealerOneUseFSSMaterial, "pllm/fss-one-use-material/v1", {"material_delivery": "single"}, "pllm/preparation-provider"),
+    (schedulers.FSSOnlineSchedule, "pllm/fss-online-schedule/v1", {"online_schedule": "serial"}, "pllm/protected-scheduler"),
 )
 PROPERTIES = {
     numeric.ReplicatedRing64Q18Edges: {
@@ -114,8 +118,21 @@ PROPERTIES = {
         "semantic_revision": {"type": "null"},
     },
     nonlinear.SourceRing50Q12Rotary: {"semantic_revision": {"type": "null"}},
+    sources.FSSSourceBinding: {
+        "capacity": {"type": "string", "enum": ["capsule", "decoder"]},
+    },
+    preparation.TrustedDealerOneUseFSSMaterial: {
+        "material_delivery": {"type": "string", "enum": ["single"]},
+    },
+    schedulers.FSSOnlineSchedule: {
+        "online_schedule": {"type": "string", "enum": ["serial"]},
+    },
 }
 CAPACITY_CLASSES = (protocols.FSSPublicDot, protocols.RingPublicCoefficientDot)
+FSS_OPTIONAL_CLASSES = (
+    sources.FSSSourceBinding, preparation.TrustedDealerOneUseFSSMaterial,
+    schedulers.FSSOnlineSchedule,
+)
 REQUIRED = {
     numeric.ReplicatedRing64Q18Edges: ("revision",),
     numeric.Ring50Q12Edges: ("revision", "ranges"),
@@ -156,7 +173,12 @@ def test_keyword_only_signature_and_closed_literal_descriptor(cls, identity, par
     assert set(signature.parameters) == set(properties)
     for parameter in signature.parameters.values():
         assert parameter.kind is inspect.Parameter.KEYWORD_ONLY
-        assert parameter.default is (None if cls in CAPACITY_CLASSES else inspect.Parameter.empty)
+        if cls in FSS_OPTIONAL_CLASSES:
+            assert parameter.default is not None
+            assert type(parameter.default).__name__ == "_Omitted"
+            assert cls(**{parameter.name: parameter.default}).get_params() == {}
+        else:
+            assert parameter.default is (None if cls in CAPACITY_CLASSES else inspect.Parameter.empty)
     with pytest.raises(TypeError):
         cls("invalid")
     descriptor = cls.describe()
@@ -278,9 +300,15 @@ def test_required_fields_including_null_revisions_cannot_be_omitted(cls, params,
     (nonlinear.IntegerRsqrtTableNorm, {"kind": "source", "semantic_revision": None}, "epsilon", "source"),
     (protocols.FSSPublicDot, {}, "capacity", "full-vocabulary"),
     (protocols.RingPublicCoefficientDot, {}, "capacity", "full-vocabulary"),
+    (sources.FSSSourceBinding, {}, "capacity", "capsule"),
+    (sources.FSSSourceBinding, {}, "capacity", "decoder"),
+    (preparation.TrustedDealerOneUseFSSMaterial, {}, "material_delivery", "single"),
+    (schedulers.FSSOnlineSchedule, {}, "online_schedule", "serial"),
 ))
 def test_literal_fields_reject_wrong_values_and_nonexact_strings(cls, params, name, valid):
     invalids = ("invalid", StringSubclass(valid), True, False, 1, [], {})
+    if cls in FSS_OPTIONAL_CLASSES:
+        invalids += (1.0, "", f" {valid}", f"{valid} ", "batch-v1", "wavefront-v1", "tensor-v1")
     if cls not in CAPACITY_CLASSES:
         invalids += (None,)
     for invalid in invalids:
@@ -311,3 +339,38 @@ def test_capacity_constructor_none_omits_but_explicit_wire_null_rejects(cls):
     assert cls(capacity=None).get_params() == {}
     with pytest.raises(ConfigurationError):
         cls.from_params({"capacity": None})
+
+
+@pytest.mark.parametrize("cls,expected", (
+    (sources.FSSSourceBinding, b'{"component":"pllm/fss-source-binding/v1","params":{}}'),
+    (preparation.TrustedDealerOneUseFSSMaterial, b'{"component":"pllm/fss-one-use-material/v1","params":{}}'),
+    (schedulers.FSSOnlineSchedule, b'{"component":"pllm/fss-online-schedule/v1","params":{}}'),
+))
+def test_fss_omission_keeps_literal_empty_wire_identity(cls, expected):
+    assert cls().get_params() == cls().get_params(deep=False) == {}
+    assert _wire_bytes(cls()) == _wire_bytes(cls.from_params({})) == expected
+
+
+@pytest.mark.parametrize("cls,identity,params,category", tuple(
+    row for row in VARIANTS if row[0] in FSS_OPTIONAL_CLASSES
+))
+def test_fss_explicit_options_update_immutably_without_adding_omitted_keys(cls, identity, params, category):
+    name, value = next(iter(params.items()))
+    omitted = cls()
+    explicit = cls(**params)
+    assert explicit != omitted
+    assert _wire_bytes(explicit) != _wire_bytes(omitted)
+    replacement = "decoder" if value == "capsule" else "capsule" if value == "decoder" else value
+    updated = explicit.with_params(**{name: replacement})
+    assert type(updated) is cls and updated is not explicit
+    assert updated.to_spec() == {"component": identity, "params": {name: replacement}}
+    assert explicit.get_params() == params
+    assert omitted.get_params() == {}
+    with pytest.raises(ConfigurationError, match="unknown parameter path"):
+        omitted.with_params(**params)
+    for invalid in (None, True, False, 1.0, "unknown"):
+        with pytest.raises(ConfigurationError):
+            explicit.with_params(**{name: invalid})
+    with pytest.raises(ConfigurationError, match="unknown parameter path"):
+        explicit.with_params(unknown="invalid")
+    assert explicit.get_params() == params

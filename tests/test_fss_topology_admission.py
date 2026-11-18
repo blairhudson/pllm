@@ -13,13 +13,14 @@ import pytest
 from pllm import Deployment, ExecutionBudget, Experiment, Model
 from pllm.profiles import FuseFssSourceCpu, MaskedLinearCpu
 from pllm.runtime import benchmark_memory as memory, fss_source, servers
+from test_fss_benchmark import metadata_price
 
 GiB = 1 << 30
 PROFILE = "fusefss.dense-rope-ring50-q12.v1"
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def setup(tmp_path, monkeypatch, request):
     from pllm import _native
     from pllm.deployment import resources
     from pllm.model_loader import expected_model_id
@@ -27,6 +28,10 @@ def setup(tmp_path, monkeypatch):
     experiment = Experiment("qualification-double", FuseFssSourceCpu(
         Model.path(str(tmp_path / "source")), numeric_profile=PROFILE, capacity="decoder"),
         Deployment.local(root=str(tmp_path / "roles")), ExecutionBudget(2, 2, 3))
+    if getattr(request, "param", "legacy") == "selected":
+        from test_fss_source import selected_experiment
+        selected = selected_experiment(tmp_path / "source", rows=2, outputs=3)
+        experiment = replace(experiment, pipeline=selected.pipeline)
     monkeypatch.setattr(Experiment, "resolve", lambda self: NS(model=expected_model_id(self.pipeline.model)))
     contract = {"schema_version": "pllm.fss.sdk-contract.v1", "runtime_kind": "fss",
         "capacity": "decoder", "numeric_profile": PROFILE, "ring_bits": 50, "fractional_bits": 12,
@@ -112,7 +117,7 @@ def setup(tmp_path, monkeypatch):
         if lifecycle is not None or on_failure is not None:
             assert callable(lifecycle) and callable(on_failure)
         assert not cancelled()
-        assert state.leases == {"qualification.memory": 384 << 20, "qualification.disk": 2 * GiB}
+        assert state.leases == {"qualification.memory": metadata_price(), "qualification.disk": 2 * GiB}
         assert state.topology.memory_admission["estimate"]["native_total_peak_bytes"] > 384 << 20
         state.events.append("source.import")
         if state.fail_import:
@@ -194,7 +199,7 @@ def test_qualification_price_funds_full_frozen_15_1_envelope_without_reresolve(s
     assert calls[0][1]["source_pins"] == frozen.snapshot_pins
     assert calls[0][1]["_qualification_control_bytes"] == 70001
     estimate, raw, other, p, disk = result
-    assert p == 384 << 20 and p <= raw
+    assert p == metadata_price() and p <= raw
     assert estimate["client_peak_bytes"] == ((raw + 70001) * 125 + 99) // 100
     assert estimate["native_total_peak_bytes"] == estimate["client_peak_bytes"] + other
     assert disk == contract["source_disk_bytes"]
@@ -257,6 +262,7 @@ def test_descriptive_or_unknown_owner_never_supplies_imported_pricing(setup, mon
     assert setup.events == [] and not setup.leases
 
 
+@pytest.mark.parametrize("setup", ["legacy", "selected"], indirect=True)
 def test_execution_phase_keeps_full_memory_and_watchdog_floor(setup):
     kwargs = {"memory_budget_bytes": 12 * GiB, "memory_safety_margin_percent": 40, "enforced_wan": True}
     ceiling = memory.benchmark_memory(setup.experiment, **kwargs)
@@ -297,8 +303,18 @@ def test_capsule_start_keeps_metadata_gate_without_qualification(setup, monkeypa
     estimate = memory._fss_memory({}, capsule.pipeline, 2, 3, 0, None, 224, contract=contract)
     monkeypatch.setattr(fss_source, "admit_source", lambda exp: setup.source)
     monkeypatch.setattr(memory, "estimate_memory", lambda *args, **kwargs: estimate)
+    reports = []
     def spawn(self, role, command):
-        assert self.memory_admission is None and self.source_qualification is None
+        report = self.memory_admission
+        assert report["admitted"] and report["selected_backend"] == "native"
+        assert report["estimate"] == estimate
+        admission = report["estimate"]["fss_admission"]
+        assert admission["metadata_only"] and not admission["serving_qualified"]
+        assert admission["numeric_admission"] == "not_performed"
+        assert admission["complete_program_resources"] is None
+        assert self.source_qualification is None and "source_qualification" not in report
+        assert "full_topology_admitted" not in report
+        reports.append(report)
         assert self._source_pins == setup.source.snapshot_pins and not setup.leases
         setup.events.append("spawn." + role)
         proc = NS(dead=False, pid=100 + len(self._processes))
@@ -308,10 +324,12 @@ def test_capsule_start_keeps_metadata_gate_without_qualification(setup, monkeypa
     monkeypatch.setattr(servers.LocalTopology, "_spawn", spawn)
     topology = servers.build_roles(capsule).start()
     assert setup.loaded is None and all(event.startswith("spawn.") for event in setup.events)
+    assert reports and all(report == topology.memory_admission for report in reports)
     topology.close()
 
 
 @pytest.mark.parametrize("free", [20 * GiB, 300 * GiB])
+@pytest.mark.parametrize("setup", ["legacy", "selected"], indirect=True)
 def test_always_qualifies_then_holds_actual_graph_leases_until_children_retire(setup, free):
     setup.free = free
     topology = build(setup, memory_budget_bytes=12 * GiB, memory_safety_margin_percent=40)
@@ -344,6 +362,7 @@ def test_always_qualifies_then_holds_actual_graph_leases_until_children_retire(s
 
 
 @pytest.mark.parametrize("failure", ["import", "price", "disk", "reservation", "cancel", "spawn"])
+@pytest.mark.parametrize("setup", ["legacy", "selected"], indirect=True)
 def test_failure_retires_qualification_and_never_starts_unadmitted_children(setup, failure):
     topology = build(setup)
     if failure == "import":
@@ -390,6 +409,7 @@ def test_failure_retires_qualification_and_never_starts_unadmitted_children(setu
 
 
 @pytest.mark.parametrize("limited", ["memory", "source_disk"])
+@pytest.mark.parametrize("setup", ["legacy", "selected"], indirect=True)
 def test_source_stage_refuses_before_tensor_import(setup, limited):
     if limited == "source_disk":
         setup.free = 3 * GiB

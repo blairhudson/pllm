@@ -1078,6 +1078,10 @@ struct ResolvedExperimentComposition {
 #[pymethods]
 impl ResolvedExperimentComposition {
     #[getter]
+    fn retained_bytes(&self) -> PyResult<usize> {
+        self.inner.retained_bytes().map_err(invalid)
+    }
+    #[getter]
     fn canonical_composition<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, self.inner.canonical_composition())
     }
@@ -1247,6 +1251,42 @@ fn resolve_experiment(document: &Bound<'_, PyBytes>) -> PyResult<ResolvedExperim
     Ok(ResolvedExperimentComposition {
         inner: pllm_compiler::resolve_experiment(document.as_bytes()).map_err(invalid)?,
     })
+}
+
+/// Descriptive fixed-owner bytes only; not a reservation or variable-copy quote.
+#[pyfunction]
+fn resolved_experiment_fixed_owner_bytes(py: Python<'_>) -> PyResult<usize> {
+    let ty = <ResolvedExperimentComposition as pyo3::PyTypeInfo>::type_object(py);
+    let basicsize: usize = ty.getattr("__basicsize__")?.extract()?;
+    let itemsize: usize = ty.getattr("__itemsize__")?.extract()?;
+    let flags: usize = ty.getattr("__flags__")?.extract()?;
+    if itemsize != 0 || flags & pyo3::ffi::Py_TPFLAGS_HAVE_GC as usize != 0 || basicsize == 0 {
+        return Err(invalid("unsupported resolved Experiment Python owner layout".into()));
+    }
+    // Deliberately count the WHOLE current compiler owner again, although its
+    // inline payload already contributes to actual Python tp_basicsize. No old
+    // layout mirror/Option delta, guessed GC header or backing allocation price.
+    basicsize.checked_add(std::mem::size_of::<pllm_compiler::ResolvedExperimentComposition>())
+        .ok_or_else(|| invalid("resolved Experiment fixed owner size overflow".into()))
+}
+
+/// Private descriptive ABI: fixed headers only, never a variable-copy price.
+#[pyfunction]
+fn metadata_allocation_layout() -> std::collections::BTreeMap<&'static str, usize> {
+    let layout = pllm_compiler::metadata_allocation_layout();
+    std::collections::BTreeMap::from([
+        ("pointer_size", layout.pointer_size),
+        ("pointer_align", layout.pointer_align),
+        ("string_size", layout.string_size),
+        ("string_align", layout.string_align),
+        ("value_size", layout.value_size),
+        ("value_align", layout.value_align),
+        ("vec_value_size", layout.vec_value_size),
+        ("experiment_document_size", layout.experiment_document_size),
+        ("experiment_component_size", layout.experiment_component_size),
+        ("experiment_component_align", layout.experiment_component_align),
+        ("json_deserializer_size", layout.json_deserializer_size),
+    ])
 }
 
 #[pyfunction]
@@ -1857,6 +1897,8 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(fit_compact_silu_q7_reference, module)?)?;
     module.add_function(wrap_pyfunction!(silu_q7_contract, module)?)?;
     module.add_function(wrap_pyfunction!(resolve_experiment, module)?)?;
+    module.add_function(wrap_pyfunction!(resolved_experiment_fixed_owner_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(metadata_allocation_layout, module)?)?;
     module.add_function(wrap_pyfunction!(assurance_report, module)?)?;
     module.add_function(wrap_pyfunction!(assurance_results, module)?)?;
     module.add_function(wrap_pyfunction!(lower_model, module)?)?;

@@ -31,7 +31,7 @@ def forbidden_acquisition(monkeypatch):
             pytest.fail(f"early refusal reached {name}")
         return fail
 
-    for name in ("resolve_client_source", "_experiment", "_geometry", "_files",
+    for name in ("resolve_client_source", "_experiment", "_resolved_experiment", "_geometry", "_files",
                  "_locked", "_store", "_unchanged"):
         monkeypatch.setattr(source, name, forbidden(name))
     for name in ("resolve_experiment", "fss_source_contract", "FssSourceBuilder",
@@ -156,9 +156,9 @@ def test_supplied_owner_neither_reacquired_nor_admitted_by_geometry(monkeypatch,
 
     def experiment_contract(actual):
         calls.append(actual)
-        return b"different Experiment", None, None, None
+        return source._FssAdmission(b"different Experiment", None, None, None)
 
-    monkeypatch.setattr(source, "_experiment", experiment_contract)
+    monkeypatch.setattr(source, "_resolved_experiment", experiment_contract)
     with pytest.raises(source.FssSourceError, match="invalid request geometry"):
         source.load_role_source(experiment, source=owned, expected_pins=owned.snapshot_pins,
                                 input_rows=16, outputs=2)
@@ -200,15 +200,16 @@ def test_real_inner_resolution_failure_notifies_once_before_metadata_retirement(
     # replacing resolve_client_source with a throwing stub would miss the bug.
     experiment = fss_experiment(tmp_path, rows=15, outputs=2, capacity="decoder")
     monkeypatch.setattr(source, "resolve_client_source", _RESOLVE_CLIENT_SOURCE)
-    monkeypatch.setattr(source, "_experiment", lambda actual: (
-        b"metadata-only", actual.pipeline.model, "metadata-only", "decoder"))
+    monkeypatch.setattr(source, "_resolved_experiment", lambda actual: source._FssAdmission(
+        b"metadata-only", actual.pipeline.model, SimpleNamespace(capacity="decoder"), None))
     events, shared_callbacks, notifications = [], [], []
     lease = SimpleNamespace(live=False, retirements=0)
     original = source.FssSourceError("injected config identity failure")
     raised_by_callback = None if callback_error is None else callback_error("observer failed")
 
     @contextmanager
-    def reserve_metadata():
+    def reserve_metadata(*, extra_bytes):
+        assert type(extra_bytes) is int and extra_bytes > 0
         assert not lease.live and lease.retirements == 0
         lease.live = True
         events.append("metadata_enter")
@@ -241,7 +242,7 @@ def test_real_inner_resolution_failure_notifies_once_before_metadata_retirement(
     def observe_notification(observer):
         if observer is not failure:
             shared_callbacks.append(observer)
-        return notify(observer)  # Real Exception suppression/BaseException policy.
+        return notify(observer)  # Real observer noninterference, including BaseException.
 
     monkeypatch.setattr(source, "_notify_failure", observe_notification)
     monkeypatch.setattr(source.tokenizer_admission, "reserve_decoder_metadata", reserve_metadata)
@@ -249,16 +250,18 @@ def test_real_inner_resolution_failure_notifies_once_before_metadata_retirement(
     def read(*args, **kwargs):
         pytest.fail("config identity refusal reached metadata/body bytes")
     monkeypatch.setattr(source.io, "_read_bounded", read)
-    expected = raised_by_callback if callback_error is KeyboardInterrupt else original
+    expected = original
     with pytest.raises(type(expected)) as caught:
         source.load_role_source(experiment, expected_pins={}, lifecycle=events.append, on_failure=failure)
     assert caught.value is expected
+    if raised_by_callback is not None:
+        assert raised_by_callback.__context__ is original
     assert notifications == [True] and len(shared_callbacks) == 1
     assert events == ["qualification_metadata", "source_resolution", "metadata_enter",
                       "source_config", "config_identity_failure", "notify", "metadata_retire"]
     assert not lease.live and lease.retirements == 1
     # An obsolete outer notification must not call the observer or revive the
-    # retired lease, even after callback BaseException replaced the source error.
+    # retired lease, even after a suppressed callback BaseException.
     shared_callbacks[0]()
     assert notifications == [True] and not lease.live and lease.retirements == 1
     assert forbidden_acquisition == []
@@ -326,7 +329,7 @@ def source_abort_owners(monkeypatch, forbidden_acquisition):
         state.shared_notify = options["on_failure"]
         return owned
 
-    def runtime_contract(actual, experiment, rows, outputs):
+    def runtime_contract(actual, experiment, rows, outputs, *, admission):
         assert actual is owned and (rows, outputs) == (1, 1)
         return contract
 
@@ -346,7 +349,10 @@ def source_abort_owners(monkeypatch, forbidden_acquisition):
             raise state.observer_error
 
     monkeypatch.setattr(source, "resolve_client_source", resolve)
-    monkeypatch.setattr(source.FrozenFssSource, "runtime_contract", runtime_contract)
+    monkeypatch.setattr(source, "_resolved_experiment", lambda exp: source._FssAdmission(
+        b"fixture", owned.model, SimpleNamespace(selected=False, numeric_profile="metadata-only",
+            capacity="capsule", online_schedule="serial", material_delivery="single"), None))
+    monkeypatch.setattr(source, "_runtime_contract_in_metadata", runtime_contract)
     monkeypatch.setattr(source, "_locked", lambda *args: (
         owned.checkpoint_digest, owned.source_lock_digest, {}))
     monkeypatch.setattr(source, "_store", lambda *args: (
@@ -377,12 +383,11 @@ def test_real_source_abort_closes_program_before_builder_and_store(source_abort_
 def test_real_source_abort_observer_error_keeps_cleanup_and_chain(source_abort_owners, observer_error):
     state = source_abort_owners
     state.observer_error = observer_error("injected observer failure")
-    expected = state.observer_error if observer_error is KeyboardInterrupt else state.original
+    expected = state.original
     with pytest.raises(type(expected)) as caught:
         state.load()
     assert caught.value is expected
-    if observer_error is KeyboardInterrupt:
-        assert caught.value.__context__ is state.original
+    assert state.observer_error.__context__ is state.original
     assert state.events == ["notify", "program", "builder", "store"]
     assert state.notifications == 1 and state.program_closes == 1
     assert state.forbidden == []
@@ -398,7 +403,7 @@ def test_real_source_abort_failed_program_close_propagates_without_retry(
     with pytest.raises(RuntimeError) as caught:
         state.load()
     assert caught.value is state.program_error
-    assert caught.value.__context__ is (state.observer_error or state.original)
+    assert caught.value.__context__ is state.original
     if state.observer_error is not None:
         assert state.observer_error.__context__ is state.original
     assert state.events == ["notify", "program", "builder", "store"]

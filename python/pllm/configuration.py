@@ -555,12 +555,18 @@ class Pipeline(_Configuration):
             if composition is None or composition.runtime_kind != "gkm":
                 raise ConfigurationError("incomplete or incompatible decoder component composition")
             return
-        if "numeric" in copied or any(
+        if any(
             value.component == "pllm/source-float32/v1" for value in copied.values()
         ):
             from pllm.profiles import resolve_forward_runtime_composition
 
             resolve_forward_runtime_composition(self)
+        elif "numeric" in copied:
+            from pllm.profiles import _fss_components_policy, resolve_forward_runtime_composition
+
+            policy = _fss_components_policy(self.model.kind, copied)
+            if policy is None or not policy.selected:
+                resolve_forward_runtime_composition(self)
 
     @classmethod
     def from_profile(
@@ -721,12 +727,17 @@ class Experiment(_Configuration):
             from pllm.profiles import resolve_forward_runtime_composition
 
             resolve_forward_runtime_composition(self.pipeline)
+        elif any(value.component == "pllm/source-float32/v1"
+                 for value in self.pipeline.components.values()):
+            raise ConfigurationError("SourceFloat32 requires ForwardBudget, not decoder ExecutionBudget")
         elif "numeric" in self.pipeline.components:
-            from pllm.profiles import resolve_runtime_composition
+            from pllm.profiles import _fss_components_policy, resolve_runtime_composition
 
             composition = resolve_runtime_composition(self.pipeline)
             if composition is None or composition.runtime_kind != "gkm":
-                raise ConfigurationError("SourceFloat32 requires ForwardBudget, not decoder ExecutionBudget")
+                policy = _fss_components_policy(self.pipeline.model.kind, self.pipeline.components)
+                if policy is None or not policy.selected:
+                    raise ConfigurationError("SourceFloat32 requires ForwardBudget, not decoder ExecutionBudget")
         cache = self.pipeline.components.get("cache")
         if (self.deployment.kind == "network" and cache is not None
                 and {"decode", "decode_max_bytes"} & cache.params.keys()):

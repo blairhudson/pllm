@@ -215,6 +215,104 @@ def test_nonforward_guard_preserves_composition_and_serialization():
     assert experiment.canonical_bytes() == before
 
 
+@pytest.mark.parametrize("raw", [False, True])
+def test_selected_twenty_decoder_intent_passes_without_serializing_borrowed_model(monkeypatch, raw):
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    exp = selected_experiment(Path("unused"))
+    record = exp.to_spec()
+    monkeypatch.setattr(Model, "to_spec", forbidden)
+    monkeypatch.setattr(Experiment, "canonical_bytes", forbidden)
+    if raw:
+        require_decoder_source_record(record)
+    else:
+        require_decoder_experiment(exp)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("slot", ["numeric", "other-slot"])
+def test_selected_sourcefloat_intent_rejected_before_any_complete_matcher(monkeypatch, raw, slot):
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    from pllm import profiles
+    pipeline = copy.copy(selected_experiment(Path("unused")).pipeline)
+    record = pipeline.to_spec()
+    components = dict(pipeline.components)
+    components[slot] = SourceFloat32()
+    object.__setattr__(pipeline, "components", MappingProxyType(components))
+    record["components"][slot] = SourceFloat32().to_spec()
+    monkeypatch.setattr(profiles, "_matches_gkm_components", forbidden)
+    monkeypatch.setattr(profiles, "_fss_components_policy", forbidden)
+    monkeypatch.setattr(Model, "from_spec", forbidden)
+    with pytest.raises(ConfigurationError, match="forward-only"):
+        if raw:
+            require_decoder_source_record(record)
+        else:
+            require_decoder_pipeline(pipeline)
+
+
+@pytest.mark.parametrize("kind", ["huggingface", "safetensors"])
+@pytest.mark.parametrize("slot", ["numeric", "other-slot"])
+def test_selected_sourcefloat_public_constructor_rejects_before_selected_exemption(monkeypatch, kind, slot):
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    from pllm import profiles
+    from pllm.configuration import Pipeline
+
+    base = selected_experiment(Path("unused")).pipeline
+    model = Model("unused", kind=kind)
+    components = {**base.components, slot: SourceFloat32()}
+    record = base.to_spec()
+    record["model"]["kind"] = kind
+    record["components"][slot] = SourceFloat32().to_spec()
+    monkeypatch.setattr(profiles, "_fss_components_policy", forbidden)
+    monkeypatch.setattr(profiles, "_resolve_gkm_composition", forbidden)
+    with pytest.raises(ConfigurationError, match="forward"):
+        Pipeline(model, components=components)
+    with pytest.raises(ConfigurationError, match="forward"):
+        Pipeline.from_spec(record)
+
+
+@pytest.mark.parametrize("slot", ["numeric", "other-slot"])
+def test_selected_sourcefloat_corrupted_object_decoder_resolver_and_budget_reject_first(monkeypatch, slot):
+    """Defense in depth, not a substitute for public constructor coverage."""
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    from pllm import profiles
+
+    base = selected_experiment(Path("unused"))
+    pipeline = copy.copy(base.pipeline)
+    object.__setattr__(pipeline, "components", MappingProxyType({
+        **pipeline.components, slot: SourceFloat32()}))
+    monkeypatch.setattr(profiles, "_fss_components_policy", forbidden)
+    monkeypatch.setattr(profiles, "_resolve_gkm_composition", forbidden)
+    monkeypatch.setattr(profiles, "resolve_runtime_composition", forbidden)
+    with pytest.raises(ConfigurationError, match="forward-only"):
+        profiles.resolve_decoder_runtime_composition(pipeline)
+    with pytest.raises(ConfigurationError, match="ForwardBudget"):
+        Experiment(base.name, pipeline, base.deployment, base.budget)
+
+
+def test_fss_runtime_label_cannot_exempt_corrupted_numeric_experiment(monkeypatch):
+    """Runtime label alone never grants selected-configuration recognition."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from test_fss_source import selected_experiment
+    from pllm import profiles
+
+    base = selected_experiment(Path("unused"))
+    pipeline = copy.copy(base.pipeline)
+    components = dict(pipeline.components)
+    del components["activation"]
+    object.__setattr__(pipeline, "components", MappingProxyType(components))
+    monkeypatch.setattr(profiles, "resolve_runtime_composition",
+                        lambda _: SimpleNamespace(runtime_kind="fss"))
+    with pytest.raises(ConfigurationError, match="ForwardBudget"):
+        Experiment(base.name, pipeline, base.deployment, base.budget)
+    with pytest.raises(ConfigurationError, match="forward-only"):
+        profiles.resolve_decoder_runtime_composition(pipeline)
+
+
 def test_compile_rejects_forward_pipeline_with_genuine_plan_and_bundle(tmp_path, monkeypatch):
     from pllm import _native
     from pllm.runtime.model_binding import compile_runtime_model

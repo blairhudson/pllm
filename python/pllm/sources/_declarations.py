@@ -8,6 +8,13 @@ from typing import Literal, Self, cast
 from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationError
 
 
+class _Omitted:
+    __slots__ = ()
+
+
+_OMITTED = _Omitted()
+
+
 class AuthenticatedSourceInputProducer(ComponentRef):
     """Declare authenticated source-input production without owning credentials."""
 
@@ -147,12 +154,21 @@ class FSSSourceBinding(ComponentRef):
         provider="pllm", distribution="pllm.run", version="1",
         category="pllm/sources", category_version="1", lifecycle_phase="compile",
         parameter_schema={
-            "type": "object", "properties": {}, "required": [], "additionalProperties": False,
+            "type": "object", "properties": {
+                "capacity": {"type": "string", "enum": ["capsule", "decoder"]},
+            }, "required": [], "additionalProperties": False,
         },
     )
 
-    def __init__(self) -> None:
-        super().__init__(self.descriptor.component, {})
+    def __init__(
+        self, *, capacity: Literal["capsule", "decoder"] | _Omitted = _OMITTED,
+    ) -> None:
+        params: dict[str, object] = {}
+        if capacity is not _OMITTED:
+            if type(capacity) is not str or capacity not in ("capsule", "decoder"):
+                raise ConfigurationError("capacity must be 'capsule' or 'decoder'")
+            params["capacity"] = capacity
+        super().__init__(self.descriptor.component, params)
 
     @classmethod
     def from_params(cls, params: Mapping[str, object]) -> Self:

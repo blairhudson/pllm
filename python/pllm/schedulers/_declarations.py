@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Self, cast
+from typing import Literal, Self, cast
 
 from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationError
+
+
+class _Omitted:
+    __slots__ = ()
+
+
+_OMITTED = _Omitted()
 
 
 class FSSOnlineSchedule(ComponentRef):
@@ -17,12 +24,21 @@ class FSSOnlineSchedule(ComponentRef):
         provider="pllm", distribution="pllm.run", version="1",
         category="pllm/protected-scheduler", category_version="1", lifecycle_phase="compile",
         parameter_schema={
-            "type": "object", "properties": {}, "required": [], "additionalProperties": False,
+            "type": "object", "properties": {
+                "online_schedule": {"type": "string", "enum": ["serial"]},
+            }, "required": [], "additionalProperties": False,
         },
     )
 
-    def __init__(self) -> None:
-        super().__init__(self.descriptor.component, {})
+    def __init__(
+        self, *, online_schedule: Literal["serial"] | _Omitted = _OMITTED,
+    ) -> None:
+        params: dict[str, object] = {}
+        if online_schedule is not _OMITTED:
+            if type(online_schedule) is not str or online_schedule != "serial":
+                raise ConfigurationError("online_schedule must be 'serial'")
+            params["online_schedule"] = online_schedule
+        super().__init__(self.descriptor.component, params)
 
     @classmethod
     def from_params(cls, params: Mapping[str, object]) -> Self:

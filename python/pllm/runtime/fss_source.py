@@ -16,16 +16,22 @@ from pathlib import Path
 import struct
 
 from pllm import _native
-from pllm.configuration import Experiment
-from pllm.protocols import FuseFssSourceDecoder
+from pllm.configuration import Experiment, _DIGEST_DOMAIN
+from pllm.profiles import _fss_policy
 
 from . import delegated_source as io
 from . import tokenizer_admission
 
-_PROFILES = frozenset(FuseFssSourceDecoder.NUMERIC_PROFILES)
 _FRAME = 64 << 10
 _SOURCE = 8 << 20
 _METADATA = 1 << 20
+# sdk.rs ResolvedAdmission::new bounds source/revision/model_id to 1024 bytes
+# each before cloning. Prepay both original host backing and the early PyO3
+# from_resolved try_owned clone, before SourceBuilder's later custody quote.
+# Fixed enclosing headers are prepaid by the native getter; charge potential
+# backing even when legacy admission is None. This adds 3072 to the prior quote.
+# This is not a price for canonical/model/digest copies or a full metadata peak.
+_RESOLVED_DESCRIPTOR_BACKING_BYTES = 2 * 3 * 1024
 _TABLE_PROCEDURE = "pllm.fss.host-libm-f32-split-half.v1"
 
 
@@ -86,34 +92,69 @@ def _online_schedule(record):
     return schedule
 
 
-def _experiment(experiment):
+def _policy(experiment):
+    policy = _fss_policy(experiment.pipeline)
+    if policy is None:
+        raise FssSourceError("FuseFSS source requires its complete explicit numeric profile and policy")
+    return policy
+
+
+def _check_contract_policy(record, policy):
+    if (record.get("numeric_profile") != policy.numeric_profile
+            or _capacity(record) != policy.capacity
+            or _material_delivery(record) != policy.material_delivery
+            or _online_schedule(record) != policy.online_schedule):
+        raise FssSourceError("FuseFSS native source policy differs from configuration")
+
+
+@dataclass
+class _FssAdmission:
+    encoded: bytes
+    model: object
+    policy: object
+    resolved: object
+
+
+def _resolved_experiment(experiment):
     if not isinstance(experiment, Experiment):
         raise TypeError("FuseFSS source requires an Experiment")
+    from pllm._decoder_admission import require_decoder_experiment
+    require_decoder_experiment(experiment)
     if not callable(getattr(_native, "fss_source_contract", None)) or not callable(
             getattr(_native, "FssSourceBuilder", None)):
         raise FssSourceError("installed native core lacks FuseFSS source admission; rebuild required")
     encoded = experiment.canonical_bytes()
     if not 0 < len(encoded) <= 32 << 10:
         raise FssSourceError("FuseFSS Experiment exceeds its byte limit")
-    _native.resolve_experiment(encoded)
-    method = experiment.pipeline.components.get("linear")
-    profile = method.params.get("numeric_profile") if method else None
-    if (method is None or method.component != "pllm/fusefss-source-decoder/v1"
-            or profile not in _PROFILES):
-        raise FssSourceError("FuseFSS source requires its explicit numeric profile")
-    _material_delivery(method.params)
-    _online_schedule(method.params)
+    resolved = _native.resolve_experiment(encoded)
+    policy = _policy(experiment)
+    if policy.selected and not callable(getattr(_native.FssSourceBuilder, "from_resolved", None)):
+        raise FssSourceError("installed native core lacks bound FuseFSS source admission; rebuild required")
     model = experiment.pipeline.model
     if model.kind not in {"huggingface", "safetensors"}:
         raise FssSourceError("FuseFSS requires public HF/Safetensors source")
-    return encoded, model, profile, _capacity(method.params)
+    return _FssAdmission(encoded, model, policy, resolved if policy.selected else None)
 
 
-def _geometry(config, rows, outputs, profile, capacity="capsule"):
+def _experiment(experiment):
+    # Compatibility validation adapter: no opaque handle escapes this frame.
+    admission = _resolved_experiment(experiment)
+    return admission.encoded, admission.model, admission.policy.numeric_profile, admission.policy.capacity
+
+
+def _builder(admission, config, rows, outputs):
+    policy = admission.policy
+    if policy.selected:
+        # Genuine original resolver owner only; never raw JSON or legacy fallback.
+        return _native.FssSourceBuilder.from_resolved(admission.resolved, config, rows, outputs)
+    kwargs = {"capacity": policy.capacity} if policy.capacity == "decoder" else {}
+    return _native.FssSourceBuilder(config, rows, outputs, policy.numeric_profile, **kwargs)
+
+
+def _geometry(config, rows, outputs, admission):
     # SourceBuilder::new lowers/bounds geometry before reserving metadata vectors;
     # it allocates no tensor/rotary payload until append. No fabricated source pin.
-    kwargs = {"capacity": capacity} if capacity == "decoder" else {}
-    owner = _native.FssSourceBuilder(config, rows, outputs, profile, **kwargs)
+    owner = _builder(admission, config, rows, outputs)
     owner.close()
 
 
@@ -148,22 +189,30 @@ def _locked(root, model, size, identities, capacity="capsule"):
     return result
 
 
-def _contract(experiment, encoded, config, rows, outputs, sourcepin, tokenizerpin):
-    payload = _native.fss_source_contract(encoded, config, rows, outputs, sourcepin, tokenizerpin)
+def _contract(experiment, encoded, config, rows, outputs, sourcepin, tokenizerpin, *, admission):
+    policy = admission.policy
+    if policy.selected:
+        owner = _builder(admission, config, rows, outputs)
+        try:
+            payload = owner.source_contract(sourcepin, tokenizerpin)
+        finally:
+            owner.close()
+    else:
+        payload = _native.fss_source_contract(encoded, config, rows, outputs, sourcepin, tokenizerpin)
     record = _document(payload, "native source contract")
     expected = {"schema_version": "pllm.fss.sdk-contract.v1", "weights": "public",
-                "configuration": experiment.configuration_digest(),
+                "configuration": hashlib.sha256(_DIGEST_DOMAIN + encoded).hexdigest(),
                 "composition": experiment.pipeline.digest(), "source_lock": sourcepin,
                 "tokenizer": tokenizerpin, "input_rows": rows, "output_tokens": outputs,
-                "numeric_profile": experiment.pipeline.components["linear"].params["numeric_profile"]}
+                "numeric_profile": policy.numeric_profile}
     if any(record.get(k) != v for k, v in expected.items()):
         raise FssSourceError("FuseFSS native contract differs from source or Experiment")
     capacity = _capacity(record)
-    if capacity != _capacity(experiment.pipeline.components["linear"].params):
+    if capacity != policy.capacity:
         raise FssSourceError("FuseFSS native capacity differs from Experiment")
-    if _material_delivery(record) != _material_delivery(experiment.pipeline.components["linear"].params):
+    if _material_delivery(record) != policy.material_delivery:
         raise FssSourceError("FuseFSS native material delivery differs from Experiment")
-    if _online_schedule(record) != _online_schedule(experiment.pipeline.components["linear"].params):
+    if _online_schedule(record) != policy.online_schedule:
         raise FssSourceError("FuseFSS native online schedule differs from Experiment")
     expanded = capacity == "decoder"
     shapes, layouts = record.get("source_shapes"), record.get("source_layouts")
@@ -391,15 +440,26 @@ class FrozenFssSource:
                                        descriptor["bos_token_id"], descriptor["eos_token_id"])
 
     def runtime_contract(self, experiment, rows, outputs):
-        encoded, _, _, _ = _experiment(experiment)
-        if encoded != self.experiment_bytes:
-            raise FssSourceError("FuseFSS requires exact admitted Experiment")
-        _request_envelope(experiment, rows, outputs)
-        if io._canonical(_document(self.config_source_bytes, "original config", 16384)) != self.config_bytes:
-            raise FssSourceError("FuseFSS canonical config differs from original snapshot")
-        _unchanged(self.path, self.contract["source_float32_bytes"], self._identities, self.capacity)
-        return _contract(experiment, encoded, self.config_bytes, rows, outputs,
-                         self.source_lock_digest, self.tokenizer_digest)[0]
+        fixed_owner = _native.resolved_experiment_fixed_owner_bytes()
+        with tokenizer_admission.reserve_decoder_metadata(
+                extra_bytes=fixed_owner + _RESOLVED_DESCRIPTOR_BACKING_BYTES):
+            return _runtime_contract_in_metadata(self, experiment, rows, outputs)
+
+
+def _runtime_contract_in_metadata(source, experiment, rows, outputs, *, admission=None):
+    # Caller owns the metadata scope. On failure this callee frame is inactive,
+    # so reservation cleanup can retire its temporaries before release.
+    if admission is None:
+        admission = _resolved_experiment(experiment)
+    encoded = admission.encoded
+    if encoded != source.experiment_bytes:
+        raise FssSourceError("FuseFSS requires exact admitted Experiment")
+    _request_envelope(experiment, rows, outputs)
+    if io._canonical(_document(source.config_source_bytes, "original config", 16384)) != source.config_bytes:
+        raise FssSourceError("FuseFSS canonical config differs from original snapshot")
+    _unchanged(source.path, source.contract["source_float32_bytes"], source._identities, source.capacity)
+    return _contract(experiment, encoded, source.config_bytes, rows, outputs,
+                     source.source_lock_digest, source.tokenizer_digest, admission=admission)[0]
 
 
 def _check_pins(source, expected):
@@ -409,7 +469,8 @@ def _check_pins(source, expected):
 
 def _resolve_client_source(experiment, *, expected_pins=None, lifecycle=None):
     """Resolve original source pins and tokenizer without decoding any weight values."""
-    encoded, model, profile, capacity = _experiment(experiment)
+    admission = _resolved_experiment(experiment)
+    encoded, model, capacity = admission.encoded, admission.model, admission.policy.capacity
     root = Path(model.source).expanduser()
     if model.kind == "huggingface" and not root.exists() and not root.is_absolute():
         from .hf_hub import resolve_huggingface_source
@@ -430,7 +491,7 @@ def _resolve_client_source(experiment, *, expected_pins=None, lifecycle=None):
     rows, outputs = experiment.budget.max_input_tokens, experiment.budget.max_new_tokens
     if lifecycle is not None:
         lifecycle("source_geometry")
-    _geometry(config, rows, outputs, profile, capacity)
+    _geometry(config, rows, outputs, admission)
     source_limit = io._DECODER_SOURCE_BYTES if capacity == "decoder" else _SOURCE
     tokenizer_limit = io._DECODER_TOKENIZER_BYTES if capacity == "decoder" else io._MAX_TOKENIZER_BYTES
     if lifecycle is not None:
@@ -448,7 +509,9 @@ def _resolve_client_source(experiment, *, expected_pins=None, lifecycle=None):
         raise FssSourceError("FuseFSS config/tokenizer differ from original source lock")
     if lifecycle is not None:
         lifecycle("source_contract")
-    contract, record = _contract(experiment, encoded, config, rows, outputs, lock_digest, tokenizer_digest)
+    contract, record = _contract(experiment, encoded, config, rows, outputs, lock_digest, tokenizer_digest,
+                                 admission=admission)
+    admission.resolved = None  # Last descriptor clone done; never retained in frozen metadata.
     size = record["source_float32_bytes"]
     if lifecycle is not None:
         lifecycle("source_headers")
@@ -485,13 +548,12 @@ def resolve_client_source(experiment, *, expected_pins=None, lifecycle=None, on_
 
     if lifecycle is not None:
         lifecycle("source_resolution")
-    if (isinstance(experiment, Experiment)
-            and experiment.pipeline.components.get("linear") is not None
-            and experiment.pipeline.components["linear"].params.get("capacity") == "decoder"):
-        _experiment(experiment)  # Validate the explicit native policy before reservation.
-        with tokenizer_admission.reserve_decoder_metadata():
-            return resolve()
-    return resolve()
+    # This covers every serialization/resolution path, not only source I/O for
+    # expanded capacity. It is not a complete variable-copy peak price.
+    fixed_owner = _native.resolved_experiment_fixed_owner_bytes()
+    with tokenizer_admission.reserve_decoder_metadata(
+            extra_bytes=fixed_owner + _RESOLVED_DESCRIPTOR_BACKING_BYTES):
+        return resolve()
 
 
 @dataclass(slots=True)
@@ -599,7 +661,6 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
             failure_notified = True
             _notify_failure(on_failure)
 
-    builder = program = store = None
     try:
         if lifecycle is not None:
             lifecycle("qualification_metadata")
@@ -607,9 +668,16 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
         if _custody is not None and (source is not _custody.source or expected_pins != _custody.pins):
             raise FssSourceError("FuseFSS funded source binding differs")
         if describe_only:
-            _experiment(experiment)
-            if _online_schedule(experiment.pipeline.components["linear"].params) != "tensor-v1":
-                raise FssSourceError("FuseFSS description requires tensor-v1")
+            fixed_owner = _native.resolved_experiment_fixed_owner_bytes()
+            with tokenizer_admission.reserve_decoder_metadata(
+                    extra_bytes=fixed_owner + _RESOLVED_DESCRIPTOR_BACKING_BYTES):
+                try:
+                    _experiment(experiment)
+                    if _policy(experiment).online_schedule != "tensor-v1":
+                        raise FssSourceError("FuseFSS description requires tensor-v1")
+                except BaseException:
+                    notify_failure_once()  # Notify before this metadata lease retires.
+                    raise
         # An already supplied owner must retain its original identity/pin error
         # precedence. Geometry cannot authenticate it or authorize a replacement.
         if source is not None:
@@ -637,9 +705,30 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
             if describe_only and expected_pins is None:
                 expected_pins = source.snapshot_pins
             _check_pins(source, expected_pins)
+        fixed_owner = _native.resolved_experiment_fixed_owner_bytes()
+        with tokenizer_admission.reserve_decoder_metadata(
+                extra_bytes=fixed_owner + _RESOLVED_DESCRIPTOR_BACKING_BYTES):
+            return _load_bound_source_in_metadata(
+                source, experiment, rows, outputs, cancelled=cancelled, lifecycle=lifecycle,
+                notify_failure_once=notify_failure_once, describe_only=describe_only,
+                work_policy=work_policy, observe_peer_frames=observe_peer_frames, _custody=_custody)
+    except BaseException:
+        notify_failure_once()  # Also covers refusal to acquire the metadata scope.
+        raise
+
+
+def _load_bound_source_in_metadata(source, experiment, rows, outputs, *, cancelled, lifecycle,
+                                   notify_failure_once, describe_only, work_policy,
+                                   observe_peer_frames, _custody):
+    # Scope spans contract/lock/store/manifest metadata and conservative overlap
+    # with building. It does not replace native budgets or productive custody,
+    # nor prove that the historical allowance prices the complete live peak.
+    builder = program = store = None
+    try:
         if lifecycle is not None:
             lifecycle("source_contract")
-        contract_bytes = source.runtime_contract(experiment, rows, outputs)
+        admission = _resolved_experiment(experiment)
+        contract_bytes = _runtime_contract_in_metadata(source, experiment, rows, outputs, admission=admission)
         record = _document(contract_bytes, "source contract")
         capacity = _capacity(record)
         size = record["source_float32_bytes"]
@@ -654,13 +743,14 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
         store, specs = _store(source.path, source._identities, record, **internal)
         if specs != source._specs:
             raise FssSourceError("FuseFSS tensor headers changed after admission")
-        kwargs = {"capacity": capacity} if capacity == "decoder" else {}
         if lifecycle is not None:
             lifecycle("qualification_import")
         _cancelled(cancelled)
         if _custody is not None:
             _custody.begin()
-        builder = _native.FssSourceBuilder(source.config_bytes, rows, outputs, record["numeric_profile"], **kwargs)
+        builder = _builder(admission, source.config_bytes, rows, outputs)
+        policy = admission.policy
+        admission.resolved = None  # Final import clone owns its native descriptor now.
         if _custody is not None:
             _custody.acquired(1, builder)
         original_hash = hashlib.sha256(b"pllm.fss.original-ieee-stream.v1\0")
@@ -731,7 +821,7 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
                 _custody.returned()
             _cancelled(cancelled)
             return description
-        seal = {"serial": "seal", "wavefront-v1": "seal_wavefront", "tensor-v1": "seal_tensor"}[_online_schedule(record)]
+        seal = {"serial": "seal", "wavefront-v1": "seal_wavefront", "tensor-v1": "seal_tensor"}[policy.online_schedule]
         if lifecycle is not None:
             lifecycle("qualification_seal")
         _cancelled(cancelled)
@@ -752,7 +842,7 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
             _custody.returned()
         manifest = _document(manifest_bytes, "program manifest", 1024)
         expected = {"schema": "pllm.fss.channel.program.v1", "contract": hashlib.sha256(contract_bytes).hexdigest(),
-                    "input_digest": original_hash.hexdigest(), "profile": record["numeric_profile"],
+                    "input_digest": original_hash.hexdigest(), "profile": policy.numeric_profile,
                     "initial": rows, "selections": outputs, "vocabulary": record["vocabulary"]}
         if (set(manifest) != {*expected, "source", "program"}
                 or any(manifest.get(k) != v for k, v in expected.items())
@@ -778,11 +868,15 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
         raise
     finally:
         try:
-            if _custody is None and builder is not None:
-                builder.close()
-        finally:
-            if _custody is None and store is not None:
-                store.clear_cache()
+            try:
+                if _custody is None and builder is not None:
+                    builder.close()
+            finally:
+                if _custody is None and store is not None:
+                    store.clear_cache()
+        except BaseException:
+            notify_failure_once()
+            raise
 
 
 admit_source = resolve_client_source

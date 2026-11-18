@@ -104,6 +104,7 @@ struct Pending {
     cosine: Zeroizing<Vec<f32>>,
     dtype: Option<WeightDtype>,
     input_hash: Sha256,
+    resolved: Option<sdk::ResolvedAdmission>,
 }
 
 /// Both encoded source and original IEEE stream identities remain available.
@@ -125,6 +126,12 @@ pub struct ImportedSource {
     pub phases: sdk::SourcePhaseAdmission,
     pub outputs: usize,
     pub numeric_profile: &'static str,
+    pub(super) resolved: Option<sdk::ResolvedAdmission>,
+}
+
+pub(super) fn owner_header_bytes() -> Result<usize, Error> {
+    std::mem::size_of::<Pending>().checked_add(std::mem::size_of::<ImportedSource>())
+        .ok_or(Error::Resource)
 }
 
 /// Finite source-description policy, never an execution or funding allowance.
@@ -235,6 +242,14 @@ fn dtype_id(dtype: WeightDtype) -> u8 {
 }
 
 impl SourceBuilder {
+    /// Only a genuine opaque resolved admission can enter the selected path.
+    /// Strings, pins, profile overrides and reconstructed pipelines cannot.
+    pub fn from_resolved(
+        resolved: sdk::ResolvedAdmission, config: &[u8], rows: usize, outputs: usize,
+    ) -> Result<Self, String> {
+        let admitted = resolved.preflight(config, rows, outputs)?;
+        Self::from_preflight(admitted, outputs, Some(resolved))
+    }
     pub fn new(
         config: &[u8],
         rows: usize,
@@ -252,6 +267,12 @@ impl SourceBuilder {
     ) -> Result<Self, String> {
         let admitted =
             sdk::preflight_source_with_capacity(config, rows, outputs, numeric_profile, capacity)?;
+        Self::from_preflight(admitted, outputs, None)
+    }
+
+    fn from_preflight(
+        admitted: sdk::SourcePreflight, outputs: usize, resolved: Option<sdk::ResolvedAdmission>,
+    ) -> Result<Self, String> {
         let tensors = vector(admitted.source_shapes.len())
             .map_err(|_| "FuseFSS source tensor-owner allocation rejected".to_string())?;
         let rotary = vector(admitted.rotary_shapes.len())
@@ -269,6 +290,7 @@ impl SourceBuilder {
                 cosine: Zeroizing::new(Vec::new()),
                 dtype: None,
                 input_hash,
+                resolved,
             }),
         })
     }
@@ -278,6 +300,14 @@ impl SourceBuilder {
             .as_ref()
             .map(|p| &p.admitted)
             .ok_or(Error::Consumed)
+    }
+
+    /// Contract from retained original resolution; no second Experiment parse,
+    /// caller-supplied composition digest or synthetic legacy pipeline.
+    pub fn source_contract(&self, sourcepin: &str, tokenizerpin: &str) -> Result<Vec<u8>, String> {
+        let pending = self.pending.as_ref().ok_or_else(|| "FuseFSS source builder retired".to_owned())?;
+        let resolved = pending.resolved.as_ref().ok_or_else(|| "complete selected resolved owner required".to_owned())?;
+        resolved.contract(&pending.admitted, pending.outputs, sourcepin, tokenizerpin)
     }
 
     /// `offset` counts source elements; payload is canonical little-endian IEEE.
@@ -322,9 +352,10 @@ impl SourceBuilder {
             return Err(Error::Context);
         }
         let input_digest = pending.input_hash.finalize().into();
-        let execution_binding =
+        let mut execution_binding =
             sdk::SourceExecutionBinding::new(&pending.admitted, pending.outputs)
                 .map_err(|_| Error::Resource)?;
+        execution_binding.bind_original(pending.resolved.as_ref().map(|r| r.identity));
         let mut source = Source::new_with_capacity(pending.tensors, pending.admitted.capacity)?;
         if pending.admitted.numeric_profile == sdk::DENSE_ROPE_CHECKED_NUMERIC {
             source = source.with_checked_ranges();
@@ -347,6 +378,7 @@ impl SourceBuilder {
             phases: pending.admitted.phase_admission,
             outputs: pending.outputs,
             numeric_profile: pending.admitted.numeric_profile,
+            resolved: pending.resolved,
         })
     }
 
@@ -366,19 +398,28 @@ impl SourceBuilder {
         self,
         online: super::OnlineSchedule,
     ) -> Result<ImportedProgram, AdmissionFailure<Error>> {
+        // Policy refusal must precede consuming compile/source construction.
+        if let Some(resolved) = self.pending.as_ref().and_then(|p| p.resolved.as_ref()) {
+            resolved.identity.check_schedule(online)?;
+        }
         let imported = self.seal_source().map_err(|error| AdmissionFailure::from(error)
             .with_context_if_absent(AdmissionContext::new(AdmissionStage::SourceSeal, AdmissionGate::SourceAssembly)))?;
         let ownership = compile_ownership(&imported.plan, &imported.source, imported.phases)
             .map_err(|error| AdmissionFailure::from(error).with_context_if_absent(
                 AdmissionContext::new(AdmissionStage::CompileOwnership, AdmissionGate::Ownership)))?;
         let limits = Limits::for_capacity(imported.source.capacity());
-        let program = Program::compile_with_schedule_context(
-            &imported.plan,
-            imported.source,
-            imported.outputs,
-            limits,
-            online,
-        )?;
+        let program = if let Some(resolved) = imported.resolved {
+            let selection = resolved.selection;
+            let identity = resolved.identity;
+            // Source provenance/envelope already checked; retire its heap before
+            // lowering. Only bounded selectors and original digests remain.
+            drop(resolved);
+            Program::compile_selected_context(&imported.plan, imported.source,
+                imported.outputs, limits, online, selection, identity)?
+        } else {
+            Program::compile_with_schedule_context(&imported.plan, imported.source,
+                imported.outputs, limits, online)?
+        };
         // Compatibility assertion, not a late primary gate: the pre-call floor
         // above follows the current core formula and is tested against resources.
         if program.resources().metadata_bytes < ownership.schedule_metadata_credit_floor {
@@ -419,6 +460,11 @@ impl SourceBuilder {
         self, online: super::OnlineSchedule, policy: SourceDescriptionWorkPolicy,
         observe_peer_frames: bool,
     ) -> Result<SourceDescription, AdmissionFailure<Error>> {
+        // The legacy scalar-description route cannot stand in for selected
+        // compilation or a real Driver/material execution witness.
+        if self.pending.as_ref().and_then(|p| p.resolved.as_ref()).is_some() {
+            return Err(Error::Unsupported.into());
+        }
         let imported = self.seal_source().map_err(|error| AdmissionFailure::from(error)
             .with_context_if_absent(AdmissionContext::new(AdmissionStage::SourceSeal, AdmissionGate::SourceAssembly)))?;
         let ownership = compile_ownership(&imported.plan, &imported.source, imported.phases)

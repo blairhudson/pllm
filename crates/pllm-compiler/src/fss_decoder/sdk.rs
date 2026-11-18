@@ -22,9 +22,13 @@ pub const GPT2_NUMERIC: &str = "fusefss.gpt2-complete-ring50-q12.v1";
 pub const DENSE_ROPE_NUMERIC: &str = "fusefss.dense-rope-ring50-q12.v1";
 pub const DENSE_ROPE_CHECKED_NUMERIC: &str = "fusefss.dense-rope-checked-ranges-ring50-q12.v1";
 pub const MAX_CONFIG_BYTES: usize = 16 << 10;
-const MAX_EXPERIMENT_BYTES: usize = 32 << 10;
+pub(crate) const MAX_EXPERIMENT_BYTES: usize = 32 << 10;
 const MAX_REQUESTS: u64 = 64;
 pub const MAX_CONTRACT_BYTES: usize = 1 << 20;
+
+pub(crate) fn resolution_memory_bound(bytes: usize) -> Result<usize, String> {
+    super::resource_quote::Quote::resolution_bound(bytes).map_err(|_| reject("resolved metadata byte admission"))
+}
 
 struct Count {
     length: usize,
@@ -285,7 +289,189 @@ pub(crate) fn selected(pipeline: &ExperimentPipeline) -> bool {
     pipeline
         .components
         .values()
-        .any(|v| matches!(v.component.as_str(), PROTOCOL | TOPOLOGY | STATE))
+        .any(|v| matches!(v.component.as_str(), PROTOCOL | TOPOLOGY | STATE | "pllm/fss-source-binding/v1" | "pllm/fss-public-dot/v1"))
+}
+
+/// Fixed metadata, minted only by the closed composition validator. These are
+/// selectors for existing Code bodies, not a new kernel registry or a Program.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SelectedKernel {
+    Embedding, Linear, Rescale, Silu, Rms, Rotary, PrivateDot, Softmax,
+    Product, Add, Head, Argmax, Material, Source, Numeric, Schedule,
+    Transport, Topology, State, Cpu,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CompleteSelection {
+    kernels: [SelectedKernel; 20],
+}
+impl CompleteSelection {
+    pub(super) fn require(&self, kernel: SelectedKernel) -> Result<(), super::Error> {
+        use SelectedKernel::*;
+        let index = match kernel {
+            Embedding => 0, Linear => 1, Rescale => 2, Silu => 3, Rms => 4,
+            Rotary => 5, PrivateDot => 6, Softmax => 7, Product => 8, Add => 9,
+            Head => 10, Argmax => 11, Material => 12, Source => 13, Numeric => 14,
+            Schedule => 15, Transport => 16, Topology => 17, State => 18, Cpu => 19,
+        };
+        if self.kernels[index] != kernel { return Err(super::Error::Context); }
+        Ok(())
+    }
+
+    pub(super) fn check_declaration(&self, op: &ModelOperation) -> Result<(), super::Error> {
+        use super::Error;
+        match op.operator {
+            Op::TokenLookup if op.inputs == ["input.tokens"] => self.require(SelectedKernel::Embedding),
+            Op::Linear | Op::OutputHead if match op.attributes.get("weight_layout") {
+                None => true,
+                Some(Value::String(layout)) => layout == "output_input",
+                Some(_) => false,
+            } => self.require(SelectedKernel::Rescale),
+            Op::RmsNorm | Op::ResidualAdd | Op::Multiply | Op::Silu | Op::Slice | Op::Reshape
+            | Op::RotaryEmbedding | Op::KvCacheAppend | Op::CacheSuffix | Op::AttentionScores
+            | Op::AttentionScale | Op::CausalMask | Op::Softmax | Op::AttentionValues
+            | Op::LastToken | Op::GreedyTokenSelection | Op::TokenFeedback => Ok(()),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+/// Original Experiment identity is independent of the tensor execution identity.
+/// No public constructor or deserializer can mint this record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct OriginalIdentity {
+    configuration: [u8; 32],
+    composition: [u8; 32],
+    capacity: Capacity,
+    online: super::OnlineSchedule,
+    delivery: MaterialDelivery,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedAdmission {
+    pub(super) selection: CompleteSelection,
+    pub(super) identity: OriginalIdentity,
+    // Validated original source provenance, not a claim about actual tensors.
+    source: String,
+    revision: Option<String>,
+    model_id: Option<String>,
+    safetensors: bool,
+    local_files_only: bool,
+    rows: usize,
+    outputs: usize,
+    requests: u64,
+}
+
+fn digest_bytes(digest: &pllm_types::Digest) -> Result<[u8; 32], String> {
+    decode_digest(digest.as_str())
+}
+fn decode_digest(digest: &str) -> Result<[u8; 32], String> {
+    let mut out = [0; 32];
+    let bytes = digest.as_bytes();
+    if bytes.len() != 64 { return Err(reject("original identity length")); }
+    for (pair, output) in bytes.chunks_exact(2).zip(&mut out) {
+        let nibble = |b| match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), _ => None };
+        *output = nibble(pair[0]).zip(nibble(pair[1]))
+            .map(|(a, b)| a * 16 + b).ok_or_else(|| reject("original identity encoding"))?;
+    }
+    Ok(out)
+}
+
+impl ResolvedAdmission {
+    pub(super) fn contract(
+        &self, admitted: &SourcePreflight, outputs: usize, sourcepin: &str, tokenizerpin: &str,
+    ) -> Result<Vec<u8>, String> {
+        if !pin(sourcepin) || !pin(tokenizerpin) { return Err(reject("source/tokenizer pins must be nonzero lowercase SHA256")); }
+        let rows = admitted.plan.prefill.query_sequence as usize;
+        if rows == 0 || rows > self.rows || outputs == 0 || outputs > self.outputs
+            || admitted.capacity != self.identity.capacity || admitted.numeric_profile != DENSE_ROPE_NUMERIC {
+            return Err(reject("source admission differs from original resolved envelope"));
+        }
+        // Existing v1 serializer omits capsule/single/serial defaults. Full
+        // explicit declarations remain bound by original Experiment digests.
+        bounded_canonical_with_capacity(&ContractView {
+            admitted, material_delivery: self.identity.delivery, online_schedule: self.identity.online,
+            configuration: pllm_types::Digest::from_sha256(self.identity.configuration).to_string(),
+            composition: pllm_types::Digest::from_sha256(self.identity.composition).to_string(),
+            sourcepin, tokenizerpin, rows, outputs,
+        }, MAX_CONTRACT_BYTES, self.identity.capacity)
+    }
+
+    pub(crate) fn new(
+        selection: CompleteSelection, document: &ExperimentDocument,
+        configuration: &pllm_types::Digest, composition: &pllm_types::Digest,
+    ) -> Result<Self, String> {
+        let model = &document.pipeline.model;
+        if model.source.len() > 1024 || model.revision.as_ref().is_some_and(|s| s.len() > 1024)
+            || model.model_id.as_ref().is_some_and(|s| s.len() > 1024) {
+            return Err(reject("resolved source metadata exceeds native string bound"));
+        }
+        // Fixed descriptor and bounded heap copies are admitted before cloning;
+        // this uses byte arithmetic only, not a new work tariff/payment owner.
+        super::resource_quote::Quote::resolved_descriptor().map_err(|_| reject("resolved descriptor byte bound"))?;
+        Ok(Self {
+            selection,
+            identity: OriginalIdentity {
+                configuration: digest_bytes(configuration)?, composition: digest_bytes(composition)?,
+                capacity: Capacity::Decoder, online: super::OnlineSchedule::Serial,
+                delivery: MaterialDelivery::Single,
+            },
+            source: model.source.clone(), revision: model.revision.clone(), model_id: model.model_id.clone(),
+            safetensors: model.kind == "safetensors", local_files_only: model.local_files_only,
+            rows: usize::try_from(document.budget.max_input_tokens).map_err(|_| reject("saved input envelope overflow"))?,
+            outputs: usize::try_from(document.budget.max_new_tokens).map_err(|_| reject("saved output envelope overflow"))?, requests: document.budget.requests,
+        })
+    }
+
+    pub(super) fn preflight(&self, config: &[u8], rows: usize, outputs: usize) -> Result<SourcePreflight, String> {
+        if rows == 0 || rows > self.rows || outputs == 0 || outputs > self.outputs {
+            return Err(reject("request exceeds original resolved envelope"));
+        }
+        // Saved envelope must fit too; a smaller request cannot hide it.
+        let envelope = preflight_selected_source(config, self.rows, self.outputs,
+            DENSE_ROPE_NUMERIC, self.identity.capacity, Some(&self.selection))?;
+        if rows == self.rows && outputs == self.outputs { return Ok(envelope); }
+        drop(envelope);
+        preflight_selected_source(config, rows, outputs, DENSE_ROPE_NUMERIC, self.identity.capacity, Some(&self.selection))
+    }
+
+    pub(crate) fn heap_bytes(&self) -> Result<usize, String> {
+        self.source.capacity().checked_add(self.revision.as_ref().map_or(0, String::capacity))
+            .and_then(|n| n.checked_add(self.model_id.as_ref().map_or(0, String::capacity)))
+            .ok_or_else(|| reject("resolved admission byte overflow"))
+    }
+
+    pub fn try_owned(&self) -> Result<Self, String> {
+        super::resource_quote::Quote::resolved_descriptor().map_err(|_| reject("resolved descriptor byte bound"))?;
+        let copy = |value: &String| -> Result<String, String> {
+            let mut out = String::new();
+            out.try_reserve_exact(value.len()).map_err(|_| reject("resolved admission allocation"))?;
+            out.push_str(value);
+            if out.capacity() != value.len() { return Err(reject("resolved admission capacity")); }
+            Ok(out)
+        };
+        Ok(Self { source: copy(&self.source)?,
+            revision: self.revision.as_ref().map(copy).transpose()?,
+            model_id: self.model_id.as_ref().map(copy).transpose()?,
+            selection: self.selection, identity: self.identity,
+            safetensors: self.safetensors, local_files_only: self.local_files_only,
+            rows: self.rows, outputs: self.outputs, requests: self.requests })
+    }
+}
+
+impl OriginalIdentity {
+    pub(super) fn check_schedule(self, online: super::OnlineSchedule) -> Result<(), super::Error> {
+        if online != self.online { return Err(super::Error::Context); }
+        Ok(())
+    }
+    pub(super) fn commit(self, hash: &mut Sha256) {
+        hash.update(b"pllm.fss.original-selected-composition.v1\0");
+        hash.update(self.configuration);
+        hash.update(self.composition);
+        hash.update(self.capacity.name().as_bytes());
+        hash.update(self.online.name().as_bytes());
+        hash.update(self.delivery.name().as_bytes());
+    }
 }
 
 fn profile(document: &ExperimentDocument) -> Result<&'static str, String> {
@@ -381,11 +567,14 @@ pub fn contract_material_delivery(contract: &[u8]) -> Result<MaterialDelivery, S
     delivery_field(object.get("material_delivery"))
 }
 
-pub(crate) fn validate(document: &ExperimentDocument) -> Result<(), String> {
+pub(crate) fn validate(document: &ExperimentDocument) -> Result<Option<CompleteSelection>, String> {
     // Generic checks only: never route this composition through client-KV or
     // masked/int8 composition validation. The top-level resolver selects us.
     crate::validate_experiment(document)?;
     crate::validate_experiment_model(&document.pipeline.model)?;
+    if document.pipeline.components.get("source").is_some_and(|c| c.component == "pllm/fss-source-binding/v1") {
+        return validate_complete(document).map(Some);
+    }
     let chosen = profile(document)?;
     let capacity = capacity(document)?;
     let delivery = material_delivery(document)?;
@@ -443,7 +632,63 @@ pub(crate) fn validate(document: &ExperimentDocument) -> Result<(), String> {
             ));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn validate_complete(document: &ExperimentDocument) -> Result<CompleteSelection, String> {
+    use SelectedKernel::*;
+    sequence(usize::try_from(document.budget.max_input_tokens).map_err(|_| reject("saved input envelope overflow"))?,
+        usize::try_from(document.budget.max_new_tokens).map_err(|_| reject("saved output envelope overflow"))?)?;
+    if !matches!(document.pipeline.model.kind.as_str(), "huggingface" | "safetensors")
+        || !matches!(document.deployment, ExperimentDeployment::Local { .. })
+        || !(1..=MAX_REQUESTS).contains(&document.budget.requests)
+    { return Err(reject("unsupported source, deployment or request envelope")); }
+    // Exactly 20 record visits, with at most 2 closed scalar parameters per
+    // record (7 total). No graph/schema walk, tensor access or work-payment API.
+    let expected = [
+        ("embedding", "pllm/fss-private-public-table-lookup/v1", Embedding),
+        ("linear", "pllm/fss-public-dot/v1", Linear),
+        ("rescale", "pllm/fss-signed-trunc-floor/v1", Rescale),
+        ("activation", "pllm/fss-silu/v1", Silu),
+        ("normalization", "pllm/fss-rmsnorm/v1", Rms),
+        ("rotary", "pllm/fss-rotary/v1", Rotary),
+        ("private_dot", "pllm/fss-private-dot/v1", PrivateDot),
+        ("softmax", "pllm/fss-softmax/v1", Softmax),
+        ("gated_multiply", "pllm/fss-secret-gated-multiply/v1", Product),
+        ("residual", "pllm/fss-add/v1", Add),
+        ("head", "pllm/fss-public-dot/v1", Head),
+        ("selection", "pllm/fss-argmax/v1", Argmax),
+        ("material", "pllm/fss-one-use-material/v1", Material),
+        ("source", "pllm/fss-source-binding/v1", Source),
+        ("numeric", "pllm/ring50-q12-edges/v1", Numeric),
+        ("schedule", "pllm/fss-online-schedule/v1", Schedule),
+        ("transport", "pllm/fss-authenticated-role-transport/v1", Transport),
+        ("topology", TOPOLOGY, Topology),
+        ("state", STATE, State),
+        ("kernels", "pllm/cpu", Cpu),
+    ];
+    if document.pipeline.components.len() != expected.len() { return Err(reject("exactly canonical 20 slots required")); }
+    let mut kernels = [Embedding; 20];
+    for (index, (slot, id, kernel)) in expected.into_iter().enumerate() {
+        let c = document.pipeline.components.get(slot).ok_or_else(|| reject("missing canonical slot"))?;
+        let string = |key: &str, expected: &str| matches!(c.params.get(key), Some(Value::String(actual)) if actual == expected);
+        // Borrow the existing closed params. No Value tree copy, serialization,
+        // extra schema walk or permissive bool/float -> integer conversion.
+        let params = match kernel {
+            Head => c.params.len() == 1 && string("capacity", "full-vocabulary"),
+            Source => c.params.len() == 1 && string("capacity", "decoder"),
+            Schedule => c.params.len() == 1 && string("online_schedule", "serial"),
+            Material => c.params.len() == 1 && string("material_delivery", "single"),
+            Numeric => c.params.len() == 2 && string("revision", DENSE_ROPE_NUMERIC) && string("ranges", "source-derived"),
+            Cpu => c.params.len() == 1 && c.params.get("threads").and_then(Value::as_u64) == Some(1),
+            _ => c.params.is_empty(),
+        };
+        if c.component != id || !params {
+            return Err(reject("canonical slot identity, params or scalar type differs"));
+        }
+        kernels[index] = kernel;
+    }
+    Ok(CompleteSelection { kernels })
 }
 
 fn sequence(rows: usize, outputs: usize) -> Result<pllm_models::DecoderPhaseGeometry, String> {
@@ -519,12 +764,14 @@ fn phase_admission(a: &SourcePreflight) -> Result<SourcePhaseAdmission, String> 
     // At most two graph/inventory trees: borrowed original plus canonical Value.
     // Output is <=1 MiB. Sorting/index scratch and both parsed configs are priced.
     let scratch = MAX_NODES * 512 + MAX_CONFIG_BYTES * 3 + MAX_CONTRACT_BYTES;
-    let serialization = add_bytes(add_bytes(plan * 2, inventory * 2)?, scratch)?;
+    let external = Quote::compile_external(plan).map_err(|_| reject("phase ownership overflow"))?;
+    let owner_headers = external.checked_sub(plan).ok_or_else(|| reject("phase ownership overflow"))?;
+    let serialization = add_bytes(add_bytes(add_bytes(plan * 2, inventory * 2)?, scratch)?, owner_headers)?;
     // Final source owners move without copying. The 8-MiB resident allowance
     // excludes separately checked immutable files. Rotary staging is <=8*n;
     // borrowed pair frames add 128 KiB. The additional MiB covers two bounded
     // Q12/file write buffers, source hashing scratch, names and pending owners.
-    let ingestion = add_bytes(
+    let ingestion = add_bytes(add_bytes(
         add_bytes(plan, inventory)?,
         super::MAX_BYTES
             + MAX_VALUES * 8
@@ -532,8 +779,7 @@ fn phase_admission(a: &SourcePreflight) -> Result<SourcePhaseAdmission, String> 
             + (1 << 20)
             + scratch
             + a.source_certificate_peak_bytes,
-    )?;
-    let external = Quote::compile_external(plan).map_err(|_| reject("phase ownership overflow"))?;
+    )?, owner_headers)?;
     let preparation = Quote::preparation_peak(
         &a.plan, super::MAX_BYTES,
         a.capacity == Capacity::Decoder || a.numeric_profile == DENSE_ROPE_CHECKED_NUMERIC,
@@ -1199,6 +1445,13 @@ pub fn preflight_source_with_capacity(
     numeric_profile: &str,
     capacity: Capacity,
 ) -> Result<SourcePreflight, String> {
+    preflight_selected_source(config, rows, outputs, numeric_profile, capacity, None)
+}
+
+fn preflight_selected_source(
+    config: &[u8], rows: usize, outputs: usize, numeric_profile: &str,
+    capacity: Capacity, selection: Option<&CompleteSelection>,
+) -> Result<SourcePreflight, String> {
     numeric(numeric_profile)?;
     sequence(rows, outputs)?;
     if config.is_empty() || config.len() > MAX_CONFIG_BYTES {
@@ -1260,6 +1513,9 @@ pub fn preflight_source_with_capacity(
             return Err(reject("mapped operation expansion contract changed"));
         }
         for op in &graph.operations {
+            if let Some(selection) = selection {
+                selection.check_declaration(op).map_err(|_| reject("source operation/layout not supported by selected components"))?;
+            }
             check_metadata(&op.attributes, 0, &mut nodes, &mut strings)?;
         }
     }
@@ -1466,6 +1722,7 @@ pub struct SourceExecutionBinding {
     rows: usize,
     outputs: usize,
     minimum_source_bytes: usize,
+    original: Option<OriginalIdentity>,
 }
 
 struct ContractView<'a> {
@@ -1538,6 +1795,9 @@ impl Serialize for ContractView<'_> {
     }
 }
 impl SourceExecutionBinding {
+    pub(super) fn bind_original(&mut self, original: Option<OriginalIdentity>) {
+        self.original = original;
+    }
     pub fn capacity(&self) -> Capacity {
         self.capacity
     }
@@ -1570,6 +1830,7 @@ impl SourceExecutionBinding {
             rows,
             outputs,
             minimum_source_bytes: admitted.source_minimum_owner_bytes,
+            original: None,
         })
     }
     pub fn checked_contract_digest(&self, contract: &[u8]) -> Result<[u8; 32], String> {
@@ -1598,8 +1859,17 @@ impl SourceExecutionBinding {
         // Transport selection is checked policy, not a tensor-derived numeric
         // claim. It is bound by the complete returned contract digest (and hence
         // Manifest/Request), while the source execution identity stays unchanged.
-        delivery_field(object.remove("material_delivery").as_ref())?;
-        online_field(object.remove("online_schedule").as_ref())?;
+        let delivery = delivery_field(object.remove("material_delivery").as_ref())?;
+        let online = online_field(object.remove("online_schedule").as_ref())?;
+        if let Some(original) = self.original {
+            if original.delivery != delivery || original.online != online || original.capacity != self.capacity {
+                return Err(reject("contract differs from original resolved policies"));
+            }
+            for (key, expected) in [("configuration", original.configuration), ("composition", original.composition)] {
+                let actual = object.get(key).and_then(Value::as_str).ok_or_else(|| reject("missing original identity"))?;
+                if decode_digest(actual)? != expected { return Err(reject("contract differs from original resolved identity")); }
+            }
+        }
         for (key, expected) in fixed.as_object().unwrap() {
             if object.remove(key).as_ref() != Some(expected) {
                 return Err(reject("contract schema/policy differs"));

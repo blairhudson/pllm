@@ -65,7 +65,7 @@ fn shared_phase_geometry_is_not_sdk_or_native_capacity_permission() {
 
 #[test]
 fn construction_quote_preserves_sdk_preparation_weights_and_source_once() {
-    use super::super::{energy, program::Node, resource_quote::Quote, Source, Tensor, WeightDtype};
+    use super::super::{energy, program::Node, resource_quote::Quote, Program, Source, Tensor, WeightDtype};
     for (profile, capacity) in [
         (GPT2_NUMERIC, Capacity::Capsule),
         (DENSE_ROPE_NUMERIC, Capacity::Decoder),
@@ -75,12 +75,21 @@ fn construction_quote_preserves_sdk_preparation_weights_and_source_once() {
         let a = preflight_source_with_capacity(&canonical_bytes(&config), 2, 2, profile, capacity).unwrap();
         let proofs = capacity == Capacity::Decoder || profile == DENSE_ROPE_CHECKED_NUMERIC;
         let owned = Quote::plan_owned(&a.plan).unwrap();
-        let external = 4096 + 2 * std::mem::size_of::<SourceExecutionBinding>();
+        // Independent decomposition: binding copies; Pending/Imported headers;
+        // opaque resolved header; two descriptors with three bounded strings;
+        // canonical Vec growth, retained model string and two digest backings.
+        // The private header helper supplies sizes only, never a whole quote.
+        let external = 4096 + 2 * std::mem::size_of::<SourceExecutionBinding>()
+            + super::super::import::owner_header_bytes().unwrap()
+            + std::mem::size_of::<crate::ResolvedExperimentComposition>()
+            + 2 * (std::mem::size_of::<ResolvedAdmission>() + 3 * 1024)
+            + 2 * MAX_EXPERIMENT_BYTES + 1024 + 2 * 64;
         let count = a.plan.prefill.operations.len();
         let proof_bytes = if proofs { energy::reservation_bound(count).unwrap() } else { 0 };
         let expected = owned * 3 + super::super::MAX_BYTES
             + count * (std::mem::size_of::<Node>() + 4 * 8) + proof_bytes
             + MAX_NODES * 512 + MAX_CONFIG_BYTES * 3 + MAX_CONTRACT_BYTES + external
+            + std::mem::size_of::<Program>()
             + if proofs { pllm_garble::fusefss_backend::MAX_ALLOCATION_BYTES / 3 } else { 0 };
         assert_eq!(a.phase_admission.compile_prepare_peak_bound, expected);
         assert_eq!(Quote::preparation_peak(&a.plan, super::super::MAX_BYTES, proofs).unwrap(), expected);
@@ -97,7 +106,7 @@ fn construction_quote_preserves_sdk_preparation_weights_and_source_once() {
 
 #[test]
 fn construction_quote_cache_edge_overflow_and_cache_lease_release() {
-    use super::super::{energy, program::Node, resource_quote::Quote, Error, Source, Tensor, WeightDtype};
+    use super::super::{energy, program::Node, resource_quote::Quote, Error, Program, Source, Tensor, WeightDtype};
     use pllm_garble::fusefss_backend::{composition::cache, Budget};
     let a = preflight_source_with_capacity(&canonical_bytes(&dense()), 2, 2,
         DENSE_ROPE_NUMERIC, Capacity::Decoder).unwrap();
@@ -105,7 +114,8 @@ fn construction_quote_cache_edge_overflow_and_cache_lease_release() {
         Tensor::from_ieee("quote", &[1], WeightDtype::F32, &[0]).unwrap(),
     ], Capacity::Decoder).unwrap();
     let count = a.plan.prefill.operations.len();
-    let base = source.reservation_bytes() + energy::reservation_bound(count).unwrap()
+    let base = source.reservation_bytes() + std::mem::size_of::<Program>()
+        + energy::reservation_bound(count).unwrap()
         + count * (std::mem::size_of::<Node>() + 2 * std::mem::size_of::<Vec<usize>>() + 10 * 8)
         + (count + a.plan.decode.operations.len()) * 4096;
     let limits = cache::Limits { max_entries: cache::MAX_ENTRIES, max_retained_bytes: cache::MAX_RETAINED_BYTES };
@@ -135,7 +145,8 @@ fn construction_quote_cache_edge_overflow_and_cache_lease_release() {
     })();
     assert_eq!(failed, Err(Error::Domain));
     assert_eq!(budget.used_bytes(), 0);
-    assert_eq!(source.reservation_bytes(), base - energy::reservation_bound(count).unwrap()
+    assert_eq!(source.reservation_bytes(), base - std::mem::size_of::<Program>()
+        - energy::reservation_bound(count).unwrap()
         - count * (std::mem::size_of::<Node>() + 2 * std::mem::size_of::<Vec<usize>>() + 10 * 8)
         - (count + a.plan.decode.operations.len()) * 4096);
 }

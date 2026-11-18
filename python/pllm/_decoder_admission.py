@@ -30,10 +30,10 @@ def require_decoder_pipeline(pipeline: Pipeline) -> None:
     ):
         _reject()
     if "numeric" in pipeline.components:
-        from pllm.profiles import _matches_gkm_components
+        from pllm.profiles import _matches_gkm_components, _fss_components_policy
 
-        components = {name: value.to_spec() for name, value in pipeline.components.items()}
-        if not _matches_gkm_components(pipeline.model.kind, components):
+        if (not _matches_gkm_components(pipeline.model.kind, pipeline.components)
+                and _fss_components_policy(pipeline.model.kind, pipeline.components) is None):
             _reject()
 
 
@@ -62,7 +62,7 @@ def _require_decoder_pipeline_record(record: Mapping[str, Any]) -> None:
         _reject()
     if "numeric" in components:
         from pllm.configuration import Model
-        from pllm.profiles import _matches_gkm_components
+        from pllm.profiles import _matches_gkm_components, _fss_components_policy
 
         model_record = record.get("model")
         if not isinstance(model_record, Mapping):
@@ -71,7 +71,8 @@ def _require_decoder_pipeline_record(record: Mapping[str, Any]) -> None:
             model = Model.from_spec(model_record)
         except (TypeError, ValueError):
             _reject()
-        if not _matches_gkm_components(model.kind, components):
+        if (not _matches_gkm_components(model.kind, components)
+                and _fss_components_policy(model.kind, components) is None):
             _reject()
 
 

@@ -10,6 +10,7 @@ fn opaque_constructor_failure_runs_once_and_preserves_budget_and_counters() {
         digest: [71; 32], obligations: [0; 32],
         resources: Resources { metadata_bytes: 4096, live_array_bytes_per_party: 4096, ..Resources::default() },
         limits: Limits::default(), energy: None,
+        original: None,
     };
     let budget = request_budget(&program).unwrap();
     let tables = request_tables(&program, &budget).unwrap();

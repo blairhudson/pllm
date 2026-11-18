@@ -216,6 +216,29 @@ impl NativeSourceBuilder {
 
 #[pymethods]
 impl NativeSourceBuilder {
+    #[staticmethod]
+    fn from_resolved(
+        py: Python<'_>, resolved: &crate::ResolvedExperimentComposition,
+        config: &Bound<'_, PyBytes>, rows: &Bound<'_, PyAny>, outputs: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let rows = integer(rows)?;
+        let outputs = integer(outputs)?;
+        let config = config.as_bytes();
+        // Bounded owned Rust data copied while the opaque handle is borrowed.
+        // Neither a PyObject nor a cross-call/GIL-released borrow is retained.
+        let admission = resolved.inner.fss_source_admission().map_err(invalid)?.try_owned().map_err(invalid)?;
+        let owner = py.detach(move || SourceBuilder::from_resolved(admission, config, rows, outputs))
+            .map_err(invalid)?;
+        Ok(Self { owner: Some(owner), pid: std::process::id() })
+    }
+
+    fn source_contract<'py>(&self, py: Python<'py>, sourcepin: &str, tokenizerpin: &str) -> PyResult<Bound<'py, PyBytes>> {
+        if self.pid != std::process::id() { return Err(invalid("FuseFSS source owner cannot cross fork")); }
+        let owner = self.owner.as_ref().ok_or_else(|| invalid("FuseFSS source builder retired"))?;
+        let contract = owner.source_contract(sourcepin, tokenizerpin).map_err(invalid)?;
+        Ok(PyBytes::new(py, &contract))
+    }
+
     #[new]
     #[pyo3(signature=(config, rows, outputs, numeric_profile, *, capacity="capsule"))]
     fn new(

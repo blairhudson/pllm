@@ -898,6 +898,219 @@ def test_selected_transport_rejects_contract_before_empty_tensors(tmp_path, muta
         _native._GkmTransportClient(*args, {})
 
 
+_FSS_TARGET_SLOTS = (
+    "embedding", "linear", "rescale", "activation", "normalization", "rotary",
+    "private_dot", "softmax", "gated_multiply", "residual", "head", "selection",
+    "material", "source", "numeric", "schedule", "transport", "topology", "state", "kernels",
+)
+
+
+@pytest.mark.parametrize("capacity", ["capsule", "decoder"])
+@pytest.mark.parametrize("profile", ["fusefss.gpt2-complete-ring50-q12.v1",
+    "fusefss.dense-rope-ring50-q12.v1", "fusefss.dense-rope-checked-ranges-ring50-q12.v1"])
+def test_fss_legacy_four_policy_preserves_default_wire_and_identity(capacity, profile):
+    from pllm.profiles import FuseFssSourceCpu, _fss_policy, _fss_components_policy
+    pipeline = FuseFssSourceCpu(Model.path("unused"), numeric_profile=profile, capacity=capacity)
+    original = pipeline.canonical_bytes()
+    record = pipeline.to_spec()
+    assert len(record["components"]) == 4
+    linear = record["components"]["linear"]["params"]
+    assert linear == ({"numeric_profile": profile} if capacity == "capsule" else
+                      {"numeric_profile": profile, "capacity": "decoder"})
+    policy = _fss_policy(pipeline)
+    assert (policy.selected, policy.numeric_profile, policy.capacity,
+            policy.online_schedule, policy.material_delivery) == (False, profile, capacity, "serial", "single")
+    assert _fss_components_policy("safetensors", record["components"]) == policy
+    assert Pipeline.from_spec(record).canonical_bytes() == original
+    assert resolve_decoder_runtime_composition(pipeline) == resolve_runtime_composition(pipeline)
+    Experiment("legacy-fss-constructor", pipeline, Deployment.local(root="."), ExecutionBudget(1, 2, 2))
+
+
+@pytest.mark.parametrize("kind", [None, "huggingface", "safetensors"])
+def test_fss_selected_complete_configuration_is_borrowed_not_native_admission(monkeypatch, kind):
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    from pllm._decoder_admission import require_decoder_pipeline, require_decoder_source_record
+    from pllm.profiles import _fss_policy
+    exp = selected_experiment(Path("unused"))
+    record = exp.pipeline.to_spec()
+    if kind is None:
+        record["model"].pop("kind", None)
+    else:
+        record["model"]["kind"] = kind
+    pipeline = Pipeline.from_spec(record)
+    before = pipeline.canonical_bytes()
+    monkeypatch.setattr(_native, "resolve_experiment", lambda *_: pytest.fail("classifier resolved natively"))
+    monkeypatch.setattr(Model, "to_spec", lambda *_: pytest.fail("borrowed recognition serialized model"))
+    require_decoder_pipeline(pipeline)
+    for envelope in _decoder_record_locations(record):
+        require_decoder_source_record(envelope)
+    policy = _fss_policy(pipeline)
+    assert (policy.selected, policy.numeric_profile, policy.capacity,
+            policy.online_schedule, policy.material_delivery) == (
+                True, "fusefss.dense-rope-ring50-q12.v1", "decoder", "serial", "single")
+    composition = resolve_runtime_composition(pipeline)
+    assert composition.runtime_kind == "fss" and composition.requires_preparation
+    assert resolve_decoder_runtime_composition(pipeline) == composition
+    assert Experiment("selected-constructor", pipeline, Deployment.local(root="."),
+                      ExecutionBudget(1, 2, 2)).pipeline is pipeline
+    assert composition.numeric_profile == policy.numeric_profile
+    assert composition.setup_owner == "dealer" and composition.sharing == "additive_two_share"
+    assert set(pipeline.components) == set(_FSS_TARGET_SLOTS)
+    # The original bytes were read before installing serialization sentinels.
+    assert before and len(pipeline.components) == 20
+
+
+@pytest.mark.parametrize("kind", ["huggingface", "safetensors"])
+@pytest.mark.parametrize("mutation", [
+    "missing", "extra", "wrong-slot", "wrong-identity", "extra-param",
+    "bool-int", "float-int", "revision", "regions", "execution", "source-kind",
+])
+def test_fss_selected_public_pipeline_constructors_reject_noncanonical_numeric(kind, mutation):
+    """Constructor refusals, separate from corrupted-object guard tests below."""
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+
+    record = selected_experiment(Path("unused")).pipeline.to_spec()
+    record["model"]["kind"] = kind
+    components = record["components"]
+    if mutation == "missing":
+        del components["activation"]
+    elif mutation == "extra":
+        components["extra"] = {"component": "external/extra/v1", "params": {}}
+    elif mutation == "wrong-slot":
+        components["other-activation"] = components.pop("activation")
+    elif mutation == "wrong-identity":
+        components["activation"] = {"component": "external/activation/v1", "params": {}}
+    elif mutation == "extra-param":
+        components["activation"]["params"]["extra"] = "reject"
+    elif mutation in {"bool-int", "float-int"}:
+        components["kernels"]["params"]["threads"] = True if mutation == "bool-int" else 1.0
+    elif mutation == "revision":
+        components["numeric"]["params"]["revision"] = "fusefss.dense-rope-checked-ranges-ring50-q12.v1"
+    elif mutation == "regions":
+        components["regions"] = ClientF32DecoderRegions().to_spec()
+    elif mutation == "execution":
+        components["linear"]["params"]["execution"] = "source_stage_batch_v1"
+    else:
+        record["model"]["kind"] = "vllm"
+    model = Model.from_spec(record["model"])
+    refs = {name: ComponentRef(value["component"], value["params"])
+            for name, value in components.items()}
+    with pytest.raises(ConfigurationError):
+        Pipeline(model, components=refs)
+    with pytest.raises(ConfigurationError):
+        Pipeline.from_spec(record)
+
+
+@pytest.mark.parametrize("kind", ["huggingface", "safetensors"])
+def test_fss_selected_missing_numeric_public_pipeline_is_inert(kind):
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+
+    base = selected_experiment(Path("unused")).pipeline
+    pipeline = Pipeline(Model("unused", kind=kind), components={
+        name: value for name, value in base.components.items() if name != "numeric"})
+    assert resolve_runtime_composition(pipeline) is None
+    assert resolve_decoder_runtime_composition(pipeline) is None
+    assert resolve_decoder_runtime_composition(Pipeline.from_spec(pipeline.to_spec())) is None
+
+
+@pytest.mark.parametrize("kind", ["huggingface", "safetensors"])
+def test_fss_selected_public_experiment_and_forward_resolver_remain_decoder_only(kind):
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    from pllm.profiles import resolve_forward_runtime_composition
+
+    base = selected_experiment(Path("unused"))
+    pipeline = Pipeline(Model("unused", kind=kind), components=base.pipeline.components)
+    experiment = Experiment("selected-public", pipeline, base.deployment, base.budget)
+    assert Experiment.from_spec(experiment.to_spec()) == experiment
+    assert resolve_decoder_runtime_composition(pipeline) == resolve_runtime_composition(pipeline)
+    with pytest.raises(ConfigurationError, match="forward"):
+        Experiment("selected-forward", pipeline, base.deployment, ForwardBudget(1, 2))
+    with pytest.raises(ConfigurationError, match="forward"):
+        resolve_forward_runtime_composition(pipeline)
+
+
+@pytest.mark.parametrize("slot", _FSS_TARGET_SLOTS)
+@pytest.mark.parametrize("mutation", ["missing", "identity", "extra-param"])
+def test_fss_selected_closed_members_reject_hybrids(slot, mutation):
+    from copy import copy
+    from pathlib import Path
+    from types import MappingProxyType
+    from test_fss_source import selected_experiment
+    from pllm.profiles import _fss_components_policy, _fss_policy
+    from pllm._decoder_admission import require_decoder_source_record, require_decoder_pipeline
+    pipeline = copy(selected_experiment(Path("unused")).pipeline)
+    record = pipeline.to_spec()
+    if mutation == "missing":
+        del record["components"][slot]
+    elif mutation == "identity":
+        record["components"][slot]["component"] = "pllm/fusefss-source-decoder/v1"
+    else:
+        record["components"][slot]["params"]["extra"] = "reject"
+    assert _fss_components_policy("safetensors", record["components"]) is None
+    if slot == "numeric" and mutation == "missing":
+        assert resolve_decoder_runtime_composition(Pipeline.from_spec(record)) is None
+    else:
+        with pytest.raises(ConfigurationError):
+            Pipeline.from_spec(record)
+    components = dict(pipeline.components)
+    if mutation == "missing":
+        del components[slot]
+    else:
+        member = copy(components[slot])
+        object.__setattr__(member, "component", record["components"][slot]["component"])
+        object.__setattr__(member, "params", MappingProxyType(record["components"][slot]["params"]))
+        components[slot] = member
+    object.__setattr__(pipeline, "components", MappingProxyType(components))
+    assert _fss_policy(pipeline) is None
+    assert resolve_runtime_composition(pipeline) is None
+    if not (slot == "numeric" and mutation == "missing"):
+        with pytest.raises(ConfigurationError, match="forward-only"):
+            resolve_decoder_runtime_composition(pipeline)
+        with pytest.raises(ConfigurationError, match="forward-only"):
+            require_decoder_pipeline(pipeline)
+        for envelope in _decoder_record_locations(record):
+            with pytest.raises(ConfigurationError, match="forward-only"):
+                require_decoder_source_record(envelope)
+
+
+@pytest.mark.parametrize("slot,key,value", [
+    ("kernels", "threads", True), ("kernels", "threads", 1.0), ("kernels", "threads", "1"),
+    ("numeric", "revision", "fusefss.dense-rope-checked-ranges-ring50-q12.v1"),
+    ("numeric", "ranges", "signed38"), ("numeric", "revision", None),
+    ("source", "capacity", "capsule"), ("schedule", "online_schedule", "wavefront-v1"),
+    ("schedule", "online_schedule", "tensor-v1"), ("material", "material_delivery", "batch-v1"),
+    ("head", "capacity", "decoder"),
+])
+def test_fss_selected_closed_parameter_types_and_revisions(slot, key, value):
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    from pllm.profiles import _fss_components_policy
+    record = selected_experiment(Path("unused")).pipeline.to_spec()
+    record["components"][slot]["params"][key] = value
+    assert _fss_components_policy("safetensors", record["components"]) is None
+    with pytest.raises(ConfigurationError):
+        Pipeline.from_spec(record)
+    _reject_gkm_records(record)  # Shared numeric-intent envelope refusals.
+
+
+@pytest.mark.parametrize("slot,key", [
+    ("head", "capacity"), ("source", "capacity"), ("material", "material_delivery"),
+    ("numeric", "revision"), ("numeric", "ranges"), ("schedule", "online_schedule"), ("kernels", "threads"),
+])
+def test_fss_selected_required_parameters_are_never_defaulted(slot, key):
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    from pllm.profiles import _fss_components_policy
+    record = selected_experiment(Path("unused")).pipeline.to_spec()
+    del record["components"][slot]["params"][key]
+    assert _fss_components_policy("safetensors", record["components"]) is None
+    _reject_gkm_records(record)
+
+
 # Configuration-only definitions. Installed SDK constructors and real admission
 # helpers remain intact; sentinels prohibit source I/O and native resolution.
 @pytest.fixture

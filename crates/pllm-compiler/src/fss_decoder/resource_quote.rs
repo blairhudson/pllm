@@ -10,6 +10,15 @@ use super::{AdmissionContext, AdmissionFailure, AdmissionGate, AdmissionStage, C
 use pllm_garble::fusefss_backend::composition::{self, cache, wavefront};
 use pllm_models::DecoderPlan;
 
+// Twelve known entrypoint schedule births, for the native Resources cumulative
+// tariff only: dealer and each worker admit quote + Scan, then execute quote +
+// Dealer/Role. The prefix quote Schedule drops before driver construction;
+// this is not the unchanged three-live-schedule storage/peak allowance.
+// Preflight, extra admissions, setup/tail/cleanup and OriginalSourceWork
+// prepayment remain unfunded/unclosed. Compiler Resources.work is not an actual
+// OriginalSourceWork debit; this tariff makes no such funding claim.
+const WAVE_ENTRYPOINT_SCHEDULE_BIRTHS: usize = 12;
+
 fn add(a: usize, b: usize) -> Result<usize, Error> {
     a.checked_add(b).ok_or(Error::Resource)
 }
@@ -31,16 +40,16 @@ pub(super) struct Quote<'a> {
 }
 
 impl<'a> Quote<'a> {
-    // Debit the existing six-role schedule backing tariff on the live compiler
+    // Debit the known-entrypoint schedule backing tariff on the live compiler
     // counters before construction. Native Plan custody continues to fund bytes.
     // Failure is spent work, not a refundable credit or a second ledger.
     pub(super) fn wave_backing(
         resources: &mut Resources, limits: Limits, plan: &composition::Plan<'_>,
     ) -> Result<usize, Error> {
         let backing = wavefront::Schedule::backing_resources(plan)?;
-        resources.work = add(resources.work, mul(backing.construction_work, 6)?)?;
+        resources.work = add(resources.work, mul(backing.construction_work, WAVE_ENTRYPOINT_SCHEDULE_BIRTHS)?)?;
         resources.public_copy_bytes = add(resources.public_copy_bytes,
-            mul(backing.metadata_bytes, 6)?)?;
+            mul(backing.metadata_bytes, WAVE_ENTRYPOINT_SCHEDULE_BIRTHS)?)?;
         if resources.work > limits.max_work
             || resources.public_copy_bytes > limits.max_public_copy_bytes
         {
@@ -49,13 +58,12 @@ impl<'a> Quote<'a> {
         // Preserve the original prefix and its cap refusal precedence above.
         // Each successful constructor calls resources twice per stored Lookup:
         // V = 2S chunk visits, at 64 logical metadata units per visit, Q = 128S.
-        // Fund ONLY the existing six-constructor allowance: delta = 6Q = 768S.
-        // Successful dealer + two-worker entrypoints currently construct twelve
-        // schedules (transport admission rewalks plus execution). Extra calls and
-        // compile preflight are NOT funded here. This is inventory taxonomy, not
+        // Price the twelve known entrypoint births: delta = 12Q = 1536S.
+        // S is stored chunks, not tensor virtual lanes. This is a partial
+        // cumulative tariff repair only, with the unfunded scope above, not
         // a CPU/time/physical bound or a conversion of NativeCost DCF-bit work.
-        // Other resource callers, fixed setup/tail, primitive internals and
-        // predicate/GELU remain held; actual-span residual stays unchanged below.
+        // Primitive internals and predicate/GELU remain held; actual-span
+        // residual is priced separately below.
         // Accepted totals increase: this delta is deliberately not ledger-neutral.
         Self::wave_lookup_metadata(resources, limits, plan.stored_lookup_chunks())?;
         Ok(backing.construction_work)
@@ -65,7 +73,7 @@ impl<'a> Quote<'a> {
         resources: &mut Resources, limits: Limits, stored_chunks: usize,
     ) -> Result<(), Error> {
         let per_constructor = mul(stored_chunks, 128)?;
-        let delta = mul(per_constructor, 6)?;
+        let delta = mul(per_constructor, WAVE_ENTRYPOINT_SCHEDULE_BIRTHS)?;
         resources.work = add(resources.work, delta)?;
         if resources.work > limits.max_work {
             return Err(Error::Resource);
@@ -126,7 +134,38 @@ impl<'a> Quote<'a> {
     }
 
     pub(super) fn compile_external(plan_bytes: usize) -> Result<usize, Error> {
-        add(plan_bytes, add(4096, mul(2, std::mem::size_of::<super::sdk::SourceExecutionBinding>())?)?)
+        let bindings = mul(2, std::mem::size_of::<super::sdk::SourceExecutionBinding>())?;
+        // Pending -> imported ownership moves, but both enclosing layouts and
+        // two descriptor copies may overlap during source construction. The
+        // resolved owner remains external, with its canonical composition live.
+        // Includes legacy None layout growth; never hides it in old slack.
+        let headers = add(super::import::owner_header_bytes()?, std::mem::size_of::<crate::ResolvedExperimentComposition>())?;
+        let descriptors = mul(2, Self::resolved_descriptor()?)?;
+        // Canonical Vec growth bound, the separately retained model string,
+        // and two fixed-length Digest String owners in the opaque resolver.
+        let canonical = add(mul(2, super::sdk::MAX_EXPERIMENT_BYTES)?, 1024 + 2 * 64)?;
+        add(plan_bytes, add(add(add(add(4096, bindings)?, headers)?, descriptors)?, canonical)?)
+    }
+
+    /// Historical scalar estimate, NOT a complete representation-backed peak
+    /// price or preparse protection. Generic resolution does not call it.
+    /// The old 27/85 entry assumptions are not an independently verified census
+    /// of every serialized optional field. Python/native allocation growth and
+    /// overlap remain unpriced here. Retained owner quotes below stay separate.
+    pub(super) fn resolution_bound(bytes: usize) -> Result<usize, Error> {
+        if bytes == 0 || bytes > super::sdk::MAX_EXPERIMENT_BYTES { return Err(Error::Resource); }
+        let fixed = add(std::mem::size_of::<crate::ExperimentDocument>(),
+            std::mem::size_of::<[(&str, &str, super::sdk::SelectedKernel); 20]>())?;
+        let bound = add(add(add(add(mul(bytes, 10)?, mul(27 + 85, 1024)?)?, fixed)?,
+            std::mem::size_of::<crate::ResolvedExperimentComposition>())?, mul(2, Self::resolved_descriptor()?)?)?;
+        if bound > pllm_garble::fusefss_backend::MAX_ALLOCATION_BYTES { return Err(Error::Resource); }
+        Ok(bound)
+    }
+
+    pub(super) fn resolved_descriptor() -> Result<usize, Error> {
+        let bytes = add(std::mem::size_of::<super::sdk::ResolvedAdmission>(), 3 * 1024)?;
+        if bytes > pllm_garble::fusefss_backend::MAX_ALLOCATION_BYTES { return Err(Error::Resource); }
+        Ok(bytes)
     }
 
     // SDK reporting uses its conservative source bound; native recomputes from
@@ -142,7 +181,8 @@ impl<'a> Quote<'a> {
         let scratch = add(add(mul(super::MAX_NODES, 512)?, mul(super::sdk::MAX_CONFIG_BYTES, 3)?)?,
             super::sdk::MAX_CONTRACT_BYTES)?;
         let external_scratch = Self::compile_external(owned)?.checked_sub(owned).ok_or(Error::Resource)?;
-        let base = add(add(add(add(add(mul(owned, 3)?, source_bytes)?, nodes)?, energy)?, scratch)?, external_scratch)?;
+        let base = add(add(add(add(add(add(mul(owned, 3)?, source_bytes)?, nodes)?, energy)?, scratch)?, external_scratch)?,
+            std::mem::size_of::<super::Program>())?;
         add(base, if proofs { pllm_garble::fusefss_backend::MAX_ALLOCATION_BYTES / 3 } else { 0 })
     }
 
@@ -159,7 +199,7 @@ impl<'a> Quote<'a> {
         let energy = if proofs { super::energy::reservation_bound(plan.prefill.operations.len())? } else { 0 };
         let nodes = mul(plan.prefill.operations.len(),
             std::mem::size_of::<super::program::Node>() + 2 * std::mem::size_of::<Vec<usize>>() + 10 * 8)?;
-        let metadata = add(add(add(add(source.reservation_bytes(), energy)?, nodes)?,
+        let metadata = add(add(add(add(add(source.reservation_bytes(), std::mem::size_of::<super::Program>())?, energy)?, nodes)?,
             add(mul(meta_nodes, 128)?, mul(meta_bytes, 2)?)?)?,
             mul(add(plan.prefill.operations.len(), plan.decode.operations.len())?, 4096)?)?;
         let remainder = cap.checked_sub(mul(metadata, 3)?).ok_or(Error::Resource)? / 3;
@@ -275,11 +315,11 @@ impl<'a> Quote<'a> {
         if let Some((wave, backing_work)) = wave {
             // Only the residual is new: tensor virtual lookup/group/hash work
             // uses actual spans, never span capacity. Backing copies were spent
-            // before construction under the existing six-constructor allowance.
+            // before construction under the twelve-known-entrypoint tariff.
             // The additive chunk tariff is separate: NEVER subtract it here.
             let residual = wave.construction_work.checked_sub(backing_work)
                 .ok_or(Error::Resource)?;
-            quote.resources.work = add(quote.resources.work, mul(residual, 6)?)?;
+            quote.resources.work = add(quote.resources.work, mul(residual, WAVE_ENTRYPOINT_SCHEDULE_BIRTHS)?)?;
         }
         Ok(quote)
     }
@@ -447,15 +487,19 @@ mod lookup_metadata_tests {
         // Private arithmetic controls only; production census always comes from
         // the original Plan. No caller setter or replacement ledger is exposed.
         let prefix = 37;
-        for chunks in [usize::MAX / 128 + 1, usize::MAX / 768 + 1] {
+        for chunks in [usize::MAX / 128 + 1, usize::MAX / 1536 + 1] {
             let mut resources = Resources { work: prefix, ..Resources::default() };
             assert_eq!(Quote::wave_lookup_metadata(&mut resources, Limits::default(), chunks),
                 Err(Error::Resource));
             assert_eq!(resources.work, prefix);
         }
-        let mut resources = Resources { work: usize::MAX - 767, ..Resources::default() };
+        let mut resources = Resources { work: usize::MAX - 1535, ..Resources::default() };
         assert_eq!(Quote::wave_lookup_metadata(&mut resources, Limits::default(), 1),
             Err(Error::Resource));
-        assert_eq!(resources.work, usize::MAX - 767);
+        assert_eq!(resources.work, usize::MAX - 1535);
+        let mut resources = Resources { work: usize::MAX - 1536, ..Resources::default() };
+        assert_eq!(Quote::wave_lookup_metadata(&mut resources,
+            Limits { max_work: usize::MAX, ..Limits::default() }, 1), Ok(()));
+        assert_eq!(resources.work, usize::MAX);
     }
 }

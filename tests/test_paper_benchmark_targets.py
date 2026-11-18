@@ -1,8 +1,9 @@
 """Inert benchmark wiring regressions; capture is NOT binding/execution evidence.
 
 Installed pllm is authoritative. Only the repository root is added for examples.
-All component constructors are genuine; only Pipeline/Experiment are captured.
-They do not validate composition admission, source binding, or native execution.
+All component constructors are genuine; most Pipeline/Experiment calls are captured.
+The final FSS policy regression also constructs real configuration objects.
+These do not validate native admission, source binding, or native execution.
 """
 
 import builtins
@@ -158,13 +159,13 @@ def capture(monkeypatch, sdk, papers):
 
     pipeline = Mock(side_effect=pipeline_capture)
     experiment = Mock(side_effect=experiment_capture)
-    for owner in (sdk.pllm, sdk.configuration, *papers.values()):
+    for owner in (sdk.pllm, *papers.values()):
         for name, replacement in (
             ("Pipeline", pipeline), ("Experiment", experiment),
         ):
             # No ComponentRef or family constructor is ever replaced.
             # Covers both imported aliases and factory-local lazy imports.
-            if owner in (sdk.pllm, sdk.configuration) or name in vars(owner):
+            if owner is sdk.pllm or name in vars(owner):
                 monkeypatch.setattr(owner, name, replacement)
     return SimpleNamespace(
         pipeline=pipeline, experiment=experiment,
@@ -386,12 +387,12 @@ def test_factory_explicit_primitive_capture_not_admission(sdk, papers, capture, 
                 "residual": (protocols.FSSAdd, "pllm/fss-add/v1", {}),
                 "head": (protocols.FSSPublicDot, "pllm/fss-public-dot/v1", {"capacity": "full-vocabulary"}),
                 "selection": (protocols.FSSArgmax, "pllm/fss-argmax/v1", {}),
-                "material": (preparation.TrustedDealerOneUseFSSMaterial, "pllm/fss-one-use-material/v1", {}),
-                "source": (sources.FSSSourceBinding, "pllm/fss-source-binding/v1", {}),
+                "material": (preparation.TrustedDealerOneUseFSSMaterial, "pllm/fss-one-use-material/v1", {"material_delivery": "single"}),
+                "source": (sources.FSSSourceBinding, "pllm/fss-source-binding/v1", {"capacity": "decoder"}),
                 "numeric": (numeric.Ring50Q12Edges, "pllm/ring50-q12-edges/v1", {
                     "revision": "fusefss.dense-rope-ring50-q12.v1", "ranges": "source-derived",
                 }),
-                "schedule": (schedulers.FSSOnlineSchedule, "pllm/fss-online-schedule/v1", {}),
+                "schedule": (schedulers.FSSOnlineSchedule, "pllm/fss-online-schedule/v1", {"online_schedule": "serial"}),
                 "transport": (protocols.FSSAuthenticatedRoleTransport, "pllm/fss-authenticated-role-transport/v1", {}),
                 "topology": (TrustedDealerTwoShareRoles, "pllm/trusted-dealer-two-share/v1", {}),
                 "state": (FixedCountPrivatePrefix, "pllm/fixed-count-private-prefix/v1", {}),
@@ -625,6 +626,25 @@ def test_factory_explicit_primitive_capture_not_admission(sdk, papers, capture, 
     capture.experiment.assert_called_once()
 
 
+def test_fss_legacy_factory_keeps_four_slot_order_and_literal_wire(
+        sdk, papers, capture, tmp_path, no_source_io):
+    model = sdk.Model.path(str(tmp_path))
+    budget = sdk.ExecutionBudget(requests=1, max_input_tokens=4, max_new_tokens=1)
+    legacy = papers["fusefss"].experiment(model=model, budget=budget)
+    assert legacy.pipeline.model is model and legacy.budget is budget
+    assert legacy.pipeline.profile == "research.fusefss_source_cpu"
+    components = legacy.pipeline.components
+    assert tuple(components) == ("linear", "topology", "state", "kernels")
+    wire = {slot: component.to_spec() for slot, component in components.items()}
+    assert json.dumps(wire, sort_keys=True, separators=(",", ":")).encode("utf-8") == (
+        b'{"kernels":{"component":"pllm/cpu","params":{"threads":1}},'
+        b'"linear":{"component":"pllm/fusefss-source-decoder/v1","params":'
+        b'{"capacity":"decoder","numeric_profile":"fusefss.dense-rope-ring50-q12.v1"}},'
+        b'"state":{"component":"pllm/fixed-count-private-prefix/v1","params":{}},'
+        b'"topology":{"component":"pllm/trusted-dealer-two-share/v1","params":{}}}'
+    )
+
+
 @pytest.mark.parametrize("paper", RESPONSE)
 def test_response_main_passes_all_public_benchmark_keywords(main_spies, paper):
     spy = main_spies(paper)
@@ -798,3 +818,33 @@ def test_factory_rejects_invalid_model_type_before_binding(sdk, papers, paper, n
     # An AssertionError from IO/execution sentinels cannot satisfy this refusal.
     with pytest.raises(sdk.configuration.ConfigurationError, match="model must satisfy the ModelSource contract"):
         papers[paper].benchmark_experiment(model=object())
+
+
+@pytest.mark.parametrize("kind", ["huggingface", "safetensors"])
+def test_fss_paper_factory_real_twenty_pipeline_has_complete_borrowed_policy(sdk, papers, no_source_io, kind):
+    """Real configuration, not capture; still no native/source execution claim."""
+    from pllm._decoder_admission import require_decoder_experiment, require_decoder_source_record
+    from pllm.profiles import (_fss_policy, resolve_runtime_composition,
+                               resolve_decoder_runtime_composition,
+                               resolve_forward_runtime_composition)
+    model = sdk.Model("unused/configuration-only", kind=kind)
+    exp = papers["fusefss"].benchmark_experiment(model=model)
+    assert type(exp) is sdk.configuration.Experiment
+    assert type(exp.pipeline) is sdk.configuration.Pipeline
+    assert exp.pipeline.model is model and len(exp.pipeline.components) == 20
+    original = exp.canonical_bytes()
+    require_decoder_experiment(exp)
+    require_decoder_source_record(exp.to_spec())
+    policy = _fss_policy(exp.pipeline)
+    assert (policy.selected, policy.numeric_profile, policy.capacity,
+            policy.online_schedule, policy.material_delivery) == (
+                True, "fusefss.dense-rope-ring50-q12.v1", "decoder", "serial", "single")
+    composition = resolve_runtime_composition(exp.pipeline)
+    assert composition.runtime_kind == "fss" and composition.requires_preparation
+    assert resolve_decoder_runtime_composition(exp.pipeline) == composition
+    with pytest.raises(sdk.configuration.ConfigurationError, match="forward"):
+        resolve_forward_runtime_composition(exp.pipeline)
+    with pytest.raises(sdk.configuration.ConfigurationError, match="forward"):
+        sdk.configuration.Experiment(exp.name, exp.pipeline, exp.deployment, sdk.ForwardBudget(1, 2))
+    assert exp.canonical_bytes() == original
+    assert exp.configuration_digest() == sdk.configuration.Experiment.from_json(exp.to_json()).configuration_digest()

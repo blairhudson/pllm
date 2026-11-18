@@ -35,7 +35,7 @@ from pllm.deployment.resources import reserve_incremental_memory, reserve_increm
 from .delegated_transport import _connections
 from .delegated_worker import _Reservation, _PayloadResponse, _body
 from .replicated_worker import native_call
-from .fss_source import resolve_client_source, load_role_source
+from .fss_source import resolve_client_source, load_role_source, _policy, _check_contract_policy
 from .fss_child_status import (StatusWriter, source_status_scope, ExecutionProgress,
                                PROGRESS_SAMPLES, _UPDATE, _END, _FAIL)
 from .fss_tape import MaterialTape, MATERIAL_RECEIVE_BYTES, MATERIAL_RECEIVE_RECORDS, MATERIAL_RECEIVE_PYTHON_BYTES
@@ -315,8 +315,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
     Decoder admission requires the client's remaining_seconds; ttl is its local
     maximum. The admission-time clamp cannot be refreshed by subsequent traffic.
     """
-    configured_capacity = experiment.pipeline.components["linear"].params.get("capacity", "capsule")
-    configured_delivery = p.material_delivery(experiment.pipeline.components["linear"].params.get("material_delivery", "single"))
+    policy = _policy(experiment)
+    configured_capacity = policy.capacity
+    configured_delivery = policy.material_delivery
     if (type(ttl) not in (int, float) or not math.isfinite(ttl)
             or not 0 < ttl <= timeout_limit(configured_capacity)):
         raise ValueError("FuseFSS lifetime differs")
@@ -331,6 +332,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         source = resolve_client_source(experiment, expected_pins=source_pins, **status.callbacks)
     capacity = transport_capacity(source.contract)
     delivery = transport_material_delivery(source.contract)
+    _check_contract_policy(source.contract, policy)
     if capacity != configured_capacity or delivery != configured_delivery:
         raise ValueError("FuseFSS native source policy differs from configuration")
     # One shared/refcounted owner covers admission, native callbacks, incoming
@@ -340,8 +342,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
     # This online owner is a checked subdivision of the existing ROLE_MEMORY,
     # not an increase or reuse of the offline batch allowance. Benchmark pricing
     # enumerates it alongside native/source/HTTP/AEAD owners under the same cap.
-    receive_python = (MATERIAL_RECEIVE_PYTHON_BYTES if experiment.pipeline.components["linear"].params.get(
-        "online_schedule") in ("wavefront-v1", "tensor-v1") else 0)
+    receive_python = (MATERIAL_RECEIVE_PYTHON_BYTES if policy.online_schedule in ("wavefront-v1", "tensor-v1") else 0)
     configuration = experiment.configuration_digest()
     epoch = secrets.token_hex(32)
     active = None
@@ -820,6 +821,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     raise ValueError("FuseFSS source admission retired")
                 status.phase("source_contract")
                 local_contract = source.runtime_contract(experiment, rows, outputs)
+                _check_contract_policy(json.loads(local_contract), policy)
                 if (local_contract != attempt.contract or transport_capacity(local_contract) != capacity
                         or transport_material_delivery(local_contract) != delivery):
                     raise ValueError("FuseFSS source runtime contract differs")
@@ -1186,7 +1188,7 @@ def main():
     if args.role not in p.ROLES or not 1 <= args.port <= 65535:
         parser.error("valid role and port required")
     experiment = Experiment.from_spec(json.loads(os.environ["PLLM_ROLE_EXPERIMENT_JSON"]))
-    capacity = experiment.pipeline.components["linear"].params.get("capacity", "capsule")
+    capacity = _policy(experiment).capacity
     status = StatusWriter.from_environment()
     try:
         app = create_fss_worker_app(experiment, args.role, os.environ["PLLM_FSS_API_KEY"],

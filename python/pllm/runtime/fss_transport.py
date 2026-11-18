@@ -20,6 +20,7 @@ from .fss_protocol import (
 from .fss_tape import (MaterialTape, TapeResources, capacity_limits, DISK_HEADROOM_BYTES,
                        MAX_METADATA_BYTES, MAX_PACKET_BYTES)
 from . import fss_protocol as p
+from .fss_source import _policy, _check_contract_policy
 
 
 DECODER_TIMEOUT_LIMIT = 24 * 60 * 60
@@ -398,7 +399,9 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
     """Return fixed-count token IDs after both complete one-use holder responses."""
     capacity = transport_capacity(source.contract)
     delivery = transport_material_delivery(source.contract)
-    configured_delivery = p.material_delivery(experiment.pipeline.components["linear"].params.get("material_delivery", "single"))
+    policy = _policy(experiment)
+    _check_contract_policy(source.contract, policy)
+    configured_delivery = policy.material_delivery
     if delivery != configured_delivery:
         raise ValueError("FuseFSS native source material delivery differs")
     if (type(timeout) not in (float, int) or not math.isfinite(timeout) or not 0 < timeout <= timeout_limit(capacity)
@@ -433,6 +436,7 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
                 raise ProtocolError("FuseFSS request cancelled", 499)
             boundary("client", "contract", "entered")
             contract = source.runtime_contract(experiment, len(ids), outputs)
+            _check_contract_policy(_contract(contract), policy)
             if transport_capacity(contract) != capacity or transport_material_delivery(contract) != delivery:
                 raise ValueError("FuseFSS runtime capacity differs from source")
             boundary("client", "contract", "validated")

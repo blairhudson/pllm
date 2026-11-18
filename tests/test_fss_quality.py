@@ -26,6 +26,40 @@ def experiment(profile=PROFILES[0], name="fss-quality"):
         ExecutionBudget(requests=8,max_input_tokens=8,max_new_tokens=3))
 
 
+@pytest.mark.parametrize("mismatch", [None, "numeric_profile", "capacity", "material_delivery",
+                                      "online_schedule", "configuration", "composition"])
+def test_selected_reference_identity_is_metadata_only_and_policy_exact(tmp_path, monkeypatch, mismatch):
+    from pllm import _native, model_loader
+    from test_fss_source import selected_experiment
+
+    candidate = selected_experiment(tmp_path, rows=2, outputs=3)
+    contract = {"schema_version": "pllm.fss.sdk-contract.v1", "weights": "public",
+        "runtime_kind": "fss", "client_runtime": "compiled_fss_v1",
+        "numeric_profile": PROFILES[1], "ring_bits": 50, "fractional_bits": 12,
+        "capacity": "decoder", "configuration": candidate.configuration_digest(),
+        "composition": candidate.pipeline.digest(), "source_lock": "a" * 64, "tokenizer": "b" * 64,
+        "input_rows": 2, "output_tokens": 3, "vocabulary": 7}
+    if mismatch is not None:
+        contract[mismatch] = {"numeric_profile": PROFILES[0], "capacity": "capsule",
+            "material_delivery": "batch-v1", "online_schedule": "wavefront-v1",
+            "configuration": "c" * 64, "composition": "d" * 64}[mismatch]
+    source = SimpleNamespace(contract=contract, source_lock_digest="a" * 64,
+                             tokenizer_digest="b" * 64, checkpoint_digest="e" * 64)
+    def forbidden(*args, **kwargs):
+        pytest.fail("identity inspection reached native/model/reference execution")
+
+    monkeypatch.setattr(_native, "resolve_experiment", forbidden)
+    monkeypatch.setattr(model_loader, "resolve_model", forbidden)
+    monkeypatch.setattr(quality, "_reference_trajectories", forbidden)
+    if mismatch is None:
+        identity = quality._fss_numeric(candidate, source)
+        assert identity is contract
+        assert identity["numeric_profile"] == PROFILES[1] and identity["source_lock"] == "a" * 64
+    else:
+        with pytest.raises(outcomes.QualityIntegrityError):
+            quality._fss_numeric(candidate, source)
+
+
 @pytest.fixture
 def fss_controls(quality_controls,monkeypatch):
     from tokenizers import Tokenizer,models,pre_tokenizers

@@ -34,8 +34,8 @@ def funded_loader(monkeypatch):
     from types import SimpleNamespace as NS
     from pllm.runtime.servers import _FundedSourceLifetime
 
-    exp = NS(budget=NS(max_input_tokens=15, max_new_tokens=1),
-        pipeline=NS(components={"linear": NS(params={"online_schedule": "tensor-v1"})}))
+    exp = experiment(Path("unread"), profile=CHECKED, rows=15, outputs=1,
+                     capacity="decoder", online_schedule="tensor-v1")
     record = {"capacity": "decoder", "source_float32_bytes": 4,
               "numeric_profile": CHECKED, "source_shapes": {}}
     frozen = source.FrozenFssSource(None, Path("unread"), b"saved", b"{}", b"{}",
@@ -45,14 +45,16 @@ def funded_loader(monkeypatch):
     payload = _FundedSourceLifetime(frozen, dict(frozen.snapshot_pins))
     state.payload = payload
     monkeypatch.setattr(source, "_experiment", lambda actual: (b"saved", None, CHECKED, "decoder"))
+    monkeypatch.setattr(source, "_resolved_experiment", lambda actual:
+        source._FssAdmission(b"saved", None, source._policy(exp), None))
 
-    def contract(self, actual, rows, outputs):
+    def contract(self, actual, rows, outputs, *, admission=None):
         assert self is frozen and actual is exp
         assert (rows, outputs) == (14, 1)
         state.events.append("contract14/1")
         return canonical(record)
 
-    monkeypatch.setattr(source.FrozenFssSource, "runtime_contract", contract)
+    monkeypatch.setattr(source, "_runtime_contract_in_metadata", contract)
     monkeypatch.setattr(source, "_locked", lambda *args: ("a" * 64, "b" * 64, {}))
     monkeypatch.setattr(source, "resolve_client_source", lambda *a, **k: pytest.fail("fresh resolution"))
     monkeypatch.setattr(source, "_rotary_specs", lambda record: [])
@@ -348,6 +350,10 @@ def description_boundary(tmp_path, monkeypatch):
             pytest.fail("geometry refusal must precede resolver/store/builder acquisition")
 
         monkeypatch.setattr(source, "_experiment", validate)
+        def resolve(actual):
+            encoded, model, _, _ = validate(actual)
+            return source._FssAdmission(encoded, model, source._policy(actual), None)
+        monkeypatch.setattr(source, "_resolved_experiment", resolve)
         monkeypatch.setattr(source, "resolve_client_source", no_acquisition)
         monkeypatch.setattr(source, "_store", no_acquisition)
         monkeypatch.setattr(_native, "FssSourceBuilder", no_acquisition, raising=False)
@@ -539,7 +545,8 @@ def inert_frozen_source():
 def test_runtime_contract_identity_precedes_shared_envelope(
         monkeypatch, description_boundary, inert_frozen_source):
     exp, events = description_boundary()
-    monkeypatch.setattr(source, "_experiment", lambda actual: (b"different", None, GPT, "capsule"))
+    monkeypatch.setattr(source, "_resolved_experiment", lambda actual:
+        source._FssAdmission(b"different", None, source._policy(exp), None))
     monkeypatch.setattr(source, "_request_envelope", forbidden)
     monkeypatch.setattr(source, "_document", forbidden)
     with pytest.raises(source.FssSourceError, match="^FuseFSS requires exact admitted Experiment$"):
@@ -792,7 +799,125 @@ def experiment(root, profile=GPT, rows=3, outputs=3, capacity="capsule", materia
                       numeric_profile=profile, capacity=capacity, material_delivery=material_delivery,
                       online_schedule=online_schedule),
                       deployment=Deployment.local(root="local://fss-source-test"),
-                      budget=ExecutionBudget(requests=1, max_input_tokens=rows, max_new_tokens=outputs))
+                       budget=ExecutionBudget(requests=1, max_input_tokens=rows, max_new_tokens=outputs))
+
+
+def selected_experiment(root, *, rows=1, outputs=2):
+    """Independent pinned twenty-slot declaration; no production matcher table."""
+    from pllm.configuration import ComponentRef, Pipeline
+    members = {
+        "embedding": ("fss-private-public-table-lookup/v1", {}),
+        "linear": ("fss-public-dot/v1", {}), "rescale": ("fss-signed-trunc-floor/v1", {}),
+        "activation": ("fss-silu/v1", {}), "normalization": ("fss-rmsnorm/v1", {}),
+        "rotary": ("fss-rotary/v1", {}), "private_dot": ("fss-private-dot/v1", {}),
+        "softmax": ("fss-softmax/v1", {}), "gated_multiply": ("fss-secret-gated-multiply/v1", {}),
+        "residual": ("fss-add/v1", {}), "head": ("fss-public-dot/v1", {"capacity": "full-vocabulary"}),
+        "selection": ("fss-argmax/v1", {}),
+        "material": ("fss-one-use-material/v1", {"material_delivery": "single"}),
+        "source": ("fss-source-binding/v1", {"capacity": "decoder"}),
+        "numeric": ("ring50-q12-edges/v1", {"revision": ROPE, "ranges": "source-derived"}),
+        "schedule": ("fss-online-schedule/v1", {"online_schedule": "serial"}),
+        "transport": ("fss-authenticated-role-transport/v1", {}),
+        "topology": ("trusted-dealer-two-share/v1", {}),
+        "state": ("fixed-count-private-prefix/v1", {}), "kernels": ("cpu", {"threads": 1}),
+    }
+    return Experiment("selected-fss-source", Pipeline(Model.path(str(root)), components={
+        name: ComponentRef("pllm/" + identity, params) for name, (identity, params) in members.items()}),
+        Deployment.local(root="local://selected-fss-test"), ExecutionBudget(1, rows, outputs))
+
+
+def test_selected_original_native_owner_binds_geometry_contract_and_import_once(tmp_path, monkeypatch):
+    """Genuine native binding; retained observer owners do not prove final release."""
+    from contextlib import contextmanager
+    write_checkpoint(tmp_path, profile=ROPE, vocabulary=4, all_f32=True)
+    exp = selected_experiment(tmp_path)
+    encoded = exp.canonical_bytes()
+    configuration = exp.configuration_digest()
+    original_serialize = Experiment.canonical_bytes
+    original_resolve = _native.resolve_experiment
+    original_builder = _native.FssSourceBuilder
+    original_reserve = source.tokenizer_admission.reserve_decoder_metadata
+    state = {"active": False, "serializations": 0, "owners": [], "builders": []}
+
+    @contextmanager
+    def reserve(**kwargs):
+        assert kwargs == {"extra_bytes": _native.resolved_experiment_fixed_owner_bytes() + 6144}
+        with original_reserve(**kwargs):
+            assert not state["active"]
+            state["active"] = True
+            try:
+                yield
+            finally:
+                assert all(builder.closed for builder in state["builders"])
+                state["active"] = False
+
+    def serialize(actual):
+        assert state["active"] and actual is exp
+        state["serializations"] += 1
+        return original_serialize(actual)
+
+    def resolve(payload):
+        assert state["active"] and payload == encoded
+        owner = original_resolve(payload)
+        state["owners"].append(owner)
+        return owner
+
+    class BoundOnly:
+        def __new__(cls, *args, **kwargs):
+            pytest.fail("selected composition used legacy constructor")
+
+        @staticmethod
+        def from_resolved(owner, config, rows, outputs):
+            assert state["active"] and owner is state["owners"][-1]
+            assert all(builder.closed for builder in state["builders"])
+            native = original_builder.from_resolved(owner, config, rows, outputs)
+            class Tracked:
+                closed = False
+                def __getattr__(self, name):
+                    return getattr(native, name)
+                def close(self):
+                    assert state["active"]
+                    native.close()
+                    self.closed = True
+            builder = Tracked()
+            state["builders"].append(builder)
+            return builder
+
+    monkeypatch.setattr(source.tokenizer_admission, "reserve_decoder_metadata", reserve)
+    monkeypatch.setattr(Experiment, "canonical_bytes", serialize)
+    monkeypatch.setattr(_native, "resolve_experiment", resolve)
+    monkeypatch.setattr(_native, "FssSourceBuilder", BoundOnly)
+    monkeypatch.setattr(_native, "fss_source_contract", forbidden)
+    frozen = source.resolve_client_source(exp)
+    assert state["serializations"] == len(state["owners"]) == 1
+    assert len(state["builders"]) == 2
+    assert frozen.experiment_bytes == encoded
+    assert frozen.contract["configuration"] == configuration
+    assert frozen.contract["composition"] == exp.pipeline.digest()
+    assert (frozen.contract["numeric_profile"], frozen.capacity, frozen.material_delivery) == (ROPE, "decoder", "single")
+    frozen.runtime_contract(exp, 1, 2)
+    assert state["serializations"] == len(state["owners"]) == 2
+    assert len(state["builders"]) == 3
+    loaded = source.load_role_source(exp, source=frozen, expected_pins=frozen.snapshot_pins,
+                                     input_rows=1, outputs=2)
+    try:
+        assert state["serializations"] == len(state["owners"]) == 3
+        assert len(state["builders"]) == 5
+        assert loaded.manifest["profile"] == ROPE
+        assert loaded.manifest["contract"] == hashlib.sha256(loaded.contract_bytes).hexdigest()
+    finally:
+        loaded.close()
+
+
+@pytest.mark.parametrize("mismatch", ["experiment", "pins"])
+def test_selected_supplied_source_rejects_original_identity_mismatch(tmp_path, mismatch):
+    write_checkpoint(tmp_path, profile=ROPE, vocabulary=4, all_f32=True)
+    exp = selected_experiment(tmp_path)
+    frozen = source.resolve_client_source(exp)
+    changed = exp.with_params(name="different-original") if mismatch == "experiment" else exp
+    pins = {} if mismatch == "pins" else frozen.snapshot_pins
+    with pytest.raises(source.FssSourceError, match="snapshot pins differ|exact admitted Experiment"):
+        source.load_role_source(changed, source=frozen, expected_pins=pins, input_rows=1, outputs=2)
 
 
 @pytest.fixture

@@ -70,7 +70,7 @@ def importer(tmp_path, monkeypatch):
         event("headers")
         return NS(clear_cache=lambda: event("clear_cache")), specs
 
-    def source_contract(*_args):
+    def source_contract(*_args, admission):
         event("contract")
         return contract, record
 
@@ -125,8 +125,9 @@ def importer(tmp_path, monkeypatch):
             self.closed = True
             event("builder_close")
 
-    monkeypatch.setattr(source, "_experiment", lambda _exp:
-                        (b"experiment", model, "fixture-profile", "capsule"))
+    monkeypatch.setattr(source, "_resolved_experiment", lambda _exp: source._FssAdmission(
+        b"experiment", model, NS(selected=False, numeric_profile="fixture-profile",
+            capacity="capsule", online_schedule="serial", material_delivery="single"), None))
     monkeypatch.setattr(source, "_geometry", lambda *_args: event("geometry"))
     monkeypatch.setattr(source, "_files", lambda *_args: event("inventory") or identities)
     monkeypatch.setattr(source, "_unchanged", lambda *_args: event("unchanged"))
@@ -186,7 +187,7 @@ def test_resolution_phase_precedes_decoder_metadata_reservation(importer, monkey
     monkeypatch.setattr(source, "Experiment", type(importer.experiment))
 
     @contextmanager
-    def reservation():
+    def reservation(*, extra_bytes):
         importer.events.append("reservation")
         raise ValueError("mock metadata reservation failure")
         yield  # pragma: no cover
@@ -352,7 +353,7 @@ def test_metadata_failure_is_frozen_before_metadata_lease_retirement(importer, m
     retired = []
 
     @contextmanager
-    def reservation():
+    def reservation(*, extra_bytes):
         try:
             yield
         finally:

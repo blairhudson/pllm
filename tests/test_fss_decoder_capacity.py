@@ -20,6 +20,76 @@ from test_fss_worker import (Loaded, ORIGINS, client_key, cluster, configuration
 from test_fss_http_lifecycle import client_route
 
 
+def test_resolved_experiment_fixed_owner_describes_actual_frozen_type_not_backings():
+    import gc
+    from pllm import _native
+    owner = _native.resolve_experiment(configuration("decoder").canonical_bytes())
+    assert type(owner).__itemsize__ == 0
+    assert not gc.is_tracked(owner)
+    fixed = _native.resolved_experiment_fixed_owner_bytes()
+    assert type(fixed) is int and fixed > type(owner).__basicsize__
+    # Exact Rust sizeof is obtained inside the native function, not mirrored in
+    # Python. This comparison is not a complete peak/reservation coverage claim.
+
+
+@pytest.mark.parametrize("case", ["empty", "boundary", "oversized", "serializer-error"])
+def test_fss_serialized_envelope_is_checked_inside_metadata_before_native(monkeypatch, case):
+    """Envelope/lease orchestration only; boundary bytes are not native admission."""
+    from contextlib import contextmanager
+    from pllm.runtime import fss_source, tokenizer_admission
+    experiment = configuration("decoder")
+    encoded = b"x" * {"empty": 0, "boundary": 32768, "oversized": 32769,
+                      "serializer-error": 1}[case]
+    serializer_error = RuntimeError("serializer error sentinel")
+    native_error = RuntimeError("native resolver sentinel")
+    events = []
+    active = False
+
+    @contextmanager
+    def reserve(amount):
+        nonlocal active
+        assert amount - tokenizer_admission.DECODER_METADATA_MEMORY_BYTES == 96 + 6144
+        assert not active
+        active = True
+        events.append("reserve")
+        try:
+            yield
+        finally:
+            active = False
+            events.append("release")
+
+    def serialize(declaration):
+        assert declaration is experiment and active
+        assert events == ["reserve"]  # Exactly one serialization under the lease.
+        events.append("serialize")
+        if case == "serializer-error":
+            raise serializer_error
+        return encoded
+
+    def resolve_native(payload):
+        if case != "boundary":
+            pytest.fail("invalid envelope or serializer error reached native resolution")
+        assert active and payload is encoded
+        assert events == ["reserve", "serialize"]
+        events.append("native")
+        raise native_error
+
+    monkeypatch.setattr(fss_source._native, "resolved_experiment_fixed_owner_bytes", lambda: 96, raising=False)
+    monkeypatch.setattr(fss_source._native, "resolve_experiment", resolve_native)
+    monkeypatch.setattr(disk_resources, "reserve_incremental_memory", reserve)
+    monkeypatch.setattr(type(experiment), "canonical_bytes", serialize)
+    if case in {"empty", "oversized"}:
+        with pytest.raises(ValueError) as caught:
+            fss_source.resolve_client_source(experiment)
+        assert str(caught.value) == "FuseFSS Experiment exceeds its byte limit"
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            fss_source.resolve_client_source(experiment)
+        assert caught.value is (serializer_error if case == "serializer-error" else native_error)
+    assert not active
+    assert events == ["reserve", "serialize", *(["native"] if case == "boundary" else []), "release"]
+
+
 CONTRACT = p.canonical({"capacity": "decoder", "source_lock": "a" * 64})
 REQUEST = "12" * 32
 RECORDS = 3_530_000
@@ -382,18 +452,138 @@ async def test_failed_native_cleanup_never_refunds_decoder_storage_or_memory():
     assert releases == []
 
 
-@pytest.mark.parametrize("capacity,maximum", [("capsule", 600), ("decoder", 86400)])
+def sdk_capacity_configuration(capacity):
+    if capacity == "selected":
+        from test_fss_source import selected_experiment
+        return selected_experiment(Path("unused"))
+    return configuration(capacity)
+
+
+@pytest.mark.parametrize("capacity,maximum", [("capsule", 600), ("decoder", 86400), ("selected", 86400)])
 def test_sdk_uses_capacity_timeout_policy_without_changing_default(monkeypatch, capacity, maximum):
+    """Orchestration-only resolved-profile double, never native admission evidence."""
     from pllm.configuration import Experiment
     from pllm.runtime.fss_client import FssClient
     monkeypatch.setattr(Experiment, "resolve", lambda _: SimpleNamespace(client_runtime="compiled_fss_v1", model="unit"))
     endpoints = {role: (ORIGINS[role], client_key(role)) for role in p.ROLES}
+    experiment = sdk_capacity_configuration(capacity)
     for options, expected in (({}, 60), ({"timeout": maximum}, maximum)):
-        client = FssClient(configuration(capacity), endpoints, **options)
-        assert client.timeout == expected
-        client.close()
+        client = FssClient(experiment, endpoints, **options)
+        try:
+            assert client.timeout == expected
+            assert client._capacity == ("decoder" if capacity == "selected" else capacity)
+        finally:
+            client.close()
     with pytest.raises(ValueError, match="request lifetime"):
-        FssClient(configuration(capacity), endpoints, timeout=maximum + 1)
+        FssClient(experiment, endpoints, timeout=maximum + 1)
+
+
+@pytest.mark.parametrize("capacity", ["capsule", "decoder", "selected"])
+def test_sdk_capacity_policy_precedes_inherited_budget_checks(monkeypatch, capacity):
+    """Inherited workload seam only; resolved-profile double grants no admission."""
+    from pllm.configuration import ExecutionBudget, Experiment
+    from pllm.runtime.fss_client import FssClient
+
+    monkeypatch.setattr(Experiment, "resolve", lambda _: SimpleNamespace(client_runtime="compiled_fss_v1", model="unit"))
+    experiment = sdk_capacity_configuration(capacity).with_params(budget=ExecutionBudget(1, 33, 10))
+    endpoints = {role: (ORIGINS[role], client_key(role)) for role in p.ROLES}
+    if capacity == "capsule":
+        with pytest.raises(ValueError, match="bounded workload"):
+            FssClient(experiment, endpoints)
+    else:
+        client = FssClient(experiment, endpoints)
+        try:
+            assert client._capacity == "decoder"
+        finally:
+            client.close()
+
+
+@pytest.mark.parametrize("outcome", ["matching", "mismatch", "contract-error"])
+def test_sdk_selected_source_capacity_guard_and_contract_error_remain_strict(monkeypatch, outcome):
+    """Existing Frozen/contract doubles test orchestration, not native authority."""
+    from pllm.configuration import Experiment
+    from pllm.runtime import fss_source
+    from pllm.runtime.fss_client import FssClient
+    from test_fss_worker import Frozen
+
+    monkeypatch.setattr(Experiment, "resolve", lambda _: SimpleNamespace(client_runtime="compiled_fss_v1", model="unit"))
+    monkeypatch.setattr(fss_source, "FrozenFssSource", Frozen)
+    experiment = sdk_capacity_configuration("selected")
+    source = Frozen("client", "capsule" if outcome == "mismatch" else "decoder")
+    calls, runtime_contract = [], source.runtime_contract
+    failure = fss_source.FssSourceError("native contract error sentinel")
+
+    def contract(declaration, rows, outputs):
+        calls.append((declaration is experiment, rows, outputs))
+        if outcome == "contract-error":
+            raise failure
+        return runtime_contract(declaration, rows, outputs)
+
+    source.runtime_contract = contract
+    endpoints = {role: (ORIGINS[role], client_key(role)) for role in p.ROLES}
+    client = FssClient(experiment, endpoints, source=source)
+    try:
+        if outcome == "mismatch":
+            with pytest.raises(ValueError, match="source capacity differs"):
+                client._ensure_source()
+            assert not calls and not client._source_checked
+        elif outcome == "contract-error":
+            with pytest.raises(fss_source.FssSourceError) as caught:
+                client._ensure_source()
+            assert caught.value is failure
+            assert calls == [(True, 1, 2)] and not client._source_checked
+        else:
+            assert client._ensure_source() is source
+            assert client._ensure_source() is source
+            assert calls == [(True, 1, 2)] and client._source_checked
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("mutation", ["missing", "extra", "wrong-slot", "revision", "source-float32"])
+def test_sdk_selected_capacity_requires_complete_policy_and_preserves_numeric_rejection(monkeypatch, mutation):
+    """Real constructor/intent refusals plus corrupted-object orchestration defense."""
+    from copy import copy
+    from pllm._decoder_admission import require_decoder_pipeline
+    from pllm.configuration import ComponentRef, ConfigurationError, Experiment, Pipeline
+    from pllm.numeric import SourceFloat32
+    from pllm.runtime.fss_client import FssClient
+
+    experiment = sdk_capacity_configuration("selected")
+    components = dict(experiment.pipeline.components)
+    if mutation == "missing":
+        del components["activation"]
+    elif mutation == "extra":
+        components["extra"] = components["activation"]
+    elif mutation == "wrong-slot":
+        components["other-activation"] = components.pop("activation")
+    elif mutation == "revision":
+        numeric = components["numeric"]
+        components["numeric"] = ComponentRef(numeric.component, {
+            **numeric.params, "revision": "fusefss.dense-rope-checked-ranges-ring50-q12.v1"})
+    else:
+        components["numeric"] = SourceFloat32()
+    with pytest.raises(ConfigurationError):
+        Pipeline(experiment.pipeline.model, components=components)
+    pipeline = copy(experiment.pipeline)
+    object.__setattr__(pipeline, "components", components)
+    with pytest.raises(ConfigurationError, match="forward-only"):
+        require_decoder_pipeline(pipeline)
+    corrupted = copy(experiment)
+    object.__setattr__(corrupted, "pipeline", pipeline)
+    resolved = []
+
+    def resolve(declaration):
+        resolved.append(declaration is corrupted)
+        return SimpleNamespace(client_runtime="compiled_fss_v1", model="unit")
+
+    # Deliberately bypass only resolve for this defense-in-depth seam. Genuine
+    # SDK/source/native admission remains the separate public SDK regression.
+    monkeypatch.setattr(Experiment, "resolve", resolve)
+    endpoints = {role: (ORIGINS[role], client_key(role)) for role in p.ROLES}
+    with pytest.raises(ValueError, match="complete component policy"):
+        FssClient(corrupted, endpoints)
+    assert resolved == [True]
 
 
 def storage_reply(**changes):

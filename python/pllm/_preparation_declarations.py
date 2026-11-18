@@ -8,6 +8,13 @@ from typing import Literal, Self, cast
 from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationError
 
 
+class _Omitted:
+    __slots__ = ()
+
+
+_OMITTED = _Omitted()
+
+
 class TrustedDealerOneUseFSSMaterial(ComponentRef):
     """Declare trusted-dealer one-use FSS material without issuing seeds or tapes."""
 
@@ -17,12 +24,21 @@ class TrustedDealerOneUseFSSMaterial(ComponentRef):
         provider="pllm", distribution="pllm.run", version="1",
         category="pllm/preparation-provider", category_version="1", lifecycle_phase="compile",
         parameter_schema={
-            "type": "object", "properties": {}, "required": [], "additionalProperties": False,
+            "type": "object", "properties": {
+                "material_delivery": {"type": "string", "enum": ["single"]},
+            }, "required": [], "additionalProperties": False,
         },
     )
 
-    def __init__(self) -> None:
-        super().__init__(self.descriptor.component, {})
+    def __init__(
+        self, *, material_delivery: Literal["single"] | _Omitted = _OMITTED,
+    ) -> None:
+        params: dict[str, object] = {}
+        if material_delivery is not _OMITTED:
+            if type(material_delivery) is not str or material_delivery != "single":
+                raise ConfigurationError("material_delivery must be 'single'")
+            params["material_delivery"] = material_delivery
+        super().__init__(self.descriptor.component, params)
 
     @classmethod
     def from_params(cls, params: Mapping[str, object]) -> Self:
@@ -68,13 +84,6 @@ class OneUseRoleLocalMaterial(ComponentRef):
 
 
 __all__ += ["OneUseRoleLocalMaterial"]
-
-
-class _Omitted:
-    __slots__ = ()
-
-
-_OMITTED = _Omitted()
 
 
 class HEKeyContext(ComponentRef):

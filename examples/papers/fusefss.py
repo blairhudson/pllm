@@ -1,4 +1,7 @@
-"""FuseFSS primitive benchmark target; not an admitted full-checkpoint deployment."""
+"""FuseFSS selected 20-component target with generated-checkpoint SDK qualification.
+
+The offline trained-model target remains planned, not an admitted deployment.
+"""
 
 from pllm import Deployment, ExecutionBudget, Experiment, benchmark
 from pllm.configuration import ConfigurationError, Model, Pipeline
@@ -27,10 +30,11 @@ else:
 
 
 def benchmark_experiment(*, model=None, budget=None):
-    """Declare primitive bindings; missing registrations/admission fail closed.
+    """Declare the selected 20 bindings; native admission remains authoritative.
 
-    The offline Qwen source is a target, not evidence of decoder qualification.
-    Existing native gates remain authoritative; no diagnostic execution fallback.
+    This composition is SDK-qualified on a generated dense checkpoint, not the
+    offline trained Qwen target. That target remains planned and unqualified;
+    missing registrations/admission fail closed, with no diagnostic fallback.
     """
     model = MODEL if model is None else model
     if not isinstance(model, ModelSource):
@@ -67,15 +71,15 @@ def benchmark_experiment(*, model=None, budget=None):
                 "selection": FSSArgmax(),
                 # Trusted dealer + two shareholders; Driver consumes each
                 # material item once, including failed/abandoned requests.
-                "material": TrustedDealerOneUseFSSMaterial(),
-                "source": FSSSourceBinding(),
+                "material": TrustedDealerOneUseFSSMaterial(material_delivery="single"),
+                "source": FSSSourceBinding(capacity="decoder"),
                 # Source-derived bounds belong to individual edges/products;
                 # no global signed-38 range assumption is introduced.
                 "numeric": Ring50Q12Edges(
                     revision="fusefss.dense-rope-ring50-q12.v1",
                     ranges="source-derived",
                 ),
-                "schedule": FSSOnlineSchedule(),
+                "schedule": FSSOnlineSchedule(online_schedule="serial"),
                 "transport": FSSAuthenticatedRoleTransport(),
                 "topology": TrustedDealerTwoShareRoles(),
                 "state": FixedCountPrivatePrefix(),

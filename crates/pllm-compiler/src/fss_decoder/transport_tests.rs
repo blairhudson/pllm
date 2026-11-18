@@ -1,5 +1,9 @@
 use super::*;
 
+#[allow(dead_code)]
+#[path = "../../../pllm-garble/src/fixed_activation_table_values.rs"]
+mod frozen_activation_values;
+
 #[path = "transport_batch_tests.rs"]
 mod batching;
 #[path = "transport_diagnostics_admission_tests.rs"]
@@ -336,9 +340,13 @@ struct DealerEndpoint {
     counts: Arc<Counts>,
     settled: bool,
     fail_after: Option<usize>,
+    audit: Option<Vec<MaterialRequest>>,
 }
 impl DealerTransport for DealerEndpoint {
     fn deliver(&mut self, meta: MaterialRequest, packet: &[u8]) -> Result<(), Error> {
+        if let Some(records) = &mut self.audit {
+            records.push(meta);
+        }
         let n = self.counts.delivered.fetch_add(1, Ordering::SeqCst);
         if self.fail_after == Some(n) {
             return Err(Error::Context);
@@ -399,9 +407,12 @@ struct RoleEndpoint {
     frame_calls: usize,
     saved: Option<Zeroizing<Vec<u8>>>,
     trace: Trace,
+    audit: Option<SiluAudit>,
 }
 impl WorkerTransport for RoleEndpoint {
     fn material(&mut self, meta: MaterialRequest, reply: &mut Reply) -> Result<(), Error> {
+        // Classify at callback entry, before dequeue, validation or Reply::write.
+        let silu_epoch = self.audit.as_mut().and_then(|audit| audit.request(meta));
         let packet = self.material.receive()?;
         if !same_kernel(meta.kernel, packet.meta.kernel)
             || meta.pc != packet.meta.pc
@@ -411,6 +422,22 @@ impl WorkerTransport for RoleEndpoint {
         }
         self.material_calls += 1;
         let mut bytes = packet.bytes;
+        if let Some(audit) = &mut self.audit {
+            if audit.replay && self.role == 1 {
+                if silu_epoch == Some(0) && audit.saved.is_none() {
+                    audit.saved = Some((meta, Zeroizing::new(bytes.to_vec())));
+                } else if silu_epoch == Some(1) && !audit.injected {
+                    if let Some((old, saved)) = &audit.saved {
+                        if old.kernel.plan_digest == meta.kernel.plan_digest && old.pc == meta.pc {
+                            // Genuine current request/packet passed the unchanged checks above.
+                            assert!(!same_context(old.kernel.context, meta.kernel.context));
+                            audit.injected = true;
+                            return reply.write(saved);
+                        }
+                    }
+                }
+            }
+        }
         match self.fault {
             Fault::Panic => panic!("injected consumer drop"),
             Fault::CallbackError => return Err(Error::Context),
@@ -488,10 +515,16 @@ impl WorkerTransport for RoleEndpoint {
             self.settled = true;
             self.counts.worker[self.role as usize].fetch_add(1, Ordering::SeqCst);
             self.saved = None;
+            if let Some(audit) = &mut self.audit {
+                audit.saved = None;
+            }
             self.cancel.all();
         }
     }
-    fn observe(&mut self, selection: usize, node: usize, _shape: &[usize], shares: &[u64]) {
+    fn observe(&mut self, selection: usize, node: usize, shape: &[usize], shares: &[u64]) {
+        if let Some(audit) = &mut self.audit {
+            audit.observe(selection, node, shape, shares);
+        }
         self.trace
             .push((selection, node, Zeroizing::new(shares.to_vec())));
     }
@@ -538,6 +571,7 @@ fn endpoints(fault: Fault) -> (DealerEndpoint, [RoleEndpoint; 2], Inspection) {
         counts: counts.clone(),
         settled: false,
         fail_after: None,
+        audit: None,
     };
     let roles = std::array::from_fn(|role| RoleEndpoint {
         role: role as u8,
@@ -552,6 +586,7 @@ fn endpoints(fault: Fault) -> (DealerEndpoint, [RoleEndpoint; 2], Inspection) {
         frame_calls: 0,
         saved: None,
         trace: Vec::new(),
+        audit: None,
     });
     (
         dealer,
@@ -565,6 +600,294 @@ fn endpoints(fault: Fault) -> (DealerEndpoint, [RoleEndpoint; 2], Inspection) {
 }
 
 type Execution = (Result<TokenShares, Error>, Trace);
+
+// Optional test-only audit of the real dispatch loop. None preserves every
+// legacy endpoint/fault default. Dealer records have no invented node cursor.
+struct SiluAudit {
+    cursor: (usize, usize),
+    nodes: usize,
+    activation: usize,
+    input: usize,
+    requests: Vec<(usize, MaterialRequest)>,
+    inputs: Trace,
+    outputs: Trace,
+    replay: bool,
+    saved: Option<(MaterialRequest, Zeroizing<Vec<u8>>)>,
+    injected: bool,
+}
+impl SiluAudit {
+    fn new(program: &Program, activation: usize, input: usize, replay: bool) -> Self {
+        Self {
+            cursor: (0, 0), nodes: program.nodes.len(), activation, input,
+            requests: Vec::new(), inputs: Vec::new(), outputs: Vec::new(),
+            replay, saved: None, injected: false,
+        }
+    }
+    fn request(&mut self, meta: MaterialRequest) -> Option<usize> {
+        if self.cursor.1 != self.activation { return None; }
+        let epoch = self.cursor.0;
+        self.requests.push((epoch, meta));
+        Some(epoch)
+    }
+    fn observe(&mut self, epoch: usize, node: usize, shape: &[usize], shares: &[u64]) {
+        assert_eq!(self.cursor, (epoch, node));
+        if node == self.input || node == self.activation {
+            assert_eq!(shape, [1, 4, 1]);
+            assert_eq!(shares.len(), 4);
+            let records = if node == self.input { &mut self.inputs } else { &mut self.outputs };
+            records.push((epoch, node, Zeroizing::new(shares.to_vec())));
+        }
+        // Observation is of a completed node. Callbacks belong to the NEXT node.
+        self.cursor = if node + 1 == self.nodes { (epoch + 1, 0) } else { (epoch, node + 1) };
+    }
+}
+
+fn silu_transport_fixture(mode: crate::fss_decoder::OnlineSchedule) -> (Program, usize, usize) {
+    use crate::fss_decoder::{program::Code, RotaryCoefficients};
+    use pllm_garble::fusefss_backend::composition::{cache, gates};
+    let config = json!({"model_type":"qwen2","hidden_size":2,"intermediate_size":1,
+        "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
+        "vocab_size":3,"max_position_embeddings":5,"hidden_act":"silu",
+        "rms_norm_eps":"0.000001","rope_theta":10000,"tie_word_embeddings":true});
+    let geometry = DecoderPlan::validated_phase_geometry(2, 3).unwrap();
+    assert_eq!(geometry.padded_rows(), 4);
+    let semantic = pllm_models::lower_model_json(&serde_json::to_vec(&config).unwrap(), DecoderWorkload {
+        batch: 1, max_input_tokens: 2, max_new_tokens: 3,
+    }).unwrap();
+    let mut tensors: Vec<Tensor> = Vec::new();
+    let mut rotary = Vec::new();
+    let mut linear = 0;
+    let mut norm = 0;
+    for op in &semantic.prefill.operations {
+        if op.operator == Op::RotaryEmbedding {
+            // Authorial identity rotary fixture, NOT normal RoPE coefficients.
+            rotary.push(RotaryCoefficients::from_f32(&op.id, 10000, [4, 2], &[1.; 8], &[0.; 8]).unwrap());
+        }
+        let Some(id) = op.attributes["weight"].as_str() else { continue; };
+        if tensors.iter().any(|t| t.id() == id) { continue; }
+        match op.operator {
+            Op::TokenLookup => {
+                let values: Vec<_> = (0..3).flat_map(|r| (0..2).map(move |c| ((r * 7 + c * 5) % 17 - 8) * 256)).collect();
+                tensors.push(Tensor::from_q12(id, &[3, 2], &values).unwrap());
+            }
+            Op::RmsNorm => {
+                let gamma = match norm { 0 => [4096, 4160], 1 => [4032, 4096], _ => [4160, 4032] };
+                norm += 1;
+                tensors.push(Tensor::from_q12(id, &[2], &gamma).unwrap());
+            }
+            Op::Linear => {
+                // Same seven-linear authorial formula as the dense source fixture;
+                // [out,in], gate/up [1,2], down [2,1], including bias orientation.
+                let (kind, offset) = [(0, 0), (0, 2), (0, 4), (1, 0), (4, 0), (2, 0), (3, 0)][linear];
+                let rows = if matches!(linear, 4 | 5) { 1 } else { 2 };
+                let columns = if linear == 6 { 1 } else { 2 };
+                let values: Vec<_> = (offset..offset + rows as i64)
+                    .flat_map(|r| (0..columns as i64).map(move |c| ((r * 7 + c * 3 + kind * 5) % 11 - 5) * 64)).collect();
+                tensors.push(Tensor::from_q12(id, &[rows, columns], &values).unwrap());
+                if let Some(bias) = op.attributes["bias"].as_str() {
+                    let values: Vec<_> = (offset..offset + rows as i64).map(|r| ((r + kind) % 5 - 2) * 32).collect();
+                    tensors.push(Tensor::from_q12(bias, &[rows], &values).unwrap());
+                }
+                linear += 1;
+            }
+            _ => panic!("unexpected authorial source artifact"),
+        }
+    }
+    assert_eq!(linear, 7);
+    let source = Source::new(tensors).unwrap().with_rotary(rotary).unwrap();
+    let program = Program::compile_with_schedule(&semantic, source, 3, Limits::default(), mode).unwrap();
+    assert_eq!((program.initial, program.selections, program.sequence), (2, 3, 4));
+    let activations: Vec<_> = program.nodes.iter().enumerate().filter_map(|(node, n)| match n.code {
+        Code::Activation { silu: true, input } => Some((node, input)), _ => None,
+    }).collect();
+    assert_eq!(activations.len(), 1);
+    let (activation, input) = activations[0];
+    assert_eq!(program.nodes[activation].shape, [1, 4, 1]);
+    assert_eq!(program.nodes[input].shape, [1, 4, 1]);
+    assert!(input < activation);
+    // Bound the actual input corridor, never a guessed previous-node range.
+    // This is template inspection only; runtime evidence comes from execute().
+    {
+        let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let tables = cache::SourceTableCache::new(program.digest(), cache::Limits {
+            max_entries: cache::MAX_ENTRIES, max_retained_bytes: cache::MAX_RETAINED_BYTES,
+        }, &budget).unwrap();
+        let scalar = gates::silu_cached(program.nodes[input].range.gate(), &tables).unwrap().0;
+        assert_eq!((scalar.input_bits().len(), scalar.output_count()), (1, 1));
+        assert!(scalar.repetition_bound() >= 4);
+        assert!(scalar.tensor_repetition_bound() >= 4);
+        assert_eq!(scalar.material_steps().count(), 10);
+    }
+    (program, activation, input)
+}
+
+type AuditedSiluExecution = (
+    Result<(), Error>, DealerEndpoint,
+    [(Result<TokenShares, Error>, RoleEndpoint); 2], Inspection,
+);
+fn silu_transport_run(program: &Program, activation: usize, input: usize, replay: bool) -> AuditedSiluExecution {
+    let (mut dealer, [mut left, mut right], inspection) = endpoints(Fault::None);
+    dealer.audit = Some(Vec::new());
+    left.audit = Some(SiluAudit::new(program, activation, input, false));
+    right.audit = Some(SiluAudit::new(program, activation, input, replay));
+    let mut context = context(program);
+    context.session = [if replay { 91 } else { 90 }; 32];
+    context.session[0] = match program.online {
+        crate::fss_decoder::OnlineSchedule::Serial => 1,
+        crate::fss_decoder::OnlineSchedule::WavefrontV1 => 2,
+        crate::fss_decoder::OnlineSchedule::TensorV1 => 3,
+    };
+    let [input_a, input_b] = inputs(program);
+    let (d, a, b) = thread::scope(|scope| {
+        let d = scope.spawn(move || {
+            let result = prepare(program, context, &mut dealer);
+            (result, dealer)
+        });
+        let a = scope.spawn(move || {
+            let result = execute(program, 0, context, input_a, &mut left);
+            (result, left)
+        });
+        let b = scope.spawn(move || {
+            let result = execute(program, 1, context, input_b, &mut right);
+            (result, right)
+        });
+        (d.join().unwrap(), a.join().unwrap(), b.join().unwrap())
+    });
+    (d.0, d.1, [a, b], inspection)
+}
+
+fn silu_transport_identity(a: MaterialRequest, b: MaterialRequest) -> bool {
+    a.role == b.role && a.pc == b.pc && same_kernel(a.kernel, b.kernel)
+        && a.packet_bytes_bound == b.packet_bytes_bound
+}
+
+fn silu_transport_material_counts(mode: crate::fss_decoder::OnlineSchedule, dealer: &DealerEndpoint, roles: [&RoleEndpoint; 2]) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let invocations = if mode == crate::fss_decoder::OnlineSchedule::Serial { 12 } else { 3 };
+    let pcs = if invocations == 12 { 10 } else { 40 };
+    let deliveries = dealer.audit.as_ref().unwrap();
+    let mut matched = BTreeSet::new();
+    for (role, endpoint) in roles.into_iter().enumerate() {
+        let audit = endpoint.audit.as_ref().unwrap();
+        assert_eq!(audit.requests.len(), 120);
+        let mut unique = BTreeSet::new();
+        let mut kernels = BTreeMap::new();
+        for &(epoch, request) in &audit.requests {
+            assert_eq!(request.role as usize, role);
+            assert!(unique.insert((request.kernel.context.operation, request.pc)));
+            kernels.entry(request.kernel.ordinal).or_insert_with(Vec::new).push(request);
+            for &(other_epoch, other) in &audit.requests {
+                if epoch != other_epoch {
+                    assert!(!same_context(request.kernel.context, other.kernel.context));
+                }
+            }
+            // Classify real dealer entries using holder identities, not timing or
+            // thread-cross-role ordering. Tensor iterator exposes each lane PC.
+            let found: Vec<_> = deliveries.iter().enumerate()
+                .filter(|(_, delivery)| silu_transport_identity(request, **delivery)).collect();
+            assert_eq!(found.len(), 1);
+            assert!(matched.insert(found[0].0));
+        }
+        assert_eq!(kernels.len(), invocations);
+        assert_eq!(audit.requests.iter().filter(|(epoch, _)| *epoch == 0).count(), 40);
+        assert_eq!(audit.requests.iter().filter(|(epoch, _)| *epoch == 1).count(), 40);
+        assert_eq!(audit.requests.iter().filter(|(epoch, _)| *epoch == 2).count(), 40);
+        for requests in kernels.values() {
+            assert_eq!(requests.len(), pcs);
+            assert_eq!(requests.iter().map(|request| request.pc).collect::<BTreeSet<_>>().len(), pcs);
+            for request in requests {
+                assert!(same_kernel(requests[0].kernel, request.kernel));
+            }
+        }
+    }
+    assert_eq!(matched.len(), 240);
+}
+
+fn silu_transport_open_signed(a: &[u64], b: &[u64]) -> Vec<i64> {
+    assert_eq!(a.len(), b.len());
+    open(a, b).into_iter().map(|word| {
+        if word & (1 << 49) != 0 { word as i64 - (1i64 << 50) } else { word as i64 }
+    }).collect()
+}
+
+#[test]
+fn silu_three_epochs_execute_padded_rows_with_real_material() {
+    use crate::fss_decoder::OnlineSchedule::{Serial, TensorV1, WavefrontV1};
+    let mut baseline = None;
+    for mode in [Serial, WavefrontV1, TensorV1] {
+        let (program, activation, input) = silu_transport_fixture(mode);
+        let (dealer_result, dealer, [(a, left), (b, right)], inspection) =
+            silu_transport_run(&program, activation, input, false);
+        dealer_result.unwrap();
+        let tokens = open(a.unwrap().values(), b.unwrap().values());
+        assert_eq!(tokens.len(), 3);
+        assert!(dealer.settled && left.settled && right.settled);
+        inspection.drained();
+        silu_transport_material_counts(mode, &dealer, [&left, &right]);
+        let la = left.audit.as_ref().unwrap();
+        let ra = right.audit.as_ref().unwrap();
+        assert_eq!((la.inputs.len(), ra.inputs.len(), la.outputs.len(), ra.outputs.len()), (3, 3, 3, 3));
+        assert_eq!(la.cursor, (3, 0));
+        assert_eq!(ra.cursor, (3, 0));
+        let mut clear_inputs = Vec::new();
+        let mut clear_outputs = Vec::new();
+        for epoch in 0..3 {
+            assert_eq!((la.inputs[epoch].0, ra.inputs[epoch].0, la.outputs[epoch].0, ra.outputs[epoch].0), (epoch, epoch, epoch, epoch));
+            let x = silu_transport_open_signed(&la.inputs[epoch].2, &ra.inputs[epoch].2);
+            let y = silu_transport_open_signed(&la.outputs[epoch].2, &ra.outputs[epoch].2);
+            assert_eq!((x.len(), y.len()), (4, 4));
+            for (&x, &y) in x.iter().zip(&y) {
+                let r = x.div_euclid(64);
+                let i = r.unsigned_abs().min(1023) as usize;
+                let expected = (if r >= 0 { x } else { 0 }) - frozen_activation_values::SILU[i] as i64;
+                assert_eq!(y, expected, "mode={mode:?},epoch={epoch},input={x}");
+            }
+            clear_inputs.extend(x);
+            clear_outputs.extend(y);
+        }
+        assert_eq!((clear_inputs.len(), clear_outputs.len()), (12, 12));
+        assert!(clear_outputs.iter().any(|&value| value != 0));
+        let actual = (clear_inputs, clear_outputs, tokens);
+        if let Some(expected) = &baseline { assert_eq!(&actual, expected); }
+        else { baseline = Some(actual); }
+    }
+}
+
+#[test]
+fn silu_cross_epoch_material_replay_burns_request() {
+    use crate::fss_decoder::OnlineSchedule::{Serial, TensorV1, WavefrontV1};
+    for mode in [Serial, WavefrontV1, TensorV1] {
+        let (program, activation, input) = silu_transport_fixture(mode);
+        // Fresh request per mode, no retry, limit changes or native-error taxonomy claim.
+        let (_dealer_result, dealer, [(a, left), (b, right)], inspection) =
+            silu_transport_run(&program, activation, input, true);
+        assert!(a.is_err(), "{mode:?}: no accepted left final tokens");
+        assert!(b.is_err(), "{mode:?}: no accepted right final tokens");
+        assert!(dealer.settled && left.settled && right.settled);
+        let audit = right.audit.as_ref().unwrap();
+        assert!(audit.injected);
+        assert!(audit.saved.is_none());
+        assert_eq!(inspection.counts.worker[1].load(Ordering::SeqCst), 1);
+        for endpoint in [&left, &right] {
+            let audit = endpoint.audit.as_ref().unwrap();
+            assert_eq!(audit.outputs.len(), 1);
+            assert_eq!(audit.outputs[0].0, 0);
+            assert!(!audit.outputs.iter().any(|record| record.0 == 1));
+            assert!(endpoint.saved.is_none());
+        }
+        inspection.drained();
+        for queue in &inspection.materials {
+            let state = queue.state.lock().unwrap();
+            assert!(state.1 && state.0.is_empty());
+        }
+        for queue in &inspection.frames {
+            let state = queue.state.lock().unwrap();
+            assert!(state.1 && state.0.is_empty());
+        }
+        drop((left, right, dealer));
+        inspection.drained();
+    }
+}
 
 #[test]
 fn wavefront_wire_preserves_complete_tensors_with_fewer_rounds_and_burns_failures() {
@@ -635,6 +958,85 @@ fn serialized(
         (d.join().unwrap(), a.join().unwrap(), b.join().unwrap())
     });
     (result.0, result.1, result.2, inspection)
+}
+
+#[test]
+fn selected_program_transport_failure_burns_and_rejects_replay() {
+    // Retain actual endpoint state after execute returns, before endpoint Drop.
+    // NativeRole and its request-long ImportGuard remain owned by execute;
+    // their retirement is lexical, not a measured zero-allocation assertion.
+    fn serialized_with_endpoint_state(
+        program: &Program, fault: Fault,
+    ) -> (Result<(), Error>, [(Result<TokenShares, Error>, RoleEndpoint); 2], Inspection) {
+        let (mut dealer, [mut left, mut right], inspection) = endpoints(fault);
+        let context = context(program);
+        let [input_a, input_b] = inputs(program);
+        let (dealer_result, roles) = thread::scope(|scope| {
+            let d = scope.spawn(move || prepare(program, context, &mut dealer));
+            let a = scope.spawn(move || {
+                let result = execute(program, 0, context, input_a, &mut left);
+                (result, left)
+            });
+            let b = scope.spawn(move || {
+                let result = execute(program, 1, context, input_b, &mut right);
+                (result, right)
+            });
+            (d.join().unwrap(), [a.join().unwrap(), b.join().unwrap()])
+        });
+        (dealer_result, roles, inspection)
+    }
+
+    let imported = crate::fss_decoder::runtime::selected_transport_fixture();
+    let program = &imported.program;
+    assert!(program.original.is_some());
+    // Each scenario owns one fresh request; never retry a failed request or
+    // resume a suffix with new funding/material. All execution limits unchanged.
+    for fault in [Fault::ReplayMaterial, Fault::FinishError] {
+        let (_dealer_result, [(left_result, left), (right_result, right)], inspection) =
+            serialized_with_endpoint_state(program, fault);
+        assert!(right_result.is_err(), "{fault:?}: no accepted right TokenShares");
+        assert!(right.settled);
+        assert!(right.saved.is_none());
+        assert_eq!(inspection.counts.worker[1].load(Ordering::SeqCst), 1);
+        match fault {
+            Fault::ReplayMaterial => {
+                // Existing endpoint forwards the genuine first packet unchanged,
+                // then replays it on the next material callback. Context/envelope
+                // validation may reject before the nonce ledger: no narrower claim.
+                assert!(right.material_calls >= 2);
+                assert!(left_result.is_err(), "no accepted left TokenShares after replay");
+                assert!(left.settled);
+            }
+            Fault::FinishError => {
+                // Internal observations prove completed computation reached the
+                // rejecting finish boundary; they are not published TokenShares.
+                assert_eq!(right.trace.len(), program.nodes.len() * program.selections);
+                let last = right.trace.last().unwrap();
+                assert_eq!((last.0, last.1), (program.selections - 1, program.nodes.len() - 1));
+                // Left may legitimately finish before right rejects publication.
+            }
+            _ => unreachable!(),
+        }
+        inspection.drained();
+        // Actual queue state is terminal, with no queued material/peer suffix.
+        // Do not add a retry or a synthetic harness terminal-state flag.
+        for queue in &inspection.materials {
+            let state = queue.state.lock().unwrap();
+            assert!(state.1);
+            assert!(state.0.is_empty());
+        }
+        for queue in &inspection.frames {
+            let state = queue.state.lock().unwrap();
+            assert!(state.1);
+            assert!(state.0.is_empty());
+        }
+        drop((left_result, right_result, left, right));
+        assert_eq!(inspection.counts.worker[1].load(Ordering::SeqCst), 1);
+        inspection.drained();
+    }
+    // Source-only test definition: selected fixture kernel/work admission and
+    // execution are UNRUN. No Python Original-source authentication or general
+    // production security qualification follows from these native assertions.
 }
 
 #[test]

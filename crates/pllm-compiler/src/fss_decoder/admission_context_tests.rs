@@ -1,6 +1,32 @@
 use super::*;
 use pllm_garble::fusefss_backend::composition::{self, cache};
 
+#[test]
+fn selected_ownership_quote_covers_real_enclosing_layout_and_bounded_copy_overlap() {
+    use super::resource_quote::Quote;
+    let descriptor = Quote::resolved_descriptor().unwrap();
+    assert_eq!(descriptor, std::mem::size_of::<sdk::ResolvedAdmission>() + 3 * 1024);
+    let headers = super::import::owner_header_bytes().unwrap();
+    let plan_bytes = 1234;
+    let expected = plan_bytes + 4096 + 2 * std::mem::size_of::<sdk::SourceExecutionBinding>()
+        + headers + std::mem::size_of::<crate::ResolvedExperimentComposition>()
+        + 2 * descriptor + 2 * sdk::MAX_EXPERIMENT_BYTES + 1024 + 2 * 64;
+    assert_eq!(Quote::compile_external(plan_bytes).unwrap(), expected);
+    assert_eq!(Quote::compile_external(usize::MAX), Err(Error::Resource));
+    assert_eq!(Quote::resolution_bound(sdk::MAX_EXPERIMENT_BYTES + 1), Err(Error::Resource));
+    assert_eq!(Quote::resolution_bound(usize::MAX), Err(Error::Resource));
+    let bytes = 4096;
+    assert_eq!(Quote::resolution_bound(bytes).unwrap(), 10 * bytes + (27 + 85) * 1024
+        + std::mem::size_of::<crate::ExperimentDocument>()
+        + std::mem::size_of::<[(&str, &str, sdk::SelectedKernel); 20]>()
+        + std::mem::size_of::<crate::ResolvedExperimentComposition>() + 2 * descriptor);
+    // Source layout formulas, not platform size measurements or golden pins.
+    // Node gains no field/table; Program/SourceExecutionBinding and every global
+    // ResolvedExperimentComposition (including None) gain genuine inline bytes.
+    assert!(std::mem::size_of::<Program>() >= std::mem::size_of::<Option<sdk::OriginalIdentity>>());
+    assert!(std::mem::size_of::<crate::ResolvedExperimentComposition>() >= std::mem::size_of::<Option<sdk::ResolvedAdmission>>());
+}
+
 fn builder() -> import::SourceBuilder {
     let config = pllm_types::canonical_bytes(&serde_json::json!({
         "model_type":"gpt2", "n_embd":2, "n_head":1, "n_layer":1,

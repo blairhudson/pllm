@@ -48,10 +48,42 @@ def credentials(role):
 
 
 def contract(rows=3, outputs=3, capacity="capsule"):
-    return p.canonical({"rows": rows, "outputs": outputs, "profile": PROFILE,
+    return p.canonical({"rows": rows, "outputs": outputs, "profile": PROFILE, "numeric_profile": PROFILE,
                         **({"capacity": capacity, "source_disk_bytes": 4096,
                             "source_float32_bytes": 4096, "source_q12_value_bytes": 8192,
-                            "source_resident_bound_bytes": 1024} if capacity != "capsule" else {})})
+                             "source_resident_bound_bytes": 1024} if capacity != "capsule" else {})})
+
+
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("entry", ["worker", "transport"])
+@pytest.mark.parametrize("field,value", [
+    ("numeric_profile", "different-revision"), ("capacity", "opposite"),
+    ("online_schedule", "wavefront-v1"), ("material_delivery", "batch-v1"),
+])
+def test_complete_source_policy_mismatch_precedes_worker_or_transport_owners(
+        monkeypatch, selected, entry, field, value):
+    """Configuration/orchestration refusals only; no claimed native admission."""
+    from pathlib import Path
+    from test_fss_source import selected_experiment
+    from pllm.runtime import fss_transport as transport
+    exp = selected_experiment(Path("unused")) if selected else configuration()
+    policy = worker._policy(exp)
+    record = {"numeric_profile": policy.numeric_profile, "capacity": policy.capacity,
+              "online_schedule": policy.online_schedule, "material_delivery": policy.material_delivery,
+              "vocabulary": 4}
+    record[field] = ("capsule" if selected else "decoder") if field == "capacity" else value
+    frozen = SimpleNamespace(contract=record)
+    forbidden = lambda *args, **kwargs: pytest.fail("mismatched policy acquired productive owner")
+    monkeypatch.setattr(worker, "reserve_incremental_memory", forbidden)
+    monkeypatch.setattr(transport, "reserve_incremental_memory", forbidden)
+    monkeypatch.setattr(worker, "resolve_client_source", lambda *args, **kwargs: frozen)
+    monkeypatch.setattr(worker, "_channels", lambda *args: ({}, {}))
+    with pytest.raises(ValueError, match="policy differs from configuration"):
+        if entry == "worker":
+            worker.create_fss_worker_app(exp, "dealer", client_key("dealer"),
+                peer_connections=connections("dealer"), peer_credentials=credentials("dealer"), ttl=1)
+        else:
+            transport.execute_request(exp, frozen, (1,), 1, {}, 1, lambda: False)
 
 
 class Frozen:
@@ -62,7 +94,8 @@ class Frozen:
 
     def __init__(self, role, capacity="capsule"):
         self.role = role
-        self.contract = {"vocabulary": 32, **({"capacity": capacity} if capacity != "capsule" else {})}
+        self.contract = {"vocabulary": 32, "numeric_profile": PROFILE,
+                         **({"capacity": capacity} if capacity != "capsule" else {})}
 
     def runtime_contract(self, experiment, rows, outputs):
         return contract(rows, outputs, self.contract.get("capacity", "capsule"))

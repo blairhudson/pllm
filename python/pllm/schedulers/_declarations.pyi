@@ -1,11 +1,11 @@
 from collections.abc import Mapping
-from typing import Self
+from typing import Literal, Self
 
 from pllm.configuration import ComponentDescriptor, ComponentRef
 
 class FSSOnlineSchedule(ComponentRef):
     descriptor: ComponentDescriptor
-    def __init__(self) -> None: ...
+    def __init__(self, *, online_schedule: Literal["serial"] = ...) -> None: ...
     @classmethod
     def from_params(cls, params: Mapping[str, object]) -> Self: ...
     def get_params(self, deep: bool = True) -> dict[str, object]: ...

@@ -38,6 +38,23 @@ struct DispatchWindow<'s, 'p, 'd, 'c, 'b, 'f> {
     frame: &'f [Option<Zeroizing<Vec<u64>>>],
 }
 
+#[cfg(test)]
+thread_local! {
+    static DISPATCH_OUTPUT_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Move-only actual invocation, not a preflight token or callback. Owns the real
+// private output and borrows the actual frame and exclusively borrowed Driver.
+struct BoundDispatch<'s, 'p, 'd, 'c, 'b, 'f, 't> {
+    window: DispatchWindow<'s, 'p, 'd, 'c, 'b, 'f>,
+    tokens: &'t [u64],
+    output: Zeroizing<Vec<u64>>,
+}
+enum DispatchInvocation<'s, 'p, 'd, 'c, 'b, 'f, 't> {
+    Native(BoundDispatch<'s, 'p, 'd, 'c, 'b, 'f, 't>),
+    Diagnostic(BoundDispatch<'s, 'p, 'd, 'c, 'b, 'f, 't>),
+}
+
 struct SiluInvocationState<'s, 'p, 'd, 'c, 'b, 'f, 'o> {
     schedule: &'s mut Schedule<'p, 'd, 'c, 'b>,
     input: &'f [u64],
@@ -657,6 +674,41 @@ struct Schedule<'a, 'd, 'c, 'b> {
     observed_frame_selection: Option<usize>,
 }
 impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
+    /// Allocation-free first stage, shared by every Code body. All operands are
+    /// actual predecessor registers from this exact frame, never caller slices.
+    fn check_dispatch(window: &DispatchWindow<'_, 'a, 'd, 'c, 'b, '_>) -> Result<usize, Error> {
+        let p = window.schedule.program;
+        if !std::ptr::eq(window.program, p)
+            || !std::ptr::eq(window.active.program, p)
+            || !std::ptr::eq(&window.program.source, &p.source)
+            || !std::ptr::eq(window.frame, window.active.frame)
+            || window.frame.len() != p.nodes.len()
+            || window.selection != window.active.selection
+            || window.prefix != window.active.prefix
+            || window.index != window.schedule.node
+            || window.selection != window.schedule.selection
+            || window.schedule.context.plan != p.digest
+            || window.schedule.tables.namespace() != p.digest
+        { return Err(Error::Context); }
+        let node = p.nodes.get(window.index).ok_or(Error::Domain)?;
+        if !std::ptr::eq(window.node, node) { return Err(Error::Context); }
+        let geometry = pllm_models::DecoderPlan::validated_phase_geometry(p.initial, p.selections).ok_or(Error::Domain)?;
+        if geometry.padded_rows() != p.sequence
+            || geometry.active_rows(window.selection) != Some(window.prefix)
+            || window.frame[window.index].is_some()
+        { return Err(Error::Context); }
+        for input in node.operands().into_iter().flatten() {
+            if input >= window.index { return Err(Error::Domain); }
+            let predecessor = p.nodes.get(input).ok_or(Error::Domain)?;
+            let values = window.frame.get(input).and_then(Option::as_ref).ok_or(Error::Domain)?;
+            if values.len() != graph_elements(p.capacity(), &predecessor.shape)? { return Err(Error::Domain); }
+        }
+        if let Code::Activation { input, silu: true } = node.code {
+            if p.nodes[input].shape != node.shape { return Err(Error::Domain); }
+        }
+        graph_elements(p.capacity(), &node.shape)
+    }
+
     // Consumes the real dispatch window. No caller can supply an input edge,
     // range, digest, register slice, or separately paired execution port here.
     // All checks precede native/material callbacks. Output allocation has already
@@ -726,17 +778,47 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
         window: DispatchWindow<'_, 'a, 'd, 'c, 'b, '_>,
         tokens: &[u64],
     ) -> Result<Zeroizing<Vec<u64>>, AdmissionFailure<Error>> {
+        let count = Self::check_dispatch(&window)?;
+        if matches!(window.node.code, Code::Embedding { positions: false, .. }) && tokens.len() != window.program.sequence {
+            return Err(Error::Domain.into());
+        }
+        // First stage completed before allocating any execution output. The
+        // allocation stays private, including partial writes and late failures.
+        #[cfg(test)]
+        DISPATCH_OUTPUT_ALLOCATIONS.with(|count| count.set(count.get().checked_add(1).unwrap()));
+        let output = Zeroizing::new(zeros(count)?);
+        // Second stage binds this allocated output and the concrete live Driver.
+        // Recheck facts not protected solely by register/Program borrows; no
+        // material, visitor callback or publication occurs between these stages.
+        let native = window.schedule.driver.is_some();
+        let bound = BoundDispatch { window, tokens, output };
+        let invocation = if native { DispatchInvocation::Native(bound) } else { DispatchInvocation::Diagnostic(bound) };
+        Self::execute_dispatch_invocation(invocation)
+    }
+
+    fn execute_dispatch_invocation(
+        invocation: DispatchInvocation<'_, 'a, 'd, 'c, 'b, '_, '_>,
+    ) -> Result<Zeroizing<Vec<u64>>, AdmissionFailure<Error>> {
+        let bound = match invocation {
+            DispatchInvocation::Native(bound) => {
+                if bound.window.schedule.driver.is_none() { return Err(Error::Context.into()); }
+                bound
+            }
+            DispatchInvocation::Diagnostic(bound) => {
+                if bound.window.schedule.driver.is_some() { return Err(Error::Context.into()); }
+                bound
+            }
+        };
+        if Self::check_dispatch(&bound.window)? != bound.output.len() { return Err(Error::Context.into()); }
+        let BoundDispatch { window, tokens, mut output } = bound;
         if matches!(window.node.code, Code::Activation { silu: true, .. }) {
-            // Private output authority comes from this dispatch allocation, not
-            // a caller's same-length output slice. It stays unpublished on error.
-            let mut output = Zeroizing::new(zeros(graph_elements(window.program.capacity(), &window.node.shape)?)?);
             match Self::admit_silu(window, &mut output)? {
                 AdmittedSiluInvocation::Native(invocation) => bound_tensor_kernel::execute_silu(invocation)?,
                 AdmittedSiluInvocation::Diagnostic(invocation) => bound_tensor_kernel::diagnose_silu(invocation)?,
             }
             Ok(output)
         } else {
-            window.schedule.node_context(window.node, window.frame, tokens, window.prefix)
+            window.schedule.node_output_context(window.node, window.frame, tokens, window.prefix, output)
         }
     }
 
@@ -1332,12 +1414,23 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
         self.node_context(node, arrays, tokens, prefix).map_err(|failure| failure.error)
     }
 
+    #[cfg(test)]
     fn node_context(
         &mut self,
         node: &Node,
         arrays: &[Option<Zeroizing<Vec<u64>>>],
         tokens: &[u64],
         prefix: usize,
+    ) -> Result<Zeroizing<Vec<u64>>, AdmissionFailure<Error>> {
+        // Isolated legacy accounting fixtures only. Production uses the bound
+        // dispatcher, allocating only after complete register-frame checks.
+        let out = Zeroizing::new(zeros(graph_elements(self.program.capacity(), &node.shape)?)?);
+        self.node_output_context(node, arrays, tokens, prefix, out)
+    }
+
+    fn node_output_context(
+        &mut self, node: &Node, arrays: &[Option<Zeroizing<Vec<u64>>>],
+        tokens: &[u64], prefix: usize, mut out: Zeroizing<Vec<u64>>,
     ) -> Result<Zeroizing<Vec<u64>>, AdmissionFailure<Error>> {
         let p = self.program;
         let t = p.sequence;
@@ -1348,7 +1441,6 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
                 .map(|v| v.as_slice())
                 .ok_or(Error::Domain)
         };
-        let mut out = Zeroizing::new(zeros(graph_elements(p.capacity(), &node.shape)?)?);
         use Code::*;
         match node.code {
             Embedding { weight, positions } => {
@@ -2118,6 +2210,11 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(super) fn selected_transport_fixture() -> crate::fss_decoder::import::ImportedProgram {
+    tests::selected_transport_fixture()
+}
 
 #[cfg(test)]
 #[path = "table_cache_tests.rs"]

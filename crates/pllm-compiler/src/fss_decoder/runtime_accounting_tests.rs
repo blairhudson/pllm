@@ -72,6 +72,7 @@ fn embedding(
         resources,
         limits: Limits::for_capacity(capacity),
         energy: None,
+        original: None,
     }
 }
 
@@ -567,32 +568,38 @@ fn backing_plan<'b>(p: &Program, budget: &'b Budget, tensor: bool) -> Plan<'b> {
 }
 
 fn lookup_backing_plan(budget: &Budget, tensor: bool) -> Plan<'_> {
-    let plan = gates::silu(gates::InputRange { min: 0, max: 4096 }, budget).unwrap().0;
-    assert!(plan.stored_lookup_chunks() > 0);
-    if tensor { plan.repeat_tensor(3).unwrap() } else { plan }
+    let plan = gates::nexp(gates::InputRange { min: 0, max: 4096 }, budget).unwrap().0;
+    let stored = plan.stored_lookup_chunks();
+    assert!(stored > 0);
+    let inputs = plan.input_bits().len();
+    let plan = if tensor { plan.repeat_tensor(3).unwrap() } else { plan };
+    assert_eq!(plan.stored_lookup_chunks(), stored); // Not virtual repeat lanes.
+    assert_eq!(plan.input_bits().len(), inputs * if tensor { 3 } else { 1 });
+    plan
 }
 
 #[test]
 fn wave_lookup_tariff_is_additive_and_refusal_precedes_constructor_on_same_ledger() {
     for tensor in [false, true] {
-        for meter in 0..4 {
+        for meter in 0..5 {
             let mut p = embedding(Capacity::Capsule, false, false, 2, 2, 1, 1);
             p.online = OnlineSchedule::WavefrontV1;
             let budget = request_budget(&p).unwrap();
             let tables = request_tables(&p, &budget).unwrap();
             let plan = lookup_backing_plan(&budget, tensor);
             let backing = wavefront::Schedule::backing_resources(&plan).unwrap();
-            let delta = 6 * (128 * plan.stored_lookup_chunks());
-            assert_eq!(delta, 768 * plan.stored_lookup_chunks());
+            let delta = 12 * (128 * plan.stored_lookup_chunks());
+            assert_eq!(delta, 1536 * plan.stored_lookup_chunks());
             let seed = tables.bootstrap;
-            let prefix = seed.work + 6 * backing.construction_work;
+            let prefix = seed.work + 12 * backing.construction_work;
             p.limits.max_work = prefix + delta;
-            p.limits.max_public_copy_bytes = seed.public_copy_bytes + 6 * backing.metadata_bytes;
+            p.limits.max_public_copy_bytes = seed.public_copy_bytes + 12 * backing.metadata_bytes;
             // Original work/copy prefix refusals precede the new debit. A
             // former exact prefix-only fit now refuses after spending delta.
             if meter == 1 { p.limits.max_work = prefix - 1; }
             if meter == 2 { p.limits.max_public_copy_bytes -= 1; }
             if meter == 3 { p.limits.max_work = prefix; }
+            if meter == 4 { p.limits.max_work -= 1; }
             let mut state = Schedule::new(&p, context(&p), 0, None, &tables).unwrap();
             let hash = <[u8; 32]>::from(state.hash.clone().finalize());
             let before = budget.used_bytes();
@@ -602,10 +609,10 @@ fn wave_lookup_tariff_is_additive_and_refusal_precedes_constructor_on_same_ledge
             });
             assert_eq!(result, Err(if meter == 0 { Error::Unsupported } else { Error::Resource }));
             assert_eq!(entries, usize::from(meter == 0));
-            let expected_work = prefix + if meter == 0 || meter == 3 { delta } else { 0 };
+            let expected_work = prefix + if meter == 0 || meter >= 3 { delta } else { 0 };
             assert_eq!(resource_fields(state.resources), resource_fields(Resources {
                 work: expected_work,
-                public_copy_bytes: seed.public_copy_bytes + 6 * backing.metadata_bytes,
+                public_copy_bytes: seed.public_copy_bytes + 12 * backing.metadata_bytes,
                 ..seed
             }));
             assert_eq!(<[u8; 32]>::from(state.hash.clone().finalize()), hash);
@@ -616,7 +623,10 @@ fn wave_lookup_tariff_is_additive_and_refusal_precedes_constructor_on_same_ledge
             });
             assert_eq!(retry, Err(Error::Resource));
             assert_eq!(entries, 0);
-            assert_eq!(state.resources.work, expected_work + 6 * backing.construction_work);
+            assert_eq!(state.resources.work, expected_work + 12 * backing.construction_work);
+            assert_eq!(state.resources.public_copy_bytes,
+                seed.public_copy_bytes + 24 * backing.metadata_bytes);
+            assert_eq!(budget.used_bytes(), before);
         }
     }
 }
@@ -630,7 +640,7 @@ fn wave_lookup_constructor_failure_keeps_delta_and_residual_never_subtracts_it()
         let tables = request_tables(&p, &budget).unwrap();
         let plan = lookup_backing_plan(&budget, tensor);
         let backing = wavefront::Schedule::backing_resources(&plan).unwrap();
-        let delta = 768 * plan.stored_lookup_chunks();
+        let delta = 1536 * plan.stored_lookup_chunks();
         let limit = resource_quote::Quote::available_per_role(
             p.resources.metadata_bytes, p.resources.live_array_bytes_per_party).unwrap();
         let occupied = budget.charge_external(limit - budget.used_bytes()
@@ -642,8 +652,8 @@ fn wave_lookup_constructor_failure_keeps_delta_and_residual_never_subtracts_it()
         let input = vec![0; plan.input_bits().len()];
         assert!(matches!(state.run(&plan, &input, plan.output_count(), false), Err(Error::Resource)));
         assert_eq!(resource_fields(state.resources), resource_fields(Resources {
-            work: seed.work + 6 * backing.construction_work + delta,
-            public_copy_bytes: seed.public_copy_bytes + 6 * backing.metadata_bytes,
+            work: seed.work + 12 * backing.construction_work + delta,
+            public_copy_bytes: seed.public_copy_bytes + 12 * backing.metadata_bytes,
             ..seed
         }));
         assert_eq!(budget.used_bytes(), before);
@@ -651,8 +661,8 @@ fn wave_lookup_constructor_failure_keeps_delta_and_residual_never_subtracts_it()
         // scarcity charge still live. Both debits fit unchanged meter caps, so
         // refusal remains native reservation scarcity, not preadmission limits.
         let retried = Resources {
-            work: seed.work + 2 * (6 * backing.construction_work + delta),
-            public_copy_bytes: seed.public_copy_bytes + 12 * backing.metadata_bytes,
+            work: seed.work + 2 * (12 * backing.construction_work + delta),
+            public_copy_bytes: seed.public_copy_bytes + 24 * backing.metadata_bytes,
             ..seed
         };
         assert!(retried.work <= p.limits.max_work);
@@ -672,10 +682,10 @@ fn wave_lookup_constructor_failure_keeps_delta_and_residual_never_subtracts_it()
         let native = plan.resources();
         drop(resource_quote::Quote::begin(&mut resources, Limits::default(),
             Capacity::Capsule, native, Some((wave, prefix)), plan.input_bits().len(), false).unwrap());
-        assert_eq!(resources.work, seed.work + 6 * wave.construction_work + delta
+        assert_eq!(resources.work, seed.work + 12 * wave.construction_work + delta
             + 2 * native.cumulative_work + 3 * native.template_copy_bytes);
         assert_eq!(resources.public_copy_bytes, seed.public_copy_bytes
-            + 6 * wave.metadata_bytes + 3 * native.template_copy_bytes);
+            + 12 * backing.metadata_bytes + 3 * native.template_copy_bytes);
         drop(schedule);
         drop(plan);
         drop(tables);
@@ -696,8 +706,8 @@ fn wave_backing_prefix_refuses_before_constructor_and_exact_enters() {
             let backing = wavefront::Schedule::backing_resources(&plan).unwrap();
             assert!(backing.construction_work > 0);
             let seed = tables.bootstrap;
-            p.limits.max_work = seed.work + 6 * backing.construction_work;
-            p.limits.max_public_copy_bytes = seed.public_copy_bytes + 6 * backing.metadata_bytes;
+            p.limits.max_work = seed.work + 12 * backing.construction_work;
+            p.limits.max_public_copy_bytes = seed.public_copy_bytes + 12 * backing.metadata_bytes;
             if meter == 1 { p.limits.max_work -= 1; }
             if meter == 2 { p.limits.max_public_copy_bytes -= 1; }
             let mut state = Schedule::new(&p, context(&p), 0, None, &tables).unwrap();
@@ -711,8 +721,8 @@ fn wave_backing_prefix_refuses_before_constructor_and_exact_enters() {
             assert_eq!(result, Err(if meter == 0 { Error::Unsupported } else { Error::Resource }));
             assert_eq!(entries, usize::from(meter == 0));
             let expected = Resources {
-                work: seed.work + 6 * backing.construction_work,
-                public_copy_bytes: seed.public_copy_bytes + 6 * backing.metadata_bytes,
+                work: seed.work + 12 * backing.construction_work,
+                public_copy_bytes: seed.public_copy_bytes + 12 * backing.metadata_bytes,
                 ..seed
             };
             assert_eq!(resource_fields(state.resources), resource_fields(expected));
@@ -745,8 +755,8 @@ fn wave_backing_native_construction_failure_keeps_prefix_spent() {
     let input = vec![0; plan.input_bits().len()];
     assert!(matches!(state.run(&plan, &input, plan.output_count(), false), Err(Error::Resource)));
     assert_eq!(resource_fields(state.resources), resource_fields(Resources {
-        work: seed.work + 6 * backing.construction_work,
-        public_copy_bytes: seed.public_copy_bytes + 6 * backing.metadata_bytes,
+        work: seed.work + 12 * backing.construction_work,
+        public_copy_bytes: seed.public_copy_bytes + 12 * backing.metadata_bytes,
         ..seed
     }));
     assert_eq!(<[u8; 32]>::from(state.hash.clone().finalize()), hash);
@@ -780,7 +790,7 @@ fn wave_backing_overflow_precedes_constructor_and_residual_is_once_only() {
             assert_eq!(result, Err(Error::Resource));
             assert_eq!(entries, 0);
             assert_eq!(resources.work, if copy {
-                seed.work + 6 * backing.construction_work
+                seed.work + 12 * backing.construction_work
             } else { usize::MAX });
             assert_eq!(resources.public_copy_bytes, seed.public_copy_bytes);
             assert_eq!(budget.used_bytes(), before);
@@ -795,10 +805,10 @@ fn wave_backing_overflow_precedes_constructor_and_residual_is_once_only() {
         let q = resource_quote::Quote::begin(&mut resources, Limits::default(),
             Capacity::Capsule, native, Some((wave, prefix)), plan.input_bits().len(), false).unwrap();
         drop(q);
-        assert_eq!(resources.work, seed.work + 6 * wave.construction_work
+        assert_eq!(resources.work, seed.work + 12 * wave.construction_work
             + 2 * native.cumulative_work + 3 * native.template_copy_bytes);
         assert_eq!(resources.public_copy_bytes, seed.public_copy_bytes
-            + 6 * wave.metadata_bytes + 3 * native.template_copy_bytes);
+            + 12 * backing.metadata_bytes + 3 * native.template_copy_bytes);
         assert_eq!(resources.kernels, seed.kernels + 1);
         drop(schedule);
         assert_eq!(budget.used_bytes(), before);
@@ -810,8 +820,8 @@ fn small_quote(resources: &mut Resources, limits: Limits, cached: bool, wave: bo
     // Supplied-record control for the relocated prefix, already spent before
     // begin. These synthetic scalars are not a caller-facing admission API.
     if wave {
-        resources.work += 6 * 11;
-        resources.public_copy_bytes += 6 * quote_wave().metadata_bytes;
+        resources.work += 12 * 11;
+        resources.public_copy_bytes += 12 * quote_wave().metadata_bytes;
     }
     let mut q = resource_quote::Quote::begin(resources, limits, Capacity::Capsule,
         quote_native(), wave.then(|| (quote_wave(), 11)), 2, cached)?;
@@ -834,15 +844,15 @@ fn quote_small_census_preserves_role_and_cache_multipliers() {
     assert_eq!(std::mem::size_of::<cache::Stats>(), 128);
     // Cached lowering: 5*48 + 3*(4096+2*64)*3 + ceil(2049/2048)*192
     // =38640. Uncached lowering=2049*48=98352. Both add 64+8+1024.
-    // Template copies=69; wave work=186 and copies=222. Table metadata copies
+    // Template copies=69; wave work=372 and copies=444. Table metadata copies
     // =72+512+21+384=989, payload copies=21; uncached snapshot copies=384.
     // Issuance/import=26 vs 13; no cache deltas on uncached kernels.
     // Native peaks: max(29+34,57)+300=363; wave adds 43 ->406.
     for (cached, wave, expected) in [
         (false, false, [3, 6, 99532, 14, 22, 479, 17, 19, 100, 363, 452]),
         (true, false, [3, 6, 39841, 14, 22, 1118, 17, 19, 100, 363, 452]),
-        (false, true, [3, 6, 99718, 14, 93, 701, 17, 19, 100, 406, 495]),
-        (true, true, [3, 6, 40027, 14, 93, 1340, 17, 19, 100, 406, 495]),
+        (false, true, [3, 6, 99904, 14, 93, 923, 17, 19, 100, 406, 495]),
+        (true, true, [3, 6, 40213, 14, 93, 1562, 17, 19, 100, 406, 495]),
     ] {
         let mut resources = quote_seed();
         small_quote(&mut resources, Limits::default(), cached, wave).unwrap();
@@ -868,7 +878,7 @@ fn quote_small_census_preserves_role_and_cache_multipliers() {
 fn quote_limits_accept_exact_reject_one_short() {
     for (cached, wave, work, frames, copies) in [
         (false, false, 99532, 22, 479), (true, false, 39841, 22, 1118),
-        (false, true, 99718, 93, 701), (true, true, 40027, 93, 1340),
+        (false, true, 99904, 93, 923), (true, true, 40213, 93, 1562),
     ] {
         let exact = Limits { max_work: work, max_material_bytes: 14,
             max_frame_bytes: frames, max_public_copy_bytes: copies, ..Limits::default() };
@@ -929,7 +939,7 @@ fn quote_overflow_returns_resource() {
             3 => native.cumulative_work = usize::MAX / 2 + 1,
             4 => native.template_copy_bytes = usize::MAX / 3 + 1,
             5 => resources.public_copy_bytes = usize::MAX,
-            6 => wave.construction_work = usize::MAX / 6 + 1,
+            6 => wave.construction_work = usize::MAX / 12 + 1,
             // Metadata copies are no longer charged by begin. A prefix larger
             // than total construction work must reject, never wrap residual.
             7 => wave.construction_work = 0,
@@ -1045,8 +1055,8 @@ fn small_legacy_obligations(p: &Program) -> (Resources, [u8; 32], [u8; 32]) {
                 hash.update(wave.digest());
                 Some(wave.resources())
             } else { None };
-            // The unchanged scalar no-table formula, specialized to this tiny
-            // schedule. Source-copy/geometry controls remain separate above.
+            // Scalar no-table formula, specialized to this tiny schedule, with
+            // the twelve-birth cumulative tariff; source/geometry stay separate.
             expected.kernels += 1;
             expected.primitive_requests_per_party += r.secret_steps;
             expected.work += 2 * r.cumulative_work + 32 * plan.input_bits().len()
@@ -1055,8 +1065,8 @@ fn small_legacy_obligations(p: &Program) -> (Resources, [u8; 32], [u8; 32]) {
             expected.material_bytes += r.private_material_bytes_total;
             expected.frame_bytes += wave.map_or(r.frame_bytes_total, |w| 2 * w.frame_bytes_per_party);
             if let Some(wave) = wave {
-                expected.work += 6 * wave.construction_work;
-                expected.public_copy_bytes += 6 * wave.metadata_bytes;
+                expected.work += 12 * wave.construction_work;
+                expected.public_copy_bytes += 12 * wave.metadata_bytes;
             }
             let native = r.combined_reservation_bytes + 2 * r.plan_reservation_bytes
                 + wave.map_or(0, |w| w.additional_reservation_bytes)

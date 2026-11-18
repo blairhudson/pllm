@@ -1396,15 +1396,72 @@ struct ExperimentBudget {
     max_new_tokens: u64,
 }
 
+/// Actual compiled fixed headers, not backing allocations or an admission quote.
+/// No Experiment input, parsing, retained owner or method selection is involved.
+pub struct MetadataAllocationLayout {
+    pub pointer_size: usize,
+    pub pointer_align: usize,
+    pub string_size: usize,
+    pub string_align: usize,
+    pub value_size: usize,
+    pub value_align: usize,
+    pub vec_value_size: usize,
+    pub experiment_document_size: usize,
+    pub experiment_component_size: usize,
+    pub experiment_component_align: usize,
+    pub json_deserializer_size: usize,
+}
+
+/// Describe private typed metadata where its real definitions are accessible.
+/// These scalar facts alone prove neither a backing bound nor a preparse peak,
+/// reservation, prepaid work allowance or execution/admission permission.
+pub fn metadata_allocation_layout() -> MetadataAllocationLayout {
+    use std::mem::{align_of, size_of, size_of_val};
+    // from_slice constructs the actual borrowed-read parser header only. No
+    // input is parsed and the empty scratch Vec has no heap body. sizeof_val
+    // avoids guessing serde's private read representation.
+    let deserializer = serde_json::Deserializer::from_slice(&[]);
+    MetadataAllocationLayout {
+        pointer_size: size_of::<*const ()>(),
+        pointer_align: align_of::<*const ()>(),
+        string_size: size_of::<String>(),
+        string_align: align_of::<String>(),
+        value_size: size_of::<serde_json::Value>(),
+        value_align: align_of::<serde_json::Value>(),
+        vec_value_size: size_of::<Vec<serde_json::Value>>(),
+        experiment_document_size: size_of::<ExperimentDocument>(),
+        experiment_component_size: size_of::<ExperimentComponent>(),
+        experiment_component_align: align_of::<ExperimentComponent>(),
+        json_deserializer_size: size_of_val(&deserializer),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedExperimentComposition {
     canonical_composition: Vec<u8>,
     composition_digest: Digest,
     configuration_digest: Digest,
     model: String,
+    fss_admission: Option<fss_decoder::sdk::ResolvedAdmission>,
 }
 
 impl ResolvedExperimentComposition {
+    pub fn fss_source_admission(&self) -> Result<&fss_decoder::sdk::ResolvedAdmission, String> {
+        self.fss_admission.as_ref().ok_or_else(|| "resolved owner is not a complete selected FSS composition".into())
+    }
+
+    /// Actual enclosing layout, including None for every non-FSS resolution.
+    /// This is a byte quote, never prepaid work or a tensor admission claim.
+    pub fn retained_bytes(&self) -> Result<usize, String> {
+        std::mem::size_of::<Self>().checked_add(self.canonical_composition.capacity())
+            .and_then(|n| n.checked_add(self.model.capacity()))
+            // Private fields are minted only by encode_digest (reserve 64,
+            // append exactly 64 ASCII bytes), never by deserialization. Their
+            // logical String backing is 2*64; not an allocator/RSS measurement.
+            .and_then(|n| n.checked_add(2 * 64))
+            .and_then(|n| n.checked_add(self.fss_admission.as_ref().map_or(Ok(0), |a| a.heap_bytes()).ok()?))
+            .ok_or_else(|| "resolved owner byte quote overflow".into())
+    }
     pub fn canonical_composition(&self) -> &[u8] {
         &self.canonical_composition
     }
@@ -2753,22 +2810,31 @@ pub fn resolve_experiment(bytes: &[u8]) -> Result<ResolvedExperimentComposition,
         &document.pipeline.model,
         replicated_decoder::sdk::selected(&document.pipeline),
     )?;
+    let mut fss_selection = None;
     if delegated_decoder::sdk::selected(&document.pipeline) {
         delegated_decoder::sdk::validate_experiment(&document)?;
     } else if replicated_decoder::sdk::selected(&document.pipeline) {
         replicated_decoder::sdk::validate(&document)?;
     } else if fss_decoder::sdk::selected(&document.pipeline) {
-        fss_decoder::sdk::validate(&document)?;
+        // Generic resolution is trusted, caller-owned local metadata. Parsing
+        // and canonicalization already happened: no late scalar estimate can
+        // provide preparse admission. Bounded source entrypoints own that scope.
+        fss_selection = fss_decoder::sdk::validate(&document)?;
     } else {
         validate_decoder_linear_composition(&document.pipeline)?;
     }
     let canonical_composition = canonical_bytes(&document.pipeline);
+    let composition_digest = pllm_types::pipeline_digest_bytes(&canonical_composition);
+    let configuration_digest = configuration_digest_bytes(bytes);
+    let fss_admission = fss_selection.map(|selection| fss_decoder::sdk::ResolvedAdmission::new(
+        selection, &document, &configuration_digest, &composition_digest)).transpose()?;
 
     Ok(ResolvedExperimentComposition {
-        composition_digest: pipeline_digest(&document.pipeline),
+        composition_digest,
         canonical_composition,
-        configuration_digest: configuration_digest_bytes(bytes),
+        configuration_digest,
         model: document.pipeline.model.source,
+        fss_admission,
     })
 }
 
