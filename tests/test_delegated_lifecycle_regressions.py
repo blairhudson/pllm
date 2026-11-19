@@ -94,6 +94,116 @@ async def test_closing_unstarted_async_stream_releases_seat(harness):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [None, "compact", "lookalike", "notification", "commit"])
+async def test_async_busy_seat_refusal_retires_only_the_rejected_delivery(harness, monkeypatch, fault):
+    from pllm.runtime import client
+
+    h = harness
+    core = h.core
+    responses = AsyncResponsesResource(h.responses)
+    stream = await responses.create(input="hello", stream=True)
+    incumbent = core._active
+    incumbent_delivery, = core._deliveries
+    busy_message = "GKM client already owns an exclusive request"
+    failure = RuntimeError(f"delivery {fault} failed")
+    rejected = []
+    register = core._register_delivery
+
+    def register_rejected(tx, handoff):
+        register(tx, handoff)
+        rejected.append(tx)
+
+    def fail():
+        raise failure
+
+    try:
+        with pytest.raises(ProtocolError, match=busy_message) as sync_error:
+            core.events({"input": "hello", "stream": True})
+        assert type(sync_error.value) is ProtocolError and sync_error.value.status_code == 409
+
+        with monkeypatch.context() as patch:
+            patch.setattr(core, "_register_delivery", register_rejected)
+            if fault == "compact":
+                patch.setattr(core, "_compact_cleanup", SimpleNamespace(closed=False))
+            elif fault == "lookalike":
+                class CompactProbe:
+                    @property
+                    def closed(self):
+                        raise ProtocolError(busy_message, 409)
+
+                patch.setattr(core, "_compact_cleanup", CompactProbe())
+            elif fault == "notification":
+                retirement = client._DeliveryRetirement
+
+                def fail_notification():
+                    generation = retirement()
+                    generation.event = SimpleNamespace(set=fail)
+                    return generation
+
+                patch.setattr(client, "_DeliveryRetirement", fail_notification)
+            elif fault == "commit":
+                commit = core._commit_delivery_release_locked
+
+                def fail_rejected_commit(prepared):
+                    if prepared is not None and any(prepared[2] is tx for tx in rejected):
+                        fail()
+                    commit(prepared)
+
+                patch.setattr(core, "_commit_delivery_release_locked", fail_rejected_commit)
+
+            message = "client has pending compact cleanup" if fault == "compact" else busy_message
+            with pytest.raises(ProtocolError, match=message) as error:
+                await responses.create(input="hello", stream=True)
+
+        tx, = rejected
+        assert type(error.value) is ProtocolError and error.value.status_code == 409
+        assert tx.acquisition.error is error.value
+        assert tx.retired and tx.attempt is None and not tx.started
+        assert tx.handoff.creator_done and tx.handoff.finished and not tx.handoff.published
+        assert tx.handoff.creator_outcome.error is error.value
+        assert core._active is incumbent and core._drain_attempt is incumbent
+        assert not incumbent.cancelled.is_set() and not incumbent_delivery.cancellation.event.is_set()
+        assert not h.admitted and not h.calls and not core._source_checked
+        if fault is None:
+            assert not tx.history and not tx.handoff.publication_pending
+            assert core._deliveries == {incumbent_delivery}
+            assert list(core._delivery_handoffs.values()) == [incumbent_delivery.handoff]
+            assert [pending["tx"] for pending in responses._deliveries] == [incumbent_delivery]
+            assert not responses._failed_deliveries
+        elif fault in {"compact", "lookalike"}:
+            assert tx.acquisition in tx.history
+            assert [pending["tx"] for pending in responses._failed_deliveries] == [tx]
+        else:
+            assert any(outcome.error is failure for outcome in tx.history)
+            assert tx.acquisition not in tx.history
+            if fault == "commit":
+                assert tx.handoff.publication_pending and tx in core._deliveries
+                assert core._delivery_handoffs[id(tx.handoff)] is tx.handoff
+            else:
+                assert [pending["tx"] for pending in responses._failed_deliveries] == [tx]
+    finally:
+        await stream.aclose()
+
+    if fault == "commit":
+        with pytest.raises(RuntimeError, match="pending publication confirmation"):
+            await responses.close()
+        # Retry through the core's original publication owner, not the async
+        # wrapper, which still has a delivery awaiting release confirmation.
+    core.close()
+    core.close()
+    if fault in {"compact", "lookalike", "notification"}:
+        cleanup_error = failure if fault == "notification" else error.value
+        with pytest.raises(type(cleanup_error)) as close_error:
+            await responses.close()
+        assert close_error.value is cleanup_error
+    await responses.close()
+    await responses.close()
+    assert core._active is None and not core._deliveries and not core._delivery_handoffs
+    assert not responses._deliveries and not responses._failed_deliveries
+    assert not h.admitted and not h.calls
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_close", [False, True])
 async def test_concurrent_async_close_signals_and_drains_exclusive_request(harness, monkeypatch, cancel_close):
     from pllm.runtime import delegated_client

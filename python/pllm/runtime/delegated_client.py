@@ -2736,14 +2736,17 @@ class DelegatedClient(_DeliveryOwner):
             with input_binding_scope(retain_source_preview(binding, preview)):
                 return self._admitted_events(owned, attempt=attempt)
 
-    def _reserve_attempt(self, body):
+    def _reserve_attempt(self, body, *, busy_refusal=None):
         with self._lock:
             self._check_open()
             cleanup = getattr(self, "_compact_cleanup", None)
             if cleanup is not None and not cleanup.closed:
                 raise ProtocolError("client has pending compact cleanup", 409)
             if self._active is not None:
-                raise ProtocolError("GKM client already owns an exclusive request", 409)
+                error = ProtocolError("GKM client already owns an exclusive request", 409)
+                if busy_refusal is not None:
+                    busy_refusal.append(error)
+                raise error
             previous = getattr(self, "_drain_attempt", None)
         if previous is not None:
             previous._release_terminal_success()
@@ -2800,19 +2803,23 @@ class DelegatedClient(_DeliveryOwner):
 
     def _reserve_delivery(self, body, *, cancelled=None, handoff=None):
         tx = _DeliveryTransaction(self, body)
+        busy_refusal = []
         with self._lock:
             self._check_open()
         self._register_delivery(tx, handoff)
         try:
             tx.initialize()
-            tx.attempt = tx.context.run(self._reserve_attempt, body)
+            tx.attempt = tx.context.run(self._reserve_attempt, body, busy_refusal=busy_refusal)
             from .prompt_input import admit_body
             tx.body, _ = tx.context.run(admit_body, body, self._experiment_budget,
                 requests=getattr(self, "_token_input_requests", 0) + 1, experiment=self._declaration)
         except BaseException as error:
             from .planned_client import _WorkerOutcome, _resolve_owned
             tx.acquisition = _WorkerOutcome(error=error)
-            tx.history.append(tx.acquisition)
+            # The first occupied-seat check can refuse creation without
+            # acquiring an attempt. Present it without poisoning retirement.
+            if not busy_refusal or error is not busy_refusal[0]:
+                tx.history.append(tx.acquisition)
             if tx.attempt is not None:
                 tx.attempt._construction_failure = error
             return _resolve_owned(tx.acquisition)
