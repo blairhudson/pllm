@@ -34,7 +34,9 @@ from .replicated_protocol import (ROLES, FRAME_LIMIT, ADMISSION_LIMIT, REQUEST_M
 from .replicated_protocol import validate_transport_selector, validate_execution_binding
 from .replicated_source import admit_source
 from .replicated_peer import PeerStream, STREAM_MEMORY, TRANSPORT, binding, decode
-from .replicated_barrier import drain_peer_waves
+from .replicated_barrier import BarrierDiagnostics, drain_peer_waves
+
+_STREAM_CLOSE_TIMEOUT = 5
 
 async def native_call(function, *args, _cancel=None, _discard=None):
     """Drain a cancelled native call before its caller can release admission."""
@@ -69,12 +71,66 @@ async def native_call(function, *args, _cancel=None, _discard=None):
         function = args = task = None
 
 
+class _OwnerStreamStop(Exception):
+    """An idle receive was stopped by its retirement owner, not its handler."""
+
+
+class _StreamReceive:
+    def __init__(self, websocket):
+        self.task = asyncio.create_task(websocket.receive_bytes())
+        self.owner_stopped = False
+
+    def stop(self):
+        self.owner_stopped = True
+        if not self.task.done() and not self.task.cancelling():
+            self.task.cancel()
+
+    async def receive(self):
+        handler = asyncio.current_task()
+        cancelled = False
+        try:
+            try:
+                return await asyncio.shield(self.task)
+            except asyncio.CancelledError:
+                # Only the dedicated receive task gets owner cancellation.
+                # External handler cancellation wins even when both race.
+                if self.owner_stopped and not handler.cancelling():
+                    raise _OwnerStreamStop from None
+                raise
+        finally:
+            if not self.task.done() and not self.task.cancelling():
+                self.task.cancel()
+            while not self.task.done():
+                try:
+                    await asyncio.shield(self.task)
+                except asyncio.CancelledError:
+                    cancelled |= bool(handler.cancelling())
+                except Exception:
+                    break
+            # Retrieve any receive failure even when handler cancellation won.
+            if not self.task.cancelled():
+                self.task.exception()
+            if cancelled:
+                raise asyncio.CancelledError
+
+
+async def _stream_receive(attempt, websocket):
+    handler = asyncio.current_task()
+    receiver = _StreamReceive(websocket)
+    attempt.stream_receivers[handler] = receiver
+    try:
+        return await receiver.receive()
+    finally:
+        attempt.stream_receivers.pop(handler, None)
+
+
 class _Attempt:
     def __init__(self, native, reservation, request_id):
         self.native, self.reservation, self.request_id = native, reservation, request_id
         self.lock = asyncio.Lock()
         self.pending = deque()
         self.outgoing = ()
+        self.sender_task = None
         self.task = None
         self.started = False
         self.phase = "setup"
@@ -87,6 +143,7 @@ class _Attempt:
         self.streams = {}
         self.stream_senders = set()
         self.stream_tasks = set()
+        self.stream_receivers = {}
         self.close_task = None
         self.peer_counts = {"frames": 0, "controls": 0}
         self.expires = time.monotonic() + 1200
@@ -100,6 +157,80 @@ class _Attempt:
                        or len(frame) > FRAME_LIMIT for to, frame in frames)):
             raise ValueError("replicated peer queue exceeds admission")
         self.pending.extend(frames)
+
+    def _check_wave(self):
+        if self.closed or self.phase != "run" or self.sealed or self.sender_task is not None:
+            raise ValueError("replicated peer wave outside admitted phase")
+
+    def _drained(self):
+        # Read under lock. A claimed batch remains outgoing until final ACK.
+        return not self.pending and not self.outgoing
+
+    async def prepare_dispatch(self):
+        async with self.lock:
+            self._check_wave()
+            if self.outgoing:
+                raise ValueError("replicated peer wave is already frozen")
+            self.outgoing = tuple(self.pending)
+            self.pending.clear()
+            return {"sent": len(self.outgoing)}
+
+    async def dispatch(self, role, send):
+        async with self.lock:
+            self._check_wave()
+            if not self.outgoing:
+                return {"sent": 0}
+            sender = self.sender_task = asyncio.create_task(self._send_frozen(role, send))
+        try:
+            # A control waiter is not the send owner. Repeated cancellation of
+            # the waiter must not interrupt the transport's cancellation cleanup.
+            return await asyncio.shield(sender)
+        except BaseException as error:
+            self.closed = True
+            if not sender.done() and not sender.cancelling():
+                sender.cancel()
+            if not isinstance(error, asyncio.CancelledError) or asyncio.current_task().cancelling():
+                raise
+        raise ValueError("replicated peer sender cancelled")
+
+    async def _send_frozen(self, role, send):
+        batch = frame = ack = None
+        failure = "replicated peer frame delivery failed"
+        try:
+            # In particular, an eager task must wait for the claim to finish.
+            async with self.lock:
+                if self.closed:
+                    raise ValueError("replicated attempt is retired")
+                batch = self.outgoing
+            for recipient, frame in batch:
+                if ROLES[recipient] == role:
+                    failure = "replicated peer frame has local destination"
+                    raise ValueError(failure)
+                ack = await send(ROLES[recipient], "receive", frame)
+                if type(ack) is not dict or set(ack) != {"accepted"} or ack["accepted"] is not True:
+                    failure = "replicated peer acknowledgement differs"
+                    raise ValueError(failure)
+            count = len(batch)
+            async with self.lock:
+                if self.closed:
+                    raise ValueError("replicated attempt is retired")
+                batch = frame = ack = None
+                self.outgoing = ()
+                self.sender_task = None
+                return {"sent": count}
+        except BaseException as error:
+            # Never requeue partially delivered frames. Retirement owns the
+            # failed batch until join, including cancellation before first run.
+            self.closed = True
+            batch = frame = ack = None
+            cancelled = isinstance(error, asyncio.CancelledError)
+            if not cancelled and not isinstance(error, Exception):
+                raise
+        # Transport exceptions can own encoded requests outside traceback
+        # frames. Do not attach the original exception to the tracked task.
+        if cancelled:
+            raise asyncio.CancelledError
+        raise ValueError(failure)
 
     async def close(self):
         if self.close_task is None:
@@ -122,14 +253,22 @@ class _Attempt:
         tasks = set(self.stream_tasks)
         if self.task is not None:
             tasks.add(self.task)
-        self.task = None
+        if self.sender_task is not None:
+            tasks.add(self.sender_task)
         for task in tasks:
-            task.cancel()
+            if not task.done() and not task.cancelling():
+                receiver = self.stream_receivers.get(task)
+                if receiver is not None:
+                    receiver.stop()
+                else:
+                    task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self.task = self.sender_task = None
         await asyncio.gather(*(stream.aclose() for stream in self.streams.values()),
                              return_exceptions=True)
         self.streams.clear()
         self.stream_tasks.clear()
+        self.stream_receivers.clear()
         async with self.lock:
             self.pending.clear()
             self.outgoing = ()
@@ -183,6 +322,7 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
     seen = set()
     clients = {}
     retired_counts = {"frames": 0, "controls": 0}
+    barrier_diagnostics = BarrierDiagnostics()
     retire_tasks = set()
     admission_lock = asyncio.Lock()
 
@@ -209,9 +349,7 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
         def done(task):
             retire_tasks.discard(task)
             if not task.cancelled():
-                error = task.exception()
-                if error is not None:
-                    clear_failure_frames(error)
+                task.exception()
 
         task.add_done_callback(done)
 
@@ -221,10 +359,28 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
         return await _body(request, limit)
 
     async def rpc(attempt, peer, action, payload=b""):
+        try:
+            return await exchange(attempt, peer, action, payload)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            cancelled = False
+        finally:
+            payload = None
+        # Don't carry request-owning transport exceptions or walk their
+        # traceback/context: an in-process transport can share them with an
+        # ASGI handler still unwinding its own cleanup.
+        if cancelled:
+            raise asyncio.CancelledError
+        raise ValueError("replicated peer RPC failed")
+
+    async def exchange(attempt, peer, action, payload):
         if attempt.closed:
             raise ValueError("replicated attempt is retired")
         attempt.peer_counts["frames" if action in {"receive", "public", "receive_seed"}
                             else "controls"] += 1
+        if action in {"advance", "prepare_dispatch", "dispatch", "seal"}:
+            barrier_diagnostics.remote_controls += 1
         if peer_transport == TRANSPORT:
             if attempt.epochs is None:
                 raise ValueError("replicated stream epochs are not bound")
@@ -233,54 +389,51 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                 attempt.streams[peer] = PeerStream(origin, key,
                     binding(attempt.request_id, source.source_lock_digest, configuration,
                             role, peer, attempt.epochs), attempt.expires, attempt.peer_bytes[peer])
-            return await attempt.streams[peer].call(action, payload)
+            try:
+                return await attempt.streams[peer].call(action, payload)
+            finally:
+                payload = None
         phase = "setup" if action in {"public", "receive_seed"} else "online"
-        encoded = pack({"sender": role, "payload": payload}, limit=FRAME_LIMIT)
-        async with clients[peer].stream("POST", f"/v1/replicated/{attempt.request_id}/peer/{action}",
-                                        content=encoded) as response:
-            attempt.peer_bytes[peer][f"{phase}_upload_bytes"] += len(encoded)
-            received = bytearray()
-            async for chunk in response.aiter_raw():
-                if len(received) + len(chunk) > FRAME_LIMIT:
-                    raise ValueError("replicated peer response exceeds admission")
-                received.extend(chunk)
-            # Count each directed request and reverse ACK once at its initiator.
-            attempt.peer_bytes[peer][f"{phase}_download_bytes"] += len(received)
-            if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
-                raise ValueError("replicated peer rejected its one-use frame")
-            return unpack(bytes(received), limit=FRAME_LIMIT)
+        encoded = response = chunk = received = None
+        try:
+            encoded = pack({"sender": role, "payload": payload}, limit=FRAME_LIMIT)
+            async with clients[peer].stream("POST", f"/v1/replicated/{attempt.request_id}/peer/{action}",
+                                            content=encoded) as response:
+                attempt.peer_bytes[peer][f"{phase}_upload_bytes"] += len(encoded)
+                received = bytearray()
+                async for chunk in response.aiter_raw():
+                    if len(received) + len(chunk) > FRAME_LIMIT:
+                        raise ValueError("replicated peer response exceeds admission")
+                    received.extend(chunk)
+                # Count each directed request and reverse ACK once at its initiator.
+                attempt.peer_bytes[peer][f"{phase}_download_bytes"] += len(received)
+                if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                    raise ValueError("replicated peer rejected its one-use frame")
+                return unpack(bytes(received), limit=FRAME_LIMIT)
+        finally:
+            payload = encoded = response = chunk = received = None
 
-    async def control(attempt, action):
+    async def control(attempt, action, *, local=False):
+        if local:
+            barrier_diagnostics.local_controls += 1
         if action == "seal":
             if peer_transport != TRANSPORT:
                 raise ValueError("unknown replicated control")
             async with attempt.lock:
-                if (attempt.closed or not attempt.complete or attempt.pending or attempt.outgoing
+                if (attempt.closed or not attempt.complete or not attempt._drained()
                         or attempt.sealed):
                     raise ValueError("replicated stream completion is not quiescent")
                 attempt.sealed = True
                 return {"sealed": True}
         if action == "prepare_dispatch":
-            async with attempt.lock:
-                if attempt.closed or attempt.phase != "run" or attempt.outgoing:
-                    raise ValueError("replicated peer wave outside admitted phase")
-                attempt.outgoing = tuple(attempt.pending)
-                attempt.pending.clear()
-                return {"sent": len(attempt.outgoing)}
+            return await attempt.prepare_dispatch()
         if action == "dispatch":
-            async with attempt.lock:
-                batch, attempt.outgoing = attempt.outgoing, ()
-            for recipient, frame in batch:
-                if ROLES[recipient] == role:
-                    raise ValueError("replicated peer frame has local destination")
-                if await rpc(attempt, ROLES[recipient], "receive", frame) != {"accepted": True}:
-                    raise ValueError("replicated peer acknowledgement differs")
-            return {"sent": len(batch)}
+            return await attempt.dispatch(role, partial(rpc, attempt))
         if action == "advance":
             async with attempt.lock:
-                if attempt.pending or attempt.outgoing:
+                if not attempt._drained():
                     raise ValueError("replicated barrier has undrained frames")
-                if attempt.closed or attempt.phase not in {"import", "run"}:
+                if attempt.closed or attempt.sealed or attempt.phase not in {"import", "run"}:
                     raise ValueError("replicated execution outside admitted phase")
                 attempt.phase = "run"
                 complete, frames = await native_call(attempt.native.call, "advance", b"", ROLES.index(role))
@@ -290,15 +443,13 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
         raise ValueError("unknown replicated control")
 
     async def accept_peer(attempt, sender, action, payload):
-        if attempt.sealed:
-            raise ValueError("replicated peer execution is sealed")
         if action in {"advance", "prepare_dispatch", "dispatch", "seal"}:
             if sender != ROLES[0] or payload != b"":
                 raise ValueError("replicated coordinator identity differs")
             return await control(attempt, action)
         async with attempt.lock:
-            if attempt.closed:
-                raise ValueError("replicated attempt is retired")
+            if attempt.closed or attempt.sealed:
+                raise ValueError("replicated peer execution is retired or sealed")
             if (attempt.phase == "setup" and
                     (action == "public" and attempt.setup_step in {1, 2}
                      or action == "receive_seed" and attempt.setup_step in {3, 4})):
@@ -313,16 +464,28 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
 
     async def run(attempt):
         async def all_roles(action):
-            tasks = [asyncio.create_task(control(attempt, action) if peer == role
+            tasks = [asyncio.create_task(control(attempt, action, local=True) if peer == role
                      else rpc(attempt, peer, action)) for peer in ROLES]
+            joined = asyncio.gather(*tasks)
             try:
-                return await asyncio.gather(*tasks)
+                return await asyncio.shield(joined)
             finally:
                 for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                    if not task.done() and not task.cancelling():
+                        task.cancel()
+                draining = asyncio.gather(*tasks, return_exceptions=True)
+                cancelled = False
+                while not draining.done():
+                    try:
+                        await asyncio.shield(draining)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                joined.exception()  # retrieve an error if the first waiter was cancelled
+                if cancelled:
+                    raise asyncio.CancelledError
         async with asyncio.timeout(max(0.0, attempt.expires - time.monotonic())):
             for _ in range(1 << 20):
+                barrier_diagnostics.outer_advances += 1
                 states = await all_roles("advance")
                 if any(set(state) != {"complete"} or type(state["complete"]) is not bool for state in states):
                     raise ValueError("replicated barrier acknowledgement differs")
@@ -333,7 +496,7 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                     return
                 if any(state["complete"] for state in states):
                     raise ValueError("replicated schedules diverged")
-                await drain_peer_waves(all_roles)
+                await drain_peer_waves(all_roles, diagnostics=barrier_diagnostics)
             raise ValueError("replicated barrier budget exhausted")
 
     @asynccontextmanager
@@ -358,6 +521,10 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
             await asyncio.gather(*(client.aclose() for client in clients.values()))
 
     app = FastAPI(lifespan=lifespan)
+    # Process-local cumulative counts survive attempt retirement. Only their
+    # fixed aggregate projection is exposed through the existing metrics route;
+    # final-share envelopes and benchmark custody remain unchanged.
+    app.state.replicated_barrier_diagnostics = barrier_diagnostics
 
     def authorized(request, key):
         values = request.headers.getlist("authorization")
@@ -388,7 +555,17 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
             "active_sessions": int(active is not None), "role": role,
             "peer_transport": peer_transport,
             "peer_counts": {name: count + (active.peer_counts[name] if active else 0)
-                            for name, count in retired_counts.items()}})
+                            for name, count in retired_counts.items()},
+            # Explicit allowlist: future diagnostic state must not accidentally
+            # expose identifiers, payloads, or per-attempt/native state. These
+            # are control/wave counts, not sampled timing or performance credits.
+            "barrier_diagnostics": {
+                "outer_advances": barrier_diagnostics.outer_advances,
+                "peer_waves": barrier_diagnostics.peer_waves,
+                "completed_peer_waves": barrier_diagnostics.completed_peer_waves,
+                "local_controls": barrier_diagnostics.local_controls,
+                "remote_controls": barrier_diagnostics.remote_controls,
+            }})
 
     @app.websocket("/v1/replicated/{request_id}/stream")
     async def peer_stream(request_id: str, websocket: WebSocket):
@@ -411,7 +588,7 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
             attempt.stream_senders.add(sender)
             await websocket.accept()
             async with asyncio.timeout(max(0.0, attempt.expires - time.monotonic())):
-                raw = await websocket.receive_bytes()
+                raw = await _stream_receive(attempt, websocket)
                 if decode(raw) != binding(request_id, source.source_lock_digest, configuration,
                                           sender, role, attempt.epochs):
                     raise ValueError("replicated stream binding differs")
@@ -419,7 +596,7 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                 await websocket.send_bytes(pack({"accepted": True}))
                 sequence = 0
                 while not attempt.closed:
-                    raw = await websocket.receive_bytes()
+                    raw = await _stream_receive(attempt, websocket)
                     value = decode(raw)
                     raw = None
                     if (set(value) != {"sequence", "action", "payload"}
@@ -434,25 +611,34 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                     await websocket.send_bytes(raw)
                     raw = None
                     sequence += 1
+        except _OwnerStreamStop:
+            # Explicit idle owner stop returns normally through the same socket
+            # and lease cleanup. Handler cancellation is never translated here.
+            pass
         except BaseException as error:
             raw = value = result = None
-            clear_failure_frames(error)
             clean_completion = (isinstance(error, WebSocketDisconnect)
                                 and error.code == 1000 and attempt.sealed)
-            if not attempt.closed and not clean_completion:
+            if not clean_completion and attempt.close_task is None:
                 failed = True
-                schedule_retire(attempt)
+                attempt.closed = True
             if not isinstance(error, Exception):
                 raise
         finally:
             raw = value = result = None
             try:
-                await websocket.close(code=1008 if failed else 1000)
+                # A terminal peer must not hold admission forever by refusing
+                # the close send. Keep the lease until cancellation cleanup
+                # finishes, then schedule retirement without joining ourselves.
+                async with asyncio.timeout(_STREAM_CLOSE_TIMEOUT):
+                    await websocket.close(code=1008 if failed else 1000)
             except Exception:
                 pass
             finally:
                 attempt.stream_tasks.discard(task)
                 lease.close()
+                if failed and attempt.close_task is None:
+                    schedule_retire(attempt)
 
     @app.post("/v1/replicated/admit")
     async def admit(request: Request):
@@ -548,7 +734,7 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
         if reservation is None:
             return Response(status_code=409)
         lease = reservation.lease()
-        value = result = frames = None
+        value = result = None
         try:
             value = unpack(await asyncio.wait_for(body(request, FRAME_LIMIT),
                 timeout=max(0.0, attempt.expires - time.monotonic())), limit=FRAME_LIMIT)
@@ -559,21 +745,17 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
             return _PayloadResponse(pack(result), reservation, limit=FRAME_LIMIT,
                                     media_type="application/octet-stream")
         except BaseException as error:
-            value = result = frames = None
-            clear_failure_frames(error)
-            # The coordinator's outstanding HTTP call must finish before its
-            # run task can drain; close the local native owner here directly.
-            async with attempt.lock:
-                attempt.pending.clear()
-                attempt.closed = True
-                if attempt.native is not None:
-                    attempt.native.close()
-                    attempt.native = None
+            value = result = None
+            attempt.closed = True
+            # Return failure without joining an owner that may still depend
+            # on this HTTP response.
+            if attempt.close_task is None:
+                schedule_retire(attempt)
             if not isinstance(error, Exception):
                 raise
             return Response(status_code=400)
         finally:
-            value = result = frames = None
+            value = result = None
             lease.close()
 
     @app.post("/v1/replicated/{request_id}/{action}")
@@ -595,9 +777,13 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
             if action == "cancel":
                 if raw:
                     raise ValueError("replicated cancellation body is nonempty")
+                if attempt.reservation is None:
+                    return Response(status_code=409)
                 response = _PayloadResponse(pack({"retired": True}), reservation, limit=4096)
                 await retire(attempt)
                 return response
+            if attempt.closed:
+                raise ValueError("replicated attempt is retired")
             if peer_transport == TRANSPORT and attempt.epochs is None and action != "bind_peers":
                 raise ValueError("replicated stream epochs are not bound")
             if action == "bind_peers":
@@ -618,8 +804,18 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                     raise ValueError("replicated execution is one-use")
                 attempt.started = True
                 attempt.task = asyncio.create_task(run(attempt))
-                await attempt.task
-                result = {"complete": True}
+                # Retirement signals the run once, even if the execute
+                # caller is cancelled repeatedly while transport work drains.
+                try:
+                    await asyncio.shield(attempt.task)
+                except asyncio.CancelledError:
+                    if attempt.close_task is None or asyncio.current_task().cancelling():
+                        raise
+                    result = None
+                else:
+                    result = {"complete": True}
+                if result is None:
+                    raise ValueError("replicated execution was retired")
             elif action in {"setup_public", "setup_seed"}:
                 if (raw or attempt.phase != "setup"
                         or attempt.setup_step != (0 if action == "setup_public" else 2)):
@@ -661,7 +857,8 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                         value = unpack(raw, limit=FRAME_LIMIT)
                         await native_call(attempt.native.call, "import", input_frame(value), ROLES.index(role))
                         result = {"accepted": True}
-                    elif (action == "finish" and not raw and attempt.complete
+                    elif (action == "finish" and not raw and not attempt.closed and attempt.complete
+                          and attempt._drained()
                           and (peer_transport != TRANSPORT or attempt.sealed)):
                         frame = await native_call(attempt.native.finish)
                         result = {"frame": frame, "peer_bytes": attempt.peer_bytes}
@@ -676,14 +873,14 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
             return response
         except BaseException as error:
             raw = result = value = frame = frames = payload = response = None
-            clear_failure_frames(error)
-            await retire(attempt)
             if not isinstance(error, Exception):
+                await retire(attempt)
                 raise
-            return Response(status_code=400)
         finally:
             raw = result = value = frame = frames = payload = response = None
             lease.close()
+        await retire(attempt)
+        return Response(status_code=400)
 
     return app
 

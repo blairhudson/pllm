@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from pllm.runtime.replicated_barrier import drain_peer_waves
+from pllm.runtime.replicated_barrier import BarrierDiagnostics, drain_peer_waves
 
 
 def states(*counts):
@@ -17,6 +17,7 @@ async def test_delayed_ack_and_generated_reply_are_drained_before_return():
     frozen = None
     actions = []
     entered, release = asyncio.Event(), asyncio.Event()
+    diagnostics = BarrierDiagnostics()
 
     async def all_roles(action):
         nonlocal frozen
@@ -36,16 +37,19 @@ async def test_delayed_ack_and_generated_reply_are_drained_before_return():
             await release.wait()
         return states(*(len(queue) for queue in frozen))
 
-    draining = asyncio.create_task(drain_peer_waves(all_roles))
+    draining = asyncio.create_task(drain_peer_waves(all_roles, diagnostics=diagnostics))
     try:
         await asyncio.wait_for(entered.wait(), 1)
         assert actions == ["prepare_dispatch", "dispatch"]
         assert not draining.done()
+        assert diagnostics.peer_waves == 1
+        assert diagnostics.completed_peer_waves == 0
         release.set()
         await asyncio.wait_for(draining, 1)
         assert actions == ["prepare_dispatch", "dispatch", "prepare_dispatch",
                            "dispatch", "prepare_dispatch"]
         assert pending == [[], [], []]
+        assert diagnostics.peer_waves == diagnostics.completed_peer_waves == 2
     finally:
         release.set()
         draining.cancel()
@@ -55,13 +59,15 @@ async def test_delayed_ack_and_generated_reply_are_drained_before_return():
 @pytest.mark.asyncio
 async def test_empty_wave_sends_no_dispatch():
     actions = []
+    diagnostics = BarrierDiagnostics()
 
     async def all_roles(action):
         actions.append(action)
         return states(0, 0, 0)
 
-    await drain_peer_waves(all_roles)
+    await drain_peer_waves(all_roles, diagnostics=diagnostics)
     assert actions == ["prepare_dispatch"]
+    assert diagnostics == BarrierDiagnostics()
 
 
 @pytest.mark.asyncio
@@ -70,12 +76,15 @@ async def test_empty_wave_sends_no_dispatch():
     {"sent": 0, "extra": 0}, {}, None, 0, [],
 ])
 async def test_malformed_prepare_ack_never_dispatches(invalid):
+    diagnostics = BarrierDiagnostics()
+
     async def all_roles(action):
         assert action == "prepare_dispatch"
         return [*states(0, 0), invalid]
 
     with pytest.raises(ValueError, match="dispatch acknowledgement differs"):
-        await drain_peer_waves(all_roles)
+        await drain_peer_waves(all_roles, diagnostics=diagnostics)
+    assert diagnostics == BarrierDiagnostics()
 
 
 @pytest.mark.asyncio
@@ -99,45 +108,54 @@ async def test_missing_or_extra_roles_cannot_announce_drain(replies):
 ])
 async def test_delivery_ack_types_and_role_population_are_checked(replies):
     actions = []
+    diagnostics = BarrierDiagnostics()
 
     async def all_roles(action):
         actions.append(action)
         return states(1, 0, 0) if action == "prepare_dispatch" else replies
 
     with pytest.raises(ValueError, match="dispatch acknowledgement differs"):
-        await drain_peer_waves(all_roles)
+        await drain_peer_waves(all_roles, diagnostics=diagnostics)
     assert actions == ["prepare_dispatch", "dispatch"]
+    assert diagnostics.peer_waves == 1
+    assert diagnostics.completed_peer_waves == 0
 
 
 @pytest.mark.asyncio
 async def test_changed_delivery_count_cannot_establish_drain():
     actions = []
+    diagnostics = BarrierDiagnostics()
 
     async def all_roles(action):
         actions.append(action)
         return states(1, 0, 0) if action == "prepare_dispatch" else states(0, 0, 0)
 
     with pytest.raises(ValueError, match="peer wave count differs"):
-        await drain_peer_waves(all_roles)
+        await drain_peer_waves(all_roles, diagnostics=diagnostics)
     assert actions == ["prepare_dispatch", "dispatch"]
+    assert diagnostics.peer_waves == 1
+    assert diagnostics.completed_peer_waves == 0
 
 
 @pytest.mark.asyncio
 async def test_existing_wave_limit_preserves_exact_bound():
     actions = []
+    diagnostics = BarrierDiagnostics()
 
     async def all_roles(action):
         actions.append(action)
         return states(1, 0, 0)
 
     with pytest.raises(ValueError, match="peer round bound exceeded"):
-        await drain_peer_waves(all_roles)
+        await drain_peer_waves(all_roles, diagnostics=diagnostics)
     assert actions == ["prepare_dispatch", "dispatch"] * 1024
+    assert diagnostics.peer_waves == diagnostics.completed_peer_waves == 1024
 
 
 @pytest.mark.asyncio
 async def test_cancelled_dispatch_does_not_announce_drain_or_start_next_wave():
     actions = []
+    diagnostics = BarrierDiagnostics()
 
     async def all_roles(action):
         actions.append(action)
@@ -146,5 +164,7 @@ async def test_cancelled_dispatch_does_not_announce_drain_or_start_next_wave():
         return states(1, 0, 0)
 
     with pytest.raises(asyncio.CancelledError):
-        await drain_peer_waves(all_roles)
+        await drain_peer_waves(all_roles, diagnostics=diagnostics)
     assert actions == ["prepare_dispatch", "dispatch"]
+    assert diagnostics.peer_waves == 1
+    assert diagnostics.completed_peer_waves == 0

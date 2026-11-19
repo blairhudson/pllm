@@ -104,21 +104,34 @@ async def test_stream_serializes_slow_peer_and_burns_failed_sequence(invalid_seq
     await stream.aclose()
 
 
+_FROZEN_ACK_SCENARIOS = ("frozen_final_ack", "frozen_cancel", "frozen_expiry", "frozen_rpc_failure")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["success", "source", "configuration", "sender", "recipient",
+@pytest.mark.parametrize("scenario,peer_transport", [(scenario, "streams") for scenario in [
+                                      "success", "source", "configuration", "sender", "recipient",
                                       "sender_epoch", "recipient_epoch", "request", "sequence", "reconnect",
                                       "client_credential", "stale_route", "sdk", "sdk_failure",
                                       "simultaneous_peer_failures", "role_shutdown",
+                                      "idle_owner_cancel", "idle_external_cancel", "idle_owner_external_race",
+                                      "malformed_close_blocked",
                                       "publication_transport", "publication_selection", "unbound_setup", "unsealed_finish",
-                                      "sealed_peer_frame"])
-async def test_three_worker_stream_waves_bindings_conservation_and_retirement(monkeypatch, scenario):
-    natives, reservations, sockets = [], [], []
+                                      "sealed_peer_frame", *_FROZEN_ACK_SCENARIOS]] + [
+                                      (scenario, "http") for scenario in
+                                      ("success", "bad_dispatch_ack", "interrupted_dispatch",
+                                       "malformed_frozen", *_FROZEN_ACK_SCENARIOS)])
+async def test_three_worker_stream_waves_bindings_conservation_and_retirement(monkeypatch, scenario, peer_transport):
+    natives, reservations, sockets, attempts = [], [], [], []
+    final_ack, release_ack = asyncio.Event(), asyncio.Event()
+    ack_draining, release_cleanup, ack_drained = (asyncio.Event() for _ in range(3))
+    retirement_returned = asyncio.Event()
+    held_acks = []
     source = SimpleNamespace(source_lock_digest="b" * 64, tokenizer_digest="c" * 64,
         config_bytes=b"{}", contract={"weights": "public", "public_weight_snapshot_bytes_per_worker": 0},
         runtime_contract=lambda *args: None, populate_public_worker=lambda *args: None)
     experiment = SimpleNamespace(configuration_digest=lambda: "d" * 64,
         pipeline=SimpleNamespace(digest=lambda: "e" * 64,
-            components={"linear": PumaThreePartyDecoder(weights="public", peer_transport="streams")}),
+            components={"linear": PumaThreePartyDecoder(weights="public", peer_transport=peer_transport)}),
         budget=SimpleNamespace(requests=8))
 
     class Reservation:
@@ -153,7 +166,10 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
                 if self.started:
                     return True, []
                 self.started = True
-                return False, [((self.index + 1) % 3, b"initial")]
+                frames = [((self.index + 1) % 3, b"initial")]
+                if scenario in _FROZEN_ACK_SCENARIOS and self.index == 1:
+                    frames.append((2, b"last"))
+                return False, frames
             assert action == "peer"
             if payload == b"initial":
                 if self.index == 2:
@@ -162,6 +178,9 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
                     time.sleep(0.02)  # fast peers generate replies while this prerequisite waits
                 self.initial = True
                 return False, [(sender, b"reply")]
+            if payload == b"last":
+                assert self.index == 2 and self.initial
+                return False, []
             assert payload == b"reply" and all(native.initial for native in natives)
             return False, []
 
@@ -174,11 +193,30 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
 
         def close(self):
             assert not self.closed
+            if self.index == 1 and scenario in {"frozen_cancel", "frozen_expiry"} and final_ack.is_set():
+                assert ack_drained.is_set()
             self.closed = True
 
     monkeypatch.setattr(worker, "admit_source", lambda _: source)
     monkeypatch.setattr(worker, "reserve_incremental_memory", Reservation)
     monkeypatch.setattr(worker._native, "ReplicatedWorker", Native, raising=False)
+    original_attempt = worker._Attempt
+
+    def capture_attempt(*args):
+        attempt = original_attempt(*args)
+        attempts.append(attempt)
+        if len(attempts) == 2 and scenario in {"frozen_expiry", "frozen_rpc_failure", "malformed_frozen"}:
+            close = attempt.close
+
+            async def observe_close():
+                await close()
+                # The retire caller releases the role before yielding again.
+                retirement_returned.set()
+
+            attempt.close = observe_close
+        return attempt
+
+    monkeypatch.setattr(worker, "_Attempt", capture_attempt)
     apps, clients = {}, {}
     keys = {role: f"client-{role}-12345678" for role in ROLES}
     directed = {(a, b): f"{a}-to-{b}-12345678" for a in ROLES for b in ROLES if a != b}
@@ -187,22 +225,91 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
                  for other in ROLES if other != role}
         apps[role] = worker.create_replicated_worker_app(experiment, role, keys[role], peers)
 
+    original_client = httpx.AsyncClient
+    dispatch_faults = []
+
+    async def hold_ack(value):
+        held_acks.append(value)
+        final_ack.set()
+        try:
+            await release_ack.wait()
+        except asyncio.CancelledError:
+            ack_draining.set()
+            await release_cleanup.wait()
+            ack_drained.set()
+            raise
+        if scenario == "frozen_rpc_failure":
+            raise ValueError("injected ACK transport failure")
+
+    if scenario == "frozen_rpc_failure":
+        def reject_traceback_walk(_):
+            pytest.fail("peer failure walked traceback frames")
+
+        monkeypatch.setattr(worker, "clear_failure_frames", reject_traceback_walk)
+
+    class PeerHTTPTransport(httpx.ASGITransport):
+        async def handle_async_request(self, request):
+            response = await super().handle_async_request(request)
+            if (scenario in _FROZEN_ACK_SCENARIOS and request.url.path.endswith("/peer/receive")
+                    and unpack(request.content)["payload"] == b"last"):
+                assert response.status_code == 200
+                raw = await response.aread()
+                await hold_ack(unpack(raw))
+                # aread() consumed the original stream. Give the worker a
+                # fresh raw stream carrying the unchanged response.
+                return httpx.Response(response.status_code, headers=response.headers,
+                                      stream=httpx.ByteStream(raw))
+            if (scenario in {"bad_dispatch_ack", "interrupted_dispatch"}
+                    and request.url.path.endswith("/peer/dispatch") and request.url.port == 9001):
+                assert response.status_code == 200
+                assert unpack(await response.aread()) == {"sent": 1}
+                # Fault only the ACK after the real recipient handler delivered.
+                dispatch_faults.append(scenario)
+                if scenario == "bad_dispatch_ack":
+                    return httpx.Response(200, stream=httpx.ByteStream(pack({"sent": 0})))
+                if scenario == "interrupted_dispatch":
+                    raise asyncio.CancelledError("injected dispatch interruption")
+            return response
+
+    def asgi_client(*args, **kwargs):
+        if "transport" not in kwargs:
+            port = httpx.URL(kwargs["base_url"]).port
+            kwargs["transport"] = PeerHTTPTransport(apps[ROLES[port - 9000]])
+        return original_client(*args, **kwargs)
+
+    if peer_transport == "http":
+        monkeypatch.setattr(worker.httpx, "AsyncClient", asgi_client)
+
     async def connect(url, **kwargs):
         from urllib.parse import urlsplit
         parsed = urlsplit(url)
         socket = Socket(apps[ROLES[parsed.port - 9000]], parsed.path, kwargs["additional_headers"])
         sockets.append(socket)
+        if (scenario in _FROZEN_ACK_SCENARIOS
+                and socket.headers["authorization"] == f"Bearer {directed[ROLES[1], ROLES[2]]}"):
+            recv = socket.recv
+
+            async def hold_last():
+                raw = await recv()
+                if unpack(socket.sent[-1]).get("payload") == b"last":
+                    await hold_ack(unpack(raw)["result"])
+                return raw
+
+            socket.recv = hold_last
         return await socket.start()
 
     # Default connector is captured by the helper constructor; wrap only here.
     original = peer.PeerStream
     monkeypatch.setattr(worker, "PeerStream", lambda *args: original(*args, connector=connect))
     request_id = "a" * 64
-    manifest = json.dumps({"session": list(bytes.fromhex(request_id)),
+    publication = {"session": list(bytes.fromhex(request_id)),
         "source": list(bytes.fromhex(source.source_lock_digest)),
         "composition": list(bytes.fromhex(experiment.pipeline.digest())),
         "config": list(source.config_bytes), "rows": 1, "outputs": 1, "weights": "public",
-        "execution": worker.execution_binding(experiment)}).encode()
+        "execution": worker.execution_binding(experiment)}
+    if publication["execution"] is None:
+        publication.pop("execution")
+    manifest = json.dumps(publication).encode()
 
     async def post(role, action, content=b""):
         result = await clients[role].post(f"/v1/replicated/{request_id}/{action}", content=content)
@@ -286,7 +393,10 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
         epochs = {}
         for role in ROLES:
             advertised = unpack((await clients[role].get("/v1/replicated/manifest")).content)
-            assert advertised["peer_transport"] == peer.TRANSPORT
+            if peer_transport == "streams":
+                assert advertised["peer_transport"] == peer.TRANSPORT
+            else:
+                assert "peer_transport" not in advertised
             epochs[role] = advertised["epoch"]
             if scenario in {"publication_transport", "publication_selection"}:
                 substituted = json.loads(manifest)
@@ -310,8 +420,9 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
             assert response.status_code == 400 and response.content == b""
             assert not natives[1].calls and natives[1].closed and reservations[1].closed
             return
-        for role in ROLES:
-            await post(role, "bind_peers", pack({"transport": peer.TRANSPORT, "epochs": epochs}))
+        if peer_transport == "streams":
+            for role in ROLES:
+                await post(role, "bind_peers", pack({"transport": peer.TRANSPORT, "epochs": epochs}))
         if scenario == "sealed_peer_frame":
             for action in ("setup_public", "setup_dispatch", "setup_seed", "setup_dispatch", "activate"):
                 for role in ROLES:
@@ -344,16 +455,103 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
             assert response.status_code == 400 and response.content == b""
             assert not natives[1].finished and natives[1].closed and reservations[1].closed
             return
-        if scenario == "role_shutdown":
+        if scenario == "malformed_close_blocked":
             socket = await Socket(apps[ROLES[1]], f"/v1/replicated/{request_id}/stream",
                 {"authorization": f"Bearer {directed[ROLES[0], ROLES[1]]}"}).start()
             await socket.send(pack(peer.binding(request_id, source.source_lock_digest,
                 experiment.configuration_digest(), ROLES[0], ROLES[1], epochs)))
             assert unpack(await socket.recv()) == {"accepted": True}
-            await asyncio.wait_for(stack.aclose(), 2)
-            assert socket.task.done()
-            assert all(native.closed for native in natives)
-            assert all(item.closed for item in reservations)
+            close_entered, close_draining, release_close = (asyncio.Event() for _ in range(3))
+            put = socket.outgoing.put
+
+            async def blocked_close(event):
+                if event["type"] != "websocket.close":
+                    return await put(event)
+                close_entered.set()
+                try:
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    close_draining.set()
+                    await release_close.wait()
+                    raise
+
+            monkeypatch.setattr(socket.outgoing, "put", blocked_close)
+            monkeypatch.setattr(worker, "_STREAM_CLOSE_TIMEOUT", 0.01)
+            target = attempts[1]
+            try:
+                await socket.send(pack({"sequence": 5, "action": "advance", "payload": b""}))
+                async with asyncio.timeout(2):
+                    await close_entered.wait()
+                    await close_draining.wait()
+                # The bounded close has cancelled its send, but delayed send
+                # cleanup still owns the handler and its reservation lease.
+                assert target.closed and target.close_task is None
+                assert not socket.task.done() and socket.task in target.stream_tasks
+                assert not natives[1].closed and not reservations[1].closed
+                assert (await clients[ROLES[1]].get("/v1/replicated/metrics")).json()["active_sessions"] == 1
+            finally:
+                release_close.set()
+            await asyncio.wait_for(socket.task, 2)
+            async with asyncio.timeout(2):
+                while (await clients[ROLES[1]].get("/v1/replicated/metrics")).json()["active_sessions"]:
+                    await asyncio.sleep(0)
+            assert natives[1].closed and reservations[1].closed
+            assert not target.stream_tasks and not target.stream_receivers
+            assert (await clients[ROLES[1]].post(f"/v1/replicated/{request_id}/cancel")).status_code == 409
+            response = await clients[ROLES[1]].post("/v1/replicated/admit", content=pack(
+                {"request": request_id, "epoch": epochs[ROLES[1]], "manifest": manifest}))
+            assert response.status_code == 400
+            return
+        if scenario in {"role_shutdown", "idle_owner_cancel", "idle_external_cancel",
+                        "idle_owner_external_race"}:
+            socket = await Socket(apps[ROLES[1]], f"/v1/replicated/{request_id}/stream",
+                {"authorization": f"Bearer {directed[ROLES[0], ROLES[1]]}"}).start()
+            await socket.send(pack(peer.binding(request_id, source.source_lock_digest,
+                experiment.configuration_digest(), ROLES[0], ROLES[1], epochs)))
+            assert unpack(await socket.recv()) == {"accepted": True}
+            target = attempts[1]
+            # Wait for the actual route's post-handshake receive, not merely
+            # the handshake ACK; shutdown must exercise an idle handler.
+            async with asyncio.timeout(2):
+                while socket.task not in target.stream_receivers:
+                    await asyncio.sleep(0)
+            assert not socket.task.done()
+            assert not natives[1].closed and not reservations[1].closed
+            if scenario == "role_shutdown":
+                await asyncio.wait_for(stack.aclose(), 2)
+                assert socket.task.done() and socket.task.result() is None
+                assert all(native.closed for native in natives)
+                assert all(item.closed for item in reservations)
+                return
+            if scenario == "idle_owner_external_race":
+                stop = worker._StreamReceive.stop
+
+                def stop_with_external_cancel(receiver):
+                    stop(receiver)
+                    socket.task.cancel("external cancellation racing owner stop")
+
+                monkeypatch.setattr(worker._StreamReceive, "stop", stop_with_external_cancel)
+            if scenario == "idle_external_cancel":
+                socket.task.cancel("external idle handler cancellation")
+            else:
+                assert await asyncio.wait_for(post(ROLES[1], "cancel"), 2) == {"retired": True}
+            if scenario == "idle_owner_cancel":
+                await asyncio.wait_for(socket.task, 2)
+                assert not socket.task.cancelled() and socket.task.result() is None
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(socket.task, 2)
+            # External cancellation must burn and autonomously retire too.
+            async with asyncio.timeout(2):
+                while (await clients[ROLES[1]].get("/v1/replicated/metrics")).json()["active_sessions"]:
+                    await asyncio.sleep(0)
+            assert natives[1].closed and reservations[1].closed
+            assert not target.stream_tasks and not target.stream_receivers
+            assert not natives[0].closed and not natives[2].closed
+            assert (await clients[ROLES[1]].post(f"/v1/replicated/{request_id}/cancel")).status_code == 409
+            response = await clients[ROLES[1]].post("/v1/replicated/admit", content=pack(
+                {"request": request_id, "epoch": epochs[ROLES[1]], "manifest": manifest}))
+            assert response.status_code == 400
             return
         if scenario == "simultaneous_peer_failures":
             failed = []
@@ -381,7 +579,8 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
             assert not rejected.accepted.is_set()
             assert not natives[1].closed and not reservations[1].closed
             return
-        if scenario != "success":
+        if scenario not in {"success", "bad_dispatch_ack", "interrupted_dispatch", "malformed_frozen",
+                           *_FROZEN_ACK_SCENARIOS}:
             # Authenticated cross-session/source/epoch substitution, replay, and
             # reconnect all burn the native owner; no retry can reuse its tape.
             path = f"/v1/replicated/{request_id}/stream"
@@ -415,19 +614,134 @@ async def test_three_worker_stream_waves_bindings_conservation_and_retirement(mo
         for action in ("setup_public", "setup_dispatch", "setup_seed", "setup_dispatch", "activate"):
             for role in ROLES:
                 await post(role, action)
-        assert await post(ROLES[0], "execute") == {"complete": True}
-        assert len(sockets) == 6  # reused for every setup, frame, and control exchange
+        diagnostics = {role: app.state.replicated_barrier_diagnostics for role, app in apps.items()}
+
+        def assert_diagnostics(expected):
+            assert diagnostics[ROLES[0]] == expected
+            for role in ROLES[1:]:
+                # Receiving coordinator controls is not another initiated RPC.
+                assert diagnostics[role] == worker.BarrierDiagnostics()
+            for role in ROLES:
+                assert apps[role].state.replicated_barrier_diagnostics is diagnostics[role]
+
+        assert_diagnostics(worker.BarrierDiagnostics())
+        if scenario in {"bad_dispatch_ack", "interrupted_dispatch"}:
+            if scenario == "interrupted_dispatch":
+                with pytest.raises(asyncio.CancelledError):
+                    await clients[ROLES[0]].post(f"/v1/replicated/{request_id}/execute")
+            else:
+                response = await clients[ROLES[0]].post(f"/v1/replicated/{request_id}/execute")
+                assert response.status_code == 400
+            assert dispatch_faults == [scenario]
+            expected = worker.BarrierDiagnostics(outer_advances=1, peer_waves=1,
+                completed_peer_waves=0, local_controls=3, remote_controls=6)
+            assert_diagnostics(expected)
+            assert natives[0].closed and reservations[0].closed
+            assert all(native.calls.count("advance") == 1 for native in natives)
+            for role in ROLES[1:]:
+                assert await post(role, "cancel") == {"retired": True}
+            assert all(native.closed for native in natives)
+            assert all(item.closed for item in reservations)
+            for role in ROLES:
+                metrics = (await clients[role].get("/v1/replicated/metrics")).json()
+                assert metrics["active_sessions"] == 0
+                assert (await clients[role].post(f"/v1/replicated/{request_id}/execute")).status_code == 409
+            assert_diagnostics(expected)
+            return
+        if scenario == "malformed_frozen":
+            role = ROLES[1]
+            attempt = attempts[1]
+            attempt.phase = "run"
+            attempt.enqueue([(2, b"frozen")])
+            assert await attempt.prepare_dispatch() == {"sent": 1}
+            assert attempt.sender_task is None
+            response = await clients[role].post(f"/v1/replicated/{request_id}/peer/dispatch",
+                headers={"authorization": f"Bearer {directed[ROLES[0], role]}"},
+                content=pack({"sender": ROLES[0]}))
+            assert response.status_code == 400
+            async with asyncio.timeout(3):
+                await retirement_returned.wait()
+            assert natives[1].closed and reservations[1].closed and not attempt.outgoing
+            return
+        if scenario in _FROZEN_ACK_SCENARIOS:
+            execution = asyncio.create_task(clients[ROLES[0]].post(f"/v1/replicated/{request_id}/execute"))
+            gated = asyncio.create_task(final_ack.wait())
+            cancellation = None
+            try:
+                async with asyncio.timeout(3):
+                    await asyncio.wait({execution, gated}, return_when=asyncio.FIRST_COMPLETED)
+                    assert gated.done() and not execution.done()
+                    role, attempt = ROLES[1], attempts[1]
+                    assert held_acks == [{"accepted": True}]
+                    assert attempt.outgoing == ((2, b"initial"), (2, b"last"))
+                    sender = attempt.sender_task
+                    assert sender is not None and not sender.done()
+                    assert all(native.calls.count("advance") == 1 for native in natives)
+                    if scenario in {"frozen_cancel", "frozen_expiry"}:
+                        if scenario == "frozen_cancel":
+                            cancellation = asyncio.create_task(post(role, "cancel"))
+                        else:
+                            attempt.expires = 0.0  # trigger the real lifespan expiry watcher
+                        await ack_draining.wait()
+                        assert attempt.closed and attempt.sender_task is sender and not sender.done()
+                        assert not natives[1].closed and not reservations[1].closed
+                        assert attempt.outgoing == ((2, b"initial"), (2, b"last"))
+                        replacement_id = "f" * 64
+                        replacement = json.dumps({**publication, "session": list(bytes.fromhex(replacement_id))})
+                        admission = pack({"request": replacement_id, "epoch": epochs[role],
+                                          "manifest": replacement.encode()})
+                        assert (await clients[role].post("/v1/replicated/admit", content=admission)).status_code == 400
+                        release_cleanup.set()
+                    else:
+                        release_ack.set()
+                    response = await asyncio.shield(execution)
+                    if scenario != "frozen_final_ack":
+                        assert response.status_code == 400
+                        if cancellation is not None:
+                            assert await asyncio.shield(cancellation) == {"retired": True}
+                        else:
+                            await retirement_returned.wait()
+                        assert sender.done() and attempt.sender_task is None and not attempt.outgoing
+                        assert natives[1].closed and reservations[1].closed
+                        if scenario in {"frozen_cancel", "frozen_expiry"}:
+                            assert ack_drained.is_set()
+                            assert (await clients[role].post("/v1/replicated/admit", content=admission)).status_code == 200
+                        return
+                    assert response.status_code == 200 and unpack(response.content) == {"complete": True}
+                    assert attempt.sender_task is None and not attempt.outgoing
+            finally:
+                release_ack.set()
+                release_cleanup.set()
+                gated.cancel()
+                if not execution.done():
+                    execution.cancel()
+                async with asyncio.timeout(3):
+                    await asyncio.gather(execution, gated, *([cancellation] if cancellation else []),
+                                         return_exceptions=True)
+        else:
+            assert await post(ROLES[0], "execute") == {"complete": True}
+        expected = worker.BarrierDiagnostics(outer_advances=2, peer_waves=2, completed_peer_waves=2,
+            local_controls=7 + (peer_transport == "streams"),
+            remote_controls=14 + 2 * (peer_transport == "streams"))
+        assert_diagnostics(expected)
+        assert all(native.calls.count("advance") == 2 for native in natives)
+        assert len(sockets) == (6 if peer_transport == "streams" else 0)
         results = {}
         # Receiver finish closes streams; all work must already be quiescent.
         for role in ROLES:
             results[role] = await post(role, "finish")
         assert all(native.closed for native in natives)
-        assert all(item.closed and item.size == worker.REQUEST_MEMORY + peer.STREAM_MEMORY
+        assert all(item.closed and item.size == worker.REQUEST_MEMORY + (
+                       peer.STREAM_MEMORY if peer_transport == "streams" else 0)
                    for item in reservations)
+        assert_diagnostics(expected)  # Process counters survive final-share retirement.
         for a in ROLES:
             assert set(results[a]) == {"frame", "peer_bytes"}
             for b in ROLES:
                 if a != b:
+                    if peer_transport == "http":
+                        assert all(count > 0 for count in results[a]["peer_bytes"][b].values())
+                        continue
                     socket, = [item for item in sockets if item.headers["authorization"]
                                == f"Bearer {directed[a, b]}"]
                     assert results[a]["peer_bytes"][b] == socket.counts
@@ -492,6 +806,61 @@ async def test_attempt_refund_waits_for_peer_send_retirement():
     await task
     assert events == ["send_drained", "native_closed", "refunded"]
     assert not attempt.pending and not attempt.outgoing
+
+
+@pytest.mark.asyncio
+async def test_idle_receive_owner_stop_and_repeated_external_cancel_join_delayed_cleanup():
+    entered, draining, release = (asyncio.Event() for _ in range(3))
+    events = []
+
+    class WebSocket:
+        async def receive_bytes(self):
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                draining.set()
+                await release.wait()
+                events.append("receive_drained")
+                raise
+
+    attempt = worker._Attempt(
+        SimpleNamespace(close=lambda: events.append("native_closed")),
+        SimpleNamespace(close=lambda: events.append("refunded")), "a" * 64)
+
+    async def handler():
+        try:
+            try:
+                await worker._stream_receive(attempt, WebSocket())
+            except worker._OwnerStreamStop:
+                pass
+        finally:
+            attempt.stream_tasks.discard(asyncio.current_task())
+            events.append("handler_drained")
+
+    receiving = asyncio.create_task(handler())
+    attempt.stream_tasks.add(receiving)
+    await entered.wait()
+    child = attempt.stream_receivers[receiving].task
+    closing = asyncio.create_task(attempt.close())
+    try:
+        async with asyncio.timeout(2):
+            await draining.wait()
+        assert child.cancelling() == 1
+        receiving.cancel("external cancellation during owner receive cleanup")
+        await asyncio.sleep(0)
+        receiving.cancel("repeated external cancellation")
+        await asyncio.sleep(0)
+        assert child.cancelling() == 1 and not child.done()
+        assert not receiving.done() and not closing.done() and not events
+        assert attempt.native is not None and attempt.reservation is not None
+    finally:
+        release.set()
+        async with asyncio.timeout(2):
+            results = await asyncio.gather(receiving, closing, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError) and results[1] is None
+    assert events == ["receive_drained", "handler_drained", "native_closed", "refunded"]
+    assert not attempt.stream_tasks and not attempt.stream_receivers
 
 
 @pytest.mark.asyncio
@@ -639,20 +1008,151 @@ async def test_simultaneous_retirements_drain_native_and_connect_once_under_repe
         await asyncio.gather(receiving, sending, *closing, return_exceptions=True)
 
 
-def test_pending_and_frozen_wave_bounds_do_not_mutate_on_rejection():
+@pytest.mark.asyncio
+async def test_pending_and_frozen_wave_bounds_do_not_mutate_on_rejection():
     attempt = worker._Attempt(None, None, "a" * 64)
-    wave = [(1, b"x")] * 16
-    attempt.enqueue(wave)
-    attempt.outgoing = tuple(attempt.pending)
-    attempt.pending.clear()
-    attempt.enqueue(wave)
-    with pytest.raises(ValueError, match="queue exceeds admission"):
-        attempt.enqueue([(2, b"overflow")])
-    assert len(attempt.pending) == len(attempt.outgoing) == 16
-    attempt.pending.clear()
-    with pytest.raises(ValueError, match="queue exceeds admission"):
-        attempt.enqueue([(1, b"x" * (FRAME_LIMIT + 1))])
-    assert not attempt.pending and len(attempt.outgoing) == 16
+    attempt.phase = "run"
+    batch, next_batch = [(1, b"x")] * 16, [(2, b"next")] * 16
+    final_ack, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def receive(recipient, action, frame):
+        sent.append((recipient, action, frame))
+        if len(sent) == 16:
+            final_ack.set()
+            await release.wait()
+        return {"accepted": True}
+
+    assert await attempt.prepare_dispatch() == {"sent": 0}
+    assert await attempt.dispatch(ROLES[0], receive) == {"sent": 0}
+    assert attempt.sender_task is None
+    attempt.enqueue(batch)
+    # An empty role cannot send newly arrived next-wave work on this dispatch.
+    assert await attempt.dispatch(ROLES[0], receive) == {"sent": 0}
+    assert not sent and list(attempt.pending) == batch
+    assert await attempt.prepare_dispatch() == {"sent": 16}
+    frozen = attempt.outgoing
+    dispatch = asyncio.create_task(attempt.dispatch(ROLES[0], receive))
+    entered = asyncio.create_task(final_ack.wait())
+    try:
+        await asyncio.wait({dispatch, entered}, return_when=asyncio.FIRST_COMPLETED)
+        assert entered.done() and not dispatch.done()
+        sender = attempt.sender_task
+        assert sender is not None and not sender.done()
+        async with attempt.lock:
+            attempt.enqueue(next_batch)
+            with pytest.raises(ValueError, match="queue exceeds admission"):
+                attempt.enqueue([(2, b"overflow")])
+        with pytest.raises(ValueError, match="outside admitted phase"):
+            await attempt.prepare_dispatch()
+        with pytest.raises(ValueError, match="outside admitted phase"):
+            await attempt.dispatch(ROLES[0], receive)
+        assert attempt.sender_task is sender and attempt.outgoing is frozen
+        assert list(attempt.pending) == next_batch
+        assert sent == [(ROLES[1], "receive", b"x")] * 16
+        release.set()
+        assert await dispatch == {"sent": 16}
+        assert not attempt.outgoing and attempt.sender_task is None
+        assert await attempt.prepare_dispatch() == {"sent": 16}
+        assert attempt.outgoing == tuple(next_batch)
+        with pytest.raises(ValueError, match="queue exceeds admission"):
+            attempt.enqueue([(1, b"x" * (FRAME_LIMIT + 1))])
+        assert not attempt.pending and attempt.outgoing == tuple(next_batch)
+    finally:
+        release.set()
+        entered.cancel()
+        await asyncio.gather(dispatch, entered, return_exceptions=True)
+        await attempt.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["bad_ack", "rpc_failure", "prestart_cancel"])
+async def test_failed_frozen_sender_stays_closed_until_retired(failure):
+    attempt = worker._Attempt(None, None, "a" * 64)
+    attempt.phase = "run"
+    attempt.enqueue([(1, b"first"), (1, b"second")])
+    assert await attempt.prepare_dispatch() == {"sent": 2}
+    attempt.enqueue([(2, b"next")])
+    sent = []
+    error = ValueError("injected receive failure")
+
+    async def receive(recipient, action, payload):
+        sent.append(payload)
+        if failure == "rpc_failure":
+            raise error
+        return {"accepted": 1}  # Equality with True is insufficient.
+
+    sending = asyncio.create_task(attempt.dispatch(ROLES[0], receive))
+    if failure == "prestart_cancel":
+        # The control runs first, then this callback, then the claimed task.
+        # A task cancelled in that window never enters its coroutine.
+        asyncio.get_running_loop().call_soon(lambda: attempt.sender_task.cancel())
+    with pytest.raises(ValueError, match="acknowledgement differs|delivery failed|sender cancelled") as delivered:
+        await sending
+    assert sent == ([] if failure == "prestart_cancel" else [b"first"])
+    if failure == "rpc_failure":
+        traceback = error.__traceback__
+        while traceback.tb_next is not None:
+            traceback = traceback.tb_next
+        assert traceback.tb_frame.f_locals["payload"] == b"first"  # not mutated by a different owner
+        assert delivered.value.__context__ is None
+    assert attempt.closed and attempt.sender_task.done()
+    assert attempt.outgoing == ((1, b"first"), (1, b"second"))
+    assert list(attempt.pending) == [(2, b"next")]
+    await attempt.close()
+    assert not attempt.pending and not attempt.outgoing and attempt.sender_task is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_dispatch_joins_sender_cleanup_before_retirement():
+    entered, draining, closing, release = (asyncio.Event() for _ in range(4))
+    events = []
+
+    class Native:
+        def close(self):
+            events.append("native_closed")
+
+    class Reservation:
+        def close(self):
+            events.append("refunded")
+
+    async def receive(*args):
+        entered.set()
+        try:
+            await release.wait()
+        finally:
+            draining.set()
+            await release.wait()
+            events.append("rpc_drained")
+
+    attempt = worker._Attempt(Native(), Reservation(), "a" * 64)
+    attempt.phase = "run"
+    attempt.enqueue([(1, b"frozen")])
+    await attempt.prepare_dispatch()
+    attempt.enqueue([(2, b"pending")])
+    dispatch = asyncio.create_task(attempt.dispatch(ROLES[0], receive))
+    await entered.wait()
+    dispatch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch
+    await draining.wait()
+
+    async def close():
+        closing.set()
+        await attempt.close()
+
+    retire = asyncio.create_task(close())
+    try:
+        await closing.wait()
+        retire.cancel()
+        assert attempt.closed and attempt.sender_task.cancelling() == 1
+        assert not events and attempt.outgoing == ((1, b"frozen"),)
+        assert list(attempt.pending) == [(2, b"pending")]
+    finally:
+        release.set()
+        assert isinstance((await asyncio.gather(retire, return_exceptions=True))[0], asyncio.CancelledError)
+    assert events == ["rpc_drained", "native_closed", "refunded"]
+    assert attempt.sender_task is None and not attempt.pending and not attempt.outgoing
 
 
 @pytest.mark.asyncio

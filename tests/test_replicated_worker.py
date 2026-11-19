@@ -357,10 +357,14 @@ async def test_peer_credentials_stale_sessions_and_burned_owner(tmp_path, monkey
             assert (await client.post(path, content=frame,
                 headers={"authorization": f"Bearer {incoming_c}"})).status_code == 400
             assert (await client.post(f"/v1/replicated/{request_id}/setup_public")).status_code == 409
-            assert not held.closed
-            assert (await client.post(f"/v1/replicated/{request_id}/cancel")).status_code == 200
+            # Malformed authenticated traffic retires the attempt without a
+            # second client request. Refund happens before the shielded join
+            # returns and retirement releases the active admission seat.
+            async with asyncio.timeout(3):
+                while (await client.get("/v1/replicated/metrics")).json()["active_sessions"]:
+                    await asyncio.sleep(0)
             assert held.closed
-            assert (await client.get("/v1/replicated/metrics")).json()["active_sessions"] == 0
+            assert (await client.post(f"/v1/replicated/{request_id}/cancel")).status_code == 409
             assert (await client.post("/v1/replicated/admit", content=body)).status_code == 400
             assert all(item.closed for item in reservations)
     finally:
