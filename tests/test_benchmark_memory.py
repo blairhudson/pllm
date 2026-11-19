@@ -529,6 +529,68 @@ def test_replicated_publisher_snapshot_disk_charge_and_threshold(monkeypatch, sh
     assert geometry == before
 
 
+def test_pinned_public_qwen_native_shapes_compose_with_snapshot_disk_admission(tmp_path):
+    """Compose real metadata pricing, not checkpoint or physical-host admission."""
+    from math import prod
+    from pathlib import Path
+    from examples.papers.puma_trained import exact_token_recipe
+    from pllm import _native
+
+    recipe = exact_token_recipe(str(tmp_path / "unopened-snapshot"))
+    parameters = recipe["target"].to_spec()["parameters"]
+    experiment = Experiment.from_spec(parameters["model"]["experiment"])
+    assert experiment.pipeline.model.revision == "7ae557604adf67be50417f59c2c2f167def9a775"
+    policy = experiment.pipeline.components["linear"].params
+    assert (policy["weights"], policy["range_policy"], policy["storage"]) == (
+        "public", "checked", "compact")
+    assert (experiment.budget.max_input_tokens, experiment.budget.max_new_tokens) == (4, 2)
+    config_bytes = (Path(__file__).parent / "fixtures/qwen25_0_5b_config.json").read_bytes()
+    config = json.loads(config_bytes)
+    # Placeholder commitments admit geometry only, never checkpoint/source authority.
+    encoded = _native.replicated_source_contract(
+        experiment.canonical_bytes(), config_bytes, 4, 2, "0" * 64, "0" * 64)
+    contract = json.loads(encoded)
+    assert contract["weights"] == "public"
+    assert contract["selection_prefix_rows"] == [4, 5]
+    shapes = contract["source_shapes"]
+    assert config["tie_word_embeddings"] is True
+    assert shapes["model.embed_tokens.weight"] == [config["vocab_size"], config["hidden_size"]]
+    assert "lm_head.weight" not in shapes  # Tied embedding/head table is charged once.
+    words = sum(prod(shape) for shape in shapes.values())
+    assert words == 494_032_768
+    assert contract["source_float32_bytes"] == 4 * words
+    assert contract["public_weight_snapshot_bytes_per_worker"] == 8 * words
+
+    estimate = memory._replicated_memory(
+        config, experiment.pipeline, 4, 2, 0, None, 0,
+        runtime_contract=encoded, experiment=experiment)
+    components = estimate["components"]
+    assert components["source_float32_bytes"] == 4 * words
+    assert set(estimate["provider_peak_bytes"]) == {"worker_a", "worker_b", "worker_c"}
+    assert components["per_engine_compiled_disk_bytes"] == 8 * words
+    assert components["client_publisher_snapshot_disk_bytes"] == 20 * words
+    assert components["raw_client_bundle_bytes"] == 0
+    required = 3 * 8 * words + 20 * words + 2 * GiB
+    assert required == 23_884_925_440
+    # Deliberately sufficient synthetic RAM isolates disk; no real-host fit claim.
+    capacity = 2 * estimate["native_total_peak_bytes"] + 8 * GiB
+    host = HostMemory(total=capacity, available=capacity, swap_used=0, disk_free=required)
+    before = deepcopy(estimate)
+    exact = memory.admit_memory(estimate, host)
+    short = memory.admit_memory(estimate, replace(host, disk_free=required - 1))
+    assert exact["admitted"] and exact["selected_backend"] == "native"
+    assert exact["candidates"]["native"]["reasons"] == []
+    assert not short["admitted"] and short["selected_backend"] is None
+    assert short["candidates"]["native"]["reasons"] == [
+        "insufficient disk headroom for compiled caches, bundles and 2 GiB reserve"]
+    for kind in ("native", "docker"):
+        assert exact["candidates"][kind]["required_disk_bytes"] == required
+        assert short["candidates"][kind]["required_disk_bytes"] == required
+        assert (short["candidates"][kind]["required_host_bytes"]
+                == exact["candidates"][kind]["required_host_bytes"])
+    assert estimate == before
+
+
 @pytest.mark.parametrize(("total", "reserve", "runtime_floor"), [
     (4 * GiB, GiB, GiB),
     (32 * GiB, 4 * GiB, 2 * GiB),

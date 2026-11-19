@@ -763,17 +763,27 @@ def _replicated_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound
             contract = json.loads(runtime_contract)
         from .replicated_source import validate_execution
         validate_execution(experiment, contract)
+        from .replicated_protocol import storage_policy
+        compact = storage_policy(experiment) == "compact"
+        public_weights = contract.get("weights") == "public"
+        if compact and not public_weights:
+            raise ValueError("compact replicated memory requires public contract weights")
     except (ValueError, TypeError, OverflowError) as error:
         raise BenchmarkMemoryError("replicated source exceeds native admission") from error
-    role = _slack(_PROCESS_BYTES + contract["execution_payload_estimate_bytes"] + RAW_PEAK_BYTES,
-                  memory_safety_margin_percent)
-    from .replicated_protocol import execution_policy, storage_policy, STREAM_MEMORY
+    from .replicated_protocol import execution_policy, STREAM_MEMORY, REQUEST_MEMORY
     selected = execution_policy(experiment)["peer_transport"] == "streams"
     stream_memory = STREAM_MEMORY if selected else 0
     worker = _slack(_PROCESS_BYTES + contract["execution_payload_estimate_bytes"] + stream_memory,
                     memory_safety_margin_percent)
-    public_weights = contract.get("weights") == "public"
-    compact = public_weights and storage_policy(experiment) == "compact"
+    client_payload = contract["execution_payload_estimate_bytes"]
+    if compact:
+        # execute_request holds its REQUEST_MEMORY before source.publisher.
+        # _CompactPublisherOwner charges another, through native retirement.
+        # The coarse native payload and outer transport allowance cover the
+        # same request work: floor that allowance, do not add it twice.
+        client_payload = max(client_payload, REQUEST_MEMORY) + REQUEST_MEMORY
+    role = _slack(_PROCESS_BYTES + client_payload + RAW_PEAK_BYTES,
+                  memory_safety_margin_percent)
     return {
         "scope": "conservative allocation estimate; not measured peak RSS",
         "model_plan_digest": None, "model_config_digest": contract["plan"]["config_digest"],
@@ -792,6 +802,10 @@ def _replicated_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound
             "checkpoint_bytes": checkpoint_bytes,
             "per_engine_compiled_disk_bytes": contract.get("public_weight_snapshot_bytes_per_worker", 0),
             "public_weight_read_buffer_bytes": contract.get("public_weight_read_buffer_bytes", 0),
+            **({"client_request_reservation_floor_bytes": 2 * REQUEST_MEMORY,
+                "client_request_reservation_floor_scope":
+                    "overlapping transport and compact publisher reservations; not RSS or extra native allocation"}
+               if compact else {}),
             # Native compact publisher snapshots total 20W for a 4W-byte
             # float32 source, separate from the three worker Q18 files.
             **({"client_publisher_snapshot_disk_bytes": 5 * contract["source_float32_bytes"]}
