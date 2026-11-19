@@ -839,7 +839,11 @@ struct Builder {
     trie_workspace_bytes: usize,
 }
 
-fn construction_views(graph: &DecoderGraph, sources: usize) -> Result<(), String> {
+// Compact SDK metadata preflight gets 5% headroom, rounded down. This is a
+// semantic-view estimate only; live allocation and lowering limits are unchanged.
+const COMPACT_CONSTRUCTION_VIEW_BYTES: usize = MAX_PROGRAM_BYTES + MAX_PROGRAM_BYTES / 20;
+
+fn construction_views(graph: &DecoderGraph, sources: usize, limit: usize) -> Result<(), String> {
     let failure = || "replicated compiler view payload limit".to_string();
     let mut last = BTreeMap::new();
     for (step, op) in graph.operations.iter().enumerate() {
@@ -869,7 +873,7 @@ fn construction_views(graph: &DecoderGraph, sources: usize) -> Result<(), String
             .and_then(|v| v.checked_mul(64))
             .and_then(|v| v.checked_add(sources * (std::mem::size_of::<SourceView>() + 16)))
             .ok_or_else(failure)?;
-        if frontier > MAX_PROGRAM_BYTES {
+        if frontier > limit {
             return Err(failure());
         }
         if matches!(op.operator, Op::KvCacheAppend | Op::CacheSuffix) {
@@ -2087,6 +2091,25 @@ impl Program {
         weights: WeightMode,
         execution: ExecutionPolicy,
     ) -> Result<BTreeMap<String, Vec<usize>>, String> {
+        let (_, shapes) = Self::source_plan_and_shapes(
+            config,
+            rows,
+            outputs,
+            weights,
+            execution,
+            sdk::SourceStorage::Expanded,
+        )?;
+        Ok(shapes)
+    }
+
+    pub(super) fn source_plan_and_shapes(
+        config: &[u8],
+        rows: usize,
+        outputs: usize,
+        weights: WeightMode,
+        execution: ExecutionPolicy,
+        storage: sdk::SourceStorage,
+    ) -> Result<(pllm_models::DecoderPlan, BTreeMap<String, Vec<usize>>), String> {
         execution.validate(weights)?;
         let plan = lower_with_weights(config, rows, outputs, weights)?;
         let (shapes, vocabulary) = source_shapes_from_plan(&plan, weights)?;
@@ -2099,7 +2122,11 @@ impl Program {
         } else {
             &plan.prefill
         };
-        construction_views(prefill, shapes.len())?;
+        let view_limit = match storage {
+            sdk::SourceStorage::Expanded => MAX_PROGRAM_BYTES,
+            sdk::SourceStorage::Compact => COMPACT_CONSTRUCTION_VIEW_BYTES,
+        };
+        construction_views(prefill, shapes.len(), view_limit)?;
         if weights == WeightMode::Public {
             let lookup_work =
                 public_lookup_work_floor_with_policy(rows, outputs, vocabulary, execution.lookup)
@@ -2119,7 +2146,7 @@ impl Program {
                 ));
             }
         }
-        Ok(shapes)
+        Ok((plan, shapes))
     }
 
     pub fn compile(

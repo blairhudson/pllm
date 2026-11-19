@@ -247,14 +247,20 @@ impl SourceRequestProgram {
 pub(crate) fn policy(
     document: &ExperimentDocument,
 ) -> Result<(WeightMode, ExecutionPolicy), String> {
+    let (weights, execution, _) = policy_with_storage(document)?;
+    Ok((weights, execution))
+}
+
+fn policy_with_storage(
+    document: &ExperimentDocument,
+) -> Result<(WeightMode, ExecutionPolicy, SourceStorage), String> {
     let params = &document
         .pipeline
         .components
         .get("linear")
         .ok_or("missing replicated linear component")?
         .params;
-    let (weights, execution, _) = component_policy(serde_json::to_value(params).unwrap())?;
-    Ok((weights, execution))
+    component_policy(serde_json::to_value(params).unwrap())
 }
 
 pub(crate) fn selected(pipeline: &ExperimentPipeline) -> bool {
@@ -332,16 +338,16 @@ pub fn source_contract(
     {
         return Err("replicated request exceeds Experiment".into());
     }
-    let (weights, execution) = policy(&document)?;
-    Program::source_shapes_with_policy(
-        config,
+    let (weights, execution, storage) = policy_with_storage(&document)?;
+    let envelope = (
         document.budget.max_input_tokens as usize,
         document.budget.max_new_tokens as usize,
-        weights,
-        execution,
-    )?;
-    let shapes = Program::source_shapes_with_policy(config, rows, outputs, weights, execution)?;
-    let plan = program::lower_with_weights(config, rows, outputs, weights)?;
+    );
+    if (rows, outputs) != envelope {
+        Program::source_plan_and_shapes(config, envelope.0, envelope.1, weights, execution, storage)?;
+    }
+    let (plan, shapes) =
+        Program::source_plan_and_shapes(config, rows, outputs, weights, execution, storage)?;
     let head = plan
         .prefill
         .operations
@@ -439,6 +445,155 @@ pub(super) fn source_storage_selector_cases() -> Vec<(
         cases.push(("invalid storage", params, Err(SourceStorageError::NoncanonicalChoice)));
     }
     cases
+}
+
+#[cfg(test)]
+mod source_contract_reuse_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    const SOURCE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const TOKENIZER: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn fixture(max_positions: usize) -> (ExperimentDocument, Vec<u8>) {
+        let document = serde_json::from_value(json!({
+            "schema":"pllm.experiment.v2", "name":"source-contract-reuse",
+            "pipeline":{"model":{"source":"generated-source-contract-fixture"},"components":{
+                "linear":{"component":PROTOCOL,"params":{
+                    "weights":"public","range_policy":"checked","max_abs_activation":1}},
+                "topology":{"component":TOPOLOGY,"params":{}},
+                "state":{"component":STATE,"params":{}},
+                "kernels":{"component":"pllm/cpu","params":{"threads":1}}}},
+            "deployment":{"kind":"local","root":"."},
+            "budget":{"requests":1,"max_input_tokens":4,"max_new_tokens":2}
+        }))
+        .unwrap();
+        let config = canonical_bytes(&json!({
+            "model_type":"qwen2", "hidden_size":2, "intermediate_size":2,
+            "num_hidden_layers":1, "num_attention_heads":1, "num_key_value_heads":1,
+            "head_dim":2, "vocab_size":3, "tie_word_embeddings":false,
+            "hidden_act":"silu", "attention_bias":true, "rms_norm_eps":"0.000001",
+            "max_position_embeddings":max_positions, "rope_theta":10000,
+            "attention_dropout":0.0, "use_sliding_window":false,
+            "use_cache":true, "max_window_layers":1
+        }));
+        (document, config)
+    }
+
+    #[test]
+    fn source_contract_bytes_match_separate_shapes_and_plan() {
+        let (document, config) = fixture(64);
+        let experiment = canonical_bytes(&document);
+        let (weights, execution) = policy(&document).unwrap();
+        for (rows, outputs) in [(4, 2), (3, 2), (4, 1)] {
+            // Legacy recipe: admit envelope, admit actual shapes, lower actual again.
+            Program::source_shapes_with_policy(&config, 4, 2, weights, execution).unwrap();
+            let shapes =
+                Program::source_shapes_with_policy(&config, rows, outputs, weights, execution)
+                    .unwrap();
+            let plan = program::lower_with_weights(&config, rows, outputs, weights).unwrap();
+            let size = shapes
+                .values()
+                .map(|shape| shape.iter().product::<usize>() * 4)
+                .sum::<usize>();
+            let expected: Value = json!({
+                "schema_version":"pllm.replicated.sdk-contract.v1",
+                "configuration":crate::configuration_digest_bytes(&experiment),
+                "composition":crate::pipeline_digest(&document.pipeline),
+                "source_lock":SOURCE, "tokenizer":TOKENIZER, "numeric_profile":CHECKED_NUMERIC,
+                "plan":plan, "source_shapes":shapes, "source_float32_bytes":size,
+                "input_rows":rows, "decode_steps":outputs-1,
+                "selection_prefix_rows":(rows..rows+outputs).collect::<Vec<_>>(),
+                "vocabulary":3, "width":2, "execution_payload_estimate_bytes":192usize<<20,
+                "weights":"public", "execution":execution,
+                "decoder_resources":{"profile":"pllm.puma.public-source-capacity.v1"},
+                "public_weight_snapshot_bytes_per_worker":size*2,
+                "public_weight_read_buffer_bytes":65536
+            });
+            let actual = source_contract(&experiment, &config, rows, outputs, SOURCE, TOKENIZER)
+                .unwrap();
+            assert_eq!(actual, canonical_bytes(&expected), "{rows}+{outputs}");
+        }
+    }
+
+    #[test]
+    fn source_contract_keeps_envelope_refusal_and_error_precedence() {
+        let (document, config) = fixture(4);
+        let experiment = canonical_bytes(&document);
+        let (weights, execution) = policy(&document).unwrap();
+        // Smaller valid request still refuses when the Experiment envelope cannot lower.
+        Program::source_shapes_with_policy(&config, 3, 1, weights, execution).unwrap();
+        let envelope =
+            Program::source_shapes_with_policy(&config, 4, 2, weights, execution).unwrap_err();
+        let oversized_actual =
+            Program::source_shapes_with_policy(&config, 4, 1, weights, execution).unwrap_err();
+        assert_ne!(envelope, oversized_actual);
+        for (rows, outputs) in [(4, 2), (3, 1), (4, 1)] {
+            assert_eq!(
+                source_contract(&experiment, &config, rows, outputs, SOURCE, TOKENIZER)
+                    .unwrap_err(),
+                envelope,
+                "{rows}+{outputs}"
+            );
+        }
+        for (experiment, source, tokenizer, expected) in [
+            (&[][..], "", "", "replicated Experiment byte bound"),
+            (
+                experiment.as_slice(),
+                "",
+                TOKENIZER,
+                "invalid replicated source pin",
+            ),
+            (
+                experiment.as_slice(),
+                SOURCE,
+                "",
+                "invalid replicated source pin",
+            ),
+            (
+                experiment.as_slice(),
+                SOURCE,
+                TOKENIZER,
+                "replicated request exceeds Experiment",
+            ),
+        ] {
+            assert_eq!(
+                source_contract(experiment, &[], 0, 1, source, tokenizer).unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn compact_source_contract_relaxes_only_view_preflight() {
+        let config = include_bytes!("../../../../tests/fixtures/qwen25_0_5b_config.json");
+        let (fixture, _) = fixture(64);
+        let mut document = serde_json::to_value(fixture).unwrap();
+        document["budget"]["max_input_tokens"] = json!(32);
+        let refusal = |document: &Value, rows, outputs| {
+            source_contract(
+                &canonical_bytes(document),
+                config,
+                rows,
+                outputs,
+                SOURCE,
+                TOKENIZER,
+            )
+            .unwrap_err()
+        };
+        let view_limit = "replicated compiler view payload limit";
+        assert_eq!(refusal(&document, 32, 2), view_limit);
+
+        document["pipeline"]["components"]["linear"]["params"]["storage"] = json!("compact");
+        let lookup_limit = "replicated public lookup operation count 2160340 exceeds limit 1048576";
+        assert_eq!(refusal(&document, 32, 2), lookup_limit);
+        // Smaller actual request must still preflight the declared envelope.
+        assert_eq!(refusal(&document, 4, 2), lookup_limit);
+
+        // Final prefix of 34 rows exceeds even the relaxed view estimate.
+        document["budget"]["max_new_tokens"] = json!(3);
+        assert_eq!(refusal(&document, 32, 3), view_limit);
+    }
 }
 
 #[cfg(test)]
