@@ -111,8 +111,8 @@ fn compact_multiply_reuses_semantic_frontier_and_exact_original_numeric_sink() {
                 .unwrap();
             let (borrowed, a, b) = inputs(lanes, offset);
             let mut traversal = super::super::graph::OrderedGraph::new(&graph);
-            traversal.bind(op.inputs[0].clone(), a);
-            traversal.bind(op.inputs[1].clone(), b);
+            traversal.bind(&op.inputs[0], a);
+            traversal.bind(&op.inputs[1], b);
             let before = (
                 borrowed.nodes.len(),
                 borrowed.allocated,

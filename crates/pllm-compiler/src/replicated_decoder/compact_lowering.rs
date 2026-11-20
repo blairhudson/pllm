@@ -3835,8 +3835,8 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
             view: view.clone(),
         });
         self.validate_view(&view)?;
-        // Only existing semantic IDs may bind: new key backing was preadmitted.
-        self.frontier.bind(semantic.into(), view.clone());
+        // Borrow the existing semantic ID; the frontier owns no key backing.
+        self.frontier.bind(semantic, view.clone());
         Ok(view)
     }
 

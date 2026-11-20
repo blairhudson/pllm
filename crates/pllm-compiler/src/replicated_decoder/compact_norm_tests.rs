@@ -625,7 +625,7 @@ fn compact_norm_foreign_and_mutated_coordinate_provenance_fail_before_factory() 
         }
         graph
             .frontier
-            .bind(fixture.region.operations[0].inputs[0].clone(), changed);
+            .bind(&fixture.region.operations[0].inputs[0], changed);
         assert!(matches!(graph.lower_next(), Err(Error::Binding)));
         assert!(graph.ops.is_empty());
         assert_eq!(RMS_NATIVE_ATTEMPTS.with(|count| count.get()), attempts);

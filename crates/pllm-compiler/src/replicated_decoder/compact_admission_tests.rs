@@ -1973,7 +1973,7 @@ fn feedback_foreign_or_forged_frontier_import_retires_quote_without_request_refu
             129,
             pllm_models::ModelOperator::Multiply,
             true,
-            |compact, semantic| {
+            |compact, _| {
                 let values = Vec::new();
                 let mut prior = RequestWork::default();
                 prior.record_work(WorkBudget::local()).unwrap();
@@ -1994,9 +1994,8 @@ fn feedback_foreign_or_forged_frontier_import_retires_quote_without_request_refu
                     if forged_offset {
                         input.start += 1;
                     }
-                    compact
-                        .frontier
-                        .bind(semantic.operations[1].inputs[0].clone(), input);
+                    let semantic = compact.frontier.semantic_graph();
+                    compact.frontier.bind(&semantic.operations[1].inputs[0], input);
                     assert!(matches!(compact.lower_next(), Err(Error::Binding)));
                 });
                 assert_eq!(compact.next, next);

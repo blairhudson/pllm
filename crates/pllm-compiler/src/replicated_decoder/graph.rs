@@ -29,7 +29,7 @@ mod driver_tests;
 pub(super) struct OrderedGraph<'g, V> {
     graph: &'g DecoderGraph,
     uses: BTreeMap<&'g str, usize>,
-    values: BTreeMap<String, V>,
+    values: BTreeMap<&'g str, V>,
 }
 
 impl<'g, V> OrderedGraph<'g, V> {
@@ -50,25 +50,18 @@ impl<'g, V> OrderedGraph<'g, V> {
         let entries = references
             .checked_add(graph.operations.len())
             .and_then(|n| n.checked_add(graph.state_inputs.len()))
+            .and_then(|n| n.checked_add(1)) // dispatch_begin's token binding
             .ok_or(Error::Bounds)?;
-        let entry = std::mem::size_of::<(String, V)>()
+        let entry = std::mem::size_of::<(&str, V)>()
             .checked_add(std::mem::size_of::<(&str, usize)>())
             .and_then(|n| n.checked_add(std::mem::size_of::<usize>()))
             .and_then(|n| n.checked_mul(16))
             .and_then(|n| n.checked_add(128))
             .ok_or(Error::Bounds)?;
-        let mut bytes = entries
+        entries
             .checked_mul(entry)
             .and_then(|n| n.checked_add(std::mem::size_of::<Self>()))
-            .ok_or(Error::Bounds)?;
-        for op in &graph.operations {
-            for id in std::iter::once(&op.id).chain(&op.inputs) {
-                bytes = bytes
-                    .checked_add(id.capacity().checked_mul(2).ok_or(Error::Bounds)?)
-                    .ok_or(Error::Bounds)?;
-            }
-        }
-        Ok(bytes)
+            .ok_or(Error::Bounds)
     }
 
     pub(super) fn value(&self, id: &str) -> Option<&V> {
@@ -98,23 +91,23 @@ impl<'g, V> OrderedGraph<'g, V> {
         self.graph.operations.iter().enumerate()
     }
 
-    pub(super) fn bind(&mut self, id: String, value: V) {
+    pub(super) fn bind(&mut self, id: &'g str, value: V) {
         self.values.insert(id, value);
     }
 
     pub(super) fn inputs(&self, op: &pllm_models::ModelOperation) -> (Option<&V>, Option<&V>) {
         (
-            op.inputs.first().and_then(|id| self.values.get(id)),
-            op.inputs.get(1).and_then(|id| self.values.get(id)),
+            op.inputs.first().and_then(|id| self.values.get(id.as_str())),
+            op.inputs.get(1).and_then(|id| self.values.get(id.as_str())),
         )
     }
 
     pub(super) fn finish(
         &mut self,
-        op: &pllm_models::ModelOperation,
+        op: &'g pllm_models::ModelOperation,
         output: V,
     ) -> Result<(), Error> {
-        self.values.insert(op.id.clone(), output);
+        self.values.insert(&op.id, output);
         // Public construction references can retire once their final
         // semantic consumer has copied indices into the emitted schedule.
         // Persistent-state views have their own explicit map in the lowering.
@@ -122,17 +115,19 @@ impl<'g, V> OrderedGraph<'g, V> {
             let count = self.uses.get_mut(input.as_str()).ok_or(Error::Binding)?;
             *count -= 1;
             if *count == 0 && input != &self.graph.output {
-                self.values.remove(input);
+                self.values.remove(input.as_str());
             }
         }
         if !self.uses.contains_key(op.id.as_str()) && op.id != self.graph.output {
-            self.values.remove(&op.id);
+            self.values.remove(op.id.as_str());
         }
         Ok(())
     }
 
     pub(super) fn output(mut self) -> Result<V, Error> {
-        self.values.remove(&self.graph.output).ok_or(Error::Binding)
+        self.values
+            .remove(self.graph.output.as_str())
+            .ok_or(Error::Binding)
     }
 }
 /// Constructors remain INSIDE original graph emission, never from arbitrary
@@ -291,8 +286,8 @@ pub(super) enum DispatchStep<'g, 'v, V> {
     },
 }
 
-pub(super) fn dispatch_begin<V: Clone>(
-    traversal: &mut OrderedGraph<'_, V>,
+pub(super) fn dispatch_begin<'g, V: Clone>(
+    traversal: &mut OrderedGraph<'g, V>,
     tokens: &V,
     state: &mut BTreeMap<(u64, pllm_models::StateKind), V>,
     mut sink: impl FnMut(
@@ -303,11 +298,11 @@ pub(super) fn dispatch_begin<V: Clone>(
     for input in &traversal.semantic_graph().state_inputs {
         let key = (input.layer.ok_or(Error::Binding)?, input.kind);
         traversal.bind(
-            input.id.clone(),
+            &input.id,
             state.get(&key).ok_or(Error::Binding)?.clone(),
         );
     }
-    traversal.bind("input.tokens".into(), tokens.clone());
+    traversal.bind("input.tokens", tokens.clone());
     if sink(DispatchStep::Begin, state)?.is_some() {
         return Err(Error::Binding);
     }
@@ -318,7 +313,11 @@ pub(super) fn dispatch_operator<'g, 'v, V>(
     traversal: &'v OrderedGraph<'g, V>,
     step: usize,
 ) -> Result<DispatchStep<'g, 'v, V>, Error> {
-    let (_, operation) = traversal.operations().nth(step).ok_or(Error::Binding)?;
+    let operation = traversal
+        .semantic_graph()
+        .operations
+        .get(step)
+        .ok_or(Error::Binding)?;
     let (left, right) = traversal.inputs(operation);
     Ok(DispatchStep::Operator {
         step,

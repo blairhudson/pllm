@@ -211,7 +211,7 @@ impl<'a> CompactGraph<'a, 'a> {
                 view: view.clone(),
             });
             graph.validate_view(&view)?;
-            graph.frontier.bind(input.semantic().to_owned(), view);
+            graph.frontier.bind(input.semantic(), view);
         }
         Ok(graph)
     }

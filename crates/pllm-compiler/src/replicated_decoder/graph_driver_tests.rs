@@ -772,8 +772,8 @@ fn expanded_frontier_duplicate_inputs_and_dead_outputs_match_original_retirement
         }
     }
     let mut frontier = OrderedGraph::<View>::new(&graph);
-    frontier.bind("hidden".into(), old_hidden);
-    frontier.bind("input.tokens".into(), old_tokens.clone());
+    frontier.bind("hidden", old_hidden);
+    frontier.bind("input.tokens", old_tokens.clone());
     let anchor = expected.gather(&old_tokens.words.slice(..1)).unwrap();
     expected.constant(anchor, 0).unwrap();
     let retained = [
@@ -822,11 +822,14 @@ fn expanded_frontier_duplicate_inputs_and_dead_outputs_match_original_retirement
             retained[step]
         );
         assert_eq!(
-            frontier.values.keys().collect::<Vec<_>>(),
-            values.keys().collect::<Vec<_>>()
+            frontier.values.keys().copied().collect::<Vec<_>>(),
+            values.keys().map(String::as_str).collect::<Vec<_>>()
         );
+        if let Some((id, _)) = frontier.values.get_key_value(op.id.as_str()) {
+            assert!(std::ptr::eq(*id, op.id.as_str()));
+        }
         for (id, original) in &values {
-            let extracted = &frontier.values[id];
+            let extracted = &frontier.values[id.as_str()];
             assert_eq!(extracted.words, original.words);
             assert_eq!(extracted.shape, original.shape);
         }
