@@ -23,6 +23,14 @@ fn encoded_bytes(traffic: &Traffic) -> usize {
     traffic.directed.iter().flatten().sum()
 }
 
+fn wide_guarded_silu(lanes: usize, bounds: Interval) -> Result<Program, Error> {
+    // Test-only constructor bypasses the public 128-lane factory limit, not
+    // the executor's real expansion, work, or payload admission.
+    let mut builder = Builder::row(lanes, bounds)?;
+    let result = activation_work::emit(&mut builder, Activation::Silu, bounds, true, false)?;
+    builder.finish(result)
+}
+
 #[test]
 fn guarded_silu_wide_tiles_preserve_each_lane_equation() {
     let bounds = Interval::new(-256 * ONE, 256 * ONE).unwrap();
@@ -63,12 +71,8 @@ fn guarded_silu_wide_tiles_preserve_each_lane_equation() {
                 (bytes + tile_bytes, peak.max(tile_peak))
             });
     for lanes in [256, 512] {
-        // Test-only constructor bypasses the public 128-lane factory limit but
-        // not Executor's real expansion, work, or payload admission.
         assert!(Program::activation_guarded(kind, lanes, bounds).is_err());
-        let mut builder = Builder::row(lanes, bounds).unwrap();
-        let result = activation_work::emit(&mut builder, kind, bounds, true, false).unwrap();
-        let wide = builder.finish(result).unwrap();
+        let wide = wide_guarded_silu(lanes, bounds).unwrap();
         assert_eq!(wide.work_budget().operations(), 42);
         assert_eq!(wide.output_lanes(), lanes);
         assert_eq!(wide.output_bounds(), baseline.output_bounds());
@@ -82,6 +86,21 @@ fn guarded_silu_wide_tiles_preserve_each_lane_equation() {
             );
         }
     }
+}
+
+#[test]
+fn guarded_silu_refuses_one_lane_past_sign_expansion_limit() {
+    assert_eq!(MAX_LANES, 1024);
+    let lanes = MAX_LANES / 2 + 1;
+    let bounds = Interval::new(-256 * ONE, 256 * ONE).unwrap();
+    let mut builder = Builder::row(lanes, bounds).unwrap();
+    let output = activation_work::emit(&mut builder, Activation::Silu, bounds, true, false)
+        .expect("the recipe emits before native work is tallied");
+    // Input fits by itself; finalizing the Sign work needs 2 * 513 lanes.
+    assert!(Limits::default().admitted_bytes(lanes).is_ok());
+    assert!(WorkBudget::conversion(lanes - 1, true).is_ok());
+    assert_eq!(WorkBudget::conversion(lanes, true), Err(Error::Bounds));
+    assert!(matches!(builder.finish(output), Err(Error::Bounds)));
 }
 
 #[test]
@@ -157,9 +176,15 @@ fn certified_softmax_groups_equal_width_causal_rows() {
     assert_eq!(batched, (655_200, 131_712));
     assert_eq!(cached, (332_640, 67_032));
     eprintln!(
-        "32+2 native geometry only (SiLU, softmax): \
+        "32+2 native geometry only (row-tiled SiLU, softmax): \
          recompute {legacy:?} -> {batched:?}; conditional cached decode {cached:?}"
     );
+
+    // Optimistic lower count if a future lowering packs the complete MLP
+    // activation view across row boundaries, with independent epoch tails.
+    let flat_silu = |rows: usize| (rows * MLP_WIDTH).div_ceil(512) * LAYERS * 42;
+    assert_eq!(flat_silu(PROMPT) + flat_silu(PROMPT + 1), 622_944);
+    assert_eq!(flat_silu(PROMPT) + flat_silu(1), 316_512);
 }
 
 #[test]
