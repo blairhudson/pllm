@@ -138,8 +138,8 @@ class TestPureRecipe:
         assert candidate.deployment == experiment().deployment
         assert recipe["sampling"] == benchmark().sampling
         assert recipe["sampling"].resource_policy.to_spec() == {
-            "launch_available_bytes": 24 << 30,
-            "ongoing_available_bytes": 16 << 30,
+            "launch_available_bytes": 12 << 30,
+            "ongoing_available_bytes": 8 << 30,
             "aggregate_rss_bytes": 8 << 30,
             "allowed_swap_growth_bytes": 0,
             "interval_seconds": 0.1,

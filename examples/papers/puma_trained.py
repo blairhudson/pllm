@@ -81,8 +81,10 @@ def benchmark():
             # Topology reservation is separate from sampled aggregate RSS.
             memory_bytes=8 << 30,
             resource_policy=BenchmarkResourcePolicy(
-                launch_available_bytes=24 << 30,
-                ongoing_available_bytes=16 << 30,
+                # Provisional floors exercised by the synthetic 4+2 probe;
+                # not a measured memory requirement for trained Qwen.
+                launch_available_bytes=12 << 30,
+                ongoing_available_bytes=8 << 30,
                 aggregate_rss_bytes=8 << 30,
                 allowed_swap_growth_bytes=0,
                 interval_seconds=0.1,
