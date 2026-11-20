@@ -199,7 +199,84 @@ pub(in crate::replicated_decoder) fn cache_declaration(
         .ok_or(Error::Binding)?;
     Ok((key, mode))
 }
-pub(super) fn kv_append<S: AttentionSink>(
+
+/// Logical head-major append of a live prefix and a new block. The capacity
+/// in the semantic state declaration is not a live operand extent.
+#[cfg(test)]
+pub(in crate::replicated_decoder) struct CacheAppendLayout {
+    heads: usize,
+    width: usize,
+    keys: usize,
+    past_head: usize,
+    new_head: usize,
+}
+
+#[cfg(test)]
+impl CacheAppendLayout {
+    pub(in crate::replicated_decoder) fn new(
+        past: &[usize],
+        new: &[usize],
+        position: usize,
+        sequence: usize,
+    ) -> Result<Self, Error> {
+        let &[1, heads, rows, width] = new else {
+            return Err(Error::Shape);
+        };
+        if heads == 0
+            || width == 0
+            || position == 0
+            || sequence == 0
+            || rows != sequence
+            || past != [1, heads, position, width]
+        {
+            return Err(Error::Shape);
+        }
+        let keys = position.checked_add(sequence).ok_or(Error::Bounds)?;
+        keys.checked_mul(width)
+            .and_then(|n| n.checked_mul(heads))
+            .ok_or(Error::Bounds)?;
+        Ok(Self {
+            heads,
+            width,
+            keys,
+            past_head: position * width,
+            new_head: sequence * width,
+        })
+    }
+
+    pub(in crate::replicated_decoder) fn shape(&self) -> [usize; 4] {
+        [1, self.heads, self.keys, self.width]
+    }
+
+    fn head_ranges(&self, head: usize) -> [std::ops::Range<usize>; 2] {
+        debug_assert!(head < self.heads);
+        [self.past_head, self.new_head].map(|span| cache_head_range(head, span, 1))
+    }
+
+    pub(in crate::replicated_decoder) fn source_lane(
+        &self,
+        lane: usize,
+    ) -> Result<(bool, usize), Error> {
+        let stride = self.past_head + self.new_head;
+        let head = lane / stride;
+        if head >= self.heads {
+            return Err(Error::Shape);
+        }
+        let offset = lane % stride;
+        let [past, new] = self.head_ranges(head);
+        Ok(if offset < self.past_head {
+            (false, past.start + offset)
+        } else {
+            (true, new.start + offset - self.past_head)
+        })
+    }
+}
+
+fn cache_head_range(head: usize, rows: usize, width: usize) -> std::ops::Range<usize> {
+    head * rows * width..(head + 1) * rows * width
+}
+
+pub(in crate::replicated_decoder) fn kv_append<S: AttentionSink>(
     op: &pllm_models::ModelOperation,
     a: Option<&S::View>,
     b: Option<&S::View>,
@@ -231,18 +308,12 @@ pub(super) fn kv_append<S: AttentionSink>(
             }
             S::extend(
                 &mut words,
-                S::slice(
-                    S::words(previous),
-                    head * position * width..(head + 1) * position * width,
-                ),
+                S::slice(S::words(previous), cache_head_range(head, position, width)),
             );
         }
         S::extend(
             &mut words,
-            S::slice(
-                S::words(input),
-                head * sequence * width..(head + 1) * sequence * width,
-            ),
+            S::slice(S::words(input), cache_head_range(head, sequence, width)),
         );
     }
     let out = S::view(words, &[1, heads, keys, width]);

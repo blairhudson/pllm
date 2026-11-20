@@ -260,6 +260,10 @@ fn binary_tiles<S: BinarySink>(
 #[path = "compact_lowering/compact_gate_tile_tests.rs"]
 mod gate_tile_tests;
 
+#[cfg(test)]
+#[path = "compact_lowering/compact_cache_append_tests.rs"]
+mod cache_append_tests;
+
 /// Extracted unchanged from product_with_norm. Compiler-owned complete-dot
 /// proofs retain their input/shape checks; ordinary elementwise products retain
 /// the original floor envelope, not a caller-selected or body-derived interval.
