@@ -285,6 +285,125 @@ fn original_imports(
     (builder, inputs, input)
 }
 
+#[test]
+fn tiny_qwen_cached_decode_executes_both_selections_with_less_native_work() {
+    use crate::replicated_decoder::tests::{execute, workers};
+    use pllm_models::StateKind;
+
+    let config = config("qwen2");
+    for case in [
+        nonzero_case([0, 0]),
+        nonzero_case([1, 0]),
+        checked_case(false),
+        checked_case(true),
+    ] {
+        let sources = sources(&case, &config);
+        let (mut builder, inputs, input) = original_imports(&case, &sources);
+        let input_count = builder.nodes.len();
+        let plan = lower_with_weights(&config, 2, 2, WeightMode::Public).unwrap();
+        let tokens = builder.view(input, vec![1, 2]);
+        let mut state = BTreeMap::new();
+        let mut site = AdmissionSite::default();
+        let first = builder
+            .graph(
+                &plan.prefill,
+                &tokens,
+                &inputs,
+                &sources,
+                3,
+                0,
+                &mut state,
+                &mut site,
+            )
+            .unwrap_or_else(|error| panic!("prefill: {error}; {site}"));
+        assert_eq!(first.words.len(), 1);
+        let first_kv = state.clone();
+        assert_eq!(first_kv.len(), 2);
+        let decode_start = builder.nodes.len();
+        site = AdmissionSite {
+            selection: 1,
+            ..AdmissionSite::default()
+        };
+        let second = builder
+            .graph(
+                &plan.decode,
+                &first,
+                &inputs,
+                &sources,
+                3,
+                2,
+                &mut state,
+                &mut site,
+            )
+            .unwrap_or_else(|error| panic!("cached decode: {error}; {site}"));
+        assert_eq!(second.words.len(), 1);
+        let decode_nodes = &builder.nodes[decode_start..];
+        let lookup_tokens: Vec<_> = decode_nodes
+            .iter()
+            .filter_map(|node| match node.code {
+                Code::TensorLoop {
+                    input: LoopInput::TokenOffsets { owner, index },
+                    ..
+                } => Some((owner, index)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lookup_tokens, [first.words.at(0)]);
+        assert_eq!(state.len(), first_kv.len());
+        for kind in [StateKind::Key, StateKind::Value] {
+            let before = &first_kv[&(0, kind)];
+            let after = &state[&(0, kind)];
+            assert_eq!(before.shape, [1, 1, 2, 2]);
+            assert_eq!(after.shape, [1, 1, 3, 2]);
+            assert_eq!(after.words.slice(..4), before.words);
+            assert!(after
+                .words
+                .slice(4..)
+                .iter()
+                .all(|(owner, _)| owner >= decode_start));
+            // Decode consumes cached coordinates in the same program, not
+            // cleared or re-imported values supplied by the fixture.
+            for old in before.words.iter() {
+                assert!(decode_nodes.iter().any(|node| {
+                    matches!(&node.code, Code::Gather(words) if words.iter().any(|word| word == old))
+                }));
+            }
+        }
+        let mut selected: Vec<_> = first.words.iter().chain(second.words.iter()).collect();
+        if case.first_validity.is_some() {
+            builder.final_acceptance(input, 2, &mut selected).unwrap();
+        }
+        let cached = Arc::new(
+            builder
+                .finish(
+                    input_count,
+                    selected,
+                    &mut site,
+                    |h| {
+                        h.update(b"test.cached-decode.qwen2");
+                        h.update(case.program.digest());
+                        Ok(())
+                    },
+                    || case.program.source_binding,
+                )
+                .unwrap(),
+        );
+        assert_eq!(cached.inputs().collect::<Vec<_>>(), [("input.tokens", 2)]);
+        assert!(cached.nodes.len() < case.program.nodes.len());
+        assert!(cached.operation_limit() < case.program.operation_limit());
+        eprintln!(
+            "cached/recomputed tiny Qwen: graph nodes {}/{}, native ordinals {}/{}",
+            cached.nodes.len(),
+            case.program.nodes.len(),
+            cached.operation_limit(),
+            case.program.operation_limit()
+        );
+        // Known fixture token IDs and sticky validity, not an equality claim
+        // about shares or stochastic rounding under the changed schedule.
+        assert_eq!(execute(workers(cached, &case.clear)), case.expected);
+    }
+}
+
 /// Real original graph failures, observed through the extracted driver. The
 /// second-prefix faults consume no replacement numeric/Program authority.
 struct FailingExpanded<'a> {
