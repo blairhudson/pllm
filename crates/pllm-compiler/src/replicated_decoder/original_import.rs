@@ -1,9 +1,9 @@
 //! Original input creation, not retroactive certification of coordinate Views.
 //! Source records are validated descriptors, NOT authenticated file/row proofs.
-use super::compact_lowering::{ViewShape, compact_admission};
+use super::compact_lowering::{compact_admission, ViewShape};
 use super::*;
 use crate::replicated_decoder::source_registry::{self, SourceRegistry};
-use pllm_models::DecoderPlan;
+use pllm_models::{DecoderMode, DecoderPlan, StateKind, StateTensor};
 use std::mem::size_of;
 
 /// The actual immutable declaration retained by its creating Builder. Arc identity
@@ -12,6 +12,7 @@ pub(super) struct InputRecord {
     owner: usize,
     logical: ViewShape,
     bounds: Interval,
+    needs_prefill_cache: bool,
 }
 
 impl InputRecord {
@@ -30,10 +31,11 @@ pub(super) fn request_record(
         owner,
         logical: ViewShape::new(&[1, rows])?,
         bounds,
+        needs_prefill_cache: false,
     }))
 }
 
-/// Only declare_original_input can mint this view, at the original Input push.
+/// Minted only at the original Input push.
 /// No constructor accepts a preexisting View, owner ordinal, digest or baseline.
 pub(super) struct OriginalImportedView<'s> {
     record: Arc<InputRecord>,
@@ -65,6 +67,9 @@ impl<'s> OriginalImportedView<'s> {
     }
     pub(super) fn bounds(&self) -> Interval {
         self.record.bounds
+    }
+    pub(super) fn needs_prefill_cache(&self) -> bool {
+        self.record.needs_prefill_cache
     }
     pub(super) fn semantic(&self) -> &'s str {
         self.semantic
@@ -120,6 +125,39 @@ fn array<T>(n: usize) -> Result<usize, Error> {
     n.checked_mul(size_of::<T>()).ok_or(Error::Bounds)
 }
 
+/// Dense, single-batch prefill-to-decode only. This sizes a provisional
+/// declaration, not a copied state value. Prefix custody must still match the
+/// actual frozen initializer, export, and destination creation seal.
+pub(super) fn prefill_cache_shape(
+    plan: &DecoderPlan,
+    state: &StateTensor,
+) -> Result<ViewShape, Error> {
+    if !matches!(state.kind, StateKind::Key | StateKind::Value)
+        || plan.prefill.mode != DecoderMode::Prefill
+        || plan.decode.mode != DecoderMode::Decode
+        || plan.prefill.batch != 1
+        || plan.decode.batch != 1
+        || plan.decode.query_sequence != 1
+    {
+        return Err(Error::Binding);
+    }
+    let &[1, heads, capacity, width] = state.shape.as_slice() else {
+        return Err(Error::Shape);
+    };
+    let rows = plan.prefill.query_sequence;
+    let keys = rows
+        .checked_add(plan.decode.query_sequence)
+        .ok_or(Error::Bounds)?;
+    if rows == 0
+        || rows != plan.prefill.maximum_key_sequence
+        || capacity != state.maximum_sequence
+        || keys > capacity.min(plan.decode.maximum_key_sequence)
+    {
+        return Err(Error::Shape);
+    }
+    ViewShape::semantic(&[1, heads, rows, width])
+}
+
 impl Builder {
     /// Opt-in original declaration. Bounds declare an Input; they do not prove
     /// runtime range, producer completion, row energy or token-domain membership.
@@ -139,11 +177,62 @@ impl Builder {
         owners: &compact_admission::RequestOwners<'_>,
         cap: usize,
     ) -> Result<OriginalImportedView<'s>, Error> {
+        self.declare_input(
+            registry, plan, graph, semantic, bounds, prior, owners, cap, false,
+        )
+    }
+
+    /// Declare only the live dense K/V prefix derived from the original plan,
+    /// without rewriting capacity or authorizing any runtime input.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn declare_prefill_cache_input<'s>(
+        &mut self,
+        registry: &'s SourceRegistry<'s>,
+        plan: &'s DecoderPlan,
+        semantic: &str,
+        bounds: Interval,
+        prior: &compact_admission::RequestWork,
+        owners: &compact_admission::RequestOwners<'_>,
+        cap: usize,
+    ) -> Result<OriginalImportedView<'s>, Error> {
+        self.declare_input(
+            registry,
+            plan,
+            &plan.decode,
+            semantic,
+            bounds,
+            prior,
+            owners,
+            cap,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn declare_input<'s>(
+        &mut self,
+        registry: &'s SourceRegistry<'s>,
+        plan: &'s DecoderPlan,
+        graph: &'s DecoderGraph,
+        semantic: &str,
+        bounds: Interval,
+        prior: &compact_admission::RequestWork,
+        owners: &compact_admission::RequestOwners<'_>,
+        cap: usize,
+        live_cache: bool,
+    ) -> Result<OriginalImportedView<'s>, Error> {
         // This is an input declaration, never an incoming arithmetic-prefix export.
         if !std::ptr::eq(graph, &plan.prefill) && !std::ptr::eq(graph, &plan.decode) {
             return Err(Error::Binding);
         }
-        let (semantic, logical) = if semantic == "input.tokens" {
+        let (semantic, logical) = if live_cache {
+            let state = graph
+                .state_inputs
+                .iter()
+                .find(|state| state.id == semantic)
+                .ok_or(Error::Binding)?;
+            (state.id.as_str(), prefill_cache_shape(plan, state)?)
+        } else if semantic == "input.tokens" {
             let name = graph
                 .operations
                 .iter()
@@ -224,6 +313,9 @@ impl Builder {
             array::<u64>(add(lanes, lanes)?)?,
         )?;
         let mut peak = add(outside, existing)?;
+        if live_cache {
+            peak = add(peak, 2 * size_of::<ViewShape>() + size_of::<[u64; 4]>())?;
+        }
         for bytes in [
             source_registry::source_metadata_bytes(
                 registry.source_records(),
@@ -270,6 +362,7 @@ impl Builder {
             owner,
             logical,
             bounds,
+            needs_prefill_cache: live_cache,
         });
         self.original_inputs.push(record.clone());
         Ok(OriginalImportedView {

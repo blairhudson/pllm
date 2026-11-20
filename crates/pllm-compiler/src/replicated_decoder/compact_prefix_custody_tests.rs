@@ -552,6 +552,207 @@ fn different_kv_kind_never_coerces_to_recurrent_data() {
 }
 
 #[test]
+fn frozen_prefill_cache_maps_only_live_rows_to_original_decode_inputs() {
+    let config = serde_json::to_vec(&serde_json::json!({
+        "model_type": "qwen2", "hidden_size": 16, "intermediate_size": 24,
+        "num_hidden_layers": 1, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "vocab_size": 16,
+        "max_position_embeddings": 128, "hidden_act": "silu",
+        "rms_norm_eps": 0.000001, "rope_theta": 10000.0,
+        "tie_word_embeddings": true, "attention_dropout": 0.0,
+        "use_cache": true, "use_sliding_window": false
+    }))
+    .unwrap();
+    let sources = BTreeMap::new();
+    let norms = SourceNorms::new();
+    let values = Vec::new();
+    let owners = owners(&values);
+    let prior = RequestWork::default();
+    let bounds = Interval::new(-7, 9).unwrap();
+
+    for rows in [4usize, 32] {
+        let mut plan = lower_with_weights(&config, rows, 3, WeightMode::Public).unwrap();
+        // Keep the real cache contracts. Isolate the original prefill cache
+        // operators and replace only their projection dependencies with Inputs.
+        let prefill = &mut plan.prefill;
+        prefill
+            .operations
+            .retain(|op| op.operator == Op::KvCacheAppend);
+        assert_eq!(prefill.operations.len(), 2);
+        prefill.output = prefill.operations[1].id.clone();
+        prefill.state_inputs = prefill
+            .operations
+            .iter()
+            .map(|op| pllm_models::StateTensor {
+                id: op.inputs[0].clone(),
+                layer: op.layer,
+                kind: op.state_kind.unwrap(),
+                shape: vec![1, 2, rows as u64, 4],
+                maximum_sequence: rows as u64,
+            })
+            .collect();
+
+        let validated = || {
+            validate_source_records(
+                &plan.prefill,
+                &BTreeMap::new(),
+                &sources,
+                WeightMode::Public,
+                ExecutionPolicy::default(),
+                &norms,
+            )
+            .unwrap()
+        };
+        let registry = SourceRegistry::from_validated(validated()).unwrap();
+        let builder = || Builder {
+            public_weights: true,
+            ..Builder::default()
+        };
+        let mut producer = builder();
+        let bindings = plan
+            .prefill
+            .state_inputs
+            .iter()
+            .map(|state| {
+                producer
+                    .declare_original_input(
+                        &registry,
+                        &plan,
+                        &plan.prefill,
+                        &state.id,
+                        bounds,
+                        &prior,
+                        &owners,
+                        MAX_PROGRAM_BYTES,
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let freeze = |export_both| {
+            let mut graph = CompactGraph::with_bound_inputs(
+                &producer,
+                validated(),
+                &registry,
+                &plan,
+                &plan.prefill,
+                0,
+                &bindings,
+                &prior,
+                &owners,
+                MAX_PROGRAM_BYTES,
+            )
+            .unwrap();
+            let first = graph.lower_next().unwrap();
+            let second = graph.lower_next().unwrap();
+            assert_eq!(graph.next, 2);
+            assert_eq!(graph.work_budget(), WorkBudget::default());
+            // Reverse the export list so position in that list cannot bind K/V.
+            let exports = if export_both {
+                vec![second, first]
+            } else {
+                vec![second]
+            };
+            graph.freeze(exports, MAX_PROGRAM_BYTES).unwrap()
+        };
+        assert_eq!(plan.decode.state_inputs.len(), 2);
+        for state in &plan.decode.state_inputs {
+            assert_eq!(state.shape, [1, 2, rows as u64 + 2, 4]);
+        }
+
+        for (declare_live, export_both, destination_bounds) in [
+            (false, true, bounds),
+            (true, false, bounds),
+            (true, true, Interval::new(-7, 8).unwrap()),
+            (true, true, bounds),
+        ] {
+            let frozen = freeze(export_both);
+            let mut destination = builder();
+            let inputs = plan
+                .decode
+                .state_inputs
+                .iter()
+                .map(|state| {
+                    if declare_live {
+                        destination.declare_prefill_cache_input(
+                            &registry,
+                            &plan,
+                            &state.id,
+                            destination_bounds,
+                            &prior,
+                            &owners,
+                            MAX_PROGRAM_BYTES,
+                        )
+                    } else {
+                        destination.declare_original_input(
+                            &registry,
+                            &plan,
+                            &plan.decode,
+                            &state.id,
+                            destination_bounds,
+                            &prior,
+                            &owners,
+                            MAX_PROGRAM_BYTES,
+                        )
+                    }
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            if declare_live {
+                let unbound = CompactGraph::with_bound_inputs(
+                    &destination,
+                    validated(),
+                    &registry,
+                    &plan,
+                    &plan.decode,
+                    0,
+                    &inputs,
+                    &prior,
+                    &owners,
+                    MAX_PROGRAM_BYTES,
+                );
+                assert!(matches!(unbound, Err(Error::Binding)));
+            }
+            MAPPING_FACTORIES.with(|n| n.set(0));
+            let pending = frozen.into_prefix(
+                &destination,
+                inputs,
+                &registry,
+                &plan,
+                &plan.decode,
+                &prior,
+                &owners,
+                MAX_PROGRAM_BYTES,
+            );
+            if !declare_live {
+                assert!(matches!(pending, Err(Error::Shape)));
+            } else if !export_both || destination_bounds != bounds {
+                assert!(matches!(pending, Err(Error::Binding)));
+            } else {
+                let pending = pending.unwrap();
+                assert_eq!(pending.kind(0).unwrap(), EdgeKind::Key);
+                assert_eq!(pending.kind(1).unwrap(), EdgeKind::Value);
+                assert_eq!(pending.resources().mapped_lanes, 2 * 2 * rows * 4);
+                for edge in 0..2 {
+                    let lanes = 2 * rows * 4;
+                    assert_eq!(pending.destination_lanes(edge).unwrap(), lanes);
+                    for lane in 0..lanes {
+                        assert_eq!(
+                            pending.mapping(edge, lane).unwrap(),
+                            ((edge, lane), (edge, lane))
+                        );
+                    }
+                    assert!(matches!(pending.mapping(edge, lanes), Err(Error::Shape)));
+                }
+                MAPPING_FACTORIES.with(|n| assert_eq!(n.get(), 1));
+                pending.cancel();
+                continue;
+            }
+            MAPPING_FACTORIES.with(|n| assert_eq!(n.get(), 0));
+        }
+    }
+}
+
+#[test]
 fn genuine_feedback_alias_maps_but_raw_selected_id_is_not_a_token_import() {
     for raw_selection in [false, true] {
         let mut f = Fixture::new();

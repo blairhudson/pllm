@@ -6,7 +6,9 @@
 //! that its runtime executed this frozen producer or copied ANY destination.
 use super::*;
 use crate::replicated_decoder::body_tensor_integration::{CoordinatorDrained, Invocation};
-use crate::replicated_decoder::program::original_import::OriginalImportedView;
+use crate::replicated_decoder::program::original_import::{
+    prefill_cache_shape, OriginalImportedView,
+};
 use crate::replicated_decoder::source_registry::SourceRegistry;
 use compact_admission::{RequestOwners, RequestWork};
 use pllm_models::{DecoderPlan, StateKind};
@@ -149,7 +151,7 @@ fn relation(
         return Err(Error::Binding);
     }
     let graph = original.graph();
-    let (name, kind) = if input.semantic() == "input.tokens" {
+    let (name, kind, live_cache_layer) = if input.semantic() == "input.tokens" {
         if !original.plan().token_feedback {
             return Err(Error::Binding);
         }
@@ -161,7 +163,7 @@ fn relation(
         if op.operator != Op::TokenFeedback {
             return Err(Error::Binding);
         }
-        (op.id.as_str(), EdgeKind::TokenFeedback)
+        (op.id.as_str(), EdgeKind::TokenFeedback, None)
     } else {
         let state = input
             .graph()
@@ -191,14 +193,26 @@ fn relation(
         {
             return Err(Error::Binding);
         }
-        (output.id.as_str(), state.kind.into())
+        let live_cache_layer = if input.needs_prefill_cache() {
+            if !std::ptr::eq(graph, &original.plan().prefill)
+                || op.operator != Op::KvCacheAppend
+                || input.logical() != prefill_cache_shape(original.plan(), state)?
+            {
+                return Err(Error::Binding);
+            }
+            Some(state.layer.ok_or(Error::Binding)?)
+        } else {
+            None
+        };
+        (output.id.as_str(), state.kind.into(), live_cache_layer)
     };
     let slot = source
         .recipe_names
         .iter()
         .position(|candidate| candidate == name)
         .ok_or(Error::Binding)?;
-    let view = &source.ops.get(slot).ok_or(Error::Binding)?.output;
+    let published = source.ops.get(slot).ok_or(Error::Binding)?;
+    let view = &published.output;
     source.resolve(view)?;
     // Find the original publication in the OWNED export list. Coordinate/Word
     // comparison never establishes this association.
@@ -249,8 +263,22 @@ fn relation(
         {
             return Err(Error::Shape);
         }
-    } else if view.logical != input.logical() {
-        return Err(Error::Shape);
+    } else {
+        if let Some(expected_layer) = live_cache_layer {
+            let PublishedKind::KvInitialize { layer, state } = published.kind else {
+                return Err(Error::Binding);
+            };
+            if layer != expected_layer
+                || EdgeKind::from(state) != kind
+                || view.bounds.lower() < input.bounds().lower()
+                || view.bounds.upper() > input.bounds().upper()
+            {
+                return Err(Error::Binding);
+            }
+        }
+        if view.logical != input.logical() {
+            return Err(Error::Shape);
+        }
     }
     Ok((export, kind))
 }

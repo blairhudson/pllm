@@ -54,7 +54,8 @@ fn quote(
         source_registry::decoder_plan_metadata_outside_graph_bytes(plan, semantic, cap)?;
     for (index, input) in bindings.iter().enumerate() {
         input.check(imports, registry, plan, semantic)?;
-        if !std::ptr::eq(input.registry(), registry)
+        if input.needs_prefill_cache()
+            || !std::ptr::eq(input.registry(), registry)
             || bindings[..index]
                 .iter()
                 .any(|prior| prior.semantic() == input.semantic() || prior.owner() == input.owner())

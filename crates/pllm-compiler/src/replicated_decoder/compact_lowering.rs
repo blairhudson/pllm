@@ -612,7 +612,7 @@ impl ViewShape {
             rank: dimensions.len() as u8,
         })
     }
-    fn semantic(dimensions: &[u64]) -> Result<Self, Error> {
+    pub(in crate::replicated_decoder::program) fn semantic(dimensions: &[u64]) -> Result<Self, Error> {
         if !(1..=4).contains(&dimensions.len()) {
             return Err(Error::Shape);
         }
