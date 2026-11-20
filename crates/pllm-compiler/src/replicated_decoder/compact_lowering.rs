@@ -226,13 +226,26 @@ pub(super) fn binary<S: BinarySink>(
     b: &S::View,
     product: bool,
 ) -> Result<S::Output, Error> {
+    binary_tiles(sink, a, b, product, 128)
+}
+
+fn binary_tiles<S: BinarySink>(
+    sink: &mut S,
+    a: &S::View,
+    b: &S::View,
+    product: bool,
+    tile_lanes: usize,
+) -> Result<S::Output, Error> {
+    if !(1..=puma::MAX_LANES).contains(&tile_lanes) {
+        return Err(Error::Bounds);
+    }
     let len = S::len(a);
     if len != S::len(b) {
         return Err(Error::Shape);
     }
     let mut output = sink.empty();
-    for start in (0..len).step_by(128) {
-        let end = start + 128.min(len - start);
+    for start in (0..len).step_by(tile_lanes) {
+        let end = start + tile_lanes.min(len - start);
         let a = S::slice(a, start, end);
         let b = S::slice(b, start, end);
         let left = sink.gather(&a)?;
@@ -242,6 +255,10 @@ pub(super) fn binary<S: BinarySink>(
     }
     Ok(output)
 }
+
+#[cfg(test)]
+#[path = "compact_lowering/compact_gate_tile_tests.rs"]
+mod gate_tile_tests;
 
 /// Extracted unchanged from product_with_norm. Compiler-owned complete-dot
 /// proofs retain their input/shape checks; ordinary elementwise products retain

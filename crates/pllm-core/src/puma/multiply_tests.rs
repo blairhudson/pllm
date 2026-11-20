@@ -472,6 +472,76 @@ fn joint_peak_counts_retained_rotation_with_helper_material() {
 }
 
 #[test]
+fn widened_gate_products_preserve_lane_contract_and_measure_payload() {
+    let unit = 1_i64 << FRACTION_BITS;
+    let lanes = 4864;
+    let x: Vec<_> = (0..lanes)
+        .map(|i| ((i * 713 + 53) % unit) - unit / 2)
+        .collect();
+    let y: Vec<_> = (0..lanes)
+        .map(|i| match i % 4 {
+            0 => -unit,
+            1 => unit,
+            2 => unit - 1,
+            _ => 1 - unit,
+        })
+        .collect();
+    let bounds = bound((-unit / 2, unit / 2), (-unit, unit));
+    let mut peaks = Vec::new();
+    for (width, tiles) in [(128, 38), (256, 19), (512, 10), (1024, 5)] {
+        let mut owners = parties(PrssLimits::default());
+        let usage = owners.each_ref().map(PartyRuntime::payload_usage);
+        let mut max_admitted = 0;
+        let mut offset = 0;
+        for (i, (a, b)) in x.chunks(width).zip(y.chunks(width)).enumerate() {
+            let before = owners.each_ref().map(PartyRuntime::cursors);
+            let plans = owners
+                .each_mut()
+                .map(|p| p.plan(&vec![bounds; a.len()]).unwrap());
+            let plan = plans[0];
+            assert_eq!(plans, [plan; 3]);
+            assert_eq!(plan.sequence(), i as u64);
+            max_admitted = max_admitted.max(plan.admitted_bytes());
+            let messages = begins(&mut owners, plan, a, b);
+            let output = finish(&mut owners, plan, messages);
+            for (lane, (&a, &b)) in a.iter().zip(b).enumerate() {
+                let raw = i128::from(a) * i128::from(b);
+                let floor = raw.div_euclid(i128::from(unit));
+                let ceil = -(-raw).div_euclid(i128::from(unit));
+                let actual = output
+                    .iter()
+                    .fold(0_u64, |sum, share| sum.wrapping_add(share.first()[lane]))
+                    as i64;
+                assert!(
+                    i128::from(actual) == floor || i128::from(actual) == ceil,
+                    "width {width}, lane {}",
+                    offset + lane
+                );
+            }
+            for (i, owner) in owners.iter().enumerate() {
+                let after = owner.cursors();
+                assert_eq!(after.public_blocks - before[i].public_blocks, 1);
+                assert_eq!(
+                    after.pair_blocks - before[i].pair_blocks,
+                    3 * (a.len() as u64).div_ceil(2)
+                );
+                assert_eq!(output[i].second(), output[(i + 1) % 3].first());
+            }
+            drop(output);
+            assert!(usage.iter().all(|u| u.live_bytes() == 0));
+            offset += a.len();
+        }
+        assert_eq!(offset, x.len());
+        assert_eq!(x.len().div_ceil(width), tiles);
+        let peak = usage.iter().map(|u| u.peak_bytes()).max().unwrap();
+        assert!(peak + FIXED_RESERVE_BYTES <= max_admitted);
+        eprintln!("gate tile={width}: {tiles} ordinals, max per-party payload {peak} bytes");
+        peaks.push(peak);
+    }
+    assert!(peaks.windows(2).all(|p| p[0] < p[1]));
+}
+
+#[test]
 fn full_shape_budget_exhaustion_precedes_randomness_and_retains_old_outputs() {
     let mut owners = parties(PrssLimits::default());
     let bounds = vec![bound((-8, 8), (-8, 8)); MAX_LANES];
