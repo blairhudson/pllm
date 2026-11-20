@@ -19,21 +19,20 @@
 //! including enclosing public-file leases, frames and caller/results; no credit
 //! for moving Gather's Secret is taken by this adapter.
 use super::*;
-
-const ROWS: usize = 8;
+use runtime::trie::{Plan, ROWS};
 
 pub(super) struct CompactTrieTile {
     first: usize,
     row_start: usize,
     rows: usize,
-    plan: Arc<runtime::trie::Plan>,
+    plan: Arc<Plan>,
 }
 
 impl CompactTrieTile {
     pub(super) fn first(&self) -> usize { self.first }
     pub(super) fn row_start(&self) -> usize { self.row_start }
     pub(super) fn rows(&self) -> usize { self.rows }
-    pub(super) fn plan(&self) -> &Arc<runtime::trie::Plan> { &self.plan }
+    pub(super) fn plan(&self) -> &Arc<Plan> { &self.plan }
 }
 
 pub(super) struct CompactTrie {
@@ -47,17 +46,30 @@ impl CompactTrie {
     /// Pure quote, all five counters, including one local Gather per tile.
     /// Repetition is charged even when an enclosing owner retains an Arc.
     pub(super) fn pending_work(rows: usize, vocabulary: usize) -> Result<WorkBudget, Error> {
-        if rows == 0 { return Err(Error::Bounds); }
-        let full = runtime::trie::Plan::work_for_geometry(ROWS, vocabulary)?
-            .checked_add(WorkBudget::local())?;
+        let tile = |rows| Plan::work_for_geometry(rows, vocabulary)?
+            .checked_add(WorkBudget::local());
+        if rows < ROWS {
+            return tile(rows);
+        }
+        let full = tile(ROWS)?;
         let mut work = full.checked_mul(u64::try_from(rows / ROWS).map_err(|_| Error::Bounds)?)?;
         if rows % ROWS != 0 {
-            work = work.checked_add(
-                runtime::trie::Plan::work_for_geometry(rows % ROWS, vocabulary)?
-                    .checked_add(WorkBudget::local())?,
-            )?;
+            work = work.checked_add(tile(rows % ROWS)?)?;
         }
         Ok(work)
+    }
+
+    /// Peak of one sequential native lookup tile, in isolation. Retained graph
+    /// owners, the compact caller, and construction peaks are separate.
+    #[allow(dead_code)] // Compact trie construction is not enabled.
+    pub(super) fn pending_execution_peak(
+        rows: usize,
+        vocabulary: usize,
+        width: usize,
+    ) -> Result<usize, Error> {
+        // With fixed vocabulary/width the native peak is monotone in rows;
+        // a short final tile cannot increase it. Zero rows still fail.
+        Plan::peak_extra_bytes_for_geometry(rows.min(ROWS), vocabulary, width)
     }
 
     pub(super) fn tiles(&self) -> &[CompactTrieTile] { &self.tiles }
@@ -75,7 +87,7 @@ impl CompactTrie {
         }
         Ok(tile)
     }
-    pub(super) fn plan_owner(&self, ordinal: usize) -> Result<&Arc<runtime::trie::Plan>, Error> {
+    pub(super) fn plan_owner(&self, ordinal: usize) -> Result<&Arc<Plan>, Error> {
         let tile = self.tile(ordinal)?;
         if ordinal != add_bytes(tile.first, 1)? { return Err(Error::Binding); }
         Ok(&tile.plan)
@@ -128,7 +140,8 @@ impl<G: ControllerAccounting> CompactGraph<'_, '_, G> {
     /// history/full-head provenance, original PublicSource and source-work tickets.
     /// Then prepay actual metadata/primitive passes and admit_phase with named
     /// caller/factory overlaps, and admit_protocol_work(pending_work) BEFORE
-    /// native Plan::new/Arc/reserve. No zero uncovered allowance is asserted here.
+    /// native Plan::new/Arc/reserve. `pending_execution_peak` covers only the
+    /// native tile; it cannot replace those phase quotes.
     #[allow(dead_code)]
     fn lower_trie_inactive(&self) -> Result<CompactTrie, Error> {
         Err(Error::Binding)
@@ -153,11 +166,24 @@ mod tests {
 
     #[test]
     fn two_prefix_lookup_only_work_bound_not_request_admission() {
-        for initial in [30, 32] {
+        // Full 8-row tile costs 9,511 including the gather; residual tiles
+        // for 6, 7, and 1 rows cost 7,134, 8,324, and 1,203 respectively.
+        for (initial, expected) in [(30, 72_524), (32, 77_291)] {
             let work = CompactTrie::pending_work(initial, 151936).unwrap()
                 .checked_add(CompactTrie::pending_work(initial + 1, 151936).unwrap()).unwrap();
             work.limits().unwrap();
-            assert!(work.operations() < 78455);
+            assert_eq!(work.operations(), expected);
+        }
+    }
+
+    #[test]
+    fn sequential_execution_peak_is_a_tile_maximum_not_a_prefix_sum() {
+        let full = Plan::peak_extra_bytes_for_geometry(ROWS, 151936, 896).unwrap();
+        let one = Plan::peak_extra_bytes_for_geometry(1, 151936, 896).unwrap();
+        assert!(one < full);
+        assert_eq!(CompactTrie::pending_execution_peak(1, 151936, 896).unwrap(), one);
+        for rows in [8, 9, 30, 31, 32, 33] {
+            assert_eq!(CompactTrie::pending_execution_peak(rows, 151936, 896).unwrap(), full);
         }
     }
 
@@ -171,6 +197,8 @@ mod tests {
         assert!(output_word(0, usize::MAX, 0).is_err());
         assert!(runtime::trie::Plan::work_for_geometry(0, 5).is_err());
         assert!(runtime::trie::Plan::work_for_geometry(9, 5).is_err());
+        assert!(CompactTrie::pending_execution_peak(0, 5, 3).is_err());
+        assert!(CompactTrie::pending_execution_peak(32, 5, 0).is_err());
     }
 
     #[test]

@@ -300,6 +300,67 @@ fn trie_complete_eight_row_full_vocabulary_scalar_source_no_checkpoint() {
 }
 
 #[test]
+fn trie_scalar_geometry_quote_matches_per_tile_work_and_overlap() {
+    // Includes depth one, forced unary parents, odd AES tails, the bit
+    // conversion tail beyond 128 lanes, and all deployed token-tile sizes.
+    for v in [2_usize, 3, 63, 64, 65, 127, 128, 129, 131, 151936, 262144] {
+        let depth = (usize::BITS - (v - 1).leading_zeros()) as usize;
+        for rows in 1..=8 {
+            let mut work = WorkBudget::conversion_bounded(rows, depth as u8).unwrap();
+            let mut barriers = 1 + v.div_ceil(128) as u64;
+            let mut b2a_frames = 0;
+            let mut product_frames = 0;
+            let mut selectors = 16 * rows * v;
+            for start in (0..rows * depth).step_by(128) {
+                let n = 128.min(rows * depth - start);
+                work = work
+                    .checked_add(WorkBudget::local())
+                    .unwrap()
+                    .checked_add(WorkBudget::from_boolean(n, 1).unwrap())
+                    .unwrap();
+                barriers += 1;
+                b2a_frames += 4;
+            }
+            for d in 1..depth {
+                let parents = v.div_ceil(2_usize.pow((depth - d) as u32));
+                let children = v.div_ceil(2_usize.pow((depth - d - 1) as u32));
+                selectors = selectors.max(16 * rows * (parents + children));
+                let products = rows * (children - parents);
+                for start in (0..products).step_by(128) {
+                    work = work
+                        .checked_add(WorkBudget::product(128.min(products - start), false).unwrap())
+                        .unwrap();
+                    barriers += 1;
+                    product_frames += 3;
+                }
+            }
+            let p = plan(rows, v, 896, [15; 32]);
+            assert_eq!(p.work_budget(), work);
+            assert_eq!(Plan::work_for_geometry(rows, v).unwrap(), work);
+            assert_eq!(p.logical.quiescence_barriers, barriers);
+            assert_eq!(p.logical.b2a_frames, b2a_frames);
+            assert_eq!(p.logical.product_frames, product_frames);
+            assert_eq!(p.peak_selector_bytes(), selectors);
+            assert_eq!(
+                Plan::peak_extra_bytes_for_geometry(rows, v, 896).unwrap(),
+                p.peak_extra_bytes().unwrap(),
+            );
+        }
+    }
+    for (rows, v, width) in [
+        (0, 5, 1),
+        (9, 5, 1),
+        (1, 1, 1),
+        (1, 262145, 1),
+        (1, 5, 0),
+        (1, 5, 8193),
+        (8, 262144, 2049),
+    ] {
+        assert!(Plan::peak_extra_bytes_for_geometry(rows, v, width).is_err());
+    }
+}
+
+#[test]
 fn trie_public_plan_workload_budgets_and_overlap_are_exact() {
     for (rows, s, ordinals, pairs, aes, a2b, b2a, product_frames) in [
         (4, 2, 10707, 683981, 1367802, 42, 8, 32103),

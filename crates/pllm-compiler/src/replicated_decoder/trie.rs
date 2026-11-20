@@ -9,7 +9,7 @@ use puma::{Message, MessagePhase, Party};
 
 pub(in crate::replicated_decoder) const PROFILE: &str =
     "pllm.replicated-decoder.lookup.trie-prefix.raw-pum1.ring64.v1";
-const ROWS: usize = 8;
+pub(in crate::replicated_decoder) const ROWS: usize = 8;
 const LANES: usize = 128;
 const MAX_DEPTH: usize = 18;
 const MAX_VOCABULARY: usize = 1 << MAX_DEPTH;
@@ -76,31 +76,59 @@ pub(in crate::replicated_decoder) struct Plan {
     logical: LogicalCost,
 }
 impl Plan {
-    /// Public-geometry estimate, also used before any source import. No proof or
-    /// source is manufactured to obtain this work-only lower bound.
-    pub fn work_for_geometry(rows: usize, vocabulary: usize) -> Result<WorkBudget, Error> {
+    fn depth(rows: usize, vocabulary: usize) -> Result<usize, Error> {
         if rows == 0 || rows > ROWS || !(2..=MAX_VOCABULARY).contains(&vocabulary) {
             return Err(Error::Bounds);
         }
-        let depth = (usize::BITS - (vocabulary - 1).leading_zeros()) as usize;
-        let mut work = WorkBudget::conversion_bounded(rows, depth as u8)?;
-        for start in (0..rows * depth).step_by(LANES) {
-            let n = LANES.min(rows * depth - start);
-            work = work
-                .checked_add(WorkBudget::local())?
-                .checked_add(WorkBudget::from_boolean(n, 1)?)?;
+        Ok((usize::BITS - (vocabulary - 1).leading_zeros()) as usize)
+    }
+
+    // Repeat the exact full-tile charge, not a charge for the aggregated lanes:
+    // PRSS rounds each invocation (including the tail) independently.
+    fn tiled_work(
+        lanes: usize,
+        charge: impl Fn(usize) -> Result<WorkBudget, Error>,
+    ) -> Result<WorkBudget, Error> {
+        let mut work = if lanes >= LANES {
+            charge(LANES)?.checked_mul((lanes / LANES) as u64)?
+        } else {
+            WorkBudget::default()
+        };
+        if lanes % LANES != 0 {
+            work = work.checked_add(charge(lanes % LANES)?)?;
         }
+        Ok(work)
+    }
+
+    /// Public-geometry estimate, also used before any source import. No proof or
+    /// source is manufactured to obtain this work-only lower bound. Walks
+    /// levels, not selector batches; emits no native plans.
+    pub fn work_for_geometry(rows: usize, vocabulary: usize) -> Result<WorkBudget, Error> {
+        let depth = Self::depth(rows, vocabulary)?;
+        let mut work = WorkBudget::conversion_bounded(rows, depth as u8)?
+            .checked_add(Self::tiled_work(rows * depth, |n| {
+                WorkBudget::local().checked_add(WorkBudget::from_boolean(n, 1)?)
+            })?)?;
         for d in 1..depth {
             let parents = vocabulary.div_ceil(1 << (depth - d));
             let branches = vocabulary.div_ceil(1 << (depth - d - 1)) - parents;
-            for start in (0..rows * branches).step_by(LANES) {
-                work = work.checked_add(WorkBudget::product(
-                    LANES.min(rows * branches - start),
-                    false,
-                )?)?;
-            }
+            work = work.checked_add(Self::tiled_work(rows * branches, |n| {
+                WorkBudget::product(n, false)
+            })?)?;
         }
         Ok(work)
+    }
+
+    fn validate_geometry(rows: usize, vocabulary: usize, width: usize) -> Result<usize, Error> {
+        let depth = Self::depth(rows, vocabulary)?;
+        if width == 0
+            || width > 8192
+            || rows * width > super::lookup::ACCUMULATOR_WORDS
+            || (rows as u64) * vocabulary as u64 * width as u64 > 1 << 32
+        {
+            return Err(Error::Bounds);
+        }
+        Ok(depth)
     }
     /// PRECONDITION: proofs are issued by the validated model compiler for the
     /// exact gathered input and checked source. Never infer this from components.
@@ -114,24 +142,17 @@ impl Plan {
         proofs: &[DomainOrigin],
         source: SourceBinding,
     ) -> Result<Self, Error> {
-        if rows == 0
-            || rows > ROWS
-            || !(2..=MAX_VOCABULARY).contains(&vocabulary)
-            || width == 0
-            || width > 8192
-            || rows * width > super::lookup::ACCUMULATOR_WORDS
-            || domain.lower() != 0
+        let depth = Self::validate_geometry(rows, vocabulary, width)?;
+        if domain.lower() != 0
             || domain.upper() != vocabulary as i64 - 1
             || proofs.len() != rows
             || input_owner == source.owner
             || source.source_commitment == [0; 32]
             || source.file_digest == [0; 32]
             || proofs.iter().any(|p| p.parts().1 == [0; 32])
-            || (rows as u64) * vocabulary as u64 * width as u64 > 1 << 32
         {
             return Err(Error::Bounds);
         }
-        let depth = (usize::BITS - (vocabulary - 1).leading_zeros()) as usize;
         let mut plan = Self {
             rows,
             vocabulary,
@@ -158,10 +179,9 @@ impl Plan {
         for (dst, src) in plan.proofs.iter_mut().zip(proofs) {
             *dst = Some(*src);
         }
-        for _ in (0..rows * depth).step_by(LANES) {
-            plan.logical.b2a_frames += 4;
-            plan.logical.quiescence_barriers += 1;
-        }
+        let b2a_tiles = (rows * depth).div_ceil(LANES) as u64;
+        plan.logical.b2a_frames = 4 * b2a_tiles;
+        plan.logical.quiescence_barriers += b2a_tiles;
         for d in 0..depth {
             let parents = vocabulary.div_ceil(1 << (depth - d));
             let children = vocabulary.div_ceil(1 << (depth - d - 1));
@@ -176,10 +196,9 @@ impl Plan {
                 continue;
             } // public-one root: b and 1-b, no product/mask.
             plan.logical.secret_products += (rows * branches) as u64;
-            for _ in (0..rows * branches).step_by(LANES) {
-                plan.logical.product_frames += 3;
-                plan.logical.quiescence_barriers += 1;
-            }
+            let product_tiles = (rows * branches).div_ceil(LANES) as u64;
+            plan.logical.product_frames += 3 * product_tiles;
+            plan.logical.quiescence_barriers += product_tiles;
         }
         plan.logical.sibling_component_subtractions =
             2 * (plan.logical.secret_products + rows as u64);
@@ -263,27 +282,53 @@ impl Plan {
     pub fn logical_cost(&self) -> LogicalCost {
         self.logical
     }
+    const METADATA_BYTES: usize = std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>();
+
     pub fn metadata_bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>()
+        Self::METADATA_BYTES
     }
     fn children(&self, d: usize) -> usize {
         self.levels[d].parents as usize + self.levels[d].branches as usize
     }
-    pub fn peak_selector_bytes(&self) -> usize {
-        (1..self.depth)
-            .map(|d| 16 * self.rows * (self.levels[d].parents as usize + self.children(d)))
-            .max()
-            .unwrap_or(16 * self.rows * self.vocabulary)
+    #[cfg(test)]
+    fn peak_selector_bytes(&self) -> usize {
+        Self::selector_bytes(self.rows, self.vocabulary, self.depth)
+    }
+    fn selector_bytes(rows: usize, vocabulary: usize, depth: usize) -> usize {
+        // Parent/child extents increase monotonically with depth. The root
+        // complement at depth 1 allocates children only, no product parents.
+        let parents = if depth == 1 { 0 } else { vocabulary.div_ceil(2) };
+        16 * rows * (parents + vocabulary)
+    }
+
+    /// Quote the existing execution overlap before any Plan, proof array or Arc
+    /// is built. Not a construction/caller quote or permission to read the
+    /// table or accept tokens.
+    pub fn peak_extra_bytes_for_geometry(
+        rows: usize,
+        vocabulary: usize,
+        width: usize,
+    ) -> Result<usize, Error> {
+        let depth = Self::validate_geometry(rows, vocabulary, width)?;
+        Self::peak_extra_bytes_bounded(rows, vocabulary, width, depth)
     }
     /// Conservative complete overlap. Supplied tokens are INCLUDED. Primitive
     /// input/output/masks stay under their separate original 256 KiB ledger.
     /// 64 KiB transport allowance covers per-step encoded copies, not a backlog.
     pub fn peak_extra_bytes(&self) -> Result<usize, Error> {
-        self.peak_selector_bytes()
-            .checked_add(self.metadata_bytes())
+        Self::peak_extra_bytes_bounded(self.rows, self.vocabulary, self.width, self.depth)
+    }
+    fn peak_extra_bytes_bounded(
+        rows: usize,
+        vocabulary: usize,
+        width: usize,
+        depth: usize,
+    ) -> Result<usize, Error> {
+        Self::selector_bytes(rows, vocabulary, depth)
+            .checked_add(Self::METADATA_BYTES)
             .and_then(|n| n.checked_add(std::mem::size_of::<TrieLookup>()))
-            .and_then(|n| n.checked_add(2 * self.rows * std::mem::size_of::<Secret>()))
-            .and_then(|n| n.checked_add(16 * self.rows * (1 + self.depth + self.width + LANES)))
+            .and_then(|n| n.checked_add(2 * rows * std::mem::size_of::<Secret>()))
+            .and_then(|n| n.checked_add(16 * rows * (1 + depth + width + LANES)))
             .and_then(|n| {
                 n.checked_add(
                     32 * LANES + (64 << 10) + puma::MAX_ADMITTED_BYTES + (64 << 10) + (64 << 10),
