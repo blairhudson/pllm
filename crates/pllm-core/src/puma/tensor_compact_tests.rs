@@ -3,6 +3,9 @@ use super::*;
 #[path = "tensor_compact_row_tests.rs"]
 mod row_tests;
 
+#[path = "tensor_batch_geometry_tests.rs"]
+mod batch_geometry_tests;
+
 #[test]
 fn compact_signed_arbitrary_ring_components_random_carries_and_stable_ties() {
     let mut seed = 0x8db7_3df1_0cb7_825a_u64;
