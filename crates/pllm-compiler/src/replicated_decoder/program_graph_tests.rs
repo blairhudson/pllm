@@ -17,46 +17,49 @@ use std::collections::BTreeSet;
 // Boxes (16 B saved per stored template); guard descriptor allowance changed from
 // 128 to 64 B per checked site. Inverting only payload recovers all old JSON
 // preimages; independent FROZEN numeric identities remain unchanged.
+// Operand provenance (b240d82c) adds 624 B per stored template on this
+// target. Subtracting 624 * stored_templates from payload_bytes recovers
+// the preceding canonical JSON fingerprints for all ten fixtures.
 const EXPECTED: &[(&str, &str)] = &[
     (
         "frozen_qwen2_active_false",
-        "2145a0218233e71f97884a0f2dbb0d09908e3c269aa23706d0b60dd90feaf963",
+        "db0f08d00efc23ad9e15d0e0b8c0eaf60d9ac526f3a70ec5433bb94c434a297a",
     ),
     (
         "frozen_qwen2_active_true",
-        "ecd8091427dece79c4829a3253a69e490ce4643041d24e92e9517640673425d1",
+        "f09800448c6e259eef31d9f83831fe2b813c57bf719852e7265741635c7769ce",
     ),
     (
         "frozen_qwen3_active_false",
-        "c89f4780ac2b8e26df953ad29fe6b7ccb7f83f21855ed6ff6f8ded2ed22636c5",
+        "e476c5582615a8629d7e9bf418080ab1781cb37d4b2e89dc5df5f5ad0b6962e9",
     ),
     (
         "frozen_qwen3_active_true",
-        "03bc195ebc47c7cdd026be1ec01a5588aff1b289f6dcbcd8875dd7c6c06fa4cc",
+        "27113b0bf7d75b626649daf2d61591ef054bc4403f7cf2fe23f32f42918c5447",
     ),
     (
         "frozen_llama_active_false",
-        "ff6d57f6f9dd4eedb1673d8a2878cb2eb1deebbac185e03554fa9686802133d3",
+        "2f097c991a9bb77ec2dc632b73f44c196108122afc2cc78822a77b85e186ea80",
     ),
     (
         "frozen_llama_active_true",
-        "2473dff44542994dcfc992e5774bba013f32a78d295d0d4b150e593a623b7878",
+        "2baa1bbf4165d3a4c792f556b6dd891c0bf9b1f57dbfc2dc62b34cd6557c98d9",
     ),
     (
         "public_matrix_nonzero_bias_two_selection",
-        "bf6151280ea456ac9db8f31833147a7962a885973d828d269c44cefc34051e99",
+        "6a21a946f7802647ae7ccd08683858ab5c97080e505adefde9d978235b6b861a",
     ),
     (
         "binary_mlp_128_plus_1",
-        "0e7dc5bcc00667df0cb2948f1ec866c6bf5f8f14a78997f03eb97a03325673b7",
+        "aca57071aa1937853b9d90d50a1c13955bb03e23af2a47570c155a9f35790f80",
     ),
     (
         "checked_acceptance_masked_two_selection",
-        "d77bf3071258c8596c9447cb0d057064ec9ffcc43e1bb5d1cdbf1949b3699fab",
+        "ecfe25897dc32af4da879b111e834700503df22c13025b7856bf265f254211ed",
     ),
     (
         "public_lookup_loop_128_plus_1",
-        "a61f4c0b1505439b0e741a263e0a5da0485cc538ca88eef6520b138034db326f",
+        "039fcb42b4735edd656264914d5a1fcdd5b02ff9262ecb5ebdb8cc1c889ea494",
     ),
 ];
 

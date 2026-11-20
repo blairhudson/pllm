@@ -417,8 +417,9 @@ mod tests {
         }
         // Source compatibility, not a negative compilation proof.
         let ingress = include_str!("../../source_entry_ingress.rs");
-        assert_eq!(ingress.matches("macro_rules! header_payload_function").count(),1);
-        assert!(!ingress.contains("macro_rules! source_header_entry"));
+        let definitions = ingress.lines().map(str::trim_start);
+        assert_eq!(definitions.clone().filter(|line| line.starts_with("macro_rules! header_payload_function {")).count(),1);
+        assert!(!definitions.clone().any(|line| line.starts_with("macro_rules! source_header_entry {")));
         assert!(ingress.contains("let directory=if true {None} else"));
         assert!(ingress.contains("let directory=if defer_directory {None} else"));
         let geometry = include_str!("../../source_geometry.rs");
