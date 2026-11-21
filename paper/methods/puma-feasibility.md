@@ -41,6 +41,30 @@ timings. This retained tiled-lookup dimension-only audit is separately identifie
 `pllm.puma.capacity-audit.guard256.v1`, exposed by
 `cost::audit_common_capacity(rows, selections)`. It returns diagnostics only.
 
+### Compact source collection: synthetic 4+2
+
+The ordinary publisher refuses its first collection reservation at
+19,863,495,487 bytes against 67,108,864. A refusal-only test replaces the
+dense gamma and norm-block operands with 351,232 bytes and a 1 MiB ceiling,
+respectively. The resulting 67,101,503-byte request clears the size check by
+7,361 bytes, then refuses 5,910,809,640,521 work units against 982,325,138,312
+remaining on the same ledger. The test prevents entry into the collector body
+and does not establish live storage fit.
+
+Removing the width-square charge entirely would still leave the legacy
+count-square charge of 118,026,496 multiplied by each phase's input size.
+One full F32 append frame would ask for 1,933,864,136,960 units; the seal
+metadata phase would ask for 58,308,957,106,353,408 before replay. Both exceed
+the entire 1T cap. These are installed reservation formulas, not measured work
+or lower bounds on a redesigned path.
+
+A runnable path therefore needs separate constructor, append, seal-metadata and
+independent F32 replay reservations, not a constructor-only adjustment. Before
+wiring them into admission, check their combined work and peak bytes on this
+geometry. Preserve digest checks, first refusal, and owner retirement. Then
+verify a tiny authenticated request through all three workers; this 4+2
+fixture is not ordinary chat or trained-model evidence.
+
 ### Retained tiled-lookup complete-body scaling
 
 The audit counts the expanded body with tiled selection and eight-row

@@ -802,13 +802,25 @@ fn pinned_qwen_metadata_inventory_and_legacy_negative_screen() {
     let width_square = square_work(width).unwrap();
     assert_eq!(width_square, 5_909_722_104_064);
     assert!(width_square > 1_000_000_000_000);
-    let visits = square_work(graph.operations.len() as u64).unwrap()
-        .checked_add(width_square).unwrap();
+    let count_square = square_work(graph.operations.len() as u64).unwrap();
+    let visits = count_square.checked_add(width_square).unwrap();
     // compact_disk_tail uses 20 bytes/word; seal divides by 20 then adds IDs+1.
     let disk_bytes = source_words.checked_mul(20).unwrap();
     let feed_factor = (disk_bytes / 20).checked_add(4).unwrap().checked_add(1).unwrap();
     assert!(visits.checked_mul(feed_factor).is_none());
     assert!(u128::from(visits) * u128::from(feed_factor) > u128::from(u64::MAX));
+    // Replacing the dense width operand in the constructor cannot fix the
+    // shared per-phase tariff. Even deleting it outright leaves a full append
+    // frame and seal feed each over the whole ceiling, before any prior debit.
+    assert!(shapes["model.embed_tokens.weight"].iter().product::<usize>() >= CHUNK);
+    let frame_factor = u64::try_from(CHUNK * size_of::<f32>()).unwrap() + 1;
+    let append_without_width = count_square.checked_mul(frame_factor).unwrap();
+    let feed_without_width = count_square.checked_mul(feed_factor).unwrap();
+    assert_eq!(append_without_width, 1_933_864_136_960);
+    assert_eq!(feed_without_width, 58_308_957_106_353_408);
+    let source_work_cap = crate::replicated_decoder::source_policy::SOURCE_WORK;
+    assert!(append_without_width > source_work_cap);
+    assert!(feed_without_width > source_work_cap);
     // Checked outlier witnesses, scalar only: neither overflow can wrap cheap.
     assert_eq!(square_work(u64::MAX), None);
     assert_eq!(square_work(1 << 32), None);
