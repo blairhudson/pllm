@@ -1671,7 +1671,9 @@ impl NativeConstructionPeak {
 struct EqualityProgram {
     bounds: Interval,
     program: Arc<tensor::Program>,
-    owns: bool,
+    // Only the descriptor that introduces the immutable Arc carries its bytes.
+    // Capture during validation; baselines and request retention need not scan it.
+    owned_template_bytes: Option<std::num::NonZeroUsize>,
 }
 
 /// Only the original public PerToken kernel owners. No selector lanes, token
@@ -1773,10 +1775,8 @@ impl CompactTokenLookup {
 
     fn baseline(&self) -> Result<usize, Error> {
         self.programs()
-            .filter(|program| program.owns)
-            .try_fold(0, |bytes, program| {
-                add_bytes(bytes, program.program.resources()?.immutable_template_bytes)
-            })
+            .filter_map(|program| program.owned_template_bytes)
+            .try_fold(0, |bytes, owned| add_bytes(bytes, owned.get()))
     }
 
     fn lower<G: ControllerAccounting>(
@@ -1911,7 +1911,7 @@ impl CompactTokenLookup {
                     return Ok(EqualityProgram {
                         bounds: offsets,
                         program: previous.program.clone(),
-                        owns: false,
+                        owned_template_bytes: None,
                     });
                 }
                 let quote = native_construction_quote(tensor::Construction::EqualZero { lanes })?;
@@ -1954,9 +1954,17 @@ impl CompactTokenLookup {
                     .owned_native_programs()
                     .find(|old| old.digest() == program.digest())
                     .cloned();
+                let owned_template_bytes = if existing.is_none() {
+                    Some(
+                        std::num::NonZeroUsize::new(resources.immutable_template_bytes)
+                            .ok_or(Error::Binding)?,
+                    )
+                } else {
+                    None
+                };
                 Ok(EqualityProgram {
                     bounds: offsets,
-                    owns: existing.is_none(),
+                    owned_template_bytes,
                     program: existing.unwrap_or_else(|| Arc::new(program)),
                 })
             };
@@ -1967,15 +1975,9 @@ impl CompactTokenLookup {
         if let Some(controller) = admission {
             let retained = std::iter::once(&full)
                 .chain(tail.iter())
-                .filter(|p| p.owns)
-                .try_fold(0usize, |n, p| {
-                    add_bytes(
-                        n,
-                        add_bytes(
-                            p.program.resources()?.immutable_template_bytes,
-                            2 * std::mem::size_of::<usize>(),
-                        )?,
-                    )
+                .filter_map(|p| p.owned_template_bytes)
+                .try_fold(0usize, |n, owned| {
+                    add_bytes(n, add_bytes(owned.get(), 2 * std::mem::size_of::<usize>())?)
                 })?;
             controller.retain(retained)?;
         }
@@ -3140,7 +3142,7 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
                 };
                 plan.into_iter()
                     .flat_map(|plan| plan.programs())
-                    .filter(|program| program.owns)
+                    .filter(|program| program.owned_template_bytes.is_some())
                     .map(|program| &program.program)
             }))
     }
@@ -7024,6 +7026,10 @@ mod constructor_quote_tests {
                 let original = tensor::Program::equal_zero(lanes, native.bounds).unwrap();
                 assert_eq!(native.program.digest(), original.digest());
                 assert_eq!(
+                    native.owned_template_bytes.map(std::num::NonZeroUsize::get),
+                    Some(quote.immutable_template_bytes)
+                );
+                assert_eq!(
                     native.program.resources().unwrap().immutable_template_bytes,
                     quote.immutable_template_bytes
                 );
@@ -7122,8 +7128,9 @@ mod constructor_quote_tests {
             };
             for (old, native) in arcs.iter().zip(plan.programs()) {
                 assert!(Arc::ptr_eq(old, &native.program));
-                assert!(!native.owns);
+                assert!(native.owned_template_bytes.is_none());
             }
+            assert_eq!(plan.baseline().unwrap(), 0);
             assert_eq!(graph.owned_native_programs().count(), arcs.len());
             assert_eq!(graph.work_budget(), work.checked_mul(2).unwrap());
             assert_eq!(second.word(0).unwrap().0 - output.word(0).unwrap().0, 9);
