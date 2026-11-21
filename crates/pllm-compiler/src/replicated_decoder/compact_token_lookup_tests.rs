@@ -257,7 +257,13 @@ fn public_per_token_matches_original_nodes_ids_bounds_work_and_sources() {
             .unwrap();
             compact.bind_import("input.tokens", &input).unwrap();
             let attempts = LOOKUP_NATIVE_ATTEMPTS.with(|count| count.get());
+            let searches = CONTRACTION_SOURCE_SEARCHES.with(|count| count.get());
             let output = compact.lower_next().unwrap();
+            assert_eq!(
+                CONTRACTION_SOURCE_SEARCHES.with(|count| count.get()) - searches,
+                1,
+                "resolve table once for {tokens} token rows and publication"
+            );
             let expected_kernels = 1 + usize::from(vocabulary > 128 && vocabulary % 128 != 0);
             assert_eq!(
                 LOOKUP_NATIVE_ATTEMPTS.with(|count| count.get()) - attempts,
@@ -266,6 +272,10 @@ fn public_per_token_matches_original_nodes_ids_bounds_work_and_sources() {
             let census = compact.token_lookup_census().next().unwrap();
             let key = region.operations[0].attributes["weight"].as_str().unwrap();
             assert!(std::ptr::eq(census.source, &sources[key]));
+            assert!(matches!(
+                &borrowed.nodes[census.source_owner].code,
+                Code::PublicInput { key: imported, .. } if imported == key
+            ));
             assert_eq!(census.descriptor, 0);
             assert_eq!(census.first, borrowed.nodes.len());
             assert_eq!(census.geometry, [tokens, vocabulary, 2]);

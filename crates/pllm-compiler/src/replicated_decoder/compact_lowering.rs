@@ -1690,6 +1690,7 @@ pub(in crate::replicated_decoder) struct TokenLookupCensus<'s, 'a> {
 #[cfg(test)]
 thread_local! {
     static LOOKUP_NATIVE_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONTRACTION_SOURCE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REQUEST_LOOKUP_FAILURE:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};
 }
 
@@ -2288,7 +2289,7 @@ struct CompactContractionSink<'s, 'g, 'a, G: ControllerAccounting = OwnedExterna
     graph: &'s CompactGraph<'g, 'a, G>,
     input: &'s PublishedView,
     declared: ViewShape,
-    lookup_source: std::cell::Cell<Option<&'a SourceTensor>>,
+    lookup_source: std::cell::Cell<Option<(usize, &'a SourceTensor)>>,
     lookup: Option<CompactTokenLookup>,
     projection: Option<ContractionPublication<'a, G>>,
 }
@@ -2298,6 +2299,8 @@ impl<'a, G: ControllerAccounting> CompactContractionSink<'_, '_, 'a, G> {
         &self,
         source: &SourceTensor,
     ) -> Result<(usize, &'a SourceTensor, Option<&'a BlockNorms>), Error> {
+        #[cfg(test)]
+        CONTRACTION_SOURCE_SEARCHES.with(|count| count.set(count.get() + 1));
         self.graph
             .sources
             .iter()
@@ -2359,10 +2362,10 @@ impl<G: ControllerAccounting> graph::driver::ContractionSink for CompactContract
         })
     }
     fn table_bounds(&self, table: &SourceTensor) -> Interval {
-        let (_, original, _) = self
+        let (owner, original, _) = self
             .source(table)
             .expect("driver borrows original source map");
-        self.lookup_source.set(Some(original));
+        self.lookup_source.set(Some((owner, original)));
         Interval::new(table.lower, table.upper).expect("validated source interval")
     }
     fn trie(
@@ -2399,7 +2402,7 @@ impl<G: ControllerAccounting> graph::driver::ContractionSink for CompactContract
         if self.input.word(token.0)? != (token.1, token.2) {
             return Err(Error::Binding);
         }
-        let source = self.lookup_source.get().ok_or(Error::Binding)?;
+        let (_, source) = self.lookup_source.get().ok_or(Error::Binding)?;
         let [actual, width] = source.shape.as_slice() else {
             return Err(Error::Shape);
         };
@@ -2446,7 +2449,16 @@ impl<G: ControllerAccounting> graph::driver::ContractionSink for CompactContract
         transposed: bool,
         rescale: bool,
     ) -> Result<ContractionView, Error> {
-        let (weight, source, norms) = self.source(source)?;
+        // The shared driver passes the same table to every PerToken row.
+        // A different reference takes the old validation path and still
+        // cannot publish as the bound table, even if its contents match.
+        let lookup = self.lookup_source.get();
+        let (weight, source, norms) = match lookup {
+            Some((owner, original)) if transposed && std::ptr::eq(original, source) => {
+                (owner, original, None)
+            }
+            _ => self.source(source)?,
+        };
         let [a, b] = source.shape.as_slice() else {
             return Err(Error::Shape);
         };
@@ -2495,7 +2507,8 @@ impl<G: ControllerAccounting> graph::driver::ContractionSink for CompactContract
             let ContractionStage::Selectors(index) = input.stage else {
                 return Err(Error::Binding);
             };
-            if rescale || !std::ptr::eq(self.lookup_source.get().ok_or(Error::Binding)?, source) {
+            let (_, table) = lookup.ok_or(Error::Binding)?;
+            if rescale || !std::ptr::eq(table, source) {
                 return Err(Error::Binding);
             }
             let first = index
@@ -2831,8 +2844,7 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
             return Err(Error::Shape);
         }
         let publication = if op.operator == Op::TokenLookup {
-            let source = sink.lookup_source.get().ok_or(Error::Binding)?;
-            let (weight, source, _) = sink.source(source)?;
+            let (weight, source) = sink.lookup_source.get().ok_or(Error::Binding)?;
             let plan = sink.lookup.take().ok_or(Error::Binding)?;
             let work = plan.work.checked_mul(input.lanes as u64)?;
             ContractionPublication {
