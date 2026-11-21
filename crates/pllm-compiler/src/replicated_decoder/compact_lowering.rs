@@ -1421,6 +1421,9 @@ pub(super) struct ProjectionRow<'a> {
 /// execution scratch remain EXCLUDED. This is not D26 whole-owner admission.
 pub(in crate::replicated_decoder) struct CompactGraph<'g, 'a, G: ControllerAccounting = OwnedExternalCharge> {
     imports: &'a Builder,
+    // The shared Builder borrow freezes all backing counted by imports_bytes.
+    // Cache the checked construction census, not an externally supplied credit.
+    import_backing_bytes: usize,
     sources: &'a BTreeMap<String, SourceTensor>,
     norms: &'a SourceNorms,
     binding: [u8; 32],
@@ -1459,6 +1462,11 @@ fn add_bytes(a: usize, b: usize) -> Result<usize, Error> {
 }
 fn array_bytes<T>(n: usize) -> Result<usize, Error> {
     n.checked_mul(std::mem::size_of::<T>()).ok_or(Error::Bounds)
+}
+
+#[cfg(test)]
+thread_local! {
+    static IMPORT_BACKING_CENSUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Existing floor contract, with the original tensor-loop call resets. Query
@@ -3304,6 +3312,8 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
 }
 impl<'g, 'a> CompactGraph<'g, 'a> {
     pub(super) fn imports_bytes(imports: &Builder) -> Result<usize, Error> {
+        #[cfg(test)]
+        IMPORT_BACKING_CENSUSES.with(|count| count.set(count.get() + 1));
         let mut bytes = add_bytes(imports.allocated, std::mem::size_of::<Builder>())?;
         bytes = add_bytes(bytes, array_bytes::<Node>(imports.nodes.capacity())?)?;
         // Like nodes above, inventory the actual retained backing independently
@@ -3452,7 +3462,8 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
             .iter()
             .try_fold(0usize, |n, op| add_bytes(n, op.inputs.len()))?;
         let binding_bytes = CompactGraph::<OwnedExternalCharge>::import_binding_storage_bound(semantic)?;
-        let base = add_bytes(CompactGraph::<OwnedExternalCharge>::imports_bytes(imports)?, std::mem::size_of::<Self>())?;
+        let import_backing_bytes = CompactGraph::<OwnedExternalCharge>::imports_bytes(imports)?;
+        let base = add_bytes(import_backing_bytes, std::mem::size_of::<Self>())?;
         // Arc control block, complete descriptor destination and construction
         // result slots are admitted BEFORE Arc/frontier/Vec allocation.
         let storage = add_bytes(
@@ -3502,6 +3513,7 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
         }
         Ok(Self {
             imports,
+            import_backing_bytes,
             sources,
             norms,
             binding: source_binding_with_norms(sources, norms),
@@ -3559,10 +3571,7 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
     }
 
     fn baseline(&self) -> Result<usize, Error> {
-        let mut bytes = add_bytes(
-            CompactGraph::<OwnedExternalCharge>::imports_bytes(self.imports)?,
-            std::mem::size_of::<Self>(),
-        )?;
+        let mut bytes = add_bytes(self.import_backing_bytes, std::mem::size_of::<Self>())?;
         bytes = add_bytes(bytes, self.frontier_bytes)?;
         bytes = add_bytes(bytes, self.contraction_control_bytes.get())?;
         self.prepay_pending_census()?;

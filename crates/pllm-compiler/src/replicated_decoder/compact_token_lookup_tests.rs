@@ -424,6 +424,35 @@ fn lookup_construction_limit_rejects_before_any_native_kernel_or_publication() {
 }
 
 #[test]
+fn lookup_and_freeze_reuse_the_immutable_import_backing_census() {
+    let (full, sources) = fixture(129, 3);
+    let region = lookup_region(&full, false);
+    let norms = SourceNorms::new();
+    let (borrowed, input) = imports(&sources, 129, 3);
+    let expected = CompactGraph::imports_bytes(&borrowed).unwrap();
+    let count = || IMPORT_BACKING_CENSUSES.with(|n| n.get());
+    let before = count();
+    let mut graph = CompactGraph::new(
+        &borrowed,
+        validated(&full, &sources, &norms, ExecutionPolicy::default()),
+        &region,
+        0,
+    )
+    .unwrap();
+    assert_eq!(count(), before + 1);
+    assert_eq!(graph.import_backing_bytes, expected);
+    graph.bind_import("input.tokens", &input).unwrap();
+    let output = graph.lower_next().unwrap();
+    let quote = graph.freeze_quote(&vec![output]).unwrap();
+    let source_bytes = crate::replicated_decoder::source_registry::source_metadata_bytes(
+        &sources, &norms,
+    )
+    .unwrap();
+    assert_eq!(quote.borrowed_owner_bytes, expected + source_bytes);
+    assert_eq!(count(), before + 1);
+}
+
+#[test]
 fn lookup_rejects_alternative_policies_shapes_and_original_raw_matrix_overflow() {
     let (full, sources) = fixture(129, 1);
     let region = lookup_region(&full, false);

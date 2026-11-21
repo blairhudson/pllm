@@ -293,7 +293,7 @@ impl<'a, G: ControllerAccounting> CompactGraph<'_, 'a, G> {
             super::super::super::source_registry::source_metadata_bytes(self.sources, self.norms)?;
         let borrowed = add_bytes(
             self.outside_owner_bytes,
-            add_bytes(CompactGraph::<OwnedExternalCharge>::imports_bytes(self.imports)?, source_bytes)?,
+            add_bytes(self.import_backing_bytes, source_bytes)?,
         )?;
         let semantic_bytes =
             super::super::super::source_registry::semantic_metadata_bytes(semantic)?;
