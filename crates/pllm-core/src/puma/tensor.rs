@@ -955,12 +955,18 @@ impl Program {
     /// walks. Legacy digest/work stays unchanged, but this universal inventory
     /// is larger. No scalar destructor loop or native AES/funding credit.
     pub fn full_resource_validation_visits() -> Result<u64, Error> {
-        let n = u64::try_from(MAX_NODES).map_err(|_| Error::Bounds)?;
+        Self::resource_calculation_visits(MAX_NODES)?
+            .checked_add(predicate_provenance::MAX_VALIDATION_VISITS)
+            .ok_or(Error::Bounds)
+    }
+
+    // Common resource_calculation bound, without optional extension validation.
+    fn resource_calculation_visits(nodes: usize) -> Result<u64, Error> {
+        let n = u64::try_from(nodes).map_err(|_| Error::Bounds)?;
         let triangular = n.checked_mul(n.checked_add(1).ok_or(Error::Bounds)?)
             .ok_or(Error::Bounds)? / 2;
         3u64.checked_add(n).and_then(|v| v.checked_add(triangular))
             .and_then(|v| v.checked_mul(64))
-            .and_then(|v| v.checked_add(predicate_provenance::MAX_VALIDATION_VISITS))
             .ok_or(Error::Bounds)
     }
 

@@ -6,6 +6,7 @@ use super::*;
 
 pub(super) const ONE: i64 = 1 << 18;
 const DOMAINS: usize = 36;
+const EQUAL_ZERO_SHIFTS: [u8; 6] = [32, 16, 8, 4, 2, 1];
 
 #[path = "tensor_numeric_rsqrt_static.rs"]
 mod rsqrt_static;
@@ -37,7 +38,7 @@ trait EqualZeroSink {
 
 fn equal_zero_recipe<S: EqualZeroSink>(sink: &mut S, input: S::Value) -> Result<S::Value, Error> {
     let mut bits = sink.bits(input)?;
-    for shift in [32, 16, 8, 4, 2, 1] {
+    for shift in EQUAL_ZERO_SHIFTS {
         let other = sink.map(bits, BitMap::ShiftRight(shift))?;
         bits = sink.or(bits, other)?;
     }
@@ -572,6 +573,15 @@ impl Program {
         let input = b.input();
         let out = equal_zero_recipe(&mut b, input)?;
         b.finish(out)
+    }
+
+    /// Logical validation bound for one `resources()` call on the output of
+    /// legacy `equal_zero`. This recipe has no extension, so only the common
+    /// resource calculation runs. Does not cover factory or caller work and
+    /// must not be used for bounded equality or an arbitrary Program.
+    pub fn equal_zero_resource_validation_visits() -> Result<u64, Error> {
+        // Input, bits, one map + OR per shift, low bits, from_bit, affine.
+        Self::resource_calculation_visits(5 + 2 * EQUAL_ZERO_SHIFTS.len())
     }
 
     /// Exact schedule work/cursors for ONE legacy full-64-bit EqualZero tile,

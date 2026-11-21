@@ -14,6 +14,27 @@ mod shared_tests;
 mod activation_work_tests;
 
 #[test]
+fn equal_zero_resource_validation_bound_matches_emitted_schedule() {
+    for (lanes, lower, upper) in [
+        (1, 0, 0),
+        (3, -258, 258),
+        (128, -151_935, 151_935),
+        (128, i64::MIN, i64::MAX),
+    ] {
+        let program = Program::equal_zero(lanes, Interval::new(lower, upper).unwrap()).unwrap();
+        assert!(matches!(program.extension, predicate_provenance::Extension::Absent));
+        program.resources().unwrap();
+        assert_eq!(program.len, 17);
+        let candidates: usize = (0..program.len).map(|step| (0..=step).count()).sum();
+        assert_eq!(candidates, 153);
+        assert_eq!(
+            Program::equal_zero_resource_validation_visits().unwrap(),
+            64 * (3 + program.len as u64 + candidates as u64),
+        );
+    }
+}
+
+#[test]
 fn bounded_equality_derives_minimum_public_width_and_excludes_zero_aliases() {
     for (lo, hi, width) in [
         (0, 0, 1),
