@@ -419,7 +419,7 @@ impl Builder {
             let output = match op.operator {
                 Op::GeluErf | Op::Tanh | Op::AttentionMask => return Err(Error::Binding),
                 Op::TokenLookup => {
-                    driver::token_lookup(self, op, &shape, tokens, sources, vocabulary)?
+                    driver::token_lookup(self, op, &shape, tokens, sources, Some(vocabulary))?
                 }
                 Op::Linear | Op::OutputHead => driver::projection(self, op, &shape, a, sources)?,
                 Op::RmsNorm => View {

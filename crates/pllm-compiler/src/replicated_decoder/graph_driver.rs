@@ -382,16 +382,23 @@ pub(in crate::replicated_decoder) fn projection<S: ContractionSink>(
 /// Public Trie/Tiled retain their original whole-family constructors. PerToken
 /// preserves token order and private 128-selector tile order, then raw matrix,
 /// original table-envelope restoration and append. No new token certificate.
+/// Expanded supplies its declared vocabulary; compact takes it from the same
+/// table borrow that drives the contraction, without a second key lookup.
 pub(in crate::replicated_decoder) fn token_lookup<S: ContractionSink>(
     sink: &mut S,
     op: &pllm_models::ModelOperation,
     shape: &[usize],
     tokens: &S::View,
     sources: &BTreeMap<String, S::Source>,
-    vocabulary: usize,
+    declared_vocabulary: Option<usize>,
 ) -> Result<S::View, Error> {
     let table = contraction_source(op, sources, "weight")?;
-    if S::source_shape(table) != [vocabulary, *shape.last().ok_or(Error::Shape)?] {
+    let table_shape = S::source_shape(table);
+    let vocabulary = match declared_vocabulary {
+        Some(value) => value,
+        None => *table_shape.first().ok_or(Error::Shape)?,
+    };
+    if table_shape != [vocabulary, *shape.last().ok_or(Error::Shape)?] {
         return Err(Error::Shape);
     }
     if sink.public_weights() && sink.lookup_policy() == policy::LookupPolicy::Trie {

@@ -1686,6 +1686,26 @@ struct CompactTokenLookup {
     work: WorkBudget, // one token; every invocation is charged by the graph
 }
 
+/// Actual two-ticket query slots in CompactTokenLookup::lower. This is not a
+/// native query's private callframe or its logical-event tariff.
+fn lookup_work_query_bytes() -> Result<usize, Error> {
+    let r = tensor::WorkPreflightWorkspace::resources();
+    [r.workspace_bytes, r.factory_bytes, r.ticket_bytes,
+        r.admitted_schedule_bytes, r.admitted_part_bytes, r.summary_bytes,
+        r.ledger_bytes, r.ticket_result_bytes, r.build_result_bytes]
+        .into_iter().try_fold(std::mem::size_of::<WorkBudget>(), |n, v| {
+            add_bytes(n, v.checked_mul(2).ok_or(Error::Bounds)?)
+        })
+}
+
+fn lookup_work_build_controls_bytes() -> Result<usize, Error> {
+    add_bytes(
+        array_bytes::<Option<tensor::AdmittedFactory<'_>>>(2)?,
+        tensor::WorkPreflightWorkspace::resources().build_result_bytes
+            .checked_mul(2).ok_or(Error::Bounds)?,
+    )
+}
+
 pub(in crate::replicated_decoder) struct TokenLookupCensus<'s, 'a> {
     pub descriptor: usize,
     pub first: usize,
@@ -1763,6 +1783,7 @@ impl CompactTokenLookup {
         for bytes in [
             2 * std::mem::size_of::<Result<Self, Error>>(),
             2 * std::mem::size_of::<Result<EqualityProgram, Error>>(),
+            std::mem::size_of::<WorkBudget>(), // expected work kept through publication
         ] {
             peak = add_bytes(peak, bytes)?;
         }
@@ -1806,22 +1827,7 @@ impl CompactTokenLookup {
         // local checks and acquire no request authority through this branch.
         let admission = graph.request_admission;
         let query_bytes = if admission.is_some() {
-            let r = tensor::WorkPreflightWorkspace::resources();
-            [
-                r.workspace_bytes,
-                r.factory_bytes,
-                r.ticket_bytes,
-                r.admitted_schedule_bytes,
-                r.admitted_part_bytes,
-                r.summary_bytes,
-                r.ledger_bytes,
-                r.ticket_result_bytes,
-                r.build_result_bytes,
-            ]
-            .into_iter()
-            .try_fold(0usize, |n, v| {
-                add_bytes(n, v.checked_mul(2).ok_or(Error::Bounds)?)
-            })?
+            lookup_work_query_bytes()?
         } else {
             0
         };
@@ -1831,7 +1837,8 @@ impl CompactTokenLookup {
                 0,
             )?;
         }
-        graph.admit_pending_work(Self::pending_work(vocabulary, input.lanes, input.bounds)?)?;
+        let expected_work = Self::pending_work(vocabulary, input.lanes, input.bounds)?;
+        graph.admit_pending_work(expected_work)?;
         let prior = |lanes| {
             graph
                 .ops
@@ -1888,10 +1895,7 @@ impl CompactTokenLookup {
         // Work workspace has retired. Admit the actual native full/tail overlap,
         // not the sum of query and construction maxima.
         if let Some(controller) = admission {
-            let controls = add_bytes(
-                2 * std::mem::size_of::<Option<tensor::AdmittedFactory<'_>>>(),
-                2 * tensor::WorkPreflightWorkspace::resources().build_result_bytes,
-            )?;
+            let controls = lookup_work_build_controls_bytes()?;
             controller.admit_phase(
                 add_bytes(
                     Self::quote(
@@ -1996,9 +2000,7 @@ impl CompactTokenLookup {
         }
         // Matrix admission and original table-bound restoration belong to the
         // shared ContractionSink traversal, after each original selector view.
-        if work.checked_mul(input.lanes as u64)?
-            != Self::pending_work(vocabulary, input.lanes, input.bounds)?
-        {
+        if work.checked_mul(input.lanes as u64)? != expected_work {
             return Err(Error::Binding);
         }
         Ok(Self {
@@ -2826,20 +2828,13 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
             projection: None,
         };
         let output = if op.operator == Op::TokenLookup {
-            let source = op
-                .attributes
-                .get("weight")
-                .and_then(|value| value.as_str())
-                .and_then(|key| self.sources.get(key))
-                .ok_or(Error::Binding)?;
-            let vocabulary = *source.shape.first().ok_or(Error::Shape)?;
             graph::driver::token_lookup(
                 &mut sink,
                 op,
                 logical.dimensions(),
                 &original,
                 self.sources,
-                vocabulary,
+                None,
             )?
         } else {
             graph::driver::projection(
@@ -6523,6 +6518,7 @@ mod constructor_quote_tests {
             + slots
             + 2 * size_of::<Result<CompactTokenLookup, Error>>()
             + 2 * size_of::<Result<EqualityProgram, Error>>()
+            + size_of::<WorkBudget>()
     }
 
     // Native cost/query storage belongs to core; independently enumerate only
@@ -7037,7 +7033,8 @@ mod constructor_quote_tests {
                 retained += quote.immutable_template_bytes;
             }
             let assembly = 2 * size_of::<Result<CompactTokenLookup, Error>>()
-                + 2 * size_of::<Result<EqualityProgram, Error>>();
+                + 2 * size_of::<Result<EqualityProgram, Error>>()
+                + size_of::<WorkBudget>();
             let expected = baseline + native_peak + native_slots() + assembly;
             assert_eq!(
                 CompactTokenLookup::quote(vocabulary, true, true, baseline).unwrap(),
