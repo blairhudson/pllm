@@ -27,7 +27,24 @@ with pytest.MonkeyPatch.context() as _example_path:
         exact_token_benchmark,
         exact_token_recipe,
         experiment,
+        smollm2_recipe,
     )
+
+
+@pytest.mark.parametrize("required", [2 << 30, 5 << 30])
+def test_smollm2_runner_launch_floor_uses_source_quote(monkeypatch, required):
+    def quote(candidate, *, backend, memory_budget_bytes):
+        assert candidate.pipeline.model.expected_checkpoint_digest
+        assert candidate.budget is BUDGET
+        assert backend == "native" and memory_budget_bytes == 8 << 30
+        return {"admitted": True, "candidates": {"native": {"required_host_bytes": required}}}
+
+    monkeypatch.setattr("pllm.runtime.benchmark_memory.benchmark_memory", quote)
+    policy = smollm2_recipe("/local/snapshot")["sampling"].resource_policy
+    assert policy.launch_available_bytes == (16 << 30) + required
+    assert policy.ongoing_available_bytes == 16 << 30
+    assert policy.aggregate_rss_bytes == 8 << 30
+    assert policy.allowed_swap_growth_bytes == 0
 
 
 class StructuralModelSource:

@@ -16,7 +16,7 @@ trained GKM row, two trained PUMA candidates screened, three bounded operator
 experiments measured. The matched serving comparison remains blocked.
 For PUMA at 32+2, Qwen exceeds the lookup-operation limit. SmolLM2 passes
 source, token-count, estimated RAM and disk checks; its observed blocker is
-the trained host launch floor. Actual peak RSS and numerical completion are
+the host launch floor (now estimated request RAM plus 16 GiB reserve). Actual peak RSS and numerical completion are
 unknown. Re-run the linked source-bound resource screen to refresh headroom.
 
 1. **Identify the changes.** For each of ten canonical SDK recipes, link the

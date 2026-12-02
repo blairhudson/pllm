@@ -99,40 +99,51 @@ def benchmark():
     )
 
 
-def smollm2_recipe(snapshot_path):
-    """One cold 32+2 request against the pinned eight-file SmolLM2 inventory."""
+def _price_smollm2(snapshot_path):
+    from pllm.runtime.benchmark_memory import benchmark_memory
+
     model = Model.hf(
         str(Path(snapshot_path).resolve()), model_id="HuggingFaceTB/SmolLM2-135M-Instruct",
         revision="12fd25f77366fa6b3b4b768ec3050bf629380bac",
         expected_checkpoint_digest="f6d35d210e8bfdd899ca0c6ad2bd75aedfab96cd41a3c79d4800833d863779cf",
         local_files_only=True,
     )
+    candidate = experiment(model=model)
     sampling = benchmark().sampling
-    policy = replace(sampling.resource_policy, launch_available_bytes=24 << 30,
-                     ongoing_available_bytes=16 << 30)
-    return {
+    topology = benchmark_memory(candidate, backend="native", memory_budget_bytes=sampling.memory_bytes)
+    reserve = 16 << 30
+    policy = replace(sampling.resource_policy,
+                     launch_available_bytes=reserve + topology["candidates"]["native"]["required_host_bytes"],
+                     ongoing_available_bytes=reserve)
+    recipe = {
         "target": BenchmarkTarget.response(
-            experiment(model=model), scenario=Scenario.cold(max_output_tokens=2),
+            candidate, backend="native", scenario=Scenario.cold(max_output_tokens=2),
             local_dispatch=True, expected_input_tokens=32, expected_output_tokens=2,
         ),
         "sampling": replace(sampling, resource_policy=policy),
         "inputs": {"prompt": "hello"},
     }
+    return recipe, topology
+
+
+def smollm2_recipe(snapshot_path):
+    """Price the pinned 32+2 request and bind its launch floor to the benchmark."""
+    from pllm.runtime.benchmark_memory import require_admission
+
+    recipe, topology = _price_smollm2(snapshot_path)
+    require_admission(topology)
+    return recipe
 
 
 def smollm2_resource_screen(snapshot_path):
     """Price the pinned request and check one launch observation; start no workers."""
-    from pllm.runtime.benchmark_memory import (
-        BenchmarkMemoryError, ResourcePolicyReadings, benchmark_memory,
-    )
+    from pllm.runtime.benchmark_memory import BenchmarkMemoryError, ResourcePolicyReadings
     from pllm.runtime.host_swap import host_snapshot
 
-    recipe = smollm2_recipe(snapshot_path)
+    recipe, topology = _price_smollm2(snapshot_path)
     parameters = recipe["target"].to_spec()["parameters"]
     candidate = Experiment.from_spec(parameters["model"]["experiment"])
     sampling = recipe["sampling"]
-    topology = benchmark_memory(candidate, backend=parameters["backend"],
-                                memory_budget_bytes=sampling.memory_bytes)
     estimate = topology["estimate"]
     components = estimate["components"]
     native = topology["candidates"]["native"]
