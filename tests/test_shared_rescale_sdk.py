@@ -233,8 +233,14 @@ def test_retained_sdk_collection_preserves_rounding_groups_and_replays():
             replay = replay_operator_benchmark(configuration).to_dict()
             assert replay["configuration_digest"] != report["configuration_digest"]
             assert replay["configuration"]["component"] == SharedRescale().to_spec()
+            # Native identity includes Cargo.lock and source bytes. A replay
+            # must identify the currently installed implementation.
+            resources = json.loads(_native.shared_rescale_resources(
+                (configuration["bits"], configuration["shift"], configuration["rounding"],
+                 configuration["layout"], configuration["backend"]), configuration["lanes"]
+            ))
+            assert replay["native_implementation_digest"] == resources["native_implementation_digest"]
             for key in (
-                "native_implementation_digest",
                 "numeric_contract_digest",
                 "resources",
                 "quality",

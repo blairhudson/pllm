@@ -666,10 +666,9 @@ def test_generated_template_bos_batch_request_lengths(tmp_path, monkeypatch, sha
                      for ids in literal_ids)
     assert [state[4] for state in expected] == [5, 6]
     assert all(len(state[2]) == 2 for state in expected)
-    encoded, consumed, closed, batches, checked = [], [], [], [], []
+    encoded, consumed, prepared_owners, batches, checked = [], [], [], [], []
     original_encode = TokenizersJSONTokenizer.encode
     original_consume = responses._PreparedPromptUse.consume
-    original_close = responses._PreparedPromptUse.close
     original_lookup = transport._NativeExchange.lookup_batch
     original_linear = transport._NativeExchange.linear_batch
     original_validate = delegated_client.DelegatedClient._validate_result
@@ -684,14 +683,8 @@ def test_generated_template_bos_batch_request_lengths(tmp_path, monkeypatch, sha
         assert type(ids) is tuple and all(type(token) is int for token in ids)
         assert ids == literal_ids[len(checked)]
         consumed.append(ids)
+        prepared_owners.append(self)
         return tokenizer, ids
-
-    def close(self):
-        had_payload = self._payload is not None
-        original_close(self)
-        assert self._payload is None and self._tokenizer is None and self._closed
-        if had_payload:
-            closed.append(True)
 
     def descriptor_snapshot(descriptor):
         return tuple(descriptor[name] for name in (
@@ -732,7 +725,6 @@ def test_generated_template_bos_batch_request_lengths(tmp_path, monkeypatch, sha
 
     monkeypatch.setattr(TokenizersJSONTokenizer, "encode", encode)
     monkeypatch.setattr(responses._PreparedPromptUse, "consume", consume)
-    monkeypatch.setattr(responses._PreparedPromptUse, "close", close)
     monkeypatch.setattr(transport._NativeExchange, "lookup_batch", lookup_batch)
     monkeypatch.setattr(transport._NativeExchange, "linear_batch", linear_batch)
     with OpenAI(experiment=experiment) as client:
@@ -754,9 +746,10 @@ def test_generated_template_bos_batch_request_lengths(tmp_path, monkeypatch, sha
                 b"pllm.gkm.sdk-contract.v1\0" + runtime).hexdigest()
             descriptors = json.loads(runtime)["batch_execution"]["descriptors"]
             assert batches == [descriptor_snapshot(item) for item in descriptors]
-            assert len(descriptors) == 2 * (7 * cfg["num_hidden_layers"] + 2)
+            # One batch per QKV, attention output, gate/up and down stage.
+            assert len(descriptors) == 2 * (4 * cfg["num_hidden_layers"] + 2)
             assert sum(item["rows"] for item in descriptors) == (
-                (7 * cfg["num_hidden_layers"] + 1) * (len(literal_ids[index]) + 1) + 2)
+                (4 * cfg["num_hidden_layers"] + 1) * (len(literal_ids[index]) + 1) + 2)
             checked.append(True)  # Never retain accepted state or native owners.
 
         monkeypatch.setattr(delegated_client.DelegatedClient, "_validate_result", check_result)
@@ -764,7 +757,11 @@ def test_generated_template_bos_batch_request_lengths(tmp_path, monkeypatch, sha
             response = client.responses.create(input=prompt, max_output_tokens=2)
             assert response.usage.input_tokens == (4, 5)[index]
             assert response.usage.output_tokens == 2
-            assert checked == closed == [True] * (index + 1)
+            assert checked == [True] * (index + 1)
+            prepared, = prepared_owners
+            assert prepared._closed
+            assert prepared._payload is prepared._tokenizer is prepared._metadata_owner is None
+            prepared_owners.clear()
             assert consumed == list(literal_ids[:index + 1])
             assert encoded == [(text, True, ids) for text, ids in zip(
                 ("world hello world", "world hello world world")[:index + 1],
@@ -882,9 +879,9 @@ def _generated_template_bos_batch_failed_retirement(
                 b"pllm.gkm.sdk-contract.v1\0" + runtime).hexdigest()
             descriptors = json.loads(runtime)["batch_execution"]["descriptors"]
             assert batches == descriptors
-            assert len(descriptors) == 2 * (7 * cfg["num_hidden_layers"] + 2)
+            assert len(descriptors) == 2 * (4 * cfg["num_hidden_layers"] + 2)
             assert sum(item["rows"] for item in descriptors) == (
-                (7 * cfg["num_hidden_layers"] + 1) * (len(literal_ids) + 1) + 2)
+                (4 * cfg["num_hidden_layers"] + 1) * (len(literal_ids) + 1) + 2)
             checked.append(True)
 
         core._result_hook = check_result
@@ -933,10 +930,10 @@ def _generated_template_bos_batch_failed_retirement(
             assert reservation._exited
             with resources._capacity.lock:
                 assert reservation._token not in resources._capacity._owners
-            # A replacement seat is allowed only after actual cleanup/refund.
-            replacement = core.events(body)
-            assert core._active is replacement
-            replacement.close()
+            # Refund retires the resource. Prior failed retirement still
+            # belongs to this client and prevents another request.
+            with pytest.raises(ProtocolError, match="retained request history prevents readmission"):
+                core.events(body)
             assert core._active is None and active_sessions(core) == [0, 0]
         finally:
             failing = False
