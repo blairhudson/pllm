@@ -493,22 +493,31 @@ impl Program {
     }
 }
 
+fn first_output_head(
+    mut operations: &[pllm_models::ModelOperation],
+) -> Option<&pllm_models::ModelOperation> {
+    while let [op, remaining @ ..] = operations {
+        if let Op::OutputHead = op.operator {
+            return Some(op);
+        }
+        operations = remaining;
+    }
+    None
+}
+
 /// Compiler-minted, borrowed descriptor validation. This is not source-byte
 /// authentication or complete-program admission. Fields cannot be caller-built.
 pub(super) fn source_shapes_from_plan(
     plan: &pllm_models::DecoderPlan,
     weights: WeightMode,
 ) -> Result<(BTreeMap<String, Vec<usize>>, usize), String> {
-    let vocabulary = plan
-        .prefill
-        .operations
-        .iter()
-        .find(|op| op.operator == Op::OutputHead)
+    let vocabulary = first_output_head(&plan.prefill.operations)
         .ok_or("missing complete head")?
         .output_shape[1] as usize;
-    let mut shapes = BTreeMap::new();
-    let mut known = BTreeMap::new();
-    for op in &plan.prefill.operations {
+    let mut shapes = const { BTreeMap::new() };
+    let mut known = const { BTreeMap::<&str, usize>::new() };
+    let mut cursor = plan.prefill.operations.as_slice();
+    while let [op, tail @ ..] = cursor {
         if let Some(name) = op.attributes.get("weight").and_then(|v| v.as_str()) {
             let shape = match op.operator {
                 Op::GeluErf | Op::Tanh | Op::AttentionMask => return Err("source-FP32 operators have no replicated decoder source contract".into()),
@@ -516,7 +525,7 @@ pub(super) fn source_shapes_from_plan(
                 Op::RmsNorm => vec![*op.output_shape.last().unwrap() as usize],
                 Op::Linear | Op::OutputHead => vec![
                     *op.output_shape.last().unwrap() as usize,
-                    *known.get(&op.inputs[0]).ok_or("missing linear input")?,
+                    *known.get(op.inputs[0].as_str()).ok_or("missing linear input")?,
                 ],
                 _ => return Err("unsupported replicated source operator".into()),
             };
@@ -528,7 +537,8 @@ pub(super) fn source_shapes_from_plan(
         if let Some(name) = op.attributes.get("bias").and_then(|v| v.as_str()) {
             shapes.insert(name.into(), vec![*op.output_shape.last().unwrap() as usize]);
         }
-        known.insert(op.id.clone(), *op.output_shape.last().unwrap() as usize);
+        known.insert(op.id.as_str(), *op.output_shape.last().unwrap() as usize);
+        cursor = tail;
     }
     let count = shapes.values().try_fold(0usize, |total, shape| {
         let n = shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d))?;
@@ -2733,4 +2743,30 @@ pub(super) fn lower_with_weights(
         },
     )
     .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn first_output_head_preserves_original_borrow_and_first_match() {
+    use pllm_models::ModelOperation;
+
+    let find: for<'a> fn(&'a [ModelOperation]) -> Option<&'a ModelOperation> = first_output_head;
+    let operations = [Op::Linear, Op::OutputHead, Op::LastToken, Op::OutputHead].map(|operator| {
+        ModelOperation {
+            id: String::new(),
+            operator,
+            layer: None,
+            state_kind: None,
+            inputs: Vec::new(),
+            output_shape: Vec::new(), // Selection does not inspect shape or rank.
+            attributes: serde_json::Value::Null,
+        }
+    });
+    for start in 0..=operations.len() {
+        for end in start..=operations.len() {
+            let slice = &operations[start..end];
+            let original = slice.iter().find(|op| op.operator == Op::OutputHead);
+            assert_eq!(find(slice).map(std::ptr::from_ref), original.map(std::ptr::from_ref));
+        }
+    }
 }

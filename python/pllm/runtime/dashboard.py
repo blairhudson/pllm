@@ -1349,7 +1349,10 @@ class DashboardRuntime:
             jobs = tuple(self._background_jobs)
             workers = tuple(self._run_workers.values())
         for worker in workers:
-            worker.join()
+            # The server owner can collect on the former ASGI thread. A
+            # retired worker already has durable completion proof.
+            if worker.is_alive():
+                worker.join()
         for job in jobs:
             completion = job["completion"]
             if not job["consumed"] and job["delivered"] is None and (
@@ -1997,6 +2000,11 @@ class DashboardRuntime:
                 private_input=private_input,
             )
             self._has_started_run = True
+            window = getattr(self, "_benchmark_barrier_window", None)
+            if window is not None and (window.run_id != run_id or window.capture is not None):
+                # Even a later run that retires before the read returns breaks
+                # attribution. Invalidate, never wait for diagnostic I/O.
+                self._benchmark_barrier_window = None
             self._active_run = capture
             self._state.update(
                 phase="preparing",

@@ -107,6 +107,9 @@ def exact_token_recipe(snapshot_path):
         benchmark_target(**exact_token_recipe("/absolute/local/snapshot"))
 
     Returns target/sampling/inputs keyword arguments, not a global benchmark.
+    Budget and scenario limits are ceilings; the target separately requires
+    authoritative observed completed counts of exactly four input and two output
+    tokens.
     The locator is checked only for absolute local syntax: no files are opened,
     no live snapshot identity is endorsed, and no runtime is resolved here. The
     independent seven-file checkpoint pin for MODEL.revision is checked against
@@ -139,7 +142,44 @@ def exact_token_recipe(snapshot_path):
             scenario=Scenario.cold(max_output_tokens=2),
             backend="native",
             local_dispatch=True,
+            expected_input_tokens=4,
+            expected_output_tokens=2,
         ),
         "sampling": benchmark().sampling,
         "inputs": {"prompt": {"kind": "token_ids", "ids": [1, 2, 3, 4]}},
     }
+
+
+def exact_token_benchmark(snapshot_path):
+    r"""Declare the exact-token case for the CLI without including client inputs.
+
+    In a trusted local Python file, e.g. ``/absolute/private/puma_factory.py``,
+    define a zero-argument factory pointing to the pinned absolute snapshot::
+
+        from examples.papers.puma_trained import exact_token_benchmark
+
+        def benchmark():
+            return exact_token_benchmark("/absolute/local/snapshot")
+
+    Put exactly ``{"kind":"token_ids","ids":[1,2,3,4]}`` in a separate private
+    JSON file. Neither a bare array nor the SDK's enclosing ``inputs`` mapping
+    is accepted. The wheel packages ``pllm``, not ``examples``; put the trusted
+    checkout root on ``PYTHONPATH`` so the factory can import ``examples``::
+
+        PYTHONPATH=/absolute/path/to/pllm-checkout pllm benchmark run \
+            --experiment /absolute/private/puma_factory.py:benchmark \
+            --factory --trust-python --prompt-ids-file /absolute/private/prompt-ids.json \
+            --dry-run
+
+    ``--trust-python`` permits loading trusted local code, not trained execution.
+    A dry run is not trained-response proof or authorization to run. Actual
+    execution still requires explicit user confirmation and all existing guards.
+    The 32+2 ChatML ``benchmark()`` remains the default.
+    """
+    recipe = exact_token_recipe(snapshot_path)
+    name = "puma-trained-exact-token"
+    return BenchmarkSuite(
+        cases=(BenchmarkCase(name, recipe["target"]),),
+        sampling=recipe["sampling"],
+        name=name,
+    )

@@ -623,6 +623,25 @@ fn later_original_prefill_errors_preserve_site_ledger_and_stop_before_feedback_o
     }
 }
 
+/// Quote the original single-tile path through the first metadata debit.
+/// A successful native constructor separates that debit from numeric refusal.
+fn checked_range_metadata_quote(
+    probe: &mut Builder,
+    words: &Words,
+    accepted: Interval,
+) -> (usize, usize) {
+    assert!((1..=tensor::MAX_TILE_LANES).contains(&words.len()));
+    let tile = words.chunks(tensor::MAX_TILE_LANES).next().unwrap();
+    let before = probe.allocated;
+    let input = probe.gather(&tile).unwrap();
+    let program =
+        tensor::Program::checked_range(tile.len(), probe.nodes[input].bounds, accepted, 0).unwrap();
+    let metadata_bytes = program.admitted_bytes().checked_add(1024).unwrap();
+    let guard_bytes =
+        Words::span_pool_bytes(1).unwrap() * 2 + (probe.allocated - before) + metadata_bytes;
+    (guard_bytes, metadata_bytes)
+}
+
 #[test]
 fn checked_range_program_metadata_refusal_preserves_bounds_and_partial_graph() {
     // Tiny public envelopes, not a reconstruction of any historical request.
@@ -638,24 +657,15 @@ fn checked_range_program_metadata_refusal_preserves_bounds_and_partial_graph() {
         .unwrap();
     let words: Words = (0..3).map(|lane| (input, lane)).collect();
 
-    // A successful real constructor distinguishes metadata admission from a
-    // numeric-constructor failure. Measure the preceding ordinary gather too.
-    let program = tensor::Program::checked_range(3, incoming, accepted, 0).unwrap();
-    let metadata_bytes = program.admitted_bytes().checked_add(1024).unwrap();
     let mut probe = Builder::default();
     probe
         .push(Code::Input("range.input".into()), 3, incoming)
         .unwrap();
-    let before_gather = probe.allocated;
-    probe.gather(&words).unwrap();
-    let gather_bytes = probe.allocated - before_gather;
+    let (guard_bytes, metadata_bytes) = checked_range_metadata_quote(&mut probe, &words, accepted);
     assert_eq!(MAX_PROGRAM_BYTES, 64 * 1024 * 1024);
     // One tile's view allowance and gather fit; metadata exceeds the unchanged
     // cap by one byte. Only the accounting is pressured, not actual allocation.
-    builder.allocated = MAX_PROGRAM_BYTES
-        .checked_sub(Words::span_pool_bytes(1).unwrap() * 2 + gather_bytes + metadata_bytes)
-        .unwrap()
-        + 1;
+    builder.allocated = MAX_PROGRAM_BYTES.checked_sub(guard_bytes).unwrap() + 1;
 
     assert!(matches!(builder.checked_view(&words), Err(Error::Bounds)));
     assert_eq!(builder.admission_stage, "checked_range_program_metadata");
@@ -679,6 +689,128 @@ fn checked_range_program_metadata_refusal_preserves_bounds_and_partial_graph() {
     assert_eq!(builder.nodes[1].bounds, incoming);
     assert!(builder.tensors.is_empty());
     assert_eq!(builder.validity, None);
+}
+
+#[test]
+fn generated_puma_rms_checked_range_metadata_attribution() {
+    // Small generated graph witness only; not a replay of a pinned request.
+    let case = checked_case(false);
+    let config = config("qwen2");
+    let sources = sources(&case, &config);
+    let mut graph = lower_with_weights(&config, 2, 2, WeightMode::Public)
+        .unwrap()
+        .prefill;
+    let step = graph
+        .operations
+        .iter()
+        .position(|op| op.operator == Op::RmsNorm)
+        .unwrap();
+    assert_eq!(step, 1); // The real TokenLookup precedes RMSNorm.
+    graph.operations.truncate(step + 1);
+    graph.state_outputs.clear();
+    graph.output = graph.operations[step].id.clone();
+    let mut prelude = graph.clone();
+    prelude.output = prelude.operations.pop().unwrap().inputs[0].clone();
+
+    let lower = |builder: &mut Builder,
+                 graph: &DecoderGraph,
+                 tokens: &View,
+                 inputs: &BTreeMap<String, SourceView>,
+                 site: &mut AdmissionSite| {
+        builder.graph(
+            graph,
+            tokens,
+            inputs,
+            &sources,
+            3,
+            0,
+            &mut BTreeMap::new(),
+            site,
+        )
+    };
+    let (mut probe, inputs, input) = original_imports(&case, &sources);
+    let tokens = probe.view(input, vec![1, 2]);
+    let before_prelude = probe.allocated;
+    let hidden = lower(
+        &mut probe,
+        &prelude,
+        &tokens,
+        &inputs,
+        &mut AdmissionSite::default(),
+    )
+    .unwrap();
+    let prelude_bytes = probe.allocated - before_prelude;
+    let prelude_nodes = probe.nodes.len();
+    let prelude_templates = probe.tensors.len();
+    let incoming = probe.bounds(&hidden.words).unwrap();
+    let accepted = Interval::new(-ONE, ONE).unwrap();
+    assert!(incoming.lower() < accepted.lower() && incoming.upper() > accepted.upper());
+    let (guard_bytes, metadata_bytes) =
+        checked_range_metadata_quote(&mut probe, &hidden.words, accepted);
+    assert_eq!(MAX_PROGRAM_BYTES, 64 * 1024 * 1024);
+
+    for pressure in [true, false] {
+        let (mut builder, inputs, input) = original_imports(&case, &sources);
+        let tokens = builder.view(input, vec![1, 2]);
+        if pressure {
+            // Only accounting is pressured. The real prefix and guard gather
+            // fit, leaving the checked-range template debit one byte short.
+            builder.allocated = MAX_PROGRAM_BYTES
+                .checked_sub(prelude_bytes + guard_bytes)
+                .unwrap()
+                + 1;
+        }
+        let mut site = AdmissionSite::default();
+        let result = lower(&mut builder, &graph, &tokens, &inputs, &mut site);
+        assert_eq!(site.selection, 0);
+        assert_eq!(site.step, Some(step));
+        assert_eq!(site.operator, Some(Op::RmsNorm));
+        assert_eq!(site.layer, Some(0));
+        assert_eq!(
+            site.inputs,
+            [Some((incoming.lower(), incoming.upper())), None]
+        );
+        assert_eq!(site.complete_work, None);
+
+        if pressure {
+            assert!(matches!(result, Err(Error::Bounds)));
+            assert_eq!(builder.admission_stage, "checked_range_program_metadata");
+            assert_eq!(builder.admission_limit, Some("program_bytes"));
+            assert_eq!(builder.requested_bytes, Some(MAX_PROGRAM_BYTES + 1));
+            assert_eq!(builder.requested_lanes, Some(hidden.words.len()));
+            assert_eq!(builder.allocated + metadata_bytes, MAX_PROGRAM_BYTES + 1);
+            let ledger = builder.admission_ledger();
+            assert!(ledger.contains("stage: checked_range_program_metadata"));
+            assert!(ledger.contains("limit: Some(\"program_bytes\")"));
+            assert!(ledger.contains(&format!("requested_bytes: Some({})", MAX_PROGRAM_BYTES + 1)));
+
+            // Only the guard input gather survived. Every RMS row enters at
+            // rms_norm_input_gather, after guard success, so never entered here.
+            assert_eq!(builder.nodes.len(), prelude_nodes + 1);
+            let gathered = &builder.nodes[prelude_nodes];
+            assert!(matches!(&gathered.code, Code::Gather(words) if words == &hidden.words));
+            assert_eq!(gathered.bounds, incoming);
+            assert_eq!(builder.tensors.len(), prelude_templates);
+            assert_eq!(builder.validity, None);
+        } else {
+            let output = result.unwrap();
+            assert_eq!(builder.admission_stage, "rms_norm_output_certificate");
+            assert_eq!(builder.admission_limit, None);
+            assert!(builder.allocated < MAX_PROGRAM_BYTES);
+            assert!(builder.validity.is_some());
+            assert!(matches!(
+                &builder.nodes[prelude_nodes + 1].code,
+                Code::CheckedRange { .. }
+            ));
+            assert_eq!(output.shape, [1, 2, 2]);
+            assert_eq!(output.words.len(), 4);
+            for row in output.words.chunks_exact(2) {
+                let (owner, _) = row.at(0);
+                assert!(matches!(&builder.nodes[owner].code, Code::Tensor { .. }));
+                assert!(builder.row_norm(&row, 2).is_some());
+            }
+        }
+    }
 }
 
 #[test]

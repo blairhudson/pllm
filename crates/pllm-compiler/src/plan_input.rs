@@ -214,6 +214,7 @@ impl Frame {
 }
 
 #[derive(Clone, Copy, Default, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct SourceCounts {
     pub spans: usize,
     pub objects: usize,
@@ -238,6 +239,10 @@ pub struct SourceCounts {
 /// drop. These are alternative endpoints, not separately replenished allowances.
 /// A failed array/string build may own only a prefix of its initialized elements
 /// while still owning its full requested backing. Empty owners still count.
+/// Map event bounds are specific to Rust 1.85.1's ordinary C9 BTreeMap backing:
+/// fresh maps, completed insertions (including replacement), and ordinary forward
+/// drop. Factory refusal/unwind occurs outside insertion, not mid-split. No
+/// removals, entry-only operations, post-build mutation or external iterator polls.
 /// No traversal, drop implementation, meter debit, funding or admission authority.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -247,8 +252,15 @@ struct OrdinaryValueRetirementInventory {
     string_owners: usize,
     decoded_string_bytes: usize,
     array_element_slots: usize,
+    // Bounds BTreeMap::drop calls, including rootless empty maps.
     map_owners: usize,
+    // Bounds successful forward dying_next polls, one per retired map entry.
     drained_map_entries: usize,
+    map_terminal_polls: usize,
+    map_node_releases: usize,
+    map_drain_descents: usize,
+    map_drain_ascent_successes: usize,
+    payload_allocator_release_calls: usize,
     duplicate_incoming_key_events: usize,
     duplicate_old_value_events: usize,
 }
@@ -276,6 +288,38 @@ fn ordinary_value_retirement_inventory(
     {
         return Err(Error::Schema);
     }
+
+    // Rust 1.85.1 alloc/collections/btree/{map,navigate,node}.rs:
+    // BTreeMap::drop hands the full map to IntoIter::drop. Its forward loop
+    // polls dying_next once per retained pair, then once at length zero, which
+    // calls deallocating_end. Even a rootless map has that terminal poll.
+    // In one fully drained map with N nodes, deallocate_and_ascend releases each
+    // node once, with a successful ascent only for non-root nodes. The initial
+    // first_leaf_edge and later next_leaf_edge descents traverse each child
+    // edge once. So releases = N and descents = successful ascents = N - 1 for
+    // a rooted map; all three are zero for a rootless map. The terminal poll
+    // can release nodes and ascend; it is not a second traversal or a lookup.
+    //
+    // Whole history: insertion-only maps either have no root (new or refused
+    // before the first insert), or have >= 1 pair per node after each completed
+    // insert. Splits preserve that invariant; replacement does not add a node.
+    // Charge each pair at drop to the distinct source occurrence that installed
+    // its key. Thus M (map_entries) bounds nodes across all retired maps,
+    // including discarded subtrees and partial maps. This is not true for
+    // arbitrary allocated-empty BTreeMaps (e.g. after removing their last entry).
+    let map_node_releases = counts.map_entries;
+
+    // One release call per live node backing; at most one per source array
+    // with positive requested size (bounded by A = array_children), even if no
+    // children were initialized. Likewise one per positive-length string/key
+    // backing, bounded by both owner occurrences and decoded bytes. ExactBuffer
+    // -> Box -> Vec (-> String) transfers backing rather than multiplying calls.
+    // Counts only payload release calls, not raw Vec, spans/bootstrap, numeric
+    // helper/error owners, drop glue or allocator internals.
+    let payload_allocator_release_calls = add(
+        add(map_node_releases, counts.array_children)?,
+        string_owners.min(counts.decoded_string_bytes),
+    )?;
     Ok(OrdinaryValueRetirementInventory {
         value_dispatches: values,
         array_child_retirements: counts.array_children,
@@ -284,6 +328,11 @@ fn ordinary_value_retirement_inventory(
         array_element_slots: counts.array_children,
         map_owners: counts.objects,
         drained_map_entries: counts.map_entries,
+        map_terminal_polls: counts.objects,
+        map_node_releases,
+        map_drain_descents: counts.map_entries,
+        map_drain_ascent_successes: counts.map_entries,
+        payload_allocator_release_calls,
         // Duplicate detection is deliberately absent: each member can contribute
         // at most one incoming-key discard and one displaced Value root. The
         // displaced subtree's descendants already belong to value_dispatches.
@@ -294,9 +343,8 @@ fn ordinary_value_retirement_inventory(
 
 // Dimensions overlap: not an additive work tariff. Decoded bytes and array slots
 // bound requested backing/initialized extents, not byte wiping or spare capacity.
-// Candidate std BTreeMap node walks, drain/drop glue, allocator/deallocation and
-// native stack internals remain UNPRICED, not zero. Numeric helper/error owners
-// retain their separate contract. Raw source Vec retirement is separate too.
+// Logical events do not price drain/drop glue, allocator internals or native
+// stack. Numeric helper/error owners and raw source Vec retain separate contracts.
 
 // The default policy retains C9's container-count depth semantics and 32 slots.
 // Lexical snapshots count VALUE depth from root zero (keys are not values).
@@ -338,6 +386,57 @@ impl ScanUnit for u32 {
     type Limits = PointScanLimits;
     const POINTS: bool = true;
     fn point(self) -> u32 { self }
+}
+
+// Caller-owned witness state. Never a Scanner, Span, or input-owner field.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ScanObservation {
+    saved_tree_nodes: usize,
+    bounded_integer_numbers: usize,
+    // False is the old unmetered witness. True is selected explicitly only
+    // by the ordinary original-byte candidate, never by the legacy entry.
+    local: bool,
+}
+
+#[cfg(test)]
+const LOCAL_NUMBER_BOUNDED: usize = 1;
+#[cfg(test)]
+const LOCAL_NUMBER_FALLBACK: usize = 2;
+
+#[cfg(test)]
+impl ScanObservation {
+    fn local() -> Self {
+        Self { local: true, ..Self::default() }
+    }
+
+    fn object(&mut self, meter: &mut Meter, width: usize) -> Result<(), Error> {
+        if self.local {
+            meter.pay(2)?; // width decision and potential checked update
+        }
+        if width <= 11 {
+            self.saved_tree_nodes = add(self.saved_tree_nodes, width)?;
+        }
+        Ok(())
+    }
+
+    fn number(&mut self, meter: &mut Meter, length: usize,
+        classify: impl FnOnce() -> bool) -> Result<usize, Error> {
+        if self.local {
+            // Fixed classification/count/tag work and a conservative two
+            // spelling events per byte. Pay BEFORE taking the reread slice.
+            meter.pay(wide_add(8, wide_mul(2, length as u128)?)?)?;
+        }
+        let bounded = classify();
+        if bounded {
+            self.bounded_integer_numbers = add(self.bounded_integer_numbers, 1)?;
+        }
+        Ok(match (self.local, bounded) {
+            (true, true) => LOCAL_NUMBER_BOUNDED,
+            (true, false) => LOCAL_NUMBER_FALLBACK,
+            (false, _) => 0,
+        })
+    }
 }
 
 // Default specialization retains exactly the original slice/limits field types.
@@ -459,7 +558,10 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
         }
         Ok(value)
     }
-    fn value(&mut self) -> Result<(), Error> {
+    fn value(
+        &mut self,
+        #[cfg(test)] observation: Option<&mut ScanObservation>,
+    ) -> Result<(), Error> {
         if LEXICAL {
             if self.active > self.limits.depth().min(64) {
                 return Err(Error::DepthLimit);
@@ -504,6 +606,8 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
             }
             return Ok(());
         }
+        #[cfg(test)]
+        let mut decoded = 0;
         let kind = match byte {
             b'n' => {
                 for expected in *b"null" {
@@ -530,7 +634,12 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
                 Kind::False
             }
             b'-' | b'0'..=b'9' => {
-                self.number()?;
+                self.number(
+                    #[cfg(test)]
+                    observation,
+                    #[cfg(test)]
+                    &mut decoded,
+                )?;
                 Kind::Number
             }
             _ => return Err(Error::Syntax),
@@ -539,11 +648,17 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
             kind,
             start,
             end: self.position,
+            #[cfg(test)]
+            decoded,
             ..Span::EMPTY
         })?;
         Ok(())
     }
-    fn number(&mut self) -> Result<(), Error> {
+    fn number(
+        &mut self,
+        #[cfg(test)] observation: Option<&mut ScanObservation>,
+        #[cfg(test)] tag: &mut usize,
+    ) -> Result<(), Error> {
         let start = self.position;
         if self.peek()? == Some(b'-') {
             self.byte()?;
@@ -589,11 +704,32 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
         // No Number/serde/helper construction in this allocation-free pass.
         self.stats.numbers = add(self.stats.numbers, 1)?;
         self.stats.number_bytes = add(self.stats.number_bytes, length)?;
+        #[cfg(test)]
+        if let Some(observation) = observation {
+            let raw = self.raw;
+            let end = self.position;
+            *tag = observation.number(self.meter, length,
+                || bounded_integer_spelling_for_test(&raw[start..end]))?;
+        }
         Ok(())
     }
-    fn run(mut self) -> Result<SourceCounts, Error> {
+    #[inline(always)]
+    fn run(self) -> Result<SourceCounts, Error> {
+        self.run_with_observation(
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn run_with_observation(
+        mut self,
+        #[cfg(test)] mut observation: Option<&mut ScanObservation>,
+    ) -> Result<SourceCounts, Error> {
         let before = self.meter.used;
-        self.value()?;
+        self.value(
+            #[cfg(test)]
+            observation.as_deref_mut(),
+        )?;
         while self.active != 0 {
             self.whitespace()?;
             let top = self.active - 1;
@@ -617,6 +753,12 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
                         self.stats.map_squares,
                         wide_mul(frame.children as u128, frame.children as u128)?,
                     )?;
+                    #[cfg(test)]
+                    if let Some(observation) = observation.as_deref_mut() {
+                        // Raw occurrences, including empty objects and subtrees
+                        // that will be overwritten during construction.
+                        observation.object(self.meter, frame.children)?;
+                    }
                 }
                 self.active -= 1;
                 continue;
@@ -640,7 +782,10 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
             }
             self.stack[top].state = 1;
             self.stack[top].children = add(frame.children, 1)?;
-            self.value()?;
+            self.value(
+                #[cfg(test)]
+                observation.as_deref_mut(),
+            )?;
         }
         self.whitespace()?;
         if self.position != self.raw.len() {
@@ -815,6 +960,42 @@ fn numeric_work(stats: SourceCounts, limits: Limits) -> Result<u128, Error> {
     Ok(total)
 }
 
+#[cfg(test)]
+fn bounded_integer_spelling_for_test<T: ScanUnit>(raw: &[T]) -> bool {
+    let negative = raw.first().map(|unit| unit.point()) == Some(u32::from(b'-'));
+    let digits = &raw[usize::from(negative)..];
+    if digits.is_empty() || digits.len() > 18 {
+        return false;
+    }
+    if digits[0].point() == u32::from(b'0') {
+        return !negative && digits.len() == 1;
+    }
+    digits.iter().all(|digit| (u32::from(b'0')..=u32::from(b'9')).contains(&digit.point()))
+}
+
+#[cfg(test)]
+fn bounded_integer_numeric_work(
+    stats: SourceCounts,
+    bounded_integer_numbers: usize,
+    limits: Limits,
+) -> Result<u128, Error> {
+    let fallback = stats
+        .numbers
+        .checked_sub(bounded_integer_numbers)
+        .ok_or(Error::Overflow)?;
+    // Inherit all six byte passes and the full per-call tariff for fallback.
+    // Qualified integers keep all four dispatches; only the float scaling
+    // allowance (1024 - (-1021) + 53 = 2098) is omitted. Same Number helper.
+    let total = wide_add(
+        number_work(stats.number_bytes, fallback)?,
+        wide_mul(bounded_integer_numbers as u128, 4)?,
+    )?;
+    if total > limits.max_number_work {
+        return Err(Error::NumberWorkLimit);
+    }
+    Ok(total)
+}
+
 fn factory() -> Result<(), Error> {
     #[cfg(test)]
     FACTORIES.with(|state| {
@@ -911,7 +1092,18 @@ impl Builder<'_> {
         let raw = &self.raw[span.start..span.end];
         // Debit ONLY the disjoint prepaid numeric slice, before helper/factory.
         let mut meter = self.numeric.get();
+        #[cfg(not(test))]
         meter.pay(number_work(raw.len(), 1)?)?;
+        #[cfg(test)]
+        meter.pay(match span.decoded {
+            // Only selected replay emits tags; they are not supplied by quote
+            // counts, caller data, or the old TLS witness. This does not read
+            // the spelling; the unchanged Number helper does so after debit.
+            LOCAL_NUMBER_BOUNDED => wide_add(wide_mul(raw.len() as u128, 6)?, 4)?,
+            LOCAL_NUMBER_FALLBACK => number_work(raw.len(), 1)?,
+            0 => json::paired_numeric_debit_for_test(raw)?,
+            _ => return Err(Error::Schema),
+        })?;
         self.numeric.set(meter);
         factory()?;
         #[cfg(test)]
@@ -1475,7 +1667,14 @@ fn scan_original(
     bootstrap: usize,
     charge: &OwnedExternalCharge,
 ) -> Result<(SourceCounts, Meter), Error> {
-    scan_original_policy::<DEPTH, false>(original, limits, bootstrap, charge)
+    scan_original_policy::<DEPTH, false>(
+        original,
+        limits,
+        bootstrap,
+        charge,
+        #[cfg(test)]
+        None,
+    )
 }
 
 /// Ordinary public-input envelope, sharing the allocation-free lexical scanner.
@@ -1509,7 +1708,30 @@ fn scan_original_policy<const SLOTS: usize, const LEXICAL: bool>(
     limits: Limits,
     bootstrap: usize,
     charge: &OwnedExternalCharge,
+    #[cfg(test)] observation: Option<&mut ScanObservation>,
 ) -> Result<(SourceCounts, Meter), Error> {
+    let mut meter = Meter {
+        used: 0,
+        limit: limits.max_work,
+    };
+    let counts = scan_original_body::<SLOTS, LEXICAL>(
+        original, limits, bootstrap, charge, &mut meter,
+        #[cfg(test)]
+        observation,
+    )?;
+    Ok((counts, meter))
+}
+
+// Same gates and scanner for the ordinary wrapper and the inactive continuous
+// meter witness. Borrow caller's meter; never reset or return a copied meter.
+fn scan_original_body<const SLOTS: usize, const LEXICAL: bool>(
+    original: &OwnedCharged<Vec<u8>>,
+    limits: Limits,
+    bootstrap: usize,
+    charge: &OwnedExternalCharge,
+    meter: &mut Meter,
+    #[cfg(test)] observation: Option<&mut ScanObservation>,
+) -> Result<SourceCounts, Error> {
     if charge.payload_bytes() < bootstrap {
         return Err(Error::Bootstrap);
     }
@@ -1523,10 +1745,6 @@ fn scan_original_policy<const SLOTS: usize, const LEXICAL: bool>(
     if raw.len() > limits.max_source_bytes {
         return Err(Error::SourceLimit);
     }
-    let mut meter = Meter {
-        used: 0,
-        limit: limits.max_work,
-    };
     meter.pay((2 * SLOTS) as u128)?; // fixed scanner initialization AND retirement
     meter.pay(raw.len() as u128)?; // complete UTF8 pass, BEFORE call
     std::str::from_utf8(raw).map_err(|_| Error::Syntax)?;
@@ -1536,12 +1754,15 @@ fn scan_original_policy<const SLOTS: usize, const LEXICAL: bool>(
         stack: [Frame::EMPTY; SLOTS],
         active: 0,
         stats: SourceCounts::default(),
-        meter: &mut meter,
+        meter,
         output: None,
         limits,
     }
-    .run()?;
-    Ok((counts, meter))
+    .run_with_observation(
+        #[cfg(test)]
+        observation,
+    )?;
+    Ok(counts)
 }
 
 struct Construct<'a> {
@@ -1604,13 +1825,17 @@ fn replay(
     counts: SourceCounts,
     limits: Limits,
 ) -> Result<Vec<Span>, Error> {
-    replay_policy::<DEPTH, false>(original, counts, limits)
+    replay_policy::<DEPTH, false>(original, counts, limits,
+        #[cfg(test)]
+        None,
+    )
 }
 
 fn replay_policy<const SLOTS: usize, const LEXICAL: bool>(
     original: &OwnedCharged<Vec<u8>>,
     counts: SourceCounts,
     limits: Limits,
+    #[cfg(test)] local: Option<(&mut ScanObservation, &mut SourceCounts)>,
 ) -> Result<Vec<Span>, Error> {
     let mut buffer = exact::<Span>(counts.spans)?;
     for _ in 0..counts.spans {
@@ -1623,7 +1848,12 @@ fn replay_policy<const SLOTS: usize, const LEXICAL: bool>(
         // has its own prepaid construction credit, never lent to this walker.
         limit: counts.scan_work,
     };
-    Scanner::<SLOTS, LEXICAL> {
+    #[cfg(test)]
+    let (observation, actual_counts) = match local {
+        Some((observation, actual_counts)) => (Some(observation), Some(actual_counts)),
+        None => (None, None),
+    };
+    let _actual = Scanner::<SLOTS, LEXICAL> {
         raw: original.payload(),
         position: 0,
         stack: [Frame::EMPTY; SLOTS],
@@ -1633,7 +1863,14 @@ fn replay_policy<const SLOTS: usize, const LEXICAL: bool>(
         output: Some(&mut spans),
         limits,
     }
-    .run()?;
+    .run_with_observation(
+        #[cfg(test)]
+        observation,
+    )?;
+    #[cfg(test)]
+    if let Some(actual_counts) = actual_counts {
+        *actual_counts = _actual;
+    }
     Ok(spans)
 }
 
@@ -1655,6 +1892,27 @@ mod tests;
 #[cfg(test)]
 #[path = "plan_input_value_retirement_tests.rs"]
 mod value_retirement_tests;
+
+#[cfg(test)]
+#[path = "plan_input_scalar_parity_tests.rs"]
+mod scalar_parity_tests;
+
+// Ordinary immutable-owner replay, followed by the fixed selector. This leaf
+// does not quote work or acquire a working charge. Its caller must hold both.
+#[cfg(test)]
+fn run_experiment_scalars_for_test(
+    original: &OwnedCharged<Vec<u8>>,
+    limits: Limits,
+    counts: SourceCounts,
+    numeric: u128,
+) -> Result<<json::ExperimentProjection as json::Projection>::Facts, Error> {
+    let spans = replay(original, counts, limits)?;
+    scalar_parity_tests::experiment_witness(&Builder {
+        raw: original.payload(),
+        spans: &spans,
+        numeric: Cell::new(Meter { used: 0, limit: numeric }),
+    })
+}
 
 /// Model-neutral immutable JSON import; same scanner, builder and qualifications.
 #[path = "json_value_input.rs"]

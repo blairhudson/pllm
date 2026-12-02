@@ -1071,6 +1071,98 @@ def test_minimal_source_refusal_result_defaults_and_complete_blocked_cohort(expe
     assert run.results[0].to_dict()["status"] == "blocked"  # Cohort complete is not trained success.
 
 
+@pytest.mark.parametrize("sequence", [False, True])
+@pytest.mark.parametrize("binding_failure", [False, True])
+def test_exact_token_declaration_binds_before_source_preview_and_retains_late_recheck(
+        tmp_path, monkeypatch, sequence, binding_failure):
+    from pllm.metrics import Scenario
+    from pllm.runtime import benchmark_cli, prompt_input, response_execution
+    from pllm.runtime.benchmark_response_target import execute_response
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from examples.papers.puma_trained import exact_token_recipe
+
+    # Pinned declaration with a deliberately nonexistent source; no real preview,
+    # native admission or checkpoint read is evidence from these ordering doubles.
+    recipe = exact_token_recipe(str(tmp_path / "unopened-snapshot"))
+    target = recipe["target"]
+    inputs = recipe["inputs"]
+    if sequence:
+        p = target.to_spec()["parameters"]
+        candidate = pllm.Experiment.from_spec(p["model"]["experiment"]).with_params(
+            pipeline__profile=p["model"]["profile"], budget__requests=2)
+        target = BenchmarkTarget.response(candidate, local_dispatch=True,
+            scenario=Scenario.sequence(count=2, max_output_tokens=2))
+        inputs = {"prompts": [inputs["prompt"], "unchanged text"]}
+    p = target.to_spec()["parameters"]
+    m = measurement(tmp_path, inputs=inputs)
+    m.sampling = recipe["sampling"]
+    events, bindings = [], []
+    stop = RuntimeError("ordering sentinel")
+    bind = prompt_input.bind_input
+    retain = prompt_input.retain_source_preview
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("declaration preparation must not inspect sources or resolve runtime")
+
+    def capture(original, selected, admitted):
+        events.append("bind")
+        assert original.canonical_bytes().decode() == p["model"]["_input_identity"]["canonical"]
+        assert original.pipeline.profile == p["model"]["_input_identity"]["profile"]
+        assert selected.deployment.root == str(m.directory / "roles")
+        binding = bind(original, selected, admitted)
+        assert binding.source_preview is None
+        bindings.append(binding)
+        if binding_failure:
+            raise stop
+        return binding
+
+    def preview(selected, contexts):
+        events.append("preview")
+        assert len(bindings) == 1 and bindings[0].selected is selected
+        assert contexts[0]["ids"] is bindings[0].ids
+        assert bindings[0].source_preview is None
+        return source_preview
+
+    def attach(binding, source):
+        events.append("attach")
+        assert source is source_preview
+        return retain(binding, source)
+
+    def memory(selected, **kwargs):
+        events.append("memory")
+        assert selected is bindings[0].selected
+        return {"admitted": True}
+
+    def execute(**kwargs):
+        events.append("execute")
+        binding, = kwargs["_input_bindings"]
+        assert binding.selected is kwargs["experiment"] is bindings[0].selected
+        assert binding.ids is kwargs["prompt"]["ids"] is bindings[0].ids
+        assert binding.source_preview is source_preview
+        assert kwargs["local_dispatch"] is True
+        if sequence:
+            assert kwargs["prompt_sequence"][1] == "unchanged text"
+        raise stop
+
+    source_preview = (None, {}, lambda: events.append("recheck"))
+    monkeypatch.setattr(prompt_input, "bind_input", capture)
+    monkeypatch.setattr(prompt_input, "retain_source_preview", attach)
+    monkeypatch.setattr(response_execution, "preflight_token_source", preview)
+    monkeypatch.setattr(pllm.metrics, "benchmark_memory", memory)
+    monkeypatch.setattr(benchmark_cli, "run_loopback_benchmark", execute)
+    monkeypatch.setattr(pllm.Experiment, "resolve", forbidden)
+    m.admit = lambda required: events.append("admit")
+    m.run = lambda run: [run(None)]
+    with monkeypatch.context() as no_source:
+        for method in ("open", "stat", "resolve"):
+            no_source.setattr(Path, method, forbidden)
+        with pytest.raises(RuntimeError) as caught:
+            execute_response(p, m)
+    assert caught.value is stop
+    assert events == (["bind"] if binding_failure else ["bind", "preview", "attach",
+        "recheck", "memory", "recheck", "admit", "recheck", "execute"])
+
+
 def test_token_source_preview_precedes_target_memory_admission(experiment, tmp_path, monkeypatch):
     from pllm.metrics import Scenario
     from pllm.runtime.benchmark_response_target import execute_response
@@ -3074,7 +3166,8 @@ def test_integrated_response_cleanup_uses_latest_terminal_status(monkeypatch, st
         _owned_ledger_assert_originals(ledger, cleanup, (cleanup,))
         assert not any(isinstance(error, CancelledError) for error in ledger.errors)
     assert len(harness.reports) == 1
-    assert harness.reports[0].status == ("cancelled" if statuses[-1] == "cancelled" else "failed")
+    assert harness.reports[0].status == "failed"
+    assert harness.state["generation"]["response_status"] == statuses[-1]
     assert harness.counts == {"begin": 1, "finish": 1, "report": 1}
     assert harness.operations == {"close_call": int(fault_site != "close_get"), "evict_call": 1}
     assert harness.getters["close_get"] == 1

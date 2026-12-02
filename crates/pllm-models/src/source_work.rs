@@ -39,6 +39,11 @@ pub const REQUEST_QUOTE_WORK: u64 = 512;
 pub const REQUEST_PREP_WORK: u64 = 4 * 64;
 pub const REQUEST_GRANT_WORK: u64 = 64 * (32 + 4);
 
+/// One cursor-zero semantic dispatch, not an operator-body tariff. Fixed
+/// blocks: caller handoff, grant/root/ledger checks, single-use debit, permit
+/// binding, graph guards, two single-entry input resolutions and return.
+pub const REQUEST_CURSOR_ZERO_DISPATCH_WORK: u64 = 8 * 64;
+
 /// Compiler-owned pure layouts and validated-record limits. No graph, map,
 /// source owner, grant, callback or payment authority can be passed here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,7 +129,7 @@ fn $name(
     let entry_total = checked!(operations.checked_mul(entry));
     let constructor_total = checked!(limits.epochs.checked_mul(constructor));
     let additional_work = checked!(checked!(checked!(checked!(
-        (2 * REQUEST_PREP_WORK + REQUEST_GRANT_WORK).checked_add(entry_total))
+        (2 * REQUEST_PREP_WORK + REQUEST_GRANT_WORK + REQUEST_CURSOR_ZERO_DISPATCH_WORK).checked_add(entry_total))
         .checked_add(dispatch)).checked_add(census)).checked_add(constructor_total));
     Ok(RequestSourceWork {
         epochs: limits.epochs, operations_per_epoch: n, operations,

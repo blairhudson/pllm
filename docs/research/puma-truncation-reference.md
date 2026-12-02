@@ -1241,7 +1241,11 @@ Two pinned Qwen 4+2 source-publication attempts select trie lookup, checked rang
 tiled selection and streams. Both reject at layer-six RMSNorm before worker
 launch, with zero observed swap growth. They retain separate identities from the
 earlier tiled-lookup layer-eight attention rejection. No whole-checkpoint response
-or quality result follows. Historical source versions remain in Git.
+or quality result follows. Both report `Bounds` for selection 0, step 190, and
+the public input interval `[-31289011493243, 31289011484027]` in Q18 words. The
+records predate construction-stage and resource-ledger diagnostics: the input
+interval is not the post-guard bound, and the records do not establish which
+check failed. Historical source versions remain in Git.
 
 Checked RMSNorm lowering now preserves a complete ordered row's existing energy
 certificate across the unchanged private zero-fallback guard. Its bound is

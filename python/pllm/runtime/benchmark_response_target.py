@@ -74,6 +74,12 @@ def response_metrics(report, m):
         body_scope += f":{coverage or 'mixed_or_unknown'}"
     runs = report["runs"]
     contract = report.get("runtime_contract", {})
+    if contract.get("runtime_kind") == "replicated":
+        from .benchmark_replicated_diagnostics import _sanitize_barrier_window
+        windows = [_sanitize_barrier_window(run.get("barrier_diagnostics")) for run in runs]
+        if any(window is not None for window in windows):
+            # Match measured run order; None means unavailable, not zero.
+            m.details["barrier_diagnostics"] = windows
     fss = contract.get("runtime_kind") == "fss"
     delegated = contract.get("runtime_kind") in {"gkm", "replicated", "fss"}
     from .benchmark_delegated import TPS_UNAVAILABLE
@@ -278,7 +284,14 @@ def execute_response(p, m):
             # metadata parsing and native lowering precede the existing metadata
             # size/topology checks. Static admission is not allocator enforcement.
             raise TargetUnavailable("source_pre_admission_unavailable", status="blocked")
-    from .response_execution import preflight_token_source
+    # Exact-token declarations and their owned IDs are bound before any source
+    # preview. This is only the existing root transformation, not source authority.
+    bindings = ()
+    if original is not None:
+        experiment = experiment.with_params(deployment__root=str(m.directory / "roles"))
+        bindings = tuple(bind_input(original, experiment, value)
+            for value in (prompt if scenario.kind == "sequence" else (prompt,)) if is_token_input(value))
+    from .response_execution import _LoopbackRefusalAttempt, preflight_token_source
     source_input = preflight_token_source(experiment,
         prompt if scenario.kind == "sequence" else (prompt,))
     from .benchmark_delegated import admit_options, is_buffered, is_replicated, is_fss
@@ -303,10 +316,9 @@ def execute_response(p, m):
     if experiment.budget.requests < scenario.count or experiment.budget.max_new_tokens < scenario.max_output_tokens:
         raise TargetUnavailable("scenario_exceeds_experiment_budget", status="blocked")
     # Only owned caches are reset; the shared checkpoint/compiled cache is explicit.
-    experiment = experiment.with_params(deployment__root=str(m.directory / "roles"))
-    bindings = (() if original is None else tuple(retain_source_preview(
-        bind_input(original, experiment, value), source_input)
-        for value in (prompt if scenario.kind == "sequence" else (prompt,)) if is_token_input(value)))
+    if original is None:
+        experiment = experiment.with_params(deployment__root=str(m.directory / "roles"))
+    bindings = tuple(retain_source_preview(binding, source_input) for binding in bindings)
     wan = None if p["wan"] is None else WanConditions.from_spec(p["wan"])
     if runtime_kind == "fss":
         from .benchmark_memory import execution_memory_admission as benchmark_memory
@@ -326,19 +338,33 @@ def execute_response(p, m):
     if not admission["admitted"]:
         raise TargetUnavailable("topology_memory_limit", status="blocked")
     m.admit(128 << 20)
+    refusal = None
+
     def execute(_):
+        nonlocal refusal
+        refusal = None  # No authority survives into a later sample attempt.
         if source_input is not None:
             source_input[2]()
-        return run_loopback_benchmark(model=experiment.pipeline.model.source,
-            model_id=expected_model_id(experiment.pipeline.model), tiny=False,
-            experiment=experiment, prompt=prompt[0] if scenario.kind == "sequence" else prompt,
-            prompt_sequence=prompt if scenario.kind == "sequence" else None,
-            repetitions=1 if scenario.kind == "sequence" else scenario.count, warmups=0,
-            max_output_tokens=scenario.max_output_tokens, timeout_seconds=m.sampling.timeout_seconds,
-            temperature=0, capture_output_digest=True, _cohort_salt=m.salt,
-            backend=p["backend"], wan=wan, emulate_wan=wan is not None,
-            memory_budget_bytes=m.sampling.memory_bytes,
-            local_dispatch=p.get("local_dispatch", False), _input_bindings=bindings)
+        model_id = expected_model_id(experiment.pipeline.model)
+        attempt = _LoopbackRefusalAttempt()
+        try:
+            return run_loopback_benchmark(model=experiment.pipeline.model.source,
+                model_id=model_id, tiny=False,
+                experiment=experiment, prompt=prompt[0] if scenario.kind == "sequence" else prompt,
+                prompt_sequence=prompt if scenario.kind == "sequence" else None,
+                repetitions=1 if scenario.kind == "sequence" else scenario.count, warmups=0,
+                max_output_tokens=scenario.max_output_tokens, timeout_seconds=m.sampling.timeout_seconds,
+                temperature=0, capture_output_digest=True, _cohort_salt=m.salt,
+                backend=p["backend"], wan=wan, emulate_wan=wan is not None,
+                memory_budget_bytes=m.sampling.memory_bytes,
+                local_dispatch=p.get("local_dispatch", False), _input_bindings=bindings,
+                _refusal_attempt=attempt)
+        except Exception as error:
+            if error is attempt.marker:
+                refusal = error
+            raise
+        finally:
+            attempt.marker = None
     selected = p.get("client_stage")
     stage_scope = nullcontext([])
     if selected is not None:
@@ -359,8 +385,24 @@ def execute_response(p, m):
     if p.get("state_audit"):
         from .benchmark_response_audit import response_state_audit
         stage_scope = response_state_audit(m.salt, runtime_kind="gkm" if delegated else None)
+    numeric_refusal = False
     with stage_scope as stage_records:
-        report, = m.run(execute)
+        try:
+            reports = m.run(execute)
+        except Exception as error:
+            # Only the same clean marker ending the current sample can
+            # unwind measurement without appending a completed sample.
+            if error is not refusal or error.__cause__ is not None or error.__context__ is not None:
+                raise
+            numeric_refusal = True
+        else:
+            if refusal is not None:
+                raise RuntimeError("benchmark measurement swallowed a numeric refusal")
+            report, = reports
+    # Scope exit must succeed independently; its exceptions cannot qualify.
+    if numeric_refusal:
+        from .response_execution import _NUMERIC_REFUSAL, _raise_owned_presentation
+        _raise_owned_presentation(TargetUnavailable(_NUMERIC_REFUSAL, status="failed"))
     if runtime_kind == "fss" and report.get("memory_preflight") is not None:
         m.details["topology_admission"] = report["memory_preflight"]
     if selected is not None:

@@ -4,6 +4,33 @@ use super::*;
 use crate::replicated_decoder::source as compact;
 use std::cell::RefCell;
 
+#[test]
+fn seal_resize_probe_first_root_binding_and_explicit_root_ignore_foreign_headers() {
+    let owner = compact::bounded_test_collector();
+    let foreign = compact::bounded_test_collector();
+    let root = owner.header.root.budget() as *const _ as usize;
+    for first in [false, true] {
+        let scope = if first { seal_resize_probe::arm_first() } else { seal_resize_probe::arm(root) };
+        if !first {
+            seal_resize_probe::record(&foreign.header, seal_resize_probe::Point::Callback, 0, 0, None);
+            assert_eq!(scope.trace().len, 0);
+        }
+        seal_resize_probe::record(&owner.header, seal_resize_probe::Point::BeforeDebit, 0, 0, None);
+        seal_resize_probe::record(&foreign.header, seal_resize_probe::Point::Callback, 0, 0, None);
+        seal_resize_probe::record(&owner.header, seal_resize_probe::Point::AfterPeak, 0, 0, None);
+        let trace = scope.trace();
+        assert!(!trace.overflow);
+        assert_eq!(trace.len, 2);
+        assert!(trace.events[2..].iter().all(Option::is_none));
+        for event in trace.events[..2].iter().flatten() {
+            assert!(event.root == root, "probe accepted foreign budget root");
+            assert!(event.same_root);
+        }
+        assert_eq!(trace.events[0].unwrap().point, seal_resize_probe::Point::BeforeDebit);
+        assert_eq!(trace.events[1].unwrap().point, seal_resize_probe::Point::AfterPeak);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Point { CaptureDebit, Capture, QueryRecipe, Query, Admission, Apply }
 #[derive(Clone, Copy, Debug)]
@@ -781,12 +808,17 @@ fn seal_entry_current_terminal_and_phase_bodies_are_not_a_retained_prefix() {
     ) -> Result<U, Error> {
         let mut attempt = CollectorAttempt { owner: self, committed: false, };
         attempt.owner.header.admit_collection(manifest_bytes, collection_bytes, visits)?;
+        #[cfg(test)]
+        seal_resize_probe::record(&attempt.owner.header, seal_resize_probe::Point::Callback, visits, 0, None);
         let result = apply(
             attempt.owner.payload.as_mut().ok_or(Error::Retired)?,
             SourceRecords { tensors: &mut attempt.owner.header.manifest.tensors,
                 norms: &mut attempt.owner.header.manifest.norms, },
             &attempt.owner.header.original,
         );
+        #[cfg(test)]
+        seal_resize_probe::record(&attempt.owner.header, seal_resize_probe::Point::CallbackReturned,
+            visits, 0, result.as_ref().err().map(|e| matches!(e, Error::Binding)));
         if result.is_ok() { attempt.committed = true; }
         result
     }
@@ -802,13 +834,41 @@ fn seal_entry_current_terminal_and_phase_bodies_are_not_a_retained_prefix() {
             let next = plus(self.manifest_charge.payload_bytes().max(manifest_bytes),
                 self.collection_charge.payload_bytes().max(collection_bytes),)?;
             let total = plus(self.root.budget().used_bytes().checked_sub(old).ok_or(Error::Binding)?, next,)?;
-            if total > MAX_PROGRAM_BYTES { return Err(Error::Bounds); }
-            self.original.prepay_compiler_metadata(&self.controller, visits).map_err(|_| Error::Bounds)?;
+            if total > MAX_PROGRAM_BYTES {
+                #[cfg(test)]
+                seal_resize_probe::record(self, seal_resize_probe::Point::CapacityRefused, visits, total, None);
+                return Err(Error::Bounds);
+            }
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::BeforeDebit, visits, total, None);
+            let debit = self.original.prepay_compiler_metadata(&self.controller, visits).map_err(|_| Error::Bounds);
+            #[cfg(test)]
+            if debit.is_err() {
+                seal_resize_probe::record(self, seal_resize_probe::Point::DebitRefused, visits, total, None);
+            }
+            debit?;
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::BeforeManifest, visits,
+                self.manifest_charge.payload_bytes().max(manifest_bytes), None);
             self.manifest_charge.resize_payload(self.manifest_charge.payload_bytes().max(manifest_bytes))
                 .map_err(|_| Error::Bounds)?;
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::AfterManifest, visits,
+                self.manifest_charge.payload_bytes().max(manifest_bytes), None);
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::BeforeCollection, visits,
+                self.collection_charge.payload_bytes().max(collection_bytes), None);
             self.collection_charge.resize_payload(self.collection_charge.payload_bytes().max(collection_bytes))
                 .map_err(|_| Error::Bounds)?;
-            self.root.budget().admit_peak(total).map_err(|_| Error::Bounds)
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::AfterCollection, visits,
+                self.collection_charge.payload_bytes().max(collection_bytes), None);
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::BeforePeak, visits, total, None);
+            self.root.budget().admit_peak(total).map_err(|_| Error::Bounds)?;
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::AfterPeak, visits, total, None);
+            Ok(())
         })();
         if result.is_err() { self.failed = true; }
         result

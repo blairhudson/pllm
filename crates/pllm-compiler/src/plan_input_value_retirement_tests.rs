@@ -22,21 +22,23 @@ fn scan(raw: &[u8], output: Option<&mut [Span]>) -> Result<SourceCounts, Error> 
 fn ordinary_completed_scan_retirement_hand_counts() {
     // Independent literal counts; no post-dedup walk supplies expected bounds.
     // Tuple: spans, values, array edges, string-owner bound, decoded bytes,
-    // object owners, source members (including duplicate occurrences).
+    // object owners, source members (including duplicates), payload releases.
     for (text, expected) in [
-        ("null", (1, 1, 0, 1, 0, 0, 0)),
-        (r#""""#, (1, 1, 0, 1, 0, 0, 0)),
-        ("[]", (1, 1, 0, 1, 0, 0, 0)),
-        ("{}", (1, 1, 0, 0, 0, 1, 0)),
-        (r#"["",[],{},0]"#, (5, 5, 4, 3, 0, 1, 0)),
-        (r#"{"": "", "x": []}"#, (5, 3, 0, 4, 1, 1, 2)),
+        ("null", (1, 1, 0, 1, 0, 0, 0, 0)),
+        (r#""""#, (1, 1, 0, 1, 0, 0, 0, 0)),
+        ("[]", (1, 1, 0, 1, 0, 0, 0, 0)),
+        // Rootless maps still poll once at termination, without a node release.
+        ("{}", (1, 1, 0, 0, 0, 1, 0, 0)),
+        (r#"["",[],{},0]"#, (5, 5, 4, 3, 0, 1, 0, 4)),
+        (r#"{"": "", "x": []}"#, (5, 3, 0, 4, 1, 1, 2, 3)),
+        (r#"{"":"","":""}"#, (5, 3, 0, 4, 0, 1, 2, 2)),
         // x and escaped x collide; nested old subtree must not disappear.
         (r#"{"x":[{"":"é"},[]],"\u0078":{"k":["",{}]}}"#,
-            (13, 9, 4, 9, 5, 4, 4)),
+            (13, 9, 4, 9, 5, 4, 4, 13)),
     ] {
         let counts = scan(text.as_bytes(), None).unwrap();
         let got = ordinary_value_retirement_inventory(counts).unwrap();
-        let (spans, values, edges, strings, bytes, objects, entries) = expected;
+        let (spans, values, edges, strings, bytes, objects, entries, releases) = expected;
         assert_eq!(counts.spans, spans, "{text}");
         assert_eq!(got, OrdinaryValueRetirementInventory {
             value_dispatches: values, array_child_retirements: edges,
@@ -44,8 +46,43 @@ fn ordinary_completed_scan_retirement_hand_counts() {
             array_element_slots: edges, map_owners: objects,
             drained_map_entries: entries, duplicate_incoming_key_events: entries,
             duplicate_old_value_events: entries,
+            map_terminal_polls: objects, map_node_releases: entries,
+            map_drain_descents: entries, map_drain_ascent_successes: entries,
+            payload_allocator_release_calls: releases,
         }, "{text}");
     }
+}
+
+#[test]
+fn ordinary_retirement_replaced_multi_node_map() {
+    let raw = br#"{"map":{"00":null,"01":null,"02":null,"03":null,"04":null,"05":null,
+        "06":null,"07":null,"08":null,"09":null,"10":null,"11":null},"map":{},"empty":{}}"#;
+    let counts = scan(raw, None).unwrap();
+    let inventory = ordinary_value_retirement_inventory(counts).unwrap();
+    // Twelve old members plus three root occurrences, four objects, no arrays.
+    // 27 possible string owners versus 35 decoded bytes; releases <= 15+27.
+    assert_eq!((inventory.map_owners, inventory.map_terminal_polls,
+        inventory.drained_map_entries, inventory.map_node_releases,
+        inventory.map_drain_descents, inventory.map_drain_ascent_successes,
+        inventory.payload_allocator_release_calls), (4, 4, 15, 15, 15, 15, 42));
+    let mut spans = vec![Span::EMPTY; counts.spans];
+    scan(raw, Some(&mut spans)).unwrap();
+    let value = Builder { raw, spans: &spans,
+        numeric: Cell::new(Meter { used: 0, limit: limits().max_number_work }) }
+        .json(0).unwrap();
+    assert_eq!(value, serde_json::json!({"map":{},"empty":{}}));
+    drop(value);
+
+    // Hand oracle from pinned insertion and forward drain, not instrumentation.
+    // At 12 distinct insertions a capacity-11 leaf splits into two leaves and
+    // one root: exact old-map events are 12 successful polls, 1 terminal poll,
+    // 3 releases and 2 each of descents/ascents. Final-tree drop contributes
+    // 2 successful polls, 3 terminal polls, 1 release and no descents/ascents.
+    assert!(inventory.drained_map_entries > 14);
+    assert_eq!(inventory.map_terminal_polls, 4);
+    assert!(inventory.map_node_releases > 4);
+    assert!(inventory.map_drain_descents > 2);
+    assert!(inventory.map_drain_ascent_successes > 2);
 }
 
 #[test]
@@ -58,6 +95,9 @@ fn ordinary_retirement_overwritten_success_and_uninserted_partial_refusal() {
     assert_eq!((counts.spans, inventory.value_dispatches,
         inventory.string_owners, inventory.decoded_string_bytes,
         inventory.map_owners, inventory.drained_map_entries), (12, 8, 9, 6, 3, 4));
+    assert_eq!((inventory.map_terminal_polls, inventory.map_node_releases,
+        inventory.map_drain_descents, inventory.map_drain_ascent_successes,
+        inventory.payload_allocator_release_calls), (3, 4, 4, 4, 13));
     let mut spans = vec![Span::EMPTY; counts.spans];
     scan(raw, Some(&mut spans)).unwrap();
     let build = || Builder { raw, spans: &spans,
@@ -77,6 +117,8 @@ fn ordinary_retirement_overwritten_success_and_uninserted_partial_refusal() {
     // This literal sequence pins seams independently of observed factory count.
     // String seams precede allocation, NOT mid-string decoding. These are
     // occurrence bounds and control-path checks, not destructor-order probes.
+    // Seam 6 refuses the root's first insertion: that map is still rootless
+    // (one terminal poll, no nodes), although the pending item owns a map node.
     let seams = [
         "first x key", "old array", "old nested empty key", "old string",
         "old nested insertion", "first root insertion", "escaped x key",
@@ -112,12 +154,16 @@ fn ordinary_retirement_nonempty_unfinished_array_factory_seam() {
     let counts = scan(raw, None).unwrap();
     let inventory = ordinary_value_retirement_inventory(counts).unwrap();
     // One array plus two string Values; two slots, nine decoded bytes.
+    // Here the owner bound (three) beats decoded bytes: releases <= 2+3.
     assert_eq!(counts.spans, 3);
     assert_eq!(inventory, OrdinaryValueRetirementInventory {
         value_dispatches: 3, array_child_retirements: 2, string_owners: 3,
         decoded_string_bytes: 9, array_element_slots: 2, map_owners: 0,
         drained_map_entries: 0, duplicate_incoming_key_events: 0,
         duplicate_old_value_events: 0,
+        map_terminal_polls: 0, map_node_releases: 0,
+        map_drain_descents: 0, map_drain_ascent_successes: 0,
+        payload_allocator_release_calls: 5,
     });
     let mut spans = vec![Span::EMPTY; counts.spans];
     scan(raw, Some(&mut spans)).unwrap();
@@ -154,6 +200,11 @@ fn ordinary_retirement_checked_refusal() {
     assert_eq!(ordinary_value_retirement_inventory(SourceCounts {
         array_children: usize::MAX - 2, map_entries: 1, ..counts })
         .unwrap_err(), Error::Overflow);
+    // Occurrence sums fit, but adding string releases to array slots does not.
+    assert_eq!(ordinary_value_retirement_inventory(SourceCounts {
+        spans: usize::MAX, array_children: usize::MAX - 1, decoded_string_bytes: 2,
+        ..SourceCounts::default()
+    }).unwrap_err(), Error::Overflow);
     for malformed in [
         SourceCounts { objects: counts.spans, ..counts },
         SourceCounts { largest_string: counts.decoded_string_bytes + 1, ..counts },

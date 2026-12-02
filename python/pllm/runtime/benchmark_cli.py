@@ -14,6 +14,7 @@ import threading
 import time
 import webbrowser
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -27,6 +28,104 @@ if TYPE_CHECKING:
 
 
 REPORT_SCHEMA = "pllm.loopback_benchmark.v1"
+_PROMPT_IDS_MAX_BYTES = 16 << 10
+
+
+def _token_json_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON field")
+        value[key] = item
+    return value
+
+
+def _token_json_constant(_):
+    raise ValueError("nonfinite JSON number")
+
+
+def _read_suite_prompt_ids(stream, suite, parameters):
+    from pllm._cli.errors import ResolutionError
+    from .response_execution import preflight_response_inputs
+
+    raw = stream.read(_PROMPT_IDS_MAX_BYTES + 1)
+    if len(raw) <= _PROMPT_IDS_MAX_BYTES:
+        try:
+            value = json.loads(raw.decode("utf-8"), object_pairs_hook=_token_json_object,
+                               parse_constant=_token_json_constant)
+            if type(value) is dict:
+                return {case.name: preflight_response_inputs(p, {"prompt": value})
+                        for case, p in zip(suite.cases, parameters, strict=True)}
+        except (ValueError, TypeError, RecursionError):
+            pass
+    # Keep parser exceptions, document and token values off the public error.
+    raise ResolutionError("BENCHMARK_PROMPT_IDS", "invalid bounded token IDs prompt file")
+
+
+def _suite_prompt_ids_eligible(parameters):
+    """Refuse incompatible declarations without opening any input or model file."""
+    from .response_execution import _normalize_token_response_experiment
+
+    for p in parameters:
+        scenario = p["scenario"]
+        if (p["backend"] != "native" or p.get("local_dispatch") is not True
+                or scenario["kind"] == "sequence" or p.get("concurrent_requests", 1) != 1):
+            return False
+        try:
+            experiment = _normalize_token_response_experiment(p["model"])
+        except (ValueError, TypeError, RecursionError):
+            return False
+        if (scenario["count"] > experiment.budget.requests
+                or scenario["max_output_tokens"] > experiment.budget.max_new_tokens):
+            return False
+    return True
+
+
+def _check_suite_prompt_ids_output(path, output):
+    """Detect aliases at setup time for trusted local paths, not concurrent replacement."""
+    from pllm._cli.errors import LocalIOError, ResolutionError
+
+    try:
+        resolved_output = output.resolve()
+        same = path.resolve(strict=True) == resolved_output
+        if not same:
+            original = path.stat()
+            try:
+                destination = output.stat()
+            except FileNotFoundError:
+                # Missing parents may be created by publication. Check the
+                # canonical spelling too before treating it as a new output.
+                try:
+                    destination = resolved_output.stat()
+                except FileNotFoundError:
+                    return
+            same = (original.st_dev, original.st_ino) == (destination.st_dev, destination.st_ino)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    else:
+        if same:
+            raise ResolutionError("BENCHMARK_PROMPT_IDS_OUTPUT", "suite token IDs prompt and output must be separate")
+        return
+    raise LocalIOError("BENCHMARK_PROMPT_IDS_OUTPUT", "cannot verify suite token IDs prompt and output are separate")
+
+
+def _suite_prompt_ids_paths(path, output):
+    from pllm._cli.errors import LocalIOError
+
+    try:
+        path = path.expanduser()
+    except RuntimeError:
+        pass
+    else:
+        if output is not None:
+            try:
+                output = output.expanduser()
+            except RuntimeError:
+                raise LocalIOError("BENCHMARK_PROMPT_IDS_OUTPUT",
+                                   "cannot verify suite token IDs prompt and output are separate") from None
+            _check_suite_prompt_ids_output(path, output)
+        return path, output
+    raise LocalIOError("BENCHMARK_PROMPT_IDS_READ", "cannot read suite token IDs prompt file")
 
 
 def _forward_suite_inputs(suite, args):
@@ -92,7 +191,7 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
 
     CLI defaults are legacy Experiment defaults, not suite overrides. Explicit
     values must match every case; no flattening, resampling or model resolution
-    occurs in this controller. Private text is sent only through engine inputs.
+    occurs in this controller. Private prompts are sent only through engine inputs.
 
     Ordinary invocation: ``pllm benchmark run --experiment campaign.py:campaign
     --factory --trust-python --prompt-file prompt.txt --output target/run.json``.
@@ -110,6 +209,7 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
         raise TypeError("suite factory must produce a BenchmarkSuite")
     responses = all(case.target.kind == "response" for case in suite.cases)
     forwards = all(case.target.kind == "forward" for case in suite.cases)
+    prompt_ids_file = getattr(args, "prompt_ids_file", None)
     controlled = suite.sampling.resource_policy is not None
     controlled_run = controlled and not dry_run and not (forwards and getattr(args, "preflight_only", False))
     parameters = inputs = output = None
@@ -128,6 +228,7 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
                 if all(value == values[0] for value in values):
                     common[option] = values[0]
         allowed = {"output", "input_file"} if forwards else {"output", "prompt", "prompt_file"}
+        allowed.add("prompt_ids_file")
         if forwards:
             allowed.add("preflight_only")
         conflicts = explicit - allowed - common.keys()
@@ -144,22 +245,54 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
             conflicts.add("model")
         if not responses and explicit & {"prompt", "prompt_file"}:
             conflicts.add("prompt")
+        if prompt_ids_file is not None:
+            conflicts.update(key for key in ("input_file", "preflight_only", "prompt_file",
+                                             "warmup_prompt_file", "prompt_sequence_file")
+                             if getattr(args, key, None))
+            conflicts.update(explicit & {"prompt"})
         if conflicts:
             raise ResolutionError("BENCHMARK_SUITE_OVERRIDE", "declare suite options in the factory; conflicting CLI options: "
                                   + ", ".join(sorted(key.replace("_", "-") for key in conflicts)))
+        if prompt_ids_file is not None and (not responses or not _suite_prompt_ids_eligible(parameters)):
+            raise ResolutionError("BENCHMARK_SUITE_INPUTS",
+                                  "--prompt-ids-file requires native local non-sequence response cases with inline Experiments")
         return parameters
 
     if not controlled_run:
         parameters = prepare_declaration()
 
     def prepare_inputs(entry=None):
+        nonlocal output
         if responses:
+            if prompt_ids_file is not None:
+                path, output = _suite_prompt_ids_paths(prompt_ids_file, args.output)
+
+                def open_ids():
+                    return path.open("rb")
+
+                def read_ids(stream):
+                    return _read_suite_prompt_ids(stream, suite, parameters)
+
+                try:
+                    if entry is not None:
+                        return _controlled_suite_prompt(entry, open_ids, read_ids)
+                    with open_ids() as source:
+                        return read_ids(source)
+                except OSError:
+                    pass
+                raise LocalIOError("BENCHMARK_PROMPT_IDS_READ", "cannot read suite token IDs prompt file")
             if any(p["scenario"]["kind"] == "sequence" for p in parameters):
                 raise ResolutionError("BENCHMARK_SUITE_INPUTS", "sequence suites require explicit per-case SDK inputs")
             try:
                 prompt = args.prompt
                 if entry is not None:
-                    prompt = _controlled_suite_prompt(entry, args.prompt_file, prompt, validate_context)
+                    def read_text(stream):
+                        return validate_context(prompt if stream is None else stream.read(16385).decode("utf-8"))
+
+                    def open_text():
+                        return args.prompt_file.expanduser().open("rb")
+
+                    prompt = _controlled_suite_prompt(entry, open_text if args.prompt_file is not None else None, read_text)
                 elif args.prompt_file is not None:
                     with args.prompt_file.expanduser().open("rb") as source:
                         prompt = source.read(16385).decode("utf-8")
@@ -176,7 +309,8 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
 
     if not controlled_run:
         inputs = prepare_inputs()
-        output = args.output.expanduser() if args.output is not None else None
+        if prompt_ids_file is None:
+            output = args.output.expanduser() if args.output is not None else None
     if not controlled_run and output is not None and output.exists() and not args.force:
         raise LocalIOError("OUTPUT_EXISTS", f"output already exists; use --force to replace it: {output}")
     if dry_run:
@@ -215,8 +349,10 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
         from pllm.metrics.benchmark_runner import _ControlledSetup
         nonlocal parameters, output
         parameters = prepare_declaration()
-        output = args.output.expanduser() if args.output is not None else None
-        return _ControlledSetup(prepare_inputs(entry), output)
+        if prompt_ids_file is None:
+            output = args.output.expanduser() if args.output is not None else None
+        inputs = prepare_inputs(entry)
+        return _ControlledSetup(inputs, output)
 
     try:
         if not controlled and output is not None and args.force:
@@ -232,26 +368,22 @@ def run_suite_factory_cli(suite: BenchmarkSuite, args: Namespace, output_format:
         render(run)
 
 
-def _controlled_suite_prompt(entry, path, prompt, validate):
+def _controlled_suite_prompt(entry, open_stream, body_action):
     """Use caller's exact entry capability; no global input/recovery service."""
     acquire = entry.records["prompt_acquire"]
     body = entry.records["prompt_body"]
     close = entry.records["prompt_close"]
 
     def acquire_stream():
-        stream = path.expanduser().open("rb")
+        stream = open_stream()
         entry.prompt_stream = stream  # BEFORE return/carrier allocation.
         acquire.raw_value, acquire.action_ack = stream, True
         return stream
 
-    def read_decode_validate():
-        value = prompt if path is None else entry.prompt_stream.read(16385).decode("utf-8")
-        return validate(value)
-
     acquire.bind(acquire_stream)
-    body.bind(read_decode_validate)
+    body.bind(lambda: body_action(entry.prompt_stream if open_stream is not None else None))
     try:
-        if path is not None:
+        if open_stream is not None:
             entry.run(acquire)
         value = entry.run(body)
     except BaseException:
@@ -301,6 +433,10 @@ class LoopbackBenchmarkError(RuntimeError):
         super().__init__(*args)
         from .benchmark_failure import sanitize_failure_diagnostics
         self.failure_diagnostics = sanitize_failure_diagnostics(failure_diagnostics)
+
+
+class _LoopbackNumericRefusal(LoopbackBenchmarkError):
+    """Fresh presentation created only after clean benchmark owner retirement."""
 
 
 def validate_benchmark_timeout(timeout_seconds: float, *, experiment: Experiment | None = None) -> None:
@@ -405,7 +541,7 @@ class _BenchmarkCleanupOwner:
                  "sampler_retired", "signal_restored", "cleanup_complete",
                  "captured_outcome", "escaped_outcome", "recovery_head",
                  "recovery_tail", "recovery_cursor", "recovery_history",
-                 "recovery_snapshot_count", "presentation_outcome")
+                 "recovery_snapshot_count", "presentation_outcome", "numeric_refusal_verified")
 
     def __init__(self):
         # A terminal cache retains this owner too, including partially adopted
@@ -431,6 +567,7 @@ class _BenchmarkCleanupOwner:
         self.recovery_history = []
         self.recovery_snapshot_count = 0
         self.presentation_outcome = None
+        self.numeric_refusal_verified = False
 
     def __repr__(self):
         return "<private benchmark cleanup owner>"
@@ -1613,7 +1750,8 @@ def _run_once(
     temperature: float | None = None,
     capture_output_digest: bool = False,
     local_runtime=None,
-) -> dict[str, Any]:
+    _numeric_request=None,
+) -> dict[str, Any] | str:
     from .dashboard import _validate_output_digest_capture, _validate_request_temperature
     from .prompt_input import is_token_input, reject_prepared_input
     reject_prepared_input(prompt)
@@ -1622,7 +1760,7 @@ def _run_once(
 
     capture_output_digest = _validate_output_digest_capture(capture_output_digest)
     temperature = _validate_request_temperature(temperature)
-    run_id = f"bench-{secrets.token_hex(16)}"
+    run_id = _numeric_request.run_id if _numeric_request is not None else f"bench-{secrets.token_hex(16)}"
     payload: dict[str, Any] = {
         "prompt": prompt,
         "max_output_tokens": max_output_tokens,
@@ -1634,13 +1772,31 @@ def _run_once(
     deadline = started + timeout_seconds
     if local_runtime is not None:
         from .response_execution import run_local
+        barrier_window = None
+        with suppress(Exception):
+            from .benchmark_replicated_diagnostics import register_local_window
+            barrier_window = register_local_window(local_runtime, run_id, deadline=deadline)
         try:
-            snapshot, record = run_local(local_runtime, prompt=prompt,
-                max_output_tokens=max_output_tokens, run_id=run_id, temperature=temperature, deadline=deadline)
-        except TimeoutError as exc:
-            raise LoopbackBenchmarkError(str(exc)) from exc
-        return _accepted_response_record(record, _run_state(snapshot),
-                                         capture_output_digest=capture_output_digest)
+            try:
+                snapshot, record = run_local(local_runtime, prompt=prompt,
+                    max_output_tokens=max_output_tokens, run_id=run_id, temperature=temperature, deadline=deadline)
+            except TimeoutError as exc:
+                raise LoopbackBenchmarkError(str(exc)) from exc
+            run = _run_state(snapshot)
+            if (code := _verified_numeric_record(_numeric_request, record, run)) is not None:
+                return code
+            accepted = _accepted_response_record(record, run,
+                                                capture_output_digest=capture_output_digest)
+            if barrier_window is not None:
+                with suppress(Exception):
+                    result = barrier_window.collect()
+                    if result is not None:
+                        accepted["barrier_diagnostics"] = result
+            return accepted
+        finally:
+            if barrier_window is not None:
+                with suppress(Exception):
+                    barrier_window.discard()
     response = client.post(
         "/api/run",
         json=payload,
@@ -1680,12 +1836,49 @@ def _run_once(
                     "benchmark execution failed"
                 ) from exc
             raise LoopbackBenchmarkError("benchmark record could not be read") from exc
+        if _numeric_request is not None:
+            # Rows can be visible before their executor retires. Join even
+            # for a purported success: HTTP cannot outrank a private witness.
+            runtime = process.runtime
+            with runtime._lock:
+                worker = runtime._run_workers.get(run_id)
+            if worker is None:
+                raise LoopbackBenchmarkError("benchmark request owner unavailable")
+            worker.join(max(0, deadline - time.monotonic()))
+            if worker.is_alive() or time.monotonic() >= deadline:
+                break
+            from .planned_client import _WorkerOutcome, _resolve_owned
+            with runtime._lock:
+                outcome = runtime._run_outcomes.get(run_id)
+                active = runtime._active_run
+            if _numeric_request.code is not None:
+                if type(outcome) is not _WorkerOutcome:
+                    raise LoopbackBenchmarkError("benchmark request outcome unavailable")
+                _resolve_owned(outcome)
+                if active is not None or runtime._stopping.is_set():
+                    raise LoopbackBenchmarkError("benchmark request did not retire cleanly")
+        if (code := _verified_numeric_record(_numeric_request, record, run)) is not None:
+            return code
         if record.get("status") != "completed":
             return _accepted_response_record(record, run, capture_output_digest=capture_output_digest)
         if time.monotonic() >= deadline:
             break
         return _accepted_response_record(record, run, capture_output_digest=capture_output_digest)
     raise LoopbackBenchmarkError("benchmark run did not complete before timeout")
+
+
+def _verified_numeric_record(request, record, run):
+    from .response_execution import _BenchmarkNumericRequest, _NUMERIC_REFUSAL
+
+    # JSON only corroborates the privately verified owned row. No name, text
+    # or code from the transport can grant refusal authority.
+    if type(request) is not _BenchmarkNumericRequest or request.code is None:
+        return None
+    if (request.code is _NUMERIC_REFUSAL and type(record) is dict and record.get("status") == "failed"
+            and record.get("run_id") == request.run_id and run.get("run_id") == request.run_id
+            and run.get("active_run") is None and run.get("phase") == "ready"):
+        return _NUMERIC_REFUSAL
+    raise LoopbackBenchmarkError("benchmark numeric refusal conflicts with request record")
 
 
 def _accepted_response_record(record, run, *, capture_output_digest):
@@ -1698,6 +1891,9 @@ def _accepted_response_record(record, run, *, capture_output_digest):
             failure = "unknown failure"
         raise LoopbackBenchmarkError(f"benchmark run failed: {failure}",
                                      failure_diagnostics=failure_record.get("diagnostics"))
+    if run.get("phase") == "error" or run.get("error"):
+        # Report staging can succeed before response finalization fails.
+        raise LoopbackBenchmarkError("benchmark execution failed")
     for key in ("sampling", "generation"):
         if isinstance(run.get(key), dict):
             record[key] = run[key]
@@ -1738,7 +1934,7 @@ def _run_loopback_benchmark(
     memory_safety_margin_percent: int = 25,
     local_dispatch: bool = False,
     _input_bindings=None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | str:
     from pllm.deployment import WanConditions
     from .benchmark_delegated import admit_options, is_buffered
     from .prompt_input import admit_benchmark_prompts
@@ -1961,11 +2157,14 @@ def _run_loopback_benchmark(
         previous_sigterm = signal.getsignal(signal.SIGTERM)
         _cleanup_owner.previous_sigterm = previous_sigterm
         signal.signal(signal.SIGTERM, terminate)
+    from .benchmark_history import BenchmarkHistory
     from .dashboard import _lifecycle_carrier
     from .planned_client import _OwnedFatalCapsule, _WorkerOutcome, _capture_worker, _settle_owned
+    from .response_execution import _BenchmarkNumericRequest, _NUMERIC_REFUSAL
     operation = _WorkerOutcome()
     _cleanup_owner.operation = operation
     operation_cache = _cleanup_owner._new_transport_cache()
+    numeric_refusal = False
     try:
         startup_deadline = time.monotonic() + timeout_seconds
         if source_input is not None:
@@ -1987,6 +2186,23 @@ def _run_loopback_benchmark(
                 progress,
             )
             runtime = dashboard_app.state.dashboard_runtime
+
+            def run_once(**options):
+                history = getattr(runtime, "history", None)
+                if type(history) is not BenchmarkHistory or history.path != ":memory:":
+                    return _run_once(client, handle, **options)
+                request = _BenchmarkNumericRequest(f"bench-{secrets.token_hex(16)}", history)
+                with runtime._lock:
+                    runtime._benchmark_numeric_request = request
+                try:
+                    result = _run_once(client, handle, _numeric_request=request, **options)
+                    if result is _NUMERIC_REFUSAL and request.code is not _NUMERIC_REFUSAL:
+                        raise LoopbackBenchmarkError("benchmark failure witness unavailable")
+                    return result
+                finally:
+                    with runtime._lock:
+                        runtime._benchmark_numeric_request = None
+
             if source_input is not None:
                 source_input[2]()
             if runtime.memory_preflight is not None:
@@ -2015,9 +2231,7 @@ def _run_loopback_benchmark(
                     progress(f"Running warmup {index + 1}/{warmups}")
                 before = stage_snapshot() if stage_snapshots is not None else None
                 docker_before = resources() if docker or emulate_wan else None
-                run = _run_once(
-                    client,
-                    handle,
+                run = run_once(
                     prompt=warmup_prompt if warmup_prompt is not None else prompt,
                     max_output_tokens=max_output_tokens,
                     timeout_seconds=timeout_seconds,
@@ -2027,15 +2241,18 @@ def _run_loopback_benchmark(
                     capture_output_digest=capture_output_digest,
                     local_runtime=runtime if local_dispatch else None,
                 )
-                warmup_runs.append(run)
                 if docker_samples is not None:
                     docker_samples["warmups"].append({"before": docker_before, "after": resources()})
                 if stage_snapshots is not None and before is not None:
                     after = stage_snapshot()
                     stage_snapshots["warmups"].append((before, after))
+                if run is _NUMERIC_REFUSAL:
+                    numeric_refusal = True
+                    break
+                warmup_runs.append(run)
             runs = []
             measured_prompts = (prompt,) if prompt_sequence is None else prompt_sequence
-            for index in range(repetitions * len(measured_prompts)):
+            for index in range(0 if numeric_refusal else repetitions * len(measured_prompts)):
                 current_prompt = measured_prompts[index % len(measured_prompts)]
                 if progress is not None:
                     progress(
@@ -2043,9 +2260,7 @@ def _run_loopback_benchmark(
                     )
                 before = stage_snapshot() if stage_snapshots is not None else None
                 docker_before = resources() if docker or emulate_wan else None
-                run = _run_once(
-                    client,
-                    handle,
+                run = run_once(
                     prompt=current_prompt,
                     max_output_tokens=max_output_tokens,
                     timeout_seconds=timeout_seconds,
@@ -2055,15 +2270,18 @@ def _run_loopback_benchmark(
                     capture_output_digest=capture_output_digest,
                     local_runtime=runtime if local_dispatch else None,
                 )
-                if prompt_sequence is not None:
-                    run["context_index"] = index % len(measured_prompts)
-                    run["sequence_repetition"] = index // len(measured_prompts)
-                runs.append(run)
                 if docker_samples is not None:
                     docker_samples["runs"].append({"before": docker_before, "after": resources()})
                 if stage_snapshots is not None and before is not None:
                     after = stage_snapshot()
                     stage_snapshots["runs"].append((before, after))
+                if run is _NUMERIC_REFUSAL:
+                    numeric_refusal = True
+                    break
+                if prompt_sequence is not None:
+                    run["context_index"] = index % len(measured_prompts)
+                    run["sequence_repetition"] = index // len(measured_prompts)
+                runs.append(run)
             cold_process_cpu = dashboard_app.state.dashboard_runtime.cold_process_cpu()
             client_body_placement = dashboard_app.state.dashboard_runtime.client_body_placement()
     except BaseException as exc:
@@ -2080,6 +2298,14 @@ def _run_loopback_benchmark(
     if settled.error is not None:
         from .response_execution import _raise_owned_presentation
         _raise_owned_presentation(_OwnedFatalCapsule(settled))
+    if numeric_refusal:
+        guard = dashboard_app.state.dashboard_runtime._memory_guard
+        if not _cleanup_owner.cleanup_complete or (guard is not None and guard.error is not None):
+            raise LoopbackBenchmarkError("benchmark runtime checks failed")
+        # This is not a report or a successful sample. The scalar traverses
+        # the normal boundary as a value only if all lifecycle settlement wins.
+        _cleanup_owner.numeric_refusal_verified = True
+        return _NUMERIC_REFUSAL
 
     report = build_loopback_report(
         model_id=resolved_model_id,
@@ -2239,9 +2465,13 @@ def run_loopback_benchmark(
     memory_safety_margin_percent: int = 25,
     local_dispatch: bool = False,
     _input_bindings=None,
+    _refusal_attempt=None,
 ) -> dict[str, Any]:
     """Run ordinary loopback roles; None preserves SDK sampling, 0 requests greedy."""
     from .prompt_input import admit_benchmark_prompts
+    from .response_execution import _LoopbackRefusalAttempt, _NUMERIC_REFUSAL, _raise_owned_presentation
+    if type(_refusal_attempt) is _LoopbackRefusalAttempt:
+        _refusal_attempt.marker = None
     prompt, prompt_sequence, warmup_prompt = admit_benchmark_prompts(
         prompt, prompt_sequence, warmup_prompt, experiment=experiment, local_dispatch=local_dispatch,
         outputs=max_output_tokens, warmups=warmups, repetitions=repetitions)
@@ -2313,5 +2543,16 @@ def run_loopback_benchmark(
             primary=_launch_primary(prior),
             secondary=(prior, cleanup_owner.escaped_outcome,
                 *cleanup_owner.recovery_history[cleanup_owner.recovery_snapshot_count:]))
-    return _raise_dashboard_boundary(cleanup_owner.presentation_outcome, cache=terminal_cache,
-                                       ordinary_error=LoopbackBenchmarkError)
+    result = _raise_dashboard_boundary(cleanup_owner.presentation_outcome, cache=terminal_cache,
+                                      ordinary_error=LoopbackBenchmarkError)
+    if result is _NUMERIC_REFUSAL:
+        if not cleanup_owner.numeric_refusal_verified:
+            _raise_owned_presentation(LoopbackBenchmarkError("benchmark failure witness unavailable"))
+        # Outside owner lock and boundary handlers. No original or transport
+        # cache is attached to this fixed presentation.
+        del cleanup_owner, escaped_cache, terminal_cache, prior, recovery
+        marker = _LoopbackNumericRefusal("benchmark numeric domain rejected")
+        if type(_refusal_attempt) is _LoopbackRefusalAttempt:
+            _refusal_attempt.marker = marker
+        _raise_owned_presentation(marker)
+    return result

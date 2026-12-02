@@ -281,6 +281,51 @@ fn c9_literal_gets_only_aggregate_members_no_cross_product_or_default() {
 }
 
 #[test]
+fn c9_literal_gets_only_seeded_publisher_metadata_bound() {
+    use crate::plan_input::json as c9;
+    use crate::replicated_decoder::{program, source_policy, WeightMode};
+    use pllm_garble::shared_allocation::{OwnedBudget, MAX_ALLOCATION_BYTES};
+    use pllm_models::DecoderWorkload;
+
+    // Same generated 4+2 plan as the compact publisher inventory test. This
+    // prices only the literal gets, not the predecessor controls or width square.
+    let config = include_bytes!("../../../../tests/fixtures/qwen25_0_5b_config.json");
+    let plan = program::lower_with_weights(config, 4, 2, WeightMode::Public).unwrap();
+    let workload = DecoderWorkload { batch: 1, max_input_tokens: 4, max_new_tokens: 2 };
+    let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let import = |bytes: &[u8]| {
+        let raw = root.charge_external(bytes.len()).unwrap()
+            .try_build(|_| Ok(bytes.to_vec())).unwrap();
+        c9::quote(raw, root.charge_external(c9::bootstrap_bytes().unwrap()).unwrap(),
+            crate::original_source::byte_ingress_json_limits(32768))
+            .unwrap().construct().unwrap()
+    };
+    let server = import(br#"{"pipeline":{"components":{"linear":{"params":{"storage":"compact","weights":"public","range_policy":"checked","max_abs_activation":1}}}},"budget":{"max_input_tokens":4,"max_new_tokens":2}}"#);
+    let limits = source_policy::admitted_limits(&server, &import(config), None, workload).unwrap();
+    let ceiling = limits.factory.max_attribute_nodes as u128;
+    assert_eq!(ceiling, 32_768);
+
+    // Every prefill attribute root counts once. Its immediate object values
+    // are distinct metadata nodes; deeper values and later phases only add nodes.
+    let members: Vec<u128> = plan.prefill.operations.iter()
+        .map(|op| op.attributes.as_object().map_or(0, |map| map.len() as u128))
+        .collect();
+    let n = members.len() as u128;
+    let h = members.iter().sum::<u128>();
+    assert_eq!(n, 678);
+    assert!(h > 0 && n + h <= ceiling);
+    let actual = u128::from(publisher_attribute_lookup_quote(n, h).unwrap());
+    assert_eq!(actual, literal_get_oracle(&members, &["weight", "bias"]));
+    assert_eq!(actual, 8_296 * n + 2_328 * h);
+
+    // Each root costs more than each child member, so fixed N+H is maximized
+    // at H=0. This is an arithmetic bound, not an admissible plan witness.
+    let all_roots = publisher_attribute_lookup_quote(ceiling, 0).unwrap();
+    assert_eq!(all_roots, 271_843_328);
+    assert!(actual <= u128::from(all_roots));
+}
+
+#[test]
 fn c9_literal_gets_only_checked_u128_and_u64_boundaries() {
     let max = u64::MAX as u128;
     // Independent boundary along each publisher input, then a nonzero N slice.

@@ -28,6 +28,28 @@ impl RowEnergyProof {
         left_squared_max: u128,
         right_squared_max: u128,
     ) -> Result<Self, Error> {
+        Self::construct::<false>(inner, bounds, left_squared_max, right_squared_max)
+    }
+
+    // Dormant numerical candidate only. Host-work coverage for scalar caps and
+    // constructor revalidation has not been established; do not enable this in
+    // production admission or change the native planner's ordinary revalidation.
+    #[cfg(test)]
+    fn mixed_candidate(
+        inner: usize,
+        bounds: InputBounds,
+        left_squared_max: u128,
+        right_squared_max: u128,
+    ) -> Result<Self, Error> {
+        Self::construct::<true>(inner, bounds, left_squared_max, right_squared_max)
+    }
+
+    fn construct<const MIXED: bool>(
+        inner: usize,
+        bounds: InputBounds,
+        left_squared_max: u128,
+        right_squared_max: u128,
+    ) -> Result<Self, Error> {
         if inner == 0 || inner > crate::puma::MAX_LANES {
             return Err(Error::Bounds);
         }
@@ -56,6 +78,33 @@ impl RowEnergyProof {
         let squared = left_squared_max
             .checked_mul(right_squared_max)
             .ok_or(Error::Bounds)?;
+        #[cfg(test)]
+        let squared = if MIXED {
+            // ceil_sqrt(squared) fits i64 exactly when squared <= M^2.
+            // Preserve the old refusal before tightening, using only one sqrt.
+            const MAX_SQUARED: u128 = (i64::MAX as u128) * (i64::MAX as u128);
+            if squared > MAX_SQUARED {
+                return Err(Error::Bounds);
+            }
+            // Both scalar and certified promises hold simultaneously. Keep the
+            // declarations unchanged in the ticket and its digest.
+            let effective_energy = |interval: Interval, certified: u128| {
+                let magnitude = i128::from(interval.lower)
+                    .unsigned_abs()
+                    .max(i128::from(interval.upper).unsigned_abs());
+                magnitude
+                    .checked_mul(magnitude)
+                    .and_then(|v| v.checked_mul(inner as u128))
+                    // An overflowing scalar cap exceeds every representable
+                    // certificate, so it supplies no additional tightening.
+                    .map_or(certified, |cap| certified.min(cap))
+            };
+            effective_energy(bounds.left, left_squared_max)
+                .checked_mul(effective_energy(bounds.right, right_squared_max))
+                .ok_or(Error::Bounds)?
+        } else {
+            squared
+        };
         let radius = i64::try_from(ceil_sqrt(squared)).map_err(|_| Error::Bounds)?;
         let mut raw = Interval::new(-radius, radius)?;
         // Both promises hold simultaneously. A loose public energy certificate

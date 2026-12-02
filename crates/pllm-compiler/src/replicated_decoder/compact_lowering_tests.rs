@@ -389,8 +389,13 @@ fn expanded_add_and_fragmented_binary_still_follow_original_gathers() {
 }
 
 fn region_sources(lanes: usize) -> BTreeMap<String, SourceTensor> {
-    Program::source_shapes_with_weights(&config(lanes), 1, 1, WeightMode::Public)
-        .unwrap()
+    region_source_shapes(
+        Program::source_shapes_with_weights(&config(lanes), 1, 1, WeightMode::Public).unwrap(),
+    )
+}
+
+fn region_source_shapes(shapes: BTreeMap<String, Vec<usize>>) -> BTreeMap<String, SourceTensor> {
+    shapes
         .into_iter()
         .map(|(key, shape)| {
             let public = key.contains("norm");
@@ -462,6 +467,15 @@ fn region_import_rows(
     norms: &SourceNorms,
     rows: usize,
 ) -> (Builder, View) {
+    region_import_shape(sources, norms, "hidden", vec![1, rows, 2])
+}
+
+fn region_import_shape(
+    sources: &BTreeMap<String, SourceTensor>,
+    norms: &SourceNorms,
+    name: &str,
+    shape: Vec<usize>,
+) -> (Builder, View) {
     let execution = region_execution(norms);
     let mut builder = Builder {
         public_weights: true,
@@ -492,12 +506,12 @@ fn region_import_rows(
     }
     let owner = builder
         .push(
-            Code::Input("hidden".into()),
-            2 * rows,
+            Code::Input(name.into()),
+            shape.iter().product(),
             Interval::new(-ONE / 4, ONE / 4).unwrap(),
         )
         .unwrap();
-    let input = builder.view(owner, vec![1, rows, 2]);
+    let input = builder.view(owner, shape);
     (builder, input)
 }
 
@@ -808,6 +822,276 @@ fn compact_frontier_publishes_gate_up_through_native_final_norm_head_and_selecti
         assert!(!compact.failed);
         assert!(compact.failure_site().is_none());
     }
+}
+
+#[test]
+fn compact_generated_qwen_contiguous_mlp_structural_go_no_go() {
+    // Isolated synthetic frontier parity, NOT an authenticated prefix, checkpoint,
+    // protocol execution, or complete-request admission. Keep native factories
+    // tiled at 128; never expand a [q, 896, 4864] scalar-product tape.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            for query in [4usize, 5] {
+                let config = serde_json::to_vec(&serde_json::json!({
+                    "model_type": "qwen2", "hidden_size": 896, "intermediate_size": 4864,
+                    "num_hidden_layers": 24, "num_attention_heads": 14,
+                    "num_key_value_heads": 2, "vocab_size": 151936,
+                    "max_position_embeddings": 32768, "hidden_act": "silu",
+                    "rms_norm_eps": 0.000001, "rope_theta": 1000000.0,
+                    "tie_word_embeddings": true, "attention_dropout": 0.0,
+                    "use_cache": true, "use_sliding_window": false
+                }))
+                .unwrap();
+                let full = lower_with_weights(&config, query, 1, WeightMode::Public)
+                    .unwrap()
+                    .prefill;
+                let start = full.operations.iter().position(|op| {
+                    op.layer == Some(0) && op.id == "layer.0.gate_proj"
+                }).unwrap();
+                let slice = &full.operations[start..start + 6];
+                let hidden = vec![1, query as u64, 896];
+                let intermediate = vec![1, query as u64, 4864];
+                for (index, (suffix, operator)) in [
+                    ("gate_proj", Op::Linear), ("up_proj", Op::Linear),
+                    ("silu", Op::Silu), ("gated_multiply", Op::Multiply),
+                    ("down_proj", Op::Linear), ("mlp_residual", Op::ResidualAdd),
+                ].into_iter().enumerate() {
+                    assert_eq!(slice[index].id, format!("layer.0.{suffix}"));
+                    assert_eq!(slice[index].operator, operator);
+                    assert_eq!(slice[index].layer, Some(0));
+                    assert_eq!(slice[index].output_shape,
+                        if index < 4 { &intermediate } else { &hidden }.clone());
+                }
+                let post_norm = &full.operations[start - 1];
+                let attention_residual = &full.operations[start - 2];
+                assert_eq!(post_norm.id, "layer.0.post_norm");
+                assert_eq!(post_norm.operator, Op::RmsNorm);
+                assert_eq!(attention_residual.id, "layer.0.attention_residual");
+                assert_eq!(attention_residual.operator, Op::ResidualAdd);
+                for root in [post_norm, attention_residual] {
+                    assert_eq!(root.layer, Some(0));
+                    assert_eq!(root.output_shape, hidden);
+                }
+                assert_eq!(post_norm.inputs, [attention_residual.id.clone()]);
+                for (op, inputs) in slice.iter().zip([
+                    vec![post_norm.id.clone()], vec![post_norm.id.clone()],
+                    vec![slice[0].id.clone()], vec![slice[2].id.clone(), slice[1].id.clone()],
+                    vec![slice[3].id.clone()],
+                    vec![attention_residual.id.clone(), slice[4].id.clone()],
+                ]) {
+                    assert_eq!(op.inputs, inputs);
+                }
+                // Keep the actual generated operations and edges, not six
+                // hand-authored lookalikes or a changed-width model.
+                let mut region = full.clone();
+                region.operations = slice.to_vec();
+                region.output = slice[5].id.clone();
+                let shapes = [0, 1, 4].map(|index| {
+                    let suffix = ["gate_proj", "up_proj", "down_proj"]
+                        [if index == 4 { 2 } else { index }];
+                    let key = format!("model.layers.0.mlp.{suffix}.weight");
+                    assert_eq!(slice[index].attributes["weight"].as_str(), Some(key.as_str()));
+                    assert!(slice[index].attributes.get("bias").is_none_or(|v| v.is_null()));
+                    (key, if index == 4 { vec![896, 4864] } else { vec![4864, 896] })
+                }).into_iter().collect();
+                let sources = region_source_shapes(shapes);
+                let norms = SourceNorms::new();
+                let make_imports = || {
+                    let (mut builder, normalized) = region_import_shape(
+                        &sources, &norms, &post_norm.id, vec![1, query, 896],
+                    );
+                    let owner = builder.push(
+                        Code::Input(attention_residual.id.clone()), query * 896,
+                        Interval::new(-ONE / 3, ONE / 5).unwrap(),
+                    ).unwrap();
+                    let residual = builder.view(owner, vec![1, query, 896]);
+                    assert_ne!(normalized.words.at(0).0, residual.words.at(0).0);
+                    for (view, name) in [(&normalized, &post_norm.id), (&residual, &attention_residual.id)] {
+                        assert!(matches!(&builder.nodes[view.words.at(0).0].code,
+                            Code::Input(actual) if actual == name));
+                    }
+                    (builder, normalized, residual)
+                };
+                let (imports, normalized, residual) = make_imports();
+                let make_compact = || {
+                    let mut compact = CompactGraph::new(
+                        &imports, region_validated(&region, &sources, &norms), &region, 0,
+                    ).unwrap();
+                    compact.bind_import(&post_norm.id, &normalized).unwrap();
+                    compact.bind_import(&attention_residual.id, &residual).unwrap();
+                    compact
+                };
+                let before = (imports.nodes.len(), imports.allocated, imports.tensors.len());
+                // Independent bounded native-construction geometry. Public
+                // matrix records borrow three 4,358,144-element sources; this
+                // fixture allocates neither their coefficients nor dot tapes.
+                for construction in [
+                    tensor::Construction::Builder { lanes: 128 },
+                    tensor::Construction::GuardedSilu { lanes: 128 },
+                ] {
+                    assert!(construction.quote().unwrap().new_peak_bytes < MAX_PROGRAM_BYTES);
+                }
+                let mut compact = make_compact();
+                let (mut expanded, normalized, residual) = make_imports();
+                let first = expanded.nodes.len();
+                let mut values = BTreeMap::from([
+                    (post_norm.id.clone(), normalized),
+                    (attention_residual.id.clone(), residual),
+                ]);
+                let mut last = None;
+                let mut refused = false;
+                for (index, op) in region.operations.iter().enumerate() {
+                    let a = &values[&op.inputs[0]];
+                    let b = op.inputs.get(1).map(|id| &values[id]);
+                    let native_first = expanded.nodes.len();
+                    let prior_work = compact.work_budget();
+                    let attempts = super::super::super::prepared_tensor_map::native_attempts();
+                    // Independent control: construct exactly ONE native tile at
+                    // the actual incoming interval, not the production work-only
+                    // calculator. Native finish folds its built instructions into
+                    // Program.work; work_budget() only reads that stored schedule.
+                    // This test-only construction is not a claim that NO-GO
+                    // enters no native factory: only production preparation must
+                    // refuse before its factories. Drop the tile before attempting
+                    // publication; never construct the full SiLU/MLP on refusal.
+                    let silu_work = (op.operator == Op::Silu).then(|| {
+                        let quote = tensor::Construction::GuardedSilu { lanes: 128 }
+                            .quote().unwrap();
+                        let test_tile_peak = quote.new_peak_bytes
+                            .checked_add(std::mem::size_of::<tensor::Program>()).unwrap()
+                            .checked_add(std::mem::size_of::<Result<tensor::Program, Error>>()).unwrap();
+                        assert!(test_tile_peak < MAX_PROGRAM_BYTES,
+                            "single test-control tile construction must remain bounded");
+                        assert_eq!((query * 4864) % 128, 0);
+                        let tile = tensor::Program::activation_guarded(
+                            tensor::Activation::Silu, 128,
+                            expanded.bounds(&a.words).unwrap(),
+                        ).unwrap();
+                        assert_eq!(tile.lanes(), 128);
+                        assert!(tile.instructions() > 0);
+                        let work = tile.work_budget();
+                        assert!(work.operations() > 0);
+                        work.checked_mul((query * 4864 / 128) as u64).unwrap()
+                    });
+                    let exceeds_work = silu_work.is_some_and(|work| {
+                        compact.work_budget().checked_add(work).unwrap().limits().is_err()
+                    });
+                    let published = compact.lower_next();
+                    if exceeds_work {
+                        assert!(matches!(published, Err(Error::Bounds)));
+                        assert_eq!(attempts,
+                            super::super::super::prepared_tensor_map::native_attempts());
+                        assert_eq!(compact.ops.len(), index);
+                        assert_eq!(compact.next, native_first);
+                        assert_eq!(compact.cursor, index);
+                        assert_eq!(compact.work_budget(), prior_work);
+                        assert!(compact.failed);
+                        let failure = compact.failure_site().unwrap();
+                        assert_eq!(failure.operation, op.id);
+                        assert_eq!(failure.operator, Op::Silu);
+                        assert_eq!(failure.step, index);
+                        assert_eq!(failure.next_virtual_owner, native_first);
+                        assert!(compact.lower_next().is_err());
+                        assert!(compact.freeze_quote(&vec![last.clone().unwrap()]).is_err());
+                        eprintln!("Qwen MLP q={query}: NO-GO at {}; test-control native tiles=1; prior={:?}; built-tile scheduled SiLU={:?}",
+                            op.id, compact.work_budget(), silu_work.unwrap());
+                        refused = true;
+                        break;
+                    }
+                    let published = published.unwrap();
+                    // Actual compact publication gates native construction.
+                    let output = expanded_region_op(&mut expanded, &sources, op, a, b);
+                    let nodes = match index {
+                        0 | 1 | 4 => 3,
+                        2 => 2,
+                        3 => 3 * (query * 4864).div_ceil(128),
+                        5 => 3 * (query * 896).div_ceil(128),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(expanded.nodes.len() - native_first, nodes);
+                    let descriptor = compact.descriptor_census().last().unwrap();
+                    assert_eq!((descriptor.virtual_start, descriptor.virtual_end),
+                        (native_first, native_first + nodes));
+                    assert_eq!(compact.next, expanded.nodes.len());
+                    assert_eq!(published.logical.dimensions(), output.shape.as_slice());
+                    assert!(published.words().eq(output.words.iter()));
+                    assert!(published.word(output.words.len()).is_err());
+                    assert_eq!(published.bounds, expanded.bounds(&output.words).unwrap());
+                    assert_eq!(compact.work_budget(),
+                        schedule_work(&expanded.nodes[first..]).unwrap());
+                    if matches!(index, 0 | 1 | 4) {
+                        let key = op.attributes["weight"].as_str().unwrap();
+                        let PublishedKind::Projection { weight, source, .. } =
+                            &compact.ops[index].kind else { panic!("original source projection"); };
+                        assert!(std::ptr::eq(*source, &sources[key]));
+                        assert!(matches!(&imports.nodes[*weight].code,
+                            Code::PublicInput { key: actual, .. } if actual == key));
+                        let Code::PublicProduct { weight: native_weight, .. } =
+                            &expanded.nodes[native_first + 1].code else { panic!("native public projection"); };
+                        assert_eq!(weight, native_weight);
+                        if index == 1 {
+                            let PublishedKind::Projection { weight: gate, .. } =
+                                &compact.ops[0].kind else { unreachable!() };
+                            assert_ne!(gate, weight);
+                        }
+                    }
+                    values.insert(op.id.clone(), output);
+                    last = Some(published);
+                }
+                let mut hash = Sha256::new();
+                compact.hash_expanded_nodes(&mut hash).unwrap();
+                assert_eq!(<[u8; 32]>::from(hash.finalize()),
+                    hash_expanded_binary_nodes(&expanded.nodes[first..]));
+                assert_eq!(before, (imports.nodes.len(), imports.allocated, imports.tensors.len()));
+                if refused {
+                    continue;
+                }
+                let last = last.unwrap();
+                assert_eq!(compact.cursor, 6);
+                assert_eq!(compact.stored_descriptors(), imports.nodes.len() + 6);
+                assert_eq!(expanded.nodes.len() - first, if query == 4 { 551 } else { 686 });
+                assert!(!compact.failed);
+                assert!(compact.failure_site().is_none());
+                let mut foreign = make_compact();
+                let mut foreign_output = None;
+                for _ in 0..6 {
+                    foreign_output = Some(foreign.lower_next().unwrap());
+                }
+                let foreign_output = foreign_output.unwrap();
+                assert_eq!(last.logical, foreign_output.logical);
+                assert!(last.words().eq(foreign_output.words()));
+                assert!(matches!(compact.freeze_quote(&vec![foreign_output.clone()]),
+                    Err(Error::Binding)));
+                assert!(matches!(foreign.freeze(vec![last.clone()], MAX_PROGRAM_BYTES),
+                    Err(Error::Binding)));
+                let work = compact.work_budget();
+                let attempts = super::super::super::prepared_tensor_map::native_attempts();
+                let frozen = compact.freeze(vec![last.clone()], MAX_PROGRAM_BYTES).unwrap();
+                assert_eq!(attempts, super::super::super::prepared_tensor_map::native_attempts());
+                assert_eq!(frozen.work_budget(), work);
+                assert_eq!(frozen.next_virtual_owner(), expanded.nodes.len());
+                assert_eq!(frozen.recipe_name(5), Some(region.output.as_str()));
+                assert_eq!(frozen.exports().len(), 1);
+                assert_eq!(frozen.descriptor_census().count(), 6);
+                assert!(frozen.resolve(&foreign_output).is_err());
+                let returned = frozen.output().unwrap();
+                frozen.resolve(returned).unwrap();
+                assert_eq!(returned.bounds, last.bounds);
+                assert!(returned.words().eq(values[&region.output].words.iter()));
+                for lane in 0..query * 896 {
+                    assert_eq!(frozen.word(&frozen.exports()[0], lane).unwrap(),
+                        values[&region.output].words.at(lane));
+                }
+                assert!(frozen.word(&last, query * 896).is_err());
+                assert_eq!(before, (imports.nodes.len(), imports.allocated, imports.tensors.len()));
+                eprintln!("Qwen MLP q={query}: GO; descriptors=6; native_nodes={}; work={work:?}",
+                    expanded.nodes.len() - first);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

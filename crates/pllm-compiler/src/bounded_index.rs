@@ -178,6 +178,12 @@ impl<T> ExactBuffer<T> {
     pub(crate) fn finish(self) -> Result<Box<[T]>, Error> {
         self.backing.finish().map_err(buffer_error)
     }
+
+    /// Transfer the live prefix and backing without requiring a full buffer.
+    #[cfg(test)] // Used by dormant flat storage candidates.
+    pub(crate) fn into_initialized_vec(self) -> Vec<T> {
+        self.backing.into_initialized_vec()
+    }
 }
 
 /// Original grouping factory for Copy rows, including its exact allocation and
@@ -721,6 +727,14 @@ pub(crate) mod keyed {
     }
     impl<K, V> ExactSizeIterator for MatchIter<'_, '_, K, V> {}
 }
+
+#[cfg(test)]
+#[path = "bounded_index_flat_registry.rs"]
+pub(crate) mod flat_registry;
+
+#[cfg(test)]
+#[path = "bounded_index_heapsort_quote_tests.rs"]
+mod heapsort_quote_tests;
 
 #[cfg(test)]
 #[path = "bounded_index_tests.rs"]

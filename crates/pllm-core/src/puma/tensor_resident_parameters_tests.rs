@@ -131,6 +131,76 @@ fn checked_rows_real_resident_and_ordinary_producers_are_distinct_and_uncertifie
 }
 
 #[test]
+fn checked_rows_exact_geometry_resources_survive_refusal_commit_and_output_take() {
+    // Native custody/commit coverage only: no compiler publication, source
+    // authority, prepaid capacity, cap fit, or funded execution claim.
+    for rows in 1..=4 {
+        let args = CheckedRowsArgs { rows, width: 128, ..checked_rows_args() };
+        // Keep the ordinary FactoryOutput alive throughout the resident path.
+        // This is shared-factory parity, not an independent numerical oracle.
+        let ordinary = build_core(&Construction::CheckedRangeRows { rows, width: 128 },
+            &FactoryParameters::CheckedRangeRows {
+                incoming: args.incoming, accepted: args.accepted, fallback: args.fallback,
+            }).unwrap();
+        let expected_resources = ordinary.program().resources().unwrap();
+        let expected_work = ordinary.program().work_budget();
+        let expected_digest = ordinary.program().digest();
+        let mut slot = NativeFinishSlot::empty();
+        let mut output = None;
+        // Stop the genuine resident recipe after transfer, before commit/take.
+        CHECKED_ROWS_FAULT.with(|pending| {
+            assert!(pending.replace(Some((CheckedRowsStage::Transferred, 1, false))).is_none());
+        });
+        assert_eq!(slot.build_checked_rows(&args, &mut output), Err(Error::Binding));
+        assert!(output.is_none());
+        {
+            let program = slot.program.as_ref().unwrap();
+            let predicate_provenance::Extension::CheckedRowsIdentity(identity) = &program.extension else {
+                panic!("resident checked rows identity missing");
+            };
+            assert_eq!((identity.rows, identity.width), (rows as u64, 128));
+            assert_eq!(program.lanes, rows * 128);
+            assert_eq!(program.work_budget(), expected_work);
+            assert_eq!(program.digest(), expected_digest);
+            assert_eq!(program.resources().unwrap(), expected_resources);
+        }
+
+        // Same lane count, wrong row/width decomposition must not publish.
+        let wrong_geometry = CheckedRowsArgs { rows: rows * 2, width: 64, ..checked_rows_args() };
+        assert_eq!(slot.commit_checked_rows(&wrong_geometry, &mut output), Err(Error::Binding));
+        assert!(output.is_none());
+        assert_eq!(slot.program.as_ref().unwrap().resources().unwrap(), expected_resources);
+        assert_eq!(slot.program.as_ref().unwrap().digest(), expected_digest);
+
+        // Even an otherwise matching genuine output cannot be overwritten.
+        let ordinary_before = output_snapshot(&ordinary);
+        output = Some(ordinary);
+        assert_eq!(slot.commit_checked_rows(&args, &mut output), Err(Error::Binding));
+        assert_eq!(output_snapshot(output.as_ref().unwrap()), ordinary_before);
+        assert_eq!(slot.program.as_ref().unwrap().resources().unwrap(), expected_resources);
+        let ordinary = output.take().unwrap();
+
+        // Commit the retained program, not a rebuilt surrogate. Query the full
+        // public Resources before and after the caller takes this same output.
+        slot.commit_checked_rows(&args, &mut output).unwrap();
+        assert!(slot.program.is_none());
+        let committed = output.as_ref().unwrap();
+        same_output(committed, &ordinary);
+        assert_eq!(committed.producer, ResourceProducer::CheckedRangeRows);
+        assert_eq!(committed.certificate(), ProducedCertificate::None);
+        assert_eq!(committed.program().resources().unwrap(), expected_resources);
+        let committed_before = output_snapshot(committed);
+        let taken = output.take().unwrap();
+        assert!(output.is_none());
+        assert_eq!(output_snapshot(&taken), committed_before);
+        assert_eq!(taken.program().work_budget(), expected_work);
+        assert_eq!(taken.program().digest(), expected_digest);
+        assert_eq!(taken.program().resources().unwrap(), expected_resources);
+        assert_eq!(ordinary.program().resources().unwrap(), expected_resources);
+    }
+}
+
+#[test]
 fn checked_rows_recipe_failure_retains_installed_builder_and_burns_schedule() {
     let mut occupied = Some(build_core(&Construction::AllValid { lanes: 1 }, &FactoryParameters::AllValid).unwrap());
     let occupied_digest = occupied.as_ref().unwrap().program.digest();

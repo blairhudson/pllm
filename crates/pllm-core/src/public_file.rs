@@ -269,6 +269,33 @@ fn format_read_error(error: PublicReadError) -> String {
 }
 
 impl<M> PublicFileStorage<File, M> {
+    /// Authorize each remaining-suffix positional read before borrowing its
+    /// descriptor. Any error, including EINTR, returns immediately; output may
+    /// contain a modified prefix and is unusable on error. No legacy fallback.
+    ///
+    /// Finite pre-debit and call limits belong to the caller's authorization
+    /// callback. Controls are unqualified for funding; the one-shot native
+    /// profile is macOS-only, not a guarantee for every Unix backend.
+    #[cfg(unix)]
+    pub fn read_authorized<E>(
+        &self, offset: u64, dst: &mut [u8],
+        authorize: &mut impl FnMut(IoAttempt) -> Result<(), E>,
+    ) -> Result<(), FacadeError<E>> {
+        self.read_authorized_with(offset, dst, authorize, read_at_once)
+    }
+
+    #[cfg(unix)]
+    fn read_authorized_with<E>(
+        &self, offset: u64, dst: &mut [u8],
+        authorize: &mut impl FnMut(IoAttempt) -> Result<(), E>,
+        mut attempt: impl FnMut(std::os::fd::BorrowedFd<'_>, &mut [u8], u64) -> Result<usize, IoOnceError>,
+    ) -> Result<(), FacadeError<E>> {
+        read_positional_authorized(self.size, offset, dst, authorize, |suffix, absolute| {
+            use std::os::fd::AsFd;
+            attempt(self.file.file.as_fd(), suffix, absolute).map_err(FacadeError::Io)
+        })
+    }
+
     /// Deliberately invalidate this anonymous snapshot for EOF regressions.
     /// Cached size/digest remain sealed; no file, path or descriptor escapes.
     /// Requires exclusive per-test ownership of snapshot mutation.
@@ -327,6 +354,15 @@ impl<B, M> PublicFileStorage<B, M> {
 impl<B> PublicFileStorage<B> {
     pub(crate) fn max_i8(&self) -> u32 {
         self.max_i8
+    }
+}
+
+#[cfg(all(unix, any(test, feature = "insecure-test-support")))]
+impl PublicFile {
+    /// Inspect the sealed byte statistic in cross-crate writer regressions.
+    #[doc(hidden)]
+    pub fn max_i8_for_tests(&self) -> u32 {
+        self.max_i8()
     }
 }
 
@@ -883,9 +919,9 @@ pub fn public_byte_file_lifecycle_logical_quote_v1() -> Option<PublicFileLifecyc
     })
 }
 
-// Experimental leaf only: no production writer, statistic consumer or v1 quote
-// uses this reducer. The input remains a borrowed view of the original bytes.
-#[cfg(test)]
+// Experimental leaf only: no production writer or v1 quote uses this reducer.
+// The input remains a borrowed view of the original bytes.
+#[cfg(any(test, all(unix, feature = "insecure-test-support")))]
 fn signed_i8_max_abs(bytes: &[u8]) -> u32 {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
@@ -899,7 +935,11 @@ fn signed_i8_max_abs(bytes: &[u8]) -> u32 {
     }
 }
 
-#[cfg(all(test, target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(
+    any(test, all(unix, feature = "insecure-test-support")),
+    target_arch = "aarch64",
+    target_feature = "neon"
+))]
 fn signed_i8_max_abs_neon(bytes: &[u8]) -> u32 {
     use std::arch::aarch64::{
         vabsq_s8, vdupq_n_u8, vld1q_s8, vmaxq_u8, vmaxvq_u8, vreinterpretq_u8_s8,
@@ -984,14 +1024,20 @@ macro_rules! string_append_statements {
 // Empty metadata emits no call and no scalar metadata work in the byte writer.
 macro_rules! emit_write_typed {
     ($self:ident, $pending:ident, $bytes:ident, [$($metadata:tt)*]) => {
-    /// Constant-payload append. Taking Pending first makes Bounds and Io sticky
-    /// retirement, not retries. Native I/O errors are dropped unformatted;
-    /// transient std errors are not claimed heap-free. No permission is minted.
-    /// The coefficient writer preserves signed-i8 bookkeeping; the byte writer
-    /// updates only digest and written count. See `public_write_logical_quote_v1`
-    /// or `public_byte_write_logical_quote_v1` respectively for opaque boundaries
-    /// and caller funding/custody requirements, not physical-attempt I/O prices.
-    pub fn write_typed(&mut $self, $bytes: &[u8]) -> Result<(), PublicWriteError> {
+        emit_write_typed!(
+            /// Constant-payload append. Taking Pending first makes Bounds and Io sticky
+            /// retirement, not retries. Native I/O errors are dropped unformatted;
+            /// transient std errors are not claimed heap-free. No permission is minted.
+            /// The coefficient writer preserves signed-i8 bookkeeping; the byte writer
+            /// updates only digest and written count. See `public_write_logical_quote_v1`
+            /// or `public_byte_write_logical_quote_v1` respectively for opaque boundaries
+            /// and caller funding/custody requirements, not physical-attempt I/O prices.
+            write_typed; $self, $pending, $bytes, [$($metadata)*]
+        );
+    };
+    ($(#[$attr:meta])* $name:ident; $self:ident, $pending:ident, $bytes:ident, [$($metadata:tt)*]) => {
+    $(#[$attr])*
+    pub fn $name(&mut $self, $bytes: &[u8]) -> Result<(), PublicWriteError> {
         let mut $pending = $self.pending.take().ok_or(PublicWriteError::Closed)?;
         if $bytes.is_empty()
             || $bytes.len() > MAX_CHUNK_BYTES
@@ -1106,6 +1152,9 @@ macro_rules! emit_file_constructors {
     };
 }
 
+#[cfg(all(unix, any(test, feature = "insecure-test-support")))]
+include!("public_file_block_stat_writer_test_support.rs");
+
 impl PublicFileWriter {
     emit_file_constructors!();
     emit_with_directory!(with_directory, size, expected, directory, file, owner, String,
@@ -1127,8 +1176,10 @@ impl PublicFileWriter {
         Ok(())
     }
 
-    #[cfg(all(unix, test))]
-    fn write_block_stat_for_tests(&mut self, bytes: &[u8]) -> Result<(), String> {
+    /// Test-only String append using the experimental exact byte reducer.
+    #[cfg(all(unix, any(test, feature = "insecure-test-support")))]
+    #[doc(hidden)]
+    pub fn write_block_stat_for_tests(&mut self, bytes: &[u8]) -> Result<(), String> {
         string_append_statements!(self, pending, bytes, [
             pending.max_i8 = pending.max_i8.max(signed_i8_max_abs(bytes));
         ]);
@@ -1136,6 +1187,15 @@ impl PublicFileWriter {
     }
 
     emit_write_typed!(self, pending, bytes, [append_i8_stat!(pending, bytes);]);
+
+    #[cfg(all(unix, any(test, feature = "insecure-test-support")))]
+    emit_write_typed!(
+        /// Test-only typed append using the experimental exact byte reducer.
+        #[doc(hidden)]
+        write_typed_block_stat_for_tests; self, pending, bytes, [
+            pending.max_i8 = pending.max_i8.max(signed_i8_max_abs(bytes));
+        ]
+    );
 }
 
 impl PublicByteFileWriter {
@@ -1154,6 +1214,48 @@ impl PublicByteFileWriter {
                 .ok_or(PublicFileCreateError::ObservationUnsupported)?,
         ).map_err(PublicFileCreateError::Directory)?, ());
     emit_write_typed!(self, pending, bytes, []);
+
+    /// Experimental exact-piece append, not the ordinary `write_typed` policy.
+    /// macOS only: authorize the whole bounded piece once, then borrow the
+    /// actual File descriptor for one `write_once`. Only an exact full result
+    /// advances digest/count. Every refusal, short result, error or unwind
+    /// retires Pending; no retry, fallback, refund or partial snapshot exists.
+    /// Other Unix targets refuse before authorization or descriptor borrowing.
+    /// No tariff, native-memory bound or physical-close acknowledgment follows.
+    #[cfg(all(unix, any(test, feature = "insecure-test-support")))]
+    #[doc(hidden)]
+    pub fn write_exact_piece_authorized_for_tests<E>(
+        &mut self, bytes: &[u8],
+        authorize: &mut impl FnMut(IoAttempt) -> Result<(), E>,
+    ) -> Result<(), FacadeError<E>> {
+        self.write_exact_piece_authorized_with(bytes, authorize, write_once)
+    }
+
+    // Per-call private injection only; no hook or generic descriptor escapes.
+    #[cfg(all(unix, any(test, feature = "insecure-test-support")))]
+    fn write_exact_piece_authorized_with<E>(
+        &mut self, bytes: &[u8],
+        authorize: &mut impl FnMut(IoAttempt) -> Result<(), E>,
+        attempt: impl FnOnce(std::os::fd::BorrowedFd<'_>, &[u8]) -> Result<usize, IoOnceError>,
+    ) -> Result<(), FacadeError<E>> {
+        let mut pending = self.pending.take().ok_or(FacadeError::Closed)?;
+        if bytes.is_empty() || bytes.len() > MAX_CHUNK_BYTES
+            || pending.written.checked_add(bytes.len() as u64).is_none_or(|end| end > pending.size)
+        { return Err(FacadeError::Bounds); }
+        if !cfg!(target_os = "macos") {
+            return Err(FacadeError::Io(IoOnceError::Unsupported));
+        }
+        authorize(IoAttempt::Write {
+            bytes: bytes.len(), logical_offset: pending.written,
+        }).map_err(FacadeError::Authorization)?;
+        use std::os::fd::AsFd;
+        let n = attempt(pending.file.as_fd(), bytes).map_err(FacadeError::Io)?;
+        if n == 0 { return Err(FacadeError::WriteZero); }
+        if n != bytes.len() { return Err(FacadeError::Backend); }
+        complete_append!(pending, bytes, []);
+        self.pending = Some(pending);
+        Ok(())
+    }
 }
 
 // Finish census: self/Option take/ok_or/Result/ControlFlow/residual/Pending;
@@ -1328,28 +1430,49 @@ impl PublicFileBacking<FileLease> {
         authorize: &mut impl FnMut(IoAttempt) -> Result<(), E>,
         mut attempt: impl FnMut(std::os::fd::BorrowedFd<'_>, &mut [u8], u64) -> Result<usize, IoOnceError>,
     ) -> Result<(), FacadeError<E>> {
-        if dst.is_empty() || dst.len() > MAX_CHUNK_BYTES
-            || offset.checked_add(dst.len() as u64).is_none_or(|end| end > size)
-        { return Err(FacadeError::Bounds); }
-        let mut done = 0;
-        while done < dst.len() {
-            authorize(IoAttempt::Read { bytes: dst.len() - done, offset: offset + done as u64 })
-                .map_err(FacadeError::Authorization)?;
-            let remaining = dst.len() - done;
-            let n = attempt(self.file.descriptor().ok_or(FacadeError::DescriptorUnavailable)?,
-                &mut dst[done..], offset + done as u64).map_err(FacadeError::Io)?;
-            if n == 0 { return Err(FacadeError::UnexpectedEof); }
-            if n > remaining { return Err(FacadeError::Backend); }
-            done += n;
-        }
-        Ok(())
+        read_positional_authorized(size, offset, dst, authorize, |suffix, absolute| {
+            attempt(self.file.descriptor().ok_or(FacadeError::DescriptorUnavailable)?,
+                suffix, absolute).map_err(FacadeError::Io)
+        })
     }
 
+}
+
+/// Shared validation, proposal and progress only. The attempt closure resolves
+/// the actual descriptor after authorization succeeds; no backing view escapes.
+#[cfg(unix)]
+fn read_positional_authorized<E>(
+    size: u64, offset: u64, dst: &mut [u8],
+    authorize: &mut impl FnMut(IoAttempt) -> Result<(), E>,
+    mut attempt: impl FnMut(&mut [u8], u64) -> Result<usize, FacadeError<E>>,
+) -> Result<(), FacadeError<E>> {
+    if dst.is_empty() || dst.len() > MAX_CHUNK_BYTES
+        || offset.checked_add(dst.len() as u64).is_none_or(|end| end > size)
+    { return Err(FacadeError::Bounds); }
+    let mut done = 0;
+    while done < dst.len() {
+        authorize(IoAttempt::Read { bytes: dst.len() - done, offset: offset + done as u64 })
+            .map_err(FacadeError::Authorization)?;
+        let remaining = dst.len() - done;
+        let n = attempt(&mut dst[done..], offset + done as u64)?;
+        if n == 0 { return Err(FacadeError::UnexpectedEof); }
+        if n > remaining { return Err(FacadeError::Backend); }
+        done += n;
+    }
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
 #[path = "public_file_resident_tests.rs"]
 mod resident_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "public_file_authorized_read_tests.rs"]
+mod authorized_read_tests;
+
+#[cfg(all(test, unix))]
+#[path = "public_file_exact_piece_tests.rs"]
+mod exact_piece_tests;
 
 pub(crate) fn read_at(file: &File, data: &mut [u8], offset: u64) -> Result<(), String> {
     read_at_unformatted(file, data, offset).map_err(format_read_error)

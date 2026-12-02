@@ -276,6 +276,115 @@ fn source_work_actual_mapper_once_and_retirement_owners_stay_separate() {
 }
 
 #[test]
+fn source_work_installed_replay_qwen_4_plus_2_successful_norm_slice() {
+    // Independent pinned Qwen 4+2 geometry, matching the four norm requests in
+    // source/compact_publisher_tests.rs. One installed-replay norm pass, not the
+    // two-pass projection below or a complete replay-work accounting.
+    // Arithmetic only: no scan, model, graph, source values or live quote.
+    let counts = |rows: u64, columns: u64, block_rows: u64| {
+        assert!(rows > 0 && columns > 0 && block_rows > 0);
+        let blocks = rows.checked_sub(1).unwrap().checked_div(block_rows).unwrap()
+            .checked_add(1).unwrap();
+        let successors = blocks.checked_sub(1).unwrap();
+        // Independent row-boundary enumeration includes a partial final block;
+        // only nonfinal boundaries construct a successor.
+        let mut completed = 0u64;
+        let mut replaced = 0u64;
+        for row in 1..=rows {
+            if row % block_rows == 0 || row == rows {
+                completed = completed.checked_add(1).unwrap();
+                if row != rows {
+                    replaced = replaced.checked_add(1).unwrap();
+                }
+            }
+        }
+        assert_eq!((completed, replaced), (blocks, successors));
+        let finish_columns = blocks.checked_mul(columns).unwrap();
+        let successor_columns = successors.checked_mul(columns).unwrap();
+        assert_eq!(finish_columns.checked_sub(successor_columns), Some(columns));
+        (rows.checked_mul(columns).unwrap(), rows, blocks, finish_columns,
+            successors, successor_columns)
+    };
+    // Single full/partial block, exact boundary, partial tail and block_rows=1.
+    for (geometry, expected) in [
+        ((1, 3, 64), (3, 1, 1, 3, 0, 0)),
+        ((64, 3, 64), (192, 64, 1, 3, 0, 0)),
+        ((128, 3, 64), (384, 128, 2, 6, 1, 3)),
+        ((129, 3, 64), (387, 129, 3, 9, 2, 6)),
+        ((3, 2, 1), (6, 3, 3, 6, 2, 4)),
+    ] {
+        assert_eq!(counts(geometry.0, geometry.1, geometry.2), expected);
+    }
+    let layers = 24u64;
+    let mut totals = [0u64; 6];
+    for (name, geometry, expected) in [
+        ("q.weight", (896, 896, 64), (802_816, 896, 14, 12_544, 13, 11_648)),
+        ("k.weight", (128, 896, 64), (114_688, 128, 2, 1_792, 1, 896)),
+        ("q.bias", (896, 1, 64), (896, 896, 14, 14, 13, 13)),
+        ("k.bias", (128, 1, 64), (128, 128, 2, 2, 1, 1)),
+    ] {
+        let actual = counts(geometry.0, geometry.1, geometry.2);
+        assert_eq!(actual, expected, "{name}");
+        for (total, count) in totals.iter_mut().zip([
+            actual.0, actual.1, actual.2, actual.3, actual.4, actual.5,
+        ]) {
+            *total = total.checked_add(count.checked_mul(layers).unwrap()).unwrap();
+        }
+    }
+    let [n, rows, b, cf, s, cs] = totals;
+    assert_eq!(totals, [22_044_672, 49_152, 768, 344_448, 672, 301_392]);
+    let records = 4u64.checked_mul(layers).unwrap();
+    assert_eq!(b.checked_sub(records), Some(s));
+    // Initial constructors' columns are excluded from successor initialization.
+    let initial_columns = (896u64 + 896 + 1 + 1).checked_mul(layers).unwrap();
+    assert_eq!(cf.checked_sub(initial_columns), Some(cs));
+
+    let r = scan_work_rates().unwrap();
+    let q = r.core_append;
+    let l = r.core_lifecycle;
+    assert_eq!(l.append, q); // Same append rates, not a second append charge.
+    let singleton_and_row_close = weighted_source_work([
+        (n, r.local_k_n), (n, r.adapter_append_v),
+        (n, q.append_entry), (n, q.value), (rows, q.completed_row),
+    ]).unwrap();
+    // Conservative LP64 audit floor for these five terms, not an exact rate
+    // snapshot, physical byte measurement or admission/budget threshold.
+    #[cfg(target_pointer_width = "64")]
+    assert!(singleton_and_row_close >= 82_875_949_056);
+    let inner_finish_and_push = weighted_source_work([
+        (b, r.local_k_b), (b, r.adapter_finish_f), (b, l.finish),
+        (cf, l.finish_column),
+    ]).unwrap();
+    let successors = weighted_source_work([
+        (s, r.local_k_r), (s, r.preflight_p), (s, r.preflight_a),
+        (s, r.adapter_construct_u), (s, l.construct), (cs, l.initialize_column),
+    ]).unwrap();
+    let successful_norm_slice = weighted_source_work([
+        (1, singleton_and_row_close), (1, inner_finish_and_push), (1, successors),
+    ]).unwrap();
+    assert_eq!(successful_norm_slice, weighted_source_work([
+        (n, r.local_k_n), (n, r.adapter_append_v),
+        (n, q.append_entry), (n, q.value), (rows, q.completed_row),
+        (b, r.local_k_b), (b, r.adapter_finish_f), (b, l.finish),
+        (cf, l.finish_column), (s, r.local_k_r),
+        (s, r.preflight_p), (s, r.preflight_a), (s, r.adapter_construct_u),
+        (s, l.construct), (cs, l.initialize_column),
+    ]).unwrap());
+    // Deliberately EXCLUDED: initial source/adapter/core constructors and their
+    // preflights/column initialization; outer source finish and validation;
+    // all retirement, refusal/error/terminal paths and extra bounded guards.
+    // Also excluded: other replay paths (tensor/gamma conversion, records/maps,
+    // comparisons/clones, digest/file work, caller propagation and cleanup).
+    // Logical source-work slice only: no live quote/slopes/caps, complete replay
+    // cost, funding, admission, activation or security claim.
+    println!("INSTALLED_REPLAY_NORM layers={layers} T={records} N={n} R={rows} B={b} Cf={cf} S={s} Cs={cs}");
+    println!("singleton_and_row_close={singleton_and_row_close}");
+    println!("inner_finish_and_push={inner_finish_and_push}");
+    println!("successors={successors}");
+    println!("successful_norm_slice={successful_norm_slice}");
+}
+
+#[test]
 fn source_projection1_successful_norm_component() {
     // Generic Q/K-and-bias-like geometry only: no checkpoint binding, selected
     // source bias/dimensions, model count or actual call-graph claim.
@@ -688,9 +797,11 @@ fn request_fixture() -> DecoderGraph {
 
 fn compare_requests(graph: &DecoderGraph) -> Result<BTreeMap<String, (usize, usize, usize)>, Error> {
     let before = graph.clone();
+    let flat = flat_requests_tests::candidate_for_parity(graph);
     let legacy = requests(graph);
     let funded = requests_funded(graph);
     assert_eq!(funded, legacy);
+    flat_requests_tests::assert_sorted_parity(flat, &funded);
     assert_eq!(graph, &before);
     funded
 }

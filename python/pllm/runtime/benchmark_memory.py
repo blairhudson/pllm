@@ -742,6 +742,31 @@ def _bound_envelope_contract(experiment, source, *, rows: int, outputs: int) -> 
     return retained
 
 
+def _admitted_replicated_memory(experiment, source, *, max_input_tokens, max_output_tokens,
+                                cache_bytes=0, cache_bound_tokens=None,
+                                memory_safety_margin_percent=25):
+    """Price an already admitted source's saved envelope, without source ingress."""
+    _memory_margin(memory_safety_margin_percent)
+    try:
+        if any(type(value) is not int or not 1 <= value <= 32768
+               for value in (max_input_tokens, max_output_tokens)):
+            raise ValueError("memory admission requires bounded positive workload counts")
+        if (max_input_tokens > experiment.budget.max_input_tokens
+                or max_output_tokens > experiment.budget.max_new_tokens):
+            raise BenchmarkMemoryError("GKM measurement exceeds its saved workload envelope")
+        runtime = _bound_envelope_contract(experiment, source,
+            rows=max_input_tokens, outputs=max_output_tokens)
+    except (ValueError, TypeError, KeyError, OverflowError) as error:
+        raise BenchmarkMemoryError("source-bound memory envelope rejected") from error
+    contract = source.contract
+    checkpoint_bytes = sum(row["size"] for row in source.source_lock["files"]
+                           if row["path"].endswith(".safetensors"))
+    return _replicated_memory(source.config, experiment.pipeline,
+        contract["input_rows"], contract["decode_steps"] + 1,
+        cache_bytes, cache_bound_tokens, checkpoint_bytes, memory_safety_margin_percent,
+        runtime_contract=runtime, experiment=experiment)
+
+
 def _replicated_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound, checkpoint_bytes,
                        memory_safety_margin_percent=25, *, runtime_contract: bytes | None = None,
                        experiment=None):
@@ -1476,6 +1501,7 @@ def benchmark_memory(model, *, max_input_tokens=None, max_output_tokens=None, in
     checkpoint_bytes = 0
     store = None
     bound_runtime = None
+    estimate = None
     if options.client_runtime == "compiled_fss_v1":
         if not isinstance(model, Experiment):
             raise BenchmarkMemoryError("FuseFSS source preflight requires complete Experiment")
@@ -1531,28 +1557,35 @@ def benchmark_memory(model, *, max_input_tokens=None, max_output_tokens=None, in
 
         if isinstance(model, Experiment):
             admitted = admit_source(model)
-            try:
-                if any(type(value) is not int or not 1 <= value <= 32768
-                       for value in (max_input_tokens, max_output_tokens)):
-                    raise ValueError("memory admission requires bounded positive workload counts")
-                if (max_input_tokens > model.budget.max_input_tokens
-                        or max_output_tokens > model.budget.max_new_tokens):
-                    raise BenchmarkMemoryError("GKM measurement exceeds its saved workload envelope")
-                bound_runtime = _bound_envelope_contract(model, admitted,
-                    rows=max_input_tokens, outputs=max_output_tokens)
-            except (ValueError, TypeError, KeyError, OverflowError) as error:
-                raise BenchmarkMemoryError("source-bound memory envelope rejected") from error
+            if options.client_runtime == "compiled_replicated_v1":
+                estimate = _admitted_replicated_memory(model, admitted,
+                    max_input_tokens=max_input_tokens, max_output_tokens=max_output_tokens,
+                    cache_bytes=cache_bytes, cache_bound_tokens=cache_bound_tokens,
+                    memory_safety_margin_percent=memory_safety_margin_percent)
+            else:
+                try:
+                    if any(type(value) is not int or not 1 <= value <= 32768
+                           for value in (max_input_tokens, max_output_tokens)):
+                        raise ValueError("memory admission requires bounded positive workload counts")
+                    if (max_input_tokens > model.budget.max_input_tokens
+                            or max_output_tokens > model.budget.max_new_tokens):
+                        raise BenchmarkMemoryError("GKM measurement exceeds its saved workload envelope")
+                    bound_runtime = _bound_envelope_contract(model, admitted,
+                        rows=max_input_tokens, outputs=max_output_tokens)
+                except (ValueError, TypeError, KeyError, OverflowError) as error:
+                    raise BenchmarkMemoryError("source-bound memory envelope rejected") from error
         else:
             admitted = admit_source(source, input_rows=max_input_tokens,
                                     decode_steps=max_output_tokens - 1)
-        config = admitted.config
-        checkpoint_bytes = sum(row["size"] for row in admitted.source_lock["files"]
-                               if row["path"].endswith(".safetensors"))
-        # Runtime owners are bound to the saved full envelope, even for a
-        # smaller measurement. Price the contract those owners will allocate.
-        contract = admitted.contract
-        max_input_tokens = contract["input_rows"]
-        max_output_tokens = contract["decode_steps"] + 1
+        if estimate is None:
+            config = admitted.config
+            checkpoint_bytes = sum(row["size"] for row in admitted.source_lock["files"]
+                                   if row["path"].endswith(".safetensors"))
+            # Runtime owners are bound to the saved full envelope, even for a
+            # smaller measurement. Price the contract those owners will allocate.
+            contract = admitted.contract
+            max_input_tokens = contract["input_rows"]
+            max_output_tokens = contract["decode_steps"] + 1
     elif source.kind == "tiny":
         from pllm.sources import _tiny_model_config
         config = _tiny_model_config()
@@ -1578,7 +1611,7 @@ def benchmark_memory(model, *, max_input_tokens=None, max_output_tokens=None, in
             cache_bytes, cache_bound_tokens, checkpoint_bytes, memory_safety_margin_percent,
             runtime_contract=bound_runtime,
             **({"experiment": model} if options.client_runtime == "compiled_replicated_v1" else {}))
-    else:
+    elif estimate is None:
         estimate = estimate_memory(config, pipeline, max_input_tokens=max_input_tokens,
                                    max_output_tokens=max_output_tokens, inventory_rows=inventory_rows,
                                    cache_bytes=cache_bytes, cache_bound_tokens=cache_bound_tokens,

@@ -575,6 +575,117 @@ fn checked_range_lifecycle_and_fresh_repetition() {
 }
 
 #[test]
+fn checked_range_inactive_incoming_interval_changes_only_exact_binding() {
+    let incoming = Interval::new(-12, 12).unwrap();
+    let full = Interval::new(i64::MIN, i64::MAX).unwrap();
+    let accepted = Interval::new(-9, 9).unwrap();
+    let narrow = Program::checked_range(128, incoming, accepted, 0).unwrap();
+    let wide = Program::checked_range(128, full, accepted, 0).unwrap();
+
+    // Compare actual operands/constants and every per-node envelope, not just
+    // final values or a cost proxy. Only the input's public bounds may differ.
+    assert_eq!(
+        narrow.nodes[0].unwrap(),
+        Node {
+            instruction: Instruction::Input,
+            bounds: incoming,
+            bit: false,
+            lanes: 128,
+        }
+    );
+    assert_eq!(
+        wide.nodes[0].unwrap(),
+        Node {
+            bounds: full,
+            ..narrow.nodes[0].unwrap()
+        }
+    );
+    assert_eq!(&narrow.nodes[1..], &wide.nodes[1..]);
+    assert_eq!(narrow.len, wide.len);
+    assert_eq!(narrow.lanes, wide.lanes);
+    assert_eq!(narrow.numeric_profile(), CHECKED_RANGE_PROFILE);
+    assert_eq!(narrow.numeric_profile(), wide.numeric_profile());
+    assert_eq!(narrow.checked_validity, wide.checked_validity);
+    assert_eq!(narrow.last_use, wide.last_use);
+    assert_eq!(narrow.slots, wide.slots);
+    assert_eq!(narrow.register_count, wide.register_count);
+    assert_eq!(narrow.bit_widths, wide.bit_widths);
+    assert_eq!(narrow.public_affines, wide.public_affines);
+    assert_eq!(narrow.public_affine_count, wide.public_affine_count);
+    assert!(matches!(
+        narrow.extension,
+        predicate_provenance::Extension::Absent
+    ));
+    assert!(matches!(
+        wide.extension,
+        predicate_provenance::Extension::Absent
+    ));
+    assert_eq!(narrow.work_budget(), wide.work_budget());
+    assert_eq!(narrow.resources().unwrap(), wide.resources().unwrap());
+    assert_eq!(narrow.admitted_bytes(), wide.admitted_bytes());
+    assert_ne!(narrow.digest(), wide.digest());
+
+    let values: Vec<_> = (0..128)
+        .map(|i| [-12, -10, -9, 0, 9, 10, 12][i % 7])
+        .collect();
+    for program in [&narrow, &wide] {
+        let mut owners = owners(program, &values);
+        for _ in 0..program.instructions() {
+            step(&mut owners);
+        }
+        let results = owners.map(|o| o.finish_checked().unwrap());
+        assert_eq!(
+            clear_refs(results.each_ref().map(|r| &r.1)),
+            values
+                .iter()
+                .map(|&x| if (-9..=9).contains(&x) { x } else { 0 })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            clear_refs(results.each_ref().map(|r| &r.2)),
+            values
+                .iter()
+                .map(|x| i64::from((-9..=9).contains(x)))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // parties() fixes roles, session and nonce; fresh owners keep invocation,
+    // step and replay state identical. Accept the genuine same-binding control
+    // first, then reject the other program on a separate fresh receiver.
+    for (program, same_binding) in [(&narrow, true), (&wide, false)] {
+        let mut receivers = owners(&narrow, &values);
+        let mut senders = owners(program, &values);
+        let mut expected: Vec<_> = receivers
+            .iter_mut()
+            .flat_map(|o| o.start_step().unwrap().into_iter().flatten())
+            .collect();
+        let mut frames: Vec<_> = senders
+            .iter_mut()
+            .flat_map(|o| o.start_step().unwrap().into_iter().flatten())
+            .collect();
+        let expected = expected.remove(0).encode().unwrap();
+        let frame = frames.remove(0);
+        let from = frame.sender();
+        let to = frame.recipient() as usize;
+        let encoded = frame.encode().unwrap();
+        // The complete first wire frame differs ONLY in its exact SHA binding:
+        // all inner identities, routing, phase, shape and payload are identical.
+        assert_eq!(&encoded.as_bytes()[..4], &expected.as_bytes()[..4]);
+        assert_eq!(&encoded.as_bytes()[36..], &expected.as_bytes()[36..]);
+        assert_eq!(&encoded.as_bytes()[4..36], &program.digest());
+        let result = receivers[to].receive_encoded(encoded.as_bytes(), from);
+        if same_binding {
+            assert!(result.is_ok());
+            assert!(!receivers[to].retired());
+        } else {
+            assert!(matches!(result, Err(Error::Binding)));
+            assert!(receivers[to].retired());
+        }
+    }
+}
+
+#[test]
 fn checked_range_frozen_binding_replay_and_short_budget_fail_closed() {
     let full = Interval::new(i64::MIN, i64::MAX).unwrap();
     let range = Interval::new(-9, 9).unwrap();

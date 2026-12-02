@@ -70,12 +70,13 @@ class _ScopeRecord:
     __slots__ = ("phase", "started", "action_ack", "raw_value", "raw_error",
                  "fulloutcome", "capture_error", "bookkeeping_error", "next",
                  "retirement_state", "action", "args", "kwargs", "raw_only", "format_record",
-                 "format_input")
+                 "format_input", "enforcement_error")
 
     def __init__(self, phase, *, formatting=False):
         self.phase = phase
         self.started = self.action_ack = False
         self.raw_value = self.raw_error = self.fulloutcome = None
+        self.enforcement_error = None
         self.capture_error = self.bookkeeping_error = self.next = None
         self.retirement_state = "UNATTEMPTED"
         self.action = _format_policy_message if formatting else None
@@ -1136,6 +1137,8 @@ class ExecutionResourceScope:
         self.peak_rss = max(self.peak_rss, total)
         if total > self.policy.aggregate_rss_bytes:
             error = ResourcePolicyViolation("aggregate controller/owned RSS ceiling violated")
+            if failure_record is not None:
+                failure_record.enforcement_error = error
             self._fail(error, record=failure_record)
             if enforce:
                 raise error
@@ -1253,6 +1256,10 @@ class ExecutionResourceScope:
                 if exc is self.local_error:
                     raise
                 raise ResourcePolicyViolation("resource observation uncertain") from exc
+            if exc is record.enforcement_error:
+                # Only the exception owned by actual RSS enforcement passes
+                # through; a probe can raise the same type and text independently.
+                raise
             raise ResourcePolicyViolation("resource observation failed") from exc
         record.action_ack = True
         self._capture_record(record)

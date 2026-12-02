@@ -46,6 +46,8 @@ pub struct Executor {
     cursor: usize,
     column: usize,
     check_phase: u8,
+    #[cfg(test)]
+    guard_position: crate::replicated_decoder::program::compact_lowering::GuardPosition,
     pid: u32,
     #[cfg(test)]
     observed_peak: usize,
@@ -188,6 +190,8 @@ impl Executor {
             cursor: 0,
             column: 0,
             check_phase: 0,
+            #[cfg(test)]
+            guard_position: Default::default(),
             pid: std::process::id(),
             #[cfg(test)]
             observed_peak,
@@ -195,6 +199,15 @@ impl Executor {
     }
     pub fn complete(&self) -> bool {
         self.step == self.plan.ops.len() && matches!(self.active, Active::Ready(_))
+    }
+    #[cfg(test)]
+    pub(in crate::replicated_decoder) fn fixture_guard_position(
+        &self,
+    ) -> Option<crate::replicated_decoder::program::compact_lowering::GuardPosition> {
+        match self.plan.ops.get(self.step) {
+            Some(Op::RetainedCheck { .. }) => Some(self.guard_position),
+            _ => None,
+        }
     }
     pub fn cancel(&mut self) {
         self.active = Active::Retired;
@@ -309,14 +322,22 @@ impl Executor {
         self.cursor = 0;
         self.column = 0;
         self.check_phase = 0;
+        #[cfg(test)]
+        { self.guard_position = Default::default(); }
     }
     fn finish_check_tile(&mut self, len: usize) -> Result<(), Error> {
-        self.cursor = self.cursor.checked_add(len).ok_or(Error::Bounds)?;
+        let group = self.plan.ops[self.step].check_group(self.cursor,
+            #[cfg(test)] &self.guard_position)?;
+        let lanes = group.input.len();
+        if group.len != len { return Err(Error::Binding); }
+        let cursor = self.cursor.checked_add(len).ok_or(Error::Bounds)?;
+        #[cfg(test)]
+        if let Op::RetainedCheck { runs, .. } = &self.plan.ops[self.step] {
+            runs.advance(&mut self.guard_position)?;
+        }
+        self.cursor = cursor;
         self.check_phase = 0;
-        let Op::Check { input, .. } = &self.plan.ops[self.step] else {
-            return Err(Error::Binding);
-        };
-        if self.cursor == input.len() {
+        if self.cursor == lanes {
             self.next();
         }
         Ok(())
@@ -361,10 +382,8 @@ impl Executor {
                         }
                     }
                     ProductTarget::Sticky { len } => {
-                        let Op::Check { input, .. } = &self.plan.ops[self.step] else {
-                            return Err(Error::Binding);
-                        };
-                        let offset = input.len();
+                        let offset = self.plan.ops[self.step].check_group(self.cursor,
+                            #[cfg(test)] &self.guard_position)?.input.len();
                         self.store(offset, &value)?;
                         self.finish_check_tile(len)?;
                     }
@@ -423,15 +442,11 @@ impl Executor {
                     }
                     TensorTarget::AllValid => {
                         let (runtime, value) = executor.finish()?;
-                        let Op::Check {
-                            input, previous, ..
-                        } = &self.plan.ops[self.step]
-                        else {
-                            return Err(Error::Binding);
-                        };
-                        let n = tensor::MAX_TILE_LANES.min(input.len() - self.cursor);
-                        let sticky_offset = input.len();
-                        if self.cursor > 0 || previous.is_some() {
+                        let group = self.plan.ops[self.step].check_group(self.cursor,
+                            #[cfg(test)] &self.guard_position)?;
+                        let n = group.len;
+                        let sticky_offset = group.input.len();
+                        if group.sticky {
                             self.pending = Some(value);
                             self.check_phase = 2;
                         } else {
@@ -619,80 +634,58 @@ impl Executor {
                     }
                     self.next();
                 }
-                Op::Check {
-                    input,
-                    previous,
-                    checked,
-                    valid,
-                    ..
-                } => {
-                    let n = tensor::MAX_TILE_LANES.min(input.len() - self.cursor);
-                    let tile = self.cursor / tensor::MAX_TILE_LANES;
-                    match self.check_phase {
-                        0 => {
-                            let program = checked[tile].clone();
-                            let value = self.gather(input, self.cursor, n)?;
-                            let input = Self::share(&runtime, &value)?;
-                            let mut executor =
-                                tensor::Executor::new_shared(runtime, program, input)?;
-                            let frames = executor.start_step()?;
-                            self.active = Active::Tensor(executor, TensorTarget::Checked);
-                            return tensor_frames(frames);
-                        }
-                        1 => {
-                            let value = self.pending.take().ok_or(Error::Phase)?;
-                            // Original CheckedRange -> Gather(valid) -> Tensor
-                            // rebinds ordinal-zero input metadata before the
-                            // next invocation. Preserve that boundary too.
-                            let input = Self::share_parts(&runtime, value.first(), value.second())?;
-                            drop(value);
-                            let mut executor =
-                                tensor::Executor::new_shared(runtime, valid[tile].clone(), input)?;
-                            let frames = executor.start_step()?;
-                            self.active = Active::Tensor(executor, TensorTarget::AllValid);
-                            return tensor_frames(frames);
-                        }
-                        2 => {
-                            let value = self.pending.take().ok_or(Error::Phase)?;
-                            let (a, b) = if self.cursor == 0 {
-                                self.word(previous.as_ref().ok_or(Error::Binding)?, 0)?
-                            } else {
-                                let output = self.values[owner].as_ref().ok_or(Error::Phase)?;
-                                (output.first[input.len()], output.second[input.len()])
-                            };
-                            let bounds = InputBounds {
-                                left: Interval::new(0, 1)?,
-                                right: Interval::new(0, 1)?,
-                            };
-                            let plan = runtime.plan_ring_product(&[bounds])?;
-                            let party = runtime.party();
-                            let left = plan.share_operand(
-                                Operand::Left,
-                                party,
-                                &[a],
-                                &[b],
-                                puma::Limits::default(),
-                            )?;
-                            let right = plan.share_operand(
-                                Operand::Right,
-                                party,
-                                value.first(),
-                                value.second(),
-                                puma::Limits::default(),
-                            )?;
-                            let frames =
-                                arithmetic_frames([Some(runtime.begin(left, right)?), None, None])?;
-                            self.active =
-                                Active::Product(runtime, ProductTarget::Sticky { len: n });
-                            return Ok(frames);
-                        }
-                        _ => return Err(Error::Phase),
-                    }
-                }
+                Op::Check { .. } => return self.dispatch_check(runtime),
+                #[cfg(test)]
+                Op::RetainedCheck { .. } => return self.dispatch_check(runtime),
             }
         }
         self.active = Active::Ready(runtime);
         Ok(vec![])
+    }
+    /// Both schedules use the original checked -> rebind -> all-valid ->
+    /// protected sticky path. Only logical group lookup differs.
+    fn dispatch_check(&mut self, mut runtime: PartyRuntime) -> Result<Vec<(Party, PeerBytes)>, Error> {
+        let group = self.plan.ops[self.step].check_group(self.cursor,
+            #[cfg(test)] &self.guard_position)?;
+        match self.check_phase {
+            0 => {
+                let program = group.checked.clone();
+                let value = self.gather(group.input, group.start, group.len)?;
+                let input = Self::share(&runtime, &value)?;
+                let mut executor = tensor::Executor::new_shared(runtime, program, input)?;
+                let frames = executor.start_step()?;
+                self.active = Active::Tensor(executor, TensorTarget::Checked);
+                tensor_frames(frames)
+            }
+            1 => {
+                let value = self.pending.take().ok_or(Error::Phase)?;
+                let input = Self::share_parts(&runtime, value.first(), value.second())?;
+                drop(value);
+                let mut executor = tensor::Executor::new_shared(runtime, group.valid.clone(), input)?;
+                let frames = executor.start_step()?;
+                self.active = Active::Tensor(executor, TensorTarget::AllValid);
+                tensor_frames(frames)
+            }
+            2 => {
+                let value = self.pending.take().ok_or(Error::Phase)?;
+                let (a, b) = if group.start == 0 {
+                    self.word(group.previous.ok_or(Error::Binding)?, 0)?
+                } else {
+                    let output = self.values[self.plan.inputs + self.step].as_ref().ok_or(Error::Phase)?;
+                    (output.first[group.input.len()], output.second[group.input.len()])
+                };
+                let bounds = InputBounds { left: Interval::new(0, 1)?, right: Interval::new(0, 1)? };
+                let plan = runtime.plan_ring_product(&[bounds])?;
+                let party = runtime.party();
+                let left = plan.share_operand(Operand::Left, party, &[a], &[b], puma::Limits::default())?;
+                let right = plan.share_operand(Operand::Right, party, value.first(), value.second(),
+                    puma::Limits::default())?;
+                let frames = arithmetic_frames([Some(runtime.begin(left, right)?), None, None])?;
+                self.active = Active::Product(runtime, ProductTarget::Sticky { len: group.len });
+                Ok(frames)
+            }
+            _ => Err(Error::Phase),
+        }
     }
     pub fn receive(&mut self, raw: &[u8], sender: Party) -> Result<Vec<(Party, PeerBytes)>, Error> {
         let result = (|| {

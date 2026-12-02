@@ -535,6 +535,172 @@ pub(in crate::replicated_decoder) mod stage_t_header_census {
     const OK_U32_D:&[Site]=&ok_or_arms::<u32,D>();
     const OK_USIZE_N:&[Site]=&ok_or_arms::<usize,N>();
 
+    #[cfg(test)]
+    mod equal_resize_endpoint {
+        use super::*;
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum OccurrenceId { Manifest, Collection }
+
+        #[derive(Clone, Copy)]
+        struct Occurrence { id: OccurrenceId, row: Row }
+
+        struct Subtotal { occurrences: [Occurrence; 2], row: Row, work: u64 }
+
+        const fn resize_site(id: &str) -> bool {
+            !prefix(id, "growth.") && !equal(id, "reserve.question")
+        }
+
+        // ok_or's call and the whole logical Q family are in RESIZE. Its
+        // separately catalogued body takes only the Some arm on equality.
+        const fn ok_or_site(id: &str) -> bool {
+            !equal(id, "ok_or.Err") && !equal(id, "ok_or.error.forward")
+        }
+
+        const fn endpoint(id: OccurrenceId) -> Occurrence {
+            let mut row = ZERO;
+            let mut i = 0;
+            while i < RESIZE.len() {
+                if resize_site(RESIZE[i].0) {
+                    row = add(row, descriptor(std::slice::from_ref(&RESIZE[i])));
+                }
+                i += 1;
+            }
+            i = 0;
+            while i < OK_USIZE_N.len() {
+                if ok_or_site(OK_USIZE_N[i].0) {
+                    row = add(row, descriptor(std::slice::from_ref(&OK_USIZE_N[i])));
+                }
+                i += 1;
+            }
+            // Strict > selects nongrowth on equality; release_bytes(0) still
+            // executes. Count the native call through its native Result only.
+            Occurrence { id, row: add(row, descriptor(RELEASE)) }
+        }
+
+        // Arithmetic only. Excludes caller argument evaluation, caller loans,
+        // Result mapping, and peak admission. No admission or spending use.
+        const SUBTOTAL: Subtotal = {
+            let manifest = endpoint(OccurrenceId::Manifest);
+            let collection = endpoint(OccurrenceId::Collection);
+            let row = add(manifest.row, collection.row);
+            Subtotal { occurrences: [manifest, collection], row, work: work(row) }
+        };
+
+        #[test]
+        fn equal_resize_endpoint_source_and_typed_subtotal_oracle() {
+            use original_source::header_census_oracle::Record;
+            type R<T> = Result<T, N>;
+            let _: fn(&mut Q, usize) -> R<()> = Q::resize_payload;
+
+            let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            let native = include_str!("../../../pllm-garble/src/shared_allocation.rs");
+            let guard = native.split_once("impl OwnedExternalCharge {").unwrap().1;
+            let payload = guard.split_once("pub fn payload_bytes(&self) -> usize {").unwrap().1
+                .split_once("\n    }").unwrap().0;
+            assert_eq!(compact(payload), "self.bytes-size_of::<Self>()");
+            let resize = guard.split_once("pub fn resize_payload(&mut self, payload_bytes: usize) -> Result<(), Error> {")
+                .unwrap().1.split_once("\n    }").unwrap().0;
+            assert_eq!(compact(resize), compact(r#"
+                let bytes = payload_bytes.checked_add(size_of::<Self>()).ok_or(Error::Resource)?;
+                if bytes > self.bytes {
+                    self.budget.reserve_bytes(bytes - self.bytes)?;
+                } else {
+                    self.budget.release_bytes(self.bytes - bytes);
+                }
+                self.bytes = bytes;
+                Ok(())
+            "#));
+            let release = native.split_once("fn release_bytes(&self, bytes: usize) {").unwrap().1
+                .split_once("\n    }").unwrap().0;
+            // The compiler test links normal garble, not garble's cfg(test) unit.
+            assert_eq!(compact(release), compact(r#"
+                #[cfg(test)]
+                self.accounting_updates.fetch_add(1, Ordering::SeqCst);
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+            "#));
+            let ingress = include_str!("source_entry_ingress.rs");
+            // Keep literal delimiters unique in the source for other oracles.
+            let admission = ingress.split_once(concat!("fn ", "admit_collection(")).unwrap().1
+                .split_once(concat!("pub(in crate::replicated_decoder) fn ", "collect<T>(")).unwrap().0;
+            let manifest_call = compact(r#"
+                self.manifest_charge.resize_payload(self.manifest_charge.payload_bytes().max(manifest_bytes))
+                    .map_err(|_| Error::Bounds)?;
+            "#);
+            let collection_call = compact(r#"
+                self.collection_charge.resize_payload(self.collection_charge.payload_bytes().max(collection_bytes))
+                    .map_err(|_| Error::Bounds)?;
+            "#);
+            let admission = compact(admission);
+            // Test-only observations may separate the real statements; require
+            // each exact call once and preserve manifest-before-collection order.
+            assert_eq!(admission.matches(manifest_call.as_str()).count(), 1);
+            assert_eq!(admission.matches(collection_call.as_str()).count(), 1);
+            assert!(admission.find(manifest_call.as_str()).unwrap()
+                < admission.find(collection_call.as_str()).unwrap());
+            // At the equality endpoint, checked_add restores the same stored
+            // count (including guard size), so the else arm passes zero.
+            let overhead = size_of::<Q>();
+            for old in [overhead, overhead + 1, usize::MAX] {
+                let payload = old - overhead;
+                let bytes = payload.max(payload).checked_add(overhead).unwrap();
+                assert_eq!(bytes, old);
+                assert_eq!(old - bytes, 0);
+            }
+
+            // Independent registrations describe only this native path, not
+            // the header table or its all-arms tariff.
+            let mut r = Record::default();
+            let g = "equal.resize";
+            r.call::<(&mut Q, usize), R<()>>(g, "Q.resize_payload", true);
+            r.call::<(), usize>(g, "size_of.Q", false);
+            r.call::<(usize, usize), Option<usize>>(g, "checked_add", true);
+            r.bind::<N>(g, "eager.Resource", true);
+            r.call::<(Option<usize>, N), R<usize>>(g, "ok_or", true);
+            r.question::<usize, N>(g, "bytes.question");
+            r.bind::<usize>(g, "bytes nongrowth.delta.including.zero", false);
+            r.traffic::<usize>(g, "charged.bytes.read", 1, 0);
+            r.traffic::<usize>(g, "greater.compare nongrowth.subtract", 2, 1);
+            r.bind::<bool>(g, "greater", false);
+            r.branch::<bool>(g, "if", false);
+            r.bind::<&Arc<Budget>>(g, "nongrowth.arc.loan", false);
+            r.call::<(&Arc<Budget>,), &Budget>(g, "nongrowth.Arc.deref", false);
+            r.traffic::<usize>(g, "charged.bytes.assign", 1, 1);
+            r.bind::<()>(g, "unit", false);
+            r.bind::<R<()>>(g, "Ok", true);
+            r.traffic::<R<()>>(g, "return", 2, 0);
+            r.assert_group(g, &RESIZE.iter().copied().filter(|s| resize_site(s.0)).collect::<Vec<_>>());
+
+            let ok = "equal.ok_or";
+            r.branch::<Option<usize>>(ok, "ok_or.match", true);
+            r.bind::<R<usize>>(ok, "ok_or.Ok", true);
+            r.traffic::<usize>(ok, "ok_or.success.forward", 1, 0);
+            r.traffic::<R<usize>>(ok, "ok_or.return", 2, 0);
+            r.assert_group(ok, &OK_USIZE_N.iter().copied().filter(|s| ok_or_site(s.0)).collect::<Vec<_>>());
+
+            let rel = "equal.release";
+            r.call::<(&Budget, usize), ()>(rel, "Budget.release_bytes", false);
+            r.bind::<&AtomicUsize>(rel, "used.loan", false);
+            r.bind::<AtomicOrdering>(rel, "SeqCst", true);
+            r.call::<(&AtomicUsize, usize, AtomicOrdering), usize>(rel, "Atomic.fetch_sub", false);
+            r.traffic::<()>(rel, "return", 2, 0);
+            r.assert_group(rel, RELEASE);
+
+            let one = [g, ok, rel].into_iter().flat_map(|g| r.groups[g].values())
+                .fold([0; 4], |a, e| {
+                    let b = e.total();
+                    std::array::from_fn(|i| a[i] + b[i])
+                });
+            let lanes = |row: Row| [u128::from(row.k), u128::from(row.v), u128::from(row.p), row.s as u128];
+            let [manifest, collection] = SUBTOTAL.occurrences;
+            assert_eq!([manifest.id, collection.id], [OccurrenceId::Manifest, OccurrenceId::Collection]);
+            assert_eq!(lanes(manifest.row), one);
+            assert_eq!(lanes(collection.row), one);
+            assert_eq!(lanes(SUBTOTAL.row), one.map(|n| 2 * n));
+            assert_eq!(u128::from(SUBTOTAL.work), 2 * (one[0] + one[1] + one[2]));
+        }
+    }
+
     // Header-owned exact descriptors. Table owns its C; import adds no extra C.
     const TABLES: &[&[Site]] = &[HC,RAW_LEN,PLUS,RS,PAYLOAD,USED,ADMIT,RESIZE,
         RESERVE,PROPOSAL,RELEASE,DROP_Q,OK_USIZE_D,OK_U32_D,OK_USIZE_N];
@@ -931,6 +1097,36 @@ pub(in crate::replicated_decoder) mod stage_t_header_census {
         assert!(NONLOOKUP_GROUPS[1].s==full.t09p.3);
         ExperimentHeaderStock {t09_nonlookup:NONLOOKUP_GROUPS[0].s,
             lookup:all_lookup_stock(bound.members()),t09p:NONLOOKUP_GROUPS[1].s}
+    }
+
+    // Separate inactive residence candidate. The original lookup census and
+    // experiment_header_stock remain all-entry simultaneous inventories.
+    const fn lookup_episode_stock(n:usize,i:usize,limit:usize) -> Result<usize,json::Error> {
+        json::borrowed_lookup_episode_residence(n,LENGTHS[i],json::BorrowedLookupEpisodeCells {
+            fixed:descriptor(LOOKUP_FIXED).s,
+            entry:descriptor(LOOKUP_ENTRY).s,
+            node:descriptor(LOOKUP_NODE).s,
+            byte:descriptor(LOOKUP_BYTE).s,
+            endpoint:descriptor(LOOKUP_ENDPOINT).s,
+        },limit)
+    }
+    const fn all_lookup_episode_stock(n:usize) -> usize {
+        let mut out=0;let mut i=0;
+        while i<KEYS.len() {
+            let stock=match lookup_episode_stock(n,i,usize::MAX) {
+                Ok(stock)=>stock,Err(_)=>panic!("T09 lookup episode overflow"),
+            };
+            out=fixed_add(out,stock);i=fixed_add(i,1);
+        }
+        out
+    }
+    // Nominal admitted experiment bound only. No production routing, changed
+    // work/retirement inventory, cap, payment or native-stack qualification.
+    pub(in crate::replicated_decoder) const fn experiment_header_episode_stock(
+        bound:original_source::ImportedExperimentObjectBound,
+    ) -> ExperimentHeaderStock {
+        ExperimentHeaderStock {t09_nonlookup:NONLOOKUP_GROUPS[0].s,
+            lookup:all_lookup_episode_stock(bound.members()),t09p:NONLOOKUP_GROUPS[1].s}
     }
 
     pub(in crate::replicated_decoder) struct CompositionMetadata {
@@ -2092,6 +2288,75 @@ pub(in crate::replicated_decoder) mod stage_t_header_census {
             assert!(abi::<(u8,Aligned)>()[0]>size_of::<u8>()+size_of::<Aligned>());
         }
         #[test]
+        fn t09_header_single_episode_residence_typed_oracle() {
+            let typed=lookup_source_groups();
+            for (name,actual) in [("lookup.fixed",LOOKUP_FIXED),("lookup.entry",LOOKUP_ENTRY),
+                ("lookup.node",LOOKUP_NODE),("lookup.byte",LOOKUP_BYTE),("lookup.endpoint",LOOKUP_ENDPOINT)] {
+                typed.assert_group(name,actual);
+            }
+            // Independent typed controls + every Z, not descriptor().s or the
+            // proposed generator. Full E and all k U coexist within an episode.
+            let s=|g:&str| typed.groups[g].values().try_fold(0u128,|sum,e|
+                sum.checked_add(e.total()[3])).unwrap();
+            let [f,e,j,u,end]=["lookup.fixed","lookup.entry","lookup.node","lookup.byte","lookup.endpoint"].map(s);
+            let pinned=original_source::IMPORTED_EXPERIMENT_OBJECT_BOUND;
+            assert_eq!(pinned.members(),6553);
+            let candidate=experiment_header_episode_stock(pinned);
+            for n in (0..=512).chain([1024,4096,6553,65536,1_000_000]) {
+                let mut total=0u128;
+                for (i,k) in [8u128,10,6,6,18].into_iter().enumerate() {
+                    let expected=f+(n as u128+1)*j+e+k*u+end;
+                    let exact=usize::try_from(expected).unwrap();
+                    for cap in [0,exact-1,exact,exact+1,usize::MAX] {
+                        let want=if expected>cap as u128 {Err(json::Error::Capacity)}else{Ok(exact)};
+                        assert_eq!(lookup_episode_stock(n,i,cap),want,"n={n} key={i} cap={cap}");
+                    }
+                    total+=expected;
+                }
+                assert_eq!(all_lookup_episode_stock(n) as u128,total);
+                if n==6553 {
+                    let independent=bounded_producer_header_oracle(n as u128);
+                    let nonlookup=independent.occurrences.iter().filter(|o|o.row=="T09"&&o.owner!="lookup")
+                        .map(|o|o.kvps[3]*o.multiplicity as u128).sum::<u128>();
+                    let peak=independent.rows.iter().find(|r|r.id=="T09P").unwrap().kvps[3];
+                    assert_eq!([candidate.t09_nonlookup,candidate.lookup,candidate.t09p].map(|s|s as u128),
+                        [nonlookup,total,peak]);
+                }
+                if n==0 {
+                    // Empty search still conservatively retains E plus k U.
+                    assert_eq!(total,5*(f+j+e+end)+48*u);
+                }
+            }
+            // Includes N+1 overflow, node-product overflow, and five-key fold
+            // overflow even when each per-key stock remains representable.
+            assert_eq!(lookup_episode_stock(usize::MAX,0,usize::MAX),Err(json::Error::Overflow));
+            assert_eq!(lookup_episode_stock(usize::MAX/2,0,usize::MAX),Err(json::Error::Overflow));
+            let fold_only=usize::MAX/usize::try_from(j).unwrap()/2;
+            assert!(lookup_episode_stock(fold_only,0,usize::MAX).is_ok());
+            assert!(std::panic::catch_unwind(||all_lookup_episode_stock(fold_only)).is_err());
+
+            // Zero-S borrowed endpoint must remain explicit despite numeric
+            // invisibility. Pin typed operand roles and nominal-bound routing.
+            let source=include_str!("source_entry_ingress.rs");
+            let fold=source.split_once(concat!("const fn ","lookup_episode_stock(")).unwrap().1;
+            let (fold,_)=group(&fold[fold.find('{').unwrap()..],'{','}');
+            assert_eq!(item_tokens(fold),item_tokens(r#"
+                json::borrowed_lookup_episode_residence(n,LENGTHS[i],json::BorrowedLookupEpisodeCells {
+                    fixed:descriptor(LOOKUP_FIXED).s,
+                    entry:descriptor(LOOKUP_ENTRY).s,
+                    node:descriptor(LOOKUP_NODE).s,
+                    byte:descriptor(LOOKUP_BYTE).s,
+                    endpoint:descriptor(LOOKUP_ENDPOINT).s,
+                },limit)
+            "#));
+            let wrapper=source.split_once(concat!("const fn ","experiment_header_episode_stock(")).unwrap().1;
+            let (wrapper,_)=group(&wrapper[wrapper.find('{').unwrap()..],'{','}');
+            assert_eq!(item_tokens(wrapper),item_tokens(r#"
+                ExperimentHeaderStock {t09_nonlookup:NONLOOKUP_GROUPS[0].s,
+                    lookup:all_lookup_episode_stock(bound.members()),t09p:NONLOOKUP_GROUPS[1].s}
+            "#));
+        }
+        #[test]
         fn t09_header_experiment_lookup_stock_oracle() {
             let experiment=original_source::IMPORTED_EXPERIMENT_OBJECT_BOUND;
             let n=u128::try_from((32*1024u32-1)/5).unwrap();
@@ -2689,6 +2954,61 @@ header_payload_function! {
     }
 }
 
+#[cfg(test)]
+pub(in crate::replicated_decoder) mod collected_header_probe {
+    use std::cell::Cell;
+
+    // A selected fixture records the next boundary without holding an owner or
+    // changing any admission/result. Inactive threads keep the legacy route.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Step {
+        PrepareHeader,
+        PrepareDirectory,
+        ConstructPublisher,
+        SealPhase,
+        IntoRetained,
+        IntoCompactImport,
+        IntoPendingCandidate,
+        ConstructCandidateImporter,
+        CheckContainedNorms,
+        FirstRawRead,
+        FirstAppend,
+        Reached,
+    }
+
+    thread_local! {
+        static STEP: Cell<Option<Step>> = const { Cell::new(None) };
+    }
+
+    pub(crate) struct Scope(());
+    impl Scope {
+        pub(crate) fn arm() -> Self {
+            STEP.with(|slot| {
+                assert!(slot.get().is_none());
+                slot.set(Some(Step::PrepareHeader));
+            });
+            Self(())
+        }
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            STEP.with(|slot| slot.set(None));
+        }
+    }
+
+    pub(crate) fn step() -> Option<Step> {
+        STEP.with(Cell::get)
+    }
+
+    pub(crate) fn advance(from: Step, to: Step) {
+        STEP.with(|slot| {
+            if slot.get() == Some(from) {
+                slot.set(Some(to));
+            }
+        });
+    }
+}
+
 impl SourceHeaderEntry {
     /// Compact client pending descriptor, without raw-host authority or factories.
     #[allow(clippy::too_many_arguments)]
@@ -2696,6 +3016,15 @@ impl SourceHeaderEntry {
         experiment: &[u8], config: &[u8], rows: usize, outputs: usize,
         session: [u8; 32], source: [u8; 32], composition: [u8; 32],
     ) -> Result<Self, Error> {
+        #[cfg(test)]
+        if collected_header_probe::step() == Some(collected_header_probe::Step::PrepareHeader) {
+            use collected_header_probe::{advance, Step};
+            let header = Self::prepare_compact_candidate(
+                experiment, config, rows, outputs, session, source, composition,
+            )?;
+            advance(Step::PrepareDirectory, Step::ConstructPublisher);
+            return Ok(header);
+        }
         let mut header = Self::begin_mode(experiment, config, rows, outputs, session, source, composition, true, false)?;
         header.directory = Some(snapshot_directory::OwnedSnapshotDirectory::prepare(
             &header.original, &header.controller, &header.root,
@@ -2710,6 +3039,11 @@ impl SourceHeaderEntry {
         session: [u8; 32], source: [u8; 32], composition: [u8; 32],
     ) -> Result<Self, Error> {
         let mut header = Self::begin_mode(experiment, config, rows, outputs, session, source, composition, true, true)?;
+        #[cfg(test)]
+        collected_header_probe::advance(
+            collected_header_probe::Step::PrepareHeader,
+            collected_header_probe::Step::PrepareDirectory,
+        );
         header.directory = Some(snapshot_directory::OwnedSnapshotDirectory::prepare_candidate(
             &header.original, &header.controller, &header.root,
         )?);
@@ -2853,21 +3187,47 @@ impl SourceHeaderEntry {
                 next,
             )?;
             if total > MAX_PROGRAM_BYTES {
+                #[cfg(test)]
+                seal_resize_probe::record(self, seal_resize_probe::Point::CapacityRefused, visits, total, None);
                 return Err(Error::Bounds);
             }
-            self.original
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::BeforeDebit, visits, total, None);
+            let debit = self.original
                 .prepay_compiler_metadata(&self.controller, visits)
-                .map_err(|_| Error::Bounds)?;
+                .map_err(|_| Error::Bounds);
+            #[cfg(test)]
+            if debit.is_err() {
+                seal_resize_probe::record(self, seal_resize_probe::Point::DebitRefused, visits, total, None);
+            }
+            debit?;
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::BeforeManifest, visits,
+                self.manifest_charge.payload_bytes().max(manifest_bytes), None);
             self.manifest_charge
                 .resize_payload(self.manifest_charge.payload_bytes().max(manifest_bytes))
                 .map_err(|_| Error::Bounds)?;
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::AfterManifest, visits,
+                self.manifest_charge.payload_bytes().max(manifest_bytes), None);
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::BeforeCollection, visits,
+                self.collection_charge.payload_bytes().max(collection_bytes), None);
             self.collection_charge
                 .resize_payload(self.collection_charge.payload_bytes().max(collection_bytes))
                 .map_err(|_| Error::Bounds)?;
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::AfterCollection, visits,
+                self.collection_charge.payload_bytes().max(collection_bytes), None);
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::BeforePeak, visits, total, None);
             self.root
                 .budget()
                 .admit_peak(total)
-                .map_err(|_| Error::Bounds)
+                .map_err(|_| Error::Bounds)?;
+            #[cfg(test)]
+            seal_resize_probe::record(self, seal_resize_probe::Point::AfterPeak, visits, total, None);
+            Ok(())
         })();
         if result.is_err() {
             self.failed = true;
@@ -2884,7 +3244,9 @@ impl SourceHeaderEntry {
         if self.raw_premise.is_some() {
             return Err(Error::Binding);
         }
-        self.admit_collection(
+        #[cfg(test)]
+        let checkpoint = seal_resize_probe::collect_layout_checkpoint(&self);
+        let admission = self.admit_collection(
             manifest_bytes,
             plus(
                 collection_bytes,
@@ -2893,7 +3255,20 @@ impl SourceHeaderEntry {
                     .ok_or(Error::Bounds)?,
             )?,
             visits,
-        )?;
+        );
+        #[cfg(test)]
+        if let (Err(Error::Bounds), Some(checkpoint)) = (&admission, checkpoint) {
+            seal_resize_probe::record_collect_layout(checkpoint, seal_resize_probe::CollectLayout {
+                build: std::mem::size_of_val(&build),
+                payload: size_of::<T>(),
+                optional_payload: size_of::<Option<T>>(),
+                payload_result: size_of::<Result<T, Error>>(),
+                collector: size_of::<SourceCollector<T>>(),
+                collector_result: size_of::<Result<SourceCollector<T>, Error>>(),
+                collector_string_result: size_of::<Result<SourceCollector<T>, String>>(),
+            });
+        }
+        admission?;
         let payload = build(
             &self.original,
             SourceRecords {
@@ -2971,6 +3346,11 @@ impl SourceHeaderEntry {
             controller,
             root,
         };
+        #[cfg(test)]
+        if candidate_directory {
+            use collected_header_probe::{advance, Step};
+            advance(Step::IntoCompactImport, Step::IntoPendingCandidate);
+        }
         if candidate_directory { ingress.into_pending_candidate(manifest) }
         else { ingress.into_pending(manifest) }
     }
@@ -3033,6 +3413,8 @@ impl<T> SourceCollector<T> {
             .owner
             .header
             .admit_collection(manifest_bytes, collection_bytes, visits)?;
+        #[cfg(test)]
+        seal_resize_probe::record(&attempt.owner.header, seal_resize_probe::Point::Callback, visits, 0, None);
         let result = apply(
             attempt.owner.payload.as_mut().ok_or(Error::Retired)?,
             SourceRecords {
@@ -3041,6 +3423,9 @@ impl<T> SourceCollector<T> {
             },
             &attempt.owner.header.original,
         );
+        #[cfg(test)]
+        seal_resize_probe::record(&attempt.owner.header, seal_resize_probe::Point::CallbackReturned,
+            visits, 0, result.as_ref().err().map(|e| matches!(e, Error::Binding)));
         if result.is_ok() {
             attempt.committed = true;
         }
@@ -3052,10 +3437,16 @@ impl<T> SourceCollector<T> {
         self,
         feed: impl FnOnce(&mut T, &mut SourceRequestImport) -> Result<(), Error>,
     ) -> Result<CompiledSource<T>, Error> {
+        #[cfg(test)]
+        use collected_header_probe::{advance, Step};
+        #[cfg(test)]
+        advance(Step::SealPhase, Step::IntoRetained);
         let CollectedSource {
             mut retained,
             header,
         } = self.into_retained()?;
+        #[cfg(test)]
+        advance(Step::IntoRetained, Step::IntoCompactImport);
         let mut import = header.into_compact_import()?;
         feed(&mut retained.payload, &mut import)?;
         let program = import.finish()?;
@@ -3371,8 +3762,154 @@ fn retain_bounded_query_cover(header: &mut SourceHeaderEntry, retained: usize,
 mod query_tests;
 
 #[cfg(test)]
+impl SourceCollector<crate::replicated_decoder::source::BoundedCollection> {
+    /// Borrow the installed header's actual ledger owner and covering guards.
+    pub(in crate::replicated_decoder) fn seal_census_parts_for_test(
+        &self,
+    ) -> (&OriginalSourcePlan, [&OwnedExternalCharge; 3]) {
+        let header = &self.header;
+        assert!(std::ptr::eq(header.root.budget(), header.original.budget()));
+        (&header.original, [&header.controller, &header.manifest_charge, &header.collection_charge])
+    }
+}
+
+#[cfg(test)]
 #[path = "source_entry_ingress_append_retirement_support.rs"]
 pub(in crate::replicated_decoder) mod append_retirement_support;
+
+/// Read-only, allocation-free checkpoints around the installed seal admission.
+/// Match the stable budget root, never addresses of guards moved by seal.
+#[cfg(test)]
+pub(in crate::replicated_decoder) mod seal_resize_probe {
+    use super::*;
+    use crate::original_source::authenticated_entry_witness::{native_plan_snapshot, Snapshot};
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Point {
+        CapacityRefused, BeforeDebit, DebitRefused, BeforeManifest, AfterManifest,
+        BeforeCollection, AfterCollection, BeforePeak, AfterPeak,
+        Callback, CallbackReturned,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct Event {
+        pub point: Point,
+        pub root: usize,
+        pub same_root: bool,
+        original: Snapshot,
+        pub payload: [usize; 2],
+        pub charged: [usize; 2],
+        pub used: usize,
+        pub ledger: (u64, u64, bool),
+        pub visits: u64,
+        pub requested: usize,
+        pub binding: Option<bool>,
+    }
+    impl Event {
+        pub fn same_original_as(&self, other: &Snapshot) -> bool {
+            self.original.root == other.root && self.original.ledger == other.ledger
+        }
+    }
+    // Inline type sizes in this test compilation, not live stack or charge bytes.
+    #[derive(Clone, Copy, Debug)]
+    pub struct CollectLayout {
+        pub build: usize,
+        pub payload: usize,
+        pub optional_payload: usize,
+        pub payload_result: usize,
+        pub collector: usize,
+        pub collector_result: usize,
+        pub collector_string_result: usize,
+    }
+    #[derive(Clone, Copy)]
+    pub struct Trace {
+        root: Option<usize>,
+        pub events: [Option<Event>; 10],
+        pub len: usize,
+        pub overflow: bool,
+        observe_collect_layout: bool,
+        pub collect_layout: Option<(usize, CollectLayout)>,
+    }
+    thread_local! {
+        static ACTIVE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+    }
+    pub struct Scope(std::marker::PhantomData<std::rc::Rc<()>>);
+    pub fn arm(root: usize) -> Scope {
+        arm_optional(Some(root), false)
+    }
+    /// Bind once to the first observed header; later foreign roots are ignored.
+    pub fn arm_first() -> Scope {
+        arm_optional(None, false)
+    }
+    /// Also read the ordinary collect layout if its later admission refuses.
+    pub fn arm_first_collect_layout() -> Scope {
+        arm_optional(None, true)
+    }
+    fn arm_optional(root: Option<usize>, observe_collect_layout: bool) -> Scope {
+        ACTIVE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            assert!(slot.is_none());
+            *slot = Some(Trace {
+                root, events: [None; 10], len: 0, overflow: false,
+                observe_collect_layout, collect_layout: None,
+            });
+        });
+        Scope(std::marker::PhantomData)
+    }
+    impl Scope {
+        pub fn trace(&self) -> Trace { ACTIVE.with(|slot| slot.borrow().unwrap()) }
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) { ACTIVE.with(|slot| *slot.borrow_mut() = None); }
+    }
+    pub(super) fn collect_layout_checkpoint(header: &SourceHeaderEntry) -> Option<usize> {
+        ACTIVE.with_borrow(|slot| {
+            let trace = slot.as_ref()?;
+            (trace.observe_collect_layout && !header.candidate_directory
+                && trace.root == Some(header.root.budget() as *const _ as usize))
+                .then_some(trace.len)
+        })
+    }
+    pub(super) fn record_collect_layout(checkpoint: usize, layout: CollectLayout) {
+        ACTIVE.with_borrow_mut(|slot| {
+            let Some(trace) = slot.as_mut() else { return; };
+            // Associate only with the new refusal from this admission, never
+            // an earlier CapacityRefused or an event ignored as foreign.
+            if trace.len == checkpoint + 1 && !trace.overflow
+                && trace.events[checkpoint].is_some_and(|event|
+                    event.point == Point::CapacityRefused && event.same_root)
+            {
+                assert!(trace.collect_layout.is_none());
+                trace.collect_layout = Some((checkpoint, layout));
+            }
+        });
+    }
+    pub(super) fn record(header: &SourceHeaderEntry, point: Point, visits: u64,
+        requested: usize, binding: Option<bool>)
+    {
+        ACTIVE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let Some(trace) = slot.as_mut() else { return; };
+            let root = header.root.budget() as *const _ as usize;
+            if root != *trace.root.get_or_insert(root) { return; }
+            let original = native_plan_snapshot(&header.original);
+            let event = Event {
+                point, root, original,
+                same_root: std::ptr::eq(header.root.budget(), header.original.budget())
+                    && [&header.controller, &header.manifest_charge, &header.collection_charge]
+                        .iter().all(|guard| guard.is_for(header.root.budget())),
+                payload: [header.manifest_charge.payload_bytes(), header.collection_charge.payload_bytes()],
+                charged: [header.manifest_charge.charged_bytes(), header.collection_charge.charged_bytes()],
+                used: header.root.budget().used_bytes(),
+                ledger: original.balance.expect("header ledger available"),
+                visits, requested, binding,
+            };
+            if trace.len == trace.events.len() { trace.overflow = true; return; }
+            trace.events[trace.len] = Some(event);
+            trace.len += 1;
+        });
+    }
+}
 
 #[cfg(test)]
 mod tests {

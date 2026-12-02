@@ -131,6 +131,39 @@ mod tests {
         assert_eq!(owner.close(), Ok(()));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn flat_read_matches_nested_on_retained_files() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::fd::AsFd;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file_mut().write_all(b"abcdef").unwrap();
+        file.as_file_mut().seek(SeekFrom::Start(4)).unwrap();
+        let write_only = std::fs::OpenOptions::new().write(true).open(file.path()).unwrap();
+        let fd = file.as_file().as_fd();
+        let past_off_t = libc::off_t::MAX as u64 + 1;
+        for (fd, offset, len, expected, bytes) in [
+            (fd, 1, 3, Ok(3), *b"bcd"),
+            (fd, 5, 3, Ok(1), *b"f!!"),
+            (fd, 6, 3, Ok(0), *b"!!!"),
+            (fd, 1, 0, Ok(0), *b"!!!"),
+            (fd, past_off_t, 3, Err(IoOnceError::OffsetRange), *b"!!!"),
+            (fd, past_off_t, 0, Err(IoOnceError::OffsetRange), *b"!!!"),
+            (write_only.as_fd(), 1, 3, Err(IoOnceError::Errno(libc::EBADF)), *b"!!!"),
+            // A valid empty request still reaches I/O and fails on a write-only fd.
+            (write_only.as_fd(), 1, 0, Err(IoOnceError::Errno(libc::EBADF)), *b"!!!"),
+        ] {
+            let mut nested = *b"!!!";
+            let mut flat = nested;
+            assert_eq!(read_at_once(fd, &mut nested[..len], offset), expected);
+            assert_eq!(read_at_once_flat_for_test(fd, &mut flat[..len], offset), expected);
+            assert_eq!(nested, bytes);
+            assert_eq!(flat, nested);
+        }
+        assert_eq!(file.as_file_mut().stream_position().unwrap(), 4);
+    }
+
     #[test]
     fn vacant_refusal_never_calls_closer() {
         let mut owner = UnixCloseOnceFd::new();
@@ -262,18 +295,39 @@ fn write_once_with(
 }
 
 #[cfg(target_os = "macos")]
+macro_rules! pread_snapshot {
+    ($fd:ident, $dst:ident, $count:ident, $offset:ident; $errno:ident => $error:expr) => {{
+        // Both call sites hold a live synchronous borrow; count never exceeds dst.len().
+        let result = unsafe { libc::pread($fd, $dst.as_mut_ptr().cast(), $count, $offset) };
+        if result == -1 {
+            // Snapshot errno immediately, before any helper or retry.
+            let $errno = unsafe { *libc::__error() };
+            Err($error)
+        } else {
+            Ok(result as usize)
+        }
+    }};
+}
+
+#[cfg(target_os = "macos")]
 fn physical_read_once(
     fd: RawFd, dst: &mut [u8], count: usize, offset: libc::off_t,
 ) -> Result<usize, i32> {
-    // The live synchronous borrow protects fd; count never exceeds dst.len().
-    let result = unsafe { libc::pread(fd, dst.as_mut_ptr().cast(), count, offset) };
-    if result == -1 {
-        // Snapshot errno immediately, before any helper or retry.
-        let errno = unsafe { *libc::__error() };
-        Err(errno)
-    } else {
-        Ok(result as usize)
-    }
+    pread_snapshot!(fd, dst, count, offset; errno => errno)
+}
+
+/// Dormant witness: same one-shot semantics without the nested read adapters.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn read_at_once_flat_for_test(
+    fd: BorrowedFd<'_>, dst: &mut [u8], offset: u64,
+) -> Result<usize, IoOnceError> {
+    let offset = match libc::off_t::try_from(offset) {
+        Ok(offset) => offset,
+        Err(_) => return Err(IoOnceError::OffsetRange),
+    };
+    let count = io_once_count(dst.len());
+    let raw_fd = std::os::fd::AsRawFd::as_raw_fd(&fd);
+    pread_snapshot!(raw_fd, dst, count, offset; errno => IoOnceError::Errno(errno))
 }
 
 #[cfg(target_os = "macos")]

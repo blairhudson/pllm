@@ -42,9 +42,10 @@ def launch(tmp_path, monkeypatch):
         state.events.append("source.metadata")
         return NS(config={"metadata_only": True})
 
-    def estimate_memory(config, pipeline, **kwargs):
-        assert config == {"metadata_only": True} and pipeline is experiment.pipeline
-        assert kwargs == {"max_input_tokens": 2, "max_output_tokens": 1}
+    def admitted_memory(actual, source, **kwargs):
+        assert actual is experiment and source.config == {"metadata_only": True}
+        assert kwargs == {"max_input_tokens": 2, "max_output_tokens": 1,
+                          "memory_safety_margin_percent": 25}
         state.events.append("estimate")
         return estimate
 
@@ -62,7 +63,8 @@ def launch(tmp_path, monkeypatch):
         pytest.fail("child creation/tensor loading must not be reached")
 
     monkeypatch.setattr(replicated_source, "admit_source", admit_source)
-    monkeypatch.setattr(memory, "estimate_memory", estimate_memory)
+    monkeypatch.setattr(memory, "_admitted_replicated_memory", admitted_memory)
+    monkeypatch.setattr(memory, "estimate_memory", forbidden)
     monkeypatch.setattr(memory, "host_memory", host_memory)
     monkeypatch.setattr(model_loader, "resolve_model", resolve_model)
     monkeypatch.setattr(servers.LocalTopology, "_spawn", forbidden)

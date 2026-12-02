@@ -651,6 +651,13 @@ class BenchmarkHistory:
             ).fetchone()
         return json.loads(row["record_json"]) if row is not None else None
 
+    def _has_failed_run(self, run_id: str) -> bool:
+        """Check the owned staging row, not text from the dashboard API."""
+        with self._lock:
+            return self._connection.execute(
+                "SELECT 1 FROM benchmark_runs WHERE run_id = ? AND status = 'failed'", (run_id,)
+            ).fetchone() is not None
+
     def list(
         self,
         *,

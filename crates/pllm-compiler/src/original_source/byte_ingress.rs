@@ -417,6 +417,98 @@ impl SourceAdmission {
     }
 }
 
+// Same control skeleton for both expansions. The slot after the debit likewise
+// returns the ordinary source, never an alternate output owner.
+macro_rules! experiment_import_body {
+    (
+        let mut $failure:ident = $arm:expr;
+        let $original:ident = $acquire:expr;
+        let $limits:ident = $json_limits:expr;
+        $payer:ident.phase.attempt.debit($fee:expr)?;
+        let $source:ident = $build:expr;
+        $guard:ident.complete = true;
+        Ok($returned:ident)
+    ) => {{
+        let mut $failure = $arm;
+        let $original = $acquire;
+        let $limits = $json_limits;
+        $payer.phase.attempt.debit($fee)?;
+        let $source = $build;
+        $guard.complete = true;
+        Ok($returned)
+    }};
+}
+
+// Capture the ordinary importer once. The test expansion substitutes its fee
+// operand and splices an inventory borrow between quote and construct.
+macro_rules! define_experiment_importers {
+    (
+        $(#[$doc:meta])*
+        $vis:vis fn $name:ident(&mut $this:ident, $($arg:ident: $ty:ty),+ $(,)?)
+            -> $output:ty
+        {
+            let mut $failure:ident = $arm:expr;
+            let $original:ident = $acquire:expr;
+            let $limits:ident = $json_limits:expr;
+            $payer:ident.phase.attempt.debit($fee:expr)?;
+            let $source:ident = $json:ident::quote($raw_owner:ident, $working_owner:ident, $limits_arg:ident)
+                .map_err($quote_error:expr)?.construct().map_err($factory_error:expr)?;
+            $guard:ident.complete = true;
+            Ok($returned:ident)
+        }
+    ) => {
+        $(#[$doc])*
+        $vis fn $name(&mut $this, $($arg: $ty),+) -> $output {
+            experiment_import_body! {
+                let mut $failure = $arm;
+                let $original = $acquire;
+                let $limits = $json_limits;
+                $payer.phase.attempt.debit($fee)?;
+                let $source = $json::quote($raw_owner, $working_owner, $limits_arg)
+                    .map_err($quote_error)?.construct().map_err($factory_error)?;
+                $guard.complete = true;
+                Ok($returned)
+            }
+        }
+
+        // Sole caller reserves the candidate terminal before the Stage S
+        // reservation. No new checks, quotation or conversions before debit.
+        #[cfg(test)]
+        fn import_experiment_inventory_for_test(&mut $this, $($arg: $ty),+) -> $output {
+            experiment_import_body! {
+                let mut $failure = $arm;
+                let $original = $acquire;
+                let $limits = $json_limits;
+                $payer.phase.attempt.debit(guarded_inventory_tests::DEBIT)?;
+                let $source = {
+                    guarded_inventory_tests::hit_quote();
+                    let quote = $json::quote($raw_owner, $working_owner, $limits_arg).map_err($quote_error)?;
+                    guarded_inventory_tests::hit_inventory();
+                    let borrowed = &quote;
+                    let result = borrowed.experiment_scalar_inventory_for_test();
+                    match result {
+                        Ok(inventory) => {
+                            guarded_inventory_tests::saw_inventory(inventory);
+                        },
+                        Err(error) => {
+                            let error = match error {
+                                $json::Error::Overflow => Error::Overflow,
+                                _ => Error::Quote,
+                            };
+                            drop(quote);
+                            return Err(error);
+                        }
+                    }
+                    guarded_inventory_tests::hit_construct();
+                    quote.construct().map_err($factory_error)?
+                };
+                $guard.complete = true;
+                Ok($returned)
+            }
+        }
+    };
+}
+
 impl ByteIngressPhase {
     fn check_ingress(&self, admission: &SourceAdmission, terminal: &OwnedExternalCharge) -> Result<(), Error> {
         if !Arc::ptr_eq(&self.phase.attempt.root, &admission.root) { return Err(Error::Counter); }
@@ -460,6 +552,7 @@ impl ByteIngressPhase {
         acquire_raw(root, raw).map_err(Error::Native)
     }
 
+    define_experiment_importers! {
     /// Nonconsuming Experiment import. Every admitted failure is sticky even
     /// though caller retains phase. Existing compiler JSON semantics unchanged.
     pub(crate) fn import_experiment(
@@ -476,6 +569,7 @@ impl ByteIngressPhase {
         failure.complete = true;
         Ok(source)
     }
+    }
 
     /// Consuming config acquisition. Only existing prepare_configuration creates
     /// genuine PrivatePreparedConfiguration and pays its 10^9 allowance ONCE.
@@ -489,10 +583,76 @@ impl ByteIngressPhase {
 }
 
 #[cfg(test)]
+#[path = "guarded_inventory_tests.rs"]
+mod guarded_inventory_tests;
+
+#[cfg(all(test, unix))]
+impl ByteIngressPhase {
+    pub(super) fn first_operation_attempt(&self) -> &PrimitiveAttempt {
+        &self.phase.attempt
+    }
+}
+
+#[cfg(test)]
+impl ByteIngressPhase {
+    /// Nominal stop at the actual paid Experiment quote. No alternate quote,
+    /// debit, traversal, resize, factory, or header/config dispatch here.
+    pub(crate) fn experiment_scalar_prefix_for_test(
+        &mut self, admission: &SourceAdmission, root: &OwnedBudget,
+        terminal: &OwnedExternalCharge, raw: &[u8], working: OwnedExternalCharge,
+    ) -> Result<json::ValueQuote, Error> {
+        let mut failure = Failure { attempt: &self.phase.attempt, complete: false };
+        let original = self.acquire_ingress(admission, root, terminal, raw, EXPERIMENT_BYTES, &working)?;
+        let limits = json_limits(EXPERIMENT_BYTES);
+        self.phase.attempt.debit(u64::try_from(limits.max_work).map_err(|_| Error::Overflow)?)?;
+        let quote = json::quote(original, working, limits).map_err(|_| Error::Quote)?;
+        failure.complete = true;
+        Ok(quote)
+    }
+
+    /// Exercise the real Experiment prefix under its failure guard, but choose
+    /// the test-only construction at the quote boundary. No production importer
+    /// or funded projection path uses this splice.
+    pub(crate) fn with_experiment_quote_for_test<T>(
+        &mut self, admission: &SourceAdmission, root: &OwnedBudget,
+        terminal: &OwnedExternalCharge, raw: &[u8], working: OwnedExternalCharge,
+        construct: impl FnOnce(json::ValueQuote, *const u8) -> Result<T, json::Error>,
+    ) -> Result<T, Error> {
+        let mut failure = Failure { attempt: &self.phase.attempt, complete: false };
+        let before = RAW_COPY.with(|copy| copy.get().0);
+        let original = self.acquire_ingress(admission, root, terminal, raw, EXPERIMENT_BYTES, &working)?;
+        let pointer = original.payload().as_ptr();
+        assert_ne!(pointer, raw.as_ptr());
+        assert!(std::ptr::eq(original.budget(), root.budget()));
+        assert_eq!(RAW_COPY.with(|copy| copy.get()), (before + 1, pointer as usize));
+        let limits = json_limits(EXPERIMENT_BYTES);
+        self.phase.attempt.debit(u64::try_from(limits.max_work).map_err(|_| Error::Overflow)?)?;
+        let quote = json::quote(original, working, limits).map_err(|_| Error::Quote)?;
+        let result = construct(quote, pointer).map_err(|_| Error::Factory)?;
+        failure.complete = true;
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+impl SourceAdmission {
+    pub(crate) fn byte_ingress_configured_for_test(&self) -> bool {
+        self.root.payload().configured.get().is_some()
+    }
+}
+
+#[cfg(test)]
 thread_local! {
     static RAW_FAULT: std::cell::Cell<Option<(u8, bool)>> = const { std::cell::Cell::new(None) };
     static RAW_COPY: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
+
+/// Thread-local observation of completed copies and the latest destination.
+#[cfg(test)]
+pub(crate) fn raw_copy_snapshot_for_test() -> (usize, usize) {
+    RAW_COPY.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 fn raw_checkpoint(point: u8) -> Result<(), NativeError> {
     RAW_FAULT.with(|fault| {
@@ -575,6 +735,75 @@ mod tests {
             row_energy_domain_bytes: b"public-row-l1-energy/v1".len() as u64,
             norm_domain_bytes: b"pllm.replicated-decoder.public-source-block-norms.v1".len() as u64,
             combined_domain_bytes: b"pllm.replicated-decoder.norm-certified-source.v1".len() as u64 }
+    }
+
+    #[test]
+    fn append_experiment_scalar_inventory_pair_stops_after_paid_ordinary_quote() {
+        for (raw, syntax_ok) in [
+            (br#"{"x":[1e999],"\u0078":null,"budget":{"max_new_tokens":2}}"#.as_slice(), true),
+            (br#"{"x":[1e999,]}"#, false),
+        ] {
+            let budget = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+            let terminal = budget.charge_external(TERMINAL_BYTES).unwrap();
+            let controller = budget.charge_external(SourceAdmission::root_control_bytes().unwrap()).unwrap();
+            let mut admission = SourceAdmission::new_append_s(controller, workload(), u64::MAX).unwrap();
+            assert_eq!(ledger(&admission), (APPEND_INITIAL_USED, false));
+            let controller = budget.charge_external(
+                OriginalSourcePlan::primitive_attempt_control_bytes().unwrap()).unwrap();
+            let mut phase = admission.reserve_byte_ingress_stage_s(controller, &terminal).unwrap();
+            let floor = budget.budget().used_bytes();
+            let storage = working(&budget, &admission, &terminal, &phase);
+            let before = ledger(&admission).0;
+            let copy_count = copies();
+            let factories = crate::plan_input::allocation_factories_for_test();
+            let result = phase.experiment_scalar_prefix_for_test(
+                &admission, &budget, &terminal, raw, storage,
+            );
+            if syntax_ok {
+                // Unactivated quote/trace pair ONLY, outside the paid guard.
+                // Missing payer: enclosing query quote/debit/refusal/return.
+                // Neither the prefix debit nor its importer allowance sponsors
+                // this work. No claim of exact/one-short query admission.
+                let quote = result.unwrap();
+                let mut trace = Vec::new();
+                let counts = quote.counts();
+                let inventory = quote.experiment_scalar_inventory_pair_for_test(
+                    |e| trace.push(e),
+                ).unwrap();
+                assert_eq!(inventory, [
+                    counts.spans, counts.map_entries, counts.map_entries.checked_mul(18).unwrap(),
+                    counts.map_entries, counts.map_entries.checked_mul(7).unwrap(),
+                ]);
+                assert_eq!(trace.iter().map(|e| e.id).collect::<Vec<_>>(), [
+                    "inventory.query", "quote.counts", "counts", "inventory.from_counts",
+                    "counts.spans", "counts.map_entries", "members.checked_mul.18",
+                    "literal_bytes.option", "literal_bytes.match", "literal_bytes.n",
+                    "literal_bytes.some", "members.checked_mul.7", "value_bytes.option",
+                    "value_bytes.match", "value_bytes.n", "value_bytes.some",
+                    "inventory.array.elements", "inventory.fields", "inventory.Ok.payload",
+                    "inventory.ok", "from_counts.success.return", "run.result",
+                    "run.forward.return",
+                ]);
+                type InventoryResult = Result<[usize; 5], json::Error>;
+                let returns = trace.iter().filter(|e| matches!(
+                    e.id, "from_counts.success.return" | "run.forward.return"
+                )).map(|e| crate::logical_quote::event_work(*e).unwrap()).sum::<u128>();
+                assert_eq!(returns, 4 * size_of::<InventoryResult>() as u128);
+                assert_eq!(trace.last(), Some(&crate::logical_quote::transfer::<InventoryResult>(
+                    "run.forward.return", 2,
+                )));
+                assert!(crate::logical_quote::fold(&trace).unwrap()
+                    <= u128::from(json::ValueQuote::EXPERIMENT_SCALAR_INVENTORY_WORK.unwrap()));
+            } else {
+                assert!(matches!(result, Err(Error::Quote)));
+            }
+            assert_eq!(ledger(&admission), (before + work(raw.len()).unwrap()
+                + u64::try_from(json_limits(EXPERIMENT_BYTES).max_work).unwrap(), !syntax_ok));
+            assert_eq!(copies(), copy_count + 1);
+            assert_eq!(crate::plan_input::allocation_factories_for_test(), factories);
+            assert_eq!(budget.budget().used_bytes(), floor);
+            assert!(!admission.byte_ingress_configured_for_test());
+        }
     }
 
     #[test]
@@ -1209,11 +1438,14 @@ mod tests {
 
     #[test]
     fn shared_byte_ingress_request_lifecycle_preserves_original_ledger() {
+        use super::super::authenticated_entry_witness::{Event, RequestQuoteFailure, Scope};
         // The first quote supplies only the model/request work oracle, never its
         // ledger total. Subsequent runs use that same small private grant fixture.
         // No claim about an ordinary caller, issuer, or maximum-size model fit.
         let mut model_work = None;
         let mut first_work = None;
+        let mut base_work: Option<u64> = None;
+        let mut request_work = None;
         for outcome in ["reference", "exact", "short", "foreign", "cancel", "unwind"] {
             let (budget, admission, terminal, mut phase) = fresh();
             let context = Arc::as_ptr(&admission.root);
@@ -1252,6 +1484,9 @@ mod tests {
                 ceiling(&admission, before_body + BODY_WORK + model_work.unwrap()
                     - u64::from(outcome == "short"));
             }
+            // Observe only the existing real one-short call, not reference
+            // quotation or any other lifecycle outcome.
+            let witness = (outcome == "short").then(Scope::start);
             let result = if outcome == "foreign" {
                 other.quote_prepared_request(prepared, storage, limits(), request, &mut h)
             } else {
@@ -1267,7 +1502,44 @@ mod tests {
                     assert!(matches!(result, Err(Error::Quote)));
                     assert_eq!(ledger(&admission),
                         (before_body + BODY_WORK + first_work.unwrap(), true));
+                    let events = witness.as_ref().unwrap().events();
+                    let [
+                        Event::RequestQuoteRefused {
+                            before_first, after_first, first, remaining,
+                            failure: RequestQuoteFailure::WorkLimit,
+                        },
+                        Event::FailureCleanup { snapshot: cleanup },
+                    ] = events.as_slice() else {
+                        panic!("expected quote refusal then cleanup only: {events:?}");
+                    };
+                    for snapshot in [before_first, after_first, cleanup] {
+                        assert_eq!((snapshot.root, snapshot.ledger),
+                            (context as usize, original_ledger as usize),
+                            "refusal changed original root/ledger: {events:?}");
+                    }
+                    let (used, limit, burned) = before_first.balance.unwrap();
+                    assert_eq!(used, before_body + BODY_WORK);
+                    assert!(!burned);
+                    assert_eq!(Some(*first), first_work);
+                    assert_eq!(after_first.balance,
+                        Some((used.checked_add(*first).unwrap(), limit, false)));
+                    // input_limits receives the remainder BEFORE first is paid.
+                    // Do not subtract first again from its max_total_work.
+                    let actual_remaining = limit.min(limits().max_work).checked_sub(used).unwrap();
+                    assert_eq!(*remaining, actual_remaining);
+                    let base = base_work.unwrap();
+                    let additional = request_work.unwrap();
+                    assert!(base <= actual_remaining, "base quote alone must fit");
+                    assert_eq!(base.checked_add(additional),
+                        actual_remaining.checked_add(1), "request addition is exactly one over");
+                    let (after_used, after_limit, after_burned) = after_first.balance.unwrap();
+                    assert!(!after_burned);
+                    assert_eq!(cleanup.balance, Some((after_used, after_limit, true)),
+                        "cleanup must burn without a final debit, refund or limit change");
+                    let actual = admission.root.payload().ledger.as_ref().unwrap().lock().unwrap();
+                    assert_eq!(cleanup.balance, Some((actual.used, actual.limit, actual.burned)));
                 }
+                drop(witness);
                 drop(result);
                 assert_eq!(FACTORIES.with(|n| n.get()), factories);
             } else {
@@ -1280,6 +1552,8 @@ mod tests {
                 if outcome == "reference" {
                     model_work = Some(complete);
                     first_work = Some(first);
+                    base_work = Some(inner.prepared.work.total_work());
+                    request_work = Some(inner.prepared.request.unwrap().work.additional_work);
                 }
                 assert_eq!(Some(complete), model_work);
                 assert_eq!(Some(first), first_work);

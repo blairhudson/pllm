@@ -679,6 +679,507 @@ fn lifecycle_independent_file_and_lease_finish_layouts() {
     }
 }
 
+#[test]
+fn lifecycle_authenticated_string_finish_source_union() {
+    use std::{convert::Infallible, ops::ControlFlow};
+    type P = Pending<File, u32>;
+    type Directory = Arc<dyn SnapshotDirectory>;
+    type Backing = PublicFileBacking<File>;
+    type Closed = &'static str;
+    type Taken = Result<P, Closed>;
+    type Residual = Result<Infallible, Closed>;
+    type Flow = ControlFlow<Residual, P>;
+    type Finished = Result<PublicFile, String>;
+
+    // Reuse the literal pre-cut source pin, not the typed lifecycle quote.
+    assert_eq!(legacy_expansion(include_str!("public_file.rs"), "emit_finish",
+        &["name", "self", "pending", "digest", "B", "error", "closed", "mismatch", "callback"]),
+        legacy_tokens(PRE_CUT_FINISH));
+    // Runtime outcomes are covered in public_file_block_stat_writer_tests.rs:
+    // assert_closed, block_stat_writer_short_and_digest_finish_failures_release_directory,
+    // and block_stat_writer_exact_roundtrip_minimum_early_and_without_minimum.
+    // This is a whole-source union, not an observed traversal. A short file
+    // finalizes but skips the RHS; same-size Some compares and selects mismatch
+    // or success. Same-size None is reserved for the source union even though
+    // authenticated construction supplies Some. Closed skips finalize and both
+    // operands of the short circuit.
+    let mut rows: Vec<Endpoint<'static>> = Vec::new();
+    macro_rules! row {
+        ($name:literal, $branch:literal, $n:literal, $t:ty) => {
+            rows.push(($name, $branch, $n, size_of::<$t>(), align_of::<$t>()));
+        };
+    }
+    row!("self actual/formal", "entry", 2, PublicFileWriter);
+    row!("take receiver actual/formal", "entry", 2, (&mut Option<P>,));
+    row!("take return", "entry", 1, Option<P>);
+    row!("eager closed literal", "entry", 1, Closed);
+    row!("ok_or actual/formal", "entry", 2, (Option<P>, Closed));
+    row!("ok_or return", "entry", 1, Taken);
+    row!("Try::branch actual/formal", "entry", 2, (Taken,));
+    row!("Continue construction", "present", 1, Flow);
+    row!("Try::branch residual Err construction", "closed", 1, Residual);
+    row!("Break construction", "closed", 1, Flow);
+    row!("Try::branch flow return/match receipt", "entry", 2, Flow);
+    row!("FromResidual actual/formal", "closed", 2, (Residual,));
+    row!("From<&str> actual/formal from residual", "closed", 2, (Closed,));
+    row!("converted String return/Err payload", "closed", 2, String);
+    row!("FromResidual Err construction/return/receipt", "closed", 3, Finished);
+    row!("Pending binding", "present", 1, P);
+    row!("finalize actual/formal", "present", 2, (Sha256,));
+    row!("finalize output", "present", 1, sha2::digest::Output<Sha256>);
+    row!("digest Into actual/formal", "present", 2, (sha2::digest::Output<Sha256>,));
+    row!("Into output/digest binding", "present", 2, [u8; 32]);
+    row!("written/size reads", "present", 2, u64);
+    row!("written != size and || result", "present", 2, bool);
+    row!("expected field read", "same size", 1, Option<[u8; 32]>);
+    row!("digest live referent, not new backing", "same size", 1, [u8; 32]);
+
+    fn inline_callback_layout<F: FnOnce([u8; 32]) -> bool>(rows: &mut Vec<Endpoint<'static>>, f: F) {
+        // Concrete lexical mirror, not a factory, fn pointer or capture
+        // surrogate. The literal source pin above checks the production site.
+        let (size, align) = (size_of_val(&f), align_of_val(&f));
+        rows.extend([
+            ("inline callback construction", "same size", 1, size, align),
+            ("is_some_and actual/formal", "same size", 2,
+                size_of::<(Option<[u8; 32]>, F)>(), align_of::<(Option<[u8; 32]>, F)>()),
+            ("FnOnce self/input actual/formal", "same size Some", 2,
+                size_of::<(F, ([u8; 32],))>(), align_of::<(F, ([u8; 32],))>()),
+            ("unused inline callback consumption", "same size None", 1, size, align),
+        ]);
+    }
+    let digest: [u8; 32] = [0; 32];
+    inline_callback_layout(&mut rows, |v| v != digest);
+    row!("v binding/read", "same size Some", 2, [u8; 32]);
+    row!("captured reference access", "same size Some", 1, &[u8; 32]);
+    row!("digest referent read", "same size Some", 1, [u8; 32]);
+    row!("PartialEq::ne actual/formal", "same size Some", 2, (&[u8; 32], &[u8; 32]));
+    row!("comparison/FnOnce/is_some_and bool return/receipt", "same size Some", 6, bool);
+    row!("is_some_and bool return/receipt", "same size None", 2, bool);
+
+    // One shared mismatch site, whether size or digest rejected. Count String
+    // headers and enclosing result layouts, not heap payload or allocation.
+    row!("literal Into<String> actual/formal", "mismatch", 2, (Closed,));
+    row!("Into delegate From<&str> actual/formal", "mismatch", 2, (Closed,));
+    row!("From return/Into receipt", "mismatch", 2, String);
+    row!("Into return/Err payload", "mismatch", 2, String);
+    row!("mismatch Err construction", "mismatch", 1, Finished);
+    row!("file field transfers", "success", 3, File);
+    row!("directory field transfers", "success", 3, Option<Directory>);
+    row!("backing construction/Arc actual/formal", "success", 3, Backing);
+    row!("Arc return/receipt/snapshot field", "success", 3, Arc<Backing>);
+    row!("size read/field", "success", 2, u64);
+    row!("digest field move", "success", 1, [u8; 32]);
+    row!("max read/field", "success", 2, u32);
+    row!("snapshot construction/Ok payload", "success", 2, PublicFile);
+    row!("Ok construction", "success", 1, Finished);
+    row!("partial file retirement", "refusal/unwind after hash moved", 1, &mut File);
+    row!("partial directory retirement", "refusal/unwind after hash moved", 1, &mut Option<Directory>);
+    row!("empty self retirement", "all exits", 1, &mut PublicFileWriter);
+    row!("finish result return/consumer receipt", "all normal exits", 2, Finished);
+
+    let expected = string_finish_expected_endpoints();
+    let bytes = checked_string_finish_layouts(&rows, &expected)
+        .expect("exact String finish endpoint keys, counts, and layouts");
+    for (i, &(key, branch, _, _, _)) in rows.iter().enumerate() {
+        let mut missing = rows.clone();
+        missing.remove(i);
+        assert_eq!(checked_string_finish_layouts(&missing, &expected), None, "missing {key}@{branch}");
+        let mut changed = rows.clone();
+        changed[i].2 += 1;
+        assert_eq!(checked_string_finish_layouts(&changed, &expected), None, "count {key}@{branch}");
+    }
+    let mut duplicate = rows.clone();
+    duplicate.push(rows[0]);
+    assert_eq!(checked_string_finish_layouts(&duplicate, &expected), None);
+
+    // Keep keys/counts intact and substitute valid layouts for the wrong types.
+    let reject_wrong_layout = |key, branch, wrong: std::alloc::Layout| {
+        let mut changed = rows.clone();
+        let row = changed.iter_mut().find(|r| (r.0, r.1) == (key, branch)).unwrap();
+        (row.3, row.4) = (wrong.size(), wrong.align());
+        assert_eq!(checked_string_finish_layouts(&changed, &expected), None, "layout {key}@{branch}");
+    };
+    reject_wrong_layout("PartialEq::ne actual/formal", "same size Some",
+        std::alloc::Layout::new::<([u8; 32], [u8; 32])>());
+    reject_wrong_layout("Try::branch residual Err construction", "closed",
+        std::alloc::Layout::new::<Finished>());
+    let nominal = rows.iter().try_fold(0u64, |n, r| n.checked_add(u64::try_from(r.2).ok()?)).unwrap();
+    let calls = [
+        3u64, // take, ok_or, Try::branch
+        2, // closed: FromResidual + From<&str>
+        2, // present: finalize + digest Into (opaque)
+        1, // same size: is_some_and; inline closure construction is not a call
+        2, // Some: FnOnce + PartialEq::ne
+        1, // None: unused callback consumption
+        2, // mismatch: literal Into + its From<&str> delegate
+        1, // success: Arc::new
+        3, // partial file and directory, empty self retirement
+    ].into_iter().try_fold(0u64, u64::checked_add).unwrap();
+    // Endpoint union only: no opaque helper bodies or separate lifecycles.
+    // No external byte charge, backing/handle release, downstream Compiler ?
+    // or map insertion, native hash/array comparison, allocator/Arc internals,
+    // RNG or destructor internals. This quote is not exported or used to fund.
+    let quote = PublicFileLogicalWork::checked_source_union(nominal, calls, bytes, 0).unwrap();
+    assert_eq!((nominal, quote.helper_calls, quote.visits), (93, 17, 127));
+    assert_logical(quote, nominal, calls, bytes);
+    eprintln!("String finish source union: N={nominal} K={calls} visits={} B={bytes} total={}",
+        quote.visits, quote.total_work().unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn lifecycle_authenticated_string_create_success_source_census() {
+    use std::{alloc::Layout, convert::Infallible, fs::Metadata, ops::ControlFlow};
+    type Dir = Arc<dyn SnapshotDirectory>;
+    type WriterResult = Result<PublicFileWriter, String>;
+    type PathRef = &'static Path;
+    type OwnerRef = &'static dyn SnapshotDirectory;
+    type Reason = &'static str;
+    type Legacy<T> = Result<T, String>;
+    type Native<T> = io::Result<T>;
+    type Eager<T> = Result<T, Reason>;
+    type Flow<T, E = String> = ControlFlow<Result<Infallible, E>, T>;
+
+    assert!(string_create_success_source_pinned(include_str!("public_file.rs")));
+
+    // Core owns the new_in formal and outer return, not the compiler's
+    // argument actual, return receipt, ?, binding or any downstream map.
+    // Each internal call contour is owned once: notably the observe argument
+    // tuple and returned Result are here, not in a second observation quote.
+    let mut rows = Vec::new();
+    macro_rules! row {
+        ($region:literal, $site:literal, $n:literal, $t:ty) => {
+            rows.push(($site, $region, $n, size_of::<$t>(), align_of::<$t>()));
+        };
+    }
+    row!("wrapper", "new_in formal", 1, (u64, [u8; 32], Dir));
+    row!("wrapper", "expected placement into Some", 1, [u8; 32]);
+    row!("wrapper", "Some(expected)", 1, Option<[u8; 32]>);
+    row!("wrapper", "directory placement into Some", 1, Dir);
+    row!("wrapper", "Some(directory)", 1, Option<Dir>);
+    row!("wrapper", "with_directory actual/formal", 2, (u64, Option<[u8; 32]>, Option<Dir>));
+    row!("wrapper", "with_directory return/wrapper receipt", 2, WriterResult);
+    row!("wrapper", "new_in return", 1, WriterResult);
+
+    row!("bounds", "size reads and bounds operands", 4, u64);
+    row!("bounds", "comparisons and ||", 3, bool);
+    row!("explicit", "match directory borrow", 1, &Option<Dir>);
+    row!("explicit", "Some owner binding", 1, &Dir);
+    // Each reached path has its own contour and distinct downstream consumer.
+    macro_rules! path_call {
+        ($region:literal) => {
+            row!($region, "Arc::deref actual/formal", 2, (&Dir,));
+            row!($region, "Arc::deref return", 1, OwnerRef);
+            row!($region, "path actual/formal", 2, (OwnerRef,));
+            row!($region, "path return", 1, PathRef);
+        };
+    }
+    path_call!("absolute path");
+    row!("absolute path", "is_absolute actual/formal", 2, (PathRef,));
+    row!("absolute path", "is_absolute return and !", 2, bool);
+    path_call!("length path");
+    row!("length path", "as_os_str actual/formal", 2, (PathRef,));
+    row!("length path", "as_os_str return", 1, &std::ffi::OsStr);
+    row!("length path", "len actual/formal", 2, (&std::ffi::OsStr,));
+    row!("length path", "len return, threshold operands and difference", 4, usize);
+    row!("length path", "comparison and ||", 2, bool);
+    path_call!("factory path");
+    row!("factory", "tempfile_in actual/formal", 2, (PathRef,));
+    row!("factory", "tempfile_in return", 1, Native<File>);
+
+    // Measure the two concrete captureless lexical mirrors, not fn pointers.
+    // Only evaluation and successful map_err boundary; neither closure runs.
+    fn map_slots<R, F: FnOnce(io::Error) -> String>(
+        rows: &mut Vec<Endpoint<'static>>, region: &'static str, f: F,
+    ) {
+        rows.extend([
+            ("mapper expression", region, 1, size_of_val(&f), align_of_val(&f)),
+            ("map_err actual/formal", region, 2,
+                size_of::<(Native<R>, F)>(), align_of::<(Native<R>, F)>()),
+        ]);
+    }
+    map_slots::<File, _>(&mut rows, "factory", |e| e.to_string());
+    row!("factory", "map_err return", 1, Legacy<File>);
+    macro_rules! try_ok {
+        ($region:literal, $ok:ty, $error:ty) => {
+            row!($region, "Try::branch actual/formal", 2, (Result<$ok, $error>,));
+            row!($region, "Continue construction", 1, Flow<$ok, $error>);
+            row!($region, "Try flow return/match receipt", 2, Flow<$ok, $error>);
+        };
+    }
+    try_ok!("factory", File, String);
+    row!("factory", "inner file binding", 1, File);
+
+    // The check receiver is evaluated before its observation argument.
+    row!("owner check", "Arc::deref actual/formal", 2, (&Dir,));
+    row!("owner check", "Arc::deref return", 1, OwnerRef);
+    row!("observe", "observe_backing actual/formal", 2, (&File,));
+    row!("metadata", "metadata actual/formal", 2, (&File,));
+    row!("metadata", "metadata return", 1, Native<Metadata>);
+    map_slots::<Metadata, _>(&mut rows, "metadata", |e| e.to_string());
+    row!("metadata", "map_err return", 1, Legacy<Metadata>);
+    try_ok!("metadata", Metadata, String);
+    row!("metadata", "metadata binding", 1, Metadata);
+    row!("allocation", "blocks actual/formal", 2, (&Metadata,));
+    row!("allocation", "blocks return", 1, u64);
+    row!("allocation", "checked_mul actual/formal", 2, (u64, u64));
+    row!("allocation", "checked_mul return", 1, Option<u64>);
+    row!("allocation", "eager overflow literal", 1, Reason);
+    row!("allocation", "ok_or actual/formal", 2, (Option<u64>, Reason));
+    row!("allocation", "ok_or return", 1, Eager<u64>);
+    try_ok!("allocation", u64, Reason);
+    row!("allocation", "allocated_bytes binding", 1, u64);
+    row!("observe", "dev actual/formal", 2, (&Metadata,));
+    row!("observe", "dev return/field", 2, u64);
+    row!("observe", "ino actual/formal", 2, (&Metadata,));
+    row!("observe", "ino return/field", 2, u64);
+    row!("observe", "allocated_bytes field", 1, u64);
+    row!("observe", "FileBacking construction/Some payload", 2, FileBacking);
+    row!("observe", "Some construction/Ok payload", 2, Option<FileBacking>);
+    row!("observe", "Ok construction", 1, Legacy<Option<FileBacking>>);
+    row!("observe", "observe_backing return", 1, Legacy<Option<FileBacking>>);
+    try_ok!("observe", Option<FileBacking>, String);
+
+    row!("required backing", "eager unsupported literal", 1, Reason);
+    row!("required backing", "ok_or actual/formal", 2, (Option<FileBacking>, Reason));
+    row!("required backing", "ok_or return", 1, Eager<FileBacking>);
+    try_ok!("required backing", FileBacking, Reason);
+    row!("owner check", "check_file actual/formal", 2, (OwnerRef, FileBacking));
+    row!("owner check", "check_file return", 1, Legacy<()>);
+    try_ok!("owner check", (), String);
+
+    row!("publish", "branch File move/outer binding/field", 3, File);
+    row!("publish", "directory field", 1, Option<Dir>);
+    row!("publish", "size/written fields", 2, u64);
+    row!("publish", "expected field", 1, Option<[u8; 32]>);
+    row!("publish", "Sha256::new actual/formal", 2, ());
+    row!("publish", "Sha256::new return/hash field", 2, Sha256);
+    row!("publish", "max_i8 field", 1, u32);
+    row!("publish", "Pending construction/Some payload", 2, Pending<File, u32>);
+    row!("publish", "Some construction/writer field", 2, Option<Pending<File, u32>>);
+    row!("publish", "writer construction/Ok payload", 2, PublicFileWriter);
+    row!("publish", "Ok construction", 1, WriterResult);
+
+    // Handwritten typed oracle, not produced by the observed row/contour
+    // macros. In particular the mapper's expected capture layout is unit.
+    macro_rules! expect {
+        ($n:literal, $site:literal, $region:literal, $t:ty) => {{
+            let layout = Layout::new::<$t>();
+            ($site, $region, $n, layout.size(), layout.align())
+        }};
+    }
+    let expected = [
+        expect!(1, "new_in formal", "wrapper", (u64, [u8; 32], Dir)),
+        expect!(1, "expected placement into Some", "wrapper", [u8; 32]),
+        expect!(1, "Some(expected)", "wrapper", Option<[u8; 32]>),
+        expect!(1, "directory placement into Some", "wrapper", Arc<dyn SnapshotDirectory>),
+        expect!(1, "Some(directory)", "wrapper", Option<Dir>),
+        expect!(2, "with_directory actual/formal", "wrapper", (u64, Option<[u8; 32]>, Option<Dir>)),
+        expect!(2, "with_directory return/wrapper receipt", "wrapper", Legacy<PublicFileWriter>),
+        expect!(1, "new_in return", "wrapper", Legacy<PublicFileWriter>),
+        expect!(4, "size reads and bounds operands", "bounds", u64),
+        expect!(3, "comparisons and ||", "bounds", bool),
+        expect!(1, "match directory borrow", "explicit", &Option<Dir>),
+        expect!(1, "Some owner binding", "explicit", &Dir),
+        expect!(2, "Arc::deref actual/formal", "absolute path", (&Dir,)),
+        expect!(1, "Arc::deref return", "absolute path", &dyn SnapshotDirectory),
+        expect!(2, "path actual/formal", "absolute path", (&dyn SnapshotDirectory,)),
+        expect!(1, "path return", "absolute path", &Path),
+        expect!(2, "is_absolute actual/formal", "absolute path", (&Path,)),
+        expect!(2, "is_absolute return and !", "absolute path", bool),
+        expect!(2, "Arc::deref actual/formal", "length path", (&Dir,)),
+        expect!(1, "Arc::deref return", "length path", &dyn SnapshotDirectory),
+        expect!(2, "path actual/formal", "length path", (&dyn SnapshotDirectory,)),
+        expect!(1, "path return", "length path", &Path),
+        expect!(2, "as_os_str actual/formal", "length path", (&Path,)),
+        expect!(1, "as_os_str return", "length path", &std::ffi::OsStr),
+        expect!(2, "len actual/formal", "length path", (&std::ffi::OsStr,)),
+        expect!(4, "len return, threshold operands and difference", "length path", usize),
+        expect!(2, "comparison and ||", "length path", bool),
+        expect!(2, "Arc::deref actual/formal", "factory path", (&Dir,)),
+        expect!(1, "Arc::deref return", "factory path", &dyn SnapshotDirectory),
+        expect!(2, "path actual/formal", "factory path", (&dyn SnapshotDirectory,)),
+        expect!(1, "path return", "factory path", &Path),
+        expect!(2, "tempfile_in actual/formal", "factory", (&Path,)),
+        expect!(1, "tempfile_in return", "factory", Result<File, io::Error>),
+        expect!(1, "mapper expression", "factory", ()),
+        expect!(2, "map_err actual/formal", "factory", (io::Result<File>, ())),
+        expect!(1, "map_err return", "factory", Legacy<File>),
+        expect!(2, "Try::branch actual/formal", "factory", (Legacy<File>,)),
+        expect!(1, "Continue construction", "factory", Flow<File>),
+        expect!(2, "Try flow return/match receipt", "factory", Flow<File>),
+        expect!(1, "inner file binding", "factory", File),
+        expect!(2, "observe_backing actual/formal", "observe", (&File,)),
+        expect!(2, "metadata actual/formal", "metadata", (&File,)),
+        expect!(1, "metadata return", "metadata", Result<Metadata, io::Error>),
+        expect!(1, "mapper expression", "metadata", ()),
+        expect!(2, "map_err actual/formal", "metadata", (io::Result<Metadata>, ())),
+        expect!(1, "map_err return", "metadata", Legacy<Metadata>),
+        expect!(2, "Try::branch actual/formal", "metadata", (Legacy<Metadata>,)),
+        expect!(1, "Continue construction", "metadata", Flow<Metadata>),
+        expect!(2, "Try flow return/match receipt", "metadata", Flow<Metadata>),
+        expect!(1, "metadata binding", "metadata", Metadata),
+        expect!(2, "blocks actual/formal", "allocation", (&Metadata,)),
+        expect!(1, "blocks return", "allocation", u64),
+        expect!(2, "checked_mul actual/formal", "allocation", (u64, u64)),
+        expect!(1, "checked_mul return", "allocation", Option<u64>),
+        expect!(1, "eager overflow literal", "allocation", &'static str),
+        expect!(2, "ok_or actual/formal", "allocation", (Option<u64>, &'static str)),
+        expect!(1, "ok_or return", "allocation", Result<u64, &'static str>),
+        expect!(2, "Try::branch actual/formal", "allocation", (Result<u64, &'static str>,)),
+        expect!(1, "Continue construction", "allocation", Flow<u64, &'static str>),
+        expect!(2, "Try flow return/match receipt", "allocation", Flow<u64, &'static str>),
+        expect!(1, "allocated_bytes binding", "allocation", u64),
+        expect!(2, "dev actual/formal", "observe", (&Metadata,)),
+        expect!(2, "dev return/field", "observe", u64),
+        expect!(2, "ino actual/formal", "observe", (&Metadata,)),
+        expect!(2, "ino return/field", "observe", u64),
+        expect!(1, "allocated_bytes field", "observe", u64),
+        expect!(2, "FileBacking construction/Some payload", "observe", FileBacking),
+        expect!(2, "Some construction/Ok payload", "observe", Option<FileBacking>),
+        expect!(1, "Ok construction", "observe", Legacy<Option<FileBacking>>),
+        expect!(1, "observe_backing return", "observe", Legacy<Option<FileBacking>>),
+        expect!(2, "Try::branch actual/formal", "observe", (Legacy<Option<FileBacking>>,)),
+        expect!(1, "Continue construction", "observe", Flow<Option<FileBacking>>),
+        expect!(2, "Try flow return/match receipt", "observe", Flow<Option<FileBacking>>),
+        expect!(1, "eager unsupported literal", "required backing", &'static str),
+        expect!(2, "ok_or actual/formal", "required backing", (Option<FileBacking>, &'static str)),
+        expect!(1, "ok_or return", "required backing", Result<FileBacking, &'static str>),
+        expect!(2, "Try::branch actual/formal", "required backing", (Result<FileBacking, &'static str>,)),
+        expect!(1, "Continue construction", "required backing", Flow<FileBacking, &'static str>),
+        expect!(2, "Try flow return/match receipt", "required backing", Flow<FileBacking, &'static str>),
+        expect!(2, "Arc::deref actual/formal", "owner check", (&Dir,)),
+        expect!(1, "Arc::deref return", "owner check", &dyn SnapshotDirectory),
+        expect!(2, "check_file actual/formal", "owner check", (&dyn SnapshotDirectory, FileBacking)),
+        expect!(1, "check_file return", "owner check", Legacy<()>),
+        expect!(2, "Try::branch actual/formal", "owner check", (Legacy<()>,)),
+        expect!(1, "Continue construction", "owner check", Flow<()>),
+        expect!(2, "Try flow return/match receipt", "owner check", Flow<()>),
+        expect!(3, "branch File move/outer binding/field", "publish", File),
+        expect!(1, "directory field", "publish", Option<Dir>),
+        expect!(2, "size/written fields", "publish", u64),
+        expect!(1, "expected field", "publish", Option<[u8; 32]>),
+        expect!(2, "Sha256::new actual/formal", "publish", ()),
+        expect!(2, "Sha256::new return/hash field", "publish", Sha256),
+        expect!(1, "max_i8 field", "publish", u32),
+        expect!(2, "Pending construction/Some payload", "publish", Pending<File>),
+        expect!(2, "Some construction/writer field", "publish", Option<Pending<File>>),
+        expect!(2, "writer construction/Ok payload", "publish", PublicFileWriterStorage<File>),
+        expect!(1, "Ok construction", "publish", Legacy<PublicFileWriter>),
+    ];
+    let bytes = checked_string_finish_layouts(&rows, &expected).expect("String creation endpoint layout census");
+    for (i, &(key, region, _, _, _)) in rows.iter().enumerate() {
+        let mut missing = rows.clone();
+        missing.remove(i);
+        assert_eq!(checked_string_finish_layouts(&missing, &expected), None, "missing {key}@{region}");
+        let mut changed = rows.clone();
+        changed[i].2 = changed[i].2.checked_add(1).unwrap();
+        assert_eq!(checked_string_finish_layouts(&changed, &expected), None, "count {key}@{region}");
+    }
+    let mut duplicate = rows.clone();
+    duplicate.push(rows[0]);
+    assert_eq!(checked_string_finish_layouts(&duplicate, &expected), None);
+    for (site, region, wrong) in [
+        ("path actual/formal", "length path", Layout::new::<(&u8,)>()),
+        ("metadata return", "metadata", Layout::new::<()>()),
+        ("check_file actual/formal", "owner check", Layout::new::<(OwnerRef,)>()),
+    ] {
+        let mut changed = rows.clone();
+        let row = changed.iter_mut().find(|r| (r.0, r.1) == (site, region)).unwrap();
+        (row.3, row.4) = (wrong.size(), wrong.align());
+        assert_eq!(checked_string_finish_layouts(&changed, &expected), None, "layout {site}@{region}");
+    }
+    let mut wrong_region = rows.clone();
+    wrong_region.iter_mut().find(|r| (r.0, r.1) == ("ino return/field", "observe")).unwrap().1 = "allocation";
+    assert_eq!(checked_string_finish_layouts(&wrong_region, &expected), None);
+
+    // One named K entry per exposed call site. Core does not count external
+    // invocation of new_in itself. Enum construction, match and operators are
+    // not calls. Dynamic dispatch and helper interiors are opaque here.
+    let calls = [
+        "with_directory",
+        "absolute/Arc::deref", "absolute/path", "is_absolute",
+        "length/Arc::deref", "length/path", "as_os_str", "OsStr::len",
+        "factory/Arc::deref", "factory/path", "tempfile_in", "factory/map_err", "factory/Try::branch",
+        "check/Arc::deref", "observe_backing", "metadata", "metadata/map_err", "metadata/Try::branch",
+        "blocks", "checked_mul", "allocation/ok_or", "allocation/Try::branch", "dev", "ino",
+        "observe/Try::branch", "required backing/ok_or", "required backing/Try::branch",
+        "check_file", "check/Try::branch", "Sha256::new",
+    ];
+    assert_eq!(calls.iter().copied().collect::<std::collections::BTreeSet<_>>().len(), calls.len());
+    let k = u64::try_from(calls.len()).unwrap();
+    let n = rows.iter().try_fold(0u64, |sum, r| sum.checked_add(u64::try_from(r.2).ok()?)).unwrap();
+    let quote = PublicFileLogicalWork::checked_source_union(n, k, bytes, 0).unwrap();
+    assert_eq!((n, k, quote.visits), (155, 30, 215));
+    assert_logical(quote, n, k, bytes);
+
+    // Regression multiplicity only. Apply to an already evaluated shape, not
+    // to N/B before evaluating the nonlinear recipe. No production geometry.
+    let scaled = quote.checked_scale(241).unwrap();
+    assert_eq!(scaled.helper_calls, quote.helper_calls.checked_mul(241).unwrap());
+    assert_eq!(scaled.visits, quote.visits.checked_mul(241).unwrap());
+    assert_eq!(scaled.control_bytes, quote.control_bytes.checked_mul(241).unwrap());
+    assert_eq!(scaled.potential_bytes, quote.potential_bytes.checked_mul(241).unwrap());
+    assert_eq!(scaled.total_work(), quote.total_work().unwrap().checked_mul(241));
+
+    // No refuse/error mapper invocation, FromResidual/String adaptation,
+    // ambient factory, non-Unix path, unwind or implicit retirement/drop glue.
+    // Shallow File/Arc/hash carriers are not acquired resident backing, file
+    // allocation, refcounts, hash/native work, or directory helper interiors.
+    // No separately added observation subset, total creation fee or funding.
+    eprintln!("String creation success nominal controls: N={n} K={k} V={} B={bytes}; checked repetition=241", quote.visits);
+}
+
+#[cfg(unix)]
+fn string_create_success_source_pinned(source: &str) -> bool {
+    let Some((before, writer)) = source.split_once("impl PublicFileWriter {") else { return false };
+    // Ensure the first with_directory expansion actually belongs to the
+    // coefficient-bearing writer impl (not the byte writer or typed route).
+    let Some((_, after_constructors)) = writer.split_once(");") else { return false };
+    let Some((directory_call, _)) = after_constructors.split_once(");") else { return false };
+    let writer_head = &writer[..writer.len() - after_constructors.len() + directory_call.len()];
+    let prefix = legacy_tokens(r#"emit_file_constructors!(); emit_with_directory!(with_directory,"#);
+    if before.contains("emit_with_directory!(") || !legacy_tokens(writer_head).starts_with(&prefix) {
+        return false;
+    }
+    let Some((_, constructors)) = before.split_once("macro_rules! emit_file_constructors {") else { return false };
+    let Some((constructors, _)) = constructors.split_once("\n    };\n}") else { return false };
+    let constructor = legacy_tokens(r#"
+        pub fn new_in(size: u64, expected: [u8; 32], directory: Arc<dyn SnapshotDirectory>,)
+            -> Result<Self, String> {
+            Self::with_directory(size, Some(expected), Some(directory))
+        }
+    "#);
+    legacy_tokens(constructors).windows(constructor.len()).filter(|w| *w == constructor.as_slice()).count() == 1
+        && legacy_expansion(source, "emit_with_directory",
+            &["name", "size", "expected", "directory", "file", "owner", "error", "bounds", "policy", "mapper", "check", "initial"])
+            == legacy_tokens(PRE_CUT_CREATE)
+        && legacy_expansion(source, "emit_observe_backing",
+            &["name", "file", "metadata", "allocated_bytes", "error", "mapper", "overflow"])
+            == legacy_tokens(PRE_CUT_OBSERVE)
+}
+
+#[cfg(unix)]
+#[test]
+fn lifecycle_authenticated_string_create_success_source_pin_rejects_mutations() {
+    let source = include_str!("public_file.rs");
+    assert!(string_create_success_source_pinned(source));
+    for (old, new) in [
+        ("Self::with_directory(size, Some(expected), Some(directory))",
+         "Self::with_directory_typed(size, Some(expected), Some(directory))"),
+        ("!$owner.path().is_absolute()\n                    || $owner.path().as_os_str().len() > MAX_DIRECTORY_PATH_BYTES - 32",
+         "$owner.path().as_os_str().len() > MAX_DIRECTORY_PATH_BYTES - 32\n                    || !$owner.path().is_absolute()"),
+        ("tempfile::tempfile_in($owner.path())", "tempfile::tempfile()"),
+        ("owner.check_file(\n            observe_backing(&file)?", "owner.check_file_typed(\n            observe_backing(&file)?"),
+        ("device: $metadata.dev(),\n            file: $metadata.ino(),",
+         "file: $metadata.ino(),\n            device: $metadata.dev(),"),
+    ] {
+        let mutant = source.replacen(old, new, 1);
+        assert_ne!(mutant, source, "mutation site missing: {old}");
+        assert!(!string_create_success_source_pinned(&mutant), "accepted mutation: {old}");
+    }
+}
+
 // Independent, hand-audited endpoint-key/branch/multiplicity expectations. These
 // are not emitted from row! calls, production templates, or a production pool.
 // Target layouts remain observed inputs, not hard-coded cross-build ABI claims.
@@ -953,6 +1454,106 @@ const FINISH_ENDPOINTS: &str = r#"
 1@actual borrowed callback@FnOnce self/input tuple
 1@actual digest factory item@sizes match
 "#;
+
+// Hand-specified key, branch, multiplicity and endpoint type. Measure the
+// expected type layouts independently on this target, never from observed rows.
+fn string_finish_expected_endpoints() -> Vec<Endpoint<'static>> {
+    use std::{alloc::Layout, convert::Infallible, ops::ControlFlow};
+    type State = Pending<File, u32>;
+    type Taken = Result<State, &'static str>;
+    type ClosedResidual = Result<Infallible, &'static str>;
+    type Branch = ControlFlow<ClosedResidual, State>;
+    type Outer = Result<PublicFile, String>;
+    type Digest = [u8; 32];
+    // Layout stand-in for the unnamed closure: one shared digest reference.
+    // The observed rows still measure the concrete lexical closure and tuples.
+    type Capture = &'static Digest;
+    type Directory = Option<Arc<dyn SnapshotDirectory>>;
+
+    macro_rules! expect {
+        ($n:literal, $key:literal, $branch:literal, $t:ty) => {{
+            let layout = Layout::new::<$t>();
+            ($key, $branch, $n, layout.size(), layout.align())
+        }};
+    }
+    vec![
+        expect!(2, "self actual/formal", "entry", PublicFileWriter),
+        expect!(2, "take receiver actual/formal", "entry", (&mut Option<State>,)),
+        expect!(1, "take return", "entry", Option<State>),
+        expect!(1, "eager closed literal", "entry", &'static str),
+        expect!(2, "ok_or actual/formal", "entry", (Option<State>, &'static str)),
+        expect!(1, "ok_or return", "entry", Taken),
+        expect!(2, "Try::branch actual/formal", "entry", (Taken,)),
+        expect!(2, "Try::branch flow return/match receipt", "entry", Branch),
+        expect!(1, "Try::branch residual Err construction", "closed", ClosedResidual),
+        expect!(1, "Break construction", "closed", Branch),
+        expect!(2, "FromResidual actual/formal", "closed", (ClosedResidual,)),
+        expect!(2, "From<&str> actual/formal from residual", "closed", (&'static str,)),
+        expect!(2, "converted String return/Err payload", "closed", String),
+        expect!(3, "FromResidual Err construction/return/receipt", "closed", Outer),
+        expect!(1, "Continue construction", "present", Branch),
+        expect!(1, "Pending binding", "present", State),
+        expect!(2, "finalize actual/formal", "present", (Sha256,)),
+        expect!(1, "finalize output", "present", sha2::digest::Output<Sha256>),
+        expect!(2, "digest Into actual/formal", "present", (sha2::digest::Output<Sha256>,)),
+        expect!(2, "Into output/digest binding", "present", Digest),
+        expect!(2, "written/size reads", "present", u64),
+        expect!(2, "written != size and || result", "present", bool),
+        expect!(1, "expected field read", "same size", Option<Digest>),
+        expect!(1, "digest live referent, not new backing", "same size", Digest),
+        expect!(1, "inline callback construction", "same size", Capture),
+        expect!(2, "is_some_and actual/formal", "same size", (Option<Digest>, Capture)),
+        expect!(2, "FnOnce self/input actual/formal", "same size Some", (Capture, (Digest,))),
+        expect!(2, "v binding/read", "same size Some", Digest),
+        expect!(1, "captured reference access", "same size Some", &Digest),
+        expect!(1, "digest referent read", "same size Some", Digest),
+        expect!(2, "PartialEq::ne actual/formal", "same size Some", (&Digest, &Digest)),
+        expect!(6, "comparison/FnOnce/is_some_and bool return/receipt", "same size Some", bool),
+        expect!(1, "unused inline callback consumption", "same size None", Capture),
+        expect!(2, "is_some_and bool return/receipt", "same size None", bool),
+        expect!(2, "literal Into<String> actual/formal", "mismatch", (&'static str,)),
+        expect!(2, "Into delegate From<&str> actual/formal", "mismatch", (&'static str,)),
+        expect!(2, "From return/Into receipt", "mismatch", String),
+        expect!(2, "Into return/Err payload", "mismatch", String),
+        expect!(1, "mismatch Err construction", "mismatch", Outer),
+        expect!(3, "file field transfers", "success", File),
+        expect!(3, "directory field transfers", "success", Directory),
+        expect!(3, "backing construction/Arc actual/formal", "success", PublicFileBacking<File>),
+        expect!(3, "Arc return/receipt/snapshot field", "success", Arc<PublicFileBacking<File>>),
+        expect!(2, "size read/field", "success", u64),
+        expect!(1, "digest field move", "success", Digest),
+        expect!(2, "max read/field", "success", u32),
+        expect!(2, "snapshot construction/Ok payload", "success", PublicFile),
+        expect!(1, "Ok construction", "success", Outer),
+        expect!(1, "partial file retirement", "refusal/unwind after hash moved", &mut File),
+        expect!(1, "partial directory retirement", "refusal/unwind after hash moved", &mut Directory),
+        expect!(1, "empty self retirement", "all exits", &mut PublicFileWriter),
+        expect!(2, "finish result return/consumer receipt", "all normal exits", Outer),
+    ]
+}
+
+fn checked_string_finish_layouts<'a>(rows: &[Endpoint<'a>], expected: &[Endpoint<'a>]) -> Option<usize> {
+    use std::collections::BTreeMap;
+
+    // B is the checked sum of multiplicity × shallow type size, including
+    // tuple/enum padding. Compute it separately from each side's measurements.
+    let index = |rows: &[Endpoint<'a>]| {
+        let mut keyed = BTreeMap::new();
+        let mut bytes = 0usize;
+        for &(key, branch, n, size, align) in rows {
+            if n == 0 || !align.is_power_of_two() || size % align != 0
+                || keyed.insert((key, branch), (n, size, align)).is_some()
+            {
+                return None;
+            }
+            bytes = bytes.checked_add(n.checked_mul(size)?)?;
+        }
+        Some((keyed, bytes))
+    };
+    let actual = index(rows)?;
+    let expected = index(expected)?;
+    (actual == expected).then_some(actual.1)
+}
 
 // PRE-CUT PROVENANCE (not HEAD): literal items below were transcribed from the
 // initial, read-only working-tree read before this writer's first source patch:

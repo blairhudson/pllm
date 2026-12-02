@@ -1,11 +1,12 @@
 //! Bounded party-local bindings; retained compact parse failures cancel in place.
 use pllm_compiler::replicated_decoder::sdk::{SourceRequestImport, SourceRequestProgram};
 use pllm_compiler::replicated_decoder::{
-    ExecutionPolicy, LookupPolicy, Manifest, PeerTransport, Program, PublicSource,
+    ExecutionPolicy, LookupPolicy, Manifest, PeerBytes, PeerTransport, Program, PublicSource,
     PublicSourceImport, Publisher, RangePolicy, SelectionPolicy, WeightMode, Worker,
 };
 use pllm_core::puma::{multiply, prss, Party};
 use pyo3::{
+    exceptions::PyMemoryError,
     prelude::*,
     types::{PyAny, PyBool, PyBytes, PyDict, PyTuple},
 };
@@ -571,6 +572,37 @@ struct Owner {
     party: Party,
     public: Option<PublicSource>,
 }
+
+enum CallFrames {
+    Empty,
+    Setup(Vec<(usize, Zeroizing<Vec<u8>>)>),
+    Run(Vec<(Party, PeerBytes)>),
+}
+
+fn copy_peer_frame(py: Python<'_>, source: &[u8]) -> PyResult<Py<PyBytes>> {
+    Ok(PyBytes::new_with(py, source.len(), |output| {
+        output.copy_from_slice(source);
+        Ok(())
+    })?
+    .unbind())
+}
+
+fn run_peer_batch(
+    frames: Vec<(Party, PeerBytes)>,
+    mut copy: impl FnMut(&[u8]) -> PyResult<Py<PyBytes>>,
+) -> PyResult<Vec<(usize, Py<PyBytes>)>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(frames.len())
+        .map_err(|_| PyMemoryError::new_err("replicated peer batch allocation failed"))?;
+    for (to, frame) in frames {
+        let bytes = copy(frame.as_bytes())?;
+        // Wipe and refund this original before copying the next frame.
+        drop(frame);
+        out.push((to as usize, bytes));
+    }
+    Ok(out)
+}
+
 #[pyclass(module = "pllm._native", name = "ReplicatedWorker")]
 pub struct NativeWorker {
     owner: Option<Owner>,
@@ -766,28 +798,36 @@ impl NativeWorker {
         let data = bytes(&data, (64 << 10) + 1024)?;
         let sender = party(integer(&sender)?)?;
         let (complete, frames) = py
-            .detach(|| -> Result<_, String> {
-                let mut frames: Vec<(usize, Zeroizing<Vec<u8>>)> = vec![];
-                match (&mut owner.state, action) {
+            .detach(|| -> Result<(bool, CallFrames), String> {
+                let frames = match (&mut owner.state, action) {
                     (State::Setup(setup) | State::SourceSetup { setup, .. }, "offer")
                         if data.is_empty() =>
                     {
                         let frame = setup.contribution().map_err(|e| e.to_string())?.encode();
-                        frames.push((owner.party as usize, Zeroizing::new(frame.to_vec())));
+                        CallFrames::Setup(vec![(
+                            owner.party as usize,
+                            Zeroizing::new(frame.to_vec()),
+                        )])
                     }
-                    (State::Setup(setup) | State::SourceSetup { setup, .. }, "public") => setup
-                        .receive_public(
-                            prss::PublicContribution::decode(data, sender)
-                                .map_err(|e| e.to_string())?,
-                        )
-                        .map_err(|e| e.to_string())?,
+                    (State::Setup(setup) | State::SourceSetup { setup, .. }, "public") => {
+                        setup
+                            .receive_public(
+                                prss::PublicContribution::decode(data, sender)
+                                    .map_err(|e| e.to_string())?,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        CallFrames::Empty
+                    }
                     (State::Setup(setup) | State::SourceSetup { setup, .. }, "seed")
                         if data.is_empty() =>
                     {
                         let message = setup.share_seed().map_err(|e| e.to_string())?;
                         let to = message.recipient();
                         let encoded = message.encode().map_err(|e| e.to_string())?;
-                        frames.push((to as usize, Zeroizing::new(encoded.as_bytes().to_vec())));
+                        CallFrames::Setup(vec![(
+                            to as usize,
+                            Zeroizing::new(encoded.as_bytes().to_vec()),
+                        )])
                     }
                     (State::Setup(setup) | State::SourceSetup { setup, .. }, "receive_seed") => {
                         setup
@@ -795,20 +835,15 @@ impl NativeWorker {
                                 prss::SeedMessage::decode(data, sender, owner.party)
                                     .map_err(|e| e.to_string())?,
                             )
-                            .map_err(|e| e.to_string())?
+                            .map_err(|e| e.to_string())?;
+                        CallFrames::Empty
                     }
                     (State::Run(worker), "advance") if data.is_empty() => {
-                        for (to, frame) in worker.advance().map_err(|e| e.to_string())? {
-                            frames.push((to as usize, Zeroizing::new(frame.as_bytes().to_vec())));
-                        }
+                        CallFrames::Run(worker.advance().map_err(|e| e.to_string())?)
                     }
-                    (State::Run(worker), "peer") => {
-                        for (to, frame) in
-                            worker.receive(data, sender).map_err(|e| e.to_string())?
-                        {
-                            frames.push((to as usize, Zeroizing::new(frame.as_bytes().to_vec())));
-                        }
-                    }
+                    (State::Run(worker), "peer") => CallFrames::Run(
+                        worker.receive(data, sender).map_err(|e| e.to_string())?,
+                    ),
                     (State::Run(worker), "import") => {
                         if data.len() < 10 {
                             return Err("replicated import header".into());
@@ -835,22 +870,26 @@ impl NativeWorker {
                         worker
                             .import_chunk(key, offset, &a, &b)
                             .map_err(|e| e.to_string())?;
+                        CallFrames::Empty
                     }
                     _ => return Err("replicated call outside admitted phase".into()),
-                }
-                let complete = matches!(&owner.state,State::Run(worker) if worker.complete());
+                };
+                let complete = matches!(&owner.state, State::Run(worker) if worker.complete());
                 Ok((complete, frames))
             })
             .map_err(error)?;
-        let result = (
-            complete,
-            frames
+        let frames = match frames {
+            CallFrames::Empty => Vec::new(),
+            CallFrames::Setup(ref frames) => frames
                 .iter()
                 .map(|(to, frame)| (*to, PyBytes::new(py, frame).unbind()))
                 .collect(),
-        );
+            CallFrames::Run(frames) => run_peer_batch(frames, |frame| copy_peer_frame(py, frame))?,
+        };
+        // A failed run conversion drops the taken owner. On success, restore
+        // it before PyO3 converts the outer return containers.
         self.owner = Some(owner);
-        Ok(result)
+        Ok((complete, frames))
     }
     #[pyo3(signature=(*args,**kwargs))]
     fn activate(
@@ -925,6 +964,131 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeWorker>()?;
     module.add_function(wrap_pyfunction!(replicated_source_contract, module)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod run_peer_bridge_tests {
+    use super::*;
+    use pllm_core::puma::{
+        Context, Limits, LocalMaterial, Message, Operation, PartyRuntime, PayloadUsage,
+        ReplicatedShare,
+    };
+    use pyo3::marker::Ungil;
+
+    const BEFORE_COPY: [[usize; 3]; 3] = [[8, 8, 8], [0, 8, 8], [0, 0, 8]];
+
+    fn charged_frames() -> (Vec<(Party, PeerBytes)>, [PayloadUsage; 3]) {
+        let limits = Limits::default();
+        let mut frames = Vec::with_capacity(3);
+        let usages = [(Party::P1, 1), (Party::P0, 2), (Party::P1, 3)].map(|(from, phase)| {
+            let context = Context::new([13; 32], [14; 32], phase).unwrap();
+            let op = Operation::new(context, 0, Party::P0, 1, 18, limits).unwrap();
+            let mut owner = PartyRuntime::new(context, from, limits);
+            let usage = owner.payload_usage();
+            let input = ReplicatedShare::from_local(op, from, &[0], &[phase], limits).unwrap();
+            let material = LocalMaterial::evaluator(op, from, &[7], &[0], limits).unwrap();
+            let [message, None] = owner.begin(op, input, material).unwrap() else {
+                panic!("expected one evaluator frame");
+            };
+            let message = message.unwrap();
+            let to = message.header().to;
+            frames.push((to, PeerBytes::Arithmetic(message.encode().unwrap())));
+            drop(owner);
+            // Only the exported one-word original remains on this ledger.
+            assert_eq!(usage.live_bytes(), 8);
+            usage
+        });
+        (frames, usages)
+    }
+
+    fn live_bytes(usages: &[PayloadUsage; 3]) -> [usize; 3] {
+        usages.each_ref().map(PayloadUsage::live_bytes)
+    }
+
+    fn frame(to: Party, payload: u64) -> (PeerBytes, [u8; 52]) {
+        let mut wire = [0; 52];
+        wire[..4].copy_from_slice(b"PUM1");
+        wire[4..36].fill(13);
+        wire[36] = Party::P1 as u8;
+        wire[37] = to as u8;
+        wire[40..44].copy_from_slice(&1u32.to_le_bytes());
+        wire[44..].copy_from_slice(&payload.to_le_bytes());
+        let message = Message::decode(&wire, Party::P1, to).unwrap();
+        (PeerBytes::Arithmetic(message.encode().unwrap()), wire)
+    }
+
+    #[test]
+    fn run_bridge_copies_exact_bytes_in_native_order() {
+        fn assert_detachable<T: Send + Ungil>() {}
+        assert_detachable::<(bool, CallFrames)>();
+
+        let (first, first_wire) = frame(Party::P2, 0x8877_6655_4433_2211);
+        let (second, second_wire) = frame(Party::P0, u64::MAX);
+        Python::initialize();
+        Python::attach(|py| {
+            let out = run_peer_batch(vec![(Party::P2, first), (Party::P0, second)], |raw| {
+                copy_peer_frame(py, raw)
+            })
+            .unwrap();
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].0, 2);
+            assert_eq!(out[0].1.bind(py).as_bytes(), &first_wire[..]);
+            assert_eq!(out[1].0, 0);
+            assert_eq!(out[1].1.bind(py).as_bytes(), &second_wire[..]);
+        });
+    }
+
+    #[test]
+    fn run_bridge_refunds_each_original_before_the_next_copy() {
+        let (frames, usages) = charged_frames();
+        let expected: Vec<_> = frames
+            .iter()
+            .map(|(to, frame)| (*to as usize, frame.as_bytes().to_vec()))
+            .collect();
+        Python::initialize();
+        Python::attach(|py| {
+            let mut copies = 0;
+            let out = run_peer_batch(frames, |raw| {
+                assert_eq!(live_bytes(&usages), BEFORE_COPY[copies]);
+                let copy = copy_peer_frame(py, raw)?;
+                assert_eq!(live_bytes(&usages), BEFORE_COPY[copies]);
+                copies += 1;
+                Ok(copy)
+            })
+            .unwrap();
+            assert_eq!(copies, expected.len());
+            assert_eq!(live_bytes(&usages), [0; 3]);
+            assert_eq!(out.len(), expected.len());
+            for ((to, copy), (expected_to, expected_wire)) in out.iter().zip(&expected) {
+                assert_eq!(to, expected_to);
+                assert_eq!(copy.bind(py).as_bytes(), expected_wire.as_slice());
+            }
+        });
+    }
+
+    #[test]
+    fn run_bridge_returns_no_partial_batch_when_second_copy_fails() {
+        let (frames, usages) = charged_frames();
+        Python::initialize();
+        Python::attach(|py| {
+            let mut copies = 0;
+            let result = run_peer_batch(frames, |raw| {
+                assert_eq!(live_bytes(&usages), BEFORE_COPY[copies]);
+                copies += 1;
+                if copies == 2 {
+                    Err(PyMemoryError::new_err("injected peer byte allocation failure"))
+                } else {
+                    copy_peer_frame(py, raw)
+                }
+            });
+            assert_eq!(copies, 2);
+            assert_eq!(live_bytes(&usages), [0; 3]);
+            let Err(err) = result else {
+                panic!("converter returned a partial batch");
+            };
+            assert!(err.is_instance_of::<PyMemoryError>(py));
+        });
+    }
 }
 
 #[cfg(test)]

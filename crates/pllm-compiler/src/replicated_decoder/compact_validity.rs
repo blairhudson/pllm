@@ -103,17 +103,281 @@ impl<'a> RequestValidity<'a> {
     }
 }
 
-/// One contiguous run of exactly identical ORIGINAL guard factories. Full/tail
-/// and heterogeneous input bounds stay distinct; no tile/lane reference array.
-pub(super) struct GuardRun {
-    first_tile: usize,
-    tiles: usize,
-    pub(super) lanes: usize,
+const GUARD_TILE: usize = 128;
+const MAX_GUARD_GROUP: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardShape {
+    Single(u8),
+    // Core checked-row capability; these rows are guard subtiles, NOT RMS rows.
+    Rows(u8),
+}
+
+impl GuardShape {
+    fn lanes(self) -> usize {
+        match self {
+            Self::Single(lanes) => usize::from(lanes),
+            Self::Rows(tiles) => usize::from(tiles) * GUARD_TILE,
+        }
+    }
+
+    fn constructions(self) -> [tensor::Construction; 2] {
+        let lanes = self.lanes();
+        [
+            match self {
+                Self::Single(_) => tensor::Construction::CheckedRange { lanes },
+                Self::Rows(tiles) => tensor::Construction::CheckedRangeRows {
+                    rows: usize::from(tiles),
+                    width: GUARD_TILE,
+                },
+            },
+            tensor::Construction::AllValid { lanes },
+        ]
+    }
+
+    fn range_parameters(
+        self,
+        incoming: Interval,
+        accepted: Interval,
+    ) -> tensor::FactoryParameters<'static> {
+        match self {
+            Self::Single(_) => tensor::FactoryParameters::CheckedRange { incoming, accepted, fallback: 0 },
+            Self::Rows(_) => tensor::FactoryParameters::CheckedRangeRows { incoming, accepted, fallback: 0 },
+        }
+    }
+
+    // The Core Rows work recipe is exposed through a typed factory preflight,
+    // not as a public direct work query or constructor.
+    #[cfg(test)]
+    fn rows_ticket(
+        self,
+        incoming: Interval,
+        accepted: Interval,
+    ) -> Result<tensor::WorkPreflight<'static>, Error> {
+        let mut workspace = tensor::WorkPreflightWorkspace::empty();
+        let [range, _] = self.constructions();
+        range.bind(self.range_parameters(incoming, accepted))
+            .and_then(|factory| factory.preflight(1, &mut workspace))
+            .map_err(|_| Error::Bounds)
+    }
+
+    fn range_work(
+        self,
+        incoming: Interval,
+        accepted: Interval,
+        workspace: &mut tensor::RmsWorkWorkspace,
+    ) -> Result<WorkBudget, Error> {
+        match self {
+            Self::Single(_) => tensor::Program::checked_range_work(self.lanes(), incoming, accepted, 0, workspace),
+            #[cfg(test)]
+            Self::Rows(_) => Ok(self.rows_ticket(incoming, accepted)?.summary().work),
+            #[cfg(not(test))]
+            Self::Rows(_) => Err(Error::Binding),
+        }
+    }
+
+    fn build_local_range(
+        self,
+        incoming: Interval,
+        accepted: Interval,
+        #[cfg(test)] total: &mut WorkBudget,
+    ) -> Result<tensor::Program, Error> {
+        match self {
+            Self::Single(_) => tensor::Program::checked_range(self.lanes(), incoming, accepted, 0),
+            #[cfg(test)]
+            Self::Rows(_) => {
+                let ticket = self.rows_ticket(incoming, accepted)?;
+                // Local compiler qualifier only. The aggregate (including RMS,
+                // all-valid, sticky and preceding work) was already checked.
+                let mut ledger = tensor::CallerWorkLedger::new(total,
+                    puma::MAX_PROGRAM_OPERATIONS, puma::prss::MAX_PROGRAM_AES_BLOCKS)
+                    .map_err(|_| Error::Bounds)?;
+                let (part, tail) = ledger.admit(ticket).map_err(|_| Error::Bounds)?.into_parts();
+                if tail.is_some() { return Err(Error::Binding); }
+                let expected = part.summary();
+                let output = part.build()?;
+                if output.certificate() != tensor::ProducedCertificate::None
+                    || output.program().work_budget() != expected.unit_work
+                {
+                    return Err(Error::Binding);
+                }
+                // CheckedRangeRows retains a checked identity extension, so the
+                // proof-free output query is not applicable.
+                let resources = output.program().resources()?;
+                if resources.immutable_template_bytes > expected.construction.immutable_template_bytes
+                    || resources.shared_admitted_bytes > puma::MAX_ADMITTED_BYTES
+                {
+                    return Err(Error::Bounds);
+                }
+                Ok(output.into_parts().0)
+            }
+            #[cfg(not(test))]
+            Self::Rows(_) => Err(Error::Binding),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardLayout {
+    Legacy,
+    #[cfg(test)]
+    Grouped,
+}
+
+impl GuardLayout {
+    fn local() -> Self {
+        #[cfg(test)]
+        {
+            TEST_GUARD_LAYOUT.with(|selected| selected.get())
+        }
+        #[cfg(not(test))]
+        {
+            Self::Legacy
+        }
+    }
+
+    fn max_tiles(self) -> usize {
+        match self {
+            Self::Legacy => 1,
+            #[cfg(test)]
+            Self::Grouped => MAX_GUARD_GROUP,
+        }
+    }
+
+    fn shape(self, remaining: usize) -> GuardShape {
+        let full = remaining / GUARD_TILE;
+        if self.max_tiles() > 1 && full != 0 {
+            GuardShape::Rows(full.min(self.max_tiles()) as u8)
+        } else {
+            GuardShape::Single(remaining.min(GUARD_TILE) as u8)
+        }
+    }
+
+    fn count(
+        self,
+        lanes: usize,
+        bounds: impl FnMut(usize, usize) -> Result<Interval, Error>,
+    ) -> Result<usize, Error> {
+        if self == Self::Legacy {
+            return Ok(lanes.div_ceil(GUARD_TILE));
+        }
+        self.groups(lanes, bounds).try_fold(0, |count, group| {
+            group?;
+            add_bytes(count, 1)
+        })
+    }
+
+    fn groups(
+        self,
+        lanes: usize,
+        mut bounds: impl FnMut(usize, usize) -> Result<Interval, Error>,
+    ) -> impl Iterator<Item = Result<GuardGroup, Error>> {
+        let mut start = 0;
+        std::iter::from_fn(move || {
+            if start == lanes {
+                return None;
+            }
+            let group = (|| {
+                let mut shape = self.shape(lanes - start);
+                let incoming = bounds(start, shape.lanes().min(GUARD_TILE))?;
+                if let GuardShape::Rows(limit) = shape {
+                    let mut tiles = 1;
+                    while tiles < limit {
+                        if bounds(start + usize::from(tiles) * GUARD_TILE, GUARD_TILE)? != incoming {
+                            break;
+                        }
+                        tiles += 1;
+                    }
+                    shape = GuardShape::Rows(tiles);
+                }
+                Ok(GuardGroup { start, shape, incoming })
+            })();
+            match &group {
+                Ok(group) => start += group.shape.lanes(),
+                Err(_) => start = lanes,
+            }
+            Some(group)
+        })
+    }
+
+    fn work_control_bytes(self) -> Result<usize, Error> {
+        match self {
+            Self::Legacy => Ok(0),
+            #[cfg(test)]
+            Self::Grouped => {
+                use std::mem::size_of;
+                let r = tensor::WorkPreflightWorkspace::resources();
+                [
+                    r.workspace_bytes, 2 * r.factory_bytes, 2 * r.summary_bytes, r.ledger_bytes,
+                    2 * r.build_result_bytes, 2 * r.ticket_result_bytes,
+                    2 * size_of::<Result<tensor::AdmittedWorkSchedule<'_>, tensor::WorkPreflightError>>(),
+                    2 * size_of::<Option<tensor::AdmittedFactory<'_>>>(),
+                    size_of::<Result<tensor::Resources, Error>>(),
+                    4 * size_of::<GuardGroup>(),
+                    size_of::<WorkBudget>(),
+                ].into_iter().try_fold(0, add_bytes)
+            }
+        }
+    }
+
+    fn seen_shape(
+        self,
+        lanes: usize,
+        before: usize,
+        shape: GuardShape,
+        incoming: Option<Interval>,
+        mut bounds: impl FnMut(usize, usize) -> Result<Interval, Error>,
+    ) -> bool {
+        if self == Self::Legacy {
+            // Preserve the installed route's original bounds-walk census.
+            return (0..before).any(|prior| {
+                let start = prior * GUARD_TILE;
+                self.shape(lanes - start) == shape
+                    && incoming.is_none_or(|wanted| bounds(start, shape.lanes()).is_ok_and(|old| old == wanted))
+            });
+        }
+        self.groups(lanes, bounds).take(before).any(|prior| {
+            prior.is_ok_and(|old| if let Some(wanted) = incoming {
+                old.shape == shape && old.incoming == wanted
+            } else {
+                old.shape.lanes() == shape.lanes()
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuardGroup {
+    start: usize,
+    shape: GuardShape,
+    incoming: Interval,
+}
+
+fn guard_nodes(groups: usize, incoming: Option<usize>) -> Result<usize, Error> {
+    groups.checked_mul(6)
+        .and_then(|n| n.checked_sub(usize::from(groups != 0 && incoming.is_none())))
+        .ok_or(Error::Bounds)
+}
+
+/// One contiguous run of identical guard factories. No per-lane reference array.
+/// Name visibility supports the existing iterator/index associated types only;
+/// storage fields and mutation remain private to compact lowering.
+pub(in crate::replicated_decoder) struct GuardRun {
+    first_group: usize,
+    groups: usize,
+    start: usize,
+    shape: GuardShape,
     pub(super) incoming: Interval,
     pub(super) checked: Arc<tensor::Program>,
     owns_checked: bool,
     pub(super) all_valid: Arc<tensor::Program>,
     owns_valid: bool,
+}
+
+impl GuardRun {
+    fn lane_span(&self) -> Result<usize, Error> {
+        self.shape.lanes().checked_mul(self.groups).ok_or(Error::Bounds)
+    }
 }
 
 pub(super) struct CheckedRows<'a> {
@@ -146,11 +410,77 @@ pub(super) struct OwnedCheckedRows {
     pub(super) work: WorkBudget,
 }
 
-/// Exact tile extent, independently tracked coalesced live-run count. Every
+/// Exact group extent, independently tracked coalesced live-run count. Every
 /// Option entry is initialized before permit admission; unused entries stay None.
 #[derive(Clone)]
-pub(super) struct GuardRuns(Arc<RunStorage>);
+pub(in crate::replicated_decoder) struct GuardRuns(Arc<RunStorage>);
 struct RunStorage { slots: tensor::ExactStorage<Option<GuardRun>>, live: usize }
+
+/// Fixture-only custody of ONE complete validated compact site, not a caller
+/// selected source interval. Private owner borrow binds allocation and endpoints.
+#[cfg(test)]
+pub(in crate::replicated_decoder) struct BodyCheckFixtureWitness<'a> {
+    rows: &'a OwnedCheckedRows,
+    exclusive_end: usize,
+}
+
+#[cfg(test)]
+impl BodyCheckFixtureWitness<'_> {
+    pub(in crate::replicated_decoder) fn runs(&self) -> &GuardRuns { &self.rows.runs }
+    pub(in crate::replicated_decoder) fn first(&self) -> usize { self.rows.first }
+    pub(in crate::replicated_decoder) fn exclusive_end(&self) -> usize { self.exclusive_end }
+    pub(in crate::replicated_decoder) fn incoming(&self) -> Option<usize> { self.rows.incoming }
+    pub(in crate::replicated_decoder) fn outgoing(&self) -> Option<usize> { self.rows.outgoing }
+    pub(in crate::replicated_decoder) fn accepted(&self) -> Interval { self.rows.accepted }
+    pub(in crate::replicated_decoder) fn lanes(&self) -> usize { self.rows.input.lanes }
+    pub(in crate::replicated_decoder) fn word(&self, lane: usize) -> Result<(usize, usize), Error> {
+        self.rows.input.word(lane)
+    }
+    pub(in crate::replicated_decoder) fn work(&self) -> WorkBudget { self.rows.work }
+}
+
+#[cfg(test)]
+impl OwnedCheckedRows {
+    pub(super) fn body_check_fixture_witness(&self) -> Result<BodyCheckFixtureWitness<'_>, Error> {
+        self.validate_owned(&self.input, self.first, self.width, self.incoming)?;
+        if self.runs.is_empty() { return Err(Error::Binding); }
+        let exclusive_end = self.first
+            .checked_add(guard_nodes(self.runs.capacity(), self.incoming)?)
+            .ok_or(Error::Bounds)?;
+        Ok(BodyCheckFixtureWitness { rows: self, exclusive_end })
+    }
+}
+
+/// Value-only continuation. No storage borrow or validation authority survives
+/// dispatch. Fields stay private; a position is meaningful only for its runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::replicated_decoder) struct GuardPosition {
+    run: usize,
+    repetition: usize,
+}
+
+/// One logical guard invocation, borrowing the already-admitted factories.
+/// `group` is the stored logical ordinal, not an expanded/native owner ID.
+/// A future real-owner sink can ignore it and retain its own sticky owner.
+pub(in crate::replicated_decoder) struct LogicalGuard<'s> {
+    group: usize,
+    pub(super) start: usize,
+    pub(super) len: usize,
+    pub(super) incoming: Interval,
+    pub(super) sticky_product: bool,
+    pub(super) checked: &'s Arc<tensor::Program>,
+    pub(super) all_valid: &'s Arc<tensor::Program>,
+}
+
+impl<'s> LogicalGuard<'s> {
+    pub(in crate::replicated_decoder) fn start(&self) -> usize { self.start }
+    pub(in crate::replicated_decoder) fn len(&self) -> usize { self.len }
+    pub(in crate::replicated_decoder) fn incoming(&self) -> Interval { self.incoming }
+    pub(in crate::replicated_decoder) fn sticky_product(&self) -> bool { self.sticky_product }
+    pub(in crate::replicated_decoder) fn checked(&self) -> &'s Arc<tensor::Program> { self.checked }
+    pub(in crate::replicated_decoder) fn all_valid(&self) -> &'s Arc<tensor::Program> { self.all_valid }
+}
+
 impl GuardRuns {
     fn new() -> Self { Self(Arc::new(RunStorage { slots: tensor::ExactStorage::empty(), live: 0 })) }
     fn allocate(&mut self, tiles: usize) -> Result<(), Error> {
@@ -165,6 +495,72 @@ impl GuardRuns {
         let ready = match &self.0.slots { tensor::ExactStorage::Ready(v) => &v[..], _ => &[] };
         ready.iter().take(self.0.live).filter_map(Option::as_ref)
     }
+    pub(in crate::replicated_decoder) fn position(&self) -> GuardPosition {
+        GuardPosition::default()
+    }
+    /// Constant-time lookup, not a row validator or a schedule constructor.
+    /// Lane offset is derived from the repetition; no redundant offset state,
+    /// prefix rescan, factory call, allocation, or Arc clone is needed.
+    pub(in crate::replicated_decoder) fn current(
+        &self,
+        position: &GuardPosition,
+        incoming: bool,
+    ) -> Result<Option<LogicalGuard<'_>>, Error> {
+        if position.run == self.0.live && position.repetition == 0 {
+            return Ok(None);
+        }
+        if position.run >= self.0.live {
+            return Err(Error::Binding);
+        }
+        let run = self.0.slots.ready()?.get(position.run)
+            .and_then(Option::as_ref).ok_or(Error::Binding)?;
+        if position.repetition >= run.groups {
+            return Err(Error::Binding);
+        }
+        let len = run.shape.lanes();
+        let offset = len.checked_mul(position.repetition).ok_or(Error::Bounds)?;
+        let group = run.first_group.checked_add(position.repetition).ok_or(Error::Bounds)?;
+        Ok(Some(LogicalGuard {
+            group,
+            start: run.start.checked_add(offset).ok_or(Error::Bounds)?,
+            len,
+            incoming: run.incoming,
+            sticky_product: incoming || position.run != 0 || position.repetition != 0,
+            checked: &run.checked,
+            all_valid: &run.all_valid,
+        }))
+    }
+    /// Commit one completed logical invocation. Pending callers simply retain
+    /// their value position and reborrow `current` on their next dispatch.
+    /// Errors leave the position unchanged; advancing the finish is a no-op.
+    pub(in crate::replicated_decoder) fn advance(
+        &self,
+        position: &mut GuardPosition,
+    ) -> Result<(), Error> {
+        if self.current(position, false)?.is_none() {
+            return Ok(());
+        }
+        let run = self.0.slots.ready()?.get(position.run)
+            .and_then(Option::as_ref).ok_or(Error::Binding)?;
+        let repetition = position.repetition.checked_add(1).ok_or(Error::Bounds)?;
+        *position = if repetition == run.groups {
+            GuardPosition { run: position.run.checked_add(1).ok_or(Error::Bounds)?, repetition: 0 }
+        } else {
+            GuardPosition { run: position.run, repetition }
+        };
+        Ok(())
+    }
+    /// Allocation-free, resumable site-flat traversal. RMS row boundaries do
+    /// not split a guard group. No validation, factory work, or owner allocation
+    /// happens here; the existing admission/validation path remains authoritative.
+    pub(super) fn cursor(&self, incoming: bool) -> impl Iterator<Item = LogicalGuard<'_>> {
+        let mut position = self.position();
+        std::iter::from_fn(move || {
+            let item = self.current(&position, incoming).expect("admitted guard position")?;
+            self.advance(&mut position).expect("admitted guard advance");
+            Some(item)
+        })
+    }
     fn last_mut(&mut self) -> Option<&mut GuardRun> {
         let storage = Arc::get_mut(&mut self.0)?;
         let index = storage.live.checked_sub(1)?;
@@ -178,7 +574,7 @@ impl GuardRuns {
         storage.live += 1;
         Ok(())
     }
-    fn backing_bytes(&self) -> Result<usize, Error> {
+    pub(in crate::replicated_decoder) fn backing_bytes(&self) -> Result<usize, Error> {
         add_bytes(array_bytes::<Option<GuardRun>>(self.capacity())?,
             add_bytes(std::mem::size_of::<RunStorage>(), 2 * std::mem::size_of::<usize>())?)
     }
@@ -285,7 +681,7 @@ fn control_slots_for<G: ControllerAccounting>() -> Result<usize, Error> {
         size_of::<std::collections::btree_map::Iter<'_, String, SourceTensor>>(),
         size_of::<std::slice::Iter<'_, BoundImport<'_>>>(),
         2 * size_of::<Option<(&String, &SourceTensor)>>(),
-        4 * size_of::<tensor::Construction>(), // work_frames' concrete array
+        4 * size_of::<tensor::Construction>(), // work_frames_for's construction controls
         2 * size_of::<tensor::ConstructionQuote>(),
         size_of::<Result<tensor::ConstructionQuote, tensor::ConstructionQuoteError>>(),
         4 * size_of::<Result<WorkBudget, Error>>(),
@@ -313,14 +709,11 @@ fn same_view(a: &PublishedView, b: &PublishedView) -> bool {
 impl OwnedCheckedRows {
     #[cfg(test)]
     pub(super) fn guard_tiles(&self) -> usize {
-        self.runs.iter().map(|run| run.tiles).sum()
+        self.runs.iter().map(|run| run.groups * run.shape.lanes().div_ceil(GUARD_TILE)).sum()
     }
     pub(super) fn nodes(&self) -> usize {
-        if self.runs.is_empty() {
-            0
-        } else {
-            6 * self.input.lanes.div_ceil(128) - usize::from(self.incoming.is_none())
-        }
+        // Extent and node arithmetic were checked before allocation.
+        guard_nodes(self.runs.capacity(), self.incoming).expect("admitted guard extent")
     }
 
     pub(super) fn rows_first(&self) -> usize {
@@ -330,8 +723,8 @@ impl OwnedCheckedRows {
         !self.runs.is_empty()
     }
 
-    fn tile_first(&self, tile: usize) -> usize {
-        self.first + 6 * tile - usize::from(tile > 0 && self.incoming.is_none())
+    fn group_first(&self, group: usize) -> usize {
+        self.first + guard_nodes(group, self.incoming).expect("admitted guard prefix")
     }
 }
 impl<'a> CheckedRows<'a> {
@@ -351,7 +744,8 @@ impl<'a> CheckedRows<'a> {
 }
 impl OwnedCheckedRows {
     fn validate_row(&self, input: &PublishedView, start: usize, width: usize) -> Result<(), Error> {
-        if !same_view(&self.input, input)
+        if width == 0
+            || !same_view(&self.input, input)
             || width != self.width
             || start % width != 0
             || start.checked_add(width).is_none_or(|end| end > input.lanes)
@@ -367,7 +761,18 @@ impl OwnedCheckedRows {
         if self.runs.is_empty() {
             return self.input.word(lane);
         }
-        Ok((self.tile_first(lane / 128) + 2, lane % 128))
+        // Legacy and single-subtile schedules still use direct indexing.
+        if self.runs.capacity() == self.input.lanes.div_ceil(GUARD_TILE) {
+            return Ok((self.group_first(lane / GUARD_TILE) + 2, lane % GUARD_TILE));
+        }
+        for run in &self.runs {
+            let offset = lane.checked_sub(run.start).ok_or(Error::Binding)?;
+            if offset < run.lane_span()? {
+                let n = run.shape.lanes();
+                return Ok((self.group_first(run.first_group + offset / n) + 2, offset % n));
+            }
+        }
+        Err(Error::Binding)
     }
 
     pub(super) fn programs(&self) -> impl Iterator<Item = &Arc<tensor::Program>> {
@@ -422,36 +827,46 @@ impl OwnedCheckedRows {
         if first != self.first || incoming != self.incoming {
             return Err(Error::Binding);
         }
-        let mut tiles = 0;
+        let mut groups = 0;
+        let mut covered = 0;
         for run in &self.runs {
-            if run.first_tile != tiles
-                || run.tiles == 0
-                || run.lanes
-                    != input
-                        .lanes
-                        .checked_sub(128usize.checked_mul(tiles).ok_or(Error::Bounds)?)
-                        .ok_or(Error::Binding)?
-                        .min(128)
-                || (run.lanes != 128 && run.tiles != 1)
-                || run.checked.lanes() != run.lanes
-                || run.checked.output_lanes() != run.lanes
-                || run.checked.validity_lanes() != Some(run.lanes)
+            let lanes = run.shape.lanes();
+            let end = add_bytes(covered, run.lane_span()?)?;
+            if run.first_group != groups
+                || run.groups == 0
+                || run.start != covered
+                || covered % GUARD_TILE != 0
+                || end > input.lanes
+                || (match run.shape {
+                    GuardShape::Single(n) => {
+                        n == 0 || lanes > GUARD_TILE
+                            || (lanes < GUARD_TILE && (run.groups != 1 || end != input.lanes))
+                    }
+                    GuardShape::Rows(n) => !(1..=MAX_GUARD_GROUP).contains(&usize::from(n)),
+                })
+                || run.checked.lanes() != lanes
+                || run.checked.output_lanes() != lanes
+                || run.checked.validity_lanes() != Some(lanes)
                 || run.checked.output_bounds() != self.accepted
-                || run.all_valid.lanes() != run.lanes
+                || run.all_valid.lanes() != lanes
                 || run.all_valid.output_lanes() != 1
                 || run.all_valid.validity_lanes().is_some()
             {
                 return Err(Error::Binding);
             }
-            tiles = add_bytes(tiles, run.tiles)?;
+            groups = add_bytes(groups, run.groups)?;
+            covered = end;
         }
-        let outgoing = if tiles == 0 {
+        if groups != self.runs.capacity() {
+            return Err(Error::Binding);
+        }
+        let outgoing = if groups == 0 {
             incoming
         } else {
-            if tiles != input.lanes.div_ceil(128) {
+            if covered != input.lanes {
                 return Err(Error::Binding);
             }
-            Some(self.first + self.nodes() - 1)
+            Some(add_bytes(self.first, guard_nodes(groups, incoming)? - 1)?)
         };
         if self.outgoing != outgoing {
             return Err(Error::Binding);
@@ -462,13 +877,13 @@ impl OwnedCheckedRows {
                 run.checked
                     .work_budget()
                     .checked_add(run.all_valid.work_budget())?
-                    .checked_mul(run.tiles as u64)?,
+                    .checked_mul(run.groups as u64)?,
             )?;
         }
-        if tiles > 0 {
+        if groups > 0 {
             actual = actual.checked_add(
                 WorkBudget::product(1, false)?
-                    .checked_mul((tiles - usize::from(incoming.is_none())) as u64)?,
+                    .checked_mul((groups - usize::from(incoming.is_none())) as u64)?,
             )?;
         }
         if actual != self.work {
@@ -487,67 +902,68 @@ impl OwnedCheckedRows {
         let bits = Interval::new(0, 1)?;
         let owner_bounds = Interval::new(self.accepted.lower(), self.accepted.upper().max(1))?;
         let mut previous = self.incoming;
-        for run in &self.runs {
-            for tile in run.first_tile..run.first_tile + run.tiles {
-                let first = self.tile_first(tile);
-                let n = run.lanes;
-                visit(GuardEvent {
-                    owner: first,
-                    lanes: n,
-                    bounds: run.incoming,
-                    code: GuardCode::Gather(GuardGather::Original { start: tile * 128 }),
-                })?;
-                visit(GuardEvent {
+        for guard in self.runs.cursor(self.incoming.is_some()) {
+            let first = self.group_first(guard.group);
+            let n = guard.len;
+            visit(GuardEvent {
+                owner: first,
+                lanes: n,
+                bounds: guard.incoming,
+                code: GuardCode::Gather(GuardGather::Original { start: guard.start }),
+            })?;
+            visit(GuardEvent {
+                owner: first + 1,
+                lanes: 2 * n,
+                bounds: owner_bounds,
+                code: GuardCode::Checked {
+                    input: first,
+                    program: guard.checked,
+                },
+            })?;
+            visit(GuardEvent {
+                owner: first + 2,
+                lanes: n,
+                bounds: self.accepted,
+                code: GuardCode::Gather(GuardGather::Native {
                     owner: first + 1,
-                    lanes: 2 * n,
-                    bounds: owner_bounds,
-                    code: GuardCode::Checked {
-                        input: first,
-                        program: &run.checked,
-                    },
-                })?;
+                    start: 0,
+                }),
+            })?;
+            visit(GuardEvent {
+                owner: first + 3,
+                lanes: n,
+                bounds: bits,
+                code: GuardCode::Gather(GuardGather::Native {
+                    owner: first + 1,
+                    start: n,
+                }),
+            })?;
+            visit(GuardEvent {
+                owner: first + 4,
+                lanes: 1,
+                bounds: bits,
+                code: GuardCode::AllValid {
+                    input: first + 3,
+                    program: guard.all_valid,
+                },
+            })?;
+            previous = Some(if guard.sticky_product {
+                // The logical rule only tracks presence. Expanded owner
+                // assignment and the final outgoing check stay in this sink.
+                let left = previous.expect("incoming or preceding guard sticky");
                 visit(GuardEvent {
-                    owner: first + 2,
-                    lanes: n,
-                    bounds: self.accepted,
-                    code: GuardCode::Gather(GuardGather::Native {
-                        owner: first + 1,
-                        start: 0,
-                    }),
-                })?;
-                visit(GuardEvent {
-                    owner: first + 3,
-                    lanes: n,
-                    bounds: bits,
-                    code: GuardCode::Gather(GuardGather::Native {
-                        owner: first + 1,
-                        start: n,
-                    }),
-                })?;
-                visit(GuardEvent {
-                    owner: first + 4,
+                    owner: first + 5,
                     lanes: 1,
                     bounds: bits,
-                    code: GuardCode::AllValid {
-                        input: first + 3,
-                        program: &run.all_valid,
+                    code: GuardCode::Product {
+                        left,
+                        right: first + 4,
                     },
                 })?;
-                previous = Some(if let Some(left) = previous {
-                    visit(GuardEvent {
-                        owner: first + 5,
-                        lanes: 1,
-                        bounds: bits,
-                        code: GuardCode::Product {
-                            left,
-                            right: first + 4,
-                        },
-                    })?;
-                    first + 5
-                } else {
-                    first + 4
-                });
-            }
+                first + 5
+            } else {
+                first + 4
+            });
         }
         if previous != self.outgoing {
             return Err(Error::Binding);
@@ -890,9 +1306,19 @@ fn previous_runs<'s, G: ControllerAccounting>(graph: &'s CompactGraph<'_, '_, G>
         .flat_map(|rows| rows.runs.iter())
 }
 
-/// Shared native recipe frames use their existing construction envelopes, in
-/// addition to (not instead of) the fixed work workspace.
+// The lookup witness always prices Legacy, independent of the test selector.
+#[cfg(test)]
 fn work_frames(width: usize, gamma_len: usize, lanes: usize) -> Result<usize, Error> {
+    work_frames_for(GuardLayout::Legacy, width, gamma_len, lanes)
+}
+
+/// Use Core's construction envelopes in addition to the fixed work workspaces.
+fn work_frames_for(
+    layout: GuardLayout,
+    width: usize,
+    gamma_len: usize,
+    lanes: usize,
+) -> Result<usize, Error> {
     let mut bytes = 0;
     for construction in [
         tensor::Construction::RmsNormCertified {
@@ -905,14 +1331,35 @@ fn work_frames(width: usize, gamma_len: usize, lanes: usize) -> Result<usize, Er
             width,
             gamma_len,
         },
-        tensor::Construction::CheckedRange {
-            lanes: lanes.min(128),
-        },
-        tensor::Construction::AllValid {
-            lanes: lanes.min(128),
-        },
     ] {
         bytes = bytes.max(native_construction_quote(construction)?.new_peak_bytes);
+    }
+    Ok(bytes.max(guard_work_frames(layout, lanes)?))
+}
+
+/// Enumerate all guard shapes possible at this extent, without a native work
+/// query or an additional walk of the input bounds.
+fn guard_work_frames(layout: GuardLayout, lanes: usize) -> Result<usize, Error> {
+    let mut bytes = 0;
+    let mut include = |shape: GuardShape| {
+        for construction in shape.constructions() {
+            bytes = bytes.max(native_construction_quote(construction)?.new_peak_bytes);
+        }
+        Ok::<(), Error>(())
+    };
+    match layout.shape(lanes) {
+        // Keep the legacy quote, even for aliases.
+        single @ GuardShape::Single(_) => include(single)?,
+        GuardShape::Rows(max) => {
+            // Heterogeneous bounds can force any shorter full group.
+            for tiles in 1..=max {
+                include(GuardShape::Rows(tiles))?;
+            }
+            let tail = lanes % GUARD_TILE;
+            if tail != 0 {
+                include(layout.shape(tail))?;
+            }
+        }
     }
     Ok(bytes)
 }
@@ -934,6 +1381,8 @@ pub(super) fn pending_input_work_for<G: ControllerAccounting>(
     if start != 0 || !imports.public_weights {
         return Ok((work, peak));
     }
+    // This preflight is for bound local imports, not authenticated requests.
+    let layout = GuardLayout::local();
     for op in &semantic.operations {
         if op.operator != Op::RmsNorm
             || op.inputs.len() != 1
@@ -981,13 +1430,13 @@ pub(super) fn pending_input_work_for<G: ControllerAccounting>(
         {
             break;
         }
-        let extra = add_bytes(
+        let extra = add_bytes(layout.work_control_bytes()?, add_bytes(
             compact_norm::driver_slots_for::<G>()?,
             add_bytes(
                 tensor::RmsWorkWorkspace::workspace_bytes(),
-                work_frames(width, coefficients.len(), node.lanes)?,
+                work_frames_for(layout, width, coefficients.len(), node.lanes)?,
             )?,
-        )?;
+        )?)?;
         peak = peak.max(add_bytes(baseline, extra)?);
         if peak > cap.min(MAX_PROGRAM_BYTES) {
             return Err(Error::Bounds);
@@ -1000,17 +1449,11 @@ pub(super) fn pending_input_work_for<G: ControllerAccounting>(
             }
             let accepted = Interval::new(-bound, bound)?;
             if bounds.lower() < accepted.lower() || bounds.upper() > accepted.upper() {
-                for start in (0..node.lanes).step_by(128) {
-                    let n = (node.lanes - start).min(128);
+                for group in layout.groups(node.lanes, |_, _| Ok(bounds)) {
+                    let shape = group?.shape;
                     work = work
-                        .checked_add(tensor::Program::checked_range_work(
-                            n,
-                            bounds,
-                            accepted,
-                            0,
-                            &mut workspace,
-                        )?)?
-                        .checked_add(tensor::Program::all_valid_work(n, &mut workspace)?)?;
+                        .checked_add(shape.range_work(bounds, accepted, &mut workspace)?)?
+                        .checked_add(tensor::Program::all_valid_work(shape.lanes(), &mut workspace)?)?;
                     if sticky {
                         work = work.checked_add(WorkBudget::product(1, false)?)?;
                     }
@@ -1054,19 +1497,16 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
     }
     let guarded = checked.is_some()
         && (incoming.lower() < accepted.lower() || incoming.upper() > accepted.upper());
-    let tiles = if guarded {
-        input.lanes.div_ceil(128)
+    let layout = if graph.request_admission.is_none() {
+        GuardLayout::local()
     } else {
-        0
+        GuardLayout::Legacy
     };
-    let nodes = if tiles == 0 {
-        0
-    } else {
-        tiles
-            .checked_mul(6)
-            .and_then(|n| n.checked_sub(usize::from(graph.validity.current().is_none())))
-            .ok_or(Error::Bounds)?
-    };
+    let guard_lanes = if guarded { input.lanes } else { 0 };
+    let bounds_at = |start, lanes| input_bounds(graph, input, start, lanes);
+    let groups = || layout.groups(guard_lanes, bounds_at);
+    let count = layout.count(guard_lanes, bounds_at)?;
+    let nodes = guard_nodes(count, graph.validity.current())?;
     let end = add_bytes(
         add_bytes(graph.next, nodes)?,
         (input.lanes / width).checked_mul(2).ok_or(Error::Bounds)?,
@@ -1074,7 +1514,7 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
     if end > MAX_NODES {
         return Err(Error::Bounds);
     }
-    let storage = add_bytes(array_bytes::<Option<GuardRun>>(tiles)?,
+    let storage = add_bytes(array_bytes::<Option<GuardRun>>(count)?,
         add_bytes(std::mem::size_of::<RunStorage>(), 2 * std::mem::size_of::<usize>())?)?;
     let gamma_bytes = add_bytes(
         size_of::<SourceTensor>(),
@@ -1084,11 +1524,14 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
         )?,
     )?;
     let ticket_slots = if graph.request_admission.is_some() {
-        request_rms::slots(tiles)?
+        request_rms::slots(count)?
     } else {
         0
     };
-    let controls = add_bytes(add_bytes(storage, control_slots_for::<G>()?)?, ticket_slots)?;
+    let controls = add_bytes(
+        add_bytes(add_bytes(storage, control_slots_for::<G>()?)?, ticket_slots)?,
+        layout.work_control_bytes()?,
+    )?;
     let baseline = add_bytes(add_bytes(graph.baseline()?, gamma_bytes)?, controls)?;
     let admit = |extra| {
         graph.admit_total_with_source(
@@ -1110,7 +1553,8 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
         compact_norm::driver_slots_for::<G>()?,
         add_bytes(
             tensor::RmsWorkWorkspace::workspace_bytes(),
-            work_frames(
+            work_frames_for(
+                layout,
                 width,
                 gamma.public_q18.as_ref().map_or(0, |v| v.len()),
                 input.lanes,
@@ -1123,43 +1567,34 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
     let mut retained = 0;
     let mut peak = 0;
     let mut last = None;
-    for tile in 0..tiles {
-        let n = (input.lanes - tile * 128).min(128);
-        let bounds = input_bounds(graph, input, tile * 128, n)?;
-        let (range_work, valid_work) = if let Some((old_n, old_bounds, range, valid)) = last {
-            if old_n == n && old_bounds == bounds {
-                (range, valid)
-            } else {
-                (
-                    tensor::Program::checked_range_work(n, bounds, accepted, 0, &mut workspace)?,
-                    tensor::Program::all_valid_work(n, &mut workspace)?,
-                )
-            }
-        } else {
-            (
-                tensor::Program::checked_range_work(n, bounds, accepted, 0, &mut workspace)?,
-                tensor::Program::all_valid_work(n, &mut workspace)?,
-            )
+    for (index, group) in groups().enumerate() {
+        let GuardGroup { shape, incoming: bounds, .. } = group?;
+        let n = shape.lanes();
+        let mut price = || -> Result<(WorkBudget, WorkBudget), Error> {
+            Ok((shape.range_work(bounds, accepted, &mut workspace)?,
+                tensor::Program::all_valid_work(n, &mut workspace)?))
         };
-        last = Some((n, bounds, range_work, valid_work));
+        let (range_work, valid_work) = match last {
+            Some((old_shape, old_bounds, range, valid)) if old_shape == shape && old_bounds == bounds => (range, valid),
+            _ => price()?,
+        };
+        last = Some((shape, bounds, range_work, valid_work));
         guard_work = guard_work
             .checked_add(range_work)?
             .checked_add(valid_work)?;
-        if tile > 0 || graph.validity.current().is_some() {
+        if index > 0 || graph.validity.current().is_some() {
             guard_work = guard_work.checked_add(WorkBudget::product(1, false)?)?;
         }
         // Exact source-bound key, not bounds-only proof or Program-digest authority.
         let seen_range = previous_runs(graph).any(|run| {
-            run.lanes == n && run.incoming == bounds && run.checked.output_bounds() == accepted
-        }) || (0..tile).any(|prior| {
-            (input.lanes - prior * 128).min(128) == n
-                && input_bounds(graph, input, prior * 128, n).is_ok_and(|old| old == bounds)
-        });
-        let seen_valid = previous_runs(graph).any(|run| run.lanes == n)
-            || (0..tile).any(|prior| (input.lanes - prior * 128).min(128) == n);
+            run.shape == shape && run.incoming == bounds && run.checked.output_bounds() == accepted
+        }) || layout.seen_shape(guard_lanes, index, shape, Some(bounds), bounds_at);
+        let seen_valid = previous_runs(graph).any(|run| run.shape.lanes() == n)
+            || layout.seen_shape(guard_lanes, index, shape, None, bounds_at);
+        let [range, valid] = shape.constructions();
         for construction in [
-            (!seen_range).then_some(tensor::Construction::CheckedRange { lanes: n }),
-            (!seen_valid).then_some(tensor::Construction::AllValid { lanes: n }),
+            (!seen_range).then_some(range),
+            (!seen_valid).then_some(valid),
         ]
         .into_iter()
         .flatten()
@@ -1245,7 +1680,9 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
             accepted,
             bounds,
             energy,
-            tiles,
+            layout,
+            guard_lanes,
+            count,
             controls,
         },
     )?;
@@ -1272,29 +1709,32 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
             work: guard_work,
         });
         let rows = local_rows.as_mut().ok_or(Error::Binding)?;
-        rows.runs.allocate(tiles)?;
+        rows.runs.allocate(count)?;
         (rows, None)
     };
-    if tiles != 0 {
+    if count != 0 {
         #[cfg(test)]
         STORAGE.with(|n| n.set(n.get() + 1));
-        if rows.runs.capacity() != tiles {
+        if rows.runs.capacity() != count {
             return Err(Error::Allocation);
         }
     }
-    for tile in 0..tiles {
-        let n = (input.lanes - tile * 128).min(128);
-        let incoming = input_bounds(graph, input, tile * 128, n)?;
+    #[cfg(test)]
+    let mut local_work = graph.prebound_inputs.as_ref()
+        .map_or(Ok(graph.work), |owner| owner.work.checked_add(graph.work))?;
+    for (index, group) in groups().enumerate() {
+        let GuardGroup { start, shape, incoming } = group?;
+        let n = shape.lanes();
         if let Some(run) = rows
             .runs
             .last_mut()
-            .filter(|run| run.lanes == n && run.incoming == incoming)
+            .filter(|run| run.shape == shape && run.incoming == incoming)
         {
-            run.tiles += 1;
+            run.groups += 1;
             continue;
         }
         let old = rows.runs.iter().chain(previous_runs(graph)).find(|run| {
-            run.lanes == n && run.incoming == incoming && run.checked.output_bounds() == accepted
+            run.shape == shape && run.incoming == incoming && run.checked.output_bounds() == accepted
         });
         let (program, owns_checked) = if let Some(old) = old {
             (old.checked.clone(), false)
@@ -1302,10 +1742,15 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
             #[cfg(test)]
             FACTORIES.with(|n| n.set(n.get() + 1));
             let program = if let Some(tickets) = tickets.as_mut() {
-                let guard = tickets.ready_mut()?.get_mut(tile).and_then(Option::as_mut).ok_or(Error::Binding)?;
+                let guard = tickets.ready_mut()?.get_mut(index).and_then(Option::as_mut).ok_or(Error::Binding)?;
                 request_rms::build_guard(guard, false)?
             } else {
-                Arc::new(tensor::Program::checked_range(n, incoming, accepted, 0)?)
+                Arc::new(shape.build_local_range(
+                    incoming,
+                    accepted,
+                    #[cfg(test)]
+                    &mut local_work,
+                )?)
             };
             (program, true)
         };
@@ -1313,14 +1758,14 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
             .runs
             .iter()
             .chain(previous_runs(graph))
-            .find(|run| run.lanes == n);
+            .find(|run| run.shape.lanes() == n);
         let (all_valid, owns_valid) = if let Some(old) = old {
             (old.all_valid.clone(), false)
         } else {
             #[cfg(test)]
             FACTORIES.with(|n| n.set(n.get() + 1));
             let program = if let Some(tickets) = tickets.as_mut() {
-                let guard = tickets.ready_mut()?.get_mut(tile).and_then(Option::as_mut).ok_or(Error::Binding)?;
+                let guard = tickets.ready_mut()?.get_mut(index).and_then(Option::as_mut).ok_or(Error::Binding)?;
                 request_rms::build_guard(guard, true)?
             } else {
                 Arc::new(tensor::Program::all_valid(n)?)
@@ -1328,9 +1773,10 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
             (program, true)
         };
         rows.runs.push(GuardRun {
-            first_tile: tile,
-            tiles: 1,
-            lanes: n,
+            first_group: index,
+            groups: 1,
+            start,
+            shape,
             incoming,
             checked: program,
             owns_checked,
@@ -1338,7 +1784,7 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
             owns_valid,
         })?;
     }
-    if tiles != 0 {
+    if count != 0 {
         rows.outgoing = Some(graph.next + rows.nodes() - 1);
     }
     let rows = CheckedRows { original: graph.imports, data: rows.clone() };
@@ -1365,6 +1811,7 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
 
 #[cfg(test)]
 thread_local! {
+    static TEST_GUARD_LAYOUT: std::cell::Cell<GuardLayout> = const { std::cell::Cell::new(GuardLayout::Legacy) };
     pub(super) static FACTORIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static STORAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

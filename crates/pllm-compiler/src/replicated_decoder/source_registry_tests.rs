@@ -145,6 +145,35 @@ fn registry_borrows_ordered_statistics_and_norms_without_new_backing() {
 }
 
 #[test]
+fn registry_files_project_ordered_non_inline_records_with_norms() {
+    let manifest = manifest(true);
+    let registry = SourceRegistry::from_manifest(&manifest).unwrap();
+    let expected: Vec<_> = registry
+        .records()
+        .enumerate()
+        .map(|(index, (owner, key, source, norms))| {
+            assert_eq!(owner, index);
+            assert!(source.public_q18.is_none());
+            if key.ends_with("q_proj.weight") || key.ends_with("k_proj.weight") {
+                assert!(std::ptr::eq(norms.unwrap(), &manifest.norms[key]));
+            }
+            (key, source.digest, source.shape.iter().product::<usize>())
+        })
+        .collect();
+    let projected: Vec<_> = registry
+        .files()
+        .map(|file| (file.key, file.digest, file.lanes))
+        .collect();
+
+    assert_eq!(projected, expected);
+    assert!(projected.windows(2).all(|rows| rows[0].0 < rows[1].0));
+    assert!(projected.len() < manifest.tensors.len());
+    for suffix in ["q_proj.weight", "k_proj.weight"] {
+        assert!(projected.iter().any(|(key, _, _)| key.ends_with(suffix)));
+    }
+}
+
+#[test]
 fn original_manifest_and_import_owners_exact_one_short_overflow_before_registry_hash() {
     for with_norms in [false, true] {
         let manifest = manifest(with_norms);

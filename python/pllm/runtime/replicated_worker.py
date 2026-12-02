@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from functools import partial
 import hmac
 import json
+from json import JSONDecodeError
 import os
 import secrets
 import shutil
@@ -37,6 +38,36 @@ from .replicated_peer import PeerStream, STREAM_MEMORY, TRANSPORT, binding, deco
 from .replicated_barrier import BarrierDiagnostics, drain_peer_waves
 
 _STREAM_CLOSE_TIMEOUT = 5
+
+
+def _decode_admission_manifest(manifest):
+    try:
+        return json.loads(manifest)
+    except (JSONDecodeError, UnicodeDecodeError):
+        # These exceptions own the decoded document or undecodable input, even
+        # after their traceback frames are cleared.
+        pass
+    manifest = None
+    # Outside the handler so the refusal does not chain the parser exception.
+    raise ValueError("invalid replicated manifest JSON")
+
+
+def _validate_admission_manifest(manifest, request_id, source, experiment):
+    """Validate the Python view without carrying it into the native constructor."""
+    public = None
+    try:
+        public = _decode_admission_manifest(manifest)
+        if (bytes(public["session"]).hex() != request_id
+                or bytes(public["source"]).hex() != source.source_lock_digest
+                or bytes(public["composition"]).hex() != experiment.pipeline.digest()
+                or bytes(public["config"]) != source.config_bytes
+                or public.get("weights", "private") != source.contract.get("weights", "private")):
+            raise ValueError("replicated publication differs from source")
+        validate_execution_binding(experiment, public)
+        source.runtime_contract(experiment, public["rows"], public["outputs"])
+    finally:
+        manifest = public = None
+
 
 async def native_call(function, *args, _cancel=None, _discard=None):
     """Drain a cancelled native call before its caller can release admission."""
@@ -144,6 +175,9 @@ class _Attempt:
         self.stream_senders = set()
         self.stream_tasks = set()
         self.stream_receivers = {}
+        # HTTP decoded-request owners only: one lane per authenticated sender,
+        # plus the coordinator's barrier lane on B/C. ACKs own separate leases.
+        self.http_peer_lanes = [False, False, False]
         self.close_task = None
         self.peer_counts = {"frames": 0, "controls": 0}
         self.expires = time.monotonic() + 1200
@@ -647,7 +681,7 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
             return Response(status_code=401)
         reservation = None
         attempt = None
-        raw = value = public = native = None
+        raw = value = manifest = native = None
         try:
             async with admission_lock:
                 if active is not None or len(seen) >= min(4096, experiment.budget.requests):
@@ -655,6 +689,8 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                 reservation = _Reservation(reserve_incremental_memory(worker_request_memory(experiment)))
                 raw = await asyncio.wait_for(body(request, ADMISSION_LIMIT), timeout=60)
                 value = unpack(raw, limit=ADMISSION_LIMIT)
+                # The MessagePack decoder returns owned values, not views of raw.
+                raw = None
                 if (set(value) != {"request", "epoch", "manifest"} or value["epoch"] != epoch
                         or type(value["manifest"]) is not bytes):
                     raise ValueError("replicated admission envelope differs")
@@ -662,15 +698,9 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                 if request_id in seen:
                     raise ValueError("replicated request replay")
                 seen.add(request_id)
-                public = json.loads(value["manifest"])
-                if (bytes(public["session"]).hex() != request_id
-                        or bytes(public["source"]).hex() != source.source_lock_digest
-                        or bytes(public["composition"]).hex() != experiment.pipeline.digest()
-                        or bytes(public["config"]) != source.config_bytes
-                         or public.get("weights", "private") != source.contract.get("weights", "private")):
-                    raise ValueError("replicated publication differs from source")
-                validate_execution_binding(experiment, public)
-                source.runtime_contract(experiment, public["rows"], public["outputs"])
+                manifest = value["manifest"]
+                value = None
+                _validate_admission_manifest(manifest, request_id, source, experiment)
                 if source.contract.get("weights") == "public":
                     required = source.contract["public_weight_snapshot_bytes_per_worker"]
                     if required + (64 << 20) > shutil.disk_usage(tempfile.gettempdir()).free:
@@ -689,8 +719,9 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                         raise ValueError("replicated source-request native entrypoint unavailable")
                     constructor = partial(constructor,
                         server_policy=(source.experiment_bytes, source.config_bytes))
-                native = await native_call(constructor, value["manifest"], ROLES.index(role),
-                                           _discard=lambda owner: owner.close())
+                native = await native_call(constructor, manifest, ROLES.index(role),
+                                            _discard=lambda owner: owner.close())
+                manifest = None
                 attempt = _Attempt(native, reservation, request_id)
                 reservation = None
                 active = attempt
@@ -705,20 +736,31 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
                 return _PayloadResponse(pack({"accepted": True}), attempt.reservation,
                     limit=4096, media_type="application/octet-stream")
         except BaseException as error:
-            raw = value = public = native = None
+            raw = value = manifest = native = None
             clear_failure_frames(error)
-            try:
-                await retire(attempt)
-            except BaseException as cleanup:
-                clear_failure_frames(cleanup)
-                error.add_note(f"replicated retirement failed: {type(cleanup).__name__}")
+            if not isinstance(error, Exception):
+                try:
+                    await retire(attempt)
+                except BaseException as cleanup:
+                    clear_failure_frames(cleanup)
+                    error.add_note(f"replicated retirement failed: {type(cleanup).__name__}")
+                if reservation is not None:
+                    reservation.close()
+                raise
+        finally:
+            raw = value = manifest = native = None
+        # Ordinary parser errors may own decoded values in their attributes.
+        # Drop the exception itself before either admission owner can refund.
+        try:
+            await retire(attempt)
+        except BaseException as cleanup:
+            clear_failure_frames(cleanup)
+            if isinstance(cleanup, asyncio.CancelledError):
+                raise
+        finally:
             if reservation is not None:
                 reservation.close()
-            if not isinstance(error, Exception):
-                raise
-            return Response(status_code=400)
-        finally:
-            raw = value = public = native = None
+        return Response(status_code=400)
 
     @app.post("/v1/replicated/{request_id}/peer/{action}")
     async def peer(request_id: str, action: str, request: Request):
@@ -733,30 +775,54 @@ def create_replicated_worker_app(experiment, role, api_key, peers):
         reservation = attempt.reservation
         if reservation is None:
             return Response(status_code=409)
-        lease = reservation.lease()
-        value = result = None
+        lane = (2 if role != ROLES[0] and sender == ROLES[0]
+                and action in {"advance", "prepare_dispatch", "dispatch"}
+                else others.index(sender))
+        # No suspension between checking the current attempt and claiming its
+        # fixed lane. Busy traffic neither reads a body nor retires the owner.
+        if attempt.http_peer_lanes[lane]:
+            return Response(status_code=409)
+        attempt.http_peer_lanes[lane] = True
+        lease = None
+        value = result = response = None
+        cancelled = False
         try:
-            value = unpack(await asyncio.wait_for(body(request, FRAME_LIMIT),
-                timeout=max(0.0, attempt.expires - time.monotonic())), limit=FRAME_LIMIT)
-            if (set(value) != {"sender", "payload"} or value["sender"] != sender
-                    or type(value["payload"]) is not bytes):
-                raise ValueError("replicated peer sender differs")
-            result = await accept_peer(attempt, sender, action, value["payload"])
-            return _PayloadResponse(pack(result), reservation, limit=FRAME_LIMIT,
-                                    media_type="application/octet-stream")
-        except BaseException as error:
+            try:
+                lease = reservation.lease()
+                value = unpack(await asyncio.wait_for(body(request, FRAME_LIMIT),
+                    timeout=max(0.0, attempt.expires - time.monotonic())), limit=FRAME_LIMIT)
+                if (set(value) != {"sender", "payload"} or value["sender"] != sender
+                        or type(value["payload"]) is not bytes):
+                    raise ValueError("replicated peer sender differs")
+                result = await accept_peer(attempt, sender, action, value["payload"])
+                response = _PayloadResponse(pack(result), reservation, limit=FRAME_LIMIT,
+                                            media_type="application/octet-stream")
+            except BaseException as error:
+                value = result = response = None
+                clear_failure_frames(error)
+                attempt.closed = True
+                # Return failure without joining an owner that may still depend
+                # on this HTTP response.
+                if attempt.close_task is None:
+                    schedule_retire(attempt)
+                cancelled = isinstance(error, asyncio.CancelledError)
+                if not cancelled and not isinstance(error, Exception):
+                    raise
+            # Leave the exception handler before refunding the request lane:
+            # exceptions may own payloads directly, not only through frames.
             value = result = None
-            attempt.closed = True
-            # Return failure without joining an owner that may still depend
-            # on this HTTP response.
-            if attempt.close_task is None:
-                schedule_retire(attempt)
-            if not isinstance(error, Exception):
-                raise
-            return Response(status_code=400)
+            if cancelled:
+                raise asyncio.CancelledError
+            return response if response is not None else Response(status_code=400)
         finally:
-            value = result = None
-            lease.close()
+            value = result = response = None
+            try:
+                if lease is not None:
+                    lease.close()
+            finally:
+                # This captured attempt may already have been replaced. Never
+                # release a new attempt's lane. ASGI sends the ACK after return.
+                attempt.http_peer_lanes[lane] = False
 
     @app.post("/v1/replicated/{request_id}/{action}")
     async def operation(request_id: str, action: str, request: Request):

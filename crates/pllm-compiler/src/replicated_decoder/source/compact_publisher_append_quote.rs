@@ -129,7 +129,9 @@ pub(in crate::replicated_decoder) const APPEND_FACTORY_GROUPS: [AppendFixedGroup
 // The collection identity itself is in the capture envelope, not an entry gate.
 pub(in crate::replicated_decoder) const APPEND_ENTRY_GROUPS: [AppendFixedGroup;4] = [
     fixed_group::<(&'static Collection,&'static Manifest),QueryDimensions,Error>(21,10,0),
-    fixed_group::<([BoundedRow;8],BoundedEnvelope),BoundedEnvelope,AppendFailure>(17,18,0),
+    // Two additional row helpers/constructors and two reduction advances;
+    // their Try, row placement and reduction controls stay prepaid.
+    fixed_group::<([BoundedRow;10],BoundedEnvelope),BoundedEnvelope,AppendFailure>(23,24,0),
     fixed_group::<(&'static OriginalSourcePlan,&'static mut OwnedExternalCharge,usize,u64),(),Error>(19,13,0),
     fixed_group::<(usize,usize),usize,Error>(8,8,0),
 ];
@@ -161,6 +163,77 @@ where
 }
 pub(in crate::replicated_decoder) const APPEND_BUILD_GROUPS:[AppendFixedGroup;4]=
     build_factory_layout(&seeded_build_factory);
+
+// Dormant arithmetic descriptor. The independent five-row reducer below
+// remains unchanged. Fitting this domain establishes no funding.
+mod census_descriptor {
+    use super::{fixed_group, Error};
+    use crate::original_source::fixed_u64;
+    use std::mem::size_of;
+
+    pub(super) type CensusAdvance<'a> = &'a mut std::slice::Iter<'a, pllm_models::ModelOperation>;
+    pub(super) type CensusNext<'a> = Option<&'a pllm_models::ModelOperation>;
+    pub(super) type CensusShape<'a> = (&'a str, &'a Vec<u64>);
+    pub(super) type CensusAttr<'a> = (&'a serde_json::Value, &'a str);
+    pub(super) type CensusAttrResult<'a> = Option<&'a serde_json::Value>;
+
+    pub(super) const FIXED_BYTES: usize = fixed_group::<(usize, usize), usize, Error>(0, 0, 0).bytes;
+    pub(super) const ADVANCE_BYTES: usize = 2 * size_of::<CensusAdvance<'static>>()
+        + 2 * size_of::<CensusNext<'static>>();
+    pub(super) const SHAPE_BYTES: usize = fixed_group::<CensusShape<'static>, usize, Error>(0, 0, 0).bytes;
+    pub(super) const ATTR_BYTES: usize =
+        fixed_group::<CensusAttr<'static>, CensusAttrResult<'static>, Error>(0, 0, 0).bytes;
+
+    // Row work is (calls + controls) + 2*bytes*(calls + controls + 1).
+    // Capture/acquire and the terminal advance form the base; each item adds
+    // one advance, one shape row, and two attribute rows. Inline never scales.
+    pub(super) const BASE: u64 = 101 + 202 * fixed_u64(FIXED_BYTES) + 6 * fixed_u64(ADVANCE_BYTES);
+    pub(super) const SLOPE: u64 = 36 + 6 * fixed_u64(ADVANCE_BYTES)
+        + 38 * fixed_u64(SHAPE_BYTES) + 36 * fixed_u64(ATTR_BYTES);
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) const INLINE: usize = 2 * FIXED_BYTES + ADVANCE_BYTES + SHAPE_BYTES + ATTR_BYTES;
+
+    // The original first debit computes 256*(count+1)^2 + 2*count in usize,
+    // then converts to u64. Check both sides of its arithmetic boundary in
+    // wider arithmetic. All original intermediates are nonnegative and no
+    // greater than the total, which is strictly increasing with count.
+    const FIRST_BITS: u32 = if usize::BITS < u64::BITS { usize::BITS } else { u64::BITS };
+    pub(super) const LAST_COUNT: usize = (1usize << ((FIRST_BITS - 8) / 2)) - 2;
+    const fn first_census_wide(count: usize) -> u128 {
+        let n = count as u128;
+        256 * (n + 1) * (n + 1) + 2 * n
+    }
+    const _: () = {
+        let first_limit = (1u128 << FIRST_BITS) - 1;
+        assert!(first_census_wide(LAST_COUNT) <= first_limit);
+        assert!(first_census_wide(LAST_COUNT + 1) > first_limit);
+        // Typed endpoint evaluation proves the monotone affine work fits u64.
+        const LAST_WORK: u64 = BASE + SLOPE * fixed_u64(LAST_COUNT);
+        assert!(LAST_WORK >= BASE);
+    };
+}
+
+// Disconnected test-only candidate for the census's two literal get sites.
+// Header operations cover prefill (and other graphs); entries cover all JSON
+// members (and array elements). These are authenticated upper bounds, not H
+// discovered by traversing op.attributes. Overcounting is deliberate.
+//
+// BLOCKER: neither this header access nor checked quotation/debit controls have
+// a predecessor source-row/seed join. Header destruction on quote/debit refusal
+// also needs its owner-qualified retirement contract. The literal leaf excludes
+// all three obligations. Do not substitute this witness for append_external.
+#[cfg(test)]
+fn seeded_census_attribute_header_quote(original: &OriginalSourcePlan) -> Q<u64> {
+    let header = original.header();
+    seeded_census_attribute_formula(header.operations(), header.entries())
+}
+
+#[cfg(test)]
+fn seeded_census_attribute_formula(objects: usize, members: usize) -> Q<u64> {
+    crate::replicated_decoder::experiment_observation_lookup_quote::quote_literal_gets_only(
+        objects as u128, members as u128, 2, 10,
+    ).map_err(|_| AppendQuoteError::Bounds)
+}
 
 pub(super) fn seeded_census_envelope(count:usize) -> Result<BoundedEnvelope,AppendFailure> {
     // Evaluated under seed before the first op walk. Each op's two attributes,
@@ -231,7 +304,7 @@ where
     U: for<'s,'m> FnOnce(&'s Collection,&'m Manifest,QueryDimensions) -> Result<SeededAdmission,AppendFailure>,
     A: for<'s,'r,'o> FnOnce(&'s mut Collection,SourceRecords<'r>,&'o OriginalSourcePlan) -> R<()>,
 {
-    // Wentry pays evaluation of these eight descriptors and reduction, not the
+    // Wentry pays evaluation of these ten descriptors and reduction, not the
     // debit they compute. No diagnostic Vec or unresolved synthetic join.
     reduce_bounded_rows([
         bounded_plain_row::<(&str,usize,&[u8]),(C,U,A)>(BoundedRowKey::Factory,1,1,1)?,
@@ -242,9 +315,12 @@ where
         // Binding conversion. Typed phase return slots are retained by ingress.
         bounded_row::<(&Option<Collection>,&Collection,&OriginalSourcePlan,bool),&Collection>(
             BoundedRowKey::CollectionIdentity,9,4,1)?,
-        bounded_row::<(&Collection,&Manifest,&str,&[u8]),QueryDimensions>(BoundedRowKey::Dimensions,1,21,1)?,
+        bounded_row::<(&Collection,&Manifest,&str,&[u8]),QueryDimensions>(BoundedRowKey::Dimensions,1,23,1)?,
         bounded_row::<QueryDimensions,()>(BoundedRowKey::Preflight,19,10,1)?,
-        bounded_checked_row::<([BoundedRow;32],[BoundedRow;8],BoundedEnvelope),BoundedEnvelope,AppendFailure>(BoundedRowKey::CaptureRecipe,40,39,1)?,
+        capture_lookup_row()?,
+        capture_lengths_row()?,
+        bounded_checked_row::<([BoundedRow;32],[BoundedRow;8],BoundedEnvelope,(usize,usize,usize)),BoundedEnvelope,AppendFailure>(
+            BoundedRowKey::CaptureRecipe,40,46,1)?,
     ]).map_err(append_quote_failure)
 }
 
@@ -436,7 +512,7 @@ pub(in crate::replicated_decoder) struct BoundedEnvelope {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BoundedRowKey {
     Factory, CaptureInvoke, QueryInvoke, ApplyWaiting, Dimensions, Preflight,
-    CaptureRecipe,
+    CaptureRecipe, CaptureSelectedLookup, CaptureSelectedLengths,
     ShapeDriver, RequestDriver, GammaDriver, TensorDriver, NormValidationDriver, NormPayloadDriver,
     ShapeAdvance, ShapeItem, RequestAdvance, RequestItem, GammaAdvance, GammaItem,
     TensorAdvance, TensorItem, NormValidationAdvance, NormValidationItem,
@@ -687,9 +763,9 @@ pub(super) enum SealVocabularyExit {
 }
 
 // A claimed reached prefix, not evidence about the values. No rescan, capacity
-// credit, Iterator::any implementation, next/end traffic, or std body is priced.
+// credit, helper traversal body, next/end traffic, or std body is priced.
 // P comes from the same factory used inside the genuine outer F. The factory
-// item and Iterator::any item stay uncoerced; no surrogate closure ABI is used.
+// item and source-owned helper item stay uncoerced; no surrogate closure ABI is used.
 fn seal_vocabulary_rows<'v, F, P>(factory: &F, predicate: &P, len: usize,
     exit: SealVocabularyExit) -> Q<[BoundedRow; 10]>
 where F: FnOnce(&'v usize) -> P, P: FnMut(&u32) -> bool,
@@ -707,7 +783,7 @@ where F: FnOnce(&'v usize) -> P, P: FnMut(&u32) -> bool,
             &<[u32]>::iter, SealIdsIter, 1, 0, 1)?,
         bounded_item_row::<F, (&usize,), P>(factory, SealPredicateFactory, 1, 0, 1)?,
         bounded_item_row::<_, (&mut std::slice::Iter<'_, u32>, P), bool>(
-            &<std::slice::Iter<'_, u32> as Iterator>::any::<P>, SealAny, 1, 0, 1)?,
+            &seal_vocabulary_any::<P>, SealAny, 1, 0, 1)?,
         // FnMut self is borrowed at both invocation endpoints, not moved P.
         bounded_plain_row::<(&u32,), bool>(SealPredicateInvoke, 1, 0, k)?,
         bounded_plain_row::<(&u32,), u32>(SealIdLoad, 0, 1, k)?,
@@ -819,7 +895,1480 @@ pub(super) fn seal_snapshot_lengths_row_profile(snapshots_len: usize, shapes_len
         .map(|r| (r.calls, r.controls, r.repetitions, r.bytes)))
 }
 
-fn bounded_capture_rows<C, U, A>(capture: &C, query: &U, apply: &A) -> Q<[BoundedRow; 7]>
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SealEarlyPrefixExit {
+    ScalarRefusal(SealScalarExit),
+    FirstInvalid(usize),
+    SnapshotLengthMismatch,
+    BeforeShapeZip,
+}
+
+// Different currencies remain separate. In particular, bounded inline slots
+// are not Core's scaled logical control bytes, capacity or resident storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SealEarlyPrefixQuote {
+    pub bounded: BoundedEnvelope,
+    pub traversal: PublicFileLogicalWork,
+}
+
+/// Disconnected claimed prefix through early guards, stopping BEFORE shape zip.
+/// Exits, lengths and immutable inputs are not authorization or observed state.
+/// Only scalar length consistency is checked; cursor/offset and reached-path
+/// claims still need independent authentication and predecessor funding.
+/// No rescan, shape work, successful callback return, evaluator/caller funding,
+/// backing/retirement, common tariff, full callback quote or production debit.
+pub(super) fn seal_early_prefix_quote(ids: &&[u32], expected: &usize, vocabulary: &usize,
+    snapshots_len: usize, shapes_len: usize, exit: SealEarlyPrefixExit) -> Q<SealEarlyPrefixQuote>
+{
+    use SealEarlyPrefixExit::*;
+    let inconsistent = AppendQuoteError::Inconsistent("early seal exit disagrees with prefix");
+    if let ScalarRefusal(scalar) = exit {
+        if scalar == SealScalarExit::BeforeIdsIter
+            || ((scalar == SealScalarExit::IdsLenMismatch) != (ids.len() != *expected))
+        {
+            return Err(inconsistent);
+        }
+        return Ok(SealEarlyPrefixQuote {
+            bounded: seal_fixed_caller_quote(ids, expected, scalar)?,
+            traversal: PublicFileLogicalWork::default(),
+        });
+    }
+    if ids.len() != *expected { return Err(inconsistent); }
+    let vocabulary_exit = match exit {
+        FirstInvalid(i) => SealVocabularyExit::FirstInvalid(i),
+        SnapshotLengthMismatch | BeforeShapeZip => SealVocabularyExit::Exhausted,
+        ScalarRefusal(_) => unreachable!(),
+    };
+    // This caller leaf already includes the fixed prefix exactly once.
+    let mut bounded = seal_vocabulary_caller_quote(ids, expected, vocabulary, vocabulary_exit)?;
+    let traversal = seal_vocabulary_traversal_quote(ids.len(), vocabulary_exit)?;
+    let snapshot_exit = match exit {
+        FirstInvalid(_) => return Ok(SealEarlyPrefixQuote { bounded, traversal }),
+        SnapshotLengthMismatch => SealSnapshotLengthsExit::LengthMismatch,
+        BeforeShapeZip => SealSnapshotLengthsExit::BeforeShapeZip,
+        ScalarRefusal(_) => unreachable!(),
+    };
+    let snapshot = seal_snapshot_lengths_quote(snapshots_len, shapes_len, snapshot_exit)?;
+    bounded.work = add(bounded.work, snapshot.work)?;
+    bounded.inline_bytes = plus(bounded.inline_bytes, snapshot.inline_bytes)?;
+    Ok(SealEarlyPrefixQuote { bounded, traversal })
+}
+
+#[cfg(test)]
+mod seal_early_prefix_tests {
+    use super::*;
+
+    // Independent field/layout inventory and selected-row arithmetic. No leaf
+    // quote, source census, bounded reducer, production add/scale or rescan.
+    pub(super) fn oracle<F, P>(apply: &F, predicate: &P, scalar: Option<SealScalarExit>,
+        hits: Option<usize>, invalid: bool, snapshot: Option<bool>) -> SealEarlyPrefixQuote
+    {
+        fn b<T>() -> usize { size_of::<T>() }
+        type Shapes = Vec<(String, Vec<usize>)>;
+        type Iter<'a> = std::slice::Iter<'a, u32>;
+        let (f, p) = (size_of_val(apply), size_of_val(predicate));
+        let compare = 4 * b::<usize>() + 2 * b::<bool>();
+        let binding = b::<Error>() + 2 * b::<R<()>>();
+        let fixed = [
+            (1, 0, 2 * b::<(&&[u32], &usize)>() + 2 * f),
+            (1, 0, 2 * b::<(&mut SourceCollector<Collection>, usize, usize, u64, F)>()),
+            (0, 0, f),
+            (1, 0, 2 * f + 2 * b::<(&mut Collection, SourceRecords<'_>, &OriginalSourcePlan)>()),
+            (1, 0, 2 * (b::<&[u32]>() + b::<usize>())),
+            (0, 2, compare),
+            (1, 0, 2 * (b::<&Shapes>() + b::<usize>())),
+            (0, 2, compare),
+            (0, 2, compare),
+        ];
+        let mut bounded = BoundedEnvelope { work: 0, inline_bytes: 0 };
+        let mut row = |calls: usize, controls: usize, bytes: usize, count: usize| {
+            if count != 0 {
+                bounded.work += ((calls + controls + 2 * bytes * (calls + controls + 1))
+                    * count) as u64;
+                bounded.inline_bytes += bytes;
+            }
+        };
+        let reached = match scalar {
+            Some(SealScalarExit::IdsLenMismatch) => 6,
+            Some(SealScalarExit::CursorMismatch) => 8,
+            _ => 9,
+        };
+        for &(calls, controls, bytes) in &fixed[..reached] { row(calls, controls, bytes, 1); }
+        if scalar.is_some() { row(0, 1, binding, 1); }
+        if let Some(k) = hits {
+            row(1, 0, 2 * (b::<(&[u32],)>() + b::<Iter<'_>>()), 1);
+            row(1, 0, 2 * (b::<(&usize,)>() + p), 1);
+            row(1, 0, 2 * (b::<(&mut Iter<'_>, P)>() + b::<bool>()), 1);
+            row(1, 0, 2 * (b::<(&u32,)>() + b::<bool>() + b::<&mut P>()), k);
+            row(0, 1, 2 * (b::<(&u32,)>() + b::<u32>()), k);
+            row(0, 1, 2 * (b::<(u32,)>() + b::<usize>()), k);
+            row(0, 1, 2 * (b::<(&usize,)>() + b::<usize>()), k);
+            row(0, 1, compare, k);
+            row(0, 1, 2 * b::<(bool,)>(), 1);
+            row(0, 1, binding, usize::from(invalid));
+        }
+        if let Some(mismatch) = snapshot {
+            row(1, 0, 2 * (b::<(&Vec<Snapshot>,)>() + b::<usize>()), 1);
+            row(1, 0, 2 * (b::<(&Shapes,)>() + b::<usize>()), 1);
+            row(0, 2, compare, 1);
+            row(0, 1, binding, usize::from(mismatch));
+        }
+        let mut traversal = PublicFileLogicalWork::default();
+        if let Some(k) = hits {
+            for (n, calls, bytes, count) in [
+                (5, 1, 2 * (b::<(&mut Iter<'_>,)>() + b::<Option<&u32>>()) + b::<bool>(),
+                    k + usize::from(!invalid)),
+                (2, 0, b::<&u32>() + b::<bool>(), k),
+                (1, 0, b::<bool>(), 1),
+            ] {
+                traversal.helper_calls += (calls * count) as u64;
+                traversal.visits += ((n + 2 * calls) * count) as u64;
+                traversal.potential_bytes += (2 * bytes * (n + 2 * calls + 1) * count) as u64;
+                traversal.control_bytes += bytes * count;
+            }
+        }
+        SealEarlyPrefixQuote { bounded, traversal }
+    }
+
+    #[test]
+    fn independently_selected_fields_no_duplicate_fixed_or_unreached_snapshot() {
+        use SealEarlyPrefixExit::*;
+        use SealScalarExit::*;
+        let ids: &[u32] = &[u32::MAX, 0, u32::MAX];
+        let vocabulary = 1;
+        let expected = ids.len();
+        let apply = seal_feed_callback(&ids, &expected);
+        let predicate = seal_vocabulary_predicate(&vocabulary);
+        for scalar in [IdsLenMismatch, CursorMismatch, OffsetNonzero] {
+            let expected = if scalar == IdsLenMismatch { 4 } else { 3 };
+            let actual = seal_early_prefix_quote(&ids, &expected, &vocabulary,
+                usize::MAX, 0, ScalarRefusal(scalar)).unwrap();
+            assert_eq!(actual, oracle(&apply, &predicate, Some(scalar), None, false, None));
+        }
+        for (exit, k, invalid, snapshot, lengths) in [
+            (FirstInvalid(0), 1, true, None, (usize::MAX, 0)),
+            (FirstInvalid(2), 3, true, None, (0, usize::MAX)),
+            (SnapshotLengthMismatch, 3, false, Some(true), (2, 3)),
+            (BeforeShapeZip, 3, false, Some(false), (3, 3)),
+        ] {
+            // Deliberately value-inconsistent claims remain arithmetic, not validation.
+            assert_eq!(seal_early_prefix_quote(&ids, &expected, &vocabulary,
+                lengths.0, lengths.1, exit).unwrap(),
+                oracle(&apply, &predicate, None, Some(k), invalid, snapshot));
+        }
+        let empty: &[u32] = &[];
+        for (exit, snapshots, mismatch) in [
+            (BeforeShapeZip, 0, false), (SnapshotLengthMismatch, 1, true),
+        ] {
+            assert_eq!(seal_early_prefix_quote(&empty, &0, &vocabulary, snapshots, 0, exit).unwrap(),
+                oracle(&apply, &predicate, None, Some(0), false, Some(mismatch)));
+        }
+    }
+
+    #[test]
+    fn impossible_claims_refuse_without_authenticating_values() {
+        use SealEarlyPrefixExit::*;
+        let ids: &[u32] = &[0, 1];
+        for (expected, snapshots, shapes, exit) in [
+            (2, 0, 0, ScalarRefusal(SealScalarExit::BeforeIdsIter)),
+            (2, 0, 0, ScalarRefusal(SealScalarExit::IdsLenMismatch)),
+            (1, 0, 0, ScalarRefusal(SealScalarExit::CursorMismatch)),
+            (1, 0, 0, ScalarRefusal(SealScalarExit::OffsetNonzero)),
+            (1, 0, 0, FirstInvalid(0)),
+            (2, 0, 0, FirstInvalid(2)),
+            (2, 0, 0, FirstInvalid(usize::MAX)),
+            (2, 0, 0, SnapshotLengthMismatch),
+            (2, 0, 1, BeforeShapeZip),
+        ] {
+            assert!(matches!(seal_early_prefix_quote(&ids, &expected, &0,
+                snapshots, shapes, exit), Err(AppendQuoteError::Inconsistent(_))));
+        }
+        assert!(matches!(seal_early_prefix_quote(&&[][..], &0, &0, 0, 0, FirstInvalid(0)),
+            Err(AppendQuoteError::Inconsistent(_))));
+        for owner in [include_str!("compact_publisher.rs"), include_str!("../source_entry_ingress.rs")] {
+            assert!(!owner.contains("seal_early_prefix_quote"));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SealShapeWordsExit {
+    PriorRefusal(SealSnapshotLengthsExit),
+    // All rows finished; interleaved statements after each fold are outside
+    // this region. `completed_rank` is the sum of their full ranks.
+    ZipExhausted { completed_rank: usize },
+    // `row` is zero-based. `completed_rank` excludes that row in both cases.
+    BeforeTensorLookup { row: usize, completed_rank: usize, rank: usize },
+    ShapeMultiplyOverflow { row: usize, completed_rank: usize, rank: usize, dimension: usize },
+}
+
+#[derive(Default)]
+struct SealShapeCounts {
+    setup: usize,
+    rows: usize,
+    zip_end: usize,
+    dimensions: usize,
+    completed_folds: usize,
+    failure: usize,
+}
+
+impl SealShapeCounts {
+    fn from_exit(snapshots_len: usize, shapes_len: usize, exit: SealShapeWordsExit) -> Q<Self> {
+        use SealShapeWordsExit::*;
+        let inconsistent = AppendQuoteError::Inconsistent("shape-word exit disagrees with prefix counts");
+        match exit {
+            PriorRefusal(SealSnapshotLengthsExit::BeforeShapeZip) => return Err(inconsistent),
+            PriorRefusal(SealSnapshotLengthsExit::LengthMismatch) if snapshots_len == shapes_len =>
+                return Err(inconsistent),
+            PriorRefusal(_) => return Ok(Self::default()),
+            _ if snapshots_len != shapes_len => return Err(inconsistent),
+            _ => {}
+        }
+        match exit {
+            ZipExhausted { completed_rank } if shapes_len != 0 || completed_rank == 0 => Ok(Self {
+                setup: 1, rows: shapes_len, zip_end: 1, dimensions: completed_rank,
+                completed_folds: shapes_len, failure: 0,
+            }),
+            BeforeTensorLookup { row, completed_rank, rank }
+                if row < shapes_len && (row != 0 || completed_rank == 0) =>
+            {
+                let rows = plus(row, 1)?;
+                Ok(Self {
+                    setup: 1, rows, zip_end: 0, dimensions: plus(completed_rank, rank)?,
+                    completed_folds: rows, failure: 0,
+                })
+            }
+            ShapeMultiplyOverflow { row, completed_rank, rank, dimension }
+                if row < shapes_len && (row != 0 || completed_rank == 0)
+                    // Starting from 1usize, the first multiply cannot overflow.
+                    && dimension != 0 && dimension < rank =>
+            {
+                Ok(Self {
+                    setup: 1, rows: plus(row, 1)?, zip_end: 0,
+                    dimensions: plus(completed_rank, plus(dimension, 1)?)?,
+                    completed_folds: row, failure: 1,
+                })
+            }
+            _ => Err(inconsistent),
+        }
+    }
+}
+
+// This cut uses Core's source union, not the append bounded-row tariff.
+// N is the count of typed slots (including ZSTs); B sums their whole layouts.
+// K is separate: do not also add a nominal control for the act of calling.
+#[derive(Default)]
+struct ShapeSourceCensus {
+    nominal: u64,
+    calls: u64,
+    bytes: usize,
+}
+
+impl ShapeSourceCensus {
+    fn slots<T>(&mut self, count: usize) -> Q<()> {
+        self.nominal = add(self.nominal, number(count)?)?;
+        self.bytes = plus(self.bytes, times(count, size_of::<T>())?)?;
+        Ok(())
+    }
+
+    fn endpoints<A, T>(&mut self) -> Q<()> {
+        self.slots::<A>(2)?; // actual and formal argument tuple
+        self.slots::<T>(2) // return and receipt
+    }
+
+    fn call<A, T>(&mut self) -> Q<()> {
+        self.endpoints::<A, T>()?;
+        self.calls = add(self.calls, 1)?;
+        Ok(())
+    }
+
+    fn next<I: Iterator>(&mut self) -> Q<()> {
+        self.call::<(&mut I,), Option<I::Item>>()?;
+        self.slots::<bool>(1) // match slot, independent of the dispatch
+    }
+
+    fn rank_observation(&mut self) -> Q<()> {
+        self.endpoints::<(&mut SealRankIter<'_>,), Option<&usize>>()?;
+        self.slots::<bool>(1)
+    }
+
+    fn result_branch(&mut self) -> Q<()> {
+        self.call::<(R<usize>,), Flow<usize>>()?;
+        self.slots::<bool>(1) // Continue/Break match slot
+    }
+
+    fn scaled(&self, count: usize) -> Q<PublicFileLogicalWork> {
+        if count == 0 {
+            return Ok(PublicFileLogicalWork::default());
+        }
+        // No external-read tariff: borrowed dimension loads are typed local
+        // slots, not bytes read from tensor, snapshot payload, or filesystem.
+        PublicFileLogicalWork::checked_source_union(self.nominal, self.calls, self.bytes, 0)
+            .ok_or(AppendQuoteError::Bounds)?
+            .checked_scale(number(count)?)
+            .ok_or(AppendQuoteError::Bounds)
+    }
+}
+
+// The private production seal_vocabulary_any owns the explicit while-let loop.
+// No qualification of std's private any specialization is needed. Reuse only the
+// borrowed cursor's next endpoints/match: no iterator setup, FnMut endpoints,
+// loaded u32, comparison, any return/receipt, outer guard or error belongs here.
+fn seal_vocabulary_traversal_regions() -> Q<[ShapeSourceCensus; 3]> {
+    let mut advance = ShapeSourceCensus::default();
+    advance.next::<std::slice::Iter<'_, u32>>()?;
+    let mut hit = ShapeSourceCensus::default();
+    hit.slots::<&u32>(1)?; // Some(id) binding, not *id or predicate argument
+    hit.slots::<bool>(1)?; // if predicate(id) selector, not its result/receipt
+    let mut selected = ShapeSourceCensus::default();
+    selected.slots::<bool>(1)?; // exactly one true/false literal, no return endpoints
+    Ok([advance, hit, selected])
+}
+
+/// Disconnected complement to seal_vocabulary_caller_quote, conditional on
+/// reaching its source-owned seal_vocabulary_any. Claims are not authenticated or rescanned.
+/// FirstInvalid(i < len): i+1 Some, no None; Exhausted: len Some, one None.
+/// Only source-owned logical traversal observations, not next's native implementation
+/// or pointer/allocator work. Existing vocabulary quote owns iterator setup,
+/// helper dispatch/return/receipt, predicate invocation/body and outer guard/error.
+/// Replacing .any with this helper preserves the same iterator/P argument tuple
+/// and bool result layouts, one dispatch, and the same zero-sized item layout.
+/// No composition, tariff/routing change, admission, backing, retirement,
+/// predecessor/caller/evaluator funding, or full seal-feed payment.
+pub(super) fn seal_vocabulary_traversal_quote(len: usize, exit: SealVocabularyExit)
+    -> Q<PublicFileLogicalWork>
+{
+    let (hits, nexts) = match exit {
+        SealVocabularyExit::Exhausted => (len, advances(len)?),
+        SealVocabularyExit::FirstInvalid(i) => {
+            if i >= len {
+                return Err(AppendQuoteError::Inconsistent("vocabulary index outside len"));
+            }
+            let hits = plus(i, 1)?;
+            (hits, hits)
+        }
+    };
+    let mut quote = PublicFileLogicalWork::default();
+    for (region, count) in seal_vocabulary_traversal_regions()?.into_iter().zip([nexts, hits, 1]) {
+        quote = quote.checked_add(region.scaled(count)?).ok_or(AppendQuoteError::Bounds)?;
+    }
+    Ok(quote)
+}
+
+#[cfg(test)]
+mod seal_vocabulary_traversal_tests {
+    use super::*;
+
+    // Independent u128 arithmetic/layout oracle; no census/union/scale/add or
+    // production region/count helper, and no ids allocation or traversal.
+    fn oracle(len: usize, invalid: Option<usize>) -> Option<PublicFileLogicalWork> {
+        fn b<T>() -> u128 { size_of::<T>() as u128 }
+        type Iter = std::slice::Iter<'static, u32>;
+        let hits = match invalid {
+            Some(i) if i < len => i as u128 + 1,
+            Some(_) => return None,
+            None => len as u128,
+        };
+        let nexts = hits + u128::from(invalid.is_none());
+        let rows = [
+            (5, 1, 2 * (b::<(&mut Iter,)>() + b::<Option<&u32>>()) + b::<bool>(), nexts),
+            (2, 0, b::<&u32>() + b::<bool>(), hits),
+            (1, 0, b::<bool>(), 1),
+        ];
+        let (mut k, mut v, mut p, mut bytes) = (0u128, 0u128, 0u128, 0u128);
+        for (nominal, calls, width, count) in rows {
+            k += calls * count;
+            v += (nominal + 2 * calls) * count;
+            p += 2 * width * (nominal + 2 * calls + 1) * count;
+            bytes += width * count;
+        }
+        u64::try_from(k + v + p).ok()?;
+        Some(PublicFileLogicalWork {
+            helper_calls: k.try_into().ok()?, visits: v.try_into().ok()?,
+            potential_bytes: p.try_into().ok()?, control_bytes: bytes.try_into().ok()?,
+        })
+    }
+
+    #[test]
+    fn empty_exhausted_first_and_last_invalid_fields() {
+        use SealVocabularyExit::*;
+        for len in [0, 1, 2, 7] {
+            let exhausted = seal_vocabulary_traversal_quote(len, Exhausted).unwrap();
+            assert_eq!(exhausted, oracle(len, None).unwrap());
+            assert_eq!(exhausted.helper_calls, len as u64 + 1);
+            for i in 0..len {
+                let invalid = seal_vocabulary_traversal_quote(len, FirstInvalid(i)).unwrap();
+                assert_eq!(invalid, oracle(len, Some(i)).unwrap());
+                assert_eq!(invalid.helper_calls, i as u64 + 1); // no terminal None
+            }
+            for i in [len, usize::MAX] {
+                assert!(matches!(seal_vocabulary_traversal_quote(len, FirstInvalid(i)),
+                    Err(AppendQuoteError::Inconsistent(_))));
+            }
+        }
+        // Huge unused suffix is irrelevant to the first invalid prefix.
+        assert_eq!(seal_vocabulary_traversal_quote(usize::MAX, FirstInvalid(0)).unwrap(),
+            oracle(usize::MAX, Some(0)).unwrap());
+        assert_ne!(oracle(0, None).unwrap(), PublicFileLogicalWork::default());
+    }
+
+    #[test]
+    fn checked_arithmetic_boundaries() {
+        use SealVocabularyExit::*;
+        for invalid in [false, true] {
+            let (mut lo, mut hi) = (1usize, usize::MAX);
+            let at = |n| if invalid { Some(n - 1) } else { None };
+            assert!(oracle(lo, at(lo)).is_some());
+            assert!(oracle(hi, at(hi)).is_none());
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if oracle(mid, at(mid)).is_some() { lo = mid; } else { hi = mid; }
+            }
+            let exit = |n| if invalid { FirstInvalid(n - 1) } else { Exhausted };
+            assert_eq!(seal_vocabulary_traversal_quote(lo, exit(lo)).unwrap(),
+                oracle(lo, at(lo)).unwrap());
+            assert_eq!(seal_vocabulary_traversal_quote(hi, exit(hi)), Err(AppendQuoteError::Bounds));
+            assert_eq!(seal_vocabulary_traversal_quote(usize::MAX, exit(usize::MAX)),
+                Err(AppendQuoteError::Bounds));
+        }
+        assert!(matches!(seal_vocabulary_traversal_quote(usize::MAX, FirstInvalid(usize::MAX)),
+            Err(AppendQuoteError::Inconsistent(_))));
+    }
+
+    #[test]
+    fn direct_any_semantics_production_source_and_disconnection() {
+        // Semantic comparison only: neither result nor remaining-slice behavior
+        // verifies any private std implementation. Production source is pinned below.
+        for ids in [&[][..], &[0][..], &[0, 1, 2][..]] {
+            for vocabulary in [0usize, 1, 2, 3, usize::MAX] {
+                let (mut direct, mut owned) = (ids.iter(), ids.iter());
+                let (mut direct_hits, mut owned_hits) = (0usize, 0usize);
+                let expected = direct.any(|x| { direct_hits += 1; *x as usize >= vocabulary });
+                let mut predicate = seal_vocabulary_predicate(&vocabulary);
+                let actual = seal_vocabulary_any(&mut owned,
+                    |x| { owned_hits += 1; predicate(x) });
+                assert_eq!((actual, owned_hits, owned.as_slice()),
+                    (expected, direct_hits, direct.as_slice()));
+            }
+        }
+        fn tokens(s: &str) -> String { s.split_whitespace().collect() }
+        let source = tokens(include_str!("compact_publisher.rs"));
+        assert!(source.contains(&tokens(r#"
+            fn seal_vocabulary_any<'a, P>(iter: &mut std::slice::Iter<'a, u32>, mut predicate: P) -> bool
+            where P: FnMut(&'a u32) -> bool,
+            {
+                while let Some(id) = iter.next() {
+                    if predicate(id) {
+                        return true;
+                    }
+                }
+                false
+            }
+        "#)));
+        assert!(source.contains(&tokens(r#"
+            fn seal_vocabulary_predicate(vocabulary: &usize) -> impl FnMut(&u32) -> bool + '_ {
+                move |id| *id as usize >= *vocabulary
+            }
+        "#)));
+        assert!(source.contains(&tokens(r#"
+            if ids.len() != *expected
+                || state.cursor != state.shapes.len()
+                || state.offset != 0
+                || seal_vocabulary_any(&mut ids.iter(), seal_vocabulary_predicate(&state.vocabulary))
+            {
+                return Err(Error::Binding);
+            }
+        "#)));
+        for owner in [include_str!("compact_publisher.rs"), include_str!("../source_entry_ingress.rs")] {
+            assert!(!owner.contains("seal_vocabulary_traversal_quote"));
+            assert!(!owner.contains("seal_vocabulary_traversal_regions"));
+        }
+    }
+}
+
+type SealRankIter<'d> = std::slice::Iter<'d, usize>;
+
+fn seal_shape_fold_regions<'d, F, D>(_: F, _: D, row: &mut ShapeSourceCensus, dim: &mut ShapeSourceCensus)
+    -> Q<()>
+where
+    F: FnMut(usize, &'d usize) -> R<usize>,
+    D: FnOnce(&mut SealRankIter<'d>, usize, F) -> R<usize>,
+{
+    row.call::<(&'d [usize],), SealRankIter<'d>>()?;
+    row.slots::<F>(1)?; // inline closure expression, no factory dispatch
+    row.call::<(&mut SealRankIter<'d>, usize, F), R<usize>>()?;
+
+    // Logical fold observations contribute typed slots, not exposed calls:
+    // native try_fold need not dispatch next or Try::branch at these points.
+    dim.rank_observation()?;
+    dim.call::<(usize, &'d usize), R<usize>>()?; // linked FnMut invocation
+    dim.slots::<&mut F>(2)?; // borrowed self at actual and formal endpoints
+    dim.slots::<&'d usize>(1)?; // dereference operand
+    dim.slots::<usize>(1)?; // loaded dimension
+    dim.call::<(usize, usize), Option<usize>>()?; // checked_mul
+    dim.call::<(Option<usize>, Error), R<usize>>()?; // ok_or(Bounds)
+    dim.endpoints::<(R<usize>,), Flow<usize>>()?;
+    dim.slots::<bool>(1) // fold-internal logical Try observation
+}
+
+fn seal_shape_zip_regions(count: SealShapeCounts) -> Q<[(ShapeSourceCensus, usize); 6]> {
+    type Shape = (String, Vec<usize>);
+    type Shapes<'a> = std::slice::Iter<'a, Shape>;
+    type Zip<'a> = std::iter::Zip<Shapes<'a>, std::slice::Iter<'a, Snapshot>>;
+
+    let mut setup = ShapeSourceCensus::default();
+    setup.call::<(&[Shape],), Shapes<'_>>()?;
+    // IntoIterator for zip's borrowed Vec is inside zip, not a source call
+    // here. The separate IntoIterator dispatch is the `for` lowering.
+    setup.call::<(Shapes<'_>, &Vec<Snapshot>), Zip<'_>>()?;
+    setup.call::<(Zip<'_>,), Zip<'_>>()?;
+
+    let mut row = ShapeSourceCensus::default();
+    row.next::<Zip<'_>>()?;
+    row.slots::<(&String, &Vec<usize>, &Snapshot)>(1)?; // pattern bindings
+    let mut dim = ShapeSourceCensus::default();
+    // Same capture-free expression as installed inline, pinned in the tests.
+    // The concrete F is constrained both by try_fold and by FnMut above.
+    seal_shape_fold_regions(shape_product_callback(),
+        <SealRankIter<'_> as Iterator>::try_fold::<usize, _, R<usize>>, &mut row, &mut dim)?;
+
+    let mut complete = ShapeSourceCensus::default();
+    complete.rank_observation()?; // terminal rank None, no exposed dispatch
+    complete.result_branch()?; // caller's fold `?`
+    complete.slots::<usize>(1)?; // words binding
+
+    let mut failure = ShapeSourceCensus::default();
+    failure.slots::<Residual>(1)?; // logical inner break to already counted fold Result
+    failure.result_branch()?; // caller's fold `?`
+    failure.call::<(Residual,), R<()>>()?; // FromResidual + callback return/receipt
+
+    let mut terminal = ShapeSourceCensus::default();
+    terminal.next::<Zip<'_>>()?; // terminal zip None, no pattern or fold
+    Ok([
+        (setup, count.setup), (row, count.rows), (dim, count.dimensions),
+        (complete, count.completed_folds), (failure, count.failure), (terminal, count.zip_end),
+    ])
+}
+
+// Disconnected continuation after BeforeShapeZip. Counts are bounded claims,
+// not observations: no rank scan, multiplication of dimensions, or lookup.
+// Success on the selected row stops BEFORE records.tensors.get; exhaustion
+// only prices in-region observations across rows, not their interleaved bodies.
+// No std helper body, phase return, caller/funding, or seal-feed total. Control
+// bytes are Core's scaled union of typed slots, not live storage or capacity.
+pub(super) fn seal_shape_words_quote(snapshots_len: usize, shapes_len: usize,
+    exit: SealShapeWordsExit) -> Q<PublicFileLogicalWork>
+{
+    let count = SealShapeCounts::from_exit(snapshots_len, shapes_len, exit)?;
+    seal_shape_words_reduce(count)
+}
+
+fn seal_shape_words_reduce(count: SealShapeCounts) -> Q<PublicFileLogicalWork> {
+    let mut quote = PublicFileLogicalWork::default();
+    if count.setup == 0 { return Ok(quote); }
+    for (region, reached) in seal_shape_zip_regions(count)? {
+        quote = quote.checked_add(region.scaled(reached)?).ok_or(AppendQuoteError::Bounds)?;
+    }
+    Ok(quote)
+}
+
+/// Symbolic upper bounds supplied BEFORE traversal by a separate authority.
+/// M map entries, L lookups, K aggregate query bytes, D aggregate query ranks.
+/// This arithmetic descriptor neither authenticates these bounds nor admits work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SealTensorMetadataBounds {
+    pub map_entries: usize,
+    pub lookups: usize,
+    pub query_bytes: usize,
+    pub dimensions: usize,
+}
+
+/// Claimed successful prefix; never use observed exits to decide admission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SealTensorMetadataPrefix {
+    pub completed: usize,
+    pub query_bytes: usize,
+    pub dimensions: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SealTensorMetadataExit {
+    // Earlier guard, or a later row's shape fold: that refusal/return belongs
+    // to its own leaf. Already completed metadata rows still belong here.
+    PriorRefusal,
+    // All requested metadata checks passed; stops before token allocation.
+    Complete,
+    LookupMiss { query_bytes: usize, rank: usize },
+    RankMismatch { query_bytes: usize, rank: usize },
+    // Equal-rank Vec inequality logically compares ALL rank*sizeof(usize)
+    // bytes, including when the first dimension already differs.
+    ShapeMismatch { query_bytes: usize, rank: usize },
+    DigestMismatch { query_bytes: usize, rank: usize },
+    EncodedSizeMismatch { query_bytes: usize, rank: usize },
+    RawSizeMismatch { query_bytes: usize, rank: usize },
+}
+
+// Regions, not scalar tariffs. Only get/ok_or/Try and the PublicFile getters
+// are exposed calls. Getter layouts are production-only: test-only snapshot
+// wrappers and their dispatch are not priced. BTree/Vec/String observations have
+// typed logical endpoints, not a claim about native dispatch or memcmp reads.
+fn seal_tensor_metadata_regions() -> Q<[ShapeSourceCensus; 14]> {
+    use std::cmp::Ordering;
+    let mut regions = std::array::from_fn(|_| ShapeSourceCensus::default());
+    let [lookup, entry, node, key_byte, found, shape, shape_byte, digest,
+        digest_byte, encoded, raw, residual, explicit, tail] = &mut regions;
+
+    lookup.slots::<&BTreeMap<String, SourceTensor>>(1)?; // &mut -> shared reborrow
+    lookup.call::<(&BTreeMap<String, SourceTensor>, &String), Option<&SourceTensor>>()?;
+    lookup.call::<(Option<&SourceTensor>, Error), R<&SourceTensor>>()?;
+    lookup.call::<(R<&SourceTensor>,), Flow<&SourceTensor>>()?;
+    lookup.slots::<bool>(1)?; // caller's Continue/Break match
+
+    // get::<String>, NOT get::<str>. Stored K.borrow() is reflexive Borrow.
+    entry.endpoints::<(&String,), &String>()?;
+    entry.endpoints::<(&String, &String), Ordering>()?;
+    // String Ord delegates to Vec<u8>/slice ordering, not str ordering.
+    entry.slots::<&[u8]>(2)?; // stored and query byte views
+    entry.slots::<(usize, usize)>(1)?; // lengths, including final length order
+    entry.slots::<usize>(1)?; // minimum length, even with zero query bytes
+    entry.slots::<bool>(1)?; // equal-prefix selector for the length tie-break
+    entry.slots::<Ordering>(1)?; // final length order
+    entry.slots::<bool>(1)?; // search comparison selector
+    // At most one forward scan per occupied key and one downward edge.
+    node.slots::<usize>(1)?;
+    node.slots::<bool>(1)?;
+    key_byte.slots::<u8>(2)?;
+    key_byte.slots::<Ordering>(1)?;
+    key_byte.slots::<bool>(1)?;
+    found.slots::<&SourceTensor>(1)?; // tensor binding, absent on lookup miss
+
+    shape.endpoints::<(&Vec<usize>, &Vec<usize>), bool>()?;
+    shape.slots::<(usize, usize)>(1)?; // length-first Vec equality
+    shape.slots::<bool>(2)?; // length equality and short-circuit guard
+    shape_byte.slots::<u8>(2)?;
+    shape_byte.slots::<bool>(2)?; // byte equality and logical selector
+
+    digest.call::<(&PublicFile,), [u8; 32]>()?; // getter returns a VALUE
+    digest.slots::<&[u8; 32]>(2)?; // tensor field and returned temporary loans
+    digest.endpoints::<(&[u8; 32], &[u8; 32]), bool>()?;
+    digest.slots::<bool>(1)?; // short-circuit guard
+    digest_byte.slots::<u8>(2)?;
+    digest_byte.slots::<bool>(2)?;
+
+    for size in [encoded, raw] {
+        size.call::<(&PublicFile,), u64>()?; // stored u64, no file access
+        size.slots::<usize>(1)?; // words cast operand
+        size.slots::<u64>(3)?; // cast, literal 8/4, product
+        size.endpoints::<(u64, u64), bool>()?; // logical inequality
+        size.slots::<bool>(1)?; // short-circuit / final if guard
+    }
+    residual.slots::<Residual>(1)?;
+    residual.call::<(Residual,), R<()>>()?; // FromResidual, NOT callback tail
+    explicit.slots::<Error>(1)?;
+    explicit.slots::<R<()>>(1)?; // direct Err(Binding) construction, no Try
+    // Exactly one callback return/receipt on either refusal. Success has none:
+    // tokens.try_reserve_exact and the final Ok(()) lie outside this cut.
+    tail.slots::<R<()>>(2)?;
+    Ok(regions)
+}
+
+fn seal_tensor_metadata_reduce(counts: [usize; 14]) -> Q<PublicFileLogicalWork> {
+    let mut quote = PublicFileLogicalWork::default();
+    for (region, count) in seal_tensor_metadata_regions()?.into_iter().zip(counts) {
+        quote = quote.checked_add(region.scaled(count)?).ok_or(AppendQuoteError::Bounds)?;
+    }
+    Ok(quote)
+}
+
+// Rust 1.85.1 alloc BTree search_tree/search_node/find_key_index qualification:
+// forward scans inspect each occupied key at most once along a downward path.
+// For L lookups, M entries, K aggregate query bytes: comparisons <= L*M,
+// node events <= L*(M+1), byte pairs <= M*K, since each comparison prefix is
+// bounded by min(stored.len(), query.len()). Long stored keys do not enlarge K.
+// This borrows the lookup experiment's COUNT proof, never its tariff.
+//
+// Disjoint from shape-fold/zip and earlier refusals. Includes only get through
+// raw-size comparison and explicit metadata refusal. No std physical/native
+// internals, filesystem reads/hash, backing/residence, caller funding, quote
+// evaluation, importer, retirement, token copy/allocation or production routing.
+// Plain words-as-u64 multiplication is the installed source's operation, not a
+// fabricated checked failure: native arithmetic panic/unwind remains excluded.
+// Production getter layouts only; test-wrapper dispatch is excluded.
+// Getter/byte rows are logical observations, not claims of actual byte reads.
+pub(super) fn seal_tensor_metadata_quote(bounds: SealTensorMetadataBounds,
+    prefix: SealTensorMetadataPrefix, exit: SealTensorMetadataExit) -> Q<PublicFileLogicalWork>
+{
+    use SealTensorMetadataExit::*;
+    let inconsistent = AppendQuoteError::Inconsistent("tensor metadata exit exceeds symbolic bounds");
+    if prefix.completed == 0 && (prefix.query_bytes != 0 || prefix.dimensions != 0) {
+        return Err(inconsistent);
+    }
+    let (key, rank, stage) = match exit {
+        PriorRefusal | Complete => (0, 0, 0),
+        LookupMiss { query_bytes, rank } => (query_bytes, rank, 1),
+        RankMismatch { query_bytes, rank } => (query_bytes, rank, 2),
+        ShapeMismatch { query_bytes, rank } => (query_bytes, rank, 3),
+        DigestMismatch { query_bytes, rank } => (query_bytes, rank, 4),
+        EncodedSizeMismatch { query_bytes, rank } => (query_bytes, rank, 5),
+        RawSizeMismatch { query_bytes, rank } => (query_bytes, rank, 6),
+    };
+    if stage == 3 && rank == 0 { return Err(inconsistent); }
+    let attempted = plus(prefix.completed, usize::from(stage != 0))?;
+    let keys = plus(prefix.query_bytes, key)?;
+    let dimensions = plus(prefix.dimensions, rank)?;
+    if attempted > bounds.lookups || keys > bounds.query_bytes || dimensions > bounds.dimensions
+        || (bounds.map_entries == 0 && (prefix.completed != 0 || stage > 1))
+    {
+        return Err(inconsistent);
+    }
+    if attempted == 0 { return Ok(PublicFileLogicalWork::default()); }
+    let n = prefix.completed;
+    let shape_dimensions = plus(prefix.dimensions, if stage >= 3 { rank } else { 0 })?;
+    seal_tensor_metadata_reduce([
+        attempted, times(attempted, bounds.map_entries)?,
+        times(attempted, plus(bounds.map_entries, 1)?)?,
+        times(bounds.map_entries, keys)?,
+        plus(n, usize::from(stage >= 2))?, // binding after successful get
+        plus(n, usize::from(stage >= 2))?, // length-first shape comparison
+        times(shape_dimensions, size_of::<usize>())?,
+        plus(n, usize::from(stage >= 4))?,
+        times(plus(n, usize::from(stage >= 4))?, 32)?,
+        plus(n, usize::from(stage >= 5))?,
+        plus(n, usize::from(stage >= 6))?,
+        usize::from(stage == 1), usize::from(stage >= 2), usize::from(stage != 0),
+    ])
+}
+
+/// Pre-traversal logical branch union. A success-shaped L/K/D body plus BOTH
+/// possible terminal constructors and ONE return tail dominates every supported
+/// successful prefix/refusal. No observed exit supplies this bound. Caller must
+/// authenticate M/L/K/D and fund this evaluator BEFORE traversal; no such owner
+/// join exists here. Not exact executed work, and not an admission API.
+pub(super) fn seal_tensor_metadata_admission_union(bounds: SealTensorMetadataBounds)
+    -> Q<PublicFileLogicalWork>
+{
+    let SealTensorMetadataBounds { map_entries: m, lookups: l, query_bytes: k, dimensions: d } = bounds;
+    // K/D are upper bounds, not exact totals. Unused slack is valid for L=0,
+    // just as in the prefix quote; do not evaluate irrelevant products.
+    if l == 0 {
+        return Ok(PublicFileLogicalWork::default());
+    }
+    seal_tensor_metadata_reduce([
+        l, times(l, m)?, times(l, plus(m, 1)?)?, times(m, k)?,
+        l, l, times(d, size_of::<usize>())?, l, times(l, 32)?, l, l, 1, 1, 1,
+    ])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SealLoopExit {
+    Exhausted,
+    FoldOverflow { rank: usize, dimension: usize },
+    // Only the six metadata failures are valid, not Complete/PriorRefusal.
+    MetadataRefusal(SealTensorMetadataExit),
+}
+
+/// Disconnected cut AFTER snapshot/shape length equality, BEFORE token reserve.
+/// `rows` is their common length. Prefix counts ONLY rows successful in BOTH
+/// leaves; selected failing row's full rank/key bytes are not prefix totals.
+/// Claims are unauthenticated; no earlier guards, payer, evaluator, backing,
+/// retirement, native panic/unwind, test getter wrappers or routing are supplied.
+pub(super) fn seal_loop_quote(bounds: SealTensorMetadataBounds, rows: usize,
+    prefix: SealTensorMetadataPrefix, exit: SealLoopExit) -> Q<PublicFileLogicalWork>
+{
+    use SealShapeWordsExit::{BeforeTensorLookup, ShapeMultiplyOverflow, ZipExhausted};
+    use SealTensorMetadataExit::*;
+    let inconsistent = AppendQuoteError::Inconsistent("seal loop exit disagrees with bounded prefix");
+    if rows > bounds.lookups || prefix.completed > rows {
+        return Err(inconsistent);
+    }
+    let (shape_exit, metadata_exit, selected_rank) = match exit {
+        SealLoopExit::Exhausted if prefix.completed == rows =>
+            (ZipExhausted { completed_rank: prefix.dimensions }, Complete, 0),
+        SealLoopExit::FoldOverflow { rank, dimension } if prefix.completed < rows =>
+            (ShapeMultiplyOverflow { row: prefix.completed, completed_rank: prefix.dimensions,
+                rank, dimension }, PriorRefusal, rank),
+        SealLoopExit::MetadataRefusal(failure) if prefix.completed < rows => {
+            let rank = match failure {
+                LookupMiss { rank, .. } | RankMismatch { rank, .. } | ShapeMismatch { rank, .. }
+                | DigestMismatch { rank, .. } | EncodedSizeMismatch { rank, .. }
+                | RawSizeMismatch { rank, .. } => rank,
+                _ => return Err(inconsistent),
+            };
+            (BeforeTensorLookup { row: prefix.completed, completed_rank: prefix.dimensions, rank },
+                failure, rank)
+        }
+        _ => return Err(inconsistent),
+    };
+    // Full selected rank must fit even when the fold fails before its end.
+    if plus(prefix.dimensions, selected_rank)? > bounds.dimensions {
+        return Err(inconsistent);
+    }
+    let shape = seal_shape_words_quote(rows, rows, shape_exit)?;
+    let metadata = seal_tensor_metadata_quote(bounds, prefix, metadata_exit)?;
+    // Add prepriced leaves, never merge their nonlinear source censuses.
+    shape.checked_add(metadata).ok_or(AppendQuoteError::Bounds)
+}
+
+/// Pre-traversal branch union, independent of observed exits. L bounds rows as
+/// well as lookups; D bounds full ranks, including a row whose fold might fail.
+/// No successful owner/admission join: bounds and evaluator need prior funding.
+pub(super) fn seal_loop_admission_union(bounds: SealTensorMetadataBounds)
+    -> Q<PublicFileLogicalWork>
+{
+    let l = bounds.lookups;
+    let d = bounds.dimensions;
+    let shape = seal_shape_words_reduce(SealShapeCounts {
+        setup: 1, rows: l, dimensions: if l > 0 { d } else { 0 },
+        completed_folds: l, failure: usize::from(l > 0 && d >= 2), zip_end: 1,
+    })?;
+    shape.checked_add(seal_tensor_metadata_admission_union(bounds)?)
+        .ok_or(AppendQuoteError::Bounds)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SealTokenReserveExit {
+    PriorLoopRefusal,
+    ReserveRefusal,
+    CapacityMismatch,
+    BeforeTokenCopy,
+}
+
+// Actual allocation item is inferred at TryReserveError, not coerced to a
+// pointer or replaced with a closure. This describes caller endpoints only.
+fn seal_token_reserve_regions<F>(_: F) -> Q<[ShapeSourceCensus; 6]>
+where F: FnOnce(std::collections::TryReserveError) -> Error,
+{
+    type E = std::collections::TryReserveError;
+    let mut regions = std::array::from_fn(|_| ShapeSourceCensus::default());
+    let [reserve, mapper, branch, residual, capacity, explicit] = &mut regions;
+    reserve.slots::<&mut Zeroizing<Vec<i64>>>(1)?; // field loan
+    reserve.call::<(&mut Zeroizing<Vec<i64>>,), &mut Vec<i64>>()?; // DerefMut
+    reserve.call::<(&[u32],), usize>()?; // ids.len(), no ids traversal
+    reserve.call::<(&mut Vec<i64>, usize), Result<(), E>>()?;
+    reserve.slots::<F>(1)?; // allocation item expression
+    reserve.call::<(Result<(), E>, F), R<()>>()?; // map_err, even on Ok
+
+    mapper.slots::<F>(2)?; // consuming FnOnce self endpoints
+    mapper.call::<(E,), Error>()?;
+    mapper.slots::<E>(1)?; // ignored formal `_`; no formatting/allocator body
+    branch.call::<(R<()>,), Flow<()>>()?;
+    branch.slots::<bool>(1)?; // Continue/Break selector
+    residual.slots::<Residual>(1)?;
+    residual.call::<(Residual,), R<()>>()?; // FromResidual + callback return/receipt
+
+    capacity.slots::<&Zeroizing<Vec<i64>>>(1)?;
+    capacity.call::<(&Zeroizing<Vec<i64>>,), &Vec<i64>>()?; // Deref
+    capacity.call::<(&Vec<i64>,), usize>()?;
+    capacity.call::<(&[u32],), usize>()?;
+    capacity.endpoints::<(usize, usize), bool>()?; // != observation, not std body
+    capacity.slots::<bool>(1)?; // if guard
+    explicit.slots::<Error>(1)?;
+    explicit.slots::<R<()>>(3)?; // Err construction, callback return/receipt
+    Ok(regions)
+}
+
+/// Disconnected post-zip caller cut. Exit is an unauthenticated claim, not an
+/// allocation attempt, capacity observation, admission, or all-in fit proof.
+/// Starts at `state.tokens.try_reserve_exact(ids.len())`; success stops BEFORE
+/// `for &id in *ids`, before even iterator setup and without Ok(()).
+/// Prior loop refusal contributes zero. No allocator body/backing, vector copy,
+/// retirement, quote-evaluation funding, phase/outer error, or full-feed work.
+/// Zeroizing deref endpoints are inline loans, not ownership of its Vec backing.
+pub(super) fn seal_token_reserve_quote(exit: SealTokenReserveExit) -> Q<PublicFileLogicalWork> {
+    use SealTokenReserveExit::*;
+    if exit == PriorLoopRefusal { return Ok(PublicFileLogicalWork::default()); }
+    let counts = match exit {
+        ReserveRefusal => [1, 1, 1, 1, 0, 0],
+        CapacityMismatch => [1, 0, 1, 0, 1, 1],
+        BeforeTokenCopy => [1, 0, 1, 0, 1, 0],
+        PriorLoopRefusal => unreachable!(),
+    };
+    let mut quote = PublicFileLogicalWork::default();
+    for (region, reached) in seal_token_reserve_regions(allocation)?.into_iter().zip(counts) {
+        quote = quote.checked_add(region.scaled(reached)?).ok_or(AppendQuoteError::Bounds)?;
+    }
+    Ok(quote)
+}
+
+fn seal_token_copy_regions() -> Q<[ShapeSourceCensus; 4]> {
+    type Iter<'a> = std::slice::Iter<'a, u32>;
+    let mut setup = ShapeSourceCensus::default();
+    setup.slots::<&&[u32]>(1)?; // explicit *ids operand
+    setup.slots::<&[u32]>(1)?; // borrowed slice value, not a slice copy
+    setup.call::<(&[u32],), Iter<'_>>()?; // for's IntoIterator, no separate .iter()
+
+    let mut advance = ShapeSourceCensus::default();
+    advance.next::<Iter<'_>>()?; // n Some matches and the final None
+
+    let mut item = ShapeSourceCensus::default();
+    item.slots::<&u32>(1)?; // &id pattern's dereference operand
+    item.slots::<u32>(1)?; // loaded id binding
+    item.call::<(u32,), i64>()?; // i64::from, not a fallible cast
+    item.slots::<&mut Zeroizing<Vec<i64>>>(1)?; // storage field loan
+    item.call::<(&mut Zeroizing<Vec<i64>>,), &mut Vec<i64>>()?; // DerefMut
+    item.call::<(&mut Vec<i64>, i64), ()>()?; // push caller endpoints only
+
+    let mut tail = ShapeSourceCensus::default();
+    tail.slots::<()>(1)?; // Ok payload expression
+    tail.slots::<R<()>>(3)?; // Ok construction, callback return and receipt
+    Ok([setup, advance, item, tail])
+}
+
+/// Disconnected continuation starting exactly at BeforeTokenCopy. `len` and the
+/// predecessor exit are unauthenticated claims; this does not run the callback.
+/// Prices only `for &id in *ids { state.tokens.push(i64::from(id)); } Ok(())`,
+/// through the callback Result receipt, NOT ingress's Try or phase return.
+/// Earlier exits contribute zero, even with an unrepresentable unused len.
+///
+/// Under admitted callback invariants, successful try_reserve_exact(n) guarantees
+/// capacity >= old_len + n. The reached exact capacity == n check therefore
+/// implies old_len == 0 for non-ZST i64. With the same immutable ids slice and
+/// exclusive state loan, push j has length j < n; Vec::push cannot grow. This is
+/// conditional reasoning, not authentication or an allocator/backing quote.
+/// Reserve failure and capacity mismatch never enter this region.
+///
+/// No reserve/predecessor work, std/Zeroizing/conversion/push implementation,
+/// allocator, native panic/unwind, retirement, root debit, authority, caller
+/// funding, evaluator funding, new capacity bound, or whole-callback payment.
+pub(super) fn seal_token_copy_quote(len: usize, predecessor: SealTokenReserveExit)
+    -> Q<PublicFileLogicalWork>
+{
+    if predecessor != SealTokenReserveExit::BeforeTokenCopy {
+        return Ok(PublicFileLogicalWork::default());
+    }
+    let counts = [1, advances(len)?, len, 1];
+    let mut quote = PublicFileLogicalWork::default();
+    for (region, reached) in seal_token_copy_regions()?.into_iter().zip(counts) {
+        quote = quote.checked_add(region.scaled(reached)?).ok_or(AppendQuoteError::Bounds)?;
+    }
+    Ok(quote)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SealMetadataCandidateFacts {
+    cursor: usize,
+    offset: usize,
+    snapshots: usize,
+    shapes: usize,
+    map_entries: usize,
+    // Upper bound from the constructor's `names` census (or a tighter supplied
+    // bound). Not retained/authenticated at seal; no census is run here.
+    query_bytes_bound: usize,
+}
+
+#[cfg(test)]
+impl SealMetadataCandidateFacts {
+    fn from_collection(
+        state: &Collection, tensors: &BTreeMap<String, SourceTensor>, query_bytes_bound: usize,
+    ) -> Self {
+        Self {
+            cursor: state.cursor, offset: state.offset,
+            snapshots: state.snapshots.len(), shapes: state.shapes.len(),
+            map_entries: tensors.len(), query_bytes_bound,
+        }
+    }
+}
+
+/// Candidate for the covered rows only. These are two independent currencies;
+/// component maxima need not describe one executed path. Excludes fact
+/// acquisition, the evaluator, native lookup and other callee interiors,
+/// fallible allocation/backing, panic/unwind, the ingress/phase continuation,
+/// test getter wrappers, and owner retirement. Not a whole-callback bound,
+/// authority, or payer.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SealMetadataRowsCandidate {
+    bounded: BoundedEnvelope,
+    logical: PublicFileLogicalWork,
+}
+
+#[cfg(test)]
+impl SealMetadataRowsCandidate {
+    fn include_logical(&mut self, alternative: PublicFileLogicalWork) -> Q<()> {
+        let current = self.logical;
+        let max = PublicFileLogicalWork {
+            helper_calls: current.helper_calls.max(alternative.helper_calls),
+            visits: current.visits.max(alternative.visits),
+            potential_bytes: current.potential_bytes.max(alternative.potential_bytes),
+            control_bytes: current.control_bytes.max(alternative.control_bytes),
+        };
+        max.total_work().ok_or(AppendQuoteError::Bounds)?;
+        self.logical = max;
+        Ok(())
+    }
+}
+
+// Installed Collection inventory only: source_shapes_from_plan supplies unique
+// keys and ranks <= 2. Evaluate before any id, shape, or map traversal. A last
+// possible vocabulary hit and exhaustion are alternatives, not serial work.
+#[cfg(test)]
+fn seal_metadata_rows_candidate(
+    ids: &&[u32], expected: &usize, vocabulary: &usize, facts: SealMetadataCandidateFacts,
+) -> Q<SealMetadataRowsCandidate> {
+    use SealEarlyPrefixExit::*;
+    use SealTokenReserveExit::*;
+    let prefix = |exit| {
+        seal_early_prefix_quote(ids, expected, vocabulary, facts.snapshots, facts.shapes, exit)
+    };
+    let from_prefix = |p: SealEarlyPrefixQuote| SealMetadataRowsCandidate {
+        bounded: p.bounded, logical: p.traversal,
+    };
+    let scalar = if ids.len() != *expected {
+        Some(SealScalarExit::IdsLenMismatch)
+    } else if facts.cursor != facts.shapes {
+        Some(SealScalarExit::CursorMismatch)
+    } else if facts.offset != 0 {
+        Some(SealScalarExit::OffsetNonzero)
+    } else {
+        None
+    };
+    if let Some(exit) = scalar { return Ok(from_prefix(prefix(ScalarRefusal(exit))?)); }
+
+    if !ids.is_empty() && *vocabulary == 0 {
+        return Ok(from_prefix(prefix(FirstInvalid(0))?));
+    }
+    let lengths_match = facts.shapes == facts.snapshots;
+    let exhausted = prefix(if lengths_match { BeforeShapeZip } else { SnapshotLengthMismatch })?;
+    let mut candidate = from_prefix(exhausted);
+    if let Some(last) = ids.len().checked_sub(1).filter(|_| *vocabulary <= u32::MAX as usize) {
+        let p = prefix(FirstInvalid(last))?;
+        candidate.bounded.work = candidate.bounded.work.max(p.bounded.work);
+        candidate.bounded.inline_bytes = candidate.bounded.inline_bytes.max(p.bounded.inline_bytes);
+        candidate.include_logical(p.traversal)?;
+    }
+    if !lengths_match { return Ok(candidate); }
+
+    let bounds = SealTensorMetadataBounds {
+        map_entries: facts.map_entries, lookups: facts.shapes,
+        query_bytes: facts.query_bytes_bound, dimensions: times(facts.shapes, 2)?,
+    };
+    let with_prefix = |work| exhausted.traversal.checked_add(work).ok_or(AppendQuoteError::Bounds);
+    if facts.shapes != 0 {
+        // Reuse the conservative loop union for stopping in the loop only.
+        candidate.include_logical(with_prefix(seal_loop_admission_union(bounds)?)?)?;
+    }
+    if facts.map_entries >= facts.shapes {
+        // Unique shape keys require at least this many map entries. Exhaustion
+        // uses only completed rows at their upper counts, never refusal tails.
+        let loop_done = seal_loop_quote(bounds, facts.shapes, SealTensorMetadataPrefix {
+            completed: facts.shapes,
+            query_bytes: if facts.shapes == 0 { 0 } else { bounds.query_bytes },
+            dimensions: bounds.dimensions,
+        }, SealLoopExit::Exhausted)?;
+        let base = with_prefix(loop_done)?;
+        for exit in [ReserveRefusal, CapacityMismatch, BeforeTokenCopy] {
+            let copy = seal_token_copy_quote(ids.len(), exit)?;
+            let path = base.checked_add(seal_token_reserve_quote(exit)?)
+                .and_then(|q| q.checked_add(copy))
+                .ok_or(AppendQuoteError::Bounds)?;
+            candidate.include_logical(path)?;
+        }
+    }
+    Ok(candidate)
+}
+
+#[cfg(test)]
+mod seal_token_copy_tests {
+    use super::*;
+
+    // Independent field/layout oracle. No census, union, scale, add or region
+    // helper; u128 also exposes boundaries without allocating or traversing ids.
+    pub(super) fn oracle(len: usize) -> Option<PublicFileLogicalWork> {
+        fn b<T>() -> u128 { size_of::<T>() as u128 }
+        type Iter = std::slice::Iter<'static, u32>;
+        let n = len as u128;
+        let rows = [
+            (6, 1, b::<&&[u32]>() + b::<&[u32]>()
+                + 2 * (b::<(&[u32],)>() + b::<Iter>()), 1),
+            (5, 1, 2 * (b::<(&mut Iter,)>() + b::<Option<&u32>>()) + b::<bool>(), n + 1),
+            (15, 3, b::<&u32>() + b::<u32>()
+                + 2 * (b::<(u32,)>() + b::<i64>())
+                + b::<&mut Zeroizing<Vec<i64>>>()
+                + 2 * (b::<(&mut Zeroizing<Vec<i64>>,)>() + b::<&mut Vec<i64>>())
+                + 2 * (b::<(&mut Vec<i64>, i64)>() + b::<()>()), n),
+            (4, 0, b::<()>() + 3 * b::<R<()>>(), 1),
+        ];
+        let (mut k, mut v, mut p, mut bytes) = (0u128, 0u128, 0u128, 0u128);
+        for (nominal, calls, width, count) in rows {
+            k += calls * count;
+            v += (nominal + 2 * calls) * count;
+            p += 2 * width * (nominal + 2 * calls + 1) * count;
+            bytes += width * count;
+        }
+        u64::try_from(k + v + p).ok()?;
+        Some(PublicFileLogicalWork {
+            helper_calls: k.try_into().ok()?, visits: v.try_into().ok()?,
+            potential_bytes: p.try_into().ok()?, control_bytes: bytes.try_into().ok()?,
+        })
+    }
+
+    #[test]
+    fn reached_copy_fields_and_unreached_reserve_prefixes() {
+        use SealTokenReserveExit::*;
+        for n in [0, 1, 4] {
+            assert_eq!(seal_token_copy_quote(n, BeforeTokenCopy).unwrap(), oracle(n).unwrap());
+        }
+        // Empty input still has IntoIterator, terminal next and Ok/receipt.
+        assert_ne!(oracle(0).unwrap(), PublicFileLogicalWork::default());
+        for exit in [PriorLoopRefusal, ReserveRefusal, CapacityMismatch] {
+            assert_eq!(seal_token_copy_quote(usize::MAX, exit),
+                Ok(PublicFileLogicalWork::default()));
+        }
+    }
+
+    #[test]
+    fn checked_representable_boundary() {
+        use SealTokenReserveExit::BeforeTokenCopy;
+        // Independently locate the monotone field/total boundary. No buffer or
+        // model-sized fixture; scalar quote arithmetic only.
+        let (mut lo, mut hi) = (0usize, usize::MAX);
+        assert!(oracle(lo).is_some());
+        assert!(oracle(hi).is_none());
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if oracle(mid).is_some() { lo = mid; } else { hi = mid; }
+        }
+        assert_eq!(seal_token_copy_quote(lo, BeforeTokenCopy).unwrap(), oracle(lo).unwrap());
+        assert_eq!(seal_token_copy_quote(hi, BeforeTokenCopy), Err(AppendQuoteError::Bounds));
+        assert_eq!(seal_token_copy_quote(usize::MAX, BeforeTokenCopy), Err(AppendQuoteError::Bounds));
+    }
+
+    #[test]
+    fn installed_copy_region_and_disconnection() {
+        fn tokens(s: &str) -> String { s.split_whitespace().collect() }
+        let source = tokens(include_str!("compact_publisher.rs"));
+        assert!(source.contains("tokens:Zeroizing<Vec<i64>>,"));
+        assert!(source.contains(&tokens(r#"
+            if state.tokens.capacity() != ids.len() {
+                return Err(Error::Bounds);
+            }
+            for &id in *ids {
+                state.tokens.push(i64::from(id));
+            }
+            Ok(())
+        "#)));
+        for owner in [include_str!("compact_publisher.rs"), include_str!("../source_entry_ingress.rs")] {
+            assert!(!owner.contains("seal_token_copy_quote"));
+            assert!(!owner.contains("seal_token_copy_regions"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod seal_token_reserve_tests {
+    use super::*;
+
+    // Independent arithmetic/layout inventory; no census/union/add/scale helper.
+    pub(super) fn oracle(counts: [u128; 6]) -> PublicFileLogicalWork {
+        fn b<T>() -> u128 { size_of::<T>() as u128 }
+        type E = std::collections::TryReserveError;
+        let rows = [
+            (18, 4, b::<&mut Zeroizing<Vec<i64>>>()
+                + 2 * (b::<(&mut Zeroizing<Vec<i64>>,)>() + b::<&mut Vec<i64>>()
+                    + b::<(&[u32],)>() + b::<usize>()
+                    + b::<(&mut Vec<i64>, usize)>() + b::<Result<(), E>>()
+                    // allocation's concrete function item is zero-sized.
+                    + b::<(Result<(), E>,)>() + b::<R<()>>())),
+            (7, 1, 2 * (b::<(E,)>() + b::<Error>()) + b::<E>()),
+            (5, 1, 2 * (b::<(R<()>,)>() + b::<Flow<()>>()) + b::<bool>()),
+            (5, 1, b::<Residual>() + 2 * (b::<(Residual,)>() + b::<R<()>>())),
+            (18, 3, b::<&Zeroizing<Vec<i64>>>()
+                + 2 * (b::<(&Zeroizing<Vec<i64>>,)>() + b::<&Vec<i64>>()
+                    + b::<(&Vec<i64>,)>() + b::<usize>()
+                    + b::<(&[u32],)>() + b::<usize>()
+                    + b::<(usize, usize)>() + b::<bool>()) + b::<bool>()),
+            (4, 0, b::<Error>() + 3 * b::<R<()>>()),
+        ];
+        let (mut k, mut v, mut p, mut bytes) = (0u128, 0u128, 0u128, 0u128);
+        for ((n, calls, width), count) in rows.into_iter().zip(counts) {
+            k += calls * count;
+            v += (n + 2 * calls) * count;
+            p += 2 * width * (n + 2 * calls + 1) * count;
+            bytes += width * count;
+        }
+        u64::try_from(k + v + p).unwrap();
+        PublicFileLogicalWork {
+            helper_calls: k.try_into().unwrap(), visits: v.try_into().unwrap(),
+            potential_bytes: p.try_into().unwrap(), control_bytes: bytes.try_into().unwrap(),
+        }
+    }
+
+    #[test]
+    fn distinct_reached_endpoints_match_independent_fields() {
+        use SealTokenReserveExit::*;
+        for (exit, counts) in [
+            (PriorLoopRefusal, [0, 0, 0, 0, 0, 0]),
+            (ReserveRefusal, [1, 1, 1, 1, 0, 0]),
+            (CapacityMismatch, [1, 0, 1, 0, 1, 1]),
+            (BeforeTokenCopy, [1, 0, 1, 0, 1, 0]),
+        ] {
+            assert_eq!(seal_token_reserve_quote(exit).unwrap(), oracle(counts), "{exit:?}");
+        }
+        // No per-token/rank/row operand or multiplier: endpoints only, even
+        // for empty ids. No actual allocator or callback is executed here.
+        assert_eq!(seal_token_reserve_quote(PriorLoopRefusal).unwrap(),
+            PublicFileLogicalWork::default());
+    }
+
+    #[test]
+    fn installed_source_delimiters_and_disconnection() {
+        fn tokens(s: &str) -> String { s.split_whitespace().collect() }
+        let source = tokens(include_str!("compact_publisher.rs"));
+        assert!(source.contains("tokens:Zeroizing<Vec<i64>>,"));
+        assert!(source.contains(&tokens(r#"
+            fn allocation(_: impl std::fmt::Display) -> Error { Error::Bounds }
+        "#)));
+        assert!(source.contains(&tokens(r#"
+                return Err(Error::Binding);
+            }
+        }
+        state.tokens.try_reserve_exact(ids.len()).map_err(allocation)?;
+        if state.tokens.capacity() != ids.len() {
+            return Err(Error::Bounds);
+        }
+        for &id in *ids {
+            state.tokens.push(i64::from(id));
+        }
+        Ok(())
+        "#)));
+        fn item_size<F: FnOnce(std::collections::TryReserveError) -> Error>(item: F) -> usize {
+            size_of_val(&item)
+        }
+        assert_eq!(item_size(allocation), 0);
+        for owner in [include_str!("compact_publisher.rs"), include_str!("../source_entry_ingress.rs")] {
+            assert!(!owner.contains("seal_token_reserve_quote"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod seal_tensor_metadata_tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    // Independent N/K/B arithmetic. No production census, region builder,
+    // source_union, scale or add participates in the oracle.
+    pub(super) fn oracle(counts: [usize; 14]) -> PublicFileLogicalWork {
+        fn b<T>() -> u128 { size_of::<T>() as u128 }
+        type Tree = BTreeMap<String, SourceTensor>;
+        type T = &'static SourceTensor;
+        let rows = [
+            (14, 3, b::<&Tree>()
+                + 2 * (b::<(&Tree, &String)>() + b::<Option<T>>()
+                    + b::<(Option<T>, Error)>() + b::<R<T>>()
+                    + b::<(R<T>,)>() + b::<Flow<T>>()) + b::<bool>()),
+            (15, 0, 2 * (b::<(&String,)>() + b::<&String>()
+                + b::<(&String, &String)>() + b::<Ordering>())
+                + 2 * b::<&[u8]>() + b::<(usize, usize)>() + b::<usize>()
+                + b::<bool>() + b::<Ordering>() + b::<bool>()),
+            (2, 0, b::<usize>() + b::<bool>()),
+            (4, 0, 2 * b::<u8>() + b::<Ordering>() + b::<bool>()),
+            (1, 0, b::<T>()),
+            (7, 0, 2 * (b::<(&Vec<usize>, &Vec<usize>)>() + b::<bool>())
+                + b::<(usize, usize)>() + 2 * b::<bool>()),
+            (4, 0, 2 * b::<u8>() + 2 * b::<bool>()),
+            (11, 1, 2 * (b::<(&PublicFile,)>() + b::<[u8; 32]>())
+                + 2 * b::<&[u8; 32]>()
+                + 2 * (b::<(&[u8; 32], &[u8; 32])>() + b::<bool>()) + b::<bool>()),
+            (4, 0, 2 * b::<u8>() + 2 * b::<bool>()),
+            (13, 1, 2 * (b::<(&PublicFile,)>() + b::<u64>())
+                + b::<usize>() + 3 * b::<u64>()
+                + 2 * (b::<(u64, u64)>() + b::<bool>()) + b::<bool>()),
+            (13, 1, 2 * (b::<(&PublicFile,)>() + b::<u64>())
+                + b::<usize>() + 3 * b::<u64>()
+                + 2 * (b::<(u64, u64)>() + b::<bool>()) + b::<bool>()),
+            (5, 1, b::<Residual>() + 2 * (b::<(Residual,)>() + b::<R<()>>())),
+            (2, 0, b::<Error>() + b::<R<()>>()),
+            (2, 0, 2 * b::<R<()>>()),
+        ];
+        let (mut calls, mut visits, mut potential, mut control) = (0u128, 0u128, 0u128, 0u128);
+        for ((n, k, bytes), count) in rows.into_iter().zip(counts) {
+            let count = count as u128;
+            calls += k * count;
+            visits += (n + 2 * k) * count;
+            potential += 2 * bytes * (n + 2 * k + 1) * count;
+            control += bytes * count;
+        }
+        u64::try_from(calls + visits + potential).unwrap();
+        PublicFileLogicalWork {
+            helper_calls: u64::try_from(calls).unwrap(),
+            visits: u64::try_from(visits).unwrap(),
+            potential_bytes: u64::try_from(potential).unwrap(),
+            control_bytes: usize::try_from(control).unwrap(),
+        }
+    }
+
+    #[test]
+    fn bounded_prefixes_and_distinct_terminal_tails() {
+        use SealTensorMetadataExit::*;
+        let bounds = SealTensorMetadataBounds {
+            map_entries: 5, lookups: 3, query_bytes: 11, dimensions: 7,
+        };
+        let prefix = SealTensorMetadataPrefix { completed: 2, query_bytes: 8, dimensions: 5 };
+        // Two complete rows then a terminal query of 3 bytes, rank 2.
+        // 40 or 56 shape bytes on 64-bit, regardless of mismatch position.
+        let cases = [
+            (Complete, [2, 10, 12, 40, 2, 2, 5 * size_of::<usize>(), 2, 64, 2, 2, 0, 0, 0]),
+            (LookupMiss { query_bytes: 3, rank: 2 },
+                [3, 15, 18, 55, 2, 2, 5 * size_of::<usize>(), 2, 64, 2, 2, 1, 0, 1]),
+            (RankMismatch { query_bytes: 3, rank: 2 },
+                [3, 15, 18, 55, 3, 3, 5 * size_of::<usize>(), 2, 64, 2, 2, 0, 1, 1]),
+            (ShapeMismatch { query_bytes: 3, rank: 2 },
+                [3, 15, 18, 55, 3, 3, 7 * size_of::<usize>(), 2, 64, 2, 2, 0, 1, 1]),
+            (DigestMismatch { query_bytes: 3, rank: 2 },
+                [3, 15, 18, 55, 3, 3, 7 * size_of::<usize>(), 3, 96, 2, 2, 0, 1, 1]),
+            (EncodedSizeMismatch { query_bytes: 3, rank: 2 },
+                [3, 15, 18, 55, 3, 3, 7 * size_of::<usize>(), 3, 96, 3, 2, 0, 1, 1]),
+            (RawSizeMismatch { query_bytes: 3, rank: 2 },
+                [3, 15, 18, 55, 3, 3, 7 * size_of::<usize>(), 3, 96, 3, 3, 0, 1, 1]),
+        ];
+        let union = seal_tensor_metadata_admission_union(bounds).unwrap();
+        assert_eq!(union, oracle([
+            3, 15, 18, 55, 3, 3, 7 * size_of::<usize>(), 3, 96, 3, 3, 1, 1, 1,
+        ]));
+        for (exit, counts) in cases {
+            let actual = seal_tensor_metadata_quote(bounds, prefix, exit).unwrap();
+            assert_eq!(actual, oracle(counts), "{exit:?}");
+            assert!(actual.helper_calls <= union.helper_calls);
+            assert!(actual.visits <= union.visits);
+            assert!(actual.potential_bytes <= union.potential_bytes);
+            assert!(actual.control_bytes <= union.control_bytes);
+        }
+        assert_eq!(seal_tensor_metadata_quote(bounds, Default::default(), PriorRefusal),
+            Ok(PublicFileLogicalWork::default()));
+        assert_eq!(seal_tensor_metadata_quote(bounds, prefix, PriorRefusal),
+            seal_tensor_metadata_quote(bounds, prefix, Complete));
+    }
+
+    #[test]
+    fn zero_byte_queries_keep_entry_selectors_and_zero_lookup_slack() {
+        use SealTensorMetadataExit::*;
+        let bounds = SealTensorMetadataBounds { map_entries: 2, lookups: 1, ..Default::default() };
+        let quote = seal_tensor_metadata_quote(bounds, Default::default(),
+            LookupMiss { query_bytes: 0, rank: 0 }).unwrap();
+        // Entry length/minimum/tie-break slots remain even without byte pairs.
+        assert_eq!(quote, oracle([1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1]));
+        assert_eq!(seal_tensor_metadata_admission_union(bounds).unwrap(),
+            oracle([1, 2, 3, 0, 1, 1, 0, 1, 32, 1, 1, 1, 1, 1]));
+        let slack = SealTensorMetadataBounds {
+            map_entries: usize::MAX, lookups: 0, query_bytes: usize::MAX, dimensions: usize::MAX,
+        };
+        let union = seal_tensor_metadata_admission_union(slack).unwrap();
+        assert_eq!(union, PublicFileLogicalWork::default());
+        for exit in [PriorRefusal, Complete] {
+            assert_eq!(seal_tensor_metadata_quote(slack, Default::default(), exit), Ok(union));
+        }
+        assert!(matches!(seal_tensor_metadata_quote(slack, Default::default(),
+            LookupMiss { query_bytes: 0, rank: 0 }), Err(AppendQuoteError::Inconsistent(_))));
+    }
+
+    #[test]
+    fn empty_map_zero_rank_and_checked_boundaries() {
+        use SealTensorMetadataExit::*;
+        let empty = SealTensorMetadataBounds { lookups: 1, query_bytes: 4, ..Default::default() };
+        assert_eq!(seal_tensor_metadata_quote(empty, Default::default(),
+            LookupMiss { query_bytes: 4, rank: 0 }).unwrap(),
+            oracle([1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1]));
+        assert!(matches!(seal_tensor_metadata_quote(empty, Default::default(),
+            RankMismatch { query_bytes: 4, rank: 0 }), Err(AppendQuoteError::Inconsistent(_))));
+        let bounds = SealTensorMetadataBounds { map_entries: 1, ..empty };
+        assert!(matches!(seal_tensor_metadata_quote(bounds, Default::default(),
+            ShapeMismatch { query_bytes: 4, rank: 0 }), Err(AppendQuoteError::Inconsistent(_))));
+        // Scalar shape succeeds without dimension bytes, but still checks digest.
+        let scalar = SealTensorMetadataPrefix { completed: 1, query_bytes: 4, dimensions: 0 };
+        assert_eq!(seal_tensor_metadata_quote(bounds, scalar, Complete).unwrap(),
+            oracle([1, 1, 2, 4, 1, 1, 0, 1, 32, 1, 1, 0, 0, 0]));
+        assert!(matches!(seal_tensor_metadata_quote(bounds, scalar,
+            LookupMiss { query_bytes: 0, rank: 0 }), Err(AppendQuoteError::Inconsistent(_))));
+        assert_eq!(seal_tensor_metadata_admission_union(Default::default()).unwrap(),
+            PublicFileLogicalWork::default());
+        for huge in [
+            SealTensorMetadataBounds { map_entries: usize::MAX, ..bounds },
+            SealTensorMetadataBounds { dimensions: usize::MAX, ..bounds },
+            SealTensorMetadataBounds { query_bytes: usize::MAX, ..bounds },
+            SealTensorMetadataBounds { lookups: usize::MAX, ..bounds },
+        ] {
+            assert_eq!(seal_tensor_metadata_admission_union(huge), Err(AppendQuoteError::Bounds));
+        }
+    }
+
+    #[test]
+    fn projection_is_only_symbolic_arithmetic() {
+        let projection = SealTensorMetadataBounds {
+            map_entries: 290, lookups: 290, query_bytes: 10_914, dimensions: 459,
+        };
+        assert_eq!(seal_tensor_metadata_admission_union(projection).unwrap(),
+            oracle([290, 84_100, 84_390, 3_165_060, 290, 290,
+                459 * size_of::<usize>(), 290, 9_280, 290, 290, 1, 1, 1]));
+        // No assertion that these counts describe an installed model or payer.
+    }
+
+    #[test]
+    fn installed_callback_and_getter_source_pins() {
+        fn tokens(s: &str) -> String { s.split_whitespace().collect() }
+        let source = tokens(include_str!("compact_publisher.rs"));
+        // Pin installed key inference and map owner, not a surrogate get wrapper.
+        assert!(source.contains("shapes:Vec<(String,Vec<usize>)>,"));
+        assert!(source.contains("for((key,shape),snapshot)instate.shapes.iter().zip(&state.snapshots){"));
+        assert!(source.contains(&tokens(r#"
+            let tensor = records.tensors.get(key).ok_or(Error::Binding)?;
+            if tensor.shape != *shape
+                || tensor.digest != snapshot.encoded.digest()
+                || snapshot.encoded.size() != words as u64 * 8
+                || snapshot.raw.size() != words as u64 * 4
+            {
+                return Err(Error::Binding);
+            }
+        "#)));
+        let ingress = tokens(include_str!("../source_entry_ingress.rs"));
+        assert!(ingress.contains(&tokens(r#"
+            pub(in crate::replicated_decoder) struct SourceRecords<'a> {
+                pub(in crate::replicated_decoder) tensors: &'a mut BTreeMap<String, SourceTensor>,
+        "#)));
+        assert!(source.contains("usepllm_core::public_file::{PublicFile,PublicFileWriter};"));
+        assert!(source.contains(&tokens(r#"
+            struct Snapshot {
+                raw: RawSnapshot,
+                #[cfg(not(all(test, unix)))]
+                encoded: PublicFile,
+        "#)));
+        assert!(source.contains("#[cfg(not(all(test,unix)))]typeRawSnapshot=PublicFile;"));
+        let core = tokens(include_str!("../../../../pllm-core/src/public_file.rs"));
+        assert!(core.contains("pubtypePublicFile=PublicFileStorage<File>;"));
+        assert!(core.contains(&tokens(r#"
+            pub struct PublicFileStorage<B, M = u32> {
+                file: Arc<PublicFileBacking<B>>,
+                size: u64,
+                digest: [u8; 32],
+                max_i8: M,
+            }
+        "#)));
+        assert!(core.contains("impl<B,M>PublicFileStorage<B,M>{pubfnsize(&self)->u64{self.size}"));
+        assert!(core.contains("pubfnsize(&self)->u64{self.size}"));
+        assert!(core.contains("pubfndigest(&self)->[u8;32]{self.digest}"));
+        for owner in [include_str!("compact_publisher.rs"), include_str!("../source_entry_ingress.rs")] {
+            assert!(!owner.contains("seal_tensor_metadata_quote"));
+            assert!(!owner.contains("seal_tensor_metadata_admission_union"));
+        }
+    }
+}
+
+type ShapeRecord = (String, Vec<usize>);
+
+fn capture_lookup_row() -> Q<BoundedRow> {
+    // Vec-to-slice, index lookup, Option -> Result and Try (including None).
+    bounded_row::<(&Vec<ShapeRecord>, &[ShapeRecord], usize, Option<&ShapeRecord>, Error), &ShapeRecord>(
+        BoundedRowKey::CaptureSelectedLookup, 4, 4, 1)
+}
+
+fn capture_lengths_row() -> Q<BoundedRow> {
+    // Destructure the borrowed pair, read both lengths, write both fields.
+    bounded_plain_row::<(&String, &Vec<usize>), (usize, usize)>(
+        BoundedRowKey::CaptureSelectedLengths, 2, 3, 1)
+}
+
+fn bounded_capture_rows<C, U, A>(capture: &C, query: &U, apply: &A) -> Q<[BoundedRow; 9]>
 where
     C: for<'s, 'm> FnOnce(&'s Collection, &'m Manifest) -> R<QueryDimensions>,
     U: for<'s, 'm> FnOnce(&'s Collection, &'m Manifest, QueryDimensions) -> R<AppendAdmission>,
@@ -830,14 +2379,16 @@ where
         bounded_abi::<C, (&Collection, &Manifest), QueryDimensions>(capture, BoundedRowKey::CaptureInvoke)?,
         bounded_abi::<U, (&Collection, &Manifest, QueryDimensions), AppendAdmission>(query, BoundedRowKey::QueryInvoke)?,
         bounded_abi::<A, (&mut Collection, SourceRecords<'_>, &OriginalSourcePlan), ()>(apply, BoundedRowKey::ApplyWaiting)?,
-        bounded_row::<(&Collection, &Manifest, &str, &[u8]), QueryDimensions>(BoundedRowKey::Dimensions, 1, 21, 1)?,
+        bounded_row::<(&Collection, &Manifest, &str, &[u8]), QueryDimensions>(BoundedRowKey::Dimensions, 1, 23, 1)?,
         bounded_row::<QueryDimensions, ()>(BoundedRowKey::Preflight, 19, 10, 1)?,
-        // Finite query-quotation recipe: 32 descriptor constructions, fixed
+        capture_lookup_row()?,
+        capture_lengths_row()?,
+        // Finite query-quotation recipe: 32 descriptors, extent/length branch,
         // reduction iteration (including terminal None), two waiting ABI rows,
         // fixed 15-import reduction, result/mapper/resize-debit controls. The
         // recipe's own source work remains subject to the ingress owner import.
-        bounded_row::<([BoundedRow; 32], BoundedContribution, BoundedEnvelope), BoundedEnvelope>(
-            BoundedRowKey::CaptureRecipe, 32 + 2 + 15, 33 + 16, 1)?,
+        bounded_row::<([BoundedRow; 32], BoundedContribution, BoundedEnvelope, (usize, usize, usize)), BoundedEnvelope>(
+            BoundedRowKey::CaptureRecipe, 49, 56, 1)?,
     ])
 }
 
@@ -860,6 +2411,16 @@ where
 fn advances(n: usize) -> Q<usize> { plus(n, 1) }
 
 fn bounded_query_rows(d: QueryDimensions) -> Q<[BoundedRow; 32]> {
+    // Quote a fixed refusal path for invalid extents/unequal lengths. Still
+    // debit and let the selector produce the original error in phase order.
+    let (key_bytes, rank, rank_advances) = if d.owned_key_bytes <= MAX_PROGRAM_BYTES
+        && d.owned_rank <= MAX_PROGRAM_BYTES / size_of::<usize>()
+        && d.owned_key_bytes == d.key_bytes
+    {
+        (d.owned_key_bytes, d.owned_rank, advances(d.owned_rank)?)
+    } else {
+        (0, 0, 0)
+    };
     // Six actual map/vector passes: one shapes, one requests, one gamma, one
     // tensor, norm metadata validation and norm payload. Every advance count
     // includes the terminal None. Payload/column values are never traversed.
@@ -904,12 +2465,12 @@ fn bounded_query_rows(d: QueryDimensions) -> Q<[BoundedRow; 32]> {
         bounded_plain_row::<&mut std::collections::btree_map::Iter<'_, String, source_norms::BlockNorms>, Option<(&String, &source_norms::BlockNorms)>>(
             BoundedRowKey::NormPayloadAdvance, 1, 1, advances(d.norms)?)?,
         bounded_row::<(&String, &source_norms::BlockNorms), usize>(BoundedRowKey::NormPayloadItem, 6, 5, d.norms)?,
-        // Selected rank/key bounds are funded BEFORE looking up that shape.
+        // Capture observed these extents on the same immutable owner.
         bounded_plain_row::<&mut std::slice::Iter<'_, usize>, Option<&usize>>(BoundedRowKey::RankAdvance, 1, 1,
-            advances(MAX_PROGRAM_BYTES / size_of::<usize>())?)?,
+            rank_advances)?,
         bounded_row::<(usize, &usize), usize>(BoundedRowKey::RankItem, 2, 1,
-            MAX_PROGRAM_BYTES / size_of::<usize>())?,
-        bounded_plain_row::<(&str, &str), bool>(BoundedRowKey::KeyComparison, 1, 1, MAX_PROGRAM_BYTES)?,
+            rank)?,
+        bounded_plain_row::<(&str, &str), bool>(BoundedRowKey::KeyComparison, 1, 1, key_bytes)?,
         bounded_row::<&source_norms::BlockScan, Option<source_norms::PendingBlockBacking>>(
             BoundedRowKey::PendingObservation, 1, 4, 1)?,
         bounded_row::<&crate::replicated_decoder::norm_bounds::MatrixScan,
@@ -918,7 +2479,8 @@ fn bounded_query_rows(d: QueryDimensions) -> Q<[BoundedRow; 32]> {
         bounded_checked_row::<&pllm_core::integer_bounds::MatrixScan,
             Option<pllm_core::integer_bounds::ColumnBacking>, pllm_core::integer_bounds::Error>(
                 BoundedRowKey::CoreObservation, 4, 2, 1)?,
-        bounded_row::<(&Collection, &str, usize, &[u8]), SelectedAppend>(BoundedRowKey::SelectedGeometry, 13, 12, 1)?,
+        bounded_row::<(&Collection, &str, usize, &[u8], (usize, usize)), SelectedAppend>(
+            BoundedRowKey::SelectedGeometry, 13, 14, 1)?,
         bounded_row::<(&Collection, &Manifest), PayloadBaselines>(BoundedRowKey::BaselineFinish, 22, 7, 1)?,
         bounded_acquisition_row(&append_acquisition_peaks)?,
         bounded_plain_row::<(QueryDimensions, SelectedAppend), Q<BoundedEnvelope>>(
@@ -997,8 +2559,8 @@ fn bounded_apply_rows(d: QueryDimensions, selected: SelectedAppend) -> Q<[Bounde
             BoundedRowKey::RankAdvance, 1, 1, advances(selected.rank)?)?,
         bounded_row::<(usize, &usize), usize>(BoundedRowKey::RankItem, 2, 1, selected.rank)?,
         bounded_plain_row::<(&str, &str), bool>(BoundedRowKey::KeyComparison, 1, 1, selected.key_bytes)?,
-        bounded_row::<(&mut Collection, SourceRecords<'_>, &OriginalSourcePlan), ()>(
-            BoundedRowKey::ApplyControl, 42, 18, 1)?,
+        bounded_row::<(&mut Collection, SourceRecords<'_>, &OriginalSourcePlan, (usize, usize)), ()>(
+            BoundedRowKey::ApplyControl, 42, 20, 1)?,
     ])
 }
 
@@ -2585,7 +4147,42 @@ mod tests;
 #[cfg(test)]
 mod seeded_source_tests {
     use super::*;
+    use crate::original_source::fixed_u64;
     use std::any::{type_name,TypeId};
+
+    // Dormant candidate on the first-debit arithmetic domain only. Count is
+    // not authenticated; fitting the arithmetic says nothing about funding.
+    const fn seeded_census_affine(count: usize) -> Result<BoundedEnvelope, AppendFailure> {
+        use super::census_descriptor::{BASE, INLINE, LAST_COUNT, SLOPE};
+        if count > LAST_COUNT {
+            return Err(AppendFailure::Native(Error::Bounds));
+        }
+        Ok(BoundedEnvelope {
+            work: BASE + SLOPE * fixed_u64(count),
+            inline_bytes: INLINE,
+        })
+    }
+
+    #[test]
+    fn seeded_census_affine_matches_descriptor_reducer() {
+        use super::census_descriptor::{CensusAdvance, CensusAttr, CensusAttrResult, CensusNext,
+            CensusShape, ADVANCE_BYTES, ATTR_BYTES, FIXED_BYTES, LAST_COUNT, SHAPE_BYTES};
+        use BoundedRowKey::*;
+        let widths = [
+            bounded_row::<(usize, usize), usize>(CaptureRecipe, 0, 0, 0).unwrap().bytes,
+            bounded_plain_row::<CensusAdvance<'_>, CensusNext<'_>>(ShapeAdvance, 0, 0, 0).unwrap().bytes,
+            bounded_row::<CensusShape<'_>, usize>(ShapeItem, 0, 0, 0).unwrap().bytes,
+            bounded_checked_row::<CensusAttr<'_>, CensusAttrResult<'_>, Error>(RequestItem, 0, 0, 0).unwrap().bytes,
+            bounded_row::<(usize, usize), usize>(AcquisitionPeaks, 0, 0, 0).unwrap().bytes,
+        ];
+        assert_eq!(widths, [FIXED_BYTES, ADVANCE_BYTES, SHAPE_BYTES, ATTR_BYTES, FIXED_BYTES]);
+        for count in [0, 1, 2, 7, 13, LAST_COUNT / 2, LAST_COUNT - 1, LAST_COUNT] {
+            let affine = seeded_census_affine(count).unwrap();
+            assert_eq!(affine, seeded_census_envelope(count).unwrap(), "count={count}");
+            assert_eq!(affine.inline_bytes, widths.into_iter().sum::<usize>());
+        }
+        assert!(matches!(seeded_census_affine(LAST_COUNT + 1), Err(AppendFailure::Native(Error::Bounds))));
+    }
 
     type FileFields = [u128; 4]; // K, V, P, B
 
@@ -2698,6 +4295,7 @@ mod seeded_source_tests {
             gamma_capacity: 0, token_capacity: 0, tensors: 0, norms: 0,
             schema_capacity: 0, config_capacity: 0, cursor: 0, offset,
             key_bytes: 1, frame_bytes: words.checked_mul(4).unwrap(),
+            owned_key_bytes: 1, owned_rank: if norm_gamma { 2 } else { 1 },
             writer_present: !first, raw_writer_present: !first, scanner_present: !first,
             gamma_present: !first && norm_gamma, norm_present: !first && norm_gamma,
         };
@@ -2996,7 +4594,7 @@ mod seeded_source_tests {
         build(&seeded_build_factory);
         let entry=[
             expected::<(&Collection,&Manifest),QueryDimensions,Error>(21,10,0),
-            expected::<([BoundedRow;8],BoundedEnvelope),BoundedEnvelope,AppendFailure>(17,18,0),
+            expected::<([BoundedRow;10],BoundedEnvelope),BoundedEnvelope,AppendFailure>(23,24,0),
             expected::<(&OriginalSourcePlan,&mut OwnedExternalCharge,usize,u64),(),Error>(19,13,0),
             expected::<(usize,usize),usize,Error>(8,8,0),
         ];
@@ -3038,9 +4636,13 @@ mod seeded_source_tests {
             row(expected::<(&Collection,&Manifest,QueryDimensions),SeededAdmission,AppendFailure>(1,1,0).bytes+4*size_of::<U>(),1,1),
             row(expected::<(&mut Collection,SourceRecords<'_>,&OriginalSourcePlan),(),Error>(1,1,0).bytes+4*size_of::<A>(),1,1),
             row(expected::<(&Option<Collection>,&Collection,&OriginalSourcePlan,bool),&Collection,Error>(9,4,0).bytes,9,4),
-            row(expected::<(&Collection,&Manifest,&str,&[u8]),QueryDimensions,Error>(1,21,0).bytes,1,21),
+            row(expected::<(&Collection,&Manifest,&str,&[u8]),QueryDimensions,Error>(1,23,0).bytes,1,23),
             row(expected::<QueryDimensions,(),Error>(19,10,0).bytes,19,10),
-            row(expected::<([BoundedRow;32],[BoundedRow;8],BoundedEnvelope),BoundedEnvelope,AppendFailure>(40,39,0).bytes,40,39),
+            row(expected::<(&Vec<(String, Vec<usize>)>, &[(String, Vec<usize>)], usize,
+                Option<&(String, Vec<usize>)>, Error), &(String, Vec<usize>), Error>(4,4,0).bytes,4,4),
+            row(2*size_of::<(&String,&Vec<usize>)>()+2*size_of::<(usize,usize)>(),2,3),
+            row(expected::<([BoundedRow;32],[BoundedRow;8],BoundedEnvelope,(usize,usize,usize)),
+                BoundedEnvelope,AppendFailure>(40,46,0).bytes,40,46),
         ];
         let got=seeded_capture_envelope(capture,query,apply).unwrap();
         assert_eq!(got.work,r.iter().map(|x|x.0).sum::<u64>());
@@ -3069,10 +4671,13 @@ mod seeded_source_tests {
                 -> Result<SelectedAppend, $error>
             {
             let (name, shape) = state.shapes.get(state.cursor).ok_or(Error::Binding)?;
-            if name.len() > MAX_PROGRAM_BYTES || key.len() > MAX_PROGRAM_BYTES
+            let name_len = name.len();
+            let key_len = key.len();
+            if name_len > MAX_PROGRAM_BYTES || key_len > MAX_PROGRAM_BYTES
                 || source_registry::array_bytes::<usize>(shape.len())? > MAX_PROGRAM_BYTES
             { return Err(Error::Bounds$(.$convert())?); }
-            if name != key || offset != state.offset { return Err(Error::Binding$(.$convert())?); }
+            if name_len != key_len || name != key || offset != state.offset
+            { return Err(Error::Binding$(.$convert())?); }
             let elements = shape.iter().try_fold(1usize, const { shape_product_callback() })?;
             let end = offset.checked_add(bytes.len() / 4).ok_or(Error::Bounds)?;
             if elements == 0 || bytes.is_empty() || bytes.len() > CHUNK * 4
@@ -3096,7 +4701,21 @@ mod seeded_source_tests {
         let normalize=|s:&str| s.lines().filter(|line|!line.trim_start().starts_with("//"))
             .flat_map(str::chars).filter(|c|!c.is_whitespace()).collect::<String>();
         assert_eq!(normalize(selector),normalize(expected));
+        let bounded=source.split("fn append_apply_bounded_typed<'a>").nth(1).unwrap()
+            .split("pub(in crate::replicated_decoder) fn bounded_callbacks").next().unwrap();
+        let geometry=source.split("fn append_apply_geometry_bytes<'a>").nth(1).unwrap()
+            .split("// Exact acquisitions").next().unwrap();
+        let selected="letselected=select_append(state,key,offset,bytes)?;";
+        // These are distinct items, not interchangeable duplicate occurrences.
+        assert_eq!(normalize(bounded).matches(selected).count(),1);
+        assert_eq!(normalize(geometry).matches(selected).count(),1);
         let source=normalize(source);
+        assert_eq!(source.matches("#[cfg(all(test,unix))]fnappend_apply_geometry_bytes<'a>").count(),1);
+        let byte_raw=r#"#[cfg(all(test,unix))]
+            emit_append_apply!(append_apply_byte_raw,new_bounded_typed,append_bounded_typed,
+                finish_bounded_typed,[],new_computed_in_typed,typed_create_error,finish_typed,
+                typed_finish_error,[],byte_append_raw,probe:impl FnOnce(&Collection,usize)->usize+'a);"#;
+        assert_eq!(source.matches(&normalize(byte_raw)).count(),1);
         for statement in [
             "emit_select_append!(select_append,Error,[],[]);",
             "emit_select_append!(select_seeded_append,AppendFailure,[into],[append_external(AppendGate::QueryLookup,AppendImport::RegistryLookupInsertClear,AppendFacet::RegistryComparisonClear)?;]);",
@@ -3105,7 +4724,6 @@ mod seeded_source_tests {
             "emit_append_payload_baselines!(seeded_append_payload_baselines,AppendFailure,[into],[append_external(AppendGate::QueryObservation,AppendImport::PendingRemainingRetirement,AppendFacet::PendingObservationRetirement)?;]);",
             "[contracts:&BoundedContracts],select_append,append_payload_baselines,[",
             "[],select_seeded_append,seeded_append_payload_baselines,[",
-            "letselected=select_append(state,key,offset,bytes)?;",
         ] {
             assert_eq!(source.matches(statement).count(),1,"{statement}");
         }
@@ -3160,10 +4778,7 @@ mod seeded_source_tests {
                 if envelope.total_bytes>mul(4,add($norm_scan,add($norm_bytes,$names).map_err(allocation)?).map_err(allocation)?,).map_err(allocation)? {
                     return Err(Error::Bounds);
                 }
-                let gamma_keys=$original.plan().prefill.operations.iter()
-                    .filter(|op|op.operator==pllm_models::ModelOperator::RmsNorm)
-                    .map(|op|{op.attributes["weight"].as_str().ok_or(Error::Binding).map(str::to_owned)})
-                    .collect::<Result<_,_>>()?;
+                let gamma_keys=gamma_keys_from_operations(&$original.plan().prefill.operations)?;
                 let mut ordered=Vec::new();
                 ordered.try_reserve_exact(shapes.len()).map_err(allocation)?;
                 ordered.extend(shapes);
@@ -3183,8 +4798,18 @@ mod seeded_source_tests {
         }"#;
         let actual=source.split("macro_rules! compact_build_body").nth(1).unwrap()
             .split("fn seeded_build_factory").next().unwrap();
-        assert_eq!(tokens(actual),tokens(expected_build));
-        assert_ne!(tokens(actual).replace("ordered.extend(shapes);",""),tokens(expected_build));
+        let mut actual=tokens(actual);
+        // Pin each test-only initializer, then compare the entire remaining
+        // emitter against the legacy literal with the reviewed gamma helper.
+        for candidate in [
+            "#[cfg(all(test,unix))]byte_raw_writer:None,",
+            "#[cfg(all(test,unix))]geometry_active:None,",
+        ] {
+            assert_eq!(actual.matches(candidate).count(),1,"{candidate}");
+            actual=actual.replacen(candidate,"",1);
+        }
+        assert_eq!(actual,tokens(expected_build));
+        assert_ne!(actual.replace("ordered.extend(shapes);",""),tokens(expected_build));
         let expected_census=r#"{
             ($header:ident,$rows:ident,$outputs:ident,$publisher:ty,$add:ident,$mul:ident,$map:ident,
              ($count:ident,$names:ident,$width:ident,$records:ident,$max_id_bytes:ident,
@@ -3241,7 +4866,7 @@ mod seeded_source_tests {
         assert_eq!(tokens(actual),tokens(expected_census));
         assert_ne!(tokens(actual).replace("$max_id_bytes.max(op.id.len())","0"),tokens(expected_census));
         // Pin COMPLETE ordinary invocation operands, not just counts/templates.
-        let call=r#"compact_constructor_census!(header,rows,outputs,Self,add,mul,native,
+        let call=r#"compact_constructor_census!(header,rows,outputs,Self,add,mul,compact_norm_error,
             (count,names,width,records,max_id_bytes,norm_scan,norm_bytes,manifest_bytes,
              collection_bytes,visits,initial_collection_bytes,initial_visits),
             ("compact census work overflow","empty compact source shape","compact width overflow",
@@ -3250,9 +4875,77 @@ mod seeded_source_tests {
             pllm_core::public_file::writer_creation_bytes()?);"#;
         assert_eq!(tokens(source).matches(&tokens(call)).count(),1);
         assert_eq!(source.matches("compact_build_body!(original,directory,root,norm_scan,norm_bytes,names)").count(),2);
-        assert_eq!(source.matches("compact_disk_tail!(owner,words,disk_bytes,add,mul,native);").count(),1);
-        assert_eq!(source.matches("compact_disk_tail!(owner,words,disk_bytes,bounded_add,seeded_mul,seeded_native);").count(),1);
+        assert_eq!(source.matches("compact_disk_tail!(owner,disk_bytes,compact_norm_error,String::from(\"compact publisher capacity overflow\"));").count(),1);
+        assert_eq!(source.matches("compact_disk_tail!(owner,disk_bytes,seeded_native,Error::Bounds);").count(),1);
     }
+    #[test]
+    fn seeded_constructor_second_census_debit_one_short() {
+        // Seeded ingress refuses before installing a header. Exercise the real
+        // constructor at its private seam with ordinary owner-funded headers.
+        let experiment = serde_json::to_vec(&serde_json::json!({
+            "schema":"pllm.experiment.v1", "name":"second-census-debit",
+            "pipeline":{"model":{"source":"original-tiny-source"},"components":{
+                "linear":{"component":crate::replicated_decoder::sdk::PROTOCOL,"params":{
+                    "weights":"public","range_policy":"checked","max_abs_activation":1,"storage":"compact"
+                }}
+            }},
+            "deployment":{"kind":"local","root":"."},
+            "budget":{"requests":1,"max_input_tokens":4,"max_new_tokens":2}
+        })).unwrap();
+        let config = br#"{"model_type":"llama","hidden_size":2,"intermediate_size":2,
+            "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
+            "vocab_size":3,"max_position_embeddings":64,"rope_theta":10000,
+            "rms_norm_eps":0.000001,"tie_word_embeddings":false,"hidden_act":"silu",
+            "attention_bias":false,"head_dim":2,"attention_dropout":0.0,"use_cache":true}"#;
+        let fresh = || SourceHeaderEntry::prepare_compact(
+            &experiment, config, 1, 2, [1; 32], [2; 32], [3; 32],
+        ).unwrap();
+
+        let baseline = fresh();
+        let witness = baseline.clone_collection_budget().unwrap();
+        drop(baseline);
+        let retired_bytes = witness.budget().used_bytes();
+        drop(witness);
+
+        for case in ["F-1", "(F+A)-1", "F+A"] {
+            let mut header = fresh();
+            let witness = header.clone_collection_budget().unwrap();
+            let count = header.original().plan().prefill.operations.len();
+            let first = u64::try_from(256 * (count + 1).pow(2) + 2 * count).unwrap();
+            let second = seeded_census_affine(count).unwrap().work;
+            // Metadata prepay burns on exhaustion without committing that debit.
+            // Successful prepays clear the burn bit; header drop is not an attempt.
+            let (available, committed, burned_on_refusal) = match case {
+                "F-1" => (first - 1, 0, true),
+                "(F+A)-1" => (first + second - 1, first, true),
+                "F+A" => (first + second, first + second, false),
+                _ => unreachable!(),
+            };
+            let (used, limit, burned) = header.original().append_ledger_for_test().unwrap();
+            assert!(!burned);
+            let drain = (limit - used).checked_sub(available).unwrap();
+            header.admit_collection(0, 0, drain).unwrap();
+            let active_bytes = witness.budget().used_bytes();
+            let ledger = header.original().observe_append_ledger_for_test();
+            assert_eq!(witness.budget().used_bytes(), active_bytes, "{case}");
+            let before = limit - available;
+            assert_eq!(ledger.snapshot().unwrap(), (before, limit, false), "{case}");
+
+            let failure = build_collecting(header).err().expect("constructor must refuse");
+            assert!(if burned_on_refusal {
+                matches!(&failure, AppendFailure::Native(Error::Bounds))
+            } else {
+                matches!(&failure, AppendFailure::Refused {
+                    gate: AppendGate::Census, import: Import::RegistryLookupInsertClear,
+                    facet: AppendFacet::AttributeComparison,
+                })
+            }, "{case}: {failure:?}");
+            assert_eq!(ledger.snapshot().unwrap(), (before + committed, limit, burned_on_refusal), "{case}");
+            drop(ledger);
+            assert_eq!(witness.budget().used_bytes(), retired_bytes, "{case}");
+        }
+    }
+
     #[test]
     fn seeded_append_constructor_tail_and_census_invocation_template_correspondence() {
         let source=include_str!("compact_publisher.rs");
@@ -3273,19 +4966,29 @@ mod seeded_source_tests {
             "$mul(2,$backing_bytes)", "$mul(2,$writer_creation_bytes)", "letscratch="] {
             cursor+=body[cursor..].find(needle).unwrap()+needle.len();
         }
-        let ordinary=source.split("fn construct(").nth(1).unwrap().split("pub fn append(").next().unwrap();
-        assert_eq!(ordinary.matches("compact_constructor_census!(header,rows,outputs,Self,add,mul,native,").count(),1);
+        // append is macro-emitted now; its former spelling was not an item
+        // boundary and included ordinary_collection_for_test in this slice.
+        let ordinary=source.split("fn construct(").nth(1).unwrap()
+            .split("pub(super) fn retained(").next().unwrap();
+        assert_eq!(ordinary.matches("compact_constructor_census!(header,rows,outputs,Self,add,mul,compact_norm_error,").count(),1);
         assert_eq!(tokens(ordinary).matches("[],[],pllm_core::public_file::backing_bytes()?,pllm_core::public_file::writer_creation_bytes()?);").count(),1);
         assert_eq!(ordinary.matches("compact_build_body!(original,directory,root,norm_scan,norm_bytes,names)").count(),1);
-        assert_eq!(ordinary.matches("compact_disk_tail!(owner,words,disk_bytes,add,mul,native)").count(),1);
+        assert_eq!(ordinary.matches("compact_disk_tail!(owner,disk_bytes,compact_norm_error,String::from(\"compact publisher capacity overflow\"))").count(),1);
+        let fixture=source.split("pub(in crate::replicated_decoder) fn ordinary_collection_for_test(")
+            .nth(1).unwrap().split("// Same wire Manifest fields/order").next().unwrap();
+        let fixture_call=r#"compact_constructor_census!(header,rows,outputs,CompactPublisher,add,mul,native,
+            (count,names,width,records,max_id_bytes,norm_scan,norm_bytes,manifest_bytes,
+             collection_bytes,visits,initial_collection_bytes,initial_visits),
+            ("compact census work overflow","empty compact source shape","compact width overflow",
+             "compact visits overflow","compact initial visits overflow"),[],[],
+            pllm_core::public_file::backing_bytes()?,
+            pllm_core::public_file::writer_creation_bytes()?);"#;
+        assert_eq!(fixture.matches("compact_constructor_census!(").count(),1);
+        assert_eq!(tokens(fixture).matches(&tokens(fixture_call)).count(),1);
         let tail=r#"macro_rules! compact_disk_tail {
-            ($owner:ident,$words:ident,$disk_bytes:ident,$add:ident,$mul:ident,$map:ident) => {
-                let mut $words = 0usize;
-                for (_, shape) in &$owner.payload().map_err($map)?.shapes {
-                    let n = shape.iter().try_fold(1usize, |n, d| $mul(n, *d))?;
-                    $words = $add($words, n)?;
-                }
-                let $disk_bytes = $mul($words, 20)?;
+            ($owner:ident,$disk_bytes:ident,$map:ident,$overflow:expr) => {
+                let $disk_bytes = checked_disk_demand(&$owner.payload().map_err($map)?.shapes)
+                    .ok_or_else(|| $overflow)?;
             };
         }"#;
         assert_eq!(tokens(source).matches(&tokens(tail)).count(),1);
@@ -3470,12 +5173,17 @@ mod bounded_source_tests {
     }
 
     #[test]
-    fn bounded_query_pass_oracle_includes_terminal_none_driver_and_actual_endpoint_types() {
+    fn bounded_query_pass_oracle_prices_25_byte_rank2_embedding_and_refusals() {
         let owner = bounded_test_collector();
-        let (key, bytes) = bounded_test_frame(owner.payload().unwrap());
-        let mut d = capture_append_dimensions(owner.payload().unwrap(), owner.manifest(), &key, &bytes).unwrap();
+        const KEY: &str = "model.embed_tokens.weight";
+        let bytes = [0; 4];
+        let mut d = capture_append_dimensions(owner.payload().unwrap(), owner.manifest(), KEY, &bytes).unwrap();
         // Arithmetic-only multiplicity fixture. Never used as owner authority.
         (d.shapes, d.requests, d.gamma_keys, d.tensors, d.norms) = (2, 3, 4, 5, 6);
+        // First Qwen2.5 embedding is [151_936, 896]; query prices only its
+        // 25 name bytes and 2 dimension items, not element count or payload.
+        assert_eq!(KEY.len(), 25);
+        (d.owned_key_bytes, d.owned_rank) = (25, 2);
         let rows = bounded_query_rows(d).unwrap();
         use BoundedRowKey::*;
         let expected = [
@@ -3497,16 +5205,16 @@ mod bounded_source_tests {
             (NormPayloadDriver, 2, 1, 1, plain::<(&crate::replicated_decoder::SourceNorms, std::collections::btree_map::Iter<'_, String, source_norms::BlockNorms>), std::collections::btree_map::Iter<'_, String, source_norms::BlockNorms>>()),
             (NormPayloadAdvance, 1, 1, 7, plain::<&mut std::collections::btree_map::Iter<'_, String, source_norms::BlockNorms>, Option<(&String, &source_norms::BlockNorms)>>()),
             (NormPayloadItem, 6, 5, 6, fallible::<(&String, &source_norms::BlockNorms), usize>()),
-            (RankAdvance, 1, 1, MAX_PROGRAM_BYTES / size_of::<usize>() + 1, plain::<&mut std::slice::Iter<'_, usize>, Option<&usize>>()),
-            (RankItem, 2, 1, MAX_PROGRAM_BYTES / size_of::<usize>(), fallible::<(usize, &usize), usize>()),
-            (KeyComparison, 1, 1, MAX_PROGRAM_BYTES, plain::<(&str, &str), bool>()),
+            (RankAdvance, 1, 1, 3, plain::<&mut std::slice::Iter<'_, usize>, Option<&usize>>()),
+            (RankItem, 2, 1, 2, fallible::<(usize, &usize), usize>()),
+            (KeyComparison, 1, 1, 25, plain::<(&str, &str), bool>()),
             (PendingObservation, 1, 4, 1, fallible::<&source_norms::BlockScan, Option<source_norms::PendingBlockBacking>>()),
             (AdapterObservation, 1, 2, 1, fallible::<&crate::replicated_decoder::norm_bounds::MatrixScan, Option<pllm_core::integer_bounds::ColumnBacking>>()),
             (CoreObservation, 4, 2, 1, 2 * size_of::<&pllm_core::integer_bounds::MatrixScan>()
                 + 2 * size_of::<Result<Option<pllm_core::integer_bounds::ColumnBacking>, pllm_core::integer_bounds::Error>>()
                 + size_of::<ControlFlow<Result<Infallible, pllm_core::integer_bounds::Error>, Option<pllm_core::integer_bounds::ColumnBacking>>>()
                 + size_of::<Result<Infallible, pllm_core::integer_bounds::Error>>()),
-            (SelectedGeometry, 13, 12, 1, fallible::<(&Collection, &str, usize, &[u8]), SelectedAppend>()),
+            (SelectedGeometry, 13, 14, 1, fallible::<(&Collection, &str, usize, &[u8], (usize, usize)), SelectedAppend>()),
             (BaselineFinish, 22, 7, 1, fallible::<(&Collection, &Manifest), PayloadBaselines>()),
             (AcquisitionPeaks, 26, 10, 1, fallible::<(&Collection, &Manifest, PayloadBaselines,
                 SelectedAppend, usize), (usize, usize)>() + 4 * size_of_val(&append_acquisition_peaks)),
@@ -3518,7 +5226,7 @@ mod bounded_source_tests {
         ];
         assert_complete(rows, &expected);
         let contracts = BoundedContracts::synthetic_arithmetic_only();
-        let (_, q, a) = bounded_callbacks(&key, 0, &bytes, &contracts);
+        let (_, q, a) = bounded_callbacks(KEY, 0, &bytes, &contracts);
         let expected_waiting = [
             (QueryInvoke, 1, 1, 1, fallible::<(&Collection, &Manifest, QueryDimensions), AppendAdmission>()
                 + 4 * size_of_val(&q)),
@@ -3528,6 +5236,31 @@ mod bounded_source_tests {
         let joined = bounded_query_envelope(&q, &a, d, &contracts).unwrap();
         assert_eq!(joined.work as u128, independent_work(&expected) + independent_work(&expected_waiting) + 15);
         assert_eq!(joined.inline_bytes as u128, independent_inline(&expected) + independent_inline(&expected_waiting) + 15);
+
+        // Same arithmetic geometry through the seeded envelope, without
+        // invoking C/U/A or satisfying any of the external imports.
+        let (_, q, a) = seeded_callbacks(KEY, 0, &bytes);
+        fn seeded_slots<A, T>() -> usize {
+            2 * size_of::<A>() + 2 * size_of::<Result<T, AppendFailure>>()
+                + size_of::<ControlFlow<Result<Infallible, AppendFailure>, T>>()
+                + size_of::<Result<Infallible, AppendFailure>>()
+        }
+        type Qualifier = (AppendGate, Import, AppendFacet);
+        let seeded_waiting = [
+            (QueryInvoke, 1, 1, 1, seeded_slots::<(&Collection, &Manifest, QueryDimensions), SeededAdmission>()
+                + 4 * size_of_val(&q)),
+            (ApplyWaiting, 1, 1, 1, fallible::<(&mut Collection, SourceRecords<'_>, &OriginalSourcePlan), ()>()
+                + 4 * size_of_val(&a)),
+            (RegistryQualifier, 3, 2, 1, seeded_slots::<Qualifier, ()>()),
+            (ObservationQualifier, 3, 2, 1, seeded_slots::<Qualifier, ()>()),
+            (SeededSelectionTry, 3, 3, 1, seeded_slots::<(Error, Residual), SelectedAppend>()),
+            (SeededBaselineTry, 3, 3, 1, seeded_slots::<(Error, Residual), PayloadBaselines>()),
+            (ApplyControl, 18, 18, 1, seeded_slots::<Qualifier, ()>()),
+            (AcquisitionPeaks, 31, 19, 1, fallible::<(usize, usize, u64), ()>()),
+        ];
+        let seeded = seeded_query_envelope(&q, &a, d).unwrap();
+        assert_eq!(seeded.work as u128, independent_work(&expected) + independent_work(&seeded_waiting));
+        assert_eq!(seeded.inline_bytes as u128, independent_inline(&expected) + independent_inline(&seeded_waiting));
         let mut mutated = rows;
         mutated[1].repetitions -= 1; // Missing terminal None.
         assert!(!matches(&mutated, &expected));
@@ -3542,6 +5275,21 @@ mod bounded_source_tests {
         assert!(!matches(&doubled, &expected));
         let mut overflow = rows; overflow[0].repetitions = usize::MAX;
         assert_eq!(reduce_bounded_rows(overflow), Err(AppendQuoteError::Bounds));
+        for (name_len, rank) in [(24, 2), (26, 2), (MAX_PROGRAM_BYTES + 1, 2),
+            (25, MAX_PROGRAM_BYTES / size_of::<usize>() + 1), (25, usize::MAX)]
+        {
+            let refused = QueryDimensions { owned_key_bytes: name_len, owned_rank: rank, ..d };
+            let mut expected_refusal = expected;
+            for (key, _, _, repetitions, _) in &mut expected_refusal {
+                if matches!(*key, RankAdvance | RankItem | KeyComparison) { *repetitions = 0; }
+            }
+            assert_complete(bounded_query_rows(refused).unwrap(), &expected_refusal);
+            let refusal = reduce_bounded_rows(bounded_query_rows(refused).unwrap()).unwrap();
+            assert_eq!(refusal.work as u128, independent_work(&expected_refusal));
+            assert_eq!(refusal.inline_bytes as u128, independent_inline(&expected_refusal));
+        }
+        assert_eq!(bounded_query_rows(QueryDimensions { shapes: usize::MAX, ..d }),
+            Err(AppendQuoteError::Bounds));
     }
 
     #[test]
@@ -3574,7 +5322,7 @@ mod bounded_source_tests {
     }
 
     #[test]
-    fn bounded_complete_capture_oracle_factory_tuple_recipe_and_all_seven_rows() {
+    fn bounded_complete_capture_oracle_factory_tuple_recipe_and_all_nine_rows() {
         let owner = bounded_test_collector();
         let (key, bytes) = bounded_test_frame(owner.payload().unwrap());
         let contracts = BoundedContracts::synthetic_arithmetic_only();
@@ -3591,10 +5339,13 @@ mod bounded_source_tests {
             (CaptureInvoke, 1, 1, 1, fallible::<(&Collection, &Manifest), QueryDimensions>() + 4 * size_of_val(&c)),
             (QueryInvoke, 1, 1, 1, fallible::<(&Collection, &Manifest, QueryDimensions), AppendAdmission>() + 4 * size_of_val(&q)),
             (ApplyWaiting, 1, 1, 1, fallible::<(&mut Collection, SourceRecords<'_>, &OriginalSourcePlan), ()>() + 4 * size_of_val(&a)),
-            (Dimensions, 1, 21, 1, fallible::<(&Collection, &Manifest, &str, &[u8]), QueryDimensions>()),
+            (Dimensions, 1, 23, 1, fallible::<(&Collection, &Manifest, &str, &[u8]), QueryDimensions>()),
             (Preflight, 19, 10, 1, fallible::<QueryDimensions, ()>()),
-            (CaptureRecipe, 49, 49, 1,
-                fallible::<([BoundedRow; 32], BoundedContribution, BoundedEnvelope), BoundedEnvelope>()),
+            (CaptureSelectedLookup, 4, 4, 1, fallible::<(&Vec<(String, Vec<usize>)>, &[(String, Vec<usize>)], usize,
+                Option<&(String, Vec<usize>)>, Error), &(String, Vec<usize>)>()),
+            (CaptureSelectedLengths, 2, 3, 1, plain::<(&String, &Vec<usize>), (usize, usize)>()),
+            (CaptureRecipe, 49, 56, 1,
+                fallible::<([BoundedRow; 32], BoundedContribution, BoundedEnvelope, (usize, usize, usize)), BoundedEnvelope>()),
         ];
         assert_complete(bounded_capture_rows(&c, &q, &a).unwrap(), &expected);
         let envelope = bounded_capture_envelope(&c, &q, &a, &contracts).unwrap();
@@ -3655,7 +5406,7 @@ mod bounded_source_tests {
             (RankAdvance, 1, 1, s.rank + 1, plain::<&mut std::slice::Iter<'_, usize>, Option<&usize>>()),
             (RankItem, 2, 1, s.rank, fallible::<(usize, &usize), usize>()),
             (KeyComparison, 1, 1, s.key_bytes, plain::<(&str, &str), bool>()),
-            (ApplyControl, 42, 18, 1, fallible::<(&mut Collection, SourceRecords<'_>, &OriginalSourcePlan), ()>()),
+            (ApplyControl, 42, 20, 1, fallible::<(&mut Collection, SourceRecords<'_>, &OriginalSourcePlan, (usize, usize)), ()>()),
         ]
     }
 
@@ -3831,13 +5582,41 @@ mod bounded_source_tests {
             "dimensions.push(dimension).map_err(exact_usize_push_error)?",
             "String::from_utf8(bytes).map_err(exact_utf8_error)",
             "fn exact_utf8_error(error: std::string::FromUtf8Error) -> Error { drop(error); Error::Binding }",
-            "append_acquisition_peaks(state, manifest, baseline, selected, local.inline_bytes)?",
-            "append_quote::bounded_apply_local(dimensions, selected).map_err(bounded_quote_error)?",
             "contracts.prefix_requirements().map_err(bounded_quote_error)?",
             "contracts.apply_requirements().map_err(bounded_quote_error)?",
         ] {
             assert!(compact.contains(&normalized(expected)), "missing actual source site: {expected}");
         }
+        // Tie the template's typed owner roles and ordered calls to the actual
+        // bounded expansion, not the seeded expansion's different error mapper.
+        let (_, query) = compact.split_once("macro_rules!emit_query_admission{").unwrap();
+        let (template, bounded) = query.split_once("emit_query_admission!(").unwrap();
+        let (signature, body) = template.split_once("->$result{").unwrap();
+        assert_eq!(signature, normalized(r#"
+            ($name:ident, $result:ty, $mapper:path, $binding:expr,
+             ($state:ident, $manifest:ident, $dimensions:ident, $key:ident, $offset:ident, $bytes:ident,
+              $selected:ident, $baseline:ident, $local:ident, $manifest_peak:ident, $collection_peak:ident),
+             [$($params:tt)*], $select:path, $baselines:path, [$($tail:tt)*]) => {
+                fn $name($state: &Collection, $manifest: &Manifest, $dimensions: QueryDimensions,
+                    $key: &str, $offset: usize, $bytes: &[u8], $($params)*)
+        "#));
+        let selectors = stringify! {
+            let $selected = $select($state, $key, $offset, $bytes)?;
+            let $baseline = $baselines($state, $manifest)?;
+        };
+        let (_, after_selection) = body.split_once(&normalized(selectors)).unwrap();
+        let calls = stringify! {
+            let $local = append_quote::bounded_apply_local($dimensions, $selected).map_err($mapper)?;
+            let ($manifest_peak, $collection_peak) = append_acquisition_peaks($state, $manifest, $baseline,
+                $selected, $local.inline_bytes)?;
+        };
+        assert_eq!(template.matches(&normalized(calls)).count(), 1, "{calls}");
+        assert!(after_selection.contains(&normalized(calls)), "{calls}");
+        assert!(bounded.starts_with(&normalized(
+            "query_append_admission, Result<AppendAdmission, Error>, bounded_quote_error, Error::Binding,
+             (state, manifest, dimensions, key, offset, bytes, selected, baseline, local, manifest_peak, collection_peak),
+             [contracts: &BoundedContracts], select_append, append_payload_baselines, ["
+        )));
         let expected_headers = stringify!([
             size_of::<pllm_core::exact_buffer::ExactBuffer<i64>>(),
             size_of::<pllm_core::exact_buffer::ExactBuffer<u8>>(),

@@ -144,6 +144,368 @@ pub(crate) fn construct_for_test<P: Projection>(quote: ValueQuote) -> Result<Out
     construct_local::<P>(quote)
 }
 
+#[cfg(test)]
+impl ValueQuote {
+    pub(crate) fn experiment_projection_layout_for_test(&self) -> Result<(usize, usize), Error> {
+        Ok((construction_payload::<ExperimentProjection>(self)?,
+            size_of::<Output<ExperimentProjection>>()))
+    }
+
+    /// Use the existing local probes without exposing them outside C9.
+    pub(crate) fn construct_experiment_observed_for_test(
+        self, expected_live: Option<usize>,
+    ) -> Result<Output<ExperimentProjection>, Error> {
+        use probes::{Kind, Scope, Snapshot};
+        let retired = expected_live.map(|used| Snapshot {
+            pointer: self.original.payload().as_ptr(),
+            len: self.original.payload().len(),
+            capacity: self.original.payload().capacity(),
+            counter: self.original.budget(),
+            used,
+            raw_charge: self.original.charged_bytes(),
+        });
+        let scope = Scope::start(None);
+        let result = construct_for_test::<ExperimentProjection>(self);
+        let events = scope.events();
+        if let Some(snapshot) = retired {
+            assert_eq!(events.as_slice(), &[
+                (Kind::Observe, None), (Kind::FirstField, None),
+                (Kind::ValueRetired, Some(snapshot)), (Kind::BeforeOutput, None),
+            ]);
+        } else {
+            assert!(events.is_empty());
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+type ExperimentFacts = <ExperimentProjection as Projection>::Facts;
+
+// Separate from Capture: the eventual owner never contains or observes a Value.
+// No issuer until normalized selector and boundary work have a payer.
+#[cfg(test)]
+struct ScalarCapture<'a> {
+    original: OwnedCharged<Vec<u8>>,
+    limits: Limits,
+    counts: SourceCounts,
+    work: Work,
+    failure: &'a mut Option<Error>,
+}
+
+#[cfg(test)]
+impl ScalarCapture<'_> {
+    fn build(self) -> Result<Projected<ExperimentFacts>, NativeError> {
+        match super::super::run_experiment_scalars_for_test(
+            &self.original, self.limits, self.counts, self.work.numeric,
+        ) {
+            Ok(facts) => Ok(Projected {
+                facts,
+                c9_work: self.work.total,
+                original: self.original,
+            }),
+            Err(error) => {
+                *self.failure = Some(error);
+                Err(NativeError::Resource)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn scalar_build_fn(capture: ScalarCapture<'_>)
+    -> impl FnOnce(&Budget) -> Result<Projected<ExperimentFacts>, NativeError> + '_
+{
+    move |_| capture.build()
+}
+
+#[cfg(test)]
+fn scalar_capture_slot<'a, C>(_: fn(ScalarCapture<'a>) -> C) -> Result<usize, Error> {
+    slot::<C>()
+}
+
+// Inactive construction body only. No code may create this state from an
+// ordinary quote until the pre-traversal work and backing cut is qualified.
+#[cfg(test)]
+struct ScalarReady {
+    quote: ValueQuote,
+    payload: usize,
+}
+
+#[cfg(test)]
+impl ScalarReady {
+    fn construct(self) -> Result<Output<ExperimentProjection>, Error> {
+        let Self { mut quote, payload } = self;
+        // Keep raw-before-working drop order through growth refusal.
+        quote.charge.resize_payload(payload).map_err(Error::Native)?;
+        let ValueQuote { original, charge, limits, counts, resources } = quote;
+        let mut failure = None;
+        let result = charge.try_build(scalar_build_fn(ScalarCapture {
+            original,
+            limits,
+            counts,
+            work: resources.work,
+            failure: &mut failure,
+        }));
+        result.map_err(error_mapper(&failure))
+    }
+}
+
+#[cfg(test)]
+impl ValueQuote {
+    /// Inert post-quote work dimensions and construction backing witness.
+    /// Unpriced: this fixed quotation/count arithmetic, normalized per-visit
+    /// selector controls, ledger debit/guard, resize/try_build, and native/
+    /// compiler adapters and release across the working-charge boundary.
+    /// ByteIngress's existing terminal models ImportedValue endpoints, not
+    /// these fixed-facts endpoints. No debit issuer or execution route.
+    pub(crate) fn experiment_scalar_preflight_for_test(&self) -> Result<(usize, usize), Error> {
+        use super::super::scalar_parity_tests::{selector_control_bytes, SelectorEvents};
+        let _events = SelectorEvents::from_counts(self.counts)?;
+        let slots = [
+            slot::<ScalarReady>()?,
+            slot::<ScalarCapture<'_>>()?,
+            scalar_capture_slot(scalar_build_fn)?,
+            slot::<ExperimentFacts>()?,
+            slot::<Option<Error>>()?,
+            slot::<Projected<ExperimentFacts>>()?,
+            slot::<Result<Projected<ExperimentFacts>, NativeError>>()?,
+            slot::<Result<Output<ExperimentProjection>, NativeError>>()?,
+            slot::<Result<Output<ExperimentProjection>, Error>>()?,
+        ];
+        let extra = slots.into_iter().try_fold(selector_control_bytes()?, |sum, term| {
+            add(sum, super::super::mul(2, term)?)
+        })?;
+        // Retain ordinary backing in full: exact spans, all decoded strings
+        // (covers the one largest string), reusable numeric resources and
+        // bootstrap. No tree/census backing reclaimed, no raw owner recharged.
+        let required = add(self.resources.required_working_payload, extra)?;
+        if required > self.limits.max_payload_bytes {
+            return Err(Error::Capacity);
+        }
+        let payload = required.max(self.charge.payload_bytes());
+        // try_build would admit this delta, not charge another inline owner.
+        let inline = size_of::<Output<ExperimentProjection>>()
+            .checked_sub(size_of::<OwnedExternalCharge>())
+            .ok_or(Error::Overflow)?;
+        Ok((payload, inline))
+    }
+}
+
+/// Metadata-only query/quote pair. Deliberately no funding constructor.
+///
+/// This is the narrow S,M,18M,M,7M inventory, not selector execution work,
+/// construction sizing, backing admission, ScalarReady or source authority.
+/// The rows describe logical calls/cells only, NOT native retirement/release.
+/// Local rows stop at run's forwarding return. The guarded byte-ingress test
+/// prices its own caller and terminal; the trace adapter remains diagnostic.
+#[cfg(test)]
+mod scalar_inventory_query {
+    use super::{Error, SourceCounts, ValueQuote};
+    use crate::logical_quote::{self as q, Event, QuoteError};
+
+    pub(crate) type Inventory = [usize; 5];
+    type Output = Result<Inventory, Error>;
+
+    // Actual metadata operand/return types, including whole tagged Option/Result.
+    // Both arithmetic refusal arms are included in this inert upper bound.
+    pub(crate) const ROWS: [Event; 31] = [
+        q::call::<(&ValueQuote,), Output>("inventory.query", true),
+        q::call::<(&ValueQuote,), SourceCounts>("quote.counts", false),
+        q::bind::<SourceCounts>("counts", false),
+        q::call::<(SourceCounts,), Output>("inventory.from_counts", true),
+        q::bind::<usize>("counts.spans", false),
+        q::bind::<usize>("counts.map_entries", false),
+        q::call::<(usize, usize), Option<usize>>("members.checked_mul.18", true),
+        q::bind::<Option<usize>>("literal_bytes.option", true),
+        q::branch::<Option<usize>>("literal_bytes.match", true),
+        q::bind::<usize>("literal_bytes.n", false),
+        q::transfer::<usize>("literal_bytes.some", 1),
+        q::call::<(usize, usize), Option<usize>>("members.checked_mul.7", true),
+        q::bind::<Option<usize>>("value_bytes.option", true),
+        q::branch::<Option<usize>>("value_bytes.match", true),
+        q::bind::<usize>("value_bytes.n", false),
+        q::transfer::<usize>("value_bytes.some", 1),
+        q::bind::<Inventory>("inventory.fields", false),
+        q::bind::<Output>("inventory.ok", true),
+        q::transfer::<Output>("from_counts.success.return", 2),
+        q::bind::<Error>("literal_bytes.overflow", true),
+        q::bind::<Output>("literal_bytes.err", true),
+        q::bind::<Error>("value_bytes.overflow", true),
+        q::bind::<Output>("value_bytes.err", true),
+        q::transfer::<usize>("inventory.array.elements", 5),
+        q::transfer::<Inventory>("inventory.Ok.payload", 1),
+        q::transfer::<Error>("literal_bytes.Err.payload", 1),
+        q::transfer::<Output>("from_counts.literal_overflow.return", 2),
+        q::transfer::<Error>("value_bytes.Err.payload", 1),
+        q::transfer::<Output>("from_counts.value_overflow.return", 2),
+        q::transfer::<Output>("run.forward.return", 2),
+        q::bind::<Output>("run.result", true),
+    ];
+
+    // Const checked fold; no runtime layout walk, guessed pure-event tariff or
+    // normalization borrowed from the already-paid ordinary JSON quotation.
+    pub(crate) const WORK: Result<u64, QuoteError> = match q::fold(&ROWS) {
+        Ok(n) if n <= u64::MAX as u128 => Ok(n as u64),
+        Ok(_) => Err(QuoteError::Overflow),
+        Err(e) => Err(e),
+    };
+
+    // Emit the same checked arithmetic with and without diagnostic callbacks.
+    // The guarded expansion has no trace parameter, calls, or row lookups.
+    macro_rules! row {
+        ($index:literal) => {};
+        ($index:literal, $trace:ident) => { $trace(ROWS[$index]); };
+    }
+    macro_rules! define_query {
+    ($run:ident, $from_counts:ident $(, $trace:ident)?) => {
+    pub(super) fn $run(quote: &ValueQuote $(, mut $trace: impl FnMut(Event))?) -> Output {
+        row!(0 $(, $trace)?);
+        row!(1 $(, $trace)?);
+        let counts = quote.counts();
+        row!(2 $(, $trace)?);
+        row!(3 $(, $trace)?);
+        let result = $from_counts(counts $(, &mut $trace)?);
+        row!(30 $(, $trace)?);
+        row!(29 $(, $trace)?);
+        result
+    }
+
+    fn $from_counts(counts: SourceCounts $(, $trace: &mut impl FnMut(Event))?) -> Output {
+        // Same dimensions as scalar_parity_tests::SelectorEvents::from_counts;
+        // explicit matches keep this narrow checked metadata path auditable.
+        let spans = counts.spans;
+        row!(4 $(, $trace)?);
+        let members = counts.map_entries;
+        row!(5 $(, $trace)?);
+        row!(6 $(, $trace)?);
+        let literal_bytes = members.checked_mul(18);
+        row!(7 $(, $trace)?);
+        row!(8 $(, $trace)?);
+        let literal_bytes = match literal_bytes {
+            Some(n) => { row!(9 $(, $trace)?); row!(10 $(, $trace)?); n }
+            None => {
+                row!(19 $(, $trace)?);
+                let error = Error::Overflow;
+                row!(25 $(, $trace)?);
+                let result = Err(error);
+                row!(20 $(, $trace)?);
+                row!(26 $(, $trace)?);
+                return result;
+            }
+        };
+        row!(11 $(, $trace)?);
+        let value_bytes = members.checked_mul(7);
+        row!(12 $(, $trace)?);
+        row!(13 $(, $trace)?);
+        let value_bytes = match value_bytes {
+            Some(n) => { row!(14 $(, $trace)?); row!(15 $(, $trace)?); n }
+            None => {
+                row!(21 $(, $trace)?);
+                let error = Error::Overflow;
+                row!(27 $(, $trace)?);
+                let result = Err(error);
+                row!(22 $(, $trace)?);
+                row!(28 $(, $trace)?);
+                return result;
+            }
+        };
+        row!(23 $(, $trace)?);
+        let inventory = [spans, members, literal_bytes, members, value_bytes];
+        row!(16 $(, $trace)?);
+        row!(24 $(, $trace)?);
+        let result = Ok(inventory);
+        row!(17 $(, $trace)?);
+        row!(18 $(, $trace)?);
+        result
+    }
+    };
+    }
+    define_query!(run, from_counts, trace);
+    define_query!(run_untraced, from_counts_untraced);
+
+    #[test]
+    fn paired_inventory_trace_has_typed_checked_bound_and_no_sizing() {
+        let mut trace = Vec::new();
+        let counts = SourceCounts { spans: 8, map_entries: 3, ..SourceCounts::default() };
+        assert_eq!(from_counts(counts, &mut |e| trace.push(e)),
+            Ok([8, 3, 54, 3, 21]));
+        // Independent named-site/type oracle, not a slice of the quoted rows.
+        assert_eq!(trace, vec![
+            q::bind::<usize>("counts.spans", false),
+            q::bind::<usize>("counts.map_entries", false),
+            q::call::<(usize, usize), Option<usize>>("members.checked_mul.18", true),
+            q::bind::<Option<usize>>("literal_bytes.option", true),
+            q::branch::<Option<usize>>("literal_bytes.match", true),
+            q::bind::<usize>("literal_bytes.n", false),
+            q::transfer::<usize>("literal_bytes.some", 1),
+            q::call::<(usize, usize), Option<usize>>("members.checked_mul.7", true),
+            q::bind::<Option<usize>>("value_bytes.option", true),
+            q::branch::<Option<usize>>("value_bytes.match", true),
+            q::bind::<usize>("value_bytes.n", false),
+            q::transfer::<usize>("value_bytes.some", 1),
+            q::transfer::<usize>("inventory.array.elements", 5),
+            q::bind::<Inventory>("inventory.fields", false),
+            q::transfer::<Inventory>("inventory.Ok.payload", 1),
+            q::bind::<Output>("inventory.ok", true),
+            q::transfer::<Output>("from_counts.success.return", 2),
+        ]);
+        let at = |id| *trace.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(q::event_work(at("inventory.array.elements")),
+            Ok(5 * std::mem::size_of::<usize>() as u128));
+        assert_eq!(q::event_work(at("inventory.Ok.payload")),
+            Ok(std::mem::size_of::<Inventory>() as u128));
+        assert_eq!(q::event_work(at("from_counts.success.return")),
+            Ok(2 * std::mem::size_of::<Output>() as u128));
+        assert!(q::fold(&trace).unwrap() <= u128::from(WORK.unwrap()));
+        trace.clear();
+        let counts = SourceCounts {
+            map_entries: usize::MAX / 18 + 1, ..SourceCounts::default()
+        };
+        assert_eq!(from_counts(counts, &mut |e| trace.push(e)), Err(Error::Overflow));
+        assert_eq!(trace, vec![
+            q::bind::<usize>("counts.spans", false),
+            q::bind::<usize>("counts.map_entries", false),
+            q::call::<(usize, usize), Option<usize>>("members.checked_mul.18", true),
+            q::bind::<Option<usize>>("literal_bytes.option", true),
+            q::branch::<Option<usize>>("literal_bytes.match", true),
+            q::bind::<Error>("literal_bytes.overflow", true),
+            q::transfer::<Error>("literal_bytes.Err.payload", 1),
+            q::bind::<Output>("literal_bytes.err", true),
+            q::transfer::<Output>("from_counts.literal_overflow.return", 2),
+        ]);
+        let refusal_return = trace.last().copied().unwrap();
+        assert_eq!(q::event_work(refusal_return),
+            Ok(2 * std::mem::size_of::<Output>() as u128));
+        assert!(q::fold(&trace).unwrap() <= u128::from(WORK.unwrap()));
+        // Checked 7M remains explicit; its refusal is unreachable after 18M fits.
+        assert!((usize::MAX / 18).checked_mul(7).is_some());
+        assert_eq!(ROWS[27], q::transfer::<Error>("value_bytes.Err.payload", 1));
+        assert_eq!(ROWS[28],
+            q::transfer::<Output>("from_counts.value_overflow.return", 2));
+    }
+}
+
+#[cfg(test)]
+impl ValueQuote {
+    pub(crate) const EXPERIMENT_SCALAR_INVENTORY_ROWS: &'static [crate::logical_quote::Event] =
+        &scalar_inventory_query::ROWS;
+    pub(crate) const EXPERIMENT_SCALAR_INVENTORY_WORK:
+        Result<u64, crate::logical_quote::QuoteError> = scalar_inventory_query::WORK;
+
+    /// Unactivated pair only. Does not issue ScalarReady or FundedQuote.
+    pub(crate) fn experiment_scalar_inventory_pair_for_test(
+        &self, trace: impl FnMut(crate::logical_quote::Event),
+    ) -> Result<[usize; 5], Error> {
+        scalar_inventory_query::run(self, trace)
+    }
+
+    /// Actual inventory, with no trace callback or projection authority.
+    pub(crate) fn experiment_scalar_inventory_for_test(&self) -> Result<[usize; 5], Error> {
+        scalar_inventory_query::run_untraced(self)
+    }
+}
+
 struct Capture<'a> {
     original: OwnedCharged<Vec<u8>>,
     limits: Limits,

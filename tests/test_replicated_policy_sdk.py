@@ -191,14 +191,31 @@ def public_worker_counts(core):
         public = response.json()
         # Public role/process/work counters only; no per-site validity/debug data.
         assert set(public) == {"schema", "cpu_ns", "peak_rss_bytes", "active_sessions", "role",
-                               "peer_transport", "peer_counts"}
+                               "peer_transport", "peer_counts", "barrier_diagnostics"}
         assert public["role"] == role and public["active_sessions"] == 0
         assert public["peer_transport"] == TRANSPORT
         assert set(public["peer_counts"]) == {"frames", "controls"}
         assert all(type(size) is int and size >= 0 for size in public["peer_counts"].values())
         assert public["peer_counts"]["frames"] > 0
+        diagnostics = public["barrier_diagnostics"]
+        assert set(diagnostics) == {"outer_advances", "peer_waves", "completed_peer_waves",
+                                    "local_controls", "remote_controls"}
+        assert all(type(size) is int and size >= 0 for size in diagnostics.values())
         if role == ROLES[0]:
             assert public["peer_counts"]["controls"] > 0  # only A initiates control barriers
+            # Both snapshots follow fully drained stream execution. Protected
+            # range rejection happens at final acceptance, not in the barrier.
+            # Each nonterminal advance drains waves plus an empty prepare;
+            # each terminal advance seals instead. Every control has two RPCs.
+            assert diagnostics["outer_advances"] > 0
+            assert diagnostics["peer_waves"] == diagnostics["completed_peer_waves"] > 0
+            assert diagnostics["local_controls"] == 2 * (
+                diagnostics["outer_advances"] + diagnostics["peer_waves"])
+            assert diagnostics["remote_controls"] == 2 * diagnostics["local_controls"]
+            assert diagnostics["remote_controls"] == public["peer_counts"]["controls"]
+        else:
+            # Receiving controls does not count them again on non-coordinators.
+            assert not any(diagnostics.values())
         counts[role] = public["peer_counts"]
     assert set(counts) == set(ROLES)
     return counts
@@ -566,8 +583,10 @@ def test_combined_response_benchmark_retains_checked_rejection_as_failed_case(tm
     positive, negative = (row.to_dict() for row in report.results)
     assert positive["status"] == "completed", positive
     assert negative["status"] == "failed", negative
-    assert negative["execution"]["failure_code"] in {"target_execution_failed", "response_checks_failed"}
-    assert "world" not in json.dumps(negative)
+    assert negative["execution"]["failure_code"] == "numeric_domain_rejected"
+    assert negative["samples"] == []
+    serialized = json.dumps(negative)
+    assert all(secret not in serialized for secret in ("world", "hello", "NumericDomainRejected"))
     metrics = {entry["id"]: entry for entry in positive["metrics"]}
     assert metrics["response.decode_tps"]["value"] is None
     assert metrics["response.decode_tps"]["unavailable_reason"] == "final_only_private_token_disclosure"

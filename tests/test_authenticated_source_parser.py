@@ -346,6 +346,85 @@ def test_ordinary_adapter_matches_literal_metadata_and_checked_value_reads(tmp_p
         store.get("norm.weight")
 
 
+def test_specs_only_adapter_preserves_exact_read_and_inventory_order(tmp_path, monkeypatch):
+    identities = _write_files(tmp_path, _literal_files())
+    events = []
+    unchanged, read_range = source._unchanged, source._read_range
+
+    def check(root, size, actual, capacity):
+        assert actual is identities
+        events.append("inventory")
+        return unchanged(root, size, actual, capacity)
+
+    def read(path, identity, offset, count):
+        assert identity is dict(identities)[path.name]
+        events.append((path.name, offset, count))
+        return read_range(path, identity, offset, count)
+
+    monkeypatch.setattr(source, "_unchanged", check)
+    monkeypatch.setattr(source, "_read_range", read)
+    store, specs = source._store(tmp_path, identities, _contract())
+    store.clear_cache()
+    expected_events = list(events)
+    assert expected_events == [
+        "inventory", (_A, 0, 8), (_A, 8, _HEADER),
+        (_B, 0, 8), (_B, 8, _HEADER),
+        (_INDEX, 0, len(_literal_files()[_INDEX])), "inventory",
+    ]
+    events.clear()
+    monkeypatch.setattr(source, "_AdmittedTensorStore", _forbidden)
+    assert source._checked_path_specs(tmp_path, identities, _contract()) == specs == _EXPECTED
+    assert events == expected_events
+
+
+def test_store_constructor_refusal_still_precedes_trailing_inventory(tmp_path, monkeypatch):
+    identities = _write_files(tmp_path, _literal_files())
+    unchanged = source._unchanged
+    checks = []
+    sentinel = RuntimeError("value owner refused")
+
+    def check(*args):
+        checks.append(True)
+        return unchanged(*args)
+
+    def refuse(*args):
+        # Competing trailing-inventory failure must not replace constructor error.
+        (tmp_path / _A).write_bytes(b"changed")
+        raise sentinel
+
+    monkeypatch.setattr(source, "_unchanged", check)
+    monkeypatch.setattr(source, "_AdmittedTensorStore", refuse)
+    with pytest.raises(RuntimeError) as caught:
+        source._store(tmp_path, identities, _contract())
+    assert caught.value is sentinel
+    assert checks == [True]
+
+
+@pytest.mark.parametrize("specs_only", [False, True])
+def test_checked_paths_reuse_capacity_with_custom_contract_mapping(tmp_path, specs_only):
+    identities = _write_files(tmp_path, _literal_files())
+
+    class Contract(dict):
+        capacity_reads = 0
+
+        def get(self, key, default=None):
+            if key == "decoder_resources":
+                self.capacity_reads += 1
+                # Legacy route reads once for geometry and once before inventory.
+                if self.capacity_reads > 2:
+                    raise AssertionError("capacity re-read after metadata parsing")
+            return super().get(key, default)
+
+    contract = Contract(_contract())
+    if specs_only:
+        specs = source._checked_path_specs(tmp_path, identities, contract)
+    else:
+        store, specs = source._store(tmp_path, identities, contract)
+        store.clear_cache()
+    assert specs == _EXPECTED
+    assert contract.capacity_reads == 2
+
+
 @pytest.mark.skipif(os.name != "posix", reason="literal backslash is a POSIX basename character")
 def test_ordinary_admitted_backslash_basename_does_not_relax_sealed_inventory(tmp_path):
     files = _literal_files()

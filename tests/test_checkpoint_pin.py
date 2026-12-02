@@ -295,3 +295,46 @@ def test_actual_replicated_worker_factory_rejects_wrong_checkpoint_pin_before_na
         # worker stand-in and no app/network activation after the refusal.
         replicated_worker.create_replicated_worker_app(restored, role, "client-pin-test-secret", peers)
     assert acquisitions == []
+
+
+@pytest.mark.rust
+def test_local_topology_rejects_wrong_compact_checkpoint_pin_before_pricing_or_launch(tmp_path, monkeypatch):
+    from pllm.runtime import benchmark_memory, servers
+    from pllm.runtime.replicated_source import admit_source
+    from test_replicated_compact_process_sdk import _synthetic_compact_experiment
+
+    experiment = _synthetic_compact_experiment(tmp_path).with_params(budget__max_input_tokens=4)
+    assert (experiment.budget.max_input_tokens, experiment.budget.max_new_tokens) == (4, 2)
+    root = Path(experiment.pipeline.model.source)
+    inventory = [{"path": path.name, "size": path.stat().st_size,
+                  "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                 for path in sorted(root.iterdir()) if path.is_file()]
+    actual = _digest(inventory)
+    assert admit_source(experiment.with_params(
+        pipeline__model__expected_checkpoint_digest=actual,
+    )).checkpoint_digest == actual
+    wrong = ("0" if actual[0] != "0" else "1") + actual[1:]
+    declaration = experiment.with_params(pipeline__model__expected_checkpoint_digest=wrong)
+    topology = servers.build_roles(declaration)
+    acquisitions = []
+
+    def forbidden(*args, **kwargs):
+        acquisitions.append((args, kwargs))
+        pytest.fail("wrong checkpoint pin reached source pricing, port allocation, or process launch")
+
+    monkeypatch.setattr(benchmark_memory, "_admitted_replicated_memory", forbidden)
+    monkeypatch.setattr(servers.LocalTopology, "_free_port", staticmethod(forbidden))
+    monkeypatch.setattr(servers.LocalTopology, "_spawn", forbidden)
+    monkeypatch.setattr(servers, "_spawn_role_process", forbidden)
+    monkeypatch.setattr(servers, "provider_popen_factory", forbidden)
+    with pytest.raises(ValueError, match="checkpoint differs from expected_checkpoint_digest"):
+        # Real supervisor startup and source admission; only downstream
+        # acquisition boundaries are trapped.
+        topology.start()
+    assert acquisitions == []
+    assert topology._closed and not topology._started and not topology._starting
+    assert topology._memory_admission is None
+    assert topology._processes == {}
+    assert topology._role_process_owners == {}
+    assert topology._ready_role_owners == set()
+    assert topology._role_urls == {}

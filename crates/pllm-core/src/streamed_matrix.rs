@@ -10,7 +10,9 @@
 //! Bounds failures leave outputs untouched. A read failure zeroizes all output
 //! components, including any prior accumulator contents. On any error, callers
 //! must retire the enclosing operation and must not publish its outputs.
-use crate::public_file::PublicFile;
+use crate::public_file::{PublicFile, PublicFileStorage};
+#[cfg(any(test, feature = "insecure-test-support"))]
+use crate::public_file::PublicByteFile;
 use zeroize::Zeroize;
 
 pub const READ_BUFFER_BYTES: usize = 64 << 10;
@@ -124,7 +126,7 @@ impl MatrixGeometry {
     /// Optional preflight before a caller allocates outputs. `multiply` repeats
     /// this check, then validates every output before zeroing or accumulating.
     pub fn validate_inputs(self, file: &PublicFile, inputs: &[&[u64]]) -> Result<(), Error> {
-        check_inputs(file, self.file_bytes, inputs, self.input_elements)
+        check_inputs(file.size(), self.file_bytes, inputs, self.input_elements)
     }
 }
 
@@ -204,12 +206,12 @@ fn coefficient_bytes(rows: usize, columns: usize) -> Result<u64, Error> {
 }
 
 fn check_inputs(
-    file: &PublicFile,
+    actual_file_bytes: u64,
     file_bytes: u64,
     inputs: &[&[u64]],
     elements: usize,
 ) -> Result<(), Error> {
-    if file.size() != file_bytes
+    if actual_file_bytes != file_bytes
         || !(1..=MAX_COMPONENTS).contains(&inputs.len())
         || inputs.iter().any(|input| input.len() != elements)
     {
@@ -232,7 +234,33 @@ pub fn multiply(
     outputs: &mut [&mut [u64]],
     geometry: MatrixGeometry,
 ) -> Result<(), Error> {
-    geometry.validate_inputs(file, inputs)?;
+    multiply_impl(file, inputs, outputs, geometry)
+}
+
+/// Digest-only byte snapshot witness; no coefficient statistic is required.
+#[cfg(any(test, feature = "insecure-test-support"))]
+#[doc(hidden)]
+pub fn multiply_public_byte_for_tests(
+    file: &PublicByteFile,
+    inputs: &[&[u64]],
+    outputs: &mut [&mut [u64]],
+    geometry: MatrixGeometry,
+) -> Result<(), Error> {
+    multiply_impl(file, inputs, outputs, geometry)
+}
+
+fn multiply_impl<M>(
+    file: &PublicFileStorage<std::fs::File, M>,
+    inputs: &[&[u64]],
+    outputs: &mut [&mut [u64]],
+    geometry: MatrixGeometry,
+) -> Result<(), Error> {
+    check_inputs(
+        file.size(),
+        geometry.file_bytes,
+        inputs,
+        geometry.input_elements,
+    )?;
     check_outputs(inputs, outputs, geometry.output_elements)?;
     for output in outputs.iter_mut() {
         output.fill(0);
@@ -248,8 +276,29 @@ pub fn accumulate_rows(
     outputs: &mut [&mut [u64]],
     geometry: SelectionGeometry,
 ) -> Result<(), Error> {
+    accumulate_rows_impl(file, selectors, outputs, geometry)
+}
+
+/// Digest-only byte snapshot witness for successive public selector tiles.
+#[cfg(any(test, feature = "insecure-test-support"))]
+#[doc(hidden)]
+pub fn accumulate_public_byte_rows_for_tests(
+    file: &PublicByteFile,
+    selectors: &[&[u64]],
+    outputs: &mut [&mut [u64]],
+    geometry: SelectionGeometry,
+) -> Result<(), Error> {
+    accumulate_rows_impl(file, selectors, outputs, geometry)
+}
+
+fn accumulate_rows_impl<M>(
+    file: &PublicFileStorage<std::fs::File, M>,
+    selectors: &[&[u64]],
+    outputs: &mut [&mut [u64]],
+    geometry: SelectionGeometry,
+) -> Result<(), Error> {
     check_inputs(
-        file,
+        file.size(),
         geometry.file_bytes,
         selectors,
         geometry.matrix.input_elements,
@@ -267,8 +316,8 @@ pub fn accumulate_rows(
 
 // Both original loops use the same source-order multiply/add traversal. A row
 // selection is an input/output matrix at a public byte offset within the file.
-fn accumulate(
-    file: &PublicFile,
+fn accumulate<M>(
+    file: &PublicFileStorage<std::fs::File, M>,
     inputs: &[&[u64]],
     outputs: &mut [&mut [u64]],
     geometry: MatrixGeometry,
@@ -298,7 +347,7 @@ fn accumulate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::public_file::PublicFileWriter;
+    use crate::public_file::{PublicByteFileWriter, PublicFileWriter};
     use num_bigint::BigInt;
     use sha2::{Digest, Sha256};
 
@@ -310,6 +359,18 @@ mod tests {
             writer.write(chunk).unwrap();
         }
         let file = writer.finish().unwrap();
+        assert_eq!(file.digest(), digest);
+        file
+    }
+
+    fn byte_file(values: &[i64]) -> PublicByteFile {
+        let bytes: Vec<_> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let digest = Sha256::digest(&bytes).into();
+        let mut writer = PublicByteFileWriter::new(bytes.len() as u64, digest).unwrap();
+        for chunk in bytes.chunks(READ_BUFFER_BYTES) {
+            writer.write_typed(chunk).unwrap();
+        }
+        let file = writer.finish_typed().unwrap();
         assert_eq!(file.digest(), digest);
         file
     }
@@ -353,6 +414,179 @@ mod tests {
                 ring(sum)
             })
             .collect()
+    }
+
+    #[test]
+    fn public_byte_products_match_bigint_both_layouts_across_read_chunks() {
+        let (rows, inner, columns) = (2, 4099, 3);
+        let weights = coefficients(inner * columns);
+        let inputs = [component(rows * inner, 0), component(rows * inner, 3)];
+        assert_ne!(inputs[0], inputs[1]);
+        assert!(weights.len() * 8 > READ_BUFFER_BYTES);
+        for layout in [MatrixLayout::OutputInput, MatrixLayout::InputOutput] {
+            let stored = match layout {
+                MatrixLayout::OutputInput => weights.clone(),
+                MatrixLayout::InputOutput => (0..inner * columns)
+                    .map(|i| weights[(i % columns) * inner + i / columns])
+                    .collect(),
+            };
+            let source = byte_file(&stored);
+            let digest = source.digest();
+            let mut outputs = [vec![19; rows * columns], vec![23; rows * columns]];
+            let [left, right] = &mut outputs;
+            multiply_public_byte_for_tests(
+                &source,
+                &[&inputs[0], &inputs[1]],
+                &mut [left, right],
+                MatrixGeometry::new(rows, inner, columns, layout).unwrap(),
+            )
+            .unwrap();
+            for (input, output) in inputs.iter().zip(&outputs) {
+                assert_eq!(*output, reference(input, &weights, rows, inner, columns));
+            }
+            assert_ne!(outputs[0], outputs[1]);
+            assert_eq!(source.digest(), digest);
+        }
+    }
+
+    #[test]
+    fn public_byte_sequential_rows_match_bigint_with_nonzero_offsets_and_accumulators() {
+        let (rows, vocabulary, width) = (2, 6, 4099);
+        let weights = coefficients(vocabulary * width);
+        let source = byte_file(&weights);
+        let mut outputs = [vec![19; rows * width], vec![23; rows * width]];
+        let mut expected = outputs.clone();
+        for (start, count) in [(1, 1), (2, 3)] {
+            let inputs = [component(rows * count, 0), component(rows * count, 3)];
+            let weights_oi: Vec<_> = (0..width * count)
+                .map(|i| weights[(start + i % count) * width + i / count])
+                .collect();
+            let [left, right] = &mut outputs;
+            accumulate_public_byte_rows_for_tests(
+                &source,
+                &[&inputs[0], &inputs[1]],
+                &mut [left, right],
+                SelectionGeometry::new(rows, vocabulary, width, start, count).unwrap(),
+            )
+            .unwrap();
+            for c in 0..2 {
+                let sums = reference(&inputs[c], &weights_oi, rows, count, width);
+                for (prior, sum) in expected[c].iter_mut().zip(sums) {
+                    *prior = ring(BigInt::from(*prior) + BigInt::from(sum));
+                }
+            }
+            assert_eq!(outputs, expected);
+        }
+        assert_ne!(outputs[0], outputs[1]);
+    }
+
+    #[test]
+    fn public_byte_bounds_leave_both_outputs_unchanged() {
+        let source = byte_file(&[1; 6]);
+        let short_source = byte_file(&[1; 5]);
+        let matrix = MatrixGeometry::new(2, 3, 2, MatrixLayout::InputOutput).unwrap();
+        let selection = SelectionGeometry::new(2, 3, 2, 0, 3).unwrap();
+        for (source, inputs, mut outputs) in [
+            (
+                &source,
+                [vec![1; 6], vec![2; 5]],
+                [vec![19; 4], vec![23; 4]],
+            ),
+            (
+                &source,
+                [vec![1; 6], vec![2; 6]],
+                [vec![19; 4], vec![23; 3]],
+            ),
+            (
+                &short_source,
+                [vec![1; 6], vec![2; 6]],
+                [vec![19; 4], vec![23; 4]],
+            ),
+        ] {
+            let original = outputs.clone();
+            let [left, right] = &mut outputs;
+            assert_eq!(
+                multiply_public_byte_for_tests(
+                    source,
+                    &[&inputs[0], &inputs[1]],
+                    &mut [left, right],
+                    matrix,
+                ),
+                Err(Error::Bounds)
+            );
+            assert_eq!(outputs, original);
+            let [left, right] = &mut outputs;
+            assert_eq!(
+                accumulate_public_byte_rows_for_tests(
+                    source,
+                    &[&inputs[0], &inputs[1]],
+                    &mut [left, right],
+                    selection,
+                ),
+                Err(Error::Bounds)
+            );
+            assert_eq!(outputs, original);
+        }
+    }
+
+    #[test]
+    fn public_byte_late_read_failure_erases_complete_products_and_previous_row_tiles() {
+        let (rows, inner, columns) = (2, 4099, 3);
+        for layout in [MatrixLayout::OutputInput, MatrixLayout::InputOutput] {
+            let source = byte_file(&coefficients(inner * columns));
+            // Same real anonymous-file truncation convention as the legacy
+            // regression below: cached extent still passes the size preflight.
+            source.file().set_len(READ_BUFFER_BYTES as u64).unwrap();
+            let inputs = [component(rows * inner, 0), component(rows * inner, 3)];
+            let mut outputs = [vec![19; rows * columns], vec![23; rows * columns]];
+            let [left, right] = &mut outputs;
+            assert_eq!(
+                multiply_public_byte_for_tests(
+                    &source,
+                    &[&inputs[0], &inputs[1]],
+                    &mut [left, right],
+                    MatrixGeometry::new(rows, inner, columns, layout).unwrap(),
+                ),
+                Err(Error::Read)
+            );
+            assert_eq!(outputs, [vec![0; rows * columns], vec![0; rows * columns]]);
+        }
+
+        let (vocabulary, width) = (4, 4099);
+        let source = byte_file(&coefficients(vocabulary * width));
+        let digest = source.digest();
+        let mut outputs = [vec![19; rows * width], vec![23; rows * width]];
+        let initial = outputs.clone();
+        let first_inputs = [vec![2; rows], vec![3; rows]];
+        let [left, right] = &mut outputs;
+        accumulate_public_byte_rows_for_tests(
+            &source,
+            &[&first_inputs[0], &first_inputs[1]],
+            &mut [left, right],
+            SelectionGeometry::new(rows, vocabulary, width, 0, 1).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(outputs[0], initial[0]);
+        assert_ne!(outputs[1], initial[1]);
+        // Second tile starts after the first. Its first full chunk succeeds,
+        // then EOF forces erasure of both entire outputs, including prior tile.
+        source
+            .file()
+            .set_len((width * 8 + READ_BUFFER_BYTES) as u64)
+            .unwrap();
+        let inputs = [vec![5; rows * 3], vec![7; rows * 3]];
+        let [left, right] = &mut outputs;
+        assert_eq!(
+            accumulate_public_byte_rows_for_tests(
+                &source,
+                &[&inputs[0], &inputs[1]],
+                &mut [left, right],
+                SelectionGeometry::new(rows, vocabulary, width, 1, 3).unwrap(),
+            ),
+            Err(Error::Read)
+        );
+        assert_eq!(outputs, [vec![0; rows * width], vec![0; rows * width]]);
+        assert_eq!(source.digest(), digest);
     }
 
     #[test]

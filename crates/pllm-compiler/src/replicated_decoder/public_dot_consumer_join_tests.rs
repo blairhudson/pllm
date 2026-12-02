@@ -1,3 +1,4 @@
+use super::super::produced::RecipeRef;
 use super::*;
 use crate::replicated_decoder::{PublicSourceImport, SourceNorms, WeightMode};
 use pllm_models::DecoderPlan;
@@ -173,7 +174,8 @@ fn populated_norm_metadata_retains_exact_chain_without_legacy_eligibility() {
     assert!(matches!(ProjectionBinding::check(&builder, &norm, &source, operation), Err(Error::Binding)));
     let record = registry.source_records().get(fixture.key()).unwrap();
     assert!(record.row_squared_norm.unwrap() > 0);
-    for requested in [0, 100, i64::MAX] {
+    const MEASURED_REQUEST_CAP: i64 = 100;
+    for requested in [0, MEASURED_REQUEST_CAP, i64::MAX] {
         let metadata = ProjectionDotMetadata::query(&builder, &norm, &source, operation, requested)
             .unwrap().unwrap();
         assert!(std::ptr::eq(metadata.builder, &builder));
@@ -196,7 +198,19 @@ fn populated_norm_metadata_retains_exact_chain_without_legacy_eligibility() {
         let domain = 1_i128 << 62;
         let l1 = i128::from(record.row_l1.unwrap());
         let expected = i128::from(requested).min((domain - 1) / l1) as i64;
-        assert_eq!(metadata.cap.candidate_cap(), expected);
+        let candidate_cap = metadata.cap.candidate_cap();
+        assert_eq!(candidate_cap, expected);
+        if requested == MEASURED_REQUEST_CAP {
+            let RecipeRef::Rms { program, .. } = actual.recipe() else {
+                panic!("retained RMS recipe");
+            };
+            let bounds = program.output_bounds();
+            let max_abs = bounds.lower().unsigned_abs().max(bounds.upper().unsigned_abs());
+            // Denominator [16_384, 16_385] stays in one bucket. The normalized
+            // upper bound 262_196, scaled by gamma = 1/2, gives 131_098.
+            assert_eq!(max_abs, 131_098);
+            assert!(max_abs > u64::try_from(candidate_cap).unwrap());
+        }
         for row in fixture.words[fixture.key()].chunks_exact(metadata.inner) {
             for mask in 0..(1usize << metadata.inner) {
                 let mut prefix = 0_i128;
@@ -295,10 +309,24 @@ fn exact_truncation_endpoint_is_excluded_using_authenticated_physical_rows() {
     let requested = 1_i64 << 26;
     let metadata = ProjectionDotMetadata::query(&builder, &norm, &source, fixture.projection(), requested)
         .unwrap().unwrap();
+    let candidate_cap = metadata.cap.candidate_cap();
     assert_eq!(metadata.cap.record.row_l1, Some(1_u64 << 36));
     assert_eq!(i128::from(requested) * (1_i128 << 36), 1_i128 << 62);
-    assert_eq!(metadata.cap.candidate_cap(), requested - 1);
-    assert!(i128::from(metadata.cap.candidate_cap()) * (1_i128 << 36) < (1_i128 << 62));
+    assert_eq!(candidate_cap, requested - 1);
+    assert!(i128::from(candidate_cap) * (1_i128 << 36) < (1_i128 << 62));
+
+    // Static containment of the generated RMS output bound only. This is not
+    // evidence of a policy-derived production request, checked guard, runtime
+    // trace, or trained-model qualification.
+    let BindingRef::Produced(actual) = &metadata.input else { panic!("produced binding") };
+    assert!(std::ptr::eq(*actual, &norm));
+    let RecipeRef::Rms { program, .. } = actual.recipe() else {
+        panic!("retained RMS recipe");
+    };
+    let bounds = program.output_bounds();
+    let max_abs = bounds.lower().unsigned_abs().max(bounds.upper().unsigned_abs());
+    assert_eq!(max_abs, 131_098);
+    assert!(max_abs <= u64::try_from(candidate_cap).unwrap());
 }
 
 #[test]

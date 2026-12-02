@@ -51,15 +51,24 @@ fn compare(a: &Publisher, b: &Publisher) {
             (other.row_l1, other.row_squared_norm, other.row_l1_squared_sum));
     }
     assert_eq!(x.snapshots.len(), y.snapshots.len());
+    fn compare_file(a: &PublicFile, b: &PublicFile) {
+        assert_eq!((a.size(), a.digest()), (b.size(), b.digest()));
+        let mut av = vec![0; a.size() as usize];
+        let mut bv = vec![0; b.size() as usize];
+        a.read(0, &mut av).unwrap();
+        b.read(0, &mut bv).unwrap();
+        assert_eq!(av, bv);
+    }
     for (a, b) in x.snapshots.iter().zip(&y.snapshots) {
-        for (a, b) in [(&a.raw, &b.raw), (&a.encoded, &b.encoded)] {
-            assert_eq!((a.size(), a.digest()), (b.size(), b.digest()));
-            let mut av = vec![0; a.size() as usize];
-            let mut bv = vec![0; b.size() as usize];
-            a.read(0, &mut av).unwrap();
-            b.read(0, &mut bv).unwrap();
-            assert_eq!(av, bv);
+        #[cfg(all(test, unix))]
+        {
+            let (RawSnapshot::Legacy(x), RawSnapshot::Legacy(y)) = (&a.raw, &b.raw)
+                else { panic!("ordinary routes must retain legacy raw files"); };
+            compare_file(x, y);
         }
+        #[cfg(not(all(test, unix)))]
+        compare_file(&a.raw, &b.raw);
+        compare_file(legacy_encoded(&a.encoded), legacy_encoded(&b.encoded));
     }
 }
 
@@ -497,6 +506,7 @@ fn ordinary_live_word_prefixes_expand_to_frozen_whole_function_tokens() {
     for text in [source, public] {
         assert_eq!(lexical(text).matches("encode_and_append_norm!(").count(), 1);
     }
+    let public_append = crate::replicated_decoder::public_source::ordinary_append_source(public);
     for (text, signature, invocation, loop_start, successor, encoder, borrow, frozen) in [
         (source, "pub fn append(&mut self, key: &str, offset: usize, data: &[u8]) -> Result<(), String>",
          stringify! { encode_and_append_norm!(value, raw, encode_q18, scan, &mut self.norm_scan,
@@ -504,7 +514,7 @@ fn ordinary_live_word_prefixes_expand_to_frozen_whole_function_tokens() {
          "for (i, raw) in data.chunks_exact(4).enumerate() {",
          "if !self.values[self.cursor].is_empty() {", "encode_q18", "&mut self.norm_scan",
          "71c657a5cfac3e7b1ea0dcfbeac8c3db723a68e300d7340f994cd3d84122c9e1"),
-        (public, "pub fn append(&mut self, key: &str, offset: usize, bytes: &[u8]) -> Result<(), String>",
+        (public_append.as_str(), "pub fn append(&mut self, key: &str, offset: usize, bytes: &[u8]) -> Result<(), String>",
          stringify! { super::source::encode_and_append_norm!(value, raw, super::source::encode_q18,
              scan, &mut pending.norm_scan, offset, i, append, |e| e.to_string()); },
          "for (i, (raw, out)) in bytes.chunks_exact(4).zip(encoded.chunks_exact_mut(8)).enumerate() {",
@@ -529,16 +539,13 @@ fn ordinary_live_word_prefixes_expand_to_frozen_whole_function_tokens() {
 // Exactly the three historical checked additions, in original row-update
 // order. No recursive/general macro expansion and no changed hash baseline.
 fn expand_public_row_adds(source: &str, body: &str) -> String {
-    let expected = lexical(stringify! {
-        (checked, $left:expr, $right:expr, $error:literal) => {
-            $left.checked_add($right).ok_or($error)?
-        };
-    });
+    let arm = "(checked,$left:expr,$right:expr,$error:literal)=>{";
+    let expected = format!("{arm}$left.checked_add($right).ok_or($error)?}};");
     let tokens = lexical(source);
     assert_eq!(tokens.matches("macro_rules!row_add{").count(), 1);
     assert_eq!(tokens.matches(&expected).count(), 1);
-    let leaf = source.split_once("macro_rules! row_add {").unwrap().1
-        .split_once("=> {").unwrap().1.split_once("\n    };\n    (proven,").unwrap().0;
+    let leaf = tokens.split_once("macro_rules!row_add{").unwrap().1
+        .strip_prefix(arm).unwrap().split_once("};").unwrap().0;
     let mut body = lexical(body);
     assert_eq!(body.matches("row_add!(").count(), 3);
     let mut previous = 0;
@@ -625,6 +632,7 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
     for (text, invocation) in [
         (source, stringify! { emit_encode_q18!(encode_q18, String,
             "invalid float32 source word", "replicated Q18 source range".into()); }),
+        (source, stringify! { emit_encode_q18!(encode_q18_typed, Error, Error::Bounds, Error::Bounds); }),
         (source, stringify! { emit_checked!(checked, String); }),
         (scan, stringify! { emit_scan!(new, append, finish, String, encode_q18,
             compact_norm_error, compact_write_error, append, "invalid compact source scan shape".into(),
@@ -632,10 +640,10 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
             "public row bound overflow", "public row square bound overflow", "public row energy overflow",
             "incomplete compact source scan".into()); }),
         (compact, stringify! { emit_append_apply!(append_apply, new, append, finish,
-            [.map_err(allocation)], new_computed_in, allocation, finish, allocation, []); }),
+            [.map_err(allocation)], new_computed_in, allocation, finish, allocation, [], legacy_append_raw); }),
         (compact, stringify! { emit_append_apply!(append_apply_typed, new_typed, append_typed,
             finish_typed, [], new_computed_in_typed, typed_create_error, finish_typed,
-            typed_finish_error, [typed_append_retirement_checkpoint]); }),
+            typed_finish_error, [typed_append_retirement_checkpoint], legacy_append_raw); }),
         (compact, stringify! { emit_compact_append!(append, String,
             "compact acquisition not ready".into(), "compact frame work overflow",
             "compact publisher is not collecting".into(), append_apply, [.map_err(native)]); }),
@@ -646,7 +654,29 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
         ("$name", "encode_q18"), ("$error", "String"),
         ("$width", "\"invalid float32 source word\""),
         ("$range", "\"replicated Q18 source range\".into()")]);
-    assert_eq!(lexical(&encoder), lexical(stringify! {
+    let delegate = stringify! {
+        Ok(encode_q18_word!(raw, "invalid float32 source word", "replicated Q18 source range".into()))
+    };
+    let encoder = lexical(&encoder);
+    assert_eq!(encoder, lexical(&format!(
+        "pub(super) fn encode_q18(raw: &[u8]) -> Result<i64, String> {{ {delegate} }}")));
+    let typed_encoder = emitter(source, "emit_encode_q18", &[
+        ("$name", "encode_q18_typed"), ("$error", "Error"),
+        ("$width", "Error::Bounds"), ("$range", "Error::Bounds")]);
+    assert_eq!(lexical(&typed_encoder), lexical(stringify! {
+        pub(super) fn encode_q18_typed(raw: &[u8]) -> Result<i64, Error> {
+            Ok(encode_q18_word!(raw, Error::Bounds, Error::Bounds))
+        }
+    }));
+    // Undo only the exact block-expression boundary and move Ok back to the
+    // cast for comparison with the original callable body below.
+    let word = lexical(&emitter(source, "encode_q18_word", &[
+        ("$raw", "raw"), ("$width", "\"invalid float32 source word\""),
+        ("$range", "\"replicated Q18 source range\".into()"),
+    ]));
+    let statements = word.strip_prefix('{').unwrap().strip_suffix("scaledasi64}").unwrap();
+    let encoder = encoder.replacen(&lexical(delegate), &format!("{statements}Ok(scaledasi64)"), 1);
+    assert_eq!(encoder, lexical(stringify! {
         pub(super) fn encode_q18(raw: &[u8]) -> Result<i64, String> {
             let value = f32::from_le_bytes(raw.try_into().map_err(|_| "invalid float32 source word")?);
             let scaled = value * ONE as f32;
@@ -663,7 +693,8 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
             result
         }
     }));
-    // Only these two exact live digest nodes differ from the frozen scanner.
+    // Only these two exact live digest nodes and the pinned scratch selector
+    // seam below differ from the frozen scanner.
     // Legacy invocation above has no frame_digest: retain the LE word update,
     // omit the frame-tail update. Pin both nodes once and in loop/writer order.
     let word_hash = "if !(false $(|| $frame_digest)?) {
@@ -678,6 +709,13 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
     let production = lexical(production);
     assert_eq!(production.matches("encode_and_append_norm!(").count(), 1);
     assert_eq!(production.matches("emit_scan!(").count(), 4);
+    // Check actual invocations, not the macro matcher (which names scratch).
+    // Even the dormant frame-digest specialization in this region must retain
+    // the original stack owner; no production specialization may select reuse.
+    for (start, _) in production.match_indices("emit_scan!(") {
+        let invocation = production[start..].split_once(");").unwrap().0;
+        assert!(!invocation.contains("scratch="));
+    }
     for invocation in [
         stringify! { emit_scan!(new_typed, append_typed, finish_typed, Error, encode_q18_typed,
             compact_norm_error_typed, compact_write_error_typed, append,
@@ -695,6 +733,21 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
         assert_eq!(production.matches(&lexical(invocation)).count(), 1);
     }
     for node in [word_hash, frame_hash] {
+        assert_eq!(lexical(scan_body).matches(&lexical(node)).count(), 1);
+    }
+    // Expand only this exact default selector, never arbitrary helper bodies.
+    // Pin BOTH arms so replacing the allocation below cannot hide a change to
+    // the actual default owner or the test-only borrowed guard.
+    let scratch_selector = stringify! {
+        macro_rules! scan_encoded {
+            () => { Zeroizing::new([0u8; ENCODED_BYTES]) };
+            ($scratch:ident) => { $scratch.borrow_frame() };
+        }
+    };
+    assert_eq!(lexical(scan).matches(&lexical(scratch_selector)).count(), 1);
+    let scratch_argument = "$($scratch: &mut ScratchSlot<'_>,)?";
+    let scratch_allocation = "scan_encoded!($($scratch)?)";
+    for node in [scratch_argument, scratch_allocation] {
         assert_eq!(lexical(scan_body).matches(&lexical(node)).count(), 1);
     }
     assert!(lexical(scan_body).contains(&lexical(&format!(
@@ -724,6 +777,8 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
     let expanded_scan = scan.replacen(scan_body, &expanded_scan, 1);
     let scanner = emitter(&expanded_scan, "emit_scan", &[
         (&lexical(word_hash), "self.hash.update(word);"), (&lexical(frame_hash), ""),
+        (&lexical(scratch_argument), ""),
+        (&lexical(scratch_allocation), "Zeroizing::new([0u8; ENCODED_BYTES])"),
         ("$new", "new"), ("$append", "append"), ("$finish", "finish"),
         ("$error", "String"), ("$encode", "encode_q18"),
         ("$norm_error", "compact_norm_error"), ("$write_error", "compact_write_error"),
@@ -803,18 +858,47 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
         let signature = lexical(signature);
         assert_eq!(function(&lexical(&scanner), &signature), function(&lexical(before), &signature));
     }
-    // Only this exact hygienic optional node may disappear for legacy []. No
-    // general cfg stripping, arbitrary statement deletion, or generated baseline.
+    // Only the exact hygienic optional nodes may disappear for legacy [] and
+    // its empty extra argument list. No general cfg stripping or generated baseline.
     // Pin the physical matcher as well as BOTH actual invocations above.
     assert!(lexical(compact).contains(&lexical(stringify! {
         ($name:ident, $scan_new:ident, $scan_append:ident, $scan_finish:ident,
          [$($scan_map:tt)*], $create:ident, $create_error:ident,
-         $finish:ident, $finish_error:ident, [$($checkpoint:ident)?])
+         $finish:ident, $finish_error:ident, [$($checkpoint:ident)?],
+         $raw:ident $(, $($arg:ident : $arg_ty:ty),+)?)
     })));
     let optional_checkpoint = "$(#[cfg(test)] $checkpoint(state);)?";
     assert_eq!(lexical(compact).matches(&lexical(optional_checkpoint)).count(), 1);
+    // Expand only the actual selected legacy arms. The independent expected
+    // append body below remains frozen, including create/write/finish order.
+    let compact_tokens = lexical(compact);
+    let raw = compact_tokens.split_once("macro_rules!legacy_append_raw{").unwrap().1
+        .split_once("#[cfg(all(test,unix))]").unwrap().0;
+    let arm = |matcher: &str, next: &str| {
+        raw.split_once(matcher).unwrap().1.split_once(next).unwrap().0
+            .strip_suffix("};").unwrap().to_owned()
+    };
+    let create = arm("(create,$state:ident,$elements:ident,$create:ident,$error:ident)=>{", "(write,")
+        .replace("$state", "state").replace("$elements", "elements")
+        .replace("$create", "new_computed_in").replace("$error", "allocation");
+    let write = arm("(write,$state:ident,$offset:ident,$bytes:ident)=>{", "(finish,")
+        .replace("$state", "state").replace("$bytes", "bytes");
+    let finish = arm("(finish,$state:ident,$finish:ident,$error:ident)=>{", "(norm_constructor)")
+        .replace("$state", "state").replace("$finish", "finish").replace("$error", "allocation");
+    let norm = arm("(norm_constructor)=>{", "(retain,");
+    assert_eq!(raw.split_once("(retain,$raw:ident,$encoded:ident)=>{").unwrap().1,
+        "legacy_raw_pair!($raw,$encoded)};}");
+    let pair = compact_tokens
+        .split_once("#[cfg(not(all(test,unix)))]macro_rules!legacy_raw_pair{($raw:ident,$encoded:ident)=>{")
+        .unwrap().1.split_once("};}").unwrap().0.replace("$raw", "raw").replace("$encoded", "encoded");
     let apply = emitter(compact, "emit_append_apply", &[
         (optional_checkpoint, ""),
+        ("$(, $($arg: $arg_ty),+)?", ""),
+        ("$raw!(create, state, elements, $create, $create_error $(, $($arg),+)?);", &create),
+        ("$raw!(write, state, offset, bytes $(, $($arg),+)?);", &write),
+        ("$raw!(finish, state, $finish, $finish_error $(, $($arg),+)?)", &finish),
+        ("$raw!(norm_constructor)", &norm),
+        ("$raw!(retain, raw, encoded)", &pair),
         ("$name", "append_apply"), ("$scan_new", "new"), ("$scan_append", "append"),
         ("$scan_finish", "finish"), ("$($scan_map)*", ".map_err(allocation)"),
         ("$create_error", "allocation"), ("$create", "new_computed_in"),

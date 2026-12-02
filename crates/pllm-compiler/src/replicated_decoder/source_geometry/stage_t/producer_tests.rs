@@ -1276,18 +1276,22 @@ fn stage_t_producer_experiment_bound_source_provenance(){
         "if next == closing && (frame.state == 0 || frame.state == 1) { self.byte()?;",
         "if frame.state == 1 { if self.byte()? != b',' { return Err(Error::Syntax); } self.stack[top].state = 2; continue; }",
         "if frame.kind == Kind::Object { self.string()?; self.whitespace()?; if self.byte()? != b':' { return Err(Error::Syntax); }",
-        "self.stack[top].children = add(frame.children, 1)?; self.value()?;",
-        "replay_policy::<DEPTH, false>(original, counts, limits)",
+        "self.stack[top].children = add(frame.children, 1)?; self.value(#[cfg(test)] observation.as_deref_mut(),)?;",
+        "replay_policy::<DEPTH, false>(original, counts, limits, #[cfg(test)] None, )",
         "Scanner::<SLOTS, LEXICAL> { raw: original.payload(),",
         "let mut object = Map::new(); let mut current = n + 1; while current < span.next { let key = self.string(current)?; let value = self.span(current)?.next; let item = self.json(value)?; factory()?; object.insert(key, item); current = self.span(value)?.next; } Value::Object(object)",
     ]{assert!(ordinary.contains(&ptokens(pin).join(" ")),"ordinary grammar/builder: {pin}");}
     let json=ptokens(include_str!("../../../json_value_input.rs")).join(" ");
     for pin in [
         "let (counts, meter) = scan_original(&original, limits, bootstrap_bytes()?, &working)?;",
+        "finish_quote(original, working, limits, counts, meter, required, construction, numeric)",
         "Ok(ValueQuote { original, charge: working, limits, counts, resources, })",
-        "match (Run { original: &original, limits, counts, work: resources.work, }).run() { Ok(value) => Ok(ImportedValue { value, original, counts, resources, }),",
-        "let spans = replay(self.original, self.counts, self.limits)?; let builder = Builder { raw: self.original.payload(), spans: &spans,",
-        "let value = builder.json(0)?;",
+        "pub fn construct(self) -> Result<OwnedCharged<ImportedValue>, Error> { self.construct_selected(#[cfg(test)] None,) }",
+        "let result = charge.try_build(|_| { let run = Run { original: &original, limits, counts, work: resources.work, }; #[cfg(not(test))] let value = run.run(); #[cfg(test)] let value = match local { Some(facts) => run.run_local(facts), None => run.run(), }; match value { Ok(value) => Ok(ImportedValue { value, original, counts, resources, }),",
+        "fn run(self) -> Result<Value, Error> { let spans = replay(self.original, self.counts, self.limits)?; self.build_and_census(&spans) }",
+        "fn build_and_census(self, spans: &[Span]) -> Result<Value, Error> { let builder = Builder { raw: self.original.payload(), spans,",
+        "let value = builder.json(0)?; #[cfg(test)] partial.disarm(); let limits = census_limits(self.limits, self.counts, self.work.census)?;",
+        "if backing > source_backing(self.counts, size_of::<Value>())? { return Err(Error::Capacity); }",
         "pub fn value(&self) -> &Value { &self.value }",
     ]{assert!(json.contains(&ptokens(pin).join(" ")),"original immutable Value: {pin}");}
     let bridge=ptokens(include_str!("../../../original_source/stage_t_header.rs")).join(" ");

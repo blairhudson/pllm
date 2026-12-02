@@ -117,6 +117,13 @@ def _read_bounded(path: Path, limit: int) -> bytes:
 
 def _files(root: Path, source_bytes: int, capacity="capsule") -> tuple[tuple[str, tuple[int, ...]], ...]:
     """Bound directory traversal and every file before any shared hashing/reader."""
+    with os.scandir(root) as entries:
+        return _bounded_inventory((entry.name for entry in entries), source_bytes, capacity,
+                                  lambda name: _identity(root / name))
+
+
+def _bounded_inventory(names, source_bytes, capacity, identity_for):
+    """Apply shared inventory classification/bounds to a stream of all basenames."""
     result = []
     total = 0
     expanded = capacity == "decoder"
@@ -126,31 +133,29 @@ def _files(root: Path, source_bytes: int, capacity="capsule") -> tuple[tuple[str
     if expanded:
         limits.update({"tokenizer.json": _DECODER_TOKENIZER_BYTES,
                        "merges.txt": 8 << 20, "vocab.json": 8 << 20})
-    with os.scandir(root) as entries:
-        for count, entry in enumerate(entries):
-            if count >= _MAX_FILES:
-                raise DelegatedSourceError("GKM source file cardinality exceeds its limit")
-            name = entry.name
-            if name in limits:
-                limit = limits[name]
-            elif name.endswith(".safetensors.index.json"):
-                limit = header_limit
-            elif name.endswith(".safetensors"):
-                limit = source_bytes + header_limit + 8
-            elif expanded and not name.endswith((".bin", ".gguf", ".npz", ".json")):
-                # Shared source locking ignores documentation and unrelated
-                # derived artifacts. Never read them; traversal remains bounded.
-                continue
-            else:
-                raise DelegatedSourceError(f"GKM unsupported source file: {name}")
-            identity = _identity(root / name)
-            size = identity[9]
-            if size > limit:
-                raise DelegatedSourceError(f"GKM {name} exceeds its byte limit")
-            total += size
-            if total > source_bytes + metadata_limit:
-                raise DelegatedSourceError("GKM source files exceed their total byte limit")
-            result.append((name, identity))
+    for count, name in enumerate(names):
+        if count >= _MAX_FILES:
+            raise DelegatedSourceError("GKM source file cardinality exceeds its limit")
+        if name in limits:
+            limit = limits[name]
+        elif name.endswith(".safetensors.index.json"):
+            limit = header_limit
+        elif name.endswith(".safetensors"):
+            limit = source_bytes + header_limit + 8
+        elif expanded and not name.endswith((".bin", ".gguf", ".npz", ".json")):
+            # Shared source locking ignores documentation and unrelated
+            # derived artifacts. Never read them; traversal remains bounded.
+            continue
+        else:
+            raise DelegatedSourceError(f"GKM unsupported source file: {name}")
+        identity = identity_for(name)
+        size = identity[9]
+        if size > limit:
+            raise DelegatedSourceError(f"GKM {name} exceeds its byte limit")
+        total += size
+        if total > source_bytes + metadata_limit:
+            raise DelegatedSourceError("GKM source files exceed their total byte limit")
+        result.append((name, identity))
     names = {name for name, _ in result}
     if not {"config.json", "tokenizer.json"} <= names:
         raise DelegatedSourceError("GKM source requires config.json and complete tokenizer.json")
@@ -488,7 +493,7 @@ def _parse_tensor_inventory(inventory, read_at, geometry, *, strict_inventory=Tr
     return store, tuple(sorted(specs.items()))
 
 
-def _store(root: Path, identities, contract) -> tuple[SafeTensorStore, tuple]:
+def _checked_path_metadata(root: Path, identities, contract):
     """Ordinary checked-path adapter for the shared bounded metadata parser."""
     geometry = _tensor_geometry(contract)
     capacity = _capacity(contract)
@@ -500,6 +505,20 @@ def _store(root: Path, identities, contract) -> tuple[SafeTensorStore, tuple]:
         return _read_range(root / name, by_name[name], offset, count)
 
     metadata, specs = _parse_tensor_inventory(inventory, read_at, geometry, strict_inventory=False)
+    return metadata, specs, capacity
+
+
+def _checked_path_specs(root: Path, identities, contract) -> tuple:
+    """Admit path-backed specs without constructing a tensor-value owner."""
+    metadata, specs, capacity = _checked_path_metadata(root, identities, contract)
+    del metadata
+    _unchanged(root, contract["source_float32_bytes"], identities, capacity)
+    return specs
+
+
+def _store(root: Path, identities, contract) -> tuple[SafeTensorStore, tuple]:
+    """Keep value-owner construction before the trailing inventory check."""
+    metadata, specs, capacity = _checked_path_metadata(root, identities, contract)
     # Public specs remain sorted, but ordinary keys() retains shard/header order.
     store = _AdmittedTensorStore(root, identities, metadata._specs)
     del metadata

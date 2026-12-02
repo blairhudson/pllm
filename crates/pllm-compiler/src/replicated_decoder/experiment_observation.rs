@@ -2,12 +2,8 @@
 
 use crate::plan_input::json::{ExperimentProjection, Projection};
 use crate::replicated_decoder::sdk::{SourceStorage, SourceStorageError};
+use crate::replicated_decoder::experiment_observation_lookup_quote as lookup_quote;
 use serde_json::Value;
-
-// Inert price description only; not called by observation or admission.
-#[allow(dead_code)]
-#[path = "experiment_observation_lookup_quote.rs"]
-mod lookup_quote;
 
 #[allow(dead_code)]
 #[path = "experiment_observation_tail_quote.rs"]
@@ -45,6 +41,32 @@ pub(crate) struct ExperimentFacts {
     pub(super) activation: Activation,
     pub(super) max_input_tokens: Option<u64>,
     pub(super) max_new_tokens: Option<u64>,
+}
+
+#[cfg(test)]
+impl ExperimentProjection {
+    /// Test-witness DTO bridge only; the final-tree oracle still uses `observe`.
+    pub(crate) fn scalar_facts_for_test(
+        storage: Result<SourceStorage, SourceStorageError>,
+        public_weights: bool,
+        checked_range: bool,
+        activation: Option<Option<u32>>,
+        max_input_tokens: Option<u64>,
+        max_new_tokens: Option<u64>,
+    ) -> ExperimentFacts {
+        ExperimentFacts {
+            storage,
+            public_weights,
+            checked_range,
+            activation: match activation {
+                None => Activation::Absent,
+                Some(None) => Activation::Invalid,
+                Some(Some(n)) => Activation::Explicit(n),
+            },
+            max_input_tokens,
+            max_new_tokens,
+        }
+    }
 }
 
 impl Projection for ExperimentProjection {

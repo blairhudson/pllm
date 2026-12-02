@@ -5,7 +5,7 @@ repository's unrelated model/server fixtures.
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import replace
 import importlib.util
@@ -160,7 +160,7 @@ def mocked_response(executor, monkeypatch, tmp_path):
 
     install("pllm.model_loader", expected_model_id=lambda _: "model")
     install("pllm.runtime.benchmark_cli", run_loopback_benchmark=transport)
-    install("pllm.runtime.benchmark_context", validate_context=lambda prompt: prompt)
+    install("pllm.runtime.benchmark_context", validate_context=lambda prompt, **_: prompt)
     install("pllm.runtime.benchmark_delegated", admit_options=lambda *a, **kw: None,
             is_buffered=lambda _: False, is_replicated=lambda _: False, is_fss=lambda _: False)
     install("pllm.runtime.benchmark_response_audit", GKM_AUDIT_SCHEMA="unused",
@@ -173,7 +173,10 @@ def mocked_response(executor, monkeypatch, tmp_path):
     monkeypatch.setattr(pllm.metrics, "benchmark_memory", lambda *a, **kw: {"admitted": True})
     monkeypatch.setattr(executor, "response_metrics", lambda *a: None)
     m = SimpleNamespace(
-        sampling=SimpleNamespace(repetitions=1, warmups=0, memory_bytes=12 << 30, timeout_seconds=60),
+        sampling=SimpleNamespace(
+            repetitions=1, warmups=0, memory_bytes=12 << 30, timeout_seconds=60,
+            resource_policy=None,
+        ),
         inputs={"prompt": "private text"}, directory=tmp_path, salt=b"x" * 32,
         details={}, comparison={}, limitations=[], admit=lambda _: None,
         run=lambda action: [action(0)])
@@ -213,6 +216,69 @@ def test_original_execution_exception_is_not_replaced_by_count_failure(executor,
         executor.execute_response(parameters, m)
     assert error.value is original
     assert "report" not in m.details
+
+
+@pytest.mark.parametrize("mode", ["verified", "stage_exit", "stage_rethrows", "measurement",
+                                  "unissued", "stale_attempt"])
+def test_numeric_refusal_belongs_to_current_call_and_requires_clean_stage_exit(
+        executor, mocked_response, monkeypatch, mode):
+    m, value, _ = mocked_response
+    m.samples = []
+    cli = sys.modules["pllm.runtime.benchmark_cli"]
+    marker_type = type("_LoopbackNumericRefusal", (RuntimeError,), {})
+    marker = marker_type("benchmark numeric domain rejected")
+    outside = marker_type("benchmark numeric domain rejected")
+    calls = []
+    exited = []
+
+    def transport(*, _refusal_attempt, **_):
+        calls.append(_refusal_attempt)
+        if mode == "unissued":
+            raise outside
+        if len(calls) > 1:
+            return value
+        _refusal_attempt.marker = marker
+        raise marker
+
+    @contextmanager
+    def stage(*_, **__):
+        yield []
+        exited.append(True)
+        if mode == "stage_exit":
+            raise outside
+        if mode == "stage_rethrows":
+            raise marker
+
+    def measure(action):
+        if mode == "measurement":
+            raise outside
+        if mode == "stale_attempt":
+            with pytest.raises(marker_type):
+                action(0)
+            assert action(0) is value
+            raise marker
+        result = action(0)
+        m.samples.append(result)
+        return [result]
+
+    monkeypatch.setattr(cli, "run_loopback_benchmark", transport)
+    monkeypatch.setattr(cli, "_LoopbackNumericRefusal", marker_type, raising=False)
+    audit = sys.modules["pllm.runtime.benchmark_response_audit"]
+    monkeypatch.setattr(audit, "response_state_audit", stage)
+    m.run = measure
+    parameters = target(state_audit=True).to_spec()["parameters"]
+    if mode == "verified":
+        with pytest.raises(TargetUnavailable) as caught:
+            executor.execute_response(parameters, m)
+        assert caught.value.code == "numeric_domain_rejected"
+        assert caught.value.status == "failed"
+        assert caught.value.__cause__ is caught.value.__context__ is None
+    else:
+        with pytest.raises(marker_type) as caught:
+            executor.execute_response(parameters, m)
+        assert caught.value is (marker if mode in {"stage_rethrows", "stale_attempt"} else outside)
+    assert exited == ([True] if mode in {"verified", "stage_exit", "stage_rethrows"} else [])
+    assert m.samples == [] and "report" not in m.details
 
 
 @pytest.mark.parametrize("change", [

@@ -1,10 +1,10 @@
 //! Conditional logical source profile for this inactive scanner and payload join.
 //!
-//! Caller must ALREADY fund query/refusal/debit controls, including up to CHUNK
-//! iterations (4096), four failure candidates each (16384 totals), plus W(n),
-//! rate/layout/payload queries and
-//! result cleanup. No active Root funding is assumed. Returned numbers cannot
-//! fund their own evaluation, grant admission, or establish source provenance.
+//! Caller must ALREADY fund query/refusal/debit controls, including the norm
+//! envelope's one success and at most five failure evaluations, plus W(n),
+//! rate/layout/payload queries and result cleanup. No active Root funding is
+//! assumed. Returned numbers cannot fund their own evaluation, grant admission,
+//! or establish source provenance.
 //! Caller binds genuine read-only rectangular construction geometry, current
 //! offset, synchronized live BlockScan, gamma and writer identity to the original
 //! immutable source inside its prior admitted collector scope. Caller retains
@@ -158,6 +158,222 @@ macro_rules! pool {
 #[cfg(test)]
 #[path = "compact_publisher_header_predicate_quote.rs"]
 mod header_predicate_quote;
+
+#[cfg(test)]
+mod proven_full_frame_lane_quote {
+    //! Partial K/V/P inventory, from an already yielded `(i, (raw, out))` to
+    //! the end of `proven_word_effects!`, or the encoder's `return Err(i)`.
+    //! The retrospective path/counts are caller facts, not proved by this quote.
+    //! Requires the actual full-frame no-gamma/no-norm dispatch, valid geometry
+    //! proof, bounded offset/index and synchronized row state. The proof and
+    //! guards that establish these premises are not priced here.
+    //!
+    //! Excludes the covered lane/hash payload, field referent potential, scratch
+    //! and iterator driver (including yielded binding slots). No per-word SHA,
+    //! closure invocation/receipt/cleanup or frame handling. K prices exposed
+    //! helper boundaries only; internals, constant-expression evaluation,
+    //! compiler-generated overflow/panic paths and lowering are not priced.
+    //! No admission or complete leaf bound.
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Lane {
+        Nonclosing,
+        Closing,
+        Nonfinite,
+        OutOfRange,
+    }
+
+    fn reached(path: Lane, n: usize) -> Q<Work> {
+        let mut r = Rows::default();
+        // Fixed acquisition: from_le_bytes takes an array by value. The Call
+        // slot is not a second referent read through the yielded `raw`.
+        r.call(pool!([u8; 4], f32, f32), n)?;
+        r.ctl(pool!(f32, f32, f32), 1, n)?; // value, constant scale factor, product
+        r.call(pool!(f32, bool, bool), n)?; // is_finite
+        r.ctl(pool!(bool, bool), 2, n)?; // negate, select short-circuit edge
+        if !matches!(path, Lane::Nonfinite) {
+            r.call(pool!(f32, f32, f32), n)?; // abs
+            r.ctl(pool!(f32, bool, bool), 2, n)?; // limit operand, comparison and edge
+        }
+        if matches!(path, Lane::Nonfinite | Lane::OutOfRange) {
+            // Construct the fill closure's Err from the index, then return.
+            // No store or field visit for this lane, no receipt at `let fill`.
+            r.ctl(pool!(usize, Result<(), usize>), 2, n)?;
+            return Ok(r.work);
+        }
+        r.ctl(pool!(f32, i64), 1, n)?; // scaled as i64
+        r.call(pool!(i64, [u8; 8], [u8; 8]), n)?; // to_le_bytes, received as word
+
+        r.call(pool!(i64, i64, i64, i64), n)?; // lower.min(value)
+        r.call(pool!(i64, i64, i64, i64), n)?; // upper.max(value)
+        r.call(pool!(i64, u64, u64), n)?; // unsigned_abs
+        r.ctl(pool!(u64, u64, u64), 1, n)?; // row_sum addition
+        r.call(pool!(u64, u128, u128), n)?; // widen magnitude
+        r.ctl(pool!(u128, u128, u128), 1, n)?; // square
+        r.ctl(pool!(u128, u128, u128), 1, n)?; // row_square_sum addition
+
+        // Operand/result slots of two adds and one remainder. No new lifetime
+        // for the captured offset/columns or the driver's yielded index.
+        r.ctl(pool!(usize, usize, usize), 1, n)?; // offset + i
+        r.ctl(pool!(usize, usize, usize), 1, n)?; // + 1
+        r.ctl(pool!(usize, usize, usize), 1, n)?; // % columns
+        r.ctl(pool!(usize, usize, bool, bool), 2, n)?; // == 0 and branch
+
+        // One visit for the word store plus four for field updates, not one
+        // visit per read/write occurrence. Arithmetic and Call slots above
+        // are distinct from the updates. No referent P or new backing here.
+        r.work = r.work.add(Work { k: 0, v: mul(5, num(n)?)?, p: 0 })?;
+        if matches!(path, Lane::Closing) {
+            r.call(pool!(u64, u64, u64, u64), n)?; // row_l1.max(row_sum)
+            r.call(pool!(u64, u128, u128), n)?; // widen row_sum into l1
+            r.ctl(pool!(u128, u128, u128), 1, n)?; // l1 * l1
+            r.ctl(pool!(u128, u128, u128), 1, n)?; // row_l1_squared_sum addition
+            r.call(pool!(u128, u128, u128, u128), n)?; // row_squared_norm.max
+            r.ctl(pool!(u64), 1, n)?; // row_sum reset literal + store
+            r.ctl(pool!(u128), 1, n)?; // row_square_sum reset literal + store
+            // Three updates, with the two reset visits already above.
+            // The row_sum read for u128::from
+            // has its value endpoint in Call; its referent is already covered.
+            r.work = r.work.add(Work { k: 0, v: mul(3, num(n)?)?, p: 0 })?;
+        }
+        Ok(r.work)
+    }
+
+    // Counts only successful lanes and their subset of row closes. A failing
+    // frame can use its successful prefix here and its one refusal separately.
+    fn successes(n: usize, closes: usize) -> Q<Work> {
+        let open = n.checked_sub(closes).ok_or(QuoteError::Bounds)?;
+        reached(Lane::Nonclosing, open)?.add(reached(Lane::Closing, closes)?)
+    }
+
+    fn compact(s: &str) -> String { s.split_whitespace().collect() }
+
+    #[test]
+    fn source_pins_fixed_selection_expansion_and_effects() {
+        let scan = include_str!("compact_publisher_scan.rs");
+        let append = scan.split_once("fn append_proven(").unwrap().1;
+        let fixed = append.split_once(
+            "if bytes.len() == CHUNK * 4 && gamma.is_none() && norms.is_none() {"
+        ).unwrap().1;
+        let fill = fixed.split_once("let fill = ").unwrap().1.split_once("})();").unwrap().0;
+        assert_eq!(compact(fill), compact(r#"
+            (|| -> Result<(), usize> {
+                for (i, (raw, out)) in lanes.iter().zip(encoded.iter_mut()).enumerate() {
+                    let value = super::encode_q18_fixed_word!(*raw, i);
+                    let word = value.to_le_bytes();
+                    *out = word;
+                    proven_word_effects!(scan, value, offset, i, columns);
+                }
+                Ok(())
+        "#));
+
+        let source = include_str!("../source.rs");
+        let emitter = source.split_once("macro_rules! emit_q18_word_paths {").unwrap().1
+            .split_once("// Success is a word").unwrap().0;
+        let capture = compact(r#"
+            let $value:ident = f32::from_le_bytes($($acquire:tt)*);
+            $($numeric:tt)*
+        "#);
+        assert!(compact(emitter).contains(capture.as_str()));
+        assert_eq!(compact(emitter.split_once("#[cfg(test)]").unwrap().1), compact(r#"
+            macro_rules! $fixed {
+                ($d $raw:expr, $rd $range:expr) => {
+                    {
+                        let $value = f32::from_le_bytes($d $raw);
+                        $($numeric)*
+                    }
+                };
+            }
+            };
+            }
+        "#));
+        let template = source.split_once("emit_q18_word_paths! { encode_q18_fixed_word;")
+            .unwrap().1.split_once("#[cfg(test)]").unwrap().0;
+        assert_eq!(compact(template), compact(r#"
+            macro_rules! encode_q18_word {
+                ($raw:expr, $width:expr, $range:expr) => {
+                    {
+                        let value = f32::from_le_bytes($raw.try_into().map_err(|_| $width)?);
+                        let scaled = value * ONE as f32;
+                        if !scaled.is_finite() || scaled.abs() > (1u64 << 40) as f32 {
+                            return Err($range);
+                        }
+                        scaled as i64
+                    }
+                };
+            }
+            }
+        "#));
+
+        let effects = scan.split_once("macro_rules! proven_word_effects {").unwrap().1
+            .split_once("#[cfg(test)]").unwrap().0;
+        assert_eq!(compact(effects), compact(r#"
+            ($scan:ident, $value:ident, $offset:ident, $i:ident, $columns:ident) => {{
+                $scan.lower = $scan.lower.min($value);
+                $scan.upper = $scan.upper.max($value);
+                let magnitude = $value.unsigned_abs();
+                $scan.row_sum += magnitude;
+                let magnitude = u128::from(magnitude);
+                $scan.row_square_sum += magnitude * magnitude;
+                if ($offset + $i + 1) % $columns == 0 {
+                    $scan.row_l1 = $scan.row_l1.max($scan.row_sum);
+                    let l1 = u128::from($scan.row_sum);
+                    $scan.row_l1_squared_sum += l1 * l1;
+                    $scan.row_squared_norm = $scan.row_squared_norm.max($scan.row_square_sum);
+                    $scan.row_sum = 0;
+                    $scan.row_square_sum = 0;
+                }
+            }};
+            }
+        "#));
+    }
+
+    #[test]
+    fn independent_path_rates_and_checked_composition() {
+        // Independent scalar inventory in u128. For a Call, P = 2*extent;
+        // for one/two control events, P = 4/6*extent respectively.
+        let u = size_of::<usize>() as u128;
+        let err = size_of::<Result<(), usize>>() as u128;
+        let finite = 2 * (12 + 6) + 4 * 12 + 6 * 2;
+        let abs_and_range = 2 * 12 + 6 * 6;
+        let refusal = 6 * (u + err);
+        let pass = finite + abs_and_range + 4 * 12
+            + 2 * (24 + 32 + 32 + 24 + 40)
+            + 4 * (24 + 48 + 48 + 3 * 3 * u) + 6 * (2 * u + 2);
+        let close = 2 * (32 + 40 + 64) + 4 * (48 + 48 + 8 + 16);
+        let rates = [
+            (Lane::Nonfinite, 2, 5, finite + refusal),
+            (Lane::OutOfRange, 3, 7, finite + abs_and_range + refusal),
+            (Lane::Nonclosing, 8, 19, pass),
+            (Lane::Closing, 11, 26, pass + close),
+        ];
+        for (path, k, v, p) in rates {
+            for n in [0, 1, 9] {
+                let w = reached(path, n).unwrap();
+                assert_eq!([w.k, w.v, w.p].map(u128::from),
+                    [k, v, p].map(|rate| rate * n as u128));
+            }
+        }
+
+        // Prior eligible success cadence only, not a new model census or
+        // an addition to any subtotal computed under the old pool convention.
+        let n = 471_941_120;
+        let d = 431_488;
+        assert_eq!(n, 115_220 * CHUNK);
+        let w = successes(n, d).unwrap();
+        let open = (n - d) as u128;
+        let d = d as u128;
+        assert_eq!([w.k, w.v, w.p].map(u128::from),
+            [8 * open + 11 * d, 19 * open + 26 * d, pass * open + (pass + close) * d]);
+        assert_eq!(successes(0, 1), Err(QuoteError::Bounds));
+        // Use the first count whose combined nonclosing K+V+P cannot fit,
+        // even though its components still fit individually.
+        if let Ok(n) = usize::try_from(u128::from(u64::MAX) / (8 + 19 + pass) + 1) {
+            assert_eq!(successes(n, 0), Err(QuoteError::Bounds));
+        }
+    }
+}
 
 // Infer the exact selected items, never a function-pointer cast or a copied
 // anonymous callback. Numeric statements remain the shared emitter's property;
@@ -718,6 +934,12 @@ struct NormEnvelope { work: u64, success: u64, counts: NormCounts,
 
 fn norm_envelope(g: NormGeometry, elements: usize, offset: usize, n: usize) -> Q<NormEnvelope> {
     let r = source_norms::scan_work_rates().map_err(|_| QuoteError::Bounds)?;
+    norm_envelope_with_rates(g, elements, offset, n, r)
+}
+
+fn norm_envelope_with_rates(g: NormGeometry, elements: usize, offset: usize, n: usize,
+    r: source_norms::SourceScanWorkRates) -> Q<NormEnvelope>
+{
     let a = r.core_append;
     let l = r.core_lifecycle;
     let c = num(g.columns)?;
@@ -740,39 +962,57 @@ fn norm_envelope(g: NormGeometry, elements: usize, offset: usize, n: usize) -> Q
     let all = counts(g, elements, offset, end)?;
     let success = prefix(n, all)?;
     let mut work = success;
-    let mut candidates = [0usize; 4];
+    // Cardinalities of the represented candidates, not the evaluated subset.
+    let candidates = [n, n, all.blocks, all.replacements];
+    if n == 0 { return Ok(NormEnvelope { work, success, counts: all, candidates }); }
+
     let old = done(g, elements, offset)?;
     let total_blocks = block_count(g)?;
-    for i in 0..n {
-        let x = offset.checked_add(i).ok_or(QuoteError::Bounds)?;
-        let next = x.checked_add(1).ok_or(QuoteError::Bounds)?;
+    let span = times(g.block_rows, g.columns)?;
+    // The last block may be short; rounding its end up could even overflow.
+    let block_end = |completed: usize| -> Q<usize> {
+        if completed == total_blocks { Ok(elements) } else { times(completed, span) }
+    };
+    let before_word = |next: usize| -> Q<(u64, u64, usize)> {
+        let x = next.checked_sub(1).ok_or(QuoteError::Bounds)?;
+        let i = x.checked_sub(offset).ok_or(QuoteError::Bounds)?;
         let d = counts(g, elements, offset, x)?;
         let w = prefix(i, d)?;
         let retained = old.checked_add(d.blocks).ok_or(QuoteError::Bounds)?;
-        let clean = cleanup(retained)?;
         let ai = add(a0, if next % g.columns == 0 { a.completed_row } else { 0 })?;
-        let source = sum([w, r.local_k_n, r.source_terminal_error, clean, a.retire])?;
-        let append = sum([w, ai, r.source_terminal_error,
-            r.adapter_terminal_error_mapper, a.terminal_error, clean, a.retire])?;
-        work = work.max(source).max(append);
-        candidates[0] = candidates[0].checked_add(1).ok_or(QuoteError::Bounds)?;
-        candidates[1] = candidates[1].checked_add(1).ok_or(QuoteError::Bounds)?;
-        let next_done = done(g, elements, next)?;
-        if next_done > done(g, elements, x)? {
-            // H owns current core retirement even on failed finish.
-            let finish = sum([w, ai, h, r.source_terminal_error,
-                r.adapter_terminal_error_mapper, l.finish_error, clean])?;
-            work = work.max(finish);
-            candidates[2] = candidates[2].checked_add(1).ok_or(QuoteError::Bounds)?;
-            if next_done < total_blocks {
-                // New retained record, but no constructed Pending on failure.
-                let replacement = sum([w, ai, h, construction, r.source_terminal_error,
-                    add(r.adapter_terminal_error_mapper, l.construct_error)?,
-                    cleanup(retained.checked_add(1).ok_or(QuoteError::Bounds)?)?])?;
-                work = work.max(replacement);
-                candidates[3] = candidates[3].checked_add(1).ok_or(QuoteError::Bounds)?;
-            }
-        }
+        Ok((w, ai, retained))
+    };
+    let append = |w, ai, clean| sum([w, ai, r.source_terminal_error,
+        r.adapter_terminal_error_mapper, a.terminal_error, clean, a.retire]);
+
+    // Validated rectangular geometry makes prefix and retained counts monotone.
+    // Within each failure class (split append by row bonus), all terms are
+    // nonnegative and dominated by the last applicable word's terms. Checking
+    // those real candidates also catches overflow of omitted work sums/products.
+    let (w, ai, retained) = before_word(end)?;
+    let clean = cleanup(retained)?;
+    work = work.max(sum([w, r.local_k_n, r.source_terminal_error, clean, a.retire])?)
+        .max(append(w, ai, clean)?);
+    let row_end = end - end % g.columns;
+    if offset < row_end && row_end < end {
+        let (w, ai, retained) = before_word(row_end)?;
+        work = work.max(append(w, ai, cleanup(retained)?)?);
+    }
+    if all.blocks != 0 {
+        let completed = old.checked_add(all.blocks).ok_or(QuoteError::Bounds)?;
+        let (w, ai, retained) = before_word(block_end(completed)?)?;
+        // H owns current core retirement even on failed finish.
+        work = work.max(sum([w, ai, h, r.source_terminal_error,
+            r.adapter_terminal_error_mapper, l.finish_error, cleanup(retained)?])?);
+    }
+    if all.replacements != 0 {
+        // A positive replacement count implies `old` was not clamped by counts.
+        let completed = old.checked_add(all.replacements).ok_or(QuoteError::Bounds)?;
+        let (w, ai, retained) = before_word(block_end(completed)?)?;
+        // New retained record, but no constructed Pending on failure.
+        work = work.max(sum([w, ai, h, construction, r.source_terminal_error,
+            add(r.adapter_terminal_error_mapper, l.construct_error)?,
+            cleanup(retained.checked_add(1).ok_or(QuoteError::Bounds)?)?])?);
     }
     Ok(NormEnvelope { work, success, counts: all, candidates })
 }
@@ -1455,7 +1695,12 @@ mod tests {
     // divisions or prefix function. Rates are shared accepted scalars. There is
     // deliberately no lifecycle.append term and no record-shell retirement.
     fn independent_norm(g: NormGeometry, offset: usize, n: usize) -> (u64, u64, NormCounts, [usize; 4]) {
-        let r = source_norms::scan_work_rates().unwrap();
+        independent_norm_with_rates(g, offset, n, source_norms::scan_work_rates().unwrap())
+    }
+
+    fn independent_norm_with_rates(g: NormGeometry, offset: usize, n: usize,
+        r: source_norms::SourceScanWorkRates) -> (u64, u64, NormCounts, [usize; 4])
+    {
         let q = r.core_append;
         let l = r.core_lifecycle;
         let ordinary = r.local_k_n + r.adapter_append_v + q.append_entry + q.value;
@@ -1465,12 +1710,14 @@ mod tests {
             + l.construct + g.columns as u64 * l.initialize_column;
         let cleanup = |k: usize| r.source_retire_local.source_shell
             + k as u64 * r.source_retire_local.retained_block;
-        let mut block_end = g.block_rows.min(g.rows) * g.columns;
+        let elements = g.rows * g.columns;
+        let span = g.block_rows * g.columns;
+        let mut block_end = span.min(elements);
         let mut retained = 0;
         while block_end <= offset {
             retained += 1;
-            block_end = ((retained + 1) * g.block_rows).min(g.rows) * g.columns;
-            if block_end == g.rows * g.columns { break; }
+            if block_end == elements { break; }
+            block_end += span.min(elements - block_end);
         }
         let mut w = 0;
         let mut maximum = 0;
@@ -1491,7 +1738,7 @@ mod tests {
                     + r.adapter_terminal_error_mapper + l.finish_error + cleanup(retained));
                 candidates[2] += 1;
                 count.blocks += 1;
-                if block_end != g.rows * g.columns {
+                if block_end != elements {
                     maximum = maximum.max(w + ai + finish + construct + r.source_terminal_error
                         + r.adapter_terminal_error_mapper + l.construct_error + cleanup(retained + 1));
                     candidates[3] += 1;
@@ -1499,7 +1746,7 @@ mod tests {
                     w += construct;
                 }
                 retained += 1;
-                block_end = ((retained + 1) * g.block_rows).min(g.rows) * g.columns;
+                block_end += span.min(elements - block_end);
                 w += finish;
             }
             w += ai;
@@ -1507,21 +1754,74 @@ mod tests {
         (maximum.max(w), w, count, candidates)
     }
 
+    fn assert_norm_envelope(g: NormGeometry, offset: usize, n: usize) -> NormEnvelope {
+        let actual = norm_envelope(g, g.rows * g.columns, offset, n).unwrap();
+        assert_eq!((actual.work, actual.success, actual.counts, actual.candidates),
+            independent_norm(g, offset, n), "{g:?}, offset={offset}, n={n}");
+        actual
+    }
+
     #[test]
-    fn norm_tail_failure_max_and_distinct_matrix_geometry() {
-        for ng in [NormGeometry { rows: 5, columns: 3, block_rows: 2 },
-            NormGeometry { rows: 3, columns: 2, block_rows: 1 },
-            NormGeometry { rows: 6, columns: 1, block_rows: 4 }] {
-            let elements = ng.rows * ng.columns;
-            for offset in 0..elements {
-                for n in 1..=elements - offset {
-                    let expected = independent_norm(ng, offset, n);
-                    let actual = norm_envelope(ng, elements, offset, n).unwrap();
-                    assert_eq!((actual.work, actual.success, actual.counts, actual.candidates), expected);
-                    assert!(actual.candidates.iter().sum::<usize>() <= 4 * n);
+    fn norm_envelope_matches_enumeration_at_every_small_frame_boundary() {
+        for rows in 1..=8 {
+            for columns in 1..=6 {
+                for block_rows in 1..=rows + 1 {
+                    let g = NormGeometry { rows, columns, block_rows };
+                    let elements = rows * columns;
+                    for offset in 0..=elements {
+                        for n in 0..=elements - offset {
+                            assert_norm_envelope(g, offset, n);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn norm_envelope_last_finish_and_replacement_can_be_distinct() {
+        let g = NormGeometry { rows: 5, columns: 3, block_rows: 2 };
+        // Both start mid-row and mid-block. Only the second frame sees a
+        // nonfinal block end, before its distinct short final block end.
+        assert_eq!(assert_norm_envelope(g, 13, 2).candidates, [2, 2, 1, 0]);
+        assert_eq!(assert_norm_envelope(g, 10, 5).candidates, [5, 5, 2, 1]);
+    }
+
+    #[test]
+    fn norm_envelope_wide_frame_can_peak_before_final_word() {
+        let g = NormGeometry { rows: 2, columns: CHUNK, block_rows: 1 };
+        let ordinary = assert_norm_envelope(g, 1, CHUNK);
+        // Stress the proof independently of today's tariff ordering. Only the
+        // earlier replacement candidate sees this failure-only coefficient.
+        let mut r = source_norms::scan_work_rates().unwrap();
+        r.core_lifecycle.construct_error = u64::MAX / 2;
+        let expected = independent_norm_with_rates(g, 1, CHUNK, r);
+        let with_tail = norm_envelope_with_rates(g, 2 * CHUNK, 1, CHUNK, r).unwrap();
+        assert_eq!((with_tail.work, with_tail.success, with_tail.counts, with_tail.candidates), expected);
+        assert_eq!(with_tail.candidates, [CHUNK, CHUNK, 1, 1]);
+        assert_eq!(with_tail.success, ordinary.success);
+        assert!(with_tail.work > ordinary.work);
+        // The mapper + error subtotal fits, but the full failure candidate
+        // overflows even though success and the final word's failures fit.
+        r.core_lifecycle.construct_error = u64::MAX - r.adapter_terminal_error_mapper;
+        assert_eq!(norm_envelope_with_rates(g, 2 * CHUNK, 1, CHUNK, r).unwrap_err(), QuoteError::Bounds);
+    }
+
+    #[test]
+    fn norm_envelope_large_usize_guards() {
+        // Private evaluator arithmetic, beyond public payload layout caps:
+        // rounding the second (short) block end up would overflow usize.
+        let g = NormGeometry { rows: usize::MAX, columns: 1, block_rows: usize::MAX / 2 + 1 };
+        assert_eq!(assert_norm_envelope(g, usize::MAX - 1, 1).candidates, [1, 1, 1, 0]);
+        assert_eq!(assert_norm_envelope(g, usize::MAX, 0).candidates, [0; 4]);
+        assert_eq!(norm_envelope(g, usize::MAX, usize::MAX, 1).unwrap_err(), QuoteError::Bounds);
+        if usize::BITS >= 64 {
+            assert_eq!(norm_envelope(g, usize::MAX, 0, usize::MAX).unwrap_err(), QuoteError::Bounds);
+        }
+    }
+
+    #[test]
+    fn norm_tail_failure_max_and_distinct_matrix_geometry() {
         let ng = NormGeometry { rows: 5, columns: 3, block_rows: 2 };
         for (offset, n, expected) in [(0, 15, NormCounts { rows: 5, blocks: 3, replacements: 2 }),
             (6, 9, NormCounts { rows: 3, blocks: 2, replacements: 1 })] {

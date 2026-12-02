@@ -268,21 +268,30 @@ async def test_async_close_after_terminal_keeps_accepted_response(harness):
 
 @pytest.mark.asyncio
 async def test_cancellation_racing_stream_creation_retires_unexposed_seat(harness, monkeypatch):
-    entered, release = threading.Event(), threading.Event()
+    entered, cancelled, release = threading.Event(), threading.Event(), threading.Event()
     h = harness
-    original = h.responses.create
+    continue_delivery = h.core._continue_delivery
+    cancel_delivery = h.core._cancel_delivery
 
-    def create(**kwargs):
-        result = original(**kwargs)
+    def create(tx):
+        # Async creation uses the owned continuation, not ResponsesResource.create.
+        result = continue_delivery(tx)
         entered.set()
         assert release.wait(3)
         return result
 
-    monkeypatch.setattr(h.responses, "create", create)
+    def cancel(tx):
+        result = cancel_delivery(tx)
+        cancelled.set()
+        return result
+
+    monkeypatch.setattr(h.core, "_continue_delivery", create)
+    monkeypatch.setattr(h.core, "_cancel_delivery", cancel)
     task = asyncio.create_task(AsyncResponsesResource(h.responses).create(input="hello", stream=True))
     try:
         assert await asyncio.to_thread(entered.wait, 3)
         task.cancel()
+        assert await asyncio.to_thread(cancelled.wait, 3)
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task

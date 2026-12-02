@@ -270,6 +270,104 @@ fn inert_ticket_moves_unique_epoch_grant_without_root_credit_and_exhausts_once()
 }
 
 #[test]
+fn authenticated_cursor_zero_dispatch_uses_exact_prepaid_work_and_bytes_once() {
+    let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let mut attached = request_prepared(&root, limits()).unwrap().construct().unwrap()
+        .into_transport().attach_request();
+    let plan = Arc::clone(attached.plan());
+    attached.install_origin(&plan).unwrap();
+    let grant = attached.grant.as_ref().unwrap();
+    let ledger = plan.root().payload().ledger.as_ref().unwrap();
+    let used = ledger.lock().unwrap().used;
+    assert_eq!(grant.charge.payload_bytes(), grant.control_bytes);
+    assert_eq!(*&grant.cursor_zero_work.load(std::sync::atomic::Ordering::Relaxed),
+        source_work::REQUEST_CURSOR_ZERO_DISPATCH_WORK);
+    assert!(matches!(attached.cursor_zero_dispatch(&plan, 1), Err(Error::Counter)));
+    let permit = attached.cursor_zero_dispatch(&plan, 0).unwrap();
+    assert_eq!(permit.consume(&attached, 0, 0), Ok(()));
+    assert!(matches!(attached.cursor_zero_dispatch(&plan, 0), Err(Error::Work)));
+    assert_eq!(ledger.lock().unwrap().used, used);
+    assert_eq!(grant.charge.payload_bytes(), grant.control_bytes);
+}
+
+#[test]
+fn authenticated_cursor_zero_dispatch_rejects_shorts_and_foreign_bindings() {
+    let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let installed = || {
+        let mut attached = request_prepared(&root, limits()).unwrap().construct().unwrap()
+            .into_transport().attach_request();
+        let plan = Arc::clone(attached.plan());
+        attached.install_origin(&plan).unwrap();
+        (attached, plan)
+    };
+    let (first, first_plan) = installed();
+    let (second, second_plan) = installed();
+    assert!(matches!(first.cursor_zero_dispatch(&second_plan, 0), Err(Error::Counter)));
+    let permit = first.cursor_zero_dispatch(&first_plan, 0).unwrap();
+    assert_eq!(permit.consume(&second, 0, 0), Err(Error::Counter));
+    assert!(matches!(first.cursor_zero_dispatch(&first_plan, 0), Err(Error::Work)));
+    let permit = second.cursor_zero_dispatch(&second_plan, 0).unwrap();
+    assert_eq!(permit.consume(&second, 0, 1), Err(Error::Counter));
+
+    for short_bytes in [false, true] {
+        let (mut attached, plan) = installed();
+        let grant = attached.grant.as_mut().unwrap();
+        let before = plan.root().payload().ledger.as_ref().unwrap().lock().unwrap().used;
+        let expected = if short_bytes {
+            grant.charge.resize_payload(grant.control_bytes - 1).unwrap();
+            Error::Capacity
+        } else {
+            *grant.cursor_zero_work.get_mut() -= 1;
+            Error::Work
+        };
+        assert!(matches!(attached.cursor_zero_dispatch(&plan, 0), Err(e) if e == expected));
+        assert_eq!(plan.root().payload().ledger.as_ref().unwrap().lock().unwrap().used, before);
+    }
+}
+
+#[test]
+fn inert_ticket_read_only_preflight_preserves_grant_on_each_short_balance() {
+    for short in 0..4 {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let original = request_prepared(&root, limits()).unwrap().construct().unwrap().into_transport();
+        let mut attached = original.attach_request();
+        let same = Arc::clone(attached.plan());
+        attached.install_origin(&same).unwrap();
+        // A genuine private issuance leaves exactly the final epoch's balances;
+        // these are not caller-side prices or graph/move/terminal authority.
+        attached = attached.into_entry_ticket().unwrap().retire();
+        let grant = attached.grant.as_mut().unwrap();
+        assert_eq!(grant.epochs - grant.next_epoch, 1);
+        let (entry_work, dispatch_work, census_work, constructor_work) =
+            (grant.entry_work, grant.dispatch_work, grant.census_work, grant.constructor_work);
+        assert!(entry_work > 0 && dispatch_work > 0 && census_work > 0 && constructor_work > 0);
+        match short {
+            0 => grant.entry_work = entry_work - 1,
+            1 => grant.dispatch_work = dispatch_work - 1,
+            2 => grant.census_work = census_work - 1,
+            3 => grant.constructor_work = constructor_work - 1,
+            _ => unreachable!(),
+        }
+        let state = |grant: &RequestContinuationGrant| (
+            (Arc::as_ptr(&grant.root) as usize, grant.epochs, grant.next_epoch,
+                grant.operations_per_epoch, grant.entry_per_operation, grant.constructor_per_epoch),
+            (grant.entry_work, grant.dispatch_work, grant.census_work, grant.constructor_work),
+            (grant.charge.payload_bytes(), grant.charge.charged_bytes()),
+        );
+        let before = state(grant);
+        let used = grant.root.payload().ledger.as_ref().unwrap().lock().unwrap().used;
+        let result = (|| -> Result<(u64, u64, u64, u64), Error> {
+            Ok(request_entry_remainders!(grant, entry_work, dispatch_work, census_work, constructor_work))
+        })();
+        assert_eq!(result, Err(Error::Work));
+        assert_eq!(state(grant), before);
+        assert_eq!(grant.root.payload().ledger.as_ref().unwrap().lock().unwrap().used, used);
+        // Inspect preflight only, then retire this attachment; no failure retry.
+        drop(attached);
+    }
+}
+
+#[test]
 fn attached_pre_origin_refusal_and_unwind_burn_same_root_without_rearm_or_refund() {
     for unwind in [false, true] {
         let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
@@ -444,6 +542,141 @@ fn prepared(root: &OwnedBudget, raw: &[u8], tokens: u64, limits: Limits) -> Sour
         limits,
     )
     .unwrap()
+}
+
+// Custody witness only. Budget/root/controller setup and fixture binding are
+// test setup, not a quote for cold entry work. This synthetic debit represents
+// no real operator work and supplies no production entry authority.
+const EXPANDED_FIXTURE_PRIOR_DEBIT: u64 = 37;
+const EXPANDED_FIXTURE_PRIOR_USED: u64 = 1 + EXPANDED_FIXTURE_PRIOR_DEBIT;
+
+fn assert_expanded_fixture_ledger(root: &Arc<OwnedCharged<Context>>, used: u64, burned: bool) {
+    let ledger = root.payload().ledger.as_ref().unwrap().lock().unwrap();
+    assert_eq!(ledger.limit, BOOTSTRAP_SOURCE_WORK);
+    assert_eq!(ledger.used, used);
+    assert_eq!(ledger.burned, burned);
+}
+
+fn begin_expanded_late_workload_fixture(
+    budget: &OwnedBudget,
+) -> (Arc<OwnedCharged<Context>>, PrimitiveAttempt) {
+    assert_eq!(BOOTSTRAP_SOURCE_WORK, 1_000_000_000_000);
+    let root = new_context(
+        budget.charge_external(context_control_bytes().unwrap()).unwrap(),
+        Some(Ledger { used: 0, limit: BOOTSTRAP_SOURCE_WORK, burned: false }),
+    ).unwrap();
+    assert_expanded_fixture_ledger(&root, 0, false);
+    let control = OriginalSourcePlan::primitive_attempt_control_bytes().unwrap();
+    let attempt = begin_attempt(&root, budget.charge_external(control).unwrap(), 0).unwrap();
+    assert!(Arc::ptr_eq(&attempt.root, &root));
+    assert_expanded_fixture_ledger(&root, 1, false); // ordinary attempt fee
+    assert_eq!(attempt.debit(EXPANDED_FIXTURE_PRIOR_DEBIT), Ok(EXPANDED_FIXTURE_PRIOR_USED));
+    assert_expanded_fixture_ledger(&root, EXPANDED_FIXTURE_PRIOR_USED, false);
+    assert!(!attempt.committed);
+    assert!(root.payload().configured.get().is_none());
+    (root, attempt)
+}
+
+fn quote_expanded_late_workload_fixture(
+    budget: &OwnedBudget,
+    root: &Arc<OwnedCharged<Context>>,
+    attempt: PrimitiveAttempt,
+    raw: &[u8],
+    tokens: u64,
+) -> (SourceQuote, u64) {
+    let before = attempts();
+    // Bind workload and config only after the fixture's prior debit. Config
+    // import is not prepaid on this ledger; the quote debits its reported work.
+    let workload = workload(tokens);
+    let source = imported(budget, raw);
+    let raw_backing = source.payload().raw().as_ptr();
+    let limits = limits();
+    assert_eq!(limits.max_work, BOOTSTRAP_SOURCE_WORK);
+    let reported = u64::try_from(source.payload().resources().work.total).unwrap();
+    assert!(reported > 0);
+    let remaining = limits.max_work - EXPANDED_FIXTURE_PRIOR_USED - reported;
+    let input = input_limits(&source, limits, remaining).unwrap();
+    let bootstrap = source_work::bootstrap(input, limits.factory).unwrap();
+    let bytes = add(control_bytes().unwrap(), bootstrap.bootstrap_bytes).unwrap();
+    let working = budget.charge_external(bytes).unwrap();
+    assert_expanded_fixture_ledger(root, EXPANDED_FIXTURE_PRIOR_USED, false);
+
+    let quote = quote_on_root_mode(source, working, workload, limits, attempt,
+        JsonPayment::LegacyReported, None).unwrap();
+    assert!(Arc::ptr_eq(&quote.attempt.root, root));
+    assert!(quote.attempt.controller.as_ref().unwrap().is_for(budget.budget()));
+    assert!(!quote.attempt.committed);
+    assert!(root.payload().configured.get().is_none());
+    assert!(quote.request.is_none());
+    assert!(quote.prepared.request.is_none());
+    assert_eq!(quote.source.payload().raw().as_ptr(), raw_backing);
+    assert_eq!(quote.prepared.input.max_total_work, remaining);
+    assert_eq!(attempts(), before);
+    let total = EXPANDED_FIXTURE_PRIOR_USED + reported + quote.prepared.work.total_work();
+    assert_eq!(quote.resources().prepaid_work, total);
+    assert_expanded_fixture_ledger(root, total, false);
+    (quote, total)
+}
+
+#[test]
+fn expanded_late_workload_custody_installs_on_prior_debit_root() {
+    let budget = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let baseline = budget.budget().used_bytes();
+    for tokens in [4, 5] {
+        let (root, attempt) = begin_expanded_late_workload_fixture(&budget);
+        let (quote, total) = quote_expanded_late_workload_fixture(&budget, &root, attempt, RAW, tokens);
+        let before = attempts();
+        let raw_backing = quote.source.payload().raw().as_ptr();
+        let installed = quote.construct().unwrap();
+        assert_eq!(attempts(), before + 1);
+        assert!(Arc::ptr_eq(installed.root(), &root));
+        assert!(root.payload().configured.get().is_some());
+        assert!(installed.request.is_none());
+        let bound = installed.workload();
+        assert_eq!(bound.batch, 1);
+        assert_eq!(bound.max_input_tokens, tokens);
+        assert_eq!(bound.max_new_tokens, 2);
+        assert_eq!(installed.raw_configuration().as_ptr(), raw_backing);
+        assert_eq!(installed.raw_configuration(), RAW);
+        assert_eq!(installed.resources().prepaid_work, total);
+        assert_expanded_fixture_ledger(&root, total, false); // construction was prepaid
+        drop(installed);
+        drop(root);
+        assert_eq!(budget.budget().used_bytes(), baseline);
+    }
+}
+
+#[test]
+fn expanded_late_workload_custody_factory_failure_burns_without_refund() {
+    let budget = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let baseline = budget.budget().used_bytes();
+    let (root, attempt) = begin_expanded_late_workload_fixture(&budget);
+    // The quote accepts this fixture; the real factory rejects its epsilon.
+    let (quote, total) = quote_expanded_late_workload_fixture(&budget, &root, attempt, BAD_EPSILON, 4);
+    let before = attempts();
+    assert!(matches!(quote.construct(), Err(Error::Factory)));
+    assert_eq!(attempts(), before + 1);
+    assert!(root.payload().configured.get().is_none());
+    assert_expanded_fixture_ledger(&root, total, true);
+    assert_eq!(budget.budget().used_bytes(), baseline + root.charged_bytes());
+    drop(root);
+    assert_eq!(budget.budget().used_bytes(), baseline);
+}
+
+#[test]
+fn expanded_late_workload_custody_quote_drop_burns_without_refund() {
+    let budget = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let baseline = budget.budget().used_bytes();
+    let (root, attempt) = begin_expanded_late_workload_fixture(&budget);
+    let (quote, total) = quote_expanded_late_workload_fixture(&budget, &root, attempt, RAW, 4);
+    let before = attempts();
+    drop(quote);
+    assert_eq!(attempts(), before);
+    assert!(root.payload().configured.get().is_none());
+    assert_expanded_fixture_ledger(&root, total, true);
+    assert_eq!(budget.budget().used_bytes(), baseline + root.charged_bytes());
+    drop(root);
+    assert_eq!(budget.budget().used_bytes(), baseline);
 }
 
 #[test]

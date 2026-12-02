@@ -24,6 +24,14 @@ mod encoded_frame_facts;
 #[cfg(test)]
 #[path = "source/q18_numeric_differential_tests.rs"]
 mod q18_numeric_differential_tests;
+#[cfg(test)]
+#[path = "source/manifest_backing_tests.rs"]
+pub(in crate::replicated_decoder) mod manifest_backing_tests;
+#[cfg(test)]
+#[path = "source/manifest_borrowed_decode_tests.rs"]
+mod manifest_borrowed_decode_tests;
+#[cfg(test)]
+pub(in crate::replicated_decoder) use manifest_borrowed_decode_tests::borrowed_manifest_value;
 // Narrow private ingress join. No public route, owner constructor or storage
 // change; ingress may only invoke the concrete compact factories below.
 pub(in crate::replicated_decoder) use compact_publisher::{Collection as BoundedCollection,
@@ -65,20 +73,83 @@ use zeroize::Zeroize;
 
 const CHUNK: usize = 4096;
 
+// Split at lane acquisition. Keep the legacy macro template literal for the
+// frozen source pin, and emit both paths from its same numeric token tail.
+// Capture the dollar tokens so the emitted matchers bind their own arguments.
+macro_rules! emit_q18_word_paths {
+    ($fixed:ident; macro_rules! $legacy:ident {
+        ($d:tt $raw:ident : expr, $wd:tt $width:ident : expr, $rd:tt $range:ident : expr) => {
+            {
+                let $value:ident = f32::from_le_bytes($($acquire:tt)*);
+                $($numeric:tt)*
+            }
+        };
+    }) => {
+        macro_rules! $legacy {
+            ($d $raw:expr, $wd $width:expr, $rd $range:expr) => {
+                {
+                    let $value = f32::from_le_bytes($($acquire)*);
+                    $($numeric)*
+                }
+            };
+        }
+        #[cfg(test)]
+        macro_rules! $fixed {
+            ($d $raw:expr, $rd $range:expr) => {
+                {
+                    let $value = f32::from_le_bytes($d $raw);
+                    $($numeric)*
+                }
+            };
+        }
+    };
+}
+
+// Success is a word; refusals exit the caller's existing Result scope.
+emit_q18_word_paths! { encode_q18_fixed_word;
+macro_rules! encode_q18_word {
+    ($raw:expr, $width:expr, $range:expr) => {
+        {
+            let value = f32::from_le_bytes($raw.try_into().map_err(|_| $width)?);
+            let scaled = value * ONE as f32;
+            if !scaled.is_finite() || scaled.abs() > (1u64 << 40) as f32 {
+                return Err($range);
+            }
+            scaled as i64
+        }
+    };
+}
+}
+#[cfg(test)]
+pub(super) use encode_q18_word;
+#[cfg(test)]
+pub(super) use encode_q18_fixed_word;
+
 macro_rules! emit_encode_q18 {
     ($name:ident, $error:ty, $width:expr, $range:expr) => {
-pub(super) fn $name(raw: &[u8]) -> Result<i64, $error> {
-    let value = f32::from_le_bytes(raw.try_into().map_err(|_| $width)?);
-    let scaled = value * ONE as f32;
-    if !scaled.is_finite() || scaled.abs() > (1u64 << 40) as f32 {
-        return Err($range);
-    }
-    Ok(scaled as i64)
-}
+        pub(super) fn $name(raw: &[u8]) -> Result<i64, $error> {
+            Ok(encode_q18_word!(raw, $width, $range))
+        }
     };
 }
 emit_encode_q18!(encode_q18, String, "invalid float32 source word", "replicated Q18 source range".into());
 emit_encode_q18!(encode_q18_typed, Error, Error::Bounds, Error::Bounds);
+
+#[cfg(test)]
+thread_local! {
+    static FIXED_LANE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn fixed_lane_visits_for_tests() -> usize {
+    FIXED_LANE_VISITS.with(|visits| visits.get())
+}
+
+#[cfg(test)]
+pub(super) fn encode_q18_fixed(raw: &[u8; 4]) -> Result<i64, String> {
+    FIXED_LANE_VISITS.with(|visits| visits.set(visits.get() + 1));
+    Ok(encode_q18_fixed_word!(*raw, "replicated Q18 source range".into()))
+}
 
 macro_rules! emit_checked {
     ($name:ident, $error:ty) => {
@@ -892,13 +963,24 @@ enum FinalOutcome {
 
 // Original replicated component equations and exact random-byte draw count.
 fn source_chunk(key: String, offset: usize, values: &[i64]) -> Result<SourceChunk, String> {
-    let n = values.len();
-    let mut random = Zeroizing::new(vec_zero::<u8>(n * 16).map_err(|e| e.to_string())?);
-    getrandom::fill(&mut random).map_err(|_| "replicated OS randomness failed")?;
+    source_chunk_with_random(key, offset, values, values.len() * 16, |random| {
+        getrandom::fill(random).map_err(|_| ())
+    })
+}
+
+fn source_chunk_with_random(
+    key: String,
+    offset: usize,
+    values: &[i64],
+    lane_bytes: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), ()>,
+) -> Result<SourceChunk, String> {
+    let mut random = Zeroizing::new(vec_zero::<u8>(lane_bytes).map_err(|e| e.to_string())?);
+    fill(&mut random).map_err(|_| "replicated OS randomness failed")?;
     let mut shares: [Zeroizing<Vec<u8>>; 3] = [
-        Zeroizing::new(vec_zero(n * 16).map_err(|e| e.to_string())?),
-        Zeroizing::new(vec_zero(n * 16).map_err(|e| e.to_string())?),
-        Zeroizing::new(vec_zero(n * 16).map_err(|e| e.to_string())?),
+        Zeroizing::new(vec_zero(lane_bytes).map_err(|e| e.to_string())?),
+        Zeroizing::new(vec_zero(lane_bytes).map_err(|e| e.to_string())?),
+        Zeroizing::new(vec_zero(lane_bytes).map_err(|e| e.to_string())?),
     ];
     for (i, raw) in random.chunks_exact(16).enumerate() {
         let a = u64::from_le_bytes(raw[..8].try_into().unwrap());
@@ -916,6 +998,10 @@ fn source_chunk(key: String, offset: usize, values: &[i64]) -> Result<SourceChun
         shares,
     })
 }
+
+#[cfg(test)]
+#[path = "source/source_chunk_custody_tests.rs"]
+mod source_chunk_custody_tests;
 
 impl Drop for Publisher {
     fn drop(&mut self) {

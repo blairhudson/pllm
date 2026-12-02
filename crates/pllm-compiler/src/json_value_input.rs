@@ -113,6 +113,102 @@ impl ImportedValue {
     }
 }
 
+/// Inactive logical-event metadata for one immutable borrowed `str` lookup in
+/// default/std serde_json 1.0.151's BTreeMap<String, Value>, Rust 1.85.1.
+/// Each operand includes its complete local typed retirements. Not a tariff,
+/// backing/physical-stack estimate, reservation, or authority to route a caller.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BorrowedLookupEpisodeCells {
+    pub fixed: usize,
+    pub entry: usize,
+    pub node: usize,
+    pub byte: usize,
+    pub endpoint: usize,
+}
+
+/// Keep all N+1 logical node events, wrappers and result endpoints; reuse only
+/// completed entry-comparison episodes. Reserve one entire E and k entire U
+/// even at N=0. No intra-comparison byte reuse or inter-key overlay.
+///
+/// Pinned alloc search.rs `match key.cmp(k.borrow())` consumes Ordering before
+/// the next iterator poll, handle conversion or descent. String Borrow<str>
+/// uses &self[..]; str Ord compares byte slices. compare_bytes is synchronous
+/// rustc_nounwind: no user callback, destructor, re-entry or pending work. Thus
+/// comparison-local E/U retire before the next episode. Query/tree loans and
+/// traversal remain in J or wrapper/result owners, never reused as E/U.
+/// Intrinsic realization and private machine frames remain opaque; this bound
+/// covers only the supplied logical event taxonomy, including unwind endpoints.
+/// Different dependency/features/operation require separate qualification.
+#[allow(dead_code)]
+pub(crate) const fn borrowed_lookup_episode_residence(
+    n: usize,
+    k: usize,
+    cells: BorrowedLookupEpisodeCells,
+    limit: usize,
+) -> Result<usize, Error> {
+    let nodes = match n.checked_add(1) {
+        Some(n) => n,
+        None => return Err(Error::Overflow),
+    };
+    let node_stock = match nodes.checked_mul(cells.node) {
+        Some(n) => n,
+        None => return Err(Error::Overflow),
+    };
+    let byte_stock = match k.checked_mul(cells.byte) {
+        Some(n) => n,
+        None => return Err(Error::Overflow),
+    };
+    let stock = match bootstrap_checked_fold(&[
+        cells.fixed, node_stock, cells.entry, byte_stock, cells.endpoint,
+    ]) {
+        Ok(n) => n,
+        Err(e) => return Err(e),
+    };
+    if stock > limit { Err(Error::Capacity) } else { Ok(stock) }
+}
+
+#[cfg(test)]
+mod borrowed_lookup_episode_tests {
+    use super::*;
+
+    #[test]
+    fn checked_episode_fold_and_limit_independent_wide_oracle() {
+        // Synthetic components isolate each checked product and ordered fold.
+        // Header tests independently reconstruct the real typed components.
+        let m = usize::MAX;
+        for cells in [
+            BorrowedLookupEpisodeCells { fixed: 0, entry: 0, node: 0, byte: 0, endpoint: 0 },
+            BorrowedLookupEpisodeCells { fixed: 17, entry: 23, node: 31, byte: 43, endpoint: 59 },
+            BorrowedLookupEpisodeCells { fixed: m, entry: 1, node: 0, byte: 0, endpoint: 0 },
+            BorrowedLookupEpisodeCells { fixed: 0, entry: 0, node: m, byte: 0, endpoint: 0 },
+            BorrowedLookupEpisodeCells { fixed: 0, entry: 0, node: 0, byte: m, endpoint: 1 },
+            BorrowedLookupEpisodeCells { fixed: 0, entry: 0, node: 0, byte: 0, endpoint: m },
+        ] {
+            for n in [0, 1, 11, 6553, 65536, m / 2, m - 1, m] {
+                for k in [0, 1, 18, m] {
+                    let wide = (cells.fixed as u128)
+                        .checked_add((n as u128 + 1) * cells.node as u128)
+                        .and_then(|s| s.checked_add(cells.entry as u128))
+                        .and_then(|s| s.checked_add(k as u128 * cells.byte as u128))
+                        .and_then(|s| s.checked_add(cells.endpoint as u128));
+                    let representable = n != m && wide.is_some_and(|s| s <= m as u128);
+                    let exact = wide.filter(|_| representable).map(|s| s as usize);
+                    for cap in [0, 1, exact.unwrap_or(m).saturating_sub(1), exact.unwrap_or(m), m] {
+                        let expected = match exact {
+                            None => Err(Error::Overflow),
+                            Some(s) if s > cap => Err(Error::Capacity),
+                            Some(s) => Ok(s),
+                        };
+                        assert_eq!(borrowed_lookup_episode_residence(n, k, cells, cap), expected,
+                            "n={n} k={k} cap={cap} cells={cells:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Consumes both ORIGINAL owners; cannot be rebound to substitute bytes/baseline.
 pub struct ValueQuote {
     original: OwnedCharged<Vec<u8>>,
@@ -133,6 +229,36 @@ impl ValueQuote {
     /// working charge; the raw owner remains live until those borrows retire.
     /// Errors are fixed Copy codes, never a formatted serde diagnostic.
     pub fn construct(self) -> Result<OwnedCharged<ImportedValue>, Error> {
+        self.construct_selected(
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn construct_selected(
+        self,
+        #[cfg(test)] local: Option<super::ScanObservation>,
+    ) -> Result<OwnedCharged<ImportedValue>, Error> {
+        // Live path retains its independent quote and construction checks.
+        let mut meter = Meter {
+            used: self.resources.work.quotation,
+            limit: self.limits.max_work,
+        };
+        meter.pay(self.resources.work.construction)?;
+        meter.pay(self.resources.work.numeric)?;
+        meter.pay(self.resources.work.census)?;
+        self.construct_paid(
+            #[cfg(test)]
+            local,
+        )
+    }
+
+    // Only called after all future slices have been admitted, before resize or
+    // any factory. The inactive witness reaches this tail without a new meter.
+    fn construct_paid(
+        self,
+        #[cfg(test)] local: Option<super::ScanObservation>,
+    ) -> Result<OwnedCharged<ImportedValue>, Error> {
         let Self {
             original,
             mut charge,
@@ -140,15 +266,6 @@ impl ValueQuote {
             counts,
             resources,
         } = self;
-        // Independent slices already checked as ONE total at quote. Admit them
-        // again before construction (no work/credit is reset or refunded).
-        let mut meter = Meter {
-            used: resources.work.quotation,
-            limit: limits.max_work,
-        };
-        meter.pay(resources.work.construction)?;
-        meter.pay(resources.work.numeric)?;
-        meter.pay(resources.work.census)?;
         charge
             .resize_payload(
                 charge
@@ -160,14 +277,20 @@ impl ValueQuote {
         // Captures original by VALUE: on failure its source guard retires only
         // after Run's initialized Value/frames/partial buffers have retired.
         let result = charge.try_build(|_| {
-            match (Run {
+            let run = Run {
                 original: &original,
                 limits,
                 counts,
                 work: resources.work,
-            })
-            .run()
-            {
+            };
+            #[cfg(not(test))]
+            let value = run.run();
+            #[cfg(test)]
+            let value = match local {
+                Some(facts) => run.run_local(facts),
+                None => run.run(),
+            };
+            match value {
                 Ok(value) => Ok(ImportedValue {
                     value,
                     original,
@@ -232,8 +355,8 @@ const fn compute_bootstrap_bytes() -> Result<usize, Error> {
     bootstrap_checked_fold(&terms)
 }
 
-// Same ordered checked left fold as the former iterator/add expansion. Kept
-// private to this const chain; the shared runtime parser add remains unchanged.
+// Same ordered checked left fold as the former iterator/add expansion. Also
+// reused by inactive logical lookup metadata; runtime parser add is unchanged.
 const fn bootstrap_checked_fold(terms: &[usize]) -> Result<usize, Error> {
     let mut total: usize = 0;
     let mut index = 0;
@@ -329,6 +452,93 @@ fn payload(counts: SourceCounts) -> Result<usize, Error> {
     .try_fold(0, add)
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FreshSmallMapQuoteComparison {
+    pub counts: SourceCounts,
+    pub saved_tree_nodes: usize,
+    pub bounded_integer_numbers: usize,
+    pub legacy_payload: usize,
+    pub fresh_payload: usize,
+    pub fresh_capacity_then_numeric: Result<u128, Error>,
+    pub fresh_capacity_then_bounded_integer_numeric: Result<u128, Error>,
+}
+
+#[cfg(test)]
+fn observe_fresh_small_maps_for_test(
+    original: &OwnedCharged<Vec<u8>>,
+    working: &OwnedExternalCharge,
+    limits: Limits,
+) -> Result<(SourceCounts, super::ScanObservation), Error> {
+    check_original(original, working)?;
+    // Harness-only storage and work, not credited to the ordinary quote.
+    let mut observation = super::ScanObservation::default();
+    let (counts, _) = super::scan_original_policy::<{ super::DEPTH }, false>(
+        original,
+        limits,
+        bootstrap_bytes()?,
+        working,
+        Some(&mut observation),
+    )?;
+    if counts.depth >= CENSUS_SLOTS {
+        return Err(Error::DepthLimit);
+    }
+    Ok((counts, observation))
+}
+
+#[cfg(test)]
+fn fresh_small_map_payload_for_test(
+    legacy_payload: usize,
+    saved_tree_nodes: usize,
+) -> Result<usize, Error> {
+    // Rust 1.85.1 alloc BTreeMap: new has no root; first vacant insert
+    // creates a leaf. node.rs has B=6, CAPACITY=2*B-1, and only a vacant
+    // insert into a full leaf splits. Occupied insert replaces in place.
+    // Builder creates a fresh default serde_json Map and attempts exactly one
+    // insert per raw member. Thus <=11 occurrences need at most one node;
+    // keep one allowance even for empty. For >11 keep legacy 1+m. Do not
+    // credit retirement: each overwritten nested object is counted too.
+    let node = pllm_models::owned_backing::checked_tree_node_bytes::<(String, Value)>()
+        .map_err(|_| Error::Overflow)?;
+    let saved_bytes = super::mul(saved_tree_nodes, node)?;
+    legacy_payload.checked_sub(saved_bytes).ok_or(Error::Overflow)
+}
+
+/// Test-only comparison through the payload and numeric gates. Both numeric
+/// results follow the hypothetical fresh-map capacity gate; only the second
+/// uses the bounded-integer tariff. Use `quote` for the actual legacy result.
+/// Does not evaluate later census/aggregate work gates, owner growth, or
+/// construction (including Number conversion); no retained Value is repriced.
+#[cfg(test)]
+pub(crate) fn compare_fresh_small_map_quote_for_test(
+    original: &OwnedCharged<Vec<u8>>,
+    working: &OwnedExternalCharge,
+    limits: Limits,
+) -> Result<FreshSmallMapQuoteComparison, Error> {
+    let (counts, observation) = observe_fresh_small_maps_for_test(original, working, limits)?;
+    let legacy_payload = payload(counts)?;
+    let fresh_payload =
+        fresh_small_map_payload_for_test(legacy_payload, observation.saved_tree_nodes)?;
+    let fresh_through_build_work = if fresh_payload > limits.max_payload_bytes {
+        Err(Error::Capacity)
+    } else {
+        // Same checked build-work arithmetic precedes numeric_work in quote.
+        shared_build_work(counts, original.payload().len(), 3)
+    };
+    Ok(FreshSmallMapQuoteComparison {
+        counts,
+        saved_tree_nodes: observation.saved_tree_nodes,
+        bounded_integer_numbers: observation.bounded_integer_numbers,
+        legacy_payload,
+        fresh_payload,
+        fresh_capacity_then_numeric: fresh_through_build_work
+            .and_then(|_| numeric_work(counts, limits)),
+        fresh_capacity_then_bounded_integer_numeric: fresh_through_build_work.and_then(|_| {
+            super::bounded_integer_numeric_work(counts, observation.bounded_integer_numbers, limits)
+        }),
+    })
+}
+
 fn traversal_payload_bound(counts: SourceCounts) -> Result<usize, Error> {
     add(
         counts.decoded_string_bytes,
@@ -369,28 +579,67 @@ pub fn quote(
         return Err(Error::DepthLimit);
     }
     let required = payload(counts)?;
+    #[cfg(test)]
+    let required = fresh_small_map_tests::override_payload(required)?;
     if required > limits.max_payload_bytes {
         return Err(Error::Capacity);
     }
     let construction = shared_build_work(counts, original.payload().len(), 3)?;
+    #[cfg(not(test))]
     let numeric = numeric_work(counts, limits)?;
+    #[cfg(test)]
+    let numeric = paired_numeric_tests::quote_numeric(counts, limits)?;
+    finish_quote(original, working, limits, counts, meter, required, construction, numeric)
+}
+
+fn finish_quote(
+    original: OwnedCharged<Vec<u8>>,
+    working: OwnedExternalCharge,
+    limits: Limits,
+    counts: SourceCounts,
+    meter: Meter,
+    required: usize,
+    construction: u128,
+    numeric: u128,
+) -> Result<ValueQuote, Error> {
+    let work = quote_work(limits, counts, meter.used, construction, numeric)?;
+    let mut check = meter;
+    check.pay(construction)?;
+    check.pay(numeric)?;
+    check.pay(work.census)?;
+    quote_resources(original, working, limits, counts, required, work)
+}
+
+fn quote_work(
+    limits: Limits,
+    counts: SourceCounts,
+    quotation: u128,
+    construction: u128,
+    numeric: u128,
+) -> Result<Work, Error> {
     // Two Census DTO steps + Native root reset, then the SAME cursor bound.
     let census = wide_add(3, json_cursor_work(counts)?)?;
     let _ = census_limits(limits, counts, census)?; // no frame pool yet
-    let work = Work {
-        quotation: meter.used,
+    Ok(Work {
+        quotation,
         construction,
         numeric,
         census,
         total: wide_add(
-            meter.used,
+            quotation,
             wide_add(construction, wide_add(numeric, census)?)?,
         )?,
-    };
-    let mut check = meter;
-    check.pay(construction)?;
-    check.pay(numeric)?;
-    check.pay(census)?;
+    })
+}
+
+fn quote_resources(
+    original: OwnedCharged<Vec<u8>>,
+    working: OwnedExternalCharge,
+    limits: Limits,
+    counts: SourceCounts,
+    required: usize,
+    work: Work,
+) -> Result<ValueQuote, Error> {
     let working_charge_bytes = add(
         required.max(working.payload_bytes()),
         size_of::<OwnedCharged<ImportedValue>>(),
@@ -411,6 +660,240 @@ pub fn quote(
     })
 }
 
+// Selected C9 candidate only. Fixed logical controls, not instruction counts:
+// post-scan quotation tariff/hand-off, then replay setup, fixed comparison and
+// hand-off, plus per-number dispatch, tag fetch/check and tariff selection.
+// The ordinary build slice already includes ONE measured replay scan, including
+// its local object/number events. The numeric slice ONLY funds Number helpers.
+#[cfg(test)]
+const LOCAL_QUOTE_CONTROL: u128 = 8;
+#[cfg(test)]
+fn local_build_control(counts: SourceCounts) -> Result<u128, Error> {
+    wide_add(24, super::wide_mul(4, counts.numbers as u128)?)
+}
+
+#[cfg(test)]
+fn local_bootstrap_extra() -> Result<usize, Error> {
+    use super::ScanObservation;
+    // Additional typed controls and endpoint overlap only: quote observation,
+    // its selected-call origin/destination slots, replay report, borrow/control
+    // pair, tag/charge temporaries and common-tail call endpoints. Span size,
+    // ordinary Builder/census layouts and retained ImportedValue are unchanged.
+    let endpoints = [
+        super::mul(4, size_of::<ScanObservation>())?,
+        super::mul(2, size_of::<Option<ScanObservation>>())?,
+        super::mul(2, size_of::<SourceCounts>())?,
+        super::mul(2, size_of::<Option<(&mut ScanObservation, &mut SourceCounts)>>())?,
+        size_of::<(usize, bool, u128, u128)>(),
+        size_of::<(SourceCounts, Meter)>(),
+        size_of::<Result<(SourceCounts, Meter), Error>>(),
+        size_of::<Run<'_>>(),
+        super::mul(2, size_of::<Result<usize, Error>>())?,
+        size_of::<Result<ValueQuote, Error>>(),
+        size_of::<Result<Value, Error>>(),
+        size_of::<Result<OwnedCharged<ImportedValue>, Error>>(),
+        // Selected continuous-meter borrow endpoints, prefix return layout,
+        // and shared work/resource tails. Deliberately additive: no new
+        // lifetime overlay credit. Prior-debit probes use this same layout.
+        super::mul(4, size_of::<&mut Meter>())?,
+        super::mul(2, size_of::<(SourceCounts, usize, u128, ScanObservation)>())?,
+        size_of::<Result<(SourceCounts, usize, u128, ScanObservation), Error>>(),
+        size_of::<Result<Work, Error>>(),
+        size_of::<Work>(),
+        size_of::<ValueQuote>(),
+        size_of::<Result<ValueQuote, Error>>(),
+    ];
+    endpoints.into_iter().try_fold(0, add)
+}
+
+#[cfg(test)]
+pub(crate) fn local_bootstrap_bytes() -> Result<usize, Error> {
+    add(bootstrap_bytes()?, local_bootstrap_extra()?)
+}
+
+/// Explicit inactive C9 candidate. Uses one quotation scan and one replay of
+/// the same immutable owner; does not scope or read the old witness selector.
+/// Local logical accounting only: no original-ledger work payer, acquisition,
+/// allocator/RSS or dependency/native stack claim. Opaque tree/drop glue and
+/// deallocation remain unpriced, not zero; no new retirement tariff.
+#[cfg(test)]
+pub(crate) fn construct_locally_metered_candidates_for_test(
+    original: OwnedCharged<Vec<u8>>,
+    working: OwnedExternalCharge,
+    limits: Limits,
+) -> Result<OwnedCharged<ImportedValue>, Error> {
+    let mut meter = Meter { used: 0, limit: limits.max_work };
+    construct_local_with_meter(original, working, limits, &mut meter)
+}
+
+#[cfg(test)]
+const MANIFEST_C9_MAX_SOURCE_BYTES: usize = 1 << 20;
+
+/// Closed stages of the private borrowed-input attempt. Preserve the underlying
+/// error; no fallback to ordinary quote, a second acquisition, or a retry token.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BorrowedManifestC9Error {
+    Length,
+    Prepay(Error),
+    Raw(NativeError),
+    BootstrapLayout(Error),
+    BootstrapCharge(NativeError),
+    C9(Error),
+}
+
+// Additive path table: one unit per named logical source operation, branch,
+// handoff or retirement. Reserve ALL rows, even when an earlier row refuses.
+// A call's own internal operations are counted in its expansion row, not as
+// another invocation. Opaque primitives count once, not by machine steps.
+//
+// Path / row                        Fixed units (upper bound)
+// Raw or working charge, per call    8: size, add, check, reserve handoff,
+//                                       Arc clone, guard assembly, Result, return
+// Raw charge argument                1: raw.len() in acquire_raw
+// One reserve, up to three calls    12: limit read/updater setup, checked add,
+//                                       branch, limit test, Option, atomic update,
+//                                       error adapter/check, sum/max, Result/return
+// Raw inline admission              20: try_build sizes/sub/check, payload
+//                                       access/sub/add/check, resize dispatch,
+//                                       resize size/add/check, grow test/delta/
+//                                       reserve handoff/check (or release), guard
+//                                       update, resize Result/return/check
+// Raw copy-window admission         12: budget accessor, used read, length read,
+//                                       checked add, Option adapter, `?`, peak
+//                                       call, limit decision, atomic
+//                                       max, peak Result/return, caller `?`
+// Raw factory / success transfer    32: sum of the following groups:
+//   Callback entry                   4: closure capture, build dispatch,
+//                                       budget argument, closure entry
+//   Reserve Vec                      7: Vec init, length read, reserve call,
+//                                       error adapter, error mapping, `?`,
+//                                       refusal return
+//   Exact capacity and copy          6: capacity read, length read, comparison,
+//                                       branch, refusal return, copy dispatch
+//   Test hook sites                  5: two checkpoint calls, two `?` checks,
+//                                       one RAW_COPY.with call
+//   Success and return               7: Vec Ok, callback return, build `?`,
+//                                       owner assembly, owner Ok, try_build
+//                                       return, acquire_raw return
+//   Padding                          3: spare fixed control units
+// Bootstrap layout           12 + 7*4 + 19*6: const getter, helper setup/array/
+//                                       fold endpoints and final add; seven
+//                                       size products (size, checked multiply,
+//                                       adapter, check); 19 fold terms (size or
+//                                       computed slot, iterator step, add,
+//                                       adapter, check, accumulator handoff)
+// C9 handoff / outer return         12: raw/layout/working adapters and checks,
+//                                       two owner moves, meter loan, call,
+//                                       stage mapping, Result return
+// Cleanup (normal or unwind)         9: one raw Vec retirement request, two
+//                                       guard retirements (drop, byte release,
+//                                       atomic subtract, Arc release each)
+//
+// These rows cover the fixed borrowed boundary, not C9 parser/build/census
+// operations or their opaque Value retirement. The copy adds one source read
+// and one destination write per byte; u8 has no element destructor. Excludes
+// allocator/deallocator internals, native stack/RSS, CPU and atomic retry costs,
+// test-hook internals, root construction and caller input residence. The first
+// length check, fee calculation and first Meter::pay (including its refusal
+// adapter/return) are an unpaid bounded metadata gate, not retrospectively paid.
+#[cfg(test)]
+const MANIFEST_C9_ACQUIRE_FIXED: u128 =
+    2 * 8 + 1 + 3 * 12 + 20 + 12 + (4 + 7 + 6 + 5 + 7 + 3)
+    + (12 + 7 * 4 + 19 * 6) + 12 + 9;
+
+/// Private test seam, not Manifest validation, source authority or production
+/// routing. On success `work.quotation` and `work.total` include acquisition;
+/// existing construction, numeric and census slices stay disjoint.
+#[cfg(test)]
+pub(crate) fn construct_borrowed_manifest_c9_for_test(
+    root: &pllm_garble::shared_allocation::OwnedBudget,
+    raw: &[u8],
+    limits: Limits,
+) -> Result<OwnedCharged<ImportedValue>, BorrowedManifestC9Error> {
+    use BorrowedManifestC9Error as Stage;
+
+    let n = raw.len();
+    if n == 0 || n > MANIFEST_C9_MAX_SOURCE_BYTES.min(limits.max_source_bytes) {
+        return Err(Stage::Length);
+    }
+    let mut meter = Meter { used: 0, limit: limits.max_work };
+    let acquisition = super::wide_mul(2, n as u128)
+        .and_then(|copy| wide_add(MANIFEST_C9_ACQUIRE_FIXED, copy))
+        .map_err(Stage::Prepay)?;
+    meter.pay(acquisition).map_err(Stage::Prepay)?;
+
+    let original = crate::original_source::acquire_raw(root, raw).map_err(Stage::Raw)?;
+    let bootstrap = local_bootstrap_bytes().map_err(Stage::BootstrapLayout)?;
+    let working = root.charge_external(bootstrap).map_err(Stage::BootstrapCharge)?;
+    construct_local_with_meter(original, working, limits, &mut meter).map_err(Stage::C9)
+}
+
+// Caller may prepay borrowed acquisition or inject controlled prior work on
+// this same meter. Neither case establishes a production entry price.
+#[cfg(test)]
+fn construct_local_with_meter(
+    original: OwnedCharged<Vec<u8>>,
+    working: OwnedExternalCharge,
+    limits: Limits,
+    meter: &mut Meter,
+) -> Result<OwnedCharged<ImportedValue>, Error> {
+    let (counts, required, construction, facts) =
+        local_quote_prefix(&original, &working, limits, meter)?;
+    let numeric = super::bounded_integer_numeric_work(counts, facts.bounded_integer_numbers, limits)?;
+    let work = quote_work(limits, counts, meter.used, construction, numeric)?;
+    // ONE aggregate admission on the actual caller-owned top-level meter.
+    // Replay and Number helpers retain their independently bounded child meters.
+    meter.pay(wide_add(construction, wide_add(numeric, work.census)?)?)?;
+    quote_resources(original, working, limits, counts, required, work)?
+        .construct_paid(Some(facts))
+}
+
+/// Quote through the ordinary numeric gate with only the small-map backing
+/// refinement. No construction/replay or original-ledger work debit.
+#[cfg(test)]
+pub(crate) fn quote_fresh_small_map_ordinary_numeric_for_test(
+    original: OwnedCharged<Vec<u8>>,
+    working: OwnedExternalCharge,
+    limits: Limits,
+) -> Result<u128, Error> {
+    let mut meter = Meter { used: 0, limit: limits.max_work };
+    let (counts, _, _, _) = local_quote_prefix(&original, &working, limits, &mut meter)?;
+    numeric_work(counts, limits)
+}
+
+#[cfg(test)]
+fn local_quote_prefix(
+    original: &OwnedCharged<Vec<u8>>,
+    working: &OwnedExternalCharge,
+    limits: Limits,
+    meter: &mut Meter,
+) -> Result<(SourceCounts, usize, u128, super::ScanObservation), Error> {
+    check_original(original, working)?;
+    let bootstrap = local_bootstrap_bytes()?;
+    if working.payload_bytes() < bootstrap {
+        return Err(Error::Bootstrap);
+    }
+    let mut facts = super::ScanObservation::local();
+    let counts = super::scan_original_body::<{ super::DEPTH }, false>(
+        original, limits, bootstrap, working, meter, Some(&mut facts),
+    )?;
+    meter.pay(LOCAL_QUOTE_CONTROL)?;
+    if counts.depth >= CENSUS_SLOTS {
+        return Err(Error::DepthLimit);
+    }
+    let legacy_with_extra = add(payload(counts)?, local_bootstrap_extra()?)?;
+    let required = fresh_small_map_payload_for_test(legacy_with_extra, facts.saved_tree_nodes)?;
+    if required > limits.max_payload_bytes {
+        return Err(Error::Capacity);
+    }
+    let construction = wide_add(
+        shared_build_work(counts, original.payload().len(), 3)?,
+        local_build_control(counts)?,
+    )?;
+    Ok((counts, required, construction, facts))
+}
+
 struct Run<'a> {
     original: &'a OwnedCharged<Vec<u8>>,
     limits: Limits,
@@ -420,9 +903,28 @@ struct Run<'a> {
 impl Run<'_> {
     fn run(self) -> Result<Value, Error> {
         let spans = replay(self.original, self.counts, self.limits)?;
+        self.build_and_census(&spans)
+    }
+
+    #[cfg(test)]
+    fn run_local(self, quoted: super::ScanObservation) -> Result<Value, Error> {
+        let mut facts = super::ScanObservation::local();
+        let mut actual = SourceCounts::default();
+        let spans = super::replay_policy::<{ super::DEPTH }, false>(
+            self.original, self.counts, self.limits, Some((&mut facts, &mut actual)),
+        )?;
+        // Both comparisons are prepaid by local_build_control. scan_work is
+        // part of SourceCounts equality: success requires exact replay debit.
+        if actual != self.counts || facts != quoted {
+            return Err(Error::Schema);
+        }
+        self.build_and_census(&spans)
+    }
+
+    fn build_and_census(self, spans: &[Span]) -> Result<Value, Error> {
         let builder = Builder {
             raw: self.original.payload(),
-            spans: &spans,
+            spans,
             numeric: Cell::new(Meter {
                 used: 0,
                 limit: self.work.numeric,
@@ -448,6 +950,12 @@ impl Run<'_> {
         if backing > source_backing(self.counts, size_of::<Value>())? {
             return Err(Error::Capacity);
         }
+        #[cfg(test)]
+        fresh_small_map_tests::record_retained_census(
+            backing,
+            limits.max_backing_bytes,
+            self.counts,
+        );
         Ok(value)
     }
 }
@@ -455,6 +963,640 @@ impl Run<'_> {
 #[cfg(test)]
 #[path = "json_value_input_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "json_value_input_borrowed_manifest_tests.rs"]
+mod borrowed_manifest_tests;
+
+#[cfg(test)]
+#[path = "json_value_exact_wide_tests.rs"]
+pub(crate) mod exact_wide_tests;
+
+#[cfg(test)]
+mod fresh_small_map_tests {
+    use super::*;
+    use crate::plan_input::{allocation_factories_for_test, FACTORIES};
+    use pllm_garble::shared_allocation::{OwnedBudget, MAX_ALLOCATION_BYTES};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct RetainedCensus {
+        backing: usize,
+        backing_cap: usize,
+        legacy_source_bound: usize,
+    }
+
+    thread_local! {
+        static SAVED_TREE_NODES: Cell<Option<usize>> = const { Cell::new(None) };
+        static RETAINED_CENSUS: Cell<Option<RetainedCensus>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn record_retained_census(backing: usize, backing_cap: usize, counts: SourceCounts) {
+        // Only called after both gates passed. Observe the unchanged comparison
+        // operand without introducing another fallible step into the run.
+        if let Ok(legacy_source_bound) = source_backing(counts, size_of::<Value>()) {
+            RETAINED_CENSUS.with(|trace| trace.set(Some(RetainedCensus {
+                backing,
+                backing_cap,
+                legacy_source_bound,
+            })));
+        }
+    }
+
+    pub(super) fn take_retained_census() -> Option<(usize, usize, usize)> {
+        RETAINED_CENSUS.with(Cell::take).map(|trace| {
+            (trace.backing, trace.backing_cap, trace.legacy_source_bound)
+        })
+    }
+
+    pub(super) fn override_payload(legacy: usize) -> Result<usize, Error> {
+        match SAVED_TREE_NODES.with(Cell::take) {
+            Some(saved) => fresh_small_map_payload_for_test(legacy, saved),
+            None => Ok(legacy),
+        }
+    }
+
+    // Disposable construction witness, not a complete quote. Its observation
+    // pass and controls are outside the ordinary C9 slices/byte charge. The
+    // actual quote scans again using the same immutable owners and selects only
+    // a different construction payload. The census still takes the fixture
+    // cap and compares against the legacy source backing bound.
+    pub(super) fn construction_witness(
+        original: OwnedCharged<Vec<u8>>,
+        working: OwnedExternalCharge,
+        limits: Limits,
+    ) -> Result<ValueQuote, Error> {
+        let (_, observation) = observe_fresh_small_maps_for_test(&original, &working, limits)?;
+        struct ClearOverride;
+        impl Drop for ClearOverride {
+            fn drop(&mut self) {
+                let _ = SAVED_TREE_NODES.with(Cell::take);
+            }
+        }
+        let _clear = ClearOverride;
+        SAVED_TREE_NODES.with(|saved| {
+            assert!(saved.get().is_none());
+            saved.set(Some(observation.saved_tree_nodes));
+        });
+        quote(original, working, limits)
+    }
+
+    fn limits() -> Limits {
+        Limits {
+            max_source_bytes: 4096,
+            max_nodes: 256,
+            max_depth: 16,
+            max_string_bytes: 256,
+            max_number_bytes: 16,
+            max_number_work: 100_000,
+            max_work: 1_000_000,
+            max_payload_bytes: MAX_ALLOCATION_BYTES,
+        }
+    }
+
+    fn owners(root: &OwnedBudget, raw: &[u8]) -> (OwnedCharged<Vec<u8>>, OwnedExternalCharge) {
+        let original = root
+            .charge_external(raw.len())
+            .unwrap()
+            .try_build(|_| {
+                let mut bytes = Vec::with_capacity(raw.len());
+                bytes.extend_from_slice(raw);
+                assert_eq!(bytes.capacity(), raw.len());
+                Ok(bytes)
+            })
+            .unwrap();
+        let working = root.charge_external(bootstrap_bytes().unwrap()).unwrap();
+        (original, working)
+    }
+
+    fn distinct_object(width: usize) -> String {
+        // Preserve insertion order in the literal input, not a serialized Map.
+        let entries: Vec<_> = (0..width).map(|i| format!(r#""k{i}":0"#)).collect();
+        format!("{{{}}}", entries.join(","))
+    }
+
+    fn node_bytes() -> usize {
+        pllm_models::owned_backing::checked_tree_node_bytes::<(String, Value)>().unwrap()
+    }
+
+    fn null_map(width: usize) -> String {
+        let fields: Vec<_> = (0..width).map(|n| format!(r#""k{n:02}":null"#)).collect();
+        format!("{{{}}}", fields.join(","))
+    }
+
+    // Independent logical layout arithmetic. Use the named control sizes, not
+    // payload()/source_backing()/active_frames() or the tree pricing helper.
+    // This is the 16-slot policy allowance, not measured std node allocation.
+    const NODE_ALLOWANCE: usize =
+        16 * (size_of::<(String, Value)>() + size_of::<usize>()) + 128;
+
+    fn map_only_payload(spans: usize, depth: usize, keys: usize, tree_nodes: usize) -> usize {
+        let layout = super::super::json_layout_scalars().unwrap();
+        bootstrap_bytes().unwrap()
+            + spans * layout.span
+            + 2 * (depth + 2) * layout.frame_slots
+            + layout.number_resources
+            + keys
+            + tree_nodes * NODE_ALLOWANCE
+    }
+
+    #[test]
+    fn fresh_small_map_construction_exact_and_short_with_legacy_census() {
+        let floor = OwnedBudget::resources().unwrap().initial_reserved_bytes;
+        for (width, fresh_nodes, retained_nodes) in [(0, 1, 1), (11, 1, 11), (12, 13, 12)] {
+            // Exercise width 11 inside a chain so the unchanged retained
+            // backing cap has explicit headroom without spending that credit
+            // on additional map members. Other widths use a root map.
+            let wrappers = if width == 11 { 8 } else { 0 };
+            let raw = format!(
+                "{}{}{}",
+                r#"{"x":"#.repeat(wrappers),
+                null_map(width),
+                "}".repeat(wrappers),
+            );
+            let raw = raw.as_bytes();
+            let members = width + wrappers;
+            let keys = 3 * width + wrappers;
+            let legacy_nodes = 1 + width + 2 * wrappers;
+            let fresh_nodes = fresh_nodes + wrappers;
+            let legacy_source = legacy_nodes * NODE_ALLOWANCE + keys;
+            let retained = (retained_nodes + wrappers) * NODE_ALLOWANCE + keys;
+            let legacy_payload = map_only_payload(1 + 2 * members, 1 + wrappers, keys, legacy_nodes);
+            let fresh_payload = map_only_payload(1 + 2 * members, 1 + wrappers, keys, fresh_nodes);
+            assert!(retained <= fresh_payload);
+            let expected_peak = floor
+                + size_of::<OwnedCharged<Vec<u8>>>()
+                + raw.len()
+                + fresh_payload
+                + size_of::<OwnedCharged<ImportedValue>>();
+            let mut caps = Limits {
+                max_number_work: 0,
+                max_payload_bytes: legacy_payload,
+                ..limits()
+            };
+
+            let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+            let (original, working) = owners(&root, raw);
+            let comparison =
+                compare_fresh_small_map_quote_for_test(&original, &working, caps).unwrap();
+            assert_eq!(
+                (comparison.legacy_payload, comparison.fresh_payload),
+                (legacy_payload, fresh_payload),
+            );
+            let legacy = quote(original, working, caps).unwrap();
+            let legacy_work = legacy.resources().work;
+            assert_eq!(legacy_work.numeric, 0);
+            let legacy = legacy.construct().unwrap();
+            assert_eq!(RETAINED_CENSUS.with(Cell::take), Some(RetainedCensus {
+                backing: retained, backing_cap: legacy_payload, legacy_source_bound: legacy_source,
+            }));
+            if width == 11 {
+                // The old comparison must not be changed to the fresh source
+                // backing, even though the census still fits the payload cap.
+                assert!(retained > fresh_nodes * NODE_ALLOWANCE + keys);
+                let (original, working) = owners(&root, raw);
+                assert!(matches!(quote(original, working, Limits {
+                    max_payload_bytes: fresh_payload, ..caps
+                }), Err(Error::Capacity)));
+            }
+
+            caps.max_payload_bytes = fresh_payload - 1;
+            let (original, working) = owners(&root, raw);
+            let before = allocation_factories_for_test();
+            assert!(matches!(construction_witness(original, working, caps), Err(Error::Capacity)));
+            assert_eq!(allocation_factories_for_test(), before);
+
+            caps.max_payload_bytes = fresh_payload;
+            caps.max_work = legacy_work.total;
+            for (root_limit, success) in [(expected_peak - 1, false), (expected_peak, true)] {
+                let root = OwnedBudget::new(root_limit).unwrap();
+                let (original, working) = owners(&root, raw);
+                let q = construction_witness(original, working, caps).unwrap();
+                assert_eq!(q.resources().required_working_payload, fresh_payload);
+                assert_eq!(q.resources().work, legacy_work); // ordinary slices only
+                let before = allocation_factories_for_test();
+                let result = q.construct();
+                if success {
+                    let out = result.unwrap();
+                    assert_eq!(allocation_factories_for_test() - before, 1 + 2 * members);
+                    assert_eq!(out.payload().value(), legacy.payload().value());
+                    assert_eq!(out.payload().raw(), raw);
+                    let inner = (0..wrappers).fold(out.payload().value(), |value, _| &value["x"]);
+                    let map = inner.as_object().unwrap();
+                    assert_eq!(map.len(), width);
+                    assert!(map.values().all(Value::is_null));
+                    assert_eq!(root.budget().used_bytes(), expected_peak);
+                    assert_eq!(RETAINED_CENSUS.with(Cell::take), Some(RetainedCensus {
+                        backing: retained, backing_cap: fresh_payload, legacy_source_bound: legacy_source,
+                    }));
+                    drop(out);
+                } else {
+                    // Bootstrap and payload growth fit; the final inline owner
+                    // admission is one byte short, before replay's first factory.
+                    assert!(matches!(result, Err(Error::Native(NativeError::Resource))));
+                    assert_eq!(allocation_factories_for_test(), before);
+                    assert_eq!(RETAINED_CENSUS.with(Cell::take), None);
+                    assert_eq!(root.budget().admitted_peak_bytes(), expected_peak
+                        - size_of::<OwnedCharged<ImportedValue>>() + size_of::<OwnedExternalCharge>());
+                }
+                assert_eq!(root.budget().used_bytes(), floor);
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_small_map_construction_still_refuses_retained_census_cap() {
+        // Same 11-wide fresh maps, but enough siblings to exceed the retained
+        // cap after construction. Array slots keep their ordinary tariff.
+        const MAPS: usize = 64;
+        let raw = format!("[{}]", vec![null_map(11); MAPS].join(","));
+        let slots = MAPS * size_of::<Value>();
+        let fresh = map_only_payload(1 + MAPS * 23, 2, MAPS * 33, MAPS) + slots;
+        let retained = MAPS * (11 * NODE_ALLOWANCE + 33) + slots;
+        let legacy = fresh + MAPS * 11 * NODE_ALLOWANCE;
+        assert!(fresh < retained && retained <= legacy);
+        let caps = Limits {
+            max_payload_bytes: legacy,
+            max_source_bytes: 1 << 14,
+            max_nodes: 2048,
+            max_number_work: 0,
+            ..limits()
+        };
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let floor = root.budget().used_bytes();
+        let (original, working) = owners(&root, raw.as_bytes());
+        drop(quote(original, working, caps).unwrap().construct().unwrap());
+        assert_eq!(RETAINED_CENSUS.with(Cell::take).unwrap().backing, retained);
+
+        let (original, working) = owners(&root, raw.as_bytes());
+        let q = construction_witness(
+            original,
+            working,
+            Limits { max_payload_bytes: fresh, ..caps },
+        ).unwrap();
+        assert_eq!(q.resources().required_working_payload, fresh);
+        let before = allocation_factories_for_test();
+        assert!(matches!(q.construct(), Err(Error::Census)));
+        assert_eq!(allocation_factories_for_test() - before, 2 + MAPS * 22);
+        assert_eq!(RETAINED_CENSUS.with(Cell::take), None);
+        assert_eq!(root.budget().used_bytes(), floor);
+    }
+
+    #[test]
+    fn fresh_small_map_construction_duplicate_overlap_and_cleanup() {
+        use projection::probes::{Kind, Scope};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        // Five fresh nonempty maps, including both nested trees that coexist just
+        // before replacing escaped 'a'; seven raw key/value occurrences.
+        let raw = br#"{"a":{"old":{"x":null}},"\u0061":{"new":{"y":null}},"z":null}"#;
+        let required = map_only_payload(15, 3, 11, 5);
+        let caps = Limits {
+            max_number_work: 0,
+            max_payload_bytes: required,
+            ..limits()
+        };
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let floor = root.budget().used_bytes();
+        let fresh = || {
+            let (original, working) = owners(&root, raw);
+            construction_witness(original, working, caps).unwrap()
+        };
+        let q = fresh();
+        let peak = floor
+            + size_of::<OwnedCharged<Vec<u8>>>()
+            + raw.len()
+            + required
+            + size_of::<OwnedCharged<ImportedValue>>();
+        assert_eq!(q.counts().map_entries, 7);
+        assert_eq!(q.resources().required_working_payload, required);
+        let out = q.construct().unwrap();
+        assert_eq!(out.payload().value(), &serde_json::json!({"a": {"new": {"y": null}}, "z": null}));
+        assert_eq!(RETAINED_CENSUS.with(Cell::take), Some(RetainedCensus {
+            backing: 4 * NODE_ALLOWANCE + 6,
+            backing_cap: required,
+            legacy_source_bound: 12 * NODE_ALLOWANCE + 11,
+        }));
+        assert_eq!(root.budget().used_bytes(), peak);
+        drop(out);
+        assert_eq!(root.budget().used_bytes(), floor);
+
+        // Replay, seven keys, seven insert attempts. At 13 the completed new
+        // tree and decoded key have not been inserted; the old tree is still
+        // live in the parent. At 14 insertion already retired the old tree.
+        for (site, unwind) in [(13, false), (13, true), (14, false)] {
+            let q = fresh();
+            let raw_ptr = q.original.payload().as_ptr();
+            let scope = Scope::start(None);
+            let previous = FACTORIES.with(|state| {
+                state.replace((0, (!unwind).then_some(site), unwind.then_some(site)))
+            });
+            let result = catch_unwind(AssertUnwindSafe(|| q.construct()));
+            let reached = allocation_factories_for_test();
+            FACTORIES.with(|state| state.set(previous));
+            if unwind {
+                assert!(result.is_err());
+            } else {
+                assert!(matches!(result.unwrap(), Err(Error::Factory)));
+            }
+            assert_eq!(reached, site);
+            assert_eq!(RETAINED_CENSUS.with(Cell::take), None);
+            // Existing post-builder probe: all recursive locals have unwound,
+            // original raw and working coverage still live; not a per-drop trace.
+            let events = scope.events();
+            assert_eq!(events.len(), 1);
+            let (kind, raw) = events[0];
+            assert_eq!(kind, Kind::BuilderReturnedErrorOrUnwound);
+            let raw = raw.unwrap();
+            assert_eq!(raw.pointer, raw_ptr);
+            assert_eq!(raw.counter, std::ptr::from_ref(root.budget()));
+            assert_eq!(raw.used, peak);
+            assert_eq!(root.budget().used_bytes(), floor);
+        }
+    }
+
+    #[test]
+    fn fresh_candidate_keeps_one_node_at_zero_and_eleven_but_not_twelve() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        for (width, fresh_nodes) in [(0, 1), (11, 1), (12, 13)] {
+            let raw = distinct_object(width);
+            let (original, working) = owners(&root, raw.as_bytes());
+            let limits = limits();
+            let comparison = compare_fresh_small_map_quote_for_test(&original, &working, limits)
+                .unwrap();
+            assert_eq!(comparison.counts.objects, 1);
+            assert_eq!(comparison.counts.map_entries, width);
+            assert_eq!(comparison.saved_tree_nodes, 1 + width - fresh_nodes);
+            let quote = quote(original, working, limits).unwrap();
+            assert_eq!(comparison.legacy_payload, quote.resources().required_working_payload);
+            assert_eq!(comparison.fresh_capacity_then_numeric, Ok(quote.resources().work.numeric));
+            assert_eq!(
+                comparison.legacy_payload - comparison.fresh_payload,
+                (1 + width - fresh_nodes) * node_bytes(),
+            );
+            let value = quote.construct().unwrap();
+            assert_eq!(value.payload().value().as_object().unwrap().len(), width);
+        }
+    }
+
+    #[test]
+    fn escaped_duplicate_saves_overwritten_objects_without_using_retained_width() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        for (extra, savings) in [(0, 5), (10, 3)] {
+            let raw = format!(
+                r#"{{"a":{{"discard":[{{"gone":0}}]}}{},"\u0061":{{"last":1}}}}"#,
+                r#", "a":null"#.repeat(extra),
+            );
+            let (original, working) = owners(&root, raw.as_bytes());
+            let comparison = compare_fresh_small_map_quote_for_test(&original, &working, limits())
+                .unwrap();
+            assert_eq!(comparison.counts.objects, 4);
+            assert_eq!(comparison.counts.map_entries, 5 + extra);
+            assert_eq!(comparison.saved_tree_nodes, savings);
+            assert_eq!(comparison.legacy_payload - comparison.fresh_payload, savings * node_bytes());
+            let value = quote(original, working, limits()).unwrap().construct().unwrap();
+            assert_eq!(value.payload().value(), &serde_json::json!({"a": {"last": 1}}));
+        }
+    }
+
+    #[test]
+    fn fresh_capacity_boundary_precedes_numeric_without_repricing_legacy_census() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let raw = distinct_object(11);
+        let (original, working) = owners(&root, raw.as_bytes());
+        let mut caps = limits();
+        let comparison = compare_fresh_small_map_quote_for_test(&original, &working, caps)
+            .unwrap();
+        let numeric = comparison.fresh_capacity_then_numeric.unwrap();
+        assert!(numeric > 0);
+        caps.max_number_work = 0;
+        for (cap, expected) in [
+            (comparison.fresh_payload - 1, Error::Capacity),
+            (comparison.fresh_payload, Error::NumberWorkLimit),
+        ] {
+            caps.max_payload_bytes = cap;
+            let (original, working) = owners(&root, raw.as_bytes());
+            let hypothetical = compare_fresh_small_map_quote_for_test(&original, &working, caps)
+                .unwrap();
+            assert_eq!(hypothetical.fresh_capacity_then_numeric, Err(expected));
+            assert!(matches!(quote(original, working, caps), Err(Error::Capacity)));
+        }
+
+        caps.max_number_work = numeric;
+        caps.max_payload_bytes = comparison.fresh_payload;
+        let (original, working) = owners(&root, raw.as_bytes());
+        let at_fresh = compare_fresh_small_map_quote_for_test(&original, &working, caps)
+            .unwrap();
+        assert_eq!(at_fresh.fresh_capacity_then_numeric, Ok(numeric));
+        assert!(matches!(quote(original, working, caps), Err(Error::Capacity)));
+
+        caps.max_payload_bytes = comparison.legacy_payload - 1;
+        let (original, working) = owners(&root, raw.as_bytes());
+        assert!(matches!(quote(original, working, caps), Err(Error::Capacity)));
+        caps.max_payload_bytes = comparison.legacy_payload;
+        let (original, working) = owners(&root, raw.as_bytes());
+        let quote = quote(original, working, caps).unwrap();
+        let work = quote.resources().work;
+        let value = quote.construct().unwrap();
+
+        // Independent retained-Value census still prices per retained member,
+        // not the fresh parser's one-node hypothesis. No reduced charge or
+        // census comparison is issued by the candidate.
+        let mut frames = CensusPool([const { NativeFrame::empty() }; CENSUS_SLOTS]);
+        let limits = census_limits(caps, comparison.counts, work.census).unwrap();
+        let mut session = census::Census::new(&mut frames.0, limits).unwrap();
+        let backing = session.json(value.payload().value()).unwrap().backing_bytes();
+        assert_eq!(backing, 11 * node_bytes() + comparison.counts.decoded_string_bytes);
+        let fresh_source_backing = node_bytes() + comparison.counts.decoded_string_bytes;
+        assert!(backing > fresh_source_backing);
+        assert!(backing <= source_backing(comparison.counts, size_of::<Value>()).unwrap());
+    }
+
+    #[test]
+    fn bounded_integer_mixed_spellings_keep_exact_span_number_semantics() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let cases = [
+            ("0", true),
+            ("1", true),
+            ("-1", true),
+            ("999999999999999999", true),
+            ("-999999999999999999", true),
+            ("1000000000000000000", false), // representable, but 19 digits
+            ("-1000000000000000000", false),
+            ("-0", false),
+            ("0.0", false),
+            ("-0.0", false),
+            ("1e0", false),
+            ("-1E+2", false),
+            ("0e-9", false),
+            ("18446744073709551616", false),
+            ("-9223372036854775809", false),
+        ];
+        let caps = Limits { max_number_bytes: 32, ..limits() };
+        let spellings: Vec<_> = cases.iter().map(|&(spelling, _)| spelling).collect();
+        // The overwritten 7 is real numeric work; numeric-looking keys/strings aren't.
+        let raw = format!(r#"{{"a":7,"\u0061":[ {} ],"0":"-0"}}"#, spellings.join(", "));
+        let (original, working) = owners(&root, raw.as_bytes());
+        let mixed = compare_fresh_small_map_quote_for_test(&original, &working, caps).unwrap();
+        let n = 1 + cases.len();
+        let b = 1 + spellings.iter().map(|s| s.len()).sum::<usize>();
+        let s = 1 + cases.iter().filter(|&&(_, bounded)| bounded).count();
+        assert_eq!(mixed.saved_tree_nodes, 3);
+        assert_eq!((mixed.counts.numbers, mixed.counts.number_bytes), (n, b));
+        assert_eq!(mixed.bounded_integer_numbers, s);
+        let legacy = quote(original, working, caps).unwrap();
+        assert_eq!(legacy.counts().scan_work, mixed.counts.scan_work);
+        assert_eq!(legacy.resources().work.numeric, (6 * b + 2102 * n) as u128);
+        assert_eq!(mixed.fresh_capacity_then_numeric, Ok(legacy.resources().work.numeric));
+        assert_eq!(
+            mixed.fresh_capacity_then_bounded_integer_numeric,
+            Ok((6 * b + 4 * n + 2098 * (n - s)) as u128),
+        );
+        let value = legacy.construct().unwrap();
+        let array = value.payload().value()["a"].as_array().unwrap();
+        assert_eq!(array.len(), cases.len());
+        for ((spelling, bounded), actual) in cases.into_iter().zip(array) {
+            // Isolate individual classifications so false positives and false
+            // negatives cannot cancel in the mixed count.
+            let (original, working) = owners(&root, spelling.as_bytes());
+            let scalar = compare_fresh_small_map_quote_for_test(&original, &working, caps).unwrap();
+            assert_eq!(scalar.bounded_integer_numbers, bounded as usize, "{spelling}");
+            let expected = serde_json::from_slice::<serde_json::Number>(spelling.as_bytes()).unwrap();
+            let Value::Number(actual) = actual else {
+                panic!("constructed non-Number for {spelling}");
+            };
+            assert_eq!(actual, &expected, "{spelling}");
+            assert_eq!(actual.is_f64(), expected.is_f64(), "{spelling}");
+            if actual.is_f64() {
+                assert_eq!(actual.as_f64().unwrap().to_bits(), expected.as_f64().unwrap().to_bits());
+            }
+            if spelling == "-0" {
+                assert!(actual.is_f64());
+                assert_eq!(actual.as_f64().unwrap().to_bits(), (-0.0_f64).to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_integer_all_simple_inventory_matches_integer_and_serde_oracles() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let mut spellings = vec![String::from("0")];
+        let mut expected = vec![serde_json::Number::from(0_u64)];
+        for digits in 1..=18 {
+            let magnitude = 10_u64.pow(digits) - 1;
+            spellings.extend([magnitude.to_string(), format!("-{magnitude}")]);
+            expected.extend([
+                serde_json::Number::from(magnitude),
+                serde_json::Number::from(-(magnitude as i64)),
+            ]);
+        }
+        let raw = format!("[{}]", spellings.join(","));
+        let (original, working) = owners(&root, raw.as_bytes());
+        let caps = Limits { max_number_bytes: 19, ..limits() };
+        let comparison = compare_fresh_small_map_quote_for_test(&original, &working, caps).unwrap();
+        // Independently count paired d/(d+1)-byte spellings for d=1..=18, plus zero.
+        assert_eq!(comparison.counts.numbers, 37);
+        assert_eq!(comparison.counts.number_bytes, 361);
+        assert_eq!(comparison.bounded_integer_numbers, 37);
+        assert_eq!(comparison.fresh_capacity_then_bounded_integer_numeric, Ok(6 * 361 + 4 * 37));
+        let value = quote(original, working, caps).unwrap().construct().unwrap();
+        let array = value.payload().value().as_array().unwrap();
+        assert_eq!(array.len(), expected.len());
+        for ((spelling, expected), actual) in spellings.iter().zip(expected).zip(array) {
+            let oracle = serde_json::from_slice::<serde_json::Number>(spelling.as_bytes()).unwrap();
+            assert_eq!(oracle, expected);
+            assert!(!oracle.is_f64());
+            assert_eq!(actual, &Value::Number(expected));
+        }
+    }
+
+    #[test]
+    fn bounded_integer_exact_and_one_short_after_fresh_map_capacity() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let raw = br#"{"i":[0,-12],"f":1e0}"#;
+        let (original, working) = owners(&root, raw);
+        let mut caps = limits();
+        let comparison = compare_fresh_small_map_quote_for_test(&original, &working, caps).unwrap();
+        let exact = 6 * 7 + 4 * 3 + 2098;
+        assert_eq!(comparison.fresh_capacity_then_bounded_integer_numeric, Ok(exact));
+        for (payload, numeric, expected) in [
+            (comparison.fresh_payload - 1, exact - 1, Err(Error::Capacity)),
+            (comparison.fresh_payload, exact - 1, Err(Error::NumberWorkLimit)),
+            (comparison.fresh_payload, exact, Ok(exact)),
+        ] {
+            caps.max_payload_bytes = payload;
+            caps.max_number_work = numeric;
+            let observed = compare_fresh_small_map_quote_for_test(&original, &working, caps).unwrap();
+            assert_eq!(observed.fresh_capacity_then_bounded_integer_numeric, expected);
+            assert_eq!(
+                observed.fresh_capacity_then_numeric,
+                Err(if payload < comparison.fresh_payload {
+                    Error::Capacity
+                } else {
+                    Error::NumberWorkLimit
+                }),
+            );
+            let (legacy_original, legacy_working) = owners(&root, raw);
+            assert!(matches!(quote(legacy_original, legacy_working, caps), Err(Error::Capacity)));
+        }
+        caps.max_payload_bytes = comparison.legacy_payload;
+        caps.max_number_work = exact;
+        assert!(matches!(quote(original, working, caps), Err(Error::NumberWorkLimit)));
+    }
+
+    #[test]
+    fn bounded_integer_witness_does_not_bypass_scanner_or_validate_numbers() {
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let mut caps = limits();
+        for (raw, expected) in [
+            (&b"[01]"[..], Error::Syntax),
+            (b"[-01]", Error::Syntax),
+            (b"[1.]", Error::Syntax),
+            (b"[1E+]", Error::Syntax),
+            (b"[0x1]", Error::Syntax),
+            (b"[1,]", Error::Syntax),
+            (b"-999999999999999999", Error::NumberLimit),
+        ] {
+            caps.max_number_bytes = 18; // counts sign too, unlike witness digit bound
+            let (original, working) = owners(&root, raw);
+            assert_eq!(
+                compare_fresh_small_map_quote_for_test(&original, &working, caps).unwrap_err(),
+                expected,
+            );
+            assert!(matches!(quote(original, working, caps), Err(error) if error == expected));
+        }
+
+        let raw = b"[0, 1e9999]";
+        let (original, working) = owners(&root, raw);
+        let comparison = compare_fresh_small_map_quote_for_test(&original, &working, caps).unwrap();
+        assert_eq!(comparison.bounded_integer_numbers, 1);
+        assert_eq!(comparison.fresh_capacity_then_bounded_integer_numeric, Ok(6 * 7 + 4 * 2 + 2098));
+        let legacy = quote(original, working, caps).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Number>(b"1e9999").is_err());
+        assert!(matches!(legacy.construct(), Err(Error::InvalidNumber)));
+    }
+}
+
+#[cfg(test)]
+#[path = "json_value_input_paired_numeric_tests.rs"]
+mod paired_numeric_tests;
+
+/// Disposable paired-candidate construction attempt on the original ledger.
+/// Observer scan/classification and harness controls are test-only, outside the
+/// quoted slices: this is NOT a complete work tariff, paid baseline, production
+/// fit, allocator claim, or replacement retained-Value census.
+#[cfg(test)]
+pub(crate) fn construct_paired_candidates_for_test(
+    original: OwnedCharged<Vec<u8>>,
+    working: OwnedExternalCharge,
+    limits: Limits,
+) -> Result<OwnedCharged<ImportedValue>, Error> {
+    paired_numeric_tests::construct(original, working, limits)
+}
+
+#[cfg(test)]
+pub(super) fn paired_numeric_debit_for_test(raw: &[u8]) -> Result<u128, Error> {
+    paired_numeric_tests::debit(raw)
+}
 
 // Inert lexical snapshot seam. No caller/config path selects this policy yet.
 // This is UTF-8 lexical ownership, NOT original-source identity or root admission.
@@ -789,6 +1931,8 @@ pub(crate) fn quote_lexical(
     check_original(&quote.utf8, &quote.charge)?;
     let (counts, meter) = super::scan_original_policy::<LEXICAL_SLOTS, true>(
         &quote.utf8, limits.scanner(), lexical_bootstrap_bytes()?, &quote.charge,
+        #[cfg(test)]
+        None,
     )?;
     let required = lexical_payload(counts)?;
     if required > limits.max_payload_bytes {
@@ -839,6 +1983,8 @@ impl LexicalRun<'_> {
             strings: Vec::new(),
             spans: super::replay_policy::<LEXICAL_SLOTS, true>(
                 self.utf8, self.counts, self.limits.scanner(),
+                #[cfg(test)]
+                None,
             )?,
             budget: self.utf8.budget(),
         };

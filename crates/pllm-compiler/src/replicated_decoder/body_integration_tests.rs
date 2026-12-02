@@ -2129,6 +2129,1051 @@ fn compiled_midgraph_exact_deterministic_full_wire_and_returned_owner_share_pari
         .unwrap();
 }
 
+// Candidate fixture only: borrowed compact lowering -> ONE semantic Binary.
+// No whole-request admission, checkpoint qualification, or owner-fit claim.
+struct CoalescedMultiplyWitness {
+    plan: Arc<crate::replicated_decoder::runtime::body::layer::Plan>,
+    start: usize,
+    end: usize,
+    inputs: [usize; 2],
+    outputs: Vec<usize>,
+    lanes: usize,
+    offset: usize,
+    operation: pllm_models::ModelOperation,
+    // Metadata from the real graph; NOT authentication of synthetic left/right.
+    producers: [pllm_models::ModelOperation; 2],
+    hidden_producer: pllm_models::ModelOperation,
+    fixture_shape: [u64; 4], // batch, prefill rows, hidden width, MLP width
+    recipe: [u8; 32],
+}
+
+impl CoalescedMultiplyWitness {
+    /// Original tiled export -> one packed BODY owner window. Reject gathers,
+    /// inputs, past-tail lanes and unrelated owners, not just out-of-range IDs.
+    fn packed_word(&self, owner: usize, lane: usize) -> Result<(usize, usize), Error> {
+        let relative = owner.checked_sub(self.start).ok_or(Error::Binding)?;
+        if owner >= self.end || relative % 3 != 2 {
+            return Err(Error::Binding);
+        }
+        let tile = relative / 3;
+        let offset = tile.checked_mul(128).ok_or(Error::Bounds)?;
+        if lane >= 128.min(self.lanes.checked_sub(offset).ok_or(Error::Binding)?) {
+            return Err(Error::Binding);
+        }
+        Ok((2, offset + lane))
+    }
+
+    // Bind the original Builder interval BEFORE any runtime exists. Reject every
+    // unsupported numeric contract rather than normalizing it into a Binary.
+    fn check(&self, nodes: &[Node]) -> Result<(), Error> {
+        let tiles = self.lanes.div_ceil(128);
+        if self.lanes == 0
+            || self.operation.operator != Op::Multiply
+            || self.operation.inputs.len() != 2
+            || self.operation.output_shape
+                != [self.fixture_shape[0], self.fixture_shape[1], self.fixture_shape[3]]
+            || self.fixture_shape.contains(&0)
+            || self.producers[1].inputs.first() != Some(&self.hidden_producer.id)
+            || self.hidden_producer.output_shape
+                != [self.fixture_shape[0], self.fixture_shape[1], self.fixture_shape[2]]
+            || self.producers.iter().enumerate().any(|(side, producer)| {
+                producer.id != self.operation.inputs[side]
+                    || producer.output_shape != self.operation.output_shape
+            })
+            || self.operation.output_shape.iter().try_fold(1usize, |n, &d| {
+                n.checked_mul(usize::try_from(d).ok()?)
+            }) != Some(self.lanes)
+            || self.end != self.start + 3 * tiles
+            || self.outputs.len() != tiles
+            || self.outputs.iter().copied().ne((0..tiles).map(|i| self.start + 3 * i + 2))
+            || self.plan.semantic_sites() != 1
+        {
+            return Err(Error::Binding);
+        }
+        if self.plan.input_specs().len() != self.inputs.len() {
+            return Err(Error::Binding);
+        }
+        for (&owner, spec) in self.inputs.iter().zip(self.plan.input_specs()) {
+            let source = nodes.get(owner).ok_or(Error::Binding)?;
+            if spec.lanes != source.lanes || spec.bounds != source.bounds {
+                return Err(Error::Binding);
+            }
+        }
+        let mut hash = Sha256::new();
+        for tile in 0..tiles {
+            let lanes = 128.min(self.lanes - tile * 128);
+            let first = self.start + 3 * tile;
+            for (side, &owner) in self.inputs.iter().enumerate() {
+                let node = nodes.get(first + side).ok_or(Error::Binding)?;
+                let source = nodes.get(owner).ok_or(Error::Binding)?;
+                let Code::Gather(words) = &node.code else {
+                    return Err(Error::Binding);
+                };
+                if node.lanes != lanes
+                    || node.bounds != source.bounds
+                    || words
+                        .iter()
+                        .ne((0..lanes).map(|i| (owner, self.offset + tile * 128 + i)))
+                {
+                    return Err(Error::Binding);
+                }
+                hash_node_header(&mut hash, node.lanes, node.bounds);
+                hash_gather(&mut hash, words.iter());
+            }
+            let node = nodes.get(first + 2).ok_or(Error::Binding)?;
+            let Code::Product {
+                left,
+                right,
+                shape,
+                rescale,
+                norm,
+            } = &node.code
+            else {
+                return Err(Error::Binding);
+            };
+            let expected_bounds = compact_lowering::product_bounds(
+                InputBounds {
+                    left: nodes[first].bounds,
+                    right: nodes[first + 1].bounds,
+                },
+                1,
+                false,
+                true,
+                None,
+            )?;
+            if *left != first
+                || *right != first + 1
+                || shape.is_some()
+                || !rescale
+                || norm.is_some()
+                || node.lanes != lanes
+                || node.bounds != expected_bounds
+            {
+                return Err(Error::Binding);
+            }
+            hash_node_header(&mut hash, node.lanes, node.bounds);
+            hash_product(&mut hash, *left, *right, *shape, *rescale, norm.as_deref());
+            let layout = self.plan.output_layout(tile)?;
+            if layout.len() != lanes
+                || (0..lanes).any(|i| {
+                    layout.word(i).ok() != self.packed_word(first + 2, i).ok()
+                })
+            {
+                return Err(Error::Binding);
+            }
+        }
+        if <[u8; 32]>::from(hash.finalize()) != self.recipe {
+            return Err(Error::Binding);
+        }
+        if schedule_work(&nodes[self.start..self.end])? != self.plan.work_budget() {
+            return Err(Error::Binding);
+        }
+        Ok(())
+    }
+}
+
+fn coalesced_multiply_fixture() -> (Arc<Program>, CoalescedMultiplyWitness) {
+    coalesced_multiply_geometry_fixture(false)
+}
+
+fn coalesced_multiply_geometry_fixture(qwen: bool) -> (Arc<Program>, CoalescedMultiplyWitness) {
+    use crate::replicated_decoder::runtime::body::{self, layer};
+    // Generated model's first Multiply, not a hand-labelled ModelOperation.
+    // The small Llama case retains its original offset=3 and signed bounds.
+    let config = if qwen {
+        serde_json::json!({
+            "model_type": "qwen2", "hidden_size": 896, "intermediate_size": 4864,
+            "num_hidden_layers": 24, "num_attention_heads": 14, "num_key_value_heads": 2,
+            "vocab_size": 151936, "max_position_embeddings": 32768,
+            "hidden_act": "silu", "rms_norm_eps": 0.000001, "rope_theta": 1000000.0,
+            "tie_word_embeddings": true, "attention_dropout": 0.0,
+            "use_cache": true, "use_sliding_window": false
+        })
+    } else {
+        serde_json::json!({
+        "model_type": "llama", "hidden_size": 2, "intermediate_size": 129,
+        "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1,
+        "head_dim": 2, "vocab_size": 3, "tie_word_embeddings": false,
+        "hidden_act": "silu", "attention_bias": false,
+        "max_position_embeddings": 64, "rope_theta": 10000,
+        "rms_norm_eps": 0.000001, "attention_dropout": 0.0,
+        "use_sliding_window": false, "use_cache": true, "max_window_layers": 1
+        })
+    };
+    let hidden = config["hidden_size"].as_u64().unwrap();
+    let mlp = config["intermediate_size"].as_u64().unwrap();
+    let config = serde_json::to_vec(&config).unwrap();
+    let graph = lower_with_weights(&config, if qwen { 4 } else { 1 }, 1, WeightMode::Public)
+        .unwrap()
+        .prefill;
+    let op = graph
+        .operations
+        .iter()
+        .find(|op| op.operator == Op::Multiply)
+        .unwrap();
+    let producers = [0, 1].map(|side| {
+        graph.operations.iter().take_while(|producer| producer.id != op.id)
+            .find(|producer| producer.id == op.inputs[side]).unwrap().clone()
+    });
+    let fixture_shape = [graph.batch, graph.query_sequence, hidden, mlp];
+    let hidden_producer = graph.operations.iter()
+        .find(|producer| Some(&producer.id) == producers[1].inputs.first())
+        .unwrap().clone();
+    let shape: Vec<usize> = op.output_shape.iter().map(|&d| usize::try_from(d).unwrap()).collect();
+    let lanes = shape.iter().product::<usize>();
+    if qwen {
+        assert_eq!(lanes, 4 * 4864);
+    }
+    let offset = 3;
+    let owner_lanes = offset + lanes;
+    let tiles = lanes.div_ceil(128);
+    let mut b = Builder {
+        public_weights: true,
+        ..Builder::default()
+    };
+    let left = b
+        .push(
+            Code::Input("left".into()),
+            owner_lanes,
+            Interval::new(-ONE - 1, ONE / 2 + 1).unwrap(),
+        )
+        .unwrap();
+    let right = b
+        .push(
+            Code::Input("right".into()),
+            owner_lanes,
+            Interval::new(-ONE / 3, ONE / 5).unwrap(),
+        )
+        .unwrap();
+    // Genuine protected prefix consumes PRSS before the seam. Original inputs
+    // remain live for both original gathers and subsequent protected suffix.
+    let prefix_left = b.gather(&[(left, 0)].into_iter().collect()).unwrap();
+    let prefix_right = b.gather(&[(right, 0)].into_iter().collect()).unwrap();
+    let prefix = b.product(prefix_left, prefix_right, None, true).unwrap();
+    let view = |owner| View {
+        words: (offset..owner_lanes).map(|i| (owner, i)).collect(),
+        shape: shape.clone(),
+    };
+    let a = view(left);
+    let c = view(right);
+    let start = b.nodes.len();
+    let compact = compact_lowering::CompactBinary::lower_unadmitted(&b, op, &a, &c).unwrap();
+    assert_eq!(compact.stored_descriptors(), 1);
+    assert_eq!(compact.expanded_nodes(), 3 * tiles);
+    let mut hash = Sha256::new();
+    compact.hash_expanded_nodes(&mut hash);
+    let recipe = hash.finalize().into();
+    let compact_work = compact.work_budget();
+    let original_outputs: Vec<_> = (0..lanes).map(|i| compact.output_word(i).unwrap()).collect();
+    assert!(compact.output_word(lanes).is_err());
+    let result = b.binary(&a.words, &c.words, true).unwrap();
+    let end = b.nodes.len();
+    assert_eq!(original_outputs, result.iter().collect::<Vec<_>>());
+    assert_eq!(schedule_work(&b.nodes[start..end]).unwrap(), compact_work);
+
+    let specs = [left, right].map(|id| body::Register {
+        lanes: b.nodes[id].lanes,
+        bounds: b.nodes[id].bounds,
+    });
+    let mut body = layer::Builder::new(WeightMode::Public, &specs).unwrap();
+    let a = body.input(0).unwrap().slice(offset, lanes).unwrap();
+    let c = body.input(1).unwrap().slice(offset, lanes).unwrap();
+    let output = body.binary(&a, &c, true).unwrap();
+    let exports: Vec<_> = (0..lanes).step_by(128)
+        .map(|start| output.slice(start, 128.min(lanes - start)).unwrap()).collect();
+    let plan = body.finish(&exports).unwrap();
+    assert_eq!(plan.semantic_sites(), 1); // One Op::Binary, NOT two BODY Sites.
+    assert_eq!(plan.work_budget(), compact_work);
+    assert_eq!(compact_work.operations(), tiles as u64);
+    let witness = CoalescedMultiplyWitness {
+        plan,
+        start,
+        end,
+        inputs: [left, right],
+        outputs: (0..tiles).map(|i| start + 3 * i + 2).collect(),
+        lanes,
+        offset,
+        operation: op.clone(),
+        producers,
+        hidden_producer,
+        fixture_shape,
+        recipe,
+    };
+    witness.check(&b.nodes).unwrap();
+    let suffix = if qwen {
+        // One real protected consumer gathers across two ORIGINAL tile owners.
+        // This is not a claimed whole-model downstream projection.
+        let crossing = [original_outputs[127], original_outputs[128]].into_iter().collect();
+        let rhs = [(right, offset + 127), (right, offset + 128)].into_iter().collect();
+        b.binary(&crossing, &rhs, true).unwrap()
+    } else {
+        b.binary(&result, &view(right).words, true).unwrap()
+    };
+    let outputs = std::iter::once((prefix, 0))
+        .chain(result.iter())
+        .chain(suffix.iter())
+        .collect();
+    let mut program = finish_fixture(b, 2, outputs);
+    // Bind recipe AND semantic plan/export identity into the original graph,
+    // before either baseline or candidate gets its original Program Arc.
+    let mut hash = Sha256::new();
+    hash.update(b"coalesced-multiply-candidate-v1");
+    hash.update(recipe);
+    hash.update(witness.plan.digest());
+    hash.update(serde_json::to_vec(&witness.operation).unwrap());
+    hash.update(serde_json::to_vec(&witness.producers).unwrap());
+    hash.update(serde_json::to_vec(&witness.hidden_producer).unwrap());
+    for dimension in witness.fixture_shape {
+        hash.update(dimension.to_le_bytes());
+    }
+    for id in [start, end, left, right, offset, lanes].into_iter()
+        .chain(witness.outputs.iter().copied()) {
+        hash.update((id as u64).to_le_bytes());
+    }
+    Arc::get_mut(&mut program).unwrap().digest = hash.finalize().into();
+    (program, witness)
+}
+
+fn trace_coalesced_finish(
+    bodies: [crate::replicated_decoder::runtime::body::layer::Executor; 3],
+    suspended: [crate::replicated_decoder::runtime::body::handoff::SuspendedWorker; 3],
+    witness: &CoalescedMultiplyWitness,
+) -> (Vec<BodyFrame>, [Worker; 3]) {
+    let (transcript, finished) = trace_packed_layer_finish(bodies);
+    let mut suspended = suspended.into_iter();
+    let workers = finished.map(|(runtime, values)| {
+        suspended.next().unwrap().restore_owned(
+            runtime, witness.end, &witness.outputs, values,
+            |values, output, lane| values.word(output, lane),
+        ).unwrap()
+    });
+    (transcript, workers)
+}
+
+fn trace_packed_layer_finish(
+    mut bodies: [crate::replicated_decoder::runtime::body::layer::Executor; 3],
+) -> (
+    Vec<BodyFrame>,
+    [(multiply::PartyRuntime, crate::replicated_decoder::runtime::body::layer::Values); 3],
+) {
+    let mut queue = Vec::<BodyFrame>::new();
+    let mut transcript = Vec::new();
+    for _ in 0..100_000 {
+        if queue.is_empty() {
+            if bodies.iter().all(|body| body.complete()) {
+                return (transcript, bodies.map(|body| body.finish().unwrap()));
+            }
+            for (party, body) in bodies.iter_mut().enumerate() {
+                let from = [puma::Party::P0, puma::Party::P1, puma::Party::P2][party];
+                if !body.complete() {
+                    queue.extend(
+                        body.advance()
+                            .unwrap()
+                            .into_iter()
+                            .map(|(to, raw)| (from, to, raw.as_bytes().to_vec())),
+                    );
+                }
+            }
+        } else {
+            for (from, to, raw) in std::mem::take(&mut queue) {
+                transcript.push((from, to, raw.clone()));
+                queue.extend(
+                    bodies[to as usize]
+                        .receive(&raw, from)
+                        .unwrap()
+                        .into_iter()
+                        .map(|(next, raw)| (to, next, raw.as_bytes().to_vec())),
+                );
+            }
+        }
+    }
+    panic!("coalesced Binary did not drain");
+}
+
+#[test]
+fn compact_coalesced_multiply_same_context_exact_tape_parity_candidate() {
+    use crate::replicated_decoder::runtime::body::{handoff::SuspendedWorker, layer};
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let (program, witness) = coalesced_multiply_fixture();
+            witness.check(&program.nodes).unwrap();
+            let clear: BTreeMap<String, Vec<i64>> = BTreeMap::from([
+                (
+                    "left".into(),
+                    (0..132)
+                        .map(|i| match i {
+                            3 => -ONE - 1,
+                            130 => ONE / 2 + 1,
+                            131 => -ONE / 2 - 37,
+                            _ => -ONE + i as i64 * 911,
+                        })
+                        .collect(),
+                ),
+                (
+                    "right".into(),
+                    (0..132)
+                        .map(|i| match i {
+                            3 => ONE / 5,
+                            130 => -ONE / 3,
+                            131 => -ONE / 7 - 19,
+                            _ => ONE / 5 - i as i64 * 317,
+                        })
+                        .collect(),
+                ),
+            ]);
+            for i in [3, 130, 131] {
+                assert_ne!(
+                    (clear["left"][i] as i128 * clear["right"][i] as i128).rem_euclid(ONE as i128),
+                    0
+                );
+            }
+            let edge_products = [3, 130, 131].map(|i| {
+                clear["left"][i] as i128 * clear["right"][i] as i128
+            });
+            assert!(edge_products.iter().any(|&product| product < 0));
+            assert!(edge_products.iter().any(|&product| product > 0));
+            assert_ne!(edge_products[0], edge_products[1]);
+            assert_ne!(edge_products[1], edge_products[2]);
+            let baseline = deterministic_workers(program.clone(), &clear);
+            let mut candidate = deterministic_workers(program.clone(), &clear);
+            let mut reference = deterministic_workers(program.clone(), &clear);
+            let (expected_wire, expected_shares, expected_state) = trace_ordinary_finish(baseline);
+            let mut actual_wire = reach_boundary(&mut candidate, witness.start, None);
+            reach_boundary(&mut reference, witness.start, None);
+            assert_boundary_parity(&candidate, &reference);
+            assert!(!actual_wire.is_empty());
+            for worker in &candidate {
+                let cursors = boundary_snapshot(worker).cursors;
+                assert!(
+                    cursors.pair_blocks > 0 && cursors.public_blocks > 0 && cursors.aes_work > 0
+                );
+            }
+            let begun = candidate.map(|worker| {
+                SuspendedWorker::begin(worker, &program, witness.start, &witness.inputs).unwrap()
+            });
+            let (suspended, bodies): (Vec<_>, Vec<_>) = begun
+                .into_iter()
+                .map(|(suspended, runtime, inputs)| {
+                    (
+                        suspended,
+                        layer::Executor::new(
+                            witness.plan.clone(),
+                            runtime,
+                            inputs,
+                            None,
+                            Some(&program),
+                        )
+                        .unwrap(),
+                    )
+                })
+                .unzip();
+            let suspended = suspended.try_into().ok().unwrap();
+            let bodies = bodies.try_into().ok().unwrap();
+            let (wire, resumed) = trace_coalesced_finish(bodies, suspended, &witness);
+            assert!(!wire.is_empty());
+            let (from, to, replay) = wire.iter().find(|(from, to, raw)| {
+                puma::Message::decode(raw, *from, *to).unwrap().header().phase
+                    == puma::MessagePhase::Multiply
+            }).unwrap().clone();
+            // Exact directed native bytes; no framing/header/binding stripping.
+            actual_wire.extend(wire);
+            reach_boundary(&mut reference, witness.end, None);
+            assert_boundary_parity(&resumed, &reference);
+            assert_eq!(actual_wire, expected_wire[..actual_wire.len()]);
+
+            // Replay the BODY region's FIRST 128-lane product into the FIRST
+            // ordinary suffix product, also 128 lanes. Original reference
+            // workers retain the same Program Arc/context/session and continue
+            // their consuming runtime; only operation binding has advanced.
+            assert_eq!(program.nodes[witness.start + 2].lanes, 128);
+            assert_eq!(program.nodes[witness.end + 2].lanes, 128);
+            let mut suffix_start = Vec::<BodyFrame>::new();
+            for worker in &mut reference {
+                let sender = worker.party();
+                suffix_start.extend(worker.advance().unwrap().into_iter()
+                    .map(|(next, raw)| (sender, next, raw.as_bytes().to_vec())));
+            }
+            let (_, _, current) = suffix_start.iter().find(|(sender, next, raw)| {
+                *sender == from && *next == to
+                    && puma::Message::decode(raw, *sender, *next).unwrap().header().phase
+                        == puma::MessagePhase::Multiply
+            }).unwrap();
+            assert_eq!(current.len(), replay.len());
+            assert_ne!(
+                puma::Message::decode(current, from, to).unwrap().header().binding,
+                puma::Message::decode(&replay, from, to).unwrap().header().binding,
+            );
+            assert!(matches!(
+                reference[to as usize].receive(&replay, from),
+                Err(Error::Binding)
+            ));
+            assert!(matches!(reference[to as usize].advance(), Err(Error::Retired)));
+            assert!(matches!(
+                reference[to as usize].receive(&replay, from),
+                Err(Error::Retired)
+            ));
+            drop((reference, suffix_start)); // No stale frame is delivered elsewhere.
+            let (suffix, actual_shares, actual_state) = trace_ordinary_finish(resumed);
+            assert!(!suffix.is_empty());
+            actual_wire.extend(suffix);
+            assert_eq!(actual_wire, expected_wire);
+            assert_eq!(actual_shares, expected_shares);
+            assert_eq!(actual_state, expected_state); // Both components + FOUR cursors.
+            assert_eq!(program.work.operations(), 5); // Prefix + 2 tiles + 2 suffix tiles.
+            let bindings: std::collections::BTreeSet<_> = actual_wire
+                .iter()
+                .filter_map(|(from, to, raw)| {
+                    let header = puma::Message::decode(raw, *from, *to).unwrap().header();
+                    (header.phase == puma::MessagePhase::Multiply).then_some(header.binding)
+                })
+                .collect();
+            assert_eq!(bindings.len(), 5);
+
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn compact_coalesced_multiply_rejects_original_coordinate_and_export_corruption() {
+    let (mut program, mut witness) = coalesced_multiply_fixture();
+    witness.producers.swap(0, 1);
+    assert!(matches!(witness.check(&program.nodes), Err(Error::Binding)));
+    witness.producers.swap(0, 1);
+    witness.producers[0].output_shape.swap(0, 2);
+    assert!(matches!(witness.check(&program.nodes), Err(Error::Binding)));
+    witness.producers[0].output_shape.swap(0, 2);
+    witness.operation.output_shape.swap(0, 2); // Same flattened extent, wrong geometry.
+    assert!(matches!(witness.check(&program.nodes), Err(Error::Binding)));
+    witness.operation.output_shape.swap(0, 2);
+    witness.fixture_shape[2] += 1; // Hidden width bound to the real upstream producer.
+    assert!(matches!(witness.check(&program.nodes), Err(Error::Binding)));
+    witness.fixture_shape[2] -= 1;
+    witness.inputs.swap(0, 1);
+    assert!(matches!(witness.check(&program.nodes), Err(Error::Binding)));
+    witness.inputs.swap(0, 1);
+    witness.outputs.swap(0, 1);
+    assert!(matches!(witness.check(&program.nodes), Err(Error::Binding)));
+    witness.outputs.swap(0, 1);
+    let graph = Arc::get_mut(&mut program).unwrap();
+    let original = std::mem::replace(
+        &mut graph.nodes[witness.start + 3].code,
+        Code::Gather([(witness.inputs[0], 130)].into_iter().collect()),
+    );
+    // Tail must gather original offset 131, not last full-tile coordinate 130.
+    assert!(matches!(witness.check(&graph.nodes), Err(Error::Binding)));
+    graph.nodes[witness.start + 3].code = original;
+    witness.check(&graph.nodes).unwrap();
+}
+
+#[test]
+fn compact_qwen_multiply_binary_emission_exact_cap_and_one_short_after_inputs() {
+    use crate::replicated_decoder::runtime::body::layer;
+    let (program, witness) = coalesced_multiply_geometry_fixture(true);
+    let specs = witness.plan.input_specs();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(witness.offset, 3);
+    assert_eq!(witness.lanes, 19_456);
+    assert!(specs.iter().all(|spec| spec.lanes == 19_459));
+    let tiles = 152;
+    assert_eq!(witness.lanes, tiles * 128); // Full BODY tiles, no tail.
+
+    // Independent owner census, not a Builder quote or a Binary cap search.
+    // Sizes follow the target ABI; counts and allocator allowances follow the
+    // checked source contracts in body_proof_admission.rs/body_families.rs.
+    let (region_size, region_owner_size, op_size) =
+        layer::Builder::fixture_storage_element_sizes();
+    let register_size = std::mem::size_of_val(&specs[0]);
+    let prior = size_of::<layer::Builder>()
+        + 512
+        + 2 * register_size
+        + 2 * region_owner_size
+        + 2 * (region_size + 64);
+    let input_backing = [0, 1].map(|owner| {
+        layer::Layout::quote_contiguous(owner, specs[owner].lanes)
+            .unwrap()
+            .destination_backing_bytes
+    });
+    let row_scratch = input_backing.map(|backing| 8 * backing + 4096);
+    let region_buffer = tiles * region_size + 64;
+    let region_allocation_peak = prior + region_buffer + row_scratch.iter().sum::<usize>();
+    let output_layout_peak = prior
+        + layer::Layout::quote_contiguous(2, witness.lanes)
+            .unwrap()
+            .construction_peak_bytes;
+    // Incoming Binary retains both input layouts. Region Vec and boxed
+    // destination coexist, alongside all three replacement Vec allocations.
+    // Two full input owner tables grow 2 -> 4; empty Op table grows 0 -> 4.
+    let publication_peak = prior
+        + input_backing.iter().map(|backing| backing + 64).sum::<usize>()
+        + 2 * region_buffer
+        + row_scratch[0]
+        + (4 * register_size + 64)
+        + (4 * region_owner_size + 64)
+        + (4 * op_size + 64);
+    let required = publication_peak;
+    let low = required - 1;
+    assert!(region_allocation_peak <= low);
+    assert!(output_layout_peak <= low);
+    for owner in 0..2 {
+        let input_peak = prior
+            + layer::Layout::quote_contiguous(owner, specs[owner].lanes)
+                .unwrap()
+                .construction_peak_bytes;
+        assert!(input_peak <= low);
+    }
+    // This cap covers this builder only, NOT caller-retained fixture owners.
+    let inputs = |cap| {
+        let mut b = layer::Builder::new_with_baseline(WeightMode::Public, specs, 0, cap)?;
+        let left = b.input(0)?.slice(witness.offset, witness.lanes)?;
+        let right = b.input(1)?.slice(witness.offset, witness.lanes)?;
+        assert_eq!(left.backing_bytes()?, input_backing[0]);
+        assert_eq!(right.backing_bytes()?, input_backing[1]);
+        Ok::<_, Error>((b, left, right))
+    };
+    for short in [false, true] {
+        // Both source Layouts must exist before the tested emission attempt.
+        let (mut b, left, right) = inputs(required - usize::from(short)).unwrap();
+        let advances = b.fixture_coordinator_budget();
+        assert_eq!(advances, 1);
+        let output = b.binary(&left, &right, true);
+        if short {
+            // Earlier Region and output-layout gates fit: publication alone
+            // exceeds this cap, after both source layouts were admitted.
+            assert!(matches!(output, Err(Error::Bounds)));
+            assert_eq!(b.fixture_coordinator_budget(), advances);
+            assert!(matches!(b.input(0), Err(Error::Binding)));
+            assert!(matches!(b.binary(&left, &right, true), Err(Error::Binding)));
+            assert!(matches!(b.finish(&[left, right]), Err(Error::Binding)));
+            // No output Layout or Plan escaped. Private owner tables are not
+            // inspectable from this module. No runtime/cursors were constructed.
+        } else {
+            let output = output.unwrap();
+            assert_eq!(output.len(), witness.lanes);
+            assert_eq!(output.word(0).unwrap(), (2, 0));
+            assert_eq!(output.word(witness.lanes - 1).unwrap(), (2, witness.lanes - 1));
+            assert_eq!(b.fixture_coordinator_budget(), advances + tiles as u64);
+            // Finalization has its own gate; no claim it fits the emission cap.
+        }
+    }
+    witness.check(&program.nodes).unwrap();
+    eprintln!("Qwen Multiply independent Binary-publication cap={required}; one-short={low}; region-allocation peak={region_allocation_peak}; output-layout peak={output_layout_peak}");
+}
+
+#[test]
+fn compact_qwen_prefill_multiply_descriptor_remap_and_cross_tile_same_tape_candidate() {
+    use crate::replicated_decoder::runtime::body::{handoff::SuspendedWorker, layer};
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            // Finite, checkpoint-free emission of ONE generated Multiply only.
+            // Does not enter CompactGraph, skip authenticated entry, or activate
+            // a production route. Existing BODY capacity gates remain armed.
+            let (program, witness) = coalesced_multiply_geometry_fixture(true);
+            witness.check(&program.nodes).unwrap();
+            assert_eq!(witness.fixture_shape, [1, 4, 896, 4864]);
+            assert_eq!(witness.lanes, 19_456);
+            assert_eq!(witness.end - witness.start, 456);
+            assert_eq!(witness.outputs.len(), 152);
+            let stats = witness.plan.statistics();
+            assert_eq!(stats.semantic_sites, 1);
+            assert_eq!(stats.register_owners, 3); // Two ordered inputs + packed output.
+            assert_eq!(stats.range_regions, 154); // Actual built regions, not a census estimate.
+            assert_eq!(witness.packed_word(witness.outputs[0], 127).unwrap(), (2, 127));
+            assert_eq!(witness.packed_word(witness.outputs[1], 0).unwrap(), (2, 128));
+            assert!(witness.packed_word(witness.start, 0).is_err());
+            assert!(witness.packed_word(witness.outputs[0], 128).is_err());
+            assert!(witness.packed_word(witness.end, 0).is_err());
+            assert!(witness.plan.output_layout(152).is_err());
+            let specs = witness.plan.input_specs();
+            assert!(matches!(
+                layer::Builder::new_with_baseline(WeightMode::Public, specs, 0, 0),
+                Err(Error::Bounds)
+            ));
+            let input_only = layer::Builder::input_container_quote(specs).unwrap();
+            let mut refused = layer::Builder::new_with_baseline(
+                WeightMode::Public, specs, 0, input_only,
+            ).unwrap();
+            assert!(matches!(refused.input(0), Err(Error::Bounds)));
+            assert!(matches!(refused.input(0), Err(Error::Binding)));
+            assert!(matches!(refused.finish(&[]), Err(Error::Binding)));
+            // Exact counts apply only to the descriptor built above. No request
+            // owner fit, whole-census, checkpoint, source or 4+2 capacity claim.
+            eprintln!(
+                "Qwen first Multiply BODY: lanes={}, sites={}, owners={}, range_regions={}, original_tile_exports={}",
+                witness.lanes, stats.semantic_sites, stats.register_owners,
+                stats.range_regions, witness.outputs.len()
+            );
+            let n = witness.offset + witness.lanes;
+            let clear = BTreeMap::from([
+                ("left".into(), (0..n).map(|i| -ONE + (i % 129) as i64 * 911).collect()),
+                ("right".into(), (0..n).map(|i| ONE / 5 - (i % 129) as i64 * 317).collect()),
+            ]);
+            let baseline = deterministic_workers(program.clone(), &clear);
+            let mut candidate = deterministic_workers(program.clone(), &clear);
+            let mut reference = deterministic_workers(program.clone(), &clear);
+            let (expected_wire, expected_shares, expected_state) = trace_ordinary_finish(baseline);
+            let mut actual_wire = reach_boundary(&mut candidate, witness.start, None);
+            reach_boundary(&mut reference, witness.start, None);
+            assert_boundary_parity(&candidate, &reference);
+            assert!(!actual_wire.is_empty()); // Protected prefix already consumed tape.
+            let begun = candidate.map(|worker| {
+                SuspendedWorker::begin(worker, &program, witness.start, &witness.inputs).unwrap()
+            });
+            let (suspended, bodies): (Vec<_>, Vec<_>) = begun.into_iter()
+                .map(|(suspended, runtime, inputs)| {
+                    (suspended, layer::Executor::new(
+                        witness.plan.clone(), runtime, inputs, None, Some(&program)
+                    ).unwrap())
+                }).unzip();
+            let (wire, resumed) = trace_coalesced_finish(
+                bodies.try_into().ok().unwrap(),
+                suspended.try_into().ok().unwrap(),
+                &witness,
+            );
+            assert!(!wire.is_empty());
+            actual_wire.extend(wire);
+            reach_boundary(&mut reference, witness.end, None);
+            assert_boundary_parity(&resumed, &reference);
+            assert_eq!(actual_wire, expected_wire[..actual_wire.len()]);
+            // Confirm actual next consumer gathers lane 127 and lane 128 from
+            // different original owners, then consumes their restored shares.
+            let Code::Gather(words) = &program.nodes[witness.end].code else {
+                panic!("expected cross-tile consumer gather");
+            };
+            assert_eq!(words.iter().collect::<Vec<_>>(), vec![
+                (witness.outputs[0], 127), (witness.outputs[1], 0)
+            ]);
+            let (suffix, shares, state) = trace_ordinary_finish(resumed);
+            assert!(!suffix.is_empty());
+            actual_wire.extend(suffix);
+            assert_eq!(actual_wire, expected_wire); // Native bytes, including bindings.
+            assert_eq!(shares, expected_shares); // Both replicated components.
+            assert_eq!(state, expected_state); // Live owners and all four tape cursors.
+            assert_eq!(program.work.operations(), 154); // Prefix + 152 tiles + consumer.
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn compact_qwen_multiply_packed_reader_suffix_without_legacy_owner_restore() {
+    use crate::replicated_decoder::runtime::body::{handoff::SuspendedWorker, layer};
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            let (mut program, witness) = coalesced_multiply_geometry_fixture(true);
+            let mut b = layer::Builder::new(WeightMode::Public, witness.plan.input_specs()).unwrap();
+            let left = b.input(0).unwrap().slice(witness.offset, witness.lanes).unwrap();
+            let right = b.input(1).unwrap().slice(witness.offset, witness.lanes).unwrap();
+            let packed = b.binary(&left, &right, true).unwrap();
+            let window = packed.slice(127, 2).unwrap();
+            assert_eq!(window.word(0).unwrap(), (2, 127));
+            assert_eq!(window.word(1).unwrap(), (2, 128));
+            let suffix = b.binary(&window, &right.slice(127, 2).unwrap(), true).unwrap();
+            let plan = b.finish(&[packed, suffix]).unwrap();
+            assert_eq!(plan.statistics().semantic_sites, 2);
+            assert_eq!(plan.statistics().register_owners, 4);
+            assert_eq!(plan.output_layout(0).unwrap().len(), witness.lanes);
+            assert_eq!(plan.output_layout(1).unwrap().len(), 2);
+            assert!(plan.output_layout(2).is_err());
+            let mut hash = Sha256::new();
+            hash.update(b"packed-reader-suffix-candidate-v1");
+            hash.update(program.digest);
+            hash.update(plan.digest());
+            Arc::get_mut(&mut program).unwrap().digest = hash.finalize().into();
+
+            let n = witness.offset + witness.lanes;
+            let clear = BTreeMap::from([
+                ("left".into(), (0..n).map(|i| -ONE + (i % 129) as i64 * 911).collect()),
+                ("right".into(), (0..n).map(|i| ONE / 5 - (i % 129) as i64 * 317).collect()),
+            ]);
+            let (expected_wire, _, expected_state) =
+                trace_ordinary_finish(deterministic_workers(program.clone(), &clear));
+            let mut candidate = deterministic_workers(program.clone(), &clear);
+            let mut actual_wire = reach_boundary(&mut candidate, witness.start, None);
+            let begun = candidate.map(|worker| {
+                SuspendedWorker::begin(worker, &program, witness.start, &witness.inputs).unwrap()
+            });
+            let (suspended, bodies): (Vec<_>, Vec<_>) = begun.into_iter().map(
+                |(suspended, runtime, inputs)| {
+                    (suspended, layer::Executor::new(
+                        plan.clone(), runtime, inputs, None, Some(&program),
+                    ).unwrap())
+                },
+            ).unzip();
+            let (wire, finished) = trace_packed_layer_finish(bodies.try_into().ok().unwrap());
+            actual_wire.extend(wire);
+            assert_eq!(actual_wire, expected_wire);
+            for (party, (runtime, values)) in finished.into_iter().enumerate() {
+                assert_eq!(runtime.cursors(), expected_state[party].cursors);
+                for lane in 0..witness.lanes {
+                    let owner = witness.outputs[lane / 128];
+                    let (first, second) = expected_state[party].shares[owner].as_ref().unwrap();
+                    assert_eq!(values.word(0, lane).unwrap(), (first[lane % 128], second[lane % 128]));
+                }
+                let (first, second) = expected_state[party].shares[program.nodes.len() - 1]
+                    .as_ref().unwrap();
+                for lane in 0..2 {
+                    assert_eq!(values.word(1, lane).unwrap(), (first[lane], second[lane]));
+                }
+            }
+            // Deliberately never restore_owned: suffix read one packed owner
+            // window, not 152 installed legacy owners. This finite BODY island
+            // does NOT substitute into/resume the enclosing legacy graph, whose
+            // outputs still name those IDs. Such resumption needs a new seam.
+            drop(suspended);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Test-only correspondence derived from returned native Words and BODY Layout,
+/// not a guessed three-node tile recipe. Each interval retains its native owner.
+struct PackedOwnerExports {
+    intervals: Vec<(usize, usize, usize)>, // native owner, packed start, length
+    packed: crate::replicated_decoder::runtime::body::layer::Layout,
+}
+
+impl PackedOwnerExports {
+    fn new(
+        words: &Words,
+        packed: &crate::replicated_decoder::runtime::body::layer::Layout,
+    ) -> Result<Self, Error> {
+        if words.is_empty() || words.len() != packed.len() {
+            return Err(Error::Binding);
+        }
+        let mut intervals: Vec<(usize, usize, usize)> = Vec::new();
+        for (offset, (owner, lane)) in words.iter().enumerate() {
+            if let Some((previous, start, length)) = intervals.last_mut() {
+                if *previous == owner && lane == *length {
+                    *length += 1;
+                    assert_eq!(*start + *length, offset + 1);
+                    continue;
+                }
+            }
+            if lane != 0 || intervals.iter().any(|&(id, _, _)| id == owner) {
+                return Err(Error::Binding);
+            }
+            intervals.push((owner, offset, 1));
+        }
+        let result = Self { intervals, packed: packed.clone() };
+        result.check(words, packed)?;
+        Ok(result)
+    }
+
+    fn word(&self, owner: usize, lane: usize) -> Result<(usize, usize), Error> {
+        let &(_, start, length) = self.intervals.iter()
+            .find(|&&(id, _, _)| id == owner).ok_or(Error::Binding)?;
+        if lane >= length {
+            return Err(Error::Binding);
+        }
+        self.packed.word(start + lane)
+    }
+
+    fn check(
+        &self,
+        words: &Words,
+        packed: &crate::replicated_decoder::runtime::body::layer::Layout,
+    ) -> Result<(), Error> {
+        if words.len() != packed.len() || packed.len() != self.packed.len() {
+            return Err(Error::Binding);
+        }
+        for (offset, (owner, lane)) in words.iter().enumerate() {
+            if self.word(owner, lane)? != packed.word(offset)? {
+                return Err(Error::Binding);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_residual_producers(
+    operation: &pllm_models::ModelOperation,
+    producers: &[pllm_models::ModelOperation; 2],
+) -> Result<(), Error> {
+    if operation.operator != Op::ResidualAdd
+        || operation.layer != Some(0)
+        || !operation.id.ends_with(".mlp_residual")
+        || operation.inputs.len() != 2
+        || !producers[0].id.ends_with(".attention_residual")
+        || !producers[1].id.ends_with(".down_proj")
+        || producers.iter().enumerate().any(|(side, producer)| {
+            operation.inputs[side] != producer.id
+                || producer.layer != operation.layer
+                || producer.output_shape != operation.output_shape
+        })
+    {
+        return Err(Error::Binding);
+    }
+    Ok(())
+}
+
+#[test]
+fn compact_qwen_mlp_residual_packed_owner_and_complete_rows_same_tape_candidate() {
+    use crate::replicated_decoder::runtime::body::{
+        self, handoff::SuspendedWorker, layer,
+    };
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            for query in [4, 5] {
+                let config = serde_json::to_vec(&serde_json::json!({
+                    "model_type": "qwen2", "hidden_size": 896, "intermediate_size": 4864,
+                    "num_hidden_layers": 24, "num_attention_heads": 14,
+                    "num_key_value_heads": 2, "vocab_size": 151936,
+                    "max_position_embeddings": 32768, "hidden_act": "silu",
+                    "rms_norm_eps": 0.000001, "rope_theta": 1000000.0,
+                    "tie_word_embeddings": true, "attention_dropout": 0.0,
+                    "use_cache": true, "use_sliding_window": false
+                })).unwrap();
+                let graph = lower_with_weights(&config, query, 1, WeightMode::Public)
+                    .unwrap().prefill;
+                let operation = graph.operations.iter().find(|op| {
+                    op.layer == Some(0) && op.id.ends_with(".mlp_residual")
+                }).unwrap();
+                let producers = [0, 1].map(|side| {
+                    graph.operations.iter().take_while(|op| op.id != operation.id)
+                        .find(|op| op.id == operation.inputs[side]).unwrap().clone()
+                });
+                check_residual_producers(operation, &producers).unwrap();
+                let mut swapped = producers.clone();
+                swapped.swap(0, 1);
+                assert!(check_residual_producers(operation, &swapped).is_err());
+                let mut swapped_ids = operation.clone();
+                swapped_ids.inputs.swap(0, 1);
+                assert!(check_residual_producers(&swapped_ids, &producers).is_err());
+                let shape: Vec<usize> = operation.output_shape.iter()
+                    .map(|&d| usize::try_from(d).unwrap()).collect();
+                assert_eq!(shape, vec![1, query as usize, 896]);
+                let width = *shape.last().unwrap();
+                let lanes = shape.iter().product::<usize>();
+                let mut native = Builder { public_weights: true, ..Builder::default() };
+                // Synthetic isolated inputs, labelled by actual ordered graph edges.
+                // No claim that packed Multiply feeds this residual directly.
+                let inputs = producers.each_ref().map(|producer| {
+                    native.push(Code::Input(producer.id.clone()), lanes,
+                        Interval::new(-ONE, ONE).unwrap()).unwrap()
+                });
+                let views = inputs.map(|owner| View {
+                    words: (0..lanes).map(|lane| (owner, lane)).collect(),
+                    shape: shape.clone(),
+                });
+                let start = native.nodes.len();
+                let output = native.residual(&views[0], &views[1]).unwrap();
+                let end = native.nodes.len();
+                let specs = inputs.map(|owner| body::Register {
+                    lanes: native.nodes[owner].lanes,
+                    bounds: native.nodes[owner].bounds,
+                });
+                let mut builder = layer::Builder::new(WeightMode::Public, &specs).unwrap();
+                let left = builder.input(0).unwrap();
+                let right = builder.input(1).unwrap();
+                let packed = builder.residual(&left, &right, width).unwrap();
+                let exports = PackedOwnerExports::new(&output, &packed).unwrap();
+                let plan = builder.finish(&[packed.clone()]).unwrap();
+                exports.check(&output, plan.output_layout(0).unwrap()).unwrap();
+                let shifted = layer::Layout::concat(&[
+                    packed.slice(1, lanes - 1).unwrap(), packed.slice(0, 1).unwrap(),
+                ]).unwrap();
+                assert!(exports.check(&output, &shifted).is_err());
+                for offset in [127, 128, 895, 896] {
+                    let (owner, lane) = output.iter().nth(offset).unwrap();
+                    assert_eq!(exports.word(owner, lane).unwrap(), packed.word(offset).unwrap());
+                }
+                for row in 0..lanes / width {
+                    let words = output.slice(row * width..(row + 1) * width);
+                    let energy = native.row_norm(&words, width).unwrap();
+                    let proof = plan.complete_row(&packed.slice(row * width, width).unwrap())
+                        .unwrap();
+                    assert_eq!(proof.energy(), Some(energy));
+                    assert_eq!(proof.producer(), plan.digest());
+                    assert_eq!(proof.key().offset, row * width);
+                    assert_eq!(proof.key().width, width);
+                    if row * width + width < lanes {
+                        let shifted_words = output.slice(row * width + 1..(row + 1) * width + 1);
+                        assert!(native.row_norm(&shifted_words, width).is_none());
+                        assert!(plan.complete_row(
+                            &packed.slice(row * width + 1, width).unwrap()
+                        ).is_none());
+                    }
+                }
+                assert!(exports.word(start, 0).is_err());
+                for &(owner, _, length) in &exports.intervals {
+                    assert!(exports.word(owner, length).is_err());
+                }
+                let stats = plan.statistics();
+                assert_eq!(stats.semantic_sites, 1);
+                assert_eq!(stats.register_owners, 3);
+                assert_eq!(plan.exported_lanes(), lanes);
+                assert_eq!(schedule_work(&native.nodes[start..end]).unwrap(), plan.work_budget());
+                assert_eq!(plan.work_budget().operations(), 0);
+                eprintln!(
+                    "isolated Qwen mlp_residual query={query}: stats={}; native interval={start}..{end}; packed export intervals={:?}",
+                    serde_json::to_string(&stats).unwrap(), exports.intervals,
+                );
+                // Sentinel keeps end a valid pre-node boundary. All native
+                // result owners stay live; BODY retains one packed export.
+                let sentinel = native.gather(&output.slice(127..129)).unwrap();
+                let mut program = finish_fixture(native, 2,
+                    output.iter().chain([(sentinel, 0), (sentinel, 1)]).collect());
+                let mut hash = Sha256::new();
+                hash.update(b"isolated-qwen-residual-packed-owner-v1");
+                hash.update(plan.digest());
+                hash.update(serde_json::to_vec(operation).unwrap());
+                hash.update(serde_json::to_vec(&producers).unwrap());
+                for (owner, start, length) in &exports.intervals {
+                    for value in [owner, start, length] {
+                        hash.update((*value as u64).to_le_bytes());
+                    }
+                }
+                Arc::get_mut(&mut program).unwrap().digest = hash.finalize().into();
+                let clear = BTreeMap::from([
+                    (producers[0].id.clone(), (0..lanes)
+                        .map(|i| (i as i64 % 257 - 128) * 911).collect()),
+                    (producers[1].id.clone(), (0..lanes)
+                        .map(|i| (i as i64 % 131 - 65) * 317).collect()),
+                ]);
+                let mut reference = deterministic_workers(program.clone(), &clear);
+                let mut candidate = deterministic_workers(program.clone(), &clear);
+                assert!(reach_boundary(&mut candidate, start, None).is_empty());
+                let before: Vec<_> = candidate.iter().map(boundary_snapshot).collect();
+                assert!(reach_boundary(&mut reference, end, None).is_empty());
+                let begun = candidate.map(|worker| {
+                    SuspendedWorker::begin(worker, &program, start, &inputs).unwrap()
+                });
+                let (suspended, bodies): (Vec<_>, Vec<_>) = begun.into_iter().map(
+                    |(suspended, runtime, inputs)| {
+                        (suspended, layer::Executor::new(
+                            plan.clone(), runtime, inputs, None, Some(&program),
+                        ).unwrap())
+                    },
+                ).unzip();
+                let (wire, finished) =
+                    trace_packed_layer_finish(bodies.try_into().ok().unwrap());
+                assert!(wire.is_empty()); // Residual is exact local ring addition.
+                for (party, (runtime, values)) in finished.into_iter().enumerate() {
+                    let expected = boundary_snapshot(&reference[party]);
+                    assert_eq!(runtime.cursors(), before[party].cursors);
+                    assert_eq!(expected.cursors, before[party].cursors);
+                    for (offset, (owner, lane)) in output.iter().enumerate() {
+                        let (first, second) = expected.shares[owner].as_ref().unwrap();
+                        assert_eq!(values.word(0, offset).unwrap(), (first[lane], second[lane]));
+                    }
+                }
+                // Dormant island only: no legacy owner restoration or route admission.
+                drop(suspended);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 // Expanded oracle capture also remains BLOCKED on compact-boundary mapping.
 
 #[test]

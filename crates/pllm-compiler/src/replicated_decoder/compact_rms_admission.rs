@@ -126,7 +126,9 @@ pub(super) struct RequestNorm<'a> {
     pub(super) accepted: Interval,
     pub(super) bounds: Interval,
     pub(super) energy: Option<u128>,
-    pub(super) tiles: usize,
+    pub(super) layout: GuardLayout,
+    pub(super) guard_lanes: usize,
+    pub(super) count: usize,
     pub(super) controls: usize,
 }
 pub(super) fn prepare<'a, G: ControllerAccounting>(
@@ -140,12 +142,20 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
         accepted,
         bounds,
         energy,
-        tiles,
+        layout,
+        guard_lanes,
+        count,
         controls,
     } = request;
     let Some(context) = graph.request_admission else {
         return Ok(false);
     };
+    // Grouped bounds walks and resource queries do not have an authenticated
+    // sponsor. Refuse before any request ledger debit or pending installation.
+    if layout != GuardLayout::Legacy {
+        return Err(Error::Binding);
+    }
+    let groups = || layout.groups(guard_lanes, |start, lanes| input_bounds(graph, input, start, lanes));
     context.check_final_work(graph.work)?;
     let r = tensor::WorkPreflightWorkspace::resources();
     let live = add_bytes(
@@ -156,7 +166,7 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
         )?,
     )?;
     context.admit_phase(live, 0)?;
-    let visits = tiles
+    let visits = count
         .checked_mul(2)
         .and_then(|n| n.checked_add(1))
         .and_then(|n| n.checked_mul(tensor::MAX_NODES * 36))
@@ -168,19 +178,21 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
     } else { tensor::Construction::RmsNormCertified { rows: 1, width, gamma_len: width } };
     // RMS and every checked/all-valid output each have a resources postcheck.
     // Sequential to the old proof debit; reuse prepays the skipped calls too.
-    let parts = u64::try_from(tiles).map_err(|_| Error::Bounds)?.checked_mul(2)
+    let parts = u64::try_from(count).map_err(|_| Error::Bounds)?.checked_mul(2)
         .and_then(|n| n.checked_add(1)).ok_or(Error::Bounds)?;
     let mut events = rms_construction.logical_events()?.checked_add(tensor::LogicalEvents {
         validation: tensor::Program::full_resource_validation_visits()?.checked_mul(parts).ok_or(Error::Bounds)?,
         ..tensor::LogicalEvents::default()
     })?;
-    for tile in 0..tiles {
-        let lanes = (input.lanes - tile * 128).min(128);
-        for factory in [tensor::Construction::CheckedRange { lanes }, tensor::Construction::AllValid { lanes }] {
+    // Ordinary installed execution remains Legacy. Its geometry-only event
+    // pass must not start walking original lane owners before the debit.
+    let event_bounds = |_, _| Ok(bounds);
+    for group in layout.groups(guard_lanes, event_bounds) {
+        for factory in group?.shape.constructions() {
             events = events.checked_add(factory.logical_events()?)?;
         }
     }
-    events = events.checked_add(compiler_events(tiles, width)?)?;
+    events = events.checked_add(compiler_events(count, width)?)?;
     let events = events.total()?;
     context.prepay_primitive(events)?;
     // Ticket storage and BOTH workspaces were admitted before either allocation.
@@ -193,26 +205,20 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
             incoming: graph.validity.current(), outgoing: graph.validity.current(),
             runs: GuardRuns::new(), work: WorkBudget::default(),
     });
-    pending.rows.as_mut().ok_or(Error::Binding)?.runs.allocate(tiles)?;
-    pending.guards.acquire_slots(tiles)?;
+    pending.rows.as_mut().ok_or(Error::Binding)?.runs.allocate(count)?;
+    pending.guards.acquire_slots(count)?;
     let mut workspace = tensor::WorkPreflightWorkspace::empty();
-    for tile in 0..tiles {
-        let lanes = (input.lanes - tile * 128).min(128);
-        let incoming = input_bounds(graph, input, tile * 128, lanes)?;
-        let slot = pending.guards.ready_mut()?.get_mut(tile).ok_or(Error::Binding)?;
+    for (index, group) in groups().enumerate() {
+        let GuardGroup { shape, incoming, .. } = group?;
+        let [range, valid] = shape.constructions();
+        let slot = pending.guards.ready_mut()?.get_mut(index).ok_or(Error::Binding)?;
         *slot = Some(GuardTicket::empty());
         let guard = slot.as_mut().ok_or(Error::Binding)?;
-        let mut range = Some(tensor::Construction::CheckedRange { lanes }
-            .resident_parameters(tensor::FactoryParameters::CheckedRange {
-                incoming,
-                accepted,
-                fallback: 0,
-            }));
+        let mut range = Some(range.resident_parameters(shape.range_parameters(incoming, accepted)));
         guard.range.install(&mut range, None, 1).map_err(|_| Error::Bounds)?;
         guard.range.bind().and_then(|_| guard.range.preflight(&mut workspace)).map_err(|_| Error::Bounds)?;
         context.admit_resident(&mut guard.range)?;
-        let mut valid = Some(tensor::Construction::AllValid { lanes }
-            .resident_parameters(tensor::FactoryParameters::AllValid));
+        let mut valid = Some(valid.resident_parameters(tensor::FactoryParameters::AllValid));
         guard.valid.install(&mut valid, None, 1).map_err(|_| Error::Bounds)?;
         guard.valid.bind().and_then(|_| guard.valid.preflight(&mut workspace)).map_err(|_| Error::Bounds)?;
         context.admit_resident(&mut guard.valid)?;
@@ -249,10 +255,10 @@ pub(super) fn prepare<'a, G: ControllerAccounting>(
     pending.rms.install(&mut rms, None, rows).map_err(|_| Error::Bounds)?;
     pending.rms.bind().and_then(|_| pending.rms.preflight(&mut workspace)).map_err(|_| Error::Bounds)?;
     context.admit_resident(&mut pending.rms)?;
-    let products = if tiles == 0 {
+    let products = if count == 0 {
         0
     } else {
-        tiles - usize::from(graph.validity.current().is_none())
+        count - usize::from(graph.validity.current().is_none())
     };
     context.admit_products(products)?;
     Ok(true)

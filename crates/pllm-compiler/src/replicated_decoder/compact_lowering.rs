@@ -33,8 +33,20 @@ mod compact_norm;
 mod compact_trie;
 use compact_trie::CompactTrie;
 
+// Inactive scalar-first epoch-zero PerToken audit. No grant, debit or entry
+// permission: the authentic lower_next refusal below remains unchanged.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "compact_lowering/compact_per_token_envelope.rs"]
+mod per_token_envelope;
+
 #[path = "compact_validity.rs"]
 mod compact_validity;
+// Dormant BODY seam: names only, no new schedule construction caller.
+#[allow(unused_imports)]
+pub(in crate::replicated_decoder) use compact_validity::{GuardPosition, GuardRuns, LogicalGuard};
+#[cfg(test)]
+pub(in crate::replicated_decoder) use compact_validity::BodyCheckFixtureWitness;
 
 #[path = "compact_frozen_region.rs"]
 pub(in crate::replicated_decoder) mod frozen_region;
@@ -4520,6 +4532,10 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
     }
 
     pub(super) fn lower_next(&mut self) -> Result<PublishedView, Error> {
+        #[cfg(test)]
+        if let Some(context) = self.request_admission {
+            crate::original_source::authenticated_entry_witness::graph_entry(context.plan(), self.cursor);
+        }
         let mut attempt = self.request_admission.map(|context| context.attempt());
         if self.failed {
             return Err(Error::Retired);
@@ -4528,17 +4544,32 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
         // Clear only after publication AND outer retirement have succeeded.
         // EmissionAttempt independently burns the authentic original origin.
         self.failed = true;
-        // Conditional authoring contract only: the original reservation has no
-        // authenticated witness for this entry's prefix/quote/debit controls.
-        // Neither a positive remaining balance nor a later metadata debit can
-        // fund its own prefix. Refuse BEFORE inner/quote/acquisition; do not mint
-        // a boolean permission, replacement issuer, ledger or refund. The fixed
-        // refusal controls themselves remain unpriced root-entry UNKNOWN.
-        if self.request_admission.is_some() {
+        if let Some(context) = self.request_admission {
+            if context.request_epoch() == 0 && self.cursor == 0 {
+                context.cursor_zero_dispatch()?;
+                let graph::DispatchStep::Operator { operation, .. } =
+                    graph::dispatch_operator(&self.frontier, 0)?
+                else {
+                    return Err(Error::Binding);
+                };
+                if operation.operator != Op::TokenLookup {
+                    return Err(Error::Binding);
+                }
+                #[cfg(test)]
+                crate::original_source::authenticated_entry_witness::cursor_zero_dispatched(
+                    context.plan(),
+                );
+            }
+            // Semantic dispatch does not fund the operator body: keep source
+            // lookup, native factories, and publication on the closed side.
+            #[cfg(test)]
+            crate::original_source::authenticated_entry_witness::unfunded(
+                context.plan(), self.cursor,
+            );
             #[cfg(test)]
             let _ = std::io::Write::write_all(
                 &mut std::io::stderr(),
-                b"pllm.test.compact_lower_next.authenticated_entry_unfunded\n",
+                b"pllm.test.compact_lower_next.authenticated_body_unfunded\n",
             );
             return Err(Error::Binding);
         }
@@ -4591,6 +4622,8 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
 
     fn lower_next_inner(&mut self) -> Result<PublishedView, Error> {
         #[cfg(test)]
+        crate::original_source::authenticated_entry_witness::inner_dispatch();
+        #[cfg(test)]
         norm_tests::lower_next_checkpoint(false)?;
         let graph::DispatchStep::Operator {
             operation: op,
@@ -4618,7 +4651,15 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
         let right = b.cloned();
         self.validate_view(&input)?;
         let mut logical = ViewShape::semantic(&op.output_shape)?;
-        if self.request_admission.is_some() {
+        let request_geometry = self.request_admission.is_some();
+        // Exercise the same zero-owner publication on isolated, original
+        // prefill declarations. This does not enter an authenticated request.
+        #[cfg(test)]
+        let request_geometry = request_geometry
+            || (op.operator == Op::KvCacheAppend
+                && self.prebound_inputs.is_some()
+                && self.frontier.semantic_graph().mode == pllm_models::DecoderMode::Prefill);
+        if request_geometry {
             let keys = usize::try_from(self.frontier.semantic_graph().query_sequence)
                 .map_err(|_| Error::Bounds)?;
             graph::actual_key_shape(
@@ -4640,7 +4681,7 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
         }
         self.admit_local(self.baseline()?)?;
         let rank_four = matches!(op.operator, Op::Reshape | Op::TokenFeedback)
-            || self.request_admission.is_some()
+            || request_geometry
                 && matches!(
                     op.operator,
                     Op::RotaryEmbedding
@@ -4829,7 +4870,7 @@ impl<'g, 'a, G: ControllerAccounting> CompactGraph<'g, 'a, G> {
                 let ((layer, state), mode) = graph::attention_driver::cache_declaration(op)?;
                 let sequence = usize::try_from(self.frontier.semantic_graph().query_sequence)
                     .map_err(|_| Error::Bounds)?;
-                if self.request_admission.is_none()
+                if !request_geometry
                     || mode != "initialize"
                     || input.logical.dimensions[0] != 1
                     || input.logical.dimensions[2] != sequence

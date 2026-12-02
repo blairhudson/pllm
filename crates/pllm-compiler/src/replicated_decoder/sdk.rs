@@ -659,6 +659,22 @@ mod storage_tests {
             }
         }
         assert_eq!(expected_weights.len(), 49);
+        let assert_norms = |plan: &pllm_models::DecoderPlan, epsilon: &str| {
+            for phase in [&plan.prefill, &plan.decode] {
+                let norms = phase.operations.iter()
+                    .filter(|op| op.operator == pllm_models::ModelOperator::RmsNorm)
+                    .collect::<Vec<_>>();
+                assert_eq!(norms.len(), 49);
+                let mut weights = std::collections::BTreeSet::new();
+                for op in norms {
+                    let weight = op.attributes["weight"].as_str().unwrap();
+                    assert_eq!(op.attributes, json!({"epsilon":epsilon,
+                        "weight":weight,"weight_offset":0}));
+                    weights.insert(weight.to_owned());
+                }
+                assert_eq!(weights, expected_weights);
+            }
+        };
         let mut observed = Vec::new();
         for (epsilon, binary32, encoded) in [
             ("0.000001", 0x3586_37bd, 0_i64),
@@ -698,20 +714,7 @@ mod storage_tests {
             }
             let plan: pllm_models::DecoderPlan =
                 serde_json::from_value(contract["plan"].clone()).unwrap();
-            for phase in [&plan.prefill, &plan.decode] {
-                let norms = phase.operations.iter()
-                    .filter(|op| op.operator == pllm_models::ModelOperator::RmsNorm)
-                    .collect::<Vec<_>>();
-                assert_eq!(norms.len(), 49);
-                let mut weights = std::collections::BTreeSet::new();
-                for op in norms {
-                    let weight = op.attributes["weight"].as_str().unwrap();
-                    assert_eq!(op.attributes, json!({"epsilon":epsilon,
-                        "weight":weight,"weight_offset":0}));
-                    weights.insert(weight.to_owned());
-                }
-                assert_eq!(weights, expected_weights);
-            }
+            assert_norms(&plan, epsilon);
             observed.push((config_bytes, bytes, plan.config_digest));
         }
         for (i, left) in observed.iter().enumerate() {
@@ -719,6 +722,56 @@ mod storage_tests {
                 assert_ne!(left.0, right.0);
                 assert_ne!(left.1, right.1);
                 assert_ne!(left.2, right.2);
+            }
+        }
+        // Numeric-JSON literal from source_geometry/stage_t/producer_tests.rs::
+        // stage_t_producer_pinned_compact_candidate_configured_grant_layout.
+        // Synthetic canonical/reformatted config and placeholder pins only:
+        // no checkpoint authentication, actual range measurement, factory
+        // funding or trained execution is established by this SDK contract.
+        let pinned_config: serde_json::Value = serde_json::from_slice(br#"{
+  "architectures": ["Qwen2ForCausalLM"], "attention_dropout": 0.0,
+  "bos_token_id": 151643, "eos_token_id": 151645, "hidden_act": "silu",
+  "hidden_size": 896, "initializer_range": 0.02, "intermediate_size": 4864,
+  "max_position_embeddings": 32768, "max_window_layers": 21, "model_type": "qwen2",
+  "num_attention_heads": 14, "num_hidden_layers": 24, "num_key_value_heads": 2,
+  "rms_norm_eps": 1e-06, "rope_theta": 1000000.0, "sliding_window": 32768,
+  "tie_word_embeddings": true, "torch_dtype": "bfloat16",
+  "transformers_version": "4.43.1", "use_cache": true,
+  "use_sliding_window": false, "vocab_size": 151936
+}"#).unwrap();
+        assert!(pinned_config["rms_norm_eps"].is_number());
+        let source_epsilon = pinned_config["rms_norm_eps"].to_string();
+        let source_f32 = source_epsilon.parse::<f32>().unwrap();
+        assert_eq!(source_f32.to_bits(), 0x3586_37bd);
+        // Independent toward-zero Q18 word, distinct from fixed effective +1.
+        // Not a clamp: the existing encoded-2 controls retain epsilon-one too.
+        assert_eq!((source_f32 * (1u32 << 18) as f32) as i64, 0);
+        let config_bytes = canonical_bytes(&pinned_config);
+        let source_pin = "1".repeat(64);
+        let bytes = source_contract(&experiment, &config_bytes, 4, 2,
+            &source_pin, &"2".repeat(64)).unwrap();
+        let contract: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(bytes, canonical_bytes(&contract));
+        assert_eq!(contract["numeric_profile"], CHECKED_NUMERIC);
+        assert_eq!(contract["execution"], serde_json::to_value(execution).unwrap());
+        assert_eq!(contract["configuration"], json!(crate::configuration_digest_bytes(&experiment)));
+        assert_eq!(contract["source_lock"], source_pin);
+        assert_eq!(contract["input_rows"], 4);
+        assert_eq!(contract["decode_steps"], 1);
+        assert_eq!(contract["selection_prefix_rows"], json!([4, 5]));
+        assert_eq!(contract["width"], 896);
+        assert_eq!(contract["vocabulary"], 151936);
+        let plan: pllm_models::DecoderPlan =
+            serde_json::from_value(contract["plan"].clone()).unwrap();
+        assert_norms(&plan, &source_epsilon);
+        for phase in [&plan.prefill, &plan.decode] {
+            for op in phase.operations.iter()
+                .filter(|op| op.operator == pllm_models::ModelOperator::RmsNorm)
+            {
+                let weight = op.attributes["weight"].as_str().unwrap();
+                assert_eq!(contract["source_shapes"][weight], json!([896]));
+                assert_eq!(op.output_shape.last(), Some(&896));
             }
         }
         // Existing unsupported_or_redundant_storage_choices_refuse covers real

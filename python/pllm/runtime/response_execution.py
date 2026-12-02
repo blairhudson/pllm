@@ -7,49 +7,80 @@ import time
 import hashlib
 import json
 import sys
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
 
 
-class _ResponseCompletionCapture:
-    __slots__ = ("root", "terminal_status")
+_NUMERIC_REFUSAL = "numeric_domain_rejected"
+_BENCHMARK_REQUEST_FAILED = "benchmark response request failed"
 
-    def __init__(self, root):
+
+class _LoopbackRefusalAttempt:
+    """One invocation's identity witness for the new, already-redacted marker."""
+
+    __slots__ = ("marker",)
+
+    def __init__(self):
+        self.marker = None
+
+
+class _BenchmarkNumericRequest:
+    """Private one-request witness. Never stores an exception or row payload."""
+
+    __slots__ = ("run_id", "history", "code")
+
+    def __init__(self, run_id, history):
+        self.run_id, self.history, self.code = run_id, history, None
+
+
+class _ResponseCompletionCapture:
+    __slots__ = ("root", "terminal_status", "benchmark_terminal_accepted", "numeric_request",
+                 "numeric_candidate", "redact_numeric")
+
+    def __init__(self, root, numeric_request=None):
         self.root = root
         self.terminal_status = None
+        self.benchmark_terminal_accepted = None
+        self.numeric_request = numeric_request
+        self.numeric_candidate = False
+        self.redact_numeric = False
 
 
 _response_completion_capture = ContextVar("_response_completion_capture", default=None)
 
 
+def _normalize_token_response_experiment(model):
+    """Reconstruct exact inline declaration without native or source admission."""
+    from pllm.configuration import Experiment
+    from pllm.profiles import resolve_runtime_composition
+
+    identity = model.get("_input_identity")
+    if (type(identity) is not dict or set(identity) != {"canonical", "profile"}
+            or type(identity["canonical"]) is not str
+            or identity["profile"] is not None and type(identity["profile"]) is not str):
+        raise ValueError("token input requires its original construction identity")
+    experiment = Experiment.from_spec(model["experiment"])
+    if experiment.canonical_bytes().decode("utf-8") != identity["canonical"]:
+        raise ValueError("token input complete construction Experiment changed")
+    label = identity["profile"]
+    if model["profile"] is not None and model["profile"] != label:
+        raise ValueError("token input profile conflicts with construction label")
+    source = experiment.pipeline.model
+    if source.kind != "huggingface" or not Path(source.source).is_absolute():
+        raise ValueError("token input requires an unchanged absolute local Hugging Face locator")
+    if resolve_runtime_composition(experiment.pipeline) is None:
+        raise ValueError("token input composition is unsupported")
+    # Label is independently retained metadata, never semantic/budget proof.
+    experiment = experiment.with_params(pipeline__profile=label)
+    if experiment.canonical_bytes().decode("utf-8") != identity["canonical"]:
+        raise ValueError("token input complete construction Experiment changed")
+    return experiment
+
+
 def preflight_response_inputs(parameters, inputs):
     from .prompt_input import preflight_response
-    def normalize(model):
-        from pllm.configuration import Experiment
-        from pllm.profiles import resolve_runtime_composition
-        identity = model.get("_input_identity")
-        if (type(identity) is not dict or set(identity) != {"canonical", "profile"}
-                or type(identity["canonical"]) is not str
-                or identity["profile"] is not None and type(identity["profile"]) is not str):
-            raise ValueError("token input requires its original construction identity")
-        experiment = Experiment.from_spec(model["experiment"])
-        if experiment.canonical_bytes().decode("utf-8") != identity["canonical"]:
-            raise ValueError("token input complete construction Experiment changed")
-        label = identity["profile"]
-        if model["profile"] is not None and model["profile"] != label:
-            raise ValueError("token input profile conflicts with construction label")
-        source = experiment.pipeline.model
-        if source.kind != "huggingface" or not Path(source.source).is_absolute():
-            raise ValueError("token input requires an unchanged absolute local Hugging Face locator")
-        if resolve_runtime_composition(experiment.pipeline) is None:
-            raise ValueError("token input composition is unsupported")
-        # Label is independently retained metadata, never semantic/budget proof.
-        experiment = experiment.with_params(pipeline__profile=label)
-        if experiment.canonical_bytes().decode("utf-8") != identity["canonical"]:
-            raise ValueError("token input complete construction Experiment changed")
-        return experiment
-    return preflight_response(parameters, inputs, experiment_loader=normalize)
+    return preflight_response(parameters, inputs, experiment_loader=_normalize_token_response_experiment)
 
 
 def preflight_token_source(experiment, contexts):
@@ -111,7 +142,7 @@ def _public_failure(capture, error):
 
 
 def finish_run(self, capture, status, error):
-    """One report attempt; independent diagnostics and sampler retirement."""
+    """One benchmark report attempt; independent diagnostics and sampler retirement."""
     from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned
     if capture.report_attempted:
         raise RuntimeError("response report already attempted")
@@ -335,15 +366,54 @@ def _finish_run_report(self, capture, status, error, retire_window, failure_diag
 
 def completed_usage(event):
     response = event.get("response") if isinstance(event, dict) else getattr(event, "response", None)
+    return _response_usage(response)
+
+
+def _response_usage(response, *, exact=False):
     usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
     if usage is None:
         return None
     try:
-        counts = (int(usage["input_tokens"]), int(usage["output_tokens"])) if isinstance(usage, dict) else (
-            int(usage.input_tokens), int(usage.output_tokens))
-    except (AttributeError, KeyError, TypeError, ValueError):
+        counts = (usage["input_tokens"], usage["output_tokens"]) if isinstance(usage, dict) else (
+            usage.input_tokens, usage.output_tokens)
+        if exact:
+            if any(type(count) is not int for count in counts):
+                return None
+            expected_total = sum(counts)
+            total = (usage.get("total_tokens", expected_total) if isinstance(usage, dict)
+                     else getattr(usage, "total_tokens", expected_total))
+            if type(total) is not int or total != expected_total:
+                return None
+        else:
+            counts = tuple(map(int, counts))
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError):
         return None
     return counts if min(counts) >= 0 else None
+
+
+@contextmanager
+def _benchmark_chat_span_errors(span, completion):
+    """Record candidate errors while the span is live, before exporter handoff."""
+    try:
+        yield
+    except Exception as error:
+        from opentelemetry.trace import Status, StatusCode
+        from .quality_outcomes import numeric_rejection
+
+        completion.redact_numeric = completion.numeric_candidate or numeric_rejection(error)
+        if completion.redact_numeric:
+            # Do not pass the original (or a chained traceback) to OTel.
+            # This is telemetry redaction, not benchmark refusal authority.
+            with suppress(Exception):
+                if span.is_recording():
+                    span.add_event("exception", {"exception.type": "benchmark_response_error",
+                                                 "exception.message": _BENCHMARK_REQUEST_FAILED})
+                    span.set_status(Status(StatusCode.ERROR, _BENCHMARK_REQUEST_FAILED))
+        elif span.is_recording():
+            # Match OTel automatic recording for other candidate errors.
+            span.record_exception(error)
+            span.set_status(Status(StatusCode.ERROR, f"{type(error).__name__}: {error}"))
+        raise
 
 
 def run_chat(runtime, prompt, max_output_tokens):
@@ -352,52 +422,101 @@ def run_chat(runtime, prompt, max_output_tokens):
     from .dashboard import (_validate_request_temperature, _validate_output_digest_capture,
                             _sampling_choice, _IncompleteResponseError)
     capture = getattr(self, "_active_run", None)
+    completion = _response_completion_capture.get()
+    if completion is not None and completion.root is not capture:
+        completion = None
     delta_count = 0
     usage = completed_at = completed_monotonic = response_id = stream = None
     terminal_status = None
+    terminal_kinds = {"response.completed", "response.incomplete", "response.cancelled", "response.failed"}
     temperature = _validate_request_temperature(
         capture.temperature if capture is not None else getattr(self.config, "temperature", None))
     if getattr(self, "_delegated", False):
         temperature = 0.0 if temperature is None else temperature
     capture_digest = _validate_output_digest_capture(getattr(self.config, "capture_output_digest", False))
     self._set(sampling=_sampling_choice(temperature), capture_output_digest=capture_digest)
+
+    def response_call(call, *args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except Exception as error:
+            if completion is not None and completion.numeric_request is not None:
+                from .quality_outcomes import numeric_rejection
+                completion.numeric_candidate = numeric_rejection(error)
+            raise
+
     try:
         from opentelemetry import trace
         from .telemetry import _private_input, private_span_errors
         private = _private_input.get()
-        with trace.get_tracer("pllm.dashboard").start_as_current_span("pllm.chat",
-                record_exception=not private, set_status_on_exception=not private) as span, private_span_errors(span, private):
+        candidate = not private and completion is not None and completion.numeric_request is not None
+        automatic = not private and not candidate
+        with (
+            trace.get_tracer("pllm.dashboard").start_as_current_span("pllm.chat",
+                record_exception=automatic, set_status_on_exception=automatic) as span,
+            private_span_errors(span, private),
+            _benchmark_chat_span_errors(span, completion) if candidate else nullcontext(),
+        ):
             span.set_attribute("gen_ai.request.model", self.config.model_id)
             span.set_attribute("gen_ai.request.max_tokens", max_output_tokens)
             options = {"temperature": temperature} if temperature is not None else {}
-            stream = self._client.responses.create(model=self.config.model_id, input=prompt,
+            stream = response_call(self._client.responses.create, model=self.config.model_id, input=prompt,
                 max_output_tokens=max_output_tokens, stream=True, **options)
-            for event in stream:
+            events = iter(stream)
+            while True:
+                try:
+                    event = response_call(next, events)
+                except StopIteration:
+                    break
                 kind = event.get("type") if isinstance(event, dict) else event.type
+                if kind == "error":
+                    # Reject the report without masking a later iterator error.
+                    if completion is not None:
+                        completion.benchmark_terminal_accepted = False
+                    continue
                 now = time.time_ns()
-                if kind in {"response.created", "response.completed", "response.incomplete",
-                            "response.cancelled", "response.failed"}:
-                    response = event.get("response") if isinstance(event, dict) else event.response
-                    response_id = (response.get("id") if isinstance(response, dict) else
-                                   getattr(response, "id", None)) or response_id
-                if kind in {"response.completed", "response.incomplete", "response.cancelled", "response.failed"}:
-                    usage = self._completed_usage(event)
+                if kind == "response.created" or kind in terminal_kinds:
+                    response = event.get("response") if isinstance(event, dict) else getattr(event, "response", None)
+                    event_response_id = (response.get("id") if isinstance(response, dict) else
+                                         getattr(response, "id", None))
+                    matches_response = response_id is None or (
+                        type(event_response_id) is str and event_response_id == response_id)
+                    if response_id is None and type(event_response_id) is str and event_response_id:
+                        response_id = event_response_id
+                if kind in terminal_kinds:
+                    usage = (_response_usage(response, exact=True) if kind == "response.incomplete"
+                             else self._completed_usage(event))
                     completed_at, completed_monotonic = now, time.monotonic_ns()
-                    status = (response.get("status", kind.removeprefix("response."))
-                              if isinstance(response, dict) else getattr(response, "status", None))
-                    if status not in {"completed", "incomplete", "cancelled", "failed"}:
+                    event_status = kind.removeprefix("response.")
+                    reported_status = (response.get("status") if isinstance(response, dict)
+                                       else getattr(response, "status", None))
+                    status = (event_status if isinstance(response, dict) and "status" not in response
+                              else reported_status)
+                    if type(status) is not str or status not in {"completed", "incomplete", "cancelled", "failed"}:
                         raise _IncompleteResponseError("response has an invalid terminal status")
                     terminal_status = status
-                    completion = _response_completion_capture.get()
-                    if completion is not None and completion.root is capture:
+                    if completion is not None:
                         completion.terminal_status = status
                     generation = {"response_status": status}
+                    response_error = (response.get("error") if isinstance(response, dict)
+                                      else getattr(response, "error", None))
+                    clean_terminal = type(kind) is str and matches_response and response_error is None
+                    accepted = clean_terminal and kind == "response.completed" and status == "completed"
                     if kind == "response.incomplete" and status == "incomplete":
                         details = response.get("incomplete_details") if isinstance(response, dict) else getattr(
                             response, "incomplete_details", None)
                         reason = details.get("reason") if isinstance(details, dict) else None
                         if type(reason) is str and reason in {"max_output_tokens", "content_filter"}:
                             generation["incomplete_details"] = {"reason": reason}
+                            accepted = (clean_terminal and reason == "max_output_tokens"
+                                and reported_status == "incomplete"
+                                and type(event_response_id) is str and bool(event_response_id)
+                                and usage is not None
+                                and type(max_output_tokens) is int and usage[1] == max_output_tokens)
+                    if completion is not None:
+                        # A later terminal cannot repair or replace the first report witness.
+                        completion.benchmark_terminal_accepted = (
+                            completion.benchmark_terminal_accepted is None and accepted)
                     if capture_digest:
                         text = ("".join(str(content.get("text", ""))
                             for item in response.get("output", []) if item.get("type") == "message"
@@ -469,7 +588,6 @@ def execute_run(runtime, run_id, prompt, max_output_tokens, *, initial=None, _re
     capture = runtime._active_run
     if capture is None or capture.run_id != run_id:
         return _WorkerOutcome(error=RuntimeError("response Root unavailable"))
-    completion = _ResponseCompletionCapture(capture)
     if _retired is not None:
         # Completion half is invoked only AFTER shared executor request
         # retirement; no helper competes for this identity-guarded Root release.
@@ -477,10 +595,24 @@ def execute_run(runtime, run_id, prompt, max_output_tokens, *, initial=None, _re
             if runtime._active_run is capture and capture.window_retired:
                 runtime._active_run = None
                 runtime._worker = None
+                # No monitoring call or I/O in Root retirement.
+                with suppress(Exception):
+                    window = getattr(runtime, "_benchmark_barrier_window", None)
+                    if window is not None and window.capture is capture:
+                        window.retired_capture = capture
         return _retired
+    with runtime._lock:
+        numeric_request = getattr(runtime, "_benchmark_numeric_request", None)
+    if (type(numeric_request) is not _BenchmarkNumericRequest or numeric_request.run_id != run_id):
+        numeric_request = None
+    completion = _ResponseCompletionCapture(capture, numeric_request)
     body = _WorkerOutcome()
 
     def acquire():
+        window = getattr(runtime, "_benchmark_barrier_window", None)
+        if window is not None:
+            with suppress(Exception):
+                window.start(capture)
         capture.audit_before = runtime._audit_snapshot()
         capture.protocol_start_cursor = runtime.store.protocol_cursor()
         topology = runtime._topology
@@ -527,9 +659,23 @@ def execute_run(runtime, run_id, prompt, max_output_tokens, *, initial=None, _re
         status = "failed"
         outcome = _settle_owned(outcome,
             secondary=(_WorkerOutcome(error=RuntimeError("response run has no terminal status")),))
+    # Benchmark history has a binary result. Keep SDK status and the owned
+    # outcome unchanged, including cancellation and cleanup precedence.
+    accepted = completion.benchmark_terminal_accepted
+    report_status = "completed" if (
+        (status == "completed" and accepted is not False) or
+        (status == "incomplete" and accepted is True and capture.token_usage_authoritative
+         and type(capture.max_output_tokens) is int and capture.output_tokens == capture.max_output_tokens)
+    ) else "failed"
     try:
         def report_run():
-            return runtime._finish_run(capture, status, _public_failure(capture, outcome.error))
+            error = _public_failure(capture, outcome.error)
+            if ((completion.numeric_candidate or completion.redact_numeric)
+                    and error is outcome.error and error is not None):
+                # Reporting can publish before verification finishes. Never
+                # format the live refusal (or a collision containing it).
+                error = RuntimeError(_BENCHMARK_REQUEST_FAILED)
+            return runtime._finish_run(capture, report_status, error)
         report = _capture_worker(report_run)
         outcome = _settle_owned(outcome, secondary=(report,))
     finally:
@@ -548,6 +694,29 @@ def execute_run(runtime, run_id, prompt, max_output_tokens, *, initial=None, _re
 
         publication = _capture_worker(publish_finalization)
         outcome = _settle_owned(outcome, secondary=(publication,))
+    if (completion.numeric_candidate and status == "failed"
+            and completion.terminal_status is None and completion.benchmark_terminal_accepted is None
+            and capture.window_retired and not runtime._stopping.is_set()):
+        from .quality_outcomes import numeric_rejection
+        error = outcome.error
+        ledger = outcome._ledger
+        # A selected primary alone is not proof: ordinary secondary failures
+        # can be carried by its ledger without changing the presented type.
+        if (numeric_rejection(error) and ledger is not None and ledger.primary is error
+                 and len(ledger.errors) == 1 and ledger.errors[0] is error
+                 and error.__cause__ is None and error.__context__ is None
+                 # Some provider cleanup/accounting failures are recorded as
+                 # exception notes rather than separate owned ledger entries.
+                 and not getattr(error, "__notes__", None)):
+            verified = _capture_worker(lambda: runtime.history is numeric_request.history
+                                       and numeric_request.history._has_failed_run(run_id))
+            if verified.error is None and verified.value is True:
+                numeric_request.code = _NUMERIC_REFUSAL
+                # Expected benchmark result, not an SDK success or an accepted
+                # row. Return no original and let later lifecycle faults settle
+                # independently through the ordinary dashboard owner.
+                return _WorkerOutcome()
+            outcome = _settle_owned(outcome, secondary=(verified,))
     return outcome
 
 
@@ -668,9 +837,17 @@ def run_local(runtime, *, prompt, max_output_tokens, run_id, temperature, deadli
         raise TimeoutError("benchmark run did not complete before timeout")
     from .planned_client import _WorkerOutcome, _resolve_owned
     with runtime._lock:
-        outcome = runtime._run_outcomes.pop(run_id, _WorkerOutcome())
+        outcome = runtime._run_outcomes.pop(run_id, None)
         runtime._run_workers.pop(run_id, None)
-    _resolve_owned(outcome)
+        witness = getattr(runtime, "_benchmark_numeric_request", None)
+        active = runtime._active_run
+    witnessed = (type(witness) is _BenchmarkNumericRequest and witness.run_id == run_id
+                 and witness.code is _NUMERIC_REFUSAL)
+    if witnessed and type(outcome) is not _WorkerOutcome:
+        raise RuntimeError("benchmark request outcome unavailable")
+    _resolve_owned(outcome if outcome is not None else _WorkerOutcome())
+    if witnessed and (active is not None or runtime._stopping.is_set()):
+        raise RuntimeError("benchmark request did not retire cleanly")
     if time.monotonic() >= deadline:
         raise TimeoutError("benchmark run did not complete before timeout")
     snapshot = runtime.snapshot()

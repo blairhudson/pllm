@@ -7,6 +7,9 @@ use crate::replicated_decoder::{
 use compact_admission::{RequestOwners, RequestWork};
 use shared::BorrowedOrderedNodes;
 
+#[path = "compact_validity_compound_witness_tests.rs"]
+mod compound_witness;
+
 struct Fixture {
     plan: pllm_models::DecoderPlan,
     sources: BTreeMap<String, SourceTensor>,
@@ -370,8 +373,8 @@ fn local_guard_full_tail_arcs_reused_without_reset_and_frozen_owner_lives() {
     assert_eq!(first.runs.capacity(), 4); // allocated tile extent != coalesced count
     assert_eq!(first.metadata_bytes().unwrap(), 4 * std::mem::size_of::<Option<GuardRun>>()
         + std::mem::size_of::<RunStorage>() + 2 * std::mem::size_of::<usize>());
-    assert_eq!(first.runs[0].tiles, 3);
-    assert_eq!(first.runs[1].lanes, 6);
+    assert_eq!(first.runs[0].groups, 3);
+    assert_eq!(first.runs[1].shape, GuardShape::Single(6));
     assert_eq!(second.incoming, first_sticky);
     assert_ne!(second.outgoing, first_sticky);
     let mut reset = RequestValidity::original(&imported, compact.origin.clone());
@@ -686,14 +689,407 @@ fn frozen_schedule_canonical_liveness_and_work_match_independent_original_builde
 
 #[test]
 fn native_rejected_lanes_are_zero_safe_and_later_success_cannot_clear_sticky() {
-    use crate::replicated_decoder::tests::{execute, workers};
-    let fixture = Fixture::new(1, 130);
+    runtime_guard_fixture(1, 130, false);
+}
+
+#[test]
+fn grouped_geometry_is_site_flat_and_splits_at_bound_changes_or_partial_tail() {
+    let layout = GuardLayout::Grouped;
+    let wide = Interval::new(i64::MIN, i64::MAX).unwrap();
+    let narrow = Interval::new(-ONE, ONE).unwrap();
+    let groups = layout.groups(896 * 5, |_, _| Ok(wide))
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(groups.len(), 9);
+    for (index, group) in groups.iter().enumerate() {
+        assert_eq!(group.start, index * 512);
+        assert_eq!(group.shape, GuardShape::Rows(if index == 8 { 3 } else { 4 }));
+    }
+    assert!(groups[1].start < 896 && groups[1].start + groups[1].shape.lanes() > 896);
+    let groups = layout.groups(896 + 3, |start, _| Ok(if start < 256 { wide } else { narrow }))
+        .collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(groups, [
+        GuardGroup { start: 0, shape: GuardShape::Rows(2), incoming: wide },
+        GuardGroup { start: 256, shape: GuardShape::Rows(4), incoming: narrow },
+        GuardGroup { start: 768, shape: GuardShape::Rows(1), incoming: narrow },
+        GuardGroup { start: 896, shape: GuardShape::Single(3), incoming: narrow },
+    ]);
+}
+
+fn with_grouped_guards(test: impl FnOnce()) {
+    struct Restore(GuardLayout);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GUARD_LAYOUT.with(|mode| mode.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_GUARD_LAYOUT.with(|mode| mode.replace(GuardLayout::Grouped)));
+    test();
+}
+
+#[test]
+fn logical_guard_cursor_resumes_grouped_cross_row_tail_and_preserves_expanded_arcs() {
+    with_grouped_guards(|| {
+        let fixture = Fixture::new(3, 350);
+        let registry = SourceRegistry::from_validated(fixture.validated()).unwrap();
+        let values = Vec::new();
+        let outside = owners(&values);
+        let prior = RequestWork::default();
+        let mut imported = fixture.imports();
+        let bindings = vec![fixture.declare(&mut imported, &registry, &prior, &outside)];
+        let mut compact = CompactGraph::with_bound_inputs(
+            &imported, fixture.validated(), &registry, &fixture.plan,
+            &fixture.plan.prefill, 0, &bindings, &prior, &outside, MAX_PROGRAM_BYTES,
+        ).unwrap();
+        compact.lower_next().unwrap();
+        compact.lower_next().unwrap();
+        for (call, op) in compact.ops.iter().enumerate() {
+            let PublishedKind::RmsNorm { checked: Some(rows), .. } = &op.kind else {
+                panic!("guarded local RMS transition")
+            };
+            assert_eq!(rows.runs.len(), 2);
+            assert_eq!(rows.runs[0].groups, 2);
+            assert_eq!(rows.runs[1].shape, GuardShape::Single(26));
+            assert_eq!(rows.incoming.is_some(), call != 0);
+            let before = attempts();
+            let checked_refs = Arc::strong_count(&rows.runs[0].checked);
+            let valid_refs = Arc::strong_count(&rows.runs[0].all_valid);
+            let mut cursor = rows.runs.cursor(rows.incoming.is_some());
+            let first = cursor.next().unwrap();
+            assert_eq!((first.group, first.start, first.len), (0, 0, 512));
+            assert!(first.start < fixture.width && first.start + first.len > fixture.width);
+            assert_eq!(first.sticky_product, call != 0);
+            // Pause after one item, resume inside the same coalesced run, then
+            // resume across the run boundary into the shorter partial tail.
+            assert_eq!(cursor.by_ref().take(0).count(), 0);
+            let second = cursor.next().unwrap();
+            assert_eq!((second.group, second.start, second.len), (1, 512, 512));
+            assert!(second.sticky_product);
+            assert!(Arc::ptr_eq(first.checked, second.checked));
+            assert!(Arc::ptr_eq(first.all_valid, second.all_valid));
+            let tail = cursor.next().unwrap();
+            assert_eq!((tail.group, tail.start, tail.len), (2, 1024, 26));
+            assert!(tail.sticky_product);
+            assert!(cursor.next().is_none());
+            assert!(cursor.next().is_none());
+            assert_eq!(Arc::strong_count(&rows.runs[0].checked), checked_refs);
+            assert_eq!(Arc::strong_count(&rows.runs[0].all_valid), valid_refs);
+
+            let mut expanded = Vec::new();
+            rows.visit(&mut |event| { expanded.push(event); Ok(()) }).unwrap();
+            let mut events = expanded.into_iter();
+            let mut owner = rows.first;
+            let mut previous = rows.incoming;
+            // Expanded visitor remains the existing owner-ID oracle; logical
+            // items borrow exactly those Arcs, never clones or new templates.
+            for guard in [first, second, tail] {
+                let bits = Interval::new(0, 1).unwrap();
+                let owner_bounds = Interval::new(
+                    rows.accepted.lower(), rows.accepted.upper().max(1),
+                ).unwrap();
+                for (offset, lanes, bounds) in [
+                    (0, guard.len, guard.incoming),
+                    (1, 2 * guard.len, owner_bounds),
+                    (2, guard.len, rows.accepted),
+                    (3, guard.len, bits),
+                    (4, 1, bits),
+                ] {
+                    let event = events.next().unwrap();
+                    assert_eq!((event.owner, event.lanes, event.bounds),
+                        (owner + offset, lanes, bounds));
+                    match (offset, event.code) {
+                        (0, GuardCode::Gather(GuardGather::Original { start })) =>
+                            assert_eq!(start, guard.start),
+                        (1, GuardCode::Checked { input, program }) => {
+                            assert_eq!(input, owner);
+                            assert!(Arc::ptr_eq(program, guard.checked));
+                        }
+                        (2 | 3, GuardCode::Gather(GuardGather::Native { owner: input, start })) => {
+                            assert_eq!(input, owner + 1);
+                            assert_eq!(start, if offset == 2 { 0 } else { guard.len });
+                        }
+                        (4, GuardCode::AllValid { input, program }) => {
+                            assert_eq!(input, owner + 3);
+                            assert!(Arc::ptr_eq(program, guard.all_valid));
+                        }
+                        _ => panic!("expanded guard order"),
+                    }
+                }
+                assert_eq!(guard.sticky_product, previous.is_some());
+                previous = Some(if let Some(left) = previous {
+                    let event = events.next().unwrap();
+                    assert_eq!((event.owner, event.lanes, event.bounds), (owner + 5, 1, bits));
+                    assert!(matches!(event.code, GuardCode::Product { left: old, right }
+                        if old == left && right == owner + 4));
+                    owner += 6;
+                    owner - 1
+                } else {
+                    owner += 5;
+                    owner - 1
+                });
+            }
+            assert!(events.next().is_none());
+            assert_eq!(previous, rows.outgoing);
+            assert_eq!(owner, rows.rows_first());
+            assert_eq!(attempts(), before);
+        }
+    });
+}
+
+#[test]
+fn guard_position_reborrows_without_pending_advance_and_matches_independent_expansion() {
+    with_grouped_guards(|| {
+        for (count, width, lengths) in [
+            (2, 448, vec![512, 384]),
+            (3, 350, vec![512, 512, 26]),
+        ] {
+            let fixture = Fixture::new(count, width);
+            let registry = SourceRegistry::from_validated(fixture.validated()).unwrap();
+            let values = Vec::new();
+            let outside = owners(&values);
+            let prior = RequestWork::default();
+            let mut imported = fixture.imports();
+            let bindings = vec![fixture.declare(&mut imported, &registry, &prior, &outside)];
+            let mut compact = CompactGraph::with_bound_inputs(
+                &imported, fixture.validated(), &registry, &fixture.plan,
+                &fixture.plan.prefill, 0, &bindings, &prior, &outside, MAX_PROGRAM_BYTES,
+            ).unwrap();
+            compact.lower_next().unwrap();
+            compact.lower_next().unwrap();
+            for (call, op) in compact.ops.iter().enumerate() {
+                let PublishedKind::RmsNorm { checked: Some(rows), .. } = &op.kind else {
+                    panic!("guarded local RMS transition")
+                };
+                let before = attempts();
+                let refs: Vec<_> = rows.runs.iter().map(|run|
+                    (Arc::strong_count(&run.checked), Arc::strong_count(&run.all_valid))
+                ).collect();
+                let mut position = rows.runs.position();
+                let mut cursor = rows.runs.cursor(rows.incoming.is_some());
+                let mut ordinal = 0;
+                let mut covered = 0;
+                let mut expanded = Vec::new();
+                rows.visit(&mut |event| { expanded.push(event); Ok(()) }).unwrap();
+                let mut events = expanded.into_iter();
+                let mut owner = rows.first;
+                let mut previous = rows.incoming;
+                // Independent pre-factor traversal: stored run and repetition,
+                // not the cursor or the new advance implementation.
+                for run in rows.runs.iter() {
+                    for repetition in 0..run.groups {
+                        let saved = position;
+                        // Simulated pending dispatches: drop each borrowed item
+                        // before re-entry; no continuation stores a self-borrow.
+                        for _ in 0..3 {
+                            let guard = rows.runs.current(&position, rows.incoming.is_some())
+                                .unwrap().unwrap();
+                            assert_eq!((guard.group, guard.start(), guard.len(), guard.incoming()),
+                                (run.first_group + repetition,
+                                 run.start + repetition * run.shape.lanes(),
+                                 lengths[ordinal], run.incoming));
+                            assert_eq!(guard.start(), covered);
+                            assert_eq!(guard.sticky_product(), call != 0 || ordinal != 0);
+                            assert!(Arc::ptr_eq(guard.checked(), &run.checked));
+                            assert!(Arc::ptr_eq(guard.all_valid(), &run.all_valid));
+                        }
+                        assert_eq!(position, saved);
+                        {
+                            let guard = rows.runs.current(&position, rows.incoming.is_some())
+                                .unwrap().unwrap();
+                            let old = cursor.next().unwrap();
+                            assert_eq!((guard.group, guard.start(), guard.len(), guard.incoming(),
+                                guard.sticky_product()),
+                                (old.group, old.start, old.len, old.incoming, old.sticky_product));
+                            assert!(Arc::ptr_eq(guard.checked(), old.checked));
+                            assert!(Arc::ptr_eq(guard.all_valid(), old.all_valid));
+                            // Expanded event order, owner cardinality, factory
+                            // identity and sticky links checked independently.
+                            for offset in 0..5 {
+                                let event = events.next().unwrap();
+                                assert_eq!(event.owner, owner + offset);
+                                match (offset, event.code) {
+                                    (0, GuardCode::Gather(GuardGather::Original { start })) => {
+                                        assert_eq!((start, event.lanes, event.bounds),
+                                            (covered, lengths[ordinal], run.incoming));
+                                    }
+                                    (1, GuardCode::Checked { input, program }) => {
+                                        assert_eq!(input, owner);
+                                        assert!(Arc::ptr_eq(program, &run.checked));
+                                    }
+                                    (2 | 3, GuardCode::Gather(GuardGather::Native { owner: input, start })) => {
+                                        assert_eq!(input, owner + 1);
+                                        assert_eq!(start, if offset == 2 { 0 } else { lengths[ordinal] });
+                                    }
+                                    (4, GuardCode::AllValid { input, program }) => {
+                                        assert_eq!(input, owner + 3);
+                                        assert!(Arc::ptr_eq(program, &run.all_valid));
+                                    }
+                                    _ => panic!("expanded guard order"),
+                                }
+                            }
+                            previous = Some(if let Some(left) = previous {
+                                let event = events.next().unwrap();
+                                assert_eq!(event.owner, owner + 5);
+                                assert!(matches!(event.code, GuardCode::Product { left: old, right }
+                                    if old == left && right == owner + 4));
+                                owner += 6;
+                                owner - 1
+                            } else {
+                                owner += 5;
+                                owner - 1
+                            });
+                        }
+                        rows.runs.advance(&mut position).unwrap();
+                        ordinal += 1;
+                        covered += lengths[ordinal - 1];
+                    }
+                }
+                assert_eq!(ordinal, lengths.len());
+                assert_eq!(covered, count * width);
+                assert_eq!(previous, rows.outgoing);
+                assert_eq!(owner, rows.rows_first());
+                assert!(events.next().is_none());
+                assert!(cursor.next().is_none());
+                let finished = position;
+                for _ in 0..2 {
+                    assert!(rows.runs.current(&position, false).unwrap().is_none());
+                    rows.runs.advance(&mut position).unwrap();
+                    assert_eq!(position, finished);
+                }
+                for mut invalid in [
+                    GuardPosition { run: 0, repetition: rows.runs[0].groups },
+                    GuardPosition { run: rows.runs.len(), repetition: 1 },
+                    GuardPosition { run: rows.runs.len() + 1, repetition: 0 },
+                ] {
+                    let saved = invalid;
+                    assert!(matches!(rows.runs.current(&invalid, false), Err(Error::Binding)));
+                    assert!(matches!(rows.runs.advance(&mut invalid), Err(Error::Binding)));
+                    assert_eq!(invalid, saved);
+                }
+                assert_eq!(rows.runs.iter().map(|run|
+                    (Arc::strong_count(&run.checked), Arc::strong_count(&run.all_valid))
+                ).collect::<Vec<_>>(), refs);
+                assert_eq!(attempts(), before);
+            }
+        }
+    });
+}
+
+#[test]
+fn logical_guard_cursor_keeps_visit_callback_failure_before_outgoing_validation() {
+    let fixture = Fixture::new(1, 2);
     let registry = SourceRegistry::from_validated(fixture.validated()).unwrap();
     let values = Vec::new();
     let outside = owners(&values);
     let prior = RequestWork::default();
     let mut imported = fixture.imports();
     let bindings = vec![fixture.declare(&mut imported, &registry, &prior, &outside)];
+    let mut compact = CompactGraph::with_bound_inputs(
+        &imported, fixture.validated(), &registry, &fixture.plan,
+        &fixture.plan.prefill, 0, &bindings, &prior, &outside, MAX_PROGRAM_BYTES,
+    ).unwrap();
+    compact.lower_next().unwrap();
+    let PublishedKind::RmsNorm { checked: Some(checked), .. } = &compact.ops[0].kind else {
+        panic!("guarded local RMS transition")
+    };
+    let mut rows = checked.data.clone();
+    rows.outgoing = None;
+    for stop in 0..rows.nodes() {
+        let mut seen = 0;
+        let result = rows.visit(&mut |_| {
+            let reject = seen == stop;
+            seen += 1;
+            if reject { Err(Error::Shape) } else { Ok(()) }
+        });
+        assert!(matches!(result, Err(Error::Shape)));
+        assert_eq!(seen, stop + 1);
+    }
+    assert!(matches!(rows.visit(&mut |_| Ok(())), Err(Error::Binding)));
+}
+
+#[test]
+fn grouped_early_work_quote_accepts_exact_and_rejects_one_short() {
+    use tensor::Construction::*;
+
+    let fixture = Fixture::new(2, 448);
+    let mut imported = fixture.imports();
+    fixture.original_input(&mut imported);
+    let width = fixture.width;
+    let gamma_len = width;
+    let rms_frames = [
+        RmsNormCertified { rows: 1, width, gamma_len },
+        RmsNormWithInputNorm { rows: 1, width, gamma_len },
+    ].into_iter().map(|c| native_construction_quote(c).unwrap().new_peak_bytes).max().unwrap();
+    let mut guard_frames = 0;
+    for rows in 1..=4 {
+        for construction in [CheckedRangeRows { rows, width: 128 }, AllValid { lanes: rows * 128 }] {
+            guard_frames = guard_frames.max(native_construction_quote(construction).unwrap().new_peak_bytes);
+        }
+    }
+    // RMS can dominate the overall quote. Check the grouped component
+    // independently so its regression cannot hide behind that maximum.
+    let lanes = fixture.rows * width;
+    assert_eq!(guard_work_frames(GuardLayout::Grouped, lanes).unwrap(), guard_frames);
+    let legacy_frames = [CheckedRange { lanes: 128 }, AllValid { lanes: 128 }]
+        .into_iter().map(|c| native_construction_quote(c).unwrap().new_peak_bytes)
+        .max().unwrap();
+    assert_eq!(guard_work_frames(GuardLayout::Legacy, lanes).unwrap(), legacy_frames);
+    let baseline = 17;
+    let exact = baseline
+        + compact_norm::driver_slots_for::<OwnedExternalCharge>().unwrap()
+        + GuardLayout::Grouped.work_control_bytes().unwrap()
+        + tensor::RmsWorkWorkspace::workspace_bytes()
+        + rms_frames.max(guard_frames);
+    with_grouped_guards(|| {
+        let quote = |cap| pending_input_work_for::<OwnedExternalCharge>(
+            &imported, &fixture.plan.prefill, 0, &fixture.sources, baseline, cap,
+        );
+        assert!(matches!(quote(exact - 1), Err(Error::Bounds)));
+        let (work, peak) = quote(exact).unwrap();
+        assert_eq!(peak, exact);
+        assert!(work.operations() > 0);
+    });
+}
+
+#[test]
+fn grouped_guard_uses_original_rms_rows_and_exact_safe_lanes_sticky_and_work() {
+    with_grouped_guards(|| runtime_guard_fixture(2, 448, true));
+}
+
+#[test]
+fn grouped_guard_compound_sites_match_expanded_tape_and_immediate_rms_components() {
+    std::thread::Builder::new().stack_size(16 << 20).spawn(|| {
+        with_grouped_guards(|| runtime_guard_fixture_inner(2, 448, true, true));
+    }).unwrap().join().unwrap();
+}
+
+fn runtime_guard_fixture(rows: usize, width: usize, grouped: bool) {
+    runtime_guard_fixture_inner(rows, width, grouped, false);
+}
+
+fn runtime_guard_fixture_inner(rows: usize, width: usize, grouped: bool, witness: bool) {
+    use crate::replicated_decoder::tests::{execute, workers};
+    let mut fixture = Fixture::new(rows, width);
+    let later_key = "state.later";
+    if grouped {
+        let mut later = fixture.plan.prefill.state_inputs.iter()
+            .find(|state| state.id == "state.local").unwrap().clone();
+        later.id = later_key.into();
+        fixture.plan.prefill.state_inputs.push(later);
+        fixture.plan.prefill.operations[1].inputs[0] = later_key.into();
+    }
+    let lanes = rows * width;
+    let registry = SourceRegistry::from_validated(fixture.validated()).unwrap();
+    let values = Vec::new();
+    let outside = owners(&values);
+    let prior = RequestWork::default();
+    let mut imported = fixture.imports();
+    let mut bindings = vec![fixture.declare(&mut imported, &registry, &prior, &outside)];
+    if grouped {
+        bindings.push(imported.declare_original_input(
+            &registry, &fixture.plan, &fixture.plan.prefill, later_key,
+            Interval::new(i64::MIN, i64::MAX).unwrap(), &prior, &outside, MAX_PROGRAM_BYTES,
+        ).unwrap());
+    }
     let mut compact = CompactGraph::with_bound_inputs(
         &imported,
         fixture.validated(),
@@ -708,8 +1104,8 @@ fn native_rejected_lanes_are_zero_safe_and_later_success_cannot_clear_sticky() {
     )
     .unwrap();
     compact.lower_next().unwrap();
-    compact.lower_next().unwrap();
-    let output = compact.lower_next().unwrap();
+    let second = compact.lower_next().unwrap();
+    let output = if grouped { second } else { compact.lower_next().unwrap() };
     let first = match &compact.ops[0].kind {
         PublishedKind::RmsNorm {
             checked: Some(rows),
@@ -717,15 +1113,91 @@ fn native_rejected_lanes_are_zero_safe_and_later_success_cannot_clear_sticky() {
         } => rows,
         _ => unreachable!(),
     };
-    let safe: Vec<_> = (0..130).map(|i| first.word(i).unwrap()).collect();
+    let safe: Vec<_> = (0..lanes).map(|i| first.word(i).unwrap()).collect();
+    let first_rms = first.rows_first();
+    let mut later_valid = Vec::new();
+    if grouped {
+        assert_eq!(first.runs.capacity(), 2);
+        assert_eq!(first.runs[0].shape, GuardShape::Rows(4));
+        assert_eq!(first.runs[1].shape, GuardShape::Rows(3));
+        assert_eq!(first.nodes(), 11);
+        assert_eq!(safe[447], (first.first + 2, 447));
+        assert_eq!(safe[448], (first.first + 2, 448));
+        assert_eq!(safe[511], (first.first + 2, 511));
+        assert_eq!(safe[512], (first.first + 7, 0));
+        let input = &compact.ops[0].input;
+        assert!(first.row(&imported, input, 0, 512).is_err());
+        assert!(first.row(&imported, input, 512, width).is_err());
+        let row = first.row(&imported, input, width, width).unwrap();
+        assert_eq!(row.word(0).unwrap(), safe[width]);
+        assert_eq!(row.word(width - 1).unwrap(), safe[lanes - 1]);
+        let mut products = Vec::new();
+        first.visit(&mut |event| {
+            if let GuardCode::Product { left, right } = event.code {
+                products.push((event.owner, left, right));
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(products, [(first.first + 10, first.first + 4, first.first + 9)]);
+        let PublishedKind::RmsNorm { checked: Some(second), .. } = &compact.ops[1].kind else {
+            panic!("second guarded RMS transition")
+        };
+        assert_eq!(second.incoming, first.outgoing);
+        second.visit(&mut |event| {
+            if matches!(&event.code, GuardCode::AllValid { .. }) {
+                later_valid.push((event.owner, 0));
+            }
+            if event.owner == second.first + 5 {
+                assert!(matches!(event.code, GuardCode::Product { left, right }
+                    if Some(left) == first.outgoing && right == second.first + 4));
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(later_valid.len(), 2);
+        assert_eq!(compact.validity.current(), second.outgoing);
+    }
+    let modeled = compact.work_budget();
+    let witness_sites = witness.then(|| compact.ops.iter().map(|op| {
+        let PublishedKind::RmsNorm { checked: Some(rows), program, .. } = &op.kind else {
+            panic!("witness requires the two original guarded sites")
+        };
+        (rows.data.clone(), program.clone())
+    }).collect::<Vec<_>>());
     let mut selected = safe;
     selected.extend(output.words());
+    selected.extend(later_valid);
     selected.push((compact.validity.current().unwrap(), 0));
+    if let Some(sites) = &witness_sites {
+        // Retain both sites' actual safe, sticky and RMS components for the
+        // expanded oracle; these extra exports add no native invocations.
+        for (rows, _) in sites {
+            selected.extend((0..lanes).map(|lane| rows.word(lane).unwrap()));
+            selected.push((rows.outgoing.unwrap(), 0));
+            for row in 0..2 {
+                selected.extend((0..width).map(|lane| (rows.rows_first() + 2 * row + 1, lane)));
+            }
+        }
+    }
     let exports = vec![output];
     let quote = compact.freeze_quote(&exports).unwrap();
     let frozen = compact.freeze(exports, quote.peak_bytes).unwrap();
     let quote = frozen.schedule_recipe_quote().unwrap();
     let schedule = frozen.borrow_schedule(quote.peak_bytes).unwrap();
+    if grouped {
+        for row in 0..rows {
+            let gather = schedule.node(first_rms + 2 * row).unwrap();
+            assert_eq!(gather.lanes, width);
+            let shared::BorrowedRecipe::Gather(words) = gather.recipe else {
+                panic!("original RMS row gather")
+            };
+            for lane in 0..width {
+                assert_eq!(words.lane_ref(lane).unwrap(), selected[row * width + lane]);
+            }
+            let native = schedule.node(first_rms + 2 * row + 1).unwrap();
+            assert!(matches!(native.recipe, shared::BorrowedRecipe::Tensor { program, .. }
+                if program.lanes() == width));
+        }
+    }
     // Test-only executable oracle. Clone captured Arc handles, never rebuild a
     // native factory or require ExpandedCompiled in the production constructor.
     let nodes: Vec<_> = (0..schedule.node_count())
@@ -778,6 +1250,12 @@ fn native_rejected_lanes_are_zero_safe_and_later_success_cannot_clear_sticky() {
     let quote = shared::quote(&schedule, &selected, 0).unwrap();
     let finalized =
         shared::finalize(&schedule, &selected, &Sha256::new(), 0, quote.peak_bytes).unwrap();
+    // All five fields: ordinals and public/pair/private/AES work. Different
+    // guard schedules need not have the same tape or RMS stochastic samples.
+    let emitted = schedule_work(&nodes).unwrap();
+    assert_eq!(modeled.operations(), emitted.operations());
+    assert_eq!(modeled.cursors(), emitted.cursors());
+    assert_eq!(finalized.work, emitted);
     let program = Arc::new(Program {
         nodes,
         retire: finalized.retire,
@@ -791,16 +1269,33 @@ fn native_rejected_lanes_are_zero_safe_and_later_success_cannot_clear_sticky() {
         payload_bytes: quote.peak_bytes,
         work: finalized.work,
     });
+    if let Some(sites) = witness_sites {
+        compound_witness::compare(program, &sites);
+        return;
+    }
     assert_eq!(
         program.inputs().collect::<Vec<_>>(),
-        vec![("state.local", 130)]
+        if grouped { vec![("state.local", lanes), (later_key, lanes)] } else { vec![("state.local", lanes)] }
     );
-    for rejected in [false, true] {
-        let mut input = vec![0; 130];
-        if rejected {
+    for case in 0..=if grouped { 2 } else { 1 } {
+        let mut input = vec![0; lanes];
+        if grouped {
+            // Exact inclusive signed range and distinctive lane values on
+            // both sides of the RMS row and group boundaries.
+            for (i, lane) in input.iter_mut().enumerate() {
+                *lane = i as i64 - 448;
+            }
+            input[447] = -ONE;
+            input[448] = ONE;
+            if case == 1 { input[511] = i64::MIN; } // later group succeeds
+            if case == 2 { input[512] = i64::MAX; }
+        } else if case != 0 {
             input[0] = i64::MIN;
-            input[129] = i64::MAX;
+            input[lanes - 1] = i64::MAX;
         }
+        let expected_safe: Vec<_> = input.iter()
+            .map(|&word| if (-ONE..=ONE).contains(&word) { word as u64 } else { 0 })
+            .collect();
         let mut clear: BTreeMap<_, _> = fixture
             .sources
             .iter()
@@ -808,9 +1303,17 @@ fn native_rejected_lanes_are_zero_safe_and_later_success_cannot_clear_sticky() {
             .map(|(key, source)| (key.clone(), vec![0; source.shape.iter().product()]))
             .collect();
         clear.insert("state.local".into(), input);
+        if grouped {
+            clear.insert(later_key.into(), vec![ONE / 2; lanes]);
+        }
         let result = execute(workers(program.clone(), &clear));
-        assert!(result[..260].iter().all(|value| *value == 0));
-        assert_eq!(result[260], u64::from(!rejected));
+        assert_eq!(&result[..lanes], expected_safe.as_slice());
+        if !grouped {
+            assert!(result[lanes..2 * lanes].iter().all(|value| *value == 0));
+        } else {
+            assert_eq!(&result[2 * lanes..2 * lanes + 2], &[1, 1]);
+        }
+        assert_eq!(*result.last().unwrap(), u64::from(case == 0));
     }
 }
 

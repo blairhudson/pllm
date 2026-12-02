@@ -5,20 +5,25 @@
 //! below is only the bounded_index logical meter, never a CPU or K/V/P quote.
 //! TestCover is deliberately NOT a source authority or production reservation.
 //! Finite backing bound excludes external test telemetry (Rc/RefCell/Vec).
+//! Only first outer payload has a prospective, separate same-root test allowance;
+//! this is not a full phase, work, controller, cleanup or production-fit quote.
 //!
 //! Frozen source-site families for later pricing (none priced here):
 //! - checked_for/finite: borrowed plan/operation/input/object iterators, usize and
 //!   u128 checked Option endpoints, FiniteBounds and Result residuals;
 //! - attribute/preceding_width/existing: real serde map::Iter, reverse slice Iter,
 //!   borrowed String/str/value endpoints, cached Option<usize>, Usage, Ordering;
-//! - empty_pair_vec: ExactBuffer<Pair> new/push/consuming finish, Box<[Pair]>,
-//!   Vec<Pair>, initialized shells, and nested dependency error mappings;
+//! - empty_pair_vec: ExactBuffer<Pair> construction and empty-prefix transfer,
+//!   staged Vec<Pair>, exact-capacity check, and constructor error mapping;
 //! - weight/bias: ShapeSpec/array/closure captures, nested exact_box<u8/usize>
 //!   ExactBuffer prefixes, Box/Vec/String transports and owned FromUtf8Error;
 //! - commit: Ready/Option<Pair>, String/Vec headers, old Vec and incoming equal
 //!   name, mem::replace endpoints and actual retirement under retained cover;
 //! - order/count/finish: heapsort/SortState/callback/Key endpoints, checked usize
 //!   products/sums, simultaneous outer owners, pop/push/reverse and return;
+//! - finished registry inventory: phase/count witness in actual owner layout;
+//!   phase checks, borrowed capacity walk, checked byte totals and result are
+//!   UNPRICED, not part of the existing owner work;
 //! - every fallible site: concrete Result<T,E>, Result<Infallible,E>,
 //!   ControlFlow<Result<Infallible,E>,T>, caller/map/receive and retained owners.
 //! - custody: actual TestCover ABI only; original-root continuation ABI, refusal
@@ -33,6 +38,31 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 type Pair = (String, Vec<usize>);
+
+// Reusable initialized-prefix mechanics, not a second projection driver/owner.
+// Factories remain ExactBuffer at the existing staged/deferred boundaries; these
+// leaves neither allocate nor retire enclosing owners or issue authority.
+pub(super) mod initialized_pairs {
+    pub(in crate::replicated_decoder) use crate::bounded_index::flat_registry::initialized_pairs::{
+        compare, first_equal, push_from,
+    };
+
+    // Cached ordinal comes from the unchanged initialized prefix. Return old
+    // value to caller custody; first stored key and its backing remain untouched.
+    pub(super) fn replace_value<V>(rows: &mut [(String, V)], index: usize, value: V) -> V {
+        std::mem::replace(&mut rows[index].1, value)
+    }
+
+    // Caller supplies an empty exact destination AFTER its deferred factory and
+    // overlap checkpoint. n pops + n pushes + floor(n/2) reverse swaps, no clones,
+    // growth, allocation or child retirement. Old outer retirement stays caller's.
+    pub(super) fn ordered_transfer<T>(source: &mut Vec<T>, destination: &mut Vec<T>) {
+        assert!(destination.is_empty());
+        assert_eq!(destination.capacity(), source.len());
+        while let Some(row) = source.pop() { destination.push(row); }
+        destination.reverse();
+    }
+}
 
 // All semantic locals cross nested macro boundaries explicitly. No helper
 // implicitly captures a local introduced by a different expansion.
@@ -87,8 +117,13 @@ macro_rules! storage {
     (sequence, order, $shapes:ident) => { $shapes.order()?; };
     (legacy, values, $shapes:ident) => { $shapes.values() };
     (sequence, values, $shapes:ident) => { $shapes.work.iter().map(|pair| &pair.1) };
-    (legacy, finish, $shapes:ident) => {};
-    (sequence, finish, $shapes:ident) => { $shapes.finish()?; };
+    (legacy, projected, $shapes:ident, $count:ident, $vocabulary:ident) => {
+        Ok(($shapes, $vocabulary))
+    };
+    (sequence, projected, $shapes:ident, $count:ident, $vocabulary:ident) => {
+        Ok(PendingProjection::new($shapes,
+            $count.expect("checked surviving source words"), $vocabulary))
+    };
 }
 
 // Whole function item, not a block relying on invocation-local hygiene.
@@ -134,8 +169,7 @@ macro_rules! shape_driver {
                 }) {
                     return Err("replicated source payload limit".into());
                 }
-                storage! { $strategy, finish, $shapes }
-                Ok(($shapes, $vocabulary))
+                storage! { $strategy, projected, $shapes, $count, $vocabulary }
             }
         }
     };
@@ -145,17 +179,53 @@ macro_rules! emit_item { ($item:item) => { $item }; }
 shape_driver!(emit_item, legacy, legacy_projection, (plan, weights),
     Result<(BTreeMap<String, Vec<usize>>, usize), String>,
     (vocabulary, shapes, known, op, name, shape, count, total, n, d, s), unused, unused);
-shape_driver!(emit_item, sequence, sequence_projection,
+shape_driver!(emit_item, sequence, sequence_pending_projection,
     (plan, weights, certificate: Certificate, cover: TestCover),
-    Result<(ProjectionOwners, usize), ProjectionError>,
+    Result<PendingProjection, ProjectionError>,
     (vocabulary, shapes, known, op, name, shape, count, total, n, d, s), certificate, cover);
+
+// Compatibility entry for finished-owner tests. The shared driver itself stops
+// before the final factory, outer overlap, retirement and finish/count witness.
+fn sequence_projection(
+    plan: &DecoderPlan, weights: WeightMode, certificate: Certificate, cover: TestCover,
+) -> Result<(ProjectionOwners, usize), ProjectionError> {
+    sequence_pending_projection(plan, weights, certificate, cover)?.finish()
+}
+
+// Private fields prevent intervening callers from changing sorted work or its
+// checked count. Moving this owner carries the same TestCover; dropping it needs
+// neither a final allocation nor a finished-registry witness.
+mod pending {
+    use super::{ProjectionError, ProjectionOwners};
+
+    pub(super) struct PendingProjection {
+        owners: ProjectionOwners,
+        source_words: usize,
+        vocabulary: usize,
+    }
+
+    impl PendingProjection {
+        pub(super) fn new(owners: ProjectionOwners, source_words: usize, vocabulary: usize) -> Self {
+            Self { owners, source_words, vocabulary }
+        }
+
+        pub(super) fn finish(self) -> Result<(ProjectionOwners, usize), ProjectionError> {
+            let Self { mut owners, source_words, vocabulary } = self;
+            owners.finish(source_words)?;
+            Ok((owners, vocabulary))
+        }
+    }
+}
+use pending::PendingProjection;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProjectionError {
     Semantic(&'static str),
     Storage(bounded_index::Error),
     BoundOverflow,
+    FirstOuterReservation,
     Injected,
+    Phase,
 }
 impl From<&'static str> for ProjectionError {
     fn from(value: &'static str) -> Self { Self::Semantic(value) }
@@ -183,6 +253,13 @@ struct FiniteBounds {
     known_comparisons: u128,
 }
 impl Certificate {
+    // Only first ExactBuffer<Pair> backing; no observed capacity or full phase.
+    fn first_outer_payload_bytes(self) -> Result<usize, ProjectionError> {
+        self.operations.checked_mul(2)
+            .and_then(|count| count.checked_mul(std::mem::size_of::<Pair>()))
+            .ok_or(ProjectionError::BoundOverflow)
+    }
+
     // This domain check is also UNPRICED test scaffolding. It grants nothing.
     fn checked_for(self, plan: &DecoderPlan) -> Result<Self, ProjectionError> {
         if plan.prefill.operations.len() > self.operations { return Err(ProjectionError::BoundOverflow); }
@@ -252,6 +329,7 @@ fn preceding_width(prefix: &[ModelOperation], input: &str, usage: &mut Usage) ->
 #[derive(Default)]
 struct Observations {
     events: Vec<(&'static str, usize, usize)>,
+    last_outer_vec_ptr: Option<*const Pair>,
     searches: usize,
     cover_drops: usize,
     fail: Option<&'static str>,
@@ -260,6 +338,7 @@ struct Observations {
     budget: Option<OwnedBudget>,
     baseline_bytes: usize,
     sponsor_bytes: usize,
+    first_outer_bytes: usize,
     root_id: usize,
     budget_samples: Vec<(&'static str, usize, usize)>,
 }
@@ -271,6 +350,9 @@ const TEST_SPONSOR_PAYLOAD_BYTES: usize = 1 << 20;
 // payload fields in ProjectionOwners retire first; this actual charge retires last.
 struct TestCover {
     observations: Rc<RefCell<Observations>>,
+    // Separate first-outer allowance; the original fixture sponsor is unchanged
+    // and continues to cover later live owners, transports and control fixtures.
+    first_outer_charge: Option<OwnedExternalCharge>,
     charge: OwnedExternalCharge,
 }
 impl TestCover {
@@ -282,7 +364,12 @@ impl TestCover {
         let used = observer.budget().used_bytes();
         assert_eq!(root_id, trace.root_id);
         assert_eq!(self.charge.charged_bytes(), trace.sponsor_bytes);
-        assert_eq!(used, trace.baseline_bytes + trace.sponsor_bytes);
+        let first_outer_bytes = self.first_outer_charge.as_ref().map_or(0, |charge| {
+            assert!(charge.is_for(observer.budget()));
+            charge.charged_bytes()
+        });
+        assert_eq!(first_outer_bytes, trace.first_outer_bytes);
+        assert_eq!(used, trace.baseline_bytes + trace.sponsor_bytes + first_outer_bytes);
         trace.budget_samples.push((site, root_id, used));
     }
 }
@@ -299,8 +386,7 @@ impl Drop for TestCover {
 // under the still-live TestCover, not falsely described as already in this enum.
 enum ChildStage {
     Empty,
-    OuterBuilding(ExactBuffer<Pair>),
-    OuterBox(Box<[Pair]>),
+    OuterVec(Vec<Pair>),
     WeightDimsBox(Box<[usize]>),
     WeightDims(Vec<usize>),
     WeightNameBox { dims: Vec<usize>, bytes: Box<[u8]> },
@@ -313,6 +399,14 @@ enum ChildStage {
     Utf8Failure { error: std::string::FromUtf8Error, dims: Option<Vec<usize>> },
 }
 
+#[derive(Debug, Eq, PartialEq)]
+struct RegistryInventory {
+    unique_rows: usize,
+    outer_capacity_bytes: usize,
+    child_capacity_bytes: usize,
+    source_words: usize,
+}
+
 struct ProjectionOwners {
     work: Vec<Pair>,
     final_seq: Vec<Pair>,
@@ -323,16 +417,27 @@ struct ProjectionOwners {
     bounds: FiniteBounds,
     lookup_usage: Usage,
     sort_usage: Usage,
+    // None until finish succeeds, including the existing finish checkpoint.
+    finished_source_words: Option<usize>,
     // Last: actual ordinary payload fields retire before test continuation.
     cover: TestCover,
 }
 impl ProjectionOwners {
-    fn new(certificate: Certificate, cover: TestCover) -> Result<Self, ProjectionError> {
+    fn new(certificate: Certificate, mut cover: TestCover) -> Result<Self, ProjectionError> {
+        let first_outer_payload_bytes = certificate.first_outer_payload_bytes()?;
         let bounds = certificate.finite()?;
+        // Reserve from the existing root BEFORE any first-outer factory entry.
+        // Requested payload comes only from checked certificate arithmetic.
+        let charge = cover.observations.borrow().budget.as_ref().expect("real test sponsor")
+            .charge_external(first_outer_payload_bytes)
+            .map_err(|_| ProjectionError::FirstOuterReservation)?;
+        cover.observations.borrow_mut().first_outer_bytes = charge.charged_bytes();
+        cover.first_outer_charge = Some(charge);
         let mut owners = Self {
             work: Vec::new(), final_seq: Vec::new(), stage: ChildStage::Empty,
             replacement_old_vec: None, incoming_pair: None, incoming_name: None,
-            bounds, lookup_usage: Usage::default(), sort_usage: Usage::default(), cover,
+            bounds, lookup_usage: Usage::default(), sort_usage: Usage::default(),
+            finished_source_words: None, cover,
         };
         owners.work = owners.empty_pair_vec(owners.bounds.candidates)?;
         Ok(owners)
@@ -349,21 +454,16 @@ impl ProjectionOwners {
 
     fn empty_pair_vec(&mut self, count: usize) -> Result<Vec<Pair>, ProjectionError> {
         self.checkpoint("outer-before-new")?;
-        self.stage = ChildStage::OuterBuilding(ExactBuffer::new(count)?);
-        for _ in 0..count {
-            if let ChildStage::OuterBuilding(exact) = &mut self.stage {
-                exact.push((String::new(), Vec::new()))?;
-            } else { unreachable!() }
-            self.checkpoint("outer-prefix")?;
+        let exact = ExactBuffer::new(count)?;
+        self.stage = ChildStage::OuterVec(exact.into_initialized_vec());
+        // Keep the transferred owner under cover through verification and refusal.
+        let ChildStage::OuterVec(result) = &self.stage else { unreachable!() };
+        if !result.is_empty() || result.capacity() != count {
+            return Err(bounded_index::Error::Capacity.into());
         }
-        let ChildStage::OuterBuilding(exact) = self.take_stage() else { unreachable!() };
-        // Consuming finish may destroy its prefix before returning Err; cover
-        // remains in self throughout this nested consuming call.
-        self.stage = ChildStage::OuterBox(exact.finish()?);
-        self.checkpoint("outer-box")?;
-        let ChildStage::OuterBox(boxed) = self.take_stage() else { unreachable!() };
-        let mut result = boxed.into_vec();
-        result.clear(); // Real initialized empty-shell retirement, no child backing.
+        self.cover.observations.borrow_mut().last_outer_vec_ptr = Some(result.as_ptr());
+        self.checkpoint("outer-vec")?;
+        let ChildStage::OuterVec(result) = self.take_stage() else { unreachable!() };
         Ok(result)
     }
 
@@ -373,14 +473,11 @@ impl ProjectionOwners {
 
     fn existing(&mut self, name: &str) -> Option<usize> {
         self.cover.observations.borrow_mut().searches += 1;
-        for (index, (stored, _)) in self.work.iter().enumerate() {
-            self.lookup_usage.comparisons += 1;
-            if stored.as_str().compare(&name, &mut self.lookup_usage).is_eq() { return Some(index); }
-        }
-        None
+        initialized_pairs::first_equal(&self.work, name, &mut self.lookup_usage)
     }
 
     fn weight(&mut self, name: &str, spec: ShapeSpec) -> Result<(), ProjectionError> {
+        if self.finished_source_words.is_some() { return Err(ProjectionError::Phase); }
         self.checkpoint("weight-before-dims")?;
         self.stage = ChildStage::WeightDimsBox(bounded_index::exact_box(spec.rank, |i| spec.dims[i])?);
         self.checkpoint("weight-dims-box")?;
@@ -414,6 +511,7 @@ impl ProjectionOwners {
     }
 
     fn bias(&mut self, name: &str, width: impl FnOnce() -> usize) -> Result<(), ProjectionError> {
+        if self.finished_source_words.is_some() { return Err(ProjectionError::Phase); }
         self.checkpoint("bias-before-name")?;
         self.stage = ChildStage::BiasNameBox(bounded_index::exact_box(name.len(), |i| name.as_bytes()[i])?);
         self.checkpoint("bias-name-box")?;
@@ -449,7 +547,7 @@ impl ProjectionOwners {
         if let Some(index) = existing {
             let (name, dims) = pair;
             self.incoming_name = Some(name);
-            self.replacement_old_vec = Some(std::mem::replace(&mut self.work[index].1, dims));
+            self.replacement_old_vec = Some(initialized_pairs::replace_value(&mut self.work, index, dims));
             self.checkpoint("replacement-old")?;
             drop(self.incoming_name.take());
             drop(self.replacement_old_vec.take());
@@ -457,31 +555,52 @@ impl ProjectionOwners {
             self.incoming_pair = Some(pair);
             self.checkpoint("incoming-pair")?;
             // Certificate E=2N dominates births. No reallocation or second search.
-            assert!(self.work.len() < self.work.capacity());
-            self.work.push(self.incoming_pair.take().unwrap());
+            initialized_pairs::push_from(&mut self.work, &mut self.incoming_pair);
         }
         Ok(())
     }
 
     fn order(&mut self) -> Result<(), ProjectionError> {
+        if self.finished_source_words.is_some() { return Err(ProjectionError::Phase); }
         self.checkpoint("before-sort")?;
         bounded_index::heapsort(&mut self.work, &mut self.sort_usage,
-            |a, b, usage| a.0.as_str().compare(&b.0.as_str(), usage));
+            |a, b, usage| initialized_pairs::compare(&a.0, &b.0, usage));
         debug_assert!(self.sort_usage.comparisons <= self.bounds.comparisons);
         debug_assert!(self.sort_usage.work <= self.bounds.sort_work);
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(), ProjectionError> {
-        if self.work.capacity() == self.work.len() { return Ok(()); }
-        self.final_seq = self.empty_pair_vec(self.work.len())?;
-        self.checkpoint("outer-overlap")?;
-        while let Some(pair) = self.work.pop() { self.final_seq.push(pair); }
-        self.final_seq.reverse();
-        // Retire actual old empty outer owner only after the transfer.
-        drop(std::mem::replace(&mut self.work, std::mem::take(&mut self.final_seq)));
-        self.checkpoint("finished")?;
+    // source_words comes from the driver's checked surviving-row fold.
+    fn finish(&mut self, source_words: usize) -> Result<(), ProjectionError> {
+        if self.finished_source_words.is_some() || !matches!(self.stage, ChildStage::Empty)
+            || self.final_seq.capacity() != 0 || self.replacement_old_vec.is_some()
+            || self.incoming_pair.is_some() || self.incoming_name.is_some()
+        {
+            return Err(ProjectionError::Phase);
+        }
+        if self.work.capacity() != self.work.len() {
+            self.final_seq = self.empty_pair_vec(self.work.len())?;
+            self.checkpoint("outer-overlap")?;
+            initialized_pairs::ordered_transfer(&mut self.work, &mut self.final_seq);
+            // Retire actual old empty outer owner only after the transfer.
+            drop(std::mem::replace(&mut self.work, std::mem::take(&mut self.final_seq)));
+            self.checkpoint("finished")?;
+        }
+        self.finished_source_words = Some(source_words);
         Ok(())
+    }
+
+    // Observation only: no reservation or retirement authority. Count is read
+    // from the finish witness, never re-derived from dimension values.
+    fn registry_inventory(&self) -> Result<RegistryInventory, ProjectionError> {
+        let source_words = self.finished_source_words.ok_or(ProjectionError::Phase)?;
+        let outer_capacity_bytes = self.work.capacity().checked_mul(std::mem::size_of::<Pair>())
+            .ok_or(ProjectionError::BoundOverflow)?;
+        let child_capacity_bytes = self.work.iter().try_fold(0usize, |bytes, (name, dims)| {
+            let dims_bytes = dims.capacity().checked_mul(std::mem::size_of::<usize>())?;
+            bytes.checked_add(name.capacity())?.checked_add(dims_bytes)
+        }).ok_or(ProjectionError::BoundOverflow)?;
+        Ok(RegistryInventory { unique_rows: self.work.len(), outer_capacity_bytes, child_capacity_bytes, source_words })
     }
 
     fn shapes(&self) -> &[Pair] { &self.work }

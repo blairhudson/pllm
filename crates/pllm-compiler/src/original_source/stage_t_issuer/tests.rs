@@ -617,7 +617,7 @@ fn stage_t_seed_admission_full_expansion_and_legacy_constructors() {
         }
     }"#));
     let stage_s = source.split("    pub(crate) fn new_stage_s").nth(1).unwrap()
-        .split("    pub(crate) fn new_stage_t").next().unwrap();
+        .split_inclusive("\n    }").next().unwrap();
     let expanded = format!("pub(crate) fn new_stage_s{}", stage_s)
         .replace("admission_new_body!(controller, workload, STAGE_S_INITIAL_SEED, limit)", ADMISSION_S);
     assert_eq!(tokens(&expanded), tokens(r#"

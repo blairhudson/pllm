@@ -46,6 +46,40 @@ fn owner_growth_capacity(len: usize, capacity: usize) -> Result<usize, Error> {
     }
 }
 
+/// Complete retained census for this fixture's expanded Check/RMS oracle.
+/// The older generic frozen-oracle helper refuses CheckedRange; do not treat
+/// that refusal as zero bytes or change its independently frozen vocabulary.
+#[cfg(test)]
+pub(super) fn retained_check_fixture_oracle_bytes(
+    original: &crate::replicated_decoder::Program,
+) -> Result<usize, Error> {
+    use crate::replicated_decoder::{Code, Node, Program};
+    // No uncounted compact/request custody, even if its route reports expanded.
+    if original.storage_kind() != "expanded" || original.request_custody.is_some() {
+        return Err(Error::Binding);
+    }
+    let mut bytes = add(size_of::<Program>(), array::<usize>(2)?)?;
+    bytes = add(bytes, array::<Node>(original.nodes.capacity())?)?;
+    bytes = add(bytes, array::<(usize, usize)>(original.outputs.capacity())?)?;
+    bytes = add(bytes, array::<Vec<usize>>(original.retire.capacity())?)?;
+    for list in &original.retire {
+        bytes = add(bytes, array::<usize>(list.capacity())?)?;
+    }
+    for node in &original.nodes {
+        let extra = match &node.code {
+            Code::Input(name) | Code::PublicInput { key: name, .. } => name.capacity(),
+            Code::Gather(words) => words.metadata_bytes(),
+            // Each occurrence charged fully, including shared Arc allocations.
+            Code::CheckedRange { program, .. } | Code::Tensor { program, .. } =>
+                add(program.resources()?.immutable_template_bytes, array::<usize>(2)?)?,
+            Code::Product { norm: None, .. } => 0,
+            _ => return Err(Error::Binding),
+        };
+        bytes = add(bytes, extra)?;
+    }
+    Ok(bytes)
+}
+
 /// Closed destination import, not a row coordinate or numeric certificate.
 /// The mutable borrow pins the ACTUAL Builder; moving/replacing a Builder or
 /// selecting an equal-looking consumer cannot substitute another destination.
@@ -110,6 +144,54 @@ impl Plan {
 }
 
 impl Builder {
+    /// No owner credits: the original oracle, caller baseline, live Builder,
+    /// retained run/program backing, active maximum and descriptor/result slots
+    /// all coexist. This admits staging only; no output or runtime is allocated.
+    #[cfg(test)]
+    pub(super) fn retained_check_fixture_preflight(
+        &mut self,
+        original: &crate::replicated_decoder::Program,
+        caller_baseline: usize,
+        mut admission: RetainedCheckAdmission,
+    ) -> Result<RetainedCheckAdmission, Error> {
+        self.proof_admission_live()?;
+        self.work.checked_add(admission.work)?.limits()?;
+        if self.advances
+            .checked_add(admission.tensor_instructions)
+            .and_then(|n| n.checked_add(admission.control_advances))
+            .is_none_or(|n| n > MAX_COORDINATOR_ADVANCES)
+        {
+            return Err(Error::Bounds);
+        }
+        let controls = add(
+            array::<RetainedCheckDescriptor<'_>>(2)?,
+            size_of::<Result<RetainedCheckDescriptor<'_>, Error>>(),
+        )?;
+        let controls = [
+            size_of::<Sha256>(),
+            size_of::<crate::replicated_decoder::program::compact_lowering::GuardPosition>(),
+            size_of::<crate::replicated_decoder::program::compact_lowering::LogicalGuard<'_>>(),
+            array::<RetainedCheckAdmission>(3)?,
+        ].into_iter().try_fold(controls, add)?;
+        // First descriptor pins the input map before any later site can remap
+        // it. Vec and boxed destination coexist; no presumed alias credit.
+        let source_map_growth = if self.fixture_check_sources.is_none() {
+            add(size_of::<FixtureCheckSources>(),
+                add(array::<usize>(self.inputs.checked_mul(2).ok_or(Error::Bounds)?)?, 64)?)?
+        } else { 0 };
+        admission.oracle_immutable_bytes = retained_check_fixture_oracle_bytes(original)?;
+        let extra = [
+            admission.oracle_immutable_bytes,
+            admission.immutable_bytes,
+            admission.active_workspace_bytes,
+            controls,
+            source_map_growth,
+        ].into_iter().try_fold(caller_baseline, add)?;
+        admission.staging_peak_bytes = add(self.proof_live_metadata()?, extra)?;
+        self.proof_preflight(extra)?;
+        Ok(admission)
+    }
+
     pub(super) fn input_metadata_bytes(count: usize) -> Result<usize, Error> {
         let mut bytes = add(size_of::<Self>(), 512)?;
         bytes = add(bytes, array::<Register>(count)?)?;
@@ -377,11 +459,21 @@ impl Builder {
         for _ in &self.template_metadata {
             bytes = add(bytes, tree_entry::<[u8; 32], usize>()?)?;
         }
+        #[cfg(test)]
+        {
+            bytes = add(bytes, self.fixture_native_bytes)?;
+            if let Some(sources) = &self.fixture_check_sources {
+                bytes = add(bytes, add(size_of::<FixtureCheckSources>(),
+                    add(array::<usize>(sources.owners.len())?, 64)?)?)?;
+            }
+        }
         Ok(bytes)
     }
     fn proof_op_metadata(&self, op: &Op) -> Result<usize, Error> {
         let source = |s: &Source| add(add(size_of::<Source>(), s.key.capacity())?, 192);
         match op {
+            #[cfg(test)]
+            Op::RetainedCheck { admission, .. } => Ok(admission.immutable_bytes),
             Op::Binary { left, right, .. } => add(layout_bytes(left)?, layout_bytes(right)?),
             Op::PreparedTensorMap { input, prepared } => {
                 add(layout_bytes(input)?, prepared.template_bytes()?)
@@ -801,6 +893,8 @@ impl Builder {
             let refs = match op {
                 Op::Matrix { rows, .. } => rows.len().checked_mul(2).ok_or(Error::Bounds)?,
                 Op::Binary { .. } | Op::Check { .. } => 2,
+                #[cfg(test)]
+                Op::RetainedCheck { .. } => 2,
                 _ => 1,
             };
             layout_refs = add(layout_refs, refs)?;

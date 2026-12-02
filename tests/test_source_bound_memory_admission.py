@@ -45,21 +45,23 @@ def isolate_boundaries(monkeypatch, request):
     active = []
 
     @contextmanager
-    def metadata_reservation():
+    def metadata_reservation(*, extra_bytes=0):
         token = object()
         active.append(token)
-        reservations.append(("enter", token))
+        reservations.append(("enter", token, extra_bytes))
         try:
             yield None
         finally:
             assert active.pop() is token
-            reservations.append(("exit", token))
+            reservations.append(("exit", token, extra_bytes))
 
     # Exercise exceptional exit without acquiring a real resource reservation.
     with pytest.raises(ValueError, match="reservation isolation"):
         with metadata_reservation():
             raise ValueError("reservation isolation")
-    assert not active and reservations[0][1] is reservations[1][1]
+    assert not active
+    token = reservations[0][1]
+    assert reservations == [("enter", token, 0), ("exit", token, 0)]
     reservations.clear()
     monkeypatch.setattr(tokenizer_admission, "reserve_decoder_metadata", metadata_reservation)
     monkeypatch.setattr(memory, "host_memory", lambda: HOST)
@@ -97,12 +99,16 @@ def isolate_boundaries(monkeypatch, request):
         yield
     finally:
         assert not active
-        entries = [token for action, token in reservations if action == "enter"]
-        exits = [token for action, token in reservations if action == "exit"]
+        entries = [(token, extra) for action, token, extra in reservations if action == "enter"]
+        exits = [(token, extra) for action, token, extra in reservations if action == "exit"]
         assert entries == exits
         case = request.node.callspec.params.get("case", "")
         # PUMA and capsule source admission must not acquire decoder workspace.
         assert bool(entries) == case.startswith("gkm-decoder-")
+        if entries:
+            fixed_owner = _native.resolved_experiment_fixed_owner_bytes()
+            assert all(type(extra) is int and extra > 0 and extra == fixed_owner
+                       for _, extra in entries)
 
 
 def _assert_policy(experiment, source, case):
@@ -143,6 +149,10 @@ def _assert_policy(experiment, source, case):
                 "peer_transport": "streams",
             }
             assert runtime["peer_stream_workspace_bytes_per_worker"] == 8 << 20
+        elif case == "puma-public-compact":
+            assert runtime["execution"]["range_policy"] == "checked"
+            assert runtime["execution"]["max_abs_activation"] == 128
+            assert "peer_stream_workspace_bytes_per_worker" not in runtime
         else:
             assert "execution" not in runtime
             assert "peer_stream_workspace_bytes_per_worker" not in runtime
@@ -179,7 +189,11 @@ def _assert_charges(report, runtime, case, margin):
         source = 0 if expanded else 3 * decoder["source_float32_bytes"]
         native_client = decoder["decoder_resources"]["client_payload_bytes"] if expanded else 64 * mib
         native_worker = decoder["decoder_resources"]["worker_payload_bytes"] if expanded else 64 * mib
-        client_base = process + native_client + transport + source + mib
+        # All eight generated Qwen2 cases use the native semantic decoder contract.
+        # Capacity changes resource metadata; sharing and batching wrap the decoder.
+        client_bridge = 65_536
+        assert estimate["components"]["component_binding_client_bridge_estimate_bytes"] == client_bridge
+        client_base = process + native_client + transport + source + mib + client_bridge
         worker_base = process + native_worker + transport + source
         allocation = estimate["verification_allocation"]
         assert estimate["components"]["source_import_and_retention_bytes_per_role"] == source
@@ -248,6 +262,8 @@ def make_source(path, case):
         if "checked" in case:
             choices.update(range_policy="checked", max_abs_activation=128,
                            lookup="tiled", selection="tiled")
+        if case == "puma-public-compact":
+            choices.update(range_policy="checked", max_abs_activation=128, storage="compact")
         pipeline = PumaThreePartyCpu(Model.path(str(path / "source")),
                                      linear=PumaThreePartyDecoder(**choices))
         module = replicated_source
@@ -316,6 +332,77 @@ def forbid_placeholder_regeneration(monkeypatch, experiment):
 
     assert delegated_source.decoder_contract is original_decoder
     monkeypatch.setattr(delegated_decoder, "decoder_contract", decoder)
+
+
+@pytest.mark.parametrize("case", [
+    "puma-private", "puma-public", "puma-checked-streams", "puma-public-compact"])
+@pytest.mark.parametrize("margin", [0, 37])
+@pytest.mark.parametrize("enforced_wan", [False, True])
+def test_bare_topology_uses_saved_source_and_configured_admission(
+        tmp_path, monkeypatch, case, margin, enforced_wan):
+    from pllm.runtime import servers
+    from test_topology_memory_admission import BeforeWorkerLaunch, assert_report_copy
+
+    experiment, source, _ = make_source(tmp_path, case)
+    saved = source.runtime_contract_bytes
+    # Independent native contract/estimator oracle; helper under test stays real.
+    estimate = memory._replicated_memory(source.config, experiment.pipeline, 8, 3, 0, None,
+        checkpoint_bytes(source), margin, runtime_contract=saved, experiment=experiment)
+    required = memory.admit_memory(estimate, HOST, backend="native",
+        enforced_wan=enforced_wan)["candidates"]["native"]["required_host_bytes"]
+    forbid_placeholder_regeneration(monkeypatch, experiment)
+    monkeypatch.setattr(memory, "estimate_memory", forbidden)
+    monkeypatch.setattr(servers.LocalTopology, "_spawn", forbidden)
+    monkeypatch.setattr("pllm.model_loader.resolve_model", forbidden)
+    binder = type(source).runtime_contract
+    bindings, admissions, launches = [], [], []
+
+    def recording(self, actual, rows, outputs):
+        assert self is source and actual is experiment
+        bindings.append((rows, outputs))
+        return binder(self, actual, rows, outputs)
+
+    def admitted(actual):
+        assert actual is experiment
+        admissions.append(actual)
+        return source
+
+    def before_launch(excluded):
+        launches.append(True)
+        raise BeforeWorkerLaunch("before worker launch")
+
+    monkeypatch.setattr(type(source), "runtime_contract", recording)
+    monkeypatch.setattr(replicated_source, "admit_source", admitted)
+    monkeypatch.setattr(servers.LocalTopology, "_free_port", staticmethod(before_launch))
+    for limit in (required - 1, required, None):
+        bindings.clear()
+        admissions.clear()
+        launches.clear()
+        topology = servers.build_roles(experiment, memory_budget_bytes=limit,
+            memory_safety_margin_percent=margin)
+        # Exercise the policy already stored by WAN topology configuration,
+        # without installing a relay or opening any sockets.
+        topology._memory_enforced_wan = enforced_wan
+        expected = memory.admit_memory(estimate, HOST, backend="native",
+            enforced_wan=enforced_wan, memory_budget_bytes=limit)
+        if limit == required - 1:
+            with pytest.raises(servers.TopologyError,
+                               match="complete topology exceeds safe memory admission") as error:
+                topology.start()
+            assert len(error.value.__notes__) == 1
+            assert json.loads(error.value.__notes__[0])["host.admission_budget_bytes"] == limit
+            assert not launches
+        else:
+            with pytest.raises(BeforeWorkerLaunch):
+                topology.start()
+            assert launches == [True]
+        assert admissions == [experiment]
+        assert bindings == [(8, 3)]
+        assert expected["admitted"] is (limit != required - 1)
+        assert topology.closed and not topology._starting and not topology._processes
+        assert_report_copy(topology, expected)
+        assert topology.memory_admission["estimate"]["components"]["checkpoint_bytes"] == checkpoint_bytes(source)
+        assert source.runtime_contract_bytes is saved
 
 
 @pytest.mark.parametrize("case", ["puma-public-compact"])

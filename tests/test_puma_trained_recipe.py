@@ -6,6 +6,7 @@ responses or capacity. The refusal double cannot establish native admission.
 """
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,13 @@ with pytest.MonkeyPatch.context() as _example_path:
     _example_path.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     from examples.papers.common import BUDGET as PAPER_BUDGET, MODEL
     from examples.papers.puma import experiment as original_experiment
-    from examples.papers.puma_trained import BUDGET, benchmark, exact_token_recipe, experiment
+    from examples.papers.puma_trained import (
+        BUDGET,
+        benchmark,
+        exact_token_benchmark,
+        exact_token_recipe,
+        experiment,
+    )
 
 
 class StructuralModelSource:
@@ -98,18 +105,31 @@ class TestPureRecipe:
 
         # A nonexistent locator must suffice: construction is not source admission.
         with monkeypatch.context() as declaration_only:
+            declaration_only.setattr("builtins.open", forbidden)
             declaration_only.setattr(Path, "open", forbidden)
             declaration_only.setattr(Path, "stat", forbidden)
             declaration_only.setattr(Path, "resolve", forbidden)
+            declaration_only.setitem(sys.modules, "pllm._native", None)
             declaration_only.setattr("pllm.metrics.benchmark_target", forbidden)
             recipe = exact_token_recipe("/nonexistent/puma-local-snapshot")
+            suite = exact_token_benchmark("/nonexistent/puma-local-snapshot")
         assert set(recipe) == {"target", "sampling", "inputs"}
         assert recipe["inputs"] == {"prompt": {"kind": "token_ids", "ids": [1, 2, 3, 4]}}
+        (case,) = suite.cases
+        assert case.target.to_spec() == recipe["target"].to_spec()
+        assert suite.sampling == recipe["sampling"]
+        public_suite = json.dumps(suite.to_spec())
+        for field in ("inputs", "prompt", "ids"):
+            assert json.dumps(field) not in public_suite
         target = recipe["target"]
         assert target.kind == "response"
         parameters = target.to_spec()["parameters"]
         assert parameters["backend"] == "native"
         assert parameters["local_dispatch"] is True
+        for declared_target in (target, case.target):
+            declared_parameters = declared_target.to_spec()["parameters"]
+            assert declared_parameters["expected_input_tokens"] == 4
+            assert declared_parameters["expected_output_tokens"] == 2
         from pllm.metrics import BenchmarkTarget, Scenario
 
         assert parameters["scenario"] == Scenario.cold(max_output_tokens=2).to_spec()
@@ -150,16 +170,19 @@ class TestPureRecipe:
         assert recipe["sampling"].warmups == 0
         assert experiment().budget is BUDGET
         assert BUDGET.max_input_tokens == 32
-        assert "local_dispatch" not in benchmark().cases[0].target.to_spec()["parameters"]
+        default_parameters = benchmark().cases[0].target.to_spec()["parameters"]
+        for field in ("local_dispatch", "expected_input_tokens", "expected_output_tokens"):
+            assert field not in default_parameters
 
     @pytest.mark.parametrize("locator", [
         "", ".", "relative/snapshot", "~/snapshot", "Qwen/Qwen2.5-0.5B-Instruct",
         "https://example.com/snapshot", "hf://Qwen/snapshot", "file:///snapshot",
         "//server/snapshot", None,
     ])
-    def test_exact_token_recipe_rejects_nonabsolute_or_remote_locator(self, locator):
+    @pytest.mark.parametrize("factory", [exact_token_recipe, exact_token_benchmark])
+    def test_exact_token_factories_reject_nonabsolute_or_remote_locator(self, factory, locator):
         with pytest.raises(ConfigurationError, match="absolute local snapshot locator"):
-            exact_token_recipe(locator)
+            factory(locator)
 
     def test_exact_token_recipe_accepts_path_without_reusing_mutable_inputs(self):
         first = exact_token_recipe(Path("/nonexistent/puma-local-snapshot"))

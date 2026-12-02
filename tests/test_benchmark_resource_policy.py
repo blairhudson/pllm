@@ -969,8 +969,73 @@ def test_rss_exact_ceiling_then_one_byte_over(machine):
     m.processes[100].rss = 8 * GiB
     m.scope.start()
     m.processes[100].rss += 1
-    with pytest.raises(resources.ResourcePolicyViolation, match="RSS ceiling"):
+    sequence = m.scope.sample_sequence
+    with pytest.raises(resources.ResourcePolicyViolation, match="RSS ceiling") as raised:
         m.scope.observe()
+    entry = m.scope._scopefull
+    record = next(r for r in entry.records_iter() if r.raw_error is raised.value)
+    assert entry.primaryraw is m.scope.primary_error is record.fulloutcome.error is raised.value
+    assert record.enforcement_error is raised.value
+    assert m.scope.first_failure["message"] == str(raised.value)
+    assert m.scope.peak_rss == 8 * GiB + 1 and m.scope.sample_sequence == sequence
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, resources.ResourcePolicyViolation])
+def test_observation_probe_error_keeps_distinct_diagnostic_and_original(machine, error_type):
+    m = machine
+    m.scope.start()
+    original = error_type("aggregate controller/owned RSS ceiling violated")
+    m.snapshot_error = original
+    sequence = m.scope.sample_sequence
+    with pytest.raises(resources.ResourcePolicyViolation, match="^resource observation failed$") as raised:
+        m.scope.observe()
+    assert raised.value.__cause__ is original
+    entry = m.scope._scopefull
+    record = next(r for r in entry.records_iter() if r.raw_error is original)
+    assert entry.primaryraw is m.scope.primary_error is record.fulloutcome.error is original
+    assert record.enforcement_error is None
+    assert m.scope.first_failure["message"] == str(original)
+    assert m.scope.sample_sequence == sequence
+
+
+def test_owned_runner_rss_refusal_preserves_first_violation_and_cleans_child(
+        machine, monkeypatch, tmp_path):
+    from pllm.runtime import client_process_usage
+
+    m = machine
+    monkeypatch.setattr(client_process_usage, "client_popen_factory", lambda factory: factory)
+    def no_finalize(*args):
+        pytest.fail("worker never returned from launch")
+    monkeypatch.setattr(client_process_usage, "finalize_client_payload", no_finalize)
+    m.scope.start()
+    # Launch admission passes; the newly owned worker puts the aggregate exactly
+    # one byte over the unchanged ceiling before any private request is sent.
+    def registered(child):
+        m.processes[child.pid].rss = 8 * GiB + 1 - m.processes[100].rss
+    m.hooks["popen_registered"] = registered
+    case = BenchmarkCase("one", BenchmarkTarget.runtime("python"))
+    with pytest.raises(resources.ResourcePolicyViolation, match="owned process launch failed") as raised:
+        runner._execute(case, Sampling(processes=1, resource_policy=policy()), {},
+            bytes(32), tmp_path, _resources=m.scope)
+    original = raised.value.__cause__
+    assert type(original) is resources.ResourcePolicyViolation
+    assert str(original) == "aggregate controller/owned RSS ceiling violated"
+    entry, owner = m.scope._scopefull, m.scope._scopefull.launches
+    record = next(r for r in entry.records_iter() if r.phase == "observation"
+                  and r.raw_error is original)
+    assert entry.primaryraw is m.scope.primary_error is record.fulloutcome.error is original
+    assert m.scope.first_failure["message"] == str(original)
+    assert owner.initialized and owner.birth == (owner.process.pid, float(owner.process.pid))
+    assert owner.records["wait"].action_ack and owner.physical_complete()
+    assert not m.processes[owner.process.pid].exists
+    assert not m.scope.roots and not m.scope.members
+    assert not any(isinstance(event, tuple) and event[0] == "stdin" for event in m.events)
+    body = next(r for r in entry.records_iter() if r.phase == "execution_body")
+    assert not body.action_ack and body.raw_error is raised.value
+    m.scope.abort(raised.value)
+    assert entry.primaryraw is original and m.scope.monitor_joined
+    assert m.scope.state != "DECIDED" and not m.commits and not m.reports
+    assert m.processes[999].exists
 
 
 @pytest.mark.parametrize("kind", ["reused", "denied", "stale", "overflow"])

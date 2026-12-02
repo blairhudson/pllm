@@ -384,6 +384,68 @@ def test_incomplete_dashboard_stream_is_not_reported_as_success() -> None:
     assert "terminal response" in runtime._state["error"]
 
 
+def _dashboard_run_pending_handoff():
+    from pllm.runtime.dashboard import _RunJob
+
+    runtime = DashboardRuntime(
+        SimpleNamespace(model_id="model", model_path=None, default_max_output_tokens=8), OTelStore()
+    )
+    job = _RunJob(runtime, SimpleNamespace(run_id="run_test"), "prompt", 1)
+    runtime._run_workers[job.capture.run_id] = job
+    job.completion_phase = "releasing"
+    return runtime, job
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["success", "request-error"])
+def test_dashboard_external_owner_takes_retired_request_on_server_thread(failed):
+    from pllm.runtime.planned_client import _WorkerOutcome
+
+    runtime, job = _dashboard_run_pending_handoff()
+    error = ValueError("request failed") if failed else None
+    job.completion_outcome = _WorkerOutcome(error=error)
+    job.completion_release = _WorkerOutcome()
+
+    async def drain():
+        runtime._asgi_loop = asyncio.get_running_loop()
+        runtime._asgi_thread = threading.get_ident()
+        await runtime._complete_run_job(job, job.completion_outcome)
+        assert job.retired.is_set()
+        drained = await runtime._retire_lifecycle(take=False)
+        assert drained.error is None
+        assert runtime._run_workers[job.capture.run_id] is job
+        assert runtime._run_outcomes[job.capture.run_id] is job.outcome
+
+    asyncio.run(drain())
+    assert runtime._asgi_loop.is_closed()
+    assert runtime._take_lifecycle_outcome().error is error
+    assert not runtime._run_workers and not runtime._run_outcomes
+    assert runtime._take_lifecycle_outcome().error is None
+
+
+@pytest.mark.parametrize(
+    "guard, message",
+    [("asgi", "cannot wait for a request on its event loop"),
+     ("executor", "cannot nest a request wait in its executor")],
+)
+def test_dashboard_lifecycle_take_rejects_wait_when_request_handoff_is_blocked(guard, message):
+    from pllm.runtime.planned_client import _WorkerOutcome
+
+    runtime, job = _dashboard_run_pending_handoff()
+    job.completion_outcome = _WorkerOutcome()
+    job.completion_release = _WorkerOutcome(error=RuntimeError("request release failed"))
+    asyncio.run(runtime._complete_run_job(job, job.completion_outcome))
+    assert job.completion_phase == "blocked"
+    assert not job.retired.is_set()
+    if guard == "asgi":
+        runtime._asgi_thread = threading.get_ident()
+    else:
+        runtime._request_context.active = True
+    with pytest.raises(RuntimeError, match=message):
+        runtime._take_lifecycle_outcome()
+    assert runtime._run_workers[job.capture.run_id] is job
+    assert runtime._run_outcomes[job.capture.run_id] is job.outcome
+
+
 @pytest.mark.parametrize("outcome", ["completed", "error", "in_progress"])
 def test_dashboard_retirement_reports_actual_topology_close_outcome(outcome):
     from pllm.runtime._retirement_observation import Observation

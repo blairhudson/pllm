@@ -513,8 +513,7 @@ pub(in crate::replicated_decoder) fn observe_source_request_import_drop(import: 
     }
 }
 
-fn real_publisher(fault: FeedFault) -> (crate::replicated_decoder::source::Publisher, RealFeedScope) {
-    let scope = RealFeedScope::arm(fault);
+fn real_compact_fixture() -> (Vec<u8>, &'static [u8]) {
     let config = br#"{"model_type":"qwen2","hidden_size":2,"intermediate_size":2,"num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,"vocab_size":3,"max_position_embeddings":16,"rms_norm_eps":0.000001,"hidden_act":"silu","tie_word_embeddings":false,"attention_bias":false,"rope_theta":10000.0}"#;
     let experiment = serde_json::to_vec(&serde_json::json!({
         "schema": "pllm.experiment.v1", "name": "real-compact-feed-custody",
@@ -525,6 +524,19 @@ fn real_publisher(fault: FeedFault) -> (crate::replicated_decoder::source::Publi
         "deployment": {"kind": "local", "root": "."},
         "budget": {"requests": 1, "max_input_tokens": 1, "max_new_tokens": 2}
     })).unwrap();
+    (experiment, config)
+}
+
+fn real_compact_header() -> SourceHeaderEntry {
+    let (experiment, config) = real_compact_fixture();
+    SourceHeaderEntry::begin(
+        &experiment, config, 1, 2, [1; 32], [2; 32], [3; 32],
+    ).unwrap()
+}
+
+fn real_publisher(fault: FeedFault) -> (crate::replicated_decoder::source::Publisher, RealFeedScope) {
+    let scope = RealFeedScope::arm(fault);
+    let (experiment, config) = real_compact_fixture();
     let mut publisher = crate::replicated_decoder::source::Publisher::from_compact_source_request(
         &experiment, config, 1, 2, [2; 32], [3; 32],
     ).expect("tiny REAL compact fixture must fit existing quotes; do not raise caps");
@@ -539,6 +551,239 @@ fn real_publisher(fault: FeedFault) -> (crate::replicated_decoder::source::Publi
         publisher.append(&name, 0, &frame).expect("genuine original-F32 collection must fit existing quote");
     }
     (publisher, scope)
+}
+
+#[test]
+fn genuine_compact_collection_storage_exact_and_one_short() {
+    use crate::replicated_decoder::source::{BoundedCollection, Publisher};
+    use seal_resize_probe::Point::*;
+
+    let slots = 3 * size_of::<SourceCollector<BoundedCollection>>();
+    for one_short in [false, true] {
+        let mut header = real_compact_header();
+        let (m, c, visits, factory) = Publisher::ordinary_collection_for_test(&mut header).unwrap();
+        assert!(visits > 0);
+        let observer = header.clone_collection_budget().unwrap();
+        let budget = observer.budget();
+        assert!(std::ptr::eq(budget, header.original().budget()));
+        let ledger = header.original().observe_append_ledger_for_test();
+        let before = ledger.snapshot().unwrap();
+        let debited = (before.0.checked_add(visits).unwrap(), before.1, false);
+        assert!(!before.2 && debited.0 <= before.1);
+        let directory = Arc::downgrade(header.directory());
+
+        // Same-root test pressure, not an allocation or a new constructor quote.
+        let mut outside = observer.charge_external(0).unwrap();
+        let old = [header.manifest_charge.payload_bytes(), header.collection_charge.payload_bytes()];
+        let next = [old[0].max(m), old[1].max(c.checked_add(slots).unwrap())];
+        let total = |used: usize| used - old[0] - old[1] + next[0] + next[1];
+        let target = MAX_PROGRAM_BYTES + usize::from(one_short);
+        outside.resize_payload(target.checked_sub(total(budget.used_bytes())).unwrap()).unwrap();
+        let used = budget.used_bytes();
+        let peak = budget.admitted_peak_bytes();
+        assert_eq!(total(used), target);
+
+        let root = budget as *const _ as usize;
+        let scope = seal_resize_probe::arm(root);
+        let entered = Cell::new(false);
+        let result = header.collect(m, c, visits, |original, records| {
+            assert!(!entered.replace(true));
+            assert_eq!(scope.trace().events[6].unwrap().point, AfterPeak);
+            assert_eq!(ledger.snapshot().unwrap(), debited);
+            assert!(records.tensors.is_empty() && records.norms.is_empty());
+            assert_eq!(budget.used_bytes(), target);
+            let payload = factory(original, records)?;
+            // Local scratch may retire; it does not shrink the installed charge.
+            assert_eq!(budget.used_bytes(), target);
+            Ok(payload)
+        });
+
+        let trace = scope.trace();
+        assert!(!trace.overflow);
+        if one_short {
+            assert!(matches!(result, Err(Error::Bounds)));
+            assert!(!entered.get());
+            assert_eq!(trace.len, 1, "storage must refuse before the debit checkpoint");
+            let refusal = trace.events[0].unwrap();
+            assert_eq!(refusal.point, CapacityRefused);
+            assert!(refusal.same_root && refusal.root == root);
+            assert_eq!((refusal.used, refusal.payload, refusal.requested), (used, old, target));
+            assert_eq!((refusal.visits, refusal.ledger), (visits, before));
+            assert_eq!(ledger.snapshot().unwrap(), before);
+            assert_eq!(budget.admitted_peak_bytes(), peak);
+        } else {
+            let owner = result.unwrap();
+            assert!(entered.get());
+            let points = [BeforeDebit, BeforeManifest, AfterManifest, BeforeCollection,
+                AfterCollection, BeforePeak, AfterPeak];
+            assert_eq!(trace.len, points.len());
+            for (event, point) in trace.events.iter().zip(points) {
+                let event = event.unwrap();
+                assert_eq!(event.point, point);
+                assert!(event.same_root && event.root == root);
+                assert_eq!(event.visits, visits);
+                assert_eq!(event.ledger, if point == BeforeDebit { before } else { debited });
+            }
+            let first = trace.events[0].unwrap();
+            let last = trace.events[6].unwrap();
+            assert_eq!((first.used, first.payload, first.requested), (used, old, target));
+            assert_eq!((last.used, last.payload, last.requested), (target, next, target));
+            assert_eq!(budget.admitted_peak_bytes(), target);
+            assert!(owner.payload().is_ok());
+            assert_eq!([
+                owner.header.manifest_charge.charged_bytes(),
+                owner.header.collection_charge.charged_bytes(),
+            ], last.charged);
+            assert!(directory.upgrade().is_some());
+            assert_eq!(budget.used_bytes(), target);
+            drop(owner);
+        }
+
+        assert!(directory.upgrade().is_none());
+        drop((directory, ledger));
+        let observer_only = OwnedBudget::resources().unwrap().initial_reserved_bytes;
+        assert_eq!(budget.used_bytes(), observer_only + outside.charged_bytes());
+        drop(outside);
+        assert_eq!(budget.used_bytes(), observer_only);
+    }
+}
+
+#[test]
+fn genuine_compact_collection_supplied_header_terminal_custody() {
+    use crate::replicated_decoder::source::{BoundedCollection, Publisher};
+
+    struct Capture {
+        _directory: Arc<snapshot_directory::OwnedSnapshotDirectory>,
+        dropped: Rc<Cell<bool>>,
+    }
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            assert!(!self.dropped.replace(true));
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum Terminal { Refuse, Error, Unwind, Success }
+
+    // Typed inline byte coverage only: not a new collection quote, backing
+    // provenance, controller grant, or coverage of permanent work debits.
+    let payload = size_of::<Capture>()
+        .checked_add(size_of::<SourceCollector<BoundedCollection>>()).unwrap();
+    let child_bytes = payload.checked_add(size_of::<OwnedExternalCharge>()).unwrap();
+    let baseline = OwnedBudget::resources().unwrap().initial_reserved_bytes;
+    for terminal in [Terminal::Refuse, Terminal::Error, Terminal::Unwind, Terminal::Success] {
+        for one_short in [true, false] {
+            let mut header = real_compact_header();
+            let observer = header.clone_collection_budget().unwrap();
+            let budget = observer.budget();
+            let directory = Arc::downgrade(header.directory());
+            let ledger = header.original().observe_append_ledger_for_test();
+            let before_split = ledger.snapshot().unwrap();
+            // Separate, already-admitted same-root test sponsor. Never resized,
+            // never used to fund/replace the genuine header's controller.
+            let mut sponsor = observer.charge_external(
+                child_bytes.checked_sub(usize::from(one_short)).unwrap(),
+            ).unwrap();
+            let mut child = None; // Caller custody, outside collect AND catch_unwind.
+            let used = budget.used_bytes();
+            let peak = budget.admitted_peak_bytes();
+            let split = sponsor.split_owned_into(payload, &mut child);
+            assert_eq!(budget.used_bytes(), used);
+            assert_eq!(budget.admitted_peak_bytes(), peak);
+            assert_eq!(ledger.snapshot().unwrap(), before_split);
+            if one_short {
+                assert!(split.is_err());
+                assert!(child.is_none());
+                assert_eq!(sponsor.payload_bytes(), child_bytes - 1);
+                // No factory/directory clone or callback capture before split.
+                drop(header);
+            } else {
+                split.unwrap();
+                assert_eq!(sponsor.payload_bytes(), 0);
+                assert!(child.as_ref().unwrap().is_for(budget));
+                assert_eq!(child.as_ref().unwrap().charged_bytes(), child_bytes);
+                let dropped = Rc::new(Cell::new(false));
+                let capture = Capture {
+                    _directory: Arc::clone(header.directory()),
+                    dropped: Rc::clone(&dropped),
+                };
+                let (m, c, visits, factory) =
+                    Publisher::ordinary_collection_for_test(&mut header).unwrap();
+                assert!(visits > 0);
+                let before = ledger.snapshot().unwrap();
+                let debited = (before.0.checked_add(visits).unwrap(), before.1, false);
+                assert!(!before.2 && debited.0 <= before.1);
+                let pressure = if matches!(terminal, Terminal::Refuse) {
+                    let old = [header.manifest_charge.payload_bytes(),
+                        header.collection_charge.payload_bytes()];
+                    let slots = size_of::<SourceCollector<BoundedCollection>>()
+                        .checked_mul(3).unwrap();
+                    let next = [old[0].max(m), old[1].max(c.checked_add(slots).unwrap())];
+                    let projected = budget.used_bytes().checked_sub(old[0]).unwrap()
+                        .checked_sub(old[1]).unwrap().checked_add(next[0]).unwrap()
+                        .checked_add(next[1]).unwrap();
+                    Some(observer.charge_external(
+                        MAX_PROGRAM_BYTES.checked_add(1).unwrap()
+                            .checked_sub(projected).unwrap()
+                            .checked_sub(size_of::<OwnedExternalCharge>()).unwrap(),
+                    ).unwrap())
+                } else { None };
+                let entered = Cell::new(false);
+                let reached = &entered;
+                let callback_ledger = &ledger;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    header.collect(m, c, visits, move |original, records| {
+                        let _capture = capture;
+                        assert!(!reached.replace(true));
+                        assert_eq!(callback_ledger.snapshot().unwrap(), debited);
+                        match terminal {
+                            Terminal::Refuse => panic!("byte refusal reached callback"),
+                            Terminal::Error => Err(Error::Binding),
+                            Terminal::Unwind => panic!("supplied-header collection unwind"),
+                            Terminal::Success => factory(original, records),
+                        }
+                    })
+                }));
+                assert!(dropped.get(), "callback capture retires on every terminal path");
+                match terminal {
+                    Terminal::Refuse => {
+                        assert!(matches!(result, Ok(Err(Error::Bounds))));
+                        assert!(!entered.get());
+                    }
+                    Terminal::Error => {
+                        assert!(matches!(result, Ok(Err(Error::Binding))));
+                        assert!(entered.get());
+                    }
+                    Terminal::Unwind => {
+                        let panic = result.err().expect("callback must unwind");
+                        assert_eq!(panic.downcast_ref::<&str>().copied(),
+                            Some("supplied-header collection unwind"));
+                        assert!(entered.get());
+                    }
+                    Terminal::Success => {
+                        let owner = result.unwrap().unwrap();
+                        assert!(entered.get());
+                        assert!(owner.payload().is_ok());
+                        assert!(directory.upgrade().is_some());
+                        assert_eq!(child.as_ref().unwrap().charged_bytes(), child_bytes);
+                        // Stop at actual collector; no manufactured Pending/start.
+                        drop(owner);
+                    }
+                }
+                assert_eq!(ledger.snapshot().unwrap(),
+                    if matches!(terminal, Terminal::Refuse) { before } else { debited });
+                drop(pressure);
+            }
+            assert!(directory.upgrade().is_none());
+            drop((directory, ledger));
+            assert_eq!(budget.used_bytes(), baseline + sponsor.charged_bytes()
+                + child.as_ref().map_or(0, OwnedExternalCharge::charged_bytes));
+            drop(sponsor);
+            assert_eq!(budget.used_bytes(), baseline
+                + child.as_ref().map_or(0, OwnedExternalCharge::charged_bytes));
+            drop(child.take()); // Only caller releases terminal coverage.
+            assert_eq!(budget.used_bytes(), baseline);
+        }
+    }
 }
 
 fn assert_real_feed_failure(scope: &RealFeedScope) {

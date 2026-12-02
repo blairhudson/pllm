@@ -662,6 +662,12 @@ impl<'a> SourceRegistry<'a> {
         0
     }
 
+    fn file_entries(&self) -> impl Iterator<Item = (&'a String, &'a SourceTensor)> + '_ {
+        self.sources
+            .iter()
+            .filter(|(_, source)| source.public_q18.is_none())
+    }
+
     pub(super) fn records(
         &self,
     ) -> impl Iterator<
@@ -673,15 +679,13 @@ impl<'a> SourceRegistry<'a> {
         ),
     > + '_ {
         let norms = self.norms;
-        self.sources
-            .iter()
-            .filter(|(_, source)| source.public_q18.is_none())
+        self.file_entries()
             .enumerate()
             .map(move |(owner, (key, source))| (owner, key.as_str(), source, norms.get(key)))
     }
 
     pub(super) fn files(&self) -> impl Iterator<Item = FileDescriptor<'a>> + '_ {
-        self.records().map(|(_, key, source, _)| FileDescriptor {
+        self.file_entries().map(|(key, source)| FileDescriptor {
             key,
             digest: source.digest,
             lanes: source.shape.iter().product(),

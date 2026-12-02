@@ -1,11 +1,15 @@
 //! Private compact client route; the ordinary Publisher remains the default.
-use super::compact_publisher_scan::Scan;
+use super::compact_publisher_scan::{compact_norm_error, Scan};
+#[cfg(all(test, unix))]
+use super::ordered_raw_file::{self, OrderedRawFileWriter};
 use super::*;
 use crate::replicated_decoder::program::source_entry::ingress::{
     CompiledSource, HostRawExpectations, RawHost, SourceCollector, SourceHeaderEntry, SourceRecords,
 };
 use crate::replicated_decoder::source_registry;
 use pllm_core::public_file::{PublicFile, PublicFileWriter};
+#[cfg(all(test, unix))]
+use pllm_core::public_file::{PublicByteFile, PublicByteFileWriter};
 use pllm_garble::shared_allocation::OwnedBudget;
 use std::mem::size_of;
 #[cfg(test)]
@@ -15,9 +19,26 @@ use crate::replicated_decoder::program::source_entry::ingress::append_retirement
 #[allow(dead_code)] // Inactive: no quote is an admission or prepaid caller scope.
 mod append_quote;
 
+#[path = "compact_publisher_constructor_retained.rs"]
+#[allow(dead_code)] // Disconnected retained-byte term, not an installed tariff.
+mod constructor_retained;
+
+#[cfg(test)]
+#[path = "compact_publisher_constructor_work_quote.rs"]
+#[allow(dead_code)] // Test-only audit leaf, not runtime work or admission wiring.
+mod constructor_work_quote;
+
+#[cfg(test)]
+#[path = "compact_publisher_constructor_error_owner_tests.rs"]
+mod constructor_error_owner_tests;
+
 #[path = "compact_publisher_ordered.rs"]
 #[allow(dead_code)] // Private selection/advance leaf; no funded append caller.
 mod ordered;
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "compact_publisher_bounded_read.rs"]
+mod bounded_read;
 
 const fn readiness_callback() -> impl FnOnce(&CompactDirectoryCustody) -> bool + Copy {
     |c: &CompactDirectoryCustody| matches!(c.state, CompactDirectoryState::Started)
@@ -42,7 +63,11 @@ const fn norm_constructor_callback()
 const fn gamma_extraction_callback()
     -> impl FnOnce(Zeroizing<Vec<i64>>) -> Vec<i64> + Copy
 {
-    |mut v: Zeroizing<Vec<i64>>| std::mem::take(&mut *v)
+    |mut v: Zeroizing<Vec<i64>>| {
+        #[cfg(test)]
+        tests::structural_puma_seam::write_multiplicity::projected(true);
+        std::mem::take(&mut *v)
+    }
 }
 
 fn add(a: usize, b: usize) -> Result<usize, String> {
@@ -64,6 +89,19 @@ fn seal_vocabulary_predicate(vocabulary: &usize) -> impl FnMut(&u32) -> bool + '
     move |id| *id as usize >= *vocabulary
 }
 
+// Keep traversal source-owned: its quote observes ordinary next interfaces,
+// not the private implementation selected by std's Iterator::any override.
+fn seal_vocabulary_any<'a, P>(iter: &mut std::slice::Iter<'a, u32>, mut predicate: P) -> bool
+where P: FnMut(&'a u32) -> bool,
+{
+    while let Some(id) = iter.next() {
+        if predicate(id) {
+            return true;
+        }
+    }
+    false
+}
+
 // The former inline non-move closure borrowed the ids binding and the
 // expected binding, in that order. Move those two loans, not their referents.
 fn seal_feed_callback<'a>(ids: &'a &'a [u32], expected: &'a usize)
@@ -74,7 +112,7 @@ fn seal_feed_callback<'a>(ids: &'a &'a [u32], expected: &'a usize)
         if ids.len() != *expected
             || state.cursor != state.shapes.len()
             || state.offset != 0
-            || ids.iter().any(seal_vocabulary_predicate(&state.vocabulary))
+            || seal_vocabulary_any(&mut ids.iter(), seal_vocabulary_predicate(&state.vocabulary))
         {
             return Err(Error::Binding);
         }
@@ -101,7 +139,9 @@ fn seal_feed_callback<'a>(ids: &'a &'a [u32], expected: &'a usize)
         if state.tokens.capacity() != ids.len() {
             return Err(Error::Bounds);
         }
-        state.tokens.extend(ids.iter().map(|v| i64::from(*v)));
+        for &id in *ids {
+            state.tokens.push(i64::from(id));
+        }
         Ok(())
     }
 }
@@ -112,7 +152,11 @@ fn typed_finish_error(_: pllm_core::public_file::PublicFileFinishError) -> Error
 const fn payload_gamma_callback()
     -> impl for<'a> FnOnce(&'a mut Zeroizing<Vec<i64>>) -> &'a mut [i64] + Copy
 {
-    |v: &mut Zeroizing<Vec<i64>>| v.as_mut_slice()
+    |v: &mut Zeroizing<Vec<i64>>| {
+        #[cfg(test)]
+        tests::structural_puma_seam::write_multiplicity::projected(false);
+        v.as_mut_slice()
+    }
 }
 
 const fn payload_raw_callback()
@@ -130,9 +174,151 @@ pub(super) const fn payload_step_callbacks() -> (
 }
 
 struct Snapshot {
-    raw: PublicFile,
+    raw: RawSnapshot,
+    #[cfg(not(all(test, unix)))]
     encoded: PublicFile,
+    #[cfg(all(test, unix))]
+    encoded: EncodedSnapshot,
 }
+
+#[cfg(all(test, not(unix)))]
+type EncodedSnapshot = PublicFile;
+
+#[cfg(all(test, unix))]
+enum EncodedSnapshot {
+    Legacy(PublicFile),
+    Bytes(PublicByteFile),
+    Commitment { size: u64, digest: [u8; 32] },
+}
+
+#[cfg(all(test, unix))]
+impl EncodedSnapshot {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Legacy(file) => file.size(),
+            Self::Bytes(file) => file.size(),
+            Self::Commitment { size, .. } => *size,
+        }
+    }
+    fn digest(&self) -> [u8; 32] {
+        match self {
+            Self::Legacy(file) => file.digest(),
+            Self::Bytes(file) => file.digest(),
+            Self::Commitment { digest, .. } => *digest,
+        }
+    }
+    fn backing(&self) -> Result<Option<pllm_core::public_file::FileBacking>, String> {
+        match self {
+            Self::Legacy(file) => file.backing(),
+            Self::Bytes(file) => file.backing(),
+            Self::Commitment { .. } => Ok(None),
+        }
+    }
+}
+
+// Explicit legacy-fixture assertion, not an implicit byte-to-coefficient coercion.
+#[cfg(test)]
+fn legacy_encoded(encoded: &EncodedSnapshot) -> &PublicFile {
+    #[cfg(unix)]
+    let EncodedSnapshot::Legacy(encoded) = encoded else {
+        panic!("ordinary fixture must retain legacy encoded file");
+    };
+    encoded
+}
+
+#[cfg(not(all(test, unix)))]
+type RawSnapshot = PublicFile;
+
+#[cfg(all(test, unix))]
+enum RawSnapshot {
+    Legacy(PublicFile),
+    Bytes(PublicByteFile),
+}
+
+#[cfg(all(test, unix))]
+impl RawSnapshot {
+    fn size(&self) -> u64 {
+        match self { Self::Legacy(file) => file.size(), Self::Bytes(file) => file.size() }
+    }
+    fn digest(&self) -> [u8; 32] {
+        match self { Self::Legacy(file) => file.digest(), Self::Bytes(file) => file.digest() }
+    }
+    fn backing(&self) -> Result<Option<pllm_core::public_file::FileBacking>, String> {
+        match self { Self::Legacy(file) => file.backing(), Self::Bytes(file) => file.backing() }
+    }
+    fn read_words(&self, offset: usize, bytes: &mut [u8]) -> Result<(), Error> {
+        match self {
+            Self::Legacy(file) => file.read((offset * 4) as u64, bytes).map_err(allocation),
+            Self::Bytes(file) => ordered_raw_file::read_words(file, offset, bytes).map_err(|_| Error::Bounds),
+        }
+    }
+}
+
+#[cfg(not(all(test, unix)))]
+macro_rules! legacy_raw_pair {
+    ($raw:ident, $encoded:ident) => { Snapshot { $raw, $encoded } };
+}
+#[cfg(all(test, unix))]
+macro_rules! legacy_raw_pair {
+    ($raw:ident, $encoded:ident) => {
+        Snapshot { raw: RawSnapshot::Legacy($raw), encoded: EncodedSnapshot::Legacy($encoded) }
+    };
+}
+
+// Share traversal statements. Each expansion chooses its reader and borrows
+// the same retained raw frames, with hooks after the real operations.
+macro_rules! replay_raw_frames {
+    (@read [$($ordinary:tt)*], $key:ident, $offset:ident, $snapshot:ident, $scratch:expr, $len:expr) => {
+        $($ordinary)*
+    };
+    (@read [$($ordinary:tt)*], $key:ident, $offset:ident, $snapshot:ident, $scratch:expr, $len:expr,
+        $reader:path, $replay:ident, $mode:ident) => {
+        $reader(&$replay, $mode, $key, $offset, &$snapshot.raw, $scratch, $len)?;
+    };
+    ($state:ident, ($key:ident, $offset:ident, $bytes:ident, $snapshot:ident),
+     [$($after_read:tt)*], [$($append:tt)*], [$($after_append:tt)*],
+     [$($rebind:ident =)?], [$($handoff:tt)+], [$($handoff_args:tt)*]
+     $(, [$reader:path, $replay:ident, $mode:ident])?) => {
+        let mut frame = Zeroizing::new([0u8; CHUNK * 4]);
+        for (($key, shape), $snapshot) in $state.shapes.iter().zip(&$state.snapshots) {
+            let count = shape
+                .iter()
+                .try_fold(1usize, |n, d| n.checked_mul(*d).ok_or(Error::Bounds))?;
+            for $offset in (0..count).step_by(CHUNK) {
+                let n = CHUNK.min(count - $offset);
+                replay_raw_frames!(@read [
+                    #[cfg(not(all(test, unix)))]
+                    $snapshot.raw.read(($offset * 4) as u64, &mut frame[..n * 4])
+                        .map_err(allocation)?;
+                    #[cfg(all(test, unix))]
+                    $snapshot.raw.read_words($offset, &mut frame[..n * 4])?;
+                ], $key, $offset, $snapshot, &mut frame, n * 4 $(, $reader, $replay, $mode)?);
+                let $bytes = &frame[..n * 4];
+                #[cfg(test)]
+                tests::structural_puma_seam::after_raw_read($state, $key, $offset, $bytes, &$snapshot.raw);
+                $($after_read)*
+                $($append)*
+                #[cfg(test)]
+                tests::structural_puma_seam::after_append($state, $key, $offset, $bytes);
+                $($after_append)*
+                #[cfg(test)]
+                {
+                    use crate::replicated_decoder::program::source_entry::ingress::handoff_tests;
+                    if handoff_tests::real_fixture_matches($state.root.budget()) {
+                        // Only a successful genuine raw read + importer append
+                        // may reach the existing injected failure.
+                        $($rebind =)? $($handoff)+(
+                            $($handoff_args)*
+                            $snapshot.raw.backing().unwrap().unwrap(),
+                            ($state.snapshots.as_ptr() as usize, $state.snapshots.len(), $state.snapshots.capacity()),
+                        )?;
+                    }
+                }
+            }
+        }
+    };
+}
+
 pub(in crate::replicated_decoder) struct Collection {
     // Same genuine Header directory, not an ambient/client-selected path.
     directory: Arc<dyn pllm_core::public_file::SnapshotDirectory>,
@@ -148,6 +334,10 @@ pub(in crate::replicated_decoder) struct Collection {
     raw_writer: Option<PublicFileWriter>,
     #[cfg(test)]
     retirement_raw_writer: retirement::Sentinel,
+    #[cfg(all(test, unix))]
+    byte_raw_writer: Option<OrderedRawFileWriter>,
+    #[cfg(all(test, unix))]
+    geometry_active: Option<GeometryActive>,
     scan: Option<Scan>,
     gamma: Option<Zeroizing<Vec<i64>>>,
     norms: Option<source_norms::BlockScan>,
@@ -162,13 +352,55 @@ pub(in crate::replicated_decoder) struct Collection {
     retirement_all_fields: retirement::Sentinel,
 }
 
+macro_rules! legacy_append_raw {
+    (create, $state:ident, $elements:ident, $create:ident, $error:ident) => {
+        $state.raw_writer = Some(PublicFileWriter::$create(
+            ($elements as u64).checked_mul(4).ok_or(Error::Bounds)?,
+            Arc::clone(&$state.directory),
+        ).map_err($error)?);
+    };
+    (write, $state:ident, $offset:ident, $bytes:ident) => {
+        $state.raw_writer.as_mut().ok_or(Error::Binding)?
+            .write_typed($bytes).map_err(const { payload_raw_callback() })?;
+    };
+    (finish, $state:ident, $finish:ident, $error:ident) => {
+        $state.raw_writer.take().ok_or(Error::Binding)?.$finish().map_err($error)?
+    };
+    (norm_constructor) => { const { norm_constructor_callback() } };
+    (retain, $raw:ident, $encoded:ident) => { legacy_raw_pair!($raw, $encoded) };
+}
+
+#[cfg(all(test, unix))]
+macro_rules! byte_append_raw {
+    (create, $state:ident, $elements:ident, $create:ident, $error:ident, $probe:ident) => {
+        $state.byte_raw_writer = Some(OrderedRawFileWriter::new($elements, Arc::clone(&$state.directory))
+            .map_err($error)?);
+    };
+    (write, $state:ident, $offset:ident, $bytes:ident, $probe:ident) => {
+        // Runs only after the real encoded append succeeds and before publication.
+        let raw_offset = $probe($state, $offset);
+        $state.byte_raw_writer.as_mut().ok_or(Error::Binding)?
+            .write(raw_offset, $bytes).map_err(const { payload_raw_callback() })?;
+    };
+    (finish, $state:ident, $finish:ident, $error:ident, $probe:ident) => {
+        $state.byte_raw_writer.take().ok_or(Error::Binding)?.finish().map_err($error)?
+    };
+    (norm_constructor) => {
+        |&(r, c, b): &(usize, usize, usize)| source_norms::BlockScan::new_exact(r, c, b)
+    };
+    (retain, $raw:ident, $encoded:ident) => {
+        Snapshot { raw: RawSnapshot::Bytes($raw), encoded: EncodedSnapshot::Legacy($encoded) }
+    };
+}
+
 // One lexical apply definition, used by phase and the inactive ABI witness.
 // Captures retain the incoming key/frame loans; offset is the same scalar value.
 macro_rules! emit_append_apply {
     ($name:ident, $scan_new:ident, $scan_append:ident, $scan_finish:ident,
      [$($scan_map:tt)*], $create:ident, $create_error:ident,
-     $finish:ident, $finish_error:ident, [$($checkpoint:ident)?]) => {
-fn $name<'a>(key: &'a str, offset: usize, bytes: &'a [u8])
+     $finish:ident, $finish_error:ident, [$($checkpoint:ident)?],
+     $raw:ident $(, $($arg:ident : $arg_ty:ty),+)?) => {
+fn $name<'a>(key: &'a str, offset: usize, bytes: &'a [u8] $(, $($arg: $arg_ty),+)?)
     -> impl for<'s, 'r, 'o> FnOnce(
         &'s mut Collection,
         crate::replicated_decoder::program::source_entry::ingress::SourceRecords<'r>,
@@ -199,31 +431,27 @@ fn $name<'a>(key: &'a str, offset: usize, bytes: &'a [u8])
                 (elements as u64).checked_mul(8).ok_or(Error::Bounds)?,
                 Arc::clone(&state.directory),
             ).map_err($create_error)?);
-            state.raw_writer = Some(PublicFileWriter::$create(
-                (elements as u64).checked_mul(4).ok_or(Error::Bounds)?,
-                Arc::clone(&state.directory),
-            ).map_err($create_error)?);
+            $raw!(create, state, elements, $create, $create_error $(, $($arg),+)?);
             state.gamma = if state.gamma_keys.contains(key) {
                 let values = vec_zero(elements)?;
                 if values.capacity() != elements { return Err(Error::Bounds); }
                 Some(Zeroizing::new(values))
             } else { None };
             state.norms = state.requests.get(key)
-                .map(const { norm_constructor_callback() }).transpose()?;
+                .map($raw!(norm_constructor)).transpose()?;
         }
         state.scan.as_mut().ok_or(Error::Binding)?.$scan_append(
             offset, bytes, state.writer.as_mut().ok_or(Error::Binding)?,
             state.gamma.as_mut().map(const { payload_gamma_callback() }),
             state.norms.as_mut(),
         )$($scan_map)*?;
-        state.raw_writer.as_mut().ok_or(Error::Binding)?
-            .write_typed(bytes).map_err(const { payload_raw_callback() })?;
+        $raw!(write, state, offset, bytes $(, $($arg),+)?);
         $(#[cfg(test)] $checkpoint(state);)?
         state.offset = state.offset.checked_add(bytes.len() / 4).ok_or(Error::Bounds)?;
         if state.offset == elements {
             let summary = state.scan.take().ok_or(Error::Binding)?.$scan_finish()$($scan_map)*?;
             let encoded = state.writer.take().ok_or(Error::Binding)?.$finish().map_err($finish_error)?;
-            let raw = state.raw_writer.take().ok_or(Error::Binding)?.$finish().map_err($finish_error)?;
+            let raw = $raw!(finish, state, $finish, $finish_error $(, $($arg),+)?);
             if encoded.digest() != summary.digest { return Err(Error::Binding); }
             let gamma = state.gamma.take().map(const { gamma_extraction_callback() });
             records.tensors.insert(key.to_owned(), SourceTensor {
@@ -235,7 +463,7 @@ fn $name<'a>(key: &'a str, offset: usize, bytes: &'a [u8])
             if let Some(norms) = state.norms.take() {
                 records.norms.insert(key.to_owned(), norms.finish()?);
             }
-            state.snapshots.push(Snapshot { raw, encoded });
+            state.snapshots.push($raw!(retain, raw, encoded));
             state.cursor += 1;
             state.offset = 0;
         }
@@ -245,10 +473,102 @@ fn $name<'a>(key: &'a str, offset: usize, bytes: &'a [u8])
     };
 }
 emit_append_apply!(append_apply, new, append, finish, [.map_err(allocation)],
-    new_computed_in, allocation, finish, allocation, []);
+    new_computed_in, allocation, finish, allocation, [], legacy_append_raw);
 emit_append_apply!(append_apply_typed, new_typed, append_typed, finish_typed, [],
     new_computed_in_typed, typed_create_error, finish_typed, typed_finish_error,
-    [typed_append_retirement_checkpoint]);
+    [typed_append_retirement_checkpoint], legacy_append_raw);
+
+#[cfg(all(test, unix))]
+emit_append_apply!(append_apply_byte_raw, new_bounded_typed, append_bounded_typed,
+    finish_bounded_typed, [], new_computed_in_typed, typed_create_error, finish_typed,
+    typed_finish_error, [], byte_append_raw, probe: impl FnOnce(&Collection, usize) -> usize + 'a);
+
+// Unix-test replacement custody, never an additional encoded backing. Existing
+// quotes do not cover this token, proof construction, dispatch or byte lifecycle.
+#[cfg(all(test, unix))]
+struct GeometryActive {
+    candidate: super::compact_publisher_scan::GeometryCandidate,
+    encoded: Option<PublicByteFileWriter>,
+    raw: OrderedRawFileWriter,
+}
+
+#[cfg(all(test, unix))]
+impl GeometryActive {
+    fn new(elements: usize, columns: usize,
+        directory: &Arc<dyn pllm_core::public_file::SnapshotDirectory>,
+        keep_encoded_file: bool,
+    ) -> Result<Self, Error>
+    {
+        Ok(Self {
+            candidate: super::compact_publisher_scan::GeometryCandidate::new(elements, Some(columns))?,
+            encoded: if keep_encoded_file {
+                Some(PublicByteFileWriter::new_computed_in_typed(
+                    u64::try_from(elements).map_err(bounded_integer_error)?
+                        .checked_mul(8).ok_or(Error::Bounds)?, Arc::clone(directory))
+                    .map_err(typed_create_error)?)
+            } else { None },
+            raw: OrderedRawFileWriter::new(elements, Arc::clone(directory)).map_err(typed_create_error)?,
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+fn append_apply_geometry_bytes<'a>(key: &'a str, offset: usize, bytes: &'a [u8],
+    keep_encoded_file: bool,
+    probe: impl FnOnce(&Collection, usize) -> usize + 'a,
+) -> impl for<'s, 'r, 'o> FnOnce(&'s mut Collection, SourceRecords<'r>,
+    &'o crate::original_source::OriginalSourcePlan) -> Result<(), Error> + 'a
+{
+    move |state, records, original| {
+        if !std::ptr::eq(state.root.budget(), original.budget()) { return Err(Error::Binding); }
+        let selected = select_append(state, key, offset, bytes)?;
+        if selected.gamma || selected.norm.is_some() || selected.rank != 2
+            || state.scan.is_some() || state.writer.is_some() || state.raw_writer.is_some()
+            || state.byte_raw_writer.is_some() || state.gamma.is_some() || state.norms.is_some()
+        { return Err(Error::Binding); }
+        if selected.first {
+            if state.geometry_active.is_some() { return Err(Error::Binding); }
+            state.geometry_active = Some(GeometryActive::new(selected.elements,
+                selected.columns.ok_or(Error::Shape)?, &state.directory, keep_encoded_file)?);
+        }
+        let active = state.geometry_active.as_mut().ok_or(Error::Binding)?;
+        if active.encoded.is_some() != keep_encoded_file { return Err(Error::Binding); }
+        active.candidate.append_proven_bytes(offset, bytes, active.encoded.as_mut())?;
+        let raw_offset = probe(state, offset);
+        state.geometry_active.as_mut().ok_or(Error::Binding)?.raw.write(raw_offset, bytes)
+            .map_err(const { payload_raw_callback() })?;
+        state.offset = state.offset.checked_add(bytes.len() / 4).ok_or(Error::Bounds)?;
+        if selected.last {
+            let active = state.geometry_active.take().ok_or(Error::Binding)?;
+            let summary = active.candidate.finish()?;
+            let encoded = match active.encoded {
+                Some(writer) => EncodedSnapshot::Bytes(writer.finish_typed().map_err(typed_finish_error)?),
+                // No encoded backing was acquired. Seal still requires independent
+                // F32 replay into an importer bound to the collected digest.
+                None => EncodedSnapshot::Commitment {
+                    size: u64::try_from(selected.elements).map_err(bounded_integer_error)?
+                        .checked_mul(8).ok_or(Error::Bounds)?,
+                    digest: summary.digest,
+                },
+            };
+            let raw = active.raw.finish().map_err(typed_finish_error)?;
+            if encoded.digest() != summary.digest { return Err(Error::Binding); }
+            let (_, shape) = state.shapes.get(state.cursor).ok_or(Error::Binding)?;
+            records.tensors.insert(key.to_owned(), SourceTensor {
+                shape: shape.clone(), lower: summary.lower, upper: summary.upper,
+                digest: summary.digest, public_q18: None, row_l1: summary.row_l1,
+                row_squared_norm: summary.row_squared_norm,
+                row_l1_squared_sum: summary.row_l1_squared_sum,
+            });
+            state.snapshots.push(Snapshot {
+                raw: RawSnapshot::Bytes(raw), encoded,
+            });
+            state.cursor += 1;
+            state.offset = 0;
+        }
+        Ok(())
+    }
+}
 
 // Exact acquisitions are deliberately additive. The ordinary lexical emitter
 // above is frozen, including its diagnostic hook and independent token oracle.
@@ -274,6 +594,8 @@ pub(in crate::replicated_decoder) struct QueryDimensions {
     pub offset: usize,
     pub key_bytes: usize,
     pub frame_bytes: usize,
+    pub owned_key_bytes: usize,
+    pub owned_rank: usize,
     pub writer_present: bool,
     pub raw_writer_present: bool,
     pub scanner_present: bool,
@@ -366,9 +688,9 @@ fn exact_snapshot_push(snapshots: &mut Vec<Snapshot>, target: usize, snapshot: S
 fn capture_append_dimensions(state: &Collection, manifest: &Manifest, key: &str, bytes: &[u8])
     -> Result<QueryDimensions, Error>
 {
-    // O(1) headers ONLY. Ingress separately checks the actual original/root and
-    // all three charge identities. No shape/map lookup, content scan or clone.
-    let dimensions = QueryDimensions {
+    // One indexed borrow under the capture debit, after existing preflight.
+    // Only lengths cross into the same attempt's query; no content is read.
+    let mut dimensions = QueryDimensions {
         shapes: state.shapes.len(), shape_capacity: state.shapes.capacity(),
         requests: state.requests.len(), gamma_keys: state.gamma_keys.len(),
         snapshots: state.snapshots.len(), snapshot_capacity: state.snapshots.capacity(),
@@ -377,11 +699,15 @@ fn capture_append_dimensions(state: &Collection, manifest: &Manifest, key: &str,
         norms: manifest.norms.len(), schema_capacity: manifest.schema.capacity(),
         config_capacity: manifest.config.capacity(), cursor: state.cursor, offset: state.offset,
         key_bytes: key.len(), frame_bytes: bytes.len(),
+        owned_key_bytes: 0, owned_rank: 0,
         writer_present: state.writer.is_some(), raw_writer_present: state.raw_writer.is_some(),
         scanner_present: state.scan.is_some(), gamma_present: state.gamma.is_some(),
         norm_present: state.norms.is_some(),
     };
     preflight_append_dimensions(dimensions)?;
+    let (name, shape) = state.shapes.get(dimensions.cursor).ok_or(Error::Binding)?;
+    dimensions.owned_key_bytes = name.len();
+    dimensions.owned_rank = shape.len();
     Ok(dimensions)
 }
 
@@ -410,12 +736,14 @@ fn $name(state: &Collection, key: &str, offset: usize, bytes: &[u8])
     -> Result<SelectedAppend, $error>
 {
     let (name, shape) = state.shapes.get(state.cursor).ok_or(Error::Binding)?;
-    // Bound both content-dependent operations before comparison/folding. The
-    // paid query envelope uses the unchanged program cap, not capacity credit.
-    if name.len() > MAX_PROGRAM_BYTES || key.len() > MAX_PROGRAM_BYTES
+    let name_len = name.len();
+    let key_len = key.len();
+    // Retain absolute extent guards and their precedence before content work.
+    if name_len > MAX_PROGRAM_BYTES || key_len > MAX_PROGRAM_BYTES
         || source_registry::array_bytes::<usize>(shape.len())? > MAX_PROGRAM_BYTES
     { return Err(Error::Bounds$(.$convert())?); }
-    if name != key || offset != state.offset { return Err(Error::Binding$(.$convert())?); }
+    if name_len != key_len || name != key || offset != state.offset
+    { return Err(Error::Binding$(.$convert())?); }
     let elements = shape.iter().try_fold(1usize, const { shape_product_callback() })?;
     let end = offset.checked_add(bytes.len() / 4).ok_or(Error::Bounds)?;
     if elements == 0 || bytes.is_empty() || bytes.len() > CHUNK * 4
@@ -701,7 +1029,7 @@ fn append_apply_bounded_typed<'a>(key: &'a str, offset: usize, bytes: &'a [u8])
             if let Some(norms) = state.norms.take() {
                 records.norms.insert(exact_key(key)?, norms.finish()?);
             }
-            exact_snapshot_push(&mut state.snapshots, state.shapes.len(), Snapshot { raw, encoded })?;
+            exact_snapshot_push(&mut state.snapshots, state.shapes.len(), legacy_raw_pair!(raw, encoded))?;
             state.cursor += 1;
             state.offset = 0;
         }
@@ -894,6 +1222,36 @@ mod bounded_query_tests {
     }
 
     #[test]
+    fn bounded_capture_current_record_lengths_and_selection_refusals() {
+        let mut owner = bounded_test_collector();
+        let (key, bytes) = bounded_test_frame(owner.payload().unwrap());
+        let state = owner.payload().unwrap();
+        let d = capture_append_dimensions(state, owner.manifest(), &key, &bytes).unwrap();
+        assert_eq!((d.owned_key_bytes, d.owned_rank),
+            (state.shapes[state.cursor].0.len(), state.shapes[state.cursor].1.len()));
+        let shorter = "";
+        let d = capture_append_dimensions(state, owner.manifest(), shorter, &bytes).unwrap();
+        assert_eq!((d.key_bytes, d.owned_key_bytes), (0, key.len()));
+        assert!(matches!(select_seeded_append(state, shorter, 0, &bytes),
+            Err(AppendFailure::Native(Error::Binding))));
+
+        // Isolated negative geometry tests, not phase admission or authority.
+        owner.phase(0, 0, 1, |state, _, _| {
+            state.shapes[state.cursor].1 = vec![usize::MAX, 2];
+            assert!(matches!(select_seeded_append(state, shorter, 0, &bytes),
+                Err(AppendFailure::Native(Error::Binding)))); // Before the product.
+            assert!(matches!(select_seeded_append(state, &key, 0, &bytes),
+                Err(AppendFailure::Native(Error::Bounds)))); // Product overflow.
+            state.cursor = state.shapes.len();
+            Ok(())
+        }).unwrap();
+        let state = owner.payload().unwrap();
+        assert!(matches!(capture_append_dimensions(state, owner.manifest(), &key, &bytes),
+            Err(Error::Binding)));
+        assert!(matches!(select_append(state, &key, 0, &bytes), Err(Error::Binding)));
+    }
+
+    #[test]
     fn bounded_exact_key_shape_gamma_and_snapshot_transfer_capacities() {
         for key in ["", "norm.γ.重み"] {
             let copied = exact_key(key).unwrap();
@@ -913,7 +1271,8 @@ mod bounded_query_tests {
                 writer.write_typed(&[value]).unwrap();
                 writer.finish_typed().unwrap()
             }
-            Snapshot { raw: file(owner, value), encoded: file(owner, value) }
+            let (raw, encoded) = (file(owner, value), file(owner, value));
+            legacy_raw_pair!(raw, encoded)
         }
         let mut snapshots = Vec::with_capacity(1);
         snapshots.push(snapshot(&owner, 1));
@@ -1023,7 +1382,8 @@ mod bounded_query_tests {
             writer.write_typed(&[value]).unwrap();
             writer.finish_typed().unwrap()
         };
-        let snapshot = Snapshot { raw: file(1), encoded: file(2) };
+        let (raw, encoded) = (file(1), file(2));
+        let snapshot = legacy_raw_pair!(raw, encoded);
         let mut snapshots = pllm_core::exact_buffer::ExactBuffer::<Snapshot>::new(1)
             .unwrap().into_initialized_vec();
         snapshots.push(snapshot);
@@ -1099,6 +1459,7 @@ fn retirement_payload_facts(state: &Collection) -> retirement::PayloadFacts {
 }
 #[cfg(test)]
 fn typed_append_retirement_checkpoint(state: &Collection) {
+    tests::structural_puma_seam::write_multiplicity::collector_written(state);
     retirement::checkpoint(state.retirement_all_fields.id(), retirement_payload_facts(state));
 }
 #[cfg(test)]
@@ -1123,6 +1484,50 @@ enum Stage {
     Sealed(CompiledSource<Collection>),
     Retired,
 }
+
+// Borrow the actual schedule; the caller retains its existing phase/debit scope.
+fn issue_chunk(
+    access: program::schedule_access::PrivateScheduleRef<'_>,
+    count: usize,
+    state: &mut Collection,
+) -> Result<Option<SourceChunk>, Error> {
+    while state.issued < count {
+        let node = access.node(state.issued)?;
+        match node.kind() {
+            program::schedule_access::Kind::PublicInput => {
+                state.issued += 1;
+            }
+            program::schedule_access::Kind::Input => {
+                if node.lanes() != state.tokens.len() {
+                    return Err(Error::Binding);
+                }
+                let offset = state.issue_offset;
+                let n = CHUNK.min(
+                    state.tokens.len().checked_sub(offset).ok_or(Error::Binding)?,
+                );
+                if n == 0 {
+                    return Err(Error::Binding);
+                }
+                let result = source_chunk(
+                    node.input_name()?.to_owned(),
+                    offset,
+                    &state.tokens[offset..offset + n],
+                )
+                .map_err(allocation)?;
+                state.issue_offset += n;
+                if state.issue_offset == state.tokens.len() {
+                    state.tokens.zeroize();
+                    state.issue_offset = 0;
+                    state.issued += 1;
+                }
+                return Ok(Some(result));
+            }
+            _ => return Err(Error::Binding),
+        }
+    }
+    Ok(None)
+}
+
 pub(super) struct CompactPublisher {
     // Explicit custody uses the SAME ingress directory and original ledger.
     // The enum distinguishes a resource-free prepared owner from a started one.
@@ -1166,6 +1571,33 @@ macro_rules! emit_compact_append {
     };
 }
 
+// Insert directly: no FromIterator Vec/sort scratch. Refuse at first malformed
+// RMS weight; non-RMS attributes are not inspected.
+// Statement expansion preserves the production iterator's enclosing scope and
+// synchronous per-key insert. All semantic bindings cross hygiene explicitly.
+macro_rules! gamma_scan {
+    ($source:ident, $operations:ident, $op:ident, $key:ident, $emit:block) => {
+        let mut $operations = $source.iter();
+        while let Some($op) = $operations.next() {
+            if $op.operator != pllm_models::ModelOperator::RmsNorm {
+                continue;
+            }
+            let $key = $op.attributes["weight"].as_str().ok_or(Error::Binding)?;
+            $emit
+        }
+    };
+}
+
+fn gamma_keys_from_operations(operations: &[pllm_models::ModelOperation])
+    -> Result<std::collections::BTreeSet<String>, Error>
+{
+    let mut keys = std::collections::BTreeSet::new();
+    gamma_scan!(operations, operations, op, key, {
+        keys.insert(key.to_owned());
+    });
+    Ok(keys)
+}
+
 // Shared lexical collection constructor. Ordinary constructor still expands its
 // original closure at collect; the seeded route uses the named factory below.
 macro_rules! compact_build_body {
@@ -1179,10 +1611,7 @@ macro_rules! compact_build_body {
             > mul(4, add($norm_scan, add($norm_bytes, $names).map_err(allocation)?)
                 .map_err(allocation)?,).map_err(allocation)?
         { return Err(Error::Bounds); }
-        let gamma_keys = $original.plan().prefill.operations.iter()
-            .filter(|op| op.operator == pllm_models::ModelOperator::RmsNorm)
-            .map(|op| { op.attributes["weight"].as_str().ok_or(Error::Binding).map(str::to_owned) })
-            .collect::<Result<_, _>>()?;
+        let gamma_keys = gamma_keys_from_operations(&$original.plan().prefill.operations)?;
         let mut ordered = Vec::new();
         ordered.try_reserve_exact(shapes.len()).map_err(allocation)?;
         ordered.extend(shapes);
@@ -1198,6 +1627,10 @@ macro_rules! compact_build_body {
             #[cfg(test)] retirement_writer: retirement::Sentinel::dormant(),
             raw_writer: None,
             #[cfg(test)] retirement_raw_writer: retirement::Sentinel::dormant(),
+            #[cfg(all(test, unix))]
+            byte_raw_writer: None,
+            #[cfg(all(test, unix))]
+            geometry_active: None,
             scan: None, gamma: None, norms: None, tokens: Zeroizing::new(Vec::new()),
             cursor: 0, offset: 0, issued: 0, issue_offset: 0, vocabulary, $root,
             #[cfg(test)] retirement_all_fields: retirement::Sentinel::dormant(),
@@ -1277,14 +1710,32 @@ macro_rules! compact_constructor_census {
 }
 
 macro_rules! compact_disk_tail {
-    ($owner:ident,$words:ident,$disk_bytes:ident,$add:ident,$mul:ident,$map:ident) => {
-        let mut $words = 0usize;
-        for (_, shape) in &$owner.payload().map_err($map)?.shapes {
-            let n = shape.iter().try_fold(1usize, |n, d| $mul(n, *d))?;
-            $words = $add($words, n)?;
-        }
-        let $disk_bytes = $mul($words, 20)?;
+    ($owner:ident,$disk_bytes:ident,$map:ident,$overflow:expr) => {
+        let $disk_bytes = checked_disk_demand(&$owner.payload().map_err($map)?.shapes)
+            .ok_or_else(|| $overflow)?;
     };
+}
+
+// Borrow only shapes; caller retains payload/error precedence and disk custody.
+// Explicit next loops expose the successful and first-failure helper prefixes.
+fn checked_disk_demand(shapes: &[(String, Vec<usize>)]) -> Option<usize> {
+    let mut words = 0usize;
+    let mut outer = shapes.iter();
+    while let Some((_, shape)) = outer.next() {
+        let mut n = 1usize;
+        let mut inner = shape.iter();
+        while let Some(d) = inner.next() {
+            n = match n.checked_mul(*d) {
+                Some(value) => value,
+                None => return None,
+            };
+        }
+        words = match words.checked_add(n) {
+            Some(value) => value,
+            None => return None,
+        };
+    }
+    words.checked_mul(20)
 }
 
 fn seeded_native(error: Error) -> AppendFailure { AppendFailure::Native(error) }
@@ -1344,7 +1795,7 @@ pub(in crate::replicated_decoder) fn build_collecting(mut header: SourceHeaderEn
     let mut owner=header.collect(manifest_bytes,initial_collection_bytes,initial_visits,build)?;
     #[cfg(test)]
     crate::replicated_decoder::program::source_entry::ingress::handoff_tests::observe_real_collector(&mut owner);
-    compact_disk_tail!(owner,words,disk_bytes,bounded_add,seeded_mul,seeded_native);
+    compact_disk_tail!(owner,disk_bytes,seeded_native,Error::Bounds);
     append_quote::append_disk_backing(disk_bytes)?;
     // Exact computed demand is retained in this branch's logical endpoint. No
     // resident lease pretends to supply SDK disk/input sponsorship.
@@ -1425,32 +1876,54 @@ impl CompactPublisher {
             source,
             composition,
         )
-        .map_err(native)?;
-        compact_constructor_census!(header,rows,outputs,Self,add,mul,native,
+        .map_err(compact_norm_error)?;
+        compact_constructor_census!(header,rows,outputs,Self,add,mul,compact_norm_error,
             (count,names,width,records,max_id_bytes,norm_scan,norm_bytes,manifest_bytes,
              collection_bytes,visits,initial_collection_bytes,initial_visits),
             ("compact census work overflow","empty compact source shape","compact width overflow",
              "compact visits overflow","compact initial visits overflow"), [],[],
             pllm_core::public_file::backing_bytes()?,
             pllm_core::public_file::writer_creation_bytes()?);
-        let root = header.clone_collection_budget().map_err(native)?;
+        let root = header.clone_collection_budget().map_err(compact_norm_error)?;
         let custody = pending.then(|| CompactDirectoryCustody {
             directory: Arc::clone(header.directory()), state: CompactDirectoryState::Pending,
         });
         let directory =
             Arc::clone(header.directory()) as Arc<dyn pllm_core::public_file::SnapshotDirectory>;
+        #[cfg(test)]
+        tests::structural_puma_seam::before_manifest_reservation_collect(&header, manifest_bytes);
+        #[cfg(test)]
+        let (constructor_manifest_bytes, constructor_initial_collection_bytes) =
+            dense_constructor_operand_tests::operands(
+                &header, records, width, norm_bytes, manifest_bytes, collection_bytes,
+                initial_collection_bytes, visits, initial_visits, (count, max_id_bytes))?;
         let owner = header
-            .collect(manifest_bytes, initial_collection_bytes, initial_visits, |original, _|
-                compact_build_body!(original,directory,root,norm_scan,norm_bytes,names))
-            .map_err(native)?;
+            .collect({
+                #[cfg(test)]
+                { tests::structural_puma_seam::manifest_reservation_operand(constructor_manifest_bytes) }
+                #[cfg(not(test))]
+                { manifest_bytes }
+            }, {
+                #[cfg(test)]
+                { constructor_initial_collection_bytes }
+                #[cfg(not(test))]
+                { initial_collection_bytes }
+            }, initial_visits, |original, _| {
+                #[cfg(test)]
+                dense_constructor_operand_tests::before_body();
+                compact_build_body!(original,directory,root,norm_scan,norm_bytes,names)
+            })
+            .map_err(compact_norm_error)?;
         #[cfg(test)]
         let mut owner = owner;
         #[cfg(test)]
         crate::replicated_decoder::program::source_entry::ingress::handoff_tests::observe_real_collector(&mut owner);
-        compact_disk_tail!(owner,words,disk_bytes,add,mul,native);
+        compact_disk_tail!(owner,disk_bytes,compact_norm_error,String::from("compact publisher capacity overflow"));
         // Client raw F32 + Q18, plus E's Q18 importer snapshot. Outer SDK disk
         // reservation MUST cover this for the whole handle lifetime; no native
         // resident-byte lease is misrepresented as a filesystem reservation.
+        #[cfg(test)]
+        tests::observe_constructor_names(names);
         Ok(Self {
             custody,
             stage: Stage::Collecting(owner),
@@ -1556,38 +2029,77 @@ impl CompactPublisher {
         // Feed original retained F32 bytes, never lossy reconstruction from Q18.
         let compiled = owner
             .finish(|state, import| {
-                let mut frame = Zeroizing::new([0u8; CHUNK * 4]);
-                for ((key, shape), snapshot) in state.shapes.iter().zip(&state.snapshots) {
-                    let count = shape
-                        .iter()
-                        .try_fold(1usize, |n, d| n.checked_mul(*d).ok_or(Error::Bounds))?;
-                    for offset in (0..count).step_by(CHUNK) {
-                        let n = CHUNK.min(count - offset);
-                        snapshot
-                            .raw
-                            .read((offset * 4) as u64, &mut frame[..n * 4])
-                            .map_err(allocation)?;
-                        import.append(key, offset, &frame[..n * 4])?;
-                        #[cfg(test)]
-                        tests::structural_puma_seam::after_append(state, key, offset, &frame[..n * 4]);
-                        #[cfg(test)]
-                        {
-                            use crate::replicated_decoder::program::source_entry::ingress::handoff_tests;
-                            if handoff_tests::real_fixture_matches(state.root.budget()) {
-                                // Only the first successful genuine raw read +
-                                // importer append may reach the injected failure.
-                                handoff_tests::after_real_import_append(
-                                    import,
-                                    snapshot.raw.backing().unwrap().unwrap(),
-                                    (state.snapshots.as_ptr() as usize, state.snapshots.len(), state.snapshots.capacity()),
-                                )?;
-                            }
+                #[cfg(test)]
+                if let Some(mode) = tests::structural_puma_seam::i64le::select() {
+                    use tests::structural_puma_seam::i64le as witness;
+                    import.replay_collected_for_tests(state.root.budget(), state.directory.as_ref(), |mut replay| {
+                        replay_raw_frames!(state, (key, offset, bytes, snapshot), [
+                            witness::after_read(&replay, mode, key, offset)?;
+                            // Corruption fixture changes one sign only, preserving all
+                            // absolute row/block certificates. No collector mutation.
+                            let corrupted = witness::corrupt_frame(mode, key, offset, bytes);
+                            let bytes = corrupted.as_deref().unwrap_or(bytes);
+                        ], [
+                            replay = replay.append(key, offset, bytes, witness::rows(mode),
+                                |path| witness::word_path(key, offset, path))?;
+                        ], [
+                            witness::after_append(&replay, key, offset, &snapshot.raw, &snapshot.encoded)?;
+                        ], [replay =], [replay.after_real_import_append], []);
+                        if witness::reaches_eof(mode) {
+                            witness::at_eof(mode, state, &replay)?;
+                            Ok(replay)
+                        } else {
+                            // Preserve the original early-stop modes.
+                            Err(Error::Retired)
                         }
-                    }
+                    })?;
+                    // EOF reaches the real consuming finish, whose digest-only
+                    // refusal still prevents graph/share handoff.
+                    if witness::reaches_eof(mode) { return Ok(()); }
+                    return Err(Error::Retired);
                 }
+                #[cfg(all(test, unix))]
+                if let Some(mode) = tests::structural_puma_seam::raw_read_debit::select() {
+                    use tests::structural_puma_seam::raw_read_debit as witness;
+                    use program::source_entry::CollectedReplayRows;
+                    import.replay_collected_for_tests(state.root.budget(), state.directory.as_ref(), |mut replay| {
+                        replay_raw_frames!(state, (key, offset, bytes, snapshot), [
+                            witness::after_read(key, offset, bytes, &snapshot.raw);
+                        ], [
+                            replay = replay.append(key, offset, bytes, CollectedReplayRows::FixedTryProofTypedWriter,
+                                |path| witness::word_path(key, offset, path))?;
+                        ], [
+                            witness::after_append(&replay, key, offset)?;
+                        ], [replay =], [replay.after_real_import_append], [], [witness::read_frame, replay, mode]);
+                        panic!("raw read debit witness traversed beyond its target");
+                    })?;
+                    unreachable!("raw read debit witness cannot complete traversal");
+                }
+                #[cfg(test)]
+                if let Some(rows) = tests::structural_puma_seam::select_contained_replay() {
+                    import.replay_collected_for_tests(state.root.budget(), state.directory.as_ref(), |mut replay| {
+                        replay_raw_frames!(state, (key, offset, bytes, snapshot), [
+                            tests::structural_puma_seam::installed_after_raw_read(&replay, key, offset)?;
+                        ], [
+                            replay = replay.append(key, offset, bytes, rows, |path| {
+                                tests::structural_puma_seam::installed_word_path(key, offset, path);
+                            })?;
+                        ], [
+                            tests::structural_puma_seam::installed_after_append(&replay, key, offset, &snapshot.encoded)?;
+                        ], [replay =], [replay.after_real_import_append], []);
+                        Ok(replay)
+                    })?;
+                    tests::structural_puma_seam::installed_traversal_complete();
+                    return Ok(());
+                }
+                #[cfg(test)]
+                tests::structural_puma_seam::before_replay(state, import);
+                replay_raw_frames!(state, (key, offset, bytes, snapshot), [], [
+                    import.append(key, offset, bytes)?;
+                ], [], [], [crate::replicated_decoder::program::source_entry::ingress::handoff_tests::after_real_import_append], [import,]);
                 Ok(())
             })
-            .map_err(native)?;
+            .map_err(compact_norm_error)?;
         if compiled.program().map_err(native)?.program().storage_kind() != "compact" {
             return Err("compact publisher storage differs".into());
         }
@@ -1640,45 +2152,7 @@ impl CompactPublisher {
         owner
             .phase(self.collection_bytes, self.visits, |state| {
                 let access = program.schedule_access();
-                while state.issued < count {
-                    let node = access.node(state.issued)?;
-                    match node.kind() {
-                        program::schedule_access::Kind::PublicInput => {
-                            state.issued += 1;
-                        }
-                        program::schedule_access::Kind::Input => {
-                            if node.lanes() != state.tokens.len() {
-                                return Err(Error::Binding);
-                            }
-                            let offset = state.issue_offset;
-                            let n = CHUNK.min(
-                                state
-                                    .tokens
-                                    .len()
-                                    .checked_sub(offset)
-                                    .ok_or(Error::Binding)?,
-                            );
-                            if n == 0 {
-                                return Err(Error::Binding);
-                            }
-                            let result = source_chunk(
-                                node.input_name()?.to_owned(),
-                                offset,
-                                &state.tokens[offset..offset + n],
-                            )
-                            .map_err(allocation)?;
-                            state.issue_offset += n;
-                            if state.issue_offset == state.tokens.len() {
-                                state.tokens.zeroize();
-                                state.issue_offset = 0;
-                                state.issued += 1;
-                            }
-                            return Ok(Some(result));
-                        }
-                        _ => return Err(Error::Binding),
-                    }
-                }
-                Ok(None)
+                issue_chunk(access, count, state)
             })
             .map_err(native)
     }
@@ -1709,6 +2183,52 @@ impl CompactPublisher {
                     .map_err(allocation)
             })
             .map_err(native)
+    }
+}
+
+#[cfg(test)]
+impl Publisher {
+    // Expose only the ordinary collect inputs for the genuine-header pressure
+    // witness. Keep the census debit and all backing terms unchanged.
+    pub(in crate::replicated_decoder) fn ordinary_collection_for_test(
+        header: &mut SourceHeaderEntry,
+    ) -> Result<(
+        usize,
+        usize,
+        u64,
+        impl for<'o, 'r> FnOnce(
+            &'o crate::original_source::OriginalSourcePlan,
+            program::source_entry::ingress::SourceRecords<'r>,
+        ) -> Result<Collection, Error>,
+    ), String> {
+        let rows = header.manifest().rows;
+        let outputs = header.manifest().outputs;
+        compact_constructor_census!(header,rows,outputs,CompactPublisher,add,mul,native,
+            (count,names,width,records,max_id_bytes,norm_scan,norm_bytes,manifest_bytes,
+             collection_bytes,visits,initial_collection_bytes,initial_visits),
+            ("compact census work overflow","empty compact source shape","compact width overflow",
+             "compact visits overflow","compact initial visits overflow"), [],[],
+            pllm_core::public_file::backing_bytes()?,
+            pllm_core::public_file::writer_creation_bytes()?);
+        let root = header.clone_collection_budget().map_err(native)?;
+        let directory =
+            Arc::clone(header.directory()) as Arc<dyn pllm_core::public_file::SnapshotDirectory>;
+        let directory_id = Arc::as_ptr(&directory) as *const () as usize;
+        let factory = seeded_build_factory(directory, root, norm_scan, norm_bytes, names);
+        Ok((manifest_bytes, initial_collection_bytes, initial_visits,
+            move |original: &crate::original_source::OriginalSourcePlan,
+                  records: program::source_entry::ingress::SourceRecords<'_>| {
+                let state = factory(original, records)?;
+                let facts = retirement_payload_facts(&state);
+                assert_eq!(facts.counter, original.budget() as *const _ as usize);
+                assert_eq!(facts.directory, directory_id);
+                assert!(!state.shapes.is_empty());
+                assert_eq!((facts.snapshots, facts.capacity), (0, state.shapes.len()));
+                assert!(!facts.writer && !facts.raw_writer && !facts.scan && !facts.gamma && !facts.norms);
+                #[cfg(unix)]
+                assert!(state.byte_raw_writer.is_none());
+                Ok(state)
+            }))
     }
 }
 
@@ -1748,6 +2268,30 @@ impl Serialize for Wire<'_> {
 #[cfg(test)]
 #[path = "compact_publisher_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "compact_publisher_dense_constructor_operand_tests.rs"]
+mod dense_constructor_operand_tests;
+
+#[cfg(test)]
+#[path = "compact_publisher_chunk_tests.rs"]
+mod chunk_tests;
+
+#[cfg(test)]
+#[path = "compact_publisher_seal_census_tests.rs"]
+mod seal_census_tests;
+
+#[cfg(test)]
+#[path = "compact_publisher_retained_norm_ceiling_tests.rs"]
+mod retained_norm_ceiling_tests;
+
+#[cfg(test)]
+#[path = "compact_publisher_gamma_backing_tests.rs"]
+mod gamma_backing_tests;
+
+#[cfg(test)]
+#[path = "compact_publisher_gamma_flat_tests.rs"]
+mod gamma_flat_tests;
 
 #[cfg(test)]
 #[path = "compact_publisher_typed_append_tests.rs"]
@@ -1824,3 +2368,7 @@ mod payload_callback_tests {
         assert_eq!(allocation(NoFormat), Error::Bounds);
     }
 }
+
+#[path = "compact_publisher_seal_headers.rs"]
+#[allow(dead_code)] // Inactive: no production seal routing or admission.
+mod seal_headers;

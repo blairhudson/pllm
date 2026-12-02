@@ -2,6 +2,85 @@
 use super::*;
 
 #[test]
+fn seeded_census_attribute_formula_is_checked_literal_leaf_only() {
+    // Independent closed form for ["weight", "bias"]: two sites, ten bytes.
+    // Scalar claims only; no header, tree walk, debit or admitted execution.
+    for (n, h) in [(0, 0), (1, 0), (0, 1), (1, 1), (19, 43), (256, 4096)] {
+        assert_eq!(seeded_census_attribute_formula(n, h),
+            Ok((8296 * n as u128 + 2328 * h as u128) as u64));
+    }
+    for (n, h) in [(usize::MAX, 0), (0, usize::MAX), (usize::MAX, usize::MAX)] {
+        let expected = u64::try_from(8296 * n as u128 + 2328 * h as u128)
+            .map_err(|_| AppendQuoteError::Bounds);
+        assert_eq!(seeded_census_attribute_formula(n, h), expected);
+    }
+    if usize::BITS >= 64 {
+        let last = usize::try_from(u64::MAX / 2328).unwrap();
+        assert_eq!(seeded_census_attribute_formula(0, last), Ok(2328 * last as u64));
+        assert_eq!(seeded_census_attribute_formula(0, last + 1), Err(AppendQuoteError::Bounds));
+    }
+}
+
+#[test]
+fn seeded_census_attribute_header_bound_and_gate_remain_disconnected() {
+    fn tokens(s: &str) -> String { super::super::typed_append_tests::lexical(s) }
+    fn occurrences(source: &str, name: &str) -> usize {
+        source.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|part| *part == name).count()
+    }
+    let quote_src = include_str!("compact_publisher_append_quote.rs");
+    let compact_src = include_str!("compact_publisher.rs");
+    let ingress_src = include_str!("../source_entry_ingress.rs");
+    let quote = tokens(quote_src);
+    let compact = tokens(compact_src);
+    for expected in [
+        stringify! {
+            #[cfg(test)]
+            fn seeded_census_attribute_header_quote(original: &OriginalSourcePlan) -> Q<u64> {
+                let header = original.header();
+                seeded_census_attribute_formula(header.operations(), header.entries())
+            }
+        },
+        stringify! {
+            #[cfg(test)]
+            fn seeded_census_attribute_formula(objects: usize, members: usize) -> Q<u64> {
+                crate::replicated_decoder::experiment_observation_lookup_quote::quote_literal_gets_only(
+                    objects as u128, members as u128, 2, 10,
+                ).map_err(|_| AppendQuoteError::Bounds)
+            }
+        },
+    ] {
+        assert_eq!(quote.matches(&tokens(expected)).count(), 1, "{expected}");
+    }
+    // Pin actual source sites and refusal order, not a fabricated paid walk.
+    for expected in [
+        stringify! {
+            for attribute in ["weight", "bias"] {
+                if let Some(key) = op.attributes.get(attribute).and_then(|v| v.as_str()) {
+                    $names = $add($names, key.len())?;
+                    $records = $add($records, 1)?;
+                }
+            }
+        },
+        stringify! {
+            let extra=append_quote::seeded_census_envelope(count)?;
+            header.admit_collection(0,0,extra.work)?;
+            append_external(AppendGate::Census,AppendImport::RegistryLookupInsertClear,
+                AppendFacet::AttributeComparison)?;
+        },
+    ] {
+        assert_eq!(compact.matches(&tokens(expected)).count(), 1, "{expected}");
+    }
+    // Definition only: not even the test suite executes the header candidate.
+    assert_eq!(occurrences(quote_src, "seeded_census_attribute_header_quote"), 1);
+    assert_eq!(occurrences(quote_src, "seeded_census_attribute_formula"), 2);
+    for name in ["seeded_census_attribute_header_quote", "seeded_census_attribute_formula"] {
+        assert_eq!(occurrences(compact_src, name), 0);
+        assert_eq!(occurrences(ingress_src, name), 0);
+    }
+}
+
+#[test]
 fn second_registry_endpoints_typed_fields_and_sum() {
     use std::collections::{BTreeMap, BTreeSet};
     use BoundedRowKey::{SecondRegistryContains, SecondRegistryCopied, SecondRegistryGet};
@@ -41,6 +120,514 @@ fn second_registry_endpoints_typed_fields_and_sum() {
     let envelope = second_registry_envelope().unwrap();
     assert_eq!(envelope.inline_bytes as u128, inline);
     assert_eq!(envelope.work as u128, 3 + 4 * inline);
+}
+
+#[test]
+fn seal_shape_words_pins_installed_sequence_and_disconnected_cut() {
+    let tokens = super::super::typed_append_tests::lexical;
+    let source = tokens(include_str!("compact_publisher.rs"));
+    assert_eq!(source.matches(&tokens(r#"
+        fn seal_feed_callback<'a>(ids: &'a &'a [u32], expected: &'a usize)
+            -> impl for<'s, 'r, 'o> FnOnce(&'s mut Collection, SourceRecords<'r>,
+                &'o crate::original_source::OriginalSourcePlan) -> Result<(), Error> + 'a
+        {
+        move |state: &mut Collection, records: SourceRecords<'_>, _: &crate::original_source::OriginalSourcePlan| {
+        if ids.len() != *expected
+            || state.cursor != state.shapes.len()
+            || state.offset != 0
+            || seal_vocabulary_any(&mut ids.iter(), seal_vocabulary_predicate(&state.vocabulary))
+        {
+            return Err(Error::Binding);
+        }
+        if state.snapshots.len() != state.shapes.len() {
+            return Err(Error::Binding);
+        }
+        for ((key, shape), snapshot) in state.shapes.iter().zip(&state.snapshots) {
+            let words = shape
+                .iter()
+                .try_fold(1usize, |n, d| n.checked_mul(*d).ok_or(Error::Bounds))?;
+            let tensor = records.tensors.get(key).ok_or(Error::Binding)?;
+    "#)).count(), 1);
+    assert_eq!(source.matches(&tokens(stringify! {
+        const fn shape_product_callback()
+            -> impl FnMut(usize, &usize) -> Result<usize, Error> + Copy
+        {
+            |n: usize, d: &usize| n.checked_mul(*d).ok_or(Error::Bounds)
+        }
+    })).count(), 1);
+    let quote = tokens(include_str!("compact_publisher_append_quote.rs"));
+    // Stop at the independent tensor-metadata quote; its lookup census and
+    // source pins are not part of the shape-only cut.
+    let cut = quote.split_once("fnseal_shape_fold_regions").unwrap().1
+        .split_once("structSealTensorMetadataBounds").unwrap().0;
+    assert!(cut.contains("seal_shape_fold_regions(shape_product_callback(),"));
+    for forbidden in ["records.tensors", "seal_feed_callback", "seal_snapshot_lengths_rows",
+        "seal_vocabulary_caller_rows", "seal_fixed_caller_rows"] {
+        assert!(!cut.contains(forbidden), "{forbidden}");
+    }
+    for owner in [include_str!("compact_publisher.rs"), include_str!("../source_entry_ingress.rs")] {
+        assert!(!owner.contains("seal_shape_words_quote"));
+        assert!(!owner.contains("seal_shape_zip_rows"));
+    }
+}
+
+#[test]
+fn seal_shape_words_dispatch_signatures_are_borrowed_and_by_value_at_the_installed_sites() {
+    use std::iter::Zip;
+    use std::slice::Iter;
+    type Shape = (String, Vec<usize>);
+    type Pairs<'s, 'r> = Zip<Iter<'s, Shape>, Iter<'r, Snapshot>>;
+    fn zip<'s, 'r, A, Z, I, N>(_: A, _: Z, _: I, _: N)
+    where
+        A: FnOnce(&'s [Shape]) -> Iter<'s, Shape>,
+        Z: FnOnce(Iter<'s, Shape>, &'r Vec<Snapshot>) -> Pairs<'s, 'r>,
+        I: FnOnce(Pairs<'s, 'r>) -> Pairs<'s, 'r>,
+        N: FnOnce(&mut Pairs<'s, 'r>) -> Option<(&'s Shape, &'r Snapshot)>,
+    {}
+    zip(<[Shape]>::iter, <Iter<'_, Shape> as Iterator>::zip::<&Vec<Snapshot>>,
+        <Pairs<'_, '_> as IntoIterator>::into_iter, <Pairs<'_, '_> as Iterator>::next);
+
+    fn fold<'d, A, F, D, M, O>(_: A, _: F, _: D, _: M, _: O)
+    where
+        A: FnOnce(&'d [usize]) -> Iter<'d, usize>,
+        F: FnMut(usize, &'d usize) -> Result<usize, Error>,
+        D: FnOnce(&mut Iter<'d, usize>, usize, F) -> Result<usize, Error>,
+        M: FnOnce(usize, usize) -> Option<usize>,
+        O: FnOnce(Option<usize>, Error) -> Result<usize, Error>,
+    {}
+    fold(<[usize]>::iter, shape_product_callback(),
+        <Iter<'_, usize> as Iterator>::try_fold::<usize, _, Result<usize, Error>>,
+        usize::checked_mul, Option::<usize>::ok_or::<Error>);
+}
+
+// Independent per-region N/K/B ledger. No production census, counts, Core
+// quote function or composition is used as an oracle. Unit stands in for the
+// capture-free closure's size/alignment, not for its argument tuple.
+fn seal_shape_words_oracle(setup: usize, some: usize, none: usize, dimensions: usize,
+    completed: usize, failure: usize) -> (u128, u128, u128, u128)
+{
+    use std::ops::ControlFlow;
+    use std::slice::Iter;
+    type Shape = (String, Vec<usize>);
+    type Z = std::iter::Zip<Iter<'static, Shape>, Iter<'static, Snapshot>>;
+    type Item = (&'static Shape, &'static Snapshot);
+    type Rank = Iter<'static, usize>;
+    type FoldResult = Result<usize, Error>;
+    type Break = Result<std::convert::Infallible, Error>;
+    fn b<T>() -> u128 { size_of::<T>() as u128 }
+    let zip_next = 2 * (b::<(&mut Z,)>() + b::<Option<Item>>()) + b::<bool>();
+    let rank_next = 2 * (b::<(&mut Rank,)>() + b::<Option<&usize>>()) + b::<bool>();
+    let branch = 2 * (b::<(FoldResult,)>() + b::<ControlFlow<Break, usize>>()) + b::<bool>();
+    let regions = [
+        (setup, 12, 3, 2 * (b::<(&[Shape],)>() + b::<Iter<'_, Shape>>()
+            + b::<(Iter<'_, Shape>, &Vec<Snapshot>)>() + 3 * b::<Z>())),
+        (some, 15, 3, zip_next + b::<(&String, &Vec<usize>, &Snapshot)>()
+            + 2 * (b::<(&[usize],)>() + b::<Rank>()
+                + b::<(&mut Rank, usize, ())>() + b::<FoldResult>())),
+        // Logical rank next/branch contribute slots, not native dispatches.
+        (dimensions, 26, 3, rank_next + branch + b::<&usize>() + b::<usize>()
+            + 2 * (b::<(usize, &usize)>() + b::<&mut ()>() + 2 * b::<FoldResult>()
+                + b::<(usize, usize)>() + b::<Option<usize>>()
+                + b::<(Option<usize>, Error)>())),
+        (completed, 11, 1, rank_next + branch + b::<usize>()),
+        (failure, 10, 2, b::<Break>() + branch + 2 * (b::<(Break,)>() + b::<Result<(), Error>>())),
+        (none, 5, 1, zip_next),
+    ];
+    let (mut calls, mut visits, mut potential, mut control) = (0, 0, 0, 0);
+    for (count, n, k, bytes) in regions {
+        let count = count as u128;
+        let v = n + 2 * k;
+        calls += k * count;
+        visits += v * count;
+        potential += 2 * bytes * (v + 1) * count;
+        control += bytes * count;
+    }
+    (calls, visits, potential, control)
+}
+
+fn seal_shape_words_expected((k, v, p, b): (u128, u128, u128, u128)) -> Q<PublicFileLogicalWork> {
+    let as_work = |n| u64::try_from(n).map_err(|_| AppendQuoteError::Bounds);
+    as_work(k + v + p)?;
+    Ok(PublicFileLogicalWork {
+        helper_calls: as_work(k)?, visits: as_work(v)?, potential_bytes: as_work(p)?,
+        control_bytes: usize::try_from(b).map_err(|_| AppendQuoteError::Bounds)?,
+    })
+}
+
+#[test]
+fn seal_shape_words_typed_rows_and_exact_prefix_multiplicities() {
+    use SealShapeWordsExit::*;
+    // (setup, zip Some, zip None, dimension Some, dimension None, break).
+    // Empty zip still calls next; empty rank still completes the fold.
+    let cases = [
+        (0, 0, ZipExhausted { completed_rank: 0 }, (1, 0, 1, 0, 0, 0)),
+        (1, 1, ZipExhausted { completed_rank: 0 }, (1, 1, 1, 0, 1, 0)),
+        (4, 4, ZipExhausted { completed_rank: 7 }, (1, 4, 1, 7, 4, 0)),
+        (3, 3, BeforeTensorLookup { row: 0, completed_rank: 0, rank: 0 }, (1, 1, 0, 0, 1, 0)),
+        (3, 3, BeforeTensorLookup { row: 1, completed_rank: 2, rank: 3 }, (1, 2, 0, 5, 2, 0)),
+        (3, 3, BeforeTensorLookup { row: 2, completed_rank: 2, rank: 3 }, (1, 3, 0, 5, 3, 0)),
+        (4, 4, ShapeMultiplyOverflow { row: 0, completed_rank: 0, rank: 5, dimension: 1 },
+            (1, 1, 0, 2, 0, 1)),
+        (4, 4, ShapeMultiplyOverflow { row: 1, completed_rank: 4, rank: 5, dimension: 3 },
+            (1, 2, 0, 8, 1, 1)),
+        (1, 2, PriorRefusal(SealSnapshotLengthsExit::LengthMismatch), (0, 0, 0, 0, 0, 0)),
+        (1, 2, PriorRefusal(SealSnapshotLengthsExit::IdsLenMismatch), (0, 0, 0, 0, 0, 0)),
+        (2, 2, PriorRefusal(SealSnapshotLengthsExit::CursorMismatch), (0, 0, 0, 0, 0, 0)),
+        (2, 2, PriorRefusal(SealSnapshotLengthsExit::OffsetNonzero), (0, 0, 0, 0, 0, 0)),
+        (usize::MAX, 0, PriorRefusal(SealSnapshotLengthsExit::VocabularyInvalid), (0, 0, 0, 0, 0, 0)),
+    ];
+    for (snapshots, shapes, exit, (setup, some, none, dimensions, completed, failure)) in cases {
+        let oracle = seal_shape_words_oracle(setup, some, none, dimensions, completed, failure);
+        assert_eq!(seal_shape_words_quote(snapshots, shapes, exit),
+            seal_shape_words_expected(oracle), "{exit:?}");
+    }
+}
+
+#[test]
+fn seal_shape_words_checks_claims_and_distinguishes_source_from_quote_overflow() {
+    use SealShapeWordsExit::*;
+    for (snapshots, shapes, exit) in [
+        (1, 1, PriorRefusal(SealSnapshotLengthsExit::BeforeShapeZip)),
+        (1, 1, PriorRefusal(SealSnapshotLengthsExit::LengthMismatch)),
+        (0, 1, ZipExhausted { completed_rank: 0 }),
+        (0, 0, ZipExhausted { completed_rank: 1 }),
+        (0, 0, BeforeTensorLookup { row: 0, completed_rank: 0, rank: 0 }),
+        (1, 1, BeforeTensorLookup { row: 0, completed_rank: 1, rank: 0 }),
+        (1, 1, ShapeMultiplyOverflow { row: 0, completed_rank: 0, rank: 2, dimension: 0 }),
+        (1, 1, ShapeMultiplyOverflow { row: 0, completed_rank: 0, rank: 2, dimension: 2 }),
+        (1, 1, ShapeMultiplyOverflow { row: 1, completed_rank: 0, rank: 2, dimension: 1 }),
+    ] {
+        assert!(matches!(seal_shape_words_quote(snapshots, shapes, exit),
+            Err(AppendQuoteError::Inconsistent(_))), "{exit:?}");
+    }
+    for exit in [
+        BeforeTensorLookup { row: 1, completed_rank: usize::MAX, rank: 1 },
+        ShapeMultiplyOverflow { row: 1, completed_rank: usize::MAX, rank: 2, dimension: 1 },
+    ] {
+        assert_eq!(seal_shape_words_quote(2, 2, exit), Err(AppendQuoteError::Bounds));
+    }
+    let quote = |completed_rank| seal_shape_words_quote(1, 1, ZipExhausted { completed_rank });
+    assert_eq!(quote(usize::MAX),
+        seal_shape_words_expected(seal_shape_words_oracle(1, 1, 1, usize::MAX, 1, 0)));
+    let (k0, v0, p0, b0) = seal_shape_words_oracle(1, 1, 1, 0, 1, 0);
+    let (dk, dv, dp, db) = seal_shape_words_oracle(0, 0, 0, 1, 0, 0);
+    let max_rank = ((u64::MAX as u128 - k0 - v0 - p0) / (dk + dv + dp))
+        .min((usize::MAX as u128 - b0) / db);
+    let last = usize::try_from(max_rank).unwrap();
+    assert_eq!(quote(last), Ok(seal_shape_words_expected(
+        seal_shape_words_oracle(1, 1, 1, last, 1, 0)).unwrap()));
+    assert_eq!(quote(last.checked_add(1).unwrap()), Err(AppendQuoteError::Bounds));
+    // The descriptor accepts a claimed source overflow and prices its residual;
+    // that outcome alone is not a failure of checked quote arithmetic.
+    assert_eq!([usize::MAX, 2, 0].iter().try_fold(1usize, shape_product_callback()), Err(Error::Bounds));
+    assert!(seal_shape_words_quote(1, 1, ShapeMultiplyOverflow {
+        row: 0, completed_rank: 0, rank: 3, dimension: 1,
+    }).is_ok());
+}
+
+// Independent leaf ledgers, added componentwise without production composition.
+fn seal_loop_expected(shape: (usize, usize, usize, usize, usize, usize), metadata: [usize; 14])
+    -> PublicFileLogicalWork
+{
+    let (setup, some, none, dimensions, completed, failure) = shape;
+    let (k, v, p, b) = seal_shape_words_oracle(setup, some, none, dimensions, completed, failure);
+    let m = super::seal_tensor_metadata_tests::oracle(metadata);
+    seal_shape_words_expected((k + m.helper_calls as u128, v + m.visits as u128,
+        p + m.potential_bytes as u128, b + m.control_bytes as u128)).unwrap()
+}
+
+#[test]
+fn seal_loop_two_row_failure_prefixes_and_union_coverage() {
+    use SealTensorMetadataExit::*;
+    let bounds = SealTensorMetadataBounds {
+        map_entries: 3, lookups: 2, query_bytes: 7, dimensions: 5,
+    };
+    let prefix = SealTensorMetadataPrefix { completed: 1, query_bytes: 4, dimensions: 2 };
+    let fold = seal_loop_quote(bounds, 2, prefix,
+        SealLoopExit::FoldOverflow { rank: 3, dimension: 1 }).unwrap();
+    // One successful metadata row; failing fold never attempts second lookup.
+    assert_eq!(fold, seal_loop_expected((1, 2, 0, 4, 1, 1),
+        [1, 3, 4, 12, 1, 1, 2 * size_of::<usize>(), 1, 32, 1, 1, 0, 0, 0]));
+    let union = seal_loop_admission_union(bounds).unwrap();
+    assert_eq!(union, seal_loop_expected((1, 2, 1, 5, 2, 1),
+        [2, 6, 8, 21, 2, 2, 5 * size_of::<usize>(), 2, 64, 2, 2, 1, 1, 1]));
+    let mut quotes = vec![fold];
+    for (exit, counts) in [
+        (LookupMiss { query_bytes: 3, rank: 3 },
+            [2, 6, 8, 21, 1, 1, 2 * size_of::<usize>(), 1, 32, 1, 1, 1, 0, 1]),
+        (RankMismatch { query_bytes: 3, rank: 3 },
+            [2, 6, 8, 21, 2, 2, 2 * size_of::<usize>(), 1, 32, 1, 1, 0, 1, 1]),
+        (ShapeMismatch { query_bytes: 3, rank: 3 },
+            [2, 6, 8, 21, 2, 2, 5 * size_of::<usize>(), 1, 32, 1, 1, 0, 1, 1]),
+        (DigestMismatch { query_bytes: 3, rank: 3 },
+            [2, 6, 8, 21, 2, 2, 5 * size_of::<usize>(), 2, 64, 1, 1, 0, 1, 1]),
+        (EncodedSizeMismatch { query_bytes: 3, rank: 3 },
+            [2, 6, 8, 21, 2, 2, 5 * size_of::<usize>(), 2, 64, 2, 1, 0, 1, 1]),
+        (RawSizeMismatch { query_bytes: 3, rank: 3 },
+            [2, 6, 8, 21, 2, 2, 5 * size_of::<usize>(), 2, 64, 2, 2, 0, 1, 1]),
+    ] {
+        let quote = seal_loop_quote(bounds, 2, prefix, SealLoopExit::MetadataRefusal(exit)).unwrap();
+        assert_eq!(quote, seal_loop_expected((1, 2, 0, 5, 2, 0), counts), "{exit:?}");
+        quotes.push(quote);
+    }
+    let exhausted = seal_loop_quote(bounds, 2, SealTensorMetadataPrefix {
+        completed: 2, query_bytes: 7, dimensions: 5,
+    }, SealLoopExit::Exhausted).unwrap();
+    assert_eq!(exhausted, seal_loop_expected((1, 2, 1, 5, 2, 0),
+        [2, 6, 8, 21, 2, 2, 5 * size_of::<usize>(), 2, 64, 2, 2, 0, 0, 0]));
+    quotes.push(exhausted);
+    for q in quotes {
+        assert!(q.helper_calls <= union.helper_calls && q.visits <= union.visits
+            && q.potential_bytes <= union.potential_bytes && q.control_bytes <= union.control_bytes);
+    }
+}
+
+#[test]
+fn seal_loop_zero_rows_and_checked_claims() {
+    use SealLoopExit::*;
+    use SealTensorMetadataExit::LookupMiss;
+    let zero = SealTensorMetadataBounds {
+        map_entries: usize::MAX, lookups: 0, query_bytes: usize::MAX, dimensions: usize::MAX,
+    };
+    let expected = seal_loop_expected((1, 0, 1, 0, 0, 0), [0; 14]);
+    assert_eq!(seal_loop_quote(zero, 0, Default::default(), Exhausted), Ok(expected));
+    assert_eq!(seal_loop_admission_union(zero), Ok(expected));
+    let bounds = SealTensorMetadataBounds {
+        map_entries: 1, lookups: 2, query_bytes: 2, dimensions: 3,
+    };
+    let prefix = SealTensorMetadataPrefix { completed: 1, query_bytes: 1, dimensions: 1 };
+    for (b, rows, p, exit) in [
+        (bounds, 3, prefix, Exhausted), // rows > L
+        (bounds, 2, prefix, Exhausted), // incomplete exhaustion
+        (bounds, 1, prefix, FoldOverflow { rank: 2, dimension: 1 }),
+        (bounds, 2, prefix, FoldOverflow { rank: 3, dimension: 1 }), // full rank > D
+        (bounds, 2, prefix, FoldOverflow { rank: 2, dimension: 0 }),
+        (bounds, 2, prefix, MetadataRefusal(SealTensorMetadataExit::Complete)),
+        (bounds, 2, prefix, MetadataRefusal(SealTensorMetadataExit::PriorRefusal)),
+        (bounds, 2, prefix, MetadataRefusal(LookupMiss { query_bytes: 2, rank: 2 })),
+        (bounds, 2, prefix, MetadataRefusal(LookupMiss { query_bytes: 1, rank: 3 })),
+        (bounds, 2, SealTensorMetadataPrefix { completed: 3, ..prefix }, Exhausted),
+    ] {
+        assert!(matches!(seal_loop_quote(b, rows, p, exit),
+            Err(AppendQuoteError::Inconsistent(_))), "{exit:?}");
+    }
+    let huge = SealTensorMetadataBounds { dimensions: usize::MAX, ..bounds };
+    let p = SealTensorMetadataPrefix { dimensions: usize::MAX, ..prefix };
+    assert_eq!(seal_loop_quote(huge, 1, p, Exhausted), Err(AppendQuoteError::Bounds));
+    for exit in [FoldOverflow { rank: 2, dimension: 1 },
+        MetadataRefusal(LookupMiss { query_bytes: 1, rank: 1 })] {
+        assert_eq!(seal_loop_quote(huge, 2, p, exit), Err(AppendQuoteError::Bounds));
+    }
+    for b in [huge, SealTensorMetadataBounds { lookups: usize::MAX, ..bounds },
+        SealTensorMetadataBounds { map_entries: usize::MAX, ..bounds }] {
+        assert_eq!(seal_loop_admission_union(b), Err(AppendQuoteError::Bounds));
+    }
+    // No possible multiply overflow for D<2; zero-rank rows still complete.
+    for d in [0, 1] {
+        let scalar = SealTensorMetadataBounds { dimensions: d, ..bounds };
+        assert_eq!(seal_loop_admission_union(scalar).unwrap(),
+            seal_loop_expected((1, 2, 1, d, 2, 0),
+                [2, 2, 4, 2, 2, 2, d * size_of::<usize>(), 2, 64, 2, 2, 1, 1, 1]));
+    }
+}
+
+#[test]
+fn seal_loop_pins_cut_delimiters_and_no_routing() {
+    let tokens = super::super::typed_append_tests::lexical;
+    let source = tokens(include_str!("compact_publisher.rs"));
+    assert_eq!(source.matches(&tokens(r#"
+        if state.snapshots.len() != state.shapes.len() {
+            return Err(Error::Binding);
+        }
+        for ((key, shape), snapshot) in state.shapes.iter().zip(&state.snapshots) {
+            let words = shape.iter()
+                .try_fold(1usize, |n, d| n.checked_mul(*d).ok_or(Error::Bounds))?;
+            let tensor = records.tensors.get(key).ok_or(Error::Binding)?;
+            if tensor.shape != *shape
+                || tensor.digest != snapshot.encoded.digest()
+                || snapshot.encoded.size() != words as u64 * 8
+                || snapshot.raw.size() != words as u64 * 4
+            {
+                return Err(Error::Binding);
+            }
+        }
+        state.tokens.try_reserve_exact(ids.len()).map_err(allocation)?;
+    "#)).count(), 1);
+    for owner in [include_str!("compact_publisher.rs"), include_str!("../source_entry_ingress.rs")] {
+        assert!(!owner.contains("seal_loop_quote"));
+        assert!(!owner.contains("seal_loop_admission_union"));
+    }
+}
+
+#[test]
+fn seal_metadata_candidate_uses_alternatives_not_serial_refusals() {
+    fn max_paths(paths: &[Vec<PublicFileLogicalWork>]) -> PublicFileLogicalWork {
+        let mut max = [0u128; 4];
+        for path in paths {
+            let mut sum = [0u128; 4];
+            for q in path {
+                sum[0] += q.helper_calls as u128;
+                sum[1] += q.visits as u128;
+                sum[2] += q.potential_bytes as u128;
+                sum[3] += q.control_bytes as u128;
+            }
+            for (high, value) in max.iter_mut().zip(sum) { *high = (*high).max(value); }
+        }
+        seal_shape_words_expected((max[0], max[1], max[2], max[3])).unwrap()
+    }
+    use super::{seal_early_prefix_tests as early, seal_token_copy_tests as copy,
+        seal_token_reserve_tests as reserve};
+    let facts = SealMetadataCandidateFacts {
+        cursor: 2, offset: 0, snapshots: 2, shapes: 2, map_entries: 3, query_bytes_bound: 7,
+    };
+    for n in [0, 3] {
+        // Inputs should have the same quote before looking at values.
+        let valid = &[0u32; 3][..n];
+        let invalid = &[u32::MAX; 3][..n];
+        let vocabulary = 1;
+        let apply = seal_feed_callback(&valid, &n);
+        let predicate = seal_vocabulary_predicate(&vocabulary);
+        for (facts, mismatch, stops_in_loop, reaches_reserve) in [
+            (facts, false, true, true),
+            (SealMetadataCandidateFacts { map_entries: 1, ..facts }, false, true, false),
+            (SealMetadataCandidateFacts { snapshots: 1, query_bytes_bound: usize::MAX, ..facts },
+                true, false, false),
+            (SealMetadataCandidateFacts { cursor: 0, shapes: 0, snapshots: 0,
+                query_bytes_bound: usize::MAX, ..facts }, false, false, true),
+        ] {
+            let exhausted = early::oracle(&apply, &predicate, None, Some(n), false, Some(mismatch));
+            let mut bounded = exhausted.bounded;
+            let mut paths = vec![vec![exhausted.traversal]];
+            if n > 0 {
+                let invalid = early::oracle(&apply, &predicate, None, Some(n), true, None);
+                bounded.work = bounded.work.max(invalid.bounded.work);
+                bounded.inline_bytes = bounded.inline_bytes.max(invalid.bounded.inline_bytes);
+                paths.push(vec![invalid.traversal]);
+            }
+            if stops_in_loop {
+                let lookup_counts = if facts.map_entries == 3 { [6, 8, 21] } else { [2, 4, 7] };
+                let [entries, nodes, bytes] = lookup_counts;
+                paths.push(vec![exhausted.traversal, seal_loop_expected((1, 2, 1, 4, 2, 1),
+                    [2, entries, nodes, bytes, 2, 2, 4 * size_of::<usize>(), 2, 64,
+                        2, 2, 1, 1, 1])]);
+            }
+            if reaches_reserve {
+                let done = if facts.shapes == 0 {
+                    seal_loop_expected((1, 0, 1, 0, 0, 0), [0; 14])
+                } else {
+                    seal_loop_expected((1, 2, 1, 4, 2, 0),
+                        [2, 6, 8, 21, 2, 2, 4 * size_of::<usize>(), 2, 64, 2, 2, 0, 0, 0])
+                };
+                paths.push(vec![exhausted.traversal, done, reserve::oracle([1, 1, 1, 1, 0, 0])]);
+                paths.push(vec![exhausted.traversal, done, reserve::oracle([1, 0, 1, 0, 1, 1])]);
+                paths.push(vec![exhausted.traversal, done,
+                    reserve::oracle([1, 0, 1, 0, 1, 0]), copy::oracle(n).unwrap()]);
+            }
+            let expected = Ok(SealMetadataRowsCandidate { bounded, logical: max_paths(&paths) });
+            for ids in [valid, invalid] {
+                assert_eq!(seal_metadata_rows_candidate(&ids, &n, &vocabulary, facts), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn seal_metadata_candidate_prunes_early_stops_before_checked_loop_arithmetic() {
+    use SealScalarExit::*;
+    let ids: &[u32] = &[u32::MAX; 3];
+    let facts = SealMetadataCandidateFacts {
+        cursor: usize::MAX, offset: 0, snapshots: usize::MAX, shapes: usize::MAX,
+        map_entries: usize::MAX, query_bytes_bound: usize::MAX,
+    };
+    let apply = seal_feed_callback(&ids, &3);
+    let predicate = seal_vocabulary_predicate(&0);
+    let assert_prefix = |n, vocabulary, facts, exit, hits| {
+        let p = super::seal_early_prefix_tests::oracle(&apply, &predicate, exit, hits, hits.is_some(), None);
+        assert_eq!(seal_metadata_rows_candidate(&ids, &n, &vocabulary, facts),
+            Ok(SealMetadataRowsCandidate { bounded: p.bounded, logical: p.traversal }));
+    };
+    assert_prefix(2, 0, facts, Some(IdsLenMismatch), None);
+    assert_prefix(3, 0, SealMetadataCandidateFacts { cursor: 0, ..facts }, Some(CursorMismatch), None);
+    assert_prefix(3, 0, SealMetadataCandidateFacts { offset: 1, ..facts }, Some(OffsetNonzero), None);
+    assert_prefix(3, 0, facts, None, Some(1));
+    assert_eq!(seal_metadata_rows_candidate(&ids, &3, &1, facts), Err(AppendQuoteError::Bounds));
+    assert_eq!(seal_metadata_rows_candidate(&ids, &3, &1, SealMetadataCandidateFacts {
+        cursor: 1, shapes: 1, snapshots: 1, ..facts
+    }), Err(AppendQuoteError::Bounds));
+
+    // Individually representable work vectors can still overflow the total
+    // after a componentwise max; a failed join must not update the candidate.
+    let mut out = SealMetadataRowsCandidate {
+        bounded: BoundedEnvelope { work: u64::MAX, inline_bytes: usize::MAX },
+        logical: PublicFileLogicalWork { visits: u64::MAX, ..Default::default() },
+    };
+    let prior = out;
+    assert_eq!(out.include_logical(PublicFileLogicalWork { helper_calls: 1, ..Default::default() }),
+        Err(AppendQuoteError::Bounds));
+    assert_eq!(out, prior);
+}
+
+#[test]
+fn seal_metadata_candidate_checks_sum_even_when_each_cut_fits() {
+    if usize::BITS < 64 { return; }
+    let mut bounds = SealTensorMetadataBounds { map_entries: 1, lookups: 1, dimensions: 2, query_bytes: 0 };
+    let (mut lo, mut hi) = (0, usize::MAX);
+    while hi - lo > 1 {
+        bounds.query_bytes = lo + (hi - lo) / 2;
+        if seal_loop_admission_union(bounds).is_ok() { lo = bounds.query_bytes; }
+        else { hi = bounds.query_bytes; }
+    }
+    bounds.query_bytes = lo;
+    let loop_total = seal_loop_admission_union(bounds).unwrap().total_work().unwrap();
+    let ids: &[u32] = &[0; 16];
+    let (expected, vocabulary) = (ids.len(), 1);
+    let apply = seal_feed_callback(&ids, &expected);
+    let predicate = seal_vocabulary_predicate(&vocabulary);
+    let pre = super::seal_early_prefix_tests::oracle(&apply, &predicate, None, Some(ids.len()),
+        false, Some(false)).traversal.total_work().unwrap();
+    assert!(u128::from(pre) + u128::from(loop_total) > u128::from(u64::MAX));
+    let facts = SealMetadataCandidateFacts {
+        cursor: 1, offset: 0, snapshots: 1, shapes: 1, map_entries: 1, query_bytes_bound: lo,
+    };
+    assert_eq!(seal_metadata_rows_candidate(&ids, &expected, &vocabulary, facts),
+        Err(AppendQuoteError::Bounds));
+}
+
+#[test]
+fn seal_metadata_candidate_reads_installed_lengths_without_phase_or_wire() {
+    let (config, _, _) = crate::replicated_decoder::tests::fixture_sources("qwen2", false);
+    let experiment = serde_json::to_vec(&serde_json::json!({
+        "schema": "pllm.experiment.v1", "name": "seal-metadata-rows",
+        "pipeline": {"model": {"source": "original-tiny-source"}, "components": {
+            "linear": {"component": crate::replicated_decoder::sdk::PROTOCOL,
+                "params": {"weights": "public", "range_policy": "checked",
+                    "max_abs_activation": 1, "storage": "compact"}}}},
+        "deployment": {"kind": "local", "root": "."},
+        "budget": {"requests": 1, "max_input_tokens": 4, "max_new_tokens": 2}
+    })).unwrap();
+    let publisher = Publisher::from_compact_source_request(&experiment, &config, 4, 2, [2; 32], [3; 32])
+        .unwrap();
+    let Stage::Collecting(owner) = &publisher.compact.as_deref().unwrap().stage else { panic!() };
+    let state = owner.payload().unwrap();
+    let manifest = owner.manifest();
+    let facts = SealMetadataCandidateFacts::from_collection(state, &manifest.tensors, usize::MAX);
+    assert_eq!((facts.snapshots, facts.map_entries, facts.cursor, facts.offset), (0, 0, 0, 0));
+    assert!(facts.shapes > 0);
+    let ids = vec![u32::MAX; manifest.rows];
+    let p = seal_fixed_caller_quote(&ids.as_slice(), &manifest.rows, SealScalarExit::CursorMismatch).unwrap();
+    assert_eq!(seal_metadata_rows_candidate(&ids.as_slice(), &manifest.rows, &state.vocabulary, facts),
+        Ok(SealMetadataRowsCandidate { bounded: p, logical: PublicFileLogicalWork::default() }));
+
+    let evaluator = include_str!("compact_publisher_append_quote.rs")
+        .split_once("fn seal_metadata_rows_candidate(").unwrap().1
+        .split_once("#[cfg(test)]").unwrap().0;
+    for forbidden in [".iter(", ".get(", ".phase(", "walk_headers(", "try_reserve", "seal_feed_callback("] {
+        assert!(!evaluator.contains(forbidden), "{forbidden}");
+    }
+    for owner in [include_str!("compact_publisher.rs"), include_str!("../source_entry_ingress.rs")] {
+        assert!(!owner.contains("seal_metadata_rows_candidate"));
+        assert!(!owner.contains("SealMetadataCandidateFacts"));
+    }
 }
 
 #[test]
@@ -1534,11 +2121,37 @@ fn instrumented_source_cut_literal_order_scope_and_omission_contracts() {
             #[cfg(test)] retirement_writer: retirement::Sentinel,
             raw_writer: Option<PublicFileWriter>,
             #[cfg(test)] retirement_raw_writer: retirement::Sentinel,
+            #[cfg(all(test, unix))] byte_raw_writer: Option<OrderedRawFileWriter>,
+            #[cfg(all(test, unix))] geometry_active: Option<GeometryActive>,
             scan: Option<Scan>, gamma: Option<Zeroizing<Vec<i64>>>, norms: Option<source_norms::BlockScan>,
             tokens: Zeroizing<Vec<i64>>, cursor: usize, offset: usize, issued: usize,
             issue_offset: usize, vocabulary: usize, root: OwnedBudget,
             #[cfg(test)] retirement_all_fields: retirement::Sentinel,
         }
+    });
+    pin(compact, stringify! {
+        struct Snapshot {
+            raw: RawSnapshot,
+            #[cfg(not(all(test, unix)))]
+            encoded: PublicFile,
+            #[cfg(all(test, unix))]
+            encoded: EncodedSnapshot,
+        }
+    });
+    pin(compact, stringify! {
+        #[cfg(not(all(test, unix)))]
+        type RawSnapshot = PublicFile;
+        #[cfg(all(test, unix))]
+        enum RawSnapshot {
+            Legacy(PublicFile),
+            Bytes(PublicByteFile),
+        }
+    });
+    pin(compact, stringify! {
+        raw_writer: None,
+        #[cfg(test)] retirement_raw_writer: retirement::Sentinel::dormant(),
+        #[cfg(all(test, unix))] byte_raw_writer: None,
+        #[cfg(all(test, unix))] geometry_active: None,
     });
     pin(ingress, stringify! {
         #[cfg(test)] retirement_manifest_before: append_retirement_support::Sentinel,
@@ -1574,11 +2187,63 @@ fn instrumented_source_cut_literal_order_scope_and_omission_contracts() {
             retirement::checkpoint(state.retirement_all_fields.id(), retirement_payload_facts(state));
         }
     });
-    pin(compact, stringify! {
-        state.raw_writer.as_mut().ok_or(Error::Binding)?
-            .write_typed(bytes).map_err(const { payload_raw_callback() })?;
+    let legacy_raw = compact.split_once("macro_rules! legacy_append_raw {").unwrap().1
+        .split_once("macro_rules! byte_append_raw {").unwrap().0;
+    pin(legacy_raw, stringify! {
+        (write, $state:ident, $offset:ident, $bytes:ident) => {
+            $state.raw_writer.as_mut().ok_or(Error::Binding)?
+                .write_typed($bytes).map_err(const { payload_raw_callback() })?;
+        };
+    });
+    pin(compact, "#[cfg(all(test, unix))] macro_rules! byte_append_raw {");
+    let apply = compact.split_once("macro_rules! emit_append_apply {").unwrap().1
+        .split_once("emit_append_apply!(append_apply,").unwrap().0;
+    pin(apply, stringify! {
+        state.scan.as_mut().ok_or(Error::Binding)?.$scan_append(
+            offset, bytes, state.writer.as_mut().ok_or(Error::Binding)?,
+            state.gamma.as_mut().map(const { payload_gamma_callback() }),
+            state.norms.as_mut(),
+        )$($scan_map)*?;
+        $raw!(write, state, offset, bytes $(, $($arg),+)?);
         $(#[cfg(test)] $checkpoint(state);)?
         state.offset = state.offset.checked_add(bytes.len() / 4).ok_or(Error::Bounds)?;
+        if state.offset == elements {
+            let summary = state.scan.take().ok_or(Error::Binding)?.$scan_finish()$($scan_map)*?;
+            let encoded = state.writer.take().ok_or(Error::Binding)?.$finish().map_err($finish_error)?;
+            let raw = $raw!(finish, state, $finish, $finish_error $(, $($arg),+)?);
+            if encoded.digest() != summary.digest { return Err(Error::Binding); }
+            let gamma = state.gamma.take().map(const { gamma_extraction_callback() });
+            records.tensors.insert(key.to_owned(), SourceTensor {
+                shape: shape.clone(), lower: summary.lower, upper: summary.upper,
+                digest: summary.digest, public_q18: gamma, row_l1: summary.row_l1,
+                row_squared_norm: summary.row_squared_norm,
+                row_l1_squared_sum: summary.row_l1_squared_sum,
+            });
+            if let Some(norms) = state.norms.take() {
+                records.norms.insert(key.to_owned(), norms.finish()?);
+            }
+            state.snapshots.push($raw!(retain, raw, encoded));
+            state.cursor += 1;
+            state.offset = 0;
+        }
+    });
+    pin(compact, stringify! {
+        emit_append_apply!(append_apply, new, append, finish, [.map_err(allocation)],
+            new_computed_in, allocation, finish, allocation, [], legacy_append_raw);
+        emit_append_apply!(append_apply_typed, new_typed, append_typed, finish_typed, [],
+            new_computed_in_typed, typed_create_error, finish_typed, typed_finish_error,
+            [typed_append_retirement_checkpoint], legacy_append_raw);
+        #[cfg(all(test, unix))]
+        emit_append_apply!(append_apply_byte_raw, new_bounded_typed, append_bounded_typed,
+            finish_bounded_typed, [], new_computed_in_typed, typed_create_error, finish_typed,
+            typed_finish_error, [], byte_append_raw, probe: impl FnOnce(&Collection, usize) -> usize + 'a);
+    });
+    pin(compact, stringify! {
+        #[cfg(not(all(test, unix)))]
+        $snapshot.raw.read(($offset * 4) as u64, &mut frame[..n * 4])
+            .map_err(allocation)?;
+        #[cfg(all(test, unix))]
+        $snapshot.raw.read_words($offset, &mut frame[..n * 4])?;
     });
     pin(compact, stringify! {
         #[cfg(test)] impl Drop for Collection {

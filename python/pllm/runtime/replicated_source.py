@@ -508,8 +508,7 @@ def admit_source(experiment: Experiment) -> ReplicatedSource:
     identities = source_io._files(root, size, capacity)
     if dict(identities)["config.json"] != original_identity:
         raise ValueError("replicated configuration changed during admission")
-    store, specs = source_io._store(root, identities, metadata)
-    store.clear_cache()
+    specs = source_io._checked_path_specs(root, identities, metadata)
     checkpoint, lock_digest, lock = source_io._locked(root, model, size, identities, capacity)
     # Independent caller expectation binds live inventory before any native
     # publisher/worker acquisition. Not authenticated later-frame custody,

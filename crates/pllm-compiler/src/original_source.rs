@@ -160,6 +160,9 @@ struct Ledger {
     burned: bool,
 }
 
+#[cfg(test)]
+pub(crate) mod authenticated_entry_witness;
+
 struct Configured {
     // Actual plan retires before its configuration/source owners and charge.
     plan: DecoderPlan,
@@ -300,7 +303,7 @@ pub(crate) mod stage_t_abi {
         slot::<OnceLock<OwnedCharged<Configured>>>()];
 }
 
-/// Predebit lineage, NOT a second ledger. Eleven retained fields, no dynamic
+/// Predebit lineage, NOT a second ledger. No dynamic
 /// container. Thirty-two by-value custody boundaries plus four fixed phases
 /// have 64 declared events each, prepaid once (2304); unused work is not refunded.
 struct RequestContinuationGrant {
@@ -314,6 +317,8 @@ struct RequestContinuationGrant {
     dispatch_work: u64,
     census_work: u64,
     constructor_work: u64,
+    cursor_zero_work: std::sync::atomic::AtomicU64,
+    control_bytes: usize,
     #[cfg(test)]
     retirement_probe: StageSDropProbe<2>,
     charge: OwnedExternalCharge,
@@ -330,6 +335,24 @@ pub(crate) struct AttachedRequestSource {
     origin_installed: bool,
 }
 
+/// Single semantic dispatch at epoch 0 / cursor 0. Borrows the exact installed
+/// attachment so its original control charge cannot retire with the permit live.
+/// Does not admit lookup validation, native construction or graph publication.
+pub(crate) struct CursorZeroDispatch<'a> {
+    source: &'a AttachedRequestSource,
+}
+
+impl CursorZeroDispatch<'_> {
+    pub(crate) fn consume(
+        self, source: &AttachedRequestSource, epoch: usize, cursor: usize,
+    ) -> Result<(), Error> {
+        if epoch != 0 || cursor != 0 || !std::ptr::eq(self.source, source) {
+            return Err(Error::Counter);
+        }
+        Ok(())
+    }
+}
+
 /// INERT future entry capability. Its sole issuer is private and consuming; no
 /// dispatcher or graph-borrow minting method is exposed in Stage A.
 struct RequestEntryTicket {
@@ -341,8 +364,51 @@ struct RequestEntryTicket {
     constructor_work: u64,
 }
 
+// Lexical scalar preflight, not a new runtime helper/authority boundary.
+// Tuple evaluation keeps the existing entry/dispatch/census/constructor error
+// order; no grant write occurs unless every subtraction succeeds.
+macro_rules! request_entry_remainders {
+    ($grant:ident, $entry:ident, $dispatch:ident, $census:ident, $constructor:ident) => {
+        (
+            $grant.entry_work.checked_sub($entry).ok_or(Error::Work)?,
+            $grant.dispatch_work.checked_sub($dispatch).ok_or(Error::Work)?,
+            $grant.census_work.checked_sub($census).ok_or(Error::Work)?,
+            $grant.constructor_work.checked_sub($constructor).ok_or(Error::Work)?,
+        )
+    };
+}
+
 impl AttachedRequestSource {
     pub(crate) fn plan(&self) -> &Arc<OriginalSourcePlan> { &self.plan }
+
+    pub(crate) fn cursor_zero_dispatch(
+        &self, plan: &Arc<OriginalSourcePlan>, epoch: usize,
+    ) -> Result<CursorZeroDispatch<'_>, Error> {
+        use std::sync::atomic::Ordering;
+        if !self.origin_installed || epoch != 0 || !Arc::ptr_eq(&self.plan, plan) {
+            return Err(Error::Counter);
+        }
+        let grant = self.grant.as_ref().ok_or(Error::Burned)?;
+        if !Arc::ptr_eq(&grant.root, plan.root()) || !grant.charge.is_for(plan.budget()) {
+            return Err(Error::Counter);
+        }
+        if grant.charge.payload_bytes() < grant.control_bytes {
+            return Err(Error::Capacity);
+        }
+        let ledger = grant.root.payload().ledger.as_ref().ok_or(Error::Burned)?
+            .lock().map_err(|_| Error::Burned)?;
+        if ledger.burned {
+            return Err(Error::Burned);
+        }
+        // Already debited during source quote. No retry, ledger mutation,
+        // refund, or borrowing from the operator/epoch budgets.
+        let work = grant.cursor_zero_work.swap(0, Ordering::AcqRel);
+        if work != source_work::REQUEST_CURSOR_ZERO_DISPATCH_WORK {
+            return Err(Error::Work);
+        }
+        Ok(CursorZeroDispatch { source: self })
+    }
+
     pub(crate) fn install_origin(&mut self, plan: &Arc<OriginalSourcePlan>) -> Result<(), Error> {
         if self.origin_installed || !Arc::ptr_eq(&self.plan, plan) { return Err(Error::Counter); }
         if let Some(grant) = &self.grant {
@@ -352,6 +418,8 @@ impl AttachedRequestSource {
             if ledger.burned { return Err(Error::Burned); }
         }
         self.origin_installed = true;
+        #[cfg(test)]
+        authenticated_entry_witness::installed(self);
         Ok(())
     }
 
@@ -377,10 +445,14 @@ impl AttachedRequestSource {
             .and_then(|n| n.checked_add(if next == grant.epochs { 64 } else { 0 })).ok_or(Error::Work)?;
         let census_work = grant.operations_per_epoch.checked_mul(3456).ok_or(Error::Work)?;
         let constructor_work = grant.constructor_per_epoch;
-        grant.entry_work = grant.entry_work.checked_sub(entry_work).ok_or(Error::Work)?;
-        grant.dispatch_work = grant.dispatch_work.checked_sub(dispatch_work).ok_or(Error::Work)?;
-        grant.census_work = grant.census_work.checked_sub(census_work).ok_or(Error::Work)?;
-        grant.constructor_work = grant.constructor_work.checked_sub(constructor_work).ok_or(Error::Work)?;
+        let (entry_remaining, dispatch_remaining, census_remaining, constructor_remaining) =
+            request_entry_remainders!(grant, entry_work, dispatch_work, census_work, constructor_work);
+        // Allocate only the old private epoch balances. This does not price or
+        // authorize caller-side entry, moves, terminal handoff or a new scope.
+        grant.entry_work = entry_remaining;
+        grant.dispatch_work = dispatch_remaining;
+        grant.census_work = census_remaining;
+        grant.constructor_work = constructor_remaining;
         grant.next_epoch = next;
         Ok(RequestEntryTicket { source: self, epoch, entry_work, dispatch_work, census_work, constructor_work })
     }
@@ -457,6 +529,8 @@ pub(crate) fn request_source_control_bytes() -> Result<usize, Error> {
         4 * size_of::<RequestEntryTicket>(),
         4 * size_of::<Option<RequestEntryTicket>>(),
         4 * size_of::<Result<RequestEntryTicket, Error>>(),
+        4 * size_of::<CursorZeroDispatch<'_>>(),
+        4 * size_of::<Result<CursorZeroDispatch<'_>, Error>>(),
         4 * size_of::<RequestPreparation>(),
         4 * size_of::<source_work::RequestSourceLimits>(),
         4 * size_of::<source_work::RequestSourceWork>(),
@@ -693,6 +767,8 @@ impl Drop for PrimitiveAttempt {
         }
         // Lock retires before controller/root fields and their backing owners.
         #[cfg(test)]
+        if !self.committed { authenticated_entry_witness::failure_cleanup(&self.root); }
+        #[cfg(test)]
         stage_s_record(4);
     }
 }
@@ -828,10 +904,15 @@ macro_rules! seed_context_helper_payload {
 macro_rules! seed_context_helper_item {
     ($emit:ident($($out:tt)*), $name:ident, $floor:ident,
         $controller:ident, $ledger:ident, $charged:ident, $builder:expr) => {
+        seed_context_helper_item!($emit($($out)*), $name, $floor,
+            $controller, $ledger: Option<Ledger>, $charged, $builder);
+    };
+    ($emit:ident($($out:tt)*), $name:ident, $floor:ident,
+        $controller:ident, $ledger:ident: $source:ty, $charged:ident, $builder:expr) => {
         $emit! { ($($out)*) ;
 fn $name(
     $controller: OwnedExternalCharge,
-    $ledger: Option<Ledger>,
+    $ledger: $source,
 ) -> Result<Arc<OwnedCharged<Context>>, Error> {
     if $controller.payload_bytes() < $floor()? { return Err(Error::Capacity); }
     let $charged = $controller.try_build($builder).map_err(Error::Native)?;
@@ -887,21 +968,41 @@ macro_rules! define_seed_root_floor {
 macro_rules! seed_emit_expression {
     (() ; $body:expr) => { $body };
 }
+// One token source for the four short-circuit rejection predicates. The test
+// continuation may count evaluated predicates without changing legacy bodies.
+macro_rules! seed_admission_predicates {
+    ($next:ident($($args:tt)*), $workload:ident, [$($predicate:tt)*]) => {
+        $next! { ($($args)*) ;
+            [$workload.batch != 1]
+            [$workload.max_input_tokens == 0]
+            [!(1..=8).contains(&$workload.max_new_tokens)]
+            [$workload.max_input_tokens.checked_add($workload.max_new_tokens).is_none_or($($predicate)*)]
+        }
+    };
+}
 macro_rules! define_seed_admission_body {
     ($emit:ident($($out:tt)*), $controller:ident, $workload:ident,
         $used:expr, $limit:expr, $root_floor:ident, $context:ident,
         [$($predicate:tt)*]) => {
+        seed_admission_predicates! { seed_admission_body_predicates(
+            $emit($($out)*), $controller, $workload,
+            [Some(Ledger { used: $used, limit: $limit, burned: false })],
+            $root_floor, $context), $workload, [$($predicate)*] }
+    };
+}
+macro_rules! seed_admission_body_predicates {
+    (($emit:ident($($out:tt)*), $controller:ident, $workload:ident,
+        [$ledger:expr], $root_floor:ident, $context:ident) ;
+        [$($batch:tt)*] [$($input:tt)*] [$($new:tt)*] [$($sum:tt)*]) => {
         $emit! { ($($out)*) ; {
         // Closed request envelope, no parsed configuration dimensions needed.
-        if $workload.batch != 1 || $workload.max_input_tokens == 0
-            || !(1..=8).contains(&$workload.max_new_tokens)
-            || $workload.max_input_tokens.checked_add($workload.max_new_tokens).is_none_or($($predicate)*)
+        if $($batch)* || $($input)* || $($new)* || $($sum)*
         { return Err(Error::Capacity); }
         // Query has no working/cover yet; reservation can fail before its child
         // exists. Both small entry inventories stay on this root, never work S.
         if $controller.payload_bytes() < Self::$root_floor()? { return Err(Error::Capacity); }
         Ok(Self {
-            root: $context($controller, Some(Ledger { used: $used, limit: $limit, burned: false }))?,
+            root: $context($controller, $ledger)?,
             $workload,
             reserved: false,
         })
@@ -1092,6 +1193,8 @@ impl ReserveBootstrapPhase {
     }
 }
 
+const BOOTSTRAP_JSON_MAX_WORK: u128 = 1_000_000_000;
+
 pub(crate) fn bootstrap_json_limits() -> json::Limits {
     json::Limits {
         max_source_bytes: BOOTSTRAP_CONFIG_BYTES,
@@ -1100,7 +1203,7 @@ pub(crate) fn bootstrap_json_limits() -> json::Limits {
         max_string_bytes: 1 << 20,
         max_number_bytes: 64,
         max_number_work: 100_000_000,
-        max_work: 1_000_000_000,
+        max_work: BOOTSTRAP_JSON_MAX_WORK,
         max_payload_bytes: 8 << 20,
     }
 }
@@ -1184,6 +1287,11 @@ macro_rules! early_request_observe_build_result {
 }
 
 impl SourceQuote {
+    #[cfg(test)]
+    pub(crate) fn raw_configuration_for_construct_witness(&self) -> &[u8] {
+        self.source.payload().raw()
+    }
+
     pub fn resources(&self) -> Resources {
         self.resources
     }
@@ -1197,15 +1305,73 @@ macro_rules! source_construct_install {
         $attempt.install_bounded($request, $charged)
     }};
 }
-macro_rules! define_source_construct {
-    ($visibility:vis $name:ident, $build:ident, $mode:ident) => {
-impl SourceQuote {
-    $visibility fn $name(mut self) -> Result<OriginalSourcePlan, Error> {
-        self.attempt.check_usable()?;
+// Expand the original first two operations in place: no extra production call,
+// allocation, ownership move, or change to failure/drop ordering.
+macro_rules! source_construct_working_prefix {
+    ($this:ident) => {
+        $this.attempt.check_usable()?;
         // Preserve aggregate drop order if growth refuses before the builder
         // owns source: imported/raw payload first, phase/root controls last.
-        self.working.resize_payload(self.working.payload_bytes().max(self.resources.required_working_payload))
+        $this.working.resize_payload($this.working.payload_bytes().max($this.resources.required_working_payload))
             .map_err(Error::Native)?;
+    };
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SourceWorkingResizeWitness {
+    pub config_matches: bool,
+    pub working_matches: bool,
+    pub attempt_matches: bool,
+    pub controller_matches: bool,
+    pub required_payload: usize,
+    pub payload_before: usize,
+    pub payload_after: usize,
+    pub charged_before: usize,
+    pub charged_after: usize,
+    pub used_before: usize,
+    pub used_after: usize,
+    pub error: Option<Error>,
+}
+
+#[cfg(test)]
+impl SourceQuote {
+    /// Consume a real accepted quote, run only the shared constructor prefix,
+    /// and observe live owners before retirement. Never enter try_build.
+    pub(crate) fn working_resize_witness_for_test(mut self, budget: &Budget) -> SourceWorkingResizeWitness {
+        let mut witness = SourceWorkingResizeWitness {
+            config_matches: std::ptr::eq(self.source.budget(), budget)
+                && std::ptr::eq(self.source.payload().budget(), budget)
+                && std::ptr::eq(self.source.payload().raw_owner().budget(), budget),
+            working_matches: self.working.is_for(budget),
+            attempt_matches: std::ptr::eq(self.attempt.root.budget(), budget),
+            controller_matches: self.attempt.controller.as_ref().is_some_and(|guard| guard.is_for(budget)),
+            required_payload: self.resources.required_working_payload,
+            payload_before: self.working.payload_bytes(),
+            payload_after: 0,
+            charged_before: self.working.charged_bytes(),
+            charged_after: 0,
+            used_before: budget.used_bytes(),
+            used_after: 0,
+            error: None,
+        };
+        let result: Result<(), Error> = (|| {
+            source_construct_working_prefix!(self);
+            Ok(())
+        })();
+        witness.error = result.err();
+        witness.payload_after = self.working.payload_bytes();
+        witness.charged_after = self.working.charged_bytes();
+        witness.used_after = budget.used_bytes();
+        witness
+    }
+}
+
+macro_rules! define_source_construct {
+    ($visibility:vis $name:ident, $build:ident, $mode:ident $(, $grant:ident)?) => {
+impl SourceQuote {
+    $visibility fn $name(mut self) -> Result<OriginalSourcePlan, Error> {
+        source_construct_working_prefix!(self);
         let Self {
             source,
             working,
@@ -1228,7 +1394,8 @@ impl SourceQuote {
                         .budget()
                         .admit_peak(source.budget().used_bytes())
                         .map_err(Error::Native)?;
-                    let (plan, header) = $build(source.payload(), workload, limits, prepared, &attempt)?;
+                    $(let $grant = request.as_ref().ok_or(Error::Quote)?;)?
+                    let (plan, header) = $build(source.payload(), workload, limits, prepared, &attempt $(, $grant)?)?;
                     Ok(Configured {
                         plan,
                         header,
@@ -1259,6 +1426,8 @@ impl SourceQuote {
 }
 define_source_construct!(pub construct, build_plan, legacy);
 define_source_construct!(pub(crate) construct_bounded, build_plan_bounded, bounded);
+#[cfg(test)]
+define_source_construct!(construct_append_prefill_for_test, build_plan_append_prefill, bounded, append_grant);
 
 impl OriginalSourcePlan {
     /// Conservative named logical control/Arc/move overlap for begin, commit,
@@ -1893,7 +2062,7 @@ fn prepare(
 }
 
 macro_rules! define_prepare_mode {
-    ($name:ident, $bootstrap:ident, $quote_request:ident, $quote:ident) => {
+    ($name:ident, $bootstrap:ident, $quote_request:ident, $quote:ident, $error:ident) => {
 fn $name(
     source: &ImportedValue, workload: DecoderWorkload, limits: Limits,
     input: SourceInputLimits, request: Option<source_work::RequestSourceLimits>,
@@ -1907,7 +2076,16 @@ fn $name(
     let (model, work, request) = if let Some(request) = request {
         let (model, work, summary) = source_work::$quote_request(
             source.value(), workload, limits.expansion, limits.factory, input, &mut frames, request,
-        ).map_err(|_| Error::Quote)?;
+        ).map_err(|error| {
+            #[cfg(test)]
+            authenticated_entry_witness::request_quote_refused(match &error {
+                source_work::$error::WorkLimit => authenticated_entry_witness::RequestQuoteFailure::WorkLimit,
+                source_work::$error::Overflow => authenticated_entry_witness::RequestQuoteFailure::Overflow,
+                _ => authenticated_entry_witness::RequestQuoteFailure::Other,
+            });
+            let _ = error;
+            Error::Quote
+        })?;
         (model, work, Some(RequestPreparation { limits: request, work: summary }))
     } else {
         let (model, work) = source_work::$quote(
@@ -1926,8 +2104,8 @@ fn $name(
 }
     };
 }
-define_prepare_mode!(prepare_mode, bootstrap, quote_request, quote);
-define_prepare_mode!(prepare_mode_bounded, bootstrap_bounded, quote_request_bounded, quote_bounded);
+define_prepare_mode!(prepare_mode, bootstrap, quote_request, quote, SourceWorkError);
+define_prepare_mode!(prepare_mode_bounded, bootstrap_bounded, quote_request_bounded, quote_bounded, BoundedSourceWorkError);
 
 fn resources(
     incoming: usize,
@@ -2523,12 +2701,55 @@ fn $name(
     let first = bootstrap.quote_work.checked_add(if request.is_some() {
         source_work::REQUEST_PREP_WORK
     } else { 0 }).ok_or(Error::Work)?;
+    #[cfg(test)]
+    let witness_before_first = authenticated_entry_witness::before_debit(&pending.attempt.root);
     pending.attempt.debit(first)?;
-    let prepared = $prepare(pending.source.payload(), workload, limits, input, request)?;
+    let prepared = {
+        #[cfg(test)]
+        let _preparing = authenticated_entry_witness::preparing(
+            &pending.attempt.root, witness_before_first, first, input.max_total_work,
+        );
+        $prepare(pending.source.payload(), workload, limits, input, request)?
+    };
     let complete = prepared.work.total_work().checked_add(
         prepared.request.map_or(0, |q| q.work.additional_work),
-    ).ok_or(Error::Work)?;
-    let total = pending.attempt.debit(complete.checked_sub(first).ok_or(Error::Work)?)?;
+    );
+    #[cfg(test)]
+    if complete.is_none() {
+        authenticated_entry_witness::final_quote_refused(
+            &pending.attempt.root, first, prepared.work.total_work(),
+            prepared.request.map_or(0, |q| q.work.additional_work),
+            authenticated_entry_witness::FinalQuoteFailure::Addition,
+        );
+    }
+    let complete = complete.ok_or(Error::Work)?;
+    #[cfg(test)]
+    let witness_before_final = authenticated_entry_witness::before_debit(&pending.attempt.root);
+    let amount = complete.checked_sub(first);
+    #[cfg(test)]
+    if amount.is_none() {
+        authenticated_entry_witness::final_quote_refused(
+            &pending.attempt.root, first, prepared.work.total_work(),
+            prepared.request.map_or(0, |q| q.work.additional_work),
+            authenticated_entry_witness::FinalQuoteFailure::Subtraction,
+        );
+    }
+    let amount = amount.ok_or(Error::Work)?;
+    let total = pending.attempt.debit(amount);
+    #[cfg(test)]
+    if let Err(error) = total {
+        authenticated_entry_witness::final_debit_refused(
+            &pending.attempt.root, witness_before_final, amount, error,
+            first, prepared.work.total_work(), prepared.request.map_or(0, |q| q.work.additional_work),
+        );
+    }
+    let total = total?;
+    #[cfg(test)]
+    authenticated_entry_witness::final_debit(
+        &pending.attempt.root, witness_before_first, witness_before_final,
+        first, prepared.work.total_work(), prepared.request.map_or(0, |q| q.work.additional_work),
+        complete.checked_sub(first).expect("successful final debit amount"), total,
+    );
     if total > limits.max_work { return Err(Error::Work); }
     // Full quoted work BEFORE grant construction. Every fallible split/layout/
     // resource check still has the uncommitted genuine PrimitiveAttempt alive.
@@ -2536,7 +2757,16 @@ fn $name(
         let work = request.work;
         let entry_work = work.operations.checked_mul(work.entry_work_per_operation).ok_or(Error::Work)?;
         let constructor_work = work.epochs.checked_mul(work.constructor_work).ok_or(Error::Work)?;
-        let charge = pending.working.split_owned(work.control_bytes).map_err(Error::Native)?;
+        #[cfg(test)]
+        let witness_payload_before = pending.working.payload_bytes();
+        let charge = pending.working.split_owned(work.control_bytes);
+        #[cfg(test)]
+        if let Err(error) = &charge {
+            authenticated_entry_witness::charge_split_refused(
+                &pending.attempt.root, witness_payload_before, work.control_bytes, *error,
+            );
+        }
+        let charge = charge.map_err(Error::Native)?;
         Some(RequestContinuationGrant {
             #[cfg(test)]
             retirement_probe: StageSDropProbe,
@@ -2545,9 +2775,14 @@ fn $name(
             entry_per_operation: work.entry_work_per_operation,
             constructor_per_epoch: work.constructor_work,
             dispatch_work: work.dispatch_work, census_work: work.census_work,
-            constructor_work, charge,
+            constructor_work,
+            cursor_zero_work: std::sync::atomic::AtomicU64::new(source_work::REQUEST_CURSOR_ZERO_DISPATCH_WORK),
+            control_bytes: work.control_bytes,
+            charge,
         })
     } else { None };
+    #[cfg(test)]
+    if let Some(grant) = &request { authenticated_entry_witness::grant(grant); }
     let incoming = add(
         add(add(pending.source.charged_bytes(), pending.attempt.root.charged_bytes())?, pending.attempt.controller.as_ref().ok_or(Error::Burned)?.charged_bytes())?,
         pending.source.payload().raw_owner().charged_bytes(),
@@ -2572,13 +2807,14 @@ define_quote_on_root_mode!(quote_on_root_mode, bootstrap, prepare_mode);
 define_quote_on_root_mode!(quote_on_root_mode_bounded, bootstrap_bounded, prepare_mode_bounded);
 
 macro_rules! define_build_plan {
-    ($name:ident, $bootstrap:ident, $quote_request:ident, $quote:ident) => {
+    ($name:ident, $bootstrap:ident, $quote_request:ident, $quote:ident $(, $grant:ident)?) => {
 fn $name(
     source: &ImportedValue,
     workload: DecoderWorkload,
     limits: Limits,
     prepared: Prepared,
     attempt: &PrimitiveAttempt,
+    $($grant: &RequestContinuationGrant,)?
 ) -> Result<(DecoderPlan, census::Header), Error> {
     let (model, work) = {
         // Fresh, disjoint second pass; its WHOLE allowance was already prepaid.
@@ -2620,6 +2856,14 @@ fn $name(
         if measured.backing_bytes() > prepared.model_retained_bytes {
             return Err(Error::Capacity);
         }
+        $(
+            // Append experiment only: bind the still-owned request grant to
+            // the factory output that just passed census and backing checks.
+            let actual = u64::try_from(plan.prefill.operations.len()).map_err(|_| Error::Overflow)?;
+            if $grant.operations_per_epoch != actual {
+                return Err(Error::Quote);
+            }
+        )?
         measured.into_header()
     }; // Report, Census and native frame borrows end before tuple publication.
     Ok((plan, header))
@@ -2628,6 +2872,8 @@ fn $name(
 }
 define_build_plan!(build_plan, bootstrap, quote_request, quote);
 define_build_plan!(build_plan_bounded, bootstrap_bounded, quote_request_bounded, quote_bounded);
+#[cfg(test)]
+define_build_plan!(build_plan_append_prefill, bootstrap_bounded, quote_request_bounded, quote_bounded, append_grant);
 
 #[cfg(not(test))]
 fn observe_factory() {}
@@ -2755,10 +3001,23 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::stage_s_tests::{stage_s_fixture, stage_s_fixture_raw, stage_s_pre_cover_fixture};
 
+#[cfg(test)]
+#[path = "original_source/append_prefill_tests.rs"]
+mod append_prefill_tests;
+
+#[cfg(test)]
+#[path = "original_source/pre_root_issuer_tests.rs"]
+mod pre_root_issuer_tests;
+
 #[path = "original_source/byte_ingress.rs"]
 mod byte_ingress;
+#[cfg(all(test, unix))]
+#[path = "original_source/first_operation.rs"]
+mod first_operation;
 pub(crate) const BYTE_INGRESS_NOMINAL_MAX: usize = byte_ingress::NOMINAL;
 pub(crate) use byte_ingress::{acquire_raw, ByteIngressPhase};
+#[cfg(test)]
+pub(crate) use byte_ingress::raw_copy_snapshot_for_test;
 pub(crate) use byte_ingress::{ImportedExperimentObjectBound, IMPORTED_EXPERIMENT_OBJECT_BOUND};
 pub(crate) use byte_ingress::json_limits as byte_ingress_json_limits;
 
@@ -2786,12 +3045,34 @@ pub(crate) const APPEND_INITIAL_USED:u64 = {
         Some(n)=>n,None=>panic!("append first entry overflow"),
     }
 };
+/// Read-only test witness for the exact original ledger after consuming a plan.
+/// The Arc retains the existing charge without reserving bytes; drop it before
+/// checking full retirement of that charge.
+#[cfg(test)]
+pub(crate) struct AppendLedgerObserver(Arc<OwnedCharged<Context>>);
+
+#[cfg(test)]
+impl AppendLedgerObserver {
+    pub(crate) fn snapshot(&self) -> Result<(u64, u64, bool), Error> {
+        append_ledger_snapshot(self.0.payload())
+    }
+}
+
+#[cfg(test)]
+fn append_ledger_snapshot(root: &Context) -> Result<(u64, u64, bool), Error> {
+    let ledger = root.ledger.as_ref().ok_or(Error::Burned)?
+        .lock().map_err(|_| Error::Burned)?;
+    Ok((ledger.used, ledger.limit, ledger.burned))
+}
+
 #[cfg(test)]
 impl OriginalSourcePlan {
     pub(crate) fn append_ledger_for_test(&self) -> Result<(u64,u64,bool),Error> {
-        let ledger=self.root().payload().ledger.as_ref().ok_or(Error::Burned)?
-            .lock().map_err(|_|Error::Burned)?;
-        Ok((ledger.used,ledger.limit,ledger.burned))
+        append_ledger_snapshot(self.root().payload())
+    }
+
+    pub(crate) fn observe_append_ledger_for_test(&self) -> AppendLedgerObserver {
+        AppendLedgerObserver(Arc::clone(self.root()))
     }
 }
 #[cfg(test)]

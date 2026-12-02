@@ -107,7 +107,7 @@ fn compact_write_error(error: PublicWriteError) -> String {
     String::from(message)
 }
 
-fn compact_norm_error(error: pllm_core::puma::Error) -> String {
+pub(super) fn compact_norm_error(error: pllm_core::puma::Error) -> String {
     use pllm_core::puma::Error;
     let message = match error {
         Error::Bounds => "PUMA truncation rejected: Bounds",
@@ -170,6 +170,13 @@ impl Scan {
 
 }
 
+// Empty arm preserves the original stack owner. The other arm is instantiated
+// only by the cfg(test) byte-sink leaf below, after the same scanner validation.
+macro_rules! scan_encoded {
+    () => { Zeroizing::new([0u8; ENCODED_BYTES]) };
+    ($scratch:ident) => { $scratch.borrow_frame() };
+}
+
 // One literal operational body; callable/error sites and dormant digest placement vary. No helper frame
 // between the caller and either specialization's numeric/ownership statements.
 macro_rules! emit_scan {
@@ -177,7 +184,8 @@ macro_rules! emit_scan {
      $norm_error:ident, $write_error:ident, $norm_append:ident,
      $shape:expr, $retired:expr, $frame:expr,
      $row:expr, $square:expr, $energy:expr, $incomplete:expr
-     $(, frame_digest = $frame_digest:literal)?) => {
+      $(, frame_digest = $frame_digest:literal)?
+      $(, scratch = $scratch:ident)?) => {
 #[cfg_attr(not(test), allow(dead_code))]
 impl Scan {
     pub(super) fn $new(elements: usize, columns: Option<usize>) -> Result<Self, $error> {
@@ -215,6 +223,7 @@ impl Scan {
         writer: &mut PublicFileWriter,
         mut gamma: Option<&mut [i64]>,
         mut norms: Option<&mut source_norms::BlockScan>,
+        $($scratch: &mut ScratchSlot<'_>,)?
     ) -> Result<(), $error> {
         if self.retired {
             return Err($retired);
@@ -232,7 +241,7 @@ impl Scan {
         {
             return Err($frame);
         }
-        let mut encoded = Zeroizing::new([0u8; ENCODED_BYTES]);
+        let mut encoded = scan_encoded!($($scratch)?);
         for (i, raw) in bytes.chunks_exact(4).enumerate() {
             encode_and_append_norm!(value, raw, $encode, scan, norms.as_mut(),
                 offset, i, $norm_append, $norm_error);
@@ -308,6 +317,13 @@ emit_scan!(new_typed, append_typed, finish_typed, Error, encode_q18_typed,
     compact_norm_error_typed, compact_write_error_typed, append,
     Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds,
     Error::Bounds, Error::Bounds, Error::Bounds);
+
+#[cfg(test)]
+impl Scan {
+    pub(super) fn successful_prefix_for_tests(&self) -> (usize, bool, [u8; 32]) {
+        (self.offset, self.retired, self.hash.clone().finalize().into())
+    }
+}
 
 // Same literal arithmetic and borrowed owners; only the real norm call selects
 // exact replacement. No mode field, copied body or replacement callback value.
@@ -465,25 +481,46 @@ impl GeometryRowProof {
 }
 
 #[cfg(test)]
-struct GeometryCandidate {
+macro_rules! proven_word_effects {
+    ($scan:ident, $value:ident, $offset:ident, $i:ident, $columns:ident) => {{
+        $scan.lower = $scan.lower.min($value);
+        $scan.upper = $scan.upper.max($value);
+        let magnitude = $value.unsigned_abs();
+        $scan.row_sum += magnitude;
+        let magnitude = u128::from(magnitude);
+        $scan.row_square_sum += magnitude * magnitude;
+        if ($offset + $i + 1) % $columns == 0 {
+            $scan.row_l1 = $scan.row_l1.max($scan.row_sum);
+            let l1 = u128::from($scan.row_sum);
+            $scan.row_l1_squared_sum += l1 * l1;
+            $scan.row_squared_norm = $scan.row_squared_norm.max($scan.row_square_sum);
+            $scan.row_sum = 0;
+            $scan.row_square_sum = 0;
+        }
+    }};
+}
+
+#[cfg(test)]
+pub(super) struct GeometryCandidate {
     scan: Scan,
     // Bound once to this private scanner's validated, immutable geometry.
     proof: Option<GeometryRowProof>,
-    // Test-local executed branch observations: [checked fallback, proven loop].
+    // Test-local observations: [checked fallback, proven dispatch, fixed loop].
     // Never inferred from proof presence; diagnostic work is not quoted.
-    dispatches: [usize; 2],
+    dispatches: [usize; 3],
+    unwind_before_write: bool,
 }
 
 #[cfg(test)]
 impl GeometryCandidate {
-    fn new(elements: usize, columns: Option<usize>) -> Result<Self, Error> {
+    pub(super) fn new(elements: usize, columns: Option<usize>) -> Result<Self, Error> {
         let scan = Scan::new_typed(elements, columns)?;
         let proof = GeometryRowProof::derive(scan.elements, scan.columns);
-        Ok(Self { scan, proof, dispatches: [0; 2] })
+        Ok(Self { scan, proof, dispatches: [0; 3], unwind_before_write: false })
     }
 
     fn append(&mut self, offset: usize, bytes: &[u8], writer: &mut PublicFileWriter,
-        mut gamma: Option<&mut [i64]>, mut norms: Option<&mut source_norms::BlockScan>,
+        gamma: Option<&mut [i64]>, norms: Option<&mut source_norms::BlockScan>,
     ) -> Result<(), Error> {
         // Dispatch once per frame, outside either word loop. Proof refusal is
         // not tensor refusal: the original checked implementation remains valid.
@@ -493,6 +530,13 @@ impl GeometryCandidate {
         };
         self.dispatches[1] += 1;
         let columns = proof.columns;
+        self.append_proven(columns, offset, bytes, gamma, norms, |frame| writer.write_typed(frame))
+    }
+
+    fn append_proven(&mut self, columns: usize, offset: usize, bytes: &[u8],
+        mut gamma: Option<&mut [i64]>, mut norms: Option<&mut source_norms::BlockScan>,
+        write: impl FnOnce(&[u8]) -> Result<(), PublicWriteError>,
+    ) -> Result<(), Error> {
         let scan = &mut self.scan;
         if scan.retired { return Err(Error::Bounds); }
         scan.retired = true;
@@ -501,39 +545,80 @@ impl GeometryCandidate {
             || offset.checked_add(bytes.len() / 4).is_none_or(|end| end > scan.elements)
             || gamma.as_ref().is_some_and(|g| g.len() != scan.elements)
         { return Err(Error::Bounds); }
-        let mut encoded = Zeroizing::new([0u8; ENCODED_BYTES]);
-        for (i, raw) in bytes.chunks_exact(4).enumerate() {
-            let value = encode_q18_typed(raw)?;
-            if let Some(norm) = norms.as_mut() {
-                norm.append(offset + i, std::slice::from_ref(&value))
-                    .map_err(compact_norm_error_typed)?;
+        let mut encoded = Zeroizing::new([[0u8; 8]; CHUNK]);
+        let frame = if bytes.len() == CHUNK * 4 && gamma.is_none() && norms.is_none() {
+            // SAFETY: [u8; 4] has alignment 1, no padding, and accepts every
+            // bit pattern. This borrows the original F32 bytes without copying.
+            let split = unsafe { bytes.align_to::<[u8; 4]>() };
+            let ([], lanes, []) = split else {
+                return Err(Error::Bounds);
+            };
+            if lanes.len() != CHUNK { return Err(Error::Bounds); }
+            self.dispatches[2] += 1;
+            let fill = (|| -> Result<(), usize> {
+                for (i, (raw, out)) in lanes.iter().zip(encoded.iter_mut()).enumerate() {
+                    let value = super::encode_q18_fixed_word!(*raw, i);
+                    let word = value.to_le_bytes();
+                    *out = word;
+                    proven_word_effects!(scan, value, offset, i, columns);
+                }
+                Ok(())
+            })();
+            let frame = encoded.as_flattened();
+            // Recover the valid prefix for an encoder refusal, not for an unwind
+            // during fill or hashing. Neither failure can commit a frame.
+            match fill {
+                Ok(()) => scan.hash.update(frame),
+                Err(i) => {
+                    if i != 0 { scan.hash.update(&frame[..8 * i]); }
+                    return Err(Error::Bounds);
+                }
             }
-            if let Some(g) = gamma.as_mut() { g[offset + i] = value; }
-            let word = value.to_le_bytes();
-            encoded[i * 8..i * 8 + 8].copy_from_slice(&word);
-            scan.hash.update(word);
-            scan.lower = scan.lower.min(value);
-            scan.upper = scan.upper.max(value);
-            let magnitude = value.unsigned_abs();
-            scan.row_sum += magnitude;
-            let magnitude = u128::from(magnitude);
-            scan.row_square_sum += magnitude * magnitude;
-            if (offset + i + 1) % columns == 0 {
-                scan.row_l1 = scan.row_l1.max(scan.row_sum);
-                let l1 = u128::from(scan.row_sum);
-                scan.row_l1_squared_sum += l1 * l1;
-                scan.row_squared_norm = scan.row_squared_norm.max(scan.row_square_sum);
-                scan.row_sum = 0;
-                scan.row_square_sum = 0;
+            frame
+        } else {
+            let encoded = encoded.as_flattened_mut();
+            for (i, raw) in bytes.chunks_exact(4).enumerate() {
+                let value = encode_q18_typed(raw)?;
+                if let Some(norm) = norms.as_mut() {
+                    norm.append(offset + i, std::slice::from_ref(&value))
+                        .map_err(compact_norm_error_typed)?;
+                }
+                if let Some(g) = gamma.as_mut() { g[offset + i] = value; }
+                let word = value.to_le_bytes();
+                encoded[i * 8..i * 8 + 8].copy_from_slice(&word);
+                scan.hash.update(word);
+                proven_word_effects!(scan, value, offset, i, columns);
             }
-        }
-        writer.write_typed(&encoded[..bytes.len() * 2]).map_err(compact_write_error_typed)?;
+            &encoded[..bytes.len() * 2]
+        };
+        // Test-only fault at the shared commit boundary, outside both loops.
+        if self.unwind_before_write { panic!("geometry candidate pre-write unwind"); }
+        write(frame).map_err(compact_write_error_typed)?;
         scan.offset += bytes.len() / 4;
         scan.retired = false;
         Ok(())
     }
 
-    fn finish(self) -> Result<Summary, Error> { self.scan.finish_typed() }
+    pub(super) fn finish(self) -> Result<Summary, Error> { self.scan.finish_typed() }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn observation(&self) -> ([usize; 3], usize, u64, u128, u64, u128) {
+        (self.dispatches, self.scan.offset, self.scan.row_sum, self.scan.row_square_sum,
+            self.scan.row_l1, self.scan.row_l1_squared_sum)
+    }
+
+    // Encoded file or commitment only: no gamma, norms, or checked byte fallback.
+    #[cfg(all(test, unix))]
+    pub(super) fn append_proven_bytes(&mut self, offset: usize, bytes: &[u8],
+        writer: Option<&mut pllm_core::public_file::PublicByteFileWriter>,
+    ) -> Result<(), Error> {
+        let columns = self.proof.as_ref().ok_or(Error::Bounds)?.columns;
+        self.dispatches[1] += 1;
+        self.append_proven(columns, offset, bytes, None, None, |frame| match writer {
+            Some(writer) => writer.write_typed(frame),
+            None => Ok(()),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -551,6 +636,63 @@ mod byte_backing_scan {
         Error, encode_q18_typed, compact_norm_error_typed, compact_write_error_typed, append_exact,
         Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds,
         Error::Bounds, Error::Bounds, Error::Bounds);
+
+    // No production route, layout, quote, work grant or admission change.
+    emit_scan!(new_scratch_typed, append_scratch_typed, finish_scratch_typed,
+        Error, encode_q18_typed, compact_norm_error_typed, compact_write_error_typed, append_exact,
+        Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds,
+        Error::Bounds, Error::Bounds, Error::Bounds, scratch = scratch);
+}
+
+// Borrow the ENTIRE lexical slot, including unused tail. Diagnostic counters
+// live outside it; neither observation nor a new callback enters the word loop.
+#[cfg(all(test, unix))]
+struct ScratchSlot<'a> {
+    bytes: &'a mut [u8; ENCODED_BYTES],
+    frame_wipes: &'a std::cell::Cell<usize>,
+    final_wipes: &'a std::cell::Cell<usize>,
+}
+
+#[cfg(all(test, unix))]
+impl ScratchSlot<'_> {
+    fn borrow_frame(&mut self) -> ScratchFrame<'_> {
+        ScratchFrame { bytes: &mut *self.bytes, wipes: self.frame_wipes }
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ScratchSlot<'_> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.bytes.zeroize();
+        self.final_wipes.set(self.final_wipes.get() + 1);
+    }
+}
+
+#[cfg(all(test, unix))]
+struct ScratchFrame<'a> {
+    bytes: &'a mut [u8; ENCODED_BYTES],
+    wipes: &'a std::cell::Cell<usize>,
+}
+
+#[cfg(all(test, unix))]
+impl std::ops::Deref for ScratchFrame<'_> {
+    type Target = [u8; ENCODED_BYTES];
+    fn deref(&self) -> &Self::Target { self.bytes }
+}
+
+#[cfg(all(test, unix))]
+impl std::ops::DerefMut for ScratchFrame<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { self.bytes }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for ScratchFrame<'_> {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.bytes.zeroize();
+        self.wipes.set(self.wipes.get() + 1);
+    }
 }
 
 #[cfg(all(test, unix))]

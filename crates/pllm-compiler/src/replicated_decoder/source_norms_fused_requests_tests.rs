@@ -214,6 +214,7 @@ fn original_payload_and_graph_refusal_order_unchanged() {
 // Library-only schedule factory calls through source_norms' test hook. Keep
 // assertions here beside the shared fixture cases mounted by both test crates.
 pub(super) fn assert_generated_schedule_parity(graph: &DecoderGraph, real_bias: bool) {
+    let flat = flat_requests_tests::candidate_for_parity(graph);
     let (requests, envelope) = parity(graph).unwrap();
     assert!(!requests.is_empty());
     assert_eq!(observed(graph).1, Ok(envelope));
@@ -222,4 +223,5 @@ pub(super) fn assert_generated_schedule_parity(graph: &DecoderGraph, real_bias: 
         assert!(requests.iter().any(|(key, &(_, columns, _))|
             key.ends_with(".bias") && columns == 1));
     }
+    flat_requests_tests::assert_sorted_parity(flat, &Ok(requests));
 }

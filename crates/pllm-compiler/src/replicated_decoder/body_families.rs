@@ -8,7 +8,317 @@ const ROTARY_COEFFICIENT_BYTES: usize = 2 * size_of::<RotaryCoefficientRow>();
 // inventories those four array value slots, not generated stack/RSS usage.
 const ROTARY_INITIALIZATION_BYTES: usize = 2 * ROTARY_COEFFICIENT_BYTES;
 
+#[cfg(test)]
+impl RetainedCheckDescriptor<'_> {
+    /// Consumes the destination-pinned, complete original-site descriptor.
+    /// No factory or program list is constructed; transfer the retained runs.
+    pub(in crate::replicated_decoder) fn commit(self) -> Result<(Layout, Layout), Error> {
+        let Self { destination, original, input, previous, accepted, runs, site,
+            digest, admission, baseline } = self;
+        let result = (|| {
+            let temporary = baseline
+                .checked_add(super::proof_admission::retained_check_fixture_oracle_bytes(original)?)
+                .and_then(|n| n.checked_add(admission.active_workspace_bytes))
+                .and_then(|n| n.checked_add(2 * size_of::<Self>()))
+                .ok_or(Error::Bounds)?;
+            let n = input.len();
+            let mut regions = destination.region_buffer(2,
+                temporary.checked_add(admission.immutable_bytes).ok_or(Error::Bounds)?)?;
+            regions.push(Region { offset: 0, len: n, bounds: accepted });
+            regions.push(Region { offset: n, len: 1, bounds: Interval::new(0, 1)? });
+            let advances = admission.tensor_instructions
+                .checked_add(admission.control_advances).ok_or(Error::Bounds)?;
+            let output = destination.push_with_temporary(Op::RetainedCheck {
+                input, previous, runs, digest, original: original.digest(),
+                outgoing: site.outgoing().ok_or(Error::Binding)?, admission,
+            }, n.checked_add(1).ok_or(Error::Bounds)?, regions, admission.work, advances, temporary)?;
+            destination.proof_preflight(temporary
+                .checked_add(Builder::proof_row_scratch(&output)?).ok_or(Error::Bounds)?)?;
+            let safe = destination.checked_return_slice(&output, 0, n)?;
+            let sticky = destination.checked_return_slice(&output, n, 1)?;
+            Ok((safe, sticky))
+        })();
+        if result.is_err() { destination.proof_admission_retired = true; }
+        result
+    }
+}
+
 impl Builder {
+    /// Fixture-only original expanded-input adapter. `imports[body_owner]` names
+    /// an ACTUAL original Input owner, not a hull, callback or proof certificate.
+    /// Validate every original gather/rebind/sticky edge BEFORE retaining runs.
+    /// Generated data inputs remain unsupported. A previous sticky may only be
+    /// the exact returned word of an earlier committed retained Check in Builder.
+    /// caller_baseline adds enclosing fixture containers, runtime/source/transport
+    /// owners; borrowed import elements are added here, never used as a credit.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::replicated_decoder) fn retained_check_fixture<'a>(
+        &'a mut self,
+        original: &'a crate::replicated_decoder::Program,
+        site: crate::replicated_decoder::program::compact_lowering::BodyCheckFixtureWitness<'a>,
+        imports: &[usize],
+        input: &Layout,
+        previous: Option<&Layout>,
+        caller_baseline: usize,
+    ) -> Result<RetainedCheckDescriptor<'a>, Error> {
+        use crate::replicated_decoder::Code;
+        let accepted = site.accepted();
+        let runs = site.runs();
+        let result = (|| {
+            self.proof_admission_live()?;
+            if original.storage_kind() != "expanded" || imports.len() != self.inputs
+                || accepted.lower() > 0 || accepted.upper() < 0
+            {
+                return Err(Error::Binding);
+            }
+            input.validate(&self.registers)?;
+            if input.len() != site.lanes() { return Err(Error::Binding); }
+            if let Some(sources) = &self.fixture_check_sources {
+                if sources.original != original.digest() || sources.owners.as_ref() != imports {
+                    return Err(Error::Binding);
+                }
+            }
+            for (owner, &source) in imports.iter().enumerate() {
+                let node = original.recipe_at(source).ok_or(Error::Binding)?;
+                if imports[..owner].contains(&source)
+                    || !matches!(&node.code, Code::Input(_))
+                    || node.lanes != self.registers[owner].lanes
+                    || node.bounds != self.registers[owner].bounds
+                {
+                    return Err(Error::Binding);
+                }
+            }
+            let mapped_word = |layout: &Layout, lane| -> Result<(usize, usize), Error> {
+                let (owner, offset) = layout.word(lane)?;
+                Ok((*imports.get(owner).ok_or(Error::Binding)?, offset))
+            };
+            let bits = Interval::new(0, 1)?;
+            let mut sticky = if let Some(previous) = previous {
+                previous.validate(&self.registers)?;
+                let bounds = self.bounds(previous)?;
+                if previous.len() != 1 || bounds.lower() < 0 || bounds.upper() > 1 {
+                    return Err(Error::Binding);
+                }
+                let (owner, offset) = previous.word(0)?;
+                if owner < self.inputs {
+                    let (source, offset) = mapped_word(previous, 0)?;
+                    if offset != 0 || original.recipe_at(source).ok_or(Error::Binding)?.lanes != 1 {
+                        return Err(Error::Binding);
+                    }
+                    Some(source)
+                } else {
+                    // Closed builder-local handoff: only the exact sticky word
+                    // returned by a committed prior retained Check can bind B.
+                    let op = owner.checked_sub(self.inputs).and_then(|i| self.ops.get(i))
+                        .ok_or(Error::Binding)?;
+                    let Op::RetainedCheck { input, original: source, outgoing, .. } = op else {
+                        return Err(Error::Binding);
+                    };
+                    if *source != original.digest() || offset != input.len() {
+                        return Err(Error::Binding);
+                    }
+                    Some(*outgoing)
+                }
+            } else {
+                None
+            };
+            // Presence is authoritative at the site, not inferred from a caller
+            // selected prefix that could stop before the incoming sticky product.
+            if sticky != site.incoming() { return Err(Error::Binding); }
+            let mut hash = Sha256::new();
+            hash.update(b"pllm.puma.semantic-body.retained-check.fixture.v1");
+            hash.update(original.digest());
+            hash.update((imports.len() as u64).to_le_bytes());
+            for &owner in imports { hash.update((owner as u64).to_le_bytes()); }
+            input.hash(&mut hash);
+            hash.update([u8::from(previous.is_some())]);
+            if let Some(previous) = previous { previous.hash(&mut hash); }
+            hash.update(accepted.lower().to_le_bytes());
+            hash.update(accepted.upper().to_le_bytes());
+            let run_backing = runs.backing_bytes()?;
+            let mut admission = RetainedCheckAdmission {
+                immutable_bytes: size_of::<RetainedCheckDescriptor<'_>>()
+                    .checked_add(input.backing_bytes()?)
+                    .and_then(|n| n.checked_add(run_backing))
+                    .ok_or(Error::Bounds)?,
+                active_workspace_bytes: puma::MAX_ADMITTED_BYTES,
+                staging_peak_bytes: 0,
+                oracle_immutable_bytes: 0,
+                tensor_invocations: 0,
+                tensor_instructions: 0,
+                control_advances: 0,
+                work: WorkBudget::default(),
+            };
+            if let Some(previous) = previous {
+                admission.immutable_bytes = admission.immutable_bytes
+                    .checked_add(previous.backing_bytes()?).ok_or(Error::Bounds)?;
+            }
+            let mut position = runs.position();
+            let (mut offset, mut owner) = (0usize, site.first());
+            while let Some(group) = runs.current(&position, site.incoming().is_some())? {
+                let n = group.len();
+                let end = offset.checked_add(n).ok_or(Error::Bounds)?;
+                if group.start() != offset || end > input.len() || n == 0 {
+                    return Err(Error::Binding);
+                }
+                // Checked arithmetic before every relative owner lookup.
+                let node = |relative: usize| original.recipe_at(owner.checked_add(relative)?);
+                let gather = node(0).ok_or(Error::Binding)?;
+                let Code::Gather(words) = &gather.code else { return Err(Error::Binding); };
+                if gather.lanes != n || words.len() != n || gather.bounds != group.incoming() {
+                    return Err(Error::Binding);
+                }
+                let (mut lower, mut upper) = (i64::MAX, i64::MIN);
+                for (lane, word) in words.iter().enumerate() {
+                    let mapped = mapped_word(input, offset + lane)?;
+                    if word != mapped || mapped != site.word(offset + lane)? {
+                        return Err(Error::Binding);
+                    }
+                    let source = original.recipe_at(mapped.0).ok_or(Error::Binding)?;
+                    lower = lower.min(source.bounds.lower());
+                    upper = upper.max(source.bounds.upper());
+                }
+                if group.incoming() != Interval::new(lower, upper)? {
+                    return Err(Error::Binding);
+                }
+                let checked = node(1).ok_or(Error::Binding)?;
+                if !matches!(&checked.code, Code::CheckedRange { input, program }
+                    if *input == owner && Arc::ptr_eq(program, group.checked()))
+                    || checked.lanes != n.checked_mul(2).ok_or(Error::Bounds)?
+                    || checked.bounds != Interval::new(accepted.lower(), accepted.upper().max(1))?
+                    || group.checked().lanes() != n
+                    || group.checked().output_lanes() != n
+                    || group.checked().validity_lanes() != Some(n)
+                    || group.checked().output_bounds() != accepted
+                {
+                    return Err(Error::Binding);
+                }
+                // Original safe and validity gathers, including ordinal rebind.
+                for (relative, start, bounds) in [(2, 0, accepted), (3, n, bits)] {
+                    let gather = node(relative).ok_or(Error::Binding)?;
+                    let Code::Gather(words) = &gather.code else { return Err(Error::Binding); };
+                    if gather.lanes != n || gather.bounds != bounds || words.len() != n {
+                        return Err(Error::Binding);
+                    }
+                    for (lane, word) in words.iter().enumerate() {
+                        if word != (owner.checked_add(1).ok_or(Error::Bounds)?, start + lane) {
+                            return Err(Error::Binding);
+                        }
+                    }
+                }
+                let valid = node(4).ok_or(Error::Binding)?;
+                if !matches!(&valid.code, Code::Tensor { input, program }
+                    if Some(*input) == owner.checked_add(3) && Arc::ptr_eq(program, group.all_valid()))
+                    || valid.lanes != 1 || valid.bounds != bits
+                    || group.all_valid().lanes() != n
+                    || group.all_valid().output_lanes() != 1
+                    || group.all_valid().validity_lanes().is_some()
+                {
+                    return Err(Error::Binding);
+                }
+                if group.sticky_product() {
+                    let product = node(5).ok_or(Error::Binding)?;
+                    if !matches!(&product.code, Code::Product {
+                        left, right, shape: None, rescale: false, norm: None,
+                    } if Some(*left) == sticky && Some(*right) == owner.checked_add(4))
+                        || product.lanes != 1 || product.bounds != bits
+                    {
+                        return Err(Error::Binding);
+                    }
+                    admission.work = admission.work.checked_add(WorkBudget::product(1, false)?)?;
+                    admission.control_advances = admission.control_advances
+                        .checked_add(1).ok_or(Error::Bounds)?;
+                } else if sticky.is_some() {
+                    return Err(Error::Binding);
+                }
+                for value in [offset, n] { hash.update((value as u64).to_le_bytes()); }
+                hash.update(group.incoming().lower().to_le_bytes());
+                hash.update(group.incoming().upper().to_le_bytes());
+                hash.update([u8::from(group.sticky_product())]);
+                for program in [group.checked(), group.all_valid()] {
+                    hash.update(program.digest());
+                    let resources = program.resources()?;
+                    // Conservative repetition overcount, never alias/digest credit.
+                    admission.immutable_bytes = admission.immutable_bytes
+                        .checked_add(resources.immutable_template_bytes)
+                        .and_then(|n| n.checked_add(64)).ok_or(Error::Bounds)?;
+                    admission.active_workspace_bytes = admission.active_workspace_bytes
+                        .max(resources.shared_admitted_bytes);
+                    admission.tensor_invocations = admission.tensor_invocations
+                        .checked_add(1).ok_or(Error::Bounds)?;
+                    admission.tensor_instructions = admission.tensor_instructions
+                        .checked_add(program.instructions() as u64).ok_or(Error::Bounds)?;
+                    admission.work = admission.work.checked_add(program.work_budget())?;
+                }
+                sticky = Some(owner.checked_add(if group.sticky_product() { 5 } else { 4 })
+                    .ok_or(Error::Bounds)?);
+                owner = owner.checked_add(if group.sticky_product() { 6 } else { 5 })
+                    .ok_or(Error::Bounds)?;
+                offset = end;
+                runs.advance(&mut position)?;
+            }
+            if offset != input.len() || admission.tensor_invocations == 0
+                || owner != site.exclusive_end() || sticky != site.outgoing()
+                || admission.work != site.work()
+            {
+                return Err(Error::Binding);
+            }
+            hash.update(admission.tensor_invocations.to_le_bytes());
+            // Active tensor maximum plus independent arithmetic ledger, gathered
+            // operands, checked/pending/rebound shares and fixed executor slots.
+            admission.active_workspace_bytes = admission.active_workspace_bytes
+                .checked_add(puma::MAX_ADMITTED_BYTES)
+                .and_then(|n| n.checked_add(8 * puma::MAX_LANES * 16))
+                .and_then(|n| n.checked_add(size_of::<Executor>() + 65536))
+                .ok_or(Error::Bounds)?;
+            let baseline = imports.len().checked_mul(size_of::<usize>())
+                .and_then(|n| n.checked_add(caller_baseline)).ok_or(Error::Bounds)?;
+            let admission = self.retained_check_fixture_preflight(original, baseline, admission)?;
+            if self.fixture_check_sources.is_none() {
+                let mut owners = Vec::new();
+                owners.try_reserve_exact(imports.len()).map_err(|_| Error::Allocation)?;
+                if owners.capacity() != imports.len() { return Err(Error::Bounds); }
+                owners.extend_from_slice(imports);
+                self.fixture_check_sources = Some(FixtureCheckSources {
+                    original: original.digest(), owners: owners.into_boxed_slice(),
+                });
+            }
+            Ok((hash.finalize().into(), admission, baseline))
+        })();
+        let (digest, admission, baseline) = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.proof_admission_retired = true;
+                return Err(error);
+            }
+        };
+        Ok(RetainedCheckDescriptor {
+            destination: self, original, input: input.clone(), previous: previous.cloned(),
+            accepted, runs: runs.clone(), site, digest, admission, baseline,
+        })
+    }
+
+    /// Fixture-only original RMS owner retention. Charge every repeated Arc's
+    /// immutable program, not only its list slot or unique digest.
+    #[cfg(test)]
+    pub(in crate::replicated_decoder) fn retained_native_rows_fixture<'a>(
+        &mut self, input: &Layout, width: usize,
+        rows: impl ExactSizeIterator<Item = &'a Arc<tensor::Program>> + Clone,
+    ) -> Result<Layout, Error> {
+        let result = (|| {
+            let bytes = rows.clone().try_fold(0usize, |n, program| {
+                n.checked_add(program.resources()?.immutable_template_bytes)
+                    .and_then(|n| n.checked_add(64)).ok_or(Error::Bounds)
+            })?;
+            self.proof_preflight(bytes)?;
+            self.fixture_native_bytes = self.fixture_native_bytes.checked_add(bytes).ok_or(Error::Bounds)?;
+            self.retained_native_rows(input, width, rows)
+        })();
+        if result.is_err() { self.proof_admission_retired = true; }
+        result
+    }
+
     /// Native owner quote plus independently retained caller buffers. The live
     /// Builder census is added by proof_preflight; neither borrowed slice bytes
     /// nor a template already interned in that census earns a subtraction.

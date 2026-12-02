@@ -425,6 +425,8 @@ def build_parser() -> _Parser:
         help="prompt text (visible in shell process listings)",
     )
     prompt_source.add_argument("--prompt-file", type=Path, help="read prompt text from this file")
+    prompt_source.add_argument("--prompt-ids-file", type=Path, metavar="PATH",
+                               help="bounded token_ids JSON for a native local response BenchmarkSuite")
     benchmark_run.add_argument("--input-file", type=Path,
                                help="bounded pllm.forward_inputs.v1 JSON for a forward suite")
     benchmark_run.add_argument(
@@ -787,6 +789,8 @@ def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry
 
             run_suite_factory_cli(targets[0].configuration, args, output_format, dry_run)
             return
+    if getattr(args, "prompt_ids_file", None) is not None:
+        raise ResolutionError("BENCHMARK_SUITE_INPUTS", "--prompt-ids-file requires a native local response BenchmarkSuite")
     if getattr(args, "input_file", None) is not None:
         raise ResolutionError("BENCHMARK_FORWARD_INPUTS", "--input-file requires a forward BenchmarkSuite")
     selection = _network_selection(args, gateway=False)

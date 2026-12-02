@@ -247,18 +247,24 @@ fn seal_entry_current_public_seal_prices_before_scalar_and_snapshot_checks() {
     assert_eq!(callback.matches("ids.len() != *expected").count(), 1);
     let predicate_call = "seal_vocabulary_predicate(&state.vocabulary)";
     assert_eq!(callback.matches(predicate_call).count(), 1);
+    let traversal_call = "seal_vocabulary_any(&mut ids.iter(), seal_vocabulary_predicate(&state.vocabulary))";
+    assert_eq!(callback.matches(traversal_call).count(), 1);
     let predicate = source.split_once("fn seal_vocabulary_predicate").unwrap().1
-        .split_once("// The former inline").unwrap().0;
+        .split_once("\n}\n").unwrap().0;
     assert_eq!(compact(predicate), compact(r#"
         (vocabulary: &usize) -> impl FnMut(&u32) -> bool + '_ {
             move |id| *id as usize >= *vocabulary
-        }
     "#));
-    // Undo only the two genuine factory extractions to reconstruct legacy feed.
+    // Pin the installed copy loop, then undo it, the explicit traversal helper
+    // call and the genuine factory extractions to reconstruct the independent legacy feed.
     // Both guards and every subsequent statement must retain original order.
+    let explicit_copy = "for &id in *ids {\n            state.tokens.push(i64::from(id));\n        }";
+    assert_eq!(callback.matches(explicit_copy).count(), 1);
+    assert!(!callback.contains(".extend("));
     let inline = format!("|state, records, _| {{{}",
         callback.replacen("ids.len() != *expected", "ids.len() != expected", 1)
-            .replacen(predicate_call, "|id| *id as usize >= state.vocabulary", 1));
+            .replacen(traversal_call, "ids.iter().any(|id| *id as usize >= state.vocabulary)", 1)
+            .replacen(explicit_copy, "state.tokens.extend(ids.iter().map(|v| i64::from(*v)));", 1));
     assert_eq!(compact(&body.replacen(call, &inline, 1)), compact(r#"
         if !self.ready() { return Err("compact acquisition not ready".into()); }
         if !matches!(&self.stage, Stage::Collecting(owner) if owner.payload().is_ok()) {
@@ -295,6 +301,330 @@ fn seal_entry_current_public_seal_prices_before_scalar_and_snapshot_checks() {
             },
         ).map_err(native)?;
     "#));
+}
+
+#[test]
+fn seal_post_zip_explicit_token_copy_matches_frozen_callback() {
+    // Independent old tail. Never share the installed explicit copy loop.
+    // This fixture supplies neither a new seal route nor a price for reaching it.
+    fn old_extend(tokens: &mut Zeroizing<Vec<i64>>, ids: &[u32]) -> Result<(), Error> {
+        tokens.try_reserve_exact(ids.len()).map_err(allocation)?;
+        if tokens.capacity() != ids.len() {
+            return Err(Error::Bounds);
+        }
+        tokens.extend(ids.iter().map(|v| i64::from(*v)));
+        Ok(())
+    }
+
+    let (mut p, values) = fixture();
+    collect(&mut p, &values);
+    let compact = p.compact.as_deref_mut().unwrap();
+    let Stage::Collecting(owner) = &mut compact.stage else { panic!("not collecting") };
+    let rows = owner.manifest().rows;
+    let ids: &[u32] = &[2, u32::MAX - 1, 0, 2];
+    assert_eq!(ids.len(), rows);
+    for (ids, expected, want) in [
+        (&[][..], 0, &[][..]),
+        (&[0][..], 1, &[0i64][..]),
+        (&[2, 0, 1][..], 3, &[2i64, 0, 1][..]),
+        (ids, rows, &[2i64, 4_294_967_294, 0, 2][..]),
+    ] {
+        for preallocated in [false, true] {
+            owner.phase(0, 0, 1, |state, records, original| {
+                // Only callback scalar inputs are adapted: expected for each small
+                // case, and a wider vocabulary for the high valid ID.
+                // The records and nonempty snapshot zip come from real collection.
+                assert_eq!(state.tokens.capacity(), 0);
+                state.vocabulary = u32::MAX as usize;
+                assert_eq!(old_extend(&mut state.tokens, ids), Ok(()));
+                let candidate = std::mem::replace(&mut state.tokens, Zeroizing::new(Vec::new()));
+                assert_eq!(candidate.as_slice(), want);
+                assert_eq!((candidate.len(), candidate.capacity()), (expected, expected));
+
+                // Exercise fresh acquisition and exact pre-reserved backing. In
+                // the latter case, reserve and the loop must retain allocation.
+                if preallocated { state.tokens.try_reserve_exact(ids.len()).unwrap(); }
+                let backing = (state.tokens.as_ptr(), state.tokens.capacity());
+                assert_eq!(backing.1, if preallocated { expected } else { 0 });
+                assert_eq!(seal_feed_callback(&ids, &expected)(state, records, original), Ok(()));
+                assert_eq!(state.tokens.as_slice(), candidate.as_slice());
+                assert_eq!((state.tokens.len(), state.tokens.capacity()), (expected, expected));
+                if preallocated {
+                    assert_eq!((state.tokens.as_ptr(), state.tokens.capacity()), backing);
+                }
+                state.tokens = Zeroizing::new(Vec::new());
+                Ok(())
+            }).unwrap();
+        }
+    }
+
+    owner.phase(0, 0, 1, |state, records, original| {
+        // Oversize before reserve, with enough spare slots that reserve is a
+        // no-op even with an initialized canary. Neither tail may append.
+        state.tokens.reserve_exact(rows + 1);
+        state.tokens.push(-17);
+        let backing = (state.tokens.as_ptr(), state.tokens.capacity());
+        assert!(backing.1 > rows);
+        assert_eq!(old_extend(&mut state.tokens, ids), Err(Error::Bounds));
+        assert_eq!(state.tokens.as_slice(), &[-17]);
+        assert_eq!((state.tokens.as_ptr(), state.tokens.capacity()), backing);
+        assert_eq!(seal_feed_callback(&ids, &rows)(state, records, original), Err(Error::Bounds));
+        assert_eq!(state.tokens.as_slice(), &[-17]);
+        assert_eq!((state.tokens.as_ptr(), state.tokens.capacity()), backing);
+        Ok(()) // Inspect the leaf, not owner retirement (covered by the public seal test).
+    }).unwrap();
+}
+
+// Test-only counters for one selected row: shape pairs, digest pairs, encoded
+// size getters, raw size getters. No observer callbacks or heap-backed trace.
+#[derive(Default)]
+struct OrderedSealObservation {
+    row: usize,
+    reaches: [usize; 4],
+}
+
+impl OrderedSealObservation {
+    fn reach(&mut self, row: usize, kind: usize) {
+        if row == self.row { self.reaches[kind] += 1; }
+    }
+}
+
+macro_rules! ordered_seal_scalar_mismatch {
+    ($name:ident, $scalar:ty, $kind:expr) => {
+        fn $name(left: &[$scalar], right: &[$scalar], row: usize,
+            observation: &mut OrderedSealObservation) -> bool
+        {
+            let left_len = left.len();
+            let right_len = right.len();
+            if left_len != right_len { return true; }
+            let mut index = 0;
+            // Equal lengths and index < left_len establish both index bounds.
+            while index < left_len {
+                observation.reach(row, $kind);
+                if left[index] != right[index] { return true; }
+                index += 1;
+            }
+            false
+        }
+    };
+}
+
+ordered_seal_scalar_mismatch!(ordered_seal_shape_mismatch, usize, 0);
+ordered_seal_scalar_mismatch!(ordered_seal_digest_mismatch, u8, 1);
+
+// Test-only metadata prefix, NOT an installed seal route or allocation/work
+// quote. Caller must establish ordered key identity separately: equal counts
+// alone do not license replacing get(key) with next(). No token tail here.
+fn ordered_seal_metadata_candidate<'a>(state: &Collection, ids: &[u32], expected: usize,
+    values: &mut impl Iterator<Item = &'a crate::replicated_decoder::program::SourceTensor>,
+    observation: &mut OrderedSealObservation) -> Result<(), Error>
+{
+    if ids.len() != expected
+        || state.cursor != state.shapes.len()
+        || state.offset != 0
+        || ids.iter().any(seal_vocabulary_predicate(&state.vocabulary))
+    {
+        return Err(Error::Binding);
+    }
+    if state.snapshots.len() != state.shapes.len() {
+        return Err(Error::Binding);
+    }
+    for (row, ((_key, shape), snapshot)) in state.shapes.iter().zip(&state.snapshots).enumerate() {
+        let words = shape.iter()
+            .try_fold(1usize, |n, d| n.checked_mul(*d).ok_or(Error::Bounds))?;
+        let tensor = values.next().ok_or(Error::Binding)?;
+        if ordered_seal_shape_mismatch(&tensor.shape, shape, row, observation)
+            || ordered_seal_digest_mismatch(&tensor.digest, &snapshot.encoded.digest(), row, observation)
+            || { observation.reach(row, 2); snapshot.encoded.size() != words as u64 * 8 }
+            || { observation.reach(row, 3); snapshot.raw.size() != words as u64 * 4 }
+        {
+            return Err(Error::Binding);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn seal_metadata_ordered_borrowed_values_replacement_parity_witness() {
+    use crate::replicated_decoder::program::SourceTensor;
+
+    fn observed<'a>(state: &Collection, ids: &[u32], expected: usize,
+        mut values: impl Iterator<Item = &'a SourceTensor>) -> (Result<(), Error>, usize)
+    {
+        let mut polls = 0;
+        let result = ordered_seal_metadata_candidate(state, ids, expected, &mut std::iter::from_fn(|| {
+            polls += 1; // Count None polls too, unlike Iterator::inspect.
+            values.next()
+        }), &mut OrderedSealObservation::default());
+        (result, polls)
+    }
+
+    fn observed_row<'a>(state: &Collection, ids: &[u32], expected: usize,
+        mut values: impl Iterator<Item = &'a SourceTensor>, row: usize)
+        -> (Result<(), Error>, usize, [usize; 4])
+    {
+        let mut observation = OrderedSealObservation { row, ..Default::default() };
+        let mut polls = 0;
+        let result = ordered_seal_metadata_candidate(state, ids, expected, &mut std::iter::from_fn(|| {
+            polls += 1;
+            values.next()
+        }), &mut observation);
+        (result, polls, observation.reaches)
+    }
+
+    let (mut p, values) = fixture();
+    collect(&mut p, &values); // Real append, including installed authentication.
+    let compact = p.compact.as_deref_mut().unwrap();
+    let Stage::Collecting(owner) = &mut compact.stage else { panic!("not collecting") };
+    let expected = owner.manifest().rows;
+    let ids: &[u32] = &[0, 1, 2, 0];
+    assert_eq!(expected, ids.len());
+    owner.phase(0, 0, 1, |state, records, original| {
+        let n = state.shapes.len();
+        assert!(n > 2);
+        assert_eq!((state.cursor, state.offset, state.snapshots.len()), (n, 0, n));
+        assert_eq!(records.tensors.len(), n);
+        // Compare actual ordered keys, not cardinalities or metadata equality.
+        assert!(state.shapes.iter().map(|(key, _)| key)
+            .eq(records.tensors.keys()));
+        let keys: Vec<_> = records.tensors.keys().cloned().collect();
+        let ownership = || records.tensors.iter().map(|(key, tensor)| (
+            key.as_ptr(), tensor as *const SourceTensor,
+            tensor.public_q18.as_ref().map(|v| (v.as_ptr(), v.len(), v.capacity())),
+        )).collect::<Vec<_>>();
+        let before = ownership();
+        let retained = state.snapshots.iter().map(|snapshot| (
+            snapshot as *const Snapshot, snapshot.encoded.digest(),
+            snapshot.encoded.size(), snapshot.raw.size(),
+        )).collect::<Vec<_>>();
+        // Fixture must distinguish order, even where shape extents coincide.
+        assert!(records.tensors.values().zip(records.tensors.values().skip(1))
+            .any(|(a, b)| a.shape == b.shape && a.digest != b.digest));
+        assert_eq!(observed(state, ids, expected, records.tensors.values()), (Ok(()), n));
+        for row in 0..n {
+            assert_eq!(observed_row(state, ids, expected, records.tensors.values(), row),
+                (Ok(()), n, [state.shapes[row].1.len(), 32, 1, 1]));
+        }
+        assert_eq!(observed(state, ids, expected, records.tensors.values().rev()).0,
+            Err(Error::Binding));
+        assert_eq!((state.tokens.len(), state.tokens.capacity()), (0, 0));
+        assert_eq!(seal_feed_callback(&ids, &expected)(state, SourceRecords {
+            tensors: &mut *records.tensors, norms: &mut *records.norms,
+        }, original), Ok(()));
+        assert_eq!(state.tokens.as_slice(), &[0i64, 1, 2, 0]);
+        // Metadata candidate neither reserves nor copies tokens. Reset only
+        // live callback's successful tail before comparing failure effects.
+        state.tokens = Zeroizing::new(Vec::new());
+        assert_eq!((state.tokens.len(), state.tokens.capacity()), (0, 0));
+
+        // Real prefix guards all refuse before any value poll; later faults
+        // coexist deliberately. Existing callback remains independent oracle.
+        let cursor = state.cursor;
+        let offset = state.offset;
+        let vocabulary = state.vocabulary;
+        for case in 0..5 {
+            state.cursor = if case <= 1 { 0 } else { cursor };
+            state.offset = if case <= 2 { 1 } else { offset };
+            state.vocabulary = if case <= 3 { 0 } else { vocabulary };
+            let want = if case == 0 { expected + 1 } else { expected };
+            if case == 4 {
+                state.shapes.push(state.shapes[0].clone());
+                state.cursor += 1; // Reach snapshot-length guard, not cursor guard.
+            }
+            assert_eq!(observed(state, ids, want, records.tensors.values()),
+                (Err(Error::Binding), 0));
+            assert_eq!(seal_feed_callback(&ids, &want)(state, SourceRecords {
+                tensors: &mut *records.tensors, norms: &mut *records.norms,
+            }, original), Err(Error::Binding));
+            assert_eq!((state.tokens.len(), state.tokens.capacity()), (0, 0));
+            if case == 4 { state.shapes.pop(); }
+        }
+        state.cursor = cursor;
+        state.offset = offset;
+        state.vocabulary = vocabulary;
+
+        let key = keys[1].clone();
+        let digest = records.tensors[&key].digest;
+        records.tensors.get_mut(&key).unwrap().digest[31] ^= 1;
+        // Row 0 is valid. On row 1 both malformed shape product and record
+        // mismatch exist. Bounds must precede polling that row (zip(values)
+        // would poll twice); moving validation before product would yield Binding.
+        let shape = std::mem::replace(&mut state.shapes[1].1, vec![usize::MAX, 2]);
+        assert_eq!(observed(state, ids, expected, records.tensors.values()),
+            (Err(Error::Bounds), 1));
+        assert_eq!(seal_feed_callback(&ids, &expected)(state, SourceRecords {
+            tensors: &mut *records.tensors, norms: &mut *records.norms,
+        }, original), Err(Error::Bounds));
+        assert_eq!((state.tokens.len(), state.tokens.capacity()), (0, 0));
+        state.shapes[1].1 = shape;
+        assert_eq!(observed_row(state, ids, expected, records.tensors.values(), 1),
+            (Err(Error::Binding), 2, [state.shapes[1].1.len(), 32, 0, 0]));
+        assert_eq!(observed_row(state, ids, expected, records.tensors.values(), 0),
+            (Err(Error::Binding), 2, [state.shapes[0].1.len(), 32, 1, 1]));
+        assert_eq!(observed_row(state, ids, expected, records.tensors.values(), 2),
+            (Err(Error::Binding), 2, [0; 4]));
+        assert_eq!(seal_feed_callback(&ids, &expected)(state, SourceRecords {
+            tensors: &mut *records.tensors, norms: &mut *records.norms,
+        }, original), Err(Error::Binding));
+        records.tensors.get_mut(&key).unwrap().digest = digest;
+        assert_eq!((state.tokens.len(), state.tokens.capacity()), (0, 0));
+
+        // Rank mismatch refuses before comparing any dimension or digest pair.
+        // Change only the record shape so the collection product remains valid.
+        let shape = records.tensors[&key].shape.clone();
+        records.tensors.get_mut(&key).unwrap().shape.push(1);
+        assert_eq!(observed_row(state, ids, expected, records.tensors.values(), 1),
+            (Err(Error::Binding), 2, [0; 4]));
+        assert_eq!(seal_feed_callback(&ids, &expected)(state, SourceRecords {
+            tensors: &mut *records.tensors, norms: &mut *records.norms,
+        }, original), Err(Error::Binding));
+        assert_eq!((state.tokens.len(), state.tokens.capacity()), (0, 0));
+        records.tensors.get_mut(&key).unwrap().shape = shape;
+
+        // Equal ranks still compare through the last differing dimension.
+        let rank = records.tensors[&key].shape.len();
+        assert!(rank > 0);
+        records.tensors.get_mut(&key).unwrap().shape[rank - 1] ^= 1;
+        assert_eq!(observed_row(state, ids, expected, records.tensors.values(), 1),
+            (Err(Error::Binding), 2, [rank, 0, 0, 0]));
+        assert_eq!(seal_feed_callback(&ids, &expected)(state, SourceRecords {
+            tensors: &mut *records.tensors, norms: &mut *records.norms,
+        }, original), Err(Error::Binding));
+        assert_eq!((state.tokens.len(), state.tokens.capacity()), (0, 0));
+        records.tensors.get_mut(&key).unwrap().shape[rank - 1] ^= 1;
+        // These deliberately corrupted fixtures distinguish first errors; not
+        // generic promises about all malformed collections or authenticated input.
+        assert_eq!(observed(state, ids, expected, records.tensors.values().take(1)),
+            (Err(Error::Binding), 2)); // Exactly one reached missing-value poll.
+
+        // Same-cardinality off-route replacement: borrow descriptors only, no
+        // SourceTensor/public payload/snapshot/key ownership leaves real owners.
+        let mut off_route: BTreeMap<&str, &SourceTensor> = records.tensors.iter()
+            .map(|(key, tensor)| (key.as_str(), tensor)).collect();
+        let last = keys.last().unwrap().as_str();
+        let wrong = "\u{10ffff}off-route";
+        assert!(wrong > last);
+        let tensor = off_route.remove(last).unwrap();
+        assert!(off_route.insert(wrong, tensor).is_none());
+        assert_eq!(off_route.len(), n);
+        // Legacy get(last) would fail, although ordered values remain identical.
+        assert!(off_route.get(last).is_none());
+        assert_eq!(observed(state, ids, expected, off_route.values().copied()), (Ok(()), n));
+        assert!(records.tensors.contains_key(last));
+        assert!(!records.tensors.contains_key(wrong));
+        assert_eq!(records.tensors.keys().collect::<Vec<_>>(), keys.iter().collect::<Vec<_>>());
+        assert_eq!(records.tensors.iter().map(|(key, tensor)| (
+            key.as_ptr(), tensor as *const SourceTensor,
+            tensor.public_q18.as_ref().map(|v| (v.as_ptr(), v.len(), v.capacity())),
+        )).collect::<Vec<_>>(), before);
+        assert_eq!(state.snapshots.iter().map(|snapshot| (
+            snapshot as *const Snapshot, snapshot.encoded.digest(),
+            snapshot.encoded.size(), snapshot.raw.size(),
+        )).collect::<Vec<_>>(), retained);
+        assert_eq!(observed(state, ids, expected, records.tensors.values()), (Ok(()), n));
+        assert_eq!((state.tokens.len(), state.tokens.capacity()), (0, 0));
+        Ok(())
+    }).unwrap();
 }
 
 #[test]
@@ -409,11 +739,23 @@ fn seal_vocabulary_prefix_pins_real_items_guard_and_invocation_endpoints() {
     let tokens = |s: &str| s.lines().map(|line| line.split("//").next().unwrap())
         .flat_map(str::chars).filter(|c| !c.is_whitespace()).collect::<String>();
     let source = tokens(include_str!("compact_publisher.rs"));
+    assert_eq!(source.matches(&tokens(r#"
+        fn seal_vocabulary_any<'a, P>(iter: &mut std::slice::Iter<'a, u32>, mut predicate: P) -> bool
+        where P: FnMut(&'a u32) -> bool,
+        {
+            while let Some(id) = iter.next() {
+                if predicate(id) {
+                    return true;
+                }
+            }
+            false
+        }
+    "#)).count(), 1);
     assert!(source.contains(&tokens(r#"
         if ids.len() != *expected
             || state.cursor != state.shapes.len()
             || state.offset != 0
-            || ids.iter().any(seal_vocabulary_predicate(&state.vocabulary))
+            || seal_vocabulary_any(&mut ids.iter(), seal_vocabulary_predicate(&state.vocabulary))
         { return Err(Error::Binding); }
         if state.snapshots.len() != state.shapes.len()
     "#)));
@@ -422,7 +764,7 @@ fn seal_vocabulary_prefix_pins_real_items_guard_and_invocation_endpoints() {
         "F: FnOnce(&'v usize) -> P, P: FnMut(&u32) -> bool",
         "bounded_item_row::<_, (&[u32],), std::slice::Iter<'_, u32>>(&<[u32]>::iter, SealIdsIter, 1, 0, 1)?",
         "bounded_item_row::<F, (&usize,), P>(factory, SealPredicateFactory, 1, 0, 1)?",
-        "bounded_item_row::<_, (&mut std::slice::Iter<'_, u32>, P), bool>(&<std::slice::Iter<'_, u32> as Iterator>::any::<P>, SealAny, 1, 0, 1)?",
+        "bounded_item_row::<_, (&mut std::slice::Iter<'_, u32>, P), bool>(&seal_vocabulary_any::<P>, SealAny, 1, 0, 1)?",
         "bounded_plain_row::<(&u32,), bool>(SealPredicateInvoke, 1, 0, k)?",
         "rows[3].bytes = plus(rows[3].bytes, times(2, size_of::<&mut P>())?)?;",
         "let predicate = seal_vocabulary_predicate(vocabulary);",
@@ -584,7 +926,7 @@ fn seal_snapshot_lengths_pins_disjoint_typed_cut_and_real_statement_order() {
         if ids.len() != *expected
             || state.cursor != state.shapes.len()
             || state.offset != 0
-            || ids.iter().any(seal_vocabulary_predicate(&state.vocabulary))
+            || seal_vocabulary_any(&mut ids.iter(), seal_vocabulary_predicate(&state.vocabulary))
         { return Err(Error::Binding); }
         if state.snapshots.len() != state.shapes.len() {
             return Err(Error::Binding);
@@ -700,6 +1042,111 @@ fn seal_snapshot_lengths_refuses_inconsistent_claims_without_state_authority() {
     }
 }
 
+thread_local! {
+    // Armed only by the witness; no retained field in the publisher or collection.
+    static CONSTRUCTOR_NAMES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn observe_constructor_names(names: usize) {
+    CONSTRUCTOR_NAMES.with(|slot| {
+        if slot.get().is_some() {
+            slot.set(Some(names));
+        }
+    });
+}
+
+fn seal_metadata_upper_bound<'a>(
+    graph: &pllm_models::DecoderGraph,
+    shapes: impl ExactSizeIterator<Item = (&'a String, &'a Vec<usize>)>,
+    gamma: &std::collections::BTreeSet<&str>,
+    // Constructor names, exact shape count, key bytes, dimensions, unique gammas.
+    expected: (usize, usize, usize, usize, usize),
+    // Proposed attribute-only subtotal and its logical byte-pair slack at m = N.
+    expected_attr_bound: (usize, usize),
+) {
+    use std::collections::BTreeSet;
+
+    // Independent census of the real plan. Count every attribute occurrence
+    // before deduplication; String::len counts bytes, not Unicode scalars.
+    // These generated Qwen keys/IDs are canonical ASCII; no plan is rewritten.
+    let id_bytes: usize = graph.operations.iter().map(|op| op.id.len()).sum();
+    let attributes = |attribute: &'static str| {
+        graph.operations.iter().filter_map(move |op| {
+            op.attributes.get(attribute).and_then(|value| value.as_str())
+        })
+    };
+    let weight_bytes: usize = attributes("weight").map(str::len).sum();
+    let bias_bytes: usize = attributes("bias").map(str::len).sum();
+    let attr_bytes = weight_bytes + bias_bytes;
+    let names = id_bytes + attr_bytes;
+    let mut occurrences = BTreeMap::<&str, usize>::new();
+    for key in attributes("weight").chain(attributes("bias")) {
+        *occurrences.entry(key).or_default() += 1;
+    }
+    let biases: BTreeSet<_> = attributes("bias").collect();
+    assert!(!biases.is_empty(), "fixture must exercise bias keys");
+    let norm_weights: BTreeSet<_> = graph.operations.iter()
+        .filter(|op| op.operator == pllm_models::ModelOperator::RmsNorm)
+        .map(|op| op.attributes["weight"].as_str().unwrap()).collect();
+    assert_eq!(gamma, &norm_weights);
+
+    let n = shapes.len();
+    let (mut k, mut d, mut logical_pairs) = (0usize, 0usize, 0usize);
+    let mut duplicate_bytes = 0usize;
+    // Assert exact unique ordered inventory, not just a matching byte total.
+    assert_eq!(n, occurrences.len());
+    for ((key, shape), (expected_key, count)) in shapes.zip(occurrences) {
+        assert_eq!(key.as_str(), expected_key);
+        assert!((1..=2).contains(&shape.len()));
+        if gamma.contains(key.as_str()) || biases.contains(key.as_str()) {
+            assert_eq!(shape.len(), 1, "{key}");
+        }
+        k += key.len();
+        d += shape.len();
+        duplicate_bytes += (count - 1) * key.len();
+        logical_pairs += n * key.len(); // m = N for the matching-set example below.
+    }
+    let g = gamma.len();
+    assert_eq!((names, n, k, d, g), expected);
+    assert!(k <= attr_bytes && attr_bytes <= names);
+    assert_eq!(attr_bytes - k, duplicate_bytes);
+    assert!(d <= 2 * n - g && 2 * n - g <= 2 * n);
+
+    // Seal's zip performs one tensor map lookup per reached shape. With at
+    // most m occupied entries compared per lookup and k_i bytes in its query,
+    // sum(m*k_i) = m*K <= m*attr_bytes <= m*names (or less on refusal).
+    // Logical byte-pair bound only: not actual comparisons, physical work,
+    // or a seal grant.
+    // Illustrate with m = N for a complete matching record set.
+    assert_eq!(logical_pairs, n * k);
+    let slack_pairs = n * attr_bytes - logical_pairs;
+    assert_eq!(slack_pairs, n * duplicate_bytes);
+    assert_eq!((attr_bytes, slack_pairs), expected_attr_bound);
+}
+
+#[test]
+fn seal_metadata_bound_from_real_compact_constructor() {
+    CONSTRUCTOR_NAMES.with(|slot| assert_eq!(slot.replace(Some(0)), None));
+    let (mut publisher, values) = fixture();
+    let names = CONSTRUCTOR_NAMES.with(|slot| slot.take().expect("constructor names not observed"));
+    assert_eq!(names, 1_075);
+    // Reach genuine seal input without executing seal or making a grant.
+    collect(&mut publisher, &values);
+    let compact = publisher.compact.as_deref().unwrap();
+    let Stage::Collecting(owner) = &compact.stage else { panic!("not collecting") };
+    let state = owner.payload().unwrap();
+    let (original, _) = owner.seal_census_parts_for_test();
+    assert_eq!((state.cursor, state.offset, state.snapshots.len()),
+        (state.shapes.len(), 0, state.shapes.len()));
+    seal_metadata_upper_bound(
+        &original.plan().prefill,
+        state.shapes.iter().map(|(key, shape)| (key, shape)),
+        &state.gamma_keys.iter().map(String::as_str).collect(),
+        (names, 15, 502, 24, 3),
+        (502, 0), // Untied: lm_head.weight is distinct from the embedding key.
+    );
+}
+
 #[test]
 fn pinned_qwen_metadata_inventory_and_legacy_negative_screen() {
     use pllm_models::ModelOperator as Op;
@@ -750,6 +1197,10 @@ fn pinned_qwen_metadata_inventory_and_legacy_negative_screen() {
         .filter(|op| op.operator == Op::RmsNorm)
         .map(|op| op.attributes["weight"].as_str().unwrap()).collect();
     assert_eq!(gamma.len(), 24 * 2 + 1);
+    // Projection only: the large fixture does not install a Collection.
+    seal_metadata_upper_bound(
+        graph, shapes.iter(), &gamma, (23_404, 290, 10_914, 459, 49), (10_939, 7_250),
+    );
     let gamma_lanes = gamma.iter().map(|key| {
         assert_eq!(shapes[*key], [896]);
         shapes[*key][0]
@@ -783,6 +1234,214 @@ fn pinned_qwen_metadata_inventory_and_legacy_negative_screen() {
         2 * 896 * 896 + 2 * 128 * 896 + 3 * 4864 * 896
         + 896 + 2 * 128 + 2 * 896) + 896);
     assert_eq!(source_words, 494_032_768);
+
+    // Model the successful private seal replay cadence, not actual append
+    // execution, a quote, funding or fit. Seal restarts CHUNK framing per tensor.
+    // Collection takes gamma_keys into state.gamma and then SourceTensor::public_q18;
+    // PublicSourceImport::append checks inline gamma but writes only non-inline
+    // encoded frames. This excludes the collector's own raw and encoded writes.
+    assert_eq!(gamma, gamma_keys_from_operations(&graph.operations).unwrap()
+        .iter().map(String::as_str).collect::<BTreeSet<_>>());
+    for layer in 0..24 {
+        for (projection, rows) in [("q", 896), ("k", 128)] {
+            let stem = format!("model.layers.{layer}.self_attn.{projection}_proj");
+            assert_eq!(requests[&format!("{stem}.weight")], (rows, 896, 64));
+            assert_eq!(requests[&format!("{stem}.bias")], (rows, 1, 64));
+        }
+    }
+    assert_eq!(CHUNK, 4096);
+    let mut replay_frames = 0usize;
+    let mut writer_lengths = BTreeMap::<usize, usize>::new();
+    // (words, frames) for the prospective full-frame branch and its remainder.
+    // GeometryCandidate is private and test-only; no cross-key dispatch is installed.
+    let mut cadence = [(0u64, 0usize); 2];
+    let (mut matrix_words, mut o_words) = (0u64, 0u64);
+    let (mut collection_leaf_work, mut collection_write_work) = (0u64, 0u64);
+    let writer_work = |bytes| {
+        let quote = pllm_core::public_file::public_write_logical_quote_v1(bytes).unwrap();
+        quote.helper_calls.checked_add(quote.visits).unwrap()
+            .checked_add(quote.potential_bytes).unwrap()
+    };
+    for (key, shape) in &shapes {
+        let words = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d)).unwrap();
+        assert!(words > 0);
+        let (full, tail) = (words / CHUNK, words % CHUNK);
+        let matrix = shape.len() == 2;
+        let inline = gamma.contains(key.as_str());
+        // Evaluate the existing typed collection quote at each actual frame
+        // offset: partial matrix rows and Q/K block completion depend on it.
+        // This prices the scanner, norm append, both writes, and scanner
+        // construction/completion, not outer publisher admission or custody.
+        for offset in (0..words).step_by(CHUNK) {
+            let lanes = CHUNK.min(words - offset);
+            let raw_bytes = lanes.checked_mul(size_of::<f32>()).unwrap();
+            let encoded_bytes = lanes.checked_mul(size_of::<i64>()).unwrap();
+            let (work, _, _) = super::super::compact_publisher_scan::append_transaction_leaf_typed(
+                words, shape.get(1).copied(), inline, requests.get(key).copied(),
+                offset, raw_bytes, offset == 0, true, offset + lanes == words,
+            ).unwrap();
+            collection_leaf_work = collection_leaf_work.checked_add(work).unwrap();
+            collection_write_work = collection_write_work.checked_add(
+                writer_work(raw_bytes).checked_add(writer_work(encoded_bytes)).unwrap(),
+            ).unwrap();
+        }
+        if matrix {
+            matrix_words = matrix_words.checked_add(words as u64).unwrap();
+        }
+        let unattributed_matrix =
+            matrix && !gamma.contains(key.as_str()) && !requests.contains_key(key);
+        if unattributed_matrix && full != 0 {
+            // GeometryRowProof premises for accepted lanes: both actual Q18
+            // encoders share the finite, |scaled| <= 2^40 policy in source.rs.
+            // Row boundaries need not align with frames. No source values
+            // are checked here, and this does not run the candidate.
+            let (rows, columns) = (shape[0] as u128, shape[1] as u128);
+            assert!(rows > 0 && columns > 0);
+            assert_eq!(rows.checked_mul(columns), Some(words as u128));
+            let magnitude = 1u128 << 40;
+            let l1 = columns.checked_mul(magnitude).unwrap();
+            assert!(u64::try_from(l1).is_ok());
+            assert!(columns.checked_mul(magnitude.checked_mul(magnitude).unwrap()).is_some());
+            assert!(rows.checked_mul(l1.checked_mul(l1).unwrap()).is_some());
+        }
+        if key.ends_with(".self_attn.o_proj.weight") {
+            assert!(unattributed_matrix && tail == 0);
+            o_words = o_words.checked_add(words as u64).unwrap();
+        }
+        for (lanes, frames) in [(CHUNK, full), (tail, usize::from(tail != 0))] {
+            let bucket = usize::from(!(unattributed_matrix && lanes == CHUNK));
+            let (w, f) = &mut cadence[bucket];
+            *w = w.checked_add((lanes as u64).checked_mul(frames as u64).unwrap()).unwrap();
+            *f = f.checked_add(frames).unwrap();
+        }
+        replay_frames = replay_frames.checked_add(full).unwrap()
+            .checked_add(usize::from(tail != 0)).unwrap();
+        if !gamma.contains(key.as_str()) {
+            for (lanes, frames) in [(CHUNK, full), (tail, usize::from(tail != 0))] {
+                if frames == 0 { continue; }
+                let bytes = lanes.checked_mul(size_of::<i64>()).unwrap();
+                let count = writer_lengths.entry(bytes).or_default();
+                *count = count.checked_add(frames).unwrap();
+            }
+        }
+    }
+    assert_eq!(replay_frames, 120_717);
+    // Independent closed form: tied table once, O/V/three MLP matrices;
+    // remainder = Q/K matrices, all three biases, two gammas/layer + final gamma.
+    let eligible_words = 151_936u64 * 896 + 24 * (896 * 896 + 128 * 896 + 3 * 4864 * 896);
+    let qk_words = 24u64 * (896 * 896 + 128 * 896);
+    let vector_words = 24u64 * (896 + 2 * 128 + 2 * 896) + 896;
+    let remainder_words = qk_words + vector_words;
+    assert_eq!(cadence, [
+        (eligible_words, (eligible_words / 4096) as usize),
+        (remainder_words, (qk_words / 4096) as usize + 24 * 5 + 1),
+    ]);
+    assert_eq!(cadence, [(471_941_120, 115_220), (22_091_648, 5_497)]);
+    assert_eq!(cadence[0].0.checked_add(cadence[1].0), Some(source_words));
+    assert_eq!(cadence[0].1.checked_add(cadence[1].1), Some(replay_frames));
+    assert_eq!(matrix_words.checked_sub(cadence[0].0), Some(qk_words));
+    assert_eq!(source_words.checked_sub(matrix_words), Some(vector_words));
+    assert_eq!(o_words, 24 * 896 * 896);
+
+    // Three per-word Rows::ctl pools from quote_append_typed, in source order:
+    // scanner word, Q18 encoder body, and matrix-only checked arithmetic.
+    // Both outer and literal Result/Flow slots use the same typed error.
+    // Call, payload, row closure, and other controls are priced separately.
+    use std::{array::TryFromSliceError, convert::Infallible, ops::ControlFlow};
+    type TypedResult<T> = Result<T, pllm_core::puma::Error>;
+    type TypedResidual = TypedResult<Infallible>;
+    type TypedFlow<T> = ControlFlow<TypedResidual, T>;
+    let extent = |sizes: &[usize]| {
+        sizes.iter().try_fold(0u64, |sum, &size| sum.checked_add(u64::try_from(size).ok()?))
+            .unwrap()
+    };
+    let scanner_extent = extent(&[
+        size_of::<i64>(), size_of::<[u8; 8]>(), size_of::<usize>(), size_of::<usize>(),
+        size_of::<Option<usize>>(), size_of::<&mut [u8]>(), size_of::<bool>(),
+        size_of::<TypedFlow<i64>>(), size_of::<TypedResidual>(),
+    ]);
+    let encode_extent = extent(&[
+        size_of::<[u8; 4]>(), size_of::<TryFromSliceError>(),
+        size_of::<Result<[u8; 4], TryFromSliceError>>(), size_of::<TypedResult<[u8; 4]>>(),
+        size_of::<TypedFlow<[u8; 4]>>(), size_of::<TypedResidual>(),
+        size_of::<f32>(), size_of::<f32>(), size_of::<bool>(), size_of::<i64>(),
+    ]);
+    let matrix_extent = extent(&[
+        size_of::<u64>(), size_of::<u64>(), size_of::<u128>(), size_of::<u128>(),
+        size_of::<Option<u64>>(), size_of::<Option<u128>>(),
+        size_of::<TypedResult<u64>>(), size_of::<TypedResult<u128>>(),
+        size_of::<TypedFlow<u64>>(), size_of::<TypedFlow<u128>>(), size_of::<TypedResidual>(),
+        size_of::<usize>(), size_of::<bool>(),
+    ]);
+    // Per instance: visits + potential bytes (2 * extent * (visits + 1)).
+    let control = |extent: u64, events: u64| {
+        extent.checked_mul(2)?.checked_mul(events.checked_add(1)?)?.checked_add(events)
+    };
+    let scanner_rate = control(scanner_extent, 9).unwrap();
+    let encode_rate = control(encode_extent, 8).unwrap();
+    let matrix_extra = control(matrix_extent, 3).unwrap();
+    let vector_rate = scanner_rate.checked_add(encode_rate).unwrap();
+    let matrix_rate = vector_rate.checked_add(matrix_extra).unwrap();
+    let selected_controls = |matrix: u64, vector: u64| {
+        matrix.checked_mul(matrix_rate)?.checked_add(vector.checked_mul(vector_rate)?)
+    };
+    let selected = selected_controls(matrix_words, vector_words).unwrap();
+    // Free O is a separate counterfactual, not an extra credit on top of
+    // replacing the eligible bucket (which already includes O).
+    let free_o = selected_controls(o_words, 0).unwrap();
+    let after_free_o = selected.checked_sub(free_o).unwrap();
+    assert_eq!(after_free_o, selected_controls(matrix_words.checked_sub(o_words).unwrap(),
+        vector_words).unwrap());
+    let retained = selected_controls(qk_words, vector_words).unwrap();
+    assert_eq!(selected.checked_sub(selected_controls(cadence[0].0, 0).unwrap()), Some(retained));
+    // Ceiling arithmetic for these disjoint terms alone; no writer/import
+    // credit, candidate quote, funding or fit claim.
+    let ceiling = crate::replicated_decoder::source_policy::SOURCE_WORK;
+    assert_eq!(ceiling, 1_000_000_000_000);
+    let available = ceiling.checked_sub(retained).unwrap();
+    let lanes = cadence[0].0;
+    let per_lane = available.checked_div(lanes).unwrap();
+    let remainder = available.checked_rem(lanes).unwrap();
+    assert!(remainder < lanes);
+    assert_eq!(per_lane.checked_mul(lanes).unwrap().checked_add(remainder), Some(available));
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!((scanner_extent, encode_extent, matrix_extent), (82, 37, 202));
+        assert_eq!((scanner_rate, encode_rate, matrix_extra), (1_649, 674, 1_619));
+        assert_eq!((vector_rate, matrix_rate), (2_323, 3_942));
+        assert_eq!(selected, 1_947_361_328_768);
+        assert_eq!(free_o, 75_952_816_128);
+        assert_eq!(after_free_o, 1_871_408_512_640);
+        assert_eq!(retained, 86_969_433_728);
+        assert_eq!((available, per_lane, remainder), (913_030_566_272, 1_934, 296_440_192));
+    }
+
+    // All matrices (including the tied table once) fill whole frames; each
+    // layer adds one 896-lane bias and two 128-lane biases as short writes.
+    assert_eq!(writer_lengths, BTreeMap::from([(32_768, 120_596), (7_168, 24), (1_024, 48)]));
+    let (writes, writer_blocks, scalar_tail_bytes) = writer_lengths.iter()
+        .try_fold((0usize, 0usize, 0usize), |(writes, blocks, tails), (&bytes, &n)| {
+            // Block/tail counts describe the 16-byte writer statistic geometry.
+            Some((writes.checked_add(n)?,
+                blocks.checked_add((bytes / 16).checked_mul(n)?)?,
+                tails.checked_add((bytes % 16).checked_mul(n)?)?))
+        }).unwrap();
+    assert_eq!((writes, writer_blocks, scalar_tail_bytes), (120_668, 246_994_432, 0));
+
+    // The collector writes raw and encoded for every frame. Only the
+    // non-inline encoded write repeats at replay; don't count it as a
+    // collector debit or mistake it for a quote for replay's F32 work.
+    let replay_write_work = writer_lengths.iter().try_fold(0u64, |total, (&len, &count)| {
+        total.checked_add(writer_work(len).checked_mul(u64::try_from(count).ok()?)?)
+    }).unwrap();
+    let partial_work = collection_leaf_work.checked_add(replay_write_work).unwrap();
+    let collection_without_writes = collection_leaf_work.checked_sub(collection_write_work).unwrap();
+    assert!(collection_without_writes > ceiling);
+    eprintln!("Qwen 4+2 conditional quote: collection_leaves={collection_leaf_work} \
+        collection_writes_included={collection_write_work} \
+        collection_without_writes={collection_without_writes} \
+        replay_encoded_writes_only={replay_write_work} partial_total={partial_work} \
+        source_work_cap={ceiling}");
 
     // Independent lower bounds from compact_constructor_census: BOTH manifest
     // and collection multiply these legacy gamma/norm terms by four. Omitted
@@ -827,12 +1486,17 @@ fn pinned_qwen_metadata_inventory_and_legacy_negative_screen() {
 }
 
 #[test]
-fn complete_append_quote_does_not_remove_authenticated_entry_unfunded_barrier() {
+fn authenticated_cursor_zero_dispatch_keeps_unfunded_lookup_body_closed() {
+    use crate::original_source::authenticated_entry_witness::{Event, Scope};
     // Same tiny Qwen2 config, values, experiment, dimensions and IDs as fixture().
     // Its legacy constructor succeeds and has no explicit compact custody, so
     // use the genuine prepared/started owner for this cleanup-sensitive probe.
     // Do not change fixture() or the seven existing seal/lowering failures.
     let (_, _, values) = crate::replicated_decoder::tests::fixture_sources("qwen2", false);
+    // Start before preparation: observe the genuine quoted-work debit/grant,
+    // not a reconstructed grant or caller-supplied permission. Drop resets the
+    // thread-local trace even when preparation, assertions, or retirement panic.
+    let witness = Scope::start();
     let mut p = pending_fixture();
     let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         assert!(p.has_retained_compact());
@@ -844,19 +1508,93 @@ fn complete_append_quote_does_not_remove_authenticated_entry_unfunded_barrier() 
         p.compact_start().expect("barrier fixture: start retained publisher");
         collect(&mut p, &values);
         // Construction/collection are not the obstruction. The real original
-        // importer/lowering path reached by seal must still refuse admission.
+        // importer/lowering path reaches semantic TokenLookup dispatch, but
+        // must refuse before entering the unpriced operator body.
         let error = p.seal(&[0, 1, 1, 2])
-            .expect_err("inactive append quote must not enable authenticated lowering");
-        // seal maps the genuine Error::Binding through native(e) = e.to_string().
+            .expect_err("cursor-zero dispatch must not fund lookup lowering");
+        // Seal maps the genuine Error::Binding through compact_norm_error.
         assert_eq!(error, "PUMA truncation rejected: Binding");
+        let events = witness.events();
+        assert!(matches!(events.as_slice(), [
+            Event::FinalDebit { .. }, Event::Grant { .. }, Event::Installed { .. },
+            Event::GraphEntry { cursor: 0, .. }, Event::CursorZeroDispatched { .. },
+            Event::Unfunded { cursor: 0, .. },
+        ]), "exact dispatch/lookup refusal chronology: {events:?}");
+        let milestones = events.iter().enumerate().filter_map(|(index, event)| match event {
+            Event::FinalDebit { after, .. } => Some((index, 0, *after)),
+            Event::Grant { snapshot } => Some((index, 1, *snapshot)),
+            Event::Installed { snapshot, grant_root, origin_installed, .. } => {
+                assert_eq!(*grant_root, Some(snapshot.root), "installed grant: {events:?}");
+                assert!(*origin_installed, "origin not installed: {events:?}");
+                Some((index, 2, *snapshot))
+            }
+            Event::GraphEntry { snapshot, cursor, .. } => {
+                assert_eq!(*cursor, 0, "not first graph entry: {events:?}");
+                Some((index, 3, *snapshot))
+            }
+            Event::CursorZeroDispatched { snapshot, .. } => Some((index, 4, *snapshot)),
+            Event::Unfunded { snapshot, cursor, .. } => {
+                assert_eq!(*cursor, 0, "not first unfunded boundary: {events:?}");
+                Some((index, 5, *snapshot))
+            }
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(milestones.iter().map(|(_, stage, _)| *stage).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5], "Binding alone is not a boundary witness: {events:?}");
+        let grant = milestones[1].2;
+        let Event::FinalDebit { before_first, before, after, first, quoted_base,
+            quoted_request, amount, total } = events[milestones[0].0]
+        else { unreachable!("final debit milestone") };
+        // Compare actual ledger deltas with the factory quote, not any earlier
+        // successful payment or merely a positive final ledger balance.
+        let complete = quoted_base.checked_add(quoted_request).expect("complete quote");
+        assert!(first > 0 && amount > 0 && quoted_request > 0, "positive request payment: {events:?}");
+        assert_eq!(complete.checked_sub(first), Some(amount), "final quoted amount: {events:?}");
+        for snapshot in [before_first, before, after] {
+            assert_eq!((snapshot.root, snapshot.ledger), (grant.root, grant.ledger),
+                "payment ledger changed: {events:?}");
+            let (used, limit, burned) = snapshot.balance.expect("payment ledger available");
+            assert!(!burned && used <= limit, "invalid payment ledger: {events:?}");
+            assert_eq!(limit, grant.balance.unwrap().1, "payment limit changed: {events:?}");
+        }
+        let initial_used = before_first.balance.unwrap().0;
+        let before_used = before.balance.unwrap().0;
+        let after_used = after.balance.unwrap().0;
+        assert_eq!(before_used.checked_sub(initial_used), Some(first), "first payment: {events:?}");
+        assert_eq!(after_used.checked_sub(before_used), Some(amount), "exact final debit: {events:?}");
+        assert_eq!(after_used.checked_sub(initial_used), Some(complete), "full quote paid: {events:?}");
+        assert_eq!(after_used, total, "actual debit return: {events:?}");
+        assert_eq!(after, grant, "grant must follow exact final debit: {events:?}");
+        let plans = events.iter().filter_map(|event| match event {
+            Event::Installed { plan, .. } | Event::GraphEntry { plan, .. }
+                | Event::CursorZeroDispatched { plan, .. }
+                | Event::Unfunded { plan, .. } => Some(*plan),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(plans.len(), 4, "plan continuity boundaries: {events:?}");
+        assert!(plans.iter().all(|plan| *plan == plans[0]), "installed plan changed: {events:?}");
+        let mut previous_used = grant.balance.expect("grant ledger available").0;
+        for (_, _, snapshot) in &milestones {
+            assert_eq!((snapshot.root, snapshot.ledger), (grant.root, grant.ledger),
+                "original root/ledger changed: {events:?}");
+            let (used, limit, burned) = snapshot.balance.expect("original ledger available");
+            assert!(!burned && previous_used <= used && used <= limit,
+                "invalid original-ledger balance: {events:?}");
+            assert_eq!(limit, grant.balance.unwrap().1, "ledger limit changed: {events:?}");
+            previous_used = used;
+        }
+        assert_eq!(milestones[3].2, milestones[4].2, "dispatch must already be prepaid");
+        assert_eq!(milestones[4].2, milestones[5].2, "refusal must not debit native work");
+        assert!(!events.iter().any(|event| matches!(event, Event::InnerDispatch)),
+            "lookup body must not execute: {events:?}");
         let compact = p.compact.as_deref().unwrap();
         assert_eq!(compact as *const CompactPublisher, owner);
         let custody = compact.custody.as_ref().unwrap();
         assert_eq!(Arc::as_ptr(&custody.directory), directory);
         assert!(matches!(custody.state, CompactDirectoryState::Failed));
-        // pllm.test.compact_lower_next.authenticated_entry_unfunded is STDERR,
-        // not the returned String. Parent native output (--nocapture) verifies
-        // that marker; this narrow test proves neither paid closure nor success.
+        // Existing STDERR marker remains diagnostic only. The scoped events
+        // prove the actual boundary; neither they nor Binding prove paid entry
+        // closure or successful lowering.
     }));
     // Exactly one explicit retirement attempt on normal return, assertion/start/
     // collect/seal failure, or panic. Keep the real owner alive for retirement;
@@ -1855,24 +2593,7 @@ fn actual_original_workers_four_to_five_accept_two_final_ids() {
 #[test]
 fn actual_early_and_late_activation_failures_mask_all_final_ids() {
     let (late, _) = range_fixture(true, &[0, 0, 0, 0]);
-    // Independent original one-epoch control proves SAFE prefix accepts and
-    // selects feedback ID 1 before the two-epoch candidate is executed.
-    let (mut control, clear) = range_fixture(false, &[0, 0, 0, 0]);
-    // Ordinary stream completion advances the real publisher issuance cursor.
-    // The independent clear-role control below uses the SAME fixture inputs.
-    while control.next_chunk().unwrap().is_some() {}
-    let workers = crate::replicated_decoder::tests::workers(
-        Arc::clone(control.program.as_ref().unwrap()),
-        &clear,
-    );
-    let f = routed_frames(workers);
-    assert_eq!(opened_words(&f), [1, 1]);
-    assert_eq!(
-        control
-            .finish_numeric_outcome([&f[0], &f[1], &f[2]])
-            .unwrap(),
-        Some(vec![1])
-    );
+    assert_expanded_safe_prefix_selects_feedback_id_one();
     // Only feedback token 1's ±1.5 embedding violates checked cap 1 here.
     let (late, f) = actual_frames(late);
     assert_eq!(opened_words(&f), [0, 0, 0]);
@@ -1887,6 +2608,31 @@ fn actual_early_and_late_activation_failures_mask_all_final_ids() {
     assert_eq!(
         early.finish_numeric_outcome([&f[0], &f[1], &f[2]]).unwrap(),
         None
+    );
+}
+
+#[test]
+fn expanded_safe_prefix_selects_feedback_id_one_without_compact_seal() {
+    assert_expanded_safe_prefix_selects_feedback_id_one();
+}
+
+fn assert_expanded_safe_prefix_selects_feedback_id_one() {
+    // Run the one-epoch control even when the compact source-entry gate refuses.
+    let (mut control, clear) = range_fixture(false, &[0, 0, 0, 0]);
+    // Ordinary stream completion advances the real publisher issuance cursor.
+    // The independent clear-role control below uses the same fixture inputs.
+    while control.next_chunk().unwrap().is_some() {}
+    let workers = crate::replicated_decoder::tests::workers(
+        Arc::clone(control.program.as_ref().unwrap()),
+        &clear,
+    );
+    let f = routed_frames(workers);
+    assert_eq!(opened_words(&f), [1, 1]);
+    assert_eq!(
+        control
+            .finish_numeric_outcome([&f[0], &f[1], &f[2]])
+            .unwrap(),
+        Some(vec![1])
     );
 }
 
@@ -1996,7 +2742,9 @@ fn unwind_inside_original_collection_phase_burns_and_drops_payload_without_retry
 fn failed_token_binding_consumes_collection_and_cannot_be_resealed() {
     let (mut p, values) = fixture();
     collect(&mut p, &values);
-    assert!(p.seal(&[0, 1, 1, 3]).is_err());
+    assert_eq!(p.seal(&[0, 1, 1, 3]), Err(native(Error::Binding)));
+    assert!(p.retired);
+    assert!(p.compact.is_none());
     assert!(p.seal(&[0, 1, 1, 2]).is_err());
     assert_eq!(p.storage_kind(), None);
     assert!(p.manifest_checked().is_err());

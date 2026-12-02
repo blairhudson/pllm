@@ -82,6 +82,122 @@ fn loose_energy_certificates_cannot_widen_admitted_scalar_bounds() {
 }
 
 #[test]
+fn dormant_mixed_candidate_admits_quarter_gap_regression_without_changing_planner() {
+    let small = Interval::new(-(1 << 26), 1 << 26).unwrap();
+    let large = Interval::new(-(1 << 30), 1 << 30).unwrap();
+    for (left, right, left_energy, right_energy) in [
+        (small, large, 1_u128 << 60, 1_u128 << 64),
+        (large, small, 1_u128 << 64, 1_u128 << 60),
+    ] {
+        let b = InputBounds { left, right };
+        // Both old proofs reach the excluded positive quarter-gap endpoint:
+        // scalar radius = 64 * 2^26 * 2^30, certified radius = sqrt(2^124).
+        let old_radius = 1_i64 << 62;
+        assert_eq!(64_i64 * (1 << 26) * (1 << 30), old_radius);
+        assert_eq!(ceil_sqrt(left_energy * right_energy), old_radius as u128);
+        assert_eq!(b.dot_product(64), Err(Error::Bounds));
+        assert_eq!(
+            arithmetic::rescaled_bounds(
+                Interval::new(-old_radius, old_radius).unwrap(),
+                FRACTION_BITS,
+            ),
+            Err(Error::Bounds)
+        );
+        let ordinary = RowEnergyProof::new(64, b, left_energy, right_energy).unwrap();
+        assert_eq!(
+            ordinary.raw_bounds(),
+            Interval::new(-old_radius, old_radius).unwrap()
+        );
+        assert_eq!(ordinary.output_bounds(), Err(Error::Bounds));
+        let p = RowEnergyProof::mixed_candidate(64, b, left_energy, right_energy).unwrap();
+        assert_ne!(ordinary.digest(), p.digest());
+        assert_eq!(p.raw_bounds(), Interval::new(-(1 << 61), 1 << 61).unwrap());
+        assert_eq!(
+            p.output_bounds().unwrap(),
+            Interval::new(-(1 << 43), 1 << 43).unwrap()
+        );
+        assert_eq!(p.squared_energy_maxima(), [left_energy, right_energy]);
+        let tighter = if left == small {
+            RowEnergyProof::mixed_candidate(64, b, 1_u128 << 58, right_energy)
+        } else {
+            RowEnergyProof::mixed_candidate(64, b, left_energy, 1_u128 << 58)
+        }
+        .unwrap();
+        assert_eq!(p.raw_bounds(), tighter.raw_bounds());
+        assert_ne!(p.digest(), tighter.digest());
+        let shape = MatrixShape::new(1, 64, 1).unwrap();
+        let mut rejecting = parties(PrssLimits::default());
+        assert_eq!(rejecting[0].plan_norm_matmul(shape, p), Err(Error::Binding));
+        assert_eq!(rejecting[0].cursors(), Cursors::default());
+        // Ordinary admission can use the independently implied effective
+        // energies, but must not accept the dormant candidate's declarations.
+        let (effective_left, effective_right) = if left == small {
+            (1_u128 << 58, right_energy)
+        } else {
+            (left_energy, 1_u128 << 58)
+        };
+        let effective = RowEnergyProof::new(64, b, effective_left, effective_right).unwrap();
+        assert_eq!(p.raw_bounds(), effective.raw_bounds());
+        let mut owners = parties(PrssLimits::default());
+        let before = owners[0].cursors();
+        assert!(owners[0].plan_norm_matmul(shape, effective).is_ok());
+        assert_eq!(owners[0].cursors(), before);
+    }
+}
+
+#[test]
+fn mixed_energy_uses_literal_endpoint_magnitudes_and_preserves_large_caps() {
+    let b = InputBounds {
+        left: Interval::new(-67_108_864, 33_554_432).unwrap(),
+        right: Interval::new(-536_870_912, 1_073_741_824).unwrap(),
+    };
+    let p = RowEnergyProof::mixed_candidate(64, b, 1_u128 << 60, 1_u128 << 64).unwrap();
+    assert_eq!(
+        p.raw_bounds(),
+        Interval::new(-2_305_843_009_213_693_952, 2_305_843_009_213_693_952).unwrap()
+    );
+    assert_eq!(
+        p.output_bounds().unwrap(),
+        Interval::new(-8_796_093_022_208, 8_796_093_022_208).unwrap()
+    );
+    // An unrepresentable scalar energy cap must not reject a valid certificate,
+    // including the i64::MIN endpoint and a zero certified energy.
+    let full = InputBounds {
+        left: Interval::new(i64::MIN, i64::MAX).unwrap(),
+        right: Interval::new(i64::MIN, i64::MAX).unwrap(),
+    };
+    let p = RowEnergyProof::mixed_candidate(64, full, 1_u128 << 62, 1_u128 << 62).unwrap();
+    assert_eq!(p.raw_bounds(), Interval::new(-(1 << 62), 1 << 62).unwrap());
+    assert_eq!(p.output_bounds(), Err(Error::Bounds));
+    assert_eq!(
+        RowEnergyProof::mixed_candidate(64, full, 0, u128::MAX)
+            .unwrap()
+            .raw_bounds(),
+        Interval::new(0, 0).unwrap()
+    );
+}
+
+#[test]
+fn dormant_mixed_candidate_preserves_pre_tightening_radius_and_overflow_checks() {
+    let m = i64::MAX as u128;
+    let squared = m.checked_mul(m).unwrap();
+    for constructor in [RowEnergyProof::new, RowEnergyProof::mixed_candidate] {
+        // Tight scalar bounds cannot rescue an originally unrepresentable
+        // certified radius, even though the final scalar hull would fit.
+        let p = constructor(1, bounds(1), 1, squared).unwrap();
+        assert_eq!(p.raw_bounds(), Interval::new(-1, 1).unwrap());
+        assert_eq!(constructor(1, bounds(1), 1, squared + 1), Err(Error::Bounds));
+        assert_eq!(constructor(1, bounds(1), u128::MAX, 2), Err(Error::Bounds));
+        assert_eq!(constructor(0, bounds(1), 1, 1), Err(Error::Bounds));
+        let inconsistent = InputBounds {
+            left: Interval::new(2, 3).unwrap(),
+            right: Interval::new(0, 0).unwrap(),
+        };
+        assert_eq!(constructor(3, inconsistent, 11, 0), Err(Error::Bounds));
+    }
+}
+
+#[test]
 fn intersected_bounds_cover_every_admitted_small_two_term_dot() {
     let b = InputBounds {
         left: Interval::new(1, 3).unwrap(),

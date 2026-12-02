@@ -239,6 +239,11 @@ pub(super) const fn quote_block_limits() -> (usize, usize) {
 }
 
 #[cfg(test)]
+pub(super) const fn retained_block_size() -> usize {
+    std::mem::size_of::<Block>()
+}
+
+#[cfg(test)]
 #[test]
 fn scalar_block_quote_limits_keep_private_layout_and_metadata_boundary() {
     let (per_record, total) = quote_block_limits();
@@ -490,6 +495,11 @@ impl BlockNorms {
     pub(super) fn metadata_bytes(&self) -> Result<usize, Error> {
         block_metadata_bytes(&self.blocks)
     }
+}
+
+#[cfg(test)]
+pub(super) const fn block_element_bytes_for_test() -> usize {
+    std::mem::size_of::<Block>()
 }
 
 // Vec, rather than a slice: retained capacity is part of the metadata bound.
@@ -2279,63 +2289,71 @@ impl ProducerQuery for LegacyQuery<'_> {
     }
 }
 
-// This is the SINGLE graph-order emitter, including shadowed rotary IDs. Only
-// producer discovery varies; validation order and request-map ownership do not.
+// Single graph-order scan, including shadowed rotary IDs. Keep validation and
+// weight/bias visits inline; the caller owns insertion.
+macro_rules! request_scan {
+    ($graph:ident, $query:ident, $key:ident, $geometry:ident, $emit:block) => {
+        for rotary in $graph
+            .operations
+            .iter()
+            .filter(|op| op.operator == Op::RotaryEmbedding)
+        {
+            if rotary.output_shape.len() != 4 {
+                return Err(Error::Shape);
+            }
+            let width = usize::try_from(rotary.output_shape[3]).map_err(|_| Error::Bounds)?;
+            let source = rotary.inputs.first().ok_or(Error::Binding)?.as_str();
+            let op = &$graph.operations[$query.projection(source)?];
+            let key = op
+                .attributes
+                .get("weight")
+                .and_then(|v| v.as_str())
+                .ok_or(Error::Binding)?;
+            let input = &$graph.operations[$query.lookup(
+                op.inputs.first().ok_or(Error::Binding)?.as_str(),
+            )?];
+            let rows = usize::try_from(*op.output_shape.last().ok_or(Error::Shape)?)
+                .map_err(|_| Error::Bounds)?;
+            let columns = usize::try_from(*input.output_shape.last().ok_or(Error::Shape)?)
+                .map_err(|_| Error::Bounds)?;
+            if rows % width.max(1) != 0 {
+                return Err(Error::Shape);
+            }
+            BlockScan::payload_bytes(rows, columns, width)?;
+            for ($key, $geometry) in std::iter::once((key, (rows, columns, width))).chain(
+                op.attributes
+                    .get("bias")
+                    .and_then(|v| v.as_str())
+                    .map(|key| (key, (rows, 1, width))),
+            ) {
+                $emit
+            }
+        }
+    };
+}
+
 fn requests_with(
     graph: &DecoderGraph,
     query: &mut impl ProducerQuery,
 ) -> Result<BTreeMap<String, (usize, usize, usize)>, Error> {
     let mut result = BTreeMap::new();
-    for rotary in graph
-        .operations
-        .iter()
-        .filter(|op| op.operator == Op::RotaryEmbedding)
-    {
-        if rotary.output_shape.len() != 4 {
-            return Err(Error::Shape);
+    request_scan!(graph, query, key, geometry, {
+        #[cfg(test)]
+        let previous_len = result.len();
+        if result
+            .insert(key.to_owned(), geometry)
+            .is_some_and(|old| old != geometry)
+        {
+            return Err(Error::Binding);
         }
-        let width = usize::try_from(rotary.output_shape[3]).map_err(|_| Error::Bounds)?;
-        let source = rotary.inputs.first().ok_or(Error::Binding)?.as_str();
-        let op = &graph.operations[query.projection(source)?];
-        let key = op
-            .attributes
-            .get("weight")
-            .and_then(|v| v.as_str())
-            .ok_or(Error::Binding)?;
-        let input = &graph.operations[query.lookup(
-            op.inputs.first().ok_or(Error::Binding)?.as_str(),
-        )?];
-        let rows = usize::try_from(*op.output_shape.last().ok_or(Error::Shape)?)
-            .map_err(|_| Error::Bounds)?;
-        let columns = usize::try_from(*input.output_shape.last().ok_or(Error::Shape)?)
-            .map_err(|_| Error::Bounds)?;
-        if rows % width.max(1) != 0 {
-            return Err(Error::Shape);
+        #[cfg(test)]
+        if result.len() != previous_len {
+            // Observe the genuine retained String, not the source attribute's
+            // possibly larger capacity. Equal replacements retain this key.
+            let retained = result.get_key_value(key).expect("successful request insertion").0;
+            query.inserted(retained.capacity(), geometry);
         }
-        BlockScan::payload_bytes(rows, columns, width)?;
-        for (key, geometry) in std::iter::once((key, (rows, columns, width))).chain(
-            op.attributes
-                .get("bias")
-                .and_then(|v| v.as_str())
-                .map(|key| (key, (rows, 1, width))),
-        ) {
-            #[cfg(test)]
-            let previous_len = result.len();
-            if result
-                .insert(key.to_owned(), geometry)
-                .is_some_and(|old| old != geometry)
-            {
-                return Err(Error::Binding);
-            }
-            #[cfg(test)]
-            if result.len() != previous_len {
-                // Observe the genuine retained String, not the source attribute's
-                // possibly larger capacity. Equal replacements retain this key.
-                let retained = result.get_key_value(key).expect("successful request insertion").0;
-                query.inserted(retained.capacity(), geometry);
-            }
-        }
-    }
+    });
     Ok(result)
 }
 
@@ -2352,6 +2370,15 @@ struct BuildCtl {
 struct FillCtl {
     target: usize,
     cursor: usize,
+}
+
+// Test-only borrowed witness access; preserve the production leaf and callers.
+#[cfg(test)]
+pub(super) fn reverse_lookup_for_constructor_test(
+    operations: &[ModelOperation],
+    key: &str,
+) -> Option<usize> {
+    reverse_lookup(operations, key)
 }
 
 fn reverse_lookup(operations: &[ModelOperation], key: &str) -> Option<usize> {
@@ -2750,8 +2777,10 @@ fn requests_funded_fused(
 #[path = "source_norms_fused_requests_tests.rs"]
 mod fused_requests_tests;
 
-// Generated schedules need the library's private semantic/fixture factory;
-// shared source-norm tests also mount in a standalone integration test crate.
+#[cfg(test)]
+#[path = "source_norms_flat_requests_tests.rs"]
+mod flat_requests_tests;
+
 #[cfg(test)]
 pub(super) fn assert_fused_generated_schedule_parity(graph: &DecoderGraph, real_bias: bool) {
     fused_requests_tests::assert_generated_schedule_parity(graph, real_bias);
@@ -2781,3 +2810,7 @@ mod active_span_tests;
 #[cfg(test)]
 #[path = "../source_norms_frame_segment_tests.rs"]
 mod frame_segment_tests;
+
+#[cfg(test)]
+#[path = "source_norms_wire_tests.rs"]
+pub(super) mod wire_tests;

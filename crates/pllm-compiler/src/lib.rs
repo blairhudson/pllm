@@ -20,6 +20,9 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
 mod bounded_index;
+// Private dormant witness only: no production SQLite linkage or public API.
+#[cfg(all(test, target_os = "macos"))]
+mod operator_work_debit;
 #[allow(dead_code)]
 mod logical_quote;
 mod semantic_producer_paths;

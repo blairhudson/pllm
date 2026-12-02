@@ -969,6 +969,723 @@ impl Drop for SourceRequestImport {
     }
 }
 
+// Only this module can mint a permit, and only the consuming frame method
+// mints one. The child borrowed expansion is not an alternative append API.
+#[cfg(test)]
+pub(in crate::replicated_decoder) struct CollectedReplayFrame(());
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(in crate::replicated_decoder) enum CollectedReplayRows {
+    Checked,
+    TryProof,
+    FixedTryProof,
+    // Same fixed row loop; opt in only to the authenticated typed writer tail.
+    FixedTryProofTypedWriter,
+    // Digest-only output, deliberately ineligible for graph/share handoff.
+    FixedTryProofI64Le,
+    #[cfg(unix)]
+    FixedTryProofTypedBlockStatWriter,
+    #[cfg(unix)]
+    FixedTryProofScalarWriteDebit { target: &'static str, one_short: bool },
+    #[cfg(target_os = "macos")]
+    FixedTryProofI64LeExactPieceDebit { target: &'static str, one_short: bool },
+}
+
+// Only the guarded replay append can supply these loans. Its selector chooses
+// a frame and an exact/short fixture, not a payer, quote or authorization result.
+#[cfg(all(test, unix))]
+pub(in crate::replicated_decoder) struct CollectedReplayScalarDebit<'a> {
+    original: &'a OriginalSourcePlan,
+    controller: &'a OwnedExternalCharge,
+    one_short: bool,
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::replicated_decoder) struct ScalarWriteDebitObservation {
+    pub work: u64,
+    pub before: (u64, u64, bool),
+    pub after: (u64, u64, bool),
+    pub debit: Result<(), original_source::Error>,
+    pub write: Option<(usize, Result<(), pllm_core::public_file::PublicWriteError>)>,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static SCALAR_WRITE_DEBIT: std::cell::Cell<Option<ScalarWriteDebitObservation>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, unix))]
+pub(in crate::replicated_decoder) fn take_scalar_write_debit() -> Option<ScalarWriteDebitObservation> {
+    SCALAR_WRITE_DEBIT.with(|slot| slot.take())
+}
+
+#[cfg(all(test, unix))]
+impl CollectedReplayScalarDebit<'_> {
+    pub(in crate::replicated_decoder) fn prepay(&self, encoded_len: usize) -> Result<(), original_source::Error> {
+        use pllm_core::public_file::public_write_logical_quote_v1;
+        assert_eq!(encoded_len, 32_768);
+        let quote = public_write_logical_quote_v1(encoded_len).expect("pinned full-frame scalar write quote");
+        let work = quote.helper_calls.checked_add(quote.visits)
+            .and_then(|sum| sum.checked_add(quote.potential_bytes)).expect("scalar write quote total");
+        let remaining = work.checked_sub(u64::from(self.one_short)).unwrap();
+        let before = prefill_collected_replay_debit(self.original, self.controller, remaining);
+
+        let debit = self.original.prepay_primitive_work(self.controller, work);
+        let after = self.original.append_ledger_for_test().unwrap();
+        SCALAR_WRITE_DEBIT.with(|slot| {
+            assert!(slot.replace(Some(ScalarWriteDebitObservation {
+                work, before, after, debit, write: None,
+            })).is_none());
+        });
+        debit
+    }
+
+    pub(in crate::replicated_decoder) fn observe_write(
+        &self, bytes: usize, result: Result<(), pllm_core::public_file::PublicWriteError>,
+    ) {
+        SCALAR_WRITE_DEBIT.with(|slot| {
+            let mut trace = slot.get().expect("debit before scalar write");
+            assert_eq!(trace.debit, Ok(()));
+            assert!(trace.write.replace((bytes, result)).is_none());
+            slot.set(Some(trace));
+        });
+    }
+}
+
+// Reuse the guarded replay's original/controller loans and fixture prefill.
+// This is a separate exact-piece test policy, never a scalar/write-view quote.
+#[cfg(all(test, target_os = "macos"))]
+#[derive(Debug)]
+pub(in crate::replicated_decoder) struct ExactPieceDebitObservation {
+    pub proposal: pllm_core::public_file::IoAttempt,
+    pub before: (u64, u64, bool),
+    pub after: (u64, u64, bool),
+    pub debit: Result<(), original_source::Error>,
+    pub write: Result<(), pllm_core::public_file::FacadeError<original_source::Error>>,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+thread_local! {
+    static EXACT_PIECE_DEBIT: std::cell::RefCell<Option<ExactPieceDebitObservation>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::replicated_decoder) fn take_exact_piece_debit() -> Option<ExactPieceDebitObservation> {
+    EXACT_PIECE_DEBIT.with(|slot| slot.take())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl CollectedReplayScalarDebit<'_> {
+    pub(in crate::replicated_decoder) fn write_exact_piece(
+        self, writer: &mut pllm_core::public_file::PublicByteFileWriter, encoded: &[u8],
+    ) -> Result<(), String> {
+        use pllm_core::public_file::IoAttempt;
+        assert_eq!(encoded.len(), 32_768);
+        let mut observation = None;
+        let write = writer.write_exact_piece_authorized_for_tests(encoded, &mut |proposal| {
+            assert!(observation.is_none(), "one proposal, no retry");
+            assert_eq!(proposal, IoAttempt::Write { bytes: 32_768, logical_offset: 32_768 });
+            let IoAttempt::Write { bytes, .. } = proposal else { unreachable!() };
+            let work = u64::try_from(bytes).unwrap().checked_add(1).unwrap();
+            let before = prefill_collected_replay_debit(
+                self.original, self.controller, work - u64::from(self.one_short),
+            );
+            let debit = self.original.prepay_primitive_work(self.controller, work);
+            let after = self.original.append_ledger_for_test().unwrap();
+            observation = Some((proposal, before, after, debit));
+            debit
+        });
+        let (proposal, before, after, debit) = observation.expect("actual Core proposal");
+        let success = write.is_ok();
+        EXACT_PIECE_DEBIT.with(|slot| {
+            assert!(slot.replace(Some(ExactPieceDebitObservation {
+                proposal, before, after, debit, write,
+            })).is_none());
+        });
+        // Preserve the typed result above before the existing importer mapping.
+        if success { Ok(()) } else { Err(String::new()) }
+    }
+}
+
+#[cfg(all(test, unix))]
+fn prefill_collected_replay_debit(
+    original: &OriginalSourcePlan, controller: &OwnedExternalCharge, remaining: u64,
+) -> (u64, u64, bool) {
+    let (used, limit, burned) = original.append_ledger_for_test().unwrap();
+    assert!(!burned);
+    let prefill = limit.checked_sub(remaining).unwrap().checked_sub(used).unwrap();
+    // Out-of-band fixture setup on the same real ledger; no limit change.
+    original.prepay_compiler_metadata(controller, prefill).unwrap();
+    let before = original.append_ledger_for_test().unwrap();
+    assert_eq!(before, (limit - remaining, limit, false));
+    before
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::replicated_decoder) enum CollectedRawReadCredit {
+    Exact,
+    FirstShort,
+    SecondShort,
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::replicated_decoder) enum CollectedRawReadAuthorization {
+    Proposal,
+    AttemptLimit,
+    Debit(original_source::Error),
+}
+
+#[cfg(all(test, unix))]
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::replicated_decoder) enum CollectedRawReadEvent {
+    Debit {
+        offset: u64,
+        bytes: usize,
+        work: u64,
+        before: (u64, u64, bool),
+        after: (u64, u64, bool),
+        result: Result<(), original_source::Error>,
+    },
+    RequestComplete { offset: u64, bytes: usize },
+}
+
+#[cfg(all(test, unix))]
+pub(in crate::replicated_decoder) struct CollectedRawReadOutcome<
+    E = pllm_core::public_file::FacadeError<CollectedRawReadAuthorization>,
+> {
+    pub initial: (u64, u64, bool),
+    pub final_ledger: (u64, u64, bool),
+    pub result: Result<(), E>,
+}
+
+#[cfg(all(test, unix))]
+pub(in crate::replicated_decoder) struct CollectedRawReadDebit<'a> {
+    original: &'a OriginalSourcePlan,
+    controller: &'a OwnedExternalCharge,
+    remaining: u64,
+    started: bool,
+}
+
+#[cfg(all(test, unix))]
+fn collected_raw_read_work(bytes: usize) -> Option<u64> {
+    u64::try_from(bytes).ok()?.checked_add(1)
+}
+
+#[cfg(all(test, unix))]
+impl CollectedRawReadDebit<'_> {
+    // Called only after the reader accepts a Core read proposal. Fixture prefill
+    // sets available credit, not the limit; the real debit validates the controller.
+    pub(in crate::replicated_decoder) fn pay(
+        &mut self, offset: u64, bytes: usize, observe: impl FnOnce(CollectedRawReadEvent),
+    ) -> Result<(), CollectedRawReadAuthorization> {
+        use CollectedRawReadAuthorization::{Debit, Proposal};
+        let work = collected_raw_read_work(bytes).ok_or(Proposal)?;
+        let before = if !self.started {
+            self.started = true;
+            prefill_collected_replay_debit(self.original, self.controller, self.remaining)
+        } else {
+            self.original.append_ledger_for_test().unwrap()
+        };
+        let result = self.original.prepay_primitive_work(self.controller, work);
+        let after = self.original.append_ledger_for_test().unwrap();
+        observe(CollectedRawReadEvent::Debit { offset, bytes, work, before, after, result });
+        result.map_err(Debit)
+    }
+}
+
+#[cfg(test)]
+struct CollectedReplayGuard<'a> {
+    // Armed while the real Pending stays in the original import slot.
+    import: Option<&'a mut SourceRequestImport>,
+    collection_root: &'a Budget,
+}
+
+#[cfg(test)]
+impl Drop for CollectedReplayGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(import) = self.import.as_deref_mut() {
+            let mut trace = COLLECTED_REPLAY_RETIREMENT.try_with(|slot| slot.get()).ok().flatten();
+            if let Some(pending) = import.0.as_mut() {
+                if let Some(trace) = &mut trace {
+                    trace.before_child = Some(CollectedReplayHold::capture(pending));
+                }
+                pending.retire_candidate();
+                if let Some(trace) = &mut trace {
+                    trace.after_child = Some(CollectedReplayHold::capture(pending));
+                }
+            }
+            drop(import.0.take());
+            if let Some(mut trace) = trace {
+                trace.after_outer = Some((import.0.is_none(), self.collection_root.used_bytes(),
+                    PublicSourceImport::key_terminals_for_tests()));
+                trace.retirements = trace.retirements.saturating_add(1);
+                let _ = COLLECTED_REPLAY_RETIREMENT.try_with(|slot| slot.set(Some(trace)));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::replicated_decoder) struct CollectedReplayHold {
+    pub outer: usize,
+    pub directory: Option<usize>,
+    pub root: usize,
+    pub imports: (usize, usize, usize, bool),
+    pub entry: Option<(usize, usize, usize, bool)>,
+    pub child_empty: bool,
+    #[cfg(unix)]
+    pub child_custody: Option<(usize, usize, bool, usize)>, // cursor, offset, current writer, published files
+    pub remaining: Option<usize>,
+    pub publications: usize,
+    pub terminals: (usize, usize),
+    pub used: usize,
+}
+
+#[cfg(test)]
+impl CollectedReplayHold {
+    fn capture(pending: &Pending) -> Self {
+        let root = pending.root.budget();
+        let charge = |guard: &OwnedExternalCharge| {
+            (guard as *const _ as usize, guard.payload_bytes(), guard.charged_bytes(), guard.is_for(root))
+        };
+        Self {
+            outer: pending as *const _ as usize,
+            directory: pending.directory.as_ref().map(|dir| Arc::as_ptr(dir) as usize),
+            root: root as *const _ as usize,
+            imports: charge(&pending.imports),
+            entry: pending.importer.entry_charge_for_tests().map(charge),
+            child_empty: pending.importer.is_empty_for_tests(),
+            #[cfg(unix)]
+            child_custody: pending.importer.installed_child_custody_for_tests(),
+            remaining: pending.importer.key_sponsor_remaining_for_tests(),
+            publications: PublicSourceImport::key_file_publications_for_tests(),
+            terminals: PublicSourceImport::key_terminals_for_tests(),
+            used: root.used_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(in crate::replicated_decoder) struct CollectedReplayRetirement {
+    pub at_fault: CollectedReplayHold,
+    pub before_child: Option<CollectedReplayHold>,
+    pub after_child: Option<CollectedReplayHold>,
+    pub after_outer: Option<(bool, usize, (usize, usize))>,
+    pub retirements: u8,
+}
+
+#[cfg(test)]
+thread_local! {
+    // One fault and its retirement boundaries, independent of per-frame probes.
+    static COLLECTED_REPLAY_RETIREMENT: std::cell::Cell<Option<CollectedReplayRetirement>> = const { std::cell::Cell::new(None) };
+    static I64LE_REFUSAL: std::cell::RefCell<Option<(String,
+        crate::replicated_decoder::public_source::InstalledChildCheckpoint)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::replicated_decoder) fn take_i64le_refusal() -> Option<(String,
+    crate::replicated_decoder::public_source::InstalledChildCheckpoint)> {
+    I64LE_REFUSAL.with(|slot| slot.take())
+}
+
+#[cfg(test)]
+pub(in crate::replicated_decoder) fn take_collected_replay_retirement() -> Option<CollectedReplayRetirement> {
+    COLLECTED_REPLAY_RETIREMENT.with(|slot| slot.take())
+}
+
+#[cfg(test)]
+pub(in crate::replicated_decoder) struct CollectedReplay<'a> {
+    import: &'a mut SourceRequestImport,
+}
+
+#[cfg(test)]
+pub(in crate::replicated_decoder) struct CollectedReplayCheckpoint {
+    pub outer: usize,
+    pub root: usize,
+    pub imports: (usize, usize, usize),
+    pub directory: usize,
+    pub child: crate::replicated_decoder::public_source::InstalledChildCheckpoint,
+}
+
+// Scoped scalar evidence only. No retained Budget, directory, file or charge.
+#[cfg(all(test, unix))]
+pub(in crate::replicated_decoder) mod i64le_eof_observation {
+    use super::*;
+    struct TraceScope {
+        sequence: usize,
+        parents: [Option<TestParentHold>; 64],
+        children: [Option<TestChildHold>; 64],
+    }
+    impl TraceScope {
+        fn replace() -> Self {
+            Self {
+                sequence: TEST_HOLD_SEQUENCE.with(|slot| slot.replace(0)),
+                parents: TEST_PARENT_HOLDS.with(|slot| slot.replace([None; 64])),
+                children: TEST_CHILD_HOLDS.with(|slot| slot.replace([None; 64])),
+            }
+        }
+    }
+    impl Drop for TraceScope {
+        fn drop(&mut self) {
+            TEST_HOLD_SEQUENCE.with(|slot| slot.set(self.sequence));
+            TEST_PARENT_HOLDS.with(|slot| slot.set(self.parents));
+            TEST_CHILD_HOLDS.with(|slot| slot.set(self.children));
+        }
+    }
+    #[derive(Default)]
+    struct Observation {
+        root: usize, directory: usize, payload: usize, charged: usize,
+        entry_payload: usize, entry_charged: usize,
+        before: Option<TestParentHold>, files: Option<(usize, (usize, usize))>,
+        after: Option<TestParentHold>,
+        traces: Option<TraceScope>,
+    }
+    thread_local! {
+        static RECORD: std::cell::RefCell<Option<Observation>> = const { std::cell::RefCell::new(None) };
+    }
+    fn install(mut observation: Observation) {
+        RECORD.with(|slot| {
+            let mut record = slot.borrow_mut();
+            // Refuse nesting before replacing any trace or the active record.
+            assert!(record.is_none(), "EOF observation already armed");
+            observation.traces = Some(TraceScope::replace());
+            *record = Some(observation);
+        });
+    }
+    pub(in crate::replicated_decoder) fn arm(replay: &CollectedReplay<'_>) -> Result<(), Error> {
+        let p = replay.pending()?;
+        let entry = p.importer.entry_charge_for_tests().ok_or(Error::Binding)?;
+        assert!(entry.is_for(p.root.budget()));
+        let directory = p.directory.as_deref().ok_or(Error::Binding)? as *const _ as usize;
+        install(Observation {
+            root: p.root.budget() as *const _ as usize,
+            directory,
+            payload: p.imports.payload_bytes(), charged: p.imports.charged_bytes(),
+            entry_payload: entry.payload_bytes(), entry_charged: entry.charged_bytes(),
+            ..Observation::default()
+        });
+        Ok(())
+    }
+    pub(in crate::replicated_decoder) fn clear() {
+        RECORD.with(|slot| { slot.take(); });
+    }
+    pub(in crate::replicated_decoder) fn files_dropped() {
+        RECORD.with(|slot| {
+            if let Some(r) = slot.borrow_mut().as_mut() {
+                assert!(r.files.replace((next_test_hold_sequence(),
+                    PublicSourceImport::key_terminals_for_tests())).is_none());
+            }
+        });
+    }
+    fn check_cover(r: &Observation, imports: &OwnedExternalCharge, root: &OwnedBudget,
+        directory: Option<&snapshot_directory::OwnedSnapshotDirectory>) {
+        assert_eq!(root.budget() as *const _ as usize, r.root);
+        assert_eq!(directory.unwrap() as *const _ as usize, r.directory);
+        assert!(imports.is_for(root.budget()));
+        assert_eq!((imports.payload_bytes(), imports.charged_bytes()), (r.payload, r.charged));
+    }
+    pub(super) fn before_finish(importer: &PublicSourceImport, imports: &OwnedExternalCharge,
+        root: &OwnedBudget, directory: Option<&snapshot_directory::OwnedSnapshotDirectory>) {
+        RECORD.with(|slot| {
+            if let Some(r) = slot.borrow_mut().as_mut() {
+                check_cover(r, imports, root, directory);
+                importer.check_installed_replay_directory(directory.unwrap()).unwrap();
+                importer.installed_replay_complete().unwrap();
+                let entry = importer.entry_charge_for_tests().unwrap();
+                assert!(entry.is_for(root.budget()));
+                assert_eq!((entry.payload_bytes(), entry.charged_bytes()),
+                    (r.entry_payload, r.entry_charged));
+                assert_eq!(importer.installed_child_custody_for_tests(), Some((15, 0, false, 12)));
+                assert!(r.before.replace(observe_parent_hold_for_tests(
+                    TestHoldPhase::ExpandedBeforeFinish, imports, root, false)).is_none());
+            }
+        });
+    }
+    pub(super) fn after_finish(result: &Result<PublicSource, String>, imports: &OwnedExternalCharge,
+        root: &OwnedBudget, directory: Option<&snapshot_directory::OwnedSnapshotDirectory>) {
+        RECORD.with(|slot| {
+            if let Some(r) = slot.borrow_mut().as_mut() {
+                // Inspect the real result by reference, before Binding mapping.
+                assert_eq!(result.as_ref().err().map(String::as_str),
+                    Some("digest-only i64LE prototype stops before graph/share handoff"));
+                check_cover(r, imports, root, directory);
+                assert!(r.after.replace(observe_parent_hold_for_tests(
+                    TestHoldPhase::ExpandedFinishRefusal, imports, root, true)).is_none());
+            }
+        });
+    }
+    pub(in crate::replicated_decoder) fn check() {
+        RECORD.with(|slot| {
+            let slot = slot.borrow();
+            let r = slot.as_ref().expect("EOF observation armed");
+            let before = r.before.expect("actual consuming finish entered");
+            let (files_sequence, terminals) = r.files.expect("actual child files dropped");
+            let after = r.after.expect("actual finish Err observed before mapping");
+            assert!(before.sequence < files_sequence && files_sequence < after.sequence);
+            assert_eq!(terminals, before.terminals, "files precede child sponsor retirement");
+            assert_eq!(after.terminals, (terminals.0 + 1, terminals.1 + 1));
+            assert_eq!(before.used.checked_sub(after.used), Some(r.entry_charged));
+            let records = TEST_PARENT_HOLDS.with(|slot| slot.get());
+            let at = |phase| records.iter().flatten().find(|h| h.phase == phase).copied().unwrap();
+            let mut previous = 0;
+            for (index, phase) in [TestHoldPhase::AdapterBeforeEmpty, TestHoldPhase::AdapterAfterEmpty,
+                TestHoldPhase::CompactBeforeEmpty, TestHoldPhase::CompactAfterEmpty,
+                TestHoldPhase::ExpandedBeforeFinish, TestHoldPhase::ExpandedFinishRefusal,
+                TestHoldPhase::StageBeforeRetire, TestHoldPhase::StageAfterRetire].into_iter().enumerate() {
+                let h = at(phase);
+                assert_eq!(h.budget_address, r.root);
+                assert!(h.same_budget);
+                assert_eq!((h.payload, h.charged), (r.payload, r.charged));
+                if index != 0 { assert!(previous < h.sequence); }
+                previous = h.sequence;
+                // ImportStage moves its charge: deliberately no address equality.
+            }
+            assert!(at(TestHoldPhase::StageBeforeRetire).importer_empty);
+            assert!(at(TestHoldPhase::StageAfterRetire).importer_empty);
+            for (start, end) in [
+                (TestHoldPhase::AdapterBeforeEmpty, TestHoldPhase::AdapterAfterEmpty),
+                (TestHoldPhase::CompactBeforeEmpty, TestHoldPhase::CompactAfterEmpty),
+            ] {
+                let (a, b) = (at(start), at(end));
+                assert_eq!(b.empty_guard_drops, a.empty_guard_drops + 1);
+                assert_eq!(a.used, b.used);
+                assert_eq!(a.terminals, b.terminals);
+                assert!(!a.importer_empty && !b.importer_empty);
+            }
+        });
+    }
+
+    #[test]
+    fn i64le_eof_trace_scope_restores_normal_and_unwind_without_resetting_other_hooks() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) { clear(); }
+        }
+        struct RestoreFlag(bool);
+        impl Drop for RestoreFlag {
+            fn drop(&mut self) { TEST_EXPANDED_FINISH_UNWIND.with(|slot| slot.set(self.0)); }
+        }
+        assert!(RECORD.with(|slot| slot.borrow().is_none()));
+        let _restore_traces = TraceScope::replace();
+        // Seed the unrelated hook to prove the observation never resets it.
+        let _restore_flag = RestoreFlag(TEST_EXPANDED_FINISH_UNWIND.with(|slot| slot.replace(true)));
+        let parent = TestParentHold {
+            phase: TestHoldPhase::Baseline, guard_address: 11, budget_address: 12,
+            same_budget: true, payload: 13, charged: 14, used: 15,
+            importer_empty: false, sequence: 16, empty_guard_drops: 17, terminals: (18, 19),
+        };
+        let child = TestChildHold {
+            phase: TestHoldPhase::Baseline, budget_address: 21, payload: Some(22),
+            charged: Some(23), same_budget: Some(true), used: 24, sequence: 25,
+        };
+        for unwind in [false, true] {
+            TEST_HOLD_SEQUENCE.with(|slot| slot.set(91));
+            TEST_PARENT_HOLDS.with(|slot| slot.set([Some(parent); 64]));
+            TEST_CHILD_HOLDS.with(|slot| slot.set([Some(child); 64]));
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                install(Observation::default());
+                let _scope = ClearOnDrop;
+                assert_eq!(TEST_HOLD_SEQUENCE.with(|slot| slot.get()), 0);
+                assert!(TEST_PARENT_HOLDS.with(|slot| slot.get()).iter().all(Option::is_none));
+                assert!(TEST_CHILD_HOLDS.with(|slot| slot.get()).iter().all(Option::is_none));
+                TEST_HOLD_SEQUENCE.with(|slot| slot.set(7));
+                TEST_PARENT_HOLDS.with(|slot| slot.set([Some(TestParentHold {
+                    sequence: 71, used: 72, ..parent
+                }); 64]));
+                TEST_CHILD_HOLDS.with(|slot| slot.set([Some(TestChildHold {
+                    sequence: 81, used: 82, payload: None, ..child
+                }); 64]));
+                assert!(catch_unwind(AssertUnwindSafe(|| install(Observation {
+                    root: 999, ..Observation::default()
+                }))).is_err());
+                // Failed nesting preserves both the record and active traces.
+                assert_eq!(RECORD.with(|slot| slot.borrow().as_ref().unwrap().root), 0);
+                assert_eq!(TEST_HOLD_SEQUENCE.with(|slot| slot.get()), 7);
+                assert!(TEST_PARENT_HOLDS.with(|slot| slot.get()).iter()
+                    .all(|r| r.is_some_and(|h| h.sequence == 71 && h.used == 72)));
+                assert!(TEST_CHILD_HOLDS.with(|slot| slot.get()).iter()
+                    .all(|r| r.is_some_and(|h| h.sequence == 81 && h.used == 82 && h.payload.is_none())));
+                assert!(TEST_EXPANDED_FINISH_UNWIND.with(|slot| slot.get()));
+                if unwind { panic!("EOF trace restoration fixture"); }
+            }));
+            assert_eq!(result.is_err(), unwind);
+            assert!(RECORD.with(|slot| slot.borrow().is_none()));
+            assert_eq!(TEST_HOLD_SEQUENCE.with(|slot| slot.get()), 91);
+            assert!(TEST_PARENT_HOLDS.with(|slot| slot.get()).iter().all(Option::is_some));
+            assert!(TEST_CHILD_HOLDS.with(|slot| slot.get()).iter().all(Option::is_some));
+            for h in TEST_PARENT_HOLDS.with(|slot| slot.get()).into_iter().flatten() {
+                assert_eq!((h.phase, h.guard_address, h.budget_address, h.same_budget,
+                    h.payload, h.charged, h.used, h.importer_empty, h.sequence,
+                    h.empty_guard_drops, h.terminals),
+                    (parent.phase, parent.guard_address, parent.budget_address, parent.same_budget,
+                    parent.payload, parent.charged, parent.used, parent.importer_empty, parent.sequence,
+                    parent.empty_guard_drops, parent.terminals));
+            }
+            for h in TEST_CHILD_HOLDS.with(|slot| slot.get()).into_iter().flatten() {
+                assert_eq!((h.phase, h.budget_address, h.payload, h.charged, h.same_budget, h.used, h.sequence),
+                    (child.phase, child.budget_address, child.payload, child.charged,
+                    child.same_budget, child.used, child.sequence));
+            }
+            assert!(TEST_EXPANDED_FINISH_UNWIND.with(|slot| slot.get()));
+        }
+    }
+}
+
+#[cfg(test)]
+impl CollectedReplay<'_> {
+    fn pending(&self) -> Result<&Pending, Error> {
+        self.import.0.as_ref().ok_or(Error::Retired)
+    }
+
+    #[cfg(unix)]
+    pub(in crate::replicated_decoder) fn with_raw_read_debit_for_tests<E>(
+        &self, credit: CollectedRawReadCredit,
+        read: impl FnOnce(&mut CollectedRawReadDebit<'_>) -> Result<(), E>,
+    ) -> Result<CollectedRawReadOutcome<E>, Error> {
+        let Pending { original, controller, .. } = self.pending()?;
+        let initial = original.append_ledger_for_test().unwrap();
+        let half_work = collected_raw_read_work(8_192).unwrap();
+        let remaining = match credit {
+            CollectedRawReadCredit::Exact => 2 * half_work,
+            CollectedRawReadCredit::FirstShort => half_work - 1,
+            CollectedRawReadCredit::SecondShort => 2 * half_work - 1,
+        };
+        let result = read(&mut CollectedRawReadDebit { original, controller, remaining, started: false });
+        let final_ledger = original.append_ledger_for_test().unwrap();
+        Ok(CollectedRawReadOutcome { initial, final_ledger, result })
+    }
+
+    #[cfg(unix)]
+    pub(in crate::replicated_decoder) fn read_raw_debit_for_tests(
+        &self, raw: &pllm_core::public_file::PublicByteFile, offset: u64, frame: &mut [u8],
+        credit: CollectedRawReadCredit, mut observe: impl FnMut(CollectedRawReadEvent),
+    ) -> Result<CollectedRawReadOutcome, Error> {
+        use pllm_core::public_file::{FacadeError, IoAttempt};
+        use CollectedRawReadAuthorization::{AttemptLimit, Proposal};
+
+        self.with_raw_read_debit_for_tests(credit, |debit| {
+            const HALF: usize = 8_192;
+            let mut proposals = 0;
+            if frame.len() != 2 * HALF {
+                return Err(FacadeError::Bounds);
+            }
+            let second = offset.checked_add(HALF as u64).ok_or(FacadeError::Bounds)?;
+            let end = second.checked_add(HALF as u64).ok_or(FacadeError::Bounds)?;
+            // Two adjacent caller requests, not an injected short read.
+            for (dst, (start, end)) in frame.chunks_exact_mut(HALF).zip([(offset, second), (second, end)]) {
+                raw.read_authorized(start, dst, &mut |attempt| {
+                    let IoAttempt::Read { bytes, offset } = attempt else { return Err(Proposal) };
+                    let count = u64::try_from(bytes).map_err(|_| Proposal)?;
+                    if bytes == 0 || offset < start || offset.checked_add(count) != Some(end) {
+                        return Err(Proposal);
+                    }
+                    if proposals == 2 {
+                        return Err(AttemptLimit);
+                    }
+                    proposals += 1;
+                    debit.pay(offset, bytes, &mut observe)
+                })?;
+                observe(CollectedRawReadEvent::RequestComplete { offset: start, bytes: dst.len() });
+            }
+            Ok(())
+        })
+    }
+
+    pub(in crate::replicated_decoder) fn append(
+        self, key: &str, offset: usize, bytes: &[u8], rows: CollectedReplayRows,
+        observe: impl FnOnce(crate::replicated_decoder::public_source::InstalledRowPath),
+    ) -> Result<Self, Error> {
+        test_policy_factory_trap();
+        let pending = self.import.0.as_mut().ok_or(Error::Retired)?;
+        #[cfg(unix)]
+        let scalar_debit = match rows {
+            CollectedReplayRows::FixedTryProofScalarWriteDebit { target, one_short }
+                if key == target && offset == 4096 =>
+            {
+                Some(CollectedReplayScalarDebit {
+                    original: &pending.original, controller: &pending.controller, one_short,
+                })
+            }
+            #[cfg(target_os = "macos")]
+            CollectedReplayRows::FixedTryProofI64LeExactPieceDebit { target, one_short }
+                if key == target && offset == 4096 =>
+            {
+                Some(CollectedReplayScalarDebit {
+                    original: &pending.original, controller: &pending.controller, one_short,
+                })
+            }
+            _ => None,
+        };
+        let result = pending.importer.append_installed_for_replay(
+            CollectedReplayFrame(()), key, offset, bytes, rows, observe,
+            #[cfg(unix)]
+            scalar_debit,
+        );
+        if matches!(rows, CollectedReplayRows::FixedTryProofI64Le) {
+            if let Err(error) = &result {
+                let checkpoint = pending.importer.installed_child_checkpoint(key)?;
+                I64LE_REFUSAL.with(|slot| {
+                    *slot.borrow_mut() = Some((error.clone(), checkpoint));
+                });
+            }
+        }
+        result.map_err(|_| Error::Binding)?;
+        Ok(self)
+    }
+
+    pub(in crate::replicated_decoder) fn checkpoint(&self, key: &str) -> Result<CollectedReplayCheckpoint, Error> {
+        let pending = self.pending()?;
+        let directory = pending.directory.as_ref().ok_or(Error::Binding)?;
+        Ok(CollectedReplayCheckpoint {
+            outer: pending as *const _ as usize,
+            root: pending.root.budget() as *const _ as usize,
+            imports: (&pending.imports as *const _ as usize, pending.imports.payload_bytes(), pending.imports.charged_bytes()),
+            directory: Arc::as_ptr(directory) as usize,
+            child: pending.importer.installed_child_checkpoint(key)?,
+        })
+    }
+
+    pub(in crate::replicated_decoder) fn installed_i64le_file(
+        &self, key: &str,
+    ) -> Option<&pllm_core::public_file::PublicByteFile> {
+        self.import.0.as_ref()?.importer.installed_i64le_file(key)
+    }
+
+    #[cfg(unix)]
+    pub(in crate::replicated_decoder) fn installed_published_file(
+        &self, key: &str,
+    ) -> Option<&pllm_core::public_file::PublicFile> {
+        self.import.0.as_ref()?.importer.installed_published_file(key)
+    }
+
+    pub(in crate::replicated_decoder) fn after_real_import_append(
+        self, backing: pllm_core::public_file::FileBacking, snapshot_heap: (usize, usize, usize),
+    ) -> Result<Self, Error> {
+        ingress::handoff_tests::after_real_import_append(self.import, backing, snapshot_heap)?;
+        Ok(self)
+    }
+
+    pub(in crate::replicated_decoder) fn arm_retirement_observation(&self) -> Result<(), Error> {
+        let at_fault = CollectedReplayHold::capture(self.pending()?);
+        COLLECTED_REPLAY_RETIREMENT.with(|slot| {
+            assert!(slot.get().is_none());
+            slot.set(Some(CollectedReplayRetirement {
+                at_fault, before_child: None, after_child: None, after_outer: None, retirements: 0,
+            }));
+        });
+        Ok(())
+    }
+}
+
 // O belongs to surviving parent imports, never child's ENTRY reservation.
 // Box/slice-free scalar layout: no array-sized const cycle through INNER.
 pub(in crate::replicated_decoder) const KEY_OUTER_LAYOUT: (usize, usize) = {
@@ -987,6 +1704,22 @@ pub(in crate::replicated_decoder) const KEY_OUTER_LAYOUT: (usize, usize) = {
 fn json_limits() -> json::Limits {
     original_source::byte_ingress_json_limits(1 << 20)
 }
+
+// Manifest DTO bound from the SAME admitted immutable C9 tree. Price a
+// complete typed tree node per JSON span (including staging/overwrite),
+// plus all decoded text. This is deliberately conservative, no MAX-cap
+// credit or unbounded serde parse. Borrowed Value deserialization only.
+fn manifest_dto_bytes(counts: crate::plan_input::SourceCounts) -> Result<usize, Error> {
+    let node = source_registry::tree_entry_bytes::<(String, SourceTensor)>()?
+        .max(source_registry::tree_entry_bytes::<(String, BlockNorms)>()?);
+    counts
+        .spans
+        .checked_mul(node)
+        .and_then(|n| n.checked_add(counts.decoded_string_bytes))
+        .and_then(|n| n.checked_add(size_of::<Manifest>()))
+        .ok_or(Error::Bounds)
+}
+
 fn source_limits() -> original_source::Limits {
     original_source::Limits {
         expansion: DecoderExpansionBudget {
@@ -1074,6 +1807,728 @@ fn test_policy_factory_trap() {
         )
     });
 }
+
+// Test-only observation and quote selection at the actual worker boundary.
+#[cfg(test)]
+pub(in crate::replicated_decoder) mod worker_intake_observation {
+    use super::*;
+    use crate::plan_input::json::exact_wide_tests::{retained_index_payload_bytes, ChargedWitness};
+    use pllm_garble::shared_allocation::ExternalCharge;
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy)]
+    pub(in crate::replicated_decoder) enum ManifestQuoteMode {
+        Ordinary,
+        FreshSmallMapOrdinaryNumeric,
+        LocallyMetered,
+        LocallyMeteredWorkingResize,
+        LocallyMeteredSourceConstruct { raw_ptr: usize, raw_len: usize },
+        LocallyMeteredBackingReservation { raw_ptr: usize, raw_len: usize },
+        LocallyMeteredCombinedReservation { raw_ptr: usize, raw_len: usize },
+        LocallyMeteredReplay { raw_ptr: usize, raw_len: usize, storage_short: bool },
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) enum PostSourceStop {
+        OrdinaryDtoRefusal,
+        BackingReservation,
+        CombinedReservation,
+        Replay { storage_short: bool },
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(in crate::replicated_decoder) struct Trace {
+        pub json_imports: usize,
+        pub manifest: Option<ManifestCall>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::replicated_decoder) struct ManifestCall {
+        pub bootstrap_bytes: usize,
+        pub controller_bytes: usize,
+        pub server_controller_bytes: usize,
+        pub server_document_bytes: usize,
+        pub server_owners_match: bool,
+        pub used_before: usize,
+        pub used_after: Option<usize>,
+        pub quote_error: Option<json::Error>,
+        pub local_error: Option<json::Error>,
+        pub local: Option<LocalManifest>,
+        pub used_at_config_byte_mismatch: Option<usize>,
+        pub used_after_config_byte_mismatch: Option<usize>,
+        pub config: Option<ConfigImport>,
+        pub policy_admitted: Option<bool>,
+        pub source_quote_admitted: Option<bool>,
+        pub source_quote_error: Option<original_source::Error>,
+        pub stopped_before_factory: bool,
+        pub working_resize: Option<original_source::SourceWorkingResizeWitness>,
+        pub source_construct: Option<SourceConstruct>,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::replicated_decoder) struct SourceConstruct {
+        pub source_result: Result<(), original_source::Error>,
+        pub used_before: usize,
+        pub used_after_construct: usize,
+        pub dto_reservation_refusal: Option<DtoReservationRefusal>,
+        pub backing_reservation: Option<BackingReservation>,
+        pub combined_reservation: Option<CombinedReservation>,
+        pub replay: Option<ReplayRetirement>,
+        pub used_after_source_retired: usize,
+        pub used_after_manifest_retired: usize,
+        pub used_after_worker_owners_retired: usize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::replicated_decoder) struct DtoReservationRefusal {
+        pub payload_bytes: usize,
+        pub native_error: NativeError,
+        pub used_before_reserve: usize,
+        pub used_after_refusal: usize,
+        pub live_owners_match: bool,
+        pub ledger_before: (u64, u64, bool),
+        pub ledger_after: (u64, u64, bool),
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in crate::replicated_decoder) struct BackingQuote {
+        pub counts: crate::plan_input::SourceCounts,
+        pub tensors: usize,
+        pub norms: usize,
+        pub backing_bytes: usize,
+        pub owner_inline_bytes: usize,
+        pub external_guard_bytes: usize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::replicated_decoder) struct BackingReservation {
+        pub quote: BackingQuote,
+        pub exact_charged_bytes: usize,
+        pub used_before: usize,
+        pub used_after: usize,
+        pub work_before: (u64, u64, bool),
+        pub peak_before_pressure: usize,
+        pub peak_after_pressure: usize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::replicated_decoder) struct CombinedReservation {
+        pub quote: BackingQuote,
+        pub replay_payload: usize,
+        pub index_payload: usize,
+        pub escaped_payload: usize,
+        pub borrowed_guard_bytes: usize,
+        pub combined_charged_bytes: usize,
+        pub used_before: usize,
+        pub used_at_combined: usize,
+        pub used_after: usize,
+        pub work_before: (u64, u64, bool),
+        pub peak_before_reservation: usize,
+        pub peak_before_pressure: usize,
+        pub peak_after_pressure: usize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::replicated_decoder) struct ReplayRetirement {
+        pub payload_bytes: usize,
+        pub replay_work: u64,
+        pub result: Result<(), json::Error>,
+        pub ledger_before: (u64, u64, bool),
+        pub ledger_live: (u64, u64, bool),
+        pub ledger_final: (u64, u64, bool),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::replicated_decoder) struct ConfigImport {
+        pub used_bytes: usize,
+        pub raw_bytes: usize,
+        pub working_bytes: usize,
+        pub owners_match: bool,
+        pub manifest_raw_matches: bool,
+        pub server_bytes_match: bool,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::replicated_decoder) struct LocalManifest {
+        pub bootstrap_payload: usize,
+        pub raw_bytes: usize,
+        pub working_bytes: usize,
+        pub lineage_matches: bool,
+        pub resources: json::Resources,
+        pub raw_ptr: usize,
+    }
+
+    thread_local! {
+        static STATE: Cell<Option<(Trace, ManifestQuoteMode)>> = const { Cell::new(None) };
+    }
+
+    fn update<R>(f: impl FnOnce(&mut Trace, ManifestQuoteMode) -> R) -> Option<R> {
+        STATE.with(|slot| {
+            let (mut trace, mode) = slot.get()?;
+            let result = f(&mut trace, mode);
+            slot.set(Some((trace, mode)));
+            Some(result)
+        })
+    }
+
+    pub(in crate::replicated_decoder) fn observe<R>(
+        mode: ManifestQuoteMode,
+        call: impl FnOnce() -> R,
+    ) -> (R, Trace) {
+        struct Scope;
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                STATE.with(|slot| slot.set(None));
+            }
+        }
+        STATE.with(|slot| {
+            assert!(slot.get().is_none());
+            slot.set(Some((Trace::default(), mode)));
+        });
+        let _scope = Scope;
+        let result = call();
+        (result, STATE.with(|slot| slot.get().unwrap().0))
+    }
+
+    pub(super) fn enter_json() -> ManifestQuoteMode {
+        update(|trace, mode| {
+            trace.json_imports += 1;
+            // Only while the server-backed Manifest import is on the stack.
+            if trace.manifest.is_some_and(|call| {
+                call.used_after.is_none() && call.server_owners_match
+            }) {
+                mode
+            } else {
+                ManifestQuoteMode::Ordinary
+            }
+        })
+        .unwrap_or(ManifestQuoteMode::Ordinary)
+    }
+
+    pub(super) fn quote_refused(error: json::Error) {
+        let _ = update(|trace, _| {
+            if let Some(call) = trace.manifest.as_mut().filter(|call| call.used_after.is_none()) {
+                call.quote_error = Some(error);
+            }
+        });
+    }
+
+    pub(super) fn construct_local(
+        root: &OwnedBudget,
+        original: OwnedCharged<Vec<u8>>,
+        working: OwnedExternalCharge,
+    ) -> Result<OwnedCharged<json::ImportedValue>, Error> {
+        let raw_ptr = original.payload().as_ptr();
+        let raw_bytes = original.charged_bytes();
+        let bootstrap_payload = working.payload_bytes();
+        let budget = root.budget();
+        let original_root_matches = std::ptr::eq(original.budget(), budget) && working.is_for(budget);
+        // One selected construction, from the acquired owner. Local accounting
+        // only: no ingress admission, source-ledger prepayment, or fallback.
+        match json::construct_locally_metered_candidates_for_test(original, working, json_limits()) {
+            Ok(imported) => {
+                let payload = imported.payload();
+                let _ = update(|trace, _| {
+                    trace.manifest.as_mut().unwrap().local = Some(LocalManifest {
+                        bootstrap_payload,
+                        raw_bytes,
+                        working_bytes: imported.charged_bytes(),
+                        lineage_matches: original_root_matches
+                            && std::ptr::eq(imported.budget(), budget)
+                            && std::ptr::eq(payload.budget(), budget)
+                            && payload.raw().as_ptr() == raw_ptr
+                            && payload.raw_owner().charged_bytes() == raw_bytes,
+                        resources: payload.resources(),
+                        raw_ptr: raw_ptr as usize,
+                    });
+                });
+                Ok(imported)
+            }
+            Err(error) => {
+                let _ = update(|trace, _| trace.manifest.as_mut().unwrap().local_error = Some(error));
+                Err(Error::Binding)
+            }
+        }
+    }
+
+    pub(super) struct ManifestBoundary<'a>(&'a Budget);
+
+    impl<'a> ManifestBoundary<'a> {
+        pub(super) fn enter(
+            root: &'a OwnedBudget,
+            bootstrap_bytes: usize,
+            controller: &OwnedExternalCharge,
+            server_controls: Option<&OwnedExternalCharge>,
+            server_document: Option<&OwnedCharged<json::ImportedValue>>,
+            experiment: Option<&[u8]>,
+        ) -> Self {
+            let budget = root.budget();
+            let _ = update(|trace, _| {
+                trace.manifest = Some(ManifestCall {
+                    bootstrap_bytes,
+                    controller_bytes: controller.charged_bytes(),
+                    server_controller_bytes: server_controls.map_or(0, OwnedExternalCharge::charged_bytes),
+                    server_document_bytes: server_document.map_or(0, |doc| {
+                        doc.charged_bytes() + doc.payload().raw_owner().charged_bytes()
+                    }),
+                    server_owners_match: controller.is_for(budget)
+                        && server_controls.is_some_and(|guard| guard.is_for(budget))
+                        && server_document.is_some_and(|doc| {
+                            std::ptr::eq(doc.budget(), budget)
+                                && std::ptr::eq(doc.payload().budget(), budget)
+                                && Some(doc.payload().raw()) == experiment
+                        }),
+                    used_before: budget.used_bytes(),
+                    used_after: None,
+                    quote_error: None,
+                    local_error: None,
+                    local: None,
+                    used_at_config_byte_mismatch: None,
+                    used_after_config_byte_mismatch: None,
+                    config: None,
+                    policy_admitted: None,
+                    source_quote_admitted: None,
+                    source_quote_error: None,
+                    stopped_before_factory: false,
+                    working_resize: None,
+                    source_construct: None,
+                });
+            });
+            Self(budget)
+        }
+
+        pub(super) fn import_succeeded(&self) {
+            let _ = update(|trace, _| {
+                trace.manifest.as_mut().unwrap().used_after = Some(self.0.used_bytes());
+            });
+        }
+
+        pub(super) fn config_byte_mismatch(&self) {
+            let _ = update(|trace, _| {
+                trace.manifest.as_mut().unwrap().used_at_config_byte_mismatch = Some(self.0.used_bytes());
+            });
+        }
+    }
+
+    impl Drop for ManifestBoundary<'_> {
+        fn drop(&mut self) {
+            // Declared after the standing owners and before the Manifest owner:
+            // both import refusal and later byte mismatch retire Manifest
+            // charges before this observation, with standing owners still live.
+            let _ = update(|trace, _| {
+                if let Some(call) = trace.manifest.as_mut() {
+                    if call.used_after.is_none() {
+                        call.used_after = Some(self.0.used_bytes());
+                    }
+                    if call.used_at_config_byte_mismatch.is_some() {
+                        call.used_after_config_byte_mismatch = Some(self.0.used_bytes());
+                    }
+                }
+            });
+        }
+    }
+
+    pub(super) fn config_imported(
+        root: &OwnedBudget,
+        manifest: &OwnedCharged<json::ImportedValue>,
+        config: &OwnedCharged<json::ImportedValue>,
+        server: Option<&OwnedCharged<json::ImportedValue>>,
+        actual: Option<&[u8]>,
+    ) {
+        let _ = update(|trace, _| {
+            let call = trace.manifest.as_mut().unwrap();
+            call.config = Some(ConfigImport {
+                used_bytes: root.budget().used_bytes(),
+                raw_bytes: config.payload().raw_owner().charged_bytes(),
+                working_bytes: config.charged_bytes(),
+                owners_match: std::ptr::eq(manifest.budget(), root.budget())
+                    && std::ptr::eq(manifest.payload().budget(), root.budget())
+                    && std::ptr::eq(config.budget(), root.budget())
+                    && std::ptr::eq(config.payload().budget(), root.budget())
+                    && server.is_some_and(|owner| {
+                        std::ptr::eq(owner.budget(), root.budget())
+                            && std::ptr::eq(owner.payload().budget(), root.budget())
+                    }),
+                manifest_raw_matches: call.local.is_some_and(|local| {
+                    local.raw_ptr == manifest.payload().raw().as_ptr() as usize
+                        && local.raw_bytes == manifest.payload().raw_owner().charged_bytes()
+                        && local.working_bytes == manifest.charged_bytes()
+                }),
+                server_bytes_match: Some(config.payload().raw()) == actual,
+            });
+        });
+    }
+
+    pub(super) fn policy_result(admitted: bool) {
+        let _ = update(|trace, _| trace.manifest.as_mut().unwrap().policy_admitted = Some(admitted));
+    }
+
+    pub(super) fn source_quote_result<T>(result: &Result<T, original_source::Error>) {
+        let _ = update(|trace, _| {
+            let call = trace.manifest.as_mut().unwrap();
+            call.source_quote_admitted = Some(result.is_ok());
+            call.source_quote_error = result.as_ref().err().copied();
+        });
+    }
+
+    // No panic interception and no DTO advance. Only this scoped local witness
+    // can stop, after the real source quote has succeeded and before construct.
+    pub(super) fn stop_before_factory() -> bool {
+        update(|trace, mode| {
+            let call = trace.manifest.as_mut().unwrap();
+            let stop = matches!(mode, ManifestQuoteMode::LocallyMetered)
+                && call.server_owners_match
+                && call.config.is_some_and(|config| {
+                    config.owners_match && config.manifest_raw_matches && config.server_bytes_match
+                })
+                && call.policy_admitted == Some(true)
+                && call.source_quote_admitted == Some(true);
+            call.stopped_before_factory = stop;
+            stop
+        }).unwrap_or(false)
+    }
+
+    pub(super) fn resize_only_selected() -> bool {
+        update(|trace, mode| {
+            matches!(mode, ManifestQuoteMode::LocallyMeteredWorkingResize)
+                && trace.manifest.is_some_and(|call| {
+                    call.server_owners_match
+                        && call.config.is_some_and(|config| {
+                            config.owners_match && config.manifest_raw_matches && config.server_bytes_match
+                        })
+                        && call.policy_admitted == Some(true)
+                        && call.source_quote_admitted == Some(true)
+                })
+        }).unwrap_or(false)
+    }
+
+    pub(super) fn record_working_resize(witness: original_source::SourceWorkingResizeWitness) {
+        let _ = update(|trace, _| {
+            let call = trace.manifest.as_mut().unwrap();
+            call.working_resize = Some(witness);
+            call.stopped_before_factory = true;
+        });
+    }
+
+    pub(super) fn construct_selected(raw: &[u8], candidate: Option<bool>) -> Option<PostSourceStop> {
+        update(|trace, mode| {
+            let (raw_ptr, raw_len, stop) = match mode {
+                ManifestQuoteMode::LocallyMeteredSourceConstruct { raw_ptr, raw_len } =>
+                    (raw_ptr, raw_len, PostSourceStop::OrdinaryDtoRefusal),
+                ManifestQuoteMode::LocallyMeteredBackingReservation { raw_ptr, raw_len } =>
+                    (raw_ptr, raw_len, PostSourceStop::BackingReservation),
+                ManifestQuoteMode::LocallyMeteredCombinedReservation { raw_ptr, raw_len } =>
+                    (raw_ptr, raw_len, PostSourceStop::CombinedReservation),
+                ManifestQuoteMode::LocallyMeteredReplay { raw_ptr, raw_len, storage_short } =>
+                    (raw_ptr, raw_len, PostSourceStop::Replay { storage_short }),
+                _ => return None,
+            };
+            (raw_ptr == raw.as_ptr() as usize && raw_len == raw.len()
+                && candidate.is_none() && trace.manifest.is_some_and(|call| {
+                    call.server_owners_match
+                        && call.config.is_some_and(|config| {
+                            config.owners_match && config.manifest_raw_matches && config.server_bytes_match
+                        })
+                        && call.policy_admitted == Some(true)
+                        && call.source_quote_admitted == Some(true)
+                })).then_some(stop)
+        }).flatten()
+    }
+
+    // Only quote destination backing, assuming an exact config destination.
+    // No replay/index controls, work, typed state storage or config
+    // exact-decode parity. Neither probe ever builds a DTO or payload.
+    fn backing_quote(
+        root: &OwnedBudget,
+        source: &OriginalSourcePlan,
+        imported: &OwnedCharged<json::ImportedValue>,
+        controller: &OwnedExternalCharge,
+        counts: crate::plan_input::SourceCounts,
+    ) -> Result<BackingQuote, Error> {
+        let budget = root.budget();
+        let manifest = imported.payload();
+        assert!(std::ptr::eq(source.budget(), budget)
+            && std::ptr::eq(imported.budget(), budget)
+            && std::ptr::eq(manifest.budget(), budget)
+            && controller.is_for(budget));
+        assert_eq!(counts, manifest.counts());
+        let document = manifest.value();
+        let tensors = document.get("tensors").and_then(|v| v.as_object()).ok_or(Error::Binding)?.len();
+        let norms = document.get("norms").and_then(|v| v.as_object()).ok_or(Error::Binding)?.len();
+
+        // Each destination vector element (including config bytes) uses a
+        // distinct source span; decoded text covers owned strings. Only the
+        // selected retained map entries need typed node allowances.
+        let width = size_of::<u8>().max(size_of::<usize>()).max(size_of::<i64>())
+            .max(source_norms::block_element_bytes_for_test());
+        let tensor_nodes = tensors.checked_mul(source_registry::tree_entry_bytes::<(String, SourceTensor)>()?)
+            .ok_or(Error::Bounds)?;
+        let norm_nodes = norms.checked_mul(source_registry::tree_entry_bytes::<(String, BlockNorms)>()?)
+            .ok_or(Error::Bounds)?;
+        let vector_bytes = counts.spans.checked_mul(width).ok_or(Error::Bounds)?;
+        let backing_bytes = add(add(tensor_nodes, norm_nodes)?, add(counts.decoded_string_bytes, vector_bytes)?)?;
+
+        // Match try_build's actual owner layout without invoking it. External
+        // reservation adds its own guard metadata; do not count that twice.
+        let external_guard_bytes = size_of::<OwnedExternalCharge>();
+        let owner_inline_bytes = size_of::<OwnedCharged<Manifest>>()
+            .checked_sub(external_guard_bytes).ok_or(Error::Bounds)?;
+        Ok(BackingQuote { counts, tensors, norms, backing_bytes, owner_inline_bytes, external_guard_bytes })
+    }
+
+    fn exact_pressure_payload(used: usize, requested_bytes: usize) -> usize {
+        let guard_bytes = size_of::<OwnedExternalCharge>();
+        MAX_ALLOCATION_BYTES.checked_sub(used)
+            .and_then(|free| free.checked_sub(requested_bytes))
+            .and_then(|pressure| pressure.checked_sub(guard_bytes))
+            .unwrap_or_else(|| panic!(
+                "cannot add temporary pressure without changing standing: \
+                 cap={MAX_ALLOCATION_BYTES}, used={used}, requested={requested_bytes}, \
+                 pressure guard={guard_bytes}"
+            ))
+    }
+
+    pub(super) fn reserve_backing_only(
+        root: &OwnedBudget,
+        source: &OriginalSourcePlan,
+        imported: &OwnedCharged<json::ImportedValue>,
+        controller: &OwnedExternalCharge,
+        counts: crate::plan_input::SourceCounts,
+    ) -> Result<BackingReservation, Error> {
+        let quote = backing_quote(root, source, imported, controller, counts)?;
+        let payload_bytes = add(quote.backing_bytes, quote.owner_inline_bytes)?;
+        let requested_bytes = add(payload_bytes, quote.external_guard_bytes)?;
+        let budget = root.budget();
+        let used_before = budget.used_bytes();
+        let work_before = source.append_ledger_for_test().unwrap();
+        let peak_before_pressure = budget.admitted_peak_bytes();
+        let pressure_payload = exact_pressure_payload(used_before, requested_bytes);
+        let mut exact_charged_bytes = 0;
+        for shortfall in [1, 0] {
+            let pressure = root.charge_external(add(pressure_payload, shortfall)?)
+                .map_err(prefix_bounds_error)?;
+            let pressured = budget.used_bytes();
+            assert!(pressure.is_for(budget));
+            assert_eq!(pressured, used_before + pressure.charged_bytes());
+            assert_eq!(MAX_ALLOCATION_BYTES - pressured, requested_bytes - shortfall);
+            assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+            if shortfall == 1 {
+                let peak = budget.admitted_peak_bytes();
+                assert_eq!(root.charge_external(payload_bytes).err(), Some(NativeError::Resource));
+                assert_eq!(budget.admitted_peak_bytes(), peak);
+            } else {
+                let guard = root.charge_external(payload_bytes).expect("exact backing reservation");
+                assert!(guard.is_for(budget));
+                assert_eq!(guard.payload_bytes(), payload_bytes);
+                exact_charged_bytes = guard.charged_bytes();
+                assert_eq!(exact_charged_bytes, requested_bytes);
+                assert_eq!(budget.used_bytes(), MAX_ALLOCATION_BYTES);
+                assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+                drop(guard);
+            }
+            assert_eq!(budget.used_bytes(), pressured);
+            assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+            drop(pressure);
+            assert_eq!(budget.used_bytes(), used_before);
+            assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+        }
+        // Synthetic pressure advances the monotonic reservation high-water mark.
+        // This worker run stops here; only live standing and work are restored.
+        Ok(BackingReservation {
+            quote,
+            exact_charged_bytes, used_before, used_after: budget.used_bytes(), work_before,
+            peak_before_pressure, peak_after_pressure: budget.admitted_peak_bytes(),
+        })
+    }
+
+    // Combined reservation only: the four named charges may coexist. Owned
+    // typed-state storage, cursor and escaped-decoder controls, and all work
+    // remain unquoted. No full fit, exact config decode parity or overlapping
+    // indexes claimed.
+    pub(super) fn reserve_combined_only(
+        root: &OwnedBudget,
+        source: &OriginalSourcePlan,
+        imported: &OwnedCharged<json::ImportedValue>,
+        controller: &OwnedExternalCharge,
+        counts: crate::plan_input::SourceCounts,
+    ) -> Result<CombinedReservation, Error> {
+        let quote = backing_quote(root, source, imported, controller, counts)?;
+        let dto_payload = add(quote.backing_bytes, quote.owner_inline_bytes)?;
+        let dto_charge = add(dto_payload, quote.external_guard_bytes)?;
+        let replay_payload = ChargedWitness::payload_bytes(imported.payload()).map_err(prefix_bounds_error)?;
+        let index_payload = retained_index_payload_bytes(quote.tensors.max(quote.norms))
+            .map_err(prefix_bounds_error)?;
+        // At most one escaped decoded text backing at a time. This is its
+        // byte allowance, not a String owner, decoding scratch or work quote.
+        let escaped_payload = quote.counts.largest_string;
+        let borrowed_guard_bytes = size_of::<ExternalCharge<'_>>();
+        let replay_charge = add(replay_payload, borrowed_guard_bytes)?;
+        let index_charge = add(index_payload, borrowed_guard_bytes)?;
+        let escaped_charge = add(escaped_payload, borrowed_guard_bytes)?;
+        let prior_charge = add(add(dto_charge, replay_charge)?, index_charge)?;
+        let combined_charged_bytes = add(prior_charge, escaped_charge)?;
+        let budget = root.budget();
+        let used_before = budget.used_bytes();
+        let work_before = source.append_ledger_for_test().unwrap();
+        let peak_before_reservation = budget.admitted_peak_bytes();
+        let used_with_prior = add(used_before, prior_charge)?;
+        let pressure_payload = exact_pressure_payload(used_with_prior, escaped_charge);
+
+        let dto = root.charge_external(dto_payload).map_err(prefix_bounds_error)?;
+        assert!(dto.is_for(budget));
+        assert_eq!((dto.payload_bytes(), dto.charged_bytes()), (dto_payload, dto_charge));
+        let replay = budget.charge_external(replay_payload).map_err(prefix_bounds_error)?;
+        assert!(replay.is_for(budget));
+        assert_eq!((replay.payload_bytes(), replay.charged_bytes()), (replay_payload, replay_charge));
+        let index = budget.charge_external(index_payload).map_err(prefix_bounds_error)?;
+        assert!(index.is_for(budget));
+        assert_eq!((index.payload_bytes(), index.charged_bytes()), (index_payload, index_charge));
+        assert_eq!(budget.used_bytes(), used_with_prior);
+        assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+
+        let reserve_escaped = || budget.charge_external(escaped_payload).map(|guard| {
+            assert!(guard.is_for(budget));
+            assert_eq!((guard.payload_bytes(), guard.charged_bytes()), (escaped_payload, escaped_charge));
+            assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+            guard
+        });
+        // Measure the actual four-guard standing before synthetic pressure can
+        // raise the monotonic peak; it need not exceed an earlier worker peak.
+        let escaped = reserve_escaped().map_err(prefix_bounds_error)?;
+        let used_at_combined = budget.used_bytes();
+        assert_eq!(used_at_combined, add(used_before, combined_charged_bytes)?);
+        let peak_before_pressure = budget.admitted_peak_bytes();
+        assert_eq!(peak_before_pressure, peak_before_reservation.max(used_at_combined));
+        drop(escaped);
+        assert_eq!(budget.used_bytes(), used_with_prior);
+
+        for shortfall in [1, 0] {
+            let pressure = root.charge_external(add(pressure_payload, shortfall)?)
+                .map_err(prefix_bounds_error)?;
+            assert!(pressure.is_for(budget));
+            let pressured = budget.used_bytes();
+            assert_eq!(pressured, add(used_with_prior, pressure.charged_bytes())?);
+            assert_eq!(MAX_ALLOCATION_BYTES - pressured, escaped_charge - shortfall);
+            if shortfall == 1 {
+                let peak = budget.admitted_peak_bytes();
+                assert_eq!(reserve_escaped().err(), Some(NativeError::Resource));
+                assert_eq!(budget.admitted_peak_bytes(), peak);
+            } else {
+                let escaped = reserve_escaped().expect("exact final guard with other charges live");
+                assert_eq!(budget.used_bytes(), MAX_ALLOCATION_BYTES);
+                drop(escaped);
+            }
+            assert_eq!(budget.used_bytes(), pressured);
+            assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+            drop(pressure);
+            assert_eq!(budget.used_bytes(), used_with_prior);
+            assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+        }
+        drop(index);
+        assert_eq!(budget.used_bytes(), used_with_prior - index_charge);
+        drop(replay);
+        assert_eq!(budget.used_bytes(), used_before + dto_charge);
+        drop(dto);
+        assert_eq!(budget.used_bytes(), used_before);
+        assert_eq!(source.append_ledger_for_test().unwrap(), work_before);
+        Ok(CombinedReservation {
+            quote, replay_payload, index_payload, escaped_payload, borrowed_guard_bytes,
+            combined_charged_bytes, used_before, used_at_combined, used_after: budget.used_bytes(),
+            work_before, peak_before_reservation, peak_before_pressure,
+            peak_after_pressure: budget.admitted_peak_bytes(),
+        })
+    }
+
+    pub(super) fn replay_through_retirement(
+        root: &OwnedBudget,
+        source: &OriginalSourcePlan,
+        imported: &OwnedCharged<json::ImportedValue>,
+        storage_short: bool,
+    ) -> ReplayRetirement {
+        let budget = root.budget();
+        let owner = imported.payload();
+        assert!(std::ptr::eq(source.budget(), budget)
+            && std::ptr::eq(imported.budget(), budget)
+            && std::ptr::eq(owner.budget(), budget)
+            && std::ptr::eq(owner.raw_owner().budget(), budget));
+        let used_before = budget.used_bytes();
+        let ledger_before = source.append_ledger_for_test().unwrap();
+
+        // Quote/layout, narrowing, controller acquisition, and source entry,
+        // commit and abandon controls are outside R. The primitive's +1 is
+        // its entry fee, not a bound on those controls. No outer local meter.
+        let (payload_bytes, replay_work) = ChargedWitness::quote_replay(owner).unwrap();
+        let replay_work = u64::try_from(replay_work).unwrap();
+        let replay_bytes = payload_bytes + size_of::<ExternalCharge<'_>>();
+        let control_payload = OriginalSourcePlan::primitive_attempt_control_bytes().unwrap();
+        let controller = root.charge_external(control_payload).unwrap();
+        let control_bytes = controller.charged_bytes();
+        assert_eq!(control_bytes, control_payload + size_of::<OwnedExternalCharge>());
+        let used_with_controller = used_before + control_bytes;
+        assert_eq!(budget.used_bytes(), used_with_controller);
+
+        // Only the refusal invocation adds synthetic pressure. Do not reserve
+        // replay storage here: new_with_layout performs its only admission.
+        let pressure = storage_short.then(|| {
+            let payload = exact_pressure_payload(used_with_controller, replay_bytes - 1);
+            root.charge_external(payload).unwrap()
+        });
+        let pressure_bytes = pressure.as_ref().map_or(0, OwnedExternalCharge::charged_bytes);
+        let used_before_replay = budget.used_bytes();
+        assert_eq!(used_before_replay, used_with_controller + pressure_bytes);
+        if storage_short {
+            assert_eq!(MAX_ALLOCATION_BYTES - used_before_replay, replay_bytes - 1);
+        }
+        assert_eq!(source.append_ledger_for_test().unwrap(), ledger_before);
+        let attempt = source.begin_primitive_attempt(controller, replay_work).unwrap();
+        let ledger_live = source.append_ledger_for_test().unwrap();
+        assert_eq!(budget.used_bytes(), used_before_replay);
+        let peak_before_replay = budget.admitted_peak_bytes();
+        let factories = crate::plan_input::allocation_factories_for_test;
+        let factories_before = factories();
+        let replay = ChargedWitness::new_with_layout(owner, json_limits(), payload_bytes);
+        let result = if storage_short {
+            let Err(error) = replay else { panic!("one-byte-short replay unexpectedly fit") };
+            assert_eq!(error, json::Error::Native(NativeError::Resource));
+            assert_eq!(factories(), factories_before);
+            assert_eq!(budget.admitted_peak_bytes(), peak_before_replay);
+            assert_eq!(budget.used_bytes(), used_before_replay);
+            assert_eq!(source.append_ledger_for_test().unwrap(), ledger_live);
+            drop(attempt);
+            Err(error)
+        } else {
+            let witness = replay.expect("unpressured replay must fit");
+            assert!(std::ptr::eq(witness.witness().imported(), owner));
+            let spans = owner.counts().spans;
+            assert_eq!(witness.witness().span_len_capacity(), (spans, spans));
+            assert_eq!(factories(), factories_before + 1);
+            assert_eq!(budget.used_bytes(), used_before_replay + replay_bytes);
+            assert_eq!(source.append_ledger_for_test().unwrap(), ledger_live);
+            drop(witness);
+            assert_eq!(budget.used_bytes(), used_before_replay);
+            assert_eq!(source.append_ledger_for_test().unwrap(), ledger_live);
+            let returned = attempt.commit().unwrap();
+            assert!(returned.is_for(budget));
+            assert_eq!((returned.payload_bytes(), returned.charged_bytes()), (control_payload, control_bytes));
+            assert_eq!(budget.used_bytes(), used_before_replay);
+            drop(returned);
+            Ok(())
+        };
+        // Observe commit/abandon with the genuine original still live, before
+        // retiring pressure and then the worker owners in the caller.
+        let ledger_final = source.append_ledger_for_test().unwrap();
+        assert_eq!(budget.used_bytes(), used_before + pressure_bytes);
+        drop(pressure);
+        assert_eq!(budget.used_bytes(), used_before);
+        assert_eq!(source.append_ledger_for_test().unwrap(), ledger_final);
+        ReplayRetirement { payload_bytes, replay_work, result, ledger_before, ledger_live, ledger_final }
+    }
+
+    pub(super) fn record_construct(witness: SourceConstruct) {
+        let _ = update(|trace, _| trace.manifest.as_mut().unwrap().source_construct = Some(witness));
+    }
+}
+
 fn import_json(root: &OwnedBudget, raw: &[u8]) -> Result<OwnedCharged<json::ImportedValue>, Error> {
     let original = original_source::acquire_raw(root, raw).map_err(|_| Error::Bounds)?;
     import_json_owner(root, original)
@@ -1082,13 +2537,42 @@ fn import_json_owner(
     root: &OwnedBudget,
     original: OwnedCharged<Vec<u8>>,
 ) -> Result<OwnedCharged<json::ImportedValue>, Error> {
+    let quote_refused = |_error| {
+        #[cfg(test)]
+        worker_intake_observation::quote_refused(_error);
+        Error::Binding
+    };
+    #[cfg(test)]
+    {
+        use worker_intake_observation::ManifestQuoteMode;
+        let mode = worker_intake_observation::enter_json();
+        if !matches!(mode, ManifestQuoteMode::Ordinary) {
+            let working = root
+                .charge_external(json::local_bootstrap_bytes().map_err(|_| Error::Bounds)?)
+                .map_err(|_| Error::Bounds)?;
+            if matches!(mode, ManifestQuoteMode::LocallyMetered | ManifestQuoteMode::LocallyMeteredWorkingResize
+                | ManifestQuoteMode::LocallyMeteredSourceConstruct { .. }
+                | ManifestQuoteMode::LocallyMeteredBackingReservation { .. }
+                | ManifestQuoteMode::LocallyMeteredCombinedReservation { .. }
+                | ManifestQuoteMode::LocallyMeteredReplay { .. }) {
+                return worker_intake_observation::construct_local(root, original, working);
+            }
+            // Quote-only witness: a pass is a failed test, not a construction
+            // route. Move the acquired owner once; never retry an ordinary refusal.
+            let error = json::quote_fresh_small_map_ordinary_numeric_for_test(
+                original, working, json_limits(),
+            )
+            .expect_err("worker Manifest next-refusal witness passed the numeric gate");
+            return Err(quote_refused(error));
+        }
+    }
     json::quote(
         original,
         root.charge_external(json::bootstrap_bytes().map_err(|_| Error::Bounds)?)
             .map_err(|_| Error::Bounds)?,
         json_limits(),
     )
-    .map_err(|_| Error::Binding)?
+    .map_err(quote_refused)?
     .construct()
     .map_err(|_| Error::Binding)
 }
@@ -1210,7 +2694,17 @@ impl PublicSnapshotOwner {
         directory: Option<&snapshot_directory::OwnedSnapshotDirectory>,
     ) -> Result<Self, Error> {
         match mode {
-            SourceSnapshotMode::Legacy => Self::new(importer.finish().map_err(|_| Error::Binding)?, root),
+            SourceSnapshotMode::Legacy => {
+                #[cfg(all(test, unix))]
+                {
+                    i64le_eof_observation::before_finish(&importer, imports, root, directory);
+                    let result = importer.finish();
+                    i64le_eof_observation::after_finish(&result, imports, root, directory);
+                    Self::new(result.map_err(|_| Error::Binding)?, root)
+                }
+                #[cfg(not(all(test, unix)))]
+                { Self::new(importer.finish().map_err(|_| Error::Binding)?, root) }
+            }
             SourceSnapshotMode::Candidate => Self::finish_candidate(
                 importer, original, controller, imports, root, directory.ok_or(Error::Binding)?,
             ),
@@ -1499,7 +2993,14 @@ impl SourceRequestImport {
         let server_document = server
             .map(|(experiment, _)| import_json(&root, experiment))
             .transpose()?;
+        #[cfg(test)]
+        let manifest_boundary = worker_intake_observation::ManifestBoundary::enter(
+            &root, bootstrap, &controller, _server_controls.as_ref(),
+            server_document.as_ref(), server.map(|(experiment, _)| experiment),
+        );
         let imported = import_json(&root, raw)?;
+        #[cfg(test)]
+        manifest_boundary.import_succeeded();
         let counts = imported.payload().counts();
         let document = imported.payload().value();
         if document.get("storage").is_some() {
@@ -1535,6 +3036,10 @@ impl SourceRequestImport {
                     .zip(actual)
                     .all(|(value, byte)| value.as_u64() == Some(u64::from(*byte)))
             {
+                #[cfg(test)]
+                if config_values.len() == actual.len() {
+                    manifest_boundary.config_byte_mismatch();
+                }
                 return Err(Error::Binding);
             }
             // The actual SERVER configuration is the original factory input.
@@ -1567,8 +3072,17 @@ impl SourceRequestImport {
                 .map_err(|_| Error::Binding)?;
             import_json_owner(&root, config)?
         };
+        #[cfg(test)]
+        worker_intake_observation::config_imported(
+            &root, &imported, &config, server_document.as_ref(), server.map(|(_, actual)| actual),
+        );
+        #[cfg(test)]
+        drop(manifest_boundary);
         let (limits, storage) = if let Some(server_document) = &server_document {
-            source_policy::admitted_choice(server_document, &config, Some(&imported), workload)?
+            let choice = source_policy::admitted_choice(server_document, &config, Some(&imported), workload);
+            #[cfg(test)]
+            worker_intake_observation::policy_result(choice.is_ok());
+            choice?
         } else {
             (
                 source_limits(),
@@ -1580,33 +3094,127 @@ impl SourceRequestImport {
             let request = request_source_limits(workload.max_new_tokens)?;
             let bootstrap = original_source::request_bootstrap_bytes(&config, limits, request)
                 .map_err(|_| Error::Bounds)?;
-            let quote = original_source::quote_request(config,
+            let quoted = original_source::quote_request(config,
                 root.charge_external(bootstrap).map_err(|_| Error::Bounds)?, workload, limits, request,
-            ).map_err(|_| Error::Binding)?;
+            );
+            #[cfg(test)]
+            worker_intake_observation::source_quote_result(&quoted);
+            let quote = quoted.map_err(|_| Error::Binding)?;
+            #[cfg(test)]
+            if worker_intake_observation::stop_before_factory() { return Err(Error::Binding); }
             #[cfg(test)] test_policy_factory_trap();
             quote.construct().map_err(|_| Error::Binding)?.into_transport()
         } else {
             // Generic Expanded/isolated and inactive Candidate stay generic.
             let bootstrap = original_source::bootstrap_bytes(&config, limits).map_err(|_| Error::Bounds)?;
-            let quote = original_source::quote(config,
+            let quoted = original_source::quote(config,
                 root.charge_external(bootstrap).map_err(|_| Error::Bounds)?, workload, limits,
-            ).map_err(|_| Error::Binding)?;
+            );
+            #[cfg(test)]
+            worker_intake_observation::source_quote_result(&quoted);
+            let quote = quoted.map_err(|_| Error::Binding)?;
+            #[cfg(test)]
+            if worker_intake_observation::stop_before_factory() { return Err(Error::Binding); }
+            #[cfg(test)]
+            if storage == crate::replicated_decoder::sdk::SourceStorage::Expanded
+                && worker_intake_observation::resize_only_selected() {
+                let witness = quote.working_resize_witness_for_test(root.budget());
+                worker_intake_observation::record_working_resize(witness);
+                return Err(Error::Binding);
+            }
+            #[cfg(test)]
+            if let Some(stop) = worker_intake_observation::construct_selected(raw, candidate_directory)
+                .filter(|_| storage == crate::replicated_decoder::sdk::SourceStorage::Expanded) {
+                // Only the explicitly scoped synthetic fixture may enter this
+                // arm. The original constructor and all its admissions remain
+                // unchanged; no checkpoint/weight factory is involved.
+                assert_eq!(workload.batch, 1);
+                assert_eq!(workload.max_input_tokens, 4);
+                assert_eq!(workload.max_new_tokens, 2);
+                assert_eq!(quote.raw_configuration_for_construct_witness(),
+                    include_bytes!("../../../../tests/fixtures/qwen25_0_5b_config.json"));
+                let used_before = root.budget().used_bytes();
+                test_policy_factory_trap();
+                let result = quote.construct();
+                let used_after_construct = root.budget().used_bytes();
+                let typed_result = result.as_ref().map(|_| ()).map_err(|error| *error);
+                use worker_intake_observation::PostSourceStop;
+                let mut backing_reservation = None;
+                let mut combined_reservation = None;
+                let mut replay = None;
+                let (dto_reservation_refusal, refusal) = match (stop, result.as_ref()) {
+                    (PostSourceStop::BackingReservation, Ok(source)) => {
+                        backing_reservation = Some(worker_intake_observation::reserve_backing_only(
+                            &root, source, &imported, &controller, counts,
+                        )?);
+                        (None, Error::Binding)
+                    }
+                    (PostSourceStop::CombinedReservation, Ok(source)) => {
+                        combined_reservation = Some(worker_intake_observation::reserve_combined_only(
+                            &root, source, &imported, &controller, counts,
+                        )?);
+                        (None, Error::Binding)
+                    }
+                    (PostSourceStop::Replay { storage_short }, Ok(source)) => {
+                        replay = Some(worker_intake_observation::replay_through_retirement(
+                            &root, source, &imported, storage_short,
+                        ));
+                        (None, Error::Binding)
+                    }
+                    (PostSourceStop::OrdinaryDtoRefusal, Ok(source)) => {
+                        let payload_bytes = manifest_dto_bytes(counts)?;
+                        let budget = root.budget();
+                        let live_owners_match = std::ptr::eq(source.budget(), budget)
+                            && std::ptr::eq(imported.budget(), budget)
+                            && std::ptr::eq(imported.payload().budget(), budget)
+                            && controller.is_for(budget);
+                        let ledger_before = source.append_ledger_for_test().unwrap();
+                        let used_before_reserve = budget.used_bytes();
+                        // Same native reservation as ordinary intake. Refusal
+                        // yields no guard for the downstream work debit or builder.
+                        let Err(native_error) = root.charge_external(payload_bytes) else {
+                            panic!("pinned Qwen Manifest DTO reservation unexpectedly fit");
+                        };
+                        let witness = worker_intake_observation::DtoReservationRefusal {
+                            payload_bytes,
+                            native_error,
+                            used_before_reserve,
+                            used_after_refusal: budget.used_bytes(),
+                            live_owners_match,
+                            ledger_before,
+                            ledger_after: source.append_ledger_for_test().unwrap(),
+                        };
+                        (Some(witness), prefix_bounds_error(native_error))
+                    }
+                    // Preserve ordinary source-constructor error mapping.
+                    (_, Err(_)) => (None, Error::Binding),
+                };
+                drop(result);
+                let used_after_source_retired = root.budget().used_bytes();
+                drop(imported);
+                let used_after_manifest_retired = root.budget().used_bytes();
+                drop(server_document);
+                drop(_server_controls);
+                drop(controller);
+                worker_intake_observation::record_construct(worker_intake_observation::SourceConstruct {
+                    source_result: typed_result,
+                    used_before,
+                    used_after_construct,
+                    dto_reservation_refusal,
+                    backing_reservation,
+                    combined_reservation,
+                    replay,
+                    used_after_source_retired,
+                    used_after_manifest_retired,
+                    used_after_worker_owners_retired: root.budget().used_bytes(),
+                });
+                return Err(refusal);
+            }
             #[cfg(test)] test_policy_factory_trap();
             quote.construct().map_err(|_| Error::Binding)?
         };
-        // Manifest DTO bound from the SAME admitted immutable C9 tree. Price a
-        // complete typed tree node per JSON span (including staging/overwrite),
-        // plus all decoded text. This is deliberately conservative, no MAX-cap
-        // credit or unbounded serde parse. Borrowed Value deserialization only.
-        let node = source_registry::tree_entry_bytes::<(String, SourceTensor)>()?
-            .max(source_registry::tree_entry_bytes::<(String, BlockNorms)>()?);
-        let dto_bytes = counts
-            .spans
-            .checked_mul(node)
-            .and_then(|n| n.checked_add(counts.decoded_string_bytes))
-            .and_then(|n| n.checked_add(size_of::<Manifest>()))
-            .ok_or(Error::Bounds)?;
-        let dto_guard = root.charge_external(dto_bytes).map_err(|_| Error::Bounds)?;
+        let dto_bytes = manifest_dto_bytes(counts)?;
+        let dto_guard = root.charge_external(dto_bytes).map_err(prefix_bounds_error)?;
         // Prepay the borrowed typed-DTO pass under the genuine source's same
         // cumulative ledger before serde allocates. No JSON reparse or Value
         // clone. Opaque serde/private allocator CPU remains unqualified.
@@ -1666,6 +3274,63 @@ impl SourceRequestImport {
             .payload()
             .session)
     }
+    #[cfg(test)]
+    pub(in crate::replicated_decoder) fn check_collected_contained_norms_for_tests(
+        &self,
+        collection_root: &pllm_garble::shared_allocation::Budget,
+    ) -> Result<(), Error> {
+        let pending = self.0.as_ref().ok_or(Error::Retired)?;
+        let root = pending.root.budget();
+        if !matches!(&pending.raw, SourceIngressRaw::CollectedHeader(_))
+            || !std::ptr::eq(root, collection_root)
+        {
+            return Err(Error::Binding);
+        }
+        pending.importer.require_contained_norms(root)
+    }
+
+    #[cfg(test)]
+    pub(in crate::replicated_decoder) fn replay_collected_for_tests(
+        &mut self,
+        collection_root: &Budget,
+        actual_directory: &dyn pllm_core::public_file::SnapshotDirectory,
+        traverse: impl for<'a> FnOnce(CollectedReplay<'a>) -> Result<CollectedReplay<'a>, Error>,
+    ) -> Result<(), Error> {
+        use ingress::collected_header_probe::{advance, Step};
+        let mut guard = CollectedReplayGuard { import: Some(self), collection_root };
+        advance(Step::ConstructCandidateImporter, Step::CheckContainedNorms);
+        let import = guard.import.as_deref_mut().ok_or(Error::Retired)?;
+        let pending = import.0.as_ref().ok_or(Error::Retired)?;
+        let root = pending.root.budget();
+        if !matches!(&pending.raw, SourceIngressRaw::CollectedHeader(_))
+            || pending.storage != crate::replicated_decoder::sdk::SourceStorage::Compact
+            || !std::ptr::eq(root, collection_root)
+            || !std::ptr::eq(root, pending.original.budget())
+            || !std::ptr::eq(root, pending.raw.budget())
+            || !std::ptr::eq(root, pending.manifest.budget())
+            || !pending.controller.is_for(root) || !pending.registry.is_for(root)
+            || !pending.imports.is_for(root)
+        {
+            return Err(Error::Binding);
+        }
+        pending.importer.require_contained_norms(root)?;
+        let directory = pending.directory.as_deref().ok_or(Error::Binding)?;
+        if !std::ptr::addr_eq(directory, actual_directory as *const _ as *const ()) {
+            return Err(Error::Binding);
+        }
+        directory.check_directory_sponsor(root)?;
+        pending.importer.check_installed_replay_directory(actual_directory)?;
+        advance(Step::CheckContainedNorms, Step::FirstRawRead);
+
+        // A failed frame cannot return its cursor. Raw read and post-append
+        // failures also leave the guard armed. The original finish gate remains
+        // with SourceCollector after this complete traversal returns.
+        let CollectedReplay { .. } = traverse(CollectedReplay { import: &mut *import })?;
+        import.0.as_ref().ok_or(Error::Retired)?.importer.installed_replay_complete()?;
+        guard.import = None;
+        Ok(())
+    }
+
     pub fn append(&mut self, key: &str, offset: usize, bytes: &[u8]) -> Result<(), Error> {
         #[cfg(test)]
         test_policy_factory_trap();
@@ -2042,6 +3707,11 @@ fn pending_transition_mode(
         ingress.root.budget()
             .admit_peak(ingress.root.budget().used_bytes())
             .map_err(|_| Error::Bounds)?;
+        #[cfg(test)]
+        if matches!(mode, SourceSnapshotMode::Candidate) {
+            use ingress::collected_header_probe::{advance, Step};
+            advance(Step::IntoPendingCandidate, Step::ConstructCandidateImporter);
+        }
         let importer = match mode {
             SourceSnapshotMode::Legacy => PublicSourceImport::new_checked_location(
                 &descriptors,

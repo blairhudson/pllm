@@ -210,6 +210,9 @@ mod query_bounds;
 #[path = "source_shape_projection_quote_retirement_bridge.rs"]
 mod retirement_bridge;
 
+#[path = "source_shape_projection_quote_initialized_pairs.rs"]
+mod initialized_pairs;
+
 #[cfg(test)]
 #[path = "source_shape_projection_quote_retirement_bridge_tests.rs"]
 mod retirement_bridge_tests;

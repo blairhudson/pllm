@@ -8,6 +8,9 @@ mod checked_row_energy;
 #[allow(dead_code)]
 mod body_tensor_integration;
 pub mod cost;
+// Inert arithmetic shared by observation and publisher quote witnesses.
+#[allow(dead_code)]
+mod experiment_observation_lookup_quote;
 mod norm_bounds;
 mod policy;
 // Closed factories/publication remain compiler-private; no default route.
@@ -44,8 +47,7 @@ pub(crate) use program::source_entry::ingress::{RawHeaderStage, stage_t_header};
 #[cfg(test)]
 mod tests;
 
-// Keep the private model factory in the library test crate, not the shared
-// source_norms module also mounted by tests/replicated_source_norms.rs.
+// Use the decoder's private fixture factory for generated schedule parity.
 #[cfg(test)]
 #[test]
 fn generated_bounded_schedule_parity_including_real_bias() {

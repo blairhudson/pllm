@@ -3,6 +3,13 @@ use super::*;
 use source_bias::handoff::{self, Compiled};
 
 fn fixture(width: usize) -> (Fixture, Vec<i64>, Vec<i64>) {
+    fixture_with_bias(width, |i| if i % 2 == 0 { -7 } else { 3 })
+}
+
+fn fixture_with_bias(
+    width: usize,
+    column_bias: impl Fn(usize) -> i64,
+) -> (Fixture, Vec<i64>, Vec<i64>) {
     let config = serde_json::to_vec(&serde_json::json!({
         "model_type":"qwen2", "hidden_size":width, "intermediate_size":2,
         "num_hidden_layers":1, "num_attention_heads":1, "num_key_value_heads":1,
@@ -45,11 +52,7 @@ fn fixture(width: usize) -> (Fixture, Vec<i64>, Vec<i64>) {
                         0
                     }
                 } else if key.ends_with("q_proj.bias") {
-                    if i % 2 == 0 {
-                        -7
-                    } else {
-                        3
-                    }
+                    column_bias(i)
                 } else {
                     0
                 }
@@ -115,43 +118,75 @@ fn fixture(width: usize) -> (Fixture, Vec<i64>, Vec<i64>) {
 #[test]
 fn creation_to_body_bias_to_original_reshape_preserves_directed_wire_and_both_components() {
     for width in [2, 34] {
-        let (fixture, weight, bias) = fixture(width);
-        let registry = SourceRegistry::from_manifest(&fixture.manifest).unwrap();
-        let mut case = Case::new(&fixture, &registry);
-        let done = complete(&mut case);
-        let mut program = finalize(&mut case, done);
-        assert_eq!(fixture.manifest.program, [0; 32]);
-        let mut owner = program.take_source_bias(0).unwrap();
-        assert!(matches!(program.take_source_bias(0), Err(Error::Retired)));
-        let d = owner.description();
-        assert_eq!(d.geometry, [4, width, width]);
-        let Code::TensorLoop {
-            program: full,
-            tail,
-            ..
-        } = &program.recipe(d.first + 2).code
-        else {
-            panic!("original rescale missing")
-        };
-        assert_eq!(full.lanes(), d.lanes().min(128));
-        assert_eq!(tail.is_some(), width == 34);
-        owner.check(&program, &registry).unwrap();
-        owner.assert_foreign_bindings_rejected(&program, &registry);
-        let compiled =
-            Compiled::prepare(Arc::clone(&program), owner, &registry, MAX_PROGRAM_BYTES).unwrap();
-        // Only NOW construct independent original executable oracle.
-        let expected = original(&fixture);
-        assert_eq!(program.digest(), expected.digest());
-        assert_eq!(program.work_budget(), expected.work_budget());
-        handoff::route_tests::qualify(
-            compiled,
-            fresh(expected, &fixture.public, false),
-            fresh(program, &fixture.public, true),
-            &registry,
-            &weight,
-            &bias,
-        );
+        qualify_fixture(width, fixture(width));
     }
+}
+
+#[test]
+fn genuine_four_by_34_nonperiodic_bias_resets_inside_original_tiles() {
+    // The admitted original fixture caps feature width at 128 and fixes four
+    // prompt rows. Do not widen its limits to manufacture a 3x130 qualification.
+    // Distinct signed Q18 integers distinguish every column, including offsets
+    // that the original alternating bias could accidentally identify.
+    let fixture = fixture_with_bias(34, |i| i as i64 - 17);
+    assert_eq!(fixture.2, (-17..17).collect::<Vec<i64>>());
+    qualify_fixture(34, fixture);
+}
+
+fn qualify_fixture(width: usize, (fixture, weight, bias): (Fixture, Vec<i64>, Vec<i64>)) {
+    let registry = SourceRegistry::from_manifest(&fixture.manifest).unwrap();
+    let mut case = Case::new(&fixture, &registry);
+    let done = complete(&mut case);
+    let mut program = finalize(&mut case, done);
+    assert_eq!(fixture.manifest.program, [0; 32]);
+    let mut owner = program.take_source_bias(0).unwrap();
+    assert!(matches!(program.take_source_bias(0), Err(Error::Retired)));
+    let d = owner.description();
+    assert_eq!(d.geometry, [4, width, width]);
+    let Code::TensorLoop {
+        program: full,
+        tail,
+        ..
+    } = &program.recipe(d.first + 2).code
+    else {
+        panic!("original rescale missing")
+    };
+    assert_eq!(full.lanes(), d.lanes().min(128));
+    assert_eq!(tail.is_some(), width == 34);
+    if width == 34 {
+        assert_eq!(d.lanes(), 136);
+        assert_eq!(tail.as_ref().unwrap().lanes(), 8);
+        let tiles: Vec<_> = (d.bias_start()..d.end)
+            .step_by(3)
+            .map(|first| program.recipe(first + 2).lanes)
+            .collect();
+        assert_eq!(tiles, [128, 8]);
+        // All three column resets occur strictly inside the first tile.
+        // The tail starts at column 26, not at column zero.
+        for reset in [34, 68, 102] {
+            assert_eq!(reset % width, 0);
+            assert!(reset > 0 && reset < tiles[0]);
+            assert_eq!(d.output_word(reset), (d.bias_start() + 2, reset));
+        }
+        assert_eq!(128 % width, 26);
+        assert_eq!(d.output_word(128), (d.bias_start() + 5, 0));
+    }
+    owner.check(&program, &registry).unwrap();
+    owner.assert_foreign_bindings_rejected(&program, &registry);
+    let compiled =
+        Compiled::prepare(Arc::clone(&program), owner, &registry, MAX_PROGRAM_BYTES).unwrap();
+    // Only NOW construct independent original executable oracle.
+    let expected = original(&fixture);
+    assert_eq!(program.digest(), expected.digest());
+    assert_eq!(program.work_budget(), expected.work_budget());
+    handoff::route_tests::qualify(
+        compiled,
+        fresh(expected, &fixture.public, false),
+        fresh(program, &fixture.public, true),
+        &registry,
+        &weight,
+        &bias,
+    );
 }
 
 #[test]

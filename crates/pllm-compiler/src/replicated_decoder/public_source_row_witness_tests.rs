@@ -1,171 +1,10 @@
 //! Dormant importer arithmetic witness. No production/seal routing.
 use super::*;
-use super::super::source::encode_and_append_norm as word_prefix;
 
 const M: u128 = 1 << 40;
 
-struct RowProof<'a> {
-    // Borrow the actual immutable pending descriptor and its actual cursor.
-    // Neither a caller token nor a cloned descriptor can authorize arithmetic.
-    _tensor: &'a SourceTensor,
-    _cursor: &'a usize,
-}
-
-impl<'a> RowProof<'a> {
-    fn classify(tensor: &'a SourceTensor, cursor: &'a usize) -> Option<Self> {
-        if tensor.row_l1.is_none() && tensor.row_squared_norm.is_none()
-            && tensor.row_l1_squared_sum.is_none() { return None; }
-        let [rows, columns] = tensor.shape.as_slice() else { return None; };
-        if *rows == 0 || *columns == 0 { return None; }
-        // Conservatively recheck the genuine descriptor product rather than
-        // borrowing a shape-admission claim from an unrelated inventory.
-        let n = rows.checked_mul(*columns)?;
-        if n > 1 << 29 || *columns > 1 << 18 { return None; }
-        let c = u128::try_from(*columns).ok()?;
-        let r = u128::try_from(*rows).ok()?;
-        let l1 = c.checked_mul(M)?;
-        let squares = c.checked_mul(M.checked_mul(M)?)?;
-        let energy = r.checked_mul(l1.checked_mul(l1)?)?;
-        if l1 > 1 << 58 || squares > 1 << 98 || energy > 1 << 127 {
-            return None;
-        }
-        // Encoder admits |v| <= M, equality included. Every accumulated term
-        // is nonnegative: any row prefix <= C*M, square prefix <= C*M^2,
-        // and any completed-row prefix <= R*(C*M)^2 = N*C*M^2.
-        // Thus every addition and both original pow(2) operations fit, including
-        // cross-frame carry. Fresh import/reset supplies zero initial state;
-        // this method cannot inject state, skip words, or change the cursor.
-        Some(Self { _tensor: tensor, _cursor: cursor })
-    }
-}
-
-impl PublicSourceImport {
-    // Independent dormant body: no forwarding to ordinary append. Only its
-    // three additions differ, through the same lexical arithmetic leaf.
-    fn append_row_witness(&mut self, key: &str, offset: usize, bytes: &[u8]) -> Result<(), String> {
-        let mut pending = self.0.take().ok_or("public source importer is retired")?;
-        #[cfg(test)]
-        KEY_APPEND_UNWIND.with(|flag| {
-            if flag.replace(false) { panic!("candidate append retirement unwind"); }
-        });
-        let (name, tensor) = pending
-            .tensors
-            .get(pending.cursor)
-            .ok_or("public source import is complete")?;
-        let count = tensor.shape.iter().product::<usize>();
-        let proof = RowProof::classify(tensor, &pending.cursor);
-        if key != name
-            || offset != pending.offset
-            || bytes.is_empty()
-            || bytes.len() > 16384
-            || bytes.len() % 4 != 0
-            || offset
-                .checked_add(bytes.len() / 4)
-                .is_none_or(|end| end > count)
-        {
-            return Err("invalid ordered public source frame".into());
-        }
-        if offset == 0 && tensor.public_q18.is_none() {
-            pending.writer = Some(match &pending.directory {
-                Some(directory) => PublicFileWriter::new_in(
-                    count as u64 * 8,
-                    tensor.digest,
-                    Arc::clone(directory),
-                )?,
-                None => PublicFileWriter::new(count as u64 * 8, tensor.digest)?,
-            });
-        }
-        if offset == 0 {
-            pending.norm_scan = pending
-                .norm_state.norms.map()
-                .get(key)
-                .map(|norms| {
-                    let (rows, columns, block_rows) = norms.geometry();
-                    source_norms::BlockScan::new(rows, columns, block_rows)
-                })
-                .transpose()
-                .map_err(|e| e.to_string())?;
-        }
-        let mut encoded = vec_zero::<u8>(bytes.len() * 2).map_err(|e| e.to_string())?;
-        for (i, (raw, out)) in bytes
-            .chunks_exact(4)
-            .zip(encoded.chunks_exact_mut(8))
-            .enumerate()
-        {
-            word_prefix!(value, raw, super::super::source::encode_q18,
-                scan, &mut pending.norm_scan, offset, i, append, |e| e.to_string());
-            if value < tensor.lower
-                || value > tensor.upper
-                || tensor
-                    .public_q18
-                    .as_ref()
-                    .is_some_and(|values| values.get(offset + i) != Some(&value))
-            {
-                return Err("public source coefficient/range differs".into());
-            }
-            out.copy_from_slice(&value.to_le_bytes());
-            if tensor.row_l1.is_some()
-                || tensor.row_squared_norm.is_some()
-                || tensor.row_l1_squared_sum.is_some()
-            {
-                pending.row_sum = row_add!(proven, proof, pending.row_sum,
-                    value.unsigned_abs(), "public row bound overflow");
-                pending.row_square_sum = row_add!(proven, proof, pending.row_square_sum,
-                    u128::from(value.unsigned_abs()).pow(2), "public row square bound overflow");
-                if (offset + i + 1) % tensor.shape[1] == 0 {
-                    pending.row_l1 = pending.row_l1.max(pending.row_sum);
-                    pending.row_l1_squared_sum = row_add!(proven, proof, pending.row_l1_squared_sum,
-                        u128::from(pending.row_sum).pow(2), "public row energy overflow");
-                    pending.row_sum = 0;
-                    pending.row_squared_norm = pending.row_squared_norm.max(pending.row_square_sum);
-                    pending.row_square_sum = 0;
-                }
-            }
-        }
-        pending.hash.update(&encoded);
-        if let Some(writer) = &mut pending.writer {
-            writer.write(&encoded)?;
-        }
-        pending.offset += bytes.len() / 4;
-        if pending.offset == count {
-            if let Some(scan) = pending.norm_scan.take() {
-                let actual = scan.finish().map_err(|e| e.to_string())?;
-                if pending.norm_state.norms.map().get(key) != Some(&actual) {
-                    return Err("public source block norm certificate differs".into());
-                }
-            }
-            if tensor.row_l1.is_some_and(|sum| sum != pending.row_l1)
-                || tensor
-                    .row_squared_norm
-                    .is_some_and(|sum| sum != pending.row_squared_norm)
-                || tensor
-                    .row_l1_squared_sum
-                    .is_some_and(|sum| sum != pending.row_l1_squared_sum)
-                || pending.row_sum != 0
-                || pending.row_square_sum != 0
-            {
-                return Err("public source row bound differs".into());
-            }
-            if <[u8; 32]>::from(std::mem::take(&mut pending.hash).finalize()) != tensor.digest {
-                return Err("public source digest differs".into());
-            }
-            if let Some((writer, completed_key)) = prepare_completed_key(
-                &mut pending.norm_state, &mut pending.writer, name,
-            )? {
-                pending.files.insert(completed_key, writer.finish()?);
-                #[cfg(test)]
-                KEY_FILE_PUBLICATIONS.with(|n| n.set(n.get() + 1));
-            }
-            pending.cursor += 1;
-            pending.offset = 0;
-            pending.row_l1 = 0;
-            pending.row_squared_norm = 0;
-            pending.row_l1_squared_sum = 0;
-        }
-        self.0 = Some(pending);
-        Ok(())
-    }
-}
+#[cfg(unix)]
+pub(super) use super::append_row_witness_exact;
 
 const CONFIG: &[u8] = br#"{"model_type":"llama","hidden_size":4,"intermediate_size":4,
     "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
@@ -392,6 +231,120 @@ fn classifier_boundaries_without_tensor_allocations() {
 }
 
 #[test]
+fn pinned_qwen_metadata_classifier_with_modeled_claims() {
+    const REPLAY_WORDS: usize = 4096;
+    let config = include_bytes!("../../../../tests/fixtures/qwen25_0_5b_config.json");
+    let plan = program::lower_with_weights(config, 4, 2, WeightMode::Public).unwrap();
+    let (shapes, _) = program::source_shapes_from_plan(&plan, WeightMode::Public).unwrap();
+    let (mut matrices, mut matrix_words, mut matrix_frames, mut completed_rows) = (0, 0, 0, 0);
+    let mut rank_one_fallback_frames = 0;
+    for (cursor, (key, shape)) in shapes.into_iter().enumerate() {
+        // Model only claim presence: the collector passes columns for rank two,
+        // Scan.finish maps columns to each row statistic, and publication copies
+        // those options into SourceTensor. Zero placeholders are not trained
+        // statistics; no coefficients, collection, replay or authentication.
+        let mut tensor = descriptor(shape);
+        if tensor.shape.len() == 1 {
+            tensor.row_l1 = None;
+            tensor.row_squared_norm = None;
+            tensor.row_l1_squared_sum = None;
+        }
+        let proof = RowProof::classify(&tensor, &cursor);
+        // Replay framing restarts per tensor; count rows that would complete.
+        match tensor.shape.as_slice() {
+            &[rows, columns] => {
+                assert!(proof.is_some(), "{key}");
+                let words = rows.checked_mul(columns).unwrap();
+                matrices += 1;
+                matrix_words += words;
+                matrix_frames += words.div_ceil(REPLAY_WORDS);
+                completed_rows += rows;
+            }
+            &[words] => {
+                assert!(proof.is_none(), "{key}");
+                rank_one_fallback_frames += words.div_ceil(REPLAY_WORDS);
+            }
+            shape => panic!("unexpected source rank for {key}: {shape:?}"),
+        }
+    }
+    assert_eq!(matrices, 169);
+    assert_eq!(matrix_words, 493_961_216);
+    assert_eq!(matrix_frames, 120_596);
+    assert_eq!(completed_rows, 456_064);
+    assert_eq!(rank_one_fallback_frames, 121);
+}
+
+#[cfg(unix)]
+#[test]
+fn claimed_width_above_proof_updates_checked_row_prefix() {
+    use pllm_models::{DecoderGraph, DecoderMode, ModelOperation, ModelOperator};
+
+    const WIDTH: usize = (1 << 18) + 1;
+    const KEY: &str = "table.weight";
+    // Config lowering limits feature widths to 8192. Use the same validated
+    // descriptor seam as the exact-file tests, with a synthetic tied table
+    // (one vocabulary row), not a lowered or admitted execution program.
+    let op = |id: &str, operator, input: &str, output_shape| ModelOperation {
+        id: id.into(), operator, layer: None, state_kind: None,
+        inputs: vec![input.into()], output_shape,
+        attributes: serde_json::json!({"weight": KEY}),
+    };
+    let graph = DecoderGraph {
+        mode: DecoderMode::Prefill, batch: 1, query_sequence: 1, maximum_key_sequence: 1,
+        operations: vec![
+            op("lookup", ModelOperator::TokenLookup, "tokens", vec![1, WIDTH as u64]),
+            op("head", ModelOperator::OutputHead, "lookup", vec![1, 1]),
+        ],
+        state_inputs: vec![], state_outputs: vec![], output: "head".into(),
+    };
+    // Commit to three nonzero words followed by zeros without materializing the
+    // row. Only the nonzero prefix will be appended, across two frames.
+    let prefix = [ONE, -2 * ONE, 3 * ONE];
+    let mut hash = Sha256::new();
+    for value in prefix { hash.update(value.to_le_bytes()); }
+    let zeros = [0u8; 4096];
+    let zero_bytes = (WIDTH - prefix.len()) * 8;
+    for _ in 0..zero_bytes / zeros.len() { hash.update(zeros); }
+    hash.update(&zeros[..zero_bytes % zeros.len()]);
+    let unit = ONE as u128;
+    let shape = vec![1, WIDTH];
+    let shapes = BTreeMap::from([(KEY.into(), shape.clone())]);
+    let records = BTreeMap::from([(KEY.into(), SourceTensor {
+        shape, lower: -2 * ONE, upper: 3 * ONE, digest: hash.finalize().into(),
+        public_q18: None, row_l1: Some(6 * ONE as u64),
+        row_squared_norm: Some(14 * unit.pow(2)), row_l1_squared_sum: Some(36 * unit.pow(2)),
+    })]);
+    let norms = SourceNorms::new();
+    let validated = program::validate_source_records(
+        &graph, &shapes, &records, WeightMode::Public, ExecutionPolicy::default(), &norms,
+    ).unwrap();
+    let registry = SourceRegistry::from_validated(validated).unwrap();
+    let mut checked = PublicSourceImport::new_checked(&registry, 0, MAX_PROGRAM_BYTES).unwrap();
+    let mut witness = PublicSourceImport::new_checked(&registry, 0, MAX_PROGRAM_BYTES).unwrap();
+
+    for (offset, words, l1, square) in [(0, &prefix[..1], 1, 1), (1, &prefix[1..], 6, 14)] {
+        let p = witness.0.as_ref().unwrap();
+        let tensor = &p.tensors[p.cursor].1;
+        assert_eq!(tensor.shape, [1, WIDTH]);
+        assert_eq!(tensor.row_l1, Some(6 * ONE as u64));
+        assert!(RowProof::classify(tensor, &p.cursor).is_none());
+        let bytes = frame(words);
+        checked.append(KEY, offset, &bytes).unwrap();
+        witness.append_row_witness(KEY, offset, &bytes).unwrap();
+        assert_eq!(state(&checked), state(&witness));
+        let (cursor, next, sum, max, squared, square_max, energy, _) = state(&witness).unwrap();
+        assert_eq!((cursor, next), (0, offset + words.len()));
+        assert_eq!((sum, max, squared, square_max, energy), (l1 * ONE as u64, 0, square * unit.pow(2), 0, 0));
+    }
+    let bad = frame(&[4 * ONE]);
+    let retired = Err("public source importer is retired".into());
+    assert_eq!(checked.append(KEY, prefix.len(), &bad), Err("public source coefficient/range differs".into()));
+    assert_eq!(witness.append_row_witness(KEY, prefix.len(), &bad), Err("public source coefficient/range differs".into()));
+    assert_eq!(state(&witness), None);
+    assert_eq!(witness.append_row_witness(KEY, prefix.len(), &frame(&[0])), retired);
+}
+
+#[test]
 fn block_certificate_failure_precedes_row_and_digest_and_retires() {
     let mut manifest = manifest(7);
     manifest.execution.range_policy = RangePolicy::Checked;
@@ -425,7 +378,7 @@ fn block_certificate_failure_precedes_row_and_digest_and_retires() {
 }
 
 #[test]
-fn candidate_whole_body_matches_ordinary_except_exact_proof_leaves() {
+fn proof_dispatch_uses_one_word_template_and_checked_fallback() {
     // Whitespace/comment normalization only; expressions and literals remain
     // intact. The existing whole-function frozen oracle independently guards
     // the ordinary body after its exact checked-leaf expansion.
@@ -458,16 +411,27 @@ fn candidate_whole_body_matches_ordinary_except_exact_proof_leaves() {
         }
         panic!("unterminated append");
     }
-    let ordinary = body(include_str!("public_source.rs"), "pub fn append(");
-    let candidate = body(include_str!("public_source_row_witness_tests.rs"), "fn append_row_witness(");
-    let classification = "letproof=RowProof::classify(tensor,&pending.cursor);";
-    assert_eq!(candidate.matches(classification).count(), 1);
-    assert_eq!(candidate.matches("row_add!(proven,proof,").count(), 3);
+    let ordinary = body(&ordinary_append_source(include_str!("public_source.rs")), "pub fn append(");
     assert_eq!(ordinary.matches("row_add!(checked,").count(), 3);
-    assert_eq!(candidate.matches("word_prefix!(").count(), 1);
-    let candidate = candidate.replace(classification, "")
-        .replace("row_add!(proven,proof,", "row_add!(checked,")
-        .replace("word_prefix!(value,raw,super::super::source::encode_q18,",
-            "super::source::encode_and_append_norm!(value,raw,super::source::encode_q18,");
-    assert_eq!(candidate, ordinary);
+    let source = include_str!("public_source.rs");
+    let words = body(source, "macro_rules! append_frame_word_loop");
+    let frame = body(source, "macro_rules! append_frame {");
+    let proof = body(source, "    (proof, $observe:ident;");
+    assert_eq!(proof.matches("RowProof::classify(").count(), 1);
+    assert_eq!(lexical(source).matches("append_frame_word_loop!(plain;").count(), 1);
+    assert!(proof.contains(concat!("matchRowProof::classify($tensor,&$pending.cursor){",
+        "Some(_proof)=>{$observe(InstalledRowPath::Proven);",
+        "append_frame_word_loop!(plain;$pending,$tensor,$encoded,$offset,$bytes);}",
+        "None=>{$observe(InstalledRowPath::Fallback);",
+        "append_frame_word_loop!(checked;$pending,$tensor,$encoded,$offset,$bytes);}}")));
+    assert!(words.contains("append_frame_row_effects!($arithmetic;$pending,$tensor,$offset,$i,value);"));
+    assert_eq!(body(source, "macro_rules! append_frame_row_effects")
+        .matches("row_add!($arithmetic,").count(), 3);
+    assert!(!words.contains("proof"));
+    assert!(frame.contains(concat!("letmutencoded=vec_zero::<u8>($bytes.len()*2).map_err(|e|e.to_string())?;",
+        "append_frame_words!($($arithmetic)+;$pending,tensor,encoded,$offset,$bytes);")));
+    assert!(body(source, "fn append_row_witness(")
+        .contains("append_frame!([proof,observe],[map],pending,key,offset,bytes);"));
+    assert!(body(source, "fn append_row_witness_exact(")
+        .contains("append_frame!([proof,observe],[exact,files],pending,key,offset,bytes);"));
 }

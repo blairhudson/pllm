@@ -75,13 +75,24 @@ fn expanded_byte_append(source: &str) -> Vec<String> {
     let writer = source.split_once("impl PublicByteFileWriter {").unwrap().1;
     assert!(writer.split_once("// Finish census:").unwrap().0
         .contains("emit_write_typed!(self, pending, bytes, []);"));
-    let template = source.split_once("macro_rules! emit_write_typed {").unwrap().1
-        .split_once("=> {").unwrap().1.split_once("\n    };\n}").unwrap().0;
+    let emitter = source.split_once("macro_rules! emit_write_typed {").unwrap().1;
+    let (default, named) = emitter.split_once(
+        "($(#[$attr:meta])* $name:ident; $self:ident, $pending:ident, $bytes:ident, [$($metadata:tt)*]) => {",
+    ).unwrap();
+    assert!(default.trim_start().starts_with(
+        "($self:ident, $pending:ident, $bytes:ident, [$($metadata:tt)*]) => {\n        emit_write_typed!(",
+    ));
+    assert!(default.trim_end().ends_with(
+        "write_typed; $self, $pending, $bytes, [$($metadata)*]\n        );\n    };",
+    ));
+    let template = named.trim_start().strip_prefix("$(#[$attr])*").unwrap()
+        .split_once("\n    };\n}").unwrap().0;
     let bookkeeping = source.split_once("($pending:ident, $bytes:ident, [$($metadata:tt)*]) => {")
         .unwrap().1.split_once("\n    };\n}").unwrap().0;
     let specialize = |text: &str| text.replace("$($metadata)*", "")
         .replace("$pending", "pending").replace("$bytes", "bytes").replace("$self", "self");
-    let body = specialize(template).replace("complete_append!(pending, bytes, []);", &specialize(bookkeeping));
+    let body = specialize(template).replace("$name", "write_typed")
+        .replace("complete_append!(pending, bytes, []);", &specialize(bookkeeping));
     legacy_tokens(&body)
 }
 

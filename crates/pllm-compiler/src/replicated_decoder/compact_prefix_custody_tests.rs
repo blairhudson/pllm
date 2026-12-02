@@ -801,20 +801,18 @@ fn genuine_feedback_alias_maps_but_raw_selected_id_is_not_a_token_import() {
         let owners = owners(&values);
         let prior = RequestWork::default();
         let mut source = f.builder();
-        let bindings = vec![
-            source
-                .declare_original_input(
-                    &registry,
-                    &f.plan,
-                    &f.plan.prefill,
-                    "state.logits",
-                    Interval::new(-ONE, ONE).unwrap(),
-                    &prior,
-                    &owners,
-                    MAX_PROGRAM_BYTES,
-                )
-                .unwrap(),
-        ];
+        let bindings = vec![source
+            .declare_original_input(
+                &registry,
+                &f.plan,
+                &f.plan.prefill,
+                "state.logits",
+                Interval::new(-ONE, ONE).unwrap(),
+                &prior,
+                &owners,
+                MAX_PROGRAM_BYTES,
+            )
+            .unwrap()];
         let mut graph = CompactGraph::with_bound_inputs(
             &source,
             f.validated(),
@@ -836,20 +834,18 @@ fn genuine_feedback_alias_maps_but_raw_selected_id_is_not_a_token_import() {
         };
         let frozen = graph.freeze(vec![exported], MAX_PROGRAM_BYTES).unwrap();
         let mut destination = f.builder();
-        let incoming = vec![
-            destination
-                .declare_original_input(
-                    &registry,
-                    &f.plan,
-                    &f.plan.decode,
-                    "input.tokens",
-                    Interval::new(0, 2).unwrap(),
-                    &prior,
-                    &owners,
-                    MAX_PROGRAM_BYTES,
-                )
-                .unwrap(),
-        ];
+        let incoming = vec![destination
+            .declare_original_input(
+                &registry,
+                &f.plan,
+                &f.plan.decode,
+                "input.tokens",
+                Interval::new(0, 2).unwrap(),
+                &prior,
+                &owners,
+                MAX_PROGRAM_BYTES,
+            )
+            .unwrap()];
         MAPPING_FACTORIES.with(|n| n.set(0));
         let result = frozen.into_prefix(
             &destination,
@@ -867,7 +863,7 @@ fn genuine_feedback_alias_maps_but_raw_selected_id_is_not_a_token_import() {
         } else {
             let pending = result.unwrap();
             assert_eq!(pending.kind(0).unwrap(), EdgeKind::TokenFeedback);
-            assert_eq!(pending.mapping(0, 0).unwrap().1.1, 0);
+            assert_eq!(pending.mapping(0, 0).unwrap().1 .1, 0);
             assert!(pending.mapping(0, 1).is_err());
         }
     }

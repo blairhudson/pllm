@@ -143,6 +143,56 @@ struct MatrixRow {
     tile: usize,
     bounds: Box<[InputBounds]>,
 }
+
+/// Fixture-only descriptor. Only the original-site adapter can bind its lanes;
+/// consuming commit installs a test-only Op on this exact borrowed destination.
+#[cfg(test)]
+pub(in crate::replicated_decoder) struct RetainedCheckDescriptor<'a> {
+    destination: &'a mut Builder,
+    original: &'a crate::replicated_decoder::Program,
+    input: Layout,
+    previous: Option<Layout>,
+    accepted: Interval,
+    runs: crate::replicated_decoder::program::compact_lowering::GuardRuns,
+    site: crate::replicated_decoder::program::compact_lowering::BodyCheckFixtureWitness<'a>,
+    digest: [u8; 32],
+    admission: RetainedCheckAdmission,
+    baseline: usize,
+}
+
+/// Conservative owner-local staging quote, not executable/request admission.
+/// Instruction work and sticky/control advances are deliberately separate.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(in crate::replicated_decoder) struct RetainedCheckAdmission {
+    pub immutable_bytes: usize,
+    pub active_workspace_bytes: usize,
+    pub staging_peak_bytes: usize,
+    pub oracle_immutable_bytes: usize,
+    pub tensor_invocations: u64,
+    pub tensor_instructions: u64,
+    pub control_advances: u64,
+    pub work: WorkBudget,
+}
+
+/// One closed fixture import mapping for the whole destination Builder.
+/// Never returned to callers or independently replaced between Check sites.
+#[cfg(test)]
+struct FixtureCheckSources {
+    original: [u8; 32],
+    owners: Box<[usize]>,
+}
+
+#[cfg(test)]
+impl RetainedCheckDescriptor<'_> {
+    pub(in crate::replicated_decoder) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+    pub(in crate::replicated_decoder) fn admission(&self) -> RetainedCheckAdmission {
+        self.admission
+    }
+}
+
 impl MatrixRow {
     fn right_index(&self, k: usize, column: usize) -> usize {
         if self.column_major {
@@ -192,8 +242,56 @@ enum Op {
         checked: Box<[Arc<tensor::Program>]>,
         valid: Box<[Arc<tensor::Program>]>,
     },
+    #[cfg(test)]
+    RetainedCheck {
+        input: Layout,
+        previous: Option<Layout>,
+        runs: crate::replicated_decoder::program::compact_lowering::GuardRuns,
+        digest: [u8; 32],
+        original: [u8; 32],
+        outgoing: usize,
+        admission: RetainedCheckAdmission,
+    },
+}
+struct CheckGroup<'a> {
+    input: &'a Layout,
+    previous: Option<&'a Layout>,
+    start: usize,
+    len: usize,
+    sticky: bool,
+    checked: &'a Arc<tensor::Program>,
+    valid: &'a Arc<tensor::Program>,
 }
 impl Op {
+    fn check_group(
+        &self,
+        cursor: usize,
+        #[cfg(test)] position: &crate::replicated_decoder::program::compact_lowering::GuardPosition,
+    ) -> Result<CheckGroup<'_>, Error> {
+        match self {
+            Self::Check { input, previous, checked, valid, .. } => {
+                let len = input.len().checked_sub(cursor).ok_or(Error::Binding)?
+                    .min(tensor::MAX_TILE_LANES);
+                let tile = cursor / tensor::MAX_TILE_LANES;
+                Ok(CheckGroup {
+                    input, previous: previous.as_ref(), start: cursor, len,
+                    sticky: cursor != 0 || previous.is_some(),
+                    checked: checked.get(tile).ok_or(Error::Binding)?,
+                    valid: valid.get(tile).ok_or(Error::Binding)?,
+                })
+            }
+            #[cfg(test)]
+            Self::RetainedCheck { input, previous, runs, .. } => {
+                let group = runs.current(position, previous.is_some())?.ok_or(Error::Binding)?;
+                if group.start() != cursor { return Err(Error::Binding); }
+                Ok(CheckGroup {
+                    input, previous: previous.as_ref(), start: group.start(), len: group.len(),
+                    sticky: group.sticky_product(), checked: group.checked(), valid: group.all_valid(),
+                })
+            }
+            _ => Err(Error::Binding),
+        }
+    }
     fn validate_layouts(&self, registers: &[Register]) -> Result<(), Error> {
         match self {
             Self::Binary { left, right, .. } => {
@@ -216,6 +314,12 @@ impl Op {
                 }
                 Ok(())
             }
+            #[cfg(test)]
+            Self::RetainedCheck { input, previous, .. } => {
+                input.validate(registers)?;
+                if let Some(previous) = previous { previous.validate(registers)?; }
+                Ok(())
+            }
             Self::Tensor { input, .. }
             | Self::PreparedTensorMap { input, .. }
             | Self::PublicMatrix { input, .. }
@@ -231,6 +335,8 @@ impl Op {
             | Self::PublicMatrix { input, .. }
             | Self::Bias { input, .. }
             | Self::Check { input, .. } => Some(input),
+            #[cfg(test)]
+            Self::RetainedCheck { input, .. } => Some(input),
         }
     }
     fn layouts(&self) -> Vec<&Layout> {
@@ -244,6 +350,9 @@ impl Op {
             Self::Check {
                 input, previous, ..
             } => std::iter::once(input).chain(previous).collect(),
+            #[cfg(test)]
+            Self::RetainedCheck { input, previous, .. } =>
+                std::iter::once(input).chain(previous).collect(),
         }
     }
     fn programs(&self) -> Vec<&Arc<tensor::Program>> {
@@ -275,6 +384,10 @@ pub struct Builder {
     checked_return_slice_fail_at: Option<usize>,
     #[cfg(test)]
     checked_return_slice_attempts: usize,
+    #[cfg(test)]
+    fixture_native_bytes: usize,
+    #[cfg(test)]
+    fixture_check_sources: Option<FixtureCheckSources>,
 }
 
 pub struct Plan {
@@ -309,6 +422,16 @@ impl Builder {
 
     pub fn new(weights: WeightMode, inputs: &[Register]) -> Result<Self, Error> {
         Self::new_admitted(weights, inputs, MAX_PROGRAM_BYTES)
+    }
+    #[cfg(test)]
+    pub(in crate::replicated_decoder) fn fixture_coordinator_budget(&self) -> u64 {
+        self.advances
+    }
+    /// Raw private element sizes only; independent fixture arithmetic owns the
+    /// allocation counts, allowances, growth and coexistence expectations.
+    #[cfg(test)]
+    pub(in crate::replicated_decoder) fn fixture_storage_element_sizes() -> (usize, usize, usize) {
+        (size_of::<Region>(), size_of::<Box<[Region]>>(), size_of::<Op>())
     }
     /// Preserve enclosing retained owners at every existing allocation gate,
     /// including initial input backing; no presumed slack in local BODY limits.
@@ -380,6 +503,10 @@ impl Builder {
             checked_return_slice_fail_at: None,
             #[cfg(test)]
             checked_return_slice_attempts: 0,
+            #[cfg(test)]
+            fixture_native_bytes: 0,
+            #[cfg(test)]
+            fixture_check_sources: None,
         })
     }
     /// Admit this new view against current Builder capacities before allocation.
@@ -882,6 +1009,13 @@ impl Plan {
                         scratch = scratch.max(p.resources()?.shared_admitted_bytes);
                     }
                 }
+                #[cfg(test)]
+                Op::RetainedCheck { digest, admission, .. } => {
+                    hash.update([7]);
+                    hash.update(digest);
+                    op_bytes = op_bytes.checked_add(admission.immutable_bytes).ok_or(Error::Bounds)?;
+                    scratch = scratch.max(admission.active_workspace_bytes);
+                }
             }
             if let Op::PublicMatrix { source, .. } | Op::Bias { source, .. } = op {
                 if source_ids.insert(Arc::as_ptr(source) as usize) {
@@ -898,6 +1032,8 @@ impl Plan {
         }
         // Immutable template payload is separate from active tensor workspace.
         let template_bytes = builder.template_metadata.values().sum::<usize>();
+        #[cfg(test)]
+        let template_bytes = template_bytes.checked_add(builder.fixture_native_bytes).ok_or(Error::Bounds)?;
         let metadata = size_of::<Self>()
             + count * (size_of::<Register>() + size_of::<Box<[Region]>>())
             + builder
@@ -1042,6 +1178,12 @@ impl Plan {
                         .sum::<u64>()
                 }
                 Op::Check { checked, .. } => s.guard_tiles += checked.len() as u64,
+                #[cfg(test)]
+                Op::RetainedCheck { admission, .. } => {
+                    s.guard_tiles += admission.tensor_invocations / 2;
+                    s.tensor_invocations += admission.tensor_invocations;
+                    s.tensor_instructions += admission.tensor_instructions;
+                }
                 Op::PublicMatrix {
                     source,
                     rows,

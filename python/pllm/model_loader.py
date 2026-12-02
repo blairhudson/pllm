@@ -141,6 +141,10 @@ def _resolver_metadata(root: Path, *, read_policy=None) -> dict[str, Any]:
         )
     except (OSError, TypeError, ValueError) as exc:
         raise ModelLoadError("invalid .pllm-model.json") from exc
+    return _validate_resolver_metadata(value, read_policy=read_policy)
+
+
+def _validate_resolver_metadata(value, *, read_policy=None) -> dict[str, Any]:
     if (
         not isinstance(value, dict)
         or set(value) != {"schema", "repo_id", "revision", "commit", "files"}
@@ -188,6 +192,12 @@ def _source_inventory_budget(name: str, count: int, storage: int, read_policy) -
     return storage
 
 
+def _source_lock_name(name: str) -> bool:
+    return name != ".pllm-model.json" and any(
+        fnmatch.fnmatchcase(name, pattern) for pattern in _DIRECTORY_PATTERNS
+    )
+
+
 def _source_files(path: Path, *, read_policy=None) -> tuple[Path, ...]:
     if read_policy is not None:
         if path.is_file():
@@ -199,9 +209,7 @@ def _source_files(path: Path, *, read_policy=None) -> tuple[Path, ...]:
         # unbounded inventory. Sort only after every retained name is admitted.
         with os.scandir(path) as entries:
             for entry in entries:
-                if (entry.name == ".pllm-model.json"
-                        or not any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in _DIRECTORY_PATTERNS)
-                        or not entry.is_file()):
+                if not _source_lock_name(entry.name) or not entry.is_file():
                     continue
                 storage = _source_inventory_budget(entry.name, len(files) + 1, storage, read_policy)
                 files.append(path / entry.name)
@@ -218,17 +226,28 @@ def _source_files(path: Path, *, read_policy=None) -> tuple[Path, ...]:
     return tuple(sorted(files, key=lambda candidate: candidate.name))
 
 
-def _source_lock(path: Path, model: Model, *, read_policy=None,
-                 resolved_source=None, _canonical_digest=None) -> tuple[str, str, dict[str, Any]]:
+def _source_lock(path: Path | str, model: Model, *, read_policy=None,
+                 resolved_source=None, _canonical_digest=None,
+                 _local_backend=None) -> tuple[str, str, dict[str, Any]]:
     """Preserve source identity; optionally bound reads and retained inventory.
 
     Policy methods: read_json(path, *, limit=None), hash_file(path).
     Policy limits: max_files, max_name_bytes, max_metadata_bytes, max_file_bytes.
-    No-policy callers retain the legacy hashing and JSON behavior.
+    No-policy callers retain the legacy hashing and JSON behavior unless the
+    private exact-local backend owns all observation. In that branch `path` is
+    the original locator string, used only for diagnostics.
     """
-    if resolved_source is not None or (read_policy is not None and read_policy._unbuffered):
+    if resolved_source is not None or getattr(read_policy, "_unbuffered", False):
         # Refuse before root/model text work, including later Hub blob resolve.
         raise ModelLoadError("strict source root/parser qualification unavailable")
+    if _local_backend is not None:
+        if read_policy is not None:
+            raise ModelLoadError("local lock backend cannot be combined with a read policy")
+        resolver = _local_backend.resolver_metadata()
+        recorded = _recorded_lock_files(resolver)
+        names = tuple(sorted(name for name in _local_backend.names if _source_lock_name(name)))
+        return _lock_rows(path, model, resolver, recorded, None, names, lambda name: name,
+                          _local_backend.observe, resolved_source, _canonical_digest)
     root = path if path.is_dir() else path.parent
     resolver = _resolver_metadata(root) if read_policy is None else _resolver_metadata(root, read_policy=read_policy)
     hub_commit = None
@@ -263,16 +282,30 @@ def _source_lock(path: Path, model: Model, *, read_policy=None,
                 raise ModelLoadError("shared HF snapshot differs from the pinned revision")
         elif resolved_source is not None:
             raise ModelLoadError("resolved repository root has invalid pinned snapshot layout")
-    recorded = {
+    recorded = _recorded_lock_files(resolver)
+    sources = _source_files(path) if read_policy is None else _source_files(path, read_policy=read_policy)
+
+    def relative_name(source):
+        return source.name if path.is_file() else source.relative_to(path).as_posix()
+
+    def observe(source, relative):
+        return _observe_lock_file(source, relative, root, hub_commit, read_policy)
+
+    return _lock_rows(path, model, resolver, recorded, hub_commit, sources, relative_name, observe,
+                      resolved_source, _canonical_digest)
+
+
+def _recorded_lock_files(resolver):
+    return {
         str(row.get("path")): row
         for row in resolver.get("files", [])
         if isinstance(row, dict) and isinstance(row.get("path"), str)
     }
-    sources = _source_files(path) if read_policy is None else _source_files(path, read_policy=read_policy)
-    actual_paths = {
-        source.name if path.is_file() else source.relative_to(path).as_posix()
-        for source in sources
-    }
+
+
+def _lock_rows(path, model, resolver, recorded, hub_commit, sources, relative_name, observe,
+               resolved_source, _canonical_digest):
+    actual_paths = {relative_name(source) for source in sources}
     missing = set(recorded) - actual_paths
     if missing:
         if resolved_source is not None:
@@ -280,48 +313,10 @@ def _source_lock(path: Path, model: Model, *, read_policy=None,
         raise ModelLoadError(f"model source is missing recorded files: {sorted(missing)}")
     rows = []
     for source in sources:
-        relative = source.name if path.is_file() else source.relative_to(path).as_posix()
-        before = source.stat()
-        size = before.st_size
+        relative = relative_name(source)
         record = recorded.get(relative, {})
         candidate = record.get("sha256")
-        etag = None
-        if hub_commit is not None and source.is_symlink():
-            # Keep the repository's ETag identity when its blob is deduplicated
-            # into the Hub-wide store (whose storage name need not be SHA-256).
-            repository_blobs = root.parent.parent / "blobs"
-            anchor = Path(os.path.abspath(source.parent / source.readlink()))
-            if anchor.parent.resolve() != repository_blobs.resolve():
-                raise ModelLoadError(f"shared HF snapshot escapes its blob cache: {relative}")
-            blob = source.resolve(strict=True)
-            shared_blobs = (root.parent.parent.parent / "blobs").resolve()
-            shared_object = (
-                blob.parent.parent == shared_blobs
-                and re.fullmatch(r"[0-9a-f]{64}", blob.name) is not None
-                and blob.parent.name == blob.name[:2]
-            )
-            if blob.parent != repository_blobs.resolve() and not shared_object:
-                raise ModelLoadError(f"shared HF snapshot escapes its blob cache: {relative}")
-            etag = anchor.name
-            if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", etag) is None:
-                raise ModelLoadError(f"shared HF blob has no content identity: {relative}")
-        expected_sha1 = etag if etag is not None and len(etag) == 40 else None
-        sha256 = (
-            _file_digest(source, expected_sha1=expected_sha1) if read_policy is None else
-            _file_digest(source, expected_sha1=expected_sha1, read_policy=read_policy)
-        )
-        if etag is not None and len(etag) == 64 and sha256 != etag:
-            raise ModelLoadError(f"shared HF blob digest mismatch for {relative}")
-        after = source.stat()
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-        ):
-            raise ModelLoadError(f"model source changed while hashing {relative}")
-        if read_policy is not None and before.st_ctime_ns != after.st_ctime_ns:
-            raise ModelLoadError(f"model source changed while hashing {relative}")
+        size, sha256 = observe(source, relative)
         if candidate is not None and (
             not isinstance(candidate, str)
             or _DIGEST.fullmatch(candidate) is None
@@ -344,6 +339,48 @@ def _source_lock(path: Path, model: Model, *, read_policy=None,
         "checkpoint_digest": checkpoint,
     }
     return checkpoint, digest_value(_SOURCE_LOCK_DOMAIN, lock), lock
+
+
+def _observe_lock_file(source, relative, root, hub_commit, read_policy):
+    before = source.stat()
+    etag = None
+    if hub_commit is not None and source.is_symlink():
+        # Keep the repository's ETag identity when its blob is deduplicated
+        # into the Hub-wide store (whose storage name need not be SHA-256).
+        repository_blobs = root.parent.parent / "blobs"
+        anchor = Path(os.path.abspath(source.parent / source.readlink()))
+        if anchor.parent.resolve() != repository_blobs.resolve():
+            raise ModelLoadError(f"shared HF snapshot escapes its blob cache: {relative}")
+        blob = source.resolve(strict=True)
+        shared_blobs = (root.parent.parent.parent / "blobs").resolve()
+        shared_object = (
+            blob.parent.parent == shared_blobs
+            and re.fullmatch(r"[0-9a-f]{64}", blob.name) is not None
+            and blob.parent.name == blob.name[:2]
+        )
+        if blob.parent != repository_blobs.resolve() and not shared_object:
+            raise ModelLoadError(f"shared HF snapshot escapes its blob cache: {relative}")
+        etag = anchor.name
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", etag) is None:
+            raise ModelLoadError(f"shared HF blob has no content identity: {relative}")
+    expected_sha1 = etag if etag is not None and len(etag) == 40 else None
+    sha256 = (
+        _file_digest(source, expected_sha1=expected_sha1) if read_policy is None else
+        _file_digest(source, expected_sha1=expected_sha1, read_policy=read_policy)
+    )
+    if etag is not None and len(etag) == 64 and sha256 != etag:
+        raise ModelLoadError(f"shared HF blob digest mismatch for {relative}")
+    after = source.stat()
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+    ):
+        raise ModelLoadError(f"model source changed while hashing {relative}")
+    if read_policy is not None and before.st_ctime_ns != after.st_ctime_ns:
+        raise ModelLoadError(f"model source changed while hashing {relative}")
+    return before.st_size, sha256
 
 
 def coerce_model(value: Model | str | Mapping[str, Any]) -> Model:

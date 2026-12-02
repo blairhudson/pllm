@@ -3,6 +3,7 @@
 import importlib.util
 import gc
 from copy import deepcopy
+from fractions import Fraction
 from itertools import repeat
 from pathlib import Path
 import struct
@@ -29,6 +30,25 @@ from replicated_decoder_oracle import (
     NativeMaskReplay, native_mask_tapes, GeneratedNativeStream, _StreamProvider,
     _PIPE_HEADER, _pipe_receive, Result,
 )
+
+
+# Width two has only j=0: exponent zero and inverse frequency one for every
+# theta. Audited against test_rotary_reference.test_complete_geometry_and_literal_anchors
+# and tensor_numeric_rotary_tests.rs ROTARY_IDEAL_GRID at (p, j=0), p=0..4.
+# Rust's independently locked trig grid pins the same Q18 words at these points.
+_WIDTH_TWO_ROTARY_Q18 = (
+    (262144, 0),
+    (141637, 220586),
+    (-109090, 238366),
+    (-259520, 36993),
+    (-171348, -198391),
+)
+
+
+def _fixture_rotary(last_position=3):
+    return {position: ([cosine], [sine])
+            for position, (cosine, sine) in enumerate(
+                _WIDTH_TWO_ROTARY_Q18[:last_position+1])}
 
 
 def _pipe_frame(kind, seq, index=0, count=0, payload=b""):
@@ -1211,6 +1231,22 @@ def test_rotary_separate_rounding_not_accumulated_product():
     assert len(t.batches) == 2
 
 
+@pytest.mark.parametrize("position,expected", [
+    (3, [-259520, 36993]),
+    (4, [-171348, -198391]),
+])
+@pytest.mark.parametrize("mode", ["zero", "mixed", "ceil"])
+def test_rotary_width_two_literal_position_three_and_feedback_four(position, expected, mode):
+    # Scalar anchors, independent of decoder-generated traces. Every raw product
+    # is a multiple of Q, so no legal stochastic low residue can change a word.
+    cosine, sine = _fixture_rotary(4)[position]
+    tape = FixtureTape(mode)
+    actual = rotary_half([262144, 0], cosine, sine, tape, "rope")
+    assert actual.tolist() == expected
+    assert list(tape.batches) == ["rope/cos", "rope/sin"]
+    tape.finish()
+
+
 def test_silu_guard_cutoffs_identity_zero_and_per_coefficient_truncation():
     xs = [-1000000*Q, -8*Q-1, -8*Q, -4*Q-1, -4*Q, 0, 4*Q, 4*Q+1, 1000000*Q]
     t = FixtureTape("zero")
@@ -1310,6 +1346,107 @@ def test_silu_gate_up_synthetic_quarter_gap_witness(
         [] if quotient is None else [prefix + "gate_up"])
 
 
+@pytest.mark.parametrize("gate_residue,gate_word,raw_product,quotient", [
+    (Q//2-1, (1 << 31)-1, (1 << 62)-(1 << 31), (1 << 44)-(1 << 13)),
+    (Q//2, 1 << 31, 1 << 62, None),
+])
+def test_silu_gate_up_projection_rounding_composition_witness(
+        forced_gate_up_residue, gate_residue, gate_word, raw_product, quotient):
+    # Mathematical public-domain PUMA Q18 witness, not a runtime secret-abort
+    # policy, trained-model claim, or profile qualification.
+    assert Q == 1 << 18 and GAP == 1 << 62
+    prefix = "s0/layer.0/"
+    names = [prefix + suffix for suffix in ("gate_proj", "up_proj")]
+    silu_names = [prefix + "silu/" + suffix for suffix in
+                  ("x2", "x4", "x6", "low.x", "low.x2", "high.x",
+                   "high.x2", "high.x4", "high.x6")]
+    names += silu_names + [prefix + "gate_up"]
+    batches = {name: {"shift": 18, "residues": [[forced_gate_up_residue]]}
+               for name in names}
+    batches[names[0]] = {"shift": 18, "residues": [[gate_residue]]}
+    x = array([[Q//2]])
+    gate_weight, up_weight = array([[(1 << 32)-1]]), array([[1 << 32]])
+    gate_raw = (Q//2)*((1 << 32)-1)
+    up_raw = (Q//2)*(1 << 32)
+    assert (x @ gate_weight.T).item() == gate_raw
+    assert (x @ up_weight.T).item() == up_raw
+    assert 0 <= gate_raw < GAP and 0 <= up_raw < GAP
+    assert gate_raw % Q == Q//2 and up_raw % Q == 0
+    assert (gate_raw + gate_residue)//Q == gate_word
+    assert up_raw//Q == 1 << 31
+    assert gate_word*(1 << 31) == raw_product
+    assert raw_product % Q == 0
+    observations = []
+
+    for streaming in (False, True):
+        consulted = []
+
+        def provider():
+            for name in names:
+                consulted.append(name)
+                yield name, batches[name]
+
+        class ObservedBatches(dict):
+            def __getitem__(self, name):
+                consulted.append(name)
+                return super().__getitem__(name)
+
+        if streaming:
+            tape = StreamingTape(provider())
+        else:
+            tape = Tape(batches)
+            tape.batches = ObservedBatches(tape.batches)
+        trace = {}
+        emitted = []
+
+        def emit(name, value):
+            trace[name] = array(value).copy()
+            emitted.append((name, trace[name].tolist()))
+            return value
+
+        gate = emit(names[0], linear(x, gate_weight, tape, names[0]))
+        up = emit(names[1], linear(x, up_weight, tape, names[1]))
+        assert gate.tolist() == [[gate_word]] and up.tolist() == [[1 << 31]]
+        assert consulted == names[:2] and tape.used == set(names[:2])
+        assert gate_word > 4*Q
+        if quotient is None:
+            assert raw_product == GAP
+            with pytest.raises(OracleError, match="^unwrapped truncation outside quarter-gap$"):
+                oracle._silu_gate_up(gate, up, tape, prefix, emit)
+            expected_names = names[:-1]
+            assert prefix + "gate_up" not in trace
+        else:
+            assert raw_product < GAP
+            product = oracle._silu_gate_up(gate, up, tape, prefix, emit)
+            assert product.tolist() == [[quotient]]
+            assert (raw_product + 0)//Q == (raw_product + Q-1)//Q == quotient
+            assert trace[prefix + "gate_up"].tolist() == [[quotient]]
+            expected_names = names
+        # Positive-tail identity still eagerly evaluates all nine safe=0
+        # polynomial truncations, before admitting or refusing the product.
+        assert trace[prefix + "silu"].tolist() == [[gate_word]]
+        assert consulted == expected_names and tape.used == set(expected_names)
+        assert consulted[2:11] == silu_names and len(silu_names) == 9
+        assert len(consulted) == (11 if quotient is None else 12)
+        assert list(trace) == [prefix + suffix for suffix in
+                               ("gate_proj", "up_proj", "silu")] + (
+                                   [] if quotient is None else [prefix + "gate_up"])
+        assert [name for name, _ in emitted] == list(trace)
+        assert len(emitted) == (3 if quotient is None else 4)
+        # Snapshot before finish: streaming finish probes the unused product
+        # batch, but rejected arithmetic itself must not consume that residue.
+        observations.append((list(consulted), set(tape.used),
+                             [(name, value.tolist()) for name, value in trace.items()],
+                             emitted,
+                             quotient is not None))
+        if quotient is None:
+            with pytest.raises(OracleError, match="excess.*tape batches"):
+                tape.finish()
+        else:
+            tape.finish()
+    assert observations[0] == observations[1]
+
+
 def test_softmax_strict_minus14_cutoff_guard_and_all_draws():
     t = FixtureTape("ceil")
     values = softmax([0, -14*Q, -14*Q+1, -1000000*Q], t, "sm")
@@ -1390,8 +1527,7 @@ def generated_fixture(family, layers=2, *, wide=False, head_dim=18):
             weights[src + "self_attn.q_norm.weight"] = array([Q]*dim)
             weights[src + "self_attn.k_norm.weight"] = array([Q]*dim)
     # Frozen public rows for width=2 (frequency=1); no host libm at replay.
-    rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-              2: ([-109090], [238366]), 3: ([-259520], [36994])}
+    rotary = _fixture_rotary()
     if wide:
         rotary = {position: (cos*(dim//2), sin*(dim//2)) for position, (cos, sin) in rotary.items()}
     return cfg, weights, rotary
@@ -2423,6 +2559,8 @@ def _source_fixture(*, tied=False, vocab=131, dtype="F32", hidden=2, heads=1, kv
                num_hidden_layers=layers, num_attention_heads=heads, num_key_value_heads=kv,
                head_dim=dim, vocab_size=vocab, attention_bias=True,
                tie_word_embeddings=tied, hidden_act="silu", rms_norm_eps=1e-6)
+    if generated_24:
+        cfg.update(max_position_embeddings=64, rope_theta=10000)
     geometry = source.Geometry(json.dumps(cfg, sort_keys=True).encode(), input_rows)
     descriptors, payloads, integers = [], {}, {}
     for index, (name, shape) in enumerate(geometry.roles()):
@@ -2770,7 +2908,7 @@ def _indexed_scalar_draws(batches):
 
 
 def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsilon=1,
-                                     residue_provider=None):
+                                     residue_provider=None, guard_limit=None, stage_words=None):
     """Generated narrow Qwen2 specification, not a trace/tape authoring replay.
 
     Only container shaping uses NumPy. Dots, HAL recipes and signed rounding use
@@ -2783,6 +2921,7 @@ def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsi
     w = {name: value.tolist() for name, value in weights.items()}
     w["lm_head.weight"] = w["model.embed_tokens.weight"]
     trace, batches, negative_rounds = {}, {}, []
+    sticky = True
 
     def emit(name, value):
         assert name not in trace
@@ -2809,7 +2948,10 @@ def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsi
             if value < 0 and answer != value//modulus:
                 negative_rounds.append((name, lane, value, low, shift, answer))
             rounded.append(answer)
-        return np.array(rounded, dtype=object).reshape(values.shape).tolist()
+        words = np.array(rounded, dtype=object).reshape(values.shape)
+        if stage_words is not None:
+            stage_words[name] = words
+        return words.tolist()
 
     def pair(a, b, fn):
         return [[fn(x, y) for x, y in zip(left, right)] for left, right in zip(a, b)]
@@ -2822,6 +2964,18 @@ def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsi
         return result
 
     def norm(rows, name, operation):
+        nonlocal sticky
+        if guard_limit is not None:
+            # Each fixture input (at most five width-two rows) fits one tile.
+            site = operation+"/input"
+            emit(site, rows)
+            valid = [[int(abs(x) <= guard_limit) for x in row] for row in rows]
+            rows = pair(rows, valid, lambda word, bit: word if bit else 0)
+            all_valid = int(all(all(row) for row in valid))
+            sticky = sticky and bool(all_valid)
+            for suffix, value in (("safe", rows), ("valid", valid), ("all_valid", all_valid),
+                                  ("tile_sticky", [int(sticky)]), ("sticky", int(sticky))):
+                emit(site+"/checked_range/"+suffix, value)
         squares = tr(operation+"/squares", [[x*x for x in row] for row in rows])
         denominator = [x+epsilon for x in tr(operation+"/mean",
                                              [sum(row)*131072 for row in squares])]
@@ -2943,6 +3097,8 @@ def _source_scalar_qwen2_mixed_trace(cfg, weights, original_ids, rotary, *, epsi
         outputs.append(token)
     if residue_provider is not None:
         residue_provider.finish()
+    if guard_limit is not None:
+        emit("acceptance.valid", int(sticky))
     return trace, batches, outputs, negative_rounds
 
 
@@ -2986,9 +3142,7 @@ def test_scalar_indexed_generated_24_layer_draw_displacement(displaced):
         layers=24, input_rows=4, generated_24=True)
     view.owner.close()  # Only generated integer coefficients are used here.
     ids = [4, 2, 4, 7]
-    rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-              2: ([-109090], [238366]), 3: ([-259520], [36994]),
-              4: ([-171347], [-198386])}
+    rotary = _fixture_rotary(4)
     _, schedule, _, _ = _source_scalar_qwen2_mixed_trace(cfg, integers, ids, rotary)
     physical, layout = {}, {}
     for index, (name, batch) in enumerate(schedule.items()):
@@ -3077,8 +3231,7 @@ def _source_expected_reads(view, tied, *, layers=1):
 @pytest.mark.parametrize("dtype", ["F32", "F16", "BF16"])
 def test_source_cut_non2row_two_selection_real_decoder_scalar_complete_outputs(tied, dtype):
     cfg, geometry, view, integers = _source_fixture(tied=tied, dtype=dtype)
-    rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-              2: ([-109090], [238366]), 3: ([-259520], [36994])}
+    rotary = _fixture_rotary()
     ids = [4, 2, 4]
     expected = _source_scalar_qwen2(cfg, integers, ids, rotary)
     expected_reads = _source_expected_reads(view, tied)
@@ -3134,9 +3287,7 @@ def test_source_cut_generated_24_layer_bf16_tied_complete_differential(monkeypat
     cfg, geometry, view, integers = _source_fixture(tied=True, dtype="BF16",
         layers=24, input_rows=4, generated_24=True)
     ids = [4, 2, 4, 7]
-    rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-              2: ([-109090], [238366]), 3: ([-259520], [36994]),
-              4: ([-171347], [-198386])}
+    rotary = _fixture_rotary(4)
     expected, batches, tokens, negative_rounds = _source_scalar_qwen2(
         cfg, integers, ids, rotary, mixed_trace=True)
     expected_reads = _source_expected_reads(view, True, layers=24)
@@ -3227,12 +3378,198 @@ def test_source_cut_generated_24_layer_bf16_tied_complete_differential(monkeypat
             compare_trace(expected, actual.trace)
 
 
+# Fixture-only minimum integral bound: feedback ID 130 embeds to +268288
+# in its first lane (already above one Q18 unit), before layer 0 RMSNorm.
+_GENERATED_24_CHECKED_MAX_ACTIVATION = 2
+
+
+def _bind_generated_checked_q18(experiment, contract, geometry, view, ids, outputs):
+    from pllm.protocols import PumaThreePartyDecoder
+    from pllm.runtime.replicated_source import validate_execution
+
+    validate_execution(experiment, contract)
+    # Profile selects the arithmetic law, not the source float's Q18 encoding.
+    profile = "puma.public-q18.checked-range.rmsnorm-epsilon1.full-prefix.final-greedy-ids.v1"
+    assert profile == PumaThreePartyDecoder.CHECKED_NUMERIC_PROFILE
+    execution = contract.get("execution", {})
+    if (contract["weights"] != "public" or execution.get("range_policy") != "checked"
+            or contract["numeric_profile"] != profile):
+        raise OracleError("generated differential requires public checked-Q18 profile")
+    # puma/tensor_numeric.rs adds RMS_NORM_EPSILON_Q18 after mean truncation.
+    epsilon_word = 1
+    assert geometry.config_bytes == view.config_bytes
+    from pllm import _native
+
+    # Reuse SDK canonicalization/typed source-config commitment rather than
+    # hashing raw JSON (whitespace and float spelling are not its digest law).
+    # configuration binds the Experiment; plan.config_digest binds the model.
+    expected = json.loads(_native.replicated_source_contract(
+        experiment.canonical_bytes(), view.config_bytes, geometry.input_rows, outputs,
+        contract["source_lock"], contract["tokenizer"]))
+    digest = contract["plan"]["config_digest"]
+    # pllm_types::Digest serializes as exactly 64 lowercase hexadecimal chars.
+    if (type(digest) is not str or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+            or digest != expected["plan"]["config_digest"]):
+        raise OracleError("generated differential source config digest mismatch")
+    cfg = geometry.config()
+    rows = geometry.input_rows
+    prefixes = tuple(range(rows, rows + outputs))
+    assert len(ids) == rows
+    declared = (contract["input_rows"], contract["decode_steps"], *contract["selection_prefix_rows"])
+    assert all(type(n) is int for n in declared) and declared == (rows, outputs-1, *prefixes)
+    assert prefixes == (4, 5) and Q == 1 << 18
+    assert (contract["width"], contract["vocabulary"]) == (cfg["hidden_size"], cfg["vocab_size"])
+    assert contract["source_shapes"] == {d.name: list(d.shape) for d in view.descriptors}
+    source_eps = json.loads(geometry.config_bytes, parse_float=Fraction)["rms_norm_eps"]
+    assert source_eps == Fraction(1, 1_000_000)
+    epsilon_f32 = struct.pack("<f", float(source_eps))
+    assert struct.unpack("<I", epsilon_f32)[0] == 0x358637bd
+    assert int(struct.unpack("<f", epsilon_f32)[0] * Q) == 0
+
+    sites = []
+    for layer in range(cfg["num_hidden_layers"]):
+        for site, weight in (("input_norm", "input_layernorm"),
+                             ("post_attention_norm", "post_attention_layernorm")):
+            sites.append((f"layer.{layer}/{site}", f"model.layers.{layer}.{weight}.weight"))
+    sites.append(("final_norm", "model.norm.weight"))
+    for phase in ("prefill", "decode"):
+        norms = [op["attributes"] for op in contract["plan"][phase]["operations"]
+                 if op["operator"] == "rms_norm"]
+        assert [attrs["weight"] for attrs in norms] == [weight for _, weight in sites]
+        assert all(type(attrs["epsilon"]) is str and Fraction(attrs["epsilon"]) == source_eps
+                   and attrs["weight_offset"] == 0 for attrs in norms)
+    # graph_driver::rms_norm guards each input before row evaluation;
+    # policy::checked_bound is an inclusive +/- max_abs_activation * ONE.
+    bound = execution["max_abs_activation"] * Q
+    guards = CheckedRangeSchedule.from_mapping({
+        f"s{selection}/{site}/input": RangeCheck(-bound, bound, 0)
+        for selection in range(len(prefixes)) for site, _ in sites
+    })
+    assert bound == _GENERATED_24_CHECKED_MAX_ACTIVATION * Q and len(guards.entries) == 98
+    return cfg, epsilon_word, prefixes, bound, guards
+
+
+@pytest.mark.parametrize("case", ["checked", "static", "wrong_theta"])
+def test_source_cut_generated_24_layer_checked_q18_sdk_differential(monkeypatch, request, case):
+    native = pytest.importorskip("pllm._native")
+    from test_replicated_execution_policy import experiment_for
+
+    _, geometry, view, integers = _source_fixture(tied=True, dtype="BF16",
+        layers=24, input_rows=4, generated_24=True)
+    request.addfinalizer(lambda: None if view.owner.closed else view.owner.close())
+    ids, outputs = [4, 2, 4, 7], 2
+    rotary = _fixture_rotary(4)
+    range_policy = "static" if case == "static" else "checked"
+    choices = ({"max_abs_activation": _GENERATED_24_CHECKED_MAX_ACTIVATION}
+               if range_policy == "checked" else {})
+    experiment = experiment_for(weights="public", range_policy=range_policy, **choices)
+    # Config-only SDK helper, as in sdk.rs::source_epsilon_retained_under_checked_epsilon_one_contract.
+    # Syntactic pins only: this call issues no checkpoint or execution authority.
+    contract = json.loads(native.replicated_source_contract(
+        experiment.canonical_bytes(), geometry.config_bytes, len(ids), outputs, "1"*64, "2"*64))
+    assert contract["weights"] == "public"
+    if case == "wrong_theta":
+        config = json.loads(view.config_bytes)
+        assert config["rope_theta"] == 10000 and config["head_dim"] == 2
+        wrong_config = {**config, "rope_theta": 1000000}
+        assert {key for key in config if config[key] != wrong_config[key]} == {"rope_theta"}
+        # Genuine SDK output, same Experiment/pins/4+2. At head_dim=2 theta
+        # cannot alter our j=0 numeric grid, so source identity must reject.
+        wrong = json.loads(native.replicated_source_contract(
+            experiment.canonical_bytes(), json.dumps(wrong_config, sort_keys=True).encode(),
+            len(ids), outputs, "1"*64, "2"*64))
+        for field in ("configuration", "composition", "source_lock", "tokenizer", "weights",
+                      "numeric_profile", "execution", "input_rows", "decode_steps",
+                      "selection_prefix_rows", "width", "vocabulary", "source_shapes"):
+            assert wrong[field] == contract[field]
+        assert wrong["plan"]["config_digest"] != contract["plan"]["config_digest"]
+        contract = wrong
+
+    def evaluate():
+        cfg, epsilon, prefixes, bound, guards = _bind_generated_checked_q18(
+            experiment, contract, geometry, view, ids, outputs)
+        _, schedule, _, _ = _source_scalar_qwen2_mixed_trace(cfg, integers, ids, rotary,
+            epsilon=epsilon, guard_limit=bound)
+        # Strict semantic indices (selection, operation, shift, shape, C lane),
+        # never native invocation/PRSS ordinals. Lows come from scalar fixture only.
+        indexed = _IndexedScalarResidues(_indexed_scalar_draws(schedule))
+        stage_words = {}
+        expected, batches, tokens, negative_rounds = _source_scalar_qwen2_mixed_trace(
+            cfg, integers, ids, rotary, epsilon=epsilon, residue_provider=indexed,
+            guard_limit=bound, stage_words=stage_words)
+        assert len(expected) == 1262 + 6*98 + 1
+        assert len(stage_words) == len(batches) == len(schedule) == 5950
+        assert indexed.consumed == sum(batch["residues"].size for batch in schedule.values())
+        assert list(batches) == list(schedule)
+        for name, batch in schedule.items():
+            assert batches[name]["shift"] == batch["shift"]
+            assert np.array_equal(batches[name]["residues"], batch["residues"])
+        op, lane, raw, low, shift, word = next(
+            row for row in negative_rounds if row[0].endswith("/gate_up"))
+        assert raw < 0 and 0 < low < 1 << shift
+        assert word == raw//(1 << shift)+1 == stage_words[op].flat[lane]
+        assert len(set(schedule[op]["residues"].flat)) > 1
+
+        class WordTape(StreamingTape):
+            def truncate(self, name, raw, shift=18):
+                words = super().truncate(name, raw, shift)
+                assert np.array_equal(words, stage_words[name]), name
+                return words
+
+        rsqrt_inputs = []
+        rsqrt = oracle.rsqrt
+
+        def observe_rsqrt(denominator, tape, name, partitioned):
+            norm = name.removesuffix("/rsqrt")
+            assert np.array_equal(denominator, stage_words[norm+"/mean"] + epsilon), name
+            rsqrt_inputs.append(norm+"/input")
+            return rsqrt(denominator, tape, name, partitioned)
+
+        monkeypatch.setattr(oracle, "rsqrt", observe_rsqrt)
+        tape = WordTape(schedule.items())
+        limits = source.Limits(frame_words=256, scratch_bytes=7680, vector_words=2,
+                               gather_words=10, index_records=291, index_bytes=9312)
+        with _open_source(view, geometry, limits) as weights:
+            actual = run_decoder(cfg, weights, ids, len(prefixes), tape, rotary, checked_ranges=guards)
+            weights.finish()
+        assert set(rsqrt_inputs) == {name for name, _ in guards.entries}
+        assert len(rsqrt_inputs) == 98
+        assert tape.used == batches.keys()
+        assert view.owner.calls == _source_expected_reads(view, True, layers=24)
+        assert view.owner.closed and view.owner.closes == 1
+        peak = max(abs(int(word)) for site, _ in guards.entries for word in expected[site].flat)
+        assert peak == 268974 and bound - peak == 255314
+        assert bool(expected["acceptance.valid"].item())
+        assert actual.accepted and actual.tokens == tokens and tokens[0] not in ids
+        for selection, rows in enumerate(prefixes):
+            assert actual.trace[f"s{selection}/input.tokens"].shape == (rows,)
+            assert actual.trace[f"s{selection}/feedback"].tolist() == ids + tokens[:selection+1]
+        assert list(actual.trace) == list(expected)
+        compare_trace(expected, actual.trace)
+
+    if case != "checked":
+        def unexpected(*args, **kwargs):
+            pytest.fail(f"{case} reached source I/O or scalar draw generation")
+
+        monkeypatch.setattr(source, "open_weights", unexpected)
+        monkeypatch.setattr(view.owner, "readinto", unexpected)
+        monkeypatch.setitem(globals(), "_source_scalar_qwen2_mixed_trace", unexpected)
+        monkeypatch.setitem(globals(), "_indexed_scalar_draws", unexpected)
+        message = ("requires public checked-Q18 profile" if case == "static" else
+                   "^generated differential source config digest mismatch$")
+        with pytest.raises(OracleError, match=message):
+            evaluate()
+        assert view.owner.calls == []
+    else:
+        evaluate()
+
+
 def test_source_cut_private_ids_and_rejection_have_identical_public_reads():
     observations = []
     for ids, reject in (([0, 0, 130], False), ([7, 3, 7], False), ([5, 9, 2], True)):
         cfg, geometry, view, _ = _source_fixture()
-        rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-                  2: ([-109090], [238366]), 3: ([-259520], [36994])}
+        rotary = _fixture_rotary()
         guards = CheckedRangeSchedule.from_mapping({"s0/layer.0/input_norm/input": RangeCheck(0, 0)}) if reject else None
         with _open_source(view, geometry) as weights:
             result = run_decoder(cfg, weights, ids, 2, FixtureTape("zero"), rotary, checked_ranges=guards,
@@ -3332,8 +3669,7 @@ def test_source_cut_wide_columns_step_and_last_full_inner_axis():
 @pytest.mark.parametrize("site", ["middle", "tail", "bias"])
 def test_source_cut_independent_middle_tail_bias_corruption_controls(site):
     cfg, geometry, view, integers = _source_fixture(vocab=7)
-    rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-              2: ([-109090], [238366]), 3: ([-259520], [36994])}
+    rotary = _fixture_rotary()
     ids = [4, 2, 4]
     original = _source_scalar_qwen2(cfg, integers, ids, rotary)
     name = {"middle": "model.layers.0.mlp.down_proj.weight", "tail": "lm_head.weight",
@@ -3604,8 +3940,7 @@ def test_source_cut_repair_real_decoder_error_retires_bias_and_gamma(site):
                 assert refs and refs[-1]() is not None  # Actual gamma argument.
                 raise RuntimeError("real norm tape failed")
             return super().truncate(name, raw, shift)
-    rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-              2: ([-109090], [238366]), 3: ([-259520], [36994])}
+    rotary = _fixture_rotary()
     with pytest.raises(RuntimeError, match="real .* failed") as retained:
         with weights:
             run_decoder(cfg, weights, [4, 2, 4], 2, FailingNorm("zero"), rotary)
@@ -3654,8 +3989,7 @@ def test_source_cut_repair_correct_embedding_matrix_frames_cannot_fake_gather(ep
             drain()
         assert len(view.owner.calls) == n
     else:
-        rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-                  2: ([-109090], [238366]), 3: ([-259520], [36994])}
+        rotary = _fixture_rotary()
         def sink(name, value):
             if name == "s1/input.tokens":
                 drain()
@@ -3669,8 +4003,7 @@ def test_source_cut_repair_correct_embedding_matrix_frames_cannot_fake_gather(ep
 def test_source_cut_repair_second_actual_decoder_invocation_refused():
     cfg, geometry, view, _ = _source_fixture()
     weights = _open_source(view, geometry)
-    rotary = {0: ([Q], [0]), 1: ([141637], [220586]),
-              2: ([-109090], [238366]), 3: ([-259520], [36994])}
+    rotary = _fixture_rotary()
     run_decoder(cfg, weights, [0, 1, 2], 2, FixtureTape("zero"), rotary, trace_sink=lambda *args: None)
     n = len(view.owner.calls)
     with pytest.raises(source.SourceError, match="decoder entry"):

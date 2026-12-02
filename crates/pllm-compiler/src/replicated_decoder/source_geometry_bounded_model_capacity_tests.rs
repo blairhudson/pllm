@@ -864,8 +864,7 @@ mod append_cut {
         i.endpoint::<(std::collections::BTreeMap<String,Vec<usize>>,usize),D>(1);
         g
     }
-    #[test]
-    fn seeded_append_independent_source_type_control_residual_census() {
+    fn append_seed_oracle() -> (u64, usize) {
         let g=groups();
         let events=[(19usize,22usize),(16,14),(9,8),(8,7),(19,13),(27,19),(17,14),(8,8)];
         let mut delta=0u64;
@@ -876,6 +875,7 @@ mod append_cut {
             delta=delta.checked_add(expected).unwrap();
             assert_ne!(expected,0);
         }
+        for row in &g {assert_ne!(delta.checked_sub(row.bytes as u64),Some(delta));}
         use candidate::RootedEntrySite::*;
         use std::alloc::Layout;
         type Triple=(AppendGate,AppendImport,AppendFacet);
@@ -910,15 +910,27 @@ mod append_cut {
             assert_ne!(before,delta,"deleting a distinct site must change predecessor work");
             peak=peak.max(live);
         }
+        (delta, sum(&[g.iter().map(|row| row.bytes).sum(), peak]))
+    }
+
+    fn append_terminal_oracle(seed_bytes: usize) -> usize {
+        use crate::replicated_decoder::source;
+        // Stage S and the two compact ABI inventories have their own census
+        // tests. Only the independently counted mixed groups and rooted
+        // peak above are added here; never read APPEND_TERMINAL_PAYLOAD.
+        sum(&[candidate::STAGE_S_TERMINAL_PAYLOAD, seed_bytes, source::APPEND_ENTRY_BYTES,
+            source::APPEND_BUILD_GROUPS.iter().map(|g|g.peak).sum()])
+    }
+
+    #[test]
+    fn seeded_append_independent_source_type_control_residual_census() {
+        let (delta, seed_bytes) = append_seed_oracle();
         assert_eq!(delta,candidate::APPEND_SEED_DELTA);
         assert_eq!(delta,crate::replicated_decoder::APPEND_SEED_DELTA);
         let first=crate::replicated_decoder::source::APPEND_ENTRY_WORK;
         assert_eq!(original::APPEND_INITIAL_USED,original::STAGE_S_INITIAL_SEED+delta+first);
         assert_ne!(original::APPEND_INITIAL_USED,original::STAGE_S_INITIAL_SEED+delta);
-        for row in &g {assert_ne!(delta.checked_sub(row.bytes as u64),Some(delta));}
-        let extra=crate::replicated_decoder::source::APPEND_BUILD_GROUPS.iter().map(|g|g.peak).sum::<usize>();
-        assert_eq!(candidate::APPEND_TERMINAL_PAYLOAD,candidate::STAGE_S_TERMINAL_PAYLOAD
-            +g.iter().map(|g|g.bytes).sum::<usize>()+crate::replicated_decoder::source::APPEND_ENTRY_BYTES+extra+peak);
+        assert_eq!(candidate::APPEND_TERMINAL_PAYLOAD, append_terminal_oracle(seed_bytes));
     }
     #[test]
     fn seeded_append_real_initial_used_clamped_seed_and_first_query_snapshot() {
@@ -987,8 +999,60 @@ mod append_cut {
         }
     }
 
-    // Frozen ordinary macOS arm64 tariff. These fixtures precede repricing;
-    // the separate local-E run must never be presented as a driver trace.
+    // Existing ingress BYTE cover for one source byte; independent of target layout.
+    const BYTE_WORK: u64 = 161_024;
+
+    #[test]
+    fn seeded_append_experiment_quote_original_ledger_remaining() {
+        use crate::plan_input::allocation_factories_for_test;
+
+        let raw = STAGE_S_GENUINE_EXPERIMENT;
+        let mut padded = raw.to_vec();
+        padded.resize(32 << 10, b' ');
+        let added = u64::try_from(padded.len().checked_sub(raw.len()).unwrap()).unwrap();
+        assert!(added > 0);
+
+        let at_quote = |raw: &[u8]| {
+            let budget = budget();
+            let terminal = budget.charge_external(candidate::APPEND_TERMINAL_PAYLOAD).unwrap();
+            let root = budget.charge_external(original::STAGE_S_ROOT_PAYLOAD).unwrap();
+            let attempt = budget.charge_external(original::STAGE_S_ATTEMPT_PAYLOAD).unwrap();
+            let mut admission = Admission::new_append_s(root, workload(), u64::MAX).unwrap();
+            let mut phase = admission.reserve_byte_ingress_stage_s(attempt, &terminal).unwrap();
+            let bytes = phase.byte_ingress_working_bytes(&admission, &terminal).unwrap();
+            let working = budget.charge_external(bytes).unwrap();
+            let before = admission.append_ledger_for_test().unwrap();
+            assert_eq!((before.1, before.2), (original::BOOTSTRAP_SOURCE_WORK, false));
+            let factories = allocation_factories_for_test();
+
+            // Ingress checks the attempt's root against this admission before
+            // debiting. Read that same ledger at J, without constructing a value.
+            let remaining = phase.with_experiment_quote_for_test(
+                &admission, &budget, &terminal, raw, working, |quote, _| {
+                    let (used, limit, burned) = admission.append_ledger_for_test().unwrap();
+                    assert_eq!((limit, burned), (before.1, false));
+                    assert!(used > before.0);
+                    assert_eq!(quote.resources().incoming_owner_bytes,
+                        raw.len() + size_of::<OwnedCharged<Vec<u8>>>());
+                    assert_eq!(allocation_factories_for_test(), factories);
+                    assert!(!admission.byte_ingress_configured_for_test());
+                    Ok(limit.checked_sub(used).unwrap())
+                },
+            ).unwrap();
+            (before, remaining)
+        };
+
+        let (normal_prefix, normal) = at_quote(raw);
+        let (padded_prefix, maximum) = at_quote(&padded);
+        assert_eq!(normal_prefix, padded_prefix);
+        assert_eq!(normal.checked_sub(maximum).unwrap(), added.checked_mul(BYTE_WORK).unwrap());
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        assert_eq!(normal, frozen_prefix::experiment_quote_remaining());
+    }
+
+    // macOS arm64 prefix oracle. Stage S rates and suffix distances are fixed;
+    // the mixed seed follows the independently counted typed owner layouts.
+    // The separate local-E run is not a driver trace.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     mod frozen_prefix {
         use super::*;
@@ -997,7 +1061,12 @@ mod append_cut {
         const CAP: u64 = 1_000_000_000_000;
         const NATIVE_CAP: usize = 64 << 20;
         const ALLOWANCE: u64 = 1_000_000_000;
-        const TERMINAL: usize = 1_144_462;
+        // Two usize fields: capture result (Result twice + ControlFlow) in
+        // factory and entry, query argument tuple (actual + formal) in factory.
+        const CAPTURE_RESULT_GROWTH: usize = 3 * 2 * 8;
+        const QUERY_ARGUMENT_GROWTH: usize = 2 * 2 * 8;
+        // Two more descriptors, each a key plus four words, in actual/formal.
+        const ROW_ARRAY_GROWTH: usize = 2 * 2 * (5 * 8);
         const ROOT: usize = 22_947;
         const ATTEMPT: usize = 1_139;
         const WORKING: usize = 16_155;
@@ -1007,27 +1076,46 @@ mod append_cut {
         #[derive(Clone, Copy)]
         struct WorkTotals { s: u64, r: u64, q: u64, i: u64, j: u64, t: u64, query: u64, body: u64 }
 
+        fn entry_work_delta() -> u128 {
+            // Old recipe endpoint: eight five-word descriptors, one envelope,
+            // two Result slots, the Try flow and the error residual.
+            type E = crate::replicated_decoder::source::BoundedEnvelope;
+            type Flow = ControlFlow<Result<Infallible,F>, E>;
+            let old_recipe_bytes = 2 * (8 * (5 * 8) + size_of::<E>())
+                + 2 * size_of::<Result<E,F>>() + size_of::<Flow>() + size_of::<Result<Infallible,F>>();
+            let work = |calls: usize, controls: usize, bytes: usize| {
+                calls + controls + 2 * bytes * (calls + controls + 1)
+            };
+            // Capture invocation and entry result each grow; query invocation
+            // grows only its argument. Recipe adds six calls and six controls.
+            (work(1, 1, CAPTURE_RESULT_GROWTH) - work(1, 1, 0)
+                + work(21, 10, CAPTURE_RESULT_GROWTH) - work(21, 10, 0)
+                + work(1, 1, QUERY_ARGUMENT_GROWTH) - work(1, 1, 0)
+                + work(23, 24, old_recipe_bytes + ROW_ARRAY_GROWTH) - work(17, 18, old_recipe_bytes)) as u128
+        }
+
         fn work_totals() -> WorkTotals {
             fn add(a: u128, b: u128) -> u128 { a.checked_add(b).unwrap() }
             fn mul(a: u128, b: u128) -> u128 { a.checked_mul(b).unwrap() }
             fn narrow(n: u128) -> u64 { u64::try_from(n).unwrap() }
             let s_base = 218_933_705_216;
             let s_visits = 481_594_926_848;
-            let mixed = 18_421_724;
-            let first_entry = 98_581;
+            let mixed = u128::from(append_seed_oracle().0);
+            let delta = entry_work_delta();
+            let first_entry = add(98_581, delta);
             let nominal = u128::try_from(original::BYTE_INGRESS_NOMINAL_MAX).unwrap();
             assert_eq!(nominal, 960);
             let cover = |lines| mul(mul(272, lines), add(400, mul(192, nominal)));
             let query = cover(108);
-            let body = add(cover(401), mul(189, 161_024));
+            let body = add(cover(401), mul(189, u128::from(BYTE_WORK)));
             let s = add(add(s_base, mixed), first_entry);
             let r = add(s, add(s_visits, 1));
             let q = add(r, query);
             let i = add(q, body);
             let j = add(i, u128::from(ALLOWANCE));
             let t = add(j, query);
-            assert_eq!([s, r, q, i, j, t], [218_952_225_521, 700_547_152_370,
-                705_973_487_090, 726_151_700_466, 727_151_700_466, 732_578_035_186]);
+            assert_eq!([r, q, i, j, t].map(|used| used.checked_sub(s).unwrap()),
+                [481_594_926_849, 487_021_261_569, 507_199_474_945, 508_199_474_945, 513_625_809_665]);
             assert_eq!(narrow(s_base), original::STAGE_S_INITIAL_SEED);
             assert_eq!(narrow(s_visits), original::STAGE_S_FIRST_VISITS);
             assert_eq!(narrow(mixed), candidate::APPEND_SEED_DELTA);
@@ -1039,8 +1127,12 @@ mod append_cut {
                 t: narrow(t), query: narrow(query), body: narrow(body) }
         }
 
+        pub(super) fn experiment_quote_remaining() -> u64 {
+            CAP.checked_sub(work_totals().j).unwrap()
+        }
+
         struct Native {
-            terminal: usize, pre_root: usize, root_unbuilt: usize, resident: usize,
+            terminal_payload: usize, terminal: usize, pre_root: usize, root_unbuilt: usize, resident: usize,
             reserved: usize, working: usize, raw: usize, copy_peak: usize, envelope: usize,
         }
         impl Native {
@@ -1048,10 +1140,11 @@ mod append_cut {
                 let q = size_of::<Q>();
                 assert_eq!((q, size_of::<PV>(), size_of::<OwnedCharged<Vec<u8>>>()), (16, 320, 40));
                 assert_eq!(RAW.len(), 189);
-                assert_eq!(TERMINAL, candidate::APPEND_TERMINAL_PAYLOAD);
+                let terminal_payload = append_terminal_oracle(append_seed_oracle().1);
+                assert_eq!(terminal_payload, candidate::APPEND_TERMINAL_PAYLOAD);
                 assert_eq!(ROOT, original::STAGE_S_ROOT_PAYLOAD);
                 assert_eq!(ATTEMPT, original::STAGE_S_ATTEMPT_PAYLOAD);
-                let terminal = sum(&[TERMINAL, q]);
+                let terminal = sum(&[terminal_payload, q]);
                 let root_unbuilt = sum(&[terminal, ROOT, q]);
                 let pre_root = sum(&[root_unbuilt, ATTEMPT, q]);
                 let resident = sum(&[root_unbuilt, 960]); // Context try_build growth
@@ -1060,9 +1153,12 @@ mod append_cut {
                 let raw = sum(&[RAW.len(), size_of::<OwnedCharged<Vec<u8>>>()]);
                 let copy_peak = sum(&[working, raw, RAW.len()]);
                 let envelope = sum(&[reserved, raw, JSON_PAYLOAD_CEILING.max(WORKING), size_of::<PV>()]);
-                assert_eq!([terminal, pre_root, resident, reserved, working, raw, copy_peak, envelope],
-                    [1_144_478, 1_168_596, 1_168_401, 1_169_556, 1_185_727, 229, 1_186_145, 9_558_713]);
-                Self { terminal, pre_root, root_unbuilt, resident, reserved, working, raw, copy_peak, envelope }
+                assert_eq!(raw, 229);
+                assert_eq!([terminal, pre_root, resident, reserved, working, copy_peak, envelope]
+                    .map(|bytes| bytes.checked_sub(terminal_payload).unwrap()),
+                    [16, 24_134, 23_939, 25_094, 41_265, 41_683, 8_414_251]);
+                Self { terminal_payload, terminal, pre_root, root_unbuilt, resident, reserved, working,
+                    raw, copy_peak, envelope }
             }
 
             fn fresh(&self) -> (OwnedBudget, usize) {
@@ -1095,35 +1191,149 @@ mod append_cut {
         }
 
         fn drive(budget: &OwnedBudget, owner: &mut A, cap: u64, raw: Bytes) -> (Result<(), D>, RetainTrace) {
-            observe_retain(|| drive_append(budget, workload(), cap, raw, STAGE_S_GENUINE_CONFIG,
+            drive_with_config(budget, owner, cap, raw, STAGE_S_GENUINE_CONFIG)
+        }
+
+        fn drive_with_config(budget: &OwnedBudget, owner: &mut A, cap: u64, raw: Bytes, config: Bytes)
+            -> (Result<(), D>, RetainTrace) {
+            observe_retain(|| drive_append(budget, workload(), cap, raw, config,
                 [1; 32], [2; 32], [3; 32], &[], owner))
         }
 
-        fn no_suffix(owner: &A) {
+        fn no_suffix(owner: &A, n: &Native) {
             assert!(matches!(owner.phase, StageSPhase::Entered));
             assert!(owner.root_charge.is_none() && owner.source.is_none() && owner.cover.is_none());
             assert!(owner.experiment.is_none() && owner.controller.is_none()
                 && owner.header.is_none() && owner.collecting.is_none());
-            assert_eq!(owner.terminal.as_ref().unwrap().payload_bytes(), TERMINAL);
+            assert_eq!(owner.terminal.as_ref().unwrap().payload_bytes(), n.terminal_payload);
             assert_eq!(APPEND_NATIVE_ACQUISITIONS.with(|counts| counts.get()), [0; 3]);
         }
 
+        // Local discriminator after the genuine paid append Experiment prefix.
+        // Neither exit enters the driver, retain gate or configuration. The
+        // existing allowance covers C9 quotation, construction, numeric work
+        // and census, not the observer, projected handoff or any new work claim.
         #[test]
-        fn seeded_append_frozen_driver_first_raw_retain_refusal() {
+        fn seeded_append_local_projection_capacity_exact_and_one_short() {
+            use crate::plan_input::allocation_factories_for_test;
+
             let w = work_totals();
             let n = Native::new();
+            for short in [0, 1] {
+                let (budget, b) = n.fresh();
+                let terminal = budget.charge_external(n.terminal_payload).unwrap();
+                let root = budget.charge_external(ROOT).unwrap();
+                let attempt = budget.charge_external(ATTEMPT).unwrap();
+                let mut admission = Admission::new_append_s(root, workload(), u64::MAX).unwrap();
+                ledger(&admission, w.s, CAP, false);
+                let mut phase = admission.reserve_byte_ingress_stage_s(attempt, &terminal).unwrap();
+                ledger(&admission, w.r, CAP, false);
+                let bytes = phase.byte_ingress_working_bytes(&admission, &terminal).unwrap();
+                ledger(&admission, w.q, CAP, false);
+                assert_eq!(bytes, WORKING);
+                let working = budget.charge_external(bytes).unwrap();
+                let old_charge = sum(&[bytes, size_of::<Q>()]);
+                assert_eq!(working.charged_bytes(), old_charge);
+                native(&budget, b + n.working, b + n.working);
+                assert!(!admission.byte_ingress_configured_for_test());
+
+                // Keep the same-counter pressure live across construction,
+                // error adaptation and the Failure guard's drop.
+                let mut pressure = None;
+                let mut pressured_floor = None;
+                let mut peak = b + n.copy_peak;
+                let result = phase.with_experiment_quote_for_test(&admission, &budget,
+                    &terminal, RAW, working, |quote, raw_pointer| {
+                        ledger(&admission, w.j, CAP, false);
+                        let quoted_live = sum(&[b, n.reserved, n.raw, old_charge]);
+                        native(&budget, quoted_live, peak);
+                        let resources = quote.resources();
+                        assert_eq!(resources.incoming_owner_bytes, n.raw);
+                        let base = resources.required_working_payload.max(bytes);
+                        assert_eq!(resources.working_charge_bytes, base + size_of::<PV>());
+                        let work = resources.work;
+                        assert_eq!(work.total, work.quotation + work.construction + work.numeric + work.census);
+                        assert!(work.total <= u128::from(ALLOWANCE));
+
+                        let (payload, output_size) = quote.experiment_projection_layout_for_test().unwrap();
+                        assert!(payload > base && payload <= JSON_PAYLOAD_CEILING);
+                        let growth = payload.checked_sub(bytes).unwrap();
+                        let inline = output_size.checked_sub(size_of::<Q>()).unwrap();
+                        assert!(inline > 1);
+                        let delta = sum(&[growth, inline]);
+                        let charged = sum(&[payload, output_size]);
+                        assert_eq!(charged.checked_sub(old_charge).unwrap(), delta);
+                        let start = NATIVE_CAP.checked_sub(delta).unwrap() + short;
+                        assert!(start > peak);
+                        let floor = start.checked_sub(n.raw + old_charge).unwrap();
+                        pressured_floor = Some(floor);
+                        let factories = allocation_factories_for_test();
+                        pressure = Some(pad_to(&budget, start));
+                        let projected = quote.construct_experiment_observed_for_test(
+                            (short == 0).then_some(NATIVE_CAP));
+                        if short == 1 {
+                            // Payload growth succeeded; inline admission alone
+                            // refused before Run's first (span) factory.
+                            assert!(matches!(projected, Err(json::Error::Native(N::Resource))));
+                            assert_eq!(allocation_factories_for_test(), factories);
+                            peak = start + growth;
+                            assert_eq!(peak, NATIVE_CAP - inline + 1);
+                            native(&budget, floor, peak);
+                            return projected;
+                        }
+
+                        let out = projected.unwrap();
+                        assert!(allocation_factories_for_test() > factories);
+                        assert_eq!(std::mem::size_of_val(&out), output_size);
+                        assert_eq!(out.charged_bytes(), charged);
+                        assert_eq!(out.charged_bytes() - old_charge, delta);
+                        assert_eq!(out.payload().raw(), RAW);
+                        assert_eq!(out.payload().raw().as_ptr(), raw_pointer);
+                        assert_eq!(out.payload().raw_capacity(), RAW.len());
+                        assert!(std::ptr::eq(out.budget(), budget.budget()));
+                        assert_eq!(out.payload().c9_work(), work.total);
+                        peak = NATIVE_CAP;
+                        native(&budget, NATIVE_CAP, peak);
+                        Ok(out)
+                    });
+
+                ledger(&admission, w.j, CAP, short == 1);
+                assert!(!admission.byte_ingress_configured_for_test());
+                if short == 1 {
+                    assert!(matches!(result, Err(O::Factory)));
+                } else {
+                    let out = result.unwrap(); // Value retired; projected owner made it through the guard.
+                    native(&budget, NATIVE_CAP, peak);
+                    drop(out);
+                }
+                let pressure = pressure.unwrap();
+                native(&budget, pressured_floor.unwrap(), peak);
+                drop(pressure);
+                native(&budget, b + n.reserved, peak);
+                drop(phase);
+                native(&budget, b + n.resident, peak);
+                drop(admission);
+                drop(terminal);
+                native(&budget, b, peak);
+            }
+        }
+
+        fn assert_driver_retain_refusal(w: WorkTotals, n: &Native, cap: u64, config: Bytes) {
             let (budget, b) = n.fresh();
             let mut owner = A::vacant();
             APPEND_NATIVE_ACQUISITIONS.with(|counts| counts.set([0; 3]));
             let _debits = observe_debits();
+            let limit = cap.min(CAP);
 
-            let (result, trace) = drive(&budget, &mut owner, u64::MAX, RAW);
-            assert_eq!(trace, RetainTrace { calls: 1, last: Some((Some((w.j, CAP, false)), RETAIN_REFUSAL)) });
+            let (result, trace) = drive_with_config(&budget, &mut owner, cap, RAW, config);
+            assert_eq!(trace, RetainTrace { calls: 1, last: Some((Some((w.j, limit, false)), RETAIN_REFUSAL)) });
             assert_eq!(result, Err(D::Bounds));
             latest_debit(Some(ALLOWANCE));
-            no_suffix(&owner);
+            no_suffix(&owner, n);
             assert!(owner.attempt_charge.is_none());
-            ledger(owner.admission.as_ref().unwrap(), w.j, CAP, true);
+            let admission = owner.admission.as_ref().unwrap();
+            ledger(admission, w.j, limit, true);
+            assert!(!admission.byte_ingress_configured_for_test());
             // Raw refusal is sampled directly before mapping; the returned
             // owner and source-order test establish the cut, not BI entry counts.
             let peak = budget.budget().admitted_peak_bytes();
@@ -1135,14 +1345,33 @@ mod append_cut {
             // sticky Entered rejects. No new source debit or resident lease.
             let retry_peak = peak.max(sum(&[b, n.resident, n.terminal]));
             assert!(retry_peak < NATIVE_CAP);
-            assert_eq!(drive(&budget, &mut owner, u64::MAX, RAW), (Err(D::Binding), RetainTrace::default()));
+            assert_eq!(drive_with_config(&budget, &mut owner, cap, RAW, config),
+                (Err(D::Binding), RetainTrace::default()));
             latest_debit(None);
-            no_suffix(&owner);
+            no_suffix(&owner, n);
             assert!(owner.attempt_charge.is_none());
-            ledger(owner.admission.as_ref().unwrap(), w.j, CAP, true);
+            let admission = owner.admission.as_ref().unwrap();
+            ledger(admission, w.j, limit, true);
+            assert!(!admission.byte_ingress_configured_for_test());
             native(&budget, b + n.resident, retry_peak);
             drop(owner);
             native(&budget, b, retry_peak);
+        }
+
+        #[test]
+        fn seeded_append_frozen_driver_first_raw_retain_refusal() {
+            assert_driver_retain_refusal(work_totals(), &Native::new(), u64::MAX, STAGE_S_GENUINE_CONFIG);
+        }
+
+        #[test]
+        fn seeded_append_frozen_driver_retain_refuses_on_both_sides_of_local_query_cut() {
+            let w = work_totals();
+            let n = Native::new();
+            // Even enough work for the second local query cannot pass the
+            // driver's earlier retain gate. Malformed config stays unreached.
+            for cap in [w.t - 1, w.t] {
+                assert_driver_retain_refusal(w, &n, cap, b"{");
+            }
         }
 
         #[test]
@@ -1155,7 +1384,7 @@ mod append_cut {
                 let mut owner = A::vacant();
                 APPEND_NATIVE_ACQUISITIONS.with(|counts| counts.set([0; 3]));
                 assert_eq!(drive(&budget, &mut owner, cap, raw), (Err(D::Binding), RetainTrace::default()));
-                no_suffix(&owner);
+                no_suffix(&owner, &n);
                 let peak = if cap < w.s {
                     latest_debit(None);
                     assert!(owner.admission.is_none());
@@ -1184,7 +1413,7 @@ mod append_cut {
         fn local_two_queries(budget: &OwnedBudget, b: usize, n: &Native, w: WorkTotals,
             cap: u64, stop: Stop) {
             let limit = cap.min(CAP);
-            let terminal = budget.charge_external(TERMINAL).unwrap();
+            let terminal = budget.charge_external(n.terminal_payload).unwrap();
             native(budget, b + n.terminal, b + n.terminal);
             let root = budget.charge_external(ROOT).unwrap();
             native(budget, b + n.root_unbuilt, b + n.root_unbuilt);

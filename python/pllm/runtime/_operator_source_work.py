@@ -158,6 +158,20 @@ class _Seat(_Handle):
     __slots__ = ()
 
 
+_RETIRED = object()
+
+
+class _SourceWorkSeatSlot(_Uncopyable):
+    """Reserved before approval; bound to the exact owner at issue claim."""
+
+    __slots__ = ("_controller", "_owner", "_seat")
+
+    def __init__(self, controller):
+        self._controller = controller
+        self._owner = None
+        self._seat = None
+
+
 class _OperatorController(_Uncopyable):
     """Live operator custody, not caller-provided actor/cap authority.
 
@@ -215,7 +229,7 @@ class _OperatorController(_Uncopyable):
             return launch
 
     def _abandon_preparation(self, parent):
-        """Retire only a fresh preparation owner's launch, even if undelivered.
+        """Retire an undelivered launch using its fresh preparation parent.
 
         Preparation may fail before receiving its launch handle. Its fresh parent
         identity still identifies exact custody; do not allocate a lengths set or
@@ -225,10 +239,21 @@ class _OperatorController(_Uncopyable):
         self._process()
         with self._lock:
             live = self._launch
-            if live is None or live[1] is not parent:
-                return False
-            self._launch = self._pending = None
-            return True
+            return live is not None and self._abandon_locked(live[0], parent)
+
+    def _abandon_launch(self, launch, parent):
+        """Retire a known launch by exact pair, without lengths validation."""
+        self._process()
+        with self._lock:
+            return self._abandon_locked(launch, parent)
+
+    def _abandon_locked(self, launch, parent, lengths=None):
+        live = self._launch
+        if (live is None or live[0] is not launch or live[1] is not parent
+                or (lengths is not None and live[2] != lengths)):
+            return False
+        self._launch = self._pending = None
+        return True
 
     def approve(self, launch, parent, allowed_lengths, chosen_work):
         self._process()
@@ -260,57 +285,85 @@ class _OperatorController(_Uncopyable):
         self._process()
         with self._lock:
             lengths = _lengths(allowed_lengths)
-            live = self._launch
-            if (live is None or live[0] is not launch or live[1] is not parent
-                    or live[2] != lengths):
-                return False
-            self._launch = self._pending = None
-            return True
+            return self._abandon_locked(launch, parent, lengths)
 
     def issue(self, launch, parent, approval, allowed_lengths, chosen_work):
         self._process()
         with self._lock:
-            self._live()
-            # Attempt and approval burn BEFORE validation, opening SQLite, or SQL.
-            # Even mismatched submissions terminate this pending launch.
-            live, pending = self._launch, self._pending
-            self._launch = self._pending = None
-            lengths = _lengths(allowed_lengths)
-            work = _positive(chosen_work, "chosen work")
-            if (live is None or pending is None or live[0] is not launch
-                    or live[1] is not parent or live[2] != lengths
-                    or pending[0] is not approval or pending[1] is not launch
-                    or pending[2] is not parent or pending[3] != lengths
-                    or pending[4] != work):
-                raise _SourceWorkError("withdrawal requires exact pending approval")
-            expected = pending[5]
-            connection = _connect(self._path)
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-                account = self._read(connection)
-                if account != expected:
-                    raise _SourceWorkError("stale account generation or balance")
-                if account.remaining < work or account.generation == _MAX:
-                    raise _SourceWorkError("insufficient work or exhausted generation")
-                cursor = connection.execute(
-                    "UPDATE account SET remaining = remaining - ?, generation = generation + 1 "
-                    "WHERE singleton = 1 AND account_id = ? AND initial = ? "
-                    "AND generation = ? AND remaining = ? AND remaining >= ?",
-                    (work, self._identity, self._initial, account.generation,
-                     account.remaining, work))
-                if cursor.rowcount != 1:
-                    raise _SourceWorkError("account generation compare-and-debit failed")
-                connection.execute("COMMIT")
-                if connection.in_transaction:
-                    raise _SourceWorkError("withdrawal commit not confirmed")
-            finally:
-                # Closing an uncommitted transaction rolls it back. If COMMIT
-                # raised after committing, closing does not refund that debit.
-                # Never catch a commit error to retry or mint a seat.
-                connection.close()
+            self._withdraw(launch, parent, approval, allowed_lengths, chosen_work)
             seat = object.__new__(_Seat)
-            self._seats[seat] = (launch, parent, lengths, work)
+            self._seats[seat] = (launch, parent, allowed_lengths, chosen_work)
             return seat
+
+    def _owns_slot(self, slot, owner):
+        return (type(slot) is _SourceWorkSeatSlot and slot._controller is self
+                and owner is not None and slot._owner is owner and owner.seat_slot is slot)
+
+    def _issue_into(self, slot, owner, approval):
+        """Install only into the reserved slot; no registry entry or returned seat."""
+        self._process()
+        with self._lock:
+            if not self._owns_slot(slot, owner) or slot._seat is not None:
+                raise _SourceWorkError("withdrawal requires exact vacant seat slot")
+            self._withdraw(owner.launch, owner.parent, approval, owner.allowed_lengths,
+                           owner.chosen_work, exact_launch=True)
+            slot._seat = object.__new__(_Seat)
+
+    def _retire_slot(self, slot, owner):
+        """Close exact custody once, reporting only whether a live seat was retired."""
+        self._process()
+        with self._lock:
+            if not self._owns_slot(slot, owner) or slot._seat is _RETIRED:
+                return False
+            had_seat = type(slot._seat) is _Seat
+            slot._seat = _RETIRED
+            slot._owner = None
+            return had_seat and not self._closed
+
+    def _withdraw(self, launch, parent, approval, allowed_lengths, chosen_work, *,
+                  exact_launch=False):
+        """Shared withdrawal under the controller lock; never delivers a seat."""
+        self._live()
+        live, pending = self._launch, self._pending
+        # A delayed topology attempt cannot burn a newer launch. Standalone
+        # issue keeps its terminal-on-mismatch behavior.
+        if exact_launch and (live is None or live[0] is not launch or live[1] is not parent):
+            raise _SourceWorkError("withdrawal requires exact live launch")
+        # Attempt and approval burn BEFORE validation, opening SQLite, or SQL.
+        self._launch = self._pending = None
+        lengths = _lengths(allowed_lengths)
+        work = _positive(chosen_work, "chosen work")
+        if (live is None or pending is None or live[0] is not launch
+                or live[1] is not parent or live[2] != lengths
+                or pending[0] is not approval or pending[1] is not launch
+                or pending[2] is not parent or pending[3] != lengths
+                or pending[4] != work):
+            raise _SourceWorkError("withdrawal requires exact pending approval")
+        expected = pending[5]
+        connection = _connect(self._path)
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            account = self._read(connection)
+            if account != expected:
+                raise _SourceWorkError("stale account generation or balance")
+            if account.remaining < work or account.generation == _MAX:
+                raise _SourceWorkError("insufficient work or exhausted generation")
+            cursor = connection.execute(
+                "UPDATE account SET remaining = remaining - ?, generation = generation + 1 "
+                "WHERE singleton = 1 AND account_id = ? AND initial = ? "
+                "AND generation = ? AND remaining = ? AND remaining >= ?",
+                (work, self._identity, self._initial, account.generation,
+                 account.remaining, work))
+            if cursor.rowcount != 1:
+                raise _SourceWorkError("account generation compare-and-debit failed")
+            connection.execute("COMMIT")
+            if connection.in_transaction:
+                raise _SourceWorkError("withdrawal commit not confirmed")
+        finally:
+            # Closing an uncommitted transaction rolls it back. If COMMIT
+            # raised after committing, closing does not refund that debit.
+            # Never catch a commit error to retry or mint a seat.
+            connection.close()
 
     def consume(self, seat, launch, parent, allowed_lengths, chosen_work):
         """Burn one seat, returning only its explicitly approved work count."""

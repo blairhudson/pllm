@@ -8,6 +8,8 @@ import os
 import pickle
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import replace
 import threading
 
 import pytest
@@ -450,14 +452,20 @@ def _topology_approval(topology, controller, amount=7, lengths=(3, 8)):
 
 
 def test_topology_operator_debit_custody_fail_closed_no_refund(
-        tmp_path, no_source_or_spawn):
+        tmp_path, monkeypatch, no_source_or_spawn):
     from pllm.runtime.servers import TopologyError
 
     path, identity, controller = _fixture(tmp_path)
     topology = _topology(tmp_path)
     launch, parent, approval = _topology_approval(topology, controller)
     assert _row(path) == [(1, identity, 20, 20, 0)]
-    topology._accept_source_work(approval, chosen_work=7)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("topology used the standalone seat path")
+
+    monkeypatch.setattr(work._OperatorController, "issue", forbidden)
+    monkeypatch.setattr(work._OperatorController, "consume", forbidden)
+    assert topology._accept_source_work(approval, chosen_work=7) is None
     binding = topology._operator_source_work
     assert binding.topology is topology and binding.controller is controller
     assert binding.parent is parent and binding.launch is launch
@@ -522,15 +530,17 @@ def test_topology_operator_foreign_or_changed_approval_terminal(
     assert _row(path) == [(1, identity, 20, 20, 0)]
 
 
-@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("boundary", ["before_commit", "after_commit", "close"])
 def test_topology_operator_ambiguous_commit_terminal_no_delivery(
-        tmp_path, monkeypatch, no_source_or_spawn, committed):
+        tmp_path, monkeypatch, no_source_or_spawn, boundary):
     from pllm.runtime.servers import TopologyError
 
     path, identity, controller = _fixture(tmp_path)
     topology = _topology(tmp_path)
     _, _, approval = _topology_approval(topology, controller)
     connect, commits = work._connect, []
+    retire = work._OperatorController._retire_slot
+    slots = []
 
     class CommitFault:
         def __init__(self, connection):
@@ -539,9 +549,10 @@ def test_topology_operator_ambiguous_commit_terminal_no_delivery(
         def execute(self, sql, parameters=()):
             if sql == "COMMIT":
                 commits.append(sql)
-                if committed:
+                if boundary == "after_commit":
                     self.connection.execute(sql)
-                raise sqlite3.OperationalError("lost commit acknowledgement")
+                if boundary != "close":
+                    raise sqlite3.OperationalError("lost commit acknowledgement")
             return self.connection.execute(sql, parameters)
 
         @property
@@ -550,17 +561,27 @@ def test_topology_operator_ambiguous_commit_terminal_no_delivery(
 
         def close(self):
             self.connection.close()
+            if boundary == "close":
+                raise sqlite3.OperationalError("lost close acknowledgement")
+
+    def check_vacant(self, slot, owner):
+        assert slot._seat is None
+        slots.append(slot)
+        return retire(self, slot, owner)
 
     monkeypatch.setattr(work, "_connect", lambda path: CommitFault(connect(path)))
+    monkeypatch.setattr(work._OperatorController, "_retire_slot", check_vacant)
     with pytest.raises(sqlite3.OperationalError, match="acknowledgement"):
         topology._accept_source_work(approval, chosen_work=7)
     with pytest.raises(TopologyError, match="handoff unavailable"):
         topology._accept_source_work(approval, chosen_work=7)
     assert commits == ["COMMIT"] and not controller._seats
+    assert len(slots) == 1 and slots[0]._seat is work._RETIRED
     assert topology._operator_source_work.consumed_work is None
     with pytest.raises(TopologyError, match="funded ingress is unavailable"):
         topology.start()
     topology.close()
+    committed = boundary != "before_commit"
     assert _row(path) == [(1, identity, 20, 13 if committed else 20,
                            1 if committed else 0)]
 
@@ -638,20 +659,30 @@ def test_topology_no_operator_opt_in_keeps_ordinary_start(tmp_path, monkeypatch)
     assert topology._operator_source_work is None
 
 
-@pytest.mark.parametrize("boundary", ["issue", "consume"])
+@pytest.mark.parametrize("boundary", ["_issue_into", "_retire_slot"])
 def test_topology_operator_lost_delivery_after_genuine_debit_is_terminal(
         tmp_path, monkeypatch, no_source_or_spawn, boundary):
     from pllm.runtime.servers import TopologyError
 
     path, _, controller = _fixture(tmp_path)
+    unrelated = _pending(controller, amount=2)
+    other_seat = _issue(controller, unrelated)
     topology = _topology(tmp_path)
     _, _, approval = _topology_approval(topology, controller)
     original = getattr(work._OperatorController, boundary)
-    calls = []
+    slots, newer = [], []
 
-    def lost_delivery(self, *args):
-        calls.append(boundary)
-        original(self, *args)  # Genuine commit/consume, never a fabricated seat.
+    def lost_delivery(self, slot, owner, *args):
+        assert owner is topology._operator_source_work and owner.phase == "attempted"
+        slots.append(slot)
+        if boundary == "_issue_into":
+            assert slot._seat is None
+            assert original(self, slot, owner, *args) is None
+            assert type(slot._seat) is work._Seat
+        else:
+            assert original(self, slot, owner, *args) is True
+        assert set(controller._seats) == {other_seat}
+        newer.append(_pending(controller))
         raise RuntimeError("lost handoff acknowledgement")
 
     monkeypatch.setattr(work._OperatorController, boundary, lost_delivery)
@@ -661,12 +692,80 @@ def test_topology_operator_lost_delivery_after_genuine_debit_is_terminal(
         topology._accept_source_work(approval, chosen_work=7)
     with pytest.raises(TopologyError, match="funded ingress is unavailable"):
         topology.start()
-    assert calls == [boundary]
+    assert len(slots) == 1 and slots[0]._seat is work._RETIRED
     assert topology._operator_source_work.phase == "attempted"
     assert topology._operator_source_work.consumed_work is None
-    if boundary == "consume":
-        assert not controller._seats
-    controller.close()  # Any undelivered seat is abandoned, not refunded.
+    assert set(controller._seats) == {other_seat}
+    assert controller._launch[0] is newer[0][0] and controller._pending[0] is newer[0][2]
+    assert _consume(controller, other_seat, unrelated) == 2
+    assert controller.cancel(newer[0][0], newer[0][1], newer[0][3])
+    controller.close()
+    assert _row(path)[0][3:] == (11, 2)
+
+
+def test_topology_operator_slot_requires_exact_owner_controller_and_pid(
+        tmp_path, monkeypatch, no_source_or_spawn):
+    from pllm.runtime import servers
+
+    path, identity, controller = _fixture(tmp_path)
+    foreign = work._OperatorController(path, identity)
+    topology = _topology(tmp_path)
+    _, _, approval = _topology_approval(topology, controller)
+    issue = work._OperatorController._issue_into
+    retire = work._OperatorController._retire_slot
+    reserved = topology._operator_source_work.seat_slot
+    impostor = work._SourceWorkSeatSlot(controller)
+
+    class PoisonLock:
+        def __enter__(self):
+            pytest.fail("inherited controller lock reached")
+
+    def forbidden_sql(*args):
+        pytest.fail("invalid issuance or slot retirement reached SQLite")
+
+    def check_designated(self, slot, owner, approval):
+        assert slot is reserved and owner.seat_slot is reserved
+        impostor._owner = owner  # Same controller and owner, but not their reserved slot.
+        with monkeypatch.context() as scoped:
+            scoped.setattr(work, "_connect", forbidden_sql)
+            with pytest.raises(work._SourceWorkError, match="exact vacant seat slot"):
+                issue(self, impostor, owner, approval)
+        assert impostor._seat is None and slot._seat is None
+        return issue(self, slot, owner, approval)
+
+    def check_exact(self, slot, owner):
+        assert self is controller and owner is topology._operator_source_work
+        seat = slot._seat
+        assert type(seat) is work._Seat
+        for copy_slot in (copy.copy, copy.deepcopy, pickle.dumps):
+            with pytest.raises(TypeError):
+                copy_slot(slot)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(work, "_connect", forbidden_sql)
+            with scoped.context() as forked:
+                forked.setattr(controller, "_lock", PoisonLock())
+                forked.setattr(work.os, "getpid", lambda: controller._pid + 1)
+                with pytest.raises(work._SourceWorkError, match="another process"):
+                    retire(controller, slot, owner)
+            assert retire(controller, slot, replace(owner)) is False
+            assert retire(foreign, slot, owner) is False
+            assert retire(controller, impostor, owner) is False
+            assert impostor._seat is None and impostor._owner is owner
+            assert slot._seat is seat
+            assert retire(controller, slot, owner) is True
+            assert slot._seat is work._RETIRED
+            assert retire(controller, slot, owner) is False
+        return True
+
+    def no_late_slot(*args):
+        pytest.fail("accept allocated a new slot after approval")
+
+    monkeypatch.setattr(servers, "_SourceWorkSeatSlot", no_late_slot)
+    monkeypatch.setattr(work._OperatorController, "_issue_into", check_designated)
+    monkeypatch.setattr(work._OperatorController, "_retire_slot", check_exact)
+    topology._accept_source_work(approval, chosen_work=7)
+    assert topology._operator_source_work.phase == "consumed"
+    assert not controller._seats
     assert _row(path)[0][3:] == (13, 1)
 
 
@@ -843,7 +942,8 @@ def test_topology_operator_prebinding_allocation_failure_keeps_opt_in(
     with monkeypatch.context() as scoped:
         target = "object" if boundary == "parent" else "_TopologySourceWork"
         scoped.setattr(servers, target, fail_allocation, raising=boundary != "parent")
-        for name in ("launch", "cancel", "_abandon_preparation", "issue", "consume"):
+        for name in ("launch", "cancel", "_abandon_preparation", "_abandon_launch", "issue", "consume",
+                     "_issue_into", "_retire_slot"):
             scoped.setattr(work._OperatorController, name, forbidden)
         with pytest.raises(MemoryError, match="prebinding allocation failed"):
             with topology._source_work_approval(controller, allowed_lengths=(3, 8)):
@@ -867,14 +967,23 @@ def test_topology_operator_prebinding_allocation_failure_keeps_opt_in(
 
 
 @pytest.mark.parametrize("escape", [MemoryError, KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("boundary", ["slot", "publish"])
 def test_topology_operator_pending_publication_failure_retires_actual_launch(
-        tmp_path, monkeypatch, no_source_or_spawn, escape):
+        tmp_path, monkeypatch, no_source_or_spawn, escape, boundary):
     from pllm.runtime import servers
 
     path, _, controller = _fixture(tmp_path)
     topology = _topology(tmp_path)
     original_replace = servers.replace
     launched = []
+
+    def fail_slot(issuer):
+        assert issuer is controller
+        live = controller._launch
+        assert live is not None and live[1] is topology._operator_source_work.parent
+        assert controller._pending is None
+        launched.append(live)
+        raise escape("seat slot allocation failed")
 
     def fail_pending(binding, **changes):
         if changes.get("phase") == "pending":
@@ -886,14 +995,21 @@ def test_topology_operator_pending_publication_failure_retires_actual_launch(
         return original_replace(binding, **changes)
 
     with monkeypatch.context() as scoped:
-        scoped.setattr(servers, "replace", fail_pending)
-        with pytest.raises(escape, match="pending publication failed"):
+        if boundary == "slot":
+            scoped.setattr(servers, "_SourceWorkSeatSlot", fail_slot)
+        else:
+            scoped.setattr(servers, "replace", fail_pending)
+        with pytest.raises(escape, match="failed"):
             with topology._source_work_approval(controller, allowed_lengths=(3, 8)):
                 pytest.fail("failed preparation reached approval callback")
     assert len(launched) == 1
     assert controller._launch is None and controller._pending is None
     assert topology._operator_source_work.launch is None
     assert topology._operator_source_work.phase == "preparing"
+    with pytest.raises(servers.TopologyError, match="handoff unavailable"):
+        topology._accept_source_work(object(), chosen_work=7)
+    with pytest.raises(servers.TopologyError, match="fresh unstarted"):
+        topology._prepare_source_work(controller, allowed_lengths=(3, 8))
     other = _topology(tmp_path)
     launch, parent = other._prepare_source_work(controller, allowed_lengths=(3, 8))
     assert launch is not launched[0][0] and parent is not launched[0][1]
@@ -968,6 +1084,54 @@ def test_topology_operator_scope_reentry_cannot_abort_existing_approval(
     assert _row(path)[0][3:] == (13, 1)
 
 
+@pytest.mark.parametrize("exit_mode", ["abort", "scope_exit"])
+@pytest.mark.parametrize("allocation_failure", [False, True])
+def test_topology_operator_stale_abort_preserves_new_launch_with_same_parent(
+        tmp_path, monkeypatch, no_source_or_spawn, exit_mode, allocation_failure):
+    from pllm.runtime import servers
+
+    path, _, controller = _fixture(tmp_path)
+    topology = _topology(tmp_path)
+    original_replace = servers.replace
+    lengths = (3, 8)
+
+    def fail_aborted(binding, **changes):
+        if changes.get("phase") == "aborted":
+            raise MemoryError("abort binding allocation failed")
+        return original_replace(binding, **changes)
+
+    def forbidden_lengths(*args):
+        pytest.fail("known-launch abort validated lengths")
+
+    result = (pytest.raises(MemoryError, match="abort binding allocation failed")
+              if allocation_failure else nullcontext())
+    with monkeypatch.context() as scoped, result:
+        with topology._source_work_approval(controller, allowed_lengths=lengths) as (old, parent):
+            old_approval = controller.approve(old, parent, lengths, 7)
+            assert controller.cancel(old, parent, lengths)
+            newer = controller.launch(parent, lengths)
+            new_approval = controller.approve(newer, parent, lengths, 7)
+            scoped.setattr(work, "_lengths", forbidden_lengths)
+            if allocation_failure:
+                scoped.setattr(servers, "replace", fail_aborted)
+            if exit_mode == "abort":
+                assert topology._abort_source_work()
+
+    binding = topology._operator_source_work
+    if allocation_failure:
+        assert binding is servers._SOURCE_WORK_ABORTED
+    else:
+        assert binding.phase == "aborted"
+    with pytest.raises(servers.TopologyError):
+        topology._accept_source_work(old_approval, chosen_work=7)
+    assert controller._launch[0] is newer and controller._pending[0] is new_approval
+    assert _row(path)[0][3:] == (20, 0)
+    pending = (newer, parent, new_approval, lengths, 7)
+    seat = _issue(controller, pending)
+    assert _consume(controller, seat, pending) == 7
+    assert _row(path)[0][3:] == (13, 1)
+
+
 @pytest.mark.parametrize("first", ["stop", "abort"])
 def test_topology_operator_cancellation_wins_before_issue_claim(
         tmp_path, no_source_or_spawn, first):
@@ -987,16 +1151,72 @@ def test_topology_operator_cancellation_wins_before_issue_claim(
     assert _row(path)[0][3:] == (20, 0)
 
 
-@pytest.mark.parametrize("boundary", ["before_sql", "commit"])
-def test_topology_operator_issue_claim_wins_stop_does_not_interrupt_sqlite(
+@pytest.mark.parametrize("boundary", ["attempted", "declaration", "stop", "abort"])
+def test_topology_operator_caught_binding_allocation_failure_cannot_replay(
         tmp_path, monkeypatch, no_source_or_spawn, boundary):
+    from pllm.runtime import servers
+
+    path, _, controller = _fixture(tmp_path)
+    topology = _topology(tmp_path)
+    original_replace = servers.replace
+    fault_phase = "attempted" if boundary == "attempted" else "aborted"
+
+    def fail_binding(binding, **changes):
+        if changes.get("phase") == fault_phase:
+            raise MemoryError("binding allocation failed")
+        return original_replace(binding, **changes)
+
+    def refuse_declaration(*args):
+        raise servers.TopologyError("test declaration refusal")
+
+    def forbidden_sql(*args):
+        pytest.fail("preclaim failure or retry reached SQLite")
+
+    with topology._source_work_approval(controller, allowed_lengths=(3, 8)) as (launch, parent):
+        approval = controller.approve(launch, parent, (3, 8), 7)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(work, "_connect", forbidden_sql)
+            with scoped.context() as fault:
+                fault.setattr(servers, "replace", fail_binding)
+                if boundary == "declaration":
+                    fault.setattr(servers, "_source_work_declaration", refuse_declaration)
+                elif boundary == "stop":
+                    topology.request_stop()
+                with pytest.raises(MemoryError, match="binding allocation failed"):
+                    if boundary == "abort":
+                        topology._abort_source_work()
+                    else:
+                        topology._accept_source_work(approval, chosen_work=7)
+
+            assert controller._launch is None and controller._pending is None
+            binding = topology._operator_source_work
+            if boundary == "attempted":
+                assert binding.phase == "aborted"
+                error = "handoff unavailable"
+            else:
+                assert binding is servers._SOURCE_WORK_ABORTED
+                error = "exact same-process topology binding"
+            with pytest.raises(servers.TopologyError, match=error):
+                topology._accept_source_work(approval, chosen_work=7)
+            with pytest.raises(work._SourceWorkError, match="exact pending approval"):
+                controller.issue(launch, parent, approval, (3, 8), 7)
+
+    assert not controller._seats and _row(path)[0][3:] == (20, 0)
+    with pytest.raises(servers.TopologyError, match="funded ingress is unavailable"):
+        topology.start()
+
+
+@pytest.mark.parametrize("boundary", ["before_sql", "commit"])
+@pytest.mark.parametrize("stop", ["request_stop", "close"])
+def test_topology_operator_issue_claim_wins_stop_does_not_interrupt_sqlite(
+        tmp_path, monkeypatch, no_source_or_spawn, boundary, stop):
     from pllm.runtime.servers import TopologyError
 
     path, _, controller = _fixture(tmp_path)
     topology = _topology(tmp_path)
     _, _, approval = _topology_approval(topology, controller)
     entered, release = threading.Event(), threading.Event()
-    original_issue, connect = work._OperatorController.issue, work._connect
+    original_issue, connect = work._OperatorController._issue_into, work._connect
 
     def pause():
         entered.set()
@@ -1023,7 +1243,7 @@ def test_topology_operator_issue_claim_wins_stop_does_not_interrupt_sqlite(
             self.connection.close()
 
     if boundary == "before_sql":
-        monkeypatch.setattr(work._OperatorController, "issue", held_issue)
+        monkeypatch.setattr(work._OperatorController, "_issue_into", held_issue)
     else:
         monkeypatch.setattr(work, "_connect", lambda path: HeldCommit(connect(path)))
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -1031,17 +1251,77 @@ def test_topology_operator_issue_claim_wins_stop_does_not_interrupt_sqlite(
         try:
             assert entered.wait(5)
             assert topology._operator_source_work.phase == "attempted"
-            topology.request_stop()  # Must return while genuine SQL/issue is held.
+            getattr(topology, stop)()  # Must return while genuine SQL/issue is held.
             assert not topology._abort_source_work()  # Already claimed, not cancelled.
             assert topology._stopping.is_set() and not future.done()
+            with pytest.raises(TopologyError, match="handoff unavailable"):
+                topology._accept_source_work(approval, chosen_work=7)
         finally:
             release.set()
         future.result(timeout=5)
     assert topology._operator_source_work.phase == "consumed"
     assert not controller._seats and _row(path)[0][3:] == (13, 1)
-    with pytest.raises(TopologyError, match="funded ingress is unavailable"):
+    error = "cannot be started again" if stop == "close" else "funded ingress is unavailable"
+    with pytest.raises(TopologyError, match=error):
         topology.start()
     assert _row(path)[0][3:] == (13, 1)
+
+
+def test_topology_operator_stale_issue_does_not_burn_replacement_launch(
+        tmp_path, monkeypatch, no_source_or_spawn):
+    path, _, controller = _fixture(tmp_path)
+    topology = _topology(tmp_path)
+    launch, parent, approval = _topology_approval(topology, controller)
+    issue = work._OperatorController._issue_into
+    newer = []
+
+    def replace_launch(self, slot, owner, approval):
+        assert self.cancel(launch, parent, owner.allowed_lengths)
+        newer.append(_pending(self))
+        return issue(self, slot, owner, approval)
+
+    monkeypatch.setattr(work._OperatorController, "_issue_into", replace_launch)
+    with pytest.raises(work._SourceWorkError, match="exact live launch"):
+        topology._accept_source_work(approval, chosen_work=7)
+    assert topology._operator_source_work.phase == "attempted"
+    assert not controller._seats and _row(path)[0][3:] == (20, 0)
+    seat = _issue(controller, newer[0])
+    assert _consume(controller, seat, newer[0]) == 7
+    assert _row(path)[0][3:] == (13, 1)
+
+
+@pytest.mark.parametrize("boundary", ["before_issue", "after_install"])
+def test_topology_operator_controller_close_fails_closed(
+        tmp_path, monkeypatch, no_source_or_spawn, boundary):
+    from pllm.runtime.servers import TopologyError
+
+    path, _, controller = _fixture(tmp_path)
+    topology = _topology(tmp_path)
+    _, _, approval = _topology_approval(topology, controller)
+    issue = work._OperatorController._issue_into
+    slots = []
+
+    def close_at_boundary(self, slot, owner, approval):
+        slots.append(slot)
+        if boundary == "before_issue":
+            self.close()
+        issue(self, slot, owner, approval)
+        assert type(slot._seat) is work._Seat
+        self.close()
+
+    monkeypatch.setattr(work._OperatorController, "_issue_into", close_at_boundary)
+    if boundary == "before_issue":
+        with pytest.raises(work._SourceWorkError, match="controller is closed"):
+            topology._accept_source_work(approval, chosen_work=7)
+        assert _row(path)[0][3:] == (20, 0)
+    else:
+        with pytest.raises(TopologyError, match="seat unavailable"):
+            topology._accept_source_work(approval, chosen_work=7)
+        assert _row(path)[0][3:] == (13, 1)
+    assert len(slots) == 1 and slots[0]._seat is work._RETIRED
+    assert topology._operator_source_work.phase == "attempted"
+    assert topology._operator_source_work.consumed_work is None
+    assert not controller._seats
 
 
 @pytest.mark.parametrize("lineage", ["bundle", "pinned_hf"])

@@ -58,12 +58,32 @@ metadata phase would ask for 58,308,957,106,353,408 before replay. Both exceed
 the entire 1T cap. These are installed reservation formulas, not measured work
 or lower bounds on a redesigned path.
 
-A runnable path therefore needs separate constructor, append, seal-metadata and
-independent F32 replay reservations, not a constructor-only adjustment. Before
-wiring them into admission, check their combined work and peak bytes on this
-geometry. Preserve digest checks, first refusal, and owner retirement. Then
-verify a tiny authenticated request through all three workers; this 4+2
-fixture is not ordinary chat or trained-model evidence.
+Replacing the blanket formula with the existing typed per-frame quote does
+not fit either. Summing that quote over the pinned 120,717-frame geometry
+gives 3.563T units for collection leaves alone (2.738T after subtracting
+both writer quotes). The 120,668 non-inline encoded writes during replay
+add another 0.547T, for a partial total of 4.109T. The three write streams
+alone quote at 1.371T, so making the scanner free would not rescue those
+writer quotes either. These are conditional logical quotes, not elapsed-time
+measurements or lower bounds on a different implementation. They exclude
+constructor admission, seal metadata, the rest of independent F32 replay,
+and outer custody.
+
+A runnable path needs cheaper scanner and replay primitives as well as
+separate reservations. Removing a write or repricing only constructor and
+seal metadata cannot make the existing frame quote fit. Preserve digest
+checks, first refusal, and owner retirement; verify a tiny authenticated
+request through all three workers before a trained run. This 4+2 fixture is
+not ordinary chat or trained-model evidence.
+
+An opt-in Rust test removes the collector's encoded file for one synthetic
+66×66 attention output matrix. The collector keeps the raw F32 file and
+commits to the encoded size and digest; the ordinary importer independently
+re-encodes both frames and writes its own Q18 file. This skips 34,848 bytes
+of collector writes. Flipping one retained sign without changing the range
+or row statistics still refuses before that matrix publishes. This checks the
+handoff and retirement only: it uses the existing reservation, does not
+provide a replacement work quote, and leaves production routing unchanged.
 
 ### Retained tiled-lookup complete-body scaling
 

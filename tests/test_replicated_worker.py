@@ -2,11 +2,14 @@
 
 import asyncio
 import json
+import threading
+import weakref
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from pllm.deployment import resources
 from pllm.runtime import replicated_worker as worker
 from pllm.runtime.delegated_protocol import pack, unpack
 from pllm.runtime.replicated_source import admit_source
@@ -141,6 +144,172 @@ async def test_source_request_route_mock(tmp_path, monkeypatch, weights, range_p
             assert ("populate" in events) == (weights == "public")
             assert (await client.post(f'/v1/replicated/{"c" * 64}/cancel')).status_code == 200
         assert events[-1] == "refund"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_constructor", [False, True])
+async def test_asgi_manifest_retired_before_native_constructor(tmp_path, monkeypatch, cancel_constructor):
+    experiment = experiment_fixture(tmp_path, weights="public").with_params(
+        pipeline__components__linear__range_policy="checked")
+    source = admit_source(experiment)
+    publisher, manifest = source.publisher(experiment, (3, 4), 2, lambda: False)
+    try:
+        request_id = bytes(json.loads(manifest)["session"]).hex()
+    finally:
+        publisher.close()
+
+    capacity = resources._ClientCapacity()
+    monkeypatch.setattr(resources, "_capacity", capacity)
+    monkeypatch.setattr(capacity, "observe", lambda: SimpleNamespace(headroom_bytes=1 << 40))
+
+    def assert_one_charge():
+        with capacity.lock:
+            assert tuple(capacity._owners.values()) == (worker.REQUEST_MEMORY,)
+
+    class TrackedManifest(dict):
+        pass
+
+    decoded = []
+
+    def track_manifest(pairs):
+        if any(key == "session" for key, _ in pairs):
+            public = TrackedManifest(pairs)
+            decoded.append(weakref.ref(public))
+            return public
+        return dict(pairs)
+
+    monkeypatch.setattr(worker, "json", SimpleNamespace(
+        loads=lambda raw: json.loads(raw, object_pairs_hook=track_manifest)))
+    constructor = worker._native.ReplicatedWorker._from_source_request
+    entered, release = threading.Event(), threading.Event()
+    events = []
+
+    class ObservedOwner:
+        def __init__(self, owner):
+            self.owner = owner
+
+        def __getattr__(self, name):
+            return getattr(self.owner, name)
+
+        def close(self):
+            assert_one_charge()
+            self.owner.close()
+            assert_one_charge()
+            events.append("closed")
+
+    class Native:
+        @staticmethod
+        def _from_source_request(raw, role, *, server_policy):
+            mapping, = decoded
+            assert mapping() is None
+            assert type(raw) is bytes and raw == manifest and role == 1
+            assert_one_charge()
+            owner = constructor(raw, role, server_policy=server_policy)
+            events.append("constructed")
+            # Keep the real owner inside the constructor call until the ASGI
+            # waiter has been cancelled. The join must still dispose of it.
+            entered.set()
+            assert release.wait(5)
+            assert_one_charge()
+            return ObservedOwner(owner)
+
+    monkeypatch.setattr(worker._native, "ReplicatedWorker", Native)
+    key = "client-secret-12345678"
+    peers = {"worker_a": ("http://127.0.0.1:1", "outgoing-a-12345678", "incoming-a-12345678"),
+             "worker_c": ("http://127.0.0.1:2", "outgoing-c-12345678", "incoming-c-12345678")}
+    app = worker.create_replicated_worker_app(experiment, "worker_b", key, peers)
+    async with asyncio.timeout(30), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": f"Bearer {key}"}) as client:
+        epoch = unpack((await client.get("/v1/replicated/manifest")).content)["epoch"]
+        task = asyncio.create_task(client.post("/v1/replicated/admit", content=pack({
+            "request": request_id, "epoch": epoch, "manifest": manifest})))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            if cancel_constructor:
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done() and events == ["constructed"]
+                    assert_one_charge()
+            release.set()
+            done, _ = await asyncio.wait({task}, timeout=10)
+            assert task in done, "admission did not finish after constructor release"
+            if cancel_constructor:
+                with pytest.raises(asyncio.CancelledError):
+                    task.result()
+            else:
+                assert task.result().status_code == 200
+                assert_one_charge()
+                assert (await client.post(f"/v1/replicated/{request_id}/cancel")).status_code == 200
+            assert events == ["constructed", "closed"]
+            assert not capacity._owners
+        finally:
+            release.set()
+            done, _ = await asyncio.wait({task}, timeout=10)
+            assert task in done, "admission cleanup did not finish"
+            if not task.cancelled():
+                task.exception()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manifest,error_type,payload_attr", [
+    (b'{"session":', json.JSONDecodeError, "doc"),
+    (b"\xff", UnicodeDecodeError, "object"),
+])
+async def test_asgi_malformed_manifest_releases_parser_payload_before_refund(
+        tmp_path, monkeypatch, manifest, error_type, payload_attr):
+    experiment = experiment_fixture(tmp_path)
+    observed = []
+    refunded = []
+
+    class Lifetime:
+        pass
+
+    class TrackedDoc(str):
+        pass
+
+    class TrackedBytes(bytes):
+        pass
+
+    def loads(raw):
+        try:
+            return json.loads(raw)
+        except error_type as error:
+            # Instrument the real exception and its payload independently.
+            # bytes subclasses cannot be weak-referenced; track their marker.
+            original = getattr(error, payload_attr)
+            payload = (TrackedDoc if payload_attr == "doc" else TrackedBytes)(original)
+            assert payload == (raw.decode() if payload_attr == "doc" else raw)
+            payload.lifetime = Lifetime()
+            error.lifetime = Lifetime()
+            setattr(error, payload_attr, payload)
+            observed.append((weakref.ref(error.lifetime), weakref.ref(payload.lifetime)))
+            raise
+
+    class Reservation:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            (error_ref, payload_ref), = observed
+            assert error_ref() is None and payload_ref() is None
+            refunded.append(True)
+
+    monkeypatch.setattr(worker, "json", SimpleNamespace(loads=loads))
+    monkeypatch.setattr(worker, "reserve_incremental_memory", lambda _: Reservation())
+    key = "client-secret-12345678"
+    peers = {"worker_a": ("http://127.0.0.1:1", "outgoing-a-12345678", "incoming-a-12345678"),
+             "worker_c": ("http://127.0.0.1:2", "outgoing-c-12345678", "incoming-c-12345678")}
+    app = worker.create_replicated_worker_app(experiment, "worker_b", key, peers)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": f"Bearer {key}"}) as client:
+        epoch = unpack((await client.get("/v1/replicated/manifest")).content)["epoch"]
+        response = await client.post("/v1/replicated/admit", content=pack({
+            "request": "c" * 64, "epoch": epoch, "manifest": manifest}))
+        assert response.status_code == 400
+        assert refunded == [True]
 
 
 @pytest.mark.parametrize("error_type", [ValueError, asyncio.CancelledError])
@@ -397,3 +566,500 @@ async def test_cancelled_native_operation_drains_before_owner_refund():
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+class _PeerHTTP:
+    """Drive the real ASGI route with independent body and ACK gates."""
+
+    def __init__(self, request_id, sender, action="receive", *, payload=b"frame",
+                 body_ready=True, ack_ready=True):
+        self.path = f"/v1/replicated/{request_id}/peer/{action}"
+        self.sender = sender
+        self.raw = pack({"sender": sender, "payload": payload})
+        self.reads = 0
+        self.messages = []
+        self.body_entered = asyncio.Event()
+        self.body_gate = asyncio.Event()
+        self.ack_entered = asyncio.Event()
+        self.ack_gate = asyncio.Event()
+        if body_ready:
+            self.body_gate.set()
+        if ack_ready:
+            self.ack_gate.set()
+
+    async def run(self, app):
+        async def receive():
+            self.reads += 1
+            self.body_entered.set()
+            await self.body_gate.wait()
+            return {"type": "http.request", "body": self.raw, "more_body": False}
+
+        async def send(message):
+            self.messages.append(message)
+            if message["type"] == "http.response.start":
+                self.ack_entered.set()
+                await self.ack_gate.wait()
+
+        key = f"incoming-{self.sender[-1]}-12345678"
+        await app({"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+            "method": "POST", "scheme": "http", "path": self.path, "raw_path": self.path.encode(),
+            "query_string": b"", "root_path": "", "server": ("test", 80),
+            "client": ("test", 1), "headers": [
+                (b"authorization", f"Bearer {key}".encode()),
+                (b"content-length", str(len(self.raw)).encode())]}, receive, send)
+        return self.messages[0]["status"]
+
+
+def _http_lane_app(tmp_path, monkeypatch):
+    """Pure policy fixture and mocked native/source work; real ASGI and leases."""
+    from test_replicated_execution_policy import experiment_for
+
+    attempts, refunds = [], []
+
+    class Manager:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            refunds.append(True)
+
+    class Native:
+        def __init__(self, *_):
+            pass
+
+        def call(self, *_):
+            return False, ()
+
+        def close(self):
+            pass
+
+    original = worker._Attempt
+
+    class Attempt(original):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.phase = "run"
+            attempts.append(self)
+
+    monkeypatch.setattr(worker, "_Attempt", Attempt)
+    monkeypatch.setattr(worker, "_native", SimpleNamespace(ReplicatedWorker=Native))
+    monkeypatch.setattr(worker, "reserve_incremental_memory", lambda _: Manager())
+    monkeypatch.setattr(worker, "_validate_admission_manifest", lambda *args: None)
+    monkeypatch.setattr(worker, "admit_source", lambda _: SimpleNamespace(
+        source_lock_digest="a" * 64, tokenizer_digest="b" * 64, contract={"weights": "private"}))
+    peers = {f"worker_{name}": (f"http://127.0.0.1:{port}", f"outgoing-{name}-12345678",
+        f"incoming-{name}-12345678") for name, port in (("a", 1), ("c", 2))}
+    app = worker.create_replicated_worker_app(
+        experiment_for(), "worker_b", "client-secret-12345678", peers)
+    return app, attempts, refunds
+
+
+async def _admit_http_lane(client, request_id):
+    epoch = unpack((await client.get("/v1/replicated/manifest")).content)["epoch"]
+    assert (await client.post("/v1/replicated/admit", content=pack({
+        "request": request_id, "epoch": epoch, "manifest": b"mock manifest"}))).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_admit_owning_parser_error_dies_before_refund(tmp_path, monkeypatch):
+    app, attempts, refunds = _http_lane_app(tmp_path, monkeypatch)
+    observed, tracebacks = [], []
+
+    class Decoded(dict):
+        pass
+
+    class Lifetime:
+        pass
+
+    def parse(_raw, **_kwargs):
+        try:
+            raise ValueError("synthetic parser failure")
+        except ValueError as error:
+            error.decoded = Decoded(payload=b"decoded parser-owned value")
+            error.lifetime = Lifetime()
+            observed.extend((weakref.ref(error.decoded), weakref.ref(error.lifetime)))
+            tracebacks.append(error.__traceback__)
+            raise
+
+    class Manager:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            assert tracebacks and all(ref() is None for ref in observed)
+            refunds.append(True)
+
+    monkeypatch.setattr(worker, "reserve_incremental_memory", lambda _: Manager())
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        monkeypatch.setattr(worker, "unpack", parse)
+        # Deliberately inject parser behavior, rather than rely on a particular
+        # MessagePack implementation's exception attributes or malformed bytes.
+        response = await client.post("/v1/replicated/admit", content=b"mock parser input")
+        assert response.status_code == 400 and refunds == [True] and not attempts
+        assert tracebacks and all(ref() is None for ref in observed)
+
+
+@pytest.mark.asyncio
+async def test_admit_cancelled_during_failed_admission_retirement(tmp_path, monkeypatch):
+    app, attempts, refunds = _http_lane_app(tmp_path, monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    close = worker._Attempt._close
+
+    async def gated_close(attempt):
+        entered.set()
+        await release.wait()
+        await close(attempt)
+
+    def fail_response(*args, **kwargs):
+        raise ValueError("synthetic admission response failure")
+
+    monkeypatch.setattr(worker._Attempt, "_close", gated_close)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        with monkeypatch.context() as response_patch:
+            response_patch.setattr(worker, "_PayloadResponse", fail_response)
+            epoch = unpack((await client.get("/v1/replicated/manifest")).content)["epoch"]
+            task = asyncio.create_task(client.post("/v1/replicated/admit", content=pack({
+                "request": "c" * 64, "epoch": epoch, "manifest": b"mock manifest"})))
+            try:
+                await entered.wait()
+                failed, = attempts
+                assert task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done() and not refunds and failed.reservation is not None
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert task.cancelled() and refunds == [True]
+                assert failed.native is None and failed.reservation is None
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
+
+        await _admit_http_lane(client, "d" * 64)
+        assert len(attempts) == 2 and refunds == [True]
+
+
+@pytest.mark.asyncio
+async def test_http_peer_same_sender_busy_before_body_or_lease(tmp_path, monkeypatch):
+    app, attempts, refunds = _http_lane_app(tmp_path, monkeypatch)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        await _admit_http_lane(client, "c" * 64)
+        attempt, = attempts
+        incumbent = _PeerHTTP(attempt.request_id, "worker_a", body_ready=False)
+        task = asyncio.create_task(incumbent.run(app))
+        try:
+            await incumbent.body_entered.wait()
+            assert attempt.http_peer_lanes == [True, False, False]
+            references = attempt.reservation._references
+            busy = _PeerHTTP(attempt.request_id, "worker_a", body_ready=False)
+            assert await busy.run(app) == 409
+            assert busy.reads == 0 and busy.messages[-1]["body"] == b""
+            assert attempt.reservation._references == references
+            assert not attempt.closed and attempt.close_task is None and not refunds
+            incumbent.body_gate.set()
+            assert await task == 200
+            assert attempt.http_peer_lanes == [False, False, False]
+        finally:
+            incumbent.body_gate.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_http_peer_coordinator_and_two_data_lanes_overlap(tmp_path, monkeypatch):
+    app, attempts, _ = _http_lane_app(tmp_path, monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = worker.native_call
+
+    async def native(function, *args, **kwargs):
+        if args and args[0] == "advance":
+            entered.set()
+            await release.wait()
+        return await original(function, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "native_call", native)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        await _admit_http_lane(client, "c" * 64)
+        attempt, = attempts
+        requests = [_PeerHTTP(attempt.request_id, "worker_a", "advance", payload=b""),
+                    _PeerHTTP(attempt.request_id, "worker_a"),
+                    _PeerHTTP(attempt.request_id, "worker_c")]
+        tasks = [asyncio.create_task(requests[0].run(app))]
+        try:
+            await entered.wait()
+            tasks.extend(asyncio.create_task(request.run(app)) for request in requests[1:])
+            for request in requests[1:]:
+                await request.body_entered.wait()
+            assert attempt.http_peer_lanes == [True, True, True]
+            for request in requests:
+                duplicate = _PeerHTTP(attempt.request_id, request.sender,
+                    request.path.rsplit("/", 1)[-1], payload=b"", body_ready=False)
+                assert await duplicate.run(app) == 409 and duplicate.reads == 0
+            assert not attempt.closed and attempt.close_task is None
+            release.set()
+            assert await asyncio.gather(*tasks) == [200, 200, 200]
+            assert attempt.http_peer_lanes == [False, False, False]
+        finally:
+            release.set()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_http_peer_delayed_ack_releases_lane_but_keeps_own_lease(tmp_path, monkeypatch):
+    app, attempts, refunds = _http_lane_app(tmp_path, monkeypatch)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        await _admit_http_lane(client, "c" * 64)
+        old, = attempts
+        root = old.reservation
+        request = _PeerHTTP(old.request_id, "worker_a", ack_ready=False)
+        task = asyncio.create_task(request.run(app))
+        try:
+            await request.ack_entered.wait()
+            assert old.http_peer_lanes == [False, False, False]
+            assert root._references == 2  # Native root plus independently owned ACK.
+            assert await _PeerHTTP(old.request_id, "worker_a").run(app) == 200
+            assert root._references == 2
+            assert (await client.post(f"/v1/replicated/{old.request_id}/cancel")).status_code == 200
+            assert old.reservation is None and root._references == 1 and not refunds
+            await _admit_http_lane(client, "d" * 64)
+            current = attempts[-1]
+            incumbent = _PeerHTTP(current.request_id, "worker_a", body_ready=False)
+            current_task = asyncio.create_task(incumbent.run(app))
+            try:
+                await incumbent.body_entered.wait()
+                request.ack_gate.set()
+                assert await task == 200
+                assert refunds == [True]
+                assert current.http_peer_lanes == [True, False, False]
+                incumbent.body_gate.set()
+                assert await current_task == 200
+            finally:
+                incumbent.body_gate.set()
+                await asyncio.gather(current_task, return_exceptions=True)
+        finally:
+            request.ack_gate.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_http_peer_old_request_cleanup_cannot_release_new_attempt_lane(tmp_path, monkeypatch):
+    app, attempts, refunds = _http_lane_app(tmp_path, monkeypatch)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        await _admit_http_lane(client, "c" * 64)
+        old, = attempts
+        root = old.reservation
+        old_request = _PeerHTTP(old.request_id, "worker_a", body_ready=False)
+        old_task = asyncio.create_task(old_request.run(app))
+        current_request = current_task = None
+        try:
+            await old_request.body_entered.wait()
+            assert (await client.post(f"/v1/replicated/{old.request_id}/cancel")).status_code == 200
+            assert old.reservation is None and root._references == 1 and not refunds
+            await _admit_http_lane(client, "d" * 64)
+            current = attempts[-1]
+            current_request = _PeerHTTP(current.request_id, "worker_a", body_ready=False)
+            current_task = asyncio.create_task(current_request.run(app))
+            await current_request.body_entered.wait()
+            old_request.body_gate.set()
+            assert await old_task == 400
+            assert old.http_peer_lanes == [False, False, False] and refunds == [True]
+            assert current.http_peer_lanes == [True, False, False] and not current.closed
+            current_request.body_gate.set()
+            assert await current_task == 200
+        finally:
+            old_request.body_gate.set()
+            if current_request is not None:
+                current_request.body_gate.set()
+            await asyncio.gather(*(task for task in (old_task, current_task) if task is not None),
+                                 return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender,action,payload", [
+    ("worker_c", "advance", b""),
+    ("worker_a", "advance", b"not empty"),
+    ("worker_a", "seal", b""),
+    ("worker_a", "unknown", b""),
+])
+async def test_http_peer_lanes_do_not_expand_control_permissions(
+        tmp_path, monkeypatch, sender, action, payload):
+    app, attempts, _ = _http_lane_app(tmp_path, monkeypatch)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        await _admit_http_lane(client, "c" * 64)
+        attempt, = attempts
+        assert await _PeerHTTP(attempt.request_id, sender, action, payload=payload).run(app) == 400
+        assert attempt.closed and attempt.http_peer_lanes == [False, False, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_http_peer_failure_custody_cleared_before_lane_release(tmp_path, monkeypatch, cancelled):
+    app, attempts, _ = _http_lane_app(tmp_path, monkeypatch)
+    entered = asyncio.Event()
+    observed = []
+    tracebacks = []
+    original = worker.native_call
+    original_unpack = worker.unpack
+
+    class Lifetime:
+        pass
+
+    class Decoded(dict):
+        pass
+
+    def unpack_tracked(raw, **kwargs):
+        value = original_unpack(raw, **kwargs)
+        if set(value) == {"sender", "payload"}:
+            value = Decoded(value)
+            observed.append(weakref.ref(value))
+        return value
+
+    async def native(function, *args, **kwargs):
+        if args and args[0] == "peer":
+            frame_owner = Lifetime()
+            observed.append(weakref.ref(frame_owner))
+            try:
+                entered.set()
+                if cancelled:
+                    await asyncio.Event().wait()
+                raise ValueError("native refused")
+            except BaseException as error:
+                # An ordinary failure may also own data outside its frames.
+                # Do not attach application data to asyncio's cancellation.
+                if not cancelled:
+                    error.payload = Lifetime()
+                    observed.append(weakref.ref(error.payload))
+                # Keep frames alive independently, without retaining the error.
+                tracebacks.append(error.__traceback__)
+                raise
+        return await original(function, *args, **kwargs)
+
+    class Lanes(list):
+        def __setitem__(self, index, value):
+            if not value:
+                assert observed and all(ref() is None for ref in observed)
+            super().__setitem__(index, value)
+
+    monkeypatch.setattr(worker, "native_call", native)
+    monkeypatch.setattr(worker, "unpack", unpack_tracked)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        await _admit_http_lane(client, "c" * 64)
+        attempt, = attempts
+        attempt.http_peer_lanes = Lanes(attempt.http_peer_lanes)
+        task = asyncio.create_task(_PeerHTTP(attempt.request_id, "worker_a").run(app))
+        await entered.wait()
+        if cancelled:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert await task == 400
+        assert attempt.closed and attempt.http_peer_lanes == [False, False, False]
+        assert tracebacks and all(ref() is None for ref in observed)
+
+
+@pytest.mark.asyncio
+async def test_http_peer_failed_lease_releases_claim(tmp_path, monkeypatch):
+    app, attempts, _ = _http_lane_app(tmp_path, monkeypatch)
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        await _admit_http_lane(client, "c" * 64)
+        attempt, = attempts
+
+        def fail():
+            raise ValueError("lease refused")
+
+        monkeypatch.setattr(attempt.reservation, "lease", fail)
+        request = _PeerHTTP(attempt.request_id, "worker_a", body_ready=False)
+        assert await request.run(app) == 400
+        assert request.reads == 0 and attempt.http_peer_lanes == [False, False, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["second_lease", "construction"])
+async def test_http_peer_ack_failure_custody_cleared_before_lane_release(
+        tmp_path, monkeypatch, failure):
+    app, attempts, _ = _http_lane_app(tmp_path, monkeypatch)
+    observed, tracebacks = [], []
+    original_unpack = worker.unpack
+
+    class Lifetime:
+        pass
+
+    class Decoded(dict):
+        pass
+
+    def unpack_tracked(raw, **kwargs):
+        value = original_unpack(raw, **kwargs)
+        if set(value) == {"sender", "payload"}:
+            value = Decoded(value)
+            observed.append(weakref.ref(value))
+        return value
+
+    def fail():
+        try:
+            raise ValueError("ACK owner refused")
+        except ValueError as error:
+            error.payload = Lifetime()
+            observed.append(weakref.ref(error.payload))
+            tracebacks.append(error.__traceback__)
+            raise
+
+    class PayloadResponse(worker._PayloadResponse):
+        def __new__(cls, *args, **kwargs):
+            response = super().__new__(cls)
+            observed.append(weakref.ref(response))
+            return response
+
+        def init_headers(self, headers=None):
+            if failure == "construction":
+                fail()
+            return super().init_headers(headers)
+
+    async with asyncio.timeout(10), app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://test",
+            headers={"authorization": "Bearer client-secret-12345678"}) as client:
+        await _admit_http_lane(client, "c" * 64)
+        attempt, = attempts
+        root = attempt.reservation
+        original_lease = root.lease
+        calls = 0
+
+        def lease():
+            nonlocal calls
+            calls += 1
+            if failure == "second_lease" and calls == 2:
+                fail()
+            return original_lease()
+
+        class Lanes(list):
+            def __setitem__(self, index, value):
+                if not value:
+                    assert tracebacks and all(ref() is None for ref in observed)
+                    assert root._references == 1 and not root._closed
+                super().__setitem__(index, value)
+
+        attempt.http_peer_lanes = Lanes(attempt.http_peer_lanes)
+        monkeypatch.setattr(root, "lease", lease)
+        monkeypatch.setattr(worker, "_PayloadResponse", PayloadResponse)
+        monkeypatch.setattr(worker, "unpack", unpack_tracked)
+        assert await _PeerHTTP(attempt.request_id, "worker_a").run(app) == 400
+        assert calls == 2 and attempt.closed
+        assert attempt.http_peer_lanes == [False, False, False]
+        assert tracebacks and all(ref() is None for ref in observed)

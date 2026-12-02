@@ -786,6 +786,116 @@ def test_failed_run_uses_history_context_not_snapshot_message(monkeypatch, recor
         assert caught.value.failure_diagnostics is None
 
 
+@pytest.mark.parametrize("mode", ["verified", "unverified", "teardown", "cancel"])
+def test_loopback_boundary_exports_only_clean_owned_numeric_refusal(monkeypatch, mode):
+    from asyncio import CancelledError
+    from pllm.runtime import benchmark_cli
+    from pllm.runtime.planned_client import _WorkerOutcome
+    from pllm.runtime.response_execution import _LoopbackRefusalAttempt, _NUMERIC_REFUSAL
+
+    secret = "private teardown detail"
+
+    def operation(*, _cleanup_owner, **_):
+        _cleanup_owner.numeric_refusal_verified = mode != "unverified"
+        if mode in {"teardown", "cancel"}:
+            error = CancelledError(secret) if mode == "cancel" else RuntimeError(secret)
+            _cleanup_owner._record_failure(_WorkerOutcome(error=error))
+        return _NUMERIC_REFUSAL
+
+    monkeypatch.setattr(benchmark_cli, "_run_loopback_benchmark", operation)
+    expected = CancelledError if mode == "cancel" else benchmark_cli.LoopbackBenchmarkError
+    attempt = _LoopbackRefusalAttempt()
+    with pytest.raises(expected) as caught:
+        run_loopback_benchmark(model="unused", model_id=None, tiny=True, prompt="private",
+                               max_output_tokens=1, warmups=0, repetitions=1, timeout_seconds=1,
+                               _refusal_attempt=attempt)
+    assert secret not in str(caught.value)
+    if mode == "verified":
+        assert type(caught.value) is benchmark_cli._LoopbackNumericRefusal
+        assert attempt.marker is caught.value
+        assert vars(caught.value) == {"failure_diagnostics": None}
+        assert caught.value.__cause__ is caught.value.__context__ is None
+    else:
+        assert type(caught.value) is expected
+        assert attempt.marker is None
+
+
+def test_numeric_refusal_cannot_be_promoted_by_dashboard_record():
+    from pllm.runtime.benchmark_cli import _verified_numeric_record
+    from pllm.runtime.response_execution import _BenchmarkNumericRequest, _NUMERIC_REFUSAL
+
+    request = _BenchmarkNumericRequest("bench-fixed", None)
+    run = {"phase": "ready", "run_id": request.run_id, "error": _NUMERIC_REFUSAL}
+    row = {"run_id": request.run_id, "status": "failed",
+           "failure": {"type": "NumericDomainRejected", "code": _NUMERIC_REFUSAL}}
+    assert _verified_numeric_record(request, row, run) is None
+    request.code = _NUMERIC_REFUSAL
+    from pllm.runtime.benchmark_cli import LoopbackBenchmarkError
+    for bad_row, bad_run in [({**row, "run_id": "other"}, run),
+                             ({**row, "status": "completed"}, run),
+                             (row, {**run, "phase": "error"})]:
+        with pytest.raises(LoopbackBenchmarkError, match="conflicts"):
+            _verified_numeric_record(request, bad_row, bad_run)
+    assert _verified_numeric_record(request, row, run) == "numeric_domain_rejected"
+
+
+@pytest.mark.parametrize("dispatch", ["local", "http"])
+@pytest.mark.parametrize("mode", ["witnessed", "contradictory", "untrusted"])
+def test_run_once_never_accepts_completed_record_over_numeric_witness(monkeypatch, dispatch, mode):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from pllm.runtime import response_execution
+    from pllm.runtime.benchmark_cli import LoopbackBenchmarkError
+    from pllm.runtime.planned_client import _WorkerOutcome
+
+    witness = response_execution._BenchmarkNumericRequest("bench-fixed", None)
+    run = {"phase": "ready", "run_id": witness.run_id, "active_run": None}
+    row = {"run_id": witness.run_id, "status": "completed" if mode == "contradictory" else "failed",
+           "failure": {"type": "NumericDomainRejected", "code": "numeric_domain_rejected"}}
+    joined = []
+
+    def finish(timeout):
+        joined.append(timeout)
+        if mode != "untrusted":
+            witness.code = response_execution._NUMERIC_REFUSAL
+
+    worker = SimpleNamespace(join=finish, is_alive=lambda: not joined)
+    runtime = SimpleNamespace(_lock=nullcontext(), _run_workers={witness.run_id: worker},
+        _run_outcomes={witness.run_id: _WorkerOutcome()}, _active_run=None,
+        _stopping=SimpleNamespace(is_set=lambda: False))
+    process = _RunningProcess()
+    process.runtime = runtime
+
+    def run_local(owner, **kwargs):
+        assert owner is runtime and kwargs["run_id"] == witness.run_id
+        finish(0)
+        return {"run": run}, row
+
+    monkeypatch.setattr(response_execution, "run_local", run_local)
+    monkeypatch.setattr("pllm.runtime.benchmark_replicated_diagnostics.register_local_window", lambda *a, **kw: None)
+
+    def respond(request):
+        assert dispatch == "http"
+        return httpx.Response(200, json={
+            "/api/run": {"status": "started"},
+            "/api/snapshot": {"run": run},
+            "/api/runs/bench-fixed": row,
+        }[request.url.path])
+
+    with httpx.Client(transport=httpx.MockTransport(respond), base_url="http://dashboard") as client:
+        def invoke():
+            return _run_once(client, process, prompt="private", max_output_tokens=2, timeout_seconds=2,
+                local_runtime=runtime if dispatch == "local" else None, _numeric_request=witness)
+
+        if mode == "witnessed":
+            assert invoke() == "numeric_domain_rejected"
+        else:
+            with pytest.raises(LoopbackBenchmarkError, match="conflicts" if mode == "contradictory"
+                               else "benchmark run failed"):
+                invoke()
+    assert len(joined) == 1
+
+
 def test_loopback_report_summarizes_records_and_has_no_text_payloads() -> None:
     report = build_loopback_report(
         model_id="Qwen/Qwen2.5-0.5B-Instruct",

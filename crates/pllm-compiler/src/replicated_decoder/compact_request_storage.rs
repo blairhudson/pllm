@@ -298,6 +298,18 @@ impl<G: ControllerAccounting> EmissionContext<'_, G> {
     pub(in crate::replicated_decoder::program) fn plan(&self) -> &Arc<OriginalSourcePlan> {
         &self.plan
     }
+    pub(in crate::replicated_decoder::program) fn cursor_zero_dispatch(
+        &self,
+    ) -> Result<(), Error> {
+        let source = self.request.history.origin.1.as_ref().ok_or(Error::Binding)?;
+        source
+            .cursor_zero_dispatch(&self.plan, self.epoch)
+            .and_then(|permit| permit.consume(source, self.epoch, 0))
+            .map_err(|error| match error {
+                original_source::Error::Capacity | original_source::Error::Work => Error::Bounds,
+                _ => Error::Binding,
+            })
+    }
     pub(in crate::replicated_decoder::program) fn controller_identity(&self) -> usize { self.guard.borrow().controller_identity() }
     pub(in crate::replicated_decoder::program) fn reservation(&self) -> ControllerRead<'_, G> { ControllerRead { controller: self.guard.borrow() } }
     pub(in crate::replicated_decoder::program) fn controller_payload_bytes(&self) -> usize { self.guard.borrow().payload_bytes() }
@@ -528,6 +540,7 @@ pub(in crate::replicated_decoder::program) fn request_entry_control_bytes() -> R
         4 * size_of::<std::cell::RefMut<'static, OwnedExternalCharge>>(),
         4 * size_of::<std::cell::RefMut<'static, ControllerLoan<'static>>>(),
         4 * size_of::<Result<(), Error>>(),
+        4 * size_of::<Result<graph::DispatchStep<'_, '_, compact_lowering::PublishedView>, Error>>(),
     ].into_iter().try_fold(0, add)
 }
 

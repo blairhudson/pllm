@@ -24,9 +24,8 @@ macro_rules! row_add {
     (checked, $left:expr, $right:expr, $error:literal) => {
         $left.checked_add($right).ok_or($error)?
     };
-    (proven, $proof:expr, $left:expr, $right:expr, $error:literal) => {
-        if $proof.is_some() { $left + $right }
-        else { $left.checked_add($right).ok_or($error)? }
+    (plain, $left:expr, $right:expr, $error:literal) => {
+        $left + $right
     };
 }
 
@@ -37,6 +36,14 @@ mod row_witness_tests;
 #[cfg(test)]
 #[path = "public_source_segment_join_tests.rs"]
 mod segment_join_tests;
+
+#[cfg(test)]
+#[path = "public_source_exact_files_tests.rs"]
+mod exact_files_tests;
+
+#[cfg(test)]
+#[path = "public_source_ordered_frame_census_tests.rs"]
+mod ordered_frame_census_tests;
 
 #[cfg(test)]
 thread_local! {
@@ -89,6 +96,8 @@ struct Pending {
     cursor: usize,
     offset: usize,
     writer: Option<PublicFileWriter>,
+    #[cfg(test)]
+    i64le: Option<InstalledI64LeOutput>,
     hash: Sha256,
     files: BTreeMap<String, PublicFile>,
     row_sum: u64,
@@ -102,6 +111,86 @@ struct Pending {
     norm_state: NormImportState, // norms retire before their scalar sponsor
     // Last: candidate ENTRY cover survives every importer payload/refusal.
     norm_entry: Option<pllm_garble::shared_allocation::OwnedExternalCharge>,
+}
+
+// Deliberately not PublicFile: digest-only bytes carry no signed-byte maximum,
+// PagedMatrix eligibility, or graph/share handoff capability.
+#[cfg(test)]
+struct InstalledI64LeFile(pllm_core::public_file::PublicByteFile);
+#[cfg(test)]
+#[derive(Default)]
+struct InstalledI64LeOutput {
+    writer: Option<pllm_core::public_file::PublicByteFileWriter>,
+    files: BTreeMap<String, InstalledI64LeFile>,
+    // Zero-sized/non-owning: field drop order records AFTER the actual files.
+    _after_files: InstalledI64LeFilesDropped,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct InstalledI64LeFilesDropped;
+#[cfg(test)]
+impl Drop for InstalledI64LeFilesDropped {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        super::program::source_entry::i64le_eof_observation::files_dropped();
+    }
+}
+
+#[cfg(test)]
+struct RowProof<'a> {
+    _tensor: &'a SourceTensor,
+    _cursor: &'a usize,
+}
+
+#[cfg(test)]
+impl<'a> RowProof<'a> {
+    fn classify(tensor: &'a SourceTensor, cursor: &'a usize) -> Option<Self> {
+        if tensor.row_l1.is_none() && tensor.row_squared_norm.is_none()
+            && tensor.row_l1_squared_sum.is_none() { return None; }
+        let [rows, columns] = tensor.shape.as_slice() else { return None; };
+        if *rows == 0 || *columns == 0 { return None; }
+        let n = rows.checked_mul(*columns)?;
+        if n > 1 << 29 || *columns > 1 << 18 { return None; }
+        // The shared encoder admits |v| <= 2^40. Every term is nonnegative.
+        // Row prefixes (including a carry from an earlier frame) are bounded
+        // by C*M <= 2^58 and C*M^2 <= 2^98. A completed-row prefix is at most
+        // R*(C*M)^2 = N*C*M^2 <= 2^127. Both original pow(2)s also fit.
+        // Pending starts at zero, appends in order, and resets at row/tensor
+        // boundaries. Neither this proof nor the opt-in can supply state.
+        Some(Self { _tensor: tensor, _cursor: cursor })
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::replicated_decoder) enum InstalledRowPath { Checked, Proven, Fallback, FixedProven, FixedFallback, BorrowedProven, BorrowedPlainFallback, BorrowedCheckedFallback }
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct InstalledTypedWriterFrame {
+    pub(super) replace_prefix: bool,
+    pub(super) created: Option<(usize, u64, [u8; 32])>,
+    pub(super) written: Option<(&'static str, usize)>,
+    pub(super) finished: Option<Result<(), pllm_core::public_file::PublicFileFinishError>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    // Opt-in only on the existing installed i64LE route; never production dispatch.
+    static INSTALLED_BORROWED_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static INSTALLED_TYPED_WRITER: std::cell::Cell<Option<InstalledTypedWriterFrame>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn observe_installed_typed_writer(update: impl FnOnce(&mut InstalledTypedWriterFrame)) {
+    INSTALLED_TYPED_WRITER.with(|slot| {
+        if let Some(mut frame) = slot.get() {
+            update(&mut frame);
+            slot.set(Some(frame));
+        }
+    });
 }
 
 // Completion cannot detach from the measured destination or be cloned into a
@@ -194,11 +283,11 @@ fn prepay_key_sponsor(
         terminal_retirement_available: true })
 }
 
-fn prepare_completed_key(
+fn prepare_completed_key<W>(
     state: &mut NormImportState,
-    writer: &mut Option<PublicFileWriter>,
+    writer: &mut Option<W>,
     name: &String,
-) -> Result<Option<(PublicFileWriter, String)>, String> {
+) -> Result<Option<(W, String)>, String> {
     match &state.norms {
         ImportNorms::Legacy(_) => Ok(writer.take().map(|writer| (writer, name.clone()))),
         ImportNorms::Contained(_) => {
@@ -443,6 +532,404 @@ pub(super) const NORM_ENTRY_WORK: u64 = norm_entry_work(NORM_ENTRY_EXPOSED_SLOT_
 /// Public affine coefficients are checked against the checkpoint too.
 pub struct PublicSourceImport(Option<Pending>);
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InstalledChildCheckpoint {
+    pub(super) pending: usize,
+    pub(super) entry: usize,
+    pub(super) sponsor: usize,
+    pub(super) remaining: usize,
+    pub(super) cursor: usize,
+    pub(super) offset: usize,
+    pub(super) writer: bool,
+    pub(super) norm_scan: bool,
+    pub(super) files: usize,
+    pub(super) published: Option<([u8; 32], u64)>,
+    pub(super) rows: (u64, u64, u128, u128, u128),
+}
+
+// Expand in the caller's scope: no extra block or earlier drop of `encoded`.
+// Project fields directly so the same statements can use an owned or borrowed Pending.
+// No block around the checked substitution: preserve the original word-loop scope.
+macro_rules! append_frame_word_loop {
+    ($arithmetic:ident; $pending:ident, $tensor:ident, $encoded:ident, $offset:ident, $bytes:ident) => {
+        for (i, (raw, out)) in $bytes
+            .chunks_exact(4)
+            .zip($encoded.chunks_exact_mut(8))
+            .enumerate()
+        {
+            append_frame_word_loop!(word $arithmetic; $pending, $tensor, $offset, i, raw, out, super::source::encode_q18);
+        }
+    };
+    (word $arithmetic:ident; $pending:ident, $tensor:ident, $offset:ident,
+        $i:ident, $raw:ident, $out:ident, $encoder:path) => {
+            super::source::encode_and_append_norm!(value, $raw, $encoder,
+                scan, &mut $pending.norm_scan, $offset, $i, append, |e| e.to_string());
+            if value < $tensor.lower
+                || value > $tensor.upper
+                || $tensor
+                    .public_q18
+                    .as_ref()
+                    .is_some_and(|values| values.get($offset + $i) != Some(&value))
+            {
+                return Err("public source coefficient/range differs".into());
+            }
+            $out.copy_from_slice(&value.to_le_bytes());
+            append_frame_row_effects!($arithmetic; $pending, $tensor, $offset, $i, value);
+    };
+}
+
+// Shared row effects retain the ordinary checked expressions and row-close order.
+macro_rules! append_frame_row_effects {
+    ($arithmetic:ident; $pending:ident, $tensor:ident, $offset:ident, $i:ident, $value:ident) => {
+            if $tensor.row_l1.is_some()
+                || $tensor.row_squared_norm.is_some()
+                || $tensor.row_l1_squared_sum.is_some()
+            {
+                $pending.row_sum = row_add!($arithmetic, $pending.row_sum,
+                    $value.unsigned_abs(), "public row bound overflow");
+                $pending.row_square_sum = row_add!($arithmetic, $pending.row_square_sum,
+                    u128::from($value.unsigned_abs()).pow(2), "public row square bound overflow");
+                if ($offset + $i + 1) % $tensor.shape[1] == 0 {
+                    $pending.row_l1 = $pending.row_l1.max($pending.row_sum);
+                    $pending.row_l1_squared_sum = row_add!($arithmetic, $pending.row_l1_squared_sum,
+                        u128::from($pending.row_sum).pow(2), "public row energy overflow");
+                    $pending.row_sum = 0;
+                    $pending.row_squared_norm = $pending.row_squared_norm.max($pending.row_square_sum);
+                    $pending.row_square_sum = 0;
+                }
+            }
+    };
+}
+
+#[cfg(test)]
+macro_rules! append_fixed_words {
+    ($arithmetic:ident; $pending:ident, $tensor:ident, $encoded:ident, $offset:ident, $bytes:ident) => {
+        // Frame validation and encoded size give exactly one four-byte lane
+        // per output slot. Keep the split checked rather than assuming it.
+        let mut input = $bytes;
+        for (i, out) in $encoded.chunks_exact_mut(8).enumerate() {
+            let (raw, rest) = input.split_first_chunk::<4>().ok_or("invalid float32 source word")?;
+            input = rest;
+            append_frame_word_loop!(word $arithmetic; $pending, $tensor, $offset, i, raw, out, super::source::encode_q18_fixed);
+        }
+    };
+}
+
+#[cfg(test)]
+fn borrowed_frame_lanes<'a, 'b>(
+    bytes: &'a [u8], encoded: &'b mut [u8],
+) -> Result<(&'a [[u8; 4]], &'b mut [[u8; 8]]), String> {
+    if bytes.len() != 16_384 || encoded.len() != 32_768 {
+        return Err("invalid borrowed public source frame extent".into());
+    }
+    // Rust 1.85.1 has no stable slice::as_chunks/as_chunks_mut.
+    // SAFETY: arrays of u8 have alignment one and accept every bit pattern.
+    // These are disjoint shared-input/exclusive-output borrows, not allocations.
+    let (raw_prefix, raw, raw_suffix) = unsafe { bytes.align_to::<[u8; 4]>() };
+    let (out_prefix, out, out_suffix) = unsafe { encoded.align_to_mut::<[u8; 8]>() };
+    // Check BOTH extents before zip: never silently truncate either side.
+    if !raw_prefix.is_empty() || !raw_suffix.is_empty() || raw.len() != 4096
+        || !out_prefix.is_empty() || !out_suffix.is_empty() || out.len() != 4096 {
+        return Err("invalid borrowed public source frame extent".into());
+    }
+    Ok((raw, out))
+}
+
+#[cfg(test)]
+macro_rules! append_borrowed_frame_words {
+    ($pending:ident, $tensor:ident, $encoded:ident, $offset:ident, $bytes:ident) => {
+        let (raw_lanes, out_lanes) = borrowed_frame_lanes($bytes, $encoded.as_mut_slice())?;
+        for (i, (raw, out)) in raw_lanes.iter().zip(out_lanes.iter_mut()).enumerate() {
+            let value = super::source::encode_q18_fixed_word!(*raw, "replicated Q18 source range".into());
+            if value < $tensor.lower || value > $tensor.upper {
+                return Err("public source coefficient/range differs".into());
+            }
+            *out = value.to_le_bytes();
+            append_frame_row_effects!(plain; $pending, $tensor, $offset, i, value);
+        }
+    };
+}
+
+macro_rules! append_frame_words {
+    (checked; $($args:tt)*) => {
+        append_frame_word_loop!(checked; $($args)*);
+    };
+    (installed_checked, $observe:ident; $($args:tt)*) => {
+        $observe(InstalledRowPath::Checked);
+        append_frame_word_loop!(checked; $($args)*);
+    };
+    (proof, $observe:ident; $pending:ident, $tensor:ident, $encoded:ident, $offset:ident, $bytes:ident) => {
+        match RowProof::classify($tensor, &$pending.cursor) {
+            Some(_proof) => {
+                $observe(InstalledRowPath::Proven);
+                append_frame_word_loop!(plain; $pending, $tensor, $encoded, $offset, $bytes);
+            }
+            None => {
+                $observe(InstalledRowPath::Fallback);
+                append_frame_word_loop!(checked; $pending, $tensor, $encoded, $offset, $bytes);
+            }
+        }
+    };
+    (fixed_proof, $observe:ident; $pending:ident, $tensor:ident, $encoded:ident, $offset:ident, $bytes:ident) => {
+        if let Some(_proof) = RowProof::classify($tensor, &$pending.cursor) {
+            $observe(InstalledRowPath::FixedProven);
+            append_fixed_words!(plain; $pending, $tensor, $encoded, $offset, $bytes);
+        } else {
+            $observe(InstalledRowPath::FixedFallback);
+            append_fixed_words!(checked; $pending, $tensor, $encoded, $offset, $bytes);
+        }
+    };
+    (borrowed_proof, $observe:ident; $pending:ident, $tensor:ident, $encoded:ident, $offset:ident, $bytes:ident) => {
+        match RowProof::classify($tensor, &$pending.cursor) {
+            Some(_proof) => {
+                if $bytes.len() == 16_384 && $encoded.len() == 32_768
+                    && $tensor.public_q18.is_none() && $pending.norm_scan.is_none() {
+                    $observe(InstalledRowPath::BorrowedProven);
+                    append_borrowed_frame_words!($pending, $tensor, $encoded, $offset, $bytes);
+                } else {
+                    $observe(InstalledRowPath::BorrowedPlainFallback);
+                    append_fixed_words!(plain; $pending, $tensor, $encoded, $offset, $bytes);
+                }
+            }
+            None => {
+                $observe(InstalledRowPath::BorrowedCheckedFallback);
+                append_fixed_words!(checked; $pending, $tensor, $encoded, $offset, $bytes);
+            }
+        }
+    };
+}
+
+macro_rules! publish_frame_file {
+    (map; $pending:ident, $key:ident, $file:expr) => {
+        $pending.files.insert($key, $file);
+    };
+    (i64le; $pending:ident, $key:ident, $file:expr) => {
+        $pending.i64le.as_mut().ok_or_else(String::new)?.files.insert($key, InstalledI64LeFile($file));
+    };
+    (exact, $files:ident; $pending:ident, $key:ident, $file:expr) => {
+        $files.push(($key, $file)).map_err(|_| "exact file table full")?;
+    };
+}
+
+macro_rules! create_frame_writer {
+    (; $pending:ident, $tensor:ident, $count:ident) => {
+            $pending.writer = Some(match &$pending.directory {
+                Some(directory) => PublicFileWriter::new_in(
+                    $count as u64 * 8,
+                    $tensor.digest,
+                    Arc::clone(directory),
+                )?,
+                None => PublicFileWriter::new($count as u64 * 8, $tensor.digest)?,
+            });
+    };
+    (i64le_exact_piece; $pending:ident, $tensor:ident, $count:ident) => {
+        create_frame_writer!(i64le; $pending, $tensor, $count);
+    };
+    (i64le; $pending:ident, $tensor:ident, $count:ident) => {
+        $pending.i64le.get_or_insert_with(InstalledI64LeOutput::default).writer =
+            Some(create_installed_i64le_writer(&$pending.directory, $count as u64 * 8, $tensor.digest)?);
+    };
+    ($typed:ident; $pending:ident, $tensor:ident, $count:ident) => {
+        $pending.writer = Some(create_installed_typed_writer(
+            &$pending.directory, $count as u64 * 8, $tensor.digest,
+        )?);
+    };
+}
+
+macro_rules! write_frame_writer {
+    (; $pending:ident, $tensor:ident, $count:ident, $encoded:ident) => {
+        if let Some(writer) = &mut $pending.writer {
+            writer.write(&$encoded)?;
+            #[cfg(test)]
+            observe_ordinary_encoded_write(
+                $pending.directory.as_ref(), &$pending.tensors[$pending.cursor].0,
+                $pending.offset, &$encoded);
+        }
+    };
+    (i64le_exact_piece, $debit:ident; $pending:ident, $tensor:ident, $count:ident, $encoded:ident) => {
+        let writer = $pending.i64le.as_mut().and_then(|owner| owner.writer.as_mut())
+            .ok_or_else(String::new)?;
+        $debit.write_exact_piece(writer, &$encoded)?;
+        observe_installed_typed_writer(|frame| {
+            frame.written = Some(("write_exact_piece_authorized_for_tests", $encoded.len()));
+        });
+    };
+    (i64le; $pending:ident, $tensor:ident, $count:ident, $encoded:ident) => {
+        if INSTALLED_TYPED_WRITER.with(|slot| slot.get().is_some_and(|frame| frame.replace_prefix)) {
+            assert!($pending.offset > 0);
+            drop($pending.i64le.as_mut().unwrap().writer.take().expect("incomplete i64LE writer"));
+            $pending.i64le.as_mut().unwrap().writer = Some(create_installed_i64le_writer(
+                &$pending.directory, $count as u64 * 8, $tensor.digest,
+            )?);
+        }
+        if let Some(writer) = $pending.i64le.as_mut().and_then(|owner| owner.writer.as_mut()) {
+            writer.write_typed(&$encoded).map_err(|_| String::new())?;
+            observe_installed_typed_writer(|frame| frame.written = Some(("write_typed", $encoded.len())));
+        }
+    };
+    ($append:ident $(, $debit:ident)?; $pending:ident, $tensor:ident, $count:ident, $encoded:ident) => {
+        if INSTALLED_TYPED_WRITER.with(|slot| slot.get().is_some_and(|frame| frame.replace_prefix)) {
+            // Fault fixture only: leave the child's hash, row and norm state
+            // intact, but make the real writer miss the first frame.
+            assert!($pending.offset > 0);
+            drop($pending.writer.take().expect("incomplete installed writer"));
+            $pending.writer = Some(create_installed_typed_writer(
+                &$pending.directory, $count as u64 * 8, $tensor.digest,
+            )?);
+        }
+        if let Some(writer) = &mut $pending.writer {
+            $(
+                $debit.prepay($encoded.len()).map_err(|_| String::new())?;
+            )?
+            let result = writer.$append(&$encoded);
+            $(
+                $debit.observe_write($encoded.len(), result);
+            )?
+            result.map_err(|_| String::new())?;
+            observe_installed_typed_writer(|frame| {
+                frame.written = Some((stringify!($append), $encoded.len()));
+            });
+        }
+    };
+}
+
+macro_rules! prepare_frame_key {
+    (i64le_exact_piece; $pending:ident, $name:ident) => {
+        prepare_frame_key!(i64le; $pending, $name)
+    };
+    (i64le; $pending:ident, $name:ident) => {
+        prepare_completed_key(&mut $pending.norm_state,
+            &mut $pending.i64le.as_mut().ok_or_else(String::new)?.writer, $name)
+    };
+    ($($typed:ident)?; $pending:ident, $name:ident) => {
+        prepare_completed_key(
+                &mut $pending.norm_state, &mut $pending.writer, $name,
+            )
+    };
+}
+
+macro_rules! finish_frame_writer {
+    (; $writer:ident) => {
+        $writer.finish()?
+    };
+    ($typed:ident; $writer:ident) => {{
+        let result = $writer.finish_typed();
+        observe_installed_typed_writer(|frame| frame.finished = Some(result.as_ref().map(|_| ()).map_err(|e| *e)));
+        result.map_err(|_| String::new())?
+    }};
+}
+
+#[cfg(test)]
+fn create_installed_typed_writer(
+    directory: &Option<Arc<dyn SnapshotDirectory>>, size: u64, digest: [u8; 32],
+) -> Result<PublicFileWriter, String> {
+    let directory = directory.as_ref().ok_or_else(String::new)?;
+    let writer = PublicFileWriter::new_in_typed(size, digest, Arc::clone(directory))
+        .map_err(|_| String::new())?;
+    observe_installed_typed_writer(|frame| {
+        frame.created = Some((Arc::as_ptr(directory) as *const () as usize, size, digest));
+    });
+    Ok(writer)
+}
+
+#[cfg(test)]
+fn create_installed_i64le_writer(
+    directory: &Option<Arc<dyn SnapshotDirectory>>, size: u64, digest: [u8; 32],
+) -> Result<pllm_core::public_file::PublicByteFileWriter, String> {
+    let directory = directory.as_ref().ok_or_else(String::new)?;
+    let writer = pllm_core::public_file::PublicByteFileWriter::new_in_typed(
+        size, digest, Arc::clone(directory),
+    ).map_err(|_| String::new())?;
+    observe_installed_typed_writer(|frame| {
+        frame.created = Some((Arc::as_ptr(directory) as *const () as usize, size, digest));
+    });
+    Ok(writer)
+}
+
+macro_rules! append_frame {
+    ([$($arithmetic:tt)+], [$($destination:tt)+],
+        $pending:ident, $key:ident, $offset:ident, $bytes:ident $(, [$writer:ident $(, $debit:ident)?])?) => {
+        let (name, tensor) = $pending
+            .tensors
+            .get($pending.cursor)
+            .ok_or("public source import is complete")?;
+        let count = tensor.shape.iter().product::<usize>();
+        if $key != name
+            || $offset != $pending.offset
+            || $bytes.is_empty()
+            || $bytes.len() > 16384
+            || $bytes.len() % 4 != 0
+            || $offset
+                .checked_add($bytes.len() / 4)
+                .is_none_or(|end| end > count)
+        {
+            return Err("invalid ordered public source frame".into());
+        }
+        if $offset == 0 && tensor.public_q18.is_none() {
+            create_frame_writer!($($writer)?; $pending, tensor, count);
+        }
+        if $offset == 0 {
+            $pending.norm_scan = $pending
+                .norm_state.norms.map()
+                .get($key)
+                .map(|norms| {
+                    let (rows, columns, block_rows) = norms.geometry();
+                    source_norms::BlockScan::new(rows, columns, block_rows)
+                })
+                .transpose()
+                .map_err(|e| e.to_string())?;
+        }
+        let mut encoded = vec_zero::<u8>($bytes.len() * 2).map_err(|e| e.to_string())?;
+        append_frame_words!($($arithmetic)+; $pending, tensor, encoded, $offset, $bytes);
+        $pending.hash.update(&encoded);
+        write_frame_writer!($($writer $(, $debit)?)?; $pending, tensor, count, encoded);
+        $pending.offset += $bytes.len() / 4;
+        if $pending.offset == count {
+            if let Some(scan) = $pending.norm_scan.take() {
+                let actual = scan.finish().map_err(|e| e.to_string())?;
+                if $pending.norm_state.norms.map().get($key) != Some(&actual) {
+                    return Err("public source block norm certificate differs".into());
+                }
+            }
+            if tensor.row_l1.is_some_and(|sum| sum != $pending.row_l1)
+                || tensor
+                    .row_squared_norm
+                    .is_some_and(|sum| sum != $pending.row_squared_norm)
+                || tensor
+                    .row_l1_squared_sum
+                    .is_some_and(|sum| sum != $pending.row_l1_squared_sum)
+                || $pending.row_sum != 0
+                || $pending.row_square_sum != 0
+            {
+                return Err("public source row bound differs".into());
+            }
+            if <[u8; 32]>::from(std::mem::take(&mut $pending.hash).finalize()) != tensor.digest {
+                return Err("public source digest differs".into());
+            }
+            if let Some((writer, completed_key)) = prepare_frame_key!($($writer)?; $pending, name)? {
+                publish_frame_file!($($destination)+; $pending, completed_key, finish_frame_writer!($($writer)?; writer));
+                #[cfg(test)]
+                KEY_FILE_PUBLICATIONS.with(|n| n.set(n.get() + 1));
+            }
+            $pending.cursor += 1;
+            $pending.offset = 0;
+            $pending.row_l1 = 0;
+            $pending.row_squared_norm = 0;
+            $pending.row_l1_squared_sum = 0;
+        }
+    };
+}
+
+#[cfg(test)]
+#[path = "public_source_encode_census_tests.rs"]
+mod encode_census_tests;
+
+// Lexical macro scope: mount after the complete append-frame macro family.
+#[cfg(test)]
+#[path = "public_source_borrowed_frame_tests.rs"]
+mod borrowed_frame_tests;
+
 impl PublicSourceImport {
     /// Allocation-free quote of exposed checked-import owner overlap, not a
     /// peak certificate for a rejected private clone. Source/norm maps remain
@@ -665,6 +1152,8 @@ impl PublicSourceImport {
             cursor: 0,
             offset: 0,
             writer: None,
+            #[cfg(test)]
+            i64le: None,
             hash: Sha256::new(),
             files: BTreeMap::new(),
             row_sum: 0,
@@ -757,6 +1246,11 @@ impl PublicSourceImport {
 
     #[cfg(test)]
     pub(super) fn refuse_next_key_copy_for_tests() { KEY_COPY_REFUSAL.with(|flag| flag.set(true)); }
+
+    #[cfg(test)]
+    pub(super) fn take_unconsumed_key_copy_refusal_for_tests() -> bool {
+        KEY_COPY_REFUSAL.with(|flag| flag.replace(false))
+    }
 
     #[cfg(test)]
     pub(super) fn refuse_next_preparation_for_tests() { KEY_PREPARATION_REFUSAL.with(|flag| flag.set(true)); }
@@ -852,6 +1346,8 @@ impl PublicSourceImport {
             cursor: 0,
             offset: 0,
             writer: None,
+            #[cfg(test)]
+            i64le: None,
             hash: Sha256::new(),
             files: BTreeMap::new(),
             row_sum: 0,
@@ -873,125 +1369,29 @@ impl PublicSourceImport {
         KEY_APPEND_UNWIND.with(|flag| {
             if flag.replace(false) { panic!("candidate append retirement unwind"); }
         });
-        let (name, tensor) = pending
-            .tensors
-            .get(pending.cursor)
-            .ok_or("public source import is complete")?;
-        let count = tensor.shape.iter().product::<usize>();
-        if key != name
-            || offset != pending.offset
-            || bytes.is_empty()
-            || bytes.len() > 16384
-            || bytes.len() % 4 != 0
-            || offset
-                .checked_add(bytes.len() / 4)
-                .is_none_or(|end| end > count)
-        {
-            return Err("invalid ordered public source frame".into());
-        }
-        if offset == 0 && tensor.public_q18.is_none() {
-            pending.writer = Some(match &pending.directory {
-                Some(directory) => PublicFileWriter::new_in(
-                    count as u64 * 8,
-                    tensor.digest,
-                    Arc::clone(directory),
-                )?,
-                None => PublicFileWriter::new(count as u64 * 8, tensor.digest)?,
-            });
-        }
-        if offset == 0 {
-            pending.norm_scan = pending
-                .norm_state.norms.map()
-                .get(key)
-                .map(|norms| {
-                    let (rows, columns, block_rows) = norms.geometry();
-                    source_norms::BlockScan::new(rows, columns, block_rows)
-                })
-                .transpose()
-                .map_err(|e| e.to_string())?;
-        }
-        let mut encoded = vec_zero::<u8>(bytes.len() * 2).map_err(|e| e.to_string())?;
-        for (i, (raw, out)) in bytes
-            .chunks_exact(4)
-            .zip(encoded.chunks_exact_mut(8))
-            .enumerate()
-        {
-            super::source::encode_and_append_norm!(value, raw, super::source::encode_q18,
-                scan, &mut pending.norm_scan, offset, i, append, |e| e.to_string());
-            if value < tensor.lower
-                || value > tensor.upper
-                || tensor
-                    .public_q18
-                    .as_ref()
-                    .is_some_and(|values| values.get(offset + i) != Some(&value))
-            {
-                return Err("public source coefficient/range differs".into());
-            }
-            out.copy_from_slice(&value.to_le_bytes());
-            if tensor.row_l1.is_some()
-                || tensor.row_squared_norm.is_some()
-                || tensor.row_l1_squared_sum.is_some()
-            {
-                pending.row_sum = row_add!(checked, pending.row_sum,
-                    value.unsigned_abs(), "public row bound overflow");
-                pending.row_square_sum = row_add!(checked, pending.row_square_sum,
-                    u128::from(value.unsigned_abs()).pow(2), "public row square bound overflow");
-                if (offset + i + 1) % tensor.shape[1] == 0 {
-                    pending.row_l1 = pending.row_l1.max(pending.row_sum);
-                    pending.row_l1_squared_sum = row_add!(checked, pending.row_l1_squared_sum,
-                        u128::from(pending.row_sum).pow(2), "public row energy overflow");
-                    pending.row_sum = 0;
-                    pending.row_squared_norm = pending.row_squared_norm.max(pending.row_square_sum);
-                    pending.row_square_sum = 0;
-                }
-            }
-        }
-        pending.hash.update(&encoded);
-        if let Some(writer) = &mut pending.writer {
-            writer.write(&encoded)?;
-        }
-        pending.offset += bytes.len() / 4;
-        if pending.offset == count {
-            if let Some(scan) = pending.norm_scan.take() {
-                let actual = scan.finish().map_err(|e| e.to_string())?;
-                if pending.norm_state.norms.map().get(key) != Some(&actual) {
-                    return Err("public source block norm certificate differs".into());
-                }
-            }
-            if tensor.row_l1.is_some_and(|sum| sum != pending.row_l1)
-                || tensor
-                    .row_squared_norm
-                    .is_some_and(|sum| sum != pending.row_squared_norm)
-                || tensor
-                    .row_l1_squared_sum
-                    .is_some_and(|sum| sum != pending.row_l1_squared_sum)
-                || pending.row_sum != 0
-                || pending.row_square_sum != 0
-            {
-                return Err("public source row bound differs".into());
-            }
-            if <[u8; 32]>::from(std::mem::take(&mut pending.hash).finalize()) != tensor.digest {
-                return Err("public source digest differs".into());
-            }
-            if let Some((writer, completed_key)) = prepare_completed_key(
-                &mut pending.norm_state, &mut pending.writer, name,
-            )? {
-                pending.files.insert(completed_key, writer.finish()?);
-                #[cfg(test)]
-                KEY_FILE_PUBLICATIONS.with(|n| n.set(n.get() + 1));
-            }
-            pending.cursor += 1;
-            pending.offset = 0;
-            pending.row_l1 = 0;
-            pending.row_squared_norm = 0;
-            pending.row_l1_squared_sum = 0;
-        }
+        append_frame!([checked], [map], pending, key, offset, bytes);
+        self.0 = Some(pending);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn append_row_witness(&mut self, key: &str, offset: usize, bytes: &[u8]) -> Result<(), String> {
+        let mut pending = self.0.take().ok_or("public source importer is retired")?;
+        KEY_APPEND_UNWIND.with(|flag| {
+            if flag.replace(false) { panic!("candidate append retirement unwind"); }
+        });
+        let observe = |_| ();
+        append_frame!([proof, observe], [map], pending, key, offset, bytes);
         self.0 = Some(pending);
         Ok(())
     }
 
     pub fn finish(mut self) -> Result<PublicSource, String> {
         let pending = self.0.take().ok_or("public source importer is retired")?;
+        #[cfg(test)]
+        if pending.i64le.is_some() {
+            return Err("digest-only i64LE prototype stops before graph/share handoff".into());
+        }
         if pending.cursor != pending.tensors.len()
             || pending.offset != 0
             || pending.writer.is_some()
@@ -1004,6 +1404,286 @@ impl PublicSourceImport {
             binding: pending.binding,
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn append_installed_for_replay(
+        &mut self, _permit: super::program::source_entry::CollectedReplayFrame,
+        key: &str, offset: usize, bytes: &[u8], rows: super::program::source_entry::CollectedReplayRows,
+        observe: impl FnOnce(InstalledRowPath),
+        #[cfg(unix)] scalar_debit: Option<super::program::source_entry::CollectedReplayScalarDebit<'_>>,
+    ) -> Result<(), String> {
+        use super::program::source_entry::CollectedReplayRows;
+        let pending = self.0.as_mut().ok_or("public source importer is retired")?;
+        KEY_APPEND_UNWIND.with(|flag| {
+            if flag.replace(false) { panic!("candidate append retirement unwind"); }
+        });
+        match rows {
+            #[cfg(target_os = "macos")]
+            CollectedReplayRows::FixedTryProofI64LeExactPieceDebit { target, .. } => {
+                Self::append_installed_i64le_exact_piece(
+                    _permit, pending, key, offset, bytes, target, observe, scalar_debit,
+                )?;
+            }
+            CollectedReplayRows::FixedTryProofI64Le => {
+                Self::append_installed_i64le(_permit, pending, key, offset, bytes, observe)?;
+            }
+            CollectedReplayRows::TryProof => {
+                append_frame!([proof, observe], [map], pending, key, offset, bytes);
+            }
+            CollectedReplayRows::Checked => {
+                append_frame!([installed_checked, observe], [map], pending, key, offset, bytes);
+            }
+            CollectedReplayRows::FixedTryProof => {
+                append_frame!([fixed_proof, observe], [map], pending, key, offset, bytes);
+            }
+            CollectedReplayRows::FixedTryProofTypedWriter => {
+                append_frame!([fixed_proof, observe], [map], pending, key, offset, bytes, [write_typed]);
+            }
+            #[cfg(unix)]
+            CollectedReplayRows::FixedTryProofTypedBlockStatWriter => {
+                append_frame!([fixed_proof, observe], [map], pending, key, offset, bytes, [write_typed_block_stat_for_tests]);
+            }
+            #[cfg(unix)]
+            CollectedReplayRows::FixedTryProofScalarWriteDebit { target, .. } => {
+                if let Some(debit) = scalar_debit {
+                    assert_eq!((key, offset, pending.offset, bytes.len()), (target, 4096, 4096, 16_384));
+                    assert!(pending.writer.is_some());
+                    assert!(pending.tensors[pending.cursor].1.shape.iter().product::<usize>() > 8192);
+                    append_frame!([fixed_proof, observe], [map], pending, key, offset, bytes, [write_typed, debit]);
+                } else {
+                    append_frame!([fixed_proof, observe], [map], pending, key, offset, bytes, [write_typed]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn append_installed_i64le(
+        _permit: super::program::source_entry::CollectedReplayFrame, pending: &mut Pending,
+        key: &str, offset: usize, bytes: &[u8], observe: impl FnOnce(InstalledRowPath),
+    ) -> Result<(), String> {
+        pending.i64le.get_or_insert_with(InstalledI64LeOutput::default);
+        if INSTALLED_BORROWED_FRAME.with(|slot| slot.get()) {
+            append_frame!([borrowed_proof, observe], [i64le], pending, key, offset, bytes, [i64le]);
+        } else {
+            append_frame!([fixed_proof, observe], [i64le], pending, key, offset, bytes, [i64le]);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn select_installed_borrowed_frame_for_tests(enabled: bool) -> bool {
+        INSTALLED_BORROWED_FRAME.with(|slot| slot.replace(enabled))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    fn append_installed_i64le_exact_piece(
+        permit: super::program::source_entry::CollectedReplayFrame, pending: &mut Pending,
+        key: &str, offset: usize, bytes: &[u8], target: &str,
+        observe: impl FnOnce(InstalledRowPath),
+        debit: Option<super::program::source_entry::CollectedReplayScalarDebit<'_>>,
+    ) -> Result<(), String> {
+        if let Some(debit) = debit {
+            assert_eq!((key, offset, pending.offset, bytes.len()), (target, 4096, 4096, 16_384));
+            assert!(pending.i64le.as_ref().is_some_and(|owner| owner.writer.is_some()));
+            assert_eq!(pending.tensors[pending.cursor].1.shape.as_slice(), &[96, 96]);
+            append_frame!([fixed_proof, observe], [i64le], pending, key, offset, bytes,
+                [i64le_exact_piece, debit]);
+        } else {
+            Self::append_installed_i64le(permit, pending, key, offset, bytes, observe)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe_installed_typed_writer_for_tests(replace_prefix: bool) {
+        INSTALLED_TYPED_WRITER.with(|slot| {
+            assert!(slot.replace(Some(InstalledTypedWriterFrame {
+                replace_prefix, ..InstalledTypedWriterFrame::default()
+            })).is_none());
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_installed_typed_writer_for_tests() -> Option<InstalledTypedWriterFrame> {
+        INSTALLED_TYPED_WRITER.with(|slot| slot.take())
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_installed_replay_directory(&self, actual: &dyn SnapshotDirectory) -> Result<(), Error> {
+        let pending = self.0.as_ref().ok_or(Error::Retired)?;
+        let directory = pending.directory.as_deref().ok_or(Error::Binding)?;
+        if !std::ptr::addr_eq(directory, actual) { return Err(Error::Binding); }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn installed_replay_complete(&self) -> Result<(), Error> {
+        let pending = self.0.as_ref().ok_or(Error::Retired)?;
+        if pending.cursor != pending.tensors.len() || pending.offset != 0
+            || pending.writer.is_some() || pending.norm_scan.is_some()
+            || pending.i64le.as_ref().is_some_and(|owner| owner.writer.is_some())
+        {
+            return Err(Error::Binding);
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn installed_published_file(&self, key: &str) -> Option<&PublicFile> {
+        self.0.as_ref()?.files.get(key)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn installed_child_custody_for_tests(&self) -> Option<(usize, usize, bool, usize)> {
+        let pending = self.0.as_ref()?;
+        Some((pending.cursor, pending.offset, pending.writer.is_some()
+            || pending.i64le.as_ref().is_some_and(|owner| owner.writer.is_some()),
+            pending.files.len() + pending.i64le.as_ref().map_or(0, |owner| owner.files.len())))
+    }
+
+    #[cfg(test)]
+    pub(super) fn installed_i64le_file(&self, key: &str) -> Option<&pllm_core::public_file::PublicByteFile> {
+        Some(&self.0.as_ref()?.i64le.as_ref()?.files.get(key)?.0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn installed_child_checkpoint(&self, key: &str) -> Result<InstalledChildCheckpoint, Error> {
+        let pending = self.0.as_ref().ok_or(Error::Retired)?;
+        let entry = pending.norm_entry.as_ref().ok_or(Error::Binding)?;
+        let sponsor = pending.norm_state.sponsor.as_ref().ok_or(Error::Binding)?;
+        Ok(InstalledChildCheckpoint {
+            pending: pending as *const _ as usize,
+            entry: entry as *const _ as usize,
+            sponsor: sponsor as *const _ as usize,
+            remaining: sponsor.remaining,
+            cursor: pending.cursor,
+            offset: pending.offset,
+            writer: pending.writer.is_some()
+                || pending.i64le.as_ref().is_some_and(|owner| owner.writer.is_some()),
+            norm_scan: pending.norm_scan.is_some(),
+            files: pending.files.len() + pending.i64le.as_ref().map_or(0, |owner| owner.files.len()),
+            published: pending.files.get(key).map(|file| (file.digest(), file.size()))
+                .or_else(|| self.installed_i64le_file(key).map(|file| (file.digest(), file.size()))),
+            rows: (pending.row_sum, pending.row_l1, pending.row_square_sum,
+                pending.row_squared_norm, pending.row_l1_squared_sum),
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(self) fn append_row_witness_exact(
+    pending: &mut Pending,
+    files: &mut pllm_core::exact_buffer::ExactBuffer<(String, PublicFile)>,
+    key: &str,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<(), String> {
+    KEY_APPEND_UNWIND.with(|flag| {
+        if flag.replace(false) { panic!("candidate append retirement unwind"); }
+    });
+    let observe = |_| ();
+    append_frame!([proof, observe], [exact, files], pending, key, offset, bytes);
+    Ok(())
+}
+
+// Expand only ordinary statement templates. Leave the word prefix, checked
+// arithmetic, cfgs and surrounding function to the existing frozen pins.
+#[cfg(test)]
+pub(super) fn ordinary_append_source(source: &str) -> String {
+    // Erase only the dormant observation, never operational writer statements.
+    let observation = concat!(
+        "            #[cfg(test)]\n",
+        "            observe_ordinary_encoded_write(\n",
+        "                $pending.directory.as_ref(), &$pending.tensors[$pending.cursor].0,\n",
+        "                $pending.offset, &$encoded);\n",
+    );
+    assert_eq!(source.matches(observation).count(), 1);
+    assert_eq!(source.matches(&format!("            writer.write(&$encoded)?;\n{observation}")).count(), 1,
+        "observation must follow successful ordinary write");
+    let source = source.replace(observation, "");
+    let source = source.as_str();
+    let (definition, append) = source.split_once("    pub fn append(").unwrap();
+    let arm = |name: &str, pattern: &str| {
+        let marker = format!("macro_rules! {name} {{\n");
+        assert_eq!(definition.matches(&marker).count(), 1);
+        definition.split_once(&marker).unwrap().1.strip_prefix(pattern).unwrap()
+            .split_once("\n    };").unwrap().0
+    };
+    let frame = arm("append_frame", concat!("    ([$($arithmetic:tt)+], [$($destination:tt)+],\n",
+        "        $pending:ident, $key:ident, $offset:ident, $bytes:ident $(, [$writer:ident $(, $debit:ident)?])?) => {\n"));
+    let checked = arm("append_frame_words", "    (checked; $($args:tt)*) => {\n");
+    assert_eq!(checked.trim(), "append_frame_word_loop!(checked; $($args)*);");
+    let word_loop = arm("append_frame_word_loop", concat!("    ($arithmetic:ident; $pending:ident, ",
+        "$tensor:ident, $encoded:ident, $offset:ident, $bytes:ident) => {\n"));
+    let word_arm = concat!("    (word $arithmetic:ident; $pending:ident, $tensor:ident, $offset:ident,\n",
+        "        $i:ident, $raw:ident, $out:ident, $encoder:path) => {\n");
+    let row_effects = arm("append_frame_row_effects", concat!("    ($arithmetic:ident; $pending:ident, ",
+        "$tensor:ident, $offset:ident, $i:ident, $value:ident) => {\n"))
+        .replace("$value", "value");
+    let word = definition.split_once("macro_rules! append_frame_word_loop {\n").unwrap().1
+        .split_once(word_arm).unwrap().1.split_once("\n    };").unwrap().0
+        .replace("            append_frame_row_effects!($arithmetic; $pending, $tensor, $offset, $i, value);", &row_effects)
+        .replace("$i", "i").replace("$raw", "raw").replace("$out", "out")
+        .replace("$encoder", "super::source::encode_q18");
+    let word_call = "            append_frame_word_loop!(word $arithmetic; $pending, $tensor, $offset, i, raw, out, super::source::encode_q18);";
+    assert_eq!(word_loop.matches(word_call).count(), 1);
+    let words = word_loop.replace(word_call, &word)
+        .replace("$arithmetic", "checked").replace("$tensor", "tensor").replace("$encoded", "encoded");
+    let create = arm("create_frame_writer", "    (; $pending:ident, $tensor:ident, $count:ident) => {\n")
+        .replace("$tensor", "tensor").replace("$count", "count");
+    let write = arm("write_frame_writer", "    (; $pending:ident, $tensor:ident, $count:ident, $encoded:ident) => {\n")
+        .replace("$encoded", "encoded");
+    let finish = arm("finish_frame_writer", "    (; $writer:ident) => {\n")
+        .trim().replace("$writer", "writer");
+    let publish = arm("publish_frame_file", "    (map; $pending:ident, $key:ident, $file:expr) => {\n")
+        .replace("$key", "completed_key").replace("$file", &finish);
+    let words_call = "        append_frame_words!($($arithmetic)+; $pending, tensor, encoded, $offset, $bytes);";
+    let create_call = "            create_frame_writer!($($writer)?; $pending, tensor, count);";
+    let write_call = "        write_frame_writer!($($writer $(, $debit)?)?; $pending, tensor, count, encoded);";
+    let publish_call = "publish_frame_file!($($destination)+; $pending, completed_key, finish_frame_writer!($($writer)?; writer));";
+    for call in [words_call, create_call, write_call, publish_call] {
+        assert_eq!(frame.matches(call).count(), 1);
+    }
+    let prepare_call = "prepare_frame_key!($($writer)?; $pending, name)";
+    assert_eq!(frame.matches(prepare_call).count(), 1);
+    let frame = frame.replace(prepare_call, "prepare_completed_key(\n                &mut $pending.norm_state, &mut $pending.writer, name,\n            )")
+        .replace(words_call, &words).replace(create_call, &create)
+        .replace(write_call, &write).replace(publish_call, publish.trim())
+        .replace("$pending", "pending").replace("$key", "key")
+        .replace("$offset", "offset").replace("$bytes", "bytes");
+    assert!(!frame.contains('$'));
+    let wrapper = append.split_once("\n    }").unwrap().0;
+    let call = "        append_frame!([checked], [map], pending, key, offset, bytes);";
+    assert_eq!(wrapper.matches("append_frame!").count(), 1);
+    assert_eq!(wrapper.matches(call).count(), 1);
+    format!("    pub fn append({}", append.replacen(call, &frame, 1))
+}
+
+#[cfg(test)]
+thread_local! {
+    static ORDINARY_ENCODED_WRITES: std::cell::RefCell<Option<Vec<(usize, String, usize, usize, [u8; 32])>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn observe_ordinary_encoded_write(
+    directory: Option<&Arc<dyn SnapshotDirectory>>, key: &str, offset: usize, encoded: &[u8],
+) {
+    ORDINARY_ENCODED_WRITES.with(|slot| {
+        if let Some(events) = slot.borrow_mut().as_mut() {
+            events.push((Arc::as_ptr(directory.expect("ordinary writer directory")) as *const () as usize,
+                key.to_owned(), offset, encoded.len(), Sha256::digest(encoded).into()));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn ordinary_encoded_writes_for_tests(
+    value: Option<Vec<(usize, String, usize, usize, [u8; 32])>>,
+) -> Option<Vec<(usize, String, usize, usize, [u8; 32])>> {
+    ORDINARY_ENCODED_WRITES.with(|slot| slot.replace(value))
 }
 
 impl PublicSource {

@@ -29,7 +29,7 @@ from pllm.configuration import Experiment, Model, Pipeline
 from pllm.runtime.process_usage import UsagePopen, provider_popen_factory
 from pllm.runtime.shutdown import defer_termination_signals
 from pllm.runtime._retirement_observation import Observation, UNAVAILABLE
-from pllm.runtime._operator_source_work import _OperatorController, _Uncopyable
+from pllm.runtime._operator_source_work import _OperatorController, _SourceWorkSeatSlot, _Uncopyable
 
 
 class TopologyError(RuntimeError):
@@ -477,8 +477,9 @@ class RoleStatus:
 
 
 # Preallocated opt-in tombstone: preparation can fail before any binding exists.
-# Non-None blocks ordinary startup; exact-binding guards reject this marker.
+# Non-None blocks ordinary startup; exact-binding guards reject these markers.
 _SOURCE_WORK_PREPARING = object()
+_SOURCE_WORK_ABORTED = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,6 +492,7 @@ class _TopologySourceWork(_Uncopyable):
     parent: object
     allowed_lengths: tuple[int, ...]
     launch: object | None = None
+    seat_slot: _SourceWorkSeatSlot | None = None
     phase: str = "preparing"
     chosen_work: int | None = None
     consumed_work: int | None = None
@@ -606,6 +608,7 @@ class LocalTopology:
         "_rendezvous_max_bytes",
         "_reserved_ports",
         "_role_credentials",
+        "_replicated_metric_children",
         "_peer_credentials",
         "_role_ids",
         "_role_urls",
@@ -698,6 +701,7 @@ class LocalTopology:
         self._proprietary_protocol = proprietary_protocol
         self._role_ids = role_ids
         self._role_credentials: dict[str, str] = {}
+        self._replicated_metric_children = {}
         self._peer_credentials: dict[tuple[str, str], str] = {}
         self._role_urls: dict[str, str] = {}
         self._source_pins: dict[str, str] | None = None
@@ -1324,6 +1328,14 @@ class LocalTopology:
                 stdout = log
                 stderr = subprocess.STDOUT
             environment = self._environment(role)
+            metric_launch = None
+            try:
+                if getattr(self, "_privacy_mode", None) == "replicated_public":
+                    self._replicated_metric_children.pop(role, None)
+                    metric_launch = (self._role_urls.get(role), environment.get("PLLM_REPLICATED_API_KEY"),
+                                     environment.get("PLLM_REPLICATED_PEER_TRANSPORT"))
+            except Exception:
+                pass  # Optional observation cannot interfere with child launch.
             reader = None
             options = {}
             if os.name == "posix" and getattr(self, "_privacy_mode", None) == "fss_public":
@@ -1370,6 +1382,16 @@ class LocalTopology:
             if reader is not None:
                 reader.spawned()
             self._processes[role] = process
+            try:
+                if (metric_launch is not None and type(process) is UsagePopen
+                        and all(type(value) is str and value for value in metric_launch)):
+                    from .benchmark_replicated_diagnostics import _ChildBinding
+                    self._replicated_metric_children[role] = _ChildBinding(process, *metric_launch)
+            except Exception:
+                # Popen is tracked independently. Discard any partial write.
+                bindings = getattr(self, "_replicated_metric_children", None)
+                if isinstance(bindings, dict):
+                    dict.pop(bindings, role, None)
             from .benchmark_failure import ROLES
             if role in ROLES and role not in self._startup_breadcrumbs["spawned_roles"]:
                 self._startup_breadcrumbs["spawned_roles"].append(role)
@@ -1544,17 +1566,31 @@ class LocalTopology:
             binding = replace(binding, experiment=experiment, experiment_bytes=canonical,
                               numeric_profile=numeric, declared_profile=profile)
             self._operator_source_work = binding
+            launch = None
             try:
                 launch = controller.launch(binding.parent, binding.allowed_lengths)
-                self._operator_source_work = replace(binding, launch=launch, phase="pending")
+                # Reserve custody before exposing the launch for approval.
+                slot = _SourceWorkSeatSlot(controller)
+                self._operator_source_work = replace(binding, launch=launch, seat_slot=slot, phase="pending")
                 return launch, binding.parent
             except BaseException:
-                # The scope has no prepared pair yet. Keep opt-in sticky and
-                # unwind by fresh parent identity even if launch delivery failed.
-                # Neither cleanup step allocates another binding or lengths set.
+                # Keep opt-in sticky. Fall back to the fresh parent only if the
+                # launch was never delivered; neither cleanup path allocates.
                 self._operator_source_work = binding
-                controller._abandon_preparation(binding.parent)
+                if launch is None:
+                    controller._abandon_preparation(binding.parent)
+                else:
+                    controller._abandon_launch(launch, binding.parent)
                 raise
+
+    def _abandon_source_work_locked(self, binding: _TopologySourceWork) -> None:
+        # Publish terminal opt-in before allocating the diagnostic binding.
+        self._operator_source_work = _SOURCE_WORK_ABORTED
+        try:
+            self._operator_source_work = replace(binding, phase="aborted")
+        finally:
+            if binding.launch is not None:
+                binding.controller._abandon_launch(binding.launch, binding.parent)
 
     def _abort_source_work(self) -> bool:
         """Abandon pending approval, not an already claimed/committed withdrawal.
@@ -1569,11 +1605,9 @@ class LocalTopology:
         binding.controller._process()
         with self._process_lock:
             binding = self._operator_source_work
-            if binding.phase not in ("preparing", "pending"):
+            if type(binding) is not _TopologySourceWork or binding.phase not in ("preparing", "pending"):
                 return False
-            self._operator_source_work = replace(binding, phase="aborted")
-            if binding.launch is not None:
-                binding.controller.cancel(binding.launch, binding.parent, binding.allowed_lengths)
+            self._abandon_source_work_locked(binding)
             return True
 
     @contextmanager
@@ -1596,11 +1630,11 @@ class LocalTopology:
                 self._abort_source_work()
 
     def _accept_source_work(self, approval: object, *, chosen_work: int) -> None:
-        """Issue and consume one exact approved debit into private topology custody.
+        """Issue and retire one exact approved debit in private topology custody.
 
         Any attempt is terminal, including ambiguous COMMIT or seat delivery.
         Work count alone is never authority; the controller checks its approval
-        registry and consumes its genuine one-use seat. No refund path exists.
+        registry and retires its genuine one-use seat. No refund path exists.
         """
         if type(self) is not LocalTopology:
             raise TopologyError("source work requires exact local topology")
@@ -1619,29 +1653,31 @@ class LocalTopology:
                 if (experiment is not binding.experiment or canonical != binding.experiment_bytes
                         or numeric != binding.numeric_profile or profile != binding.declared_profile):
                     raise TopologyError("source work declaration changed after approval binding")
+                with self._operator_source_work_lock:
+                    if self._stopping.is_set():
+                        raise TopologyError("source work stopped before issue claim")
+                    attempted = replace(binding, phase="attempted", chosen_work=chosen_work)
+                    slot = attempted.seat_slot
+                    slot._owner = attempted
+                    self._operator_source_work = attempted  # Issue linearization, before SQL.
             except BaseException:
-                self._operator_source_work = replace(binding, phase="aborted")
-                binding.controller.cancel(binding.launch, binding.parent, binding.allowed_lengths)
+                self._abandon_source_work_locked(binding)
                 raise
-            with self._operator_source_work_lock:
-                if self._stopping.is_set():
-                    self._operator_source_work = replace(binding, phase="aborted")
-                else:
-                    binding = replace(binding, phase="attempted", chosen_work=chosen_work)
-                    self._operator_source_work = binding  # Issue linearization, before SQL.
-            if self._operator_source_work.phase == "aborted":
-                binding.controller.cancel(binding.launch, binding.parent, binding.allowed_lengths)
-                raise TopologyError("source work stopped before issue claim")
+        binding = attempted
         # No topology/stop lock spans SQLite. Stop after claim cannot undo SQL.
         try:
-            seat = binding.controller.issue(binding.launch, binding.parent, approval,
-                                            binding.allowed_lengths, chosen_work)
-            consumed = binding.controller.consume(seat, binding.launch, binding.parent,
-                                                  binding.allowed_lengths, chosen_work)
-            with self._process_lock:
-                self._operator_source_work = replace(binding, phase="consumed", consumed_work=consumed)
+            binding.controller._issue_into(slot, binding, approval)
         finally:
-            binding.controller.cancel(binding.launch, binding.parent, binding.allowed_lengths)
+            try:
+                retired = binding.controller._retire_slot(slot, binding)
+            finally:
+                binding.controller._abandon_launch(binding.launch, binding.parent)
+        if not retired:
+            raise TopologyError("source work seat unavailable for retirement")
+        # The validated choice is diagnostic only; retirement delivers no work.
+        with self._process_lock:
+            self._operator_source_work = replace(binding, phase="consumed", consumed_work=chosen_work,
+                                                 seat_slot=None)
 
     def start(self) -> LocalTopology:
         with self._process_lock:
@@ -1673,12 +1709,23 @@ class LocalTopology:
 
                 source = admit_source(self._experiment)
                 budget = self._experiment.budget
-                config = json.loads(source.config_bytes) if self._privacy_mode == "fss_public" else source.config
-                estimate = estimate_memory(config, self._experiment.pipeline,
-                    max_input_tokens=budget.max_input_tokens,
-                    max_output_tokens=budget.max_new_tokens,
-                    **({"experiment": self._experiment} if self._privacy_mode == "fss_public" else {}))
-                admission = admit_memory(estimate, host_memory(), backend="native")
+                if self._privacy_mode == "replicated_public":
+                    from .benchmark_memory import _admitted_replicated_memory
+
+                    estimate = _admitted_replicated_memory(self._experiment, source,
+                        max_input_tokens=budget.max_input_tokens,
+                        max_output_tokens=budget.max_new_tokens,
+                        memory_safety_margin_percent=self._memory_safety_margin_percent)
+                    admission = admit_memory(estimate, host_memory(), backend="native",
+                        enforced_wan=self._memory_enforced_wan,
+                        memory_budget_bytes=self._memory_budget_bytes)
+                else:
+                    config = json.loads(source.config_bytes) if self._privacy_mode == "fss_public" else source.config
+                    estimate = estimate_memory(config, self._experiment.pipeline,
+                        max_input_tokens=budget.max_input_tokens,
+                        max_output_tokens=budget.max_new_tokens,
+                        **({"experiment": self._experiment} if self._privacy_mode == "fss_public" else {}))
+                    admission = admit_memory(estimate, host_memory(), backend="native")
                 self._memory_admission = admission
                 if not admission["admitted"]:
                     error = TopologyError("complete topology exceeds safe memory admission")
@@ -2099,6 +2146,7 @@ class LocalTopology:
                         self._preparation_key = ""
                         self._push_key = ""
                         self._role_credentials.clear()
+                        getattr(self, "_replicated_metric_children", {}).clear()
                         self._peer_credentials.clear()
                         self._source_pins = None
                         # Secondary finalizer failures are not permission to refund.
