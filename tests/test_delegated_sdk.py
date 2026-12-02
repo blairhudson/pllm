@@ -206,6 +206,11 @@ def test_stream_and_failed_final_barrier_expose_no_events(tmp_path, monkeypatch,
         assert not client._core.records and client._core._active is None
         assert active_sessions(client._core) == [0, 0]
         monkeypatch.setattr(AdmittedSource, "load_transport", load_transport)
+        with pytest.raises(ProtocolError, match="retained request history prevents readmission") as refused:
+            with client.responses.create(input="hello world", max_output_tokens=2, stream=True) as stream:
+                list(stream)
+        assert refused.value.status_code == 409
+    with OpenAI(experiment=experiment) as client:
         with client.responses.create(input="hello world", max_output_tokens=2, stream=True) as stream:
             events = list(stream)
         assert events and events[-1].type == "response.incomplete"
@@ -244,6 +249,10 @@ def test_transport_failure_retires_both_real_roles(tmp_path, monkeypatch, failur
         assert injected and not client._core.records and client._core._active is None
         assert active_sessions(client._core) == [0, 0]
         monkeypatch.setattr(transport._Peers, "post", original)
+        with pytest.raises(ProtocolError, match="retained request history prevents readmission") as refused:
+            client.responses.create(input="hello world", max_output_tokens=2)
+        assert refused.value.status_code == 409
+    with OpenAI(experiment=experiment) as client:
         assert client.responses.create(input="hello world", max_output_tokens=2).usage.output_tokens == 2
 
 
@@ -297,6 +306,7 @@ async def test_async_cancellation_drains_real_workers_before_return(tmp_path, mo
         assert core._active is None and not core.records
         assert await asyncio.to_thread(active_sessions, core) == [0, 0]
         monkeypatch.setattr(transport._Peers, "post", original)
+    async with AsyncOpenAI(experiment=experiment) as client:
         assert (await client.responses.create(input="hello world", max_output_tokens=2)).usage.output_tokens == 2
 
 

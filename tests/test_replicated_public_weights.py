@@ -21,7 +21,10 @@ from pllm.profiles import PumaThreePartyCpu, resolve_runtime_composition
 from pllm.runtime import delegated_source as source_io
 from pllm.runtime.replicated_source import admit_source
 
-from test_replicated_sdk import active_sessions, experiment_fixture, native_execution
+from test_replicated_sdk import (
+    SYNTHETIC_BRANCHES, SYNTHETIC_TEMPLATE, active_sessions, experiment_fixture,
+    native_execution, rendered_synthetic_branch_ids,
+)
 
 
 def test_public_mode_is_explicit_serializable_and_has_separate_numeric_identity(tmp_path):
@@ -144,14 +147,15 @@ def test_public_matrix_bounds_match_independent_source_rows_and_bind_manifest(tm
 
 @pytest.mark.parametrize("checked", [False, True])
 def test_public_sdk_three_workers_complete_two_private_branches(tmp_path, checked):
-    experiment = experiment_fixture(tmp_path, weights="public", active=True)
+    experiment = experiment_fixture(tmp_path, weights="public", active=True, chat_template=SYNTHETIC_TEMPLATE)
     if checked:
         experiment = experiment.with_params(pipeline__components__linear__range_policy="checked",
             pipeline__components__linear__max_abs_activation=256)
+    rendered_synthetic_branch_ids(admit_source(experiment))
     captured = []
     with OpenAI(experiment=experiment, timeout=300) as client:
         client._core._result_hook = captured.append
-        for prompt, expected in [("hello hello", (4, 4)), ("world hello", (1, 1))]:
+        for prompt, _, expected in SYNTHETIC_BRANCHES:
             response = client.responses.create(input=prompt, max_output_tokens=2)
             assert response.usage.output_tokens == 2
             assert captured[-1].selected == expected

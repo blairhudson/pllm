@@ -179,16 +179,17 @@ def test_native_source_publisher_and_complete_private_feedback(tmp_path, family)
 
 @pytest.mark.parametrize("family", ["qwen2", "qwen3", "llama"])
 def test_nonzero_body_private_prefix_feedback_through_three_processes(tmp_path, family):
-    experiment = experiment_fixture(tmp_path, family=family, active=True)
+    experiment = experiment_fixture(tmp_path, family=family, active=True, chat_template=SYNTHETIC_TEMPLATE)
+    rendered_synthetic_branch_ids(admit_source(experiment))
     captured = []
     with OpenAI(experiment=experiment, timeout=300) as client:
         client._core._result_hook = captured.append
-        # Rendering prepends user:, encoded as two zero-embedding unknowns.
+        # The fixture template prepends two zero-embedding unknowns.
         # Q=K=0, V=I, O=-I/2: [0,0,+,+] -> negative; [0,0,-,+] -> positive.
         # Embeddings ±5/32 keep a >1/32 margin, including the second selection.
         # Tiny positive SiLU/MLP terms and stochastic error cannot cross it.
         # Recomputed private feedback preserves each branch on the second step.
-        for prompt, expected in [("hello hello", (4, 4)), ("world hello", (1, 1))]:
+        for prompt, _, expected in SYNTHETIC_BRANCHES:
             response = client.responses.create(input=prompt, max_output_tokens=2)
             assert captured[-1].selected == expected
             assert response.usage.input_tokens == 4
@@ -268,6 +269,10 @@ def test_failure_retires_all_three_roles_before_next_request(tmp_path, monkeypat
         assert injected and not client._core.records and client._core._active is None
         assert active_sessions(client._core) == [0, 0, 0]
         monkeypatch.setattr(transport._Peers, "post", original)
+        with pytest.raises(ProtocolError, match="retained request history prevents readmission") as refused:
+            client.responses.create(input="hello", max_output_tokens=1)
+        assert refused.value.status_code == 409
+    with OpenAI(experiment=experiment) as client:
         assert client.responses.create(input="hello", max_output_tokens=1).usage.output_tokens == 1
 
 
