@@ -120,6 +120,59 @@ def smollm2_recipe(snapshot_path):
     }
 
 
+def smollm2_resource_screen(snapshot_path):
+    """Price the pinned request and check one launch observation; start no workers."""
+    from pllm.runtime.benchmark_memory import (
+        BenchmarkMemoryError, ResourcePolicyReadings, benchmark_memory,
+    )
+    from pllm.runtime.host_swap import host_snapshot
+
+    recipe = smollm2_recipe(snapshot_path)
+    parameters = recipe["target"].to_spec()["parameters"]
+    candidate = Experiment.from_spec(parameters["model"]["experiment"])
+    sampling = recipe["sampling"]
+    topology = benchmark_memory(candidate, backend=parameters["backend"],
+                                memory_budget_bytes=sampling.memory_bytes)
+    estimate = topology["estimate"]
+    components = estimate["components"]
+    native = topology["candidates"]["native"]
+    policy = sampling.resource_policy
+    sample = host_snapshot()
+    blockers = list(native["reasons"])
+    try:
+        ResourcePolicyReadings(policy).observe(sample, launch=True)
+    except BenchmarkMemoryError as error:
+        blockers.append(str(error))
+    return {
+        "model_id": candidate.pipeline.model.model_id,
+        "revision": candidate.pipeline.model.revision,
+        "checkpoint_digest": candidate.pipeline.model.expected_checkpoint_digest,
+        "input_capacity": estimate["max_input_tokens"],
+        "output_capacity": estimate["max_output_tokens"],
+        "checkpoint_file_bytes": components["checkpoint_bytes"],
+        "publisher_snapshot_disk_bytes": components["client_publisher_snapshot_disk_bytes"],
+        "snapshot_disk_bytes_per_worker": components["per_engine_compiled_disk_bytes"],
+        "required_home_volume_bytes": native["required_disk_bytes"],
+        "free_home_volume_bytes": topology["host"]["disk_free"],
+        "client_estimate_bytes": estimate["client_peak_bytes"],
+        "worker_estimate_bytes": estimate["provider_peak_bytes"],
+        "total_before_margin_bytes": native["expected_peak_bytes"],
+        "margin_percent": estimate["allocation_slack_percent"],
+        "total_with_margin_bytes": native["required_host_bytes"],
+        "topology_admission_budget_bytes": topology["host"]["admission_budget_bytes"],
+        "topology_admitted": native["admitted"],
+        "policy": policy.to_spec(),
+        "launch_available_bytes": sample["available_estimate_bytes"],
+        "launch_shortfall_bytes": max(0, policy.launch_available_bytes
+                                     - sample["available_estimate_bytes"]),
+        "launch_pressure": sample["pressure"],
+        "blockers": blockers,
+        "scope": "Source-bound estimate with fixed execution allowances. Disk includes "
+                 "file-backed snapshots and reserve. One host sample cannot qualify "
+                 "ongoing headroom, swap growth, peak RSS or decoder execution.",
+    }
+
+
 def exact_token_recipe(snapshot_path):
     """Declare an opt-in four-token + two-output candidate; never execute it.
 
@@ -205,3 +258,12 @@ def exact_token_benchmark(snapshot_path):
         sampling=recipe["sampling"],
         name=name,
     )
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description=smollm2_resource_screen.__doc__)
+    parser.add_argument("--estimate-smollm2", type=Path, required=True, metavar="SNAPSHOT")
+    print(json.dumps(smollm2_resource_screen(parser.parse_args().estimate_smollm2), indent=2))

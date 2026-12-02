@@ -54,6 +54,19 @@ numerical admission, token selection, latency and quality remain unknown. This
 is a host constraint, not an estimate of SmolLM2's memory requirement. Neither
 checkpoint supplies a matched serving pair.
 
+On a subsequent metadata-only screen of that pinned SmolLM2 request, the SDK
+estimated **1.94 GiB before margin, 2.42 GiB with its 25% margin** (801.25 MiB
+client and 560 MiB per worker after margin). The 269,060,552-byte checkpoint
+passed source admission. The disk check required 7.51 GiB including reserve,
+with 84.75 GiB free on the home volume. Both RAM and disk estimates passed.
+The separate launch-policy sample found 11.46 GiB available under normal
+pressure, **12.54 GiB short** of the 24 GiB floor. That shortfall varies with
+host load. PUMA prices execution with a fixed 192 MiB allowance per role;
+file sizes scale with the model, but the RAM estimate does not measure tensor
+residency or allocator peaks. The outstanding evidence is a guarded run on a
+host meeting the floor, with aggregate RSS, ongoing headroom and swap sampled
+through cleanup. There is no measured basis yet for revising the trained floor.
+
 ### Reproduce the screens and operator measurements
 
 From the repository root with the installed wheel and the pinned snapshot
@@ -77,6 +90,7 @@ for name in config.json generation_config.json merges.txt model.safetensors \
     special_tokens_map.json tokenizer.json tokenizer_config.json vocab.json; do
     ln -s "$SNAPSHOT/$name" "$view/$name"
 done
+python -m examples.papers.puma_trained --estimate-smollm2 "$view"
 python - "$view" <<'PY'
 import sys
 from pllm.metrics import benchmark_target
