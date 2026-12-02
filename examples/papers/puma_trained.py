@@ -11,6 +11,7 @@ the existing norm2048, backing/original-root, and fresh exact native-slot rules.
 Model/budget overrides are unqualified configurations, not trained candidates.
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 from pllm import ConfigurationError, Deployment, ExecutionBudget, Experiment, Model, Pipeline
@@ -96,6 +97,27 @@ def benchmark():
         ),
         name="puma-trained",
     )
+
+
+def smollm2_recipe(snapshot_path):
+    """One cold 32+2 request against the pinned eight-file SmolLM2 inventory."""
+    model = Model.hf(
+        str(Path(snapshot_path).resolve()), model_id="HuggingFaceTB/SmolLM2-135M-Instruct",
+        revision="12fd25f77366fa6b3b4b768ec3050bf629380bac",
+        expected_checkpoint_digest="f6d35d210e8bfdd899ca0c6ad2bd75aedfab96cd41a3c79d4800833d863779cf",
+        local_files_only=True,
+    )
+    sampling = benchmark().sampling
+    policy = replace(sampling.resource_policy, launch_available_bytes=24 << 30,
+                     ongoing_available_bytes=16 << 30)
+    return {
+        "target": BenchmarkTarget.response(
+            experiment(model=model), scenario=Scenario.cold(max_output_tokens=2),
+            local_dispatch=True, expected_input_tokens=32, expected_output_tokens=2,
+        ),
+        "sampling": replace(sampling, resource_policy=policy),
+        "inputs": {"prompt": "hello"},
+    }
 
 
 def exact_token_recipe(snapshot_path):

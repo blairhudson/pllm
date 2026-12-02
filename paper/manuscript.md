@@ -198,8 +198,9 @@ For the first framework study we retain ten method mappings but target two
 measured adaptations on the same trained workload. The [adaptation results and
 ordinary reports](artifacts/framework-study/README.md) identify each changed
 assumption. GKM has an accepted common-Qwen response; public-weight PUMA does
-not yet admit that workload. A smaller SmolLM2 config passed the geometry screen
-but its local snapshot failed source admission. At operator scope there is a
+not yet admit that workload. A pinned SmolLM2 inventory passed source admission
+and encoded the prompt to 32 tokens. The host had 12.489 GiB available against
+the 24 GiB launch floor; no trained SmolLM2 response was executed. At operator scope there is a
 measurable trade-off: for the 64-lane floor-rescale compact-DCF control derived
 from FuseFSS, fusion halved peer rounds (two to one) while increasing raw key
 payload per evaluator (41,088 to 59,776 bytes). These measurements describe the

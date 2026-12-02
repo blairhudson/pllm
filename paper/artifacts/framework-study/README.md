@@ -43,12 +43,16 @@ The PUMA estimate alone would give the wrong go/no-go decision. Historical
 Qwen 4+2 attempts using trie lookup refused at layer-six RMSNorm before worker
 launch; the compact publisher also has separate construction limits
 ([capacity and numerical evidence](../../methods/puma-feasibility.md)).
-For SmolLM2, the ordinary replicated source admission on the as-cached 32+2
-candidate stopped at `GKM unsupported source file: train_results.json` in the
-shared inventory reader. This says nothing about the model's numerical fit.
-An independently pinned, admissible inventory is needed before whole-program
-cost, range checks or timing can be established. Neither model currently
-supplies a matched pair. No local trained benchmark was rerun for this study.
+For SmolLM2, the full cached snapshot included an unsupported training report.
+On 3 December we used a separate inventory containing only the eight model and
+tokenizer files from the same pinned upstream revision. All eight matched upstream;
+the original cache and source admission rules were unchanged. Replicated source
+admission passed, and the admitted tokenizer rendered `hello` to exactly 32 tokens.
+The ordinary cold benchmark refused at **host launch**: 13,409,878,016 bytes
+(12.489 GiB) available against 24 GiB required. No worker started, so whole-program
+numerical admission, token selection, latency and quality remain unknown. This
+is a host constraint, not an estimate of SmolLM2's memory requirement. Neither
+checkpoint supplies a matched serving pair.
 
 ### Reproduce the screens and operator measurements
 
@@ -62,6 +66,25 @@ python -m examples.benchmarks.paper_primitives --paper puma
 python -m examples.benchmarks.shared_rescale --bits 16 --shift 7 --lanes 64 --samples 3
 ```
 
+To reproduce the SmolLM2 candidate on a host meeting the trained resource policy,
+set `SNAPSHOT` to the absolute path of the pinned SmolLM2 cache snapshot. Create a
+fresh view and use the source-locked recipe (24/16 GiB launch/ongoing available,
+8 GiB sampled aggregate RSS, zero swap growth):
+
+```sh
+view=$(mktemp -d target/smollm2.XXXXXXXX)
+for name in config.json generation_config.json merges.txt model.safetensors \
+    special_tokens_map.json tokenizer.json tokenizer_config.json vocab.json; do
+    ln -s "$SNAPSHOT/$name" "$view/$name"
+done
+python - "$view" <<'PY'
+import sys
+from pllm.metrics import benchmark_target
+from examples.papers.puma_trained import smollm2_recipe
+benchmark_target(**smollm2_recipe(sys.argv[1]), output=sys.argv[1] + "-response.json")
+PY
+```
+
 Each operator report includes its configuration, implementation identities,
 oracle, phase windows and exclusions. None is a serving benchmark. Next
 qualification gate: admit the same locked trained source on both methods,
@@ -72,4 +95,12 @@ On the December wheel the focused GKM conformance and shared-rescale suites
 passed 151 tests, with seven opt-in checkpoint cases skipped. A broader SDK run
 had 39 failures: 36 failed-request lifecycle/readmission cases and three generated
 nonzero-body PUMA cases refused on the propagated RMSNorm interval. These
-failures remain open; the component reports do not qualify the serving runtime.
+failures traced to two stale fixture expectations. Failure/cancellation retires
+worker sessions but leaves failure history on the client; a fresh client can
+complete the next request. The generated private-weight PUMA branch test assumed
+four tokens, but the fallback renderer appended `assistant:` and produced six.
+The six-token RMSNorm refusal is valid under the current proof; the intended
+four-token fixture passes with its explicit template. The follow-up run covering
+GKM checkpoint conformance, delegated and replicated SDKs, the PUMA trained
+recipe, and both public-weight branch controls passed 288 tests. Seven opt-in
+checkpoint cases were skipped; no trained serving result is implied.
