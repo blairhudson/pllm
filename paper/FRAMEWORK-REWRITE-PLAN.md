@@ -3,13 +3,47 @@
 Status: approved study direction; implementation and measurement in progress.
 Initial plan date: 16 October 2026.
 
-The author confirmed the full ten-method study after the source audit.
-The study must use genuine independent PLLM reimplementations of the selected
-papers, with new reusable components where necessary. Substantial changes to a
-protocol, numerical contract, state, security model, or execution strategy need
-the author's approval before implementation. Component substitutes do not satisfy
-this requirement. Rankings and the final manuscript follow complete validation
-and measurements.
+## First submission: ten mappings, two measured adaptations
+
+Revised 2 December 2026. Start from Git checkpoint `eaa34ace`. The ten-method
+reproduction program remains a research backlog. The first submission asks what
+published techniques cost under a shared workload and which differences remain
+when implemented with PLLM. Attribute measurements to the named PLLM variant.
+Original-paper workloads and author-reported measurements stay separate.
+
+1. **Identify the changes.** For each of ten canonical SDK recipes, link the
+   source mapping and state its highest demonstrated scope. For measured rows
+   name the original construction, changed component/parameter, rationale,
+   numerical behavior, trust/leakage, state and output contract. Unimplemented
+   declarations, component execution, generated decoders and trained accepted
+   responses are distinct. Keep unsupported measurements empty.
+2. **Qualify GKM.** Build an installed wheel from the snapshot; check its
+   canonical full-sharing recipe against the Q11 oracle and failure controls.
+   Inspect local pinned checkpoint availability and host headroom first. Use the
+   ordinary guarded SDK; retain actual input/output counts and final verification.
+   Report the common-Qwen run separately from original Llama validation. A guard
+   refusal is a feasibility result, never a latency sample.
+3. **Decide PUMA feasibility before execution.** Use the existing public-weight,
+   checked compact recipe. Price the whole trained request, including authenticated
+   source ingress, private-prefix feedback, full head, material and cleanup.
+   Check model-specific admission for the smallest cached shared trained decoder
+   before attempting it. Never shorten layers, substitute clear operations, or
+   relax caps to obtain a row. If neither checkpoint fits, document the binding
+   constraint, leave the second serving row open and publish the component result
+   separately. A new method or changed security contract needs its own rationale.
+4. **Measure one FuseFSS component.** Use a bounded protected operation with an
+   independent numerical control. Record shape, domain, role placement, material,
+   exchange and timing windows; mark quantities the interface does not expose.
+   No extrapolation to full-model throughput. Use normal experiment output and
+   regression tests, not a second evidence harness.
+5. **Compare and freeze.** Once both recipes admit the same pinned checkpoint,
+   tokenizer, exact inputs and output count, run balanced cold replicates on the
+   same build/hardware/network. Record quality separately from numerical parity;
+   report time to accepted output, throughput, per-role RSS, preparation and
+   client/all-link traffic with exclusions. Disclose differing verification,
+   topology and visibility alongside costs. Require independent reproduction
+   before freezing a baseline; rank only eligible matched claims. No release or
+   field-wide SOTA claim follows from two completed trials.
 
 The author selected CPU-first execution on Apple M-series hardware and
 Qwen2.5-0.5B-Instruct as the common model. Preserve original-paper validation and
@@ -17,13 +51,12 @@ identify common-Qwen extensions separately. Prefer an existing native Rust HE
 backend with the required primitives; another-language backend needs a decision.
 See the [recorded implementation decisions](methods/DECISIONS.md).
 
-Implementation priority is runnable coverage across all ten methods before deeper
-qualification or optimization of any one method. A runnable milestone requires a
+For each measured end-to-end row, a runnable milestone requires a
 complete trained-checkpoint request through the ordinary SDK, gateway and
 benchmark path under the declared source, numeric, role and resource contracts.
 Generated fixtures and isolated operators do not close that milestone. Defer
-broader GKM publication qualification while completing missing methods; basic
-correctness and safe admission remain mandatory throughout.
+expansion to more methods until the first pair is qualified; correctness and
+safe admission remain mandatory throughout.
 
 [`TEN-METHOD-COVERAGE.md`](TEN-METHOD-COVERAGE.md) records the starting coverage.
 Six methods have component adaptations, but none currently qualifies as a complete
