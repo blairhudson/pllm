@@ -1,0 +1,185 @@
+{
+  "benchmark_status": "completed",
+  "checkpoint_quality": null,
+  "citations": [
+    {
+      "paper_id": "puma",
+      "scope": "SPU a42c261 MulAA raw-ring rotation with YACL 5418371 call-reset PRSS; bounded local trusted-dealer fixture, not whole-paper reproduction",
+      "source_sha256": "84c82810a16be95b41200ba8e0071c39a8cadb15a45008ff8e75e295e0960973",
+      "title": "PUMA: Secure Inference of LLaMA-7B in Five Minutes",
+      "url": "https://arxiv.org/abs/2307.12533"
+    }
+  ],
+  "configuration": {
+    "component": {
+      "component": "pllm/replicated-secret-multiply/v1",
+      "params": {}
+    },
+    "geometry": {
+      "primitive": "ring_product"
+    },
+    "lanes": 4,
+    "samples": 3,
+    "schema": "pllm.operator_benchmark.v2"
+  },
+  "configuration_digest": "fc1e3b79813b9b7a43dba480c57deb1aa416be6a8d9ca848c80a86eb438a2a2b",
+  "environment": {
+    "native": "0.1.0-alpha.2",
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "pllm": "0.1.0a2",
+    "puma_phase_wall_timings": "[{\"fixture_execution_wall_seconds\":4.4708e-05,\"phase_wall_seconds\":{\"cleanup\":3.541e-06,\"input_sharing\":4.084e-06,\"local_reconstruction\":1.67e-07,\"online_begin_rotate\":8.334e-06,\"plan\":4.916e-06,\"prss_key_exchange\":3.958e-06,\"setup\":1.9417e-05}},{\"fixture_execution_wall_seconds\":1.8833e-05,\"phase_wall_seconds\":{\"cleanup\":6.67e-07,\"input_sharing\":1.875e-06,\"local_reconstruction\":4.1e-08,\"online_begin_rotate\":4.209e-06,\"plan\":1.792e-06,\"prss_key_exchange\":1.625e-06,\"setup\":8.5e-06}},{\"fixture_execution_wall_seconds\":1.9458e-05,\"phase_wall_seconds\":{\"cleanup\":5e-07,\"input_sharing\":3.25e-06,\"local_reconstruction\":4.1e-08,\"online_begin_rotate\":3.959e-06,\"plan\":1.792e-06,\"prss_key_exchange\":1.458e-06,\"setup\":8.334e-06}}]",
+    "puma_public_resources": "{\"accepted_output_bytes\":32,\"actual_transport_frames\":0,\"aes_blocks_per_role\":[4,4,4],\"core_admission_bytes_per_role\":[4608,4608,4608],\"core_ledger_live_output_payload_bytes_per_role\":[96,96,96],\"core_ledger_peak_payload_bytes_per_role\":[192,192,192],\"full_wire_bytes\":null,\"lanes\":4,\"memory_scope\":\"per-role ledger peaks and their sum, not simultaneous/process/RSS peak; wrapper, output overlap and metadata estimated separately\",\"metadata_storage_estimate_bytes\":16384,\"native_implementation_digest\":\"13b9c7a278ff71daa857942c425a8d1193d8fbc10ac081c3442bea08614062c6\",\"native_output_buffer_bytes\":32,\"native_python_output_copy_overlap_estimate_bytes\":64,\"native_version\":\"0.1.0-alpha.2\",\"pair_blocks_per_role\":[2,2,2],\"payload_directions\":[\"P0\\u2192P2\",\"P1\\u2192P0\",\"P2\\u2192P1\"],\"primitive\":\"ring_product\",\"profile\":\"puma.spu-a42c261.mul-aa.ring64.replicated3.v1\",\"raw_resident_secret_key_payload_bytes_per_role\":[48,48,48],\"role_names\":[\"P0\",\"P1\",\"P2\"],\"scope\":\"local three-role trusted-dealer raw-ring core-resource fixture; no authenticated transport\",\"sum_role_core_ledger_peaks_bytes\":576,\"typed_message_payload_bytes_by_direction\":[32,32,32],\"typed_message_payload_bytes_total\":96,\"whole_call_process_cpu_seconds\":null,\"wrapper_fixed_storage_estimate_bytes\":13872}",
+    "python": "3.13.15"
+  },
+  "full_wire_bytes": null,
+  "independent_role_transport": false,
+  "input_source": "public-fixture",
+  "limitations": [
+    "Local three-role trusted-dealer raw-ring core-resource fixture; each native invocation/sample/replay draws a fresh OS session, setup keys and operand shares",
+    "Party runtimes hold only adjacent replicated pairs; local trusted dealer temporarily sees all input components, wipes originals after Plan.share copies",
+    "Local reconstruction outside runtimes is reference arithmetic, not cryptographic verification or privacy evidence",
+    "No Q18 truncation/rescale, quarter-gap qualification, complete PUMA, source authentication, production noncollusion security or whole-model activation",
+    "Three typed payloads, P0\u2192P2/P1\u2192P0/P2\u2192P1, each 8*lanes bytes; peer payload bits are typed payload only, not serialized/authenticated wire",
+    "Actual transport frames zero; full wire bytes unknown. One logical rotation is not measured network latency",
+    "AES counters are actual per-role core work, 2*ceil(lanes/2), with expansion inside online begin; no invented role CPU split or field-PRF count",
+    "Key payload counts three resident 16-byte secret fields per role, not allocator sizes, seed-message peaks or expanded AES schedules",
+    "Core limits admit 4096 bytes plus 16 words/lane per role; they do not cap wrapper/process memory",
+    "Per-role core ledger peaks and their sum are not a simultaneous/process/RSS peak; wrapper, native/Python output overlap and metadata estimates separate",
+    "Phase metadata separates setup, PRSS key exchange, plan, sharing, online begin/rotate, local reconstruction and cleanup; whole native-call process CPU includes cleanup",
+    "Estimates are not hard RSS bounds, full 64 MiB qualification or source-funding evidence; no independent-role transport or security claim"
+  ],
+  "median_issuance_seconds": 1.4833999999999999e-05,
+  "median_online_seconds": 4.209e-06,
+  "method": "puma-raw-ring-product",
+  "native_implementation_digest": "13b9c7a278ff71daa857942c425a8d1193d8fbc10ac081c3442bea08614062c6",
+  "numeric_contract_digest": "sha256:1009ad31fc480044e72c297b48b07629f9a6bb43bf5f5219682f32c444fc8a8b",
+  "paper_coverage": "component-reference",
+  "peak_memory_bytes": null,
+  "privacy_reviewed": false,
+  "quality": {
+    "absolute_tolerance": null,
+    "base_profile_exact_outputs": null,
+    "checked_outputs": 12,
+    "exact_integer_outputs": 12,
+    "float_reference": "Exact independent Python signed multiplication modulo 2**64; no floating approximation",
+    "maximum_absolute_error": 0.0,
+    "maximum_encoded_profile_error": null,
+    "maximum_normalization_error": null,
+    "maximum_profile_absolute_error": null,
+    "mean_absolute_error": 0.0,
+    "mean_profile_absolute_error": null,
+    "outputs_within_tolerance": null
+  },
+  "resources": {
+    "client_entry_exit_payload_estimate_bytes": 64,
+    "client_mask_payload_estimate_bytes": 0,
+    "evaluator_ciphertext_bytes": null,
+    "evaluator_constant_label_bytes": null,
+    "expanded_correlation_bytes_per_party": null,
+    "homomorphic_coefficient_bits": null,
+    "homomorphic_polynomial_degree": null,
+    "homomorphic_scale_bits": null,
+    "key_payload_bytes_by_operation": null,
+    "peer_frame_bytes_by_direction": [
+      0,
+      0,
+      0
+    ],
+    "peer_payload_bits": 768,
+    "peer_rounds": 1,
+    "prf_field_evaluations_per_party": null,
+    "protocol_allocation_estimate_bytes": 26736,
+    "public_metadata_bytes_estimate": 16384,
+    "public_profile_bytes_estimate": null,
+    "public_table_bytes_by_party": [
+      0,
+      0,
+      0
+    ],
+    "public_table_bytes_per_party": 0,
+    "raw_key_payload_bits_per_party": [
+      384,
+      384,
+      384
+    ],
+    "raw_key_payload_bytes_per_party": [
+      48,
+      48,
+      48
+    ],
+    "role_names": [
+      "P0",
+      "P1",
+      "P2"
+    ],
+    "setup_frame_bytes_by_operation": null
+  },
+  "resources_scope": "per-sample",
+  "samples": [
+    {
+      "clear_seconds": 2.625049091875553e-06,
+      "correlation_expansion_seconds": 0.0,
+      "evaluation_seconds": 8.334e-06,
+      "homomorphic_operations": null,
+      "input_sharing_seconds": 4.084e-06,
+      "issuance_seconds": 3.2375e-05,
+      "minimum_remaining_depth": null,
+      "native_call_process_cpu_seconds": 0.000326,
+      "online_seconds": 8.334e-06,
+      "peer_frame_bytes_by_phase": [
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "public_setup_seconds": 1.9417e-05,
+      "verification_seconds": null
+    },
+    {
+      "clear_seconds": 1.375097781419754e-06,
+      "correlation_expansion_seconds": 0.0,
+      "evaluation_seconds": 4.209e-06,
+      "homomorphic_operations": null,
+      "input_sharing_seconds": 1.875e-06,
+      "issuance_seconds": 1.3792000000000001e-05,
+      "minimum_remaining_depth": null,
+      "native_call_process_cpu_seconds": 3e-05,
+      "online_seconds": 4.209e-06,
+      "peer_frame_bytes_by_phase": [
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "public_setup_seconds": 8.5e-06,
+      "verification_seconds": null
+    },
+    {
+      "clear_seconds": 7.080379873514175e-07,
+      "correlation_expansion_seconds": 0.0,
+      "evaluation_seconds": 3.959e-06,
+      "homomorphic_operations": null,
+      "input_sharing_seconds": 3.25e-06,
+      "issuance_seconds": 1.4833999999999999e-05,
+      "minimum_remaining_depth": null,
+      "native_call_process_cpu_seconds": 2.8e-05,
+      "online_seconds": 3.959e-06,
+      "peer_frame_bytes_by_phase": [
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "public_setup_seconds": 8.334e-06,
+      "verification_seconds": null
+    }
+  ],
+  "schema": "pllm.operator_benchmark_report.v1",
+  "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+  "sdk_availability": "operator-benchmark",
+  "sdk_implementation_digest": "206ddce872ff6fc921ee2f3695f2408357b37eb3bbea6039ba218f92f33e67d0",
+  "whole_model_executable": false
+}

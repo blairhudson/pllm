@@ -11,6 +11,10 @@ published techniques cost under a shared workload and which differences remain
 when implemented with PLLM. Attribute measurements to the named PLLM variant.
 Original-paper workloads and author-reported measurements stay separate.
 
+[First execution results](artifacts/framework-study/README.md): one historical
+trained GKM row, two trained PUMA candidates screened, three bounded operator
+experiments measured. The matched serving comparison remains blocked.
+
 1. **Identify the changes.** For each of ten canonical SDK recipes, link the
    source mapping and state its highest demonstrated scope. For measured rows
    name the original construction, changed component/parameter, rationale,

@@ -1,0 +1,2198 @@
+{
+  "reports": [
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "prefix_dpf",
+            "bits": 16,
+            "layout": "unfused",
+            "rounding": "floor",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "7d4225308255806c36ca0ef66e912a777fd5bc93a6eb8c3ad03f842d82c68492",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.003811583,
+      "median_online_seconds": 0.0012145,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "ae96dbdd2e7b919a522b1ab58e100d9302ec6ed0e78685a09eb3b75d18e435fb",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.9921875,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.4793701171875,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          668,
+          668
+        ],
+        "peer_payload_bits": 8192,
+        "peer_rounds": 2,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 1609728,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          1359872,
+          1359872
+        ],
+        "raw_key_payload_bytes_per_party": [
+          169984,
+          169984
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 3.75e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.004149042,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.005271,
+          "online_seconds": 0.0012145,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 1.25e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.003811583,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.005088,
+          "online_seconds": 0.001237417,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.4e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.003801042,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.005036,
+          "online_seconds": 0.001196667,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "prefix_dpf",
+            "bits": 16,
+            "layout": "fused",
+            "rounding": "floor",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "247b6b799f9574e282d1595dd400c7861be37be3b6bc0ade58d472bbfee5f6bc",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.006531583,
+      "median_online_seconds": 0.002865708,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "ae96dbdd2e7b919a522b1ab58e100d9302ec6ed0e78685a09eb3b75d18e435fb",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.9921875,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.4793701171875,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          334,
+          334
+        ],
+        "peer_payload_bits": 4096,
+        "peer_rounds": 1,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 2969088,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          3172352,
+          3172352
+        ],
+        "raw_key_payload_bytes_per_party": [
+          396544,
+          396544
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 1.25e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.00669175,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.009674,
+          "online_seconds": 0.002939833,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 2.09e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.006531583,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.00943,
+          "online_seconds": 0.002865708,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 1.25e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.0064585,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.009324,
+          "online_seconds": 0.002829834,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "compact_dcf",
+            "bits": 16,
+            "layout": "unfused",
+            "rounding": "floor",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "7ed05ad9edea038f332b5bfa004e6b1321c66ef54e237d1dde3f5dac60bc6152",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.000863917,
+      "median_online_seconds": 0.000239708,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "ae96dbdd2e7b919a522b1ab58e100d9302ec6ed0e78685a09eb3b75d18e435fb",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.9921875,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.4793701171875,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          668,
+          668
+        ],
+        "peer_payload_bits": 8192,
+        "peer_rounds": 2,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 836352,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          328704,
+          328704
+        ],
+        "raw_key_payload_bytes_per_party": [
+          41088,
+          41088
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 1.25e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000875541,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001161,
+          "online_seconds": 0.000256375,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000863917,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001118,
+          "online_seconds": 0.000239708,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000860625,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001114,
+          "online_seconds": 0.000239,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "compact_dcf",
+            "bits": 16,
+            "layout": "fused",
+            "rounding": "floor",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "d3e131a691e365c2f22e066d41784be650ef65ca3b5465b971d48bf1adfdd255",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.000806791,
+      "median_online_seconds": 0.000365292,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "ae96dbdd2e7b919a522b1ab58e100d9302ec6ed0e78685a09eb3b75d18e435fb",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.9921875,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.4793701171875,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          334,
+          334
+        ],
+        "peer_payload_bits": 4096,
+        "peer_rounds": 1,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 948480,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          478208,
+          478208
+        ],
+        "raw_key_payload_bytes_per_party": [
+          59776,
+          59776
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 4.1e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000817292,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.0012,
+          "online_seconds": 0.000366708,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.4e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000806791,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001183,
+          "online_seconds": 0.000365292,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 4.1e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000806125,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.00118,
+          "online_seconds": 0.00036525,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "interval_dcf",
+            "bits": 16,
+            "layout": "unfused",
+            "rounding": "floor",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "78f524c38081fd64dd8b7acbab6fb2d5da009eaea0b0f92352ef00f9292bf39c",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.000701125,
+      "median_online_seconds": 0.000238917,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "ae96dbdd2e7b919a522b1ab58e100d9302ec6ed0e78685a09eb3b75d18e435fb",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.9921875,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.4793701171875,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          668,
+          668
+        ],
+        "peer_payload_bits": 8192,
+        "peer_rounds": 2,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 752640,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          217088,
+          217088
+        ],
+        "raw_key_payload_bytes_per_party": [
+          27136,
+          27136
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 4.1e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000701125,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.000953,
+          "online_seconds": 0.000239208,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000692833,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.00094,
+          "online_seconds": 0.00023575,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.4e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000705041,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.000956,
+          "online_seconds": 0.000238917,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "interval_dcf",
+            "bits": 16,
+            "layout": "fused",
+            "rounding": "floor",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "47348b1b0a9b9b1e20255f09c5f94c1cb7338368e746f94e071071f8a6455efc",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.0005795,
+      "median_online_seconds": 0.000359625,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "ae96dbdd2e7b919a522b1ab58e100d9302ec6ed0e78685a09eb3b75d18e435fb",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.9921875,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.4793701171875,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          334,
+          334
+        ],
+        "peer_payload_bits": 4096,
+        "peer_rounds": 1,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 805632,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          287744,
+          287744
+        ],
+        "raw_key_payload_bytes_per_party": [
+          35968,
+          35968
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 1.25e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.0005795,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.000956,
+          "online_seconds": 0.000360083,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000575792,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.000948,
+          "online_seconds": 0.000359625,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 4.1e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000580875,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.00095,
+          "online_seconds": 0.000358833,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "prefix_dpf",
+            "bits": 16,
+            "layout": "unfused",
+            "rounding": "ties_even",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "52d4c90d518c0e346673089ef5645255bac06de97e5984a3813af1cd1c11434a",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.008148708,
+      "median_online_seconds": 0.00273475,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "706901edde859a23b43ee29492708e97193aefbdd192efe97e2ecb9d1b58b7b3",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.5,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.2271728515625,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          668,
+          668
+        ],
+        "peer_payload_bits": 8192,
+        "peer_rounds": 2,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 2850816,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          3014656,
+          3014656
+        ],
+        "raw_key_payload_bytes_per_party": [
+          376832,
+          376832
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 1.67e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.008148708,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.010916,
+          "online_seconds": 0.00273475,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 4.17e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.010354375,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.013356,
+          "online_seconds": 0.00329675,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 2.08e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.008090791,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.010801,
+          "online_seconds": 0.002678125,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "prefix_dpf",
+            "bits": 16,
+            "layout": "fused",
+            "rounding": "ties_even",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "267562e462946d1cefc66d1e8b06961184f61814ffb6b005f52255122e3815f0",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.010805375,
+      "median_online_seconds": 0.004345583,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "706901edde859a23b43ee29492708e97193aefbdd192efe97e2ecb9d1b58b7b3",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.5,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.2271728515625,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          334,
+          334
+        ],
+        "peer_payload_bits": 4096,
+        "peer_rounds": 1,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 4210176,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          4827136,
+          4827136
+        ],
+        "raw_key_payload_bytes_per_party": [
+          603392,
+          603392
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 2.09e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.010805375,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.015134,
+          "online_seconds": 0.004309542,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 2.5e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.01077325,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.015168,
+          "online_seconds": 0.00437325,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 2.09e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.0108525,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.015231,
+          "online_seconds": 0.004345583,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "compact_dcf",
+            "bits": 16,
+            "layout": "unfused",
+            "rounding": "ties_even",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "29b3fb44dd3ba057f1353feac5a5de1c183e734c5ac74f0413885324e3389a5d",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.001540167,
+      "median_online_seconds": 0.00054425,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "706901edde859a23b43ee29492708e97193aefbdd192efe97e2ecb9d1b58b7b3",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.5,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.2271728515625,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          668,
+          668
+        ],
+        "peer_payload_bits": 8192,
+        "peer_rounds": 2,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 1137408,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          730112,
+          730112
+        ],
+        "raw_key_payload_bytes_per_party": [
+          91264,
+          91264
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 2.08e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.001540167,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.002112,
+          "online_seconds": 0.00054425,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 1.67e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.001582458,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.00215,
+          "online_seconds": 0.00055325,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.001535375,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.002088,
+          "online_seconds": 0.000539583,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "compact_dcf",
+            "bits": 16,
+            "layout": "fused",
+            "rounding": "ties_even",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "5edabc24755e044e171e7db1954d231d6fc1f8de20c3e2b884556991293951d8",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.001465209,
+      "median_online_seconds": 0.000664,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "706901edde859a23b43ee29492708e97193aefbdd192efe97e2ecb9d1b58b7b3",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.5,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.2271728515625,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          334,
+          334
+        ],
+        "peer_payload_bits": 4096,
+        "peer_rounds": 1,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 1249536,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          879616,
+          879616
+        ],
+        "raw_key_payload_bytes_per_party": [
+          109952,
+          109952
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 1.25e-07,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.0014715,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.002161,
+          "online_seconds": 0.000671834,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.4e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.001465209,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.002143,
+          "online_seconds": 0.000664,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.001464125,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.002134,
+          "online_seconds": 0.000659166,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "interval_dcf",
+            "bits": 16,
+            "layout": "unfused",
+            "rounding": "ties_even",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "687167058b4ef33be94fd4b5eaf68f0c680f9843b52e5985a1a9125649a8027e",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.000864042,
+      "median_online_seconds": 0.000525209,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "706901edde859a23b43ee29492708e97193aefbdd192efe97e2ecb9d1b58b7b3",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.5,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.2271728515625,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          668,
+          668
+        ],
+        "peer_payload_bits": 8192,
+        "peer_rounds": 2,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 827904,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          317440,
+          317440
+        ],
+        "raw_key_payload_bytes_per_party": [
+          39680,
+          39680
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000863584,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001402,
+          "online_seconds": 0.000525209,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000864042,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001399,
+          "online_seconds": 0.000525666,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.3e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000867292,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001398,
+          "online_seconds": 0.000522292,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ],
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    },
+    {
+      "benchmark_status": "completed",
+      "checkpoint_quality": null,
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392"
+        }
+      ],
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "interval_dcf",
+            "bits": 16,
+            "layout": "fused",
+            "rounding": "ties_even",
+            "shift": 7
+          }
+        },
+        "lanes": 64,
+        "samples": 3,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "configuration_digest": "b2e1371cde74a25aa4122760b2d364a6dd641d10db7ab901f1b69b9df869a9f6",
+      "environment": {
+        "native": "0.1.0-alpha.2",
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "pllm": "0.1.0a2",
+        "python": "3.13.15"
+      },
+      "full_wire_bytes": null,
+      "independent_role_transport": false,
+      "input_source": "public-signed-boundary-fixture-v1",
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "median_issuance_seconds": 0.000759166,
+      "median_online_seconds": 0.000651042,
+      "method": "shared-signed-rescale",
+      "native_implementation_digest": "9d59fde46d8e367fa68a2da3ea8306b621bd192aa4272cd9edb94c530bdc32ce",
+      "numeric_contract_digest": "706901edde859a23b43ee29492708e97193aefbdd192efe97e2ecb9d1b58b7b3",
+      "paper_coverage": "component-reference",
+      "peak_memory_bytes": null,
+      "privacy_reviewed": false,
+      "quality": {
+        "absolute_tolerance": null,
+        "base_profile_exact_outputs": null,
+        "checked_outputs": 384,
+        "exact_integer_outputs": 384,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.5,
+        "maximum_encoded_profile_error": null,
+        "maximum_normalization_error": null,
+        "maximum_profile_absolute_error": null,
+        "mean_absolute_error": 0.2271728515625,
+        "mean_profile_absolute_error": null,
+        "outputs_within_tolerance": null
+      },
+      "resources": {
+        "client_entry_exit_payload_estimate_bytes": 1536,
+        "client_mask_payload_estimate_bytes": 256,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "expanded_correlation_bytes_per_party": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_scale_bits": null,
+        "key_payload_bytes_by_operation": null,
+        "peer_frame_bytes_by_direction": [
+          334,
+          334
+        ],
+        "peer_payload_bits": 4096,
+        "peer_rounds": 1,
+        "prf_field_evaluations_per_party": null,
+        "protocol_allocation_estimate_bytes": 880896,
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "public_table_bytes_by_party": null,
+        "public_table_bytes_per_party": 0,
+        "raw_key_payload_bits_per_party": [
+          388096,
+          388096
+        ],
+        "raw_key_payload_bytes_per_party": [
+          48512,
+          48512
+        ],
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "setup_frame_bytes_by_operation": null
+      },
+      "resources_scope": "per-sample",
+      "samples": [
+        {
+          "clear_seconds": 4.2e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000759166,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001425,
+          "online_seconds": 0.000651042,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.4e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000759709,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001424,
+          "online_seconds": 0.000654666,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        },
+        {
+          "clear_seconds": 8.4e-08,
+          "correlation_expansion_seconds": 0.0,
+          "evaluation_seconds": null,
+          "homomorphic_operations": null,
+          "input_sharing_seconds": 0.0,
+          "issuance_seconds": 0.000750125,
+          "minimum_remaining_depth": null,
+          "native_call_process_cpu_seconds": 0.001408,
+          "online_seconds": 0.00064875,
+          "peer_frame_bytes_by_phase": [
+            [
+              334,
+              334
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "verification_seconds": null
+        }
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "sdk_availability": "operator-benchmark",
+      "sdk_implementation_digest": "ef6883a80c48df2b93158721770aed166cf2c0a8961fb9663bd22d932659ddc5",
+      "whole_model_executable": false
+    }
+  ],
+  "schema": "pllm.operator_benchmark_collection.v1",
+  "scope": "public-fixture, in-process helper controls; rank only within one rounding contract"
+}

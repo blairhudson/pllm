@@ -19,10 +19,10 @@ pdf: "paper.pdf"
 source: "paper-source.zip"
 arxiv: "paper-arxiv-source.zip"
 abstract: |
-  Private language-model inference exchanges local work for protected computation, communication, and preprocessing under explicit security assumptions. PLLM connects Python experiment configurations to a Rust compiler and runtime with numerical, state, role, and resource contracts. We define comparisons with client-memory limits and separate costs by role and request phase. The planned study uses independent PLLM reimplementations of ten selected methods. One method has a recorded historical trained-checkpoint response, but none qualifies for publication comparison. Existing evidence covers generated-state conformance, bounded mechanisms, software development kit integration, and 51 archived clients in four separate cohorts. The historical observations identify different choices for traffic, memory, and decode speed. They do not rank the ten selected methods. Matched experiments, broader quality evaluation, and independent reproduction remain necessary.
+  Private language-model inference exchanges local work for protected computation, communication, and preprocessing under explicit security assumptions. PLLM connects Python experiment configurations to a Rust compiler and runtime with numerical, state, role, and resource contracts. We map ten published methods to SDK compositions and target two adaptations for a common trained workload. One has a historical accepted Qwen response; its intended comparator remains blocked before execution. Bounded operator measurements already expose trade-offs: in a FuseFSS-derived floor-rescale control, fusion halved peer rounds while increasing key payload per evaluator. We distinguish these measurements from generated-state conformance and from historical observations of 51 clients in four separate cohorts. Matched requests, broader quality evaluation, and independent reproduction remain necessary before ranking serving systems.
 ---
 
-*This manuscript is a draft. The matched ten-method campaign is planned, not completed. Placeholders identify outstanding publication evidence.*
+*Draft. The first matched trained comparison remains open. Ten SDK mappings describe the wider research program.*
 
 # 1 Introduction
 
@@ -44,9 +44,9 @@ preserves its declared computation; **RQ2**, how full-request costs change an
 operator-level result; and **RQ3**, which configurations fit a client budget.
 
 The contributions are execution contracts, a tiered evaluation design, independent
-mechanism controls, and reanalysis of four historical cohorts. The source-locked
-ten-method study is the planned complete-system evaluation, not a completed
-result. **Historical trained-checkpoint response execution is 1/10; publication-qualified
+mechanism controls, and reanalysis of four historical cohorts. Ten source-locked
+mappings define coverage; GKM and public-weight PUMA are the first pair selected
+for matched trained evaluation. **Historical trained-checkpoint response execution is 1/10; publication-qualified
 methods are 0/10.** Generated decoders, components, and historical measurements
 cannot fill the missing serving cells. Appendices retain the detailed contracts,
 source versions, controls, and reproduction procedures.
@@ -193,6 +193,17 @@ and six-family operator controls remain bounded integration/mechanism evidence.
 They do not change the **1/10 historical trained response execution, 0/10 publication-qualified** coverage or
 support a ten-method ranking. Source-model quality and matched serving costs
 remain unqualified.
+
+For the first framework study we retain ten method mappings but target two
+measured adaptations on the same trained workload. The [adaptation results and
+ordinary reports](artifacts/framework-study/README.md) identify each changed
+assumption. GKM has an accepted common-Qwen response; public-weight PUMA does
+not yet admit that workload. A smaller SmolLM2 config passed the geometry screen
+but its local snapshot failed source admission. At operator scope there is a
+measurable trade-off: for the 64-lane floor-rescale compact-DCF control derived
+from FuseFSS, fusion halved peer rounds (two to one) while increasing raw key
+payload per evaluator (41,088 to 59,776 bytes). These measurements describe the
+PLLM implementations; they do not estimate relative decoder throughput.
 
 # 6 Evaluation design
 

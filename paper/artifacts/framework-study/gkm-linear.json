@@ -1,0 +1,150 @@
+{
+  "benchmark_status": "completed",
+  "checkpoint_quality": null,
+  "citations": [],
+  "configuration": {
+    "component": {
+      "component": "pllm/open-weight-verifiable-outsourcing/v1",
+      "params": {
+        "generation": "fixed_length_greedy",
+        "sharing": "full"
+      }
+    },
+    "geometry": {
+      "size": 8
+    },
+    "lanes": 1,
+    "samples": 3,
+    "schema": "pllm.operator_benchmark.v2"
+  },
+  "configuration_digest": "1e43a9c4e0217bc7f92f176e35862626629329ea16c93f72c7f2be60a46df30c",
+  "environment": {},
+  "full_wire_bytes": null,
+  "independent_role_transport": false,
+  "input_source": "fixed-public-binary32-boundary-fixture",
+  "limitations": [
+    "BOUNDED public Q11 linear-core fixture; ONE PROCESS local workers/trusted publisher",
+    "No lookup/table performance: one dummy 1x1 zero table is publication infrastructure only (4 bytes, once in source backing)",
+    "No source checkpoint, trained model, full GKM/paper execution or production-security qualification",
+    "Local trusted publisher digest pin is not remote publisher authentication",
+    "Fresh publication/client/window/material every sample and replay; core process/window ledgers, burns and poison/drop rules unchanged",
+    "PublicationResources.for_shapes is a quote, not reservation/debit; bounded standalone matrix/table construction precedes publish reservation",
+    "Allocation estimate = core publication quote (source backing once) + 262144 native wrapper workspace + native output 12n + Python output copy 12n + separate Python JSON/validation/report workspace quote 524288; not measured peak/RSS",
+    "Native wrapper workspace includes fixed fixture stack bound 1024 and bounded metadata Rust/Python overlap 5*16384; Python workspace additionally covers JSON parsing/comparison temporaries and report construction; allocator headers and retained reports across calls excluded",
+    "No actual transport frames; client payload fields are logical estimates only, exclude seeded-owner/key delivery; full wire unknown",
+    "Zero raw-key fields mean no serialized worker-key payload measured, not absence of seeded internal key state; commitments are not keys",
+    "Setup covers encoding/matrix/table/publication/client; issuance covers begin; verification covers consuming freezes and finish",
+    "Online covers linear through accepted Python output bytes AND metadata serialization/publication via outer-call wall minus setup/issuance; includes wrapper entry/digest overhead",
+    "Sharing/evaluation/verification overlap online; do not add components to online; total native-call process CPU includes all phases and metadata, not role-isolated CPU",
+    "clear_seconds=0 means no clear execution timed; exact oracle runs outside native timing; zero quality errors mean profile parity, not unquantized-model accuracy",
+    "No retries, network latency, full-wire measurement, deployment privacy review or RSS qualification"
+  ],
+  "median_issuance_seconds": 5.42e-07,
+  "median_online_seconds": 0.000264375,
+  "method": "gkm-public-q11-linear-core-fixture",
+  "native_implementation_digest": "f5de2a740407ad90afaf7c99c0a1de65e3210d8f0c1641ca08112f7112604423",
+  "numeric_contract_digest": "3796a4181e9cc3b2bb3cd5cbd1b5ca1c7e439d43fcf7ad9a982c9d86c550cc26",
+  "paper_coverage": "component-reference",
+  "peak_memory_bytes": null,
+  "privacy_reviewed": false,
+  "quality": {
+    "absolute_tolerance": null,
+    "base_profile_exact_outputs": 24,
+    "checked_outputs": 24,
+    "exact_integer_outputs": 24,
+    "float_reference": "Independent exact binary32 dyadic/Q11 RNE, unbounded integer dot; integer-bit RN32 then exponent -22; signed-i64 AND binary32 bits compared",
+    "maximum_absolute_error": 0.0,
+    "maximum_encoded_profile_error": 0,
+    "maximum_normalization_error": null,
+    "maximum_profile_absolute_error": null,
+    "mean_absolute_error": 0.0,
+    "mean_profile_absolute_error": null,
+    "outputs_within_tolerance": null
+  },
+  "resources": {
+    "client_entry_exit_payload_estimate_bytes": 256,
+    "client_mask_payload_estimate_bytes": 128,
+    "evaluator_ciphertext_bytes": null,
+    "evaluator_constant_label_bytes": null,
+    "expanded_correlation_bytes_per_party": null,
+    "homomorphic_coefficient_bits": null,
+    "homomorphic_polynomial_degree": null,
+    "homomorphic_scale_bits": null,
+    "key_payload_bytes_by_operation": null,
+    "peer_frame_bytes_by_direction": [
+      0,
+      0
+    ],
+    "peer_payload_bits": 0,
+    "peer_rounds": 0,
+    "prf_field_evaluations_per_party": null,
+    "protocol_allocation_estimate_bytes": 1316340,
+    "public_metadata_bytes_estimate": 16384,
+    "public_profile_bytes_estimate": null,
+    "public_table_bytes_by_party": null,
+    "public_table_bytes_per_party": 0,
+    "raw_key_payload_bits_per_party": [
+      0,
+      0
+    ],
+    "raw_key_payload_bytes_per_party": [
+      0,
+      0
+    ],
+    "role_names": [
+      "local_worker_zero",
+      "local_worker_one"
+    ],
+    "setup_frame_bytes_by_operation": null
+  },
+  "resources_scope": "per-sample",
+  "samples": [
+    {
+      "clear_seconds": 0.0,
+      "correlation_expansion_seconds": 0.0,
+      "evaluation_seconds": 1.582e-06,
+      "homomorphic_operations": null,
+      "input_sharing_seconds": 4e-06,
+      "issuance_seconds": 3e-06,
+      "minimum_remaining_depth": null,
+      "native_call_process_cpu_seconds": 0.001312,
+      "online_seconds": 0.001519917,
+      "peer_frame_bytes_by_phase": [],
+      "public_setup_seconds": 0.000390958,
+      "verification_seconds": 0.000262292
+    },
+    {
+      "clear_seconds": 0.0,
+      "correlation_expansion_seconds": 0.0,
+      "evaluation_seconds": 2.92e-07,
+      "homomorphic_operations": null,
+      "input_sharing_seconds": 1.042e-06,
+      "issuance_seconds": 5.42e-07,
+      "minimum_remaining_depth": null,
+      "native_call_process_cpu_seconds": 0.000625,
+      "online_seconds": 0.000264375,
+      "peer_frame_bytes_by_phase": [],
+      "public_setup_seconds": 0.000359416,
+      "verification_seconds": 0.000257209
+    },
+    {
+      "clear_seconds": 0.0,
+      "correlation_expansion_seconds": 0.0,
+      "evaluation_seconds": 1.66e-07,
+      "homomorphic_operations": null,
+      "input_sharing_seconds": 1.083e-06,
+      "issuance_seconds": 5.41e-07,
+      "minimum_remaining_depth": null,
+      "native_call_process_cpu_seconds": 0.000629,
+      "online_seconds": 0.000262333,
+      "peer_frame_bytes_by_phase": [],
+      "public_setup_seconds": 0.000365834,
+      "verification_seconds": 0.000257041
+    }
+  ],
+  "schema": "pllm.operator_benchmark_report.v1",
+  "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+  "sdk_availability": "operator-benchmark",
+  "sdk_implementation_digest": "ea32381660316deb4b036157436a4818d734641069b0d11a3705a83c442e66b5",
+  "whole_model_executable": false
+}
