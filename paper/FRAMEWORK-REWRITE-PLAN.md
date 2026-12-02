@@ -15,9 +15,9 @@ Original-paper workloads and author-reported measurements stay separate.
 trained GKM row, two trained PUMA candidates screened, three bounded operator
 experiments measured. The matched serving comparison remains blocked.
 For PUMA at 32+2, Qwen exceeds the lookup-operation limit. SmolLM2 passes
-source, token-count, estimated RAM and disk checks; its observed blocker is
-the host launch floor (now estimated request RAM plus 16 GiB reserve). Actual peak RSS and numerical completion are
-unknown. Re-run the linked source-bound resource screen to refresh headroom.
+source, token-count, estimated RAM, disk and host launch checks. The guarded
+attempt failed during target execution with no completed sample. Diagnose that
+failure before measuring full-response memory or latency.
 
 1. **Identify the changes.** For each of ten canonical SDK recipes, link the
    source mapping and state its highest demonstrated scope. For measured rows

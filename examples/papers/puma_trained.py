@@ -111,10 +111,9 @@ def _price_smollm2(snapshot_path):
     candidate = experiment(model=model)
     sampling = benchmark().sampling
     topology = benchmark_memory(candidate, backend="native", memory_budget_bytes=sampling.memory_bytes)
-    reserve = 16 << 30
     policy = replace(sampling.resource_policy,
-                     launch_available_bytes=reserve + topology["candidates"]["native"]["required_host_bytes"],
-                     ongoing_available_bytes=reserve)
+                     launch_available_bytes=topology["candidates"]["native"]["required_host_bytes"],
+                     ongoing_available_bytes=topology["runtime_floor_bytes"])
     recipe = {
         "target": BenchmarkTarget.response(
             candidate, backend="native", scenario=Scenario.cold(max_output_tokens=2),

@@ -199,10 +199,9 @@ measured adaptations on the same trained workload. The [adaptation results and
 ordinary reports](artifacts/framework-study/README.md) identify each changed
 assumption. GKM has an accepted common-Qwen response; public-weight PUMA does
 not yet admit that workload. A pinned SmolLM2 inventory passed source admission
-and encoded the prompt to 32 tokens. The host had 12.489 GiB available against
-the then-current 24 GiB launch floor; no trained SmolLM2 response was executed.
-The revised recipe requires the estimated request peak plus 16 GiB ongoing
-reserve (18.42 GiB at launch for this workload). At operator scope there is a
+and encoded the prompt to 32 tokens. A guarded SmolLM2 attempt passed the revised
+host memory checks (2.42 GiB required at launch, 496.25 MiB during execution)
+but failed during target execution; no serving measurement resulted. At operator scope there is a
 measurable trade-off: for the 64-lane floor-rescale compact-DCF control derived
 from FuseFSS, fusion halved peer rounds (two to one) while increasing raw key
 payload per evaluator (41,088 to 59,776 bytes). These measurements describe the

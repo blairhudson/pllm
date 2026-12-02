@@ -63,15 +63,15 @@ The separate launch-policy sample found 11.46 GiB available under normal
 pressure, **12.54 GiB short** of the 24 GiB floor. That shortfall varies with
 host load. PUMA prices execution with a fixed 192 MiB allowance per role;
 file sizes scale with the model, but the RAM estimate does not measure tensor
-residency or allocator peaks. The outstanding evidence is a guarded run on a
-host meeting the floor, with aggregate RSS, ongoing headroom and swap sampled
-through cleanup.
+residency or allocator peaks.
 
 The current SmolLM2 recipe replaces the historical fixed 24 GiB launch floor
-with the **16 GiB ongoing reserve plus the source-bound native request estimate,
-including margin**. For this request the runner checks 18.42 GiB at launch.
-The live screen and benchmark use the same policy; crossing this threshold
-does not establish numerical completion or measured peak RSS.
+with the **source-bound native request estimate including margin** (2.42 GiB).
+During execution it uses the estimator's runtime floor (496.25 MiB on this
+host). One guarded 32+2 attempt passed memory admission, then reported
+`target_execution_failed` with no completed response samples. Sampled aggregate
+RSS reached 680 MiB during the failed attempt; swap growth was zero. This
+does not establish memory usage for a complete response or the cause of failure.
 
 ### Reproduce the screens and operator measurements
 
@@ -87,7 +87,7 @@ python -m examples.benchmarks.shared_rescale --bits 16 --shift 7 --lanes 64 --sa
 
 To reproduce the SmolLM2 candidate on a host meeting the trained resource policy,
 set `SNAPSHOT` to the absolute path of the pinned SmolLM2 cache snapshot. Create a
-fresh view and use the source-locked recipe (estimate + 16 GiB launch, 16 GiB ongoing,
+fresh view and use the source-locked recipe (estimated RAM at launch, runtime floor ongoing,
 8 GiB sampled aggregate RSS, zero swap growth):
 
 ```sh
