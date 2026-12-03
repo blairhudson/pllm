@@ -20,6 +20,45 @@ fn effective_experiment() -> Vec<u8> {
 }
 
 #[test]
+fn legacy_compact_smollm2_32_plus_2_publisher_gate() {
+    use crate::replicated_decoder::program::source_entry::ingress::seal_resize_probe;
+    use crate::replicated_decoder::source::Publisher;
+
+    // Public config only. Match the trained recipe without reading any tensors.
+    let config = br#"{"architectures":["LlamaForCausalLM"],"attention_bias":false,"attention_dropout":0.0,"bos_token_id":1,"eos_token_id":2,"hidden_act":"silu","hidden_size":576,"initializer_range":0.041666666666666664,"intermediate_size":1536,"is_llama_config":true,"max_position_embeddings":8192,"mlp_bias":false,"model_type":"llama","num_attention_heads":9,"num_hidden_layers":30,"num_key_value_heads":3,"pad_token_id":2,"pretraining_tp":1,"rms_norm_eps":1e-05,"rope_interleaved":false,"rope_scaling":null,"rope_theta":100000,"tie_word_embeddings":true,"torch_dtype":"bfloat16","transformers.js_config":{"kv_cache_dtype":{"fp16":"float16","q4f16":"float16"}},"transformers_version":"4.42.3","use_cache":true,"vocab_size":49152}"#;
+    let mut experiment: serde_json::Value = serde_json::from_slice(&effective_experiment()).unwrap();
+    experiment["budget"]["max_input_tokens"] = 32.into();
+    experiment["name"] = "puma-override".into();
+    experiment["pipeline"]["model"] = serde_json::json!({
+        "model_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
+        "revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+        "expected_checkpoint_digest": "f6d35d210e8bfdd899ca0c6ad2bd75aedfab96cd41a3c79d4800833d863779cf",
+        "source": "/synthetic/offline/smollm2/snapshot",
+        "local_files_only": true,
+    });
+    let experiment = serde_json::to_vec(&experiment).unwrap();
+    let probe = seal_resize_probe::arm_first();
+    let result = Publisher::prepare_compact_source_request(
+        &experiment, config, 32, 2, [2; 32], [3; 32],
+    );
+    assert!(matches!(result, Err(ref error) if error == "PUMA truncation rejected: Bounds"));
+    let trace = probe.trace();
+    use seal_resize_probe::Point;
+    let events: Vec<_> = trace.events.into_iter().flatten().collect();
+    assert!(!trace.overflow);
+    assert_eq!(events.iter().map(|event| event.point).collect::<Vec<_>>(), [
+        Point::BeforeDebit, Point::BeforeManifest, Point::AfterManifest,
+        Point::BeforeCollection, Point::AfterCollection, Point::BeforePeak,
+        Point::AfterPeak, Point::CapacityRefused,
+    ]);
+    let refused = events.last().unwrap();
+    assert!(refused.used < MAX_PROGRAM_BYTES && refused.requested > MAX_PROGRAM_BYTES);
+    assert_eq!(refused.ledger, events[6].ledger);
+    eprintln!("SmolLM2 32+2 compact publisher: collection reservation={} bytes, cap={} bytes",
+        refused.requested, MAX_PROGRAM_BYTES);
+}
+
+#[test]
 fn legacy_compact_qwen_24_layer_4_plus_2_pending_collection_capacity_gate() {
     use sha2::{Digest as _, Sha256};
 

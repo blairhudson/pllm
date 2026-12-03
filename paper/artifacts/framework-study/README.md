@@ -70,8 +70,22 @@ with the **source-bound native request estimate including margin** (2.42 GiB).
 During execution it uses the estimator's runtime floor (496.25 MiB on this
 host). One guarded 32+2 attempt passed memory admission, then reported
 `target_execution_failed` with no completed response samples. Sampled aggregate
-RSS reached 680 MiB during the failed attempt; swap growth was zero. This
-does not establish memory usage for a complete response or the cause of failure.
+RSS reached 680 MiB during the failed attempt; swap growth was zero. The
+installed native compact source publisher reproduced `Bounds` before tensor
+import. A Rust regression using the same public config and a synthetic local
+source path isolates the first refusal: the initial census passes, then the
+combined manifest and collection reservation requests **6,074,287,793 bytes
+(5.66 GiB)** against a **67,108,864-byte (64 MiB)** compiler program cap on
+the test host. This is a conservative accounting bound, not an allocation or
+a measurement of full-response RSS. The constructor uses the widest operation
+output to price gamma and norm storage across weight and bias records. A tighter
+reservation must cover actual tensor shapes and overlapping temporary storage.
+
+Reproduce the reservation check without a checkpoint:
+
+```sh
+RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib legacy_compact_smollm2_32_plus_2_publisher_gate -- --nocapture
+```
 
 ### Reproduce the screens and operator measurements
 
