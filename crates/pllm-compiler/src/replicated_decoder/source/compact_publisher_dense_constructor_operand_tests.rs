@@ -104,21 +104,18 @@ pub(super) fn operands(
         let norm_tree_bytes = mul(records,
             source_registry::tree_entry_bytes::<(String, source_norms::BlockNorms)>()
                 .map_err(compact_norm_error)?)?;
-        assert_eq!(norm_bytes, add(norm_tree_bytes, norm_block_bytes)?);
         let candidate_gamma_bytes = rank_one_gamma_bound(&header.original().plan().prefill.operations)?;
-        // requests_envelope bounds the entire retained geometry set by this
-        // limit; each completed scan uses that geometry and checks actual
-        // block capacity. Keep the existing norm tree and scan scratch terms.
-        let candidate_norm_block_bytes = source_norms::MAX_METADATA_BYTES;
+        // Reconstruct the historical wide-shape comparator for this witness.
+        // The unarmed constructor uses its installed shape-aware operands.
+        let candidate_norm_block_bytes = norm_bytes.checked_sub(norm_tree_bytes).ok_or("missing norm tree charge")?;
         let gamma_delta = gamma_bytes.checked_sub(candidate_gamma_bytes).ok_or("gamma bound exceeds legacy operand")?;
         let norm_delta = norm_block_bytes.checked_sub(candidate_norm_block_bytes).ok_or("norm bound exceeds legacy operand")?;
         let delta = mul(4, add(gamma_delta, norm_delta)?)?;
-        let candidate_manifest = manifest.checked_sub(delta).expect("dense manifest terms present");
-        let candidate_initial_collection = initial_collection.checked_sub(delta)
-            .expect("dense collection terms present");
-        assert!(candidate_manifest > 0);
-        assert_eq!(candidate_initial_collection.checked_sub(collection.checked_sub(delta).unwrap()),
-            initial_collection.checked_sub(collection));
+        let candidate_manifest = manifest;
+        let candidate_initial_collection = initial_collection;
+        let manifest = add(manifest, delta)?;
+        let collection = add(collection, delta)?;
+        let initial_collection = add(initial_collection, delta)?;
         *observation = Some(Observation {
             count, max_id_bytes, reverse_work,
             records, width, gamma_bytes, norm_block_bytes,
@@ -197,10 +194,10 @@ fn dense_constructor_operands_preserve_legacy_census_builder_and_guard_order() {
     let census = source.split_once("macro_rules! compact_constructor_census {").unwrap().1
         .split_once("macro_rules! compact_disk_tail {").unwrap().0;
     for unchanged in [
-        "let gamma_bytes = $mul($mul($records, $width)?, size_of::<i64>())?;",
+        "let gamma_bytes = storage.gamma_bytes().map_err($map)?;",
         "let norm_tree = source_registry::tree_entry_bytes::<(String, source_norms::BlockNorms)>().map_err($map)?;",
-        "let $norm_bytes = $mul($records, $add(norm_tree, $mul($width, 3 * size_of::<u128>())?)?)?;",
-        "let $initial_collection_bytes = $add($collection_bytes, reverse.peak_bytes)?;",
+        "let $norm_bytes = $add($mul($records, norm_tree)?, storage.norm_block_bytes().map_err($map)?)?;",
+        "let $initial_collection_bytes = $add($collection_bytes, $add(reverse.peak_bytes, known)?)?;",
         "let $initial_visits = $visits.checked_add(reverse.work).ok_or($initial_error)?;",
     ] {
         assert!(census.contains(unchanged), "{unchanged}");

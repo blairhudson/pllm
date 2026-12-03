@@ -59,6 +59,7 @@ fn seeded_census_attribute_header_bound_and_gate_remain_disconnected() {
                 if let Some(key) = op.attributes.get(attribute).and_then(|v| v.as_str()) {
                     $names = $add($names, key.len())?;
                     $records = $add($records, 1)?;
+                    storage.record(op.operator, attribute, lanes).map_err($map)?;
                 }
             }
         },

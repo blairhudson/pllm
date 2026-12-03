@@ -238,7 +238,6 @@ pub(super) const fn quote_block_limits() -> (usize, usize) {
     (MAX_BLOCKS, MAX_METADATA_BYTES / std::mem::size_of::<Block>())
 }
 
-#[cfg(test)]
 pub(super) const fn retained_block_size() -> usize {
     std::mem::size_of::<Block>()
 }

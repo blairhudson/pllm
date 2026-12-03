@@ -1,4 +1,5 @@
-//! Disconnected empty-collector constructor terms; no installed composition.
+//! Empty-collector constructor accounting. The initial reservation charges `known`;
+//! the other terms are individual accounting witnesses.
 //!
 //! Inputs are the immutable prefill operation count and the existing combined
 //! sum of operation-ID plus weight/bias-name lengths, AFTER the paid constructor
@@ -1269,21 +1270,31 @@ mod tests {
             let mut $width = 1usize;
             let mut $records = 0usize;
             let mut $max_id_bytes = 0usize;
+            let mut storage = SourceStorageShape::default();
             for op in &plan.prefill.operations {
                 $names = $add($names, op.id.len())?;
                 $max_id_bytes = $max_id_bytes.max(op.id.len());
-                $width = $width.max(usize::try_from(*op.output_shape.last().ok_or($shape_error)?)
-                    .map_err(|_| $width_error)?,);
+                let lanes = usize::try_from(*op.output_shape.last().ok_or($shape_error)?)
+                    .map_err(|_| $width_error)?;
+                $width = $width.max(lanes);
+                if op.operator == pllm_models::ModelOperator::RotaryEmbedding {
+                    let width = lanes.max(1);
+                    storage.rotary_width = Some(storage.rotary_width.map_or(width, |old| old.min(width)));
+                }
                 for attribute in ["weight", "bias"] {
                     if let Some(key) = op.attributes.get(attribute).and_then(|v| v.as_str()) {
                         $names = $add($names, key.len())?;
                         $records = $add($records, 1)?;
+                        storage.record(op.operator, attribute, lanes).map_err($map)?;
                     }
                 }
             }
         "#));
-        // No constructor integration: only the disconnected module declaration.
-        assert!(!publisher.contains("known_retained_bytes("));
+        // Charge the temporary borrowed-ID map once during initial construction.
+        assert_eq!(publisher.matches("constructor_retained::known_retained_bytes(").count(), 1);
+        assert!(census.contains(
+            "let$initial_collection_bytes=$add($collection_bytes,$add(reverse.peak_bytes,known)?)?;"
+        ));
         assert!(!publisher.contains("ordered_backing_bytes("));
         assert!(!publisher.contains("snapshot_backing_bytes("));
         assert!(!publisher.contains("shapes_tree_header_bytes("));

@@ -4824,20 +4824,27 @@ mod seeded_source_tests {
                 $($pre_walk)*
                 let plan=$header.original().plan();
                 let mut $names=0usize;let mut $width=1usize;let mut $records=0usize;let mut $max_id_bytes=0usize;
+                let mut storage=SourceStorageShape::default();
                 for op in &plan.prefill.operations {
                     $names=$add($names,op.id.len())?;$max_id_bytes=$max_id_bytes.max(op.id.len());
-                    $width=$width.max(usize::try_from(*op.output_shape.last().ok_or($shape_error)?).map_err(|_|$width_error)?,);
+                    let lanes=usize::try_from(*op.output_shape.last().ok_or($shape_error)?).map_err(|_|$width_error)?;
+                    $width=$width.max(lanes);
+                    if op.operator==pllm_models::ModelOperator::RotaryEmbedding {
+                        let width=lanes.max(1);
+                        storage.rotary_width=Some(storage.rotary_width.map_or(width,|old|old.min(width)));
+                    }
                     for attribute in ["weight","bias"] {
                         if let Some(key)=op.attributes.get(attribute).and_then(|v|v.as_str()) {
                             $names=$add($names,key.len())?;$records=$add($records,1)?;
+                            storage.record(op.operator,attribute,lanes).map_err($map)?;
                         }
                     }
                 }
                 let tree=source_registry::tree_entry_bytes::<(String,SourceTensor)>().map_err($map)?;
                 let norm_tree=source_registry::tree_entry_bytes::<(String,source_norms::BlockNorms)>().map_err($map)?;
                 let shape_bytes=$mul($records,$add(tree,2*size_of::<usize>())?)?;
-                let gamma_bytes=$mul($mul($records,$width)?,size_of::<i64>())?;
-                let $norm_bytes=$mul($records,$add(norm_tree,$mul($width,3*size_of::<u128>())?)?)?;
+                let gamma_bytes=storage.gamma_bytes().map_err($map)?;
+                let $norm_bytes=$add($mul($records,norm_tree)?,storage.norm_block_bytes().map_err($map)?)?;
                 let $manifest_bytes=$add($add(size_of::<Manifest>(),
                     $add($header.manifest().schema.capacity(),$header.manifest().config.capacity(),)?,)?,
                     $mul(4,$add($add(shape_bytes,gamma_bytes)?,$add($norm_bytes,$names)?)?,)?,)?;
@@ -4857,7 +4864,8 @@ mod seeded_source_tests {
                 let $visits=u64::try_from($add(census_work,
                     $mul($mul($add($width,1)?,$add($width,1)?)?,256)?,)?).map_err(|_|$visits_error)?;
                 let reverse=source_norms::funded_reverse_quote($count,$max_id_bytes).map_err($map)?;
-                let $initial_collection_bytes=$add($collection_bytes,reverse.peak_bytes)?;
+                let known=constructor_retained::known_retained_bytes($count,$names).map_err($map)?;
+                let $initial_collection_bytes=$add($collection_bytes,$add(reverse.peak_bytes,known)?)?;
                 let $initial_visits=$visits.checked_add(reverse.work).ok_or($initial_error)?;
             };
         }"#;

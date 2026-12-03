@@ -72,14 +72,16 @@ host). One guarded 32+2 attempt passed memory admission, then reported
 `target_execution_failed` with no completed response samples. Sampled aggregate
 RSS reached 680 MiB during the failed attempt; swap growth was zero. The
 installed native compact source publisher reproduced `Bounds` before tensor
-import. A Rust regression using the same public config and a synthetic local
-source path isolates the first refusal: the initial census passes, then the
-combined manifest and collection reservation requests **6,074,287,793 bytes
-(5.66 GiB)** against a **67,108,864-byte (64 MiB)** compiler program cap on
-the test host. This is a conservative accounting bound, not an allocation or
-a measurement of full-response RSS. The constructor uses the widest operation
-output to price gamma and norm storage across weight and bias records. A tighter
-reservation must cover actual tensor shapes and overlapping temporary storage.
+import. Before the accounting fix, the publisher priced every weight and bias
+record at the widest operation output, requesting **6,074,287,793 bytes
+(5.66 GiB)** for manifest and collection. With shape-aware accounting, the
+checkpoint-free Rust regression constructs the 32+2 publisher at **66,524,873
+bytes (63.44 MiB)** on the test host, below the unchanged **64 MiB** cap.
+The reservation bounds gamma vectors and rotary projection norm blocks, with
+scan scratch and temporary collection storage still charged. This result covers
+construction from public config. The installed release wheel also constructed
+and closed the pending publisher for this config. Checkpoint import, accepted
+response, and full-response peak RSS have not been demonstrated.
 
 Reproduce the reservation check without a checkpoint:
 

@@ -20,7 +20,7 @@ use crate::replicated_decoder::program::source_entry::ingress::append_retirement
 mod append_quote;
 
 #[path = "compact_publisher_constructor_retained.rs"]
-#[allow(dead_code)] // Disconnected retained-byte term, not an installed tariff.
+#[allow(dead_code)] // Only the borrowed-ID map is charged through this module.
 mod constructor_retained;
 
 #[cfg(test)]
@@ -1646,6 +1646,49 @@ fn seeded_build_factory(directory: Arc<dyn pllm_core::public_file::SnapshotDirec
     move |original, _| compact_build_body!(original,directory,root,norm_scan,norm_bytes,names)
 }
 
+// No maps before admission. Count occurrences (aliases may overcount).
+#[derive(Default)]
+struct SourceStorageShape {
+    gamma_count: usize,
+    rank_one_width: usize,
+    projection_rows: usize,
+    rotary_width: Option<usize>,
+}
+
+impl SourceStorageShape {
+    fn record(&mut self, operator: pllm_models::ModelOperator, attribute: &str, width: usize)
+        -> Result<(), Error>
+    {
+        use pllm_models::ModelOperator;
+        let gamma = operator == ModelOperator::RmsNorm && attribute == "weight";
+        if gamma {
+            self.gamma_count = bounded_add(self.gamma_count, 1)?;
+        }
+        // source_shapes_from_plan allows a later bias to replace a gamma shape.
+        if gamma || attribute == "bias" {
+            self.rank_one_width = self.rank_one_width.max(width);
+        }
+        // Each norm request refers to a Linear weight or its optional bias.
+        if operator == ModelOperator::Linear {
+            self.projection_rows = bounded_add(self.projection_rows, width)?;
+        }
+        Ok(())
+    }
+
+    fn gamma_bytes(&self) -> Result<usize, Error> {
+        source_registry::array_bytes::<i64>(
+            self.gamma_count.checked_mul(self.rank_one_width).ok_or(Error::Bounds)?)
+    }
+
+    fn norm_block_bytes(&self) -> Result<usize, Error> {
+        // Every accepted request has rows divisible by its rotary width.
+        // requests_envelope independently rejects metadata above its set limit.
+        let blocks = self.rotary_width.map_or(0, |width| self.projection_rows / width);
+        blocks.checked_mul(source_norms::retained_block_size()).ok_or(Error::Bounds)
+            .map(|bytes| bytes.min(source_norms::MAX_METADATA_BYTES))
+    }
+}
+
 // One lexical census for the String constructor and supplied-header sibling.
 // Empty ordinary splices preserve old acquisition order and mapper identities.
 macro_rules! compact_constructor_census {
@@ -1667,23 +1710,30 @@ macro_rules! compact_constructor_census {
         let mut $width = 1usize;
         let mut $records = 0usize;
         let mut $max_id_bytes = 0usize;
+        let mut storage = SourceStorageShape::default();
         for op in &plan.prefill.operations {
             $names = $add($names, op.id.len())?;
             $max_id_bytes = $max_id_bytes.max(op.id.len());
-            $width = $width.max(usize::try_from(*op.output_shape.last().ok_or($shape_error)?)
-                .map_err(|_| $width_error)?,);
+            let lanes = usize::try_from(*op.output_shape.last().ok_or($shape_error)?)
+                .map_err(|_| $width_error)?;
+            $width = $width.max(lanes);
+            if op.operator == pllm_models::ModelOperator::RotaryEmbedding {
+                let width = lanes.max(1);
+                storage.rotary_width = Some(storage.rotary_width.map_or(width, |old| old.min(width)));
+            }
             for attribute in ["weight", "bias"] {
                 if let Some(key) = op.attributes.get(attribute).and_then(|v| v.as_str()) {
                     $names = $add($names, key.len())?;
                     $records = $add($records, 1)?;
+                    storage.record(op.operator, attribute, lanes).map_err($map)?;
                 }
             }
         }
         let tree = source_registry::tree_entry_bytes::<(String, SourceTensor)>().map_err($map)?;
         let norm_tree = source_registry::tree_entry_bytes::<(String, source_norms::BlockNorms)>().map_err($map)?;
         let shape_bytes = $mul($records, $add(tree, 2 * size_of::<usize>())?)?;
-        let gamma_bytes = $mul($mul($records, $width)?, size_of::<i64>())?;
-        let $norm_bytes = $mul($records, $add(norm_tree, $mul($width, 3 * size_of::<u128>())?)?)?;
+        let gamma_bytes = storage.gamma_bytes().map_err($map)?;
+        let $norm_bytes = $add($mul($records, norm_tree)?, storage.norm_block_bytes().map_err($map)?)?;
         let $manifest_bytes = $add($add(size_of::<Manifest>(),
             $add($header.manifest().schema.capacity(), $header.manifest().config.capacity(),)?,)?,
             $mul(4, $add($add(shape_bytes, gamma_bytes)?, $add($norm_bytes, $names)?)?,)?,)?;
@@ -1704,7 +1754,8 @@ macro_rules! compact_constructor_census {
             $mul($mul($add($width, 1)?, $add($width, 1)?)?, 256)?,)?)
             .map_err(|_| $visits_error)?;
         let reverse = source_norms::funded_reverse_quote($count, $max_id_bytes).map_err($map)?;
-        let $initial_collection_bytes = $add($collection_bytes, reverse.peak_bytes)?;
+        let known = constructor_retained::known_retained_bytes($count, $names).map_err($map)?;
+        let $initial_collection_bytes = $add($collection_bytes, $add(reverse.peak_bytes, known)?)?;
         let $initial_visits = $visits.checked_add(reverse.work).ok_or($initial_error)?;
     };
 }

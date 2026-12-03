@@ -48,7 +48,7 @@ fn ordinary_constructor_actual_mapper_bindings_and_serial_failure_exits() {
             let (constructor_manifest_bytes, constructor_initial_collection_bytes) =
                 dense_constructor_operand_tests::operands(
                     &header, records, width, norm_bytes, manifest_bytes, collection_bytes,
-                    initial_collection_bytes, visits, initial_visits)?;
+                    initial_collection_bytes, visits, initial_visits, (count, max_id_bytes))?;
             let owner = header.collect({
                 #[cfg(test)]
                 { tests::structural_puma_seam::manifest_reservation_operand(constructor_manifest_bytes) }
@@ -74,7 +74,7 @@ fn ordinary_constructor_actual_mapper_bindings_and_serial_failure_exits() {
     }
     let census = tokens(source.split_once("macro_rules! compact_constructor_census {").unwrap().1
         .split_once("macro_rules! compact_disk_tail {").unwrap().0);
-    assert_eq!(census.matches(".map_err($map)?").count(), 5);
+    assert_eq!(census.matches(".map_err($map)?").count(), 9);
     let tail = tokens(source.split_once("macro_rules! compact_disk_tail {").unwrap().1
         .split_once("// Borrow only shapes;").unwrap().0);
     assert_eq!(tail, tokens(r#"
