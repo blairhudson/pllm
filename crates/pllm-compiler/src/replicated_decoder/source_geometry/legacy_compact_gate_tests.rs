@@ -50,6 +50,25 @@ fn legacy_compact_smollm2_32_plus_2_publisher_gate() {
     assert!(reservation.used < reservation.requested && reservation.requested <= MAX_PROGRAM_BYTES);
     eprintln!("SmolLM2 32+2 compact publisher: reservation={} bytes, cap={} bytes",
         reservation.requested, MAX_PROGRAM_BYTES);
+    drop(probe);
+
+    // Match the SDK's first F32 frame, with zeros instead of checkpoint values.
+    // Observe the work refusal before the source payload callback.
+    let mut publisher = result.unwrap();
+    publisher.compact_start().unwrap();
+    let key = "model.embed_tokens.weight";
+    assert_eq!(publisher.shapes()[0].0, key);
+    let probe = seal_resize_probe::arm_first();
+    let error = publisher.append(key, 0, &[0; 4096 * 4]).unwrap_err();
+    assert!(error.contains("Bounds"), "{error}");
+    let trace = probe.trace();
+    let refusal = trace.events.iter().flatten()
+        .find(|event| event.point == Point::DebitRefused).expect("first frame work refusal");
+    assert!(refusal.visits > refusal.ledger.1.saturating_sub(refusal.ledger.0));
+    assert!(!trace.events.iter().flatten().any(|event| event.point == Point::Callback));
+    eprintln!("SmolLM2 first embedding frame: work={} paid={} limit={}",
+        refusal.visits, refusal.ledger.0, refusal.ledger.1);
+    publisher.compact_retire().unwrap();
 }
 
 #[test]

@@ -80,10 +80,19 @@ bytes (63.44 MiB)** on the test host, below the unchanged **64 MiB** cap.
 The reservation bounds gamma vectors and rotary projection norm blocks, with
 scan scratch and temporary collection storage still charged. This result covers
 construction from public config. The installed release wheel also constructed
-and closed the pending publisher for this config. Checkpoint import, accepted
-response, and full-response peak RSS have not been demonstrated.
+and closed the pending publisher for this config.
 
-Reproduce the reservation check without a checkpoint:
+The subsequent guarded end-to-end run on `dbb82497` passed construction but
+completed no response. Sampled aggregate RSS peaked at **701 MiB** with zero
+swap growth and no resource-policy failure. A diagnostic run located the
+`Bounds` refusal at offset zero of `model.embed_tokens.weight`, the first
+4,096-value checkpoint frame. The regression below reproduces it with zeros:
+the publisher charges `visits × (frame_bytes + 1)` for work. Its first 16 KiB
+frame requested 10,137,139,198,190,080 work units against a total ledger limit
+of 999,999,933,639. The ledger refused before invoking the payload callback.
+Checkpoint import, token generation and full-response latency remain unverified.
+
+Reproduce the constructor and first-frame checks without a checkpoint:
 
 ```sh
 RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib legacy_compact_smollm2_32_plus_2_publisher_gate -- --nocapture

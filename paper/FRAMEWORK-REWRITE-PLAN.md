@@ -18,8 +18,10 @@ For PUMA at 32+2, Qwen exceeds the lookup-operation limit. SmolLM2 passes
 source, token-count, estimated RAM, disk and host launch checks. The guarded
 attempt failed before tensor import. Shape-aware accounting now admits the
 SmolLM2 32+2 publisher at 63.44 MiB under the unchanged 64 MiB compiler cap
-in a config-only regression. Checkpoint import and an accepted response remain
-unverified; full-response memory and latency remain unmeasured.
+in a config-only regression. The subsequent trained run reached the first
+embedding frame; the compact publisher's per-frame work charge exceeds the
+ledger limit before payload processing. Checkpoint import and an accepted
+response remain unverified; full-response memory and latency remain unmeasured.
 
 1. **Identify the changes.** For each of ten canonical SDK recipes, link the
    source mapping and state its highest demonstrated scope. For measured rows
