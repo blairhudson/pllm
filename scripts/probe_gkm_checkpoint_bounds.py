@@ -141,20 +141,17 @@ class InputFile:
 
 def host_snapshot():
     import psutil
-    from scripts.host_swap import swap_snapshot
+    from pllm.runtime.host_swap import host_snapshot as read_host
 
-    memory, swap = psutil.virtual_memory(), swap_snapshot()
-    return {"total_bytes": memory.total, "available_bytes": memory.available,
-            **swap,
-            "rss_bytes": psutil.Process().memory_info().rss}
+    return read_host() | {"rss_bytes": psutil.Process().memory_info().rss}
 
 
 def resource_reason(sample, baseline, estimate, *, elapsed, cpu):
-    from scripts.host_swap import validate_counter_identity
+    from pllm.runtime.host_swap import validate_counter_identity
 
     validate_counter_identity(sample, baseline)
-    reserve = max(HOST_RESERVE, sample["total_bytes"] // 8)
-    if sample["available_bytes"] < reserve:
+    reserve = max(HOST_RESERVE, sample["physical_total_bytes"] // 8)
+    if sample["available_estimate_bytes"] < reserve:
         return "host_reserve_breach"
     if sample["swap_used_bytes"] > baseline["swap_used_bytes"]:
         return "new_swap_usage"
@@ -179,7 +176,7 @@ class Guard:
         self.last_time = 0.0
         self.samples = 0
         self.last = self.baseline
-        self.minimum_available = self.baseline["available_bytes"]
+        self.minimum_available = self.baseline["available_estimate_bytes"]
         self.peak_rss = self.baseline["rss_bytes"]
         self.max_gap = 0.0
         self.max_observation_duration = self.baseline_ended - self.baseline_started
@@ -188,8 +185,8 @@ class Guard:
     def admit_bootstrap(self):
         if self.baseline_ended - self.started > WALL_SECONDS:
             raise Rejected("publication_scan_time_budget_exceeded")
-        reserve = max(HOST_RESERVE, self.baseline["total_bytes"] // 8)
-        if self.baseline["available_bytes"] < reserve + PROCESS_CEILING:
+        reserve = max(HOST_RESERVE, self.baseline["physical_total_bytes"] // 8)
+        if self.baseline["available_estimate_bytes"] < reserve + PROCESS_CEILING:
             raise Rejected("insufficient_host_headroom_before_metadata_import")
 
     def check(self, *, force=False):
@@ -206,7 +203,7 @@ class Guard:
         self.max_observation_duration = max(self.max_observation_duration, now - observation_started)
         self.last_time, self.last = now, current
         self.samples += 1
-        self.minimum_available = min(self.minimum_available, current["available_bytes"])
+        self.minimum_available = min(self.minimum_available, current["available_estimate_bytes"])
         self.peak_rss = max(self.peak_rss, current["rss_bytes"])
         self.minimum_swap = min(self.minimum_swap, current["swap_used_bytes"])
         reason = resource_reason(current, self.baseline | {"swap_used_bytes": self.minimum_swap},
@@ -244,7 +241,7 @@ def imported_metadata_modules():
     """Use import-system objects, never checkout paths, as executed origins."""
     names = ("pllm", "pllm.runtime", "pllm.modeling", "pllm.model_loader",
              "pllm.runtime.semantic_tensors", "pllm._native", "scripts.gkm_checkpoint_oracle",
-             "scripts.host_swap")
+             "pllm.runtime.host_swap")
     return {name: importlib.import_module(name) for name in names}
 
 
@@ -761,13 +758,13 @@ def scan(report, output, guard):
             "host": guard.report(), "geometry": report["geometry"], "source": report["source"],
             "executed_metadata": report["executed_metadata"]})
         code_paths = [Path(__file__).resolve(), ROOT / "scripts/gkm_checkpoint_oracle.py",
-                      ROOT / "scripts/host_swap.py",
                       ROOT / "tests/test_gkm_checkpoint_bounds.py", ROOT / "benchmarks/research/common.py",
                       ROOT / "paper/methods/DECISIONS.md", ROOT / "paper/methods/delegation-contracts.md"]
         code = [open_input(path) for path in code_paths]
         report["probe_and_contract_hashes"] = {str(source.path): source.hashes("code_hash_before")["sha256"] for source in code}
         checkout = [open_input(ROOT / path) for path in ("python/pllm/modeling.py", "python/pllm/model_loader.py",
-                                                        "python/pllm/runtime/semantic_tensors.py")]
+                                                        "python/pllm/runtime/semantic_tensors.py",
+                                                        "python/pllm/runtime/host_swap.py")]
         report["checkout_reference_hashes"] = {
             "scope": "checkout reference files only; not identities of imported/executed modules",
             "files": {str(source.path): source.hashes("checkout_reference_hash_before")["sha256"] for source in checkout}}
@@ -836,7 +833,6 @@ def receipt_code_identity():
     """Bind even a failed bootstrap to the small probe/oracle/test sources."""
     result = {}
     for path in (Path(__file__).resolve(), ROOT / "scripts/gkm_checkpoint_oracle.py",
-                 ROOT / "scripts/host_swap.py",
                  ROOT / "tests/test_gkm_checkpoint_bounds.py"):
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
         try:

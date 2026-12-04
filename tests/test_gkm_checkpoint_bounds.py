@@ -17,11 +17,9 @@ import sys
 import numpy as np
 import pytest
 
+from pllm.runtime import host_swap
 from scripts.gkm_checkpoint_oracle import scalar_bits
 from scripts import probe_gkm_checkpoint_bounds as probe
-
-SWAP_IDENTITY = {"schema": "pllm.host_swap_observation.v1",
-                 "counter_source": "darwin.HOST_VM_INFO64.rev1.swapouts", "page_bytes": 16384}
 
 
 class NoPressure:
@@ -230,14 +228,15 @@ def test_atomic_output_preserves_failed_attempt(tmp_path):
 
 
 @pytest.mark.parametrize("mutation,reason", [
-    ({"available_bytes": probe.HOST_RESERVE - 1}, "host_reserve_breach"),
+    ({"available_estimate_bytes": probe.HOST_RESERVE - 16384,
+      "inactive_count": (probe.HOST_RESERVE // 16384) - 2}, "host_reserve_breach"),
     ({"swap_used_bytes": 101}, "new_swap_usage"),
-    ({"swapout_bytes": 201}, "new_swapout"),
+    ({"swapout_pages": 2, "swapout_bytes": 32768}, "new_swapout"),
     ({"rss_bytes": probe.PROCESS_CEILING + 1}, "process_estimate_exceeded"),
+    ({"pageout_bytes_diagnostic": 16384}, None),
 ])
 def test_resource_guard_has_no_swap_allowance(mutation, reason):
-    baseline = {**SWAP_IDENTITY, "total_bytes": 32 * probe.GIB, "available_bytes": 10 * probe.GIB,
-                "swap_used_bytes": 100, "swapout_bytes": 200, "rss_bytes": 50 * probe.MIB}
+    baseline = healthy_host()
     assert probe.resource_reason(baseline | mutation, baseline, probe.PROCESS_CEILING, elapsed=0, cpu=0) == reason
     assert probe.resource_reason(baseline, baseline, probe.PROCESS_CEILING, elapsed=301, cpu=0) == "publication_scan_time_budget_exceeded"
 
@@ -282,8 +281,7 @@ def test_official_source_hash_mismatch_rejects(tmp_path):
 
 
 def test_failed_preflight_keeps_receipt_and_never_enters_source_scan(tmp_path, monkeypatch):
-    baseline = {**SWAP_IDENTITY, "total_bytes": 32 * probe.GIB, "available_bytes": probe.HOST_RESERVE,
-                "swap_used_bytes": 100, "swapout_bytes": 200, "rss_bytes": 50 * probe.MIB}
+    baseline = healthy_host(available=probe.HOST_RESERVE)
     original_guard = probe.Guard
     monkeypatch.setattr(probe, "ROOT", tmp_path)
     monkeypatch.setattr(probe, "receipt_code_identity", lambda: {"oracle": {"sha256": "a" * 64}})
@@ -350,7 +348,7 @@ def test_metadata_import_binding_includes_packages_native_and_actual_oracle(monk
     modules = probe.imported_metadata_modules()
     assert set(modules) == {"pllm", "pllm.runtime", "pllm.modeling", "pllm.model_loader",
                              "pllm.runtime.semantic_tensors", "pllm._native", "scripts.gkm_checkpoint_oracle",
-                             "scripts.host_swap"}
+                             "pllm.runtime.host_swap"}
     assert requested == list(modules)
 
 
@@ -362,9 +360,20 @@ class Clock:
         return self.now
 
 
-def healthy_host():
-    return {**SWAP_IDENTITY, "total_bytes": 32 * probe.GIB, "available_bytes": 10 * probe.GIB,
-            "swap_used_bytes": 100, "swapout_bytes": 200, "rss_bytes": 50 * probe.MIB}
+def healthy_host(*, available=10 * probe.GIB):
+    page = 16384
+    total = 32 * probe.GIB
+    return {
+        "schema": "pllm.host_swap_observation.v1", "abi": host_swap.ABI,
+        "counter_source": host_swap.COUNTER_SOURCE, "page_size_source": host_swap.PAGE_SOURCE,
+        "available_estimate_source": host_swap.AVAILABLE_SOURCE, "free_source": host_swap.FREE_SOURCE,
+        "headroom_metric": "available_estimate_bytes", "pressure": "normal",
+        "page_bytes": page, "free_count_including_speculative": 1, "speculative_count": 0,
+        "inactive_count": available // page - 1, "free_bytes": page,
+        "physical_total_bytes": total, "available_estimate_bytes": available,
+        "swap_used_bytes": 100, "swapout_pages": 1, "swapout_bytes": page,
+        "pageout_bytes_diagnostic": 0, "rss_bytes": 50 * probe.MIB,
+    }
 
 
 def test_final_guard_observation_crossing_deadline_rejects_and_counts_duration():

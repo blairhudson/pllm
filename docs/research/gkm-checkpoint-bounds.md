@@ -31,9 +31,10 @@ Source admission passed; complete GKM admission remained blocked.
 
 The first two scans used macOS psutil's `sout`, which measures pageouts rather
 than compressor swapouts. Their failures remain failed, but the counter increments
-below cannot establish actual compressor swap activity. `scripts/host_swap.py`
-now reads `HOST_VM_INFO64.swapouts` directly and rejects missing, changed or
-regressing telemetry. During scan three, diagnostic pageouts increased 4,014,080
+below cannot establish actual compressor swap activity. The scanner now uses
+PLLM's [host resource reader](../../python/pllm/runtime/host_swap.py) for
+`HOST_VM_INFO64.swapouts` and the free-plus-inactive headroom estimate.
+Missing, changed or regressing telemetry is rejected. During scan three, diagnostic pageouts increased 4,014,080
 bytes while actual swapouts stayed fixed. Page-scaled activity is not physical
 disk-I/O measurement.
 
