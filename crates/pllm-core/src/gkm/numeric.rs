@@ -1,35 +1,18 @@
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::fixed_point::encode_signed_nearest_even;
+
 use super::{payload, Capacity, Error, NUMERIC_PROFILE};
 
-fn rounded(value: f64) -> Result<f64, Error> {
-    if !value.is_finite() {
-        return Err(Error::Numeric);
-    }
-    // Multiplication by a binary power is exact for every admitted result.
-    let scaled = value * 2048.0;
-    if !scaled.is_finite() {
-        return Err(Error::Numeric);
-    }
-    Ok(scaled.round_ties_even())
-}
-
 pub fn encode_weight(value: f64) -> Result<i16, Error> {
-    let value = rounded(value)?;
-    if value < f64::from(i16::MIN) || value > f64::from(i16::MAX) {
-        return Err(Error::Numeric);
-    }
-    Ok(value as i16)
+    encode_signed_nearest_even(value, 11, 16)
+        .map(|weight| weight as i16)
+        .ok_or(Error::Numeric)
 }
 
 pub fn encode_input(value: f64) -> Result<i64, Error> {
-    let value = rounded(value)?;
-    // i64::MAX rounds UP to 2^63 as f64; an inclusive cast-based check is wrong.
-    if !(-((1u64 << 63) as f64)..(1u64 << 63) as f64).contains(&value) {
-        return Err(Error::Numeric);
-    }
-    Ok(value as i64)
+    encode_signed_nearest_even(value, 11, 64).ok_or(Error::Numeric)
 }
 
 /// Defined ring addition, then two's-complement signed interpretation.

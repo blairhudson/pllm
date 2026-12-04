@@ -3,6 +3,7 @@ use super::*;
 use pllm_core::fixed_file::{
     CertificateMode, FixedFile, FixedFileLayout, FixedFileWriter, RowStatistics,
 };
+use pllm_core::fixed_point::encode_signed_nearest_even;
 use pllm_core::integer_bounds::{self, MatrixCertificate, MatrixScan};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -82,11 +83,7 @@ pub(super) fn decode_ieee(dtype: WeightDtype, bits: u32) -> Result<i64, Error> {
             }
         }
     };
-    let rounded = (value * 4096.0).round_ties_even();
-    if !rounded.is_finite() || rounded < -(HALF as f64) || rounded >= HALF as f64 {
-        return Err(Error::Domain);
-    }
-    Ok(rounded as i64)
+    encode_signed_nearest_even(value, 12, 50).ok_or(Error::Domain)
 }
 impl Tensor {
     /// Canonical IEEE payloads, not host byte order. Half formats reject high
@@ -114,15 +111,7 @@ impl Tensor {
         }
         let mut codes = Zeroizing::new(vector(values.len())?);
         for &value in values {
-            let scaled = value * 4096.0;
-            if !scaled.is_finite() {
-                return Err(Error::Domain);
-            }
-            let rounded = scaled.round_ties_even();
-            if rounded < -(HALF as f64) || rounded >= HALF as f64 {
-                return Err(Error::Domain);
-            }
-            codes.push(rounded as i64);
+            codes.push(encode_signed_nearest_even(value, 12, 50).ok_or(Error::Domain)?);
         }
         Self::take_codes(id, shape, codes)
     }

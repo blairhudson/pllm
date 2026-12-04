@@ -50,6 +50,25 @@ impl fmt::Display for FixedPointError {
 
 impl Error for FixedPointError {}
 
+/// Encode into a signed fixed-point word using binary scaling and ties-to-even.
+///
+/// Rejects nonfinite values and results outside the signed word. The upper
+/// bound is exclusive: at 64 bits, `i64::MAX as f64` rounds up to 2^63.
+#[inline]
+pub fn encode_signed_nearest_even(
+    value: f64,
+    fractional_bits: u32,
+    signed_bits: u32,
+) -> Option<i64> {
+    if fractional_bits > 63 || !(1..=64).contains(&signed_bits) {
+        return None;
+    }
+    let scale = (1u64 << fractional_bits) as f64;
+    let half = (1u64 << (signed_bits - 1)) as f64;
+    let rounded = (value * scale).round_ties_even();
+    (-half..half).contains(&rounded).then(|| rounded as i64)
+}
+
 /// Convert signed Q14 in the bounded [-1, 1] domain to signed Q7.
 pub fn rescale_q14_to_q7(value: i32) -> Result<i16, FixedPointError> {
     if !(SIGNED_Q14_MIN..=SIGNED_Q14_MAX).contains(&value) {
