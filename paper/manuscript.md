@@ -708,10 +708,9 @@ These function tests use an in-process ASGI gateway and TCP provider processes.
 Their records bind provider imports and before/after checkpoint-file locks.
 They do not establish performance or independent operators.
 
-`paper/IMPLEMENTATION-EVIDENCE.md` identifies these historical tests and their
-source/build records. An oracle supplies the expected results independently of
-the protected execution. `scripts/replay_paper_listing.py` reads the published
-listing directly. Section 7 specifies the remaining reproduction requirements.
+`paper/IMPLEMENTATION-EVIDENCE.md` identifies the historical tests and ordinary
+test entry points. An independent oracle supplies the expected results.
+Section 7 specifies the remaining reproduction requirements.
 
 # Appendix E: baseline protocols and custody
 
@@ -962,15 +961,11 @@ state observations remain unknown, not equal by assumption.
 The historical two-prompt tests in Appendix A do not measure generation quality on
 representative workloads.
 
-## G.3 Historical-source reconstruction
+## G.3 Historical benchmark results
 
-The publication audit checks the archived report, locked source/plan bindings,
-complete decoder-state digests, and individual measurements behind Table 1. It
-does not execute the tensors anew. It also keeps three boundary cohorts at 150+8,
-150+32, and 150+64. They share one recorded build but use distinct private salts
-and workloads. Each keeps its own cohort commitment and samples. The
-recorded-table check is
-`node scripts/audit_publication_evidence.mjs --check`.
+The reports behind Table 1 retain individual measurements. The three boundary
+cohorts at 150+8, 150+32, and 150+64 share one recorded build but use distinct
+private salts and workloads. Each keeps its own cohort commitment and samples.
 
 `paper/artifacts/historical-results-v1.json` contains the full source hashes,
 replicate vectors, all seven primary metrics, and paired changes. New

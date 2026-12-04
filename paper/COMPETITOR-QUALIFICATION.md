@@ -19,20 +19,15 @@ contracts and failed/missing evidence remain unresolved cells, not exclusions.
   [`271637be7196d26a5433ca1e62b1a5357e769a5b`](https://github.com/kanav99/dvllm/tree/271637be7196d26a5433ca1e62b1a5357e769a5b),
   dated 2026-10-01; tree `e742e67ed278aba39a440a3d78c782134fe8732c`.
   Repository metadata links the ePrint as its homepage; owner metadata identifies
-  Kanav Gupta. These bounded mutable discovery fields are retained in
-  [repository-record.json][discovery]. The repository's MIT license text is pinned;
+  Kanav Gupta. The repository is MIT-licensed at the reviewed commit;
   dependency/license completeness and identity with the paper's evaluated build
   are not established. No absence claim follows from an earlier missing link.
-- **Quarantine:** [archive README][archive], [code hashes/extracts][code],
-  [primary locators][primary], [local locators][local]. Twelve selected upstream
-  files were read as bytes/text. Only bounded extracts are retained, not a vendored
-  build tree. Upstream code is specification/oracle input only: never built,
-  executed, imported or linked. The checker reads bytes and optionally retrieves
-  pinned HTTP content; it does not invoke an inference/operator implementation.
+- **Source review:** Twelve selected upstream files were read at the pinned
+  commit for specification and comparison. Upstream code was never built,
+  executed, imported or linked.
 - **Citation convention:** `U path:start-end` identifies inclusive lines at the
-  pinned upstream commit; `L path:start-end` identifies the separately hash-pinned
-  local working-tree file. Both resolve in the linked locator records. `P6` means
-  PDF page 6, selected with `pdftotext -f/-l`, not a count of extracted form feeds.
+  pinned upstream commit; `L path:start-end` identifies the local source
+  at the time of the review. `P6` means page 6 of the cited PDF.
   The README's introductory single-server/local-embedding description
   (`U README.md:1-32`) is not used as a complete protocol specification.
 
@@ -254,17 +249,12 @@ complete-decoder A/C contract, then pass exact/security conformance before the
 parent serially collects matched cells. Until then: **closest-comparator gap
 unresolved**, with source discovery and documentary corrections completed.
 
-[archive]: artifacts/source-review/2026-10-16-gkm-qualification-v1/README.md
-[code]: artifacts/source-review/2026-10-16-gkm-qualification-v1/code-lock.json
-[primary]: artifacts/source-review/2026-10-16-gkm-qualification-v1/primary-locators.json
-[local]: artifacts/source-review/2026-10-16-gkm-qualification-v1/local-locators.json
-[discovery]: artifacts/source-review/2026-10-16-gkm-qualification-v1/repository-record.json
-[pdf]: ../papers/r19-open-weight-verifiable.pdf
-[P6]: artifacts/source-review/2026-10-16-gkm-qualification-v1/gkm-pdf-page-6.txt
-[P7]: artifacts/source-review/2026-10-16-gkm-qualification-v1/gkm-pdf-page-7.txt
-[P8]: artifacts/source-review/2026-10-16-gkm-qualification-v1/gkm-pdf-page-8.txt
-[P9]: artifacts/source-review/2026-10-16-gkm-qualification-v1/gkm-pdf-page-9.txt
-[P10]: artifacts/source-review/2026-10-16-gkm-qualification-v1/gkm-pdf-page-10.txt
-[P11]: artifacts/source-review/2026-10-16-gkm-qualification-v1/gkm-pdf-page-11.txt
-[P12]: artifacts/source-review/2026-10-16-gkm-qualification-v1/gkm-pdf-page-12.txt
-[P13]: artifacts/source-review/2026-10-16-gkm-qualification-v1/gkm-pdf-page-13.txt
+[pdf]: https://eprint.iacr.org/2026/1849.pdf
+[P6]: https://eprint.iacr.org/2026/1849.pdf#page=6
+[P7]: https://eprint.iacr.org/2026/1849.pdf#page=7
+[P8]: https://eprint.iacr.org/2026/1849.pdf#page=8
+[P9]: https://eprint.iacr.org/2026/1849.pdf#page=9
+[P10]: https://eprint.iacr.org/2026/1849.pdf#page=10
+[P11]: https://eprint.iacr.org/2026/1849.pdf#page=11
+[P12]: https://eprint.iacr.org/2026/1849.pdf#page=12
+[P13]: https://eprint.iacr.org/2026/1849.pdf#page=13

@@ -23,7 +23,7 @@ complete allocator-inclusive bound. This is source-only admission evidence;
 no encrypted refresh has run, and parameter-security and numerical re-entry
 qualification remain open.
 
-This review supplements [encrypted-computation-contracts.md](encrypted-computation-contracts.md) and [encrypted-inference.md](../reproduction-contracts/encrypted-inference.md). Their Lattigo recommendations were proposals, not adoption. Their older library pins remain historical evidence, not current release claims. This work owns this report, [its source manifest](rust-he-backend-sources.json), `benchmarks/native/poulpy_refresh/` and `scripts/qualify_rust_ckks_refresh.py`; root Cargo files and other agents' lifecycle/GKM files are outside its scope.
+This review supplements [encrypted-computation-contracts.md](encrypted-computation-contracts.md) and [encrypted-inference.md](../reproduction-contracts/encrypted-inference.md). Their Lattigo recommendations were proposals. See [source citations](rust-he-backend-sources.json) and `benchmarks/native/poulpy_refresh/` for the admission calculation and oracle.
 
 ### 1.1 OpenFHE candidate-direction approval — 4 November 2026
 
@@ -321,7 +321,7 @@ The manifest pins nine repositories, source-input snapshots, release/version dis
 
 ### 8.1 Approved build-only investigation: explicit blocked result
 
-The standalone [probe directory](../../benchmarks/native/poulpy_refresh/README.md) freezes the intended two-refresh, full-public complex-vector contract and implements **admission only**. Native code requests the pinned public preset's Galois inventory and backend byte sizes without constructing a module, context, key, ciphertext or scratch. Python independently derives the same geometry, implements an exact binary-rational affine oracle and guards prospective build children. No evaluator or synthetic refresh result is presented as completed.
+The standalone [probe directory](../../benchmarks/native/poulpy_refresh/README.md) specifies the two-refresh, full-public complex-vector contract and implements **admission only**. Native code requests the public preset's Galois inventory and backend byte sizes without constructing a module, context, key, ciphertext or scratch. Python independently derives the same geometry and implements an exact binary-rational affine oracle.
 
 **Exact memory blocker:** [preset construction][P16] gives `N=65536`, radix 52, rank 1, `dnum=7`, `dsize=4`, `k_aux=224`, hence 33 stored limbs. [DFT index/key derivation][P17] and [BSGS decomposition][P18] yield 32 distinct rotations plus conjugation. [HAL sizing][P19] stores rectangular payloads; [portable NTT types][P20] specify **32-byte** prepared coefficients (four u64 lanes), while raw coefficients are i64. One raw high-modulus key therefore needs `65536×7×1×2×33×8 = 242,221,056` bytes; prepared storage needs `968,884,224` bytes.
 
@@ -333,11 +333,11 @@ The standalone [probe directory](../../benchmarks/native/poulpy_refresh/README.m
 
 The overlap is real: [`BootstrappingKeySet::prepare(&self, ...)`][P-key-bundle] borrows the complete raw key set while constructing the prepared set. Tensor/switching keys, contexts, secrets, setup copies, scratch and other owners are **additional**, not included in these lower bounds. Since even the prepared automorphism payload exceeds 8 GiB, an incomplete total upper bound cannot justify admission. Restricting valid slots does not shrink full-ring keys. The portable backend explicitly uses [`SerialTaskExecutor`][P21]; a small thread count does not solve this storage failure.
 
-**Build preparation also blocked:** `receipts/20261017T121458-resolve-2b6f9ccd/result.json` records 93,601,792 bytes (89.27 MiB) free/speculative physical memory, below the frozen 1-GiB resolver owner allowance plus 4-GiB host reserve. No resolver child launched. `receipts/20261017T121523-build-041be5c7/result.json` records the resulting missing standalone lock; no compiler launched. There is no generated `Cargo.lock`, no installed dated nightly from this work, and no successful native build/test claim. The root stable workspace/manifests/lock were not edited.
+The first build attempt stopped before compilation at 89.27 MiB of available physical memory. The standalone `Cargo.lock` is now present.
 
-Ten focused Python tests passed: integer geometry/inventory drift, fail-closed admission, independently composed exact affine references, all-slot/padding and finite/shape checks, conservative macOS memory parsing, swapout rejection even when current swap use declines, deadline enforcement after the final observation, and real lightweight process-group timeout cleanup including a grandchild. Parent review found that a delayed final observation could accept an expired deadline. The repaired guard measures the completed observation and reaps exited leaders before signals to empty process groups. These tests execute **no upstream/native cryptography** and are not backend illegal-key/entry/layout tests. Historical attempt freezes and results are retained. The current contract corrects an initial prospective wording to make native comparison explicitly pending; prelaunch receipt statuses were always blocked.
+Ordinary Python tests check integer geometry, inventory drift, fail-closed admission, exact affine composition, padding slots and finite inputs. These tests execute no upstream cryptography.
 
-**Handoff:** guards and independent oracle tests are available, but a two-refresh evaluator is **not ready for encrypted execution**. Remaining work requires a reviewed key-residency design that can fit the same approved envelope, complete setup/context/copy/scratch bounds, dependency/toolchain compilation, independent parameter qualification, and actual owned client/public evaluator, stage/entry checks and negative cryptographic tests. No memory increase, different security profile or foreign-backend adoption is inferred. Parent owns subsequent serial execution and decision/index updates.
+**Encrypted execution remains blocked.** It needs a key-residency design that fits the same envelope, complete setup/context/copy/scratch bounds, independent parameter qualification, and implemented client/evaluator execution with negative tests.
 
 ### Primary-source locators
 

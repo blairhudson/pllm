@@ -126,11 +126,8 @@ and mistaken URL resolution separately; absence of detailed review is retained.
 
 [COMPETITOR-QUALIFICATION.md](COMPETITOR-QUALIFICATION.md) supplies the complete
 matrix, source-to-construction mapping, inspected-path limitations, model-neutral
-integration seams and measurement gates. Its [quarantined source-review archive](artifacts/source-review/2026-10-16-gkm-qualification-v1/README.md)
-pins the author revision, exact code-file hashes, retrieval receipts, PDF-page
-extracts and local file/line locators, with a read-only verifier. The source
-discovery supplements the original primary manifest; an earlier missing link or
-failed PDF request was not evidence that code was unavailable.
+integration seams and measurement gates. It cites the author commit, code
+locations, and PDF pages directly.
 
 The paper's verified protocol and a disclosed semi-honest restriction both remain
 substantive comparators. A model-neutral W8A8 adaptation must preserve their

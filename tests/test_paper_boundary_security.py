@@ -2,11 +2,7 @@
 
 No model, checkpoint, service, build, or benchmark is started. The coalition model
 uses an ideal dense XOR point share, not the implemented AES DPF. Native checks
-exercise the already-installed extension; its hash is recorded by standalone
-replay. All seeds, inputs and masks in this file are public synthetic fixtures.
-
-Replay: PYTHONPATH=python .venv/bin/python tests/test_paper_boundary_security.py \
-    --output paper/artifacts/security/boundary-security-checks.json
+exercise the installed extension. All seeds, inputs and masks are synthetic.
 """
 
 from __future__ import annotations
@@ -14,12 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from itertools import combinations, product
 import hashlib
-import json
-from pathlib import Path
-import platform
 import struct
-import subprocess
-import sys
 
 import pytest
 
@@ -242,7 +233,7 @@ def check_native_head_against_integer_oracle():
 def check_cancelled_owner_retains_rederivable_seed():
     import numpy as np
     from pllm.runtime.preparation_protocol import PreparationRequest, expand_preparation_mask
-    from pllm.runtime.transformer_client import PreparedStageRows
+    from pllm.runtime.transformer_client import PreparedStageRows, TransformerClientError
 
     request = PreparationRequest(attempt_id="1" * 32, session_id="public-test-session",
         model="public-test-model", body_fingerprint="2" * 64, stage_id="public-test-stage",
@@ -255,8 +246,8 @@ def check_cancelled_owner_retains_rederivable_seed():
     assert owner.request.seed == bytes(range(32))
     regenerated = expand_preparation_mask(owner.request)
     assert np.array_equal(before, regenerated)
-    assert owner._mask_rows is not None
-    with pytest.raises(ValueError):
+    assert owner._mask_rows is None
+    with pytest.raises(TransformerClientError, match="prepared mask stream is closed"):
         owner.take_masks(0, 1)
     return {"cancelled_api_rejects": True, "retained_seed_rederives_prior_mask": True,
             "scope": "client-owner custody witness; not proof of provider post-ACK retention"}
@@ -311,48 +302,3 @@ CHECKS = (
 @pytest.mark.parametrize("check", CHECKS, ids=lambda check: check.__name__)
 def test_paper_boundary_security(check):
     check()
-
-
-def _evidence():
-    from pllm import _native
-    import pllm.runtime.private_boundary_transport as boundary_transport
-
-    root = Path(__file__).resolve().parents[1]
-    files = (
-        Path(__file__).resolve(), Path(_native.__file__).resolve(),
-        Path(boundary_transport.__file__).resolve(),
-        root / "crates/pllm-garble/src/private_pages.rs",
-        root / "crates/pllm-core/src/mask_stream.rs",
-        root / "crates/pllm-core/src/offset_transport.rs",
-        root / "python/pllm/runtime/preparation_protocol.py",
-        root / "python/pllm/runtime/transformer_engine.py",
-        root / "python/pllm/runtime/transformer_client.py",
-        root / "paper/SECURITY-AND-CORRECTNESS.md",
-    )
-    return {
-        "schema": "pllm.paper.boundary_security_checks.v1",
-        "audit_revision": "post-review-untimed-coin-independent-leakage-v2",
-        "source_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip(),
-        "python": sys.version, "platform": platform.platform(),
-        "artifacts": {str(path.relative_to(root) if path.is_relative_to(root) else path):
-                      hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
-        "scope": "bounded synthetic algebra/leakage/custody checks; no model load or cryptographic security proof",
-        "theorem_scope": "untimed admitted honest execution with cryptographic-coin-independent semantic leakage",
-        "native_build_matches_source": "not established; existing binary hashed, no rebuild performed",
-        "checks": {check.__name__: {"status": "pass", **check()} for check in CHECKS},
-    }
-
-
-if __name__ == "__main__":
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path)
-    options = parser.parse_args()
-    raw = json.dumps(_evidence(), indent=2, sort_keys=True) + "\n"
-    if options.output is None:
-        print(raw, end="")
-    else:
-        options.output.parent.mkdir(parents=True, exist_ok=True)
-        options.output.write_text(raw, encoding="utf-8")
-        print(options.output)

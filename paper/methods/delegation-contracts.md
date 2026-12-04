@@ -33,11 +33,8 @@ recomputed in this review.
 GKM author code is pinned to
 [`kanav99/dvllm@271637be7196d26a5433ca1e62b1a5357e769a5b`](https://github.com/kanav99/dvllm/tree/271637be7196d26a5433ca1e62b1a5357e769a5b),
 tree `e742e67ed278aba39a440a3d78c782134fe8732c`, commit dated 1 October 2026.
-`U path:lines` below denotes that commit, not PLLM. The
-[code lock](../artifacts/source-review/2026-10-16-gkm-qualification-v1/code-lock.json)
-contains full-file hashes and bounded extracts of twelve selected files;
-the [archive README](../artifacts/source-review/2026-10-16-gkm-qualification-v1/README.md)
-defines the quarantine. Identity with the authors' evaluated build is unknown.
+`U path:lines` below denotes that commit. Twelve selected files were read.
+Identity with the authors' evaluated build is unknown.
 Its README's introductory single-server/local-embedding description does not
 override the two-server protocol or the inspected private-lookup path.
 
@@ -48,14 +45,8 @@ that Maverick author code is unavailable. Obtaining an immutable author-code
 snapshot would help resolve underspecified numerical and batch parameters;
 upstream remains text/oracle input, never a runtime dependency.
 
-Integrity pins for the existing GKM review:
-
-| Record under `paper/artifacts/source-review/2026-10-16-gkm-qualification-v1/` | SHA-256 |
-| --- | --- |
-| `code-lock.json` | `0575902701e9eae051965a2b1cd651e0ef30dcb70349248739cfe5e2b46c04ab` |
-| `primary-locators.json` | `57b9c3807d9542b89d292dc6906cdcd6d333d55568373297ecbf32d3b7e1b6a2` |
-| `local-locators.json` | `88ced8251bb25a6cc09e7dbc5ace838e34b0a3acefb2357f56eec3fc6513e62e` |
-| `repository-record.json` | `9d1eb8ba3ed5057303f2b53260c5771fb96e12a15786c9a63026e3911011473c` |
+See the [GKM source review](../COMPETITOR-QUALIFICATION.md) for the pinned
+upstream commit and citations.
 
 ## 2. Gupta–Katz–Miers contract
 
@@ -824,17 +815,6 @@ installed binary. New source changes require rechecking their locators.
 | `python/pllm/runtime/model_binding.py` | `cfc078ba592764212c2dcbab9b28fd5f41cee01abe761587eef8a2a7932d1e7a` |
 | `crates/pllm-compiler/src/decoder_boundary.rs` | `555a80f191039413f86ced4298a5b4f3b5b31c2471f93a114f0cc30b61ca7a91` |
 | `python/pllm/protocols/__init__.py` | `4be9bbbe50883696ebb8a58652356dbffc5ee1eb294a73ee44910552ed2267ff` |
-
-Read-only GKM archive check performed:
-
-```text
-python3 -B paper/artifacts/source-review/2026-10-16-gkm-qualification-v1/check.py --pdf-text
-status: passed
-JSON documents: 6; selected upstream files: 12; local files: 15
-code citations: 41; replayed cached PDF page extracts: 8
-frozen primary records unchanged: true
-fresh full upstream bytes retrieved: false; upstream code executed: false
-```
 
 Both full primary PDFs were separately read, including Maverick's numerical
 evaluation and security appendices; not merely their abstracts or cached notes.

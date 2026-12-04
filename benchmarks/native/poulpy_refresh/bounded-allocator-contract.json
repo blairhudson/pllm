@@ -42,25 +42,6 @@
     "constants": {"PROT_READ": 1, "PROT_WRITE": 2, "MAP_PRIVATE": 2, "MAP_ANON": 4096, "MAP_FAILED": -1},
     "meaning": "header/API identity, not a proof of XNU metadata allocation sizes"
   },
-  "isolated_tests": {
-    "driver": "allocator_probe.py",
-    "installed_toolchain": "1.85.1-aarch64-apple-darwin",
-    "rustc_commit": "4eb161250e340c8f48f66e2b929ef4a5bed7c181",
-    "edition": "2021",
-    "dependencies": [],
-    "download_permitted": false,
-    "compile_seconds": 120,
-    "compile_owner_ceiling_bytes": 536870912,
-    "run_seconds": 30,
-    "run_owner_ceiling_bytes": 134217728,
-    "host_reserve_bytes": 4294967296,
-    "disk_reserve_bytes": 8589934592,
-    "disk_allocation_bytes": 4294967296,
-    "disk_policy": "inherit original guard's 8-GiB disk reserve and 4-GiB growth ceiling; no dependency downloads",
-    "test_threads": 1,
-    "qualification_toolchain": "nightly-2026-05-14",
-    "qualification_toolchain_revalidation_required": true
-  },
   "lifetime_schedule": [
     "Compile public context and serially generate/export one raw key at a time; no prepared 33-key bundle. Sparse and dense key identities remain unchanged.",
     "Affine and ModUp: specialized public key owners only for current operation. End all views, drop owners and require unpoisoned allocator before subsequent stage.",

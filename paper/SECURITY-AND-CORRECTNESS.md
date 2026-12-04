@@ -51,14 +51,12 @@ demonstrated rather than deferred to generic caveats:
    `server_ns`; its joint leakage with messages is outside this theorem. The
    toy witness does not establish an actual runtime timing exploit.
 
-Evidence: `tests/test_paper_boundary_security.py` and
-`paper/artifacts/security/boundary-security-checks.json`. Twelve bounded checks
-passed, including 57,600 head-sharing cases and exhaustive joint distributions
+The twelve bounded checks in `tests/test_paper_boundary_security.py` cover
+57,600 head-sharing cases and exhaustive joint distributions
 for all 16 coalitions in a small **ideal-XOR** lookup model. Three review-added
 checks cover coin-dependent leakage, causal body simulation/conditional masks,
 and packed-input ambiguity. These tests validate finite algebra and
-counterexamples, never the computational DPF assumption. The initial nine-check
-record is retained as `boundary-security-checks.pre-review.json` and is superseded.
+counterexamples, never the computational DPF assumption.
 
 ## 2. Functionality, parties, and adversary
 

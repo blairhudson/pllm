@@ -15,9 +15,9 @@ specify counter packing or a restart protocol.
 
 Pinned author source: `kanav99/dvllm`, commit
 `271637be7196d26a5433ca1e62b1a5357e769a5b`, tree
-`e742e67ed278aba39a440a3d78c782134fe8732c`. Immutable raw files were read and hashed;
-upstream was never built, linked, vendored, or executed. The existing archive is
-`paper/artifacts/source-review/2026-10-16-gkm-qualification-v1/`.
+`e742e67ed278aba39a440a3d78c782134fe8732c`. See the
+[source review](../../paper/COMPETITOR-QUALIFICATION.md) for file and line
+citations. Upstream was never built, linked, vendored, or executed.
 
 | File at the pinned commit | SHA-256 | Relevant evidence |
 | --- | --- | --- |

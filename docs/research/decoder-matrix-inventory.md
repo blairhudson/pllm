@@ -65,9 +65,8 @@ excluded. Those tests do not establish execution of the new binding.
 
 The two binding tests and three generated-family checks now pass in the sixth
 cached wheel's isolated environment, within a 67-test suite. The corrected Qwen3
-configuration remains in the normal tests; the
-[completed source scan](../../paper/artifacts/native-inventory/2026-10-17-installed-v6/scan/report.json)
-retains its original measurement scope.
+configuration remains in the normal tests. See [checkpoint bounds](gkm-checkpoint-bounds.md)
+for the separate source-scan findings.
 
 Historically, the third cached wheel attempt stopped on 704,512 bytes of reported
 `sout` growth, with clean retirement and no source change. It produced no wheel.

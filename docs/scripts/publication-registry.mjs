@@ -186,7 +186,7 @@ const declaredPublicationRegistry = {
     {
       ...page('pllm.research.whitepaper', 'content/research/whitepaper.mdx', '/research/whitepaper', 'whitepaper'),
       citationLinks: ['/learn/concepts/architecture/', '/learn/concepts/privacy-assurance/'],
-      evidenceLinks: ['/downloads/evidence.zip'],
+      evidenceLinks: ['/downloads/current-runtime-2026-09-11.json'],
     },
   ],
 };

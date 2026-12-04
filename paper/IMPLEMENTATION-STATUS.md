@@ -408,10 +408,8 @@ draft claims a new SOTA result.
 - Equalization checks now account for encoded `server_ns` separately from
   arithmetic and non-timing framing. The repaired case and 19 accounting controls
   passed. The original failure's uncaptured frames prevent retrospective attribution.
-- `artifacts/listing1/qwen-fresh-v2/` freezes a separate successful 40+8 Qwen
-  SDK/gateway replay from the earlier fresh-target release chain. Text, actual
-  provider imports and complete model-file locks agree; observed swap growth is
-  zero. It is functionality evidence, not a new performance comparison.
+- A historical 40+8 Qwen run completed through both the SDK and gateway with
+  matching output. Listing 1 shows the experiment configuration.
 - `COMPETITOR-QUALIFICATION.md` pins the public GKM author implementation. Dense
   XOR-PIR, remote full-head execution and full KV are prior art. Original fixed
   point, an exact-W8A8 adaptation and a packed-DPF control have separate labels.

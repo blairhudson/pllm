@@ -1,10 +1,8 @@
 # Poulpy refresh qualification: blocked before allocation
 
-**No encrypted qualification ran. The pinned nightly is installed; native
-compilation/tests remain unrun and gated by conservative free/speculative host
-memory. The standalone consumer dependency lock exists.** Python guard/oracle and
-frozen-identity tests pass;
-this is an admission-only implementation, not a completed two-refresh evaluator.
+**No encrypted qualification ran.** The standalone dependency lock and pinned
+nightly specify the native check. Python tests cover the memory calculation and
+the independent numerical oracle.
 
 User approved a distinct torus qualification profile, Poulpy v0.9.0 generic
 primitives, two sequential encrypted refreshes, one CPU thread, an 8-GiB full
@@ -35,14 +33,13 @@ that. For the **automorphism keys alone**:
 
 These are lower bounds, not full owner estimates. Tensor and both switching
 keys, secret owners, encoders, contexts, module tables, all simultaneous
-raw/prepared copies, scratch, ciphertexts, decoding, allocator overhead and the
-guard still need space. Counting only two ciphertexts or only compressed/raw
+raw/prepared copies, scratch, ciphertexts, decoding and allocator overhead
+still need space. Counting only two ciphertexts or only compressed/raw
 keys would miss the dominant live allocation. A lower bound already above the
 ceiling proves rejection without creating keys or compiling a context.
 
 Native `src/main.rs` uses upstream public preset/layout arithmetic to corroborate
-the independent Python derivation when the parent eventually admits compilation
-and runs it. It never creates a `Module`, key, ciphertext or scratch arena. Its
+the independent Python derivation. It never creates a `Module`, key, ciphertext or scratch arena. Its
 only accepted command is `admission-report`, always ending with exit code 78.
 No environment variable or command-line override enables HE execution.
 
@@ -68,48 +65,28 @@ code. They remain required before any successful two-refresh result. The native
 test is layout arithmetic only. Source preset checks are not a lattice-estimator
 receipt or a whole-circuit convolution/failure bound.
 
-## Build-only handoff
+## Standard Cargo workflow
 
 The standalone consumer `Cargo.lock` is present and its frozen package identities
-are checked without Cargo or native imports. No new resolution is needed for
-that check. Current parent-only standard Cargo commands appear below; native work
-still requires the pinned nightly and sufficient host headroom.
+are checked without Cargo or native imports. Native checks use the pinned
+nightly and the existing consumer lock.
 
 The standalone `[workspace]`, local `.cargo/config.toml`, dated
 `rust-toolchain.toml`, explicit manifest path and explicit `rustup run` avoid root
 Cargo/toolchain changes. Compiler is pinned to nightly-2026-05-14; compilation
-uses one job under D33. Any later build must use the existing consumer lock with
-`--locked`.
+uses one job:
+
+```sh
+cargo +nightly-2026-05-14 check --manifest-path benchmarks/native/poulpy_refresh/Cargo.toml --locked -j 1
+```
+
 Frozen identities do not establish selected features, native build success or
 complete solver allocation bounds. The initial blocked resolution described below
 is historical, not the current lock state.
 
-Operational budgets: resolution 300 s / 1 GiB, toolchain setup 300 s / 1 GiB,
-both compilations together 900 s / 4 GiB; each retains 4 GiB physical host
-reserve, 8 GiB disk reserve plus a 4-GiB build/download allocation. These are
-abort ceilings/allocations, not compiler performance predictions. Guard checks
-aggregate process-group RSS plus 64 MiB helper reserve, global swap-used **and**
-swapout counters, deadline, bounded logs and observation gaps. For single-job
-compilation only, [D33](../../../paper/methods/DECISIONS.md#d33-he-compile-only-host-memory-admission)
-requires at least 8 GiB available from the existing
-`pllm.runtime.benchmark_memory.host_memory()` accounting and normal memory
-pressure. A pressure percentage is not a byte measurement. This supersedes the
-free-plus-speculative-only compilation check, not the allocator/execution guards,
-runtime caps or unproved HE admission. It permits test-binary compilation with
-`--no-run`, not test execution, key generation, encryption or RNG changes.
-Separately, [D35](../../../paper/methods/DECISIONS.md#d35-execute-tiny-he-storage-tests)
-permits only the 31 compiled `staged_storage` ownership tests, with one test
-thread and fresh D33 admission. They use tiny buffers, not HE keys, ciphertexts,
-the solver or refresh. Allocator limits, resource guards and all encrypted
-execution restrictions remain unchanged.
-Existing swap is not additional capacity; additional swap invalidates an
-attempt. Process groups are terminated and remaining descendants killed on
-failure, including a leader that has already exited. Use ordinary Cargo commands
-and tests; keep temporary logs and resource observations in ignored `target/`.
-Git history and the existing dependency lock supply source/version history. No
-receipt collection, source copy, archive or replay verifier is a completion gate.
-Sampling is not a proof of missed peaks and cannot replace a complete
-preallocation bound for HE.
+The backend's 8 GiB owner ceiling and preallocation checks still apply. The
+staged storage tests use tiny buffers; their results do not admit key generation,
+encryption, or refresh.
 
 Historical 2026-10-17 attempts stopped before any child or key allocation:
 93,601,792 bytes (89.27 MiB) of conservative available physical memory was below
@@ -125,12 +102,8 @@ Focused tests (stdlib, no upstream/native crypto execution):
 python3 -m unittest discover -s benchmarks/native/poulpy_refresh/tests -v
 ```
 
-Ten tests cover source-derived key storage, missing-key/shape inventory drift,
-fail-closed admission, independent exact affine composition, every padding slot,
-NaN/shape rejection, conservative memory accounting, swapout despite decreasing
-swap use, deadline enforcement after the final observation, and timeout cleanup
-of a real lightweight parent/grandchild pair.
-These are harness/contract tests, not backend illegal-key/entry/layout tests.
+Tests cover source-derived key storage, inventory drift, fail-closed admission,
+exact affine composition, every padding slot, and nonfinite and shape rejection.
 
 The lower bound already establishes refusal; no additional receipt/replay step is
 required. Do not launch an upstream preset benchmark as a workaround: its convenience

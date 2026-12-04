@@ -3,13 +3,11 @@
 Date: **17 October 2026**. Latest result: **source numeric admission passed;
 complete GKM admission blocked**. A rebuilt installed wheel now executes the
 compiler inventory. The third scan completes source verification and numeric
-bounds; the first two failed receipts remain unchanged.
+bounds after two interrupted attempts.
 
 ## Accepted third scan
 
-The original [source report](../../paper/artifacts/native-inventory/2026-10-17-installed-v6/scan/report.json)
-and [completion result](../../paper/artifacts/native-inventory/2026-10-17-installed-v6/scan/finalization.json)
-retain this measurement. The corrected installed suite passes
+The corrected installed suite passed
 67 tests, including all five previously blocked binding/generated-family checks.
 
 All **290 tensors / 494,032,768 elements** are scanned. All **169 linear/head
@@ -27,9 +25,7 @@ scanner CPU 12.170 seconds, and high-water RSS at the final observation
 Final receipt formatting and interpreter exit remain outside the observation.
 These are source-publication costs, not serving measurements.
 
-The original report deliberately retains `pending_receipt_finalization`.
-Acceptance requires its hash-bound `finalization.json`, whose source admission
-is `pass` and complete-GKM admission remains `blocked`.
+Source admission passed; complete GKM admission remained blocked.
 
 ### Historical counter interpretation
 
@@ -86,12 +82,8 @@ two original attempts; the separately admitted third scan appears above.
 
 ### Earlier failed results
 
-The original
-[first report](../../paper/artifacts/gkm-checkpoint-bounds/2026-10-17-interrupted-v1-v2/receipts/v1/report.json),
-[second report](../../paper/artifacts/gkm-checkpoint-bounds/2026-10-17-interrupted-v1-v2/receipts/v2/report.json)
-and [second admission](../../paper/artifacts/gkm-checkpoint-bounds/2026-10-17-interrupted-v1-v2/receipts/v2/admission.json)
-remain failed results. Old scanner versions live in Git; normal scanner tests
-check current arithmetic, file integrity and admission behavior.
+Both earlier attempts failed. Normal scanner tests check current arithmetic,
+file integrity, and admission behavior.
 
 ## Source identity
 

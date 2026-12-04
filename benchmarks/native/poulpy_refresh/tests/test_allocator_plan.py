@@ -173,15 +173,7 @@ class AllocationPlanTests(unittest.TestCase):
             ledger.allocate(f"next_baby/{i}", P["S"]["d"](2, 27))
         self.assertEqual(ledger.charged, P["plan"]()["factor_2_evaluation_known_charge_bytes"])
 
-    def test_isolated_commands_cannot_build_dependencies(self):
-        runner = runpy.run_path(str(HERE / "allocator_probe.py"))
-        commands = runner["commands"](HERE / "target/unused-test-path")
-        self.assertEqual(len(commands["compile"]), 2)
-        for command in commands["compile"]:
-            self.assertEqual(command[:4], ["rustup", "run", "1.85.1", "rustc"])
-            self.assertNotIn("cargo", command)
-            self.assertNotIn("--install", command)
-        self.assertIn("--test-threads=1", commands["run"][0])
+    def test_allocator_fixtures_are_standalone(self):
         # These fixtures are not Cargo integration-test entry points. The unit
         # file needs its allocator parent module; only direct rustc includes it.
         self.assertTrue((HERE / "tests/allocator/unit.rs").is_file())

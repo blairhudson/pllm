@@ -31,11 +31,9 @@ def _pipeline(model):
 
 
 def test_recorded_seven_file_pin_is_independently_recomputed():
-    record = json.loads((Path(__file__).resolve().parents[1]
-        / "paper/artifacts/listing1/qwen-fresh-v2/source-lock-before.json").read_text())
-    assert record["revision"] == record["commit"] == "7ae557604adf67be50417f59c2c2f167def9a775"
-    assert len(record["files"]) == 7
-    assert _digest(record["files"]) == record["checkpoint_digest"] == PIN
+    files = json.loads((Path(__file__).parent / "fixtures/qwen25_checkpoint_files.json").read_text())
+    assert len(files) == 7
+    assert _digest(files) == PIN
 
 
 @pytest.mark.parametrize("pin", ["", "a" * 63, "a" * 65, "A" * 64, "g" * 64, 123, True, b"a" * 64])

@@ -27,8 +27,7 @@ requires rechecking the relevant finding.
 | --- | --- | --- |
 | [GKM PDF](../../papers/r19-open-weight-verifiable.pdf) | [ePrint 2026/1849](https://eprint.iacr.org/2026/1849), cached unversioned snapshot. Exact revision correspondence remains unspecified; do not call it v1. | `e1863980621e0bbd2d446b43f2d9415318ebeec400b0e6c818685752f6448e1d` |
 | [Maverick PDF](../../papers/r24-maverick.pdf) | [arXiv:2609.10264v1](https://arxiv.org/abs/2609.10264v1), 9 September 2026, confirmed by PDF stamp. | `c9570fdeb51a26f9d707bcc7bf485f2001e7d3e15ebdf34815123935a1e8e2a0` |
-| [GKM code lock](../artifacts/source-review/2026-10-16-gkm-qualification-v1/code-lock.json) | `kanav99/dvllm@271637be7196d26a5433ca1e62b1a5357e769a5b`, tree `e742e67ed278aba39a440a3d78c782134fe8732c`, 1 October 2026; twelve selected files, not an artifact-wide audit or evaluated-build identity. | `0575902701e9eae051965a2b1cd651e0ef30dcb70349248739cfe5e2b46c04ab` |
-| [GKM primary locators](../artifacts/source-review/2026-10-16-gkm-qualification-v1/primary-locators.json) | Physical PDF page extracts, with individual hashes. | `57b9c3807d9542b89d292dc6906cdcd6d333d55568373297ecbf32d3b7e1b6a2` |
+| [GKM author code](https://github.com/kanav99/dvllm/tree/271637be7196d26a5433ca1e62b1a5357e769a5b) | Twelve selected files at commit `271637be7196d26a5433ca1e62b1a5357e769a5b`, 1 October 2026. | Git tree `e742e67ed278aba39a440a3d78c782134fe8732c` |
 
 Both complete primary PDFs were independently read before the canonical draft.
 The [coverage audit](../TEN-METHOD-COVERAGE.md),

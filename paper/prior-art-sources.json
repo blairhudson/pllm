@@ -106,19 +106,7 @@
       "commit": "271637be7196d26a5433ca1e62b1a5357e769a5b",
       "tree": "e742e67ed278aba39a440a3d78c782134fe8732c",
       "review": "paper/COMPETITOR-QUALIFICATION.md",
-      "artifact_directory": "paper/artifacts/source-review/2026-10-16-gkm-qualification-v1",
-      "status": "quarantined_specification_oracle_only",
-      "scope": "Dated static qualification of selected public author source paths; full-file hashes and bounded extracts. Upstream code was never built, executed, imported or linked. No model, operator, provider or benchmark execution.",
-      "primary_record_preservation": "All pre-existing fields and records remain unchanged; their original raw manifest hash and canonical content hash are retained in primary-locators.json. This append does not rewrite older source-review snapshots.",
-      "source_availability": "Public selected source bytes retrieved successfully at the pinned commit. Repository metadata links ePrint 2026/1849; evaluated-build identity remains unresolved.",
-      "selected_code_files": 12,
-      "disposition": "Mandatory closest complete-system comparator. Original numerical implementation, proposed exact-W8A8 dense-PIR GKM-derived adaptation, and packed-DPF architecture control remain distinct. Missing or mismatched evidence is unresolved, not exclusion.",
-      "records": {
-        "paper/artifacts/source-review/2026-10-16-gkm-qualification-v1/code-lock.json": "0575902701e9eae051965a2b1cd651e0ef30dcb70349248739cfe5e2b46c04ab",
-        "paper/artifacts/source-review/2026-10-16-gkm-qualification-v1/primary-locators.json": "57b9c3807d9542b89d292dc6906cdcd6d333d55568373297ecbf32d3b7e1b6a2",
-        "paper/artifacts/source-review/2026-10-16-gkm-qualification-v1/local-locators.json": "88ced8251bb25a6cc09e7dbc5ace838e34b0a3acefb2357f56eec3fc6513e62e",
-        "paper/artifacts/source-review/2026-10-16-gkm-qualification-v1/repository-record.json": "9d1eb8ba3ed5057303f2b53260c5771fb96e12a15786c9a63026e3911011473c"
-      }
+      "scope": "Static review of pinned author source for specification and comparison. Identity with the paper's evaluated build remains unresolved."
     }
   ]
 }

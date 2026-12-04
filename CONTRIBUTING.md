@@ -13,18 +13,14 @@ Install the checkout in `.venv` with Maturin. Rerun this block after Rust
 changes; Python edits are picked up directly.
 
 ```bash
-(
-  mkdir -p target && build_dir=$(mktemp -d "$PWD/target/local-build.XXXXXXXX") || exit
-  trap 'cargo clean --quiet --target-dir "$build_dir" || exit 1' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  export CARGO_TARGET_DIR="$build_dir"
-  uv run --no-sync maturin develop --profile dev --locked --uv -j 1
-)
+mkdir -p target
+build_dir=$(mktemp -d "$PWD/target/local-build.XXXXXXXX")
+CARGO_TARGET_DIR="$build_dir" uv run --no-sync maturin develop --profile dev --locked --uv -j 1
+cargo clean --target-dir "$build_dir"
 ```
 
-Each build starts with an empty Cargo directory and removes it on shell exit,
-including after build failure. Downloaded dependencies stay in the tool caches.
+Run `cargo clean --target-dir "$build_dir"` after a failed or interrupted build
+as well. Downloaded dependencies stay in the tool caches.
 The editable install remains usable through `uv run --no-sync pllm`. Keep
 `--no-sync` in this environment so uv does not trigger another editable build.
 Rust sources live in `crates/`; Python sources live in `python/pllm/`.
@@ -32,12 +28,14 @@ Rust sources live in `crates/`; Python sources live in `python/pllm/`.
 ## Build a wheel
 
 For benchmarks or installed-wheel tests, build and install an optimized wheel
-before the disposable build directory is removed. Replace the `maturin develop`
-line in the block above with:
+before cleaning the disposable Cargo directory:
 
 ```bash
-uv run --no-sync maturin build --release --locked -j 1 --out "$build_dir/wheels" &&
+mkdir -p target
+build_dir=$(mktemp -d "$PWD/target/local-build.XXXXXXXX")
+CARGO_TARGET_DIR="$build_dir" uv run --no-sync maturin build --release --locked -j 1 --out "$build_dir/wheels" &&
   uv pip install --reinstall --no-deps "$build_dir"/wheels/*.whl
+cargo clean --target-dir "$build_dir"
 ```
 
 Cleanup removes the wheel file; the installation stays usable. Test it with
@@ -52,15 +50,18 @@ for publication.
 
 ## Experiments and results
 
-Keep reusable experiment `.py` files in `examples/` and retain ordinary benchmark
-outputs for reported results in `docs/evidence/`. These are the evidence record;
-correctness belongs in normal tests. Preserve the benchmark's own workload,
-configuration, build, and metric fields.
+Keep reusable experiment `.py` files in `examples/`, ordinary benchmark
+outputs in `docs/evidence/` or `paper/artifacts/`, and cited source papers in
+`papers/`. Correctness belongs in normal tests. Keep benchmark outputs intact,
+including their workload, configuration, build, and metric fields.
 
 Do not add separate receipt collections, source copies, environment dumps,
 nested archives, or custom archive validators. Temporary diagnostics belong in
-ignored `target/`. Git history supplies old source and change history. Simplify
-legacy collections as they are touched, retaining useful results and tests.
+ignored `target/`. Git history supplies old source and change history.
+
+Declare request limits with `ExecutionBudget` and benchmark timeouts and memory limits
+with `Sampling` and `BenchmarkResourcePolicy`. The framework checks admission
+and monitors running benchmarks.
 
 ## Run the documentation site
 
@@ -117,7 +118,7 @@ uv run --no-sync pytest
 Direct Cargo checks reuse `target/debug` for dependency builds. The dev profile
 keeps line tables for backtraces and does not save incremental state. Use
 `CARGO_INCREMENTAL=1` if you want incremental caching for a longer edit loop.
-For a one-off check, run `cargo test` in the same disposable build block above.
+For a one-off check, set `CARGO_TARGET_DIR` to the disposable directory when running `cargo test`.
 
 To reclaim older Cargo output, run `cargo clean --profile dev` or
 `cargo clean --release` from an idle checkout. Use the profile-specific commands:

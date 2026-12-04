@@ -21,7 +21,9 @@ adaptations require the author's approval before implementation. The current
 manuscript and historical configuration results do not complete that study.
 
 Experiments use reusable `.py` definitions in `examples/` and ordinary benchmark
-outputs in `docs/evidence/`. Correctness belongs in normal tests. Build wheels
+outputs in `docs/evidence/` or `paper/artifacts/`. Cited PDFs are cached in
+`../papers/` for reading, text search, and citation checks. Correctness belongs
+in normal tests. Build wheels
 with standard uv/Maturin commands; see [CONTRIBUTING.md](../CONTRIBUTING.md).
 Do not add parallel receipt collections, environment inventories, copied sources
 or archive-verification workflows.
@@ -35,23 +37,15 @@ Publication references:
 - `COMPETITOR-QUALIFICATION.md`: pinned author implementation, exact construction
   mapping, adaptation tracks and outstanding complete-decoder comparison gates.
 - `SECURITY-AND-CORRECTNESS.md`: exactness and a conditional static, untimed
-  four-provider argument, with bounded witnesses in `artifacts/security/`.
+  four-provider argument, with bounded witnesses in `../tests/test_paper_boundary_security.py`.
 - `IMPLEMENTATION-EVIDENCE.md`: ordinary test entry points and a concise historical
   summary. `artifacts/conformance/` retains original benchmark/numerical outputs.
-- `artifacts/listing1/`: exact published Qwen listing through SDK and ASGI gateway.
+- `../examples/papers/prepared.py`: runnable prepared decoder experiment.
 - `HISTORICAL-RESULTS.md` and `artifacts/historical-results-v1.json`: four original
   cohorts with raw replicate identities, separate windows and unknowns retained.
 
-Historical table check, from the repository root:
-
-```bash
-node scripts/audit_publication_evidence.mjs --check
-```
-
-The table auditor's `--write` regenerates its JSON and historical Markdown;
-it validates the manuscript table strings rather than rewriting manuscript prose.
-Security witnesses run with `.venv/bin/python -m pytest -q
-tests/test_paper_boundary_security.py`; the artifact README records their scope.
+Run the security witnesses with
+`uv run --no-sync pytest -q tests/test_paper_boundary_security.py`.
 
 Pandoc produces website articles and both technical PDFs. The whitepaper uses Pandoc plus
 its dedicated HTML/CSS print layout, rendered to PDF by headless Chrome or
@@ -80,7 +74,7 @@ paper target remains 8–10 pages. It writes PDFs under `docs/build/papers/`,
 copies downloadable PDFs and deterministic source archives to
 `docs/public/downloads/`, and renders the website pages under
 `docs/content/research/`. All these outputs are ignored by Git. The ordinary
-`npm --prefix docs run build` regenerates papers and evidence downloads before
+`npm --prefix docs run build` regenerates papers and the benchmark download before
 building the site; no prebuilt paper assets are needed in a clean checkout.
 Missing citations and other Pandoc warnings fail the build.
 

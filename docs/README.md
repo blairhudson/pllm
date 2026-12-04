@@ -97,8 +97,8 @@ no owner or repository URL is hardcoded.
   normalization redirects are emitted. `public/releases/<release>/` holds
   immutable machine indexes.
 
-Canonical paper sources and print styles live in `../paper/`; evidence lives in
-`evidence/`. `scripts/build-papers.py`, `scripts/render-paper-figures.py`, and
+Canonical paper sources and print styles live in `../paper/`; benchmark outputs
+live in `evidence/`. `scripts/build-papers.py`, `scripts/render-paper-figures.py`, and
 `scripts/prepare-downloads.py` run through the normal docs build. Use
 `npm run papers` for publications alone. Generated PDFs, archives, figures,
 publication MDX, and download copies are ignored, never committed. Intermediate

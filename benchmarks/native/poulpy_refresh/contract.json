@@ -128,34 +128,5 @@
     "admission": "blocked even by prepared automorphism payload alone; unbounded categories must never be treated as zero",
     "cleanup": "new child process group; TERM then KILL on any error/timeout/resource breach; kill remaining group after root exit; retain traces and explicit cleanup status"
   },
-  "build": {
-    "jobs": 1,
-    "compile_host_memory_source": "pllm.runtime.benchmark_memory.host_memory",
-    "compile_minimum_available_bytes": 8589934592,
-    "compile_required_pressure": "normal",
-    "toolchain_setup_seconds": 300,
-    "resolution_seconds": 300,
-    "compile_seconds": 900,
-    "toolchain_or_resolution_owner_ceiling_bytes": 1073741824,
-    "compile_owner_ceiling_bytes": 4294967296,
-    "host_reserve_bytes": 4294967296,
-    "disk_reserve_bytes": 8589934592,
-    "estimated_download_and_build_disk_bytes": 4294967296,
-    "estimate_basis": "operational admission allocation, not measured compiler use or a proven compiler-space estimate; abort on guard breach",
-    "additional_swap_bytes": 0,
-    "additional_swapout_pages": 0,
-    "tests": "compile native tests with cargo test --release --locked --no-run; execute focused Python guard/oracle tests; D35 separately permits only the 31 compiled staged_storage tiny-buffer ownership tests with one test thread after fresh D33 admission",
-    "storage_test_scope": {
-      "decision": "D35",
-      "target": "staged_storage",
-      "expected_tests": 31,
-      "test_threads": 1,
-      "host_admission": "fresh D33 admission; existing allocator and resource guards unchanged",
-      "he_keys_ciphertexts_solver_refresh": false,
-      "rng_pin_changes_or_backend_adoption": false
-    },
-    "global_toolchain_changes": false,
-    "root_workspace_changes": false,
-    "failed_attempt_logs": "ordinary uniquely named logs under ignored target/; never overwrite prior attempts"
-  }
+  "native_validation": "Use the pinned toolchain and ordinary locked Cargo commands; encrypted refresh remains blocked by its runtime memory contract."
 }

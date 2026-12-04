@@ -1203,16 +1203,9 @@ test('technical draft preserves archived evidence and explicit unfinished gates'
   };
   const memoryGain = (peak('resident') / peak('paged')).toFixed(2);
   assert.ok(paper.includes(`${memoryGain}\\times`));
-  for (const gate of ['E2', 'E3', 'A1']) assert.ok(paper.includes(`[${gate}: evidence to add]`));
-  const generated = JSON.parse(fs.readFileSync(path.join(root,
-    'paper/artifacts/conformance/2026-10-16-installed-v4/generated-conformance.json'), 'utf8'));
-  assert.equal(generated.length, 3);
-  assert.ok(generated.every((row) => row.tiled_vs_untiled_bit_exact));
-  const exactValues = generated.reduce((sum, row) => sum + row.exact_tiled_vs_untiled_values, 0);
-  assert.ok(paper.includes(exactValues.toLocaleString('en-US')));
-  assert.ok(paper.includes('[E1: generated implementation checks recorded]'));
-  assert.ok(paper.includes('This manuscript is a draft.'));
-  assert.ok(paper.includes('Placeholders identify evidence that is necessary for publication.'));
+  for (const gate of ['P1-D/E2', 'P1-D/E3', 'P1-E/A1']) assert.ok(paper.includes(`[${gate}:`));
+  assert.ok(paper.includes('29,592'));
+  assert.ok(paper.includes('This paper is a draft.'));
   assert.ok(paper.includes('54605c1bcc699d801bc3b62d9b02c17d69a56f0e'));
   assert.ok(!fs.existsSync(path.join(root, 'pllm-paper-v2.md')));
   assert.doesNotMatch(whitepaper, /\$\$/);
@@ -1221,7 +1214,7 @@ test('technical draft preserves archived evidence and explicit unfinished gates'
 });
 
 test('paper, whitepaper, evidence, and generated CLI help remain downloadable', () => {
-  for (const file of ['paper.pdf', 'paper-source.zip', 'paper-arxiv-source.zip', 'whitepaper.pdf', 'whitepaper-source.zip', 'current-runtime-2026-09-11.json', 'evidence.zip', 'cli-help.txt']) {
+  for (const file of ['paper.pdf', 'paper-source.zip', 'paper-arxiv-source.zip', 'whitepaper.pdf', 'whitepaper-source.zip', 'current-runtime-2026-09-11.json', 'cli-help.txt']) {
     assert.ok(fs.statSync(path.join(siteRoot, 'public/downloads', file)).size > 0, file);
   }
 });
