@@ -1,37 +1,48 @@
 # Contributing
 
-## Install the checkout
+## Develop locally
 
 Install [UV](https://docs.astral.sh/uv/) and the Rust toolchain selected by
-`rust-toolchain.toml`, then run this from the repository root:
+`rust-toolchain.toml`. From the repository root, set up the dev environment once:
 
 ```bash
-uv tool install --force .
-pllm --version
+uv sync --locked --no-install-project
 ```
 
-This builds the native extension and installs the current checkout as the
-`pllm` command. Run the install command again after changing Python or Rust
-source that you want to test through the installed CLI.
+Install the checkout in `.venv` with Maturin. Rerun this block after Rust
+changes; Python edits are picked up directly.
 
-Rust sources live in `crates/`; Python sources live in `python/pllm/`. Do not
-add another Python package at the repository root.
+```bash
+(
+  mkdir -p target && build_dir=$(mktemp -d "$PWD/target/local-build.XXXXXXXX") || exit
+  trap 'cargo clean --quiet --target-dir "$build_dir" || exit 1' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  export CARGO_TARGET_DIR="$build_dir"
+  uv run --no-sync maturin develop --profile dev --locked --uv -j 1
+)
+```
+
+Each build starts with an empty Cargo directory and removes it on shell exit,
+including after build failure. Downloaded dependencies stay in the tool caches.
+The editable install remains usable through `uv run --no-sync pllm`. Keep
+`--no-sync` in this environment so uv does not trigger another editable build.
+Rust sources live in `crates/`; Python sources live in `python/pllm/`.
 
 ## Build a wheel
 
-Use the standard uv/Maturin workflow from the repository root:
+For benchmarks or distribution, build an optimized wheel. Use the same block
+with this command in place of `maturin develop`:
 
 ```bash
-uv sync --group dev
-uv run --no-sync maturin build --release --locked --out dist
+uv run --no-sync maturin build --release --locked -j 1 --out dist
 ```
 
-Maturin's normal `--offline` and `-j 1` options are available when needed.
-Build outputs stay ignored. No separate build receipt or attestation wrapper is
-required. When testing an installed wheel, use `pytest -o pythonpath=` so the
-checkout's Python package does not shadow the installation.
-Use `uv run --no-sync` for those checks: an ordinary `uv run` can reinstall the
-editable checkout in place of the wheel being tested.
+Only the wheel goes to `dist/`; repeat builds for the same version and platform
+reuse the same filename. Both commands accept `--offline`. No separate build
+receipt is required. When testing an installed wheel, use
+`uv run --no-sync python -m pytest -o pythonpath=` so the checkout's Python
+package does not shadow the installation.
 
 ## Experiments and results
 
@@ -93,15 +104,25 @@ Run checks relevant to your change before opening a pull request:
 cargo test
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-uv run ruff check python/pllm scripts docs/scripts docs/tests tests
-uv run pytest
+uv run --no-sync ruff check python/pllm scripts docs/scripts docs/tests tests
+uv run --no-sync pytest
 ```
+
+Direct Cargo checks reuse `target/debug` for dependency builds. The dev profile
+keeps line tables for backtraces and does not save incremental state. Use
+`CARGO_INCREMENTAL=1` if you want incremental caching for a longer edit loop.
+For a one-off check, run `cargo test` in the same disposable build block above.
+
+To reclaim older Cargo output, run `cargo clean --profile dev` or
+`cargo clean --release` from an idle checkout. Use the profile-specific commands:
+plain `cargo clean` would also remove unrelated experiments and diagnostics
+stored under `target/`.
 
 For documentation changes:
 
 ```bash
-uv run python scripts/docs_regen.py
-uv run python scripts/docs_regen.py --check
+uv run --no-sync python scripts/docs_regen.py
+uv run --no-sync python scripts/docs_regen.py --check
 npm --prefix docs run typecheck
 npm --prefix docs run build
 ```

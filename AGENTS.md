@@ -2,6 +2,9 @@
 
 - Build wheels with standard uv/Maturin commands and normal tool options. See
   `CONTRIBUTING.md`; do not add bespoke build wrappers or attestation drivers.
+- Use a disposable Cargo directory for local native installs and wheel builds.
+  Keep only requested wheels in `dist/`; use profile-scoped Cargo cleanup for
+  older build output because `target/` also holds experiment diagnostics.
 - Experiment evidence is a reusable `.py` experiment plus the ordinary benchmark
   output. Use normal tests for correctness.
 - Do not add receipt collections, copied source trees, environment dumps, nested
