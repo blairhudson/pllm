@@ -403,7 +403,7 @@ def test_tiny_sdk_same_client_two_fresh_successes(tiny, monkeypatch):
 
 
 @pytest.mark.parametrize("tiny", [2], indirect=True)
-def test_tiny_sdk_same_client_recovers_after_native_b_failure(tiny, monkeypatch):
+def test_tiny_sdk_recovers_with_fresh_client_after_native_b_failure(tiny, monkeypatch):
     fingerprints = observe_serial_material(tiny, monkeypatch)
     tiny.fault = True
     markers = []
@@ -418,10 +418,17 @@ def test_tiny_sdk_same_client_recovers_after_native_b_failure(tiny, monkeypatch)
         assert len(markers) == 1 and markers[0][:3] == ("worker_b", "finish", "failed")
         assert tiny.reconstructed == 0 and not tiny.results and tiny.exchanges[1] == 0
         first = assert_serial_retired(tiny, client, 1)
-        source, errors = client._core._source, tuple(tiny.native_errors)
-        tiny.fault = False  # Disable only this test's packet corruptor; do not repair SDK state.
-        consume_serial_success(tiny, client)
-        second = assert_serial_retired(tiny, client, 2)
-        assert client._core._source is source and tuple(tiny.native_errors) == errors
+        errors = tuple(tiny.native_errors)
+        with pytest.raises(ProtocolError, match="retained request history prevents readmission") as refused:
+            consume_serial_success(tiny, client)
+        assert refused.value.status_code == 409
+        assert assert_serial_retired(tiny, client, 1) is first
+
+    tiny.fault = False
+    with OpenAI(experiment=tiny.experiment, role_connections=tiny.connections, timeout=30) as fresh:
+        fresh._core._result_hook = tiny.results.append
+        consume_serial_success(tiny, fresh)
+        second = assert_serial_retired(tiny, fresh, 2)
+        assert tuple(tiny.native_errors) == errors
         assert tiny.reconstructed == 1 and len(markers) == 1
         assert_fresh_serial_owners(tiny, fingerprints, first, second)
