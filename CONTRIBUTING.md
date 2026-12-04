@@ -31,18 +31,24 @@ Rust sources live in `crates/`; Python sources live in `python/pllm/`.
 
 ## Build a wheel
 
-For benchmarks or distribution, build an optimized wheel. Use the same block
-with this command in place of `maturin develop`:
+For benchmarks or installed-wheel tests, build and install an optimized wheel
+before the disposable build directory is removed. Replace the `maturin develop`
+line in the block above with:
 
 ```bash
-uv run --no-sync maturin build --release --locked -j 1 --out dist
+uv run --no-sync maturin build --release --locked -j 1 --out "$build_dir/wheels" &&
+  uv pip install --reinstall --no-deps "$build_dir"/wheels/*.whl
 ```
 
-Only the wheel goes to `dist/`; repeat builds for the same version and platform
-reuse the same filename. Both commands accept `--offline`. No separate build
-receipt is required. When testing an installed wheel, use
-`uv run --no-sync python -m pytest -o pythonpath=` so the checkout's Python
-package does not shadow the installation.
+Cleanup removes the wheel file; the installation stays usable. Test it with
+`uv run --no-sync python -m pytest -o pythonpath=` so the checkout does not
+shadow the installation. Rerun `maturin develop` to switch back to editable
+development.
+
+If you need to hand off a wheel file, build with `--out dist` instead
+and remove the file when done. Rebuild older wheels from Git history and the
+committed locks rather than keeping local copies. See [RELEASING.md](RELEASING.md)
+for publication.
 
 ## Experiments and results
 
