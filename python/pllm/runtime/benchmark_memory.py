@@ -1,7 +1,8 @@
-"""Whole-topology benchmark memory admission, before loading tensor values.
+"""Whole-topology memory admission and benchmark storage observation.
 
-These are conservative allocation estimates, not measured peak RSS or a proof
-against OOM. Runtime pressure monitoring and Docker hard limits supplement them.
+Admission estimates allocations before loading tensor values. They are not
+measured peak RSS or a proof against OOM. Runtime pressure monitoring and Docker
+hard limits supplement them.
 Swap never increases the admission budget. Backend selection never changes a
 Pipeline, privacy topology, kernel, or an enforced-WAN measurement into an estimate.
 """
@@ -35,6 +36,61 @@ class BenchmarkMemoryError(RuntimeError):
 
 def host_reserve_bytes(total: int) -> int:
     return max(GiB, total // 8)
+
+
+def client_body_placement_snapshot(client: Any, model_id: str) -> dict[str, Any] | None:
+    """Sample public body storage after a response; never report it as peak RAM."""
+    if client is None:
+        return None
+    core = client._core
+    # Direct execution owns body weights in its engine, outside the bundle sampler.
+    if getattr(core, "_local_engine", None) is not None:
+        return None
+    with core._transformer_state_lock:
+        state = core._transformer_states.get(model_id)
+    if state is None:
+        return None
+    bundle = state.bundle
+    stages = {
+        key: stage for key, stage in bundle.stages.items()
+        if stage.layer_index is not None and stage.op == "linear"
+    }
+    local = {key: stage for key, stage in stages.items() if stage.client_weight is not None}
+    from .paged import PagedGEMM
+
+    paged = {
+        key: stage.client_weight for key, stage in local.items()
+        if isinstance(stage.client_weight, PagedGEMM)
+    }
+    with bundle._local_lock:
+        snapshots = set(bundle._local_matrices)
+        metal_snapshots = dict(bundle._body_metal_matrices)
+    local_macs = sum(stage.in_features * stage.out_features for stage in local.values())
+    total_macs = sum(stage.in_features * stage.out_features for stage in stages.values())
+    return {
+        "schema": "pllm.client_body_placement.v1",
+        "sample_boundary": "after-final-measured-response",
+        "local_stage_count": len(local),
+        "remote_stage_count": len(stages) - len(local),
+        "client_body_i8_weight_bytes": sum(
+            stage.client_weight.nbytes for key, stage in local.items() if key not in paged
+        ),
+        "client_body_paged_weight_bytes": sum(matrix.weight_bytes for matrix in paged.values()),
+        "client_body_paged_metadata_bytes": sum(matrix.metadata_bytes for matrix in paged.values()),
+        "client_body_paged_transient_weight_bytes": max(
+            (matrix.transient_weight_bytes for matrix in paged.values()), default=0
+        ),
+        "client_body_scale_bytes": sum(stage.client_weight_scales.nbytes for stage in local.values()),
+        "native_body_i8_snapshot_bytes": sum(
+            stage.client_weight.nbytes for key, stage in local.items() if key in snapshots and key not in paged
+        ),
+        "metal_body_i8_snapshot_bytes": sum(
+            matrix.weight_bytes for key, matrix in metal_snapshots.items() if key in local
+        ),
+        "declared_body_linear_macs_per_row_client": local_macs,
+        "declared_body_linear_macs_per_row_remote": total_macs - local_macs,
+        "peak_client_memory_bytes": None,
+    }
 
 
 class ResourcePolicyReadings:

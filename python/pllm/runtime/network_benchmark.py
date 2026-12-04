@@ -20,8 +20,9 @@ from pllm.deployment.selection import SelectedClientFactory
 
 from .benchmark_cli import _comparison_key, build_loopback_report
 from .benchmark_history import BenchmarkRun
-from .dashboard import _sampling_choice, _validate_request_temperature, client_body_placement_snapshot
+from .benchmark_memory import client_body_placement_snapshot
 from .http_gateway import resource_dict
+from .response_execution import _sampling_choice, _validate_request_temperature
 
 
 def _diagnostic_client(client, lease=None):

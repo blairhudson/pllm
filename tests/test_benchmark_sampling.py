@@ -17,9 +17,9 @@ from pllm.runtime.dashboard import (
     DashboardConfig,
     DashboardRuntime,
     OTelStore,
-    _sampling_choice,
     create_dashboard_app,
 )
+from pllm.runtime.response_execution import _sampling_choice
 
 
 INVALID = [True, False, -0.1, 2.1, float("nan"), float("inf"), "0", 10**1000]

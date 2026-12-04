@@ -3,10 +3,11 @@
 The runtime supplies its existing capture, telemetry and retirement owners. Both
 dashboard requests and owned benchmark-worker dispatch execute these same calls.
 """
-import time
 import hashlib
 import json
+import math
 import sys
+import time
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from pathlib import Path
@@ -14,6 +15,37 @@ from pathlib import Path
 
 _NUMERIC_REFUSAL = "numeric_domain_rejected"
 _BENCHMARK_REQUEST_FAILED = "benchmark response request failed"
+
+
+class _IncompleteResponseError(RuntimeError):
+    pass
+
+
+def _validate_request_temperature(value: float | None) -> float | None:
+    if value is None:
+        return None
+    if type(value) not in (int, float) or not 0 <= value <= 2 or not math.isfinite(value):
+        raise ValueError("temperature must be a finite number in [0, 2], not Boolean")
+    return float(value)
+
+
+def _sampling_choice(temperature: float | None) -> dict[str, float | str | None]:
+    from .client import _sampling_temperature
+
+    requested = _validate_request_temperature(temperature)
+    effective = _sampling_temperature({"temperature": requested})
+    return {
+        "requested_temperature": requested,
+        "effective_temperature": effective,
+        "mode": "greedy" if effective == 0 else "temperature",
+        "top_p": None,
+    }
+
+
+def _validate_output_digest_capture(value: bool) -> bool:
+    if type(value) is not bool:
+        raise ValueError("capture_output_digest must be Boolean")
+    return value
 
 
 class _LoopbackRefusalAttempt:
@@ -418,9 +450,6 @@ def _benchmark_chat_span_errors(span, completion):
 
 def run_chat(runtime, prompt, max_output_tokens):
     self = runtime
-    # Validation/sampler identity is shared with the dashboard's public contract.
-    from .dashboard import (_validate_request_temperature, _validate_output_digest_capture,
-                            _sampling_choice, _IncompleteResponseError)
     capture = getattr(self, "_active_run", None)
     completion = _response_completion_capture.get()
     if completion is not None and completion.root is not capture:

@@ -1055,7 +1055,7 @@ def build_loopback_report(
         replicated_body_accounting,
     )
 
-    from .dashboard import _sampling_choice, _validate_output_digest_capture
+    from .response_execution import _sampling_choice, _validate_output_digest_capture
     from .benchmark_delegated import fss_body_accounting
 
     capture_output_digest = _validate_output_digest_capture(capture_output_digest)
@@ -1755,7 +1755,7 @@ def _run_once(
     local_runtime=None,
     _numeric_request=None,
 ) -> dict[str, Any] | str:
-    from .dashboard import _validate_output_digest_capture, _validate_request_temperature
+    from .response_execution import _validate_output_digest_capture, _validate_request_temperature
     from .prompt_input import is_token_input, reject_prepared_input
     reject_prepared_input(prompt)
     if local_runtime is None and is_token_input(prompt):
@@ -1967,7 +1967,7 @@ def _run_loopback_benchmark(
         docker = backend != "native"
         if docker_network is not None and docker_network.bytes_per_second is not None:
             raise ValueError("WAN emulation owns rates; Docker link rate cannot also be set")
-    from .dashboard import _validate_output_digest_capture, _validate_request_temperature
+    from .response_execution import _validate_output_digest_capture, _validate_request_temperature
 
     capture_output_digest = _validate_output_digest_capture(capture_output_digest)
     temperature = _validate_request_temperature(temperature)

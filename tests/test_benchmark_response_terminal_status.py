@@ -9,8 +9,9 @@ from pllm.runtime.benchmark_cli import LoopbackBenchmarkError, _accepted_respons
 from pllm.runtime.benchmark_failure import SCHEMA as FAILURE_SCHEMA
 from pllm.runtime.benchmark_history import BenchmarkHistory
 from pllm.runtime.dashboard import (
-    DashboardConfig, DashboardRuntime, OTelStore, _IncompleteResponseError, _RunCapture,
+    DashboardConfig, DashboardRuntime, OTelStore, _RunCapture,
 )
+from pllm.runtime.response_execution import _IncompleteResponseError
 from pllm.runtime.types import Response, ResponseEvent, response_events
 
 

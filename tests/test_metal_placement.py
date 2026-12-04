@@ -31,8 +31,8 @@ pytestmark = pytest.mark.skipif(
 def test_metal_prepared_placement_matches_cpu_logits_kv_and_reuses_snapshots(
     tmp_path, monkeypatch, family, placement
 ):
+    from pllm.runtime.benchmark_memory import client_body_placement_snapshot
     from pllm.runtime.metal import MetalCompiledMatrix
-    from pllm.runtime.dashboard import client_body_placement_snapshot
     from pllm.runtime.semantic_executor import SemanticDecoderRuntime
 
     root = create_tiny_llama_checkpoint(
@@ -81,6 +81,7 @@ def test_metal_prepared_placement_matches_cpu_logits_kv_and_reuses_snapshots(
         )
         states.clear()
         with build_roles(candidate) as roles, roles.client(bundle_cache_mode="off") as client:
+            client.prepare_response("Private input.", max_output_tokens=2)
             result = client.responses.create(
                 input="Private input.", max_output_tokens=2, temperature=0
             )

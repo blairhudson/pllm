@@ -794,7 +794,7 @@ def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry
     if getattr(args, "input_file", None) is not None:
         raise ResolutionError("BENCHMARK_FORWARD_INPUTS", "--input-file requires a forward BenchmarkSuite")
     selection = _network_selection(args, gateway=False)
-    from pllm.runtime.dashboard import _sampling_choice, _validate_request_temperature
+    from pllm.runtime.response_execution import _sampling_choice, _validate_request_temperature
 
     try:
         _validate_request_temperature(args.temperature)

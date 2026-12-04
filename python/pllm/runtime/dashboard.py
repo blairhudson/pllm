@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import math
 import os
 import re
 import secrets
@@ -34,89 +33,22 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
 )
 from pllm.configuration import Model
 from pllm.sources import TinyModel
-from pllm.runtime.client import OpenAI, _sampling_temperature
+from pllm.runtime.client import OpenAI
 from pllm.runtime.servers import LocalTopology, build_roles
 from pllm.runtime.benchmark_history import (
     MAX_LIMIT,
     SCHEMA_VERSION,
     BenchmarkHistory,
 )
+from pllm.runtime.benchmark_memory import client_body_placement_snapshot
+from pllm.runtime.response_execution import (
+    _sampling_choice,
+    _validate_output_digest_capture,
+    _validate_request_temperature,
+)
 
 
 _RUN_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
-
-
-def _validate_request_temperature(value: float | None) -> float | None:
-    if value is None:
-        return None
-    if type(value) not in (int, float) or not 0 <= value <= 2 or not math.isfinite(value):
-        raise ValueError("temperature must be a finite number in [0, 2], not Boolean")
-    return float(value)
-
-
-def _sampling_choice(temperature: float | None) -> dict[str, Any]:
-    requested = _validate_request_temperature(temperature)
-    effective = _sampling_temperature({"temperature": requested})
-    return {
-        "requested_temperature": requested,
-        "effective_temperature": effective,
-        "mode": "greedy" if effective == 0 else "temperature",
-        "top_p": None,
-    }
-
-
-def _validate_output_digest_capture(value: bool) -> bool:
-    if type(value) is not bool:
-        raise ValueError("capture_output_digest must be Boolean")
-    return value
-
-
-def client_body_placement_snapshot(client: Any, model_id: str) -> dict[str, Any] | None:
-    """Shared benchmark sample of public body storage; never a peak-RAM claim."""
-    if client is None:
-        return None
-    core = client._core
-    # Direct client execution owns body weights in its engine, outside this bundle sampler.
-    if getattr(core, "_local_engine", None) is not None:
-        return None
-    with core._transformer_state_lock:
-        state = core._transformer_states.get(model_id)
-    if state is None:
-        return None
-    bundle = state.bundle
-    stages = {
-        key: stage for key, stage in bundle.stages.items()
-        if stage.layer_index is not None and stage.op == "linear"
-    }
-    local = {key: stage for key, stage in stages.items() if stage.client_weight is not None}
-    from .paged import PagedGEMM
-    paged = {key: stage.client_weight for key, stage in local.items()
-             if isinstance(stage.client_weight, PagedGEMM)}
-    with bundle._local_lock:
-        snapshots = set(bundle._local_matrices)
-        metal_snapshots = dict(bundle._body_metal_matrices)
-    local_macs = sum(stage.in_features * stage.out_features for stage in local.values())
-    total_macs = sum(stage.in_features * stage.out_features for stage in stages.values())
-    return {
-        "schema": "pllm.client_body_placement.v1",
-        "sample_boundary": "after-final-measured-response",
-        "local_stage_count": len(local),
-        "remote_stage_count": len(stages) - len(local),
-        "client_body_i8_weight_bytes": sum(stage.client_weight.nbytes for key, stage in local.items() if key not in paged),
-        "client_body_paged_weight_bytes": sum(matrix.weight_bytes for matrix in paged.values()),
-        "client_body_paged_metadata_bytes": sum(matrix.metadata_bytes for matrix in paged.values()),
-        "client_body_paged_transient_weight_bytes": max((matrix.transient_weight_bytes for matrix in paged.values()), default=0),
-        "client_body_scale_bytes": sum(stage.client_weight_scales.nbytes for stage in local.values()),
-        "native_body_i8_snapshot_bytes": sum(
-            stage.client_weight.nbytes for key, stage in local.items() if key in snapshots and key not in paged
-        ),
-        "metal_body_i8_snapshot_bytes": sum(
-            matrix.weight_bytes for key, matrix in metal_snapshots.items() if key in local
-        ),
-        "declared_body_linear_macs_per_row_client": local_macs,
-        "declared_body_linear_macs_per_row_remote": total_macs - local_macs,
-        "peak_client_memory_bytes": None,
-    }
 
 
 def _http_origin(host: str, port: int) -> str:
@@ -463,10 +395,6 @@ class _RunCapture:
     report_attempted: bool = False
     window_attempted: bool = False
     window_retired: bool = False
-
-
-class _IncompleteResponseError(RuntimeError):
-    pass
 
 
 class _AsyncLaunchControl:
