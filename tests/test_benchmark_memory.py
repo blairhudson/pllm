@@ -354,7 +354,6 @@ def test_retirement_admission_forwards_charged_client_without_vm_or_second_surch
 def test_retirement_report_is_read_after_handle_close_and_forwarded_by_existing_adapter(monkeypatch, tmp_path):
     import httpx
     from types import SimpleNamespace as NS
-    import threading
     import pllm
     from pllm._benchmark_worker import Measurement
     from pllm._benchmark_contract import digest
@@ -372,19 +371,21 @@ def test_retirement_report_is_read_after_handle_close_and_forwarded_by_existing_
         observation.record(id(process), 0, "wait")
     expected = report(observation.finish("completed"), "completed")
 
-    class Runtime(NS):
+    class Runtime(dashboard.DashboardRuntime):
         @property
         def owned_provider_retirement(self):
             assert events == ["closed"]
             events.append("reported")
             return deepcopy(expected)
 
-    runtime = Runtime(_topology=None, _client=None, _memory_guard=None, _lock=threading.Lock(),
-        _state={"phase": "ready"}, _active_run=None, _has_started_run=True, memory_preflight=None,
-        source_lock_digest="a" * 64, store=NS(stage_body_snapshot=lambda **k: {}),
-        initial_preparation_audit=lambda: None, client_body_placement=lambda: None,
-        cold_process_cpu=lambda: {"startup": {r: .05 for r in ("client", "inference", "preparation")},
-                                 "first_response": {r: .125 for r in ("client", "inference", "preparation")}})
+    def create_app(config):
+        runtime = Runtime(config, dashboard.OTelStore())
+        runtime.source_lock_digest = "a" * 64
+        runtime.cold_process_cpu = lambda: {
+            "startup": {role: .05 for role in ("client", "inference", "preparation")},
+            "first_response": {role: .125 for role in ("client", "inference", "preparation")},
+        }
+        return NS(state=NS(dashboard_runtime=runtime))
 
     def transport(request):
         if request.url.path == "/api/run":
@@ -399,14 +400,21 @@ def test_retirement_report_is_read_after_handle_close_and_forwarded_by_existing_
 
     client = httpx.Client
     monkeypatch.setattr(benchmark_cli.httpx, "Client", lambda **kw: client(transport=httpx.MockTransport(transport), **kw))
-    monkeypatch.setattr(dashboard, "create_dashboard_app", lambda _: NS(state=NS(dashboard_runtime=runtime)))
+    monkeypatch.setattr(dashboard, "create_dashboard_app", create_app)
     monkeypatch.setattr(benchmark_cli, "_DASHBOARD_PORT", 7300)
     monkeypatch.setattr(benchmark_cli, "_DASHBOARD_TOKEN", "fixture-only")
     monkeypatch.setattr(benchmark_cli, "_wait_for_dashboard_listener", lambda *a: None)
-    monkeypatch.setattr(benchmark_cli, "_DashboardHandle", lambda *a: NS(
-        start=lambda: None, poll=lambda: None, close=lambda: events.append("closed"), diagnostic=lambda: ""))
-    monkeypatch.setattr(benchmark_resources, "ProcessMemorySampler", lambda _: NS(
-        start=lambda: None, stop=lambda: None, failure_snapshot=lambda: {}))
+    handle = benchmark_cli._DashboardHandle
+    close = handle.close
+
+    def close_handle(self):
+        close(self)
+        events.append("closed")
+
+    monkeypatch.setattr(handle, "start", lambda self, deadline: None)
+    monkeypatch.setattr(handle, "poll", lambda self: None)
+    monkeypatch.setattr(handle, "close", close_handle)
+    monkeypatch.setattr(benchmark_resources.ProcessMemorySampler, "sample", lambda self: None)
     monkeypatch.setattr(memory, "process_memory", lambda: {"lifetime_peak_rss_bytes": 456})
     monkeypatch.setattr(pllm.metrics, "benchmark_memory", lambda *a, **kw: {"admitted": True})
     experiment = Experiment("report-forwarding", MaskedLinearCpu(Model.tiny()),
@@ -989,16 +997,21 @@ def test_watchdog_stops_on_pressure_and_new_swap_after_recovery():
 @pytest.mark.asyncio
 async def test_dashboard_rejection_precedes_role_creation(monkeypatch):
     from pllm.runtime import dashboard
+    from pllm.runtime.planned_client import _OwnedFatalCapsule
+
     monkeypatch.setattr(memory, "host_memory", lambda: _host(available=9 * GiB))
     monkeypatch.setattr(dashboard, "build_roles", lambda *a, **k: pytest.fail("started provider"))
     config = dashboard.DashboardConfig(host="127.0.0.1", port=9876, model_path=None,
         model_id="tiny", default_max_output_tokens=2, history_path=":memory:", memory_budget_bytes=MiB)
     runtime = dashboard.DashboardRuntime(config, dashboard.OTelStore())
-    await runtime.start()
-    assert not runtime.memory_preflight["admitted"]
-    assert runtime._topology is None
-    assert "memory preflight rejected" in runtime.snapshot()["run"]["error"]
-    await runtime.stop()
+    try:
+        with pytest.raises(_OwnedFatalCapsule):
+            await runtime.start()
+        assert not runtime.memory_preflight["admitted"]
+        assert runtime._topology is None
+        assert "memory preflight rejected" in runtime.snapshot()["run"]["error"]
+    finally:
+        await runtime.stop()
 
 
 def test_cli_preflight_only_and_insufficient_budget(tmp_path):
@@ -1018,10 +1031,12 @@ def test_cli_preflight_only_and_insufficient_budget(tmp_path):
 @pytest.mark.parametrize("backend", ["auto", "docker"])
 async def test_selected_docker_backend_receives_legacy_safe_limits(monkeypatch, backend):
     from pllm.runtime import dashboard
+    from pllm.runtime.planned_client import _OwnedFatalCapsule
+
     estimate = _estimate()
     admission = memory.admit_memory(estimate, _host(), backend=backend, docker_capacity=(8 * GiB, 0))
     assert admission["selected_backend"] == "docker"
-    monkeypatch.setattr(memory, "benchmark_memory", lambda *a, **k: admission)
+    monkeypatch.setattr(memory, "execution_memory_admission", lambda *a, **k: admission)
     captured = {}
     def build(*args, **kwargs):
         captured.update(kwargs)
@@ -1031,7 +1046,9 @@ async def test_selected_docker_backend_receives_legacy_safe_limits(monkeypatch, 
         host="127.0.0.1", port=9876, model_path=None, model_id="tiny",
         default_max_output_tokens=2, history_path=":memory:", backend=backend), dashboard.OTelStore())
     try:
-        await runtime.start()
+        with pytest.raises(_OwnedFatalCapsule):
+            await runtime.start()
+        assert "stop after observing admitted role configuration" in runtime.snapshot()["run"]["error"]
         assert captured["docker"]
         assert captured["memory_limits"] == estimate["docker_provider_peak_bytes"]
         assert captured["memory_limits"] != estimate["provider_peak_bytes"]
@@ -1107,7 +1124,7 @@ async def test_runtime_pressure_abort_retires_real_native_roles(monkeypatch):
     monkeypatch.setattr(memory, "host_memory", pressure)
     runtime = DashboardRuntime(DashboardConfig(host="127.0.0.1", port=9876, model_path=None,
         model_id="memory-abort", default_max_output_tokens=2, history_path=":memory:",
-        backend="native", memory_input_tokens=32), OTelStore())
+        backend="native", memory_input_tokens=32, startup_inventory_rows=1), OTelStore())
     try:
         await runtime.start()
         assert runtime.memory_preflight["admitted"]
@@ -1133,13 +1150,14 @@ def test_benchmark_retires_response_owned_kv_and_preserves_prefix_reuse(monkeypa
     from pllm.state import ClientPrefixReuse
     from pllm.runtime.benchmark_cli import run_loopback_benchmark
     from pllm.runtime.dashboard import DashboardRuntime
+    requests = 2  # Fill the prefix cache, then reuse it.
     experiment = Experiment("bounded-client-history", MaskedLinearCpu(Model.tiny(model_id="bounded-client-history"),
         delivery=ClientBundleTransport("artifacts", storage="paged"),
         inventory=PreparedInventory("request-sized", rows=1, refill="on-demand"),
         quantization=SymmetricPerRow(causal_reduction="prefix_f32"),
         cache=ClientPrefixReuse(fixed_input_tokens=64, max_bytes=MiB)),
         Deployment.local(root="local://bounded-client-history"),
-        ExecutionBudget(requests=3, max_input_tokens=64, max_new_tokens=2))
+        ExecutionBudget(requests=requests, max_input_tokens=64, max_new_tokens=2))
     observed, errors, audits = [], [], []
     finish = DashboardRuntime._finish_run
     def capture(self, run, status, error):
@@ -1152,12 +1170,12 @@ def test_benchmark_retires_response_owned_kv_and_preserves_prefix_reuse(monkeypa
     monkeypatch.setattr(DashboardRuntime, "_finish_run", capture)
     try:
         report = run_loopback_benchmark(model="unused", model_id=None, tiny=False,
-            prompt="Hi", max_output_tokens=2, warmups=0, repetitions=3, timeout_seconds=90,
+            prompt="Hi", max_output_tokens=2, warmups=0, repetitions=requests, timeout_seconds=90,
             experiment=experiment, backend="native", temperature=0, capture_output_digest=True,
             _cohort_salt=b"bounded-client-history")
     except RuntimeError as exc:
         pytest.fail(str(errors) if errors else str(exc))
     assert not errors and report["checks"]["passed"]
-    assert observed == [(0, 0)] * 3
+    assert observed == [(0, 0)] * requests
     assert len({row["generation"]["output_text_digest"] for row in report["runs"]}) == 1
-    assert audits[1]["prefill_cache_hits"] > 0
+    assert audits[1]["prefill_cache_hits"] > audits[0]["prefill_cache_hits"]
