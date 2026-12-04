@@ -90,12 +90,37 @@ swap growth and no resource-policy failure. A diagnostic run located the
 the publisher charges `visits × (frame_bytes + 1)` for work. Its first 16 KiB
 frame requested 10,137,139,198,190,080 work units against a total ledger limit
 of 999,999,933,639. The ledger refused before invoking the payload callback.
-Checkpoint import, token generation and full-response latency remain unverified.
+The shape-only scan/write quote for all 134,515,008 values across 32,893 frames
+is **1.203 trillion** work units against **352.45 billion** remaining after setup.
+This excludes outer append bookkeeping, seal and replay. Seal also scales the
+constructor estimate by total checkpoint values; for this config, the resulting
+integer would overflow `u64` even if every append succeeded.
 
 Reproduce the constructor and first-frame checks without a checkpoint:
 
 ```sh
 RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib legacy_compact_smollm2_32_plus_2_publisher_gate -- --nocapture
+```
+
+For a host throughput check, the same F32-to-Q18 scanner and both snapshot
+writers processed synthetic SmolLM2-shaped tensors on an Apple M5 in an
+unoptimized Rust test:
+
+| Sample | Values | Median of 3 | Quoted work |
+| --- | ---: | ---: | ---: |
+| Embedding slice, width 576 | 294,912 | 254 ms | 2.494 billion |
+| Query projection, 576 × 576, 64-row norm blocks | 331,776 | 365 ms | 4.452 billion |
+
+The benchmark process peaked at 16.2 MiB RSS. These samples include snapshot
+creation, writes, finalization, and the projection's block norms. They exclude
+publisher admission, seal, replay, and inference. A separate checkpoint-free
+fixture confirmed seal reaches authenticated `TokenLookup` dispatch but
+refuses before executing its unfunded body. Neither measurement establishes
+a host-calibrated whole-import budget or trained-request latency.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib smollm2_compact_scan_and_write_sample -- --ignored --nocapture --test-threads=1
+RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib authenticated_cursor_zero_dispatch_keeps_unfunded_lookup_body_closed -- --nocapture --test-threads=1
 ```
 
 ### Reproduce the screens and operator measurements

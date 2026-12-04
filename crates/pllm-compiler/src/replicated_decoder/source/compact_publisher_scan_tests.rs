@@ -1,6 +1,60 @@
 use super::*;
 
 #[test]
+#[ignore = "measures local snapshot throughput; run explicitly"]
+fn smollm2_compact_scan_and_write_sample() {
+    use std::time::Instant;
+
+    // Same input width as SmolLM2. Sample an embedding slice and one complete
+    // Q projection, whose block norms use the 64-wide attention head geometry.
+    // The two paths have different rates; pooling them would hide that cost.
+    for (label, rows, block_rows) in [
+        ("embedding_slice", 512, None),
+        ("query_projection", 576, Some(64)),
+    ] {
+        let columns = 576;
+        let elements = rows * columns;
+        let norm = block_rows.map(|rows_per_block| (rows, columns, rows_per_block));
+        let mut estimate = quote::ScanEstimate::default();
+        estimate.count_tensor(elements, Some(columns), false, norm);
+        let mut frame = [0; CHUNK * size_of::<f32>()];
+        for (i, word) in frame.chunks_exact_mut(size_of::<f32>()).enumerate() {
+            let coefficient = (i as f32 % 31.0 - 15.0) / 1024.0;
+            word.copy_from_slice(&coefficient.to_le_bytes());
+        }
+
+        for trial in 1..=3 {
+            let started = Instant::now();
+            let mut scan = Scan::new(elements, Some(columns)).unwrap();
+            let mut norms = norm.map(|(r, c, b)| source_norms::BlockScan::new(r, c, b).unwrap());
+            let raw_bytes = elements as u64 * 4;
+            let mut raw = PublicFileWriter::new_computed(raw_bytes).unwrap();
+            let mut encoded = PublicFileWriter::new_computed(raw_bytes * 2).unwrap();
+            for offset in (0..elements).step_by(CHUNK) {
+                let bytes = &frame[..(elements - offset).min(CHUNK) * 4];
+                scan.append(offset, bytes, &mut encoded, None, norms.as_mut()).unwrap();
+                raw.write_typed(bytes).unwrap();
+            }
+            let summary = scan.finish().unwrap();
+            let raw = raw.finish().unwrap();
+            let encoded = encoded.finish().unwrap();
+            let norms = norms.map(|scan| scan.finish().unwrap());
+            let elapsed = started.elapsed();
+
+            assert_eq!(raw.size(), raw_bytes);
+            assert_eq!(encoded.size(), raw_bytes * 2);
+            assert_eq!(encoded.digest(), summary.digest);
+            assert_eq!((summary.lower, summary.upper), (-3840, 3840));
+            assert_eq!(norms.is_some(), block_rows.is_some());
+            eprintln!(
+                "{label} trial={trial} values={elements} frames={} logical_work={} elapsed_ns={}",
+                estimate.frames, estimate.total_work, elapsed.as_nanos(),
+            );
+        }
+    }
+}
+
+#[test]
 fn publisher_f32_epsilon_boundaries_have_independent_literal_q18_words() {
     // Binary32 predecessor of 2^-18, then exact 2^-18 and 2^-17.
     // Expected words are literals, not results from either encoder.
