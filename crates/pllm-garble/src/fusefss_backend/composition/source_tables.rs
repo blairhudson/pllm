@@ -3,13 +3,11 @@
 //! SiLU/exp constants come from the independently rational-certified frozen
 //! PLLM fixture. Reciprocal and rsqrt use the exact integer source equations.
 use super::super::{allocate, Budget, Error, Lease};
+use crate::fixed_exp_tables::Table;
 use sha2::{Digest, Sha256};
 use std::mem::size_of;
 
 const NUMERIC_PROFILE: &[u8] = include_bytes!("lookup_table_profile.json");
-
-#[path = "source_table_values.rs"]
-mod values;
 
 #[cfg(test)]
 pub(crate) const SOURCE_LOCK_HEX: &str =
@@ -27,10 +25,10 @@ pub(crate) fn silu() -> &'static [u64] {
     crate::fixed_activation_tables::silu_q12()
 }
 pub(crate) fn exp0() -> &'static [u64] {
-    &values::EXP0
+    Table::LowByte.values()
 }
 pub(crate) fn exp1() -> &'static [u64] {
-    &values::EXP1
+    Table::HighByte.values()
 }
 
 /// The generator's public array remains charged until the final copy retires.

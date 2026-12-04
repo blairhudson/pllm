@@ -181,11 +181,10 @@ floor, clipping, float conversion or final remask follows GapARS12.
 
 ## Table proof and source identity: still required
 
-Existing literals are in
-`crates/pllm-garble/src/fusefss_backend/composition/source_table_values.rs`,
-accessed by `source_tables.rs:31–36`. Reuse requires extraction into method-neutral
-immutable table ownership, not importing FuseFSS's protocol, profile or budget
-authority. The existing source interpretation records hashes over successive
+The shared literals are in `crates/pllm-garble/src/fixed_exp_table_values.rs`.
+`fixed_exp_tables.rs` exposes the public arrays and certifies their individual
+floors for nExp. Each caller retains its own protocol, profile, and budget.
+The source interpretation records hashes over successive
 u64 little-endian entries:
 
 | Table | Recorded SHA-256 |

@@ -105,12 +105,12 @@ spec = importlib.util.spec_from_file_location('nexp_shared_exact_proof', path)
 reference = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = reference
 spec.loader.exec_module(reference)
-text = (root / 'crates/pllm-garble/src/fusefss_backend/composition/source_table_values.rs').read_text()
+text = (root / 'crates/pllm-garble/src/fixed_exp_table_values.rs').read_text()
 certified = []
 for name, divisor, expected in [
  ('EXP0',4096,'e094819aa436afcf59d46bfd2937b91860045f5c905387d98e271731259a963b'),
  ('EXP1',16,'21a20b930ba1cd6dd57601ec54b4b6b85f206e553304b7c58da5dff2f45c5ed9')]:
-    match = re.search(r'const '+name+r': \[u64; 256\] = \[(.*?)\];', text, re.S)
+    match = re.search(r'static '+name+r': \[u64; 256\] = \[(.*?)\];', text, re.S)
     assert match is not None
     selected = tuple(int(x.strip()) for x in match.group(1).split(',') if x.strip())
     proof = []

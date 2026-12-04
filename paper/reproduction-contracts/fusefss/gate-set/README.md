@@ -74,7 +74,7 @@ output. `generate-native-tables.py` encodes the frozen public constants as Rust
 data: shared GELU/SiLU (256/1,024 entries) in
 `crates/pllm-garble/src/fixed_activation_table_values.rs`, and unchanged exp0/exp1
 (256 entries each) in
-`crates/pllm-garble/src/fusefss_backend/composition/source_table_values.rs`.
+`crates/pllm-garble/src/fixed_exp_table_values.rs`, shared with native nExp.
 GELU comes from the existing `../gelu-table.json` fixture (SHA-256
 `4d91281c274275d8b17f6711eb3f454ad25865a197570115fdede8b2db7db69b`);
 SiLU/exp retain the `fixtures.json` provenance above. Both fixtures and all four

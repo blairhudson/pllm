@@ -49,8 +49,8 @@ const SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("source_tables.rs"),
     ),
     (
-        "crates/pllm-garble/src/fusefss_backend/composition/source_table_values.rs",
-        include_bytes!("source_table_values.rs"),
+        "crates/pllm-garble/src/fixed_exp_table_values.rs",
+        include_bytes!("../../fixed_exp_table_values.rs"),
     ),
     (
         "crates/pllm-garble/src/fusefss_backend/composition/conformance.rs",

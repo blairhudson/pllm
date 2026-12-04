@@ -11,7 +11,7 @@ import struct
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 FIXTURE_SHA256 = "ae1d8ba29b2563761ce1362688c4ff893812294d76066b0f398fb3388ace2a87"
-OUTPUT = ROOT / "crates/pllm-garble/src/fusefss_backend/composition/source_table_values.rs"
+OUTPUT = ROOT / "crates/pllm-garble/src/fixed_exp_table_values.rs"
 ACTIVATION_OUTPUT = ROOT / "crates/pllm-garble/src/fixed_activation_table_values.rs"
 GELU_FIXTURE = HERE.parent / "gelu-table.json"
 GELU_FIXTURE_SHA256 = "4d91281c274275d8b17f6711eb3f454ad25865a197570115fdede8b2db7db69b"
@@ -48,19 +48,15 @@ def append_table(lines, name, count, values, expected_hash, storage):
 
 
 def generate():
-    """Return the existing output path's bytes (now exp-only), as before."""
+    """Encode the shared exponential table literals."""
     fixture = gate_fixture()
     lines = [
-        "// Exp constants retained unchanged from",
-        "// paper/reproduction-contracts/fusefss/gate-set/generate-native-tables.py.",
-        "// Frozen fixture SHA-256:",
-        f"// {FIXTURE_SHA256}",
-        "// Shared activation constants now live in crate::fixed_activation_tables.",
+        "// Public Q12 exponential table literals; see fixed_exp_tables.rs for the equations.",
     ]
     for name in ("exp0", "exp1"):
         lines.append("")
         append_table(
-            lines, name, 256, fixture["tables"][name], fixture["sha256_u64le"][name], "const"
+            lines, name, 256, fixture["tables"][name], fixture["sha256_u64le"][name], "static"
         )
     return ("\n".join(lines) + "\n").encode("ascii")
 

@@ -1,5 +1,6 @@
-// Extracted unchanged from fusefss_backend/composition/source_table_values.rs.
-// Public integer literals only; no FuseFSS source/profile/protocol authority.
+// Public Q12 exponential table literals; see fixed_exp_tables.rs for the equations.
+
+// u64LE SHA-256: e094819aa436afcf59d46bfd2937b91860045f5c905387d98e271731259a963b
 #[rustfmt::skip]
 pub(super) static EXP0: [u64; 256] = [
     4096, 4095, 4094, 4093, 4092, 4091, 4090, 4089, 4088, 4087, 4086, 4085, 4084, 4083, 4082, 4081,
@@ -20,6 +21,7 @@ pub(super) static EXP0: [u64; 256] = [
     3862, 3861, 3861, 3860, 3859, 3858, 3857, 3856, 3855, 3854, 3853, 3852, 3851, 3850, 3849, 3848,
 ];
 
+// u64LE SHA-256: 21a20b930ba1cd6dd57601ec54b4b6b85f206e553304b7c58da5dff2f45c5ed9
 #[rustfmt::skip]
 pub(super) static EXP1: [u64; 256] = [
     4096, 3847, 3614, 3395, 3189, 2996, 2815, 2644, 2484, 2333, 2192, 2059, 1934, 1817, 1707, 1604,

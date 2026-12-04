@@ -40,6 +40,15 @@ pub(crate) struct Definition {
 }
 
 impl Table {
+    /// Public equation literals. Callers binding a new certified capability
+    /// must still use `verify` before hashing, copying or issuing material.
+    pub(crate) fn values(self) -> &'static [u64; ENTRY_COUNT] {
+        match self {
+            Self::LowByte => &values::EXP0,
+            Self::HighByte => &values::EXP1,
+        }
+    }
+
     pub(crate) fn definition(self) -> Definition {
         Definition {
             entries: ENTRY_COUNT,
@@ -82,10 +91,7 @@ pub(crate) struct Verified {
 
 impl Verified {
     pub(crate) fn values(&self, table: Table) -> &'static [u64; ENTRY_COUNT] {
-        match table {
-            Table::LowByte => &values::EXP0,
-            Table::HighByte => &values::EXP1,
-        }
+        table.values()
     }
 }
 
@@ -148,8 +154,9 @@ fn check(table: Table, selected: &[u64; ENTRY_COUNT], work: &mut Workspace) -> R
 /// Caller admits quote/return/input overlap before comparison or later hashing.
 /// No cache: every successful construction checks all 512 selected literals.
 pub(crate) fn verify(work: &mut Workspace) -> Result<Verified, Error> {
-    check(Table::LowByte, &values::EXP0, work)?;
-    check(Table::HighByte, &values::EXP1, work)?;
+    for table in [Table::LowByte, Table::HighByte] {
+        check(table, table.values(), work)?;
+    }
     Ok(Verified {
         _all_selected_floors_checked: (),
     })
