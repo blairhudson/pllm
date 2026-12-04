@@ -436,6 +436,7 @@ def test_two_worker_experiment_runs_through_standard_benchmark(tmp_path: Path, c
         assert report["runs"][2]["privacy"]["prefill_prefix_tokens_reused"] > 0
 
 
+@pytest.mark.integration
 def test_two_worker_experiment_uses_existing_benchmark_cli(tmp_path: Path) -> None:
     from pllm import Deployment, ExecutionBudget, Model
     from pllm.profiles import TwoOnlineOffsetCpu
