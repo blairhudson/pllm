@@ -5408,6 +5408,23 @@ def test_owned_observer_getter_fault_is_neutral(method):
     _owned_oracle_parent_runner("observer_getter", method, target=_owned_extended_oracle_child)
 
 
+def test_owned_history_walk_keeps_first_visit_order_and_rejects_cycles():
+    from pllm.runtime import planned_client as owned
+
+    error = RuntimeError()
+    shared = owned._OwnedFailureLedger((error,), error)
+    left = owned._OwnedFailureLedger((error,), error, history=(shared,))
+    right = owned._OwnedFailureLedger((error,), error, history=(shared,))
+    custody = owned._OwnedFailureLedger((error,), error)
+    root = owned._OwnedFailureLedger((error,), error, history=(left, right), custody=(custody,))
+
+    assert owned._owned_history_nodes((root, left)) == [root, left, shared, right]
+
+    object.__setattr__(custody, "custody", (root,))
+    with pytest.raises(owned._OwnedProvenanceUnsupported):
+        owned._owned_history_nodes((root,))
+
+
 def _owned_transport_physical_history(*roots):
     """Extended independent native walk; old ledger walkers stay unchanged."""
     from pllm.runtime import planned_client as owned
@@ -5433,7 +5450,7 @@ def _owned_transport_physical_history(*roots):
             while trace is not None:
                 frame = trace.tb_frame
                 if frame.f_code is owned._resolve_owned.__code__:
-                    record = dict.get(frame.f_locals, "provenance")
+                    record = frame.f_locals.get("provenance")
                     if type(record) is owned._OwnedProvenance:
                         pending.append(record)
                 trace = trace.tb_next

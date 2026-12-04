@@ -223,12 +223,15 @@ def _owned_instance_dict(error):
 def _owned_history_nodes(roots):
     """Validate only exact private records/ledgers; never inspect foreign values."""
     _owned_validate_records(tuple(roots))
-    pending, seen = list(reversed(roots)), []
+    pending = list(reversed(roots))
+    seen_ids, nodes = set(), []
     while pending:
         current = pending.pop()
-        if any(current is item for item in seen):
+        identity = id(current)
+        if identity in seen_ids:
             continue
-        seen.append(current)
+        seen_ids.add(identity)
+        nodes.append(current)
         if type(current) is _OwnedProvenance:
             if (not _owned_is(current.presented, BaseException)
                     or type(current.ledger) is not _OwnedFailureLedger):
@@ -246,7 +249,7 @@ def _owned_history_nodes(roots):
             pending.extend(reversed(current.history))
         else:
             raise _OwnedProvenanceUnsupported()
-    return seen
+    return nodes
 
 
 def _owned_validate_consumed(consumed):
@@ -264,16 +267,19 @@ def _owned_validate_consumed(consumed):
 def _owned_validate_records(roots):
     """Validate record edges only; native exception-edge cycles are separate."""
     pending = [(root, False) for root in reversed(roots)]
-    active, done = [], []
+    # Records are immutable and held by roots. Only compare integer identities,
+    # including when an invalid edge points to an untrusted object.
+    active, done = set(), set()
     while pending:
         current, leaving = pending.pop()
+        identity = id(current)
         if leaving:
-            active.pop()
-            done.append(current)
+            active.remove(identity)
+            done.add(identity)
             continue
-        if any(current is old for old in active):
+        if identity in active:
             raise _OwnedProvenanceUnsupported()
-        if any(current is old for old in done):
+        if identity in done:
             continue
         edges = []
         if type(current) is _OwnedProvenance:
@@ -333,7 +339,7 @@ def _owned_validate_records(roots):
             edges.extend(current.custody)
         else:
             raise _OwnedProvenanceUnsupported()
-        active.append(current)
+        active.add(identity)
         pending.append((current, True))
         pending.extend((edge, False) for edge in reversed(edges))
 
