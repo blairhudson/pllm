@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def q12_expected(root):
     """Feed original IEEE source words to the existing independent Python oracle."""
-    path = ROOT / "paper/reproduction-contracts/fusefss/decoder/oracle.py"
+    path = ROOT / "crates/pllm-compiler/tests/fixtures/fss_decoder/oracle.py"
     spec = importlib.util.spec_from_file_location("tiny_sdk_q12_oracle", path)
     oracle = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(oracle)

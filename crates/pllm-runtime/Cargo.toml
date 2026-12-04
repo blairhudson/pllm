@@ -1,0 +1,17 @@
+[package]
+name = "pllm-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Native execution owners and transport for PLLM compiled plans"
+publish = false
+
+[dependencies]
+pllm-compiler.workspace = true
+pllm-garble.workspace = true
+pllm-models.workspace = true
+getrandom.workspace = true
+sha2.workspace = true
+zeroize.workspace = true

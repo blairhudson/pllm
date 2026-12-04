@@ -10,14 +10,13 @@
 //! retained queues, never join its own run thread. The caller joins/drains run
 //! before refunding reservations, including all immutable Python byte copies.
 use crate::fss_source::NativeProgram;
-use pllm_compiler::fss_decoder::{
+use pllm_compiler::fss_decoder::{sdk, Error, Program};
+use pllm_runtime::fss_decoder::{
     channel::{self, Manifest, Request},
-    sdk,
     transport::{
         self, Admission, DealerTransport, Kernel, MaterialReceive, MaterialRecord, MaterialRequest,
         PeerRequest, Reply, ReplyView, WorkerTransport, CALLBACK_METADATA_BYTES_BOUND,
     },
-    Error, Program,
 };
 use pllm_types::canonical_bytes;
 use pyo3::{

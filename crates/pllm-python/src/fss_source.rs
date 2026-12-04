@@ -1,8 +1,9 @@
 //! Public-source FSS bindings. Bounded immutable bytes cross the interpreter
 //! boundary; native source assembly and numeric admission run without its lock.
 use pllm_compiler::fss_decoder::{
-    channel::Manifest, import::SourceBuilder, sdk, Capacity, Program, WeightDtype,
+    import::SourceBuilder, sdk, Capacity, Program, WeightDtype,
 };
+use pllm_runtime::fss_decoder::channel::Manifest;
 use pyo3::{
     prelude::*,
     types::{PyAny, PyBool, PyBytes, PyDict, PyList, PyTuple},

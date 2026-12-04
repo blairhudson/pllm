@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 const LIMIT: usize = 64 << 20;
 const FROZEN: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+    "/tests/fixtures/fusefss/gate-set/fixtures.json"
 ));
 
 // Independent equation fixture, NOT fixed_activation_tables or a production

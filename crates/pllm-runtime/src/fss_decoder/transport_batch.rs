@@ -14,21 +14,6 @@ pub const MATERIAL_BATCH_ENVELOPE_BYTES_BOUND: usize = 1024;
 /// Existing length-prefixed frame header plus the inner metadata-length word.
 pub const MATERIAL_BATCH_RECORD_OVERHEAD_BYTES: usize = 8;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MaterialDelivery {
-    #[default]
-    Single,
-    BatchV1,
-}
-impl MaterialDelivery {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Single => "single",
-            Self::BatchV1 => "batch-v1",
-        }
-    }
-}
-
 /// Borrowed callback access to an independently budgeted, erasing packet owner.
 /// Neither this record nor its packet borrows the issuing Plan's Budget.
 pub struct MaterialRecord<'a> {

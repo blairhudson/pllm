@@ -1,6 +1,6 @@
 //! Bounded deterministic coefficient-phase conversion, not encryption or H2A.
 //!
-//! Matches `paper/reproduction-contracts/shared_profile_oracle.py`'s
+//! Matches `tests/fixtures/shared_profile_oracle.py`'s
 //! `coefficient_h2a` and shares its `down` contract. No HE backend, randomness,
 //! sampling, freshness enforcement, privacy, or reconstruction-error bound is
 //! supplied. BumbleBee B-N1 remains open; D21's layout corrections are separate.

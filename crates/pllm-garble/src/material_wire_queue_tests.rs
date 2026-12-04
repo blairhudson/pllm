@@ -3,7 +3,7 @@
 use super::{tests::with_spare, Budget, Error, MaterialPacket};
 
 // Only these public descriptor fields and callback methods are read by Queues.
-// Full compiler descriptor/transcript/private-feedback tests remain in compiler.
+// End-to-end descriptor/transcript/private-feedback tests use the same queue.
 // Visibility matches the included module's signatures; this entire unit-test
 // module is private. No packet constructor or fixture is exposed outside it.
 #[derive(Clone, Copy)]
@@ -29,9 +29,9 @@ fn mul(a: usize, b: usize) -> Result<usize, Error> {
 }
 
 // Compile the real module, not copied logic. Test-only parent imports select the
-// same neutral Packet/Budget here and in compiler's normal unit-test context.
+// same neutral Packet/Budget here and in the runtime.
 #[allow(dead_code)] // This fixture targets capacity paths, not every queue API.
-#[path = "../../pllm-compiler/src/fss_decoder/transport_batch.rs"]
+#[path = "../../pllm-runtime/src/fss_decoder/transport_batch.rs"]
 mod batch;
 
 #[derive(Default)]

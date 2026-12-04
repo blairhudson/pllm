@@ -181,10 +181,9 @@ mod tests {
 
     #[test]
     fn frozen_gelu_vectors_use_actual_compiler_and_fresh_protected_owners() {
-        let vectors: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../paper/reproduction-contracts/fusefss/vectors.json"
-        ))
-        .unwrap();
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/fusefss/vectors.json"))
+                .unwrap();
         let mut inputs: Vec<i64> = vectors["gelu_inputs_signed_q12"]
             .as_array()
             .unwrap()

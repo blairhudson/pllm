@@ -84,18 +84,18 @@ the original schema independently; its existing checker remains strict.
 
 ## Checker, mutation controls and claim ceiling
 
-`python3 -B check_semantic.py PATH` regenerates all expected node/state/source
-values independently, verifies both frozen locks, then performs exact recursive
+The [semantic checker](../../../../crates/pllm-compiler/tests/fixtures/fss_decoder/check_semantic.py)
+regenerates all expected node/state/source values independently, checks fixture
+digests in both locks, then performs exact recursive
 type/field/list-order/value equality. Missing, extra, reordered, wrong-family,
 changed source words, integer-vs-bool/float, wrong padding, changed selections,
 changed graph, incomplete vocabulary and wrong final IDs reject. No producer
 subset or allowlist is accepted. Primitive traces supplied as extras also reject.
 
-`freeze_semantic.py --check` verifies frozen artifacts; `--write` writes only new
-semantic artifacts. Root `freeze.py --refresh-source-lock` verifies original
-payloads and writes only their source lock. Neither rewrites
-original inputs/expected/oracle. The lock covers independent oracle inputs and
-equations; native implementation history belongs in Git. Admission, resource/cap proofs,
+`freeze_semantic.py --check` verifies frozen fixtures; `--write` updates only
+semantic expected outputs and their lock. `freeze.py --check` verifies original
+fixtures and outputs. The checks validate fixture digests and independently
+computed values; source history belongs in Git. Admission, resource/cap proofs,
 fresh preprocessing, frames, source/build identity, transport/SDK qualification,
 whole-method status and checkpoint quality remain separate evidence. No full
 native run or cap changes are authorized by this contract.
@@ -105,7 +105,7 @@ the new exact test (parent must have registered the cfg(test) module):
 
 ```sh
 PLLM_FSS_DECODER_EXPORT_DIR=target/fss-decoder-semantic-parent-v2 CARGO_BUILD_JOBS=1 cargo test -p pllm-compiler --release --locked --offline --lib fss_decoder::conformance::conformance_tests::attempt_strict_semantic_execution_replay -- --ignored --exact --nocapture --test-threads=1
-python3 -B paper/reproduction-contracts/fusefss/decoder/check_semantic.py target/fss-decoder-semantic-parent-v2/semantic-v1-native-output.json
+python3 -B crates/pllm-compiler/tests/fixtures/fss_decoder/check_semantic.py target/fss-decoder-semantic-parent-v2/semantic-v1-native-output.json
 ```
 
 The test writes distinct `semantic-v1-native-output.json` and

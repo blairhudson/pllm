@@ -17,7 +17,7 @@ from time import monotonic
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = ROOT / "paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+FIXTURE = ROOT / "crates/pllm-garble/tests/fixtures/fusefss/gate-set/fixtures.json"
 VALUES = ROOT / "crates/pllm-garble/src/fixed_activation_table_values.rs"
 FIXTURE_SHA256 = "ae1d8ba29b2563761ce1362688c4ff893812294d76066b0f398fb3388ace2a87"
 TABLE_SHA256 = "ff696cf63579aa28571af2c56895c06b1ed2e64ce6fab942fcbbe9454744f63f"

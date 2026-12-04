@@ -189,7 +189,9 @@ def _dense_sdk_reference(source_root, monkeypatch):
 
     # Load unchanged reference facilities with scoped absolute-import aliases.
     # No native outputs, source lowering or application code enter the oracle.
-    reference_root = Path(__file__).resolve().parents[1] / "paper" / "reproduction-contracts" / "fusefss" / "decoder"
+    reference_root = (
+        Path(__file__).resolve().parents[1] / "crates/pllm-compiler/tests/fixtures/fss_decoder"
+    )
     with monkeypatch.context() as reference_imports:
         for name, filename in (("oracle", "oracle.py"), ("semantic_reference", "semantic_reference.py"),
                                ("tiny_selected", "tiny_selected.py"),

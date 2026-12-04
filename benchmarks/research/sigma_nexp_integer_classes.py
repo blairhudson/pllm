@@ -18,7 +18,7 @@ import struct
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FIXTURE = ROOT / "paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+FIXTURE = ROOT / "crates/pllm-garble/tests/fixtures/fusefss/gate-set/fixtures.json"
 SCALE = 4096
 INPUT_LIMIT = 1 << 38
 CLASS_COUNT = 1 << 16

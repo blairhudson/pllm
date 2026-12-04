@@ -51,7 +51,7 @@ evaluated-build lock.
 
 Earlier independent interpretations are in
 `paper/reproduction-contracts/shared-profile-resolution.md:82–175` and
-`paper/reproduction-contracts/shared_profile_oracle.py:282–321`.
+`tests/fixtures/shared_profile_oracle.py:282–321`.
 The recorded SHA-256 for the pinned `api.cpp` is
 `a8233617b21952396e3bb4bd0c27d024b982eb8a9c5d27910cc6ba3a063c1650`
 (`shared-profile-resolution.md:40–42`). These recorded identities are not new
@@ -262,7 +262,7 @@ GapARS privacy remains an independent composition-review obligation. Integer
 correctness and normal tests cannot prove that privacy contract.
 
 Reuse/extract the exact rational exp-floor certificates already in
-`paper/reproduction-contracts/fusefss/gate-set/reference.py:138–174`, not a new
+`crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py`, not a new
 proof framework. Every selected literal still needs comparison against those
 certificates. Metadata/hash/workspace quotes must be owner-defined and reserved
 before construction or hashing, with continuous handoff leases; exact new owner

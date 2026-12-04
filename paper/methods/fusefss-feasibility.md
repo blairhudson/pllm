@@ -40,7 +40,7 @@ PUMA edit was performed. Existing production/reference files were read only.
 
 Primary evidence: pinned `papers/r14-fusefss.pdf`, arXiv:2606.09551v1, SHA-256
 `6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0`.
-The [source lock](../reproduction-contracts/fusefss/source-lock.json) also pins
+The [source lock](../../crates/pllm-garble/tests/fixtures/fusefss/source-lock.json) also pins
 SIGMA and inert CPU corroboration. Author code was not imported or executed.
 
 | PDF locator | Exact consequence |
@@ -153,7 +153,7 @@ Inspected native tests, **not rerun** in this audit:
   binding mismatches, complete-block accounting and seeded asymmetric payloads.
 
 Fresh evidence: ran
-`python3 -B -m unittest discover -s paper/reproduction-contracts/fusefss -p 'test_*.py' -v`:
+`python3 -B -m unittest discover -s crates/pllm-garble/tests/fixtures/fusefss -p 'test_*.py' -v`:
 **20 tests passed**, including local PDF source hashes; no skip. This verifies
 existing scalar reference only, not newly concurrent native work.
 

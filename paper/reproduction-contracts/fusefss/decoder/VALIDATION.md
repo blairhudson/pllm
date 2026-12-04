@@ -4,8 +4,8 @@ Initial independent oracle validation: **25 tests pass** using standard-library
 Python only.
 
 ```sh
-python3 -B -m unittest discover -s paper/reproduction-contracts/fusefss/decoder -p 'test_decoder.py' -v
-python3 -B paper/reproduction-contracts/fusefss/decoder/freeze.py --check
+python3 -B -m unittest discover -s crates/pllm-compiler/tests/fixtures/fss_decoder -p 'test_decoder.py' -v
+python3 -B crates/pllm-compiler/tests/fixtures/fss_decoder/freeze.py --check
 ```
 
 Freeze check reports **5 bounded D13 cases, 5,125 captured tensors**.
@@ -15,8 +15,8 @@ Qwen2/Qwen3/Llama dense-profile controls each `[4,4,4]`. Prefix `[2,4]` retained
 final client array. Zero EOS never short-circuits control. Vocabulary only seven.
 
 Canonical JSON sizes remain approximately 79 KiB inputs and 1 MiB expected.
-`source-lock.json` records SHA-256 of every input/source/implementation/schema/test
-file and expected bytes; checker validates those hashes before comparing results.
+`source-lock.json` preserves the historical snapshot. The checker validates
+fixture payload hashes and compares results against the independent oracle.
 
 Coverage includes:
 

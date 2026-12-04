@@ -232,7 +232,7 @@ be approved and then tested against the same clear numerical oracle.
 The [Maverick executable companion](../reproduction-contracts/maverick/README.md)
 now freezes explicit code/field/capsule parameters and independent scalar vectors
 for Protocols 2/3, with 19 runnable checks. Its
-[source lock](../reproduction-contracts/maverick/source-lock.json) rechecks the
+[source lock](../../crates/pllm-core/tests/fixtures/maverick/source-lock.json) rechecks the
 paper and existing Rust snapshots. This advances bounded arithmetic conformance;
 model numerics, model-scale code certificates and persistent decode remain gated.
 
@@ -556,7 +556,7 @@ fewer unresolved source parameters than Maverick's complete model path.
 **Maverick first slice: a source-parameter Protocol-3 capsule, then Protocol 2.**
 
 The independent [scalar companion](../reproduction-contracts/maverick/README.md)
-and [machine-readable profile](../reproduction-contracts/maverick/profile.json)
+and [machine-readable profile](../../crates/pllm-core/tests/fixtures/maverick/profile.json)
 now supply the arithmetic expectations for this native slice. No native/model
 execution follows from the scalar checks.
 

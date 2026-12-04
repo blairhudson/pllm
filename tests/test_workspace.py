@@ -30,6 +30,7 @@ def test_core_is_independent_of_python():
         'crates/pllm-core',
         'crates/pllm-types',
         'crates/pllm-compiler',
+        'crates/pllm-runtime',
         'crates/pllm-bench',
         'crates/pllm-assurance',
         'crates/pllm-garble',
@@ -39,18 +40,27 @@ def test_core_is_independent_of_python():
     core = tomllib.loads((ROOT / 'crates/pllm-core/Cargo.toml').read_text())
     plugin_api = tomllib.loads((ROOT / 'crates/pllm-plugin-api/Cargo.toml').read_text())
     binding = tomllib.loads((ROOT / 'crates/pllm-python/Cargo.toml').read_text())
+    compiler = tomllib.loads((ROOT / 'crates/pllm-compiler/Cargo.toml').read_text())
+    runtime = tomllib.loads((ROOT / 'crates/pllm-runtime/Cargo.toml').read_text())
     assert 'pyo3' not in core['dependencies']
     assert 'dependencies' not in plugin_api
     assert set(plugin_api['dev-dependencies']) == {'libloading', 'tempfile'}
+    assert 'pllm-runtime' not in compiler['dependencies']
+    assert 'pllm-compiler' in runtime['dependencies']
+    assert 'pyo3' not in runtime['dependencies']
     assert set(binding['dependencies']) == {
+        'libc',
+        'getrandom',
         'pllm-core',
         'pllm-types',
         'pllm-compiler',
+        'pllm-runtime',
         'pllm-bench',
         'pllm-assurance',
         'pllm-models',
         'pllm-garble',  # Bounded native research probes, not Python-dependent Rust.
         'pyo3',
+        'serde',
         'serde_json',
         'zeroize',
     }

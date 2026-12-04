@@ -204,7 +204,7 @@ fn masked_max_and_source_rounded_sum_controls() {
 #[test]
 fn independent_controls_match_frozen_fixtures() {
     let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+        "../../../tests/fixtures/fusefss/gate-set/fixtures.json"
     ))
     .unwrap();
     for case in fixture["cases"].as_array().unwrap() {
@@ -332,7 +332,7 @@ fn bounded_silu_cached_and_uncached_match_every_frozen_silu_fixture() {
         max_entries: 1, max_retained_bytes: super::super::MAX_PLAN_BYTES,
     }, &budget).unwrap();
     let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+        "../../../tests/fixtures/fusefss/gate-set/fixtures.json"
     )).unwrap();
     for case in fixture["cases"].as_array().unwrap().iter()
         .filter(|case| case["gate"] == "silu")

@@ -12,8 +12,9 @@ import struct
 import sys
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-TABLE_PROFILE = HERE.parents[3] / "crates/pllm-garble/src/fusefss_backend/composition/lookup_table_profile.json"
+GARBLE = HERE.parents[3]
+ROOT = GARBLE.parents[1]
+TABLE_PROFILE = GARBLE / "src/fusefss_backend/composition/lookup_table_profile.json"
 
 
 def load_local(name, path):
@@ -25,7 +26,7 @@ def load_local(name, path):
 
 
 # Only independently PLLM-authored mathematics/encoding; never author source.
-math_ref = load_local("gate_set_shared_math", ROOT / "shared_profile_oracle.py")
+math_ref = load_local("gate_set_shared_math", ROOT / "tests/fixtures/shared_profile_oracle.py")
 scalar = load_local("gate_set_scalar", HERE.parent / "reference.py")
 
 N = 1 << 50

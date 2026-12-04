@@ -26,17 +26,16 @@ impl Activation {
     fn table(self) -> Vec<u64> {
         let (record, values, expected_hash) = match self {
             Self::Gelu => {
-                let record: serde_json::Value = serde_json::from_slice(include_bytes!(
-                    "../../../paper/reproduction-contracts/fusefss/gelu-table.json"
-                ))
-                .unwrap();
+                let record: serde_json::Value =
+                    serde_json::from_slice(include_bytes!("fixtures/fusefss/gelu-table.json"))
+                        .unwrap();
                 let values = record["values"].clone();
                 assert_eq!(record["sha256_u64le"].as_str(), Some(GELU_HASH));
                 (record, values, GELU_HASH)
             }
             Self::Silu => {
                 let record: serde_json::Value = serde_json::from_slice(include_bytes!(
-                    "../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+                    "fixtures/fusefss/gate-set/fixtures.json"
                 ))
                 .unwrap();
                 let values = record["tables"]["silu"].clone();

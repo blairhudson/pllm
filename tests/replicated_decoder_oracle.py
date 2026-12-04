@@ -1,7 +1,8 @@
 """Independent, bounded, clear-fixture PUMA semantic decoder specification.
 
 TEST ONLY. Never import production arithmetic or read runtime tensors here.
-Provenance: paper/reproduction-contracts/{shared_profile_oracle.py,puma/oracle.py}
+References: tests/fixtures/shared_profile_oracle.py and
+crates/pllm-core/tests/fixtures/puma/oracle.py.
 specify TruncAPr and pinned HAL polynomials; D9/D10/D11 and the semantic adapter
 specify the composition. Equations are rederived with Python unbounded integers.
 
@@ -340,7 +341,7 @@ def native_mask_tapes(events, pair_keys, public_seed, shifts):
 
 
 def _independent_aes_reference():
-    path = Path(__file__).resolve().parents[1] / "paper/reproduction-contracts/puma/aes_reference.py"
+    path = Path(__file__).resolve().parents[1] / "crates/pllm-core/tests/fixtures/puma/aes_reference.py"
     spec = importlib.util.spec_from_file_location("independent_puma_aes", path)
     reference = importlib.util.module_from_spec(spec)
     # Frozen standalone fixture uses an unqualified `from oracle import ...`.

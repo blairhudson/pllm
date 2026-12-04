@@ -91,7 +91,7 @@ and environment option, from repository root:
 
 ```sh
 PLLM_FUSEFSS_EXPORT_COMPILER_CONFORMANCE=1 CARGO_BUILD_JOBS=1 cargo test -p pllm-garble fusefss::conformance::export_compiler_conformance_all -- --ignored --exact --test-threads=1
-python3 -B paper/reproduction-contracts/fusefss/native-conformance/check_native.py target/fusefss-native-conformance-v1/compiler.jsonl > target/fusefss-native-conformance-v1/compiler-check.json
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/native-conformance/check_native.py target/fusefss-native-conformance-v1/compiler.jsonl > target/fusefss-native-conformance-v1/compiler-check.json
 ```
 
 `conformance.rs` is `cfg(test)` only. It identity-checks the frozen fixture and

@@ -82,7 +82,7 @@ fn unfused(j: &J, x: u64) -> (u64, Vec<bool>) {
 #[test]
 fn frozen_gelu_table_descriptor_and_source_identity() {
     let table: J = serde_json::from_slice(include_bytes!(
-        "../../../../paper/reproduction-contracts/fusefss/gelu-table.json"
+        "../../tests/fixtures/fusefss/gelu-table.json"
     ))
     .unwrap();
     let mut h = Sha256::new();
@@ -96,7 +96,7 @@ fn frozen_gelu_table_descriptor_and_source_identity() {
     );
     assert_eq!(
         hex(&Sha256::digest(include_bytes!(
-            "../../../../paper/reproduction-contracts/fusefss/source-lock.json"
+            "../../tests/fixtures/fusefss/source-lock.json"
         ))),
         SOURCE_LOCK_SHA256
     );
@@ -150,10 +150,9 @@ fn gelu_oracle(x: i64) -> u64 {
 
 #[test]
 fn gelu_frozen_transcripts_vectors_boundaries_and_central_codes() {
-    let vectors: J = serde_json::from_slice(include_bytes!(
-        "../../../../paper/reproduction-contracts/fusefss/vectors.json"
-    ))
-    .unwrap();
+    let vectors: J =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/fusefss/vectors.json"))
+            .unwrap();
     let d = Descriptor::gelu().unwrap();
     let n = 1u64 << 50;
     for (i, mask) in vectors["masks"].as_array().unwrap().iter().enumerate() {

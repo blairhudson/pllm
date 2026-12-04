@@ -15,9 +15,9 @@ remain open. Passing the fixture generator is not native parity.
 From repository root, Python 3 standard library only:
 
 ```sh
-python3 -B -m unittest discover -s paper/reproduction-contracts/fusefss/native-conformance -p 'test_*.py' -v
-python3 -B paper/reproduction-contracts/fusefss/native-conformance/check_native.py /path/to/native-output.jsonl
-python3 -B paper/reproduction-contracts/fusefss/native-conformance/check_native.py --suite gelu /path/to/protected-output.jsonl
+python3 -B -m unittest discover -s crates/pllm-garble/tests/fixtures/fusefss/native-conformance -p 'test_*.py' -v
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/native-conformance/check_native.py /path/to/native-output.jsonl
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/native-conformance/check_native.py --suite gelu /path/to/protected-output.jsonl
 ```
 
 `fixtures.json` is the stable input, SHA-256
@@ -26,7 +26,7 @@ python3 -B paper/reproduction-contracts/fusefss/native-conformance/check_native.
 Regenerate **to stdout**, without touching original reference files:
 
 ```sh
-python3 -B paper/reproduction-contracts/fusefss/native-conformance/independent.py
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/native-conformance/independent.py
 ```
 
 The checker takes a file or `-` for stdin; never executes it, never writes files,

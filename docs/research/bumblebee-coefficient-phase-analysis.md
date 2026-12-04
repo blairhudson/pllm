@@ -28,7 +28,7 @@ Local evidence read:
 - **D:** the D37 packet above, including B2.1/B3/B4/C1.
 - **P:** `papers/r22-bumblebee-final.pdf`, all 18 pages, especially pp.3, 5–8, 16–18. Locked digest recorded by D: `184bbe5104f183d4df66db2413f89c96c6c814e0b0ec6297f19745a1fa6e203b`. No new digest verification was executed. The paper's functional/hybrid statements do not certify the proposed concrete samplers or tuples.
 - **L:** `docs/plans/bumblebee-indexing-corrections.md:14–87`; `crates/pllm-core/src/coefficient_layout.rs:149–211`.
-- **C:** `crates/pllm-core/src/coefficient_conversion.rs:11–149`; `paper/reproduction-contracts/shared_profile_oracle.py:108–182`.
+- **C:** `crates/pllm-core/src/coefficient_conversion.rs:11–149`; `tests/fixtures/shared_profile_oracle.py:108–182`.
 - **S:** `crates/pllm-compiler/src/encrypted_level_schedule.rs`, public trace/owner declarations and validator locator.
 - **F:** `paper/methods/rust-he-backend-sources.json:89–102` and `rust-he-backend-qualification.md` F1–F3 references.
 

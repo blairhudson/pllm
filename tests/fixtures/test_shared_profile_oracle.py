@@ -1,6 +1,6 @@
 """Conformance and counterexamples for the source-resolution companion.
 
-Run: python3 -B -m unittest discover -s paper/reproduction-contracts
+Run: python3 -B -m unittest discover -s tests/fixtures
      -p 'test_shared_profile_oracle.py' -v
 """
 

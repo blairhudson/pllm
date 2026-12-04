@@ -1,4 +1,4 @@
-"""Run: python3 -B -m unittest discover -s paper/reproduction-contracts/maverick -v"""
+"""Run: python3 -B -m unittest discover -s crates/pllm-core/tests/fixtures/maverick -v"""
 
 import hashlib
 import itertools
@@ -18,7 +18,7 @@ from oracle import (BABYBEAR, PROPOSED_Q31_PLUS, FrozenBatch, Raa,
 
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[2]
+ROOT = HERE.parents[4]
 
 
 class FieldAndSamplingTests(unittest.TestCase):

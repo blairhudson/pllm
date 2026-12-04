@@ -100,7 +100,7 @@ from fractions import Fraction
 from hashlib import sha256
 import importlib.util, re, struct, sys
 root = Path(sys.argv[1]).resolve()
-path = root / 'paper/reproduction-contracts/fusefss/gate-set/reference.py'
+path = root / 'crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py'
 spec = importlib.util.spec_from_file_location('nexp_shared_exact_proof', path)
 reference = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = reference

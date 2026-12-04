@@ -24,13 +24,14 @@ dyadic payloads; external exhaustive encoding controls cover half ties, signed
 zero, subnormals, nonfinite and signed50 rejection.
 
 ```sh
-python3 -B paper/reproduction-contracts/fusefss/decoder/freeze.py --check
-python3 -B -m unittest discover -s paper/reproduction-contracts/fusefss/decoder -p 'test_decoder.py' -v
+python3 -B crates/pllm-compiler/tests/fixtures/fss_decoder/freeze.py --check
+python3 -B -m unittest discover -s crates/pllm-compiler/tests/fixtures/fss_decoder -p 'test_decoder.py' -v
 ```
 
+In the [decoder test fixtures](../../../../crates/pllm-compiler/tests/fixtures/fss_decoder/),
 `inputs.json` freezes all source bits and public graph choices. `expected.json`
 freezes every captured intermediate tensor, selection and state. `source-lock.json`
-hashes sources, oracle, tests, equations, schema and both bundles. Existing frozen
+retains the historical source snapshot and pins fixture bytes. Existing frozen
 scalar LUT bytes are reused with independently checked hashes; norm, activation,
 softmax, contractions, rotations, GQA and feedback arithmetic are composed locally,
 without calling gate-set functions. Tests alone compare scalar stages to existing
@@ -40,7 +41,7 @@ producer; no native output has been supplied or checked.
 Explicit regeneration (not part of validation):
 
 ```sh
-python3 -B paper/reproduction-contracts/fusefss/decoder/freeze.py --write
+python3 -B crates/pllm-compiler/tests/fixtures/fss_decoder/freeze.py --write
 ```
 
 All traces are **clear test diagnostics**. A protected implementation must never

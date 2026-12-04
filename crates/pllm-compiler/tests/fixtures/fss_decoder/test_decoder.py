@@ -11,13 +11,13 @@ import tempfile
 import unittest
 
 from generate import fixture, fixtures
-from oracle import (GRAPH, HALF, HERE, Trace, activation, canonical, checked, dot, graph_profile,
+from oracle import (GRAPH, HALF, HERE, SCALAR_FIXTURES, Trace, activation, canonical, checked, dot, graph_profile,
                     external_tensor, ieee_q12, linear, load_tables, norm, read_json,
                     rotary, run, softmax, strict_equal, validate_contract)
 
 
 def scalar_reference():
-    spec = importlib.util.spec_from_file_location("decoder_test_gate_ref", HERE.parent / "gate-set" / "reference.py")
+    spec = importlib.util.spec_from_file_location("decoder_test_gate_ref", SCALAR_FIXTURES / "gate-set" / "reference.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)

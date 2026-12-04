@@ -9,7 +9,7 @@ from pathlib import Path
 import struct
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[3]
+ROOT = HERE.parents[5]
 FIXTURE_SHA256 = "ae1d8ba29b2563761ce1362688c4ff893812294d76066b0f398fb3388ace2a87"
 OUTPUT = ROOT / "crates/pllm-garble/src/fixed_exp_table_values.rs"
 ACTIVATION_OUTPUT = ROOT / "crates/pllm-garble/src/fixed_activation_table_values.rs"

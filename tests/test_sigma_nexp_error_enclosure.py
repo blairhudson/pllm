@@ -15,7 +15,7 @@ REAL_BOUND = Fraction(1489, 2097152)
 
 def rational_reference():
     # Existing project-authored Taylor/tail math only, not an upstream import.
-    path = prior.ROOT / "paper/reproduction-contracts/fusefss/gate-set/reference.py"
+    path = prior.ROOT / "crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py"
     name = "sigma_nexp_small_enclosure_reference"
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)

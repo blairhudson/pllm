@@ -406,10 +406,8 @@ fn ordered_pair_keeps_left_payload_on_ties_and_reduces_fresh_material() {
 
 #[test]
 fn frozen_gelu_actual_fresh_protected_outputs_and_partition_bounds() {
-    let vectors: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../../../paper/reproduction-contracts/fusefss/vectors.json"
-    ))
-    .unwrap();
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/fixtures/fusefss/vectors.json")).unwrap();
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let (p, meta) = gelu(binding(), range(-(1 << 37), (1 << 37) - 1), &budget).unwrap();
     for (x, y) in vectors["gelu_inputs_signed_q12"]

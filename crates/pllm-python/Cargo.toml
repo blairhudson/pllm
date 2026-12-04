@@ -23,6 +23,7 @@ getrandom.workspace = true
 pllm-core.workspace = true
 pllm-garble.workspace = true
 pllm-compiler.workspace = true
+pllm-runtime.workspace = true
 pllm-types.workspace = true
 pllm-bench.workspace = true
 pllm-assurance.workspace = true

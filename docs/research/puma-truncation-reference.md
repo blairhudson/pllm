@@ -2015,8 +2015,8 @@ seed persistence; authentication and abort propagation belong to transport.
 cargo test --locked --offline -p pllm-core --lib puma::
 cargo test --locked --offline -p pllm-core --test puma_truncation --test puma_prss --test puma_multiply --test puma_allocation
 cargo test --locked --offline -p pllm-core --doc puma
-python3 -m unittest discover -s paper/reproduction-contracts -p 'test_shared_profile_oracle.py'
-python3 -m unittest discover -s paper/reproduction-contracts/puma -p 'test_*.py'
+python3 -m unittest discover -s tests/fixtures -p 'test_shared_profile_oracle.py'
+python3 -m unittest discover -s crates/pllm-core/tests/fixtures/puma -p 'test_*.py'
 ```
 
 Historical pre-repair result: **31 tests passed** (13 unit, 8 truncation,

@@ -160,10 +160,8 @@ fn words(value: &Value) -> Vec<u64> {
 
 #[test]
 fn independent_frozen_transcripts_match_products_outputs_and_every_cursor() {
-    let vectors: Value = serde_json::from_str(include_str!(
-        "../../../../paper/reproduction-contracts/puma/vectors.json"
-    ))
-    .unwrap();
+    let vectors: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/puma/vectors.json")).unwrap();
     let unit = 1_i64 << 18;
     let cases = [
         (

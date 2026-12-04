@@ -15,7 +15,7 @@ from benchmarks.research import sigma_nexp_integer_classes as study
 
 class SigmaNexpSelectedFloorsTests(unittest.TestCase):
     def test_selected_fixture_literals_have_existing_exact_rational_floor_cells(self):
-        path = study.ROOT / "paper/reproduction-contracts/fusefss/gate-set/reference.py"
+        path = study.ROOT / "crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py"
         name = "sigma_nexp_research_selected_floor_reference"
         spec = importlib.util.spec_from_file_location(name, path)
         reference = importlib.util.module_from_spec(spec)

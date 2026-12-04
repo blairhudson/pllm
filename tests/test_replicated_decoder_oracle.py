@@ -1099,7 +1099,7 @@ class FixtureTape(Tape):
 
 
 def offline_module(relative):
-    path = Path(__file__).resolve().parents[1] / "paper/reproduction-contracts" / relative
+    path = Path(__file__).resolve().parent / "fixtures" / relative
     spec = importlib.util.spec_from_file_location("independent_fixture", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

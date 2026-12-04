@@ -1,13 +1,11 @@
-//! Bounded public-weight, two-worker FuseFSS decoder.
+//! Compilation of the bounded public-weight FuseFSS decoder.
 //!
 //! Checkpoint values are immutable Q12 integers. Only this compiler derives
 //! intermediate range obligations; callers cannot supply range certificates.
-//! Workers execute one role through an external material/transport driver. No
-//! worker-side preprocessing, sibling evaluation, or reconstruction is provided.
+//! The deterministic kernel walk is shared by quoting and the runtime's
+//! role-local callback. The runtime owns workers, channel framing and delivery.
 #[path = "fss_decoder/capacity.rs"]
 pub mod capacity;
-#[path = "fss_decoder/channel.rs"]
-pub mod channel;
 #[path = "fss_decoder/energy.rs"]
 mod energy;
 #[path = "fss_decoder/import.rs"]
@@ -22,14 +20,29 @@ mod runtime;
 pub mod sdk;
 #[path = "fss_decoder/source.rs"]
 mod source;
-#[path = "fss_decoder/transport.rs"]
-pub mod transport;
 pub use capacity::Capacity;
 pub use pllm_garble::fusefss_backend::Error;
 pub use pllm_garble::shared_allocation::{AdmissionContext, AdmissionFailure, AdmissionGate, AdmissionStage};
 pub use program::{Limits, OnlineSchedule, Program, Resources};
-pub use runtime::{Driver, MaterialVisitor, NativeOutput, TokenShares, Worker};
+pub use runtime::{Driver, MaterialVisitor, NativeOutput};
 pub use source::{RotaryCoefficients, Source, Tensor, WeightDtype};
+
+// Runtime white-box tests deliberately mutate compiler-private programs and
+// instrument the shared walk. Include the real owners only in the test crate;
+// production dependencies remain one-way (runtime -> compiler).
+#[cfg(test)]
+#[path = "../../pllm-runtime/src/fss_decoder/worker.rs"]
+mod worker;
+#[cfg(test)]
+use worker::{TokenShares, Worker};
+#[cfg(test)]
+use sdk::MaterialDelivery;
+#[cfg(test)]
+#[path = "fss_decoder/channel_harness.rs"]
+mod channel;
+#[cfg(test)]
+#[path = "fss_decoder/transport_harness.rs"]
+mod transport;
 
 #[cfg(test)]
 #[path = "fss_decoder/conformance.rs"]

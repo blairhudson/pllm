@@ -89,15 +89,13 @@ impl Activation {
         // SiLU floor(4096*(i/64)/(1+exp(i/64))).
         let (record, key, hash, length) = match self {
             Self::Gelu => (
-                include_str!("../../../../paper/reproduction-contracts/fusefss/gelu-table.json"),
+                include_str!("../fixtures/fusefss/gelu-table.json"),
                 "",
                 "b6a45a82dc8f660724943c1eb76654704c2e49563ffc0b1a0bc5388b3425a01b",
                 256,
             ),
             Self::Silu => (
-                include_str!(
-                    "../../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
-                ),
+                include_str!("../fixtures/fusefss/gate-set/fixtures.json"),
                 "silu",
                 "ff696cf63579aa28571af2c56895c06b1ed2e64ce6fab942fcbbe9454744f63f",
                 1024,

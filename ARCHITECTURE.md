@@ -16,6 +16,7 @@ pllm._native (`pllm-python`)
             │          │                 │
             │          ├──▶ pllm-core ───┤
             │          └──▶ pllm-garble ─┘
+            ├──▶ pllm-runtime ───▶ pllm-compiler
             ├──▶ pllm-bench ─────▶ pllm-compiler
             ├──▶ pllm-garble (bounded research probes only)
             └──▶ pllm-assurance ─▶ pllm-types
@@ -38,6 +39,7 @@ cryptographic dependency.
 | `pllm-models` | Model-family configuration validation, semantic decoder IR, state contracts, and graph transformations |
 | `pllm-garble` | Experimental one-use arithmetic-garbling material and evaluators |
 | `pllm-compiler` | Model-neutral semantic scheduling, region lowering, fixed-scale research composites, and plan verification |
+| `pllm-runtime` | One-role FSS workers, bounded channel framing, and dealer transport for compiled plans |
 | `pllm-assurance` | Scoped assurance results and checked public fixtures |
 | `pllm-bench` | Native and deployment measurement records tied to plan and environment digests |
 | `pllm-plugin-api` | Independently versioned C-compatible native provider vtables, statuses, handles, buffers, header, and conformance fixtures |
@@ -1422,7 +1424,7 @@ is issued; compressed joint keys, conversions and complete costs remain absent.
 Details: `docs/research/joint-gated-reference.md`.
 
 `crates/pllm-python` contains only the Python binding. Maturin builds this crate
-as `pllm._native`. It binds `pllm-core`, `pllm-models`, `pllm-compiler`,
+as `pllm._native`. It binds `pllm-core`, `pllm-models`, `pllm-compiler`, `pllm-runtime`,
 `pllm-types`, `pllm-bench`, and `pllm-assurance` through PyO3. The stable Python
 ABI is configured from Python 3.11. The application dependency matrix currently
 limits Python to 3.11 through 3.13. `pllm-plugin-api` is a separate C boundary;

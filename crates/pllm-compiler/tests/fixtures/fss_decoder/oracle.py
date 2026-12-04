@@ -11,7 +11,8 @@ from pathlib import Path
 import json
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[3]
+ROOT = HERE.parents[4]
+SCALAR_FIXTURES = ROOT / "crates/pllm-garble/tests/fixtures/fusefss"
 ONE = 4096
 HALF = 1 << 49
 SCHEMA = "pllm.fusefss.decoder-exchange.v1"
@@ -241,8 +242,8 @@ def rotary(x, cos, sin, tr, name):
 
 def load_tables():
     # Frozen scalar bytes only, no reuse of scalar arithmetic or native code.
-    gelu = json.loads((HERE.parent / "gelu-table.json").read_text())["values"]
-    table_file = json.loads((HERE.parent / "gate-set" / "fixtures.json").read_text())
+    gelu = json.loads((SCALAR_FIXTURES / "gelu-table.json").read_text())["values"]
+    table_file = json.loads((SCALAR_FIXTURES / "gate-set" / "fixtures.json").read_text())
     tables = table_file["tables"]
     result = {"gelu": gelu, **{key: tables[key] for key in ("silu", "exp0", "exp1")}}
     expected = {"gelu": (256, "b6a45a82dc8f660724943c1eb76654704c2e49563ffc0b1a0bc5388b3425a01b"),

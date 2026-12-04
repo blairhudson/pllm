@@ -9,10 +9,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 use zeroize::Zeroizing;
 
-const FIXTURE: &[u8] =
-    include_bytes!("../../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json");
+const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/fusefss/gate-set/fixtures.json");
 const TABLE_FIXTURE: &[u8] =
-    include_bytes!("../../../../paper/reproduction-contracts/fusefss/gate-set/table-fixtures.json");
+    include_bytes!("../../tests/fixtures/fusefss/gate-set/table-fixtures.json");
 const SOURCE_LOCK: &[u8] = include_bytes!("composition/lookup_table_profile.json");
 const FIXTURE_HASH: &str = "ae1d8ba29b2563761ce1362688c4ff893812294d76066b0f398fb3388ace2a87";
 const TABLE_FIXTURE_HASH: &str = "161cb9531a63f5937f090494a5fc1a37a4d4ab8e34d22ed4f2a628f2081ae283";
@@ -599,11 +598,11 @@ fn fingerprints() -> BTreeMap<String, String> {
     let mut snapshots = source_manifest();
     for (name, bytes) in [
         (
-            "paper/reproduction-contracts/fusefss/gate-set/fixtures.json",
+            "crates/pllm-garble/tests/fixtures/fusefss/gate-set/fixtures.json",
             FIXTURE,
         ),
         (
-            "paper/reproduction-contracts/fusefss/gate-set/table-fixtures.json",
+            "crates/pllm-garble/tests/fixtures/fusefss/gate-set/table-fixtures.json",
             TABLE_FIXTURE,
         ),
         (

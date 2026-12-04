@@ -1,9 +1,5 @@
-//! Bounded client/request boundary for the generated native FSS decoder.
-//!
-//! SHA-256 framing checks detect corruption; they are NOT authentication or a
-//! proof of honest evaluation. Authenticated, recipient-bound SDK channels and a
-//! session/epoch replay registry are mandatory. This module performs no HTTP,
-//! preprocessing, intermediate export, source loading, or worker reconstruction.
+// This module performs no HTTP, preprocessing, intermediate export, source
+// loading, or worker reconstruction.
 use super::{Capacity, Error, Limits, Program, TokenShares, MASK};
 use pllm_garble::shared_rescale_reference::Context;
 use sha2::{Digest, Sha256};
@@ -798,7 +794,3 @@ fn allocate<T>(count: usize) -> Result<Vec<T>, Error> {
 }
 #[cfg(test)]
 thread_local! { static FAIL_AFTER: std::cell::Cell<isize> = const { std::cell::Cell::new(-1) }; }
-
-#[cfg(test)]
-#[path = "channel_tests.rs"]
-mod tests;

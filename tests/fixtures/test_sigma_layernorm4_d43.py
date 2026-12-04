@@ -5,7 +5,7 @@ Its wider width/default-gamma domain is NOT D43 admission. Malformed native
 inputs, actual resource quotes, shares, transcripts and custody need separate
 native tests. No source, security or SDK qualification follows from these checks.
 
-Run: python3 -I -B paper/reproduction-contracts/test_sigma_layernorm4_d43.py -q
+Run: python3 -I -B tests/fixtures/test_sigma_layernorm4_d43.py -q
 """
 
 import importlib.util

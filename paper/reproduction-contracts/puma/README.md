@@ -78,7 +78,7 @@ premises, not malicious-consistency checks supplied by this oracle.
 
 ## Source pins and closed mixed-kernel schedule
 
-[source-lock.json](source-lock.json) freezes nine exact file hashes and line spans:
+[source-lock.json](../../../crates/pllm-core/tests/fixtures/puma/source-lock.json) freezes nine exact file hashes and line spans:
 
 - SPU: `a42c261e50fe0602ccdec4b188b8dc2cbcfbb7b4`.
 - Its pinned YACL: `5418371c4335f4a64fbd0bdabb0efd94da2af808`.
@@ -155,8 +155,8 @@ Remaining gates:
 From repository root:
 
 ```sh
-python3 -B -m unittest discover -s paper/reproduction-contracts/puma -p 'test_oracle.py' -v
-python3 -B paper/reproduction-contracts/puma/fixtures.py
+python3 -B -m unittest discover -s crates/pllm-core/tests/fixtures/puma -p 'test_oracle.py' -v
+python3 -B crates/pllm-core/tests/fixtures/puma/fixtures.py
 ```
 
 **14 tests passed**, offline (about 1.4 s locally): 2025 interval boxes; 262144
@@ -164,13 +164,13 @@ input-share combinations over Z/8Z and 512 zero-share triples; 247552 small-ring
 equations; every Q18 low residue; all 1024 lane sizes/three pivots; wrap/endpoint,
 shape/cursor/work rejection, FIPS AES known answer and within-fill carry at 256.
 
-[vectors.json](vectors.json) freezes literal signed outputs, multiplication
+[vectors.json](../../../crates/pllm-core/tests/fixtures/puma/vectors.json) freezes literal signed outputs, multiplication
 components, replicated outputs, exact plans/cursors and full-transcript hashes.
-[fixtures.py](fixtures.py) reproduces every underlying PRSS tape and all nine
+[fixtures.py](../../../crates/pllm-core/tests/fixtures/puma/fixtures.py) reproduces every underlying PRSS tape and all nine
 frames for sequential n=3,1,4 fixtures; the large ring words are hexadecimal and
 signed values are decimal strings. Canonical JSON uses sorted keys, compact
 separators, ASCII, **no trailing newline** for hashing. Its complete digest is
 `1e60a53b6049faa7f3c5f2cce9908d7545edbbbb9b55324b40ec9a66bfe4b167`.
 All three full transcripts were independently cross-checked against system
 OpenSSL AES-128-CTR during preparation. Reproduction/tests require only the
-independent [AES arithmetic reference](aes_reference.py), not OpenSSL/upstream.
+independent [AES arithmetic reference](../../../crates/pllm-core/tests/fixtures/puma/aes_reference.py), not OpenSSL/upstream.

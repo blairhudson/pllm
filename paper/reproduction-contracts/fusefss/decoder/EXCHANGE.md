@@ -48,7 +48,7 @@ even if later cancellation or rescale would fit. Not a model-wide range proof.
 Future native producer must export this exact bounded diagnostic schema, then:
 
 ```sh
-python3 -B paper/reproduction-contracts/fusefss/decoder/check_outputs.py native-output.json
+python3 -B crates/pllm-compiler/tests/fixtures/fss_decoder/check_outputs.py native-output.json
 ```
 
 Checker verifies source/input/output hashes, regenerates Python expected tensors,

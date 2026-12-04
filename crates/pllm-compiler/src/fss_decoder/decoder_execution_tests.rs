@@ -305,7 +305,7 @@ fn genuine_twenty_selection_stores_actual_code_and_matches_real_driver_full_outp
     use crate::fss_decoder::program::Code;
     // Bound serialized fixture input BEFORE parsing. Not a parser-heap/RSS,
     // NativeBudget, metadata-envelope, or accepted-method-input bound.
-    let bytes = include_str!("../../../../paper/reproduction-contracts/fusefss/decoder/tiny-selected-expected.json");
+    let bytes = include_str!("../../tests/fixtures/fss_decoder/tiny-selected-expected.json");
     assert!(bytes.is_ascii() && bytes.len() <= 58_368);
     let golden: Value = serde_json::from_str(bytes).unwrap();
     assert_eq!(golden["schema"], "pllm.fusefss.semantic-execution.v1");
@@ -663,11 +663,11 @@ fn integers(value: &Value) -> Vec<i64> {
 #[test]
 fn frozen_qwen2_decoder_matches_every_independent_semantic_oracle_node() {
     let input: Value = serde_json::from_str(include_str!(
-        "../../../../paper/reproduction-contracts/fusefss/decoder/inputs.json"
+        "../../tests/fixtures/fss_decoder/inputs.json"
     ))
     .unwrap();
     let expected: Value = serde_json::from_str(include_str!(
-        "../../../../paper/reproduction-contracts/fusefss/decoder/semantic-expected.json"
+        "../../tests/fixtures/fss_decoder/semantic-expected.json"
     ))
     .unwrap();
     let case = input["cases"]

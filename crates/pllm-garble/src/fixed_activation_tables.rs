@@ -40,10 +40,8 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     // Independent frozen equation fixtures, not generated from the Rust arrays.
-    const GELU_FIXTURE: &[u8] =
-        include_bytes!("../../../paper/reproduction-contracts/fusefss/gelu-table.json");
-    const SILU_FIXTURE: &[u8] =
-        include_bytes!("../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json");
+    const GELU_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/fusefss/gelu-table.json");
+    const SILU_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/fusefss/gate-set/fixtures.json");
 
     fn hex(bytes: &[u8]) -> String {
         use std::fmt::Write;

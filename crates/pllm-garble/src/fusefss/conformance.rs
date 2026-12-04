@@ -10,9 +10,8 @@ use std::{
     path::PathBuf,
 };
 
-const FIXTURE: &[u8] = include_bytes!(
-    "../../../../paper/reproduction-contracts/fusefss/native-conformance/fixtures.json"
-);
+const FIXTURE: &[u8] =
+    include_bytes!("../../tests/fixtures/fusefss/native-conformance/fixtures.json");
 const FIXTURE_HASH: &str = "64a2dfd493eab789a8aaca9fb12326affc7b12c09cc32ad3bcfbfeb8e3f7babd";
 const SCHEMA: &str = "pllm.fusefss.independent-native-conformance.v1";
 const MAX_OUTPUT_BYTES: usize = 32 << 20;
@@ -399,7 +398,7 @@ fn source_identity(execution: &str) -> J {
     json!({"package":env!("CARGO_PKG_NAME"),"version":env!("CARGO_PKG_VERSION"),
         "architecture":std::env::consts::ARCH,"os":std::env::consts::OS,"sources":sources,
         "gelu_descriptor_sha256":hex(&Descriptor::gelu().unwrap().digest()),
-        "source_lock_sha256":hex(&Sha256::digest(include_bytes!("../../../../paper/reproduction-contracts/fusefss/source-lock.json"))),
+        "source_lock_sha256":hex(&Sha256::digest(include_bytes!("../../tests/fixtures/fusefss/source-lock.json"))),
         "execution":execution,
         "scope":"offline test-only native adapter; no backend authentication, model, or security qualification"})
 }

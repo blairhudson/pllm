@@ -5,7 +5,7 @@
 //! adaptive precision, cache or fallback. Mount as `mod exp_floor;` in lib.rs.
 //!
 //! This is the existing positive Taylor/geometric-tail proof from
-//! paper/reproduction-contracts/fusefss/gate-set/reference.py:138-160, with
+//! `crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py`, with
 //! bounded outward dyadic arithmetic instead of unbounded Fraction arithmetic.
 //! For y=x/16 in [0,1], enclose exp(y) by 24 updates (t0..t24) and its tail.
 //! Terms after t25 have successive ratio <=1/26<1/2, so the omitted tail is

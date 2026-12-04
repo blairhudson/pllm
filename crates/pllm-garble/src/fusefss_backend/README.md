@@ -202,7 +202,7 @@ material, original public tables, duplicated public tables, native reservation
 peaks and actual peer-frame lengths. Cumulative material is not live memory.
 
 Frozen source contracts and independent checkers are under
-`paper/reproduction-contracts/fusefss/gate-set/`. The source fixture contains 275
+`crates/pllm-garble/tests/fixtures/fusefss/gate-set/`. The source fixture contains 275
 cases; explicit selected-gate replay covers 66 (60 protected outputs and six
 local exact-rational external encodings). A separate public-table replay covers
 18,560 entries across eight tables. Neither accepts a complete-gate claim from

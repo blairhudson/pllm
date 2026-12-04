@@ -29,7 +29,7 @@ from pllm.state import FixedCountPrivatePrefix
 
 FIXTURE_ID = "qwen2-tied-generated"
 INPUTS = (Path(__file__).resolve().parents[2]
-          / "paper/reproduction-contracts/fusefss/decoder/inputs.json")
+          / "crates/pllm-compiler/tests/fixtures/fss_decoder/inputs.json")
 
 
 def experiment(path=Path("target/fusefss-conformance-qwen2"), *, requests=1, capacity="capsule"):

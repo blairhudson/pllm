@@ -542,10 +542,23 @@ dependencies = [
  "pllm-core",
  "pllm-garble",
  "pllm-models",
+ "pllm-runtime",
  "pllm-types",
  "pyo3",
  "serde",
  "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "pllm-runtime"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "getrandom 0.3.3",
+ "pllm-compiler",
+ "pllm-garble",
+ "pllm-models",
+ "sha2",
  "zeroize",
 ]
 

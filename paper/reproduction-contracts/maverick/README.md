@@ -21,27 +21,27 @@ No production file, historical BabyBear artifact, model, or native build is chan
 
 ### Files and replay
 
-- [`source-lock.json`](source-lock.json): pinned PDF/Rust bytes and equation locators;
+- [`source-lock.json`](../../../crates/pllm-core/tests/fixtures/maverick/source-lock.json): pinned PDF/Rust bytes and equation locators;
   new primary-record retrieval outcomes, including a misleading older author mirror.
-- [`profile.json`](profile.json): exact source-derived capsule parameters, field
+- [`profile.json`](../../../crates/pllm-core/tests/fixtures/maverick/profile.json): exact source-derived capsule parameters, field
   proposal, representation, role/state and admission boundaries.
-- [`oracle.py`](oracle.py): independent integer arithmetic, literal RAA matrices,
+- [`oracle.py`](../../../crates/pllm-core/tests/fixtures/maverick/oracle.py): independent integer arithmetic, literal RAA matrices,
   Protocols 2/3, full P/Q validation, exact sparse-error probability, small exact
   code-distance certificate, and two-barrier state oracle.
-- [`fixtures.py`](fixtures.py): deterministic **test-only** fixture descriptions;
+- [`fixtures.py`](../../../crates/pllm-core/tests/fixtures/maverick/fixtures.py): deterministic **test-only** fixture descriptions;
   `--emit` emits expanded small inputs; `--emit64` emits both full capsule inputs
   and all three verification/privacy code roles for another implementation.
-- [`vectors.json`](vectors.json): frozen field products, correction/verification
+- [`vectors.json`](../../../crates/pllm-core/tests/fixtures/maverick/vectors.json): frozen field products, correction/verification
   values and canonical-JSON digests, including `64×64` Protocol-3 and full B=2
   `512×1024` Qaux source-derived Protocol-2 cases.
-- [`test_oracle.py`](test_oracle.py): scalar conformance and adversarial checks.
+- [`test_oracle.py`](../../../crates/pllm-core/tests/fixtures/maverick/test_oracle.py): scalar conformance and adversarial checks.
 
 From repository root:
 
 ```sh
-python3 -B -m unittest discover -s paper/reproduction-contracts/maverick -v
-python3 -B paper/reproduction-contracts/maverick/fixtures.py --emit
-python3 -B paper/reproduction-contracts/maverick/fixtures.py --emit64
+python3 -B -m unittest discover -s crates/pllm-core/tests/fixtures/maverick -v
+python3 -B crates/pllm-core/tests/fixtures/maverick/fixtures.py --emit
+python3 -B crates/pllm-core/tests/fixtures/maverick/fixtures.py --emit64
 ```
 
 Only Python standard library is required. Tests import neither PLLM nor upstream

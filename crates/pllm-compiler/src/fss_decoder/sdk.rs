@@ -3,7 +3,7 @@
 //! No checkpoint values are read here. Pins bind caller-verified artifacts;
 //! numeric domains, range proofs, fresh material, live owners and complete work
 //! admission remain the responsibility of Source/Program and the role runtime.
-use super::{transport::MaterialDelivery, Capacity, Limits, MAX_NODES, MAX_VALUES};
+use super::{Capacity, Limits, MAX_NODES, MAX_VALUES};
 use crate::{ExperimentDeployment, ExperimentDocument, ExperimentPipeline};
 use pllm_models::{
     DecoderExpansionBudget, DecoderPlan, DecoderWorkload, ModelOperation, ModelOperator as Op,
@@ -14,6 +14,23 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+
+/// Resolved material delivery selector. The runtime owns the delivery protocol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MaterialDelivery {
+    #[default]
+    Single,
+    BatchV1,
+}
+
+impl MaterialDelivery {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Single => "single",
+            Self::BatchV1 => "batch-v1",
+        }
+    }
+}
 
 pub const PROTOCOL: &str = "pllm/fusefss-source-decoder/v1";
 pub const TOPOLOGY: &str = "pllm/trusted-dealer-two-share/v1";

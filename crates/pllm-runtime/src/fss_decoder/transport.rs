@@ -1,12 +1,11 @@
-//! Bounded callback transport for the public-weight two-worker/dealer contract.
-//!
-//! Workers own one Runtime and one request-long replay guard. Only prepare() may
-//! issue material, through the public no-input Program material visitor. External
-//! transport MUST authenticate the dealer, peer, role and fresh session; native
-//! checksums/context binding do not provide network authentication. Callbacks may
-//! retain only the admitted bounded streaming slots and must erase/drain them on
-//! cancellation. Python/HTTP/queue implementations are deliberately outside here.
-use super::{Driver, Error, MaterialVisitor, NativeOutput, Program, TokenShares, Worker};
+// Workers own one Runtime and one request-long replay guard. Only prepare() may
+// issue material, through the public no-input Program material visitor. Native
+// checksums/context binding do not provide network authentication. Callbacks may
+// retain only the admitted bounded streaming slots. Python/HTTP/queue
+// implementations are deliberately outside here.
+use super::{
+    Driver, Error, MaterialDelivery, MaterialVisitor, NativeOutput, Program, TokenShares, Worker,
+};
 use pllm_garble::{
     fusefss_backend::{
         composition::{wavefront, Event, Material, Plan, Runtime as SerialRuntime},
@@ -21,9 +20,9 @@ use zeroize::Zeroizing;
 #[path = "transport_batch.rs"]
 mod batch;
 pub use batch::{
-    BatchResources, MaterialDelivery, MaterialRecord, CALLBACK_METADATA_BYTES_BOUND,
-    MATERIAL_BATCH_BODY_BYTES_BOUND, MATERIAL_BATCH_ENVELOPE_BYTES_BOUND,
-    MATERIAL_BATCH_RECORDS_BOUND, MATERIAL_BATCH_RECORD_OVERHEAD_BYTES,
+    BatchResources, MaterialRecord, CALLBACK_METADATA_BYTES_BOUND, MATERIAL_BATCH_BODY_BYTES_BOUND,
+    MATERIAL_BATCH_ENVELOPE_BYTES_BOUND, MATERIAL_BATCH_RECORDS_BOUND,
+    MATERIAL_BATCH_RECORD_OVERHEAD_BYTES,
 };
 
 #[path = "transport_receive.rs"]
@@ -122,8 +121,7 @@ pub trait WorkerTransport {
     fn finish(&mut self) -> Result<(), Error>;
     /// Must not panic; retire retained buffers and wake blocked endpoints.
     fn cancel(&mut self);
-    #[cfg(test)]
-    fn observe(&mut self, _selection: usize, _node: usize, _shape: &[usize], _shares: &[u64]) {}
+    transport_test_observer!(endpoint);
 }
 
 /// Compiler-owned public admission, never accepted back as a caller's proof.
@@ -868,10 +866,7 @@ impl<T: WorkerTransport> Driver for Role<'_, '_, T> {
     fn cancel(&mut self) {
         self.abort();
     }
-    #[cfg(test)]
-    fn observe(&mut self, selection: usize, node: usize, shape: &[usize], shares: &[u64]) {
-        self.transport.observe(selection, node, shape, shares);
-    }
+    transport_test_observer!(driver);
 }
 
 /// Consume exactly one party's input. Admission runs before Worker construction.
@@ -1001,7 +996,3 @@ pub fn execute_with_receive(
     }
     result
 }
-
-#[cfg(test)]
-#[path = "transport_tests.rs"]
-pub(super) mod tests;

@@ -37,7 +37,7 @@ import json
 from pathlib import Path
 
 
-_path = Path(__file__).resolve().parents[2] / "paper/reproduction-contracts/shared_profile_oracle.py"
+_path = Path(__file__).resolve().parents[2] / "tests/fixtures/shared_profile_oracle.py"
 _spec = importlib.util.spec_from_file_location("torus_shared_profile", _path)
 _shared = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_shared)

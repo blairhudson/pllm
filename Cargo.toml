@@ -3,6 +3,7 @@ members = [
     "crates/pllm-core",
     "crates/pllm-types",
     "crates/pllm-compiler",
+    "crates/pllm-runtime",
     "crates/pllm-bench",
     "crates/pllm-assurance",
     "crates/pllm-garble",
@@ -14,6 +15,7 @@ default-members = [
     "crates/pllm-core",
     "crates/pllm-types",
     "crates/pllm-compiler",
+    "crates/pllm-runtime",
     "crates/pllm-bench",
     "crates/pllm-assurance",
     "crates/pllm-garble",
@@ -33,6 +35,7 @@ authors = ["Blair Hudson"]
 aes = { version = "0.8.4", features = ["zeroize"] }
 pllm-core = { path = "crates/pllm-core" }
 pllm-compiler = { path = "crates/pllm-compiler" }
+pllm-runtime = { path = "crates/pllm-runtime" }
 pllm-types = { path = "crates/pllm-types" }
 pllm-bench = { path = "crates/pllm-bench" }
 pllm-assurance = { path = "crates/pllm-assurance" }

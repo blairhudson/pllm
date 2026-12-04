@@ -49,9 +49,9 @@ Supported reference bounds: softmax k=1..1024; norm k=1..4096. These are bounded
 reference workloads, not source permission to silently limit a complete model.
 
 ```sh
-python3 -B -m unittest discover -s paper/reproduction-contracts/fusefss/gate-set -p 'test_*.py' -v
-python3 -B paper/reproduction-contracts/fusefss/gate-set/reference.py
-python3 -B paper/reproduction-contracts/fusefss/gate-set/check_outputs.py OUTPUT.jsonl
+python3 -B -m unittest discover -s crates/pllm-garble/tests/fixtures/fusefss/gate-set -p 'test_*.py' -v
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/gate-set/check_outputs.py OUTPUT.jsonl
 ```
 
 Generator writes deterministic JSON to stdout, never overwrites frozen files.
@@ -75,7 +75,7 @@ data: shared GELU/SiLU (256/1,024 entries) in
 `crates/pllm-garble/src/fixed_activation_table_values.rs`, and unchanged exp0/exp1
 (256 entries each) in
 `crates/pllm-garble/src/fixed_exp_table_values.rs`, shared with native nExp.
-GELU comes from the existing `../gelu-table.json` fixture (SHA-256
+GELU comes from the [frozen table fixture](../../../../crates/pllm-garble/tests/fixtures/fusefss/gelu-table.json) (SHA-256
 `4d91281c274275d8b17f6711eb3f454ad25865a197570115fdede8b2db7db69b`);
 SiLU/exp retain the `fixtures.json` provenance above. Both fixtures and all four
 u64LE table digests are pinned before encoding; no floating-point generation or
@@ -86,7 +86,7 @@ shared activation module/value files; historical evidence remains unchanged.
 Read-only validation (default) checks both Rust data files and the norm supplement:
 
 ```sh
-python3 -B paper/reproduction-contracts/fusefss/gate-set/generate-native-tables.py
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/gate-set/generate-native-tables.py
 ```
 
 The existing `--write` option deterministically regenerates those same three
@@ -308,7 +308,7 @@ Original default v1 header and exact all-275 behavior above are unchanged.
 Partial output is accepted **only** with explicit selection:
 
 ```sh
-python3 -B paper/reproduction-contracts/fusefss/gate-set/check_outputs.py --gates shift,b2a,compare,phi-select,external OUTPUT.jsonl
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/gate-set/check_outputs.py --gates shift,b2a,compare,phi-select,external OUTPUT.jsonl
 ```
 
 That selection contains exactly **66 cases**: 42 shift, 4 B2A, 12 comparison,
@@ -344,8 +344,8 @@ softmax or norm execution. It excludes reciprocal-k768/k1024 because those
 tables exceed the parent's current `Table<=8192` domain. No table cap change.
 
 ```sh
-python3 -B paper/reproduction-contracts/fusefss/gate-set/check_tables.py --fixture
-python3 -B paper/reproduction-contracts/fusefss/gate-set/check_tables.py TABLE_OUTPUT.jsonl
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/gate-set/check_tables.py --fixture
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/gate-set/check_tables.py TABLE_OUTPUT.jsonl
 ```
 
 `table-fixtures.json` is a new **1,707-byte** deterministic manifest, SHA-256

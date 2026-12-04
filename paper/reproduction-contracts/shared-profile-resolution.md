@@ -473,7 +473,7 @@ mask, and separate nearest-scaled receiver/sender shares. It reuses `down`, not
 `lift`. Ordinary oracle tests check 24,604 tiny cases and bounded large integers.
 This supplies no encryption, sampler, freshness enforcement, circuit privacy or
 universal one-bit-error theorem; it does not resolve B-N1 or select a backend.
-Run `uv run --no-sync python paper/reproduction-contracts/test_shared_profile_oracle.py`.
+Run `uv run --no-sync python tests/fixtures/test_shared_profile_oracle.py`.
 
 ## 5. FuseFSS: integer compiler can start without guessing float ties
 
@@ -638,8 +638,8 @@ secure lookup/predicate/Phi execution and D9's charged boundaries remain gates.
 Reproduce the bounded arithmetic checks from repository root:
 
 ```sh
-python3 -B -m unittest discover -s paper/reproduction-contracts -p 'test_shared_profile_oracle.py' -v
-python3 -B paper/reproduction-contracts/shared_profile_oracle.py
+python3 -B -m unittest discover -s tests/fixtures -p 'test_shared_profile_oracle.py' -v
+python3 -B tests/fixtures/shared_profile_oracle.py
 ```
 
 The second command emits deterministic vectors, table hashes, exact candidate

@@ -52,10 +52,8 @@ fn context(index: u64) -> Context {
     }
 }
 fn table() -> [u64; 256] {
-    let record: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../paper/reproduction-contracts/fusefss/gelu-table.json"
-    ))
-    .unwrap();
+    let record: serde_json::Value =
+        serde_json::from_slice(include_bytes!("fixtures/fusefss/gelu-table.json")).unwrap();
     let values: [u64; 256] = std::array::from_fn(|i| record["values"][i].as_u64().unwrap());
     let mut hash = Sha256::new();
     for value in values {

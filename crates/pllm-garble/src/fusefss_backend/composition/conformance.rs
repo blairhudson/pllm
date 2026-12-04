@@ -13,7 +13,7 @@ const MASK: u64 = (1u64 << 50) - 1;
 const FIXTURE_HASH: &str = "ae1d8ba29b2563761ce1362688c4ff893812294d76066b0f398fb3388ace2a87";
 const FIXTURE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+    "/tests/fixtures/fusefss/gate-set/fixtures.json"
 ));
 const SOURCES: &[(&str, &[u8])] = &[
     (
@@ -57,17 +57,17 @@ const SOURCES: &[(&str, &[u8])] = &[
         include_bytes!("conformance.rs"),
     ),
     (
-        "paper/reproduction-contracts/fusefss/gate-set/generate-native-tables.py",
+        "crates/pllm-garble/tests/fixtures/fusefss/gate-set/generate-native-tables.py",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../paper/reproduction-contracts/fusefss/gate-set/generate-native-tables.py"
+            "/tests/fixtures/fusefss/gate-set/generate-native-tables.py"
         )),
     ),
     (
-        "paper/reproduction-contracts/fusefss/gate-set/source-tables-supplement.json",
+        "crates/pllm-garble/tests/fixtures/fusefss/gate-set/source-tables-supplement.json",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../paper/reproduction-contracts/fusefss/gate-set/source-tables-supplement.json"
+            "/tests/fixtures/fusefss/gate-set/source-tables-supplement.json"
         )),
     ),
 ];
@@ -95,7 +95,7 @@ fn manifest() -> BTreeMap<String, String> {
         values.insert((*name).into(), hash(bytes));
     }
     values.insert(
-        "paper/reproduction-contracts/fusefss/gate-set/fixtures.json".into(),
+        "crates/pllm-garble/tests/fixtures/fusefss/gate-set/fixtures.json".into(),
         hash(FIXTURE),
     );
     values

@@ -141,7 +141,7 @@ word, or an opened D19 masked word by the secret's small range.
   establish a small relative error, a quality target or a model-quality result.
 - Numerical floor premises are established for these public literals by the
   existing project rational Taylor/tail machinery in
-  [`gate-set/reference.py`](../../paper/reproduction-contracts/fusefss/gate-set/reference.py).
+  [`gate-set/reference.py`](../../crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py).
   The research-only normal regression
   [`test_sigma_nexp_selected_floors.py`](../../tests/test_sigma_nexp_selected_floors.py)
   checks those same 512 floor cells against the original fixture; it has no Rust

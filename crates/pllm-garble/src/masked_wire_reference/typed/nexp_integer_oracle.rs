@@ -430,7 +430,7 @@ pub(super) fn use_values(trace: &ClearTrace) -> [UseValue; 18] {
 
 pub(super) fn fixture_tables() -> Result<Tables, Error> {
     let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
-        "../../../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+        "../../../tests/fixtures/fusefss/gate-set/fixtures.json"
     ))
     .map_err(|_| Error::Table)?;
     let mut result = [[0; 256]; 2];

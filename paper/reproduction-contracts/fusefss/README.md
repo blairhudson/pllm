@@ -13,7 +13,7 @@ this scalar slice a complete FuseFSS implementation or an evaluated-build replic
 
 ## Sources and frozen identities
 
-[`source-lock.json`](source-lock.json) binds the reviewed F/S PDF bytes, immutable
+[`source-lock.json`](../../../crates/pllm-garble/tests/fixtures/fusefss/source-lock.json) binds the reviewed F/S PDF bytes, immutable
 SIGMA CPU source revision/file hash and exact D8/D9 decision-section snapshots.
 The selected evidence is FuseFSS Protocol 3 (PDF p.17), Lemma 4.3 and Lemmas
 D.1/D.2/E.1 (p.16), typed expressions/Phi (pp.18–19), and SIGMA Fig.6/CPU
@@ -29,7 +29,7 @@ executed, linked or vendored here.
   `5f1e888e7bdabe3cbad4b6bbf1abd6749c8dff0918c6f243916db071398e79d3`.
 - Canonical bytes are reproducibly generated from the frozen LUT, source lock
   and descriptor rules below; the complete byte digest is asserted by tests.
-  [`vectors.json`](vectors.json) also freezes clear compiled-record hashes.
+  [`vectors.json`](../../../crates/pllm-garble/tests/fixtures/fusefss/vectors.json) also freezes clear compiled-record hashes.
   Those compiler hashes are regression identities, **not independent correctness
   or authentication evidence**.
 
@@ -162,8 +162,8 @@ reference circuit counts, not backend keys, rounds, traffic or measured costs.
 From repository root:
 
 ```sh
-python3 -B -m unittest discover -s paper/reproduction-contracts/fusefss -p 'test_*.py' -v
-python3 -B paper/reproduction-contracts/fusefss/freeze.py
+python3 -B -m unittest discover -s crates/pllm-garble/tests/fixtures/fusefss -p 'test_*.py' -v
+python3 -B crates/pllm-garble/tests/fixtures/fusefss/freeze.py
 ```
 
 The second command prints reproducible vectors; it never updates frozen files.

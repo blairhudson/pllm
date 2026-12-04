@@ -23,6 +23,15 @@ cache copy; its older cache and historical records remain separate.
 Independent reviews in this directory check the canonical contracts above. They
 do not supply competing implementation specifications or approve adaptations.
 
+Regression inputs and independent oracles live with their test consumers:
+
+| Fixtures and oracles | Test owner |
+| --- | --- |
+| Shared numeric profiles and SIGMA LayerNorm | [`tests/fixtures/`](../../tests/fixtures/) |
+| PUMA and Maverick | [`pllm-core/tests/fixtures/`](../../crates/pllm-core/tests/fixtures/) |
+| FuseFSS scalar, gate and activation tables | [`pllm-garble/tests/fixtures/fusefss/`](../../crates/pllm-garble/tests/fixtures/fusefss/) |
+| FuseFSS decoder and SDK controls | [`pllm-compiler/tests/fixtures/fss_decoder/`](../../crates/pllm-compiler/tests/fixtures/fss_decoder/) |
+
 Each contract must identify these items:
 
 1. The exact paper version and source bytes, with algorithm and page references.

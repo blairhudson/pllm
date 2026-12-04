@@ -1,3 +1,7 @@
+//! Shared source-bound kernel walk. Admission and diagnostics execute the same
+//! schedule with public placeholders; live roles supply only a kernel driver.
+//! The compiler retains the obligation transcript and resource accounting so a
+//! runtime cannot install its own ranges, cache namespace, or resource quote.
 use super::program::{graph_elements, Code, Node};
 use super::*;
 use pllm_garble::{
@@ -301,90 +305,60 @@ impl NativeOutput {
     }
 }
 
-/// Final client-only additive token shares. No intermediate retrieval API.
-pub struct TokenShares {
-    values: Zeroizing<Vec<u64>>,
-    validity: Zeroizing<Option<u64>>,
-    program: [u8; 32],
-    role: u8,
-}
-impl TokenShares {
-    pub fn values(&self) -> &[u64] {
-        &self.values
-    }
-    pub fn program_digest(&self) -> [u8; 32] {
-        self.program
-    }
-    pub fn role(&self) -> u8 {
-        self.role
-    }
-    pub fn validity_share(&self) -> Option<u64> {
-        *self.validity
-    }
-}
+impl Program {
+    /// Maximum retained input backing before the runtime canonicalizes it.
+    /// This is an allocation limit; the input length must equal `initial_tokens`.
+    pub const MAX_ROLE_INPUT_CAPACITY_WORDS: usize = MAX_VALUES;
 
-/// Consuming one-role execution. Initial input has exactly the public initial
-/// length, canonical A50 shares of client-validated IDs in [0,vocabulary). Public
-/// masks are generated here; private padding/length inputs are not supported.
-pub struct Worker<'p> {
-    program: &'p Program,
-    role: u8,
-    context: Context,
-    input: Zeroizing<Vec<u64>>,
-}
-impl<'p> Worker<'p> {
-    pub fn new(
-        program: &'p Program,
-        role: u8,
+    /// Check the source-bound context and one role's canonical input words.
+    pub fn validate_role_input(
+        &self,
         context: Context,
-        input: Zeroizing<Vec<u64>>,
-    ) -> Result<Self, Error> {
+        role: u8,
+        input: &[u64],
+    ) -> Result<(), Error> {
         if role > 1
-            || input.len() != program.initial
+            || input.len() != self.initial
             || input.iter().any(|&v| v > MASK)
             || context.session == [0; 32]
             || context.operation == [0; 32]
             || context.first_tensor_index == u64::MAX
-            || context.plan != program.digest
+            || context.plan != self.digest
         {
             return Err(Error::Context);
         }
-        if input.capacity() > MAX_VALUES {
-            return Err(Error::Resource);
-        }
-        // Deserializers commonly over-allocate small vectors. Canonicalize a
-        // bounded incoming owner fallibly, then erase/retire its old capacity.
-        // The compiler's charged gather workspace covers this transient overlap.
-        let input = if input.capacity() == input.len() {
-            input
-        } else {
-            let canonical = Zeroizing::new(copied(&input)?);
-            drop(input);
-            canonical
-        };
-        Ok(Self {
-            program,
-            role,
-            context,
-            input,
-        })
+        Ok(())
     }
-    pub fn execute(self, driver: &mut impl Driver) -> Result<TokenShares, Error> {
-        let budget = match request_budget(self.program) {
+
+    /// Runtime hook for the same source-bound kernel walk used by admission.
+    /// The caller owns one role's canonical input and its consuming lifecycle.
+    /// No worker, dealer, transport, or public reconstruction owner is created.
+    pub fn drive_role(
+        &self,
+        context: Context,
+        role: u8,
+        input: &[u64],
+        driver: &mut impl Driver,
+    ) -> Result<(Zeroizing<Vec<u64>>, Zeroizing<Option<u64>>), Error> {
+        if let Err(error) = self.validate_role_input(context, role, input) {
+            driver.cancel();
+            return Err(error);
+        }
+        let budget = match request_budget(self) {
             Ok(b) => b,
             Err(e) => {
                 driver.cancel();
                 return Err(e);
             }
         };
-        let tables = match request_tables(self.program, &budget) {
+        let tables = match request_tables(self, &budget) {
             Ok(t) => t,
             Err(e) => {
                 driver.cancel();
                 return Err(e);
             }
         };
-        let mut state = match Schedule::new(self.program, self.context, self.role, None, &tables) {
+        let mut state = match Schedule::new(self, context, role, None, &tables) {
             Ok(s) => s,
             Err(e) => {
                 driver.cancel();
@@ -392,17 +366,13 @@ impl<'p> Worker<'p> {
             }
         };
         state.driver = Some(driver);
-        let result = state.execute(&self.input);
+        let result = state.execute(input);
         match result {
-            Ok(values) if state.hash.clone().finalize().as_slice() == self.program.obligations => {
-                Ok(TokenShares {
+            Ok(values) if state.hash.clone().finalize().as_slice() == self.obligations => {
+                Ok((
                     values,
-                    validity: Zeroizing::new(
-                        self.program.checked_ranges().then_some(*state.validity),
-                    ),
-                    program: self.program.digest,
-                    role: self.role,
-                })
+                    Zeroizing::new(self.checked_ranges().then_some(*state.validity)),
+                ))
             }
             Ok(_) => {
                 state.cancel();

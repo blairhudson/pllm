@@ -84,8 +84,8 @@ importer must freeze its own F32 coefficients.
 
 `paper/methods/DECISIONS.md` D1/D3/D8/D9/D13;
 `paper/reproduction-contracts/shared-profile-resolution.md` sections 2, 5.1, 6;
-`paper/reproduction-contracts/fusefss/gate-set/reference.py`;
+`crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py`;
 `python/pllm/runtime/semantic_attention.py` physical causal GQA axes;
 `python/pllm/runtime/semantic_numeric.py` (separate BF16 semantics);
 `python/pllm/runtime/tiny_llama.py` generated Qwen2/Qwen3/Llama declarations.
-Frozen file hashes live in `source-lock.json` after `freeze.py` runs.
+Frozen fixture hashes live in the decoder test fixtures' `source-lock.json`.

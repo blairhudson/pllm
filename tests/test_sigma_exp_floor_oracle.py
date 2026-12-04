@@ -27,7 +27,7 @@ RECIPES = (
 
 
 def rational_reference():
-    path = ROOT / "paper/reproduction-contracts/fusefss/gate-set/reference.py"
+    path = ROOT / "crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py"
     spec = importlib.util.spec_from_file_location("sigma_exp_independent_rational_reference", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -93,7 +93,7 @@ class SigmaExpFloorOracleTests(unittest.TestCase):
             for index, value in enumerate(selected_literals(name)):
                 lo, hi = rational_scaled_interval(reference, index, divisor)
                 self.assertEqual(reference.certified_floor(lo, hi), value)
-        fixture = json.loads((ROOT / "paper/reproduction-contracts/fusefss/gate-set/fixtures.json").read_text())
+        fixture = json.loads((ROOT / "crates/pllm-garble/tests/fixtures/fusefss/gate-set/fixtures.json").read_text())
         for name, divisor, key, expected in RECIPES:
             self.assertIn(divisor, (16, 4096))
             actual = selected_literals(name)

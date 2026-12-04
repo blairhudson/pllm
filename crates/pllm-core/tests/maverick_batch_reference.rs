@@ -15,10 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 fn golden() -> Value {
-    serde_json::from_str(include_str!(
-        "../../../paper/reproduction-contracts/maverick/vectors.json"
-    ))
-    .unwrap()
+    serde_json::from_str(include_str!("fixtures/maverick/vectors.json")).unwrap()
 }
 
 fn digest(value: &impl serde::Serialize) -> String {

@@ -1,12 +1,10 @@
 //! Consuming trusted-client boundary; no worker execution or SDK serving claim.
 //! Python copies are extra owners: inputs <=272 bytes, replies <=184 bytes,
 //! outputs <=4 u32. Returned native words remain zeroizing through list creation.
-use pllm_compiler::fss_decoder::{
-    channel::{
-        contract_digest, ClientRequest, MAX_INPUT_FRAME_BYTES, MAX_MANIFEST_BYTES,
-        MAX_OUTPUT_FRAME_BYTES,
-    },
-    Error,
+use pllm_compiler::fss_decoder::Error;
+use pllm_runtime::fss_decoder::channel::{
+    contract_digest, ClientRequest, MAX_INPUT_FRAME_BYTES, MAX_MANIFEST_BYTES,
+    MAX_OUTPUT_FRAME_BYTES,
 };
 use pyo3::{
     prelude::*,

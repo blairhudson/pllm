@@ -1,7 +1,7 @@
 # Original GPT-2 public metadata bytes only
 
 Captured 20 October 2026 from `openai-community/gpt2` at immutable revision
-`607a30d783dfa663caf39e06633721c8d4cfcd7e`. `source-lock.json` records exact byte
+`607a30d783dfa663caf39e06633721c8d4cfcd7e`. The [fixture source lock](../../../../../crates/pllm-compiler/tests/fixtures/fss_decoder/gpt2-source/source-lock.json) records exact byte
 counts/SHA-256, requested/resolved URLs, HTTP status and explicit exclusions.
 Source files are inert JSON evidence, never executed.
 
@@ -36,7 +36,7 @@ learned weights, tokenizer bytes, Conv1D/head storage aliasing or frontend behav
 Offline verification:
 
 ```sh
-python3 -B paper/reproduction-contracts/fusefss/decoder/fetch_gpt2_source.py --check
+python3 -B crates/pllm-compiler/tests/fixtures/fss_decoder/fetch_gpt2_source.py --check
 ```
 
 Explicit network refresh (not invoked by tests/checkers): same command with

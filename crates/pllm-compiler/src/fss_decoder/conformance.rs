@@ -15,6 +15,8 @@ use std::{collections::BTreeMap, fs, path::PathBuf};
 use std::{sync::mpsc, thread};
 use zeroize::Zeroizing;
 
+const FIXTURE_DIR: &str = "crates/pllm-compiler/tests/fixtures/fss_decoder";
+
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -29,7 +31,7 @@ fn evidence() -> PathBuf {
         .unwrap_or_else(|| root().join("target/fss-decoder-conformance-v2"))
 }
 fn fixture_dir() -> PathBuf {
-    root().join("paper/reproduction-contracts/fusefss/decoder")
+    root().join(FIXTURE_DIR)
 }
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     use std::fmt::Write;
@@ -54,42 +56,30 @@ fn snapshot() -> Value {
     let mut paths = vec![
         "Cargo.lock".to_owned(),
         "crates/pllm-compiler/src/fss_decoder.rs".to_owned(),
+        "crates/pllm-runtime/Cargo.toml".to_owned(),
+        "crates/pllm-runtime/src/fss_decoder.rs".to_owned(),
     ];
-    for entry in fs::read_dir(root().join("crates/pllm-compiler/src/fss_decoder")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().is_some_and(|s| s == "rs") {
-            paths.push(
-                path.strip_prefix(root())
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .to_owned(),
-            );
-        }
-    }
     for name in [
         "inputs.json",
         "expected.json",
         "source-lock.json",
         "oracle.py",
         "check_outputs.py",
-        "EXCHANGE.md",
         "semantic-graphs.json",
         "semantic-expected.json",
         "semantic-source-lock.json",
         "semantic_reference.py",
         "check_semantic.py",
         "freeze_semantic.py",
-        "SEMANTIC_EXCHANGE.md",
     ] {
-        paths.push(format!(
-            "paper/reproduction-contracts/fusefss/decoder/{name}"
-        ));
+        paths.push(format!("{FIXTURE_DIR}/{name}"));
     }
     for directory in [
+        "crates/pllm-compiler/src/fss_decoder",
         "crates/pllm-garble/src/fusefss_backend",
         "crates/pllm-garble/src/fusefss_backend/composition",
         "crates/pllm-models/src",
+        "crates/pllm-runtime/src/fss_decoder",
     ] {
         for entry in fs::read_dir(root().join(directory)).unwrap() {
             let path = entry.unwrap().path();

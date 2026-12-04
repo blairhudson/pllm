@@ -4,11 +4,11 @@ use sha2::{Digest, Sha256};
 
 const FIXTURE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json"
+    "/tests/fixtures/fusefss/gate-set/fixtures.json"
 ));
 const SUPPLEMENT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../paper/reproduction-contracts/fusefss/gate-set/source-tables-supplement.json"
+    "/tests/fixtures/fusefss/gate-set/source-tables-supplement.json"
 ));
 
 fn hex(bytes: &[u8]) -> String {

@@ -46,7 +46,7 @@ The fresh installed wheel passed
 with the original selected 20-component composition and generated dense checkpoint.
 The ordinary renderer produces the unknown input token `[2]`; two selections
 `(2, 2)` were independently predicted before protected execution by
-[`sdk_fixture_reference.py`](../reproduction-contracts/fusefss/decoder/sdk_fixture_reference.py)
+[`sdk_fixture_reference.py`](../../crates/pllm-compiler/tests/fixtures/fss_decoder/sdk_fixture_reference.py)
 using the existing Q12 semantic reference. The test passed real native source
 admission/import/program construction, funded coordinator qualification, three-role
 startup, source pins and raw contract equality. It also checked usage (one input,
@@ -337,7 +337,7 @@ Parent assigns independent Astra review before any further work.
 - Independent numerical review found the target consistent. **NEW CONSTRUCTION
   SECURITY REVIEW NOT PERFORMABLE**: construction/layout/simulator absent; security has not passed.
   The reusable [public integer experiment](../../examples/papers/fusefss_silu_integer_campaign.py)
-  and [ordinary regression tests](../reproduction-contracts/test_fusefss_silu_integer_campaign.py)
+  and [ordinary regression tests](../../tests/test_fusefss_silu_integer_campaign.py)
   cover finite floor/clamp/endpoints, frozen-table equality and public models of
   invalid safe substitution, sticky validity and full-schedule rejection.
   Neither was run in this source-only finishing pass; no new passing result is claimed.
