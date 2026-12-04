@@ -887,6 +887,42 @@ pub(super) fn quote_payload_step_typed(
     quote_payload_step_specialized(geometry, frame, PAYLOAD_STEP_LAYOUTS, true)
 }
 
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(in crate::replicated_decoder) struct ScanEstimate {
+    pub values: usize,
+    pub frames: usize,
+    pub local_scan_work: u64,
+    pub block_norm_work: u64,
+    pub writer_work: u64,
+    pub total_work: u64,
+}
+
+#[cfg(test)]
+impl ScanEstimate {
+    pub(in crate::replicated_decoder::source) fn count_tensor(
+        &mut self, elements: usize, columns: Option<usize>, gamma: bool,
+        norm: Option<(usize, usize, usize)>,
+    ) {
+        let g = ScanGeometry {
+            elements, gamma, matrix: columns.map(|c| (elements / c, c)),
+            norm: norm.map(|(rows, columns, block_rows)| NormGeometry { rows, columns, block_rows }),
+        };
+        self.values += elements;
+        self.total_work += quote_new(&g).unwrap().local_work().unwrap();
+        for offset in (0..elements).step_by(CHUNK) {
+            let frame = FrameFacts { offset, byte_len: (elements - offset).min(CHUNK) * 4 };
+            let q = quote_payload_step(&g, frame, PAYLOAD_STEP_LAYOUTS).unwrap();
+            self.local_scan_work += q.scanner.local.total().unwrap();
+            self.block_norm_work += q.scanner.delegated_work;
+            self.writer_work += q.scanner.writer.total().unwrap() + q.raw.total().unwrap();
+            self.total_work += q.total_work();
+            self.frames += 1;
+        }
+        self.total_work += quote_finish(&g).unwrap().local_work().unwrap();
+    }
+}
+
 fn quote_payload_step_specialized(
     geometry: &ScanGeometry, frame: FrameFacts, layouts: PayloadStepLayouts, typed: bool,
 ) -> Q<PayloadStepQuote> {

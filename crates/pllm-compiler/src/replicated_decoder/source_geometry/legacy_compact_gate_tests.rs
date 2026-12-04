@@ -56,6 +56,8 @@ fn legacy_compact_smollm2_32_plus_2_publisher_gate() {
     // Observe the work refusal before the source payload callback.
     let mut publisher = result.unwrap();
     publisher.compact_start().unwrap();
+    let scan = publisher.shape_only_scan_work();
+    assert_eq!((scan.values, scan.frames), (134_515_008, 32_893));
     let key = "model.embed_tokens.weight";
     assert_eq!(publisher.shapes()[0].0, key);
     let probe = seal_resize_probe::arm_first();
@@ -68,6 +70,9 @@ fn legacy_compact_smollm2_32_plus_2_publisher_gate() {
     assert!(!trace.events.iter().flatten().any(|event| event.point == Point::Callback));
     eprintln!("SmolLM2 first embedding frame: work={} paid={} limit={}",
         refusal.visits, refusal.ledger.0, refusal.ledger.1);
+    let remaining = refusal.ledger.1 - refusal.ledger.0;
+    eprintln!("SmolLM2 shape-only: {scan:?}, remaining_work={remaining}");
+    assert!(scan.local_scan_work + scan.block_norm_work + scan.writer_work <= scan.total_work);
     publisher.compact_retire().unwrap();
 }
 

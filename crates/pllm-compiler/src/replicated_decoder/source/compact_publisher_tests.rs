@@ -1,5 +1,26 @@
 //! Generated source only. Definitions are NOT evidence until native gates run.
 use super::*;
+use super::super::compact_publisher_scan::quote::ScanEstimate;
+
+impl Publisher {
+    /// Quote scanner construction, frame processing (including both writers)
+    /// and scanner finish. Excludes outer collector, seal and replay work.
+    pub(in crate::replicated_decoder) fn shape_only_scan_work(&self) -> ScanEstimate {
+        let Stage::Collecting(owner) = &self.compact.as_ref().unwrap().stage else {
+            panic!("scan estimate requires collecting publisher");
+        };
+        let collection = owner.payload().unwrap();
+        let mut estimate = ScanEstimate::default();
+        for (key, shape) in &collection.shapes {
+            let elements = shape.iter().try_fold(1usize, shape_product_callback()).unwrap();
+            let columns = match shape.as_slice() { [_, c] => Some(*c), _ => None };
+            let gamma = collection.gamma_keys.contains(key);
+            let norm = collection.requests.get(key).copied();
+            estimate.count_tensor(elements, columns, gamma, norm);
+        }
+        estimate
+    }
+}
 
 #[path = "compact_publisher_structural_puma_seam_tests.rs"]
 pub(super) mod structural_puma_seam;
