@@ -106,18 +106,13 @@ reconciliation. Both remain rejected and archived. Earlier inline-v1 results
 retain their historical semantics and gain no durable-archive guarantee.
 
 The regression suite passed **175 tests**. It covers capacity, large traces,
-teardown/errors, manifest and receipt substitutions, counter chronology, unsafe
-files, read races, token counts, and actual exit behavior. The frozen archive
-contains 144 original/source files totaling 4,401,845 bytes; its read-only replay
-checks all three trials. These are measurement controls, not model-quality or
-performance results.
-
-Archive: [`paper/artifacts/publication-lifecycle/2026-10-17-tiny-v3/`](../../paper/artifacts/publication-lifecycle/2026-10-17-tiny-v3/README.md).
+teardown/errors, counter chronology, unsafe files, read races, token counts,
+and actual exit behavior. These are measurement controls; model quality and
+serving performance were outside their scope.
 
 Run with a normal uv environment from the repository root:
 
 ```sh
-uv run --no-sync python -B scripts/audit_publication_lifecycle.py
 uv run --no-sync python -B -m pytest -q -o pythonpath= tests/test_publication_lifecycle.py
 ```
 

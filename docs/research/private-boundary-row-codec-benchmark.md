@@ -15,12 +15,8 @@ commitments and directed bodies reconcile, and receipt-backed replay reproduces
 the saved summary exactly. This tiny workload establishes functionality, not a
 serving-speed, cold-network or client-memory-tier result.
 
-Original attempts, accepted v6 report/plan/receipt/summary, publication inputs,
-build records and trusted verifier snapshots are retained in
-[`private-boundary-row-codec-tiny-v1`](../evidence/private-boundary-row-codec-tiny-v1/).
-Earlier attempts remain rejected. The archive's `index.json` records original
-paths, exact SHA-256 values and external dependencies; copied snapshots are inert
-provenance rather than automatically executed replay code.
+The [v6 benchmark report](../evidence/private-boundary-row-codec-tiny-v1/attempts/certified-head-tiny-cohort-v6.json)
+and earlier reports are retained. Use Git history for the source versions.
 
 The first pinned Qwen publication attempt rejected host admission before tensor
 loading. A separate post-rejection diagnostic priced 6,690,704,256 bytes (6.23 GiB)
@@ -40,9 +36,8 @@ These costs do not measure artifact distribution or serving performance.
 
 ## Pinned Qwen 150+8 initial screen
 
-Original report, plan, completion receipt, summary, publication attempts and
-trusted source snapshots are retained under
-[`private-boundary-row-codec-qwen25-v1`](../evidence/private-boundary-row-codec-qwen25-v1/).
+The [benchmark report](../evidence/private-boundary-row-codec-qwen25-v1/150x8/certified-head-qwen150x8-v1.json)
+records all six requests.
 Three fresh clients per arm use the recorded AB/BA/BA order, one private cohort,
 the same installed build and shared native 100/40 Mbps access caps. Every request
 reaches eight outputs; seven executed decode steps supply the N−1 rate. This
@@ -131,18 +126,9 @@ setup budget and separately measured publisher costs remain outside response
 counters. The source-present, pre-positioned-artifact and local-rate-emulation
 limitations of the short screen apply independently here.
 
-The archive's `150x64/` directory retains original v2 raw report, plan, receipt,
-summary, progress and log. An independent read-only raw audit confirms source and
-receipt bindings, complete state, resource medians and all byte partitions. The
-two nine-byte TCP differences localize to Inference-to-Client framing. Its
-accepted summary replays exactly:
-
-```sh
-target/frontier-sdk-env/bin/python scripts/summarize_private_boundary_row_codec.py \
-  docs/evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.json \
-  --plan docs/evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.plan.json \
-  --receipt docs/evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.receipt.json
-```
+The [v2 benchmark report](../evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.json)
+records all six requests. The two nine-byte TCP differences localize to
+Inference-to-Client framing.
 
 ## Explicit inputs
 
@@ -225,18 +211,6 @@ Zero-output SDK telemetry is explicitly rejected as unsupported, not fabricated.
 Summary prints to stdout only. It revalidates raw run and frozen plan, never
 loads providers/tensors, reads current checkpoint files, rewrites evidence or
 merges cohorts. Missing extension/execution failure cannot produce a summary.
-
-The accepted generated-source archive was replayed with:
-
-```sh
-target/frontier-sdk-env/bin/python scripts/summarize_private_boundary_row_codec.py \
-  docs/evidence/private-boundary-row-codec-tiny-v1/attempts/certified-head-tiny-cohort-v6.json \
-  --plan docs/evidence/private-boundary-row-codec-tiny-v1/attempts/certified-head-tiny-cohort-v6.plan.json \
-  --receipt docs/evidence/private-boundary-row-codec-tiny-v1/attempts/certified-head-tiny-cohort-v6.receipt.json
-```
-
-This command needs the trusted verifier/SDK bytes pinned in that plan. Full native
-dependencies and source caches remain external, explicitly hash-bound inputs.
 
 Replay additionally requires a new terminal `.receipt.json`. Driver issues it
 only after the persisted raw report matches the SDK return value, post-run frozen

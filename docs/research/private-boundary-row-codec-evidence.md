@@ -9,25 +9,18 @@ identity, RAM qualification or status from earlier decode/byte-dot cohorts.
 
 ## Registered measurement status
 
-- **150+8: accepted archive, pending independent chart audit.** The completed
-  six-client screen passed the exact receipt-backed Python replay. Original
-  [raw report](../evidence/private-boundary-row-codec-qwen25-v1/150x8/certified-head-qwen150x8-v1.json),
-  [frozen plan](../evidence/private-boundary-row-codec-qwen25-v1/150x8/certified-head-qwen150x8-v1.plan.json),
-  [terminal receipt](../evidence/private-boundary-row-codec-qwen25-v1/150x8/certified-head-qwen150x8-v1.receipt.json)
-  and [summary](../evidence/private-boundary-row-codec-qwen25-v1/150x8/certified-head-qwen150x8-v1.summary.json)
-  remain separate originals. Accepted Python screen results: 52,561,920 checked
+- **150+8: completed screen, pending independent chart audit.** The six-client
+  [benchmark report](../evidence/private-boundary-row-codec-qwen25-v1/150x8/certified-head-qwen150x8-v1.json)
+  records 52,561,920 checked
   values, zero observed swap growth, maximum candidate complete-client lifetime
   RSS 232,423,424 bytes, head reply reduction 631,008 bytes. Decode was 2.40994%
   faster and full request 1.18485% slower; this is not an overall performance win.
-- **150+64 v2: accepted archive, pending independent chart audit.** The fresh
-  six-client screen passed driver receipt/replay acceptance, with 486,555,648
+- **150+64 v2: completed screen, pending independent chart audit.** The six-client
+  [benchmark report](../evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.json)
+  records 486,555,648
   checked values, reported state/output parity and zero observed swap growth.
   Independent raw audit also passes, separately from the unimplemented chart adapter.
-  Original [raw report](../evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.json),
-  [frozen plan](../evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.plan.json),
-  [terminal receipt](../evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.receipt.json)
-  and [summary](../evidence/private-boundary-row-codec-qwen25-v1/150x64/certified-head-qwen150x64-v2.summary.json)
-  remain separate originals. Reported medians: decode 2.466373 → 2.487945 tokens/s
+  Reported medians: decode 2.466373 → 2.487945 tokens/s
   (+0.87465%); full request 120.221089 → 120.106604 s (−0.09523%, effectively
   unchanged); native TCP 553,613,897 → 548,565,841 bytes (−0.91184%); CPU
   +2.858%. Largest candidate complete-client lifetime RSS was 228,409,344 bytes
@@ -36,23 +29,18 @@ identity, RAM qualification or status from earlier decode/byte-dot cohorts.
 
 ### Historical rejected long attempt (not pooled)
 
-- **150+64 v1: memory-blocked attempt, no accepted cohort for this attempt.** Original
-  [raw report](../evidence/private-boundary-row-codec-qwen25-v1/150x64-rejected-v1/certified-head-qwen150x64-v1.json),
-  [frozen plan](../evidence/private-boundary-row-codec-qwen25-v1/150x64-rejected-v1/certified-head-qwen150x64-v1.plan.json)
-  and [rejection progress](../evidence/private-boundary-row-codec-qwen25-v1/150x64-rejected-v1/certified-head-qwen150x64-v1.progress.json)
-  record one completed control and five cells blocked by `topology_memory_limit`
+- **150+64 v1: memory-blocked attempt.** The
+  [benchmark report](../evidence/private-boundary-row-codec-qwen25-v1/150x64-rejected-v1/certified-head-qwen150x64-v1.json)
+  records one completed control and five cells blocked by `topology_memory_limit`
   before providers: safe headroom 5.04–5.50 GiB versus 6.03–6.04 GiB required.
   No terminal receipt or summary exists for this attempt; its completed control
   does not establish candidate feasibility or a balanced accepted measurement.
   No cell, identity or measurement from this rejected attempt is reused or pooled
   into the fresh accepted v2 screen.
 
-The [archive index](../evidence/private-boundary-row-codec-qwen25-v1/index.json)
-binds preserved originals. The [coverage registry](../data/research/benchmark-cohorts.json)
-also pins accepted report/plan/receipt/summary originals by SHA256. Coverage checks those bytes only; it does
-not validate summary assertions, recompute arithmetic, or run the Python replay.
-Python acceptance is an underlying screen result, not implementation of the
-independent read-only JavaScript chart-scoring adapter described below.
+The [coverage registry](../data/research/benchmark-cohorts.json) pins the two
+completed benchmark reports by SHA-256. Coverage verifies report identity;
+it assigns no chart scores.
 
 Both chart cohort commitments, serving metrics, observed RAM tiers and
 source-certification verdicts remain unknown (`null`); both entries remain
@@ -62,16 +50,11 @@ coverage state remains supported without reading pending target reports.
 
 ## Admission gate for a future read-only adapter
 
-Preserve and hash-bind original raw report, frozen plan, terminal receipt and
-summary separately. Summary hashes alone do not establish evidence validity.
-Mirror `scripts/summarize_private_boundary_row_codec.py` and its exact verifier
-closure in `benchmarks/research/private_boundary_row_codec.py`, including:
+Use the raw benchmark report and the corresponding source revision. Any chart
+adapter needs to check:
 
 - Completed six-cell balanced order (control/0, candidate/0, candidate/1,
   control/1, candidate/2, control/2), same private cohort and frozen suite/build.
-- Terminal receipt canonical bindings to raw report, plan and public prompt;
-  completed post-run source checks; exact frozen verifier inventory and SDK
-  source hashes bound to recorded build. A receipt is not a signature.
 - Exact two-Experiment allowlist: only row encoding and candidate certificate
   pin differ. Authenticate archived certificate **actual bytes**, digest and
   size; bounded envelope, metadata and width decompression; exact source/numeric

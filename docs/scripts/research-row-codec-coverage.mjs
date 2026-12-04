@@ -1,4 +1,4 @@
-/** Coverage only. Never converts a cached row-codec summary into scored evidence. */
+/** Historical benchmark coverage only; no chart scores. */
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -29,30 +29,25 @@ export function rowCodecCoverage(entries = [], read = readOriginal) {
     let blockers;
     if (entry.status === 'awaiting-completed-archive') {
       check(entry.archive === null, 'Row-codec pending coverage cannot claim archived evidence');
-      blockers = ['Completed original report, frozen plan, terminal receipt and summary not registered.', auditBlocker];
+      blockers = ['Completed benchmark report not registered.', auditBlocker];
     } else {
       const accepted = entry.status === 'accepted-archived-pending-chart-audit';
       const blocked = entry.status === 'memory-blocked-attempt' && entry.outputCap === 64;
       check(accepted || blocked, 'Invalid row-codec archive coverage status');
-      const files = accepted ? ['report', 'plan', 'receipt', 'summary'] : ['report', 'plan', 'progress'];
-      check(entry.archive && isDeepStrictEqual(Object.keys(entry.archive).sort(), [...files].sort()),
-        'Invalid row-codec archive originals');
+      check(entry.archive && isDeepStrictEqual(Object.keys(entry.archive), ['report']),
+        'Invalid row-codec archive report');
       const directory = accepted ? `150x${entry.outputCap}` : '150x64-rejected-v1';
       const version = accepted ? { 8: 'v1', 64: 'v2' }[entry.outputCap] : 'v1';
-      for (const kind of files) {
-        const pointer = entry.archive[kind];
-        const suffix = kind === 'report' ? '.json' : `.${kind}.json`;
-        check(pointer && isDeepStrictEqual(Object.keys(pointer).sort(), ['file', 'sha256']) &&
-          pointer.file === `${archiveRoot}${directory}/certified-head-qwen150x${entry.outputCap}-${version}${suffix}` &&
-          typeof pointer.sha256 === 'string' && /^[a-f0-9]{64}$/.test(pointer.sha256),
-        'Invalid row-codec archive pointer');
-        check(createHash('sha256').update(read(pointer.file)).digest('hex') === pointer.sha256,
-          `Row-codec archive bytes changed: ${pointer.file}`);
-      }
-      // Hash checking originals is linkage only: deliberately do not consume cached metrics.
+      const pointer = entry.archive.report;
+      check(pointer && isDeepStrictEqual(Object.keys(pointer).sort(), ['file', 'sha256']) &&
+        pointer.file === `${archiveRoot}${directory}/certified-head-qwen150x${entry.outputCap}-${version}.json` &&
+        typeof pointer.sha256 === 'string' && /^[a-f0-9]{64}$/.test(pointer.sha256),
+      'Invalid row-codec archive pointer');
+      check(createHash('sha256').update(read(pointer.file)).digest('hex') === pointer.sha256,
+        `Row-codec archive bytes changed: ${pointer.file}`);
       blockers = accepted ? [auditBlocker] : [
         'Only one control completed; five cells blocked by topology_memory_limit before providers (safe headroom 5.04–5.50 GiB versus 6.03–6.04 GiB required).',
-        'No terminal receipt or summary; this attempt has no accepted balanced six-client 150+64 cohort.', auditBlocker];
+        'This attempt has no completed balanced six-client 150+64 cohort.', auditBlocker];
     }
     return { ...structuredClone(entry), rankable: false, metrics: null, observedTiers: null,
       codecSourceCertificationVerified: null, coldNetworkComplete: false, sotaClaimAdmissible: false,

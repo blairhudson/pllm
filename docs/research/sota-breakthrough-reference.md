@@ -167,34 +167,7 @@ model/protocol co-design generally.
 4. Tiny-model research needs a useful quality baseline and a stronger learned
    representation. No thresholds are relaxed after this pilot's failure.
 
-Raw evidence and frozen implementation snapshots live under `docs/evidence`;
-the linked track references contain exact commands and retained earlier attempts.
-Historical serving cohorts are untouched and are not pooled with these screens.
-
-### Read-only evidence replay
-
-`scripts/audit_sota_breakthrough.py` checks the frozen pilot split, original
-helper refit, fallback-inclusive arithmetic, head certificate and native codec,
-six conveyor cases and corrected correlation ledger. Executable snapshots have
-fixed repository SHA-256 pins; an alternate evidence directory supplies data
-only. The pilot report, manifest, helper, launcher status and public log are all
-archived. Its numeric-helper hash was first observed **after launch**; subsequent
-driver hardening does not retroactively create a pre-launch lock.
-
-```sh
-PYTHONDONTWRITEBYTECODE=1 target/frontier-sdk-env/bin/python \
-  scripts/audit_sota_breakthrough.py \
-  --output target/sota-breakthrough-audit-replay-v2.json
-```
-
-Use a fresh output path. Full replay requires the original installed native and
-NumPy dependencies plus the pinned local PDF/text copies named by the correlation
-reference. `--skip-native --skip-primary-sources` explicitly omits installed-codec
-and full-text revalidation while retaining the bounded archive checks; its report
-does not claim those omitted checks passed. Portable helper refitting declares
-an absolute float64 tolerance of `1e-12`; full replay requires exact weights and
-the original numeric dependencies. No mode reloads target checkpoints,
-retrains a target, reruns timing cohorts or qualifies serving performance/RAM.
-The retained `docs/evidence/sota-breakthrough-audit-v1.json` and
-`docs/evidence/sota-breakthrough-audit-v2.json` preserve their own source hashes
-and coverage; v2 also reconciles the archived public launcher log.
+The linked track references give the commands and scope for each screen. Use
+Git history for the measured source versions. The pilot's numeric-helper hash
+was first observed **after launch**. Historical serving cohorts remain separate
+from these screens.

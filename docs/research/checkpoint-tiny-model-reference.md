@@ -173,9 +173,8 @@ Original manifest omitted `scripts/decoder_probe_support.py`. Parent's **externa
 after-launch verification** recorded SHA256
 `6b102bd674403a431e898ef1d6d411e74a663f063555e021ac56a1159a8a0d3e`,
 matching HEAD during the run and unchanged afterward. Do not describe this as an
-original manifest commitment. Pre-edit source snapshots live in
-`docs/evidence/sota-breakthrough-source-snapshots/` for the driver, research module
-and decoder helper. New code below is a future hardening change, not the code
+original manifest commitment. Git history preserves the measured versions of the
+driver, research module and decoder helper. New code below is a future hardening change, not the code
 used for v1. Literal completed-result facts in the support inventory bind raw
 report/helper/manifest hashes, never hashes of this module or its own evidence;
 there is no circular source/evidence hash.

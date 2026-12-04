@@ -11,10 +11,8 @@ export type RowCodecCoverageEntry = {
   cohort: null;
 } & (
   | { status: 'awaiting-completed-archive'; archive: null }
-  | { status: 'accepted-archived-pending-chart-audit';
-      archive: Record<'report' | 'plan' | 'receipt' | 'summary', RowCodecArchiveFile> }
-  | { status: 'memory-blocked-attempt';
-      archive: Record<'report' | 'plan' | 'progress', RowCodecArchiveFile> }
+  | { status: 'accepted-archived-pending-chart-audit' | 'memory-blocked-attempt';
+      archive: { report: RowCodecArchiveFile } }
 );
 export type RowCodecCoverage = RowCodecCoverageEntry & {
   rankable: false;

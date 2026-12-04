@@ -251,11 +251,9 @@ Original pins, source manifest, three worker reports and summary are retained as
 Each worker embeds its original native output and progress. Read-only replay:
 
 Final formatting reordered the core module declaration and reformatted three
-test-only expressions after measurement. The exact measured versions are archived
-as `docs/evidence/boundary-scan-fusion-full-original-core-lib.rs` and
-`docs/evidence/boundary-scan-fusion-full-original-probe.rs`; their hashes match the
-original source manifest. Original pins, binary identity and measurements remain
-unchanged. A new execution must freeze its own current source and build.
+test-only expressions after measurement. Git history retains the measured source
+copies; the original source manifest identifies them by hash. A repeat should
+record its own source revision and build.
 
 ```sh
 target/frontier-sdk-env/bin/python scripts/summarize_boundary_scan_fusion_full.py \
