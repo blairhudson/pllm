@@ -21,6 +21,7 @@ from pllm.profiles import _fss_policy
 
 from . import delegated_source as io
 from . import tokenizer_admission
+from .checkpoint_shards import FLOAT_DTYPES, parse_shards
 
 _FRAME = 64 << 10
 _SOURCE = 8 << 20
@@ -263,65 +264,26 @@ def _store(root, identities, contract, *, _custody=None):
     metadata_limit = io._DECODER_METADATA_BYTES if expanded else _METADATA
     header_limit = min(io._DECODER_HEADER_BYTES if expanded else 64 << 10, max(1024, 1024 + sum(
         len(name.encode()) + 192 + 24 * len(shape) for name, shape in shapes.items())))
-    specs, locations, indexes = {}, {}, []
-    header_bytes = 0
-    for filename, identity in identities:
-        if filename.endswith(".safetensors.index.json"):
-            indexes.append(filename)
-        if not filename.endswith(".safetensors"):
-            continue
-        path = root / filename
-        size = int.from_bytes(io._read_range(path, identity, 0, 8), "little")
-        header_bytes += size
-        if not 0 < size <= header_limit or 8 + size > identity[9] or header_bytes > metadata_limit:
-            raise FssSourceError("FuseFSS Safetensors header exceeds geometry-derived bounds")
-        header = _document(io._read_range(path, identity, 8, size), "Safetensors header", header_limit)
-        metadata = header.pop("__metadata__", {})
-        if type(metadata) is not dict or any(type(v) is not str for v in metadata.values()):
-            raise FssSourceError("FuseFSS malformed Safetensors metadata")
-        if not header or len(specs) + len(header) > len(shapes):
-            raise FssSourceError("FuseFSS source tensor cardinality differs")
-        spans = []
-        for name, item in header.items():
-            if (name not in shapes or name in specs or type(item) is not dict
-                    or set(item) != {"shape", "dtype", "data_offsets"}
-                    or item["shape"] != shapes[name]
-                    or type(item["shape"]) is not list
-                    or any(type(d) is not int for d in item["shape"])
-                    or type(item["dtype"]) is not str or item["dtype"] not in io._DTYPES):
-                raise FssSourceError("FuseFSS source tensor shape/dtype/identity differs")
-            offsets, dtype = item["data_offsets"], item["dtype"]
-            if (type(offsets) is not list or len(offsets) != 2
-                    or any(type(i) is not int or i < 0 for i in offsets)
-                    or offsets[1] - offsets[0] != math.prod(shapes[name]) * io._DTYPES[dtype].itemsize
-                    or offsets[1] > identity[9] - 8 - size):
-                raise FssSourceError("FuseFSS source byte range differs")
-            specs[name] = (filename, tuple(shapes[name]), dtype, 8 + size + offsets[0], offsets[1] - offsets[0])
-            locations[name] = filename
-            spans.append(offsets)
-        end = 0
-        for begin, stop in sorted(spans):
-            if begin != end:
-                raise FssSourceError("FuseFSS source has gapped/overlapping ranges")
-            end = stop
-        if end + 8 + size != identity[9]:
-            raise FssSourceError("FuseFSS source payload differs from header")
-        # Retire parsed containers before the next header/index or shared store.
-        del header, metadata, spans, item, offsets
-    if set(specs) != set(shapes) or len(indexes) > 1:
-        raise FssSourceError("FuseFSS source tensor inventory differs")
-    if indexes:
-        index = _document(io._read_bounded(root / indexes[0], header_limit), "tensor index", header_limit)
-        if index.get("weight_map") != locations:
-            raise FssSourceError("FuseFSS shard index differs from headers")
-        del index
+    specs = parse_shards(
+        identities,
+        file_size=lambda identity: identity[9],
+        read_range=lambda name, identity, offset, size: io._read_range(root / name, identity, offset, size),
+        read_index=lambda name, _size, limit: io._read_bounded(root / name, limit),
+        parse_json=_document,
+        validate_shape=lambda name, shape: shapes.get(name) == shape,
+        tensor_count=len(shapes),
+        max_rank=max((len(shape) for shape in shapes.values()), default=0),
+        header_limit=header_limit,
+        metadata_limit=metadata_limit,
+        fail=lambda message: FssSourceError(f"FuseFSS {message}"),
+    )
     if _custody is not None:
         _custody.begin()
     store = io._AdmittedTensorStore(root, identities, specs)
     if _custody is not None:
         _custody.acquired(0, store)
     for name, shape in shapes.items():
-        if store.tensor_shape(name) != tuple(shape) or store.tensor_dtype(name) not in io._DTYPES:
+        if store.tensor_shape(name) != tuple(shape) or store.tensor_dtype(name) not in FLOAT_DTYPES:
             raise FssSourceError("FuseFSS shared reader geometry differs")
     return store, tuple(sorted(specs.items()))
 
@@ -759,7 +721,7 @@ def _load_bound_source_in_metadata(source, experiment, rows, outputs, *, cancell
             lifecycle("source_weights")
         for name in sorted(record["source_shapes"]):
             filename, shape, dtype, offset, size_bytes = specs[name]
-            itemsize = io._DTYPES[dtype].itemsize
+            itemsize = FLOAT_DTYPES[dtype].itemsize
             original_hash.update(struct.pack("<Q", len(name.encode())) + name.encode())
             original_hash.update(bytes([{"F32": 0, "F16": 1, "BF16": 2}[dtype]]))
             original_hash.update(struct.pack("<Q", len(shape)))

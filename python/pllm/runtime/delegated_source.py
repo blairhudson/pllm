@@ -30,6 +30,7 @@ from pllm.configuration import Experiment, Model
 from pllm import _native, model_loader
 from pllm.modeling import ModelPlan
 
+from .checkpoint_shards import FLOAT_DTYPES as _DTYPES, parse_shards
 from .delegated_decoder import _MAX_CONFIG_BYTES, _encode_config, decoder_contract
 from .loaders import _architecture, _int
 from .models import ModelManifest
@@ -51,8 +52,6 @@ _DECODER_TOKENIZER_BYTES = 16 << 20
 _DECODER_HEADER_BYTES = 4 << 20
 _DECODER_SCHEMA = "pllm.gkm.decoder-reference.v1"
 _RUNTIME_SCHEMA = "pllm.gkm.sdk-contract.v1"
-_DTYPES = {"F32": np.dtype("<f4"), "F16": np.dtype("<f2"),
-           "BF16": np.dtype("bfloat16").newbyteorder("<")}
 _METADATA_LIMITS = {
     "config.json": _MAX_CONFIG_BYTES,
     "tokenizer.json": _MAX_TOKENIZER_BYTES,
@@ -424,71 +423,24 @@ def _parse_tensor_inventory(inventory, read_at, geometry, *, strict_inventory=Tr
             raw.clear()
             del block
 
-    locations = {}
-    specs = {}
-    indexes = []
-    header_bytes = 0
-    for name, file_size in inventory:
-        if name.endswith(".safetensors.index.json"):
-            indexes.append(name)
-        if not name.endswith(".safetensors"):
-            continue
-        prefix = read(name, 0, 8, limit=8)
-        size = int.from_bytes(prefix, "little")
-        header_bytes += size
-        if (len(prefix) != 8 or size > header_limit or size + 8 > file_size
-                or header_bytes > metadata_limit):
-            raise DelegatedSourceError("GKM Safetensors header exceeds its byte limit")
-        header = _json(read(name, 8, size, limit=header_limit), "Safetensors header")
-        metadata = header.pop("__metadata__", {})
-        if type(metadata) is not dict or any(type(value) is not str for value in metadata.values()):
-            raise DelegatedSourceError("GKM invalid Safetensors metadata")
-        if not header or len(locations) + len(header) > len(shapes):
-            raise DelegatedSourceError("GKM source tensor cardinality mismatch")
-        spans = []
-        for key, item in header.items():
-            if key in locations:
-                raise DelegatedSourceError("GKM duplicate source tensor")
-            if (type(item) is not dict or set(item) != {"dtype", "shape", "data_offsets"}
-                    or type(item["dtype"]) is not str or item["dtype"] not in _DTYPES
-                    or type(item["shape"]) is not list or not 1 <= len(item["shape"]) <= 2
-                    or any(type(d) is not int or not 1 <= d <= dimension_limit
-                           for d in item["shape"])
-                    or math.prod(item["shape"]) > element_limit):
-                raise DelegatedSourceError("GKM source tensor has unsupported shape or dtype")
-            shape, dtype = tuple(item["shape"]), item["dtype"]
-            offsets = item["data_offsets"]
-            if (type(offsets) is not list or len(offsets) != 2
-                    or any(type(i) is not int or i < 0 for i in offsets)
-                    or offsets[1] - offsets[0] != math.prod(shape) * _DTYPES[dtype].itemsize
-                    or offsets[1] > file_size - size - 8):
-                raise DelegatedSourceError("GKM source tensor byte range mismatch")
-            spans.append(tuple(offsets))
-            locations[key] = name
-            specs[key] = (name, shape, dtype, 8 + size + offsets[0], offsets[1] - offsets[0])
-        end = 0
-        for begin, stop in sorted(spans):
-            if begin != end:
-                raise DelegatedSourceError("GKM source has overlapping or gapped tensor ranges")
-            end = stop
-        if end + size + 8 != file_size:
-            raise DelegatedSourceError("GKM source payload differs from header byte ranges")
-    if len(locations) != len(shapes):
-        raise DelegatedSourceError("GKM source tensor cardinality mismatch")
-    if len(indexes) > 1:
-        raise DelegatedSourceError("GKM multiple Safetensors indexes are unsupported")
-    if indexes:
-        name = indexes[0]
-        if sizes[name] > header_limit:
-            raise DelegatedSourceError(f"GKM {name} exceeds its byte limit")
-        index = _json(read(name, 0, sizes[name], limit=header_limit), "tensor index")
-        # Exact equality also rejects external paths, unlisted shards/tensors,
-        # hidden extras, duplicate ownership and absent index entries.
-        if index.get("weight_map") != locations:
-            raise DelegatedSourceError("GKM Safetensors index differs from shard headers")
+    specs = parse_shards(
+        inventory,
+        file_size=lambda size: size,
+        read_range=lambda name, _size, offset, count: read(
+            name, offset, count, limit=8 if offset == 0 else header_limit,
+        ),
+        read_index=lambda name, count, limit: read(name, 0, count, limit=limit),
+        parse_json=lambda raw, label, _limit: _json(raw, label),
+        validate_shape=lambda _key, shape: max(shape) <= dimension_limit and math.prod(shape) <= element_limit,
+        tensor_count=len(shapes),
+        max_rank=2,
+        header_limit=header_limit,
+        metadata_limit=metadata_limit,
+        fail=lambda message: DelegatedSourceError(f"GKM {message}"),
+    )
     store = _MetadataTensorStore(specs)
     preflight_semantic_checkpoint(plan, store)
-    if {store.resolve(name) for name in shapes} != set(locations):
+    if {store.resolve(name) for name in shapes} != set(specs):
         raise DelegatedSourceError("GKM source tensor identities differ")
     return store, tuple(sorted(specs.items()))
 
