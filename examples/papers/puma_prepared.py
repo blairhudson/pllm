@@ -7,6 +7,7 @@ from pllm import ExecutionBudget, Experiment, Model
 from pllm.metrics import BenchmarkCase, BenchmarkSuite, BenchmarkTarget, Sampling, Scenario, benchmark_suite
 from pllm.quantization import SymmetricPerRow
 
+from examples.papers.common import MODEL as QWEN
 from examples.papers.prepared import experiment as prepared_experiment
 
 
@@ -16,10 +17,11 @@ MODEL = Model.hf(
     local_files_only=True,
 )
 BUDGET = ExecutionBudget(requests=1, max_input_tokens=32, max_new_tokens=2)
-PROMPT = "hello"
+# The models' chat templates render different token counts for the same text.
+WORKLOADS = {"smollm2": (MODEL, "hello"), "qwen": (QWEN, "hello world!")}
 
 
-def suite(model=MODEL, *, processes=1):
+def suite(model=MODEL, *, processes=1, name="smollm2"):
     """Use the same source, prepared protocol, and greedy workload in both arms."""
     control = prepared_experiment(model, BUDGET)
     candidate = Experiment(
@@ -37,17 +39,19 @@ def suite(model=MODEL, *, processes=1):
     )
     return BenchmarkSuite(cases, Sampling(
         processes=processes, repetitions=1, warmups=0, memory_bytes=4 << 30, timeout_seconds=180,
-    ), name="puma-prepared-smollm2")
+    ), name=f"puma-prepared-{name}")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=WORKLOADS, default="smollm2")
     parser.add_argument("--processes", type=int, default=1)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
-    experiment_suite = suite(processes=args.processes)
+    model, prompt = WORKLOADS[args.model]
+    experiment_suite = suite(model, processes=args.processes, name=args.model)
     run = benchmark_suite(experiment_suite, inputs={
-        case.name: {"prompt": PROMPT} for case in experiment_suite.cases
+        case.name: {"prompt": prompt} for case in experiment_suite.cases
     }, output=args.output)
     for result in run.results:
         row = result.to_dict()

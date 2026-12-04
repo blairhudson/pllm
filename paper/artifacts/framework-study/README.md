@@ -48,6 +48,20 @@ HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.papers.puma_prepared \
   --output target/puma-prepared-smollm2.json
 ```
 
+The same 32+2 comparison on pinned Qwen2.5-0.5B-Instruct used `hello world!`
+to match the input token count under Qwen's chat template. Both arms passed
+the benchmark checks and produced identical greedy output-text digests.
+
+| Metric | Prepared control | Clipped softmax |
+|---|---:|---:|
+| Request setup through completion | 8.206 s | 8.109 s |
+| Online time to first token | 4.887 s | 4.797 s |
+| Covered application-body bytes | 258,547,368 | 258,547,368 |
+| Client process peak RSS | 493.0 MiB | 497.5 MiB |
+
+The [Qwen report](puma-prepared-qwen-0.5b.json) contains one cold sample per
+arm. Use `--model qwen` in the command above and choose a separate output path.
+
 ### Trained workload decision for replicated PUMA
 
 The executed GKM 4+2 response took 143.873 s (one historical cold sample),
