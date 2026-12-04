@@ -26,24 +26,11 @@ Both execution-code hashes matched that mechanics evidence. Historical focused
 tests: **62 passed**; Ruff clean. Those mechanics checks loaded no public checkpoint
 tensor values; subsequent parent-operated baseline did load the pinned public target.
 
-## Archived negative baseline: Qwen2.5 v1
+## Negative baseline: Qwen2.5 v1
 
-Bounded evidence slice:
-[`docs/evidence/checkpoint-compression-baseline-qwen25-v1/`](../evidence/checkpoint-compression-baseline-qwen25-v1/).
-`originals/target/` preserves original v2 manifest, entire run directory (including
-failed admission), prepare/preflight artifacts, baseline 01–05 logs, available
-incremental reports and final report-05 byte-for-byte. `audit.json` is explicitly
-derived, not a fabricated execution result. `checksums.json` inventories all other
-archive files, byte lengths, original paths and frozen code-hash bindings; it
-excludes itself to avoid a recursive checksum. Historical mechanics are separate.
-Archive contains **46 files, 1,646,439 bytes**: 23 original artifacts, seven
-launcher dependency snapshots, thirteen installed-SDK source slices, two derived
-JSON documents and checksum inventory. Exact paths are listed in `checksums.json`.
-Inventory file SHA256:
-`a12dca40d4d2994fb09687624243d2fd7cd6a2d19d69e647edeb9f257c625da0`.
-Documented stdlib snippet was executed successfully: **45 archive hashes verified;
-30 valid / 13 correct / 17 errors; maximum 47/64**, including failed-attempt retention
-and reconciliation of recorded pass costs. No new model runs/builds/installs/tests.
+The [final benchmark report](../evidence/checkpoint-compression-qwen25.json)
+retains the original result and costs, including the failed admission. The
+historical source and intermediate diagnostics can be found in Git history.
 
 | Parent tranche | Valid QA | Correct | Quality errors | Outcome |
 | --- | ---: | ---: | ---: | --- |
@@ -69,8 +56,7 @@ Terminal quality rejection is recorded in `baseline.status` and `baseline.optimi
 Original reason is not rewritten. Reusing this inspected cohort to retune gates,
 prompts or helper architecture would not be a fresh experiment.
 
-Five attempts are retained/charged; four workers completed. Tranche 03's
-`baseline-85fd76bca785443c9da81932ab0cd4dd.json` records
+Five attempts were charged; four workers completed. Tranche 03 recorded
 `frontier probe exceeds post-reserve headroom`, zero items/passes, 3.946172 parent
 CPU seconds and 4.404301 wall seconds. It consumes attempt/retry budget but no
 quality error. Zero provenance-invalid or observed pressure-invalid attempts.
@@ -81,20 +67,10 @@ Manifest digest:
 `14402f3e35997316366edb9f93126b2cabc9d0f167d69ae4230b281b9683b6e7`.
 All four workers agree on source/checkpoint locks and build digest
 `db5b5374935fa41416a869383495ed68ac391ecb3535537d262110504e4a5f10`.
-Audit rehashed all 1,009 listed environment/code/native/interpreter files
-(60,437,548 bytes), with no changed/missing entries, and verified public dataset
-identity. Seven launcher dependencies and thirteen essential installed SDK source
-slices were copied only after checking frozen manifest hashes. Installed SDK
-snapshots, not potentially changed checkout files, explain actual executed helpers.
 
 Target: Qwen/Qwen2.5-0.5B-Instruct revision
 `7ae557604adf67be50417f59c2c2f167def9a775`, 494,032,768 parameters,
-`W8A8-prefix_f32-local-clear`. `external-artifacts.json` references dataset,
-model snapshot, resolved interpreter/native paths and SHA256 identities; original
-manifest retains all eight model-file hashes and full environment hash map.
-Large weights were **not rehashed by this lightweight audit**; their identity is
-recorded by original execution-time source validation. No checkpoint/native binary,
-full dataset, entire interpreter or SDK is duplicated in this bounded archive.
+`W8A8-prefix_f32-local-clear`.
 Public data attribution remains Rajpurkar et al., SQuAD v1.1, CC BY-SA 4.0.
 
 Observed child lifetime peak RSS: **1,192,771,584 bytes (1.111 GiB)**, not whole
@@ -375,13 +351,10 @@ serving cohort exists here. Compression remains client-local in future serving;
 target stays masked through existing SDK. This experiment is explicitly
 **local-clear**, issues no one-use provider material and adds no private protocol.
 
-## Parent commands and replay boundary (no new target runs)
+## Benchmark entry points
 
-Parent-operated v2 command forms below correspond to retained prepare/preflight,
-five baseline logs and final report. Logs preserve outcomes, not full shell command
-history: redirections, shell wrappers and spelling of default `--limit 8` are not
-independently recoverable. These are documented CLI arguments, not fabricated
-verbatim shell transcripts. **Historical commands only; do not execute them again.**
+These are the original benchmark's command forms. The data file is the pinned
+SQuAD v1.1 input described above.
 
 ```sh
 target/frontier-sdk-env/bin/python scripts/benchmark_checkpoint_compression.py prepare --data target/checkpoint-tiny-model-squad-dev-v1.1.json --manifest target/checkpoint-compression-v2-manifest.json
@@ -395,112 +368,6 @@ Prepare produced `prepared_unadmitted`; preflight reported metadata-only resourc
 admission true. Tranche 03 later failed fresh host admission despite preflight.
 Tranche 05 and final report record terminal `baseline_rejected`. Labels/fit/heldout
 commands were **not run** and remain blocked; no follow-on target work is authorized.
-
-### Portable read-only count/hash audit
-
-From repository root, run this separate local **stdlib-only** snippet. It imports
-no archived executable code or SDK, loads no model, acquires no benchmark lock,
-writes nothing and needs no external artifact. It verifies slice checksums,
-manifest/source-snapshot binding, valid item uniqueness and independently recomputes
-EOS-aware normalized QA counts, optimistic score and pass-cost totals.
-
-```sh
-python3 - <<'PY'
-import hashlib, json, math, re
-from pathlib import Path
-
-root = Path("docs/evidence/checkpoint-compression-baseline-qwen25-v1")
-load = lambda p: json.loads(p.read_text())
-sha = lambda b: hashlib.sha256(b).hexdigest()
-inventory = load(root / "checksums.json")
-files = inventory["files"]
-assert {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()} == set(files) | {"checksums.json"}
-for name, record in files.items():
-    raw = (root / name).read_bytes()
-    assert len(raw) == record["bytes"] and sha(raw) == record["sha256"], name
-originals = root / "originals/target"
-m = load(originals / "checkpoint-compression-v2-manifest.json")
-digest = sha(json.dumps({k: v for k, v in m.items() if k != "digest"},
-                       sort_keys=True, separators=(",", ":"), allow_nan=False).encode())
-assert digest == m["digest"]
-for name, record in files.items():
-    if "manifest_code_path" in record:
-        assert record["sha256"] == m["environment"]["code_native"][record["manifest_code_path"]], name
-rows = {r["id"]: r for r in m["data"]["rows"]}
-norm = lambda s: " ".join(re.sub(r"\b(a|an|the)\b", " ", re.sub(r"[^\w\s]", "", s.lower())).split())
-runs = originals / "checkpoint-compression-v2-runs"
-attempts = sorted((load(p) for p in runs.glob("baseline-*.json")), key=lambda a: a["started"])
-assert len(attempts) == 5
-assert not any(runs.glob("labels-*.json")) and not any(runs.glob("fit-*.json")) and not any(runs.glob("evaluate-*.json"))
-seen, correct, errors, passes = set(), 0, 0, []
-for a in attempts:
-    assert a["manifest_digest"] == digest
-    guard = a.get("guard", {})
-    eligible = not a.get("provenance_invalid") and not guard.get("error") and not guard.get("maximum_swap_growth_bytes", 0)
-    if a["items"]:
-        assert a["build"]["expected_digest"] == "db5b5374935fa41416a869383495ed68ac391ecb3535537d262110504e4a5f10"
-        assert all(a["teacher_lock"][k] == m["source"][k] for k in ("checkpoint_digest", "source_lock_digest", "files", "pilot"))
-    wins = losses = 0
-    for key in a["ids"]:
-        if key not in a["items"]:
-            continue
-        item, row = a["items"][key], rows[key]
-        assert eligible and item["status"] == "complete" and key not in seen
-        assert row["split"] == "admission" and row["kind"] == "public_qa"
-        assert len(item["passes"]) == 1 and item["passes"][0]["status"] == "complete"
-        value = item["full"]
-        assert item["passes"][0]["result"] == value
-        seen.add(key)
-        passes.append(value)
-        win = bool(value["eos"] and any(norm(value["text"]) == norm(answer) for answer in row["answers"]))
-        wins += win
-        losses += not win
-    correct += wins
-    errors += losses
-    print(a["outcome"], len(a["items"]), wins, losses)
-assert (len(seen), correct, errors) == (30, 13, 17)
-assert sum(not v["eos"] for v in passes) == 1
-policy = m["policy"]
-assert policy["baseline_early_stop"] == "quality_only_optimistic_all_remaining_success_v1"
-assert (policy["counts"]["admission"], policy["qa_min_em"], policy["qa_min_wilson_lower"]) == (64, .75, .60)
-maximum = 64 - errors
-p, n, z = maximum / 64, 64, 1.96
-lower = (p + z*z/(2*n) - z*math.sqrt(p*(1-p)/n + z*z/(4*n*n))) / (1 + z*z/n)
-assert maximum == 47 and maximum / 64 < policy["qa_min_em"] and lower >= .60
-report = load(originals / "checkpoint-compression-v2-baseline-report-05.json")
-assert report["baseline"]["status"] == "baseline_rejected"
-assert report["baseline"]["optimistic"]["valid_completed_quality_errors"]["public_qa"] == errors
-assert not report["heldout_complete"] and not report["costs"]["helper_artifacts"]
-for key, metric in report["costs"]["all_passes_including_invalid_and_failed_attempts"]["counts"].items():
-    assert math.isclose(sum(v[key] for v in passes), metric["total"], rel_tol=1e-12, abs_tol=1e-8), key
-print("PASS:", len(files), "archive hashes; 30 valid / 13 correct / 17 errors; maximum 47/64; Wilson", lower)
-PY
-```
-
-This verifies archived source slices against recorded hashes, not availability of
-all external dependencies. Optional external hash verification may read paths in
-`manifest.environment.code_native` and `manifest.data_path`; model weights remain
-external. Archive checksum inventory is an integrity record, not a signature or
-independent proof of historical execution.
-
-### Original environment-locked full report route
-
-Original report command is shown above. To re-render only that report, preserve
-original checkout paths, frozen code, interpreter, full installed SDK/native and
-dependencies, external dataset and exact source snapshot. Choose a **new unused**
-output path; exclusive publication must not overwrite report-05. For example,
-only with original locked environment restored and separate permission:
-
-```sh
-target/frontier-sdk-env/bin/python scripts/benchmark_checkpoint_compression.py report --manifest target/checkpoint-compression-v2-manifest.json --run-dir target/checkpoint-compression-v2-runs --output target/checkpoint-compression-v2-baseline-report-audit.json
-```
-
-Not executed during archival. Report validates/hashes external artifacts but does
-not rerun inference; it can fail closed after environment changes. Copied source
-slices are **not** a standalone executable SDK. Full numeric rerun additionally
-requires original pinned external SDK/native/source artifacts and authorization;
-this archive makes **no portable complete replay claim**. Do not recreate a numeric
-run or new cohort merely to repair missing provenance.
 
 Dependencies already present: project SDK/native, NumPy, pytest, Ruff,
 huggingface_hub, tokenizers, filelock, psutil, Jinja2 and shared runner/Teacher
