@@ -141,51 +141,37 @@ function evaluate(f, corruptRead = null) {
 }
 const boundary = (f) => f.document.results.findLast((r) => r.execution.case.name === names[2]);
 
-const snapshot = 'docs/evidence/private-boundary-confirmation-initial-auditor.py';
 const initialHash = '2720640b8928f044cc65b6f2b361b5d88882202a323de4fe34a28f2fd007772c';
-function archivedSourceFixture() {
+function historicalSourceFixture() {
   const f = fixture();
   f.plan.frozen_sources[factory] = initialHash;
-  f.spec.frozen_factory = { file: snapshot, sha256: initialHash };
-  f.spec.source_snapshots = { [factory]: { file: snapshot, sha256: initialHash } };
+  f.spec.frozen_factory = { file: factory, sha256: initialHash };
   return f;
 }
 
-test('explicit original-byte snapshot preserves replay without reading hardened live factory', () => {
-  const f = archivedSourceFixture(), before = structuredClone(f);
-  assert.equal(hash(read(snapshot)), initialHash);
+test('historical confirmation uses recorded source identity without copied helpers', () => {
+  const f = historicalSourceFixture(), before = structuredClone(f);
   const [view] = evaluate(f, (path) => {
-    assert.notEqual(path, factory, 'must not substitute/read hardened live factory');
+    assert.ok(!path.endsWith('.py'), 'must not read live or copied sources');
     return null;
   });
   assert.deepEqual(f, before);
   for (const row of view.rows) {
-    assert.equal(row.file, snapshot);
+    assert.equal(row.file, factory);
     assert.equal(row.fileSha256, initialHash);
-    assert.deepEqual(row.replay.sourceSnapshots, f.spec.source_snapshots);
-    assert.equal(row.replay.requiresRegisteredSourceSnapshots, true);
     assert.equal(row.replay.originalDriver, driver);
   }
 });
 
-const snapshotMutations = {
-  implicitArchive: (f) => { delete f.spec.source_snapshots; },
-  missingEntry: (f) => { f.spec.source_snapshots = {}; },
-  extraEntry: (f) => { f.spec.source_snapshots[driver] = { file: snapshot, sha256: initialHash }; },
-  unlistedSource: (f) => { f.spec.source_snapshots = { 'benchmarks/research/private_boundary_decode.py': { file: snapshot, sha256: initialHash } }; },
-  unlistedDestination: (f) => { f.spec.source_snapshots[factory].file = driver; },
-  changedHash: (f) => { f.spec.source_snapshots[factory].sha256 = '0'.repeat(64); },
-  extraEntryField: (f) => { f.spec.source_snapshots[factory].ignored = true; },
-  unusedEntry: (f) => { delete f.plan.frozen_sources[factory]; },
+const sourceMutations = {
+  missingFactory: (f) => { delete f.plan.frozen_sources[factory]; },
   wrongPlanHash: (f) => { f.plan.frozen_sources[factory] = hash(read(factory)); },
-  mismatchedFactory: (f) => { f.spec.frozen_factory = { file: factory, sha256: hash(read(factory)) }; },
+  wrongFactoryPath: (f) => { f.spec.frozen_factory.file = driver; },
+  wrongDriverHash: (f) => { f.spec.replay_sha256 = '0'.repeat(64); },
 };
-for (const [name, mutate] of Object.entries(snapshotMutations)) test(`snapshot map rejects ${name}`, () => {
-  const f = archivedSourceFixture(); mutate(f);
+for (const [name, mutate] of Object.entries(sourceMutations)) test(`recorded source identity rejects ${name}`, () => {
+  const f = historicalSourceFixture(); mutate(f);
   assert.throws(() => evaluate(f));
-});
-test('snapshot bytes must match original plan, not merely registered mapping text', () => {
-  assert.throws(() => evaluate(archivedSourceFixture(), (path) => path === snapshot ? Buffer.from('changed bytes') : null));
 });
 
 test('cached samples reconcile every SDK metric, not only scorecard priorities', () => {
@@ -290,9 +276,9 @@ test('whole-worker maximum, not median or child peak, controls Low eligibility',
   assert.equal(memoryBudgetRows(view.rows, 256 * 2 ** 20).rows.length, 2);
 });
 
-test('exact report/plan/summary/driver/factory bytes cannot be substituted', () => {
+test('exact report, plan and summary bytes cannot be substituted', () => {
   const f = fixture();
-  for (const file of [f.spec.report, f.spec.plan, f.spec.summary, driver, factory]) {
+  for (const file of [f.spec.report, f.spec.plan, f.spec.summary]) {
     assert.throws(() => evaluate(f, (path) => path === file ? Buffer.from('{}') : null));
   }
 });

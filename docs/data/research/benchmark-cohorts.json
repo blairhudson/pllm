@@ -105,14 +105,8 @@
       "replay_file": "scripts/benchmark_private_boundary_decode_confirmation.py",
       "replay_sha256": "66635e50589731913260e2452b1071eb683c5892cf6304fe3e6b3b4ac402aa6a",
       "frozen_factory": {
-        "file": "docs/evidence/private-boundary-confirmation-initial-auditor.py",
+        "file": "benchmarks/research/private_boundary_decode_confirmation.py",
         "sha256": "2720640b8928f044cc65b6f2b361b5d88882202a323de4fe34a28f2fd007772c"
-      },
-      "source_snapshots": {
-        "benchmarks/research/private_boundary_decode_confirmation.py": {
-          "file": "docs/evidence/private-boundary-confirmation-initial-auditor.py",
-          "sha256": "2720640b8928f044cc65b6f2b361b5d88882202a323de4fe34a28f2fd007772c"
-        }
       },
       "scope": "Independent nine-client confirmation of maintained prepared, serial/u32 boundary and parallel/uniform-residue boundary execution at 150+8 tokens, three balanced replicates per recipe under shared native 100/40 caps. All 78,842,880 checked logit/KV values and complete state/output commitments agree with zero observed swap growth. Parallel/residue decode rises 52.87% versus serial/u32, with 2.13 MB fewer TCP-stream bytes and 1.48% lower request latency; client CPU is nearly unchanged and median RSS rises 2.61%. Largest candidate complete-worker peak is 224.13 MiB, within observed Low and Medium ceilings. Against maintained prepared execution, traffic falls 23.70% and request latency 24.18%, while decode remains 32.68% slower and online first-text delay rises 8.00%. SDK, supervisor, dashboard, relay and audit share the measured worker. Original sources and evidence are preserved; stronger read-only metric/build audits reproduce the original summary. The swap-rejected attempt and original screen supply no observations. Source/tokenizer delivery, physical wire and Internet RTT remain excluded; the additional boundary workers retain their distinct trust/topology contract. This confirms the selected finalists, not seven earlier incumbents or unmeasured longer outputs. Full costs and replay: docs/research/private-boundary-decode-followup.md."
     },

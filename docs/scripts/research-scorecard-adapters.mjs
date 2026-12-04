@@ -25,8 +25,10 @@ function readBound(spec, read) {
   requireEvidence(hash(raw) === spec.sha256, `Scorecard evidence changed: ${spec.report}`);
   const planRaw = spec.plan ? read(spec.plan) : null;
   if (planRaw) requireEvidence(hash(planRaw) === spec.plan_sha256, 'Scorecard plan changed');
-  requireEvidence(hash(read(spec.replay_file)) === spec.replay_sha256, 'Scorecard replay source changed');
-  if (spec.frozen_factory) requireEvidence(hash(read(spec.frozen_factory.file)) === spec.frozen_factory.sha256, 'Frozen replay factory changed');
+  if (spec.adapter !== 'private-boundary-decode-confirmation-v1') {
+    requireEvidence(hash(read(spec.replay_file)) === spec.replay_sha256, 'Scorecard replay source changed');
+    if (spec.frozen_factory) requireEvidence(hash(read(spec.frozen_factory.file)) === spec.frozen_factory.sha256, 'Frozen replay factory changed');
+  }
   return { document: JSON.parse(raw), plan: planRaw ? JSON.parse(planRaw) : null };
 }
 

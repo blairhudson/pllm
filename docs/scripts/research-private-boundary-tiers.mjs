@@ -506,15 +506,17 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
   same(plan.preflight.map(({ case: name }) => name), names, 'Confirmation preflight cells changed');
   same(Object.keys(summary.groups).sort(), [...names].sort(), 'Confirmation summary groups changed');
   check(plan.frozen_sources && Object.values(plan.frozen_sources).every(digest), 'Confirmation frozen source hashes missing');
-  // One explicitly registered historical exception; never discover snapshots,
-  // rewrite plan paths, or fall back from a mismatching live helper implicitly.
   const factoryPath = byteDot ? 'benchmarks/research/private_boundary_byte_dot.py' : 'benchmarks/research/private_boundary_decode_confirmation.py';
-  const snapshotPath = 'docs/evidence/private-boundary-confirmation-initial-auditor.py';
-  const initialHash = '2720640b8928f044cc65b6f2b361b5d88882202a323de4fe34a28f2fd007772c';
-  const snapshots = spec.source_snapshots;
+  check(spec.frozen_factory.file === factoryPath, 'Confirmation factory path changed');
+  // Source digests describe the measured revision. Rendering an existing report
+  // must not require that revision's helper files in the current checkout.
+  for (const [file, expected] of [[spec.replay_file, spec.replay_sha256], [factoryPath, spec.frozen_factory.sha256]]) {
+    const entries = Object.entries(plan.frozen_sources).filter(([name]) => name === file || name.endsWith(`/${file}`));
+    check(entries.length === 1 && entries[0][1] === expected, 'Confirmation recorded measurement source changed');
+  }
   if (byteDot) {
-    check(snapshots === undefined && spec.replay_file === 'scripts/benchmark_private_boundary_byte_dot.py',
-      'Byte-dot has no registered historical source snapshot exception');
+    check(spec.source_snapshots === undefined && spec.replay_file === 'scripts/benchmark_private_boundary_byte_dot.py',
+      'Byte-dot driver path changed or registered a source snapshot');
     for (const [path, expected] of [[spec.report, spec.sha256], [spec.plan, spec.plan_sha256],
       [spec.replay_file, spec.replay_sha256], [spec.frozen_factory.file, spec.frozen_factory.sha256]]) {
       check(digest(expected) && hash(read(path)) === expected, 'Byte-dot registered evidence/source hash changed');
@@ -530,41 +532,12 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
     for (const file of ['prompt.txt', 'indexed.json']) check(Object.entries(plan.frozen_sources)
       .filter(([name, expected]) => (name === file || name.endsWith(`/${file}`)) && digest(expected)).length === 1,
     'Byte-dot source-present public artifact pin absent');
-  }
-  const usedSnapshots = new Set();
-  if (snapshots !== undefined) {
-    check(snapshots !== null && typeof snapshots === 'object' && !Array.isArray(snapshots), 'Confirmation snapshot map invalid');
-    same(Object.keys(snapshots), [factoryPath], 'Confirmation snapshot map contains missing/unlisted sources');
-    const mapped = snapshots[factoryPath];
-    check(mapped !== null && typeof mapped === 'object' && !Array.isArray(mapped), 'Confirmation snapshot entry invalid');
-    same(Object.keys(mapped).sort(), ['file', 'sha256'], 'Confirmation snapshot entry fields changed');
-    check(mapped.file === snapshotPath && mapped.sha256 === initialHash &&
-      spec.frozen_factory.file === mapped.file && spec.frozen_factory.sha256 === mapped.sha256,
-    'Confirmation unregistered snapshot or factory binding');
-    const entries = Object.entries(plan.frozen_sources).filter(([name]) => name === factoryPath);
-    check(entries.length === 1 && entries[0][1] === mapped.sha256, 'Confirmation snapshot absent/unused in original plan');
-  } else {
-    check(spec.frozen_factory.file === factoryPath, 'Confirmation archival factory requires explicit source snapshot map');
-  }
-  const readSource = (file) => {
-    if (snapshots !== undefined && file === factoryPath) {
-      usedSnapshots.add(file);
-      return read(snapshots[file].file);
+    for (const [name, expected] of Object.entries(plan.frozen_sources)) {
+      if (!name.endsWith('.py') && !name.startsWith('docs/evidence/')) continue;
+      const path = name.startsWith('/') ? name.slice(name.lastIndexOf('/scripts/') + 1) : name;
+      check(!path.startsWith('/') && hash(read(path)) === expected, 'Byte-dot frozen helper changed');
     }
-    return read(file);
-  };
-  for (const file of [spec.replay_file, factoryPath]) {
-    const entries = Object.entries(plan.frozen_sources).filter(([name]) => name === file || name.endsWith(`/${file}`));
-    check(entries.length === 1 && hash(readSource(file)) === entries[0][1], 'Confirmation frozen measurement source changed');
   }
-  // Public source-present artifact hashes stay pinned by the exact archived plan;
-  // don't require an unshipped live checkpoint/tokenizer cache to read evidence.
-  for (const [name, expected] of Object.entries(plan.frozen_sources)) {
-    if (!name.endsWith('.py') && !name.startsWith('docs/evidence/')) continue;
-    const path = name.startsWith('/') ? name.slice(name.lastIndexOf('/scripts/') + 1) : name;
-    check(!path.startsWith('/') && hash(readSource(path)) === expected, 'Confirmation frozen helper changed');
-  }
-  same([...usedSnapshots], snapshots === undefined ? [] : [factoryPath], 'Confirmation snapshot map has unused entries');
   const seen = new Set(), groups = new Map(names.map((name) => [name, []]));
   let common = null, states = null, contracts = null, checkedValues = 0;
   const ownerNames = ['sdk', 'dashboard', 'native_wan_relay', 'audit', 'role_supervision'];
@@ -790,7 +763,6 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
          measurement_scope: 'sum_of_all_five_role_process_cpu', source: 'process_cpu_accounting.cold_first_response_cpu_seconds_by_role',
          cleanup_included: false }] } : {}),
       replay: { originalDriver: spec.replay_file, originalDriverSha256: spec.replay_sha256,
-        sourceSnapshots: structuredClone(snapshots ?? {}), requiresRegisteredSourceSnapshots: snapshots !== undefined,
         source: spec.report.split('/').at(-1).replace(/\.json$/, ''), case: name,
         callable: 'pllm.metrics.BenchmarkCase.from_spec', argument: 'recordedCase', requiresOriginalBuildAndLifecycle: true },
       scopedTimings: { completeTargetSeconds: recorded.medians['target.latency'] } };

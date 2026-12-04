@@ -59,15 +59,9 @@ remain separate. Checkpoint/tokenizer distribution, physical wire and Internet
 RTT remain excluded, and the additional boundary workers retain their distinct
 trust contract.
 
-Original evidence is retained at
-`docs/evidence/private-boundary-decode-confirmation-150x8.json`, `.plan.json`,
-`.summary.json` and `.progress.json`. The initial auditor source is frozen at
-`docs/evidence/private-boundary-confirmation-initial-auditor.py`. After measurement,
-the current auditor gained observed-build validation and raw-duration/metric
-contract checks; the docs reader also verifies every cached sample metric.
-Both stronger readers reproduce the original summary without changing evidence.
-The registry explicitly maps the original helper hash to its archived bytes;
-future measurements use the hardened current helper.
+The [original benchmark report](../evidence/private-boundary-decode-confirmation-150x8.json)
+records the results. The original auditor is available in Git at `306dae6d`;
+current validation uses `benchmarks/research/private_boundary_decode_confirmation.py`.
 
 Read-only summary replay:
 
