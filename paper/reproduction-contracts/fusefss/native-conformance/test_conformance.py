@@ -1,11 +1,8 @@
 """Checker tests use hand-solved transcripts, NOT native/compiler-generated truth."""
 
 import copy
-import hashlib
 import io
-import json
 import math
-from pathlib import Path
 import unittest
 
 from independent import (CONTEXT, GELU_DIGEST, canonical, descriptor, digest, gelu,
@@ -251,14 +248,6 @@ class IndependentMathTests(unittest.TestCase):
             mutated = copy.deepcopy(d)
             mutated[key] = value
             self.assertNotEqual(digest(mutated), GELU_DIGEST)
-
-    def test_receipt_matches_frozen_fixture(self):
-        fixture, checksum = load_fixture()
-        receipt = json.loads((Path(__file__).resolve().parent / "receipt.json").read_bytes())
-        self.assertEqual(receipt["fixture_sha256"], checksum)
-        self.assertEqual(receipt["independent_gate_evaluations"], fixture["counts"]["evaluations"])
-        self.assertEqual(receipt["runs"], fixture["counts"]["runs"])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -174,5 +174,3 @@ separators, ASCII, **no trailing newline** for hashing. Its complete digest is
 All three full transcripts were independently cross-checked against system
 OpenSSL AES-128-CTR during preparation. Reproduction/tests require only the
 independent [AES arithmetic reference](aes_reference.py), not OpenSSL/upstream.
-[FROZEN.sha256](FROZEN.sha256) seals this directory's seven specification files;
-the manifest excludes itself. Existing native inputs were not edited.

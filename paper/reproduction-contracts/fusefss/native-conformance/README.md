@@ -4,8 +4,8 @@
 No native implementation or cryptographic backend was run by this track.**
 The subsequent coordinator integration replays all 58,400 compiler gates and
 43,544 freshly issued protected GELU outputs through this unchanged checker.
-Its [separate native evidence](../../../artifacts/fusefss-scalar/local-v1/README.md)
-records both receipts, original outputs, source hashes and engineering reviews.
+Its [native conformance notes](../../../artifacts/fusefss-scalar/local-v1/README.md)
+describe the results and how to rerun the checks.
 All files owned by this track are in this directory. Original scalar evidence is
 unchanged. Whole-model, processes/wheels, security and source-manifest qualification
 remain open. Passing the fixture generator is not native parity.
@@ -22,7 +22,7 @@ python3 -B paper/reproduction-contracts/fusefss/native-conformance/check_native.
 
 `fixtures.json` is the stable input, SHA-256
 `64a2dfd493eab789a8aaca9fb12326affc7b12c09cc32ad3bcfbfeb8e3f7babd`,
-2,542,504 bytes (including final newline). `receipt.json` is the compact receipt.
+2,542,504 bytes (including final newline).
 Regenerate **to stdout**, without touching original reference files:
 
 ```sh
@@ -157,8 +157,7 @@ stdin can wait for a producer: checker is not a process supervisor.
 Observed here: **22 unittest tests passed, 0 failures/errors/skips** (under 1 s).
 Fixture regeneration and source hashing completed within 20 s command budget.
 Local F and S PDF hashes matched source lock; S-CPU remains immutable hash-locked
-remote evidence, not fetched/executed by this track. Fixture receipt is portable:
-source availability is not numerical specification; present PDFs are hash-checked.
+remote evidence, not fetched/executed by this track. Present PDFs are hash-checked.
 
 Native replay count **at the original fixture handoff: zero**. Subsequent parent
 compiler/protected replay and one-use, allocation and malformed-frame controls

@@ -190,7 +190,7 @@ Python/JavaScript readers reconcile raw metrics, state, bodies, TCP streams,
 material, all five CPU owners and largest-worker tier qualification. Research
 scorecard registration preserves this non-winning speed result as a **screen**.
 Original bytes: `docs/evidence/private-boundary-byte-dot-qwen25-sdk.json`,
-`.plan.json`, `.summary.json`, `.progress.json`.
+`.plan.json` and `.summary.json`.
 
 ```sh
 target/frontier-sdk-env/bin/python scripts/benchmark_private_boundary_byte_dot.py \

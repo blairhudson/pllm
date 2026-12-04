@@ -251,7 +251,7 @@ control decode differences are −0.0118/−0.0232/−0.0049 tokens/s; overhead 
 noise remain charged rather than subtracted. No historical timing is revised.
 
 Original bytes: `docs/evidence/private-boundary-roles-qwen25.json`, `.plan.json`,
-`.summary.json`, `.progress.json`. The replay above reproduces the exact saved
+and `.summary.json`. The replay above reproduces the exact saved
 summary, including numerical ordinary/research/audit/relay charges. Source/tokenizer
 distribution, physical wire, Internet RTT and independent operators remain outside
 the source-present local cohort.

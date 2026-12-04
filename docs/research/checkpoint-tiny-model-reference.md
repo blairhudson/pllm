@@ -165,9 +165,7 @@ Archived raw artifacts preserve the original bytes:
   `29392cbbf430f5a072586cdd68cf414ea915c0fd4055a81e396231037c6a051e`.
 - `docs/evidence/checkpoint-tiny-model-pilot-manifest-v1.json`, SHA256
   `740ca7839ba611223c7f9a5f784628a7f8f4bd765b8901df321ceb7006cfae0b`.
-- Parent status is `docs/evidence/checkpoint-tiny-model-attempt-status-v1.json`;
-  the unchanged launcher log is
-  `docs/evidence/checkpoint-tiny-model-qwen25-pilot-v1.log.txt`.
+- Parent status is `docs/evidence/checkpoint-tiny-model-attempt-status-v1.json`.
 
 Original manifest omitted `scripts/decoder_probe_support.py`. Parent's **external
 after-launch verification** recorded SHA256
