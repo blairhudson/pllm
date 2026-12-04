@@ -68,11 +68,11 @@ def _record():
 
 
 @pytest.fixture
-def ordinary(monkeypatch, tmp_path):
+def ordinary(monkeypatch, tmp_path, offline_benchmark_dashboard):
     """Keep production launch, close, benchmark, metric and serializer owners."""
     state = NS(mode="normal", raw={}, calls={role: 0 for role in _ROLES}, processes={},
         gates={}, events=[], hold_role=None, exit_available=threading.Event(),
-        release=threading.Event(), benchmark_record=_record(), last_request=None)
+        release=threading.Event(), benchmark_record=_record(), last_request=None, sample_rss=False)
     topology = servers.LocalTopology.__new__(servers.LocalTopology)
     topology._process_lock, topology._close_lock = threading.Lock(), threading.Lock()
     topology._stopping, topology._closed = threading.Event(), False
@@ -90,14 +90,17 @@ def ordinary(monkeypatch, tmp_path):
         state.events.append("capacity_released_after_reap")
 
     topology._capacity_reservations = NS(close=retired)
-    runtime = NS(_topology=topology, _client=None, _memory_guard=None,
-        _lock=threading.Lock(), _state={"phase": "ready"}, _active_run=None,
-        _has_started_run=True, memory_preflight=None, source_lock_digest="a" * 64,
-        store=NS(stage_body_snapshot=lambda **_: {}), initial_preparation_audit=lambda: None,
-        client_body_placement=lambda: None,
-        cold_process_cpu=lambda: {
-            "startup": {role: .05 for role in ("client", *_ROLES)},
-            "first_response": {role: .125 for role in ("client", *_ROLES)}})
+    config = dashboard.DashboardConfig("127.0.0.1", 7300, "unused", "unit", 2)
+    runtime = dashboard.DashboardRuntime(config, NS(stage_body_snapshot=lambda **_: {}))
+    runtime._topology = topology
+    runtime._state["phase"] = "ready"
+    runtime._has_started_run = True
+    runtime.source_lock_digest = "a" * 64
+    runtime.initial_preparation_audit = lambda: None
+    runtime.client_body_placement = lambda: None
+    runtime.cold_process_cpu = lambda: {
+        "startup": {role: .05 for role in ("client", *_ROLES)},
+        "first_response": {role: .125 for role in ("client", *_ROLES)}}
     state.runtime = runtime
 
     def observe(role, process):
@@ -148,13 +151,18 @@ def ordinary(monkeypatch, tmp_path):
     monkeypatch.setattr(dashboard, "create_dashboard_app", lambda _: NS(state=NS(dashboard_runtime=runtime)))
     monkeypatch.setattr(benchmark_cli, "_DASHBOARD_PORT", 7300)
     monkeypatch.setattr(benchmark_cli, "_DASHBOARD_TOKEN", "fixture-only")
-    monkeypatch.setattr(benchmark_cli, "_wait_for_dashboard_listener", lambda *a: None)
-    monkeypatch.setattr(benchmark_cli, "_DashboardHandle", lambda *a: NS(
-        start=lambda: None, poll=lambda: None, close=topology.close, diagnostic=lambda: ""))
-    # Explicit sampler double: impossible tiny RSS values must stay sampled only.
-    monkeypatch.setattr(benchmark_resources, "ProcessMemorySampler", lambda _: NS(
-        start=lambda: None, stop=lambda: {"sampled_total_peak_rss_bytes": 123},
-        failure_snapshot=lambda: {"latest_total_bytes": 123, "sampling_incomplete": True}))
+    sampler = benchmark_resources.ProcessMemorySampler
+    read_rss = sampler.sample
+
+    def sample(self):
+        if state.sample_rss:
+            return read_rss(self)
+        # Impossible tiny RSS values must stay sampled only.
+        self.samples = 1
+        self.peak = 123
+
+    offline_benchmark_dashboard(after_close=topology.close)
+    monkeypatch.setattr(sampler, "sample", sample)
     monkeypatch.setattr(benchmark_memory, "process_memory", lambda: {"lifetime_peak_rss_bytes": 456})
     monkeypatch.setattr(pllm.metrics, "benchmark_memory", lambda *a, **kw: {"admitted": True})
     experiment = pllm.Experiment("provider-usage", MaskedLinearCpu(pllm.Model.tiny()),
@@ -244,7 +252,7 @@ def test_real_owner_finalization_reaches_sdk_and_canonical_report_without_changi
         assert record["peak_rss_bytes"] > 0  # No fixed RSS floor or aggregate-memory claim.
         assert record["peak_rss_bytes"] not in (123, 321, 456)
         assert ordinary.processes[role].stdout.read() == b'D'  # Actual exit includes atexit.
-    assert report["native_process_memory"] == {"sampled_total_peak_rss_bytes": 123}
+    assert report["native_process_memory"]["sampled_total_peak_rss_bytes"] == 123
     old_report = deepcopy(report)
     del old_report["provider_lifetime_usage"]
     baseline = Measurement({"sampling": ordinary.suite.sampling.to_spec(), "salt": "ab" * 32,
@@ -316,7 +324,7 @@ def test_actual_final_usage_does_not_turn_failed_or_cancelled_execution_into_val
     ordinary.mode = mode
     if mode == "privacy_failure":
         ordinary.benchmark_record["privacy"]["plaintext_token_ids_sent"] = 1
-    with pytest.raises(benchmark_cli.LoopbackBenchmarkError):
+    with pytest.raises(KeyboardInterrupt if mode == "cancel" else benchmark_cli.LoopbackBenchmarkError):
         _execute(ordinary)
     assert set(ordinary.raw) == set(_ROLES)
     assert ordinary.topology.closed and ordinary.measured.oracle["outcome"] == "not_run"

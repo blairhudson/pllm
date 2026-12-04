@@ -25,6 +25,33 @@ def _isolate_default_bundle_cache(
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache-home"))
 
 
+@pytest.fixture
+def offline_benchmark_dashboard(monkeypatch):
+    """Stub listening and RSS reads; keep the real handle and sampler teardown."""
+    from pllm.runtime import benchmark_cli, benchmark_resources
+
+    def install(*, start=None, after_close=None):
+        handle = benchmark_cli._DashboardHandle
+        close = handle.close
+
+        def start_handle(self, deadline):
+            if start is not None:
+                start(deadline)
+
+        def close_handle(self):
+            close(self)
+            if after_close is not None:
+                after_close()
+
+        monkeypatch.setattr(handle, "start", start_handle)
+        monkeypatch.setattr(handle, "poll", lambda self: None)
+        monkeypatch.setattr(handle, "close", close_handle)
+        monkeypatch.setattr(benchmark_cli, "_wait_for_dashboard_listener", lambda *args: None)
+        monkeypatch.setattr(benchmark_resources.ProcessMemorySampler, "sample", lambda self: None)
+
+    return install
+
+
 @dataclass
 class RunningGateway:
     base_url: str

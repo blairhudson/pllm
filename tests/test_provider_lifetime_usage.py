@@ -253,16 +253,18 @@ def test_common_launcher_reports_true_post_exit_usage_including_atexit():
         process.wait(timeout=5)
 
 
-def test_ordinary_benchmark_reports_usage_only_after_handle_retirement(monkeypatch):
+def test_ordinary_benchmark_reports_usage_only_after_handle_retirement(monkeypatch, offline_benchmark_dashboard):
     from pllm.runtime import benchmark_cli as benchmark, benchmark_memory, dashboard
 
     events = []
     process = owner()
-    runtime = NS(_topology=topology({"preparation": process, "inference": owner()}),
-        _client=None, _memory_guard=None, memory_preflight=None,
-        source_lock_digest="1" * 64, store=NS(stage_body_snapshot=lambda **_: {}),
-        initial_preparation_audit=lambda: None, cold_process_cpu=lambda: {},
-        client_body_placement=lambda: None)
+    config = dashboard.DashboardConfig("127.0.0.1", 7300, "unused", "unit", 1)
+    runtime = dashboard.DashboardRuntime(config, NS(stage_body_snapshot=lambda **_: {}))
+    runtime._topology = topology({"preparation": process, "inference": owner()})
+    runtime.source_lock_digest = "1" * 64
+    runtime.initial_preparation_audit = lambda: None
+    runtime.cold_process_cpu = lambda: {}
+    runtime.client_body_placement = lambda: None
 
     def close():
         events.append("handle_retired")
@@ -272,16 +274,19 @@ def test_ordinary_benchmark_reports_usage_only_after_handle_retirement(monkeypat
     monkeypatch.setattr(benchmark_memory, "process_memory", lambda: {})
     monkeypatch.setattr(dashboard, "create_dashboard_app", lambda _: NS(state=NS(dashboard_runtime=runtime)))
     monkeypatch.setattr(benchmark, "_DASHBOARD_PORT", 7300)
-    monkeypatch.setattr(benchmark, "_DashboardHandle", lambda *a: NS(start=lambda: None, close=close))
-    monkeypatch.setattr(benchmark, "_wait_for_dashboard_listener", lambda *a: None)
+    offline_benchmark_dashboard(after_close=close)
     monkeypatch.setattr(benchmark, "_wait_for_ready", lambda *a: None)
     monkeypatch.setattr(benchmark.httpx, "Client", lambda **k: nullcontext(object()))
     monkeypatch.setattr(benchmark, "_run_once", lambda *a, **k: {})
     monkeypatch.setattr(benchmark, "build_loopback_report", lambda **k: {
         "configuration": {}, "checks": {"passed": True}})
     from pllm.runtime import benchmark_resources
-    monkeypatch.setattr(benchmark_resources, "ProcessMemorySampler", lambda _: NS(
-        start=lambda: None, stop=lambda: {"sampled_total_peak_rss_bytes": 999999}))
+
+    def sample(self):
+        self.samples = 1
+        self.peak = 999999
+
+    monkeypatch.setattr(benchmark_resources.ProcessMemorySampler, "sample", sample)
     original = usage.provider_lifetime_usage
 
     def observed(*a, **k):
@@ -289,7 +294,7 @@ def test_ordinary_benchmark_reports_usage_only_after_handle_retirement(monkeypat
         return original(*a, **k)
 
     monkeypatch.setattr(usage, "provider_lifetime_usage", observed)
-    result = benchmark._run_loopback_benchmark(model="unused", model_id=None, tiny=False,
+    result = benchmark.run_loopback_benchmark(model="unused", model_id=None, tiny=False,
         prompt="private-not-for-report", max_output_tokens=1, warmups=0,
         repetitions=1, timeout_seconds=1)
     record = result["provider_lifetime_usage"]

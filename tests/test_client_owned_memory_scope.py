@@ -245,7 +245,7 @@ def test_helper_reuse_during_rss_read_is_unknown_not_another_process_sample(fixe
 def test_ordinary_sdk_report_wires_scope_without_changing_historical_metrics_or_identities(ordinary, monkeypatch, declared):
     # Reuse existing telemetry-only dashboard/HTTP fixture and real provider owners.
     # No inference/source resolution; enable the production sampler, not its double.
-    monkeypatch.setattr(benchmark_resources, "ProcessMemorySampler", _SAMPLER)
+    ordinary.sample_rss = True
     monkeypatch.setattr(benchmark_memory, "process_memory", _PROCESS_MEMORY)
     monkeypatch.setattr(benchmark_memory, "host_memory", lambda: NS(available=8 << 30, reserve=0))
     if declared:
@@ -283,7 +283,7 @@ def test_ordinary_sdk_report_wires_scope_without_changing_historical_metrics_or_
 def test_real_sampler_does_not_publish_success_metrics_on_failed_sdk_execution(ordinary, monkeypatch):
     from pllm.runtime.benchmark_cli import LoopbackBenchmarkError
 
-    monkeypatch.setattr(benchmark_resources, "ProcessMemorySampler", _SAMPLER)
+    ordinary.sample_rss = True
     monkeypatch.setattr(benchmark_memory, "host_memory", lambda: NS(available=8 << 30, reserve=0))
     ordinary.mode = "failure"
     with pytest.raises(LoopbackBenchmarkError):

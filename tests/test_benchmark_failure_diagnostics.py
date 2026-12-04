@@ -352,30 +352,38 @@ def test_topology_records_successful_spawn_only(monkeypatch):
     assert topology.startup_breadcrumbs["spawned_roles"] == ["worker_a"]
 
 
-def test_loopback_failure_carries_snapshot_before_handle_cleanup(monkeypatch):
-    runtime = minimal_runtime()
-    runtime.store = NS(stage_body_snapshot=lambda **k: {})
+def test_loopback_failure_carries_snapshot_before_handle_cleanup(monkeypatch, offline_benchmark_dashboard):
     calls = []
+    config = dashboard.DashboardConfig("127.0.0.1", 1, "unused", "unit", 1)
+    runtime = dashboard.DashboardRuntime(config, NS(stage_body_snapshot=lambda **k: {}))
     monkeypatch.setattr(memory, "process_memory", lambda: {})
     monkeypatch.setattr(dashboard, "create_dashboard_app", lambda _: NS(state=NS(dashboard_runtime=runtime)))
-    monkeypatch.setattr(benchmark_resources, "ProcessMemorySampler", lambda _: NS(
-        start=lambda: None, stop=lambda: calls.append("sampler_stop"),
-        failure_snapshot=lambda: calls.append("capture") or rss_snapshot()))
+    sampler = benchmark_resources.ProcessMemorySampler
+    stop = sampler.stop
+
+    def stop_sampler(self):
+        calls.append("sampler_stop")
+        return stop(self)
+
+    monkeypatch.setattr(sampler, "stop", stop_sampler)
+    monkeypatch.setattr(sampler, "failure_snapshot", lambda self: calls.append("capture") or rss_snapshot())
     monkeypatch.setattr(benchmark_cli, "_free_port", lambda: 1)
-    monkeypatch.setattr(benchmark_cli, "_DashboardHandle", lambda *a: NS(
-        start=lambda: None, close=lambda: calls.append("handle_close"), diagnostic=lambda: ""))
-    monkeypatch.setattr(benchmark_cli, "_wait_for_dashboard_listener", lambda *a: None)
+    offline_benchmark_dashboard(after_close=lambda: calls.append("handle_close"))
     monkeypatch.setattr(benchmark_cli.httpx, "Client", lambda **k: nullcontext(object()))
     def fail(*a):
-        raise benchmark_cli.LoopbackBenchmarkError(SECRET, failure_diagnostics={
-            "schema_version": diagnostics.SCHEMA, "request_failure_context": request_context()})
+        snapshot = runtime._benchmark_failure_diagnostics.capture(
+            phase="dashboard_startup", request_failure_context=request_context())
+        raise benchmark_cli.LoopbackBenchmarkError(SECRET, failure_diagnostics=snapshot)
     monkeypatch.setattr(benchmark_cli, "_wait_for_ready", fail)
-    with pytest.raises(benchmark_cli.LoopbackBenchmarkError) as caught:
-        benchmark_cli._run_loopback_benchmark(model="unused", model_id=None, tiny=False,
+    with pytest.raises(benchmark_cli.LoopbackBenchmarkError, match="owned dashboard operation failed") as caught:
+        benchmark_cli.run_loopback_benchmark(model="unused", model_id=None, tiny=False,
             prompt=SECRET, max_output_tokens=1, warmups=0, repetitions=1, timeout_seconds=1)
-    assert caught.value.failure_diagnostics["phase"] == "dashboard_startup"
-    assert caught.value.failure_diagnostics["request_failure_context"] == request_context()
-    assert calls == ["capture", "sampler_stop", "handle_close"]
+    group = dashboard._launch_primary(caught.value._pllm_private_outcome)
+    failure, = group.exceptions
+    assert isinstance(failure, benchmark_cli.LoopbackBenchmarkError)
+    assert failure.failure_diagnostics["phase"] == "dashboard_startup"
+    assert failure.failure_diagnostics["request_failure_context"] == request_context()
+    assert calls == ["capture", "handle_close", "sampler_stop"]
 
 
 @pytest.mark.parametrize("context", [None, request_context(), *COUNT_CONTEXTS])
@@ -776,26 +784,30 @@ def test_all_diagnostic_locks_are_nonblocking():
 
 
 @pytest.mark.parametrize("outcome", ["success", "privacy_failure", "guard_during_cleanup"])
-def test_final_checks_use_pre_teardown_fallback_without_claiming_first_failure(monkeypatch, outcome):
-    runtime = minimal_runtime()
+def test_final_checks_use_pre_teardown_fallback_without_claiming_first_failure(
+    monkeypatch, offline_benchmark_dashboard, outcome,
+):
+    config = dashboard.DashboardConfig("127.0.0.1", 1, "unused", "unit", 1)
+    runtime = dashboard.DashboardRuntime(config, NS(stage_body_snapshot=lambda **k: {}))
     breadcrumb = {"phase": "ready", "spawned_roles": ["worker_a"], "ready_roles": ["worker_a"]}
     runtime._topology = NS(startup_breadcrumbs=breadcrumb)
-    runtime._client = None
-    runtime.memory_preflight = None
-    runtime.source_lock_digest = None
-    runtime.store = NS(stage_body_snapshot=lambda **k: {})
     runtime.initial_preparation_audit = lambda: {}
     runtime.cold_process_cpu = lambda: None
     runtime.client_body_placement = lambda: {}
     calls, closed, fallback = [], [False], []
 
-    def cached_sample():
+    def cached_sample(self):
         assert not closed[0], "diagnostic read after teardown"
         calls.append("observe")
         return rss_snapshot()
 
-    def stop():
+    stop_sampler = benchmark_resources.ProcessMemorySampler.stop
+
+    def stop(self):
         calls.append("sampler_stop")
+        return stop_sampler(self)
+
+    def close():
         collector = runtime._benchmark_failure_diagnostics
         assert collector._snapshot is None, "fallback must not consume first-failure slot"
         if outcome == "guard_during_cleanup":
@@ -803,9 +815,6 @@ def test_final_checks_use_pre_teardown_fallback_without_claiming_first_failure(m
                 maximum_swap_growth_bytes=0, failure_observation={
                     "pressure": "warning", "available_bytes": 3 << 30, "swap_used_bytes": 0})
             collector.capture(phase="request")
-        return {"sampled_total_peak_rss_bytes": 180}
-
-    def close():
         calls.append("handle_close")
         closed[0] = True
         runtime._state.update(phase="error", startup_step="unknown")
@@ -813,12 +822,10 @@ def test_final_checks_use_pre_teardown_fallback_without_claiming_first_failure(m
 
     monkeypatch.setattr(memory, "process_memory", lambda: {})
     monkeypatch.setattr(dashboard, "create_dashboard_app", lambda _: NS(state=NS(dashboard_runtime=runtime)))
-    monkeypatch.setattr(benchmark_resources, "ProcessMemorySampler", lambda _: NS(
-        start=lambda: None, stop=stop, failure_snapshot=cached_sample))
+    monkeypatch.setattr(benchmark_resources.ProcessMemorySampler, "stop", stop)
+    monkeypatch.setattr(benchmark_resources.ProcessMemorySampler, "failure_snapshot", cached_sample)
     monkeypatch.setattr(benchmark_cli, "_free_port", lambda: 1)
-    monkeypatch.setattr(benchmark_cli, "_DashboardHandle", lambda *a: NS(
-        start=lambda: None, close=close, diagnostic=lambda: ""))
-    monkeypatch.setattr(benchmark_cli, "_wait_for_dashboard_listener", lambda *a: None)
+    offline_benchmark_dashboard(after_close=close)
     monkeypatch.setattr(benchmark_cli, "_wait_for_ready", lambda *a: runtime._state.update(phase="ready"))
     monkeypatch.setattr(benchmark_cli.httpx, "Client", lambda **k: nullcontext(object()))
     monkeypatch.setattr(benchmark_cli, "_run_once", lambda *a, **k: {"status": "completed"})
@@ -837,7 +844,7 @@ def test_final_checks_use_pre_teardown_fallback_without_claiming_first_failure(m
     monkeypatch.setattr(diagnostics, "observe_failure", observe)
 
     def run():
-        return benchmark_cli._run_loopback_benchmark(model="unused", model_id=None, tiny=False,
+        return benchmark_cli.run_loopback_benchmark(model="unused", model_id=None, tiny=False,
             prompt=SECRET, max_output_tokens=1, warmups=0, repetitions=1, timeout_seconds=1)
     if outcome == "success":
         report = run()
@@ -846,13 +853,17 @@ def test_final_checks_use_pre_teardown_fallback_without_claiming_first_failure(m
         assert runtime._benchmark_failure_diagnostics._snapshot is None
     else:
         with pytest.raises(benchmark_cli.LoopbackBenchmarkError,
-                           match="runtime or privacy checks failed") as caught:
+                           match="owned dashboard operation failed") as caught:
             run()
-        value = caught.value.failure_diagnostics
+        group = dashboard._launch_primary(caught.value._pllm_private_outcome)
+        failure, = group.exceptions
+        assert isinstance(failure, benchmark_cli.LoopbackBenchmarkError)
+        assert str(failure) == "benchmark runtime or privacy checks failed"
+        value = failure.failure_diagnostics
         assert value["process_rss"] == rss_snapshot()
         assert value["spawned_roles"] == value["ready_roles"] == ["worker_a"]
         assert value["phase"] == ("request" if outcome == "guard_during_cleanup" else "ready")
         assert value["host"]["pressure"] == ("warning" if outcome == "guard_during_cleanup" else None)
     assert fallback[0]["phase"] == "ready"
-    assert calls == (["observe", "sampler_stop", "observe", "handle_close"]
-                     if outcome == "guard_during_cleanup" else ["observe", "sampler_stop", "handle_close"])
+    assert calls == (["observe", "observe", "handle_close", "sampler_stop"]
+                     if outcome == "guard_during_cleanup" else ["observe", "handle_close", "sampler_stop"])

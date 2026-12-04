@@ -166,22 +166,32 @@ def test_mixed_cohort_cannot_borrow_decoder_window(tmp_path, native_capability, 
     assert "BENCHMARK_TIMEOUT" in capsys.readouterr().err
 
 
-def test_startup_has_one_deadline_and_dashboard_receives_complete_request_window(tmp_path, native_capability, monkeypatch):
+def test_startup_has_one_deadline_and_dashboard_receives_complete_request_window(
+    tmp_path, native_capability, monkeypatch, offline_benchmark_dashboard,
+):
     from pllm.runtime import benchmark_memory, benchmark_resources, dashboard
     clock, seen = [10.0], {}
     class StopBeforeExecution(Exception): pass
     monkeypatch.setattr(benchmark, "time", NS(monotonic=lambda: clock[0]))
     monkeypatch.setattr(benchmark, "_DASHBOARD_PORT", 7300)
     monkeypatch.setattr(benchmark_memory, "process_memory", lambda: {})
-    monkeypatch.setattr(benchmark_resources, "ProcessMemorySampler", lambda _:
-                        NS(start=lambda: None, stop=lambda: seen.update(sampler_closed=True)))
+    sampler = benchmark_resources.ProcessMemorySampler
+    stop = sampler.stop
+
+    def stop_sampler(self):
+        result = stop(self)
+        seen["sampler_closed"] = not self.thread.is_alive()
+        return result
+
+    monkeypatch.setattr(sampler, "stop", stop_sampler)
     def app(config):
         seen["config"] = config
-        return NS(state=NS(dashboard_runtime=NS()))
+        return NS(state=NS(dashboard_runtime=dashboard.DashboardRuntime(config, NS())))
     monkeypatch.setattr(dashboard, "create_dashboard_app", app)
-    def start(): clock[0] += 200
-    monkeypatch.setattr(benchmark, "_DashboardHandle", lambda *a:
-                        NS(start=start, close=lambda: seen.update(closed=True)))
+    def start(deadline):
+        seen["start_deadline"] = deadline
+        clock[0] += 200
+    offline_benchmark_dashboard(start=start, after_close=lambda: seen.update(closed=True))
     monkeypatch.setattr(benchmark.httpx, "Client", lambda **kw: nullcontext(object()))
     def listener(handle, origin, deadline):
         seen["listener_deadline"] = deadline
@@ -191,12 +201,15 @@ def test_startup_has_one_deadline_and_dashboard_receives_complete_request_window
         raise StopBeforeExecution
     monkeypatch.setattr(benchmark, "_wait_for_dashboard_listener", listener)
     monkeypatch.setattr(benchmark, "_wait_for_ready", ready)
-    with pytest.raises(StopBeforeExecution):
+    with pytest.raises(benchmark.LoopbackBenchmarkError, match="owned dashboard operation failed") as caught:
         benchmark.run_loopback_benchmark(model="unused", model_id=None, tiny=False, prompt="hello",
             max_output_tokens=1, warmups=0, repetitions=1, timeout_seconds=7200,
             experiment=declaration(tmp_path), backend="native")
+    group = dashboard._launch_primary(caught.value._pllm_private_outcome)
+    with pytest.RaisesGroup(StopBeforeExecution):
+        raise group
     assert seen["config"].request_timeout_seconds == 7200
-    assert seen["listener_deadline"] == seen["ready_deadline"] == 7210
+    assert seen["start_deadline"] == seen["listener_deadline"] == seen["ready_deadline"] == 7210
     assert seen["closed"] and seen["sampler_closed"] and benchmark._DASHBOARD_PORT is None
 
 
