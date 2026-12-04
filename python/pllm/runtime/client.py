@@ -3446,6 +3446,8 @@ class RuntimeClient(_DeliveryOwner):
                 )
             else:
                 composition = MaskedLinearCpu(Model(state.bundle.model_id), quantization=numeric)
+        quantization = composition.components.get("quantization")
+        explicit_attention = quantization is not None and "attention_softmax" in quantization.params
         try:
             plan = lower_model(
                 semantic_source_config(state.bundle.cfg),
@@ -3458,6 +3460,8 @@ class RuntimeClient(_DeliveryOwner):
                 raise
             # Existing import-only decoders stay on the already admitted
             # runtime graph until they lower into the shared semantic IR.
+            if explicit_attention:
+                raise ModelError("selected attention softmax requires a semantic decoder adapter") from exc
             if state.privacy_mode == "client_only" or "state" in composition.components:
                 raise ModelError("selected client state requires a semantic decoder adapter") from exc
             return None
@@ -3471,6 +3475,8 @@ class RuntimeClient(_DeliveryOwner):
         if not coverage.complete and not verified:
             # Existing runtime-only operators remain on their separately admitted
             # path until their generic compiler capabilities are implemented.
+            if explicit_attention:
+                raise ModelError("selected attention softmax has incomplete compiler coverage")
             if state.privacy_mode == "client_only" or "state" in composition.components:
                 raise ModelError("selected client state has incomplete compiler coverage")
             return None

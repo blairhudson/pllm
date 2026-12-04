@@ -152,6 +152,35 @@ def test_response_target_uses_existing_roles_and_seven_scoped_metrics(experiment
 
 
 @pytest.mark.integration
+def test_clipped_softmax_executes_in_protected_prefill_and_decode(experiment, tmp_path, monkeypatch):
+    from pllm.metrics import Scenario
+    from pllm.quantization import SymmetricPerRow
+    from pllm.runtime import semantic_executor
+
+    rows = []
+    original = semantic_executor.clipped_exp5_softmax
+
+    def record_scores(scores):
+        rows.append(scores.shape[-2])
+        return original(scores)
+
+    monkeypatch.setattr(semantic_executor, "clipped_exp5_softmax", record_scores)
+    experiment = experiment.with_params(
+        pipeline__quantization=SymmetricPerRow(attention_softmax="clipped_exp5_f32"),
+    )
+    m = measurement(tmp_path, inputs={"prompt": "Hi"})
+    m.sampling = Sampling(processes=1, memory_bytes=2 << 30)
+    target = BenchmarkTarget.response(
+        experiment, scenario=Scenario.cold(max_output_tokens=2), expected_output_tokens=2,
+    )
+    execute_target(target, m)
+    assert m.oracle["outcome"] == "passed"
+    assert any(count > 1 for count in rows)
+    assert 1 in rows
+    assert m.details["report"]["checks"]["no_online_preparation_requests"]
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("owner", ["python", "native"])
 @pytest.mark.parametrize("history", [False, True])
 def test_response_target_research_stage_uses_real_roles_and_restores_adapter(experiment, tmp_path, owner, history):

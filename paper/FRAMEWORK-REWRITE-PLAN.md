@@ -11,17 +11,19 @@ published techniques cost under a shared workload and which differences remain
 when implemented with PLLM. Attribute measurements to the named PLLM variant.
 Original-paper workloads and author-reported measurements stay separate.
 
-[First execution results](artifacts/framework-study/README.md): one historical
-trained GKM row, two trained PUMA candidates screened, three bounded operator
-experiments measured. The matched serving comparison remains blocked.
-For PUMA at 32+2, Qwen exceeds the lookup-operation limit. SmolLM2 passes
+[Execution results](artifacts/framework-study/README.md): one historical
+trained GKM row, one trained PUMA-inspired SmolLM2 pair on prepared PLLM,
+two replicated PUMA candidates screened, and three bounded operator
+experiments measured. The matched GKM comparison remains open.
+For replicated PUMA at 32+2, Qwen exceeds the lookup-operation limit. SmolLM2 passes
 source, token-count, estimated RAM, disk and host launch checks. The guarded
 attempt failed before tensor import. Shape-aware accounting now admits the
 SmolLM2 32+2 publisher at 63.44 MiB under the unchanged 64 MiB compiler cap
 in a config-only regression. The subsequent trained run reached the first
 embedding frame; the compact publisher's per-frame work charge exceeds the
-ledger limit before payload processing. Checkpoint import and an accepted
-response remain unverified; full-response memory and latency remain unmeasured.
+ledger limit before payload processing. Replicated checkpoint import and an
+accepted response remain unverified; full-response memory and latency for
+that composition remain unmeasured.
 
 1. **Identify the changes.** For each of ten canonical SDK recipes, link the
    source mapping and state its highest demonstrated scope. For measured rows
@@ -35,20 +37,19 @@ response remain unverified; full-response memory and latency remain unmeasured.
    ordinary guarded SDK; retain actual input/output counts and final verification.
    Report the common-Qwen run separately from original Llama validation. A guard
    refusal is a feasibility result, never a latency sample.
-3. **Decide PUMA feasibility before execution.** Use the existing public-weight,
-   checked compact recipe. Price the whole trained request, including authenticated
-   source ingress, private-prefix feedback, full head, material and cleanup.
-   Check model-specific admission for the smallest cached shared trained decoder
-   before attempting it. Never shorten layers, substitute clear operations, or
-   relax caps to obtain a row. If neither checkpoint fits, document the binding
-   constraint, leave the second serving row open and publish the component result
-   separately. A new method or changed security contract needs its own rationale.
+3. **Measure a PUMA technique on core PLLM.** Compare §4.3-inspired clipped
+   softmax against standard softmax with the same prepared W8A8 experiment
+   and ordinary response benchmark. Keep the application's public-weight,
+   client-owned attention contract explicit. Report replicated PUMA's
+   compact import and admission results as a separate feasibility study.
+   Retain its operator oracles and failure controls. The replicated publisher
+   is required only when evaluating that three-party composition.
 4. **Measure one FuseFSS component.** Use a bounded protected operation with an
    independent numerical control. Record shape, domain, role placement, material,
    exchange and timing windows; mark quantities the interface does not expose.
    No extrapolation to full-model throughput. Use normal experiment output and
    regression tests, not a second evidence harness.
-5. **Compare and freeze.** Once both recipes admit the same pinned checkpoint,
+5. **Compare and freeze.** Once GKM and the prepared adaptation admit the same pinned checkpoint,
    tokenizer, exact inputs and output count, run balanced cold replicates on the
    same build/hardware/network. Record quality separately from numerical parity;
    report time to accepted output, throughput, per-role RSS, preparation and
@@ -62,6 +63,15 @@ Qwen2.5-0.5B-Instruct as the common model. Preserve original-paper validation an
 identify common-Qwen extensions separately. Prefer an existing native Rust HE
 backend with the required primitives; another-language backend needs a decision.
 See the [recorded implementation decisions](methods/DECISIONS.md).
+
+Use ordinary checkpoint loading, semantic lowering, execution and benchmarks
+whenever the adaptation has the same role and numerical contracts. Keep
+technique recipes declarative; introduce a separate importer, publisher or
+transport only when the measured trust or storage contract requires it. Retire
+copied sources, receipt trees and replay-only evidence tooling as their studies
+are migrated to normal experiments and tests. Historical command-slot and
+approval records are provenance; ordinary builds and benchmarks follow
+[CONTRIBUTING.md](../CONTRIBUTING.md).
 
 For each measured end-to-end row, a runnable milestone requires a
 complete trained-checkpoint request through the ordinary SDK, gateway and

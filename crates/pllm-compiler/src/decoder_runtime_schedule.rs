@@ -2424,8 +2424,10 @@ pub fn lower_decoder_runtime_schedule(
     if composition
         .components
         .get("quantization")
-        .and_then(|component| component.params.get("causal_reduction"))
-        .is_some()
+        .is_some_and(|component| {
+            component.params.contains_key("causal_reduction")
+                || component.params.contains_key("attention_softmax")
+        })
     {
         for graph in [&plan.prefill, &plan.decode] {
             if graph
@@ -2433,7 +2435,7 @@ pub fn lower_decoder_runtime_schedule(
                 .iter()
                 .any(|state| !matches!(state.kind, StateKind::Key | StateKind::Value))
             {
-                return Err("canonical prefix reduction requires full key/value state".into());
+                return Err("selected attention numerics require full key/value state".into());
             }
             for operation in &graph.operations {
                 if operation
@@ -2451,7 +2453,7 @@ pub fn lower_decoder_runtime_schedule(
                             .is_none_or(|attrs| !attrs.is_empty()))
                 {
                     return Err(
-                        "canonical prefix reduction requires dense full causal float32 operations"
+                        "selected attention numerics require dense full causal float32 operations"
                             .into(),
                     );
                 }

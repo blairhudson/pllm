@@ -46,6 +46,12 @@ The shared full-Qwen workload remains outside its admitted envelope. Full-model
 numeric/quality qualification and matched performance remain open; the historical
 table below and zero-qualified-method count retain their original scope.
 
+The separate [PUMA-inspired prepared experiment](artifacts/framework-study/README.md#puma-inspired-clipped-softmax-on-prepared-pllm)
+completed a trained SmolLM2 32+2 request using PUMA's clipped softmax
+approximation in PLLM's client-owned FP32 attention. It measures an operator
+adaptation in a full response; the three-worker PUMA composition is still
+unqualified on trained checkpoints.
+
 FuseFSS subsequently gained the bounded `FuseFssSourceCpu` composition with a
 separate offline dealer, two online share holders and ordinary SDK/gateway/CLI
 execution. Five generated decoders match 918 complete semantic observations;

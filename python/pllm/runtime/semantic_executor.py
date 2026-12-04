@@ -27,6 +27,7 @@ from .semantic_numeric import (
     bfloat16_scale,
     bfloat16_softmax,
     bfloat16_softcap,
+    clipped_exp5_softmax,
     float32_rotary_per_frequency,
     float32_rotary_text_mrope,
     float32_rotary_wavelength,
@@ -59,6 +60,7 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
     """Bundle-backed state and admission for the ordinary semantic executor."""
 
     _causal_reduction: str | None = None
+    _attention_softmax: str | None = None
     _retained = None
     _mlp_tiling = None
     _attention_tiling = None
@@ -89,6 +91,7 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         token_cache_lock: threading.Lock | None = None,
         nonlinear_evaluator: Callable[[int, np.ndarray], np.ndarray] | None = None,
         causal_reduction: str | None = None,
+        attention_softmax: str | None = None,
         verification_lineage_limit: int = 1,
         boundary: object | None = None,
         _private_boundary_binding: object | None = None,
@@ -139,6 +142,12 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         if causal_reduction not in {None, "prefix_f32"}:
             raise TransformerClientError("unsupported causal reduction contract")
         self._causal_reduction = causal_reduction
+        if attention_softmax is not None and (
+            attention_softmax != "clipped_exp5_f32" or causal_reduction is not None
+            or nonlinear_evaluator is not None or self._compiled_binding is None
+        ):
+            raise TransformerClientError("unsupported attention softmax contract")
+        self._attention_softmax = attention_softmax
         from pllm.verification import FreivaldsVerify
         if type(verification_lineage_limit) is not int or not 1 <= verification_lineage_limit <= FreivaldsVerify._MAX_CACHE_LINEAGE:
             raise TransformerClientError("invalid verified lineage bound")
@@ -1219,6 +1228,11 @@ class SemanticLocalOperators:
             except SemanticAttentionError as exc:
                 raise TransformerClientError(str(exc)) from exc
         elif kind == "softmax":
+            if self._attention_softmax == "clipped_exp5_f32":
+                try:
+                    return clipped_exp5_softmax(source)
+                except SemanticNumericError as exc:
+                    raise TransformerClientError(str(exc)) from exc
             if self._causal_reduction is not None:
                 from .causal_reduction import softmax
                 return softmax(source)

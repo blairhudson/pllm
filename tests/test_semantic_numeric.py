@@ -15,6 +15,7 @@ from pllm.runtime.semantic_numeric import (
     SemanticNumericError,
     bfloat16_rms_norm,
     bfloat16_scale,
+    clipped_exp5_softmax,
     round_bfloat16,
 )
 from pllm.runtime.transformer_client import TransformerClientError
@@ -33,6 +34,27 @@ def operations() -> dict[str, dict]:
 def _local(operation: dict, value: np.ndarray) -> np.ndarray:
     runtime = object.__new__(SemanticDecoderRuntime)
     return runtime._local(operation, {operation["inputs"][0]: value}, {}, {})
+
+
+def test_clipped_attention_softmax_matches_scalar_formula():
+    source = np.array([[[[5, 2, -8.9, -9, -np.inf], [1, 1, 0, -20, -np.inf]]]], dtype=np.float32)
+    expected = []
+    for row in source[0, 0].tolist():
+        shifted = [value - max(row) - 1e-6 for value in row]
+        weights = [0 if value < -14 else (1 + value / 32) ** 32 for value in shifted]
+        expected.append([weight / sum(weights) for weight in weights])
+
+    actual = clipped_exp5_softmax(source)
+    np.testing.assert_allclose(actual[0, 0], expected, rtol=6e-6, atol=0)
+    np.testing.assert_array_equal(actual[..., 4], 0)
+    assert actual[0, 0, 0, 2] > 0
+    assert actual[0, 0, 0, 3] == 0
+
+
+@pytest.mark.parametrize("row", [[-np.inf, -np.inf], [np.nan, 0], [0, np.inf]])
+def test_clipped_attention_softmax_refuses_invalid_rows(row):
+    with pytest.raises(SemanticNumericError, match="finite maximum"):
+        clipped_exp5_softmax(np.array([[[row]]], dtype=np.float32))
 
 
 @pytest.mark.parametrize(

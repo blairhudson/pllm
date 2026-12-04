@@ -525,6 +525,7 @@ class CompiledRuntimeModel:
             token_cache_lock=token_cache_lock,
             nonlinear_evaluator=nonlinear_evaluator,
             causal_reduction=options.causal_reduction,
+            attention_softmax=options.attention_softmax,
             verification_lineage_limit=(FreivaldsVerify._MAX_CACHE_LINEAGE
                 if options.verification_component and options.prefix_cache_bytes else 1),
             boundary=boundary,

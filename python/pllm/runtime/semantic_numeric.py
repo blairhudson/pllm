@@ -182,6 +182,26 @@ def source_float32_lookup(ids, weight):
     return weight[ids]
 
 
+def clipped_exp5_softmax(source):
+    """PUMA §4.3-inspired FP32 causal softmax with clip-before-sum normalization."""
+    if type(source) is not np.ndarray or source.dtype != np.float32 or source.ndim != 4 or source.size == 0:
+        raise SemanticNumericError("clipped softmax requires nonempty float32 attention scores")
+    maximum = source.max(axis=-1, keepdims=True)
+    if not np.all(np.isfinite(maximum)):
+        raise SemanticNumericError("clipped softmax requires a finite maximum in every row")
+    with np.errstate(over="ignore"):
+        weights = source - maximum
+    weights -= np.float32(1e-6)
+    # -32 maps clipped and causally masked slots to exactly zero before squaring.
+    np.copyto(weights, np.float32(-32), where=weights < np.float32(-14))
+    weights *= np.float32(1 / 32)
+    weights += np.float32(1)
+    for _ in range(5):
+        np.square(weights, out=weights)
+    weights *= np.reciprocal(weights.sum(axis=-1, keepdims=True, dtype=np.float32))
+    return weights
+
+
 def source_float32_softmax(source):
     """Stable last-axis FP32 softmax; no tensor-sized reduction masks."""
     if type(source) is not np.ndarray or source.dtype != np.float32 or min(source.shape) < 1:

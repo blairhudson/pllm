@@ -37,6 +37,7 @@ class SymmetricPerRow(QuantizationScheme):
                 "weight_bits": {"enum": [4, 8]},
                 "activation_bits": {"enum": [4, 8]},
                 "causal_reduction": {"enum": ["prefix_f32"]},
+                "attention_softmax": {"enum": ["clipped_exp5_f32"]},
             },
             "required": ["weight_bits", "activation_bits"],
             "additionalProperties": False,
@@ -45,7 +46,8 @@ class SymmetricPerRow(QuantizationScheme):
     )
 
     def __init__(self, *, weight_bits: int = 8, activation_bits: int = 8,
-                 causal_reduction: str | None = None) -> None:
+                 causal_reduction: str | None = None,
+                 attention_softmax: str | None = None) -> None:
         if type(weight_bits) is not int or weight_bits not in {4, 8}:
             raise ConfigurationError("weight_bits must be 4 or 8")
         if type(activation_bits) is not int or activation_bits not in {4, 8}:
@@ -54,10 +56,16 @@ class SymmetricPerRow(QuantizationScheme):
             not isinstance(causal_reduction, str) or causal_reduction != "prefix_f32"
         ):
             raise ConfigurationError("causal_reduction must be prefix_f32 or None")
+        if attention_softmax is not None:
+            if not isinstance(attention_softmax, str) or attention_softmax != "clipped_exp5_f32":
+                raise ConfigurationError("attention_softmax must be clipped_exp5_f32 or None")
+            if causal_reduction is not None:
+                raise ConfigurationError("clipped_exp5_f32 cannot be combined with causal_reduction")
         super().__init__(
             self.descriptor.component,
             {"weight_bits": weight_bits, "activation_bits": activation_bits,
-             **({"causal_reduction": causal_reduction} if causal_reduction is not None else {})},
+             **({"causal_reduction": causal_reduction} if causal_reduction is not None else {}),
+             **({"attention_softmax": attention_softmax} if attention_softmax is not None else {})},
         )
 
     @classmethod

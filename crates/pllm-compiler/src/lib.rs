@@ -1933,6 +1933,21 @@ fn validate_decoder_linear_composition(
     }
     retained_decoder::validate_state_component(pipeline)?;
     validate_all_link_composition(pipeline)?;
+    if pipeline
+        .components
+        .get("quantization")
+        .is_some_and(|quantization| quantization.params.contains_key("attention_softmax"))
+        && (!pipeline.components.get("linear").is_some_and(|linear| {
+            matches!(
+                linear.component.as_str(),
+                "pllm/masked-linear" | "pllm/cleartext-linear"
+            )
+        }) || ["boundary", "verification", "state", "nonlinear"]
+            .iter()
+            .any(|slot| pipeline.components.contains_key(*slot)))
+    {
+        return Err("clipped attention softmax requires ordinary client-owned attention".into());
+    }
     if pipeline.components.get("cache").is_some_and(|cache| {
         cache
             .params
@@ -2639,11 +2654,16 @@ fn valid_baseline_quantization(quantization: &ExperimentComponent) -> bool {
     quantization.component == "pllm/symmetric-per-row-quantization/v1"
         && (quantization.params.len() == 2
             || (quantization.params.len() == 3
-                && quantization
+                && (quantization
                     .params
                     .get("causal_reduction")
                     .and_then(serde_json::Value::as_str)
-                    == Some("prefix_f32")))
+                    == Some("prefix_f32")
+                    || quantization
+                        .params
+                        .get("attention_softmax")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("clipped_exp5_f32"))))
         && matches!(bits("weight_bits"), Some(4 | 8))
         && matches!(bits("activation_bits"), Some(4 | 8))
 }

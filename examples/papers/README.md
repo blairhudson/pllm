@@ -273,6 +273,10 @@ Budget every measured position as a request and include decode tokens in the
 input bound. Top-k recall and logit error stay unknown; this diagnostic does not
 measure a single multi-output serving response.
 
+For the separate PUMA-inspired adaptation on the ordinary prepared runtime,
+`puma_prepared.py` compares client-local clipped softmax with the prepared W8A8
+control. See the [SmolLM2 results and reproduction command](../../paper/artifacts/framework-study/README.md#puma-inspired-clipped-softmax-on-prepared-pllm).
+
 FuseFSS's selected 20-component composition passes ordinary SDK qualification on
 a generated dense checkpoint. Its offline trained-model target remains planned
 and unqualified; see the [completion plan](../../paper/methods/fusefss-completion-plan.md#current-generated-source-sdk-evidence).

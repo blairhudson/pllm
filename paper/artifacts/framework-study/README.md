@@ -3,16 +3,52 @@
 2 December 2026. The [ten source contracts](../../methods/README.md),
 [canonical Python recipes](../../../examples/papers/README.md), and
 [coverage audit](../../TEN-METHOD-COVERAGE.md) identify which parts of each
-method PLLM implements. Three examples illustrate the difference between a
+method PLLM implements. These examples illustrate the difference between a
 trained request, a feasibility refusal and an operator experiment.
 
 | Adaptation and rationale | Numerical, trust and output consequences | Highest evidence used here |
 |---|---|---|
 | **GKM on Qwen**: replace the original Llama checkpoint with the common Qwen checkpoint. Retain two workers, full sharing, public lookup, client-local decoder regions and request-end verification. | Q11 signed weights, checked ring64 linear computation and binary32 boundaries; tentative IDs are unavailable to the caller until verification. Neither original Llama quality nor malicious-worker security follows from a passing numerical test. | [Historical 4+2 trained response and ordinary report](../gkm-sdk/qwen-response.md); [separate quality smoke](../gkm-sdk/quality-smoke.json). On the current build, [size-eight linear core](gkm-linear.json): 24/24 outputs match the independent integer and binary32 oracle across three samples. |
-| **PUMA with public weights**: use three replicated-share workers and `weights="public"` because both candidate checkpoints are published. Keep private token feedback and full-vocabulary selection. | Drops weight confidentiality. Qwen RMSNorm epsilon `1e-6` would encode to zero: use `2^-18`, keep each source-order multiplication/truncation and require bounds on all stochastic results ([numeric choices §3](../../reproduction-contracts/shared-profile-resolution.md)). This changes model numerics; quality needs a trained comparison. | No accepted trained request. The [four-lane raw ring product](puma-ring-product.json) matches independent multiplication modulo `2^64` on 12/12 outputs. It omits truncation and model execution. Its three local roles each send 32 logical payload bytes; no network transport was measured. |
+| **PUMA-inspired clipped softmax on prepared PLLM**: put the [§4.3 approximation](https://arxiv.org/abs/2307.12533) in the ordinary client-owned attention path. | Public checkpoint, W8A8 masked linear stages, client-local attention and KV state, offline preparation. Uses FP32 clipped weights and reciprocal normalization. | [Paired SmolLM2 32+2 measurements](#puma-inspired-clipped-softmax-on-prepared-pllm). Both arms completed. Output text differed; the timings do not establish a speedup. |
+| **Replicated PUMA with public weights**: use three replicated-share workers and `weights="public"` because both candidate checkpoints are published. Keep private token feedback and full-vocabulary selection. | Drops weight confidentiality. Qwen RMSNorm epsilon `1e-6` would encode to zero: use `2^-18`, keep each source-order multiplication/truncation and require bounds on all stochastic results ([numeric choices §3](../../reproduction-contracts/shared-profile-resolution.md)). This changes model numerics; quality needs a trained comparison. | No accepted trained request. The [four-lane raw ring product](puma-ring-product.json) matches independent multiplication modulo `2^64` on 12/12 outputs. It omits truncation and model execution. Its three local roles each send 32 logical payload bytes; no network transport was measured. |
 | **FuseFSS-derived rescale**: isolate signed truncation and sign extension to compare fused/unfused evaluation on CPU. Keep floor and PLLM's ties-even extension in separate groups. | Trusted in-process dealer and two one-use evaluators. Signed 16-bit inputs, shift seven, 64 lanes; check rescaled value and original sign. No GPU, independent transport, general compiler or model-quality claim. | [All 12 controls](fusefss-shared-rescale.json): 384/384 integer outputs exact per configuration (three samples). For compact DCF with floor rounding, fusion cuts peer rounds from two to one and local frame bytes per direction from 668 to 334. Raw key payload **increases** from 41,088 to 59,776 bytes per evaluator. Median local online time was 0.240 ms unfused and 0.365 ms fused. |
 
-### Trained workload decision
+### PUMA-inspired clipped softmax on prepared PLLM
+
+On 4 December, both arms of the [ordinary benchmark report](puma-prepared-smollm2.json)
+completed one cold greedy request with **32 input tokens and two output tokens**
+on pinned SmolLM2-135M-Instruct, native CPU and Apple M5 loopback. Both used the
+same prepared W8A8 runtime. The candidate changes the local attention softmax
+only: subtract the row maximum and `1e-6`, zero entries below `-14` (including
+causal masks), approximate the surviving weights as `(1 + x/32)^32` using five
+squares, then normalize with an FP32 reciprocal. Prompt text, token IDs and
+plaintext attention stay client-side; privacy relies on non-colluding
+preparation and inference roles with one-use material. This experiment neither
+uses PUMA's three-party protocol nor protects public model weights.
+
+| Metric | Prepared control | Clipped softmax |
+|---|---:|---:|
+| Request setup through completion | 8.799 s | 8.722 s |
+| Online time to first token | 5.224 s | 5.147 s |
+| Request time per generated token (two outputs) | 4.400 s | 4.361 s |
+| Covered application-body bytes (setup through scenario) | 86,861,191 | 86,861,191 |
+| Client process peak RSS | 218.8 MiB | 218.7 MiB |
+
+Both runs passed token counts, no plaintext prompt or token IDs on the wire,
+no online preparation and memory checks, with zero observed swap growth.
+The greedy output-text digests differ. The candidate was about 0.08 s faster in
+this pair and about 0.14 s slower in an earlier smoke pair. This demonstrates
+end-to-end execution; the timings do not establish a speedup. The experiment
+does not measure broader quality, TCP stream bytes or comparative serving rank.
+
+With the pinned checkpoint cached locally and the project wheel installed:
+
+```sh
+HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.papers.puma_prepared \
+  --output target/puma-prepared-smollm2.json
+```
+
+### Trained workload decision for replicated PUMA
 
 The executed GKM 4+2 response took 143.873 s (one historical cold sample),
 including 87,227,888 covered application-body bytes across setup, online and
@@ -156,10 +192,10 @@ PY
 ```
 
 Each operator report includes its configuration, implementation identities,
-oracle, phase windows and exclusions. None is a serving benchmark. Next
-qualification gate: admit the same locked trained source on both methods,
-check accepted state and failure-before-publication, then measure balanced
-replicates using the [comparison plan](../../FRAMEWORK-REWRITE-PLAN.md).
+oracle, phase windows and exclusions. None of the operator measurements is a
+serving benchmark. The matched serving gate still requires a common locked
+checkpoint, appropriate state/verification checks and balanced replicates
+under the [comparison plan](../../FRAMEWORK-REWRITE-PLAN.md).
 
 On the December wheel the focused GKM conformance and shared-rescale suites
 passed 151 tests, with seven opt-in checkpoint cases skipped. A broader SDK run

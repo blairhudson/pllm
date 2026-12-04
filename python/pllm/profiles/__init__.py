@@ -923,6 +923,7 @@ class RuntimeComposition:
     bundle_compression: str = "none"
     provider_artifact_cache_bytes: int = 0
     causal_reduction: str | None = None
+    attention_softmax: str | None = None
     prepared_output_encoding: str = "raw"
     preparation_storage: str = "resident"
     preparation_kernel: str = "native"
@@ -1470,7 +1471,8 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
         elif (
             quantization.component != SymmetricPerRow.descriptor.component
             or set(quantization.params) not in ({"weight_bits", "activation_bits"},
-                {"weight_bits", "activation_bits", "causal_reduction"})
+                {"weight_bits", "activation_bits", "causal_reduction"},
+                {"weight_bits", "activation_bits", "attention_softmax"})
             or ("causal_reduction" in quantization.params
                 and quantization.params["causal_reduction"] != "prefix_f32")
             or any(
@@ -1485,12 +1487,19 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             }
         ):
             return None
+        if "attention_softmax" in quantization.params and (
+            quantization.params["attention_softmax"] != "clipped_exp5_f32"
+            or identities.get("linear") not in {"pllm/masked-linear", "pllm/cleartext-linear"}
+            or {"boundary", "verification", "state", "nonlinear"} & pipeline.components.keys()
+        ):
+            return None
         del identities["quantization"]
     bits = (
         {
             "weight_bits": quantization.params["weight_bits"],
             "activation_bits": quantization.params["activation_bits"],
             "causal_reduction": quantization.params.get("causal_reduction"),
+            "attention_softmax": quantization.params.get("attention_softmax"),
         }
         if quantization is not None and equalization_digest is None
         else {}
