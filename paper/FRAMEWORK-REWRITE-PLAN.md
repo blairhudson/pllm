@@ -10,6 +10,8 @@ reproduction program remains a research backlog. The first submission asks what
 published techniques cost under a shared workload and which differences remain
 when implemented with PLLM. Attribute measurements to the named PLLM variant.
 Original-paper workloads and author-reported measurements stay separate.
+See the [ten-paper backlog](../docs/plans/ten-paper-backlog.md) for implementation
+priorities and qualification criteria.
 
 [Execution results](artifacts/framework-study/README.md): one historical
 trained GKM row, one trained PUMA-inspired SmolLM2 pair on prepared PLLM,

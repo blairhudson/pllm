@@ -168,7 +168,7 @@ Alignment target (one core, three fronts):
 - `.pyi` stubs cover only 6 modules; `pllm.runtime` has no stub (users get `Any`); no `mypy`/`pyright` in CI.
 - `examples/` mixes config demos with live-network scripts; no `examples/README` index; no `first-request` runnable script matching the tutorial.
 - Error taxonomy is good (`UsageError`, `ResolutionError`, `LocalIOError`) but `-m pllm` errors still print argparse usage for `pllm.runtime.cli` paths — two CLI surfaces with different error styles.
-- `config/gateway.example.json`/`gateway.compose.json` describe backend passthrough (vllm/ollama/llama.cpp/mlx) — looks like a *plaintext* gateway config and will confuse newcomers about what PLLM is for.
+- **Resolved:** the legacy backend passthrough samples were retired. The [deployment guide](../../deploy/README.md) documents the supported three-role example.
 
 ### 5.9 Performance-relevant gaps (for VirtualDC economics)
 - **Traffic**: 63–433 MB client↔inference per request (mask+correction transport of every body stage). Preston/Slalom-style techniques (Freivalds verify, LPN mask reuse-with-verification, R24 Maverick) target exactly this; currently unimplemented.
