@@ -13,6 +13,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+TABLE_PROFILE = HERE.parents[3] / "crates/pllm-garble/src/fusefss_backend/composition/lookup_table_profile.json"
 
 
 def load_local(name, path):
@@ -323,7 +324,7 @@ def fixture():
         values[f"reciprocal-k{k}"] = [reciprocal_entry(i, k) for i in range(1 << reciprocal_q(k))]
     hashes = {name: digest(table) for name, table in values.items()}
     return {"schema": "pllm.fusefss.gate-set.v1", "profile": PROFILE,
-            "source_lock_sha256": sha256((HERE / "source-lock.json").read_bytes()).hexdigest(),
+            "source_lock_sha256": sha256(TABLE_PROFILE.read_bytes()).hexdigest(),
             "tables": values, "sha256_u64le": hashes, "cases": cases()}
 
 

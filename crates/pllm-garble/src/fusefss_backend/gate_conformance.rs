@@ -13,8 +13,7 @@ const FIXTURE: &[u8] =
     include_bytes!("../../../../paper/reproduction-contracts/fusefss/gate-set/fixtures.json");
 const TABLE_FIXTURE: &[u8] =
     include_bytes!("../../../../paper/reproduction-contracts/fusefss/gate-set/table-fixtures.json");
-const SOURCE_LOCK: &[u8] =
-    include_bytes!("../../../../paper/reproduction-contracts/fusefss/gate-set/source-lock.json");
+const SOURCE_LOCK: &[u8] = include_bytes!("composition/lookup_table_profile.json");
 const FIXTURE_HASH: &str = "ae1d8ba29b2563761ce1362688c4ff893812294d76066b0f398fb3388ace2a87";
 const TABLE_FIXTURE_HASH: &str = "161cb9531a63f5937f090494a5fc1a37a4d4ab8e34d22ed4f2a628f2081ae283";
 const SOURCE_HASH: &str = "8080069e2edf58fb0b6b72a0a27bcbfa636db25018a0696681335a7dfe1ddcbd";
@@ -608,7 +607,7 @@ fn fingerprints() -> BTreeMap<String, String> {
             TABLE_FIXTURE,
         ),
         (
-            "paper/reproduction-contracts/fusefss/gate-set/source-lock.json",
+            "crates/pllm-garble/src/fusefss_backend/composition/lookup_table_profile.json",
             SOURCE_LOCK,
         ),
     ] {

@@ -167,7 +167,7 @@ fn tensor_counts_fresh_lane_material_and_handles_without_copying_lowered_backing
     assert_eq!(before.lowered_chunk_constructions, 4);
     assert_eq!(
         scalar.public_table_copy_bytes_total,
-        2 * (4 + 1) * size_of::<usize>()
+        2 * size_of::<super::super::runtime::BoundedTable<'_>>()
     );
     let plan = plan.repeat_tensor(3).unwrap();
     let tensor = plan.resources();

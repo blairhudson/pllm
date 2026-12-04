@@ -8,7 +8,8 @@ profile, not the missing evaluated FuseFSS descriptor manifest.
 
 ## Source and reproducible artifacts
 
-`source-lock.json` binds the existing FuseFSS F/S/S-CPU lock, approved local
+The [lookup table profile](../../../../crates/pllm-garble/src/fusefss_backend/composition/lookup_table_profile.json)
+binds the existing FuseFSS F/S/S-CPU lock, approved local
 resolution §2 and PLLM-authored math/encoding files. Normative equations are
 SIGMA Fig.6/App.F, Fig.8/§5.2 and Figs.11–12; FuseFSS Protocol3/typed Phi appear
 on PDF pp.16–19. Author source is inert corroboration only, never imported,

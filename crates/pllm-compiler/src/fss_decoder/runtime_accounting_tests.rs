@@ -1160,7 +1160,7 @@ fn bootstrap_descriptor_matches_cache_stats() {
             std::mem::size_of::<SourceTableCache<'_>>() + entries * slot + 4096);
     }
     assert_eq!(descriptor.numeric_revision_hash_bytes,
-        include_bytes!("../../../../paper/reproduction-contracts/fusefss/gate-set/source-lock.json").len());
+        include_bytes!("../../../pllm-garble/src/fusefss_backend/composition/lookup_table_profile.json").len());
     assert_eq!(budget.used_bytes(), 0);
     let tables = request_tables(&p, &budget).unwrap();
     let stats = tables.stats();
@@ -1253,7 +1253,7 @@ fn bootstrap_exact_and_one_short() {
         let metadata = std::mem::size_of::<SourceTableCache<'_>>()
             + cache::MAX_ENTRIES * slot + 4096;
         let revision = include_bytes!(
-            "../../../../paper/reproduction-contracts/fusefss/gate-set/source-lock.json").len();
+            "../../../pllm-garble/src/fusefss_backend/composition/lookup_table_profile.json").len();
         p.limits.max_work = 3 * p.resources.metadata_bytes + 3 * metadata + 3 * revision;
         p.limits.max_public_copy_bytes = 3 * p.source.reservation_bytes();
         if meter == 1 { p.limits.max_work -= 1; }

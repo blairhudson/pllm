@@ -250,16 +250,7 @@ pub fn nexp(range: InputRange, budget: &Budget) -> Result<(Plan<'_>, OutputLayou
     finish(b, &[result], &[])
 }
 
-fn reciprocal_len(k: usize) -> Result<usize, Error> {
-    if !(1..=1024).contains(&k) {
-        return Err(Error::Domain);
-    }
-    let q = 6 + (usize::BITS - k.leading_zeros());
-    1usize.checked_shl(q).ok_or(Error::Resource)
-}
-
 fn reciprocal_table(b: &mut Builder<'_>, k: usize, budget: &Budget) -> Result<usize, Error> {
-    reciprocal_len(k)?;
     let values = source_tables::reciprocal(k, budget)?;
     b.table(50, &values)
 }
@@ -270,7 +261,7 @@ pub fn reciprocal(
     range: InputRange,
     budget: &Budget,
 ) -> Result<(Plan<'_>, OutputLayout), Error> {
-    reciprocal_len(k)?;
+    source_tables::reciprocal_q(k)?;
     let (lo, hi) = range.checked()?;
     let upper = mul(64, k as i128)?;
     if lo < 64 || hi > upper {
@@ -299,7 +290,7 @@ fn check_softmax(ranges: &[InputRange], active: &[bool]) -> Result<usize, Error>
             k += 1;
         }
     }
-    reciprocal_len(k)?;
+    source_tables::reciprocal_q(k)?;
     let span = sub(hi, lo)?;
     // Protected max compares signed differences, and Phi evaluates yes-no.
     signed50(-span)?;

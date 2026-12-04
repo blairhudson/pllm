@@ -91,11 +91,11 @@ fn checked_wide_arithmetic_never_wraps() {
     assert_eq!(add(i128::MAX, 1), Err(Error::Domain));
     assert_eq!(mul(4096, 1024), Ok(1 << 22));
     assert_eq!(mul(4096, 4096), Ok(1 << 24));
-    assert_eq!(reciprocal_len(1), Ok(128));
-    assert_eq!(reciprocal_len(2), Ok(256));
-    assert_eq!(reciprocal_len(3), Ok(256));
-    assert_eq!(reciprocal_len(768), Ok(65536));
-    assert_eq!(reciprocal_len(1024), Ok(131072));
+    assert_eq!(source_tables::reciprocal_q(1), Ok(7));
+    assert_eq!(source_tables::reciprocal_q(2), Ok(8));
+    assert_eq!(source_tables::reciprocal_q(3), Ok(8));
+    assert_eq!(source_tables::reciprocal_q(768), Ok(16));
+    assert_eq!(source_tables::reciprocal_q(1024), Ok(17));
 }
 
 #[test]

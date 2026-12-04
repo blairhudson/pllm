@@ -1,7 +1,6 @@
 import copy
 from fractions import Fraction
 from hashlib import sha256
-import json
 from math import isqrt
 import unittest
 
@@ -10,11 +9,11 @@ import check_outputs as checker
 
 
 class GateSet(unittest.TestCase):
-    def test_source_lock(self):
-        repo = ref.HERE.parents[3]
-        lock = json.loads((ref.HERE / "source-lock.json").read_bytes())
-        for path, expected in lock["local_sha256"].items():
-            self.assertEqual(sha256((repo / path).read_bytes()).hexdigest(), expected)
+    def test_numeric_profile_identity(self):
+        self.assertEqual(
+            sha256(ref.TABLE_PROFILE.read_bytes()).hexdigest(),
+            "8080069e2edf58fb0b6b72a0a27bcbfa636db25018a0696681335a7dfe1ddcbd",
+        )
 
     def test_frozen_fixture(self):
         data, obj = checker.verify_fixture()

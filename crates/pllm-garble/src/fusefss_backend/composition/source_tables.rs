@@ -6,6 +6,8 @@ use super::super::{allocate, Budget, Error, Lease};
 use sha2::{Digest, Sha256};
 use std::mem::size_of;
 
+const NUMERIC_PROFILE: &[u8] = include_bytes!("lookup_table_profile.json");
+
 #[path = "source_table_values.rs"]
 mod values;
 
@@ -14,15 +16,11 @@ pub(crate) const SOURCE_LOCK_HEX: &str =
     "8080069e2edf58fb0b6b72a0a27bcbfa636db25018a0696681335a7dfe1ddcbd";
 
 pub(crate) fn source_digest() -> [u8; 32] {
-    Sha256::digest(include_bytes!(
-        "../../../../../paper/reproduction-contracts/fusefss/gate-set/source-lock.json"
-    ))
-    .into()
+    Sha256::digest(NUMERIC_PROFILE).into()
 }
 
 pub(crate) fn source_lock_bytes() -> usize {
-    include_bytes!("../../../../../paper/reproduction-contracts/fusefss/gate-set/source-lock.json")
-        .len()
+    NUMERIC_PROFILE.len()
 }
 
 pub(crate) fn silu() -> &'static [u64] {
