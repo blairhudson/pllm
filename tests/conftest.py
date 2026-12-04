@@ -6,13 +6,14 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
-import uvicorn
 
-from pllm.runtime import GatewayConfig, create_app
-from pllm.runtime.preparation_server import create_preparation_app
-from pllm.runtime.transformer_engine import MaskedTransformerEngine
+if TYPE_CHECKING:
+    import uvicorn
+
+    from pllm.runtime.transformer_engine import MaskedTransformerEngine
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +50,10 @@ def _free_port() -> int:
 
 
 def start_gateway(*, bfv: bool = False, backends=(), engines=None, privacy_mode: str = "public") -> RunningGateway:
+    import uvicorn
+
+    from pllm.runtime import GatewayConfig, create_app
+
     api_key = "test-key"
     push_api_key = "correction-push-test-key"
     audit: list[tuple[str, bytes]] = []
@@ -90,6 +95,11 @@ def start_preparation(
     inference_url: str,
     push_api_key: str,
 ) -> RunningGateway:
+    import uvicorn
+
+    from pllm.runtime import GatewayConfig
+    from pllm.runtime.preparation_server import create_preparation_app
+
     api_key = "preparation-test-key"
     audit: list[tuple[str, bytes]] = []
     config = GatewayConfig(

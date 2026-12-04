@@ -70,6 +70,23 @@ Do not commit generated PDFs, archives, figures, publication MDX, or download co
 
 ## Check changes
 
+For the PUMA SmolLM2 recipe, start with these checkpoint-free checks against
+the installed wheel. They cover recipe limits, host admission, watchdog
+thresholds, and native configuration resolution without starting role servers:
+
+```bash
+uv run --no-sync python -m pytest -o pythonpath= -p no:cacheprovider -qx \
+  tests/test_puma_trained_recipe.py::test_smollm2_runner_floors_use_source_quote \
+  tests/test_benchmark_memory.py::test_host_reserve_admission_and_runtime_boundaries \
+  tests/test_benchmark_resource_policy.py::test_exact_available_thresholds \
+  tests/test_puma_trained_recipe.py::test_native_configuration_resolution_only
+```
+
+For a compact-import change, the focused Rust regression is
+`cargo test -j 1 -p pllm-compiler --lib legacy_compact_smollm2_32_plus_2_publisher_gate`.
+It exercises the first embedding frame with synthetic bytes. Neither check
+measures full checkpoint import or time to first token.
+
 Run checks relevant to your change before opening a pull request:
 
 ```bash
