@@ -2019,7 +2019,9 @@ class MaskedTransformerEngine:
             finally:
                 # Only this physical worker touches inputs/output during native
                 # execution. Independent cleanup follows native return/raise.
-                if output is not None:
+                # Native kernels can return immutable bytes-backed masked
+                # residues, just like the packed response. Wipe mutable scratch.
+                if output is not None and output.flags.writeable:
                     cleanup.append(_capture_worker(output.fill, 0))
             return _resolve_owned(_settle_owned(outcome, secondary=cleanup))
 
