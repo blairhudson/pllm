@@ -452,6 +452,7 @@ name = "pllm-bench"
 version = "0.1.0-alpha.2"
 dependencies = [
  "pllm-compiler",
+ "pllm-core",
  "pllm-types",
  "serde",
  "serde_json",

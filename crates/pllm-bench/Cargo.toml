@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 pllm-compiler.workspace = true
+pllm-core.workspace = true
 pllm-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

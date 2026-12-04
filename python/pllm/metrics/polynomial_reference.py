@@ -180,7 +180,7 @@ class _PolynomialReferenceBenchmark(_OperatorBenchmark):
                 "Report/digest/serialization allowance 1MiB: fixed fields, <=4096 metadata chars, <=65536 serialized UTF-8 bytes, bounded asdict/JSON overlap; base 1.5625MiB is NOT whole-call estimate",
                 "Separate 4MiB SDK fingerprint allowance: <=1024 filesystem entries, paths bounded, <=64KiB streaming chunks, <=1MiB/code file and <=32MiB aggregate; no fullfile dependency copies. Combined logical estimate 5.5625MiB, not reservation/prepayment, hard physical cap, full-wrapper64MiB proof or peak/RSS",
                 "Interpreter/module imports, allocator overhead, loaded code/embedded static sources and external hashing/Decimal library internals excluded; dependency changes fail closed at bounded inventory/read checks; frozen code review and separate build/test/run authorization required",
-                "Native digest covers actual embedded core, wrapper constants and shared digest implementation; SDK digest covers all local .py/.pyi dependencies without importing them; neither is installed artifact attestation",
+                "Native digest covers the embedded core, benchmark fixture, and shared digest implementation; SDK digest covers all local .py/.pyi dependencies without importing them; neither is installed artifact attestation",
             ),
         )
         # All variable-size inputs to the common serializer are already fixed or

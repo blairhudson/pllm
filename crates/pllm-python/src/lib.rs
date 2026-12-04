@@ -32,7 +32,6 @@ mod owned_raw_input;
 mod packed_embedding;
 mod paged;
 mod polynomial_shift;
-mod polynomial_reference;
 mod prepared_stage;
 mod private_pages;
 mod progressive_head;
@@ -1457,6 +1456,16 @@ fn macos_host_memory(py: Python<'_>) -> PyResult<Bound<'_, PyBytes>> {
 }
 
 #[pyfunction]
+fn polynomial_softmax_reference_preflight() -> PyResult<(String, usize)> {
+    pllm_bench::polynomial_reference::preflight().map_err(|message| invalid(message.to_owned()))
+}
+
+#[pyfunction]
+fn polynomial_softmax_reference_benchmark() -> PyResult<(Vec<f32>, String)> {
+    pllm_bench::polynomial_reference::benchmark().map_err(|message| invalid(message.to_owned()))
+}
+
+#[pyfunction]
 fn deployment_benchmark_report<'py>(
     py: Python<'py>,
     document: &Bound<'_, PyBytes>,
@@ -1860,7 +1869,14 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     shared_selection::register(module)?;
     coded_delegation::register(module)?;
     field_float_linear::register(module)?;
-    polynomial_reference::register(module)?;
+    module.add_function(wrap_pyfunction!(
+        polynomial_softmax_reference_preflight,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        polynomial_softmax_reference_benchmark,
+        module
+    )?)?;
     torus_lwe::register(module)?;
     puma_primitives::register(module)?;
     compact_product::register(module)?;
