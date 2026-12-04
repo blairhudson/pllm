@@ -55,8 +55,7 @@ def test_buffered_benchmark_requires_explicit_native_delay_emulation(tmp_path):
             admit_options(experiment, emulate_wan=True, **(options | {"docker_network": link}))
 
 
-@pytest.mark.parametrize("flag", ["--link-conditions", "--docker-network-profile"])
-def test_cli_identifies_native_delay_and_access_caps(tmp_path, monkeypatch, capsys, flag):
+def test_cli_identifies_native_delay_and_access_caps(tmp_path, monkeypatch, capsys):
     from pllm.cli import main
     from pllm.runtime import benchmark_cli
     from test_fss_report_timing import report, saved_run
@@ -76,7 +75,7 @@ def test_cli_identifies_native_delay_and_access_caps(tmp_path, monkeypatch, caps
         calls.append(kwargs)
         return result
     monkeypatch.setattr(benchmark_cli, "run_loopback_benchmark", run)
-    main(["benchmark", "run", "--tiny", "--backend", "native", "--wan", flag, str(path)])
+    main(["benchmark", "run", "--tiny", "--backend", "native", "--wan", "--link-conditions", str(path)])
     assert len(calls) == 1 and calls[0]["docker_network"] == link
     assert calls[0]["emulate_wan"] is True
     text = capsys.readouterr().out

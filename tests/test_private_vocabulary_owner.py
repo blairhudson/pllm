@@ -11,7 +11,7 @@ from pllm.native import MaskedGEMM
 def test_matrix_alias_lookup_context_and_retirement():
     values = np.random.default_rng(181).integers(-128, 128, (129, 19), dtype=np.int8)
     scales = np.linspace(0.01, 0.15, len(values), dtype="<f4")
-    engine = MaskedGEMM(threads=1, build=False)
+    engine = MaskedGEMM(threads=1)
     assert engine.native
     matrix = engine.compile(values)
     view = matrix.weight_view()

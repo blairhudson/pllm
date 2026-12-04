@@ -1081,13 +1081,6 @@ class OwnedPreparedAttempt:
             with self._state_lock:
                 self._prefix_cancel_notified = True
 
-    def finish_prefix(self) -> None:
-        """Compatibility hook; only termination/explicit close retires resources.
-
-        An inner source callback cannot authenticate its own quiescence. The
-        queue performs fail/finish after the CLOSED helper proves retirement.
-        """
-
     def _defer_cancel(self) -> bool:
         # Read-only predicate: queue invokes this under its condition lock.
         # Do not acquire attempt lock or prefix owner lock here (lock inversion).

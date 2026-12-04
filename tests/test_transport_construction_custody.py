@@ -18,7 +18,7 @@ from pllm.runtime import delegated_transport as shared
 from pllm.runtime import fss_transport as fss
 from pllm.runtime import replicated_transport as replicated
 from pllm.runtime.client import ProtocolError
-from pllm.runtime.delegated_client import _Attempt
+from pllm.runtime.request_lifecycle import _Attempt
 from pllm.runtime.fss_client import _FssControlDiagnostics
 from test_fss_worker import configuration, PROFILE
 

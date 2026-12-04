@@ -43,7 +43,7 @@ def test_dense_int16_residual_is_exact_but_native_gate_rejects():
     assert np.all(result == 127 * 127 * 32)
     from pllm.runtime.native import MaskedGEMM, NativeKernelError
     with pytest.raises(NativeKernelError, match="values must be"):
-        MaskedGEMM(threads=1, build=False).compile(e)
+        MaskedGEMM(threads=1).compile(e)
 
 
 def test_dropping_residual_rejects():
@@ -78,7 +78,7 @@ def test_tiny_native_residue_correction_and_original_stage_parity():
     assert admitted and result[0, 0] == -127 * (31 + 31 * 32)
     from pllm.runtime.native import MaskedGEMM
     from pllm.runtime.quantization import dequantize_matmul
-    original = MaskedGEMM(threads=1, build=False).compile(weight).clear(inputs)
+    original = MaskedGEMM(threads=1).compile(weight).clear(inputs)
     activation_scales = np.array([0.1, 0.25], np.float32)
     weight_scales = np.linspace(0.01, 0.5, 32, dtype=np.float32)
     np.testing.assert_array_equal(

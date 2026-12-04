@@ -81,7 +81,7 @@ def full_limb_oracle(probe, case, measurements):
     import numpy as np
     from pllm.runtime.native import MaskedGEMM
     cpu = time.process_time()
-    engine = MaskedGEMM(threads=1, build=False)
+    engine = MaskedGEMM(threads=1)
     if not engine.native:
         raise RuntimeError("native integer oracle unavailable")
     weights, _ = probe.synthetic_case(case["rows"], case["cols"], case["batch"], case["bits"])

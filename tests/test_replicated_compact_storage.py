@@ -1939,7 +1939,7 @@ def _lifecycle_client():
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_compact_pending_client_close_drains_outside_locks_and_blocks_new_request(monkeypatch, cleanup_fails, compact_custody_capacity):
     from pllm.runtime.client import ProtocolError
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
 
     events = []
     client = _lifecycle_client()
@@ -2232,7 +2232,7 @@ def test_cleanup_slot_control_is_admitted_before_allocation_and_one_short_refuse
 def test_replicated_transport_preserves_work_error_and_cleans_peers_after_close_failure(monkeypatch):
     from pllm.runtime import replicated_transport as transport
     from pllm.runtime.client import ProtocolError
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
 
     experiment = experiment_for(weights="public", range_policy="checked")
     client = _lifecycle_client()
@@ -2339,7 +2339,7 @@ def test_replicated_transport_preserves_work_error_and_cleans_peers_after_close_
 @pytest.mark.parametrize("compact_failure", [False, True])
 def test_only_actual_rooted_compact_publisher_can_release_outer_after_close_failure(monkeypatch, peer_failure, compact_failure, compact_custody_capacity):
     from pllm.runtime import replicated_transport as transport
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
 
     experiment = experiment_for(weights="public", range_policy="checked", storage="compact")
     original = ValueError("work failed")
@@ -2439,7 +2439,7 @@ def test_only_actual_rooted_compact_publisher_can_release_outer_after_close_fail
 
 def test_failed_outer_handoff_while_client_closing_uses_only_actual_active_seat():
     from pllm.runtime.client import ProtocolError
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
 
     client = _lifecycle_client()
     active, foreign = _Attempt(client, {}), _Attempt(client, {})

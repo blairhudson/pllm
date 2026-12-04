@@ -1786,15 +1786,10 @@ def _compile_runtime_model(
     if bool(manifest.get("tied_embeddings")) and remote_output_head:
         raise RuntimeBindingError("remote output head cannot share client token weights")
 
-    canonical: dict[str, Any] = {}
-    for key, stage in bundle.stages.items():
+    canonical = dict(bundle.stages)
+    for key, stage in canonical.items():
         if key != stage.id:
-            if private_boundary and not (key == "embed_tokens" and stage is bundle.stages.get("token_lookup")):
-                raise RuntimeBindingError("private boundary has an unsolicited stage alias")
-            continue
-        if stage.id in canonical:
-            raise RuntimeBindingError(f"duplicate bundle stage id {stage.id!r}")
-        canonical[stage.id] = stage
+            raise RuntimeBindingError("bundle stage key differs from its id")
     named_roles = [
         (stage.role, stage.layer_index)
         for stage in canonical.values()

@@ -239,7 +239,7 @@ def installed_controls():
     location = str(Path(pllm.__file__).resolve())
     if "target/frontier-sdk-env" not in location:
         raise RuntimeError("installed frontier SDK required; checkout shadow detected")
-    engine = MaskedGEMM(threads=1, build=False)
+    engine = MaskedGEMM(threads=1)
     if not engine.native:
         raise RuntimeError("installed native control unavailable")
     caps = capabilities()
@@ -281,7 +281,7 @@ def timing_worker(mode, rows, cols, batch, bits, repeats):
         import pllm
         if "target/frontier-sdk-env" not in str(Path(pllm.__file__).resolve()):
             raise RuntimeError("installed frontier SDK required; checkout shadow detected")
-        engine = MaskedGEMM(threads=1, build=False)
+        engine = MaskedGEMM(threads=1)
         if not engine.native:
             raise RuntimeError("installed native kernel required; no fallback/build")
         matrix = engine.compile(w)

@@ -199,7 +199,7 @@ def make_bundle(weights, scales, hidden):
     stage = StageMetadata("lm_head", "linear", hidden, rows, 8, 8, "pow2", 1 << 32, 32,
                           scales, client_weight=weights, client_weight_scales=scales)
     bundle = ClientBundle("research-finite-head", {}, {}, {}, {"lm_head": stage}, {}, {}, schema_version=2)
-    bundle._local_kernel = MaskedGEMM(threads=1, build=False)
+    bundle._local_kernel = MaskedGEMM(threads=1)
     if not bundle._local_kernel.native:
         raise RuntimeError("installed native kernel required")
     return bundle

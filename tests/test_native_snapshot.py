@@ -181,7 +181,7 @@ def test_client_snapshot_retires_import_owner_without_changing_binding(tmp_path,
     view = bundle.stages["lm_head"].client_weight
     assert np.shares_memory(view, bundle._local_matrices["lm_head"].weight_view())
     assert (bundle.stages["token_lookup"].client_weight is view) is tied
-    assert bundle.stages["embed_tokens"] is bundle.stages["token_lookup"]
+    assert "embed_tokens" not in bundle.stages
     with pytest.raises(ValueError):
         view.setflags(write=True)
     np.testing.assert_array_equal(view, expected)

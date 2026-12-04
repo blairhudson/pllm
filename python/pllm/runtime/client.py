@@ -301,7 +301,7 @@ class _DeliveryCancellation:
 
     def register(self, attempt):
         from .prepared_queue import OwnedPreparedAttempt
-        from .delegated_client import _Attempt
+        from .request_lifecycle import _Attempt
         if type(attempt) not in (OwnedPreparedAttempt, _Attempt):
             raise RuntimeError("unsupported prepared cancellation owner")
         self._attempts[attempt] = attempt.cancelled

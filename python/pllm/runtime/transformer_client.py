@@ -1554,12 +1554,6 @@ class ClientBundle:
                 equalization_profile_digest=row.get("equalization_profile_digest"),
                 output_residue_bits=output_residue_bits,
             )
-        # Keep the legacy embedding stage name as a read-only alias. Round 8
-        # fuses the token embedding and Gemma PLE table into ``token_lookup``,
-        # while older clients and manifests refer to ``embed_tokens``.
-        if "token_lookup" in stages and "embed_tokens" not in stages:
-            stages["embed_tokens"] = stages["token_lookup"]
-
         arrays: dict[str, np.ndarray] = {}
         if private_boundary:
             from pllm.modeling import lower_model
@@ -1840,9 +1834,6 @@ class ClientBundle:
                 int(self.cfg["eos_token_id"]),
             )
         raise TransformerClientError(f"unsupported tokenizer type {kind!r}")
-
-
-TransformerClientBundle = ClientBundle
 
 
 @dataclass(frozen=True, slots=True)
@@ -2267,9 +2258,6 @@ class PreparedRemoteLinear:
         self.stats.inference_server_ns += inference_server_ns
         self.stats.server_ns += inference_server_ns
         return np.ascontiguousarray(output, dtype=np.float32)
-
-
-MaskedStageClient = RemoteLinear
 
 
 @dataclass(slots=True)
@@ -2965,6 +2953,3 @@ class MaskedTransformerClientRuntime:
         if name == "relu":
             return np.maximum(value, 0)
         raise TransformerClientError(f"unsupported activation {name!r}")
-
-
-GemmaNumpyRuntime = MaskedTransformerClientRuntime

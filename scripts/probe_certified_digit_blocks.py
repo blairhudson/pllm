@@ -215,7 +215,7 @@ def native_measure(weights, payload, certificate):
     repeats = payload["repeats"]
     if type(repeats) is not int or not 1 <= repeats <= 4:
         raise ValueError("timing repeats must be 1..4")
-    executor = MaskedGEMM(threads=4, build=False)
+    executor = MaskedGEMM(threads=4)
     if not executor.native or not capabilities().get("digit8_cpu"):
         raise RuntimeError("installed exact integer/digit8 controls unavailable; no fallback")
     if not Path(executor.library_path).resolve().is_relative_to(Path(sys.prefix).resolve()):

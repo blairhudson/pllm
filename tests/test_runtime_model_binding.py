@@ -613,14 +613,17 @@ def test_runtime_rejects_post_bind_mutation(tmp_path: Path):
     assert runtime.bundle is bundle
 
 
-def test_embed_tokens_alias_excluded_and_cannot_duplicate(tmp_path: Path):
+def test_token_lookup_has_one_stage_and_rejects_aliases(tmp_path: Path):
     engine, bundle, config = _bundle(tmp_path)
     plan = _plan(config)
-    assert "embed_tokens" in bundle.stages
-    assert bundle.stages["embed_tokens"].id == "token_lookup"
+    assert "embed_tokens" not in bundle.stages
 
     compiled = compile_runtime_model(plan, bundle)
     assert all(binding.stage_id != "embed_tokens" for binding in compiled.stage_bindings)
+
+    alias = {**bundle.stages, "embed_tokens": bundle.stages["token_lookup"]}
+    with pytest.raises(RuntimeBindingError, match="stage key differs from its id"):
+        compile_runtime_model(plan, dataclasses.replace(bundle, stages=alias))
 
     duplicate = dataclasses.replace(bundle.stages["token_lookup"], id="embed_tokens")
     stages = {**bundle.stages, "embed_tokens": duplicate}

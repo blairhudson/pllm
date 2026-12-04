@@ -162,20 +162,6 @@ def quantize_activation_per_row(
     )
 
 
-def quantize_activation(
-    activation: np.ndarray,
-    *,
-    bits: int = 4,
-    scale: float | np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compatibility helper returning the quantized tensor and row scales."""
-    result = quantize_activation_per_row(activation, bits=bits, scales=scale)
-    values = result.values.reshape(result.original_shape)
-    if len(result.original_shape) == 1:
-        values = values.reshape(-1)
-    return np.ascontiguousarray(values), result.scales
-
-
 def dequantize_matmul(
     integer_output: np.ndarray,
     activation_scales: float | np.ndarray,

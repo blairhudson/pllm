@@ -53,7 +53,7 @@ pllm benchmark run \
   --experiment examples/benchmarks/wan_tps.py:offset_control \
   --experiment examples/benchmarks/wan_tps.py:seed_first \
   --trust-python --wan \
-  --docker-network-profile examples/benchmarks/wan-40ms.json \
+  --link-conditions examples/benchmarks/wan-40ms.json \
   --warmups 0 --repetitions 1 --max-output-tokens 8 --temperature 0 \
   --capture-output-digest --timeout 300 --output wan-tps.json
 ```

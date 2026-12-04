@@ -180,26 +180,8 @@ def test_natural_exhaustion_is_not_cancellation_and_cleanup_runs_once():
     assert not attempt.cancelled.is_set()
     attempt.close()
     attempt.cancel()
-    attempt.finish_prefix()
     assert client._inflight_prefix_owner.counters() == before
     assert client.order == ["runtime-reset", "tokenizer-exit"]
-    assert_retired(client)
-
-
-def test_parent_early_finish_hook_is_idempotent_at_wrapper_exhaustion():
-    def events(body):
-        attempt = prepared_attempt.get()
-        attempt.bind_prefix(prefix(client))
-        attempt.enter()
-        publish(attempt)
-        client.order.append("runtime-reset")
-        attempt.finish_prefix()
-        attempt.finish_prefix()
-        yield "complete"
-    client = Client(events)
-    attempt = OwnedPreparedAttempt(client, {})
-    assert list(attempt) == ["complete"]
-    assert client._inflight_prefix_owner.counters()["failures"] == 0
     assert_retired(client)
 
 

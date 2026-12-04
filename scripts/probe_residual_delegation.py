@@ -145,7 +145,7 @@ def residual_exact(weight, a, b, e, inputs, *, native=False):
         from pllm.runtime.native import MaskedGEMM
         from pllm.runtime.preparation_protocol import seeded_ring_profile
         from pllm import _native
-        owner = MaskedGEMM(threads=1, build=False)
+        owner = MaskedGEMM(threads=1)
         if not owner.native:
             raise RuntimeError("installed native kernel required")
         matrix = owner.compile(e.astype(np.int8))

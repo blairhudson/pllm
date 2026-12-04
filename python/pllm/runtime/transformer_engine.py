@@ -24,7 +24,7 @@ from .engine import EngineCapabilities
 from .bfv_correlations import BFVCorrelationServer
 from .loaders import ModelLoadError, resolve_hf_source_geometry
 from .models import ModelManifest, StageSpec, gemma4_stage_plan, transformer_stage_plan
-from .native_kernels import MaskedGEMM
+from .native import MaskedGEMM
 from .preparation_protocol import (
     CorrectionPush,
     PreparationRequest,
@@ -521,7 +521,6 @@ class MaskedTransformerEngine:
         activation_bits: int = 4,
         modulus: int | None = None,
         threads: int | None = None,
-        native_library: str | Path | None = None,
         tenseal_path: str | None = None,
         local_correlation_seed: int = 20260817,
         compiled_cache_dir: str | Path | None = None,
@@ -574,11 +573,8 @@ class MaskedTransformerEngine:
         self.prepared_output_encoding = prepared_output_encoding
         self.activation_bits = int(activation_bits)
         self.fixed_modulus = None if modulus is None else int(modulus)
-        # Backward-compatible attribute. With automatic profiles this is the
-        # largest configured stage modulus after model load.
-        self.modulus = self.fixed_modulus
         self.tenseal_path = tenseal_path
-        self.kernel = MaskedGEMM(native_library, threads=threads)
+        self.kernel = MaskedGEMM(threads=threads)
         if metal_min_rows is not None:
             if (
                 type(self) is not MaskedTransformerEngine
@@ -1062,7 +1058,7 @@ class MaskedTransformerEngine:
                 "client_runtime": "masked_transformer_v1",
                 "runtime": "masked_transformer",
                 "engine": self.capabilities.name,
-                "native_masked_gemm": self.kernel.available,
+                "native_masked_gemm": self.kernel.native,
                 "kernel_backend": "mlx-metal+cpu"
                 if self._metal_kernel is not None
                 else self.kernel.backend,
@@ -1198,8 +1194,6 @@ class MaskedTransformerEngine:
                 ),
             }
         )
-        if self.modulus is None:
-            self.modulus = max(moduli)
         config.update(
             {
                 "model_family": profile.family,
@@ -2771,7 +2765,3 @@ class MaskedTransformerEngine:
         if runtime is None:
             raise TransformerEngineError(f"unknown stage {stage_id!r}")
         return runtime
-
-
-# Stable public aliases used by the Round 8 tests and external integrations.
-SafetensorsW4A4Engine = MaskedTransformerEngine

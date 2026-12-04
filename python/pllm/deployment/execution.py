@@ -637,10 +637,10 @@ class _LeaseResponses(_DeliveryOwner):
                 retirement_thread = retirement_event = None
                 def retire():
                     nonlocal retired, retirement_thread, retirement_event
-                    from pllm.runtime.delegated_client import _has_delegated_extent
+                    from pllm.runtime.request_lifecycle import _has_request_extent
                     client = self._lease._client
                     core = None if client is None else getattr(client, "_core", None)
-                    if core is not None and _has_delegated_extent(core):
+                    if core is not None and _has_request_extent(core):
                         self._lease.close()
                         return
                     ident = threading.get_ident()
@@ -1012,7 +1012,7 @@ class ExecutionLease:
         return run(body, primary=primary)
 
     def _service_close_request(self, primary=None):
-        from pllm.runtime.delegated_client import _defer_delegated_close
+        from pllm.runtime.request_lifecycle import _defer_request_close
 
         primary = sys.exception() if primary is None else primary
         current = threading.get_ident()
@@ -1031,7 +1031,7 @@ class ExecutionLease:
                 return
             client = self._client
         core = None if client is None else getattr(client, "_core", None)
-        if core is not None and _defer_delegated_close(core, self):
+        if core is not None and _defer_request_close(core, self):
             return
         retirement = self._new_operation_generation("retiring")
         with self._lock:
@@ -1641,7 +1641,7 @@ class ExecutionLease:
                 _preparation_owner=prepared, admitted_input=admitted_input)
 
     def close(self):
-        from pllm.runtime.delegated_client import _defer_delegated_close
+        from pllm.runtime.request_lifecycle import _defer_request_close
 
         with self._lock:
             if self._cleanup_complete:
@@ -1663,7 +1663,7 @@ class ExecutionLease:
         _resolve_owned(_settle_owned(_WorkerOutcome(), secondary=deliveries))
         core = None if client is None else getattr(client, "_core", None)
         # BEFORE even an idle retirement claim: cancel-only is never drain proof.
-        if core is not None and _defer_delegated_close(core, self):
+        if core is not None and _defer_request_close(core, self):
             return
         if cancellation is not None:
             cancellation.cancel()

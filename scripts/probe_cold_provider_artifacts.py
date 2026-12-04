@@ -159,7 +159,7 @@ class Imported:
         self.kernel, self.matrices = None, {}
         self.closed = False
         try:
-            self.kernel = MaskedGEMM(threads=1, build=False)
+            self.kernel = MaskedGEMM(threads=1)
             if not self.kernel.native:
                 raise ValueError("installed native executor required")
             for stage in stages:

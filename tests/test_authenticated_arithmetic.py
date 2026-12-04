@@ -70,8 +70,8 @@ def test_protocol_names_and_branding():
     import pllm
 
     assert pllm.__version__ == __import__("pllm._version", fromlist=["__version__"]).__version__
-    assert ProprietaryProtocol.parse("fast") is ProprietaryProtocol.GUARDED
-    assert ProprietaryProtocol.parse("mpc") is ProprietaryProtocol.SECURE
+    assert ProprietaryProtocol.parse("guarded") is ProprietaryProtocol.GUARDED
+    assert ProprietaryProtocol.parse("secure") is ProprietaryProtocol.SECURE
     assert PROPRIETARY_GUARDED.malicious_client_security is False
     assert SECURE_PREVIEW.malicious_client_security is True
 
@@ -186,7 +186,7 @@ def test_cli_defaults_to_guarded_proprietary(tmp_path: Path, monkeypatch):
         [
             "serve",
             "inference",
-            "--mode",
+            "--privacy-mode",
             "proprietary",
             "--api-key",
             "test",

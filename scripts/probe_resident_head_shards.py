@@ -78,7 +78,7 @@ class ResidentHead:
         try:
             from pllm.native import MaskedGEMM, PagedGEMM
 
-            self._kernel = MaskedGEMM(threads=1, build=False)
+            self._kernel = MaskedGEMM(threads=1)
             if not self._kernel.native:
                 raise RuntimeError("installed native extension required")
             for index, start in enumerate(range(0, rows, shard_rows)):

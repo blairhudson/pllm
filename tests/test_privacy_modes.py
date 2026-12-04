@@ -597,7 +597,7 @@ def test_server_cli_mode_selects_engine_and_hf_model(
     args = build_parser().parse_args([
         "serve",
         "inference",
-        "--mode", mode,
+        "--privacy-mode", mode,
         "--api-key", "test",
         "--provider-push-api-key", "push-test",
         "--model", str(root),

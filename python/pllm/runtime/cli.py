@@ -73,7 +73,6 @@ def _apply_server_defaults(args: argparse.Namespace) -> None:
         "allow_insecure_local_correlations": False,
         "engine_threads": int(_env("PLLM_ENGINE_THREADS", "0") or 0),
         "metal_min_rows": None,
-        "native_library": _env("PLLM_NATIVE_LIBRARY"),
         "compiled_cache_dir": _env("PLLM_COMPILED_CACHE"),
         "streaming_threshold_elements": 50_000_000,
         "quantization_chunk_rows": 64,
@@ -143,7 +142,7 @@ def run_server(args: argparse.Namespace, *, preparation: bool = False) -> None:
             and ProprietaryProtocol.parse(requested_protocol) is not config.proprietary_protocol
         ):
             raise RuntimeCLIError(
-                "--proprietary-protocol cannot override configured models; update the role config or pass --model"
+                "--protocol cannot override configured models; update the role config or pass --model"
             )
     if preparation and mode is not PrivacyMode.PUBLIC:
         raise RuntimeCLIError("the preparation service supports public-weight models only")
@@ -301,7 +300,6 @@ def run_server(args: argparse.Namespace, *, preparation: bool = False) -> None:
     engine_kwargs: dict[str, Any] = {
         "tenseal_path": config.tenseal_path,
         "threads": args.engine_threads or None,
-        "native_library": args.native_library,
         "compiled_cache_dir": args.compiled_cache_dir,
         "streaming_threshold_elements": args.streaming_threshold_elements,
         "quantization_chunk_rows": args.quantization_chunk_rows,

@@ -8,16 +8,7 @@ from .client import ProtocolError
 from .delegated_decoder import GkmDecoderResult, result_payload_limit
 from .delegated_protocol import BATCH_EXECUTION, clear_failure_frames
 from .protected_client import ProtectedClient, _ProtectedAudit, _counter_fields, _RECORD_COUNT, _RECORD_BYTES
-from .protected_client import _BODY_BYTES as _BODY_BYTES
-from .request_lifecycle import _Attempt as _Attempt
-from .request_lifecycle import _defer_request_close, _has_request_extent, _request_stack
 from .tokenizer_admission import _DescriptorPolicy
-
-
-# Compatibility for callers of the original private ownership seams.
-_defer_delegated_close = _defer_request_close
-_has_delegated_extent = _has_request_extent
-_delegated_stack = _request_stack
 
 
 _ROLES = ("worker_a", "worker_b")

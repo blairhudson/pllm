@@ -135,7 +135,7 @@ def dense_project(weights, r):
 def native_projector(weights, mode="native_wrap32"):
     """Existing SIMD exact-wrap32 Preparation kernel; never permit fallback/build."""
     from pllm.runtime.native import MaskedGEMM, capabilities
-    executor = MaskedGEMM(threads=4, build=False, simd=True)
+    executor = MaskedGEMM(threads=4, simd=True)
     if not executor.native:
         raise RuntimeError("installed native wrap32 kernel required; no fallback or build")
     matrix = executor.compile(weights)

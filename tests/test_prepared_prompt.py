@@ -2055,7 +2055,8 @@ def _request_metadata_repair_fixture(monkeypatch):
     import threading
     from pllm.deployment import resources
     from pllm.runtime import tokenizer_admission
-    from pllm.runtime.delegated_client import DelegatedClient, _Attempt
+    from pllm.runtime.delegated_client import DelegatedClient
+    from pllm.runtime.request_lifecycle import _Attempt
 
     _bounded_custody_edges(monkeypatch)
 
@@ -4152,7 +4153,7 @@ def test_gkm_gate_cleanup_close_reentry_is_not_recursive(tmp_path, monkeypatch, 
 @pytest.mark.parametrize("active_cleared", [False, True])
 def test_gkm_gate_original_attempt_not_active_pointer_proves_drain(tmp_path, monkeypatch, active_cleared):
     import threading
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
     f = _gkm_custody_gate_fixture(tmp_path, monkeypatch)
     reached, release = threading.Event(), threading.Event()
     captured = []
@@ -4841,7 +4842,7 @@ def test_gkm_gate_retained_transport_reservation_blocks_source_retirement(tmp_pa
     """
     import threading
     from pllm.deployment import resources
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
     from pllm.runtime.delegated_source import AdmittedSource
 
     f = _gkm_custody_gate_fixture(tmp_path, monkeypatch)
@@ -5063,7 +5064,7 @@ def test_gkm_gate_active_producer_retained_transport_blocks_reentrant_close(tmp_
     """
     import threading
     from pllm.deployment import resources
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
     from pllm.runtime.delegated_source import AdmittedSource
 
     f = _gkm_custody_gate_fixture(tmp_path, monkeypatch)
@@ -5316,7 +5317,7 @@ def test_gkm_gate_active_producer_retained_transport_blocks_reentrant_close(tmp_
 
 def _fss_custody_stream(tmp_path, monkeypatch):
     """Actual inherited execution/retirement; only source and transport doubled."""
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
     from pllm.runtime.fss_client import FssClient
 
     f = _gkm_custody_gate_fixture(tmp_path, monkeypatch, kind="fss")
@@ -5435,7 +5436,7 @@ def test_fss_tokenizer_retirement_foreign_closer_reentry_exact_cycle(tmp_path, m
 
 @pytest.mark.parametrize("phase", ["produce", "tokenizer", "attempt-close", "core-close"])
 def test_fss_producer_only_close_defers_to_outer_physical_extent(tmp_path, monkeypatch, phase):
-    from pllm.runtime import delegated_client
+    from pllm.runtime.request_lifecycle import _has_request_extent
 
     f, stream, attempt, owner = _fss_custody_stream(tmp_path, monkeypatch)
     reservation, topology = owner._metadata_owner, f.lease._topology
@@ -5445,7 +5446,7 @@ def test_fss_producer_only_close_defers_to_outer_physical_extent(tmp_path, monke
 
     def observe():
         f.lease.close()
-        assert delegated_client._has_delegated_extent(f.core)
+        assert _has_request_extent(f.core)
         assert f.lease._request_owner is owner and f.lease._topology is topology
         assert not topology.cleanup_complete and not f.lease._cleanup_complete
         observations.append(True)
@@ -5484,7 +5485,7 @@ def test_fss_producer_only_close_defers_to_outer_physical_extent(tmp_path, monke
     else:
         next(stream.iterator)
     assert observations == [True]
-    assert not delegated_client._has_delegated_extent(f.core)
+    assert not _has_request_extent(f.core)
     assert f.lease._cleanup_complete and not f.capacity._owners
     assert f.state["calls"].count("release") == 1
     stream.close()
@@ -5494,7 +5495,8 @@ def test_fss_producer_only_close_defers_to_outer_physical_extent(tmp_path, monke
 @pytest.mark.parametrize("other_core", [False, True])
 def test_fss_nested_core_boundary_sticky_failure_never_refreshes_ticket(
         tmp_path, monkeypatch, before_ticket, other_core):
-    from pllm.runtime.delegated_client import DelegatedClient, _has_delegated_extent
+    from pllm.runtime.delegated_client import DelegatedClient
+    from pllm.runtime.request_lifecycle import _has_request_extent
 
     f, stream, attempt, owner = _fss_custody_stream(tmp_path, monkeypatch)
     actual_clear = f.core._clear_owned_state
@@ -5528,7 +5530,7 @@ def test_fss_nested_core_boundary_sticky_failure_never_refreshes_ticket(
             # Failure may precede the first ticket: poison belongs to extent,
             # not the ticket's creation-time failure snapshot.
             f.lease.close()
-            assert _has_delegated_extent(f.core)
+            assert _has_request_extent(f.core)
             assert not f.lease._cleanup_complete and f.lease._source_owner is not None
         elif calls.count("outer") == 2 and not other_core:
             nested()
@@ -5536,7 +5538,7 @@ def test_fss_nested_core_boundary_sticky_failure_never_refreshes_ticket(
 
     monkeypatch.setattr(f.core, "_clear_owned_state", clear)
     f.core.close()
-    assert not _has_delegated_extent(f.core) and not _has_delegated_extent(second)
+    assert not _has_request_extent(f.core) and not _has_request_extent(second)
     assert not f.lease._cleanup_complete and f.lease._source_owner is f.state["owned"]
     assert f.lease._request_owner is owner  # Original custody, no replacement.
     f.lease.close()
@@ -5718,7 +5720,8 @@ def test_fss_core_close_outer_cleanup_failure_cannot_service_inner_ticket(tmp_pa
 
 def test_fss_ticket_crosses_other_core_but_only_outer_same_core_services(tmp_path, monkeypatch):
     import threading
-    from pllm.runtime.delegated_client import DelegatedClient, _has_delegated_extent
+    from pllm.runtime.delegated_client import DelegatedClient
+    from pllm.runtime.request_lifecycle import _has_request_extent
 
     f, stream, attempt, owner = _fss_custody_stream(tmp_path, monkeypatch)
     actual_clear = f.core._clear_owned_state
@@ -5737,17 +5740,17 @@ def test_fss_ticket_crosses_other_core_but_only_outer_same_core_services(tmp_pat
         calls.append(True)
         if len(calls) == 1:
             second.close()
-            assert _has_delegated_extent(f.core) and not _has_delegated_extent(second)
+            assert _has_request_extent(f.core) and not _has_request_extent(second)
             assert not f.lease._cleanup_complete
         elif len(calls) == 2:
             f.lease.close()
-            assert _has_delegated_extent(second) and not f.lease._cleanup_complete
+            assert _has_request_extent(second) and not f.lease._cleanup_complete
         return actual_clear()
 
     second._clear_owned_state = second_clear
     monkeypatch.setattr(f.core, "_clear_owned_state", clear)
     f.core.close()
-    assert not _has_delegated_extent(f.core) and not _has_delegated_extent(second)
+    assert not _has_request_extent(f.core) and not _has_request_extent(second)
     assert f.lease._cleanup_complete and not f.capacity._owners
     assert f.state["calls"].count("release") == 1
     stream.close()
@@ -5967,7 +5970,7 @@ def test_custody_failed_generation_survives_overtaking_explicit_recovery(
 @pytest.mark.parametrize("ticket_before", [False, True])
 def test_fss_postpop_service_failure_poisons_all_actual_core_ancestors(
         tmp_path, monkeypatch, ticket_before):
-    from pllm.runtime.delegated_client import _has_delegated_extent
+    from pllm.runtime.request_lifecycle import _has_request_extent
 
     outer_dir, inner_dir = tmp_path / "outer", tmp_path / "inner"
     outer_dir.mkdir()
@@ -5988,8 +5991,8 @@ def test_fss_postpop_service_failure_poisons_all_actual_core_ancestors(
 
         def close(value):
             if value is inner_topology and not recovering:
-                assert _has_delegated_extent(outer.core)
-                assert not _has_delegated_extent(inner.core)  # Service is post-pop.
+                assert _has_request_extent(outer.core)
+                assert not _has_request_extent(inner.core)  # Service is post-pop.
                 raise fault
             return close_topology(value)
 
@@ -6018,7 +6021,7 @@ def test_fss_postpop_service_failure_poisons_all_actual_core_ancestors(
         monkeypatch.setattr(outer.core, "_clear_owned_state", clear_outer)
         outer.core.close()
         assert caught == [fault]
-        assert not _has_delegated_extent(outer.core) and not _has_delegated_extent(inner.core)
+        assert not _has_request_extent(outer.core) and not _has_request_extent(inner.core)
         assert outer.lease._operation_serial == serial  # No automatic service.
         assert outer.lease._source_owner is original_source and outer.lease._topology is topology
         assert not outer.lease._cleanup_complete and not topology.cleanup_complete
@@ -6246,7 +6249,7 @@ def test_gkm_original_attempt_publication_tracks_all_physical_invocations(tmp_pa
     """Real RLock handoffs; post-release/pre-publication pauses never imply drain."""
     import sys
     import threading
-    from pllm.runtime.delegated_client import _Attempt
+    from pllm.runtime.request_lifecycle import _Attempt
 
     f = _gkm_custody_gate_fixture(tmp_path, monkeypatch)
 

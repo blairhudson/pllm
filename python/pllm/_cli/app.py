@@ -113,14 +113,11 @@ def _add_server_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--privacy-mode",
-        "--mode",
-        dest="privacy_mode",
         choices=("public", "proprietary"),
         default=None,
     )
     parser.add_argument(
         "--protocol",
-        "--proprietary-protocol",
         dest="proprietary_protocol",
         choices=("guarded", "blinded", "secure", "direct"),
         default=None,
@@ -160,7 +157,6 @@ def _add_server_options(parser: argparse.ArgumentParser) -> None:
         default=None,
     )
     parser.add_argument("--metal-min-rows", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--native-library")
     parser.add_argument("--compiled-cache-dir")
     parser.add_argument("--streaming-threshold-elements", type=int)
     parser.add_argument("--quantization-chunk-rows", type=int)
@@ -386,7 +382,7 @@ def build_parser() -> _Parser:
     benchmark_run.add_argument("--memory-safety-margin-percent", type=int, default=25,
                                help="allocation safety margin above expected peak (0-100; default 25; 0 disables margin)")
     benchmark_run.add_argument("--docker-image", help="use an existing runtime image instead of building the checkout")
-    benchmark_run.add_argument("--link-conditions", "--docker-network-profile", dest="docker_network_profile",
+    benchmark_run.add_argument("--link-conditions",
                                help="LinkConditions JSON; native WAN supports delay, Docker also supports loss")
     wan_mode = benchmark_run.add_mutually_exclusive_group()
     wan_mode.add_argument("--wan", action="store_true", help="enforce shared 100/40 Mbps party caps: native TCP pacing or Docker kernel shaping")
@@ -1001,7 +997,7 @@ def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry
         assert runtime is not None  # Already classified as an exact buffered composition.
         try:
             from pllm.deployment import LinkConditions
-            link = LinkConditions.from_file(args.docker_network_profile) if args.docker_network_profile else None
+            link = LinkConditions.from_file(args.link_conditions) if args.link_conditions else None
             admit_options(experiment, backend=backend, docker=args.docker,
                 docker_image=args.docker_image, docker_network=link, emulate_wan=emulate_wan,
                 cache_bytes=args.prefill_cache_mib << 20, cache_mode=args.prefill_cache_mode,
@@ -1046,7 +1042,7 @@ def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry
                     inventory_rows=None if experiment is not None else 64,
                     cache_bytes=args.prefill_cache_mib << 20,
                     cache_bound_tokens=args.prefill_cache_bound_tokens,
-                    enforced_wan=emulate_wan or args.docker_network_profile is not None,
+                    enforced_wan=emulate_wan or args.link_conditions is not None,
                     memory_budget_bytes=memory_budget_bytes,
                     memory_safety_margin_percent=args.memory_safety_margin_percent,
                 )
@@ -1095,8 +1091,7 @@ def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry
     )
     try:
         from pllm.deployment import LinkConditions
-        docker_network = (LinkConditions.from_file(args.docker_network_profile)
-                          if args.docker_network_profile else None)
+        docker_network = LinkConditions.from_file(args.link_conditions) if args.link_conditions else None
         if docker_network is not None and not (backend in {"docker", "auto"} or emulate_wan):
             raise ValueError("--link-conditions requires Docker or native --wan")
         candidate_reports = []

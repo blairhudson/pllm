@@ -98,7 +98,7 @@ Linux netem in each provider namespace through a separate measurement helper.
 The provider image remains minimal; only the helper holds network-administration
 capability and tools. Both images/containers are owned by the ordinary supervisor.
 
-Run `pllm benchmark run --docker --tiny --docker-network-profile examples/benchmarks/docker_link.json`
+Run `pllm benchmark run --docker --tiny --link-conditions examples/benchmarks/docker_link.json`
 from the repository root. Shaping is **provider-egress only**, also affecting
 provider telemetry; it is not a symmetric WAN model. Backend and profile digests
 must match before benchmark rankings are admitted.

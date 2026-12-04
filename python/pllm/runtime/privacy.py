@@ -48,21 +48,8 @@ class ProprietaryProtocol(str, Enum):
     def parse(cls, value: str | "ProprietaryProtocol") -> "ProprietaryProtocol":
         if isinstance(value, cls):
             return value
-        normalized = str(value).strip().lower().replace("_", "-")
-        aliases = {
-            "fast": cls.GUARDED,
-            "hardened": cls.GUARDED,
-            "guarded-blinded": cls.GUARDED,
-            "blinded-ole": cls.BLINDED,
-            "mpc": cls.SECURE,
-            "malicious": cls.SECURE,
-            "direct": cls.DIRECT,
-            "fhe": cls.DIRECT,
-        }
-        if normalized in aliases:
-            return aliases[normalized]
         try:
-            return cls(normalized)
+            return cls(str(value).strip().lower())
         except ValueError as exc:
             supported = ", ".join(item.value for item in cls)
             raise ValueError(f"proprietary protocol must be one of: {supported}") from exc

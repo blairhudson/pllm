@@ -54,8 +54,10 @@ def tiny_model(root: Path) -> Path:
 
 def test_mode_and_protocol_names():
     assert PrivacyMode.parse("proprietary") is PrivacyMode.PROPRIETARY
-    assert ProprietaryProtocol.parse("fast") is ProprietaryProtocol.GUARDED
+    assert ProprietaryProtocol.parse("guarded") is ProprietaryProtocol.GUARDED
     assert ProprietaryProtocol.parse("direct") is ProprietaryProtocol.DIRECT
+    with pytest.raises(ValueError, match="proprietary protocol must be one of"):
+        ProprietaryProtocol.parse("fast")
 
 
 def test_local_blinded_stage_is_exact_and_single_use(tmp_path: Path):
@@ -252,7 +254,7 @@ def test_proprietary_cli_default_and_direct_reference(tmp_path: Path, monkeypatc
     captured = {}
     monkeypatch.setattr(cli.uvicorn, "run", lambda app, **kwargs: captured.update(app=app))
     args = build_parser().parse_args([
-        "serve", "inference", "--mode", "proprietary", "--api-key", "test",
+        "serve", "inference", "--privacy-mode", "proprietary", "--api-key", "test",
         "--model", str(root), "--model-id", "tiny", "--local-files-only", *extra,
     ])
     cli.run_server(args)

@@ -134,7 +134,7 @@ class BatchOwner:
         self.metrics = {"batches": 0, "rows": 0, "burned": 0, "size_dispatch": 0,
                         "deadline_dispatch": 0, "idle_dispatch": 0}
         if kernel is None:
-            self.executor = MaskedGEMM(threads=1, build=False)
+            self.executor = MaskedGEMM(threads=1)
             if not self.executor.native or self.executor.backend != "rust":
                 raise ValueError("installed native backend required; no Python fallback")
             self.matrix = self.executor.compile(self.weights)

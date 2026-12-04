@@ -215,16 +215,10 @@ class MaskedGEMM:
 
     def __init__(
         self,
-        library: str | Path | None = None,
         *,
         threads: int = 0,
-        build: bool = True,
         simd: bool = True,
     ) -> None:
-        if library is not None:
-            raise NativeKernelError(
-                "External C++ libraries are no longer accepted; build pllm._native with Maturin"
-            )
         default_threads = min(32, os.cpu_count() or 1)
         self.threads = int(threads or os.environ.get("PLLM_NATIVE_THREADS", str(default_threads)))
         if not 1 <= self.threads <= 32:
@@ -232,15 +226,10 @@ class MaskedGEMM:
         self._extension = extension()
         self._executor = self._extension.Executor(self.threads, simd) if self._extension else None
         self.library_path = Path(self._extension.__file__) if self._extension else None
-        self.lib = self._extension  # Legacy inspection only; never a ctypes library.
 
     @property
     def native(self) -> bool:
         return self._extension is not None
-
-    @property
-    def available(self) -> bool:
-        return self.native
 
     @property
     def backend(self) -> str:
@@ -251,10 +240,6 @@ class MaskedGEMM:
 
     def modular(self, weights, inputs, modulus):
         return self.compile(weights).modular(inputs, modulus)
-
-    def modular_limb12(self, weights, inputs, modulus):
-        # The native dispatcher uses 12-bit limbs only when they are safe.
-        return self.modular(weights, inputs, modulus)
 
     def wrap32(self, weights, inputs):
         return self.compile(weights).wrap32(inputs)
@@ -271,18 +256,7 @@ class MaskedGEMM:
     __call__ = modular
 
 
-def build_native_library(output: str | Path | None = None) -> Path:
-    """Compatibility check. Compilation happens during uv sync / wheel building."""
-    if output is not None:
-        raise NativeKernelError("Use `uv build` to choose a distribution output directory")
-    module = extension()
-    if module is None:
-        raise NativeKernelError("The Python reference is not a native library")
-    return Path(module.__file__)
-
-
 def main() -> None:
-    build_native_library()
     print(json.dumps(capabilities(), indent=2))
 
 

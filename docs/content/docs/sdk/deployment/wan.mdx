@@ -41,7 +41,7 @@ supervisor does not reshape independently deployed HTTP networks.
 engine. Omitting `--backend` preserves the existing Docker enforcement default.
 Optional Docker delay/loss settings compose with the party caps; a second
 Docker bandwidth setting is rejected. Zero additional delay/loss is the default.
-`--docker-network-profile examples/benchmarks/wan-40ms.json` selects 20 ms
+`--link-conditions examples/benchmarks/wan-40ms.json` selects 20 ms
 added egress delay at each party: 40 ms added request/reply delay, plus the
 topology's existing RTT. Kernel delay/loss readbacks must match the declared
 profile before measured-throughput admission. The bandwidth floor still excludes

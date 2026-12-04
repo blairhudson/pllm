@@ -551,13 +551,13 @@ class _PreparedPromptUse(_PreparedInput):
         ident = threading.get_ident()
         candidate = _new_prepared_close_generation(ident, entry)
         from .delegated_protocol import clear_failure_frames
-        from .delegated_client import _delegated_stack
+        from .request_lifecycle import _request_stack
         previous_generation = previous_error = None
         generation = candidate
         outcome = candidate._success
 
         def custody(owner):
-            frame = getattr(_delegated_stack, "frame", None)
+            frame = getattr(_request_stack, "frame", None)
             attempt = None if frame is None or not frame.active else frame.attempt
             if attempt is None:
                 with owner._lock:
