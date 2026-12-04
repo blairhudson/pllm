@@ -349,9 +349,7 @@ python3 -m unittest discover -s tests -p test_exact_correlation_frontier.py -v
 python3 scripts/probe_exact_correlation_frontier.py --output target/exact-correlation-frontier-replay.json
 ```
 
-Output must be new. Frozen record:
-`docs/evidence/exact-correlation-frontier-bounded-v2.json`. It includes source,
-probe and test hashes, exact outputs, general GF(2) witness and bounds, the toy
+The generated report includes exact outputs, general GF(2) witness and bounds, the toy
 TV counterexample, key-linear witness,
 directed ledgers, horizons and explicit nulls. Tests challenge arbitrary
 tall/wide/scalar signed matrices, full-ring/wrap inputs, wrong images/rings,
@@ -360,15 +358,5 @@ hash drift, directed sums, renewal/burn accounting, padding and tape costs.
 Only tiny stdlib arithmetic runs. No installation, upstream method import,
 checkpoint tensors, crypto timing, serving cohort, build or commit occurs.
 
-V1 JSON remains byte-identical (SHA-256
-`4d70194a439d3c67beac2484ddb4cd1977d1a5b8099e05d0220be33b5b6606c7`).
-Before any v2 modifications, byte-identical script/test/reference snapshots were
-archived in `docs/evidence/exact-correlation-frontier-v1-source/`, with original
-paths and hashes in `manifest.json`. V1 contains the earlier weaker interpretation
-and must not be read as the current security verdict. To replay it, restore those
-three snapshots to their manifest paths in an isolated temporary root, copy the
-five original hash-locked metadata files to the same relative paths, and run
-the restored CLI with a new output path. This avoids changing the live v2 tree;
-restoring original paths matters because the probe derives ROOT from its script
-location and hashes its adjacent tests. The v2 tests verify archived hashes and
-preserved evidence; isolated archived-code CLI replay also matches v1 exactly.
+Git history preserves the original v1 script and report. V1's weaker
+interpretation does not reflect the current security verdict.

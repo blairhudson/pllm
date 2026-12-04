@@ -17,7 +17,7 @@ import urllib.request
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_DIR = ROOT / "docs/evidence/research-constant-state-sources"
+SOURCE_DIR = ROOT / "target/constant-state-sources"
 UPSTREAM = "536ecc007387a50e77603bb5d92100e9b07514cc"
 MODELS = (
     ("tiiuae/falcon-mamba-7b", "080ad94b3619e2c2d0afa59bafdc6113465b7006", "08ec4cda33510a27a3a8cd760d27086bbab0c27a3773583f17f9b61bb8016298"),
@@ -39,34 +39,36 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def source_identity():
+def source_identity(*, include_upstream=False):
     paths = [Path(__file__), ROOT/"scripts/frontier_probe_support.py",
              ROOT/"tests/test_constant_state_probe.py",
-             ROOT/"python/pllm/runtime/semantic_hybrid.py",
-             ROOT/"docs/evidence/research-constant-state-audit.json"]
-    paths.extend(SOURCE_DIR/f"{family}-config.json" for family in SOURCE_HASHES)
-    paths.extend(SOURCE_DIR/f"modeling_{family}.py" for family in SOURCE_HASHES)
+             ROOT/"python/pllm/runtime/semantic_hybrid.py"]
     identity = {str(path.resolve()):digest(path) for path in paths}
-    for (_,_,expected),family in zip(MODELS,SOURCE_HASHES):
-        if identity[str((SOURCE_DIR/f"{family}-config.json").resolve())] != expected or identity[str((SOURCE_DIR/f"modeling_{family}.py").resolve())] != SOURCE_HASHES[family]:
-            raise ValueError("pinned config/oracle identity mismatch before work")
+    if include_upstream:
+        for (_, _, config_hash), (family, source_hash) in zip(MODELS, SOURCE_HASHES.items(), strict=True):
+            for filename, expected in ((f"{family}-config.json", config_hash),
+                                       (f"modeling_{family}.py", source_hash)):
+                path = SOURCE_DIR / filename
+                if digest(path) != expected:
+                    raise ValueError("pinned config/oracle identity mismatch before work")
+                identity[str(path.resolve())] = expected
     return identity
 
 
-def verify_identity(expected):
-    if source_identity() != expected:
+def verify_identity(expected, *, include_upstream=False):
+    if source_identity(include_upstream=include_upstream) != expected:
         raise ValueError("source identity changed during checks/workers")
 
 
 @contextmanager
-def frozen_sources(expected=None):
-    before = source_identity()
+def frozen_sources(expected=None, *, include_upstream=False):
+    before = source_identity(include_upstream=include_upstream)
     if expected is not None and before != expected:
         raise ValueError("worker source identity differs from coordinator freeze")
     try:
         yield before
     finally:
-        verify_identity(before)
+        verify_identity(before, include_upstream=include_upstream)
 
 
 def commitment(array):
@@ -288,7 +290,7 @@ def weighted_exp_oracle():
 
 
 def functional(oracle=False, geometry=(2,4,8,6), steps=17):
-    with frozen_sources() as identity:
+    with frozen_sources(include_upstream=oracle) as identity:
         result = _functional(oracle,geometry,steps)
         result["source_identity"] = identity
         return result
@@ -321,7 +323,7 @@ def _functional(oracle=False, geometry=(2,4,8,6), steps=17):
 
 
 def worker(payload):
-    with frozen_sources(payload.get("source_identity")) as identity:
+    with frozen_sources(payload.get("source_identity"), include_upstream=True) as identity:
         result = _worker(payload)
         result["source_identity"] = identity
         return result
@@ -392,10 +394,10 @@ def main():
     if args.audit:
         result = audit(fetch=True)
     elif args.measure:
-        identity = source_identity()
+        identity = source_identity(include_upstream=True)
         rows = []
         try:
-            with frozen_sources(identity):
+            with frozen_sources(identity, include_upstream=True):
                 import frontier_probe_support
                 helper = Path(frontier_probe_support.__file__).resolve()
                 if helper != (ROOT/"scripts/frontier_probe_support.py").resolve() or digest(helper) != identity[str(helper)]:
@@ -406,9 +408,9 @@ def main():
                     for tokens in (64,256,1024):
                         for repeat in range(3):
                             for mode in ("copy_reference","owned"):
-                                verify_identity(identity)
+                                verify_identity(identity, include_upstream=True)
                                 rows.append(run({"mode":mode,"tokens":tokens,"repeat":repeat,"source_identity":identity}))
-                                verify_identity(identity)
+                                verify_identity(identity, include_upstream=True)
                             verify_pairs(rows)
                     agreement = verify_pairs(rows)
                     result = {"scope":"local-clear projected one-layer recurrence; no model weights or privacy protocol", "audit":audit(),"oracle":oracle,"measurements":rows,"build":run.build,
@@ -418,7 +420,7 @@ def main():
             if args.output:
                 failure = args.output.with_suffix(".failure.json")
                 try:
-                    after = source_identity()
+                    after = source_identity(include_upstream=True)
                     after_error = None
                 except Exception as identity_error:
                     after = None

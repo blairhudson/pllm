@@ -269,20 +269,6 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(c["baseline_correction_tape_writes"], c["baseline_correction_tape_reads"])
             self.assertEqual(c["issued_stage_rows"], c["successful_stage_rows"])
 
-    def test_frozen_evidence_replays_with_source_and_code_hashes(self):
-        frozen = p.ROOT / "docs/evidence/exact-correlation-frontier-bounded-v2.json"
-        if not frozen.exists():
-            self.skipTest("generate frozen evidence before replay check")
-        self.assertEqual(json.loads(json.dumps(p.report())), json.loads(frozen.read_text()))
-
-    def test_v1_bytes_and_archived_sources_unchanged(self):
-        archive = p.ROOT / "docs/evidence/exact-correlation-frontier-v1-source"
-        manifest = json.loads((archive / "manifest.json").read_text())
-        for original, expected in manifest["original_paths_sha256"].items():
-            self.assertEqual(hashlib.sha256((archive / Path(original).name).read_bytes()).hexdigest(), expected)
-        self.assertEqual(hashlib.sha256((p.ROOT / manifest["preserved_evidence"]).read_bytes()).hexdigest(),
-                         manifest["preserved_evidence_sha256"])
-
     def test_necessary_noise_work_counts_are_not_security_claim(self):
         attack = p.parity_attack_report(self.stages)
         for row, expected in zip(attack["necessary_noise_work"], (25411997184, 34823007744), strict=True):

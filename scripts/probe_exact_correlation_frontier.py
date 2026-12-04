@@ -397,14 +397,9 @@ def report():
                 (r for r in range(1, 129) if Fraction(ledger(stages, outputs, requests=r)[
                     "additional_bytes_allowed_for_20pct_target"]) >= 0), None),
             "scope": "search 1..128; artifacts reused, roots renewed; unknown costs excluded"}
-    archive = ROOT / "docs/evidence/exact-correlation-frontier-v1-source/manifest.json"
     return {"schema": "pllm.exact_correlation_frontier.v2", "source_sha256": LOCKS,
             "h1_security_verdict": "d128/t27 rejected for every public A under stated uniform-subset/full-ring-error distribution",
             "surviving_next_gate": "exact weight circuit with unrestricted masks; verify source-bound coefficient/residual certificate before pricing or timing",
-            "v1_archive_manifest_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-            "preserved_v1_evidence_sha256": "4d70194a439d3c67beac2484ddb4cd1977d1a5b8099e05d0220be33b5b6606c7",
-            "implementation_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            "tests_sha256": hashlib.sha256((ROOT / "tests/test_exact_correlation_frontier.py").read_bytes()).hexdigest(),
             "algebra_cases": cases, "sparse_mod4_chosen_input_tv": str(sparse_toy_tv()),
             "general_sparse_parity_attack": parity_attack_report(stages),
             "key_linear_three_index_leak": homomorphic_leak((7, 13), (3, 8, 21), 32),

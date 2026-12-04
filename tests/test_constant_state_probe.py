@@ -72,7 +72,9 @@ def test_numeric_failure_burns_owner():
 
 
 def test_source_audit_preserves_hybrid_distinction():
-    if not probe.SOURCE_DIR.exists():
+    if not all((probe.SOURCE_DIR / filename).is_file()
+               for family in probe.SOURCE_HASHES
+               for filename in (f"{family}-config.json", f"modeling_{family}.py")):
         pytest.skip("run --audit to retrieve pinned small source/config artifacts")
     models = probe.audit()["models"]
     assert [m["float32_kv_bytes_per_token"] for m in models] == [0,0,65536]
@@ -118,7 +120,7 @@ def test_timing_commitments_reject_numeric_difference():
 def test_source_change_rejected_before_work(monkeypatch):
     changed = dict(SOURCE_IDENTITY)
     changed[next(iter(changed))] = "changed"
-    monkeypatch.setattr(probe,"source_identity",lambda:changed)
+    monkeypatch.setattr(probe,"source_identity",lambda **_: changed)
     with pytest.raises(ValueError,match="differs"):
         with probe.frozen_sources(SOURCE_IDENTITY):
             pytest.fail("must not enter source-mismatched work")

@@ -86,10 +86,9 @@ Qwen-shaped projected-operator cohort; no pure-recurrent full model was executed
 
 ## Immutable source identities and architecture audit
 
-`docs/evidence/research-constant-state-audit.json` records config and source URLs,
-revisions, SHA-256 identities and observed local cache inventory. Config/source
-bytes are retained under `docs/evidence/research-constant-state-sources/` solely
-as specification/oracle evidence; upstream Apache-2.0 headers remain intact.
+The audit command records config and source URLs, revisions, SHA-256 identities
+and observed local cache inventory. It retrieves the locked configs and oracle
+sources into ignored `target/constant-state-sources/`.
 Transformers source revision: `536ecc007387a50e77603bb5d92100e9b07514cc`.
 Upstream classes are never imported as runtime implementations. Serial numeric
 oracle execution AST-selects only pure Torch fallback functions, strips hub
@@ -223,7 +222,7 @@ Read-only interpreter:
 
 ```sh
 # Initial stage: small pinned config/source retrieval only; output must be new.
-python scripts/probe_constant_state.py --audit --output docs/evidence/research-constant-state-audit.json
+python scripts/probe_constant_state.py --audit --output target/constant-state-audit.json
 python -m pytest --noconftest -q tests/test_constant_state_probe.py
 
 # ONLY AFTER coordinator authorizes exclusive serial measurement:
