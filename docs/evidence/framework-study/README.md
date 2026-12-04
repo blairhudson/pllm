@@ -1,8 +1,8 @@
 # What transfers to a common open-weight workload?
 
-2 December 2026. The [ten source contracts](../../methods/README.md),
+2 December 2026. The [ten source contracts](../../../paper/methods/README.md),
 [canonical Python recipes](../../../examples/papers/README.md), and
-[coverage audit](../../TEN-METHOD-COVERAGE.md) identify which parts of each
+[coverage audit](../../../paper/TEN-METHOD-COVERAGE.md) identify which parts of each
 method PLLM implements. These examples illustrate the difference between a
 trained request, a feasibility refusal and an operator experiment.
 
@@ -92,7 +92,7 @@ capacities, not observed token counts.
 The PUMA estimate alone would give the wrong go/no-go decision. Historical
 Qwen 4+2 attempts using trie lookup refused at layer-six RMSNorm before worker
 launch; the compact publisher also has separate construction limits
-([capacity and numerical evidence](../../methods/puma-feasibility.md)).
+([capacity and numerical evidence](../../../paper/methods/puma-feasibility.md)).
 For SmolLM2, the full cached snapshot included an unsupported training report.
 On 3 December we used a separate inventory containing only the eight model and
 tokenizer files from the same pinned upstream revision. All eight matched upstream;
@@ -209,7 +209,7 @@ Each operator report includes its configuration, implementation identities,
 oracle, phase windows and exclusions. None of the operator measurements is a
 serving benchmark. The matched serving gate still requires a common locked
 checkpoint, appropriate state/verification checks and balanced replicates
-under the [comparison plan](../../FRAMEWORK-REWRITE-PLAN.md).
+under the [comparison plan](../../../paper/FRAMEWORK-REWRITE-PLAN.md).
 
 On the December wheel the focused GKM conformance and shared-rescale suites
 passed 151 tests, with seven opt-in checkpoint cases skipped. A broader SDK run

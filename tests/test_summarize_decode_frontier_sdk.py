@@ -191,13 +191,16 @@ def test_decode_scoped_rejections(mutation, match):
         summary.summarize(report, "f" * 64)
 
 
-@pytest.mark.parametrize("name", ["growing-epochs", "decode-cache"])
-def test_published_checkpoint_summary_replays_exactly(name):
+@pytest.mark.parametrize("name,expected_sha256", [
+    ("growing-epochs", "1d9977ab50137498390916e1ec6e12cb4126133f75ddba7b786c8427ef76e0c1"),
+    ("decode-cache", "00efef86b3611bd6c6f3051c179862588efce80c7c5956c7d088e9efe1a04e50"),
+])
+def test_published_checkpoint_summary_replays_exactly(name, expected_sha256):
     path = ROOT / "docs/evidence" / f"{name}-sdk-qwen25-2026-10-06.json"
     raw = path.read_bytes()
     result = summary.summarize(json.loads(raw), hashlib.sha256(raw).hexdigest())
-    expected = json.loads(path.with_stem(path.stem + "-summary").read_bytes())
-    assert result == expected
+    rendered = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    assert hashlib.sha256(rendered.encode()).hexdigest() == expected_sha256
     assert result["evidence_class"] == "checkpoint cohort"
     assert all(result["observed_low_rss_gate_by_policy"].values())
     if name == "decode-cache":

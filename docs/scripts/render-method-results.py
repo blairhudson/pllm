@@ -17,7 +17,7 @@ For example, this selection retains the existing bounded GKM functionality cell:
 
     {"cells": [{"name": "gkm-frozen", "method": "gupta-katz-miers",
       "era": "historical", "scope": "trained_checkpoint_response",
-      "report": "paper/artifacts/gkm-sdk/qwen-response-v1/benchmark.json",
+      "report": "docs/evidence/gkm-sdk/qwen-response-v1/benchmark.json",
       "case": "gkm-pinned-qwen-capacity-smoke",
       "cohort": "ce21d5fc51cfde677946baeeae3f3d9d75d156c61ec598c242d13900a8035eb7"}]}
 

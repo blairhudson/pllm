@@ -19,7 +19,10 @@ import tempfile
 import threading
 import time
 
-from frontier_probe_support import fresh_workers
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.frontier_probe_support import fresh_workers
 
 
 def commitment(salt, value):
@@ -204,7 +207,7 @@ def main(argv=None):
     if args.experiment:
         experiment = pllm.Experiment.from_spec(json.loads(args.experiment.read_bytes()))
     else:
-        factory = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples/prepared_sdk.py"))["build_experiment"]
+        factory = runpy.run_path(str(Path(__file__).resolve().parents[2] / "examples/prepared_sdk.py"))["build_experiment"]
         base = pllm.Experiment.from_spec(json.loads(Path("target/prepared-frontier-artifacts/indexed.json").read_bytes()))
         experiment = factory(base.pipeline.model, tokenizer=base.pipeline.components["tokenizer"])
     experiment = experiment.with_params(budget__requests=3)
@@ -222,7 +225,7 @@ def main(argv=None):
     # transient encrypted pages and 2 MiB conversation metadata.
     extra_bytes = 512 << 20
     required_bytes = memory["candidates"]["native"]["required_host_bytes"] + extra_bytes
-    files = [Path(__file__), Path(__file__).with_name("frontier_probe_support.py")]
+    files = [Path(__file__), Path(__file__).resolve().parents[2] / "scripts/frontier_probe_support.py"]
     hashes = lambda: {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
     frozen, salt = hashes(), os.urandom(32)
     output = {"schema": "pllm.conversation_restore_benchmark.v1", "complete": False,

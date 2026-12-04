@@ -2,7 +2,7 @@
 
 The [framework rewrite plan](../../paper/FRAMEWORK-REWRITE-PLAN.md) sets the
 submission scope. The [coverage audit](../../paper/TEN-METHOD-COVERAGE.md) maps
-the ten original methods, and the [study results](../../paper/artifacts/framework-study/README.md)
+the ten original methods, and the [study results](../evidence/framework-study/README.md)
 record measured PLLM adaptations. No method currently qualifies for the proposed
 complete-system ranking. Keep original-paper workloads separate from extensions
 and operator adaptations.

@@ -19,11 +19,14 @@ import tempfile
 import threading
 import time
 
-from benchmark_conversation_restore import commitment, state_commitment
-from frontier_probe_support import fresh_workers
+ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from examples.benchmarks.conversation_restore import commitment, state_commitment
+from scripts.frontier_probe_support import fresh_workers
 
 
-ROOT = Path(__file__).resolve().parents[1]
 WORKLOADS = {
     "early": {"prompts": ["Reply with exactly: Hello world."], "cap": 64},
     "full": {"prompts": ["Explain how water moves from tree roots to leaves, then describe how dry weather changes that process. Give a detailed answer."], "cap": 8},
@@ -303,8 +306,8 @@ def main(argv=None):
             admissions[key] = admission(experiments[key], require=False)
     required = max(value["required_bytes"] for value in admissions.values())
     source = resolve_model(base.pipeline.model)
-    files = [Path(__file__), Path(__file__).with_name("frontier_probe_support.py"),
-             Path(__file__).with_name("benchmark_conversation_restore.py"), ROOT / "examples/prepared_sdk.py",
+    files = [Path(__file__), ROOT / "scripts/frontier_probe_support.py",
+             ROOT / "examples/benchmarks/conversation_restore.py", ROOT / "examples/prepared_sdk.py",
              ROOT / "tests/test_epoch_prefix_response_benchmark.py"]
     hashes = lambda: {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
     frozen, salt = hashes(), os.urandom(32)

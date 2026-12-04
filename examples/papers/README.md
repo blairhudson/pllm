@@ -193,7 +193,7 @@ checkpoint oracle; use the separate quality route above for source fidelity.
 
 ### Completed quality smoke
 
-The [ordinary CLI report](../../paper/artifacts/gkm-sdk/quality-smoke.json) records
+The [ordinary CLI report](../../docs/evidence/gkm-sdk/quality-smoke.json) records
 the three shared prompts, with 5/4/11 input tokens and three same-token decode
 steps each. GKM matches all 3 prefill and 9 decode reference selections; prepared
 W8A8 matches 2/3 and 9/9. Worst absolute prefill/decode logit errors are
@@ -275,7 +275,7 @@ measure a single multi-output serving response.
 
 For the separate PUMA-inspired adaptation on the ordinary prepared runtime,
 `puma_prepared.py` compares client-local clipped softmax with the prepared W8A8
-control. See the [SmolLM2 results and reproduction command](../../paper/artifacts/framework-study/README.md#puma-inspired-clipped-softmax-on-prepared-pllm).
+control. See the [SmolLM2 results and reproduction command](../../docs/evidence/framework-study/README.md#puma-inspired-clipped-softmax-on-prepared-pllm).
 
 FuseFSS's selected 20-component composition passes ordinary SDK qualification on
 a generated dense checkpoint. Its offline trained-model target remains planned

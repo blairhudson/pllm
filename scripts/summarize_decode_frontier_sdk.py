@@ -13,9 +13,11 @@ from pathlib import Path
 import statistics
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import benchmark_decode_cache_sdk as decode  # noqa: E402
-import benchmark_growing_epochs_sdk as growing  # noqa: E402
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from examples.benchmarks import decode_cache_sdk as decode
+from examples.benchmarks import growing_epochs_sdk as growing
 
 LOW_BYTES = 268435456
 SCHEMAS = {

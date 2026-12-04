@@ -17,7 +17,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-GKM = ROOT / "paper/artifacts/gkm-sdk/qwen-response-v1/benchmark.json"
+GKM = ROOT / "docs/evidence/gkm-sdk/qwen-response-v1/benchmark.json"
 
 
 @pytest.fixture

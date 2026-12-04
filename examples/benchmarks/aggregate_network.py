@@ -14,18 +14,22 @@ import json
 from pathlib import Path
 import platform
 import resource
+import sys
 import time
 
 import msgpack
 import numpy as np
 import psutil
 
-from aggregate_network_hypotheses import (
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.aggregate_network_hypotheses import (
     anchor_output, century_budgets, integer_anchors, lifting_forest, packed_size,
     residue_widths, restore_lifted, rounding_debt_witness, snapshot_digest,
     symmetry_privacy_witness, terminal_stage_ids,
 )
-from decoder_probe_support import DecoderFixture, PROMPT, digest
+from scripts.decoder_probe_support import DecoderFixture, PROMPT, digest
 
 
 class MeteredRemote:

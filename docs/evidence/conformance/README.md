@@ -7,7 +7,7 @@ checks. Each run keeps its original directory, build, workload and scope.
 - Operator JSON reports: ordinary `pllm.operator_benchmark_report.v1` output.
 
 Use experiment definitions in `examples/` and normal tests for new work. See
-[the implementation summary](../../IMPLEMENTATION-EVIDENCE.md) and
+[the implementation summary](../../../paper/IMPLEMENTATION-EVIDENCE.md) and
 [contributing workflow](../../../CONTRIBUTING.md).
 
 Use Git history for the old collections and generated numerical checks.

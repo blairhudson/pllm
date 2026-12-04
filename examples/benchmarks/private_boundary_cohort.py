@@ -20,21 +20,29 @@ import tempfile
 import threading
 import time
 
-from benchmark_conversation_restore import commitment, state_commitment
-from benchmark_growing_epochs_sdk import (
+ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from examples.benchmarks.growing_epochs_sdk import (
     bounded_commitment, freeze_installed_implementation, installed_bootstrap,
 )
-from frontier_probe_support import fresh_workers
+from examples.benchmarks.conversation_restore import commitment, state_commitment
+from scripts.frontier_probe_support import fresh_workers
 
 SAMPLER_SEED = 42
 
 
 def driver_implementation_identity():
     """The installed SDK lock does not cover these external measurement scripts."""
-    root = Path(__file__).resolve().parent
-    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in (
-        "benchmark_private_boundary.py", "benchmark_conversation_restore.py",
-        "benchmark_growing_epochs_sdk.py", "benchmark_epoch_prefix_sdk.py", "frontier_probe_support.py")}
+    paths = (
+        Path(__file__),
+        ROOT / "examples/benchmarks/conversation_restore.py",
+        ROOT / "examples/benchmarks/growing_epochs_sdk.py",
+        ROOT / "examples/benchmarks/epoch_prefix_cohort.py",
+        ROOT / "scripts/frontier_probe_support.py",
+    )
+    return {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
 
 
 DRIVER_IMPLEMENTATION = driver_implementation_identity()

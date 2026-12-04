@@ -10,10 +10,9 @@ import pytest
 
 
 @pytest.fixture
-def driver(monkeypatch):
-    scripts = Path(__file__).resolve().parents[1] / "scripts"
-    monkeypatch.syspath_prepend(str(scripts))
-    spec = importlib.util.spec_from_file_location("epoch_prefix_benchmark", scripts / "benchmark_epoch_prefix_sdk.py")
+def driver():
+    path = Path(__file__).resolve().parents[1] / "examples/benchmarks/epoch_prefix_cohort.py"
+    spec = importlib.util.spec_from_file_location("epoch_prefix_benchmark", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

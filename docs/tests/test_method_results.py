@@ -16,7 +16,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FROZEN = ROOT / "paper/artifacts/gkm-sdk/qwen-response-v1/benchmark.json"
+FROZEN = ROOT / "docs/evidence/gkm-sdk/qwen-response-v1/benchmark.json"
 
 
 @pytest.fixture

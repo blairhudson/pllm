@@ -2,7 +2,6 @@
 from copy import deepcopy
 import importlib.util
 from pathlib import Path
-import sys
 
 import pytest
 
@@ -162,15 +161,11 @@ def test_parallel_residue_memory_charges_overlap_without_discounting_weights():
 
 
 def driver():
-    scripts = Path(__file__).resolve().parents[1] / "scripts"
-    sys.path.insert(0, str(scripts))
-    try:
-        spec = importlib.util.spec_from_file_location("boundary_driver", scripts / "benchmark_private_boundary.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        sys.path.remove(str(scripts))
+    path = Path(__file__).resolve().parents[1] / "examples/benchmarks/private_boundary_cohort.py"
+    spec = importlib.util.spec_from_file_location("boundary_driver", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_driver_alternates_and_does_not_claim_unit_fixtures_are_sdk_execution():
@@ -541,9 +536,9 @@ def test_known_storage_diagnostic_checks_all_stage_owners_not_only_head_payload(
 def test_driver_source_lock_covers_helpers_and_rejects_mid_cohort_edits(monkeypatch):
     module = driver()
     expected = module.DRIVER_IMPLEMENTATION
-    assert "frontier_probe_support.py" in expected and "benchmark_conversation_restore.py" in expected
+    assert "frontier_probe_support.py" in expected and "conversation_restore.py" in expected
     module.require_driver_implementation(expected)
-    changed = {**expected, "benchmark_private_boundary.py": "f" * 64}
+    changed = {**expected, "private_boundary_cohort.py": "f" * 64}
     monkeypatch.setattr(module, "driver_implementation_identity", lambda: changed)
     with pytest.raises(module.BenchmarkBlocked, match="measurement_driver_implementation_changed"):
         module.require_driver_implementation(expected)

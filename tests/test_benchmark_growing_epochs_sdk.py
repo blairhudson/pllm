@@ -10,10 +10,9 @@ import pytest
 
 
 @pytest.fixture
-def driver(monkeypatch):
-    scripts = Path(__file__).resolve().parents[1] / "scripts"
-    monkeypatch.syspath_prepend(str(scripts))
-    spec = importlib.util.spec_from_file_location("growing_epoch_driver", scripts / "benchmark_growing_epochs_sdk.py")
+def driver():
+    path = Path(__file__).resolve().parents[1] / "examples/benchmarks/growing_epochs_sdk.py"
+    spec = importlib.util.spec_from_file_location("growing_epoch_driver", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -210,7 +209,7 @@ def test_final_pending_and_eos_are_status_specific_not_n_or_n_minus_one(driver, 
 
 def test_actual_histories_committed_without_publishing_private_values(driver, monkeypatch):
     from pllm.runtime import types
-    import benchmark_conversation_restore
+    from examples.benchmarks import conversation_restore
     monkeypatch.setattr(driver, "state_commitment", lambda *args: {"bits": "unchanged"})
     saved = SimpleNamespace(rendered_context="private rendered context", pending_token_ids=[1])
     core = SimpleNamespace(_transformer_conversations={"id": saved},
@@ -224,7 +223,7 @@ def test_actual_histories_committed_without_publishing_private_values(driver, mo
     saved.rendered_context += "changed"
     assert second["rendered_history"] != driver.complete_state_commitment(client, response, b"s" * 32)["rendered_history"]
     assert "private" not in json.dumps(first)
-    assert driver.bounded_commitment(b"s" * 32, "bounded") == benchmark_conversation_restore.commitment(b"s" * 32, "bounded")
+    assert driver.bounded_commitment(b"s" * 32, "bounded") == conversation_restore.commitment(b"s" * 32, "bounded")
     with pytest.raises(RuntimeError, match="bound"):
         driver.bounded_commitment(b"s" * 32, [None] * 32769)
 
@@ -269,17 +268,13 @@ def test_frozen_actual_implementation_digest_checked_before_child_target(driver,
 
 
 def test_matching_installed_sdk_native_lock_allows_clean_child(driver, tmp_path, monkeypatch):
-    import hashlib
-    import importlib.util
     import subprocess
     import sys
-    import pllm
-    root = Path(pllm.__file__).parent
-    sources = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-               for p in sorted(root.rglob("*")) if p.is_file() and p.suffix in {".py", ".json"}}
-    sdk = hashlib.sha256(json.dumps(sources, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    native = hashlib.sha256(Path(importlib.util.find_spec("pllm._native").origin).read_bytes()).hexdigest()
-    monkeypatch.setattr(driver, "_IMPLEMENTATION_LOCK", (sdk, native))
+    from pllm.metrics import BuildRef
+
+    monkeypatch.setattr(driver, "_IMPLEMENTATION_LOCK", None)
+    driver.freeze_installed_implementation(BuildRef.capture().to_spec())
+    sdk, _ = driver._IMPLEMENTATION_LOCK
     script = tmp_path / "probe.py"
     script.write_text("print('locked target')")
     result = subprocess.run(driver.isolated_command([sys.executable, str(script)]), capture_output=True, text=True)

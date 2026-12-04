@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import random
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 CONTROL = "docs/evidence/epoch-prefix-sdk-qwen25-2026-10-06.json"
 MAX_CAP = 64
 STAGES = 96
@@ -28,7 +28,7 @@ SOURCES = (
     "crates/pllm-core/src/offset_transport.rs",
     "crates/pllm-compiler/src/decoder_runtime_schedule.rs",
     "crates/pllm-compiler/src/decoder_continuation.rs",
-    "scripts/probe_adaptive_correction_epochs.py",
+    "examples/benchmarks/adaptive_correction_epochs.py",
     "tests/test_adaptive_correction_epochs_probe.py",
     "docs/research/adaptive-correction-epochs-reference.md",
 )

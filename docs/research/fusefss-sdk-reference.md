@@ -648,8 +648,7 @@ Full-model completion requires measured execution with both access-rate caps and
 propagation delay. The shared native relay now covers the complete FSS graph:
 client controls, dealer-to-holder material delivery and both online peer paths.
 Each party shares its upload/download allowance across peers. Same-party traffic
-remains local. `--link-conditions` selects a delay-only `LinkConditions` document;
-`--docker-network-profile` remains an alias.
+remains local. `--link-conditions` selects a delay-only `LinkConditions` document.
 
 ```sh
 uv run --no-sync pllm benchmark run \

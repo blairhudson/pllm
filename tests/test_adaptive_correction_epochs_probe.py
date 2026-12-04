@@ -4,7 +4,7 @@ from itertools import product
 
 import pytest
 
-from scripts import probe_adaptive_correction_epochs as probe
+from examples.benchmarks import adaptive_correction_epochs as probe
 
 
 @pytest.mark.parametrize("cap", range(1, 65))
