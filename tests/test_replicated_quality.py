@@ -84,14 +84,14 @@ def test_quality_budgets_reject_before_worker_launch(tmp_path, monkeypatch):
 
 
 def test_large_public_geometry_rejects_before_value_decoding_or_workers(tmp_path, monkeypatch):
-    from pllm.runtime import delegated_source, servers
+    from pllm.runtime import checkpoint_shards, servers
 
     experiment = experiment_fixture(tmp_path)
 
     def forbidden(*args, **kwargs):
         pytest.fail("metadata rejection reached tensor values or worker launch")
 
-    monkeypatch.setattr(delegated_source, "_source_float_frame", forbidden)
+    monkeypatch.setattr(checkpoint_shards, "_source_float_frame", forbidden)
     monkeypatch.setattr(servers, "build_roles", forbidden)
     config_path = tmp_path / "source" / "config.json"
     config = json.loads(config_path.read_bytes())

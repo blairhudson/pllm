@@ -29,12 +29,11 @@ from pllm import model_loader
 from pllm.configuration import Model
 
 from ._bounded_config_source import _directory_custody, _validate_locator
-from .delegated_source import (
+from .source_io import (
     DelegatedSourceError, _bounded_inventory, _DECODER_SOURCE_BYTES,
     _DECODER_METADATA_BYTES, _MAX_FILES, _MAX_HEADER_BYTES, _MAX_METADATA_BYTES,
-    _MAX_SOURCE_BYTES, _stat_identity,
+    _MAX_SOURCE_BYTES, _stat_identity, SourceReadError, SourceReadPolicy,
 )
-from .source_io import SourceReadError, SourceReadPolicy
 
 _RESOLVER = ".pllm-model.json"
 _CHUNK_BYTES = 64 << 10

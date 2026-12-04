@@ -19,6 +19,8 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .source_io import _stat_identity as _identity
+
 _LEAF_BYTES = 64 << 10
 _HASH_BYTES = 32
 _MAX_POSITION = min(sys.maxsize - 1, (1 << 63) - 2)
@@ -95,11 +97,6 @@ def _requirements(size: int, return_bytes: int) -> _Requirements:
     read = table + max(block + result if result else 0, 2 * result)
     _check_uint(max(seal, read), sys.maxsize, "payload geometry")
     return _Requirements(leaves, table, seal, read, size + 1)
-
-
-def _identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
-            info.st_mtime_ns, info.st_ctime_ns)
 
 
 def _validate_row(row: _SelectedFile) -> None:

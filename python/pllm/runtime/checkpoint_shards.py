@@ -1,9 +1,13 @@
-"""Bounded Safetensors shard metadata for admitted checkpoint readers."""
+"""Bounded Safetensors shard metadata and frames for admitted checkpoint readers."""
 
 import math
+from pathlib import Path
 
 import ml_dtypes
 import numpy as np
+
+from . import source_io
+from .safetensors_store import SafeTensorStore, TensorLocation
 
 
 FLOAT_DTYPES = {
@@ -101,3 +105,47 @@ def _parse_shard(header, name, size, file_size, specs, tensor_count, max_rank, v
         end = stop
     if end + size + 8 != file_size:
         raise fail("source payload differs from header byte ranges")
+
+
+def _initialize_tensor_metadata(store, root, specs):
+    """Install already parsed metadata without invoking filesystem discovery."""
+    store.root = root
+    store._specs = dict(specs)
+    store._locations = {
+        name: TensorLocation(name, root / row[0] if root is not None else Path(row[0]))
+        for name, row in specs.items()
+    }
+    store._metadata = {name: (row[1], row[2]) for name, row in specs.items()}
+    store._cache, store._file_signatures, store.quantization = {}, {}, {}
+
+
+class _AdmittedTensorStore(SafeTensorStore):
+    """Shared resolution/conversion with frozen metadata and checked range reads."""
+
+    def __init__(self, root, identities, specs):
+        # The ordinary constructor re-opens config/headers. All metadata here
+        # already came from bounded reads; inherited metadata access never reopens.
+        _initialize_tensor_metadata(self, root, specs)
+        self._identities = dict(identities)
+
+    def get(self, key_or_suffix, *, dtype=np.float32):
+        key = self.resolve(key_or_suffix)
+        filename, shape, source_dtype, offset, size = self._specs[key]
+        raw = source_io._read_range(self.root / filename, self._identities[filename], offset, size)
+        value = np.frombuffer(raw, dtype=FLOAT_DTYPES[source_dtype]).reshape(shape)
+        return self._convert(value, dtype)
+
+
+def _source_float_frame(path, identity, offset, count, dtype):
+    raw = source_io._read_range(path, identity, offset, count * FLOAT_DTYPES[dtype].itemsize)
+    return _source_float_frame_from_bytes(raw, dtype)
+
+
+def _source_float_frame_from_bytes(raw, dtype):
+    """Canonical conversion only; no path lookup or source authority."""
+    value = np.frombuffer(raw, dtype=FLOAT_DTYPES[dtype])
+    # F16/BF16 widening is exact, including signed zero.
+    value = SafeTensorStore._convert(value, np.dtype("<f4"))
+    if not np.all(np.isfinite(value)):
+        raise source_io.DelegatedSourceError("GKM source tensor has invalid values")
+    return value.tobytes(order="C")

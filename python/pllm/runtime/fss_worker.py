@@ -41,7 +41,7 @@ from .fss_child_status import (StatusWriter, source_status_scope, ExecutionProgr
 from .fss_tape import MaterialTape, MATERIAL_RECEIVE_BYTES, MATERIAL_RECEIVE_RECORDS, MATERIAL_RECEIVE_PYTHON_BYTES
 from .fss_transport import price_transport, timeout_limit, transport_capacity, transport_material_delivery
 from .benchmark_delegated import FSS_PHASE_COUNTERS
-from .delegated_source import _DECODER_SOURCE_BYTES
+from .source_io import _DECODER_SOURCE_BYTES
 from . import fss_protocol as p
 
 

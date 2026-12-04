@@ -17,10 +17,11 @@ import struct
 
 from pllm import _native
 from pllm.configuration import Experiment, _DIGEST_DOMAIN
+from pllm.model_loader import _canonical
 from pllm.profiles import _fss_policy
 
-from . import delegated_source as io
-from . import tokenizer_admission
+from . import checkpoint_shards, tokenizer_admission
+from . import source_io as io
 from .checkpoint_shards import FLOAT_DTYPES, parse_shards
 
 _FRAME = 64 << 10
@@ -43,7 +44,7 @@ class FssSourceError(ValueError):
 def _document(payload, label, limit=_METADATA):
     if type(payload) is not bytes or not 0 < len(payload) <= limit:
         raise FssSourceError(f"FuseFSS invalid bounded {label} bytes")
-    return io._json(payload, label)
+    return io._checkpoint_json(payload, label)
 
 
 def _pin(value):
@@ -162,7 +163,7 @@ def _geometry(config, rows, outputs, admission):
 def _files(root, size, capacity="capsule"):
     # The explicit decoder uses the shared expanded metadata envelope. Capsule
     # retains its original additional limits and documentation-ignore behavior.
-    identities = io._files(root, size, "decoder")
+    identities = io._checkpoint_files(root, size, "decoder")
     if capacity == "decoder":
         return identities
     limits = {**io._METADATA_LIMITS, "vocab.json": 256 << 10, "merges.txt": 256 << 10}
@@ -185,7 +186,7 @@ def _unchanged(root, size, identities, capacity="capsule"):
 
 def _locked(root, model, size, identities, capacity="capsule"):
     _unchanged(root, size, identities, capacity)
-    result = io._locked(root, model, size, identities, "decoder")
+    result = io._lock_checkpoint(root, model, size, identities, "decoder")
     _unchanged(root, size, identities, capacity)
     return result
 
@@ -279,7 +280,7 @@ def _store(root, identities, contract, *, _custody=None):
     )
     if _custody is not None:
         _custody.begin()
-    store = io._AdmittedTensorStore(root, identities, specs)
+    store = checkpoint_shards._AdmittedTensorStore(root, identities, specs)
     if _custody is not None:
         _custody.acquired(0, store)
     for name, shape in shapes.items():
@@ -349,7 +350,7 @@ def _tokenizer(root, config, contract):
         allow_model_padding=expanded, manifest_template=None,
         error=FssSourceError, label="FuseFSS")
     del descriptor["model"]
-    return raw, io._canonical(descriptor)
+    return raw, _canonical(descriptor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,7 +418,7 @@ def _runtime_contract_in_metadata(source, experiment, rows, outputs, *, admissio
     if encoded != source.experiment_bytes:
         raise FssSourceError("FuseFSS requires exact admitted Experiment")
     _request_envelope(experiment, rows, outputs)
-    if io._canonical(_document(source.config_source_bytes, "original config", 16384)) != source.config_bytes:
+    if _canonical(_document(source.config_source_bytes, "original config", 16384)) != source.config_bytes:
         raise FssSourceError("FuseFSS canonical config differs from original snapshot")
     _unchanged(source.path, source.contract["source_float32_bytes"], source._identities, source.capacity)
     return _contract(experiment, encoded, source.config_bytes, rows, outputs,
@@ -443,13 +444,13 @@ def _resolve_client_source(experiment, *, expected_pins=None, lifecycle=None):
     root = root.resolve()
     if lifecycle is not None:
         lifecycle("source_config")
-    identity = io._identity(root / "config.json")
+    identity = io._checkpoint_identity(root / "config.json")
     original = io._read_bounded(root / "config.json", 16384)
     raw = _document(original, "config.json", 16384)
     for cfg in (raw, raw.get("text_config", {})):
         if isinstance(cfg, dict) and any(cfg.get(key) is not None for key in ("quantization", "quantization_config")):
             raise FssSourceError("FuseFSS requires original unquantized floating-point source")
-    config = io._canonical(raw)
+    config = _canonical(raw)
     rows, outputs = experiment.budget.max_input_tokens, experiment.budget.max_new_tokens
     if lifecycle is not None:
         lifecycle("source_geometry")
@@ -488,7 +489,7 @@ def _resolve_client_source(experiment, *, expected_pins=None, lifecycle=None):
     if tokenizer_again != tokenizer or _locked(root, model, size, identities, capacity) != (checkpoint, lock_digest, lock):
         raise FssSourceError("FuseFSS source changed during admission")
     result = FrozenFssSource(model, root, encoded, config, original, contract, checkpoint,
-                             lock_digest, tokenizer_digest, tokenizer, io._canonical(lock), descriptor,
+                              lock_digest, tokenizer_digest, tokenizer, _canonical(lock), descriptor,
                              identities, specs)
     if expected_pins is not None:
         _check_pins(result, expected_pins)
@@ -814,10 +815,10 @@ def _load_bound_source_in_metadata(source, experiment, rows, outputs, *, cancell
         descriptor = {"procedure": _TABLE_PROCEDURE, "tables": tables,
                       "semantic_coefficient_profile": "pllm.numeric.rope.q30.libm.v1" if tables else None,
                       "numeric_override": "D13:F32-to-Q12;split-half;per-product-floor" if tables else None}
-        descriptor["sha256"] = hashlib.sha256(b"pllm.fss.public-f32-rotary-source.v1\0" + io._canonical(descriptor)).hexdigest()
+        descriptor["sha256"] = hashlib.sha256(b"pllm.fss.public-f32-rotary-source.v1\0" + _canonical(descriptor)).hexdigest()
         if _custody is not None:
             _custody.begin()
-        loaded = LoadedFssSource(source, contract_bytes, program, manifest_bytes, io._canonical(descriptor))
+        loaded = LoadedFssSource(source, contract_bytes, program, manifest_bytes, _canonical(descriptor))
         if _custody is not None:
             _custody.acquired(3, loaded, replaces=2)
         return loaded

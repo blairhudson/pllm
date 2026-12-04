@@ -16,9 +16,11 @@ import httpx
 
 from pllm import AsyncOpenAI, Deployment, ExecutionBudget, Model, OpenAI, _native
 from pllm.configuration import Experiment
+from pllm.model_loader import _canonical
 from pllm.protocols import PumaThreePartyDecoder
 from pllm.profiles import PumaThreePartyCpu, resolve_runtime_composition
-from pllm.runtime import delegated_source as source_io
+from pllm.runtime import checkpoint_shards, source_io
+from pllm.runtime.delegated_decoder import _encode_config
 from pllm.runtime.replicated_source import admit_source
 
 from test_replicated_sdk import (
@@ -84,7 +86,7 @@ def test_public_file_import_rejects_value_substitution_and_burns_owner(tmp_path,
     constructor = _native.ReplicatedWorker._from_source_request if checked else _native.ReplicatedWorker
     worker = constructor(manifest, 0)
     before = psutil.Process().num_fds()
-    original = source_io._source_float_frame
+    original = checkpoint_shards._source_float_frame
     changed = []
 
     def corrupt(*args):
@@ -96,7 +98,7 @@ def test_public_file_import_rejects_value_substitution_and_burns_owner(tmp_path,
             return array.tobytes()
         return data
 
-    monkeypatch.setattr(source_io, "_source_float_frame", corrupt)
+    monkeypatch.setattr(checkpoint_shards, "_source_float_frame", corrupt)
     try:
         with pytest.raises((ValueError, source_io.DelegatedSourceError)):
             source.populate_public_worker(worker, lambda: False)
@@ -140,7 +142,7 @@ def test_public_matrix_bounds_match_independent_source_rows_and_bind_manifest(tm
         # worker can accept checkpoint frames or enter setup.
         value["tensors"]["model.embed_tokens.weight"]["row_l1"] -= 1
         with pytest.raises(ValueError, match="program differs|row bound"):
-            _native.ReplicatedWorker(source_io._canonical(value), 0)
+            _native.ReplicatedWorker(_canonical(value), 0)
     finally:
         publisher.close()
 
@@ -190,7 +192,7 @@ def test_checked_source_entry_rejects_manifest_tensor_substitution(tmp_path, cha
             value["tensors"][str(tmp_path / "unrelated-host-file")] = value["tensors"].pop(key)
         assert value["source"] == original_source
         with pytest.raises(ValueError):
-            owner = _native.ReplicatedWorker._from_source_request(source_io._canonical(value), 0)
+            owner = _native.ReplicatedWorker._from_source_request(_canonical(value), 0)
             source.populate_public_worker(owner, lambda: False)
     finally:
         if owner is not None:
@@ -822,7 +824,7 @@ def large_public_source_fixture(path, dtype="F32", change=None):
     tokenizer["model"]["vocab"].update({f"word{i}": i for i in range(5, 8193)})
     (root / "tokenizer.json").write_text(json.dumps(tokenizer))
     contract = json.loads(_native.replicated_source_contract(
-        experiment.canonical_bytes(), source_io._encode_config(config), 8, 2, "0" * 64, "0" * 64,
+        experiment.canonical_bytes(), _encode_config(config), 8, 2, "0" * 64, "0" * 64,
     ))
     shapes = dict(contract["source_shapes"])
     if change == "shape":
@@ -831,7 +833,7 @@ def large_public_source_fixture(path, dtype="F32", change=None):
         shapes["undeclared.weight"] = [1]
     elif change == "missing":
         shapes.pop("model.norm.weight")
-    itemsize = source_io._DTYPES[dtype].itemsize
+    itemsize = checkpoint_shards.FLOAT_DTYPES[dtype].itemsize
     header, offset = {}, 0
     for name, shape in sorted(shapes.items()):
         size = math.prod(shape) * itemsize
@@ -844,7 +846,7 @@ def large_public_source_fixture(path, dtype="F32", change=None):
         header[table]["data_offsets"][0] += itemsize
     elif change == "dimension":
         header[table]["shape"] = [8194, 128]
-    encoded = source_io._canonical(header)
+    encoded = _canonical(header)
     encoded += b" " * (-len(encoded) % 8)
     with (root / "model.safetensors").open("wb") as stream:
         stream.write(len(encoded).to_bytes(8, "little") + encoded)
@@ -852,7 +854,7 @@ def large_public_source_fixture(path, dtype="F32", change=None):
         begin = header[table]["data_offsets"][0]
         for index, value in ((0, -0.0), (4095, -1.5), (8193 * 128 - 1, 1.25)):
             stream.seek(8 + len(encoded) + begin + index * itemsize)
-            stream.write(np.array([value], dtype=source_io._DTYPES[dtype]).tobytes())
+            stream.write(np.array([value], dtype=checkpoint_shards.FLOAT_DTYPES[dtype]).tobytes())
     return experiment, contract, 8 + len(encoded)
 
 
@@ -918,7 +920,7 @@ def test_public_source_uses_admitted_header_geometry_and_bounded_frames(tmp_path
     # bounded prefix. Observe cleanup without replacing source reads/conversion.
     sentinel = RuntimeError("public producer callback failed")
     prefix, cleared = [], []
-    original_clear = source_io._AdmittedTensorStore.clear_cache
+    original_clear = checkpoint_shards._AdmittedTensorStore.clear_cache
 
     def clear_cache(store):
         result = original_clear(store)
@@ -930,7 +932,7 @@ def test_public_source_uses_admitted_header_geometry_and_bounded_frames(tmp_path
         if len(prefix) == 3:
             raise sentinel
 
-    monkeypatch.setattr(source_io._AdmittedTensorStore, "clear_cache", clear_cache)
+    monkeypatch.setattr(checkpoint_shards._AdmittedTensorStore, "clear_cache", clear_cache)
     with pytest.raises(RuntimeError) as caught:
         source._append_source(declared, fail_append, lambda: False)
     assert caught.value is sentinel
@@ -944,7 +946,7 @@ def test_large_public_headers_reject_substitution_before_hashing_or_values(tmp_p
 
     experiment, _, _ = large_public_source_fixture(tmp_path, change=change)
     forbid_values(monkeypatch)
-    monkeypatch.setattr(source_io, "_locked", forbidden)
-    monkeypatch.setattr(source_io, "_source_float_frame", forbidden)
+    monkeypatch.setattr(source_io, "_lock_checkpoint", forbidden)
+    monkeypatch.setattr(checkpoint_shards, "_source_float_frame", forbidden)
     with pytest.raises(ValueError, match="shape|dtype|range|cardinality"):
         admit_source(experiment)

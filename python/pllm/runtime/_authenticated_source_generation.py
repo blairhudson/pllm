@@ -20,11 +20,13 @@ import threading
 
 from pllm.configuration import Experiment, _bounded_canonical_preflight
 from pllm.deployment.resources import _CleanupSlot
-from . import delegated_source as source_io
+from pllm.model_loader import _canonical
+from . import checkpoint_shards, delegated_source, source_io
 from ._authenticated_source_file import (
     _AuthenticatedSourceFile, _FileBounds, _ReadAllowance, _SelectedFile,
     _requirements,
 )
+from .delegated_decoder import _encode_config
 
 _FILES = 8
 _FILE_BYTES = 256 << 10
@@ -117,11 +119,11 @@ def _preflight(experiment, ids, outputs):
     inventory = _local_inventory(root)
     identity = dict(inventory)["config.json"]
     original = source_io._read_range(root / "config.json", identity, 0, identity[9],
-                                     limit=source_io._MAX_CONFIG_BYTES)
-    raw_config = source_io._json(original, "config.json")
+                                     limit=source_io._CHECKPOINT_CONFIG_BYTES)
+    raw_config = source_io._checkpoint_json(original, "config.json")
     # Shared alias-aware dimension parsing, not a paper-specific tensor/name
     # table. Bound native plan construction as well as the subsequent readers.
-    manifest = source_io._manifest(root, model, raw_config, inventory)
+    manifest = delegated_source._manifest(root, model, raw_config, inventory)
     for value, maximum in ((manifest.vocab_size, 256), (manifest.hidden_size, 16),
             (manifest.intermediate_size, 64), (manifest.num_hidden_layers, 2),
             (manifest.num_attention_heads, 8), (manifest.num_key_value_heads, 8),
@@ -303,8 +305,8 @@ class _Generation:
                 or source.source_float32_bytes > 2 * _TOTAL_BYTES
                 or any(token >= contract["vocabulary"] for token in ids)):
             _refuse("native geometry exceeds toy envelope")
-        store, specs = source_io._parse_tensor_inventory(
-            self.inventory, self._read_at, source_io._tensor_geometry(contract))
+        store, specs = delegated_source._parse_tensor_inventory(
+            self.inventory, self._read_at, delegated_source._tensor_geometry(contract))
         try:
             if specs != source._tensor_specs:
                 _refuse("fresh tensor metadata differs from admission")
@@ -313,7 +315,7 @@ class _Generation:
             for key, shape in sorted(contract["source_shapes"].items()):
                 physical = store.resolve(key)
                 filename, actual, dtype, offset, size = parsed[physical]
-                if actual != tuple(shape) or size != math.prod(shape) * source_io._DTYPES[dtype].itemsize:
+                if actual != tuple(shape) or size != math.prod(shape) * checkpoint_shards.FLOAT_DTYPES[dtype].itemsize:
                     _refuse("resolved tensor geometry differs")
                 mapping.append((key, physical, filename, actual, dtype, offset, size))
             if {row[1] for row in mapping} != set(parsed) or len(mapping) != len(parsed):
@@ -321,38 +323,43 @@ class _Generation:
             self.mapping = tuple(mapping)
         finally:
             store.clear_cache()
-        original = self._document("config.json", source_io._MAX_CONFIG_BYTES)
-        raw = source_io._json(original, "config.json")
-        if original != source.config_source_bytes or source_io._encode_config(raw) != source.config_bytes:
+        original = self._document("config.json", source_io._CHECKPOINT_CONFIG_BYTES)
+        raw = source_io._checkpoint_json(original, "config.json")
+        if original != source.config_source_bytes or _encode_config(raw) != source.config_bytes:
             _refuse("configuration differs from admission")
         tokenizer = self._document("tokenizer.json", source_io._DECODER_TOKENIZER_BYTES)
         if (tokenizer != source.tokenizer_bytes
                 or hashlib.sha256(tokenizer).hexdigest() != source.tokenizer_digest):
             _refuse("tokenizer differs from admission")
-        options = (source_io._json(self._document("tokenizer_config.json", source_io._MAX_CONFIG_BYTES),
-                                  "tokenizer_config.json")
-                   if "tokenizer_config.json" in dict(self.inventory) else {})
+        options = {}
+        if "tokenizer_config.json" in dict(self.inventory):
+            options = source_io._checkpoint_json(
+                self._document("tokenizer_config.json", source_io._CHECKPOINT_CONFIG_BYTES),
+                "tokenizer_config.json",
+            )
         # expected_model_id() probes paths for ordinary Model.path callers. Bind
         # its already-admitted value instead; no sealed-generation path lookup.
-        admitted_manifest = source_io._json(source._manifest_bytes, "admitted manifest")
+        admitted_manifest = source_io._checkpoint_json(source._manifest_bytes, "admitted manifest")
         model_id = admitted_manifest["id"]
-        manifest = source_io._manifest(source.path, source.model, raw, source._identities,
-                                        _model_id=model_id)
+        manifest = delegated_source._manifest(
+            source.path, source.model, raw, source._identities, _model_id=model_id,
+        )
         # Creation time is admission transport metadata, not derived from the
         # locked config. A new ModelManifest gets a fresh clock sample, but the
         # exact serialized admission snapshot below includes created_at. Retain
         # that admitted value; independently rebuild every source-derived field.
         manifest.created_at = admitted_manifest["created_at"]
-        descriptor = source_io._tokenizer_from_bytes(tokenizer, options, manifest,
-                                                     manifest.metadata["text_config"], contract)
+        descriptor = delegated_source._tokenizer_from_bytes(
+            tokenizer, options, manifest, manifest.metadata["text_config"], contract,
+        )
         if descriptor.pop("model") != tokenizer:
             _refuse("descriptor model differs")
         manifest.metadata.update(model_spec=source.model.to_spec(), checkpoint_digest=source.checkpoint_digest,
             source_lock_digest=source.source_lock_digest, source_lock=source.source_lock, config_only=False)
         manifest.chat_template = descriptor["chat_template"]
-        if source_io._canonical(descriptor) != source._tokenizer_options_bytes:
+        if _canonical(descriptor) != source._tokenizer_options_bytes:
             _refuse("tokenizer options differ from admission")
-        if source_io._canonical(manifest.to_dict(include_fingerprint=False)) != source._manifest_bytes:
+        if _canonical(manifest.to_dict(include_fingerprint=False)) != source._manifest_bytes:
             _refuse("manifest differs from admission")
         if (manifest.vocab_size != contract["vocabulary"] or manifest.hidden_size != contract["width"]
                 or manifest.context_length < len(ids) + outputs - 1):
@@ -360,8 +367,8 @@ class _Generation:
         if source.runtime_contract(experiment, experiment.budget.max_input_tokens,
                                    experiment.budget.max_new_tokens) != source.runtime_contract_bytes:
             _refuse("native admission binding differs")
-        actual = source_io._json(source.runtime_contract(experiment, len(ids), outputs), "native runtime contract")
-        source_io._tensor_geometry(actual)
+        actual = source_io._checkpoint_json(source.runtime_contract(experiment, len(ids), outputs), "native runtime contract")
+        delegated_source._tensor_geometry(actual)
         if actual["source_shapes"] != contract["source_shapes"]:
             _refuse("actual request source geometry differs")
         self._checkpoint()
@@ -405,13 +412,13 @@ class _Generation:
         append = owner.append_public_source if public_worker else owner.append
         for index, row in enumerate(self.mapping):
             key, _, filename, shape, dtype, offset, _ = row
-            width = source_io._DTYPES[dtype].itemsize
+            width = checkpoint_shards.FLOAT_DTYPES[dtype].itemsize
             elements = math.prod(shape)
             for begin in range(0, elements, _FRAME_ELEMENTS):
                 self._checkpoint()
                 count = min(_FRAME_ELEMENTS, elements - begin)
                 raw = self._read_at(filename, offset + begin * width, count * width)
-                frame = source_io._source_float_frame_from_bytes(raw, dtype)
+                frame = checkpoint_shards._source_float_frame_from_bytes(raw, dtype)
                 del raw
                 reference = self._reference_frame(row, begin, count)
                 if type(frame) is not bytes or len(frame) != count * 4 or frame != reference:
@@ -440,7 +447,7 @@ class _Generation:
             _refuse("publisher order/shape/coverage differs")
         self._append_verified()
         manifest = owner.seal(b"".join(token.to_bytes(4, "little") for token in ids))
-        validate_execution_binding(experiment, source_io._json(manifest, "publisher manifest"))
+        validate_execution_binding(experiment, source_io._checkpoint_json(manifest, "publisher manifest"))
         return manifest
 
     def _seal_worker(self, source, experiment, ids, outputs, manifest, role):
@@ -458,7 +465,7 @@ class _Generation:
         if (type(manifest) is not bytes or not 0 < len(manifest) <= ADMISSION_LIMIT
                 or type(role) is not int or not 0 <= role < 3):
             _refuse("invalid worker publication or role")
-        public = source_io._json(manifest, "worker publication")
+        public = source_io._checkpoint_json(manifest, "worker publication")
         def matches_wire_bytes(value, expected):
             # Do not let bytes(untrusted_integer) allocate outside the envelope.
             return (type(value) is list and len(value) == len(expected)

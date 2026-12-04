@@ -7,6 +7,7 @@ import struct
 
 import pytest
 
+from pllm.runtime import checkpoint_shards, source_io
 from pllm.runtime import delegated_source as source
 from pllm.runtime.safetensors_store import SafeTensorStore, TensorStoreError
 from pllm.runtime.semantic_tensors import SemanticTensorError
@@ -349,7 +350,7 @@ def test_ordinary_adapter_matches_literal_metadata_and_checked_value_reads(tmp_p
 def test_specs_only_adapter_preserves_exact_read_and_inventory_order(tmp_path, monkeypatch):
     identities = _write_files(tmp_path, _literal_files())
     events = []
-    unchanged, read_range = source._unchanged, source._read_range
+    unchanged, read_range = source_io._checkpoint_unchanged, source_io._read_range
 
     def check(root, size, actual, capacity):
         assert actual is identities
@@ -361,8 +362,8 @@ def test_specs_only_adapter_preserves_exact_read_and_inventory_order(tmp_path, m
         events.append((path.name, offset, count))
         return read_range(path, identity, offset, count)
 
-    monkeypatch.setattr(source, "_unchanged", check)
-    monkeypatch.setattr(source, "_read_range", read)
+    monkeypatch.setattr(source_io, "_checkpoint_unchanged", check)
+    monkeypatch.setattr(source_io, "_read_range", read)
     store, specs = source._store(tmp_path, identities, _contract())
     store.clear_cache()
     expected_events = list(events)
@@ -372,14 +373,14 @@ def test_specs_only_adapter_preserves_exact_read_and_inventory_order(tmp_path, m
         (_INDEX, 0, len(_literal_files()[_INDEX])), "inventory",
     ]
     events.clear()
-    monkeypatch.setattr(source, "_AdmittedTensorStore", _forbidden)
+    monkeypatch.setattr(checkpoint_shards, "_AdmittedTensorStore", _forbidden)
     assert source._checked_path_specs(tmp_path, identities, _contract()) == specs == _EXPECTED
     assert events == expected_events
 
 
 def test_store_constructor_refusal_still_precedes_trailing_inventory(tmp_path, monkeypatch):
     identities = _write_files(tmp_path, _literal_files())
-    unchanged = source._unchanged
+    unchanged = source_io._checkpoint_unchanged
     checks = []
     sentinel = RuntimeError("value owner refused")
 
@@ -392,8 +393,8 @@ def test_store_constructor_refusal_still_precedes_trailing_inventory(tmp_path, m
         (tmp_path / _A).write_bytes(b"changed")
         raise sentinel
 
-    monkeypatch.setattr(source, "_unchanged", check)
-    monkeypatch.setattr(source, "_AdmittedTensorStore", refuse)
+    monkeypatch.setattr(source_io, "_checkpoint_unchanged", check)
+    monkeypatch.setattr(checkpoint_shards, "_AdmittedTensorStore", refuse)
     with pytest.raises(RuntimeError) as caught:
         source._store(tmp_path, identities, _contract())
     assert caught.value is sentinel
@@ -487,7 +488,7 @@ def _swap_fixture(tmp_path):
 
 def test_initial_identity_check_cannot_be_replaced_by_reads_or_final_check(tmp_path, monkeypatch):
     root, identities, swap = _swap_fixture(tmp_path)
-    original = source._read_range
+    original = source_io._read_range
     reads = []
 
     def restore_before_read(*args, **kwargs):
@@ -495,7 +496,7 @@ def test_initial_identity_check_cannot_be_replaced_by_reads_or_final_check(tmp_p
         swap.restore()
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(source, "_read_range", restore_before_read)
+    monkeypatch.setattr(source_io, "_read_range", restore_before_read)
     swap.swap()
     try:
         with pytest.raises(source.DelegatedSourceError, match="source changed after admission"):
@@ -512,7 +513,7 @@ def test_initial_identity_check_cannot_be_replaced_by_reads_or_final_check(tmp_p
 def test_per_read_identity_check_cannot_be_replaced_by_initial_or_final_check(
         tmp_path, monkeypatch, boundary):
     root, identities, swap = _swap_fixture(tmp_path)
-    original = source._read_range
+    original = source_io._read_range
     touched = []
 
     def swap_only_during_read(path, identity, offset, size, **kwargs):
@@ -525,7 +526,7 @@ def test_per_read_identity_check_cannot_be_replaced_by_initial_or_final_check(
         finally:
             swap.restore()
 
-    monkeypatch.setattr(source, "_read_range", swap_only_during_read)
+    monkeypatch.setattr(source_io, "_read_range", swap_only_during_read)
     with pytest.raises(source.DelegatedSourceError, match="source changed before reading"):
         source._store(root, identities, _contract())
     assert touched == [boundary]
@@ -537,7 +538,7 @@ def test_per_read_identity_check_cannot_be_replaced_by_initial_or_final_check(
 def _change_inside_stream_read(monkeypatch, root, boundary, change, restore=None):
     """Keep real open/seek/read/stat calls; change only after the fd precheck."""
     original_open = Path.open
-    original_range = source._read_range
+    original_range = source_io._read_range
     reads = []
 
     class ChangingStream:
@@ -580,7 +581,7 @@ def _change_inside_stream_read(monkeypatch, root, boundary, change, restore=None
                 restore()
 
     monkeypatch.setattr(Path, "open", open_stream)
-    monkeypatch.setattr(source, "_read_range", range_then_restore)
+    monkeypatch.setattr(source_io, "_read_range", range_then_restore)
     return reads
 
 
@@ -677,14 +678,14 @@ def test_ordinary_adapter_retains_post_parse_inventory_check(tmp_path, monkeypat
 def test_ordinary_adapter_detects_shard_change_at_actual_range_boundary(tmp_path, monkeypatch):
     files = _literal_files()
     identities = _write_files(tmp_path, files)
-    original = source._read_range
+    original = source_io._read_range
 
     def change_before_range(path, identity, offset, size, **kwargs):
         if path.name == _A and offset == 8:
             path.write_bytes(files[_A][:-1] + b"x")
         return original(path, identity, offset, size, **kwargs)
 
-    monkeypatch.setattr(source, "_read_range", change_before_range)
+    monkeypatch.setattr(source_io, "_read_range", change_before_range)
     with pytest.raises(source.DelegatedSourceError, match="source changed"):
         source._store(tmp_path, identities, _contract())
 

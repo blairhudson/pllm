@@ -18,7 +18,7 @@ import pytest
 
 from pllm.deployment import resources
 from pllm.deployment.resources import reserve_cleanup_slot
-from pllm.runtime import benchmark_memory
+from pllm.runtime import benchmark_memory, checkpoint_shards, source_io as checkpoint_io
 from pllm.runtime import delegated_source as source_io
 from pllm.runtime import replicated_source as replicated
 from pllm.runtime import _authenticated_source_generation as generation
@@ -130,8 +130,8 @@ def test_real_local_generation_exact_words_map_lock_and_native_seal(tmp_path, mo
         stage(self, source, inventory)
         assert self.envelope.file_slots == len(literal_digests)
         assert self.envelope.seal_requested_bytes == sum(p.stat().st_size + 1 for p in root.iterdir())
-        for name in ("_files", "_locked", "_read_range", "_read_bounded", "_identity"):
-            scoped.setattr(source_io, name, _forbidden)
+        for name in ("_checkpoint_files", "_lock_checkpoint", "_read_range", "_read_bounded", "_checkpoint_identity"):
+            scoped.setattr(checkpoint_io, name, _forbidden)
         for name in ("open", "exists", "glob", "stat", "lstat", "resolve"):
             scoped.setattr(Path, name, source_path_guard(getattr(Path, name)))
 
@@ -224,7 +224,7 @@ def test_forwarding_real_native_append_receives_literal_words_and_exact_converte
         tmp_path, monkeypatch, weights):
     experiment, _ = _fixture(tmp_path, weights=weights)
     factory = replicated._expanded_publisher
-    converter = source_io._source_float_frame_from_bytes
+    converter = checkpoint_shards._source_float_frame_from_bytes
     converted, appended, sealed, closed = [], [], [], []
 
     def observe_conversion(raw, dtype):
@@ -256,7 +256,7 @@ def test_forwarding_real_native_append_receives_literal_words_and_exact_converte
             closed.append(True)
             return result
 
-    monkeypatch.setattr(source_io, "_source_float_frame_from_bytes", observe_conversion)
+    monkeypatch.setattr(checkpoint_shards, "_source_float_frame_from_bytes", observe_conversion)
     monkeypatch.setattr(replicated, "_expanded_publisher",
                         lambda *args: ForwardingDestination(factory(*args)))
     manifest = _run(experiment)
@@ -275,7 +275,7 @@ def test_forwarding_real_native_append_receives_literal_words_and_exact_converte
 ])
 def test_independent_ieee_widening_literal_words(dtype, raw, expected):
     assert generation._widen_reference(raw, dtype) == expected
-    assert source_io._source_float_frame_from_bytes(raw, dtype) == expected
+    assert checkpoint_shards._source_float_frame_from_bytes(raw, dtype) == expected
 
 
 @pytest.mark.parametrize("dtype,fmt,word", [
@@ -288,7 +288,7 @@ def test_both_converters_refuse_nonfinite(dtype, fmt, word):
     with pytest.raises(source_io.DelegatedSourceError, match="nonfinite"):
         generation._widen_reference(raw, dtype)
     with pytest.raises(source_io.DelegatedSourceError, match="invalid values"):
-        source_io._source_float_frame_from_bytes(raw, dtype)
+        checkpoint_shards._source_float_frame_from_bytes(raw, dtype)
 
 
 @pytest.mark.parametrize("entry", ["README.md", ".pllm-model.json", "extra.bin", "extra.json"])
@@ -312,8 +312,8 @@ def test_externally_hard_linked_valid_entry_refuses_before_normal_reads_and_admi
     assert external.stat().st_ino == (root / name).stat().st_ino
     # This is an otherwise valid, allowed basename with unchanged valid bytes,
     # not an extra inventory name or a symlink that another guard would reject.
-    monkeypatch.setattr(source_io, "_read_range", _forbidden)
-    monkeypatch.setattr(source_io, "_read_bounded", _forbidden)
+    monkeypatch.setattr(checkpoint_io, "_read_range", _forbidden)
+    monkeypatch.setattr(checkpoint_io, "_read_bounded", _forbidden)
     monkeypatch.setattr(replicated, "admit_source", _forbidden)
     with pytest.raises(source_io.DelegatedSourceError, match="singly linked"):
         _run(experiment)
@@ -343,8 +343,8 @@ def test_caller_callback_changes_are_checked_before_ordinary_admission(tmp_path,
 
     monkeypatch.setattr(replicated, "admit_source", _forbidden)
     if change != "geometry":
-        monkeypatch.setattr(source_io, "_read_range", _forbidden)
-        monkeypatch.setattr(source_io, "_read_bounded", _forbidden)
+        monkeypatch.setattr(checkpoint_io, "_read_range", _forbidden)
+        monkeypatch.setattr(checkpoint_io, "_read_bounded", _forbidden)
     match = {"root_alias": "aliased", "unsupported_entry": "unsupported inventory",
              "external_link": "singly linked", "geometry": "geometry exceeds"}[change]
     with pytest.raises(source_io.DelegatedSourceError, match=match):
@@ -499,7 +499,7 @@ def test_sealed_parser_literal_map_reverse_endpoint_reads_and_path_replacement(t
         old = root / "a.safetensors"
         old.rename(root / "parked")
         old.write_bytes(b"B" * 536)
-        monkeypatch.setattr(source_io, "_read_range", _forbidden)
+        monkeypatch.setattr(checkpoint_io, "_read_range", _forbidden)
         assert attempt._read_at("a.safetensors", 520, 4) == struct.pack("<2H", 1, 0x8000)
         store.clear_cache()
     finally:
@@ -524,7 +524,7 @@ def test_in_place_change_outside_requested_slice_same_leaf_refuses(tmp_path):
 def test_preappend_failure_never_returns_manifest_and_preserves_append_count(tmp_path, monkeypatch, fault):
     experiment, _ = _fixture(tmp_path)
     factory = replicated._expanded_publisher
-    converter = source_io._source_float_frame_from_bytes
+    converter = checkpoint_shards._source_float_frame_from_bytes
     calls, seals, closes = [], [], []
     error = RuntimeError("injected native failure")
 
@@ -555,7 +555,7 @@ def test_preappend_failure_never_returns_manifest_and_preserves_append_count(tmp
     if fault == "sign":
         # First canonical tensor is lm_head: its first word is +0.5. Force a
         # mismatch; signed-zero-specific equality is tested separately below.
-        monkeypatch.setattr(source_io, "_source_float_frame_from_bytes", wrong_sign)
+        monkeypatch.setattr(checkpoint_shards, "_source_float_frame_from_bytes", wrong_sign)
     monkeypatch.setattr(replicated, "_expanded_publisher",
         lambda *args: NegativeDestination(factory(*args)))
     cancelled = lambda: fault == "cancel_after_last" and len(calls) == len(_RECORD_ORACLE)
@@ -571,7 +571,7 @@ def test_preappend_failure_never_returns_manifest_and_preserves_append_count(tmp
 
 def test_wrong_zero_sign_fails_before_its_append_despite_equal_q18(tmp_path, monkeypatch):
     experiment, _ = _fixture(tmp_path)
-    original = source_io._source_float_frame_from_bytes
+    original = checkpoint_shards._source_float_frame_from_bytes
     references = []
     reference = generation._Generation._reference_frame
 
@@ -587,7 +587,7 @@ def test_wrong_zero_sign_fails_before_its_append_despite_equal_q18(tmp_path, mon
         references.append(args[0][0])
         return result
 
-    monkeypatch.setattr(source_io, "_source_float_frame_from_bytes", signed_zero_fault)
+    monkeypatch.setattr(checkpoint_shards, "_source_float_frame_from_bytes", signed_zero_fault)
     monkeypatch.setattr(generation._Generation, "_reference_frame", observe)
     with pytest.raises(source_io.DelegatedSourceError, match="F32 word comparison"):
         _run(experiment)
@@ -771,7 +771,7 @@ def test_seam_only_long_rows_split_frames_and_cross_leaf_with_independent_words(
         for index, row in enumerate(mapping):
             for begin, count in ((0, 4096), (4096, 904)):
                 raw = attempt._read_at(_A, row[5] + begin * 2, count * 2)
-                frame = source_io._source_float_frame_from_bytes(raw, "BF16")
+                frame = checkpoint_shards._source_float_frame_from_bytes(raw, "BF16")
                 assert frame == attempt._reference_frame(row, begin, count) == golden[begin * 4:(begin + count) * 4]
                 seen.append((row[0], begin, count))
                 attempt._Generation__cursor = ((index + 1, 0) if begin + count == width
@@ -981,7 +981,7 @@ def test_real_worker_seal_keeps_original_generation_through_reverse_signed_zero_
     native_type = _native.ReplicatedWorker
     factory = native_type._from_source_request  # required; never legacy fallback
     stage, seal_worker = generation._Generation._stage, generation._Generation._seal_worker
-    converter = source_io._source_float_frame_from_bytes
+    converter = checkpoint_shards._source_float_frame_from_bytes
     admit, preflight = replicated.admit_source, generation._preflight
     close_file = _AuthenticatedSourceFile.close
     converted, appended, retired, owners, attempts, phases, reread = [], [], [], [], [], [], []
@@ -1003,8 +1003,8 @@ def test_real_worker_seal_keeps_original_generation_through_reverse_signed_zero_
         stage(self, source, inventory)
         attempts.append(self)
         phases.append("stage")
-        for name in ("_files", "_locked", "_read_range", "_read_bounded", "_identity"):
-            scoped.setattr(source_io, name, _forbidden)
+        for name in ("_checkpoint_files", "_lock_checkpoint", "_read_range", "_read_bounded", "_checkpoint_identity"):
+            scoped.setattr(checkpoint_io, name, _forbidden)
 
     def converted_frame(raw, dtype):
         frame = converter(raw, dtype)
@@ -1113,7 +1113,7 @@ def test_real_worker_seal_keeps_original_generation_through_reverse_signed_zero_
         scoped.setattr(replicated, "admit_source", admitted)
         scoped.setattr(generation._Generation, "_stage", staged)
         scoped.setattr(generation._Generation, "_seal_worker", sealed_then_reread)
-        scoped.setattr(source_io, "_source_float_frame_from_bytes", converted_frame)
+        scoped.setattr(checkpoint_shards, "_source_float_frame_from_bytes", converted_frame)
         scoped.setattr(_native, "ReplicatedWorker", Constructors)
         scoped.setattr(_AuthenticatedSourceFile, "close", retired_file)
         _worker_run(experiment, manifest, role=role, scope=scope)
@@ -1216,7 +1216,7 @@ def test_worker_generation_native_faults_retire_native_and_all_files(tmp_path, m
     experiment = experiment.with_params(pipeline__components__linear__range_policy="checked")
     manifest = _run(experiment)
     factory = _native.ReplicatedWorker._from_source_request
-    converter = source_io._source_float_frame_from_bytes
+    converter = checkpoint_shards._source_float_frame_from_bytes
     before_fds = psutil.Process().num_fds()
     owners, appended, seals, closed, attempts, drain_errors = [], [], [], [], [], []
     scope = reserve_cleanup_slot()
@@ -1286,7 +1286,7 @@ def test_worker_generation_native_faults_retire_native_and_all_files(tmp_path, m
     monkeypatch.setattr(_native, "ReplicatedWorker", SimpleNamespace(_from_source_request=construct))
     monkeypatch.setattr(generation._Generation, "_stage", staged)
     if fault == "sign":
-        monkeypatch.setattr(source_io, "_source_float_frame_from_bytes", wrong_sign)
+        monkeypatch.setattr(checkpoint_shards, "_source_float_frame_from_bytes", wrong_sign)
     def cancelled():
         return ((fault == "cancel_after_last" and len(appended) == len(_WORDS))
                 or (fault == "cancel_after_seal" and bool(owners) and owners[0].sealed))

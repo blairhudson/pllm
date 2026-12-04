@@ -1,8 +1,8 @@
 """Bounded source reads, not model semantics or protected funding authority.
 
-Limits reuse the forward source envelope: 16-MiB metadata, 4-GiB snapshots,
-65,536 lexical/inventory nodes, and 1-MiB streaming chunks. Default-free callers
-keep their existing I/O behavior; a policy is explicitly passed on strict paths.
+The forward read policy and the protected checkpoint readers have distinct
+envelopes. Checked checkpoint paths bind both directory entries and targets;
+caller admission and model geometry remain outside this module.
 """
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from contextlib import contextmanager
 from pathlib import Path
 from types import BuiltinFunctionType, CodeType, FrameType, FunctionType, ModuleType, TracebackType
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 
 from pllm._json_census import JSONCensusError, json_census
 from .bundle_storage import CHUNK_BYTES
@@ -26,6 +26,275 @@ from .bundle_storage import CHUNK_BYTES
 
 class SourceReadError(ValueError):
     pass
+
+
+class DelegatedSourceError(ValueError):
+    """The protected checkpoint is incomplete, changed, or outside its bounds."""
+
+
+_MAX_SOURCE_BYTES = 8 << 20
+_MAX_METADATA_BYTES = 1 << 20
+_MAX_HEADER_BYTES = 64 << 10
+_MAX_TOKENIZER_BYTES = 256 << 10
+_MAX_FILES = 64
+_DECODER_SOURCE_BYTES = 4 << 30
+_DECODER_METADATA_BYTES = 32 << 20
+_DECODER_TOKENIZER_BYTES = 16 << 20
+_DECODER_HEADER_BYTES = 4 << 20
+_CHECKPOINT_CONFIG_BYTES = 16 << 10
+_METADATA_LIMITS = {
+    "config.json": _CHECKPOINT_CONFIG_BYTES,
+    "tokenizer.json": _MAX_TOKENIZER_BYTES,
+    "tokenizer_config.json": _CHECKPOINT_CONFIG_BYTES,
+    "special_tokens_map.json": _CHECKPOINT_CONFIG_BYTES,
+    "added_tokens.json": _CHECKPOINT_CONFIG_BYTES,
+    "generation_config.json": _CHECKPOINT_CONFIG_BYTES,
+    ".pllm-model.json": _MAX_HEADER_BYTES,
+}
+
+
+def _checkpoint_json(payload: bytes, label: str) -> dict[str, Any]:
+    """Decode a caller-bounded checkpoint document with legacy refusal semantics."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise ValueError("nonfinite JSON number")
+
+    try:
+        value = json.loads(payload, object_pairs_hook=pairs, parse_constant=constant)
+    except (ValueError, RecursionError, UnicodeError) as exc:
+        raise DelegatedSourceError(f"GKM invalid {label}") from exc
+    if type(value) is not dict:
+        raise DelegatedSourceError(f"GKM {label} must be a JSON object")
+    return value
+
+
+def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _checkpoint_identity(path: Path) -> tuple[int, ...]:
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise DelegatedSourceError(f"GKM source requires regular files: {path.name}")
+    # Include the directory entry as well as its target (local HF snapshots can
+    # use symlinks). ctime catches same-size writes with restored mtime.
+    return _stat_identity(path.lstat()) + _stat_identity(info)
+
+
+def _read_bounded(path: Path, limit: int) -> bytes:
+    before = _checkpoint_identity(path)
+    if before[9] > limit:
+        raise DelegatedSourceError(f"GKM {path.name} exceeds its byte limit")
+    return _read_range(path, before, 0, before[9], limit=limit)
+
+
+def _read_range(path, identity, offset, size, *, limit=_MAX_SOURCE_BYTES):
+    if (type(offset) is not int or type(size) is not int or offset < 0
+            or not 0 <= size <= min(limit, _DECODER_METADATA_BYTES) or offset + size > identity[9]):
+        raise DelegatedSourceError("GKM source read range exceeds admitted file bounds")
+    with path.open("rb") as stream:
+        if _stat_identity(os.fstat(stream.fileno())) != identity[6:]:
+            raise DelegatedSourceError("GKM source changed before reading")
+        stream.seek(offset)
+        raw = stream.read(size)
+        if len(raw) != size or _stat_identity(os.fstat(stream.fileno())) != identity[6:]:
+            raise DelegatedSourceError("GKM source changed or truncated while reading")
+    if _checkpoint_identity(path) != identity:
+        raise DelegatedSourceError("GKM source changed after reading")
+    return raw
+
+
+def _checkpoint_files(root: Path, source_bytes: int, capacity="capsule") -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """Bound directory traversal and every file before any shared hashing/reader."""
+    with os.scandir(root) as entries:
+        return _bounded_inventory((entry.name for entry in entries), source_bytes, capacity,
+                                  lambda name: _checkpoint_identity(root / name))
+
+
+def _bounded_inventory(names, source_bytes, capacity, identity_for):
+    """Apply shared inventory classification/bounds to a stream of all basenames."""
+    result = []
+    total = 0
+    expanded = capacity == "decoder"
+    metadata_limit = _DECODER_METADATA_BYTES if expanded else _MAX_METADATA_BYTES
+    header_limit = _DECODER_HEADER_BYTES if expanded else _MAX_HEADER_BYTES
+    limits = dict(_METADATA_LIMITS)
+    if expanded:
+        limits.update({"tokenizer.json": _DECODER_TOKENIZER_BYTES,
+                       "merges.txt": 8 << 20, "vocab.json": 8 << 20})
+    for count, name in enumerate(names):
+        if count >= _MAX_FILES:
+            raise DelegatedSourceError("GKM source file cardinality exceeds its limit")
+        if name in limits:
+            limit = limits[name]
+        elif name.endswith(".safetensors.index.json"):
+            limit = header_limit
+        elif name.endswith(".safetensors"):
+            limit = source_bytes + header_limit + 8
+        elif expanded and not name.endswith((".bin", ".gguf", ".npz", ".json")):
+            # Shared source locking ignores documentation and unrelated
+            # derived artifacts. Never read them; traversal remains bounded.
+            continue
+        else:
+            raise DelegatedSourceError(f"GKM unsupported source file: {name}")
+        identity = identity_for(name)
+        size = identity[9]
+        if size > limit:
+            raise DelegatedSourceError(f"GKM {name} exceeds its byte limit")
+        total += size
+        if total > source_bytes + metadata_limit:
+            raise DelegatedSourceError("GKM source files exceed their total byte limit")
+        result.append((name, identity))
+    names = {name for name, _ in result}
+    if not {"config.json", "tokenizer.json"} <= names:
+        raise DelegatedSourceError("GKM source requires config.json and complete tokenizer.json")
+    if not any(name.endswith(".safetensors") for name in names):
+        raise DelegatedSourceError("GKM source requires Safetensors weights")
+    return tuple(sorted(result))
+
+
+def _checkpoint_unchanged(root, source_bytes, identities, capacity="capsule"):
+    try:
+        current = _checkpoint_files(root, source_bytes, capacity)
+    except (OSError, DelegatedSourceError) as exc:
+        raise DelegatedSourceError("GKM source changed after admission") from exc
+    if current != identities:
+        raise DelegatedSourceError("GKM source changed after admission")
+
+
+def _lock_checkpoint(root, model, source_bytes, identities, capacity="capsule"):
+    """Run the actual shared lock implementation through a fixed-size file view."""
+    from pllm.model_loader import _source_lock
+
+    _checkpoint_unchanged(root, source_bytes, identities, capacity)
+    if not root.is_dir():
+        raise DelegatedSourceError("GKM local source changed after admission")
+    locked = _source_lock(_LockPath(root, dict(identities)), model)
+    _checkpoint_unchanged(root, source_bytes, identities, capacity)
+    return locked
+
+
+class _FixedReader:
+    """Finite stream for the shared EOF-based hasher; never chase an appended tail."""
+
+    def __init__(self, path, identity):
+        self.path, self.identity = path, identity
+        self.remaining = identity[9]
+
+    def _check(self):
+        if (_stat_identity(os.fstat(self.stream.fileno())) != self.identity[6:]
+                or _checkpoint_identity(self.path) != self.identity):
+            raise DelegatedSourceError("GKM source changed while hashing")
+
+    def __enter__(self):
+        self.stream = self.path.open("rb")
+        try:
+            self._check()
+        except BaseException:
+            self.stream.close()
+            raise
+        return self
+
+    def read(self, size=-1):
+        self._check()
+        if not self.remaining:
+            if self.stream.read(1):
+                raise DelegatedSourceError("GKM source grew while hashing")
+            self._check()
+            return b""
+        count = min(self.remaining, 64 << 10, self.remaining if size < 0 else size)
+        if count == 0:
+            return b""
+        block = self.stream.read(count)
+        if not block or len(block) > count:
+            raise DelegatedSourceError("GKM source truncated while hashing")
+        self.remaining -= len(block)
+        self._check()
+        return block
+
+    def __exit__(self, kind, *_exc):
+        try:
+            if kind is None:
+                self._check()
+        finally:
+            self.stream.close()
+
+
+@dataclass(frozen=True)
+class _LockPath:
+    """Restricted Path interface used by model_loader's unchanged lock helpers.
+
+    Glob enumerates only the admitted inventory, read_text uses an exact range,
+    and open supplies the finite stream above. No global monkeypatch, copied
+    lock schema, downloader, or unchecked filesystem rediscovery is involved.
+    """
+
+    root: Path
+    identities: Mapping[str, tuple] = field(compare=False, hash=False, repr=False)
+    filename: str | None = None
+
+    @property
+    def path(self):
+        return self.root if self.filename is None else self.root / self.filename
+
+    @property
+    def name(self):
+        return self.path.name
+
+    @property
+    def parent(self):
+        return self.path.parent
+
+    def __str__(self):
+        return str(self.path)
+
+    def __truediv__(self, name):
+        if self.filename is not None or Path(name).name != name:
+            raise DelegatedSourceError("GKM source lock requested an unadmitted path")
+        return _LockPath(self.root, self.identities, name)
+
+    def is_dir(self):
+        return self.filename is None
+
+    def is_file(self):
+        return self.filename in self.identities
+
+    def is_symlink(self):
+        return self.path.is_symlink()
+
+    def readlink(self):
+        return self.path.readlink()
+
+    def resolve(self, *, strict=False):
+        return self.path.resolve(strict=strict)
+
+    def glob(self, pattern):
+        return (self / name for name in self.identities if fnmatch.fnmatchcase(name, pattern))
+
+    def relative_to(self, other):
+        return self.path.relative_to(other.path)
+
+    def stat(self):
+        if _checkpoint_identity(self.path) != self.identities[self.filename]:
+            raise DelegatedSourceError("GKM source changed during lock inspection")
+        return self.path.stat()
+
+    def open(self, mode):
+        if mode != "rb":
+            raise DelegatedSourceError("GKM source lock is read-only")
+        return _FixedReader(self.path, self.identities[self.filename])
+
+    def read_text(self, encoding="utf-8"):
+        identity = self.identities[self.filename]
+        return _read_range(self.path, identity, 0, identity[9]).decode(encoding)
 
 
 def _source_lock_storage(lock, *, error_type=SourceReadError):

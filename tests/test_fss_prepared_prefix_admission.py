@@ -246,7 +246,7 @@ def test_real_inner_resolution_failure_notifies_once_before_metadata_retirement(
 
     monkeypatch.setattr(source, "_notify_failure", observe_notification)
     monkeypatch.setattr(source.tokenizer_admission, "reserve_decoder_metadata", reserve_metadata)
-    monkeypatch.setattr(source.io, "_identity", identity)
+    monkeypatch.setattr(source.io, "_checkpoint_identity", identity)
     def read(*args, **kwargs):
         pytest.fail("config identity refusal reached metadata/body bytes")
     monkeypatch.setattr(source.io, "_read_bounded", read)
@@ -273,7 +273,7 @@ def source_abort_owners(monkeypatch, forbidden_acquisition):
     # Empty tensor inventory avoids payload work; this is NOT source admission,
     # native execution, reservation funding or failed-close custody evidence.
     owned = _frozen_source()
-    contract = source.io._canonical({
+    contract = source._canonical({
         "source_float32_bytes": 1, "source_shapes": {},
         "numeric_profile": "metadata-only", "vocabulary": 1})
     state = SimpleNamespace(
@@ -289,7 +289,7 @@ def source_abort_owners(monkeypatch, forbidden_acquisition):
             assert actual_contract is contract
             if state.manifest_error:
                 raise state.original
-            return source.io._canonical({
+            return source._canonical({
                 "schema": "pllm.fss.channel.program.v1",
                 "contract": source.hashlib.sha256(contract).hexdigest(),
                 "input_digest": source.hashlib.sha256(

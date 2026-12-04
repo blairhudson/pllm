@@ -59,7 +59,7 @@ def client_memory_bytes(capacity):
     Native request/primitive limits remain unchanged. The extra Python/tokenizer
     ownership is charged through the ordinary process-wide memory reservation.
     """
-    from .delegated_source import _DECODER_TOKENIZER_BYTES
+    from .source_io import _DECODER_TOKENIZER_BYTES
     capacity_limits(capacity)
     return CLIENT_MEMORY + (4 * _DECODER_TOKENIZER_BYTES if capacity == "decoder" else 0)
 

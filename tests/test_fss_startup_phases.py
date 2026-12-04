@@ -137,7 +137,7 @@ def importer(tmp_path, monkeypatch):
     monkeypatch.setattr(source, "_tokenizer", lambda *_args:
                         event("tokenizer") or (tokenizer, canonical({"vocab_size": 32})))
     monkeypatch.setattr(source, "_rotary_specs", lambda _record: [("public.rope", [1, 2], 10000)])
-    monkeypatch.setattr(source.io, "_identity", lambda _path: (1,))
+    monkeypatch.setattr(source.io, "_checkpoint_identity", lambda _path: (1,))
     monkeypatch.setattr(source.io, "_read_bounded", bounded)
     monkeypatch.setattr(source.io, "_read_range", read_range)
     monkeypatch.setattr(source._native, "FssSourceBuilder", Builder, raising=False)

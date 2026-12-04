@@ -34,7 +34,7 @@ Metadata equality is observational, not an atomic namespace snapshot or a digest
 proof. Trusted callers must not inject asynchronous exceptions or replace os.
 Full six-field ancestor identities intentionally refuse even unrelated directory
 entry mutations observed during acquisition. The returned entry+target identity
-matches delegated_source; tokenizer_admission's projection omits mode, and its
+matches the checked checkpoint path; tokenizer_admission's projection omits mode, and its
 root check uses only (dev, ino). Neither projection replaces these stricter
 checks, nor does this acquisition replace either module's admission semantics.
 """
@@ -46,7 +46,7 @@ import os
 import stat
 import sys
 
-from ._authenticated_source_file import _identity
+from .source_io import _stat_identity as _identity
 
 _MAX_BYTES = 16 << 10
 _MAX_PATH_BYTES = 4096
@@ -66,7 +66,7 @@ class _ConfigLocator:
 @dataclass(frozen=True, slots=True)
 class _ConfigBytes:
     raw: bytes
-    # Same entry + target six-field identity as delegated_source._identity.
+    # Same entry + target six-field identity as the checked checkpoint path.
     identity: tuple[int, ...]
     root_identity: tuple[int, ...]
 

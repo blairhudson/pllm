@@ -14,7 +14,7 @@ from pllm import Model, model_loader
 from pllm.configuration import Deployment, ExecutionBudget, Experiment
 from pllm.profiles import PumaThreePartyCpu
 from pllm.protocols import PumaThreePartyDecoder
-from pllm.runtime import delegated_source as source_io
+from pllm.runtime import checkpoint_shards, delegated_source, source_io
 from pllm.runtime import replicated_source
 
 
@@ -55,7 +55,7 @@ def _experiment_fixture(path, *, weights="private", storage="expanded"):
         Deployment.local(root=str(path / "roles")),
         ExecutionBudget(requests=1, max_input_tokens=8, max_new_tokens=2))
     contract = json.loads(replicated_source._native.replicated_source_contract(
-        experiment.canonical_bytes(), source_io._encode_config(config), 8, 2,
+        experiment.canonical_bytes(), delegated_source._encode_config(config), 8, 2,
         "0" * 64, "0" * 64))
     save_file({key: np.ones(shape, dtype=np.float32) if "norm" in key
                else np.zeros(shape, dtype=np.float32)
@@ -73,16 +73,16 @@ def test_specs_only_admission_preserves_specs_locks_and_pin(tmp_path, monkeypatc
     root = Path(experiment.pipeline.model.source).resolve()
     checkpoint, lock_digest, lock = model_loader._source_lock(root, experiment.pipeline.model)
     experiment = experiment.with_params(pipeline__model__expected_checkpoint_digest=checkpoint)
-    config = source_io._encode_config(source_io._json(
+    config = delegated_source._encode_config(source_io._checkpoint_json(
         (root / "config.json").read_bytes(), "config.json"))
     contract = json.loads(replicated_source._native.replicated_source_contract(
         experiment.canonical_bytes(), config, experiment.budget.max_input_tokens,
         experiment.budget.max_new_tokens, "0" * 64, "0" * 64))
-    identities = source_io._files(root, contract["source_float32_bytes"], source_io._capacity(contract))
-    store, expected_specs = source_io._store(root, identities, contract)
+    identities = source_io._checkpoint_files(root, contract["source_float32_bytes"], delegated_source._capacity(contract))
+    store, expected_specs = delegated_source._store(root, identities, contract)
     store.clear_cache()
 
-    locked = source_io._locked
+    locked = source_io._lock_checkpoint
     native_contract = replicated_source._native.replicated_source_contract
     lock_calls, events = [], []
 
@@ -96,10 +96,10 @@ def test_specs_only_admission_preserves_specs_locks_and_pin(tmp_path, monkeypatc
         events.append("contract")
         return native_contract(*args)
 
-    monkeypatch.setattr(source_io, "_locked", observe_lock)
+    monkeypatch.setattr(source_io, "_lock_checkpoint", observe_lock)
     monkeypatch.setattr(replicated_source._native, "replicated_source_contract", observe_contract)
-    monkeypatch.setattr(source_io, "_AdmittedTensorStore", _forbidden)
-    monkeypatch.setattr(source_io, "_store", _forbidden)
+    monkeypatch.setattr(checkpoint_shards, "_AdmittedTensorStore", _forbidden)
+    monkeypatch.setattr(delegated_source, "_store", _forbidden)
     admitted = replicated_source.admit_source(experiment)
     assert admitted._tensor_specs == expected_specs
     assert admitted._identities == identities
@@ -109,7 +109,7 @@ def test_specs_only_admission_preserves_specs_locks_and_pin(tmp_path, monkeypatc
     assert len(lock_calls) == 2
     assert lock_calls[0] == lock_calls[1] == (
         root, experiment.pipeline.model, contract["source_float32_bytes"],
-        identities, source_io._capacity(contract), (checkpoint, lock_digest, lock))
+        identities, delegated_source._capacity(contract), (checkpoint, lock_digest, lock))
     assert lock_calls[0][0] is lock_calls[1][0] is admitted.path
     assert lock_calls[0][3] is lock_calls[1][3] is admitted._identities
     lock_calls.clear()
@@ -127,7 +127,7 @@ def test_specs_only_admission_preserves_specs_locks_and_pin(tmp_path, monkeypatc
 def test_trailing_inventory_mutation_refuses_before_content_lock(tmp_path, monkeypatch):
     experiment = _experiment_fixture(tmp_path)
     root = Path(experiment.pipeline.model.source)
-    unchanged = source_io._unchanged
+    unchanged = source_io._checkpoint_unchanged
     checks = []
 
     def mutate_at_trailing_check(path, size, identities, capacity="capsule"):
@@ -137,9 +137,9 @@ def test_trailing_inventory_mutation_refuses_before_content_lock(tmp_path, monke
                 stream.write(b"\0")
         return unchanged(path, size, identities, capacity)
 
-    monkeypatch.setattr(source_io, "_unchanged", mutate_at_trailing_check)
-    monkeypatch.setattr(source_io, "_AdmittedTensorStore", _forbidden)
-    monkeypatch.setattr(source_io, "_locked", _forbidden)
+    monkeypatch.setattr(source_io, "_checkpoint_unchanged", mutate_at_trailing_check)
+    monkeypatch.setattr(checkpoint_shards, "_AdmittedTensorStore", _forbidden)
+    monkeypatch.setattr(source_io, "_lock_checkpoint", _forbidden)
     with pytest.raises(source_io.DelegatedSourceError, match="source changed after admission"):
         replicated_source.admit_source(experiment)
     assert len(checks) == 2 and checks[0] is checks[1]

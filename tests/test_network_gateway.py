@@ -221,7 +221,7 @@ def _pending_selected_gateway(tmp_path, monkeypatch, *, oversized=False, source_
 def test_pending_catalog_and_rendered_overlimit_real_sidecar_never_activates(tmp_path, monkeypatch, route):
     from pllm import _native, modeling
     from pllm.deployment import execution
-    from pllm.runtime import delegated_client, delegated_decoder, delegated_source, responses
+    from pllm.runtime import delegated_client, delegated_decoder, delegated_source, responses, source_io
 
     app, model_id, old, core, state = _pending_selected_gateway(tmp_path, monkeypatch, oversized=True)
     headers = {"authorization": "Bearer pending-local"}
@@ -272,7 +272,7 @@ def test_pending_catalog_and_rendered_overlimit_real_sidecar_never_activates(tmp
                 (delegated_source, "_files", "delegated_source._files"),
                 (delegated_source, "_store", "delegated_source._store"),
                 (delegated_source, "_locked", "delegated_source._locked"),
-                (delegated_source, "_read_range", "delegated_source._read_range"),
+                (source_io, "_read_range", "source_io._read_range"),
                 (delegated_source, "decoder_contract", "delegated_source.decoder_contract"),
                 (delegated_decoder, "decoder_contract", "delegated_decoder.decoder_contract"),
                 (_native, "gkm_decoder_contract", "_native.gkm_decoder_contract"),

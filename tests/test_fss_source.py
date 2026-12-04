@@ -680,7 +680,7 @@ def test_store_retires_document_roots_before_next_read_and_store(tmp_path, monke
         header = {"__metadata__": {"format": "pt"},
                   name: {"shape": shape, "dtype": dtype, "data_offsets": [0, size]}}
         write_tensor_file(tmp_path / filename, header, b"\0" * size)
-        identity = source.io._identity(tmp_path / filename)
+        identity = source.io._checkpoint_identity(tmp_path / filename)
         identities.append((filename, identity))
         expected_specs[name] = (filename, tuple(shape), dtype, identity[9] - size, size)
         locations[name] = filename
@@ -688,11 +688,11 @@ def test_store_retires_document_roots_before_next_read_and_store(tmp_path, monke
     if with_index:
         (tmp_path / index_name).write_bytes(canonical({
             "weight_map": locations, "unknown_extra": {"nested": ["accepted", {"version": 1}]}}))
-        identities.append((index_name, source.io._identity(tmp_path / index_name)))
+        identities.append((index_name, source.io._checkpoint_identity(tmp_path / index_name)))
     identities = tuple(identities)
     contract = {"source_shapes": {name: shape for name, shape, _, _ in tensors}}
     document, read_range = source._document, source.io._read_range
-    read_bounded, admitted_store = source.io._read_bounded, source.io._AdmittedTensorStore
+    read_bounded, admitted_store = source.io._read_bounded, source.checkpoint_shards._AdmittedTensorStore
     shard_refs, shard_bundles, index_refs, events = [], [], [], []
 
     class TrackedDict(dict):
@@ -770,7 +770,7 @@ def test_store_retires_document_roots_before_next_read_and_store(tmp_path, monke
     monkeypatch.setattr(source, "_document", track_document)
     monkeypatch.setattr(source.io, "_read_range", track_range)
     monkeypatch.setattr(source.io, "_read_bounded", track_bounded)
-    monkeypatch.setattr(source.io, "_AdmittedTensorStore", construct_store)
+    monkeypatch.setattr(source.checkpoint_shards, "_AdmittedTensorStore", construct_store)
     store, specs = source._store(tmp_path, identities, contract)
     assert len(shard_bundles) == 2 and all(not bundle for bundle in shard_bundles)
     assert type(store) is admitted_store
@@ -788,8 +788,8 @@ def test_store_retires_document_roots_before_next_read_and_store(tmp_path, monke
 def test_store_empty_header_rejects_before_container_retirement(tmp_path, monkeypatch, header):
     path = tmp_path / "model.safetensors"
     write_tensor_file(path, header, b"")
-    identities = ((path.name, source.io._identity(path)),)
-    monkeypatch.setattr(source.io, "_AdmittedTensorStore", forbidden)
+    identities = ((path.name, source.io._checkpoint_identity(path)),)
+    monkeypatch.setattr(source.checkpoint_shards, "_AdmittedTensorStore", forbidden)
     with pytest.raises(source.FssSourceError, match="^FuseFSS source tensor cardinality differs$"):
         source._store(tmp_path, identities, {"source_shapes": {"weight": [1]}})
 
@@ -1078,7 +1078,7 @@ def test_missing_native_gate_before_filesystem(tmp_path, monkeypatch):
 @pytest.mark.parametrize("rows,outputs", [(3, 3), (16, 2)])
 def test_geometry_precedes_lock_hash_headers_and_tokenizer(tmp_path, monkeypatch, bridge, rows, outputs):
     write_checkpoint(tmp_path, vocabulary=8193 if rows == 3 else 32)
-    monkeypatch.setattr(source.io, "_locked", forbidden)
+    monkeypatch.setattr(source.io, "_lock_checkpoint", forbidden)
     monkeypatch.setattr(source, "_store", forbidden)
     monkeypatch.setattr(source, "_tokenizer", forbidden)
     with pytest.raises(ValueError, match="native geometry bound"):
@@ -1167,7 +1167,7 @@ def test_large_tensor_streams_bounded_frames_without_full_reader(tmp_path, bridg
     _, originals = write_checkpoint(tmp_path, vocabulary=8192, all_dtype=dtype)
     admitted = admit(bridge, tmp_path)
     monkeypatch.setattr(SafeTensorStore, "get", forbidden)
-    monkeypatch.setattr(source.io, "_source_float_frame", forbidden)
+    monkeypatch.setattr(source.checkpoint_shards, "_source_float_frame", forbidden)
     with source.load_role_source(bridge.experiment, source=admitted, expected_pins=admitted.snapshot_pins) as loaded:
         frames = [row for row in loaded.native_program.builder.frames if row[0] == "transformer.wte.weight"]
         assert [row[2] for row in frames] == ([0, 16384] if dtype == "F32" else [0])

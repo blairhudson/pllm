@@ -560,7 +560,7 @@ def _fss_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound, check
     from .fss_protocol import ROLE_MEMORY, FRAME_LIMIT, ADMISSION_LIMIT, CONTROL_LIMIT, ROLES
     from .fss_tape import MAX_PACKET_BYTES, capacity_limits
     from .fss_transport import client_memory_bytes, price_transport, transport_capacity, MAX_GUARD_DISK_BYTES
-    from . import delegated_source as source_io
+    from . import source_io
     from .fss_source import _FRAME, _check_contract_policy, _RESOLVED_DESCRIPTOR_BACKING_BYTES
     from .tokenizer_admission import DECODER_METADATA_MEMORY_BYTES, reserve_decoder_metadata
     from .fss_child_status import (SUPERVISOR_MEMORY_BYTES, WORKER_MEMORY_BYTES,

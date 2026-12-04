@@ -14,13 +14,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from fnmatch import fnmatchcase
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
-import stat
 from types import MappingProxyType
 from typing import Any
 
@@ -30,306 +27,48 @@ from pllm.configuration import Experiment, Model
 from pllm import _native, model_loader
 from pllm.modeling import ModelPlan
 
+from . import checkpoint_shards, source_io, tokenizer_admission
 from .checkpoint_shards import FLOAT_DTYPES as _DTYPES, parse_shards
 from .delegated_decoder import _MAX_CONFIG_BYTES, _encode_config, decoder_contract
 from .loaders import _architecture, _int
 from .models import ModelManifest
-from .safetensors_store import SafeTensorStore, TensorLocation
+from .safetensors_store import SafeTensorStore
 from .semantic_tensors import preflight_semantic_checkpoint, required_checkpoint_tensors
-from . import tokenizer_admission
+from .source_io import (
+    DelegatedSourceError as DelegatedSourceError,
+    _DECODER_HEADER_BYTES, _DECODER_METADATA_BYTES, _DECODER_SOURCE_BYTES, _DECODER_TOKENIZER_BYTES,
+    _MAX_FILES, _MAX_HEADER_BYTES, _MAX_METADATA_BYTES, _MAX_SOURCE_BYTES, _MAX_TOKENIZER_BYTES,
+    _checkpoint_json as _json,
+)
 from .transformer_client import TokenizersJSONTokenizer
 
 
-_MAX_SOURCE_BYTES = 8 << 20
-_MAX_METADATA_BYTES = 1 << 20
-_MAX_HEADER_BYTES = 64 << 10
-_MAX_TOKENIZER_BYTES = 256 << 10
-_MAX_FILES = 64
 _MAX_EXPERIMENT_BYTES = 32 << 10
-_DECODER_SOURCE_BYTES = 4 << 30
-_DECODER_METADATA_BYTES = 32 << 20
-_DECODER_TOKENIZER_BYTES = 16 << 20
-_DECODER_HEADER_BYTES = 4 << 20
 _DECODER_SCHEMA = "pllm.gkm.decoder-reference.v1"
 _RUNTIME_SCHEMA = "pllm.gkm.sdk-contract.v1"
-_METADATA_LIMITS = {
-    "config.json": _MAX_CONFIG_BYTES,
-    "tokenizer.json": _MAX_TOKENIZER_BYTES,
-    "tokenizer_config.json": _MAX_CONFIG_BYTES,
-    "special_tokens_map.json": _MAX_CONFIG_BYTES,
-    "added_tokens.json": _MAX_CONFIG_BYTES,
-    "generation_config.json": _MAX_CONFIG_BYTES,
-    ".pllm-model.json": _MAX_HEADER_BYTES,
-}
 
 
-class DelegatedSourceError(ValueError):
-    """The source is incomplete, changed, or outside the bounded GKM contract."""
-
-
-def _canonical(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False, allow_nan=False).encode()
-
-
-def _json(payload: bytes, label: str) -> dict[str, Any]:
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    def constant(value):
-        raise ValueError("nonfinite JSON number")
-
-    try:
-        value = json.loads(payload, object_pairs_hook=pairs, parse_constant=constant)
-    except (ValueError, RecursionError, UnicodeError) as exc:
-        raise DelegatedSourceError(f"GKM invalid {label}") from exc
-    if type(value) is not dict:
-        raise DelegatedSourceError(f"GKM {label} must be a JSON object")
-    return value
-
-
-def _stat_identity(value) -> tuple[int, ...]:
-    return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
-            value.st_mtime_ns, value.st_ctime_ns)
-
-
-def _identity(path: Path) -> tuple[int, ...]:
-    info = path.stat()
-    if not stat.S_ISREG(info.st_mode):
-        raise DelegatedSourceError(f"GKM source requires regular files: {path.name}")
-    # Include the directory entry as well as its target (local HF snapshots can
-    # use symlinks). ctime catches same-size writes with restored mtime.
-    return _stat_identity(path.lstat()) + _stat_identity(info)
-
-
-def _read_bounded(path: Path, limit: int) -> bytes:
-    before = _identity(path)
-    if before[9] > limit:
-        raise DelegatedSourceError(f"GKM {path.name} exceeds its byte limit")
-    return _read_range(path, before, 0, before[9], limit=limit)
-
-
-def _files(root: Path, source_bytes: int, capacity="capsule") -> tuple[tuple[str, tuple[int, ...]], ...]:
-    """Bound directory traversal and every file before any shared hashing/reader."""
-    with os.scandir(root) as entries:
-        return _bounded_inventory((entry.name for entry in entries), source_bytes, capacity,
-                                  lambda name: _identity(root / name))
-
-
-def _bounded_inventory(names, source_bytes, capacity, identity_for):
-    """Apply shared inventory classification/bounds to a stream of all basenames."""
-    result = []
-    total = 0
-    expanded = capacity == "decoder"
-    metadata_limit = _DECODER_METADATA_BYTES if expanded else _MAX_METADATA_BYTES
-    header_limit = _DECODER_HEADER_BYTES if expanded else _MAX_HEADER_BYTES
-    limits = dict(_METADATA_LIMITS)
-    if expanded:
-        limits.update({"tokenizer.json": _DECODER_TOKENIZER_BYTES,
-                       "merges.txt": 8 << 20, "vocab.json": 8 << 20})
-    for count, name in enumerate(names):
-        if count >= _MAX_FILES:
-            raise DelegatedSourceError("GKM source file cardinality exceeds its limit")
-        if name in limits:
-            limit = limits[name]
-        elif name.endswith(".safetensors.index.json"):
-            limit = header_limit
-        elif name.endswith(".safetensors"):
-            limit = source_bytes + header_limit + 8
-        elif expanded and not name.endswith((".bin", ".gguf", ".npz", ".json")):
-            # Shared source locking ignores documentation and unrelated
-            # derived artifacts. Never read them; traversal remains bounded.
-            continue
-        else:
-            raise DelegatedSourceError(f"GKM unsupported source file: {name}")
-        identity = identity_for(name)
-        size = identity[9]
-        if size > limit:
-            raise DelegatedSourceError(f"GKM {name} exceeds its byte limit")
-        total += size
-        if total > source_bytes + metadata_limit:
-            raise DelegatedSourceError("GKM source files exceed their total byte limit")
-        result.append((name, identity))
-    names = {name for name, _ in result}
-    if not {"config.json", "tokenizer.json"} <= names:
-        raise DelegatedSourceError("GKM source requires config.json and complete tokenizer.json")
-    if not any(name.endswith(".safetensors") for name in names):
-        raise DelegatedSourceError("GKM source requires Safetensors weights")
-    return tuple(sorted(result))
-
-
-def _unchanged(root, source_bytes, identities, capacity="capsule"):
-    try:
-        current = _files(root, source_bytes, capacity)
-    except (OSError, DelegatedSourceError) as exc:
-        raise DelegatedSourceError("GKM source changed after admission") from exc
-    if current != identities:
-        raise DelegatedSourceError("GKM source changed after admission")
-
-
-def _locked(root, model, source_bytes, identities, capacity="capsule"):
-    """Run the actual shared lock implementation through a fixed-size file view."""
-    _unchanged(root, source_bytes, identities, capacity)
-    if not root.is_dir():
-        raise DelegatedSourceError("GKM local source changed after admission")
-    locked = model_loader._source_lock(_LockPath(root, dict(identities)), model)
-    _unchanged(root, source_bytes, identities, capacity)
-    return locked
-
-
-class _FixedReader:
-    """Finite stream for the shared EOF-based hasher; never chase an appended tail."""
-
-    def __init__(self, path, identity):
-        self.path, self.identity = path, identity
-        self.remaining = identity[9]
-
-    def _check(self):
-        if (_stat_identity(os.fstat(self.stream.fileno())) != self.identity[6:]
-                or _identity(self.path) != self.identity):
-            raise DelegatedSourceError("GKM source changed while hashing")
-
-    def __enter__(self):
-        self.stream = self.path.open("rb")
-        try:
-            self._check()
-        except BaseException:
-            self.stream.close()
-            raise
-        return self
-
-    def read(self, size=-1):
-        self._check()
-        if not self.remaining:
-            if self.stream.read(1):
-                raise DelegatedSourceError("GKM source grew while hashing")
-            self._check()
-            return b""
-        count = min(self.remaining, 64 << 10, self.remaining if size < 0 else size)
-        if count == 0:
-            return b""
-        block = self.stream.read(count)
-        if not block or len(block) > count:
-            raise DelegatedSourceError("GKM source truncated while hashing")
-        self.remaining -= len(block)
-        self._check()
-        return block
-
-    def __exit__(self, kind, *_exc):
-        try:
-            if kind is None:
-                self._check()
-        finally:
-            self.stream.close()
-
-
-@dataclass(frozen=True)
-class _LockPath:
-    """Restricted Path interface used by model_loader's unchanged lock helpers.
-
-    Glob enumerates only the admitted inventory, read_text uses an exact range,
-    and open supplies the finite stream above. No global monkeypatch, copied
-    lock schema, downloader, or unchecked filesystem rediscovery is involved.
-    """
-
-    root: Path
-    identities: Mapping[str, tuple] = field(compare=False, hash=False, repr=False)
-    filename: str | None = None
-
-    @property
-    def path(self):
-        return self.root if self.filename is None else self.root / self.filename
-
-    @property
-    def name(self):
-        return self.path.name
-
-    @property
-    def parent(self):
-        return self.path.parent
-
-    def __str__(self):
-        return str(self.path)
-
-    def __truediv__(self, name):
-        if self.filename is not None or Path(name).name != name:
-            raise DelegatedSourceError("GKM source lock requested an unadmitted path")
-        return _LockPath(self.root, self.identities, name)
-
-    def is_dir(self):
-        return self.filename is None
-
-    def is_file(self):
-        return self.filename in self.identities
-
-    def is_symlink(self):
-        return self.path.is_symlink()
-
-    def readlink(self):
-        return self.path.readlink()
-
-    def resolve(self, *, strict=False):
-        return self.path.resolve(strict=strict)
-
-    def glob(self, pattern):
-        return (self / name for name in self.identities if fnmatchcase(name, pattern))
-
-    def relative_to(self, other):
-        return self.path.relative_to(other.path)
-
-    def stat(self):
-        if _identity(self.path) != self.identities[self.filename]:
-            raise DelegatedSourceError("GKM source changed during lock inspection")
-        return self.path.stat()
-
-    def open(self, mode):
-        if mode != "rb":
-            raise DelegatedSourceError("GKM source lock is read-only")
-        return _FixedReader(self.path, self.identities[self.filename])
-
-    def read_text(self, encoding="utf-8"):
-        identity = self.identities[self.filename]
-        return _read_range(self.path, identity, 0, identity[9]).decode(encoding)
-
-
-def _read_range(path, identity, offset, size, *, limit=_MAX_SOURCE_BYTES):
-    if (type(offset) is not int or type(size) is not int or offset < 0
-            or not 0 <= size <= min(limit, _DECODER_METADATA_BYTES) or offset + size > identity[9]):
-        raise DelegatedSourceError("GKM source read range exceeds admitted file bounds")
-    with path.open("rb") as stream:
-        if _stat_identity(os.fstat(stream.fileno())) != identity[6:]:
-            raise DelegatedSourceError("GKM source changed before reading")
-        stream.seek(offset)
-        raw = stream.read(size)
-        if len(raw) != size or _stat_identity(os.fstat(stream.fileno())) != identity[6:]:
-            raise DelegatedSourceError("GKM source changed or truncated while reading")
-    if _identity(path) != identity:
-        raise DelegatedSourceError("GKM source changed after reading")
-    return raw
-
-
-def _initialize_tensor_metadata(store, root, specs):
-    """Install already parsed metadata without invoking filesystem discovery."""
-    store.root = root
-    store._specs = dict(specs)
-    store._locations = {
-        name: TensorLocation(name, root / row[0] if root is not None else Path(row[0]))
-        for name, row in specs.items()
-    }
-    store._metadata = {name: (row[1], row[2]) for name, row in specs.items()}
-    store._cache, store._file_signatures, store.quantization = {}, {}, {}
+# Existing delegated callers import these internal entry points.
+_canonical = model_loader._canonical
+_AdmittedTensorStore = checkpoint_shards._AdmittedTensorStore
+_source_float_frame = checkpoint_shards._source_float_frame
+_source_float_frame_from_bytes = checkpoint_shards._source_float_frame_from_bytes
+_identity = source_io._checkpoint_identity
+_stat_identity = source_io._stat_identity
+_read_bounded = source_io._read_bounded
+_read_range = source_io._read_range
+_files = source_io._checkpoint_files
+_unchanged = source_io._checkpoint_unchanged
+_locked = source_io._lock_checkpoint
+_FixedReader = source_io._FixedReader
+_LockPath = source_io._LockPath
 
 
 class _MetadataTensorStore(SafeTensorStore):
     """Resolution/semantic preflight only; no inherited path-read fallback."""
 
     def __init__(self, specs):
-        _initialize_tensor_metadata(self, None, specs)
+        checkpoint_shards._initialize_tensor_metadata(self, None, specs)
 
     def _tensor_metadata(self, key_or_suffix):
         key = self.resolve(key_or_suffix)
@@ -343,23 +82,6 @@ class _MetadataTensorStore(SafeTensorStore):
 
     _discover = _load_quantization_config = _unavailable
     get = get_slice = iter_slices = source_signature = _unavailable
-
-
-class _AdmittedTensorStore(SafeTensorStore):
-    """Shared resolution/conversion with frozen metadata and checked range reads."""
-
-    def __init__(self, root, identities, specs):
-        # The ordinary constructor re-opens config/headers. All metadata here
-        # already came from bounded reads; inherited metadata access never reopens.
-        _initialize_tensor_metadata(self, root, specs)
-        self._identities = dict(identities)
-
-    def get(self, key_or_suffix, *, dtype=np.float32):
-        key = self.resolve(key_or_suffix)
-        filename, shape, source_dtype, offset, size = self._specs[key]
-        raw = _read_range(self.root / filename, self._identities[filename], offset, size)
-        value = np.frombuffer(raw, dtype=_DTYPES[source_dtype]).reshape(shape)
-        return self._convert(value, dtype)
 
 
 def _tensor_geometry(contract):
@@ -449,12 +171,12 @@ def _checked_path_metadata(root: Path, identities, contract):
     """Ordinary checked-path adapter for the shared bounded metadata parser."""
     geometry = _tensor_geometry(contract)
     capacity = _capacity(contract)
-    _unchanged(root, contract["source_float32_bytes"], identities, capacity)
+    source_io._checkpoint_unchanged(root, contract["source_float32_bytes"], identities, capacity)
     by_name = dict(identities)
     inventory = tuple((name, identity[9]) for name, identity in identities)
 
     def read_at(name, offset, count):
-        return _read_range(root / name, by_name[name], offset, count)
+        return source_io._read_range(root / name, by_name[name], offset, count)
 
     metadata, specs = _parse_tensor_inventory(inventory, read_at, geometry, strict_inventory=False)
     return metadata, specs, capacity
@@ -464,7 +186,7 @@ def _checked_path_specs(root: Path, identities, contract) -> tuple:
     """Admit path-backed specs without constructing a tensor-value owner."""
     metadata, specs, capacity = _checked_path_metadata(root, identities, contract)
     del metadata
-    _unchanged(root, contract["source_float32_bytes"], identities, capacity)
+    source_io._checkpoint_unchanged(root, contract["source_float32_bytes"], identities, capacity)
     return specs
 
 
@@ -472,9 +194,9 @@ def _store(root: Path, identities, contract) -> tuple[SafeTensorStore, tuple]:
     """Keep value-owner construction before the trailing inventory check."""
     metadata, specs, capacity = _checked_path_metadata(root, identities, contract)
     # Public specs remain sorted, but ordinary keys() retains shard/header order.
-    store = _AdmittedTensorStore(root, identities, metadata._specs)
+    store = checkpoint_shards._AdmittedTensorStore(root, identities, metadata._specs)
     del metadata
-    _unchanged(root, contract["source_float32_bytes"], identities, capacity)
+    source_io._checkpoint_unchanged(root, contract["source_float32_bytes"], identities, capacity)
     return store, specs
 
 
@@ -743,21 +465,6 @@ class AdmittedSource:
             if importer is not None:
                 importer.abort()
             store.clear_cache()
-
-
-def _source_float_frame(path, identity, offset, count, dtype):
-    raw = _read_range(path, identity, offset, count * _DTYPES[dtype].itemsize)
-    return _source_float_frame_from_bytes(raw, dtype)
-
-
-def _source_float_frame_from_bytes(raw, dtype):
-    """Canonical conversion only; no path lookup or source authority."""
-    value = np.frombuffer(raw, dtype=_DTYPES[dtype])
-    # Reuse the source reader's exact F16/BF16 conversion, including signed zero.
-    value = SafeTensorStore._convert(value, np.dtype("<f4"))
-    if not np.all(np.isfinite(value)):
-        raise DelegatedSourceError("GKM source tensor has invalid values")
-    return value.tobytes(order="C")
 
 
 @dataclass(frozen=True, slots=True, init=False)

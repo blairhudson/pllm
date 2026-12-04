@@ -15,7 +15,8 @@ import pytest
 
 from pllm.deployment import resources
 from pllm.runtime import benchmark_memory
-from pllm.runtime import delegated_source as shard_io, replicated_worker as worker
+from pllm.runtime import delegated_source, source_io as shard_io
+from pllm.runtime import replicated_worker as worker
 from pllm.runtime.delegated_protocol import pack, unpack
 from pllm.runtime.replicated_protocol import ROLES
 from pllm.runtime.replicated_source import ReplicatedSource, admit_source
@@ -152,7 +153,7 @@ def _fixture(tmp_path, monkeypatch, *, swap=False, short_when=None):
     path = root / _SHARD
     selected = _literal(swap=swap)
     path.write_bytes(selected)
-    identity = shard_io._identity(path)
+    identity = shard_io._checkpoint_identity(path)
     assert identity[9] == len(selected)
     source_bytes, reread = _bound_readers(selected, memoryview(selected), memoryview(selected))
     original_range, original_open = shard_io._read_range, shard_io._LockPath.open
@@ -160,7 +161,7 @@ def _fixture(tmp_path, monkeypatch, *, swap=False, short_when=None):
 
     def check_inventory():
         assert {p.name for p in root.iterdir() if _is_shard(p.name)} == {_SHARD}
-        assert shard_io._identity(path) == identity
+        assert shard_io._checkpoint_identity(path) == identity
 
     def read_range(candidate, admitted, offset, size, *, limit=shard_io._MAX_SOURCE_BYTES):
         if candidate.parent != root or not _is_shard(candidate.name):
@@ -224,7 +225,7 @@ def _fixture(tmp_path, monkeypatch, *, swap=False, short_when=None):
 
 def _assert_inventory(source):
     assert {k: tuple(v) for k, v in source.contract["source_shapes"].items()} == _SHAPES
-    store, specs = shard_io._store(source.path, source._identities, source.contract)
+    store, specs = delegated_source._store(source.path, source._identities, source.contract)
     try:
         assert specs == source._tensor_specs
         expected = {r.name: (_SHARD, r.shape, r.dtype, *r.span) for r in _RECORDS}

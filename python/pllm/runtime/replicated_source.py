@@ -13,7 +13,8 @@ from pllm.deployment.resources import (
     _CleanupSlot, _MemoryReservation, _admit_raw_disk_lease, _clear_raw_disk_backing,
     reserve_incremental_disk, reserve_incremental_memory,
 )
-from . import delegated_source as source_io
+from . import checkpoint_shards, delegated_source, source_io
+from .delegated_decoder import _encode_config
 from .replicated_protocol import execution_binding, storage_policy, validate_execution_binding, STREAM_MEMORY, REQUEST_MEMORY
 
 
@@ -350,7 +351,7 @@ def validate_execution(experiment, contract):
         raise ValueError("replicated source execution contract differs from Experiment")
 
 
-class ReplicatedSource(source_io.AdmittedSource):
+class ReplicatedSource(delegated_source.AdmittedSource):
     __slots__ = ()
 
     def runtime_contract(self, experiment, rows, outputs):
@@ -369,9 +370,9 @@ class ReplicatedSource(source_io.AdmittedSource):
 
     def _append_source(self, shapes, append, cancelled):
         expected = (self.checkpoint_digest, self.source_lock_digest, self.source_lock)
-        if source_io._locked(self.path, self.model, self.source_float32_bytes, self._identities, self.capacity) != expected:
+        if source_io._lock_checkpoint(self.path, self.model, self.source_float32_bytes, self._identities, self.capacity) != expected:
             raise ValueError("replicated source changed after admission")
-        store, specs = source_io._store(self.path, self._identities, self.contract)
+        store, specs = delegated_source._store(self.path, self._identities, self.contract)
         try:
             if specs != self._tensor_specs:
                 raise ValueError("replicated source metadata changed")
@@ -380,16 +381,17 @@ class ReplicatedSource(source_io.AdmittedSource):
                 filename, actual_shape, dtype, offset, size = specs[store.resolve(key)]
                 if tuple(shape) != actual_shape:
                     raise ValueError("replicated source shape changed")
-                itemsize = source_io._DTYPES[dtype].itemsize
+                itemsize = checkpoint_shards.FLOAT_DTYPES[dtype].itemsize
                 for begin in range(0, math.prod(shape), 4096):
                     if cancelled():
                         raise ValueError("replicated source import cancelled")
                     count = min(4096, math.prod(shape) - begin)
-                    frame = source_io._source_float_frame(self.path / filename, identities[filename],
-                                                         offset + begin * itemsize, count, dtype)
+                    frame = checkpoint_shards._source_float_frame(
+                        self.path / filename, identities[filename], offset + begin * itemsize, count, dtype,
+                    )
                     append(key, begin, frame)
                     del frame
-            if source_io._locked(self.path, self.model, self.source_float32_bytes, self._identities, self.capacity) != expected:
+            if source_io._lock_checkpoint(self.path, self.model, self.source_float32_bytes, self._identities, self.capacity) != expected:
                 raise ValueError("replicated source changed during import")
         finally:
             store.clear_cache()
@@ -492,10 +494,10 @@ def admit_source(experiment: Experiment) -> ReplicatedSource:
     if not root.is_dir():
         raise ValueError("replicated source requires an admitted HF/Safetensors directory")
     root = root.resolve()
-    original_identity = source_io._identity(root / "config.json")
-    original = source_io._read_bounded(root / "config.json", 16384)
-    raw = source_io._json(original, "config.json")
-    config = source_io._encode_config(raw)
+    original_identity = source_io._checkpoint_identity(root / "config.json")
+    original = source_io._read_bounded(root / "config.json", source_io._CHECKPOINT_CONFIG_BYTES)
+    raw = source_io._checkpoint_json(original, "config.json")
+    config = _encode_config(raw)
     for value in (raw, raw.get("text_config", {})):
         if isinstance(value, dict) and any(value.get(key) is not None for key in ("quantization", "quantization_config")):
             raise ValueError("replicated source requires original floating-point tensors")
@@ -503,32 +505,33 @@ def admit_source(experiment: Experiment) -> ReplicatedSource:
     contract = _native.replicated_source_contract(encoded, config, rows, outputs, "0" * 64, "0" * 64)
     metadata = json.loads(contract)
     validate_execution(experiment, metadata)
-    capacity = source_io._capacity(metadata)
+    capacity = delegated_source._capacity(metadata)
     size = metadata["source_float32_bytes"]
-    identities = source_io._files(root, size, capacity)
+    identities = source_io._checkpoint_files(root, size, capacity)
     if dict(identities)["config.json"] != original_identity:
         raise ValueError("replicated configuration changed during admission")
-    specs = source_io._checked_path_specs(root, identities, metadata)
-    checkpoint, lock_digest, lock = source_io._locked(root, model, size, identities, capacity)
+    specs = delegated_source._checked_path_specs(root, identities, metadata)
+    checkpoint, lock_digest, lock = source_io._lock_checkpoint(root, model, size, identities, capacity)
     # Independent caller expectation binds live inventory before any native
     # publisher/worker acquisition. Not authenticated later-frame custody,
     # funding, activation, or permission to substitute a different source.
     if model.expected_checkpoint_digest is not None and checkpoint != model.expected_checkpoint_digest:
         raise ValueError("replicated source checkpoint differs from expected_checkpoint_digest")
     hashes = {row["path"]: row["sha256"] for row in lock["files"]}
-    tokenizer = source_io._read_bounded(root / "tokenizer.json", (16 << 20) if capacity == "decoder" else (256 << 10))
+    tokenizer_limit = source_io._DECODER_TOKENIZER_BYTES if capacity == "decoder" else source_io._MAX_TOKENIZER_BYTES
+    tokenizer = source_io._read_bounded(root / "tokenizer.json", tokenizer_limit)
     tokenizer_digest = hashlib.sha256(tokenizer).hexdigest()
     if hashes["config.json"] != hashlib.sha256(original).hexdigest() or hashes["tokenizer.json"] != tokenizer_digest:
         raise ValueError("replicated source bytes differ from lock")
     contract = _native.replicated_source_contract(encoded, config, rows, outputs, lock_digest, tokenizer_digest)
     validate_execution(experiment, json.loads(contract))
-    manifest = source_io._manifest(root, model, raw, identities)
-    descriptor = source_io._tokenizer(root, manifest, manifest.metadata["text_config"], metadata)
-    if descriptor.pop("model") != tokenizer or source_io._locked(root, model, size, identities, capacity) != (checkpoint, lock_digest, lock):
+    manifest = delegated_source._manifest(root, model, raw, identities)
+    descriptor = delegated_source._tokenizer(root, manifest, manifest.metadata["text_config"], metadata)
+    if descriptor.pop("model") != tokenizer or source_io._lock_checkpoint(root, model, size, identities, capacity) != (checkpoint, lock_digest, lock):
         raise ValueError("replicated source changed during admission")
     manifest.metadata.update(model_spec=model.to_spec(), checkpoint_digest=checkpoint,
                              source_lock_digest=lock_digest, source_lock=lock, config_only=False)
     manifest.chat_template = descriptor["chat_template"]
     return ReplicatedSource(model, root, config, original, contract, checkpoint, lock_digest, tokenizer,
-        tokenizer_digest, source_io._canonical(lock), source_io._canonical(manifest.to_dict(include_fingerprint=False)),
-        source_io._canonical(descriptor), identities, specs, encoded, contract)
+        tokenizer_digest, model_loader._canonical(lock), model_loader._canonical(manifest.to_dict(include_fingerprint=False)),
+        model_loader._canonical(descriptor), identities, specs, encoded, contract)

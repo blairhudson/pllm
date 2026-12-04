@@ -1531,7 +1531,7 @@ def test_canonical_combined_cap_preserves_oracle_allowance(
 
 def test_corrected_prompt_oversized_geometry_refuses_before_native_or_checkpoint_body(monkeypatch):
     from pllm.deployment import resources
-    from pllm.runtime import benchmark_memory as memory, delegated_source, tokenizer_admission
+    from pllm.runtime import benchmark_memory as memory, delegated_source, source_io, tokenizer_admission
 
     events = []
     cfg = {"hidden_size": 896, "intermediate_size": 1 << 20,
@@ -1565,8 +1565,9 @@ def test_corrected_prompt_oversized_geometry_refuses_before_native_or_checkpoint
     for name in ("resolve_experiment", "gkm_decoder_contract", "gkm_runtime_contract",
                  "_GkmTransportImport"):
         monkeypatch.setattr(delegated_source._native, name, forbidden)
-    for name in ("_FixedReader", "_locked", "_store", "_files", "_read_bounded"):
+    for name in ("_locked", "_store", "_files", "_read_bounded"):
         monkeypatch.setattr(delegated_source, name, forbidden)
+    monkeypatch.setattr(source_io, "_FixedReader", forbidden)
     experiment = SimpleNamespace(budget=SimpleNamespace(
         requests=1, max_input_tokens=30, max_new_tokens=2))
     with pytest.raises(memory.BenchmarkMemoryError,
