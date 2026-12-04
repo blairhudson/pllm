@@ -12,7 +12,7 @@ from jsonschema import Draft202012Validator
 
 from pllm import Deployment, ExecutionBudget, Experiment, Model, Pipeline
 from pllm import profiles
-from pllm.components import create_component, get, list_components, planned_component
+from pllm.components import create_component, get, list_components
 from pllm.configuration import ConfigurationError, loads_configuration
 from pllm.kernels import AppleMetal, Cpu
 from pllm.passes import KvCacheEviction
@@ -122,13 +122,10 @@ def test_gkm_component_discovery_schema_and_immutable_recreation(component) -> N
 
 
 def test_promoted_component_retires_planned_identity_without_claiming_unbounded_execution() -> None:
-    plan = planned_component("open-weight-verifiable")
-    assert plan.status == "implemented"
     assert OpenWeightVerifiableOutsourcing.__module__ == "pllm.protocols"
-    assert "full-width admission" in plan.gate
     assert "bounded-experimental-gkm" in OpenWeightVerifiableOutsourcing.describe().capabilities
-    with pytest.raises(ConfigurationError, match="retired planned identity"):
-        create_component(plan.identity, {})
+    with pytest.raises(ConfigurationError, match="retired planned identity; see pllm/open-weight-verifiable-outsourcing/v1"):
+        create_component("pllm/planned/open-weight-verifiable/v1", {})
 
 
 def test_typed_profile_and_canonical_pipeline_round_trip_preserve_contract() -> None:
