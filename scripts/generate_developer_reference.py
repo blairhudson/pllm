@@ -16,13 +16,13 @@ from pathlib import Path
 import re
 import sys
 import textwrap
+from functools import lru_cache
 from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_ROOT = ROOT / "python"
 if str(PYTHON_ROOT) not in sys.path:
     sys.path.insert(0, str(PYTHON_ROOT))
-from pllm.components._planned import PendingComponent, planned_components
 from pllm.components._model_capabilities import PendingModelCapability, model_capabilities
 from pllm.configuration import ComponentRef
 
@@ -669,8 +669,6 @@ RESEARCH_EXAMPLE = _example(
 ASSURANCE_EXAMPLE = _example(
     """
     from pllm.assurance import PublicSubspaceMaskRegression
-    from pllm.assurance import SubspaceLeakageRegression
-    from pllm.components import NotYetImplementedError
 
     witness = PublicSubspaceMaskRegression(ring_bits=16).evaluate(
         ((1, 1, 0), (0, 1, 1)), (20, 28, 38)
@@ -678,13 +676,6 @@ ASSURANCE_EXAMPLE = _example(
     assert witness is not None and witness.indices == (0, 1, 2)
     assert witness.leaked_parity == 0
 
-    try:
-        SubspaceLeakageRegression()
-    except NotYetImplementedError as error:
-        assert error.paper_id == "breaking-euston"
-        assert error.kind == "security_control"
-    else:
-        raise AssertionError("unimplemented assurance must fail closed")
     """
 )
 
@@ -1496,8 +1487,8 @@ def _function_declaration(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
 
 
 def _typed_details(exports: list[str], value: object) -> tuple[str, tuple[str, ...]]:
-    if inspect.isclass(value) and issubclass(value, PendingComponent) and value is not PendingComponent:
-        return "raises NotYetImplementedError on construction", ()
+    if inspect.isclass(value) and issubclass(value, PendingModelCapability) and value is not PendingModelCapability:
+        return "raises ModelCapabilityUnavailable on construction", ()
     node = None
     for export in exports:
         module_name, name = export.rsplit(".", 1)
@@ -1720,9 +1711,6 @@ def _object_user_guides(
 ) -> tuple[tuple[str, str], ...]:
     if inspect.isclass(value) and issubclass(value, PendingModelCapability) and value is not PendingModelCapability:
         return (("Reusable model capability", value.sdk_route), ("Model support matrix", "/sdk/reference/status/"))
-    if inspect.isclass(value) and issubclass(value, PendingComponent) and value is not PendingComponent:
-        direct = _guide_backlinks().get((module, name), ())
-        return (*direct[:2], ("Research method roadmap", "/sdk/components/research-method-roadmap/"))
     fallback = OBJECT_USER_GUIDES.get((module, name), MODULE_USER_GUIDES[module])
     if module == "pllm" and (module, name) not in OBJECT_USER_GUIDES:
         for export in exports:
@@ -1741,7 +1729,14 @@ def _object_user_guides(
     return ((_guide_title(fallback), fallback),)
 
 
-_PAPER_METHODS = {(plan.module, plan.name): plan for plan in planned_components()}
+@lru_cache(maxsize=1)
+def _implemented_paper_methods() -> dict[tuple[str, str], dict[str, Any]]:
+    catalog = ROOT / "docs/data/research/planned_methods.json"
+    return {
+        (method["module"], method["name"]): method
+        for method in json.loads(catalog.read_text(encoding="utf-8"))["entries"]
+        if method.get("status") == "implemented"
+    }
 
 
 def _object_summary(item: dict[str, Any], public_module: str) -> str:
@@ -1752,12 +1747,6 @@ def _object_summary(item: dict[str, Any], public_module: str) -> str:
         return (
             f"`{name}` reserves a reusable model capability but is not executable. "
             f"See [the capability contract]({value.sdk_route})."
-        )
-    if inspect.isclass(value) and issubclass(value, PendingComponent) and value is not PendingComponent:
-        plan = _PAPER_METHODS[(value.__module__, value.__name__)]
-        return (
-            f"**{plan.title}.** {plan.summary} This planned component cannot be constructed "
-            f"or selected in an experiment. [Research source]({value.paper_route})."
         )
     if not callable(value) and is_dataclass(value):
         public_values = ", ".join(
@@ -1910,8 +1899,7 @@ def render_python_module_reference(module: str) -> str:
             f"Public objects, practical usage, and research context for {module}.",
         ),
         str(guide["purpose"]),
-         " Presence documents API identity, not executable availability. Planned classes "
-         "raise `NotYetImplementedError`; check [implementation status](/sdk/reference/status/) "
+         " Presence documents API identity, not executable availability. Check [implementation status](/sdk/reference/status/) "
          "before relying on a path.\n\n",
     ]
     if module == "pllm":
@@ -1967,7 +1955,7 @@ def render_python_module_reference(module: str) -> str:
             )
             + "\n"
         )
-        paper_method = _PAPER_METHODS.get((module, display_name))
+        paper_method = _implemented_paper_methods().get((module, display_name))
         if inspect.isclass(value) and issubclass(value, PendingModelCapability) and value is not PendingModelCapability:
             body.extend((
                 "- Status: **Missing model capability** (`ModelCapabilityUnavailable` on construction).\n",
@@ -1975,22 +1963,13 @@ def render_python_module_reference(module: str) -> str:
                 f"- Next gate: {value.next_gate}.\n",
                 "- Search: excluded until compiler, checkpoint and runtime gates pass.\n",
             ))
-        elif inspect.isclass(value) and issubclass(value, PendingComponent) and value is not PendingComponent:
-            if paper_method is None:
-                raise ValueError(f"Missing component plan for {module}.{display_name}")
-            body.extend((
-                f"- Status: **Not yet implemented** (`NotYetImplementedError` on construction).\n",
-                f"- Method: {paper_method.title}. {paper_method.summary}\n",
-                f"- Research source: [paper and provenance]({value.paper_route}).\n",
-                f"- Next gate: {value.next_gate}.\n",
-                "- Search: excluded until implementation, compatible runtime coverage, and evidence.\n",
-            ))
         elif paper_method is not None:
+            slug = paper_method.get("slug", paper_method["paper"])
             body.extend((
                 "- Status: **Implemented Python API**; exact runtime and evidence scope depends on the registered component.\n",
-                f"- Method: {paper_method.title}. {paper_method.summary}\n",
-                f"- Research source: [paper and provenance]({paper_method.paper_route}).\n",
-                f"- Reviewed scope: {paper_method.gate}.\n",
+                f"- Method: {paper_method['title']}. {paper_method['summary']}\n",
+                f"- Research source: [paper and provenance](/research/papers/{slug}/).\n",
+                f"- Reviewed scope: {paper_method['gate']}.\n",
             ))
         if item["members"]:
             body.append(
@@ -2139,26 +2118,25 @@ def render_python_status() -> str:
     declared = len(exports)
     pending_count = sum(
         inspect.isclass(item["value"])
-        and issubclass(item["value"], PendingComponent)
-        and item["value"] is not PendingComponent
+        and issubclass(item["value"], PendingModelCapability)
+        and item["value"] is not PendingModelCapability
         for item in exports
     )
-    for plan in planned_components():
-        cls = getattr(importlib.import_module(plan.module), plan.name)
-        pending = inspect.isclass(cls) and issubclass(cls, PendingComponent)
-        if pending != (plan.status == "pending"):
-            raise ValueError(f"Component plan status does not match {plan.module}.{plan.name}")
-        if plan.status == "implemented" and plan.kind == "candidate" and not issubclass(cls, ComponentRef):
-            raise ValueError(f"Implemented candidate must have a component contract: {plan.name}")
+    for (module, name), method in _implemented_paper_methods().items():
+        facade = importlib.import_module(module)
+        cls = getattr(facade, name)
+        if name not in facade.__all__ or (
+            method.get("kind", "candidate") == "candidate" and not issubclass(cls, ComponentRef)
+        ):
+            raise ValueError(f"Invalid implemented API mapping: {module}.{name}")
     for stub in model_capabilities():
         cls = getattr(importlib.import_module(stub.module), stub.name)
         pending = inspect.isclass(cls) and issubclass(cls, PendingModelCapability)
         if pending != (stub.status == "pending"):
             raise ValueError(f"Model capability plan status does not match {stub.module}.{stub.name}")
-    pending_paper = sum(plan.status == "pending" for plan in planned_components())
     pending_model = sum(stub.status == "pending" for stub in model_capabilities())
-    if pending_count != pending_paper + pending_model:
-        raise ValueError("Pending component count must match the public Python exports")
+    if pending_count != pending_model:
+        raise ValueError("Pending model capability count must match the public Python exports")
 
     def percent(completed: int, total: int) -> str:
         return f"{100 * completed / total:.1f}%" if total else "—"
@@ -2271,16 +2249,16 @@ def render_python_status() -> str:
     ))
     body.extend((
         "## Python SDK completeness\n\n",
-        f"**{len(PUBLIC_MODULES)} modules**, **{declared - pending_count} implemented exports**, "
-        f"**{pending_paper} paper-linked stubs** and **{pending_model} reusable model-capability stubs** "
+        f"**{len(PUBLIC_MODULES)} modules**, **{declared - pending_count} implemented exports** "
+        f"and **{pending_model} reusable model-capability stubs** "
         f"({percent(declared - pending_count, declared)} of public exports implemented at the API surface). "
         "Implemented here means importable or configured, not whole-decoder, privacy or quality coverage. "
         "Stubs raise typed errors and are excluded from executable component discovery. "
-        "See the [paper-method roadmap](/sdk/components/research-method-roadmap/), "
-        "[model capabilities](/sdk/models/capabilities/), and "
-        "[executable component catalog](/sdk/reference/components/).\n\n",
-        "| Python module | Implemented API symbols | Paper stubs | Model capability stubs | Declared exports | Implemented API % |\n",
-        "| --- | ---: | ---: | ---: | ---: | ---: |\n",
+        "Docs-only research methods are tracked in the [paper-method roadmap](/sdk/components/research-method-roadmap/). "
+        "See also [model capabilities](/sdk/models/capabilities/) and "
+        "the [executable component catalog](/sdk/reference/components/).\n\n",
+        "| Python module | Implemented API symbols | Model capability stubs | Declared exports | Implemented API % |\n",
+        "| --- | ---: | ---: | ---: | ---: |\n",
     ))
     for module in PUBLIC_MODULES:
         values = [item["value"] for item in exports if item["module"] == module]
@@ -2290,18 +2268,14 @@ def render_python_status() -> str:
             and value is not PendingModelCapability
             for value in values
         )
-        pending = sum(
-            inspect.isclass(value) and issubclass(value, PendingComponent)
-            and value is not PendingComponent for value in values
-        )
-        ready = len(values) - pending
+        ready = len(values) - model_pending
         route = (
             "/sdk/reference/python/pllm/"
             if module == "pllm"
             else f"/sdk/reference/python/pllm/{_module_slug(module)}/"
         )
         body.append(
-            f"| [`{module}`]({route}) | {ready} | {pending - model_pending} | {model_pending} | {len(values)} | "
+            f"| [`{module}`]({route}) | {ready} | {model_pending} | {len(values)} | "
             f"{100 * ready / len(values):.1f}% |\n"
         )
     body.append(
@@ -2309,9 +2283,8 @@ def render_python_status() -> str:
         "modules can appear in multiple rows. The total above counts those public "
         "module exports, not unique Python object identities.\n\n"
         "## Python SDK example\n\n"
-        "```python\nfrom pllm.components import model_capability, planned_component\n\n"
+        "```python\nfrom pllm.components import model_capability\n\n"
         'assert model_capability("gated-delta").module == "pllm.state"\n'
-        'assert planned_component("ring-pcg").module == "pllm.correlation"\n'
         "```\n\n"
         "API: [`pllm.components`](/sdk/reference/python/pllm/components/#objects-and-signatures).\n"
     )

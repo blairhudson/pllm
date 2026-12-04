@@ -391,7 +391,7 @@ role buffers. No measured throughput, WAN, price, energy or speedup follows.
 Source locators are the pinned M PDF, pp.8–10 (Protocol 2, Theorem 5.4 and
 Protocol 3/Eq.(1)), p.6 (multi-query Remark 4.3), pp.12–14 (optimistic acceptance
 and original request), and Appendix B (code construction/distance limitation).
-Their [existing source lock](../../paper/reproduction-contracts/maverick/source-lock.json)
+Their [existing source lock](../../crates/pllm-core/tests/fixtures/maverick/source-lock.json)
 identifies the retained PDF; this plan creates no runtime source-paper dependency.
 
 ## 9. Separate next decisions and stop conditions

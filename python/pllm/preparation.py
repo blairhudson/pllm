@@ -9,7 +9,6 @@ from pllm._preparation_declarations import TrustedDealerOneUseFSSMaterial, OneUs
 from pllm._preparation_declarations import (
     HEKeyContext, HEDualKeyContext, HECiphertextBirth, HEKeyGraph, OneUsePartyLocalConversion,
 )
-from pllm.components._planned import install_planned_components
 
 if TYPE_CHECKING:
     from pllm.runtime.correction_batch import CorrectionBatch, CorrectionTicket
@@ -271,9 +270,6 @@ __all__ = [
     "PreparedInventory",
     "create_preparation_app",
 ]
-
-install_planned_components(globals())
-
 
 def __getattr__(name: str) -> Any:
     if name in {"CorrectionBatch", "CorrectionTicket", "PreparationRequest"}:

@@ -3,7 +3,6 @@
 from abc import ABC, abstractmethod
 
 from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationError
-from pllm.components._planned import PendingComponent as PendingMethod, install_planned_components, planned as pending
 from pllm.components._model_capabilities import PendingModelCapability, model_capability_stub
 
 
@@ -83,11 +82,6 @@ class AppleMetal(KernelBackend):
         return cls.descriptor
 
 
-@pending("piranha")
-class SecureGpuBackend(PendingMethod):
-    pass
-
-
 @model_capability_stub("partial-mrope")
 class PartialMultimodalRotary(PendingModelCapability):
     pass
@@ -98,6 +92,4 @@ class YarnRotaryScaling(PendingModelCapability):
     pass
 
 
-__all__ = ["AppleMetal", "Cpu", "KernelBackend", "SecureGpuBackend", "PartialMultimodalRotary", "YarnRotaryScaling"]
-
-install_planned_components(globals())
+__all__ = ["AppleMetal", "Cpu", "KernelBackend", "PartialMultimodalRotary", "YarnRotaryScaling"]

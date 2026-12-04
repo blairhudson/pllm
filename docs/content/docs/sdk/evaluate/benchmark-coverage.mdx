@@ -16,7 +16,9 @@ API: [Benchmark metrics](/sdk/reference/python/pllm/metrics/#objects-and-signatu
 ## Python SDK example
 
 The SDK discovers every registered component, its parameters and finite choices,
-plus the published gates for planned components. Numeric and array parameters
+and reports unsupported reusable model capabilities separately. Docs-only
+[research mappings](/sdk/components/research-method-roadmap/) are not benchmark
+requirements. Numeric and array parameters
 require an explicitly recorded value; infinite domains and combinations are not
 implicitly enumerated. Add named requirements for important combinations.
 

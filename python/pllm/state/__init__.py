@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationError
 from pllm.state._declarations import TentativeStateCommit
 from pllm.state._declarations import InterleavedKVTransaction, EncryptedKVTransaction, SharedFullPrefixState
-from pllm.components._planned import PendingComponent as PendingMethod, install_planned_components, planned as pending
 from pllm.components._model_capabilities import PendingModelCapability, model_capability_stub
 from .public_prefix import PublicPrefixCapsule
 
@@ -243,21 +242,6 @@ class ClientPrefixReuse(ComponentRef):
     def describe(cls) -> ComponentDescriptor:
         return cls.descriptor
 
-@pending("cachemir")
-class EncryptedKvState(PendingMethod):
-    pass
-
-
-@pending("mpcache")
-class ProtectedKvSelection(PendingMethod):
-    pass
-
-
-@pending("private-gpt-no-autoregression")
-class SpeculativePrivateDecode(PendingMethod):
-    pass
-
-
 @model_capability_stub("gated-delta")
 class GatedDeltaRecurrence(PendingModelCapability):
     pass
@@ -288,8 +272,6 @@ __all__ = [
     "CheckpointHead", "CheckpointSession",
     "BoundedDepthwiseCausalConvolution", "BoundedGatedDeltaRecurrence", "OwnedGatedDeltaRecurrence", "HybridStateError",
     "bounded_gated_delta_decay",
-    "ClientLocalKv", "ClientPrefixReuse", "PublicPrefixCapsule", "StateProtocol", "EncryptedKvState", "ProtectedKvSelection", "SpeculativePrivateDecode",
+    "ClientLocalKv", "ClientPrefixReuse", "PublicPrefixCapsule", "StateProtocol",
     "GatedDeltaRecurrence", "CausalConvolutionState", "LatentAttentionState", "LongRopeCacheRerotation",
 ]
-
-install_planned_components(globals())

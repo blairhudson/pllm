@@ -110,7 +110,7 @@ test('private inference papers are newest-first sidebar pages with reciprocal co
   const dataRoot = path.join(siteRoot, 'data/research');
   const registry = JSON.parse(fs.readFileSync(path.join(dataRoot, 'papers.json'), 'utf8'));
   const library = JSON.parse(fs.readFileSync(path.join(dataRoot, 'paper-library.json'), 'utf8'));
-  const planned = JSON.parse(fs.readFileSync(path.join(siteRoot, '..', 'python/pllm/components/planned_methods.json'), 'utf8')).entries;
+  const planned = JSON.parse(fs.readFileSync(path.join(dataRoot, 'planned_methods.json'), 'utf8')).entries;
   const plannedByPaper = Map.groupBy(planned, (method) => method.paper);
   const citationRegistry = JSON.parse(fs.readFileSync(path.join(dataRoot, 'component-citations.json'), 'utf8'));
   const summaries = JSON.parse(fs.readFileSync(path.join(dataRoot, 'public-summaries.json'), 'utf8'));
@@ -158,8 +158,9 @@ test('private inference papers are newest-first sidebar pages with reciprocal co
     const methods = plannedByPaper.get(paper.id);
     assert.ok(methods?.length > 0, paper.id);
     const method = methods[0];
-    const referenceRoute = `/sdk/reference/python/pllm/${method.module.replace('pllm.', '').replaceAll('.', '-').replaceAll('_', '-')}/`;
-    const classLink = `${referenceRoute}#${method.name.toLowerCase()}`;
+    const apiRoute = (candidate) =>
+      `/sdk/reference/python/pllm/${candidate.module.slice(5).replaceAll('.', '-').replaceAll('_', '-')}/`;
+    const apiLink = (candidate) => `${apiRoute(candidate)}#${candidate.name.toLowerCase()}`;
     const cardStart = index.lastIndexOf('<div className="paper-timeline-entry"', position);
     const cardEnd = index.indexOf('\n\n</div>', position);
     assert.ok(cardStart >= 0 && cardEnd > position, `${paper.id}: timeline card missing`);
@@ -168,26 +169,31 @@ test('private inference papers are newest-first sidebar pages with reciprocal co
     assert.ok(sdkRow, `${paper.id}: SDK quick links missing`);
     const citation = citations.get(paper.registry_id ?? paper.id);
     const guides = citation?.components ?? [];
+    const implementedMethod = methods.find((candidate) => candidate.status === 'implemented');
     assert.deepEqual([...sdkRow.matchAll(/<a href="([^"]+)">/g)].map((link) => link[1]),
-      [...guides.map((guide) => guide.href), classLink,
-        ...(methods.length > 1 ? [`${route}#method-contracts`] : [])], `${paper.id}: SDK links`);
-    assert.ok(sdkRow.includes(`${method.status === 'implemented' ? 'Python API' : 'Planned API'}: ${method.name}`),
-      `${paper.id}: SDK status must be explicit`);
+      [...guides.map((guide) => guide.href), ...(implementedMethod ? [apiLink(implementedMethod)] : []),
+        ...(!implementedMethod || methods.length > 1 ? [`${route}#method-contracts`] : [])],
+      `${paper.id}: SDK links`);
     for (const guide of guides) assert.ok(byRoute.has(guide.href), `${paper.id}: ${guide.href}`);
     assert.equal(method.slug || paper.id, slug(paper));
     assert.ok(page.includes('## Method contracts'), paper.id);
     for (const candidate of methods) {
-      const candidateRoute = `/sdk/reference/python/pllm/${candidate.module.replace('pllm.', '').replaceAll('.', '-').replaceAll('_', '-')}/`;
-      const candidateLink = `${candidateRoute}#${candidate.name.toLowerCase()}`;
       const implemented = candidate.status === 'implemented';
       assert.ok(page.includes(`### ${candidate.title}`), candidate.name);
       assert.ok(page.includes(candidate.summary), candidate.name);
-      assert.ok(page.includes(`[\`${candidate.module}.${candidate.name}\`](${candidateLink})`), candidate.name);
       assert.ok(page.includes(candidate.gate), candidate.name);
-      const reference = byRoute.get(candidateRoute)?.content;
-      assert.ok(reference?.includes(`[paper and provenance](${route})`), `${candidateLink} must cite ${route}`);
-      assert.ok(reference?.includes(implemented ? 'Status: **Implemented Python API**' : 'Status: **Not yet implemented**'),
-        `${candidateLink} must report its current API status`);
+      const reference = byRoute.get(apiRoute(candidate))?.content;
+      const symbol = `\`${candidate.module}.${candidate.name}\``;
+      if (implemented) {
+        assert.ok(page.includes(`**Python API:** [${symbol}](${apiLink(candidate)})`), candidate.name);
+        assert.ok(reference?.includes(`[paper and provenance](${route})`), `${candidate.name} must cite ${route}`);
+        assert.ok(reference?.includes('Status: **Implemented Python API**'), candidate.name);
+      } else {
+        assert.ok(page.includes(`**Roadmap mapping:** ${symbol}`), candidate.name);
+        assert.ok(page.includes('**Status:** Docs only'), candidate.name);
+        assert.ok(!page.includes(apiLink(candidate)), candidate.name);
+        assert.ok(!reference?.includes(`### ${candidate.name}\n`), candidate.name);
+      }
     }
     assert.doesNotMatch(page, /verified research PDF|ignored local papers\/|PDF fingerprint/i, paper.id);
     assert.ok(page.includes(summary.overview), paper.id);
@@ -243,8 +249,15 @@ test('private inference papers are newest-first sidebar pages with reciprocal co
   const roadmap = byRoute.get('/sdk/components/research-method-roadmap/')?.content;
   assert.ok(roadmap);
   for (const method of planned) {
-    assert.ok(roadmap.includes(`[\`${method.name}\`](/sdk/reference/python/pllm/${method.module.replace('pllm.', '').replaceAll('.', '-').replaceAll('_', '-')}/#${method.name.toLowerCase()})`), method.paper);
-    assert.ok(roadmap.includes(`| ${method.status === 'implemented' ? 'Implemented (scoped)' : 'Pending'} | ${method.gate} |`), method.paper);
+    const apiLink = `/sdk/reference/python/pllm/${method.module.slice(5).replaceAll('.', '-').replaceAll('_', '-')}/#${method.name.toLowerCase()}`;
+    if (method.status === 'implemented') {
+      assert.ok(roadmap.includes(`[\`${method.name}\`](${apiLink})`), method.paper);
+      assert.ok(roadmap.includes(`| Implemented (scoped) | ${method.gate} |`), method.paper);
+    } else {
+      assert.ok(roadmap.includes(`: \`${method.name}\` |`), method.paper);
+      assert.ok(!roadmap.includes(apiLink), method.paper);
+      assert.ok(roadmap.includes(`| Docs only | ${method.gate} |`), method.paper);
+    }
   }
   for (const file of walk(path.join(siteRoot, 'content/docs/research')).filter((item) => item.endsWith('.mdx'))) {
     assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /\bR\d{2}\b/, file);
@@ -890,16 +903,13 @@ test('authored copy uses direct technical English and SDK status is derived from
   }
   const status = byRoute.get('/sdk/reference/status/').content;
   const modules = JSON.parse(fs.readFileSync(path.join(siteRoot, 'content/docs/reference/python/pllm/meta.json'), 'utf8')).pages;
-  const planned = JSON.parse(fs.readFileSync(path.join(siteRoot, '..', 'python/pllm/components/planned_methods.json'), 'utf8')).entries;
   const missing = JSON.parse(fs.readFileSync(path.join(siteRoot, '..', 'python/pllm/components/model_capabilities.json'), 'utf8')).entries;
-  const rows = [...status.matchAll(/^\| \[`(pllm(?:\.[^`]+)?)`\]\([^)]+\) \| (\d+) \| (\d+) \| (\d+) \| (\d+) \| ([\d.]+%|—) \|$/gm)];
+  const rows = [...status.matchAll(/^\| \[`(pllm(?:\.[^`]+)?)`\]\([^)]+\) \| (\d+) \| (\d+) \| (\d+) \| ([\d.]+%|—) \|$/gm)];
   assert.equal(rows.length, modules.length);
   assert.equal(rows.reduce((sum, row) => sum + Number(row[3]), 0),
-    planned.filter((method) => method.status !== 'implemented').length);
-  assert.equal(rows.reduce((sum, row) => sum + Number(row[4]), 0),
     missing.filter((capability) => (capability.status ?? 'pending') === 'pending').length);
   for (const row of rows) {
-    assert.equal(Number(row[2]) + Number(row[3]) + Number(row[4]), Number(row[5]), row[1]);
+    assert.equal(Number(row[2]) + Number(row[3]), Number(row[4]), row[1]);
   }
   assert.match(status, /not whole-decoder, privacy or quality coverage/);
   const compatibility = JSON.parse(fs.readFileSync(path.join(siteRoot, 'data/model-compatibility.json'), 'utf8'));

@@ -7,11 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from pllm.components import NotYetImplementedError
-from pllm.correlation import SigmaDealerFssKeys
-from pllm.nonlinear import FuseFssNonlinearOperator, SigmaSharedNonlinear
-from pllm.passes import FuseFssPredicateFusion
-from pllm.protocols import SigmaFssDecoder
+from pllm.components import NotYetImplementedError, get
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,7 +52,10 @@ def test_retained_helper_pair_has_exact_independent_outputs_and_scope(monkeypatc
             assert not case["executable_decoder"]
 
 
-@pytest.mark.parametrize("component", [SigmaFssDecoder, SigmaDealerFssKeys, SigmaSharedNonlinear, FuseFssNonlinearOperator, FuseFssPredicateFusion])
-def test_helper_reference_does_not_activate_planned_components(component):
+@pytest.mark.parametrize("suffix", [
+    "sigma/v1", "sigma/dealer-fss-keys/v1", "sigma/shared-nonlinear/v1",
+    "fusefss/fss-nonlinear-operator/v1", "fusefss/v1",
+])
+def test_helper_reference_does_not_activate_planned_components(suffix):
     with pytest.raises(NotYetImplementedError):
-        component()
+        get(f"pllm/planned/{suffix}")

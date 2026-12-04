@@ -3,11 +3,6 @@
 from pllm.configuration import Deployment
 from pllm.deployment.wan import PartyAccess, WanConditions
 from pllm.deployment.resources import ClientResources
-from pllm.components._planned import (
-    PendingComponent as PendingMethod,
-    install_planned_components,
-    planned as pending,
-)
 from pllm.deployment.role_placement import (
     AttestationPolicy,
     PlacementAssessment,
@@ -32,11 +27,6 @@ from pllm.deployment.execution import (
 )
 
 
-@pending("bifrost")
-class TeeFheTopology(PendingMethod):
-    pass
-
-
 __all__ = [
     "AttestationPolicy",
     "Deployment",
@@ -44,7 +34,6 @@ __all__ = [
     "PlacementAssessment",
     "RoleDeployment",
     "RolePlacement",
-    "TeeFheTopology",
     "LinkObservation",
     "LinkConditions",
     "PartyAccess",
@@ -64,5 +53,3 @@ __all__ = [
     "open_execution",
     "async_open_execution",
 ]
-
-install_planned_components(globals())

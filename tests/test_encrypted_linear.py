@@ -158,7 +158,7 @@ def test_secret_multiplication_and_modulus_alignment_need_real_levels(tmp_path):
 
 
 def test_nexus_contract_is_ckks_not_a_fabricated_garbling_boundary():
-    from pllm.protocols import NexusCkksBootstrap
-    from pllm.components._planned import NotYetImplementedError
-    with pytest.raises(NotYetImplementedError):
-        NexusCkksBootstrap()
+    from pllm.components import NotYetImplementedError, get
+
+    with pytest.raises(NotYetImplementedError, match="nexus"):
+        get("pllm/planned/nexus/ckks-bootstrap/v1")

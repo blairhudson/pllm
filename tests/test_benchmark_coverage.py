@@ -9,7 +9,7 @@ import pytest
 
 from pllm._benchmark_contract import digest
 from pllm._benchmark_evidence import assess_budgets
-from pllm.components import list_components, planned_components
+from pllm.components import list_components, model_capabilities
 from pllm.evidence import BenchmarkResult, EvidenceRegistry
 from pllm.metrics import (
     BenchmarkCase, BenchmarkRequirement, BenchmarkRun, BenchmarkSuite,
@@ -34,7 +34,7 @@ def coverage(records, *, requirements=None, **kwargs):
         BenchmarkRequirement("runtime", target={"kind": "runtime"}),), **kwargs).to_dict()
 
 
-def test_every_component_parameter_enum_and_pending_gate_is_visible():
+def test_component_parameter_enums_and_model_capability_gates_exclude_docs_only_methods():
     specs = {r.name: r.to_spec() for r in benchmark_capabilities()}
     for descriptor in list_components():
         assert specs[descriptor.component]["component"] == descriptor.component
@@ -43,7 +43,8 @@ def test_every_component_parameter_enum_and_pending_gate_is_visible():
             assert specs[key]["present"] == [name]
             for value in field.get("enum", [False, True] if field.get("type") == "boolean" else []):
                 assert specs[f"{key}/choice/{digest(value)[:16]}"]["parameters"] == {name: value}
-    for item in planned_components():
+    assert all(not key.startswith("pllm/planned/") for key in specs)
+    for item in model_capabilities():
         if item.status == "pending":
             assert specs[item.identity]["disposition"] == "unsupported"
             assert specs[item.identity]["reason"] == item.gate

@@ -8,9 +8,6 @@ from typing import TYPE_CHECKING, Any
 
 from pllm.components._planned import (
     NotYetImplementedError,
-    PlannedComponent,
-    planned_component,
-    planned_components,
     require_implemented_identity,
 )
 from pllm.components._model_capabilities import (
@@ -27,7 +24,7 @@ if TYPE_CHECKING:
 
 @lru_cache(maxsize=1)
 def _builtin_classes() -> tuple[type[ComponentRef], ...]:
-    """Delay family imports so each family can expose planned component symbols."""
+    """Load capability families lazily for built-in component discovery."""
     from pllm.correlation import SecretReplicationPcf, SeededExpansion, RaaMask
     from pllm.correlation import ReplicatedPairwisePrss
     from pllm.correlation import DistributedFerretOt
@@ -444,14 +441,11 @@ __all__ = [
     "NotYetImplementedError",
     "ModelCapabilityStub",
     "ModelCapabilityUnavailable",
-    "PlannedComponent",
     "create_component",
     "get",
     "get_component",
     "list_component_classes",
     "list_components",
-    "planned_component",
-    "planned_components",
     "model_capability",
     "model_capabilities",
 ]

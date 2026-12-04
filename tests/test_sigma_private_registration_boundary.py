@@ -13,7 +13,6 @@ import re
 import pytest
 
 from pllm import _native
-from pllm.components import planned_component
 from pllm.configuration import ConfigurationError
 from pllm.providers import discover_providers
 
@@ -82,9 +81,9 @@ def test_installed_native_namespace_has_no_private_role_or_raw_value_constructor
 def test_provider_cannot_publish_sigma_before_importing_any_factory(
     tmp_path: Path, method: str
 ) -> None:
-    plan = planned_component("sigma", method)
+    identity = "/".join(filter(None, ("pllm/planned/sigma", method, "v1")))
     entry_point, _manifest, _path, _package, _distribution = provider_fixture(
-        tmp_path, component=plan.identity
+        tmp_path, component=identity
     )
     with pytest.raises(ConfigurationError, match="sigma"):
         discover_providers(entry_points=[entry_point])

@@ -9,7 +9,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from pllm.components._planned import PendingComponent
 from pllm.configuration import ConfigurationError
 
 _CATALOG = Path(__file__).with_name("model_capabilities.json")
@@ -93,13 +92,15 @@ class ModelCapabilityUnavailable(ConfigurationError, NotImplementedError):
         )
 
 
-class PendingModelCapability(PendingComponent):
+class PendingModelCapability:
     """Class interface for a missing shared contract, excluded from discovery."""
 
     __slots__ = ()
     slug: str
     capability: str
     sdk_route: str
+    planned_identity: str
+    next_gate: str
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         raise ModelCapabilityUnavailable(model_capability(type(self).slug))

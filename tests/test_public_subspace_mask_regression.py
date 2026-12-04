@@ -5,7 +5,7 @@ from itertools import product
 import pytest
 
 from pllm.assurance import PublicSubspaceMaskRegression
-from pllm.components import ComponentRef, planned_component
+from pllm.components import ComponentRef
 from pllm.configuration import ConfigurationError
 
 
@@ -74,9 +74,7 @@ def test_invalid_or_unbounded_claims_fail_closed(ring_bits: int, vectors: object
 
 
 def test_assurance_control_is_implemented_but_not_a_pipeline_component() -> None:
-    plan = planned_component("carnival")
-    assert plan.status == "implemented"
     assert PublicSubspaceMaskRegression.paper_url.endswith("/research/papers/carnival/")
     assert PublicSubspaceMaskRegression.attack_url.endswith("/research/papers/maverick/")
-    with pytest.raises(ConfigurationError, match="retired planned identity"):
-        ComponentRef(plan.identity)
+    with pytest.raises(ConfigurationError, match="retired planned identity; see pllm.assurance.PublicSubspaceMaskRegression"):
+        ComponentRef("pllm/planned/carnival/v1")

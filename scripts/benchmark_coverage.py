@@ -242,6 +242,7 @@ def inventory(root=ROOT, *, extra_evidence=(), build_digest=None):
         "public_api": apis, "api_counts": dict(sorted(Counter(a["status"] for a in apis).items())),
         "evidence_sources": sources, "surface": review,
         "limitations": ["Source references link recipes; they do not prove executed API/method coverage.",
+            "Docs-only paper mappings are outside the SDK benchmark inventory.",
             "Unadapted historical reports are linked-only, never current-build measurements.",
             "Named interactions are explicit; individual option coverage does not cover their product."]}
 

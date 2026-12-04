@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from pllm.components import NotYetImplementedError, get, planned_component
+from pllm.components import get
+from pllm.configuration import ConfigurationError
 from pllm.nonlinear import CompactPiecewiseActivation, fit_compact_silu_q7_reference
 
 
@@ -65,10 +66,8 @@ def test_boundary_rejects_invalid_material_and_out_of_domain_inputs() -> None:
             profile.evaluate(encoded)
 
 
-def test_numeric_reference_does_not_promote_compact_to_an_executable_component() -> None:
-    record = planned_component("compact")
-    assert record.status == "pending"
-    with pytest.raises(NotYetImplementedError, match="compact"):
-        CompactPiecewiseActivation()
-    with pytest.raises(NotYetImplementedError, match="compact"):
-        get(record.identity)
+def test_legacy_compact_id_remains_reserved_after_operator_implementation() -> None:
+    component = CompactPiecewiseActivation()
+    assert get(component.component) is CompactPiecewiseActivation
+    with pytest.raises(ConfigurationError, match="retired planned identity; see pllm/compact-piecewise-activation-q7/v1"):
+        get("pllm/planned/compact/v1")

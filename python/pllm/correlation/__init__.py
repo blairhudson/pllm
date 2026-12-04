@@ -6,7 +6,6 @@ from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationE
 from pllm.correlation._declarations import RaaMask
 from pllm.correlation._declarations import ReplicatedPairwisePrss
 from pllm.correlation._declarations import DistributedFerretOt
-from pllm.components._planned import PendingComponent as PendingMethod, install_planned_components, planned as pending
 
 
 class CorrelationSource(ComponentRef, ABC):
@@ -82,44 +81,4 @@ class SecretReplicationPcf(CorrelationSource):
         return cls.descriptor
 
 
-@pending("finite-field-pcg")
-class FiniteFieldPcg(PendingMethod):
-    pass
-
-
-@pending("ring-pcg")
-class RingPcg(PendingMethod):
-    pass
-
-
-@pending("sparse-unit-correlations")
-class SparseUnitVectorCorrelation(PendingMethod):
-    pass
-
-
-@pending("mozzarella")
-class RingVectorOle(PendingMethod):
-    pass
-
-
-@pending("ring-lpn-pcg")
-class RingLpnPcg(PendingMethod):
-    pass
-
-
-@pending("silent-ot")
-class SilentOtExtension(PendingMethod):
-    pass
-
-
-@pending("compressing-vole")
-class CompressedVectorOle(PendingMethod):
-    pass
-
-
-__all__ += [
-    "SecretReplicationPcf", "FiniteFieldPcg", "RingPcg", "SparseUnitVectorCorrelation",
-    "RingVectorOle", "RingLpnPcg", "SilentOtExtension", "CompressedVectorOle",
-]
-
-install_planned_components(globals())
+__all__.append("SecretReplicationPcf")

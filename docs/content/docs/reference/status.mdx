@@ -71,54 +71,53 @@ A ✓ checks a scoped baseline, not protected execution. For candidates, ◇ is 
 
 ## Python SDK completeness
 
-**34 modules**, **451 implemented exports**, **133 paper-linked stubs** and **9 reusable model-capability stubs** (76.1% of public exports implemented at the API surface). Implemented here means importable or configured, not whole-decoder, privacy or quality coverage. Stubs raise typed errors and are excluded from executable component discovery. See the [paper-method roadmap](/sdk/components/research-method-roadmap/), [model capabilities](/sdk/models/capabilities/), and [executable component catalog](/sdk/reference/components/).
+**34 modules**, **616 implemented exports** and **9 reusable model-capability stubs** (98.6% of public exports implemented at the API surface). Implemented here means importable or configured, not whole-decoder, privacy or quality coverage. Stubs raise typed errors and are excluded from executable component discovery. Docs-only research methods are tracked in the [paper-method roadmap](/sdk/components/research-method-roadmap/). See also [model capabilities](/sdk/models/capabilities/) and the [executable component catalog](/sdk/reference/components/).
 
-| Python module | Implemented API symbols | Paper stubs | Model capability stubs | Declared exports | Implemented API % |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| [`pllm`](/sdk/reference/python/pllm/) | 110 | 0 | 0 | 110 | 100.0% |
-| [`pllm.client`](/sdk/reference/python/pllm/client/) | 3 | 0 | 0 | 3 | 100.0% |
-| [`pllm.config`](/sdk/reference/python/pllm/config/) | 12 | 0 | 0 | 12 | 100.0% |
-| [`pllm.models`](/sdk/reference/python/pllm/models/) | 7 | 0 | 0 | 7 | 100.0% |
-| [`pllm.native`](/sdk/reference/python/pllm/native/) | 5 | 0 | 0 | 5 | 100.0% |
-| [`pllm.plan`](/sdk/reference/python/pllm/plan/) | 2 | 0 | 0 | 2 | 100.0% |
-| [`pllm.components`](/sdk/reference/python/pllm/components/) | 15 | 0 | 0 | 15 | 100.0% |
-| [`pllm.assurance`](/sdk/reference/python/pllm/assurance/) | 4 | 4 | 0 | 8 | 50.0% |
-| [`pllm.correlation`](/sdk/reference/python/pllm/correlation/) | 3 | 22 | 0 | 25 | 12.0% |
-| [`pllm.kernels`](/sdk/reference/python/pllm/kernels/) | 3 | 3 | 2 | 8 | 37.5% |
-| [`pllm.metrics`](/sdk/reference/python/pllm/metrics/) | 57 | 0 | 0 | 57 | 100.0% |
-| [`pllm.nonlinear`](/sdk/reference/python/pllm/nonlinear/) | 14 | 15 | 0 | 29 | 48.3% |
-| [`pllm.official`](/sdk/reference/python/pllm/official/) | 2 | 0 | 0 | 2 | 100.0% |
-| [`pllm.passes`](/sdk/reference/python/pllm/passes/) | 3 | 19 | 1 | 23 | 13.0% |
-| [`pllm.profiles`](/sdk/reference/python/pllm/profiles/) | 11 | 0 | 0 | 11 | 100.0% |
-| [`pllm.providers`](/sdk/reference/python/pllm/providers/) | 10 | 0 | 0 | 10 | 100.0% |
-| [`pllm.research`](/sdk/reference/python/pllm/research/) | 5 | 0 | 0 | 5 | 100.0% |
-| [`pllm.protocols`](/sdk/reference/python/pllm/protocols/) | 20 | 49 | 0 | 69 | 29.0% |
-| [`pllm.protocols.masked_linear`](/sdk/reference/python/pllm/protocols-masked-linear/) | 1 | 1 | 0 | 2 | 50.0% |
-| [`pllm.preparation`](/sdk/reference/python/pllm/preparation/) | 9 | 2 | 0 | 11 | 81.8% |
-| [`pllm.quantization`](/sdk/reference/python/pllm/quantization/) | 4 | 1 | 2 | 7 | 57.1% |
-| [`pllm.roles`](/sdk/reference/python/pllm/roles/) | 23 | 0 | 0 | 23 | 100.0% |
-| [`pllm.schedulers`](/sdk/reference/python/pllm/schedulers/) | 6 | 0 | 0 | 6 | 100.0% |
-| [`pllm.search`](/sdk/reference/python/pllm/search/) | 25 | 0 | 0 | 25 | 100.0% |
-| [`pllm.server`](/sdk/reference/python/pllm/server/) | 1 | 0 | 0 | 1 | 100.0% |
-| [`pllm.sources`](/sdk/reference/python/pllm/sources/) | 3 | 0 | 0 | 3 | 100.0% |
-| [`pllm.state`](/sdk/reference/python/pllm/state/) | 16 | 8 | 4 | 28 | 57.1% |
-| [`pllm.tokenization`](/sdk/reference/python/pllm/tokenization/) | 1 | 0 | 0 | 1 | 100.0% |
-| [`pllm.verification`](/sdk/reference/python/pllm/verification/) | 9 | 7 | 0 | 16 | 56.2% |
-| [`pllm.pipeline`](/sdk/reference/python/pllm/pipeline/) | 7 | 0 | 0 | 7 | 100.0% |
-| [`pllm.deployment`](/sdk/reference/python/pllm/deployment/) | 24 | 2 | 0 | 26 | 92.3% |
-| [`pllm.runtime`](/sdk/reference/python/pllm/runtime/) | 22 | 0 | 0 | 22 | 100.0% |
-| [`pllm.compiler`](/sdk/reference/python/pllm/compiler/) | 4 | 0 | 0 | 4 | 100.0% |
-| [`pllm.evidence`](/sdk/reference/python/pllm/evidence/) | 10 | 0 | 0 | 10 | 100.0% |
+| Python module | Implemented API symbols | Model capability stubs | Declared exports | Implemented API % |
+| --- | ---: | ---: | ---: | ---: |
+| [`pllm`](/sdk/reference/python/pllm/) | 115 | 0 | 115 | 100.0% |
+| [`pllm.client`](/sdk/reference/python/pllm/client/) | 3 | 0 | 3 | 100.0% |
+| [`pllm.config`](/sdk/reference/python/pllm/config/) | 13 | 0 | 13 | 100.0% |
+| [`pllm.models`](/sdk/reference/python/pllm/models/) | 7 | 0 | 7 | 100.0% |
+| [`pllm.native`](/sdk/reference/python/pllm/native/) | 5 | 0 | 5 | 100.0% |
+| [`pllm.plan`](/sdk/reference/python/pllm/plan/) | 2 | 0 | 2 | 100.0% |
+| [`pllm.components`](/sdk/reference/python/pllm/components/) | 12 | 0 | 12 | 100.0% |
+| [`pllm.assurance`](/sdk/reference/python/pllm/assurance/) | 4 | 0 | 4 | 100.0% |
+| [`pllm.correlation`](/sdk/reference/python/pllm/correlation/) | 6 | 0 | 6 | 100.0% |
+| [`pllm.kernels`](/sdk/reference/python/pllm/kernels/) | 3 | 2 | 5 | 60.0% |
+| [`pllm.metrics`](/sdk/reference/python/pllm/metrics/) | 60 | 0 | 60 | 100.0% |
+| [`pllm.nonlinear`](/sdk/reference/python/pllm/nonlinear/) | 58 | 0 | 58 | 100.0% |
+| [`pllm.official`](/sdk/reference/python/pllm/official/) | 2 | 0 | 2 | 100.0% |
+| [`pllm.passes`](/sdk/reference/python/pllm/passes/) | 3 | 1 | 4 | 75.0% |
+| [`pllm.profiles`](/sdk/reference/python/pllm/profiles/) | 14 | 0 | 14 | 100.0% |
+| [`pllm.providers`](/sdk/reference/python/pllm/providers/) | 10 | 0 | 10 | 100.0% |
+| [`pllm.research`](/sdk/reference/python/pllm/research/) | 5 | 0 | 5 | 100.0% |
+| [`pllm.protocols`](/sdk/reference/python/pllm/protocols/) | 98 | 0 | 98 | 100.0% |
+| [`pllm.protocols.masked_linear`](/sdk/reference/python/pllm/protocols-masked-linear/) | 1 | 0 | 1 | 100.0% |
+| [`pllm.preparation`](/sdk/reference/python/pllm/preparation/) | 16 | 0 | 16 | 100.0% |
+| [`pllm.quantization`](/sdk/reference/python/pllm/quantization/) | 4 | 2 | 6 | 66.7% |
+| [`pllm.roles`](/sdk/reference/python/pllm/roles/) | 28 | 0 | 28 | 100.0% |
+| [`pllm.schedulers`](/sdk/reference/python/pllm/schedulers/) | 11 | 0 | 11 | 100.0% |
+| [`pllm.search`](/sdk/reference/python/pllm/search/) | 25 | 0 | 25 | 100.0% |
+| [`pllm.server`](/sdk/reference/python/pllm/server/) | 1 | 0 | 1 | 100.0% |
+| [`pllm.sources`](/sdk/reference/python/pllm/sources/) | 9 | 0 | 9 | 100.0% |
+| [`pllm.state`](/sdk/reference/python/pllm/state/) | 20 | 4 | 24 | 83.3% |
+| [`pllm.tokenization`](/sdk/reference/python/pllm/tokenization/) | 1 | 0 | 1 | 100.0% |
+| [`pllm.verification`](/sdk/reference/python/pllm/verification/) | 13 | 0 | 13 | 100.0% |
+| [`pllm.pipeline`](/sdk/reference/python/pllm/pipeline/) | 7 | 0 | 7 | 100.0% |
+| [`pllm.deployment`](/sdk/reference/python/pllm/deployment/) | 24 | 0 | 24 | 100.0% |
+| [`pllm.runtime`](/sdk/reference/python/pllm/runtime/) | 22 | 0 | 22 | 100.0% |
+| [`pllm.compiler`](/sdk/reference/python/pllm/compiler/) | 4 | 0 | 4 | 100.0% |
+| [`pllm.evidence`](/sdk/reference/python/pllm/evidence/) | 10 | 0 | 10 | 100.0% |
 
 Rows count each module's own `__all__` exports, so names re-exported across modules can appear in multiple rows. The total above counts those public module exports, not unique Python object identities.
 
 ## Python SDK example
 
 ```python
-from pllm.components import model_capability, planned_component
+from pllm.components import model_capability
 
 assert model_capability("gated-delta").module == "pllm.state"
-assert planned_component("ring-pcg").module == "pllm.correlation"
 ```
 
 API: [`pllm.components`](/sdk/reference/python/pllm/components/#objects-and-signatures).

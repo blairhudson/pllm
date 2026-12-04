@@ -4,29 +4,6 @@ from dataclasses import dataclass
 import json
 from typing import ClassVar, Sequence
 
-from pllm.components._planned import PendingComponent as PendingMethod, planned as pending
-
-
-@pending("breaking-euston")
-class SubspaceLeakageRegression(PendingMethod):
-    pass
-
-
-@pending("euston")
-class EustonVariantReview(PendingMethod):
-    pass
-
-
-@pending("sok-transformers")
-class PrivateTransformerTaxonomy(PendingMethod):
-    pass
-
-
-@pending("game-of-arrows")
-class WeightObfuscationRegression(PendingMethod):
-    pass
-
-
 @dataclass(frozen=True, slots=True)
 class PublicSubspaceLeakageWitness:
     """An exact public linear projection of a masked input that exposes input parity."""
@@ -166,10 +143,6 @@ class PublicPolynomialShiftRegression:
 
 
 __all__ = [
-    "SubspaceLeakageRegression",
-    "EustonVariantReview",
-    "PrivateTransformerTaxonomy",
-    "WeightObfuscationRegression",
     "PublicSubspaceMaskRegression",
     "PublicSubspaceLeakageWitness",
     "PublicPolynomialShiftWitness",

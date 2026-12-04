@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 
 import pytest
@@ -14,31 +13,26 @@ from pllm.components import (
     create_component,
     get,
     list_components,
-    planned_component,
 )
 
 
 @pytest.mark.parametrize("method", ["", "dealer-fss-keys", "shared-nonlinear"])
 def test_local_d22_does_not_promote_planned_sigma_capabilities(method: str) -> None:
-    plan = planned_component("sigma", method)
-    assert plan.status == "pending"
-    assert plan.identity not in {item.component for item in list_components()}
-    implementation = getattr(importlib.import_module(plan.module), plan.name)
+    identity = "/".join(filter(None, ("pllm/planned/sigma", method, "v1")))
+    assert identity not in {item.component for item in list_components()}
     for construct in (
-        implementation,
-        lambda: ComponentRef(plan.identity),
-        lambda: create_component(plan.identity, {}),
-        lambda: get(plan.identity),
+        lambda: ComponentRef(identity),
+        lambda: create_component(identity, {}),
+        lambda: get(identity),
     ):
         with pytest.raises(NotYetImplementedError) as captured:
             construct()
-        assert captured.value.paper_id == "sigma"
-        assert captured.value.method_id == method
+        assert captured.value.identity == identity
 
 
 @pytest.mark.parametrize("method", ["", "dealer-fss-keys", "shared-nonlinear"])
 def test_sigma_pipeline_and_experiment_deserialization_fail_before_execution(method: str) -> None:
-    plan = planned_component("sigma", method)
+    identity = "/".join(filter(None, ("pllm/planned/sigma", method, "v1")))
     # Start from ordinary configuration serialization, not a new SIGMA schema.
     control = Experiment(
         "sigma-local-is-not-a-decoder",
@@ -48,7 +42,7 @@ def test_sigma_pipeline_and_experiment_deserialization_fail_before_execution(met
     )
     document = json.loads(control.canonical_bytes())
     document["pipeline"]["components"]["linear"] = {
-        "component": plan.identity,
+        "component": identity,
         "params": {},
     }
     # Deserialize actual JSON so no preconstructed object bypasses registry gates.

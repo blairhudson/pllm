@@ -1,7 +1,6 @@
 """Masked-linear protocol declarations."""
 
 from pllm.configuration import ComponentDescriptor, ConfigurationError
-from pllm.components._planned import PendingComponent as PendingMethod, planned as pending
 from pllm.protocols.base import ProtocolMethod
 
 
@@ -57,9 +56,4 @@ class MaskedLinear(ProtocolMethod):
         return cls.descriptor
 
 
-@pending("slalom")
-class SlalomTeeVerifiableInference(PendingMethod):
-    pass
-
-
-__all__ = ["MaskedLinear", "SlalomTeeVerifiableInference"]
+__all__ = ["MaskedLinear"]

@@ -115,12 +115,11 @@ def sdk(monkeypatch):
     import pllm
     from pllm import configuration
     from pllm import metrics
-    from pllm.components import list_component_classes, planned_components
+    from pllm.components import list_component_classes
 
     # Initialize genuine SDK metadata before factory source-I/O sentinels close.
     # Otherwise an isolated node can mistake lazy catalog/module reads for
     # factory model access. This does not resolve, provision, or run components.
-    planned_components()
     list_component_classes()
 
     forbidden = Mock(side_effect=AssertionError("model/source/native/provision execution forbidden"))

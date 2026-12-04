@@ -122,8 +122,10 @@ def benchmark_capabilities(*, providers=(), include_parameters=True, include_pla
     Numeric/string/array parameters get an explicit-presence requirement. This
     does not enumerate infinite domains or imply Cartesian interaction coverage.
     Named interactions and non-component APIs use additional requirements.
+    ``include_planned`` includes unsupported reusable model capability contracts.
+    The docs-only paper roadmap is not a benchmark surface.
     """
-    from pllm.components import list_components, model_capabilities, planned_components
+    from pllm.components import list_components, model_capabilities
 
     rows = []
     for descriptor in list_components(providers=providers):
@@ -140,7 +142,7 @@ def benchmark_capabilities(*, providers=(), include_parameters=True, include_pla
                 rows.append(BenchmarkRequirement(f"{root}/choice/{digest(value)[:16]}",
                     component=component, parameters={name: value}))
     if include_planned:
-        for item in (*planned_components(), *model_capabilities()):
+        for item in model_capabilities():
             if item.status == "pending":
                 rows.append(BenchmarkRequirement(item.identity, disposition="unsupported", reason=item.gate))
     return tuple(sorted(rows, key=lambda row: row.name))

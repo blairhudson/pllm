@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationError
-from pllm.components._planned import PendingComponent as PendingMethod, install_planned_components, planned as pending
 from pllm.components._q7_activation import parameter_schema as _q7_schema, parameters as _q7_parameters
 from pllm.nonlinear._float_declarations import F32Activation
 from pllm.nonlinear._conversion_declarations import (
@@ -315,11 +314,6 @@ __all__ = [
 ]
 
 
-@pending("shaft")
-class ShaftFixedPointTransformerOps(PendingMethod):
-    pass
-
-
 class CompactPiecewiseActivation(NonlinearProtocol):
     """Publicly calibrated Q7 SiLU with private half-gates polynomial evaluation.
 
@@ -521,31 +515,12 @@ class CurlWaveletEncodedTable(NonlinearProtocol):
         return cls.descriptor
 
 
-@pending("llama-math")
-class LlamaSecureMath(PendingMethod):
-    pass
-
-
-@pending("sirnn")
-class SirnnSecureMath(PendingMethod):
-    pass
-
-
-@pending("ripple")
-class WaveletHomomorphicLookup(PendingMethod):
-    pass
-
-
 __all__ += [
     "PackedEncryptedSoftmax",
-    "ShaftFixedPointTransformerOps", "CompactPiecewiseActivation", "CurlWaveletEncodedTable", "CurlWaveletGatedMultiplyQ9",
+    "CompactPiecewiseActivation", "CurlWaveletEncodedTable", "CurlWaveletGatedMultiplyQ9",
     "LogRowGatedMultiplyQ9",
     "CompactGatedMultiplyQ12",
-    "LlamaSecureMath", "SirnnSecureMath", "WaveletHomomorphicLookup",
 ]
-
-install_planned_components(globals())
-
 
 def fit_compact_silu_q7_reference(
     public_calibration_counts: bytes, max_pieces: int = 4

@@ -50,7 +50,7 @@ and [D21 indexing corrections](bumblebee-indexing-corrections.md).
 | `crates/pllm-core/src/coefficient_layout.rs` | Checked rectangular packing, negative-exponent signs, global ParseMat indexing and trace/interleave workspace. `MAX_DEGREE=4096`, at most 256 interleave inputs; **not source N=8192**, encryption or key switching. |
 | `crates/pllm-core/src/coefficient_repacking.rs` | Existing odd-limb inverse-power-of-two algebra and public ciphertext extraction. Existing serialized degree-4096/two-limb API must not be relabelled source-sized. |
 | `crates/pllm-core/src/coefficient_conversion.rs` | `Delta=floor(q/t)`, shared nearest `down`, and explicit caller-supplied error/zero-error/mask phases. Its exact u128 capacity admits **no ring64 q**, not even a convenient smaller source q. It promises neither freshness nor universal one-bit reconstruction. |
-| `paper/reproduction-contracts/shared_profile_oracle.py` | Exact bounded share-level truncation/comparison, positive extension, Lift/Down and coefficient-phase references. Clear oracles do not supply HE/OT, circuit privacy, secure randomness or source authority. |
+| `tests/fixtures/shared_profile_oracle.py` | Exact bounded share-level truncation/comparison, positive extension, Lift/Down and coefficient-phase references. Clear oracles do not supply HE/OT, circuit privacy, secure randomness or source authority. |
 | `crates/pllm-compiler/src/encrypted_level_schedule.rs` | Reuse immutable SSA/source owners, full backing liveness and priced persistent/scratch transitions. Do not encode BFV/OLT as fictitious CKKS depth. |
 | Ordinary component/source/admission/runtime owners | Reuse actual source pins, original allocation counters, immutable input custody, bounded channels, cancellation and final output policy. No new BumbleBee runtime framework or local trusted OT dealer. |
 
@@ -192,7 +192,7 @@ qualification.
 [`tests/test_sigma_exp_floor_oracle.py`](../../tests/test_sigma_exp_floor_oracle.py)
 is separately named literal arithmetic coverage, **not SIGMA or BumbleBee
 protocol coverage**. It reuses `rational_reference()` and the unchanged
-`paper/reproduction-contracts/fusefss/gate-set/reference.py:certified_floor`.
+`crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py:certified_floor`.
 For each decimal string, `s=Fraction(text)*2**f` is checked with
 `certified_floor(s,s)` against an independently hardcoded integer `k`, and with
 the independent integer certificate `k*den <= num*2**f < (k+1)*den`:

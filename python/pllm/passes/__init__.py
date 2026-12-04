@@ -5,7 +5,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationError
-from pllm.components._planned import PendingComponent as PendingMethod, install_planned_components, planned as pending
 from pllm.components._model_capabilities import PendingModelCapability, model_capability_stub
 
 
@@ -137,31 +136,6 @@ class KvCacheEviction(PlanPass):
 __all__ = ["KvCacheEviction", "PlanPass"]
 
 
-@pending("atlas")
-class AtlasApproximationSearch(PendingMethod):
-    pass
-
-
-@pending("encformer")
-class EncformerRepresentationAssignment(PendingMethod):
-    pass
-
-
-@pending("fusefss")
-class FuseFssPredicateFusion(PendingMethod):
-    pass
-
-
-@pending("rosetta")
-class RosettaCkksTfheAssignment(PendingMethod):
-    pass
-
-
-@pending("breaking-layer-barrier")
-class BreakingLayerBarrierAssignment(PendingMethod):
-    pass
-
-
 class CipherPruneTokenPruning(PlanPass):
     """Bounded operator benchmark for private pruning and disclosed degree selection."""
 
@@ -207,47 +181,12 @@ class CipherPruneTokenPruning(PlanPass):
         return cls.descriptor
 
 
-@pending("redash")
-class RedashGarbledScaling(PendingMethod):
-    pass
-
-
-@pending("ditto")
-class DittoQuantizationAwareTransform(PendingMethod):
-    pass
-
-
-@pending("mpc-minimized")
-class MpcMinimizedClientServerPartition(PendingMethod):
-    pass
-
-
-@pending("mpcformer")
-class MpcFormerDistillation(PendingMethod):
-    pass
-
-
-@pending("hycc")
-class HyccHybridProtocolAssignment(PendingMethod):
-    pass
-
-
-@pending("fevbdd")
-class FevBddDecisionDiagramFactoring(PendingMethod):
-    pass
-
-
 @model_capability_stub("expert-routing")
 class SparseExpertRouting(PendingModelCapability):
     pass
 
 
 __all__ += [
-    "AtlasApproximationSearch", "EncformerRepresentationAssignment", "FuseFssPredicateFusion",
-    "RosettaCkksTfheAssignment", "BreakingLayerBarrierAssignment", "CipherPruneTokenPruning",
-    "RedashGarbledScaling", "DittoQuantizationAwareTransform", "MpcMinimizedClientServerPartition",
-    "MpcFormerDistillation", "HyccHybridProtocolAssignment", "FevBddDecisionDiagramFactoring",
+    "CipherPruneTokenPruning",
     "SparseExpertRouting",
 ]
-
-install_planned_components(globals())

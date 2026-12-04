@@ -202,7 +202,7 @@ compiler/libm byte identity. No fitted approximation or substitute table/profile
 is authorized.
 
 Reuse/extract the existing exact rational machinery in
-`paper/reproduction-contracts/fusefss/gate-set/reference.py:138–174`, not a new
+`crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py`, not a new
 proof framework: `exp_bounds(Fraction(j,divisor))` encloses the positive
 exponential, then `certified_floor(4096/hi,4096/lo)` must resolve the same integer
 for each entry, with divisors 4096 and 16. Compare all selected literal bytes and

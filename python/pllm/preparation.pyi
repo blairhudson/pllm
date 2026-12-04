@@ -9,7 +9,6 @@ from pllm._preparation_declarations import (
 from pllm._preparation_declarations import TrustedDealerOneUseFSSMaterial as TrustedDealerOneUseFSSMaterial
 from pllm._preparation_declarations import OneUseRoleLocalMaterial as OneUseRoleLocalMaterial
 from pllm.runtime.preparation_server import create_preparation_app as create_preparation_app
-from pllm.components._planned import PendingComponent as PendingMethod
 
 class PreparationProvider(ComponentRef): ...
 
@@ -47,7 +46,5 @@ class HEAuthenticatedPreprocessing(PreparationProvider):
     @classmethod
     def describe(cls) -> ComponentDescriptor: ...
 
-class MaverickRaaPreprocessing(PendingMethod): ...
-class CarnivalPublicMaskSampling(PendingMethod): ...
 from pllm.runtime.correction_batch import CorrectionBatch as CorrectionBatch, CorrectionTicket as CorrectionTicket
 from pllm.runtime.preparation_protocol import PreparationRequest as PreparationRequest

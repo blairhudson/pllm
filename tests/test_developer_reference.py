@@ -98,7 +98,7 @@ def test_status_keeps_family_matrix_and_sdk_completeness_table_with_capability_l
     assert status.count("<table ") == status.count("</table>") == 1
     assert (
         status.count(
-            "| Python module | Implemented API symbols | Paper stubs | Model capability stubs |"
+            "| Python module | Implemented API symbols | Model capability stubs |"
         )
         == 1
     )
@@ -525,7 +525,7 @@ def test_reference_backlinks_point_to_the_relevant_user_guides() -> None:
         ("pllm.compiler", "plan", "/sdk/deployment/"),
         ("pllm.plan", "PlanningResult", "/sdk/deployment/"),
         ("pllm.verification", "FreivaldsVerify", "/sdk/components/verification/freivalds/"),
-        ("pllm.assurance", "SubspaceLeakageRegression", "/sdk/components/research-method-roadmap/"),
+        ("pllm.assurance", "PublicSubspaceMaskRegression", "/sdk/components/assurance/"),
         (
             "pllm.nonlinear",
             "fit_compact_silu_q7_reference",
@@ -543,19 +543,24 @@ def test_reference_backlinks_point_to_the_relevant_user_guides() -> None:
         assert f"]({guide})" in section, (module, symbol, guide)
 
 
-def test_generator_prunes_orphaned_reference_pages() -> None:
+def test_generator_prunes_orphaned_reference_pages(tmp_path, monkeypatch) -> None:
+    outputs = {
+        tmp_path / path.relative_to(ROOT): content
+        for path, content in reference.render_outputs().items()
+    }
+    monkeypatch.setattr(reference, "render_outputs", lambda: outputs)
+    monkeypatch.setattr(reference, "ROOT", tmp_path)
+    for name in ("PYTHON_REFERENCE_ROOT", "CLI_REFERENCE_ROOT", "MODEL_CAPABILITY_DOC_ROOT"):
+        monkeypatch.setattr(reference, name, tmp_path / getattr(reference, name).relative_to(ROOT))
     orphans = (
         reference.PYTHON_REFERENCE_ROOT / "removed-module.mdx",
         reference.CLI_REFERENCE_ROOT / "removed-command.mdx",
     )
     for orphan in orphans:
+        orphan.parent.mkdir(parents=True, exist_ok=True)
         orphan.write_text("stale\n", encoding="utf-8")
-    try:
-        assert reference.generate() == 0
-        assert all(not orphan.exists() for orphan in orphans)
-    finally:
-        for orphan in orphans:
-            orphan.unlink(missing_ok=True)
+    assert reference.generate() == 0
+    assert all(not orphan.exists() for orphan in orphans)
 
 
 def test_component_catalog_matches_public_api_and_research_catalog_is_absent() -> None:
