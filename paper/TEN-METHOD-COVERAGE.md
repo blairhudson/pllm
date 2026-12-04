@@ -245,10 +245,10 @@ The table makes no claim that any original system cannot satisfy a memory budget
 The [primary review](PRIOR-ART-REVIEW.md) and [source manifest](prior-art-sources.json) supply the dated selection evidence.
 The [implementation audit](IMPLEMENTATION-EVIDENCE.md) separates complete PLLM adaptations from source-system reproductions.
 The [implementation inventory](../docs/data/research/implementations.json) supplies historical component evidence.
-The [packaged method registry](../python/pllm/components/planned_methods.json) supplies implementation and pending-interface status.
+The [research method roadmap data](../docs/data/research/planned_methods.json) supplies implementation scope and pending mappings.
 
-Registry names alone do not establish executability.
-[`PendingComponent`](../python/pllm/components/_planned.py#L192-L208) rejects construction with `NotYetImplementedError`.
+Pending mappings are docs-only. The [SDK guard](../python/pllm/components/_planned.py)
+rejects reserved `pllm/planned/` component IDs.
 The inspected registry's Gupta–Katz–Miers abstract-only description was stale.
 The later [source qualification](COMPETITOR-QUALIFICATION.md) supplies the reviewed full paper and selected author code.
 The current bounded SDK component supersedes its pending declaration; the
