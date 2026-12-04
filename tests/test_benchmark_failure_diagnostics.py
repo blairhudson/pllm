@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager, nullcontext
 import json
+from pathlib import Path
 import threading
 from types import SimpleNamespace as NS
 
@@ -11,7 +12,8 @@ import pytest
 
 from pllm._cli.benchmark_output import BenchmarkOutput
 from pllm.runtime import benchmark_cli, benchmark_failure as diagnostics
-from pllm.runtime import benchmark_memory as memory, benchmark_resources, dashboard, servers
+from pllm.runtime import benchmark_memory as memory, benchmark_resources, dashboard, response_execution, servers
+from pllm.runtime.planned_client import _OwnedFatalCapsule, _take_owned_fatal
 
 
 SECRET = "private-prompt-token-credential-/tensor/path"
@@ -146,6 +148,12 @@ def rss_snapshot():
                       "worker_a": {"latest_bytes": 50, "peak_bytes": 70}}}
 
 
+def failed_start(runtime):
+    with pytest.raises(_OwnedFatalCapsule) as caught:
+        asyncio.run(runtime.start())
+    return dashboard._launch_primary(_take_owned_fatal(caught.value, True))
+
+
 @pytest.mark.parametrize("stage", ["pre_spawn", "role_startup", "request"])
 def test_warning_snapshot_precedes_abort_cleanup(tmp_path, monkeypatch, stage):
     """Exercise the real dashboard abort closure and real watchdog check/run logic."""
@@ -195,9 +203,15 @@ def test_warning_snapshot_precedes_abort_cleanup(tmp_path, monkeypatch, stage):
                         NS(name=str(tmp_path), cleanup=lambda: None))
     if stage == "pre_spawn":
         host[0] = NS(pressure="warning", available=3 << 30, swap_used=4096)
-    asyncio.run(runtime.start())
+    failure = failed_start(runtime)
     if stage == "pre_spawn":
+        assert isinstance(failure, memory.BenchmarkMemoryError)
+        assert str(failure) == "benchmark stopped: macOS memory pressure is warning"
+        assert calls == ["cached_rss"]
         topology.close()
+    else:
+        assert pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, check=lambda exc: str(exc) == SECRET),
+                                  flatten_subgroups=True).matches(failure)
 
     value = collector.capture()
     assert calls == ["cached_rss", "close"]
@@ -421,7 +435,8 @@ def test_qualification_failure_flags_are_live_and_captured_before_cleanup(monkey
     topology._memory_enforced_wan = False
     topology._memory_budget_bytes = None
     topology._memory_safety_margin_percent = 25
-    topology._experiment = NS(pipeline=None, budget=NS(max_input_tokens=3, max_new_tokens=1))
+    topology._experiment = NS(pipeline=None, budget=NS(max_input_tokens=3, max_new_tokens=1),
+                              canonical_bytes=lambda: b"fixture-experiment")
     runtime = minimal_runtime()
     runtime._topology = topology
     runtime._memory_guard = NS(failure_observation=None)
@@ -437,9 +452,12 @@ def test_qualification_failure_flags_are_live_and_captured_before_cleanup(monkey
             collector.capture()
         raise RuntimeError(SECRET)
 
-    source = NS(contract={"source_float32_bytes": 1, "source_disk_bytes": 0},
-                snapshot_pins={"pin": "public"}, config_bytes=b"{}")
-    estimate = {"incremental_owner_bounds": {"per_role": 1},
+    source = fss_source.FrozenFssSource(
+        None, Path("unread"), topology._experiment.canonical_bytes(), b"{}", b"{}",
+        b'{"source_float32_bytes":4,"source_disk_bytes":0}', "a" * 64, "b" * 64, "c" * 64,
+        b"{}", b"{}", b"{}", (), ())
+    estimate = {"incremental_owner_bounds": {"per_role": 1, "source_metadata_preflight": 1},
+                "allocation_owners": {"client": {"source": 1}}, "provider_peak_bytes": {},
                 "fss_admission": {"source_pins": source.snapshot_pins}}
 
     def resolve(*a, **k):
@@ -457,7 +475,10 @@ def test_qualification_failure_flags_are_live_and_captured_before_cleanup(monkey
         if phase in ("qualification_import", "qualification_seal", "qualification_pricing"):
             assert collector._snapshot is not None
 
-    def load(*a, lifecycle, on_failure, **k):
+    def load(*a, lifecycle, on_failure, _custody, **k):
+        assert _custody.source is source and _custody.pins == source.snapshot_pins
+        _custody.begin()
+        _custody.acquired(1, NS(close=close))
         lifecycle("qualification_import")
         if phase == "qualification_import":
             try:
@@ -472,7 +493,7 @@ def test_qualification_failure_flags_are_live_and_captured_before_cleanup(monkey
             except RuntimeError:
                 on_failure()
                 raise
-        return NS(close=close)
+        return NS(source=source)
 
     def price(*a, **k):
         if phase == "qualification_pricing":
@@ -491,9 +512,18 @@ def test_qualification_failure_flags_are_live_and_captured_before_cleanup(monkey
     monkeypatch.setattr(memory, "host_memory", lambda: memory.HostMemory(4096, 4096, 0, 4096))
     monkeypatch.setattr(memory, "admit_memory", admit)
     monkeypatch.setattr(memory, "benchmark_memory", price)
+    monkeypatch.setattr(memory, "MemoryWatchdog", lambda *a: NS(start=lambda: None, close=lambda: None))
+    capacity = resources._ClientCapacity()
+    monkeypatch.setattr(resources, "_capacity", capacity)
+    monkeypatch.setattr(capacity, "observe", lambda: NS(headroom_bytes=1 << 30))
     monkeypatch.setattr(resources, "reserve_incremental_memory", lambda *a, **k: nullcontext())
     with pytest.raises(RuntimeError, match=SECRET):
         topology._qualify_fss_decoder()
+    assert calls == (["close"] if phase in ("qualification_import", "qualification_seal",
+                                            "qualification_pricing", "qualification_retirement",
+                                            "graph_admission") else [])
+    # Failed retirement keeps its cleanup slot funded; other cases retire it.
+    assert len(capacity._cleanup) == len(capacity._owners) == (phase == "qualification_retirement")
     value = collector.capture()
     assert value["phase"] == phase
     assert value["spawned_roles"] == value["ready_roles"] == []
@@ -512,19 +542,20 @@ def test_qualification_failure_flags_are_live_and_captured_before_cleanup(monkey
 @pytest.mark.parametrize("phase", ["qualification_import", "qualification_seal"])
 def test_source_breadcrumbs_surround_real_builder_boundaries(monkeypatch, phase):
     """Call source orchestration with entirely fake metadata, IO and native builder."""
-    from pathlib import Path
     from pllm.runtime import fss_source
 
     calls, observed = [], []
-    record = {"source_float32_bytes": 1, "source_shapes": {}, "numeric_profile": "mock"}
-    source = NS(runtime_contract=lambda *a: b"mock", checkpoint_digest="checkpoint",
-                source_lock_digest="lock", _lock=b"mock", path=Path("."), model=None,
-                _identities=(), _specs={}, config_bytes=b"mock")
-    monkeypatch.setattr(fss_source, "FrozenFssSource", NS)
-    monkeypatch.setattr(fss_source, "_check_pins", lambda *a: None)
-    monkeypatch.setattr(fss_source, "_document", lambda *a: record)
-    monkeypatch.setattr(fss_source, "_locked", lambda *a: ("checkpoint", "lock", record))
-    monkeypatch.setattr(fss_source, "_store", lambda *a: (NS(clear_cache=lambda: calls.append("cache_close")), {}))
+    source = fss_source.FrozenFssSource(
+        None, Path("unread"), b"fixture-experiment", b"{}", b"{}",
+        b'{"source_float32_bytes":4,"source_shapes":{}}', "a" * 64, "b" * 64, "c" * 64,
+        b"{}", b"{}", b"{}", (), ())
+    policy = NS(selected=False, capacity="capsule", numeric_profile="mock", online_schedule="serial")
+    monkeypatch.setattr(fss_source, "_resolved_experiment", lambda exp:
+                        fss_source._FssAdmission(source.experiment_bytes, None, policy, None))
+    monkeypatch.setattr(fss_source, "_runtime_contract_in_metadata", lambda *a, **k: source.contract_bytes)
+    monkeypatch.setattr(fss_source.tokenizer_admission, "reserve_decoder_metadata", lambda **k: nullcontext())
+    monkeypatch.setattr(fss_source, "_locked", lambda *a: (source.checkpoint_digest, source.source_lock_digest, {}))
+    monkeypatch.setattr(fss_source, "_store", lambda *a: (NS(clear_cache=lambda: calls.append("cache_close")), ()))
     monkeypatch.setattr(fss_source, "_rotary_specs", lambda *a: [])
 
     def fail():
@@ -536,13 +567,14 @@ def test_source_breadcrumbs_surround_real_builder_boundaries(monkeypatch, phase)
             fail()
         return NS(seal=fail, close=lambda: calls.append("builder_close"))
 
-    monkeypatch.setattr(fss_source, "_native", NS(FssSourceBuilder=builder))
+    monkeypatch.setattr(fss_source, "_native", NS(FssSourceBuilder=builder,
+                                                 resolved_experiment_fixed_owner_bytes=lambda: 0))
     def capture():
         assert calls == []
         calls.append("capture")
     with pytest.raises(RuntimeError, match=SECRET):
         fss_source.load_role_source(NS(budget=NS(max_input_tokens=3, max_new_tokens=1)),
-            expected_pins={}, source=source, lifecycle=observed.append, on_failure=capture)
+            expected_pins=source.snapshot_pins, source=source, lifecycle=observed.append, on_failure=capture)
     assert observed == (["qualification_metadata", "source_contract", "source_lock", "source_headers",
                          "qualification_import"] + (["source_weights", "source_rotary",
                                                      "source_recheck", "qualification_seal"]
@@ -594,16 +626,13 @@ def test_dashboard_request_context_survives_history_and_artifact(tmp_path, monke
     from pllm.runtime.benchmark_history import BenchmarkHistory
 
     config = dashboard.DashboardConfig("127.0.0.1", 1, "unused", "unit", 2, backend="native")
-    store = NS(finish_run_window=lambda _: {}, snapshot=lambda: {
-        "services": {"pllm-preparation": {}}, "traffic": {}})
-    runtime = dashboard.DashboardRuntime(config, store)
+    runtime = dashboard.DashboardRuntime(config, dashboard.OTelStore())
     runtime._topology = NS(requires_preparation=False, statuses=[], startup_breadcrumbs={
         "phase": "ready", "spawned_roles": ["worker_a", "worker_b"],
         "ready_roles": ["worker_a", "worker_b"]})
     runtime._active_run = dashboard._RunCapture("context-run", 2, False, 1, {}, 1, 0)
     runtime._has_started_run = True
     runtime._state.update(phase="preparing", run_id="context-run", prompt=SECRET)
-    runtime._audit_snapshot = lambda: {}
     runtime._services_healthy = lambda: True
     runtime._capture_online_telemetry = lambda: None
     if with_collector:
@@ -619,11 +648,13 @@ def test_dashboard_request_context_survives_history_and_artifact(tmp_path, monke
         def close(self):
             closed.append(True)
 
-    runtime._client = NS(tokenizer_scope=nullcontext, responses=NS(create=lambda **kw: Stream()), _core=NS())
+    runtime._client = NS(tokenizer_scope=nullcontext, responses=NS(create=lambda **kw: Stream()),
+                         privacy_audit=None, _core=NS())
     runtime.history = BenchmarkHistory(":memory:")
     monkeypatch.setattr(dashboard.time, "sleep", lambda _: None)
     try:
-        runtime._execute_run("context-run", SECRET, 2)
+        outcome = response_execution.execute_run(runtime, "context-run", SECRET, 2)
+        assert outcome.error is error and runtime._active_run.window_retired
         saved = runtime.history.get("context-run")
         assert saved["status"] == "failed" and saved["failure"]["type"] == "ProtocolError"
         value = saved["failure"]["diagnostics"]
@@ -646,33 +677,33 @@ def test_dashboard_request_context_survives_history_and_artifact(tmp_path, monke
 @pytest.mark.parametrize("failure_stage", ["tokenizer_enter", "preparation", "stream", "tokenizer_exit"])
 def test_request_failure_frozen_before_finish_and_cleanup(monkeypatch, failure_stage):
     """Healthy services return the actual finished request to ready, not its diagnostic."""
+    from pllm.runtime.benchmark_history import BenchmarkHistory
+
     config = dashboard.DashboardConfig("127.0.0.1", 1, "unused", "unit", 1, backend="native")
-    store = NS(finish_run_window=lambda _: {}, snapshot=lambda: {
-        "services": {"pllm-preparation": {}}, "traffic": {}})
-    runtime = dashboard.DashboardRuntime(config, store)
+    runtime = dashboard.DashboardRuntime(config, dashboard.OTelStore())
     runtime._topology = NS(requires_preparation=False, statuses=[], startup_breadcrumbs={
         "phase": "ready", "spawned_roles": ["worker_a"], "ready_roles": ["worker_a"]})
-    runtime._active_run = dashboard._RunCapture("unit-run", 1, False, 1, {}, 1, 0)
-    runtime._has_started_run = True
-    runtime._state.update(phase="preparing", run_id="unit-run", prompt=SECRET)
-    runtime._audit_snapshot = lambda: {}
+    runtime._state.update(phase="ready")
     runtime._services_healthy = lambda: True
     runtime._capture_online_telemetry = lambda: None
     collector = diagnostics.FailureDiagnostics(runtime, NS(failure_snapshot=rss_snapshot))
     runtime._benchmark_failure_diagnostics = collector
     calls = []
+    error = ValueError(SECRET)
 
     def fail():
         calls.append("failure")
-        raise ValueError(SECRET)
+        raise error
 
     @contextmanager
     def tokenizer_scope():
         if failure_stage == "tokenizer_enter":
             fail()
         yield
+        assert runtime._active_run is not None and not runtime._active_run.report_attempted
+        if failure_stage in ("preparation", "stream"):
+            captured_cleanup("tokenizer_exit")
         if failure_stage == "tokenizer_exit":
-            assert runtime._active_run is None and runtime._state["phase"] == "ready"
             fail()
 
     def captured_cleanup(name):
@@ -692,27 +723,47 @@ def test_request_failure_frozen_before_finish_and_cleanup(monkeypatch, failure_s
             if failure_stage == "stream":
                 captured_cleanup("stream_close")
 
-    runtime._client = NS(tokenizer_scope=tokenizer_scope, responses=NS(create=lambda **k: Stream()),
+    runtime._client = NS(tokenizer_scope=tokenizer_scope, responses=NS(create=lambda **k: Stream()), privacy_audit=None,
                          _core=NS(evict_response=lambda _: captured_cleanup("evict")
-                                  if failure_stage == "stream" else None))
+                                   if failure_stage == "stream" else None))
     if failure_stage == "preparation":
-        runtime.memory_preflight = {"estimate": {"max_input_tokens": 1}}
-        runtime._client._core._response_input_tokens = lambda *a: fail()
+        runtime._topology.requires_preparation = True
+        runtime._client.prepared_inventory_status = lambda _: {}
+        runtime._client.prepared_rows_for_response = lambda *a, **k: fail()
     finish_run = runtime._finish_run
 
     def finish(*args):
-        if failure_stage != "tokenizer_exit":
-            captured_cleanup("finish_run")
+        calls.append("finish_run")
         finish_run(*args)
     runtime._finish_run = finish
     monkeypatch.setattr(dashboard.time, "sleep", lambda _: None)
-    runtime._execute_run("unit-run", SECRET, 1)
+
+    async def execute():
+        runtime._asgi_loop = asyncio.get_running_loop()
+        runtime._asgi_thread = threading.get_ident()
+        _, job = runtime._begin_run(SECRET, 1, request_id="unit-run")
+        await runtime._retire_lifecycle(take=False)
+        assert job.retired.is_set()
+        expected = pytest.RaisesGroup(pytest.RaisesExc(ValueError, check=lambda exc: exc is error),
+                                      flatten_subgroups=True, allow_unwrapped=True)
+        assert expected.matches(job.outcome.error), expected.fail_reason
+
+    runtime.history = BenchmarkHistory(":memory:")
+    try:
+        asyncio.run(execute())
+        saved = runtime.history.get("unit-run")
+        assert saved["status"] == "failed" and saved["failure"]["type"] == "ValueError"
+        assert saved["failure"]["diagnostics"] == collector.capture()
+    finally:
+        runtime.history.close()
     assert runtime._active_run is None and runtime._state["phase"] == "ready"
     assert collector.capture()["phase"] == "request"
     assert SECRET not in json.dumps(collector.capture())
     if failure_stage == "stream":
-        assert calls == ["failure", "finish_run", "stream_close", "evict"]
-    elif failure_stage != "tokenizer_exit":
+        assert calls == ["failure", "stream_close", "evict", "tokenizer_exit", "finish_run"]
+    elif failure_stage == "preparation":
+        assert calls == ["failure", "tokenizer_exit", "finish_run"]
+    else:
         assert calls == ["failure", "finish_run"]
 
 
@@ -764,7 +815,9 @@ def test_abort_publishes_stop_before_nonblocking_snapshot_with_topology_lock_hel
             raise errors[0]
         raise RuntimeError("startup cancelled")
     monkeypatch.setattr(servers.LocalTopology, "start", start)
-    asyncio.run(runtime.start())
+    failure = failed_start(runtime)
+    assert pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="^startup cancelled$"),
+                              flatten_subgroups=True).matches(failure)
     assert not errors
     assert calls == ["capture", "teardown"]
     assert collector.capture()["phase"] == "unknown"

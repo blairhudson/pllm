@@ -173,6 +173,17 @@ def _public_failure(capture, error):
     return error
 
 
+def _capture_before_cleanup(runtime, capture, error):
+    # Freeze cached observations while the failing request still owns them.
+    # History-only diagnostics, including runs without a collector, are
+    # handled at report time.
+    with suppress(BaseException):
+        if (error is not None and capture is not None
+                and getattr(runtime, "_benchmark_failure_diagnostics", None) is not None):
+            from .benchmark_failure import capture_failure
+            capture_failure(runtime, phase="request", error=_public_failure(capture, error))
+
+
 def finish_run(self, capture, status, error):
     """One benchmark report attempt; independent diagnostics and sampler retirement."""
     from .planned_client import _WorkerOutcome, _capture_worker, _resolve_owned
@@ -575,6 +586,7 @@ def run_chat(runtime, prompt, max_output_tokens):
             raise _IncompleteResponseError("response stream ended before a terminal response")
     finally:
         primary = sys.exception()
+        _capture_before_cleanup(self, capture, primary)
         from .client import _cleanup_calls
 
         def close_stream():
@@ -785,6 +797,7 @@ def _execute_bound_run(runtime, run_id, prompt, max_output_tokens):
             nonlocal body
             with self._client.tokenizer_scope():
                 body = _capture_worker(self._execute_scoped_run, run_id, prompt, max_output_tokens)
+                _capture_before_cleanup(self, capture, body.error)
 
         scope = _capture_worker(scoped)
         return _resolve_owned(body, secondary=(scope,))
