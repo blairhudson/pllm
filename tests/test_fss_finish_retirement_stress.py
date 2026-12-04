@@ -209,10 +209,10 @@ def test_same_io_owner_rejects_eight_recollections_without_replacing_pending_roo
                     transport._finish_receipts(state.peers, fresh.record_control_boundary,
                                                fresh.fail_control_boundary)
                 assert state.peers.io._fss_finish_pending is roots and len(roots) <= 5
-                assert fresh._fss_control_boundary is None and not fresh._fss_control_failed
+                assert fresh._diagnostic_boundary is None and not fresh._diagnostic_failed
             assert len(state.http) == before and state.frozen is frozen
             state.peers.close()
-            assert state.frozen is frozen and fresh._fss_control_boundary is None
+            assert state.frozen is frozen and fresh._diagnostic_boundary is None
             assert not roots and state.parsed == []
         finally:
             fresh.close()

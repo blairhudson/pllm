@@ -153,8 +153,10 @@ def test_accepted_response_records_final_transport_snapshot_without_schema_failu
         return GkmDecoderResult((bytes(32),), (state,), (3,), ids, 2, b"fake-native-acceptance")
 
     monkeypatch.setattr(core, "_ensure_source", lambda: source)
+    monkeypatch.setattr(core, "_prepare_request_prompt", lambda *args, **kwargs: None)
     monkeypatch.setattr(core, "tokenizer_scope", nullcontext)
-    monkeypatch.setattr(core, "_encode", lambda *a: (SimpleNamespace(decode=lambda ids: "ok"), (1, 2)))
+    monkeypatch.setattr(core, "_encode", lambda *args, **kwargs: (
+        SimpleNamespace(decode=lambda ids: "ok"), (1, 2)))
     monkeypatch.setattr(core, "_execute", execute)
     response = core.create({"input": "hello", "max_output_tokens": 1})
     assert response.output_text == "ok" and core._active is None

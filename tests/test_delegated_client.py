@@ -533,15 +533,19 @@ def test_scope_cleanup_replacing_transport_error_not_mislabeled(harness, monkeyp
     assert h.core._active is None and not h.core._tokenizer_scopes
 
 
-@pytest.mark.parametrize("runtime", ["compiled_fss_v1", "compiled_replicated_v1"])
-def test_non_gkm_client_does_not_inherit_gkm_stage_labels(harness, monkeypatch, runtime):
+@pytest.mark.parametrize("adapter_name", ["FssClient", "ReplicatedClient"])
+def test_non_gkm_client_does_not_inherit_gkm_stage_labels(harness, monkeypatch, adapter_name):
+    from pllm.runtime.fss_client import FssClient
+    from pllm.runtime.replicated_client import ReplicatedClient
+
     harness.core._ensure_source()
+    adapter = {"FssClient": FssClient, "ReplicatedClient": ReplicatedClient}[adapter_name]
     error = ProtocolError("private other-method failure")
 
     def fail(*args):
         raise error
 
-    monkeypatch.setattr(harness.core, "runtime_id", runtime)
+    monkeypatch.setattr(harness.core, "__class__", adapter)
     monkeypatch.setattr(harness.core, "_execute", fail)
     with pytest.raises(ProtocolError) as caught:
         harness.responses.create(input="hello")

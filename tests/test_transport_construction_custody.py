@@ -19,6 +19,8 @@ from pllm.runtime import fss_transport as fss
 from pllm.runtime import replicated_transport as replicated
 from pllm.runtime.client import ProtocolError
 from pllm.runtime.delegated_client import _Attempt
+from pllm.runtime.fss_client import _FssControlDiagnostics
+from test_fss_worker import configuration, PROFILE
 
 
 def _detach(error):
@@ -501,8 +503,8 @@ def test_fss_construction_cleanup_precedence_and_original_shell_custody(
         def __call__(self):
             return False
 
-    experiment = NS(pipeline=NS(components={"linear": NS(params={})}))
-    contract = {"vocabulary": 8, "capacity": "capsule"}
+    experiment = configuration()
+    contract = {"vocabulary": 8, "capacity": "capsule", "numeric_profile": PROFILE}
     source = NS(contract=contract, runtime_contract=lambda *args: json.dumps(contract).encode())
     monkeypatch.setattr(fss, "_Peers", Peers)
     monkeypatch.setattr(fss, "reserve_incremental_memory", reserve)
@@ -592,17 +594,14 @@ def fss_post_start_constructor(monkeypatch):
             state.calls.append((role, action))
             if action == "manifest":
                 return fss.pack({"schema": "pllm.fss.worker.v1", "role": role,
-                    "configuration": "a" * 64, "source_lock": "b" * 64,
+                    "configuration": experiment.configuration_digest(), "source_lock": "b" * 64,
                     "tokenizer": "c" * 64, "transport": fss.TRANSPORT,
                     "epoch": str(index + 1) * 64})
             assert action == "admit"
             return fss.pack({"manifest": b"native-manifest"})
 
-        def close(self):
-            state.events.append("peers.close")
-            return super().close()
-
         def _close_owned(self):
+            state.events.append("peers.close")
             if state.cleanup_failure:
                 raise state.cleanup
 
@@ -633,15 +632,14 @@ def fss_post_start_constructor(monkeypatch):
         if state.handoff_failure:
             raise KeyboardInterrupt("handoff detail must not appear in notes")
 
-    owner = NS(runtime_id="compiled_fss_v1", _active=None,
+    owner = NS(_active=None, _request_diagnostics=_FssControlDiagnostics,
                _retain_failed_request_reservation=handoff,
-               _fss_failure_observer=state.frozen.append)
+               _request_failure_observer=state.frozen.append)
     attempt = _Attempt(owner, {})
     owner._active = attempt
     attempt.record_audit = lambda audit: None
-    experiment = NS(configuration_digest=lambda: "a" * 64,
-                    pipeline=NS(components={"linear": NS(params={})}))
-    contract = {"vocabulary": 8, "capacity": "capsule"}
+    experiment = configuration()
+    contract = {"vocabulary": 8, "capacity": "capsule", "numeric_profile": PROFILE}
     source = NS(contract=contract, source_lock_digest="b" * 64,
                 tokenizer_digest="c" * 64,
                 runtime_contract=lambda *args: json.dumps(contract).encode())

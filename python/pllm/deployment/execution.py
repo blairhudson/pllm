@@ -22,6 +22,15 @@ from pllm.runtime.client import _DeliveryOwner
 _LEASE_KEY = object()
 
 
+def _bounded_client_types():
+    """Concrete adapters with request-seat custody; the base grants no authority."""
+    from pllm.runtime.delegated_client import DelegatedClient
+    from pllm.runtime.fss_client import FssClient
+    from pllm.runtime.replicated_client import ReplicatedClient
+
+    return DelegatedClient, FssClient, ReplicatedClient
+
+
 def _provisional_model_id(experiment):
     """Original routing convention from Python composition metadata, not admission."""
     from pllm.profiles import resolve_runtime_composition
@@ -466,10 +475,8 @@ class _LeaseResponses(_DeliveryOwner):
             client = self._lease._client
             if self._lease._state != "active" or client is None:
                 raise NetworkError("protected delivery owner unavailable before activation")
-            from pllm.runtime.delegated_client import DelegatedClient
-
             owner = client._core
-            if not isinstance(owner, DelegatedClient):
+            if not isinstance(owner, _bounded_client_types()):
                 raise NetworkError("activated delivery owner is not the protected client")
             return owner
 
@@ -807,9 +814,9 @@ class ExecutionLease:
         self._operation_serial = 0
 
     def _uses_gkm_custody(self):
-        from pllm.runtime.delegated_client import DelegatedClient
+        """Historical name for bounded request-seat retirement."""
         return (isinstance(self._expected_protected_type, type)
-                and issubclass(self._expected_protected_type, DelegatedClient))
+                and issubclass(self._expected_protected_type, _bounded_client_types()))
 
     def _begin_gkm_operation(self, operation):
         return self._begin_operation(operation)
@@ -1604,14 +1611,13 @@ class ExecutionLease:
 
     def _populate_admitted_prompt(self, prepared, body, core, pending, messages, policy,
                                   *, admitted_input=None):
-        from pllm.runtime.delegated_client import DelegatedClient
         from pllm.runtime.responses import _prepare_prompt, _prompt_source
 
         tools = policy.prompt_tools() if policy.enabled else None
         if pending:
             self._tokenizer._prepare_pending_prompt(body, messages=messages,
                 tools=tools, _preparation_owner=prepared, admitted_input=admitted_input)
-        elif isinstance(core, DelegatedClient):
+        elif isinstance(core, _bounded_client_types()):
             from pllm.runtime.http_gateway import GatewayError
             try:
                 core._prepare_request_prompt(body, messages=messages, tools=tools,

@@ -3418,6 +3418,47 @@ def test_pending_delivery_accessor_is_nonactivating(pending_actual_delivery):
     assert p.h.source.encodings == p.h.calls == []
 
 
+def test_bounded_delivery_custody_is_limited_to_the_three_sibling_adapters():
+    from pllm.deployment import execution
+    from pllm.runtime.client import RuntimeClient, _protected_client_type
+    from pllm.runtime.delegated_client import DelegatedClient
+    from pllm.runtime.fss_client import FssClient
+    from pllm.runtime.protected_client import ProtectedClient
+    from pllm.runtime.replicated_client import ReplicatedClient
+
+    adapters = (DelegatedClient, FssClient, ReplicatedClient)
+    for cls in adapters:
+        assert cls.__bases__ == (ProtectedClient,)
+        assert _protected_client_type(SimpleNamespace(client_runtime=cls.runtime_id)) is cls
+        lease = execution.ExecutionLease(None, None, None, None, None, None,
+            _key=execution._LEASE_KEY, _expected_protected_type=cls)
+        delivery = execution._LeaseResponses(lease, None)
+        core = object.__new__(cls)
+        lease._client = SimpleNamespace(_core=core)
+        assert lease._uses_gkm_custody()
+        assert delivery._delivery_owner is core
+        for other in (*adapters, type("Subclass", (cls,), {})):
+            if other is cls:
+                continue
+            client = SimpleNamespace(_core=object.__new__(other))
+            lease._client = client
+            with pytest.raises(execution.NetworkError, match="differs from protected capability"):
+                lease._retire_gkm_payloads()
+            assert lease._client is client and not lease._cleanup_complete
+
+    class ForeignProtectedClient(ProtectedClient):
+        runtime_id = FssClient.runtime_id
+
+    for cls in (ProtectedClient, ForeignProtectedClient, RuntimeClient):
+        lease = execution.ExecutionLease(None, None, None, None, None, None,
+            _key=execution._LEASE_KEY, _expected_protected_type=cls)
+        delivery = execution._LeaseResponses(lease, None)
+        lease._client = SimpleNamespace(_core=object.__new__(cls))
+        assert not lease._uses_gkm_custody()
+        with pytest.raises(execution.NetworkError, match="not the protected client"):
+            _ = delivery._delivery_owner
+
+
 @pytest.mark.asyncio
 async def test_pending_async_completion_uses_actual_postcreate_owner(pending_actual_delivery):
     p = pending_actual_delivery
@@ -3879,7 +3920,7 @@ def _bounded_custody_edges(monkeypatch):
     """
     import threading
     from pllm.deployment import execution, resources
-    from pllm.runtime import delegated_client, responses
+    from pllm.runtime import request_lifecycle, responses
 
     class Lock:
         def __init__(self, actual):
@@ -3922,7 +3963,7 @@ def _bounded_custody_edges(monkeypatch):
         def __getattr__(self, name):
             return getattr(threading, name)
 
-    for module in (execution, resources, responses, delegated_client):
+    for module in (execution, resources, responses, request_lifecycle):
         monkeypatch.setattr(module, "threading", Edges())
     return Lock
 

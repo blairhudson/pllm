@@ -1,6 +1,5 @@
 """Deterministic mocked receipts on the real joined I/O owner; no HTTP/native work."""
 import asyncio
-from collections import OrderedDict
 from contextlib import nullcontext
 import gc
 import json
@@ -13,7 +12,8 @@ from pllm.runtime.client import ProtocolError
 from pllm.runtime import delegated_transport
 from pllm.runtime import fss_protocol as p
 from pllm.runtime import fss_transport as transport
-from pllm.runtime.fss_client import FssClient
+from test_fss_control_boundary import core
+from test_fss_worker import configuration, PROFILE
 
 
 def receipt(role):
@@ -28,14 +28,7 @@ def receipt(role):
 
 @pytest.fixture
 def barrier(monkeypatch):
-    owner = FssClient.__new__(FssClient)
-    owner._lock = threading.RLock()
-    owner._active = None
-    owner._closing = False
-    owner._admit = lambda body: body
-    owner._tokenizer_scopes = set()
-    owner.records = OrderedDict()
-    owner._source = owner._result_hook = None
+    owner = core()
     state = NS(owner=owner, mode="success", failing=1, error=ValueError("source failure"),
                calls=[], markers=[], frozen=None, cleanup=[], read_cancelled=set(),
                active=set(), arrived=set(), validated=set(), reconstructed=0,
@@ -120,7 +113,7 @@ def barrier(monkeypatch):
             assert timeout >= 0
             if action == "manifest":
                 return p.pack({"schema": "pllm.fss.worker.v1", "role": role,
-                    "configuration": "a" * 64, "source_lock": "b" * 64,
+                    "configuration": experiment.configuration_digest(), "source_lock": "b" * 64,
                     "tokenizer": "c" * 64, "transport": p.TRANSPORT,
                     "epoch": str(index + 1) * 64})
             if action == "admit":
@@ -246,9 +239,8 @@ def barrier(monkeypatch):
         return original_receipt(raw, role, **options)
 
     monkeypatch.setattr(transport, "_receipt", parsed)
-    experiment = NS(configuration_digest=lambda: "a" * 64,
-                    pipeline=NS(components={"linear": NS(params={})}))
-    contract = {"vocabulary": 8, "capacity": "capsule"}
+    experiment = configuration()
+    contract = {"vocabulary": 8, "capacity": "capsule", "numeric_profile": PROFILE}
     source = NS(contract=contract, source_lock_digest="b" * 64, tokenizer_digest="c" * 64,
                 runtime_contract=lambda *args: json.dumps(contract).encode())
 
@@ -422,11 +414,11 @@ def test_next_attempt_has_fresh_marker_and_old_callbacks_have_no_authority(barri
     old = barrier.attempt
     old.close()
     barrier.attempt = barrier.new_attempt()
-    assert barrier.attempt._fss_control_boundary is None
+    assert barrier.attempt._diagnostic_boundary is None
     frozen = barrier.frozen
     old.record_control_boundary("worker_a", "finish", "entered")
     old.fail_control_boundary()
-    assert barrier.frozen is frozen and barrier.attempt._fss_control_boundary is None
+    assert barrier.frozen is frozen and barrier.attempt._diagnostic_boundary is None
     barrier.mode, barrier.frozen = "success", None
     barrier.calls.clear()
     barrier.markers.clear()
@@ -434,5 +426,5 @@ def test_next_attempt_has_fresh_marker_and_old_callbacks_have_no_authority(barri
     barrier.arrived.clear()
     barrier.read_cancelled.clear()
     assert barrier.execute().selected == (4,)
-    assert barrier.frozen is None and not barrier.attempt._fss_control_failed
+    assert barrier.frozen is None and not barrier.attempt._diagnostic_failed
     assert_retired(barrier)

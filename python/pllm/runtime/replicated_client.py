@@ -1,17 +1,25 @@
 """Shared bounded Responses lifecycle with final-only replicated token disclosure."""
-from .delegated_client import DelegatedClient, _counter_fields, _DelegatedAudit
 from .client import ProtocolError
+from .delegated_protocol import clear_failure_frames
+from .protected_client import ProtectedClient, _counter_fields
 from .replicated_protocol import ROLES, PEER_COUNTERS
+from .tokenizer_admission import _DescriptorPolicy
 
 
-class ReplicatedClient(DelegatedClient):
+class ReplicatedClient(ProtectedClient):
     runtime_id = "compiled_replicated_v1"
+    _request_label = "GKM"  # Preserve existing request error text.
+    _clear_request_failure_frames = staticmethod(clear_failure_frames)
+    _prompt_descriptor_policy = _DescriptorPolicy.DELEGATED
     role_names = ROLES
     counter_fields = _counter_fields(role_names) | PEER_COUNTERS
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.audit = _DelegatedAudit(self._lock, self.counter_fields)
+
+    @staticmethod
+    def _request_capacity(experiment):
+        return experiment.pipeline.components["linear"].params.get("capacity", "capsule")
 
     @classmethod
     def _resolve_prompt_source(cls, declaration):

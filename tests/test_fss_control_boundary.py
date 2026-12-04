@@ -1,6 +1,4 @@
 """Mocked Python control route only: no models, native execution, HTTP or roles."""
-from collections import OrderedDict
-from contextlib import nullcontext
 from dataclasses import replace
 import asyncio
 import json
@@ -11,12 +9,15 @@ import weakref
 
 import pytest
 
+from pllm.configuration import ExecutionBudget
+from pllm.deployment import resources
 from pllm.runtime import benchmark_failure as diagnostics
-from pllm.runtime import delegated_client
 from pllm.runtime import delegated_transport
+from pllm.runtime import fss_client
 from pllm.runtime import fss_protocol as p
 from pllm.runtime import fss_transport as transport
 from pllm.runtime.fss_client import FssClient
+from test_fss_worker import configuration, PROFILE
 
 
 CONTROLS = ([ (role, "manifest") for role in p.ROLES]
@@ -31,13 +32,11 @@ SECRET = "private/prompt/token/source/credential"
 
 def core():
     value = FssClient.__new__(FssClient)
-    value._lock = threading.RLock()
-    value._active = None
-    value._closing = False
-    value._fss_failure_observer = None
+    value._initialize_requests()
+    value._experiment_budget = ExecutionBudget(requests=64, max_input_tokens=32, max_new_tokens=9)
+    value._declaration = None  # The control-route fixtures never admit raw token input.
     value._admit = lambda body: body
     value._tokenizer_scopes = set()
-    value.records = OrderedDict()
     value._source = value._result_hook = None
     return value
 
@@ -63,14 +62,15 @@ def route(monkeypatch):
 
     def observe(role, action, status):
         record(role, action, status)
-        state.boundaries.append(attempt._fss_control_boundary)
+        state.boundaries.append(attempt._diagnostic_boundary)
 
     attempt.record_control_boundary = observe
 
     def retiring(name):
         state.retirement.append((name, collector._snapshot))
-        if name in state.retirement_errors:
-            raise state.retirement_errors[name]
+        error = state.retirement_errors.pop(name, None)
+        if error is not None:
+            raise error
 
     record_audit = attempt.record_audit
 
@@ -96,7 +96,7 @@ def route(monkeypatch):
         def post(self, index, action, payload=b"", *, phase, limit):
             role = p.ROLES[index]
             if state.check_markers:
-                assert attempt._fss_control_boundary[:3] == (role, action, "entered")
+                assert attempt._diagnostic_boundary[:3] == (role, action, "entered")
             state.calls.append((role, action))
             assert phase == ("online" if action in ("input", "start") or
                              action == "finish" and role in p.HOLDERS else "setup")
@@ -106,7 +106,7 @@ def route(monkeypatch):
                 return p.pack({"untrusted": SECRET})
             if action == "manifest":
                 return p.pack({"schema": "pllm.fss.worker.v1", "role": role,
-                    "configuration": "a" * 64, "source_lock": "b" * 64,
+                    "configuration": experiment.configuration_digest(), "source_lock": "b" * 64,
                     "tokenizer": "c" * 64, "transport": p.TRANSPORT,
                     "epoch": str(index + 1) * 64})
             if action == "admit":
@@ -164,10 +164,11 @@ def route(monkeypatch):
 
     monkeypatch.setattr(transport, "_Peers", Peers)
     monkeypatch.setattr(transport, "_native", NS(FssClientRequest=Native))
-    monkeypatch.setattr(transport, "reserve_incremental_memory", lambda size: nullcontext())
-    experiment = NS(configuration_digest=lambda: "a" * 64,
-                    pipeline=NS(components={"linear": NS(params={})}))
-    contract = {"vocabulary": 8, "capacity": "capsule"}
+    capacity = resources._ClientCapacity()
+    monkeypatch.setattr(capacity, "observe", lambda: NS(headroom_bytes=1 << 40))
+    monkeypatch.setattr(resources, "_capacity", capacity)
+    experiment = configuration()
+    contract = {"vocabulary": 8, "capacity": "capsule", "numeric_profile": PROFILE}
     source = NS(contract=contract, source_lock_digest="b" * 64, tokenizer_digest="c" * 64,
                 runtime_contract=lambda *args: json.dumps(contract).encode())
     state.execute = lambda **options: transport.execute_request(experiment, source, [1, 2, 3], 1,
@@ -175,6 +176,7 @@ def route(monkeypatch):
          for i, role in enumerate(p.ROLES)}, 23, attempt, **options)
     yield state
     owner.close()
+    assert not capacity._owners
 
 
 def test_success_exact_control_order_and_native_boundaries(route):
@@ -192,7 +194,7 @@ def test_success_exact_control_order_and_native_boundaries(route):
     assert times[0] == 0 and times == sorted(times)
     assert route.collector._snapshot is None
     assert all(snapshot is None for _, snapshot in route.cleanup)
-    assert type(route.attempt._fss_control_boundary) is tuple
+    assert type(route.attempt._diagnostic_boundary) is tuple
     assert [name for name, _ in route.retirement] == [
         "native.close", "peers.close", "peers.audit", "record_audit"]
 
@@ -227,6 +229,8 @@ def test_retirement_failure_after_reconstruction_freezes_at_first_boundary(route
     expected = list(RETIREMENT if step == "native.close" else
                     RETIREMENT[:RETIREMENT.index(step) + 1])
     expected.insert(expected.index(step) + 1, "capture")
+    if via_iterator and step in {"native.close", "peers.close"}:
+        expected.append(step)  # The attempt drains the retained reservation.
     assert [name for name, _ in route.retirement] == expected
     failure_index = expected.index("capture")
     assert all(snapshot is None for _, snapshot in route.retirement[:failure_index])
@@ -238,7 +242,7 @@ def test_retirement_failure_after_reconstruction_freezes_at_first_boundary(route
     assert not any(value[:3] == ("client", "retire", "validated") for value in route.boundaries)
     assert (route.owner._active is None) is via_iterator
     if not via_iterator:
-        assert route.attempt._fss_control_boundary[:3] == ("client", "retire", "failed")
+        assert route.attempt._diagnostic_boundary[:3] == ("client", "retire", "failed")
 
 
 @pytest.mark.parametrize("step", RETIREMENT)
@@ -291,7 +295,7 @@ def test_retirement_observer_failure_does_not_replace_cleanup_error(route, step)
     with pytest.raises(RuntimeError) as caught:
         route.execute()
     assert caught.value is error and error.__context__ is None
-    assert route.attempt._fss_control_boundary[:3] == ("client", "retire", "failed")
+    assert route.attempt._diagnostic_boundary[:3] == ("client", "retire", "failed")
     assert [name for name, _ in route.retirement] == list(
         RETIREMENT if step == "native.close" else RETIREMENT[:RETIREMENT.index(step) + 1])
 
@@ -312,7 +316,7 @@ def test_failed_or_invalid_control_freezes_before_cleanup(route, control, invali
     assert (marker["role"], marker["action"], marker["status"]) == (*control, "failed")
     assert route.cleanup and all(snapshot is not None for _, snapshot in route.cleanup)
     assert not any(value[:3] == (*control, "validated") for value in route.boundaries)
-    assert route.attempt._fss_control_boundary[:3] == (*control, "failed")
+    assert route.attempt._diagnostic_boundary[:3] == (*control, "failed")
     route.attempt.close()
     assert route.owner._active is None and route.owner._fss_control_snapshot() is None
     marker["action"] = SECRET  # Returned dictionaries cannot mutate first failure.
@@ -346,7 +350,7 @@ def test_actual_iterator_failure_captures_before_clearing_active_attempt(route):
     with pytest.raises(ValueError) as caught:
         next(route.attempt)
     assert caught.value is route.original
-    assert route.owner._active is None and route.attempt._fss_control_boundary is None
+    assert route.owner._active is None and route.attempt._diagnostic_boundary is None
     assert route.collector.capture()["fss_control_boundary"]["action"] == "prepare"
 
 
@@ -356,7 +360,7 @@ def test_successful_iterator_retirement_has_no_last_request_marker(route):
         yield NS(type="response.completed")
     route.owner._produce = produce
     assert next(route.attempt).type == "response.completed"
-    assert route.owner._active is None and route.attempt._fss_control_boundary is None
+    assert route.owner._active is None and route.attempt._diagnostic_boundary is None
     assert "fss_control_boundary" not in route.collector.observe()
 
 
@@ -374,7 +378,7 @@ def test_diagnostic_clock_failure_preserves_entire_route_result_or_error(route, 
     def broken():
         raise RuntimeError("diagnostic clock unavailable")
     # Replace only this module's diagnostic clock, not transport's deadline clock.
-    monkeypatch.setattr(delegated_client, "time", NS(monotonic=broken))
+    monkeypatch.setattr(fss_client, "time", NS(monotonic=broken))
     route.check_markers = False
     if fail:
         route.fail = ("dealer", "prepare")
@@ -383,7 +387,7 @@ def test_diagnostic_clock_failure_preserves_entire_route_result_or_error(route, 
         assert caught.value is route.original
     else:
         assert route.execute().selected == (4,)
-    assert route.attempt._fss_control_boundary is None
+    assert route.attempt._diagnostic_boundary is None
 
 
 def test_failure_observer_error_cannot_replace_original(route):
@@ -395,37 +399,37 @@ def test_failure_observer_error_cannot_replace_original(route):
     with pytest.raises(ValueError) as caught:
         route.execute()
     assert caught.value is route.original
-    assert route.attempt._fss_control_boundary[:3] == ("dealer", "prepare", "failed")
+    assert route.attempt._diagnostic_boundary[:3] == ("dealer", "prepare", "failed")
     assert [name for name, _ in route.cleanup] == ["native", "peers"]
 
 
 @pytest.mark.parametrize("clock", [None, True, float("nan"), float("inf"), object()])
 def test_invalid_diagnostic_clock_clears_marker_only(route, monkeypatch, clock):
     route.attempt.record_control_boundary("dealer", "prepare", "entered")
-    monkeypatch.setattr(delegated_client.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(fss_client.time, "monotonic", lambda: clock)
     route.attempt.record_control_boundary("worker_a", "start", "entered")
-    assert route.attempt._fss_control_boundary is None
+    assert route.attempt._diagnostic_boundary is None
 
 
 def test_clock_exception_and_precleanup_collector_failure_are_optional(route, monkeypatch):
     def broken(*args, **kwargs):
         raise RuntimeError(SECRET)
-    monkeypatch.setattr(delegated_client.time, "monotonic", broken)
+    monkeypatch.setattr(fss_client.time, "monotonic", broken)
     route.attempt.record_control_boundary("dealer", "prepare", "entered")
-    assert route.attempt._fss_control_boundary is None
+    assert route.attempt._diagnostic_boundary is None
     monkeypatch.setattr(route.collector, "capture", broken)
     route.attempt.fail_control_boundary()  # Hook failures never escape.
 
 
 def test_relative_clock_origin_and_backward_clock_are_not_exposed(route, monkeypatch):
     clock = iter([90_000_000.0, 90_000_001.5, 89_999_999.0])
-    monkeypatch.setattr(delegated_client.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(fss_client.time, "monotonic", lambda: next(clock))
     route.attempt.record_control_boundary("dealer", "prepare", "entered")
-    assert route.attempt._fss_control_boundary[3] == 0
+    assert route.attempt._diagnostic_boundary[3] == 0
     route.attempt.record_control_boundary("dealer", "prepare", "validated")
-    assert route.attempt._fss_control_boundary[3] == 1.5
+    assert route.attempt._diagnostic_boundary[3] == 1.5
     route.attempt.record_control_boundary("worker_a", "input", "entered")
-    assert route.attempt._fss_control_boundary is None
+    assert route.attempt._diagnostic_boundary is None
 
 
 class Hostile:
@@ -515,11 +519,11 @@ def enumerated_metadata_bytes(roots):
 def test_enumerated_marker_hook_and_snapshot_copy_overlap_against_coarse_allowances(route):
     attempt, collector = route.attempt, route.collector
     attempt.record_control_boundary("client", "reconstruct", "entered")
-    reader_marker = attempt._fss_control_boundary
+    reader_marker = attempt._diagnostic_boundary
     attempt.record_control_boundary("client", "reconstruct", "validated")
-    replaced_marker = attempt._fss_control_boundary
+    replaced_marker = attempt._diagnostic_boundary
     attempt.record_control_boundary("client", "retire", "entered")
-    current_marker = attempt._fss_control_boundary
+    current_marker = attempt._diagnostic_boundary
     frozen = collector.capture(observation=maximal_failure_value(1.2345678901234567e-100))
     # Enumerate one writer/reader overlap and materialized snapshot/copy/output
     # objects, NOT deepcopy memo/encoder scratch, allocator overhead, arbitrary
@@ -527,8 +531,8 @@ def test_enumerated_marker_hook_and_snapshot_copy_overlap_against_coarse_allowan
     # cover existing other owners; this inventory is not their aggregate proof.
     client_objects = {
         "current_marker": current_marker, "reader_marker": reader_marker,
-        "replaced_marker": replaced_marker, "clock_origin": attempt._fss_control_origin,
-        "failure_flag": attempt._fss_control_failed,
+        "replaced_marker": replaced_marker, "clock_origin": attempt._diagnostic_origin,
+        "failure_flag": attempt._diagnostic_failed,
         "temporary_marker_map": diagnostics.sanitize_fss_control_boundary(current_marker),
     }
     supervisor_objects = {

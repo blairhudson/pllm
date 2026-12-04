@@ -451,7 +451,7 @@ def test_real_source_success_keeps_returned_program_open(source_abort_owners):
 
 @pytest.mark.parametrize("ending", ["geometry", "wrong_source", "wrong_request", "cancel"])
 def test_source_owned_template_ids_and_original_caller_retirement(
-        tmp_path, monkeypatch, forbidden_acquisition, ending):
+        tmp_path, monkeypatch, request, ending):
     from test_prepared_prompt import _real_prompt_metadata, _observe_source_tokenizer
     from pllm.configuration import Experiment
     from pllm.runtime.client import ProtocolError
@@ -466,6 +466,8 @@ def test_source_owned_template_ids_and_original_caller_retirement(
     template = "{{ bos_token }} SYS {{ messages[0].content }} {% if add_generation_prompt %}ASSISTANT{% endif %}"
     exp, _, _, old_core, owned = _real_prompt_metadata(
         tmp_path, monkeypatch, "fss", template=template)
+    # Fixture setup reads its tokenizer. Preparation and request execution must not read source files.
+    forbidden_acquisition = request.getfixturevalue("forbidden_acquisition")
     old_core.close()
     exp = replace(exp, budget=replace(exp.budget, max_input_tokens=32, max_new_tokens=2))
     owned = replace(owned, experiment_bytes=exp.canonical_bytes())
@@ -474,14 +476,14 @@ def test_source_owned_template_ids_and_original_caller_retirement(
     core._source_checked = True  # Metadata fixture only, never source qualification.
     observed = _observe_source_tokenizer(monkeypatch, owned)
     prepared = _PreparedPromptUse._empty()
-    request = {"model": core.default_model, "input": " ".join(["hello"] * 26),
-               "max_output_tokens": 2}
-    original_request = dict(request)
-    core._prepare_request_prompt(request, _preparation_owner=prepared)
+    prompt_request = {"model": core.default_model, "input": " ".join(["hello"] * 26),
+                      "max_output_tokens": 2}
+    original_request = dict(prompt_request)
+    core._prepare_request_prompt(prompt_request, _preparation_owner=prepared)
     payload = prepared._payload
     expected_ids = (0, 0, 3, *([4] * 26), 5)
     assert payload.ids == expected_ids and len(expected_ids) == 30
-    assert observed[0].calls == [("<bos> SYS " + request["input"] + " ASSISTANT", True)]
+    assert observed[0].calls == [("<bos> SYS " + prompt_request["input"] + " ASSISTANT", True)]
     reached, failures = [], []
 
     def execute(actual, ids, count, attempt):
@@ -493,7 +495,7 @@ def test_source_owned_template_ids_and_original_caller_retirement(
             assert observed[0].closed == 0
             assert prepared._payload is payload and not prepared._closed
             assert attempt._prepared_prompt is prepared and core._active is attempt
-            assert payload.ids is ids and request == original_request
+            assert payload.ids is ids and prompt_request == original_request
             failures.append("failed")
 
         return load(exp, expected_pins=owned.snapshot_pins, input_rows=len(ids), outputs=count,
@@ -507,7 +509,7 @@ def test_source_owned_template_ids_and_original_caller_retirement(
     monkeypatch.setattr(source, "resolve_client_source", resolve)
     if ending == "wrong_source":
         core._source = replace(owned, source_lock_digest="4" * 64)
-    body = dict(request)
+    body = dict(prompt_request)
     if ending == "wrong_request":
         body["input"] = "changed"
     token = _prepared_prompt_request.set(prepared)
@@ -526,7 +528,7 @@ def test_source_owned_template_ids_and_original_caller_retirement(
             next(attempt)
         assert reached == ([(expected_ids, 2)] if ending == "geometry" else [])
         assert failures == (["failed"] if ending == "geometry" else [])
-        assert payload.ids == expected_ids and request == original_request
+        assert payload.ids == expected_ids and prompt_request == original_request
     finally:
         attempt.close()
         core.close()
