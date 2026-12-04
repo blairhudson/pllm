@@ -767,6 +767,24 @@ def test_request_failure_frozen_before_finish_and_cleanup(monkeypatch, failure_s
         assert calls == ["failure", "finish_run"]
 
 
+def test_successful_stream_does_not_capture_callers_active_exception():
+    config = dashboard.DashboardConfig("127.0.0.1", 1, "unused", "unit", 1)
+    runtime = dashboard.DashboardRuntime(config, dashboard.OTelStore())
+    runtime._active_run = dashboard._RunCapture("unit-run", 1, False, 1, {}, 1, 0)
+    runtime._client = NS(responses=NS(create=lambda **k: [{
+        "type": "response.completed", "response": {"id": "unit-response", "status": "completed",
+                                                   "usage": {"input_tokens": 1, "output_tokens": 1}},
+    }]))
+    collector = diagnostics.FailureDiagnostics(runtime)
+    runtime._benchmark_failure_diagnostics = collector
+
+    try:
+        raise RuntimeError(SECRET)
+    except RuntimeError:
+        assert runtime._run_chat("prompt", 1) == "completed"
+    assert collector._snapshot is None
+
+
 def test_abort_publishes_stop_before_nonblocking_snapshot_with_topology_lock_held(tmp_path, monkeypatch):
     config = dashboard.DashboardConfig("127.0.0.1", 1, "unused", "unit", 1, backend="native")
     runtime = dashboard.DashboardRuntime(config, NS())

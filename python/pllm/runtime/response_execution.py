@@ -6,7 +6,6 @@ dashboard requests and owned benchmark-worker dispatch execute these same calls.
 import hashlib
 import json
 import math
-import sys
 import time
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
@@ -467,6 +466,7 @@ def run_chat(runtime, prompt, max_output_tokens):
         completion = None
     delta_count = 0
     usage = completed_at = completed_monotonic = response_id = stream = None
+    primary = None
     terminal_status = None
     terminal_kinds = {"response.completed", "response.incomplete", "response.cancelled", "response.failed"}
     temperature = _validate_request_temperature(
@@ -584,9 +584,11 @@ def run_chat(runtime, prompt, max_output_tokens):
                     self._state["last_token_at"] = now / 1_000_000_000
         if terminal_status is None:
             raise _IncompleteResponseError("response stream ended before a terminal response")
-    finally:
-        primary = sys.exception()
+    except BaseException as error:
+        primary = error
         _capture_before_cleanup(self, capture, primary)
+        raise
+    finally:
         from .client import _cleanup_calls
 
         def close_stream():
