@@ -71,8 +71,6 @@ Original evidence is preserved byte-for-byte:
   `5fb73b6883a0e42ac42b65b33a84cdfe0c6646d1e459f0df72639c38756ad54d`.
 - [Exact plan](../evidence/research-sota-combinations-qwen25.plan.json), SHA-256
   `3f8902f7f621adfd60dc301907ef144fbacc5f35c29c11bf02c689aaaf525204`.
-- [Original target-local summary](../evidence/research-sota-combinations-qwen25.summary.json),
-  SHA-256 `03a4cce5152caf837bb2920ad3271be0982cbbc0c77acfb806142e7edc3ba28e`.
 - Installed build
   `ccc5bdd1c48b0fc5a691f1b6fef7a0bda2e6ae3fa3fa92cd8acd94ad1d4380eb`;
   exact measurement-driver and component-factory hashes are in the plan.
@@ -166,8 +164,7 @@ decode rows requires 73,107,456 declared work bytes (69.72 MiB), above the suppo
 establish that this independent job bound was satisfied.
 
 The [original report](../evidence/research-sota-combinations-qwen25-window-rejected.json)
-and [frozen plan](../evidence/research-sota-combinations-qwen25-window-rejected.plan.json)
-retain all 30 cells unchanged and cannot establish the five-way two-workload
+retains all 30 cells unchanged and cannot establish the five-way two-workload
 ranking. The rerun uses fresh output/plan files, a fresh installed
 build and private cohort salt, with serial issuance shared by all longer-workload
 variants. No resource cap or pricing formula was relaxed. Diagnostic timings and
@@ -180,8 +177,7 @@ the exact-state and failure-retirement regressions described above also pass.
 ### Interrupted corrected cohort
 
 The first corrected [report](../evidence/research-sota-combinations-qwen25-interrupted.json)
-and [frozen plan](../evidence/research-sota-combinations-qwen25-interrupted.plan.json)
-retain 21 of 30 planned fresh clients: two complete balanced rounds and one cell
+retains 21 of 30 planned fresh clients: two complete balanced rounds and one cell
 from the third. All 42 saved responses pass runtime checks, preserve the same
 eight-output commitment within each workload, conserve material and covered
 traffic, and observe zero swap growth. The runner was absent when inspected,

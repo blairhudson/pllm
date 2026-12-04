@@ -246,14 +246,13 @@ per-arm saving nor a Low-client result. Native setup, all raw samples and logica
 traffic/work counts remain in the worker reports. Runtime joint admission,
 independently operated roles and whole-SDK state/resource validation remain open.
 
-Original pins, source manifest, three worker reports and summary are retained as
-`docs/evidence/boundary-scan-fusion-full-{pins,sources,worker0,worker1,worker2,summary}.json`.
-Each worker embeds its original native output and progress. Read-only replay:
+Original pins and three worker reports are retained as
+`docs/evidence/boundary-scan-fusion-full-{pins,worker0,worker1,worker2}.json`.
+Each worker embeds its original native output and progress.
 
 Final formatting reordered the core module declaration and reformatted three
-test-only expressions after measurement. Git history retains the measured source
-copies; the original source manifest identifies them by hash. A repeat should
-record its own source revision and build.
+test-only expressions after measurement. Git history retains the measured source.
+Derive the summary from the worker reports:
 
 ```sh
 target/frontier-sdk-env/bin/python scripts/summarize_boundary_scan_fusion_full.py \
@@ -263,6 +262,6 @@ target/frontier-sdk-env/bin/python scripts/summarize_boundary_scan_fusion_full.p
   docs/evidence/boundary-scan-fusion-full-worker2.json
 ```
 
-Its parsed output matches the retained summary exactly. This result stays separate
+This result stays separate
 from the [whole-SDK byte-dot screen](private-boundary-byte-dot-sdk.md) and
 [instrumented role-cost profile](private-boundary-role-profile.md).

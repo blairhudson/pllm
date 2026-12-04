@@ -334,7 +334,8 @@ diagnostic files. Reports retain aggregate errors, equality flags and hashes.
 
 ## Fresh prepared SDK whole responses
 
-`benchmarks/research/retained_sdk.py` freezes four ordinary prepared Experiments:
+[`examples/benchmarks/retained_sdk.py`](../../examples/benchmarks/retained_sdk.py)
+defines four ordinary prepared Experiments:
 dense, full retention, 75% retention and 50% retention. Each public prompt uses one
 CLI invocation and private cohort salt, with a fresh client process per candidate,
 two separate local provider children, native shared 100/40 Mbps access caps, greedy
@@ -345,9 +346,9 @@ caches are pre-positioned. Installed package/native hashes are frozen and checke
 throughout each cohort. There is one response per configuration and context.
 
 The short cohort has 52 input tokens; the admitted longer cohort has 379. Reports:
-`docs/evidence/research-retained-sdk-qwen25/short.json` and
-`docs/evidence/research-retained-sdk-long-qwen25/long.json`, with reproduction
-metadata and native memory preflights beside them. All eight requests reach the
+[52-token report](../evidence/research-retained-sdk-qwen25/short.json) and
+[379-token report](../evidence/research-retained-sdk-long-qwen25/long.json).
+Both contain per-candidate memory admission. All eight requests reach the
 requested output cap, pass their individual runtime/privacy-counter checks and
 observe zero new swap. Retention policies keep distinct numeric contracts: the
 comparison-level `matched_numeric_contract` and `passed` flags are **false**, and
@@ -426,14 +427,14 @@ uv run --no-sync python -m benchmarks.research.retained_decoder \
 uv run --no-sync pytest -q tests/test_retained_decoder_diagnostic.py
 ```
 
-For the installed SDK cohorts (use the recorded wheel/package environment and new
-output directories; each context keeps its own private salt):
+The two SDK cohorts used the same installed runtime revision, `53cae3c`.
+Use new output directories; each context keeps its own private salt:
 
 ```sh
-python -m benchmarks.research.retained_sdk --context short \
-  --output-directory docs/evidence/research-retained-sdk-short-reproduction
-python -m benchmarks.research.retained_sdk --context long --journal-rows 22 \
-  --output-directory docs/evidence/research-retained-sdk-long-reproduction
+python -m examples.benchmarks.retained_sdk --context short \
+  --output-directory target/research-retained-sdk-short
+python -m examples.benchmarks.retained_sdk --context long --journal-rows 22 \
+  --output-directory target/research-retained-sdk-long
 uv run --no-sync pytest -q tests/test_retained_sdk_cohorts.py
 ```
 

@@ -199,7 +199,7 @@ Missing compiler contract:
 `PrivateEmbeddingLookup` (`python/pllm/protocols/__init__.py:271-307`) is a
 bounded BFV coefficient benchmark limited to V<=4096, not drop-in 151936-row
 consumer. `python/pllm/metrics/operator_benchmarks.py:166-168` wires operator
-benchmark only. Planned-method gate in `components/planned_methods.json`
+benchmark only. Planned-method gate in [`planned_methods.json`](../data/research/planned_methods.json)
 explicitly leaves full-width execution, compiler transport and tied-head memory
 admission open. No HE run or invented extrapolation here.
 

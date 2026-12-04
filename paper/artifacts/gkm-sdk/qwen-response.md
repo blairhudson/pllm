@@ -29,10 +29,10 @@ remain open. The ten-method comparison still has zero qualified systems.
   safe host headroom. Execution rechecks admission against 13.94 GiB of safe
   headroom. Both retain the ordinary 4 GiB host reserve and allocation margins.
 
-The original 8.11-GiB-headroom rejection remains in the
-[standard preflight report](decoder-capacity-v1/qwen-smoke-v2/preflight.json).
+The [Decoder-capacity reference](../../../docs/research/gkm-decoder-capacity.md)
+describes the original 8.11-GiB-headroom rejection.
 Later insufficient-headroom retries produced no response measurements. This
-successful sample has its own fresh process, cohort and host-admission receipt.
+successful sample has its own fresh process, cohort and host-admission checks.
 The ordinary response target redirects the role root to its private directory;
 configuration-bound runtime digests change, while source, decoder, composition
 and complete allocation estimates stay equal.
@@ -73,8 +73,8 @@ independent confirmation runs here, so these costs establish no comparative win.
 
 ## Benchmark output and rerun
 
-The original [benchmark output](qwen-response-v1/benchmark.json) and
-[memory preflight](qwen-response-v1/preflight.json) remain unchanged.
+See the original [benchmark output](qwen-response-v1/benchmark.json) for
+execution admission and measurements.
 [`examples/delegated_sdk.py`](../../../examples/delegated_sdk.py) supplies the
 reusable experiment and ordinary response benchmark. Select `capacity="decoder"`,
 the pinned local source, a 64-input/two-output budget, and public prompt `Hello.`

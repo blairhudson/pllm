@@ -1,9 +1,8 @@
-"""Read-only pacing replay with exact archive hashes and freshly derived summaries."""
+"""Derive pacing attribution from an ordinary report and its source identity."""
 from __future__ import annotations
 
 import argparse
 import gzip
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -15,12 +14,12 @@ from benchmarks.research import private_boundary_pacing_profile as profile
 MAX_BYTES = 64 << 20
 
 
-def read_json(path, expected=None):
+def read_json(path):
     path = Path(path)
     with path.open("rb") as handle:
         raw = handle.read(MAX_BYTES + 1)
-    if len(raw) > MAX_BYTES or expected is not None and hashlib.sha256(raw).hexdigest() != expected:
-        raise ValueError("archive size/hash mismatch")
+    if len(raw) > MAX_BYTES:
+        raise ValueError("report exceeds size bound")
     if path.suffix == ".gz":
         import io
         with gzip.GzipFile(fileobj=io.BytesIO(raw)) as handle:
@@ -30,7 +29,7 @@ def read_json(path, expected=None):
     return json.loads(raw)
 
 
-def replay(report, plan, expected):
+def replay(report, plan):
     from pllm._benchmark_contract import digest
     sources = plan["frozen_sources"]
     if (plan["schema"] != profile.IDENTITY or type(plan["tiny"]) is not bool
@@ -39,11 +38,8 @@ def replay(report, plan, expected):
                 or any(c not in "0123456789abcdef" for c in v) for k, v in sources.items())
             or digest({"schema": profile.IDENTITY, "sources": sources}) != plan["research_source_identity"]):
         raise ValueError("frozen source/suite identity differs")
-    summary = profile.audit(report, source_identity=plan["research_source_identity"], tiny=plan["tiny"])
     validate_trace_order(report)
-    if summary != expected:
-        raise ValueError("saved summary differs from read-only reconstruction")
-    return summary
+    return profile.audit(report, source_identity=plan["research_source_identity"], tiny=plan["tiny"])
 
 
 def validate_trace_order(document):
@@ -76,39 +72,12 @@ def validate_trace_order(document):
                                 raise ValueError("observed sleep shorter than requested timer")
 
 
-def archive(path):
-    path = Path(path)
-    record = read_json(path)
-    if (set(record) != {"schema", "files", "sha256"} or record["schema"] != profile.IDENTITY + ".archive"
-            or set(record["files"]) != {"report", "plan", "summary"}
-            or set(record["sha256"]) != set(record["files"])):
-        raise ValueError("archive contract differs")
-    values = {}
-    for key, name in record["files"].items():
-        if not isinstance(name, str) or name != Path(name).name or not name or name in {".", ".."}:
-            raise ValueError("archive path escapes its directory")
-        digest = record["sha256"][key]
-        if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
-            raise ValueError("archive hash missing")
-        values[key] = read_json(path.parent / name, digest)
-    return replay(values["report"], values["plan"], values["summary"])
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path)
-    parser.add_argument("--report", type=Path)
-    parser.add_argument("--plan", type=Path)
-    parser.add_argument("--summary", type=Path)
+    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--plan", type=Path, required=True)
     args = parser.parse_args(argv)
-    if args.archive:
-        if any((args.report, args.plan, args.summary)):
-            parser.error("archive and live paths are mutually exclusive")
-        result = archive(args.archive)
-    else:
-        if not all((args.report, args.plan, args.summary)):
-            parser.error("report, plan and summary are all required")
-        result = replay(read_json(args.report), read_json(args.plan), read_json(args.summary))
+    result = replay(read_json(args.report), read_json(args.plan))
     print(json.dumps(result, sort_keys=True, indent=2))
     return 0
 

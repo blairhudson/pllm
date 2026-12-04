@@ -193,7 +193,7 @@ target/frontier-sdk-env/bin/python scripts/profile_private_boundary_roles.py \
   --output target/private-boundary-roles-qwen25.json
 ```
 
-After each measured cohort, replay saved raw JSON and compare exact summary:
+Derive attribution from the benchmark report and its source identity:
 
 ```sh
 target/frontier-sdk-env/bin/python - <<'PY'
@@ -202,10 +202,9 @@ from pathlib import Path
 from benchmarks.research.private_boundary_role_profile import audit
 p = Path('docs/evidence/private-boundary-roles-qwen25.json')
 plan = json.loads(p.with_suffix('.plan.json').read_bytes())
-actual = audit(json.loads(p.read_bytes()),
+summary = audit(json.loads(p.read_bytes()),
     source_identity=plan['research_source_identity'], tiny=plan['tiny'])
-assert actual == json.loads(p.with_suffix('.summary.json').read_bytes())
-print('Role profile summary replays exactly.')
+print(json.dumps(summary, indent=2))
 PY
 ```
 
@@ -250,9 +249,8 @@ duration, or rank a different transport/kernel under a causal model. Probe-minus
 control decode differences are −0.0118/−0.0232/−0.0049 tokens/s; overhead and run
 noise remain charged rather than subtracted. No historical timing is revised.
 
-Original bytes: `docs/evidence/private-boundary-roles-qwen25.json`, `.plan.json`,
-and `.summary.json`. The replay above reproduces the exact saved
-summary, including numerical ordinary/research/audit/relay charges. Source/tokenizer
+The [benchmark report](../evidence/private-boundary-roles-qwen25.json) preserves
+raw observations and the command above derives ordinary/research/audit/relay charges. Source/tokenizer
 distribution, physical wire, Internet RTT and independent operators remain outside
 the source-present local cohort.
 

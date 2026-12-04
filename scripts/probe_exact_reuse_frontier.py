@@ -542,16 +542,22 @@ def report():
                         "fraction_saved": saved / arms[0]["all_link_bytes"]})
     geometry_path = ROOT / "docs/evidence/research-narrow-ingress.json"
     geometry = json.loads(geometry_path.read_text())["checkpoint_geometry"]
-    summary_path = ROOT / "docs/evidence/decode-cache-sdk-qwen25-2026-10-06-summary.json"
-    summary = json.loads(summary_path.read_text())
+    decode_path = ROOT / "docs/evidence/decode-cache-sdk-qwen25-2026-10-06.json"
+    decode = json.loads(decode_path.read_bytes())
+    peaks = {}
+    for cell in decode["results"]:
+        policy = cell["variant"]
+        peaks[policy] = max(peaks.get(policy, 0), cell["client"]["client_peak_rss_bytes"])
     v1_path = ROOT / "docs/evidence/exact-reuse-frontier-reference.json"
     v1_bytes = v1_path.read_bytes()
     assert hashlib.sha256(v1_bytes).hexdigest() == V1_SHA256, "superseded v1 must stay byte-identical"
     v1 = json.loads(v1_bytes)
-    mismatches = {p: {"v1_recorded_sha256": h,
-                      "current_sha256": hashlib.sha256((ROOT / p).read_bytes()).hexdigest()}
-                  for p, h in v1["source_sha256"].items()
-                  if hashlib.sha256((ROOT / p).read_bytes()).hexdigest() != h}
+    mismatches = {}
+    for path, recorded in v1["source_sha256"].items():
+        source = ROOT / path
+        current = hashlib.sha256(source.read_bytes()).hexdigest() if source.is_file() else None
+        if current != recorded:
+            mismatches[path] = {"v1_recorded_sha256": recorded, "current_sha256": current}
     boundary_screen = []
     for prefix, total in ((8, 10), (48, 50), (45, 47)):
         positions, _ = installed_positions(total, 32768 // 8)
@@ -570,7 +576,7 @@ def report():
               "python/pllm/runtime/transformer_client.py",
              "python/pllm/runtime/conversation.py", "python/pllm/runtime/model_binding.py",
              "docs/evidence/research-narrow-ingress.json",
-             "docs/evidence/decode-cache-sdk-qwen25-2026-10-06-summary.json"]
+             str(decode_path.relative_to(ROOT))]
     return {
         "schema": "pllm.exact_reuse_frontier.v2", "evidence_class": "bounded synthetic simulator; corrected installed-prefix control",
         "superseded_v1": {
@@ -634,7 +640,7 @@ def report():
                           "ceiling_scope": "unpruned u32 geometry only, NOT optimized serving traffic or a saving estimate",
                           "optimized_checkpoint_bytes_saved": None},
         "installed_evidence_separate_not_pooled": {
-            "largest_observed_client_rss_bytes": summary["checks"]["largest_client_peak_by_policy"],
+            "largest_observed_client_rss_bytes": peaks,
             "new_candidate_rss_bytes": None,
             "new_candidate_256_mib_qualification": False},
         "thresholds": {

@@ -21,25 +21,17 @@ const archive = JSON.parse(read(old.report)), archivePlan = JSON.parse(read(old.
 const factory = 'benchmarks/research/private_boundary_decode_confirmation.py';
 const driver = 'scripts/benchmark_private_boundary_decode_confirmation.py';
 const helpers = { executionPlacement, metrics, providerPeak };
-const canonical = (v, spaced = false, key = '') => {
-  const comma = spaced ? ', ' : ',', colon = spaced ? ': ' : ':';
-  if (Array.isArray(v)) return `[${v.map((x) => canonical(x, spaced)).join(comma)}]`;
-  if (v && typeof v === 'object') return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}${colon}${canonical(v[k], spaced, k)}`).join(comma)}}`;
+const canonical = (v, key = '') => {
+  if (Array.isArray(v)) return `[${v.map((x) => canonical(x)).join(',')}]`;
+  if (v && typeof v === 'object') return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k], k)}`).join(',')}}`;
   if (Number.isInteger(v) && ['download_mbps', 'upload_mbps'].includes(key)) return `${v}.0`;
   return JSON.stringify(v);
 };
 const digest = (v) => hash(canonical(v));
 const median = (v) => v.includes(null) ? null : [...v].sort((a, b) => a - b)[1];
-const values = (r) => Object.fromEntries(r.metrics.filter((m) => priority.includes(m.id)).map((m) => [m.id, m.value]));
-const fields = ['preparation_rows', 'preparation_prefill_rows_issued', 'preparation_decode_rows_issued',
-  'preparation_padding_rows_issued', 'inference_stage_calls', 'prepared_stage_rows_reserved',
-  'prepared_stage_rows_claimed', 'prepared_stage_rows_burned', 'prepared_stage_rows_discarded'];
-const pick = (v, keys) => Object.fromEntries(keys.map((k) => [k, v[k]]));
-const work = (r) => {
-  const run = r.execution.details.report.runs[0], p = run.privacy, count = r.execution.details.response_state_audit.bindings[0].selections.length;
-  return { output_tokens: run.tokens.output_tokens, sampled_selections: count, executed_decode_steps: count - 1,
-    terminated_before_cap: run.tokens.output_tokens < run.max_output_tokens, ...pick(p, fields) };
-};
+const metric = (row, id) => row.metrics.find((m) => m.id === id).value;
+const arm = (f, name) => f.document.results.filter((row) => row.execution.case.name === name);
+const measured = (f, name, id) => arm(f, name).map((row) => metric(row, id));
 
 function fixture(cap = 8, output = cap, burned = 0, discarded = 0) {
   const document = structuredClone(archive);
@@ -80,61 +72,20 @@ function fixture(cap = 8, output = cap, burned = 0, discarded = 0) {
       else { m.value = (output - 1) / run.durations.generation_seconds; run.durations.tokens_per_second = m.value; }
     }
   }
-  const first = document.results[0].execution, report = first.details.report, binding = first.details.response_state_audit.bindings[0];
-  const summary = { schema: 'pllm.private_boundary_decode_confirmation.v1', tiny: false, complete: true,
-    cohort: document.cohort, clients: 9, replicates: 3, output_cap: cap,
-    all_logits_active_kv_positions_selections_rng_and_outputs_match: true,
-    identity: { source_lock_digest: report.configuration.source_lock_digest, prompt_digest: report.configuration.prompt_digest,
-      wan_emulation_digest: report.configuration.wan_emulation_digest, sampling: report.configuration.sampling,
-      body: binding.numeric_body_fingerprint, tokens: report.runs[0].tokens,
-      output: report.runs[0].generation.output_text_digest, build: first.build },
-    checked_values: document.results.reduce((sum, r) => sum + r.execution.oracle.checked_values, 0),
-    state_commitment: hash(canonical(first.details.response_state_audit.bindings, true)),
-    maximum_observed_swap_growth_bytes: 0, long_output_cap_reached: output === cap, groups: {},
-    comparisons: { [names[2]]: {} }, body_reconciliation: { [names[2]]: [] } };
-  const samples = Object.fromEntries(names.map((name) => [name, document.results.filter((r) => r.execution.case.name === name)
-    .sort((a, b) => a.execution.replicate - b.execution.replicate)]));
-  for (const name of names) {
-    const rows = samples[name], observations = rows.map(values), peak = Math.max(...observations.map((v) => v['process.peak_rss']));
-    summary.groups[name] = { samples: rows.map((r) => Object.fromEntries(r.metrics.map((m) => [m.id, m.value]))),
-      medians: Object.fromEntries(priority.map((id) => [id, median(observations.map((v) => v[id]))])),
-      maximum_client_peak_bytes: peak, observed_tiers: { low: peak <= 256 * 2 ** 20, medium: peak <= 2 * 2 ** 30, high: peak <= 16 * 2 ** 30 },
-      executed_work: rows.map(work) };
-  }
-  for (const control of [names[1], names[0]]) {
-    summary.comparisons[names[2]][control] = Object.fromEntries(priority.map((id) => {
-      const a = summary.groups[control].medians[id], b = summary.groups[names[2]].medians[id], known = a !== null && b !== null;
-      return [id, { control: a, candidate: b, delta: known ? b - a : null,
-        improvement_fraction: known && a ? (id === 'response.decode_tps' ? b / a - 1 : 1 - b / a) : null,
-        candidate_wins: known ? (id === 'response.decode_tps' ? b > a : b < a) : null,
-        paired_deltas: samples[control].map((r, i) => known ? values(samples[names[2]][i])[id] - values(r)[id] : null) }];
-    }));
-  }
-  for (let rep = 0; rep < 3; rep++) {
-    const a = samples[names[1]][rep], b = samples[names[2]][rep], pa = a.execution.details.report.runs[0].privacy, pb = b.execution.details.report.runs[0].privacy;
-    const total = values(b)['network.covered_body_bytes'] - values(a)['network.covered_body_bytes'];
-    const head = pb.private_boundary_head_download_bytes - pa.private_boundary_head_download_bytes;
-    const controls = (r) => r.execution.details.report.topology_accounting.startup.lifecycle_control_serialized_body_bytes +
-      r.execution.details.report.topology_accounting.runs[0].lifecycle_control_serialized_body_bytes;
-    const control = controls(b) - controls(a), metadata = pb.inference_download_bytes - pa.inference_download_bytes;
-    summary.body_reconciliation[names[2]].push({ replicate: rep, covered_body_delta_bytes: total, head_reply_delta_bytes: head,
-      lifecycle_control_delta_bytes: control, prepared_stage_reply_delta_bytes: metadata,
-      prepared_stage_reply_metadata_compatibility_bound_bytes: 8 * (Math.ceil((output < cap ? pa.prepared_stage_rows_claimed : pa.prepared_stage_rows_issued) / 16) + pa.inference_stage_calls - 1),
-      bootstrap_and_metadata_residual_bytes: total - head - control - metadata });
-  }
+  const report = document.results[0].execution.details.report;
   const plan = { schema: 'pllm.private_boundary_decode_confirmation_plan.v1', tiny: false, output_cap: cap,
     source_lock_digest: report.configuration.source_lock_digest, suite: structuredClone(document.suite),
     public_input_counts: { '150': 150 }, preflight: names.map((name) => ({ case: name, admission: { admitted: true } })),
     frozen_sources: { ...archivePlan.frozen_sources, [driver]: hash(read(driver)), [factory]: hash(read(factory)) } };
   const spec = { ...old, id: 'test-only-confirmation', adapter: 'private-boundary-decode-confirmation-v1', evidenceTier: 'confirmation',
-    report: 'in-memory/report.json', plan: 'in-memory/plan.json', summary: 'in-memory/summary.json',
+    report: 'in-memory/report.json', plan: 'in-memory/plan.json',
     replay_file: driver, replay_sha256: hash(read(driver)), frozen_factory: { file: factory, sha256: hash(read(factory)) } };
-  return { document, plan, summary, spec };
+  return { document, plan, spec };
 }
 
 function evaluate(f, corruptRead = null) {
   const spec = { ...f.spec }, files = new Map();
-  for (const [field, value, digestField] of [['report', f.document, 'sha256'], ['plan', f.plan, 'plan_sha256'], ['summary', f.summary, 'summary_sha256']]) {
+  for (const [field, value, digestField] of [['report', f.document, 'sha256'], ['plan', f.plan, 'plan_sha256']]) {
     const raw = Buffer.from(JSON.stringify(value)); files.set(spec[field], raw); spec[digestField] = hash(raw);
   }
   return adaptedCohorts(spec, (path) => corruptRead?.(path) ?? files.get(path) ?? read(path), helpers);
@@ -174,13 +125,12 @@ for (const [name, mutate] of Object.entries(sourceMutations)) test(`recorded sou
   assert.throws(() => evaluate(f));
 });
 
-test('cached samples reconcile every SDK metric, not only scorecard priorities', () => {
+test('raw SDK metrics outside scorecard priorities are still checked', () => {
   const f = fixture(), row = f.document.results.find((r) => r.execution.case.name === names[0] && r.execution.replicate === 0);
-  assert.deepEqual(Object.keys(f.summary.groups[names[0]].samples[0]).sort(), row.metrics.map((m) => m.id).sort());
-  const nonPriority = row.metrics.find((m) => !priority.includes(m.id));
-  assert.ok(nonPriority);
-  f.summary.groups[names[0]].samples[0][nonPriority.id] = nonPriority.value === null ? 1 : nonPriority.value + 1;
-  assert.throws(() => evaluate(f), /cached samples changed/);
+  const nonPriority = row.metrics.find((m) => m.id === 'request.0.decode_tps');
+  assert.ok(nonPriority && !priority.includes(nonPriority.id));
+  nonPriority.value++;
+  assert.throws(() => evaluate(f));
 });
 
 for (const cap of [8, 32, 64]) test(`three-arm ${cap} cap, recorded cases and original owner/TCP evidence`, () => {
@@ -188,12 +138,12 @@ for (const cap of [8, 32, 64]) test(`three-arm ${cap} cap, recorded cases and or
   assert.deepEqual(f, before);
   assert.equal(view.rows.length, 3); assert.equal(view.identity.outputs, cap); assert.equal(view.identity.cap, cap);
   assert.deepEqual(view.rows[2].experiment, view.rows[2].recordedCase.target.parameters.model.experiment);
-  assert.equal(view.rows[2].sourceLock, f.summary.identity.source_lock_digest);
-  assert.equal(view.rows[2].metrics.networkPerToken, f.summary.groups[names[2]].medians['network.all_link_stream_bytes'] / 1e6 / cap);
+  assert.equal(view.rows[2].sourceLock, f.plan.source_lock_digest);
+  assert.equal(view.rows[2].metrics.networkPerToken, median(measured(f, names[2], 'network.all_link_stream_bytes')) / 1e6 / cap);
   for (const row of view.rows) {
     assert.equal(row.sampleCount, 3); assert.equal(row.replay.callable, 'pllm.metrics.BenchmarkCase.from_spec');
     assert.equal(row.metrics.baseNetwork, null); assert.equal(row.metrics.tokenNetwork, null); assert.equal(row.metrics.wire, null);
-    assert.equal(row.clientMemory.maxPeakBytes, f.summary.groups[row.id].maximum_client_peak_bytes);
+    assert.equal(row.clientMemory.maxPeakBytes, Math.max(...measured(f, row.id, 'process.peak_rss')));
   }
 });
 
@@ -203,7 +153,7 @@ for (const output of [1, 7, 31]) test(`natural EOS: ${output} emitted, final EOS
   assert.deepEqual(view.outputWorkload, { emittedTokens: output, outputCap: 32, sampledSelections: output + 1,
     executedDecodeSteps: output, terminatedBeforeCap: true });
   assert.equal(row.executedWork[0].prepared_stage_rows_burned, 20);
-  assert.equal(row.metrics.networkPerToken, f.summary.groups[names[2]].medians['network.all_link_stream_bytes'] / 1e6 / output);
+  assert.equal(row.metrics.networkPerToken, median(measured(f, names[2], 'network.all_link_stream_bytes')) / 1e6 / output);
   assert.equal(row.metrics.requestTps, median(f.document.results.filter((r) => r.execution.case.name === names[2])
     .map((r) => output / r.execution.details.report.runs[0].durations.full_seconds)));
   if (output === 1) { assert.equal(row.metrics.decodeTps, null); assert.deepEqual(leaders(view.rows, metrics.find((m) => m.id === 'decodeTps')), []); }
@@ -221,12 +171,11 @@ test('locally conserved EOS inventory still must match between boundary arms', (
   report.runs[0].privacy.prepared_stage_rows_burned++;
   report.prepared_material_accounting.counts.claimed--;
   report.prepared_material_accounting.counts.burned++;
-  f.summary.groups[names[2]].executed_work[r.execution.replicate] = work(r);
   assert.throws(() => evaluate(f), /fixed boundary-arm work/);
 });
 
 test('server_ns stage-byte variation stays charged, independently reconciled, and bounded', () => {
-  const f = fixture(32, 7, 20), row = boundary(f), report = row.execution.details.report, rep = row.execution.replicate;
+  const f = fixture(32, 7, 20), row = boundary(f), report = row.execution.details.report;
   const p = report.runs[0].privacy, ledger = report.topology_accounting.runs[0];
   p.inference_download_bytes += 2;
   ledger.body_bytes_by_edge.find((e) => e.source === 'inference' && e.destination === 'client' && e.phase === 'online').serialized_body_bytes += 2;
@@ -241,44 +190,25 @@ test('server_ns stage-byte variation stays charged, independently reconciled, an
   wan.parties.inference.upload.admitted_bytes += 2; wan.parties.client.download.admitted_bytes += 2;
   for (const id of ['network.covered_body_bytes', 'network.all_link_stream_bytes']) {
     row.metrics.find((m) => m.id === id).value += 2;
-    const group = f.summary.groups[names[2]];
-    group.samples[rep][id] += 2; group.medians[id] = median(group.samples.map((v) => v[id]));
-    for (const control of [names[1], names[0]]) {
-      const a = f.summary.groups[control].medians[id], b = group.medians[id];
-      f.summary.comparisons[names[2]][control][id] = { control: a, candidate: b, delta: b - a,
-        improvement_fraction: 1 - b / a, candidate_wins: b < a,
-        paired_deltas: group.samples.map((v, i) => v[id] - f.summary.groups[control].samples[i][id]) };
-    }
   }
-  const cached = f.summary.body_reconciliation[names[2]][rep];
-  cached.covered_body_delta_bytes += 2; cached.prepared_stage_reply_delta_bytes += 2;
   assert.equal(evaluate(f)[0].rows.length, 3);
   Object.values(stage.body_bytes_by_stage_and_edge)[0]['inference->client'] -= 2;
   assert.throws(() => evaluate(f), /stage/); // No aggregate-only metadata excuse.
 });
 
 test('whole-worker maximum, not median or child peak, controls Low eligibility', () => {
-  const f = fixture(), r = f.document.results.filter((r) => r.execution.case.name === names[2])
-    .sort((a, b) => values(a)['process.peak_rss'] - values(b)['process.peak_rss']).at(-1),
+  const f = fixture(), r = arm(f, names[2]).sort((a, b) => metric(a, 'process.peak_rss') - metric(b, 'process.peak_rss')).at(-1),
     m = r.metrics.find((m) => m.id === 'process.peak_rss');
   m.value = 300 * 2 ** 20;
-  const group = f.summary.groups[names[2]];
-  group.samples[r.execution.replicate]['process.peak_rss'] = m.value;
-  group.maximum_client_peak_bytes = m.value; group.observed_tiers.low = false;
-  // Median and its derived comparisons do not change when only largest sample rises.
-  f.summary.comparisons[names[2]][names[1]]['process.peak_rss'].paired_deltas[r.execution.replicate] =
-    m.value - f.summary.groups[names[1]].samples[r.execution.replicate]['process.peak_rss'];
-  f.summary.comparisons[names[2]].maintained['process.peak_rss'].paired_deltas[r.execution.replicate] =
-    m.value - f.summary.groups.maintained.samples[r.execution.replicate]['process.peak_rss'];
   const [view] = evaluate(f);
   assert.equal(view.rows[2].clientMemory.maxPeakBytes, m.value);
   assert.equal(view.rows[2].observedTiers.low, false);
   assert.equal(memoryBudgetRows(view.rows, 256 * 2 ** 20).rows.length, 2);
 });
 
-test('exact report, plan and summary bytes cannot be substituted', () => {
+test('exact report and plan bytes cannot be substituted', () => {
   const f = fixture();
-  for (const file of [f.spec.report, f.spec.plan, f.spec.summary]) {
+  for (const file of [f.spec.report, f.spec.plan]) {
     assert.throws(() => evaluate(f, (path) => path === file ? Buffer.from('{}') : null));
   }
 });
@@ -321,7 +251,6 @@ const mutations = {
     Object.values(stage.body_bytes_by_stage_and_edge)[0]['inference->client']++; },
   material: (f) => { boundary(f).execution.details.report.prepared_material_accounting.counts.claimed--; },
   rows: (f) => { boundary(f).execution.details.report.runs[0].privacy.prepared_stage_rows_burned++; },
-  cachedTiming: (f) => { f.summary.groups[names[2]].medians['response.decode_tps'] = 100; },
   rawTiming: (f) => { boundary(f).execution.details.report.runs[0].durations.generation_seconds /= 2; },
   sampleMirror: (f) => { boundary(f).samples[0].duration_seconds++; },
   requestDecodeAlias: (f) => { boundary(f).metrics.find((m) => m.id === 'request.0.decode_tps').value = 123456789; },
@@ -331,24 +260,15 @@ const mutations = {
   allTtftWindows: (f) => { for (const r of f.document.results) for (const m of r.metrics) {
     if (['response.ttft', 'request.0.ttft'].includes(m.id)) m.window = 'after_first_output';
   } },
-  fabricatedWin: (f) => { f.summary.comparisons[names[2]].maintained['response.decode_tps'].candidate_wins = true; },
-  codecSavings: (f) => { f.summary.body_reconciliation[names[2]][0].head_reply_delta_bytes--; },
-  hiddenPeak: (f) => { f.summary.groups[names[2]].maximum_client_peak_bytes--; },
-  tier: (f) => { f.summary.groups[names[2]].observed_tiers.low = false; },
-  stateTotal: (f) => { f.summary.checked_values--; },
-  work: (f) => { f.summary.groups[names[2]].executed_work[0].output_tokens = 32; },
 };
 for (const [name, mutate] of Object.entries(mutations)) test(`reject rehashed negative control: ${name}`, () => {
   const f = fixture(32, 7, 20); mutate(f); assert.throws(() => evaluate(f));
 });
 
-test('one-token null TPS and zero-output telemetry cannot become scorecard wins', () => {
+test('zero-output telemetry cannot become a scorecard win', () => {
   const f = fixture(32, 1, 20);
-  f.summary.comparisons[names[2]].maintained['response.decode_tps'].candidate_wins = true;
+  for (const r of f.document.results) r.execution.details.report.runs[0].tokens.output_tokens = 0;
   assert.throws(() => evaluate(f));
-  const g = fixture(32, 1, 20);
-  for (const r of g.document.results) r.execution.details.report.runs[0].tokens.output_tokens = 0;
-  assert.throws(() => evaluate(g));
 });
 
 test('one-output request alias cannot claim measured zero instead of unavailable', () => {

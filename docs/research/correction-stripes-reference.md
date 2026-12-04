@@ -76,8 +76,7 @@ digit8 advantage and lowers isolated endpoint memory, but serial acknowledgement
 adds elapsed time. A bounded live-provider transport and matched full-response
 study are still required before choosing this in an Experiment.
 
-Evidence: `docs/evidence/research-correction-stripes-cohort.json`, with its
-`.plan.json` and `.frontier.json` companions.
+Evidence: [benchmark report](../evidence/research-correction-stripes-cohort.json).
 
 ## Bounded credit-window follow-up
 

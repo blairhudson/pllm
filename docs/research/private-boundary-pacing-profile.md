@@ -78,8 +78,7 @@ target/frontier-sdk-env/bin/python scripts/profile_private_boundary_pacing.py \
 
 target/frontier-sdk-env/bin/python scripts/summarize_private_boundary_pacing.py \
   --report target/private-boundary-pacing/qwen-150x8-v1.json \
-  --plan target/private-boundary-pacing/qwen-150x8-v1.plan.json \
-  --summary target/private-boundary-pacing/qwen-150x8-v1.summary.json
+  --plan target/private-boundary-pacing/qwen-150x8-v1.plan.json
 ```
 
 Paths shown identify the initial attempts; subsequent execution needs fresh paths.
@@ -151,22 +150,21 @@ traffic improvement is established. Smaller exact reply payloads or overlap
 would need fresh end-to-end evidence; kernel-only timings cannot remove this
 observed upload requirement.
 
-### Immutable evidence replay
+### Derive pacing attribution
 
-`docs/evidence/private-boundary-pacing-qwen25.manifest.json` and the separate
-`private-boundary-pacing-tiny.manifest.json` bind original report, plan and summary
-archives by SHA-256. Gzip extraction reproduces each original file byte for byte.
-The read-only reader checks those hashes, frozen source/suite identity, every
-inherited state/resource/body/metric gate and reconstructed pacing summary. Its
-additional raw-trace checks reject cross-head cumulative-counter reuse, counters
-outside the original request window and sleeps shorter than their requested timer.
-No saved summary can substitute for replay.
+The [Qwen report](../evidence/private-boundary-pacing-qwen25.json.gz) and
+[tiny report](../evidence/private-boundary-pacing-tiny.json.gz) are separate cohorts.
+The reader checks source/suite identity and the state, resource, body and metric
+contracts. Raw-trace checks reject cross-head cumulative-counter reuse, counters
+outside the request window and sleeps shorter than their requested timer.
 
 ```sh
 target/frontier-sdk-env/bin/python scripts/summarize_private_boundary_pacing.py \
-  --archive docs/evidence/private-boundary-pacing-qwen25.manifest.json
+  --report docs/evidence/private-boundary-pacing-qwen25.json.gz \
+  --plan docs/evidence/private-boundary-pacing-qwen25.plan.json.gz
 target/frontier-sdk-env/bin/python scripts/summarize_private_boundary_pacing.py \
-  --archive docs/evidence/private-boundary-pacing-tiny.manifest.json
+  --report docs/evidence/private-boundary-pacing-tiny.json.gz \
+  --plan docs/evidence/private-boundary-pacing-tiny.plan.json.gz
 ```
 
 The plan retains all eighteen source hashes, including the installed native-WAN,

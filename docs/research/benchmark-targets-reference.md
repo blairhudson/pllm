@@ -92,9 +92,8 @@ values**. Runtime and geometry checks are counted separately. All cases complete
 and the study's exact-build coverage has no remaining cases to schedule. Completing
 a case means its execution contract passed, not that its performance target passed.
 
-Raw canonical evidence is retained in
-`docs/evidence/research-benchmark-targets.json`; its `.frontier.json` and
-`.coverage.json` companions derive from that same cohort. The installed build digest
+The [benchmark report](../evidence/research-benchmark-targets.json) contains
+the cases and measurements behind the frontier and coverage checks. The installed build digest
 is `21c6d6c9025bd80e748c8ae233e8ea09f3935ce3ad9b7714779ec6fd3598fecc`.
 Results below are process medians in decimal MB. They are exploratory bounded
 measurements, without a separate finalist confirmation or whole-response candidate.

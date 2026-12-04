@@ -652,7 +652,7 @@ export function adaptedCohorts(spec, read, helpers) {
   const { document, plan } = readBound(spec, read);
   if (spec.adapter === 'benchmark-suite-v1') return benchmarkSuiteCohorts(spec, document, plan, helpers);
   if (spec.adapter === 'epoch-prefix-v1') return epochPrefixCohorts(spec, document, helpers);
-  if (spec.adapter === 'private-boundary-v1') return privateBoundaryCohorts(spec, document, read, helpers);
+  if (spec.adapter === 'private-boundary-v1') return privateBoundaryCohorts(spec, document, read, { ...helpers, checkedWan });
   if (spec.adapter === 'private-boundary-decode-confirmation-v1') {
     return privateBoundaryDecodeConfirmationCohorts(spec, document, plan, read, { ...helpers, checkRun, checkedWan, checkedResponseBodies });
   }

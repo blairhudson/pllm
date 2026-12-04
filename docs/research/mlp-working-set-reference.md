@@ -113,8 +113,7 @@ runtime; this is not construction-peak attribution.
 
 These single-process cells nominate 64-row tiles for a separate three-client-per-arm
 confirmation. They do not establish repeatable savings or a tenfold improvement.
-Evidence: `docs/evidence/research-mlp-tiling-qwen25-screen.json`, with its
-`.plan.json` and `.frontier.json` companions.
+Evidence: [screen report](../evidence/research-mlp-tiling-qwen25-screen.json).
 
 ## Independent confirmation
 
@@ -144,9 +143,8 @@ This confirms a bounded client-memory/latency tradeoff for these two Qwen2.5
 workloads. It does not establish tenfold savings, broad quality, longer-context
 admission or a Qwen3 result. The selector stays explicit research configuration;
 there is no automatic device/scheduler choice. Evidence:
-`docs/evidence/research-mlp-tiling-qwen25-confirmation.json`, with its `.plan.json`
-and `.frontier.json` companions. The frontier export retains missing 16-row
-confirmation cells instead of transferring their exploratory results.
+[confirmation report](../evidence/research-mlp-tiling-qwen25-confirmation.json).
+Missing 16-row confirmation cells remain unmeasured in this cohort.
 
 ### Separate confirmation B and host overlap
 
@@ -171,8 +169,8 @@ Each graph enforced its own shared party caps. These are separate process/cohort
 observations, not exclusive-host performance measurements. Their memory direction
 agrees, but process variation is substantial and timings cannot establish an
 uncontended latency effect. Neither cohort is discarded or pooled. Evidence:
-`docs/evidence/research-mlp-tiling-qwen25-confirmation-b.json`, with its `.plan.json`
-and `.frontier.json` companions. Reproduce B with the same confirmation arguments;
+[confirmation B](../evidence/research-mlp-tiling-qwen25-confirmation-b.json).
+Reproduce B with the same confirmation arguments;
 the CLI always requires at least three clients per nominated arm.
 
 ### Non-overlapping confirmation C
@@ -202,9 +200,8 @@ without establishing a decode-kernel improvement or tenfold memory reduction.
 Ordinary host/process variation remains; C is neither pooled with A/B nor used
 to rewrite their measurements.
 
-Evidence: `docs/evidence/research-mlp-tiling-qwen25-confirmation-c.json`, with
-its `.plan.json` and `.frontier.json` companions. The confirmation plan binds
-the original screen and both nominated 64-row cells; unmeasured 16-row cells
+The [confirmation C report](../evidence/research-mlp-tiling-qwen25-confirmation-c.json)
+records both nominated 64-row cells; unmeasured 16-row cells
 remain missing. The successful invocation was:
 
 ```sh

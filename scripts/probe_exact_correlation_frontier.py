@@ -16,8 +16,8 @@ LOCKS = {
     "docs/evidence/network-algebra-qwen25-2026-10-06.json": "8c276df98557694ae5c54ee97d7d42e78b3fa146a5bf272b3f1826fb0bb23e3e",
     "docs/evidence/research-narrow-ingress.json": "8c55c563422a38ddc0c6d0187379c38450b0702b4031912166e7f4bd4c7e105d",
     "docs/evidence/research-attested-linear-bootstrap.json": "f8ea98839aaf19ec698cc381b35fc92a7fe54e48477fdcf4929ea99fff66ad78",
-    "docs/evidence/private-boundary-decode-confirmation-150x8.summary.json": "be59ead505959085152b1401ca7fb413b05760d128dd3967b4963421afccd975",
-    "docs/evidence/private-boundary-decode-confirmation-150x64.summary.json": "6938389d3d5798ac4758d5a3edbdd0caa46d0218b0221dab4979496452168cb3",
+    "docs/evidence/private-boundary-decode-confirmation-150x8.json": "333b652c4f09aff213012ecff083f40471c8f6a2418ab053eb29fb968d724c34",
+    "docs/evidence/private-boundary-decode-confirmation-150x64.json": "5b890072a678acf41907eae2bf64af5ea6709c434932c7d17a2a96ba7641bef2",
 }
 
 
@@ -230,14 +230,20 @@ def geometry(root=ROOT):
                        "terminal": d["terminal_prefill"]})
     require(sum(s["terminal"] for s in stages) == 3, "terminal count mismatch")
     for outputs in (8, 64):
-        summary = docs[f"docs/evidence/private-boundary-decode-confirmation-150x{outputs}.summary.json"]
-        require(summary["complete"] and summary["identity"]["tokens"]["input_tokens"] == 150
-                and summary["identity"]["tokens"]["output_tokens"] == outputs, "workload mismatch")
-        require(summary["identity"]["body"] == algebra["source"]["body_fingerprint"],
-                "workload body mismatch")
+        report = docs[f"docs/evidence/private-boundary-decode-confirmation-150x{outputs}.json"]
+        samples = [row["execution"] for row in report["results"] if row["execution"]["case"]["name"] == "maintained"]
+        require(report["complete"] and sorted(sample["replicate"] for sample in samples) == [0, 1, 2],
+                "incomplete maintained workload")
         rows = sum((1 if s["terminal"] else 150) + outputs - 1 for s in stages)
-        require(all(w["preparation_rows"] == rows for w in
-                    summary["groups"]["maintained"]["executed_work"]), "demand mismatch")
+        for sample in samples:
+            details = sample["details"]
+            run, = details["report"]["runs"]
+            binding, = details["response_state_audit"]["bindings"]
+            require(run["tokens"]["input_tokens"] == 150 and run["tokens"]["output_tokens"] == outputs,
+                    "workload mismatch")
+            require(binding["numeric_body_fingerprint"] == algebra["source"]["body_fingerprint"],
+                    "workload body mismatch")
+            require(run["privacy"]["preparation_rows"] == rows, "demand mismatch")
     return stages
 
 

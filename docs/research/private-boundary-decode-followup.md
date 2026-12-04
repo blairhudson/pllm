@@ -12,9 +12,8 @@ clients. One serial/uniform-residue client recorded 80,084,992 bytes of host swa
 growth. The unchanged zero-growth audit rejects the complete cohort. Its samples
 do not establish confirmation or fill missing replicates in later cohorts.
 
-Original results, plan and rejection are retained at
-`docs/evidence/rejected/private-boundary-decode-confirmation-swap-rejected.json`,
-`.plan.json` and `.progress.json`. The evidence registry lists the result under
+The [original benchmark report](../evidence/rejected/private-boundary-decode-confirmation-swap-rejected.json)
+retains the measurements. The evidence registry lists the result under
 historical exclusions. The guard did not terminate the request; the stricter
 cohort audit rejected the recorded growth afterward. The rejected archive stays
 outside the SDK inventory's flat evidence scan, so completed individual requests
@@ -71,8 +70,7 @@ import json
 from pathlib import Path
 from benchmarks.research.private_boundary_decode_confirmation import audit
 p = Path('docs/evidence/private-boundary-decode-confirmation-150x8.json')
-assert audit(json.loads(p.read_bytes())) == json.loads(p.with_suffix('.summary.json').read_bytes())
-print('Independent 150+8 summary replays exactly.')
+print(json.dumps(audit(json.loads(p.read_bytes())), indent=2))
 PY
 ```
 
@@ -107,7 +105,7 @@ All three recipes fit observed Low/Medium ceilings using their largest complete
 worker peaks. The same source-present, topology, resource-window and physical-wire
 limits above apply.
 
-Original raw report, plan, summary and progress are preserved byte-for-byte under
+The original raw report and plan are preserved byte-for-byte under
 `docs/evidence/private-boundary-decode-confirmation-150x32.*`. The read-only Python
 audit and registered JavaScript adapter reconstruct the metrics and costs. This
 cohort used the strengthened helper directly; its frozen sources need no historical
@@ -119,9 +117,7 @@ import json
 from pathlib import Path
 from benchmarks.research.private_boundary_decode_confirmation import audit
 p = Path('docs/evidence/private-boundary-decode-confirmation-150x32.json')
-assert audit(json.loads(p.read_bytes()), max_output_tokens=32) == json.loads(
-    p.with_suffix('.summary.json').read_bytes())
-print('150+32 original summary reproduced')
+print(json.dumps(audit(json.loads(p.read_bytes()), max_output_tokens=32), indent=2))
 PY
 ```
 
@@ -159,7 +155,7 @@ savings narrow as more decode work is charged. The cohorts are not pooled, their
 controls remain workload-specific, and no unmeasured crossover is inferred.
 Physical wire, Internet RTT and source/tokenizer distribution remain excluded.
 
-Original report, plan, summary and progress are preserved byte-for-byte under
+The original report and plan are preserved byte-for-byte under
 `docs/evidence/private-boundary-decode-confirmation-150x64.*`. Read-only replay:
 
 ```sh
@@ -168,9 +164,7 @@ import json
 from pathlib import Path
 from benchmarks.research.private_boundary_decode_confirmation import audit
 p = Path('docs/evidence/private-boundary-decode-confirmation-150x64.json')
-assert audit(json.loads(p.read_bytes()), max_output_tokens=64) == json.loads(
-    p.with_suffix('.summary.json').read_bytes())
-print('150+64 original summary reproduced')
+print(json.dumps(audit(json.loads(p.read_bytes()), max_output_tokens=64), indent=2))
 PY
 ```
 
@@ -217,23 +211,20 @@ establish a new serving speedup.
 Control/probe median decode TPS is 4.938/4.931 for maintained execution,
 2.159/2.166 for serial/u32 and 3.285/3.307 for parallel/residue. These differences
 include instrumentation perturbation and run noise; no overhead subtraction is
-used. Original timing spans and paired deltas are retained in
-`docs/evidence/private-boundary-profile/150x8.json` and its plan, summary and
-progress companions. `manifest.json` pins their original bytes. This separate
+used. The [benchmark report](../evidence/private-boundary-profile/150x8.json)
+retains original timing spans. Its plan supplies the source identity used by the
+attribution reader. This separate
 research archive stays outside automatic ordinary SDK evidence discovery.
 
 Read-only replay and interval aggregation, using the installed SDK interpreter:
 
 ```sh
 target/frontier-sdk-env/bin/python - <<'PY'
-import hashlib, json, statistics
+import json, statistics
 from pathlib import Path
 from pllm._benchmark_contract import digest
 from benchmarks.research.private_boundary_decode_profile import IDENTITY, audit
 root = Path('docs/evidence/private-boundary-profile')
-manifest = json.loads((root / 'manifest.json').read_bytes())
-for name, expected in manifest['files'].items():
-    assert hashlib.sha256((root / name).read_bytes()).hexdigest() == expected
 p = root / '150x8.json'
 document = json.loads(p.read_bytes())
 plan = json.loads(p.with_suffix('.plan.json').read_bytes())
@@ -241,7 +232,6 @@ identity = digest({'schema': IDENTITY, 'sources': plan['frozen_sources']})
 assert identity == plan['research_source_identity']
 assert plan['suite'] == document['suite']
 summary = audit(document, source_identity=identity)
-assert summary == json.loads(p.with_suffix('.summary.json').read_bytes())
 for name in sorted({row['case'] for row in summary['profiles']}):
     windows = [row['timing']['after_first_output'] for row in summary['profiles']
                if row['case'] == name]
@@ -308,29 +298,21 @@ streaming from async versus threaded HTTP, extra native calls, encoding and cach
 effects. These results cannot rank stripes against the separate byte-dot API
 screen or predict a whole-response gain.
 
-Original reports, progress, JSONL rows, pre-run pins and summary are preserved
-byte-for-byte in `docs/evidence/private-boundary-residue-stripes/`. The fixture
+The six original reports and the pre-run pins are retained in
+`docs/evidence/private-boundary-residue-stripes/`. The fixture
 contract stays frozen at `docs/research/boundary-head-residue-stripes.md`.
 Read-only stdlib replay from repository root:
 
 ```sh
 python3 - <<'PY'
-import hashlib, json
+import json
 from pathlib import Path
 from scripts.summarize_boundary_head_residue_stripes import summarize
 root = Path('docs/evidence/private-boundary-residue-stripes')
-raw = (root / 'manifest.json').read_bytes()
-assert hashlib.sha256(raw).hexdigest() == 'a2aed02994ccabf99aa89b842acfeacdf1ae3ec084a6b64b279fa4dc27ea8f05'
-for name, metadata in json.loads(raw)['files'].items():
-    data = (root / name).read_bytes()
-    assert len(data) == metadata['bytes']
-    assert hashlib.sha256(data).hexdigest() == metadata['sha256']
 reports = [root / f'residue-stripes-read{read}-worker{worker}-v1.json'
            for read in (8192, 1024) for worker in (1, 2, 3)]
 pins = json.loads((root / 'residue-stripes-frozen-pins-v1.json').read_bytes())
-assert summarize(reports, pins) == json.loads(
-    (root / 'residue-stripes-summary-v1.json').read_bytes())
-print('Six-worker stripe summary reproduced; qualification remains fixture-only.')
+print(json.dumps(summarize(reports, pins), indent=2))
 PY
 ```
 

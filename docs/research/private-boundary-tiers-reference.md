@@ -160,12 +160,9 @@ Choose a new output path for another run. Archived immutable files:
   — SHA-256 `0bc6061e24f41fdd12ae60c67c9e313ad8551fbefdb36e92bceadfd88e12e1ca`.
 - [Frozen suite, source hashes and admissions](../evidence/private-boundary-tiers-qwen25-2026-10-06.plan.json)
   — SHA-256 `76a0816cbe5bae10df141072a54312949ca682883fb131e168a4652a073b3ea4`.
-- [Recomputed tier summary](../evidence/private-boundary-tiers-qwen25-2026-10-06.summary.json)
-  — SHA-256 `bd93e6bba34f96039791b17eb8bac09fa878b5eb221295a3dc60aa553bf2163c`.
-- [Earlier rejected preflight](../evidence/private-boundary-tiers-qwen25-preflight-rejected.plan.json)
-  and [retained failure status](../evidence/private-boundary-tiers-qwen25-preflight-rejected.progress.json).
-  The five-role graph rejected on host headroom before any measurements. It
-  contributes no clients or samples to the successful rerun.
+
+The earlier five-role preflight rejected on host headroom before any measurements.
+It contributes no clients or samples to the successful rerun.
 
 Read-only summary replay, without executing a model:
 
@@ -176,8 +173,7 @@ from benchmarks.research.private_boundary_tiers import audit
 
 root = Path("docs/evidence/private-boundary-tiers-qwen25-2026-10-06")
 raw = json.loads(root.with_suffix(".json").read_bytes())
-saved = json.loads(root.with_suffix(".summary.json").read_bytes())
-assert audit(raw) == saved
+print(json.dumps(audit(raw), indent=2))
 ```
 
 Each SOTA row also retains its complete `recordedCase`, accepted by

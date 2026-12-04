@@ -165,15 +165,11 @@ negative controls and exact replay. The parent operator evidence is:
 - [`tier-objectives-limb-stationary.json`](../evidence/tier-objectives-limb-stationary.json)
 - [`tier-objectives-limb-tails.json`](../evidence/tier-objectives-limb-tails.json)
 - [`tier-objectives-decode-attention.json`](../evidence/tier-objectives-decode-attention.json)
-- [`tier-objectives-limb-build.json`](../evidence/tier-objectives-limb-build.json)
 - [`certified-digit-blocks-public-scan.json`](../evidence/certified-digit-blocks-public-scan.json)
-- [`certified-digit-blocks-native-build.json`](../evidence/certified-digit-blocks-native-build.json)
 - [`certified-digit-blocks-native-adversarial.json`](../evidence/certified-digit-blocks-native-adversarial.json)
 - [`certified-digit-blocks-native-down0.json`](../evidence/certified-digit-blocks-native-down0.json)
 
-The [evidence manifest](../evidence/tier-objectives-manifest.json) binds all twenty
-synthetic and parent artifacts. Parent regression validation passes **528 tests
-and 33 subtests**; 680 retained source/build digest checks have zero mismatches.
+Parent regression validation passed **528 tests and 33 subtests**.
 Ruff, whitespace checks and the 435-page docs-content check pass. Native fixture
 compilation and adversarial execution are separate from mock-ABI Python tests.
 

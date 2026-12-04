@@ -88,8 +88,7 @@ of the decoder body. The fixture remains capped at 4 MiB of generated weights.
 Original reports, exact commands, build/binary hashes and host-monitor observations
 are preserved in
 [`boundary-decode-frontier-2026-10-15.json`](../evidence/boundary-decode-frontier-2026-10-15.json).
-The read-only
-[`summary`](../evidence/boundary-decode-frontier-2026-10-15.summary.json)
+The read-only summarizer
 checks report hashes, complete groups, exact output commitments, build/geometry
 identity, owner retirement and byte conservation before calculating these tables.
 All thirteen monitored invocations succeeded with zero observed swap growth.

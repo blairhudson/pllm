@@ -144,9 +144,8 @@ RSS instead increase **2.25%** and **0.74%**. A single screen cannot distinguish
 repeatable savings from process variation. Exact arithmetic compatibility does
 not justify extending this stage owner across the decoder.
 
-Evidence: `docs/evidence/research-client-stage-qwen25-screen.json`, with its
-`.plan.json` and `.frontier.json` companions. The original failed longer-prefill
-cells remain in that record.
+The [benchmark report](../evidence/research-client-stage-qwen25-screen.json)
+also records the original failed longer-prefill cells.
 
 ## Independent short-workload confirmation
 
@@ -173,9 +172,8 @@ control/framing bytes, not arithmetic-payload savings. The bounded native owner
 preserves exact arithmetic but has not earned expansion into a native decoder
 or automatic SDK selection. These samples establish no tenfold improvement.
 
-Evidence: `docs/evidence/research-client-stage-qwen25-confirm.json`, with its
-`.plan.json` and `.frontier.json` companions. Confirmation retains a fresh private
-cohort salt; the frontier keeps the initial screen and confirmation distinct.
+The [confirmation report](../evidence/research-client-stage-qwen25-confirm.json)
+has a fresh private cohort salt and is separate from the initial screen.
 
 ## Broader workloads and admission
 
@@ -202,8 +200,8 @@ the 512-token maximum times the 9,728-column gate/up stage exceeds the existing
 4,000,000-value residue-codec ceiling. This check uses the compiled bound, not
 actual prompt length or chunk size. Serial Preparation and a host-memory pass
 cannot bypass it. The original failures remain in
-`docs/evidence/research-client-stage-qwen25-breadth.json`, alongside the completed
-fresh-prompt pair and its `.plan.json` / `.frontier.json` companions.
+the [breadth report](../evidence/research-client-stage-qwen25-breadth.json),
+alongside the completed fresh-prompt pair.
 
 A separate **384-token-bound** cohort admits long prefill and growing histories
 under serial Preparation. Long prefill uses **288+8 tokens** for cold and repeat
@@ -233,8 +231,8 @@ python -m benchmarks.research.client_stage_ownership --processes 1 \
   --output target/client-stage-bounded-breadth.json
 ```
 
-Evidence: `docs/evidence/research-client-stage-qwen25-bounded-breadth.json`, with
-its `.plan.json` and `.frontier.json` companions. The original 512-bound failures
+Evidence: [384-token benchmark report](../evidence/research-client-stage-qwen25-bounded-breadth.json).
+The original 512-bound failures
 retain their own records.
 
 Qwen3-4B retains separate admission-only evidence. The short 64-token-bound pair

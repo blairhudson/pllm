@@ -195,12 +195,14 @@ def test_relay_and_real_http_hooks_keep_payloads_and_retire(monkeypatch):
             network.start([("client", "boundary_a", 0, server.server_port)])
             port = network.servers[0].sockets[0].getsockname()[1]
             with httpx.Client(base_url=f"http://127.0.0.1:{port}") as client:
-                owner = SimpleNamespace(_state_lock=threading.Lock(), _bodies={"boundary_a": {
-                    "online_upload_bytes": 0, "online_download_bytes": 0}},
-                    _diagnostics={"head": {"upload_bytes": 0, "download_bytes": 0}},
-                    _clients=(client,), _keys=("PRIVATE_CREDENTIAL",), _timeout=5, _coverage_complete=True)
-                status, actual = PrivateBoundaryTransport._post(owner, 0, "/execute", payload,
-                    "online", limit=1 << 20, operation="head")
+                owner = PrivateBoundaryTransport._allocate_owner()
+                owner._bodies = {"boundary_a": {"online_upload_bytes": 0, "online_download_bytes": 0}}
+                owner._diagnostics = {"head": {"upload_bytes": 0, "download_bytes": 0}}
+                owner._clients = (client,)
+                owner._keys = ("PRIVATE_CREDENTIAL",)
+                owner._timeout = 5
+                owner._coverage_complete = True
+                status, actual = owner._post(0, "/execute", payload, "online", limit=1 << 20, operation="head")
             network.close()
         assert status == 200 and actual == response and observed == [payload]
         assert not record.failed and not network.thread.is_alive()
@@ -336,11 +338,9 @@ def test_whole_cohort_rejects_tampering(pacing_cohort, mutation):
     with pytest.raises(Rejected): p.audit(pacing_cohort, source_identity="c" * 64)
 
 
-def test_hashed_archive_replays_and_rejects_forged_summary_or_path(pacing_cohort, tmp_path):
-    import gzip
-    import hashlib
+def test_report_summary_rejects_changed_source_identity(pacing_cohort):
     from pllm._benchmark_contract import digest
-    from scripts.summarize_private_boundary_pacing import archive, replay
+    from scripts.summarize_private_boundary_pacing import replay
     sources = {f"source-{i}.py": digest(i) for i in range(12)}
     source_id = digest({"schema": p.IDENTITY, "sources": sources})
     engine = p._engine()
@@ -356,29 +356,10 @@ def test_hashed_archive_replays_and_rejects_forged_summary_or_path(pacing_cohort
     plan = {"schema": p.IDENTITY, "suite": pacing_cohort["suite"], "tiny": False,
         "research_source_identity": source_id, "frozen_sources": sources}
     summary = p.audit(pacing_cohort, source_identity=source_id)
-    manifest = {"schema": p.IDENTITY + ".archive", "files": {}, "sha256": {}}
-    for key, value in (("report", pacing_cohort), ("plan", plan), ("summary", summary)):
-        name = key + ".json.gz"
-        raw = gzip.compress(json.dumps(value).encode(), mtime=0)
-        (tmp_path / name).write_bytes(raw)
-        manifest["files"][key] = name
-        manifest["sha256"][key] = hashlib.sha256(raw).hexdigest()
-    path = tmp_path / "archive.json"
-    path.write_text(json.dumps(manifest))
-    assert archive(path) == summary
-    changed = deepcopy(summary)
-    changed["pacing_decode_medians"]["paired_sleep_union_ns"] += 1
-    with pytest.raises(ValueError): replay(pacing_cohort, plan, changed)
+    assert replay(pacing_cohort, plan) == summary
     changed = deepcopy(plan)
     changed["frozen_sources"]["source-0.py"] = "d" * 64
-    with pytest.raises(ValueError): replay(pacing_cohort, changed, summary)
-    manifest["files"]["report"] = "../report.json.gz"
-    path.write_text(json.dumps(manifest))
-    with pytest.raises(ValueError): archive(path)
-    manifest["files"]["report"] = "report.json.gz"
-    path.write_text(json.dumps(manifest))
-    (tmp_path / "report.json.gz").write_bytes(b"changed")
-    with pytest.raises(ValueError): archive(path)
+    with pytest.raises(ValueError): replay(pacing_cohort, changed)
 
 
 @pytest.mark.parametrize("mutation", ["counter_reuse", "outside_scenario", "short_sleep"])
@@ -398,10 +379,11 @@ def test_independent_reader_rejects_counter_and_timer_counterexamples(pacing_coh
 
 
 @pytest.mark.parametrize("name", ["tiny", "qwen25"])
-def test_committed_pacing_evidence_replays(name):
+def test_committed_pacing_report_derives_measurements(name):
     from pathlib import Path
-    from scripts.summarize_private_boundary_pacing import archive
-    path = Path(__file__).resolve().parents[1] / "docs" / "evidence" / f"private-boundary-pacing-{name}.manifest.json"
-    summary = archive(path)
+    from scripts.summarize_private_boundary_pacing import read_json, replay
+    root = Path(__file__).resolve().parents[1] / "docs" / "evidence"
+    stem = f"private-boundary-pacing-{name}"
+    summary = replay(read_json(root / f"{stem}.json.gz"), read_json(root / f"{stem}.plan.json.gz"))
     assert summary["clients"] == 6
     assert summary["all_logits_active_kv_positions_selections_rng_and_outputs_match"]

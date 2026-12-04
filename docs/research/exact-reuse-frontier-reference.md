@@ -13,7 +13,7 @@ CPU/logical-I/O directions, not new provider-traffic savings or measured speedup
   SHA-256: `fb1e62c8c2b579658f355aa75aa06a32dd0ccfbf67153291f8a05827836e56c2`.
   Its incorrect baseline disqualifies its incremental branch conclusions.
 * [`exact-reuse-frontier-reference-v2.json`](../evidence/exact-reuse-frontier-reference-v2.json)
-  is the corrected replay target. It records v1's hash, rejection, and each
+  records the corrected measurement results. It records v1's hash, rejection, and each
   recorded-source/current-v2-file hash mismatch. Script, tests and this reference
   have changed; v1 cannot be replayed with these current sources. The original
   source bundle was not archived, and its reproduction is **not asserted**.

@@ -94,7 +94,6 @@
     "id": "compact-network-ceiling",
     "claim": "Compact projected preparation plus online payload has a 1.3356 token/s ideal aggregate-link ceiling at 1 Gbit/s.",
     "evidence": [
-      "SUMMARY.json",
       "compact.json",
       "model-plan.json"
     ],
@@ -112,20 +111,11 @@
     "scope": "Synthetic arithmetic and parameter check only; no checkpoint accuracy or model-quality result."
   },
   {
-    "id": "historical-test-count",
-    "claim": "The retained historical lifecycle JUnit report records 45 tests, zero failures, zero errors, and zero skips.",
-    "evidence": [
-      "study-tests.xml"
-    ],
-    "kind": "validation record",
-    "scope": "Historical lifecycle suite only; not current repository-wide PLLM tests."
-  },
-  {
     "id": "checkpoint-and-runtime-exclusions",
     "claim": "No large Qwen checkpoint generation, GPU performance, physical-WAN performance, or current PLLM runtime benchmark is reported.",
     "evidence": [
-      "source-provenance.json",
-      "environment.json"
+      "PRIVACY_AUDIT.md",
+      "STUDY_REPORT.md"
     ],
     "kind": "scope",
     "scope": "Target-sized experiments use synthetic public matrices; lifecycle execution uses a separate trained small fixture."

@@ -24,10 +24,11 @@ The choices remain explicit and workload-dependent.
 | Growing epochs | [24-cell report](../evidence/growing-epochs-sdk-qwen25-2026-10-06.json) | `549c93873362e221094802bd530837d4691d736555d2b92ba24aa5872abe97cf` |
 | Decode cache | [18-client report](../evidence/decode-cache-sdk-qwen25-2026-10-06.json) | `5a8b80919a81cf6d44d336fa8f4b2d8e97b86f989e82e433116b534d082d9eb1` |
 
-Validated derived summaries retain every configuration, scope, median, maximum,
-directed ledger, actual-work count and memory-admission record:
-[growing](../evidence/growing-epochs-sdk-qwen25-2026-10-06-summary.json) and
-[decode](../evidence/decode-cache-sdk-qwen25-2026-10-06-summary.json).
+Original reports retain configurations, scopes, directed ledgers, actual-work
+counts and memory-admission records:
+[growing](../evidence/growing-epochs-sdk-qwen25-2026-10-06.json) and
+[decode](../evidence/decode-cache-sdk-qwen25-2026-10-06.json). Derive medians and
+maxima with the commands below.
 The [growing methodology](growing-epochs-sdk-reference.md) and
 [decode methodology](decode-cache-benchmark-reference.md) remain byte-identical
 to their premeasurement source locks. Their tiny smokes and earlier attempts are

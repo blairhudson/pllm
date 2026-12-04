@@ -88,14 +88,14 @@ From a repository checkout with the pinned checkpoint cached and the Metal extra
 installed on Apple Silicon:
 
 ```sh
-python scripts/probe_combined_runtime.py --candidate baseline --output docs/evidence/metal-placement-baseline-qwen25-2026-10-03.json
-python scripts/probe_combined_runtime.py --candidate compressed --output docs/evidence/metal-placement-cpu-qwen25-2026-10-03.json
-python scripts/probe_combined_runtime.py --candidate compressed_metal --output docs/evidence/metal-placement-metal-qwen25-2026-10-03.json
-python scripts/probe_combined_runtime.py --summarise docs/evidence/metal-placement-baseline-qwen25-2026-10-03.json docs/evidence/metal-placement-cpu-qwen25-2026-10-03.json docs/evidence/metal-placement-metal-qwen25-2026-10-03.json --output docs/evidence/metal-placement-summary-qwen25-2026-10-03.json
-python examples/benchmarks/automatic_planning.py --output /tmp/pllm-automatic-selection.json --evidence docs/evidence/load-time-optimization-qwen25-2026-10-03.json
+python scripts/probe_combined_runtime.py --candidate baseline --output target/metal-placement-baseline.json
+python scripts/probe_combined_runtime.py --candidate compressed --output target/metal-placement-cpu.json
+python scripts/probe_combined_runtime.py --candidate compressed_metal --output target/metal-placement-metal.json
+python scripts/probe_combined_runtime.py --summarise docs/evidence/metal-placement-baseline-qwen25-2026-10-03.json docs/evidence/metal-placement-cpu-qwen25-2026-10-03.json docs/evidence/metal-placement-metal-qwen25-2026-10-03.json --output target/metal-placement-summary.json
+python examples/benchmarks/automatic_planning.py --output target/pllm-automatic-selection.json --evidence docs/evidence/load-time-optimization-qwen25-2026-10-03.json
 ```
 
 Runtime configurations: `examples/benchmarks/combined_runtime.py`.
 Source reports retain configuration/environment/source commitments and sanitized
-cohort/output digests. `metal-placement-summary-qwen25-2026-10-03.json` contains
-the matched comparison and exact numerator/denominator measurements.
+cohort/output digests. The summarizer derives the matched comparison and exact
+numerator/denominator measurements from those reports.

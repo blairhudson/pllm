@@ -198,11 +198,10 @@ Internet RTT and independent operator deployment remain unmeasured. The prior
 quality diagnostic still applies: this changed numeric mapping does not inherit
 clear-SiLU quality merely because the two dispatches return the same two tokens.
 
-Evidence: `docs/evidence/research-nonlinear-dispatch-qwen25.json`; source/factory
-and frozen-wheel hashes: `docs/evidence/research-nonlinear-dispatch-qwen25-reproduction.json`;
-pre-launch admission: `docs/evidence/research-nonlinear-dispatch-qwen25-preflight.json`.
-The saved reproduction record binds the wheel, sources, targets and run settings.
-From a checkout installed at that runtime revision, the same CLI arguments are:
+The [benchmark report](../evidence/research-nonlinear-dispatch-qwen25.json)
+retains both target configurations and run settings. The measured runtime was
+`46a5ce9`, wheel SHA-256 `e1780bba2b3833788173cd00fba8d9f25bda5002066a2a699ee93aafa38c10ed`.
+The same CLI arguments are:
 
 ```sh
 uv run pllm benchmark run \
@@ -359,10 +358,8 @@ These are single-response co-located samples. Physical network overhead,
 checkpoint distribution, independent operators and representative generation
 quality remain outside the measurement. The earlier dispatch cohort used another
 implementation and salt; its costs are not merged into this pair. Runtime:
-`0167afc`. Evidence, preflight and frozen-wheel/source hashes are retained in
-`docs/evidence/research-nonlinear-material-qwen25.json`,
-`docs/evidence/research-nonlinear-material-qwen25-preflight.json` and
-`docs/evidence/research-nonlinear-material-qwen25-reproduction.json`.
+`0167afc`, wheel SHA-256 `8a443be90debb9903f6a811e9bb825f7c6c0c9d6b9a4db1df71996ad031ec835`.
+See the [benchmark report](../evidence/research-nonlinear-material-qwen25.json).
 
 ```sh
 uv run python -m pllm benchmark run \

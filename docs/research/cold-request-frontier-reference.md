@@ -108,16 +108,14 @@ model-design experiments. None is automatically selectable by the current SDK.
 The seven linked references contain exact commands and source/native locks. The
 historical extraction has its own artifact:
 [`cold-request-accounting.json`](../evidence/cold-request-accounting.json).
-The [manifest](../evidence/cold-request-frontier-manifest.json) binds each result
-without merging their evidence identities. No checkpoint values, training cohort,
+Each linked report retains its own workload and measurement scope. No checkpoint values, training cohort,
 whole-response timing or candidate process-RSS measurement was run in this screen.
 The later pinned boundary report remains separate and does load checkpoint values;
 its role peaks and synthetic-hidden-state checks do not fill whole-client gaps.
 
 Parent validation passes **157 tests**; all eight reports reproduce exactly in
 fresh interpreter invocations against the installed environment. Ruff passes for
-all eight probes and their tests. The manifest/local-source audit checks 54
-digests with zero mismatches; the 435-page docs-content check also passes. These
+all eight probes and their tests. The 435-page docs-content check also passes. These
 are correctness/accounting checks, not inference-performance measurements.
 
 Run bounded references against the existing installed validation environment.

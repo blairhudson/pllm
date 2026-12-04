@@ -206,9 +206,7 @@ source-present topology. Its 2,348,810,240-byte allocation estimate includes a
 25% margin; required disk is 14,004,270,080 bytes. Source hashing and headers are
 checked, but this preflight does not decode tensor values or launch workers.
 Complete-model numeric/program admission and checkpoint execution remain open;
-these estimates are not measured RSS, quality or serving costs. The original
-[standard memory-preflight output](../../paper/artifacts/puma-sdk/local-v7/documented-preflight-replay.json)
-retains this result.
+these estimates are not measured RSS, quality or serving costs.
 
 ### Public range certificates and semantic admission diagnostics
 

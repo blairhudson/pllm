@@ -77,7 +77,7 @@ not yet establish a persistent conversation API or savings against re-prefill on
 a real serving workload. Key/head custody and complete bootstrap/publication costs
 cannot disappear into the restore-only timing.
 
-Evidence: `docs/evidence/research-decoder-restart-cohort.json`, with its
-`.plan.json` and `.frontier.json` companions. The replay module recreates and
+Evidence: [benchmark report](../evidence/research-decoder-restart-cohort.json).
+The replay module recreates and
 locks its generated checkpoint; temporary fixture paths in the raw cases are not
 permanent public model artifacts.

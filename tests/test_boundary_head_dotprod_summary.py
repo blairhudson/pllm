@@ -12,7 +12,6 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/summarize_boundary_head_dotprod.py"
 PATH = ROOT / "docs/evidence/boundary-head-dotprod-v3-2026-10-06.json"
-SUMMARY = PATH.with_suffix(".summary.json")
 SPEC = importlib.util.spec_from_file_location("byte_dot_summary", SCRIPT)
 probe = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(probe)
@@ -34,11 +33,9 @@ def alter(name, mutate):
     return archive
 
 
-def test_exact_retained_replay_and_cli():
-    expected = SUMMARY.read_text()
-    assert probe.replay(PATH) == expected
+def test_retained_measurements_and_cli():
     actual = subprocess.check_output([sys.executable, str(SCRIPT), str(PATH)], text=True)
-    assert actual == expected
+    assert actual == probe.replay(PATH)
     result = json.loads(actual)
     assert result["workers"] == 6 and result["repeats_per_worker"] == 4
     assert result["maximum_process_rss_bytes"] == 281673728

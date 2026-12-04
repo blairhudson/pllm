@@ -83,5 +83,4 @@ sealed-attention CPU penalty. Compiler-bound append/eviction, checkpoint values,
 full-response costs and filesystem-cache/device memory remain open; this cohort
 does not promote a layer-swapped decoder.
 
-Evidence: `docs/evidence/research-state-working-set-cohort.json`, with its
-`.plan.json` and `.frontier.json` companions.
+Evidence: [benchmark report](../evidence/research-state-working-set-cohort.json).

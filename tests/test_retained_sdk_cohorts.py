@@ -19,13 +19,11 @@ def read(path):
 def test_completed_sdk_candidates_keep_numerics_separate_and_conserve_costs(
         monkeypatch, directory, context, tokens):
     monkeypatch.syspath_prepend(str(ROOT))
-    from benchmarks.research import retained_sdk
+    from examples.benchmarks import retained_sdk
     folder = EVIDENCE / directory
     report = read(folder / f"{context}.json")
-    preflight = read(folder / f"{context}-preflight.json")
     assert report["schema_version"] == "pllm.loopback_benchmark_comparison.v1"
-    assert preflight["admitted"] is True
-    assert len(report["candidates"]) == len(preflight["candidates"]) == 4
+    assert len(report["candidates"]) == 4
     assert report["checks"] == {
         "all_candidates_passed": True, "matched_kernel_backend": True,
         "matched_numeric_contract": False, "matched_verification": True,
@@ -38,6 +36,7 @@ def test_completed_sdk_candidates_keep_numerics_separate_and_conserve_costs(
         assert candidate["configuration_digest"] == expected.configuration_digest()
         assert candidate["pipeline"] == expected.pipeline.to_spec()
         result = candidate["report"]
+        assert result["memory_preflight"]["admitted"] is True
         config = result["configuration"]
         configurations.append(config)
         assert config["client_process_isolated"] is True
@@ -92,22 +91,15 @@ def test_completed_sdk_candidates_keep_numerics_separate_and_conserve_costs(
         [True, True, True, True] if context == "short" else [True, True, False, True])
 
 
-def test_sdk_reproduction_binds_same_installed_runtime_and_public_workloads():
-    original = read(EVIDENCE / COHORTS[0][0] / "reproduction.json")
-    retry = read(EVIDENCE / COHORTS[1][0] / "reproduction.json")
-    assert original["installed_package_sha256"] == retry["installed_package_sha256"]
-    assert len(original["installed_package_sha256"]) > 100
-    assert original["targets"] == retry["targets"]
-    assert len(set(original["targets"])) == 4
-    for metadata in (original, retry):
-        assert len(metadata["factory_sha256"]) == 64
-        for workload in metadata["workloads"].values():
-            assert hashlib.sha256(workload["public_prompt"].encode()).hexdigest() == workload["prompt_sha256"]
-            assert workload["output_cap"] == 8
-        assert metadata["execution"]["fresh_clients"] is True
-        assert metadata["execution"]["wan_mbps"] == [100, 40]
-    assert retry["journal_rows"] == 22
-    assert retry["workloads"]["long"]["prompt_sha256"] != original["workloads"]["long"]["prompt_sha256"]
+def test_recipes_keep_the_measured_public_prompts():
+    from examples.benchmarks import retained_sdk
+
+    for prompt, expected in [
+        (retained_sdk.SHORT_PROMPT, "49bfc5a579a2763597da26cb1556b4836c5f1f2d1abd76c72b8fad41c945b121"),
+        (retained_sdk.journal_prompt(22), "0cff00db351a6378fe2e38a26c9217130e2aafb168892c9bfc854092715a462a"),
+        (retained_sdk.journal_prompt(24), "526e32a54dc3e624ba3306ddad906c97212d54f455b7942c76c8a33d1d6ad7a0"),
+    ]:
+        assert hashlib.sha256(prompt.encode()).hexdigest() == expected
 
 
 def test_overlarge_residue_frame_failure_is_preserved_after_memory_admission():

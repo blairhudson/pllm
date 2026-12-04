@@ -100,12 +100,8 @@ additional research allowance. No tensors or providers were loaded for that
 rejected screen. Separately admitted workload cells retain distinct cohorts.
 The subsequent 150-token retry rejected digit8 at 6.90 GiB including research
 overlap against 6.75 GiB headroom. A separately selected tiling/placement screen
-rejected placement at 6.46 GiB against 6.37 GiB, before research overlap. These
-header-only rejections retain their [initial](../evidence/research-attention-tiling-initial-rejection.plan.json),
-[digit8](../evidence/research-attention-tiling-150-digit8-rejection.plan.json) and
-[placement](../evidence/research-attention-tiling-150-placement-rejection.plan.json)
-plans; their corresponding progress records retain public failure codes. No
-measured clients ran in these attempts. The lower-cost 150-token MLP-tiling pair
+rejected placement at 6.46 GiB against 6.37 GiB, before research overlap. No
+measured clients ran in these header-only attempts. The lower-cost 150-token MLP-tiling pair
 is a separate cohort; its result cannot fill either blocked recipe.
 
 ## Completed 288-token screen
@@ -121,17 +117,12 @@ Original evidence is preserved byte-for-byte:
 
 - [Report](../evidence/research-attention-tiling-qwen25-288.json), SHA-256
   `d2dfaa490db3d81b8cf2183426979a88498a1088a8e74e64197bdea37abf7c93`.
-- [Plan and admission](../evidence/research-attention-tiling-qwen25-288.plan.json),
-  SHA-256 `3427478bf77b5fb9b27895eebe20ff4ee51c9fee2f63dce826e9b6fd9bd77cde`.
-- [Replayed summary](../evidence/research-attention-tiling-qwen25-288.summary.json),
-  SHA-256 `fb233f8dab9573013a6af8d26d63cb82f59305cb731b6737c67b76549f37a78b`.
 
 The installed build is
 `aa8aa10f44aec143421bf90ae1dc93fd7a50189d6d034aaf14c720b0f6efd233`;
 checkpoint source lock is
 `383f5ed6947ba56ceed6083a9503d6302f09559e1e57ee614409900b36084c29`.
-The frozen driver/factory/artifact hashes match, and re-running `audit` reproduces
-the saved summary exactly. All six choices have three fresh-client replicates.
+The report records three fresh-client replicates for each of the six choices.
 
 ### Seven priority metrics
 
@@ -204,13 +195,8 @@ Original evidence is preserved byte-for-byte:
 
 - [Report](../evidence/research-attention-tiling-qwen25-150-tiling.json), SHA-256
   `47a5ddc25f8682b2a3354deadd49c3436d641063f976ae82f0726ec5658a3a9e`.
-- [Plan and admission](../evidence/research-attention-tiling-qwen25-150-tiling.plan.json),
-  SHA-256 `c3bc5ec76286078ac9b2155ce0808ebc8d37af46ab8219a498e26cfbb5751308`.
-- [Replayed summary](../evidence/research-attention-tiling-qwen25-150-tiling.summary.json),
-  SHA-256 `878c7ffad5a6d04e469e01921ada0030a7bc55dbae3e64b5453d8d7743023733`.
 
-Source lock and installed build match the 288-token screen. Frozen source hashes
-pass and `audit` reproduces the summary exactly. The same metric units and
+Source lock and installed build match the 288-token screen. The same metric units and
 windows apply; each arm has three process samples.
 
 | Attention | Client RAM MB | Client CPU s | Prep CPU s | Prep RAM MB | Cold TTFT s | Cold decode tok/s | Pair TCP MB |
@@ -264,7 +250,6 @@ Recheck both archived cohorts independently without running a model:
 
 ```sh
 target/frontier-sdk-env/bin/python - <<'PY'
-import json
 from pathlib import Path
 from pllm.metrics import BenchmarkRun
 from benchmarks.research.attention_tiling import audit
@@ -274,7 +259,6 @@ _, placement = placement_pairs()
 for name in ("288", "150-tiling"):
     path = Path(f"docs/evidence/research-attention-tiling-qwen25-{name}.json")
     summary = audit(BenchmarkRun.load(path), placement_record=placement)
-    assert summary == json.loads(path.with_suffix(".summary.json").read_bytes())
     print(name, summary["completed_clients"], summary["checked_values"])
 PY
 ```

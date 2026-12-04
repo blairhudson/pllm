@@ -73,6 +73,6 @@ requiring an untraced matched ablation before any benefit claim. The target prov
 useful precisely because it distinguishes retained metadata, construction overlap
 and instrumentation overhead.
 
-Evidence: `docs/evidence/research-client-metadata-qwen25-cohort.json`, with its
-`.plan.json` and `.frontier.json` companions. Replay uses the command above;
+Evidence: [benchmark report](../evidence/research-client-metadata-qwen25-cohort.json).
+Replay uses the command above;
 historical untraced MLP measurements retain their original installed build.

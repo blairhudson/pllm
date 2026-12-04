@@ -43,8 +43,6 @@
       "sha256": "29a232ad77d77589d82eb9ff48b100937d52f5239f93a25b0c536723aff32bb6",
       "plan": "docs/evidence/private-boundary-byte-dot-qwen25-sdk.plan.json",
       "plan_sha256": "c4971c17f57739d5d87fcf83337416dd85d2023b05a2001791d49818064e642e",
-      "summary": "docs/evidence/private-boundary-byte-dot-qwen25-sdk.summary.json",
-      "summary_sha256": "9422b0753bce43ca9c18d3477f3473e03bdbbfb304ce697ee836bf2537caec14",
       "replay_file": "scripts/benchmark_private_boundary_byte_dot.py",
       "replay_sha256": "bcd8907682442b23f12a62cdacd3d3850e204e0d70a0087e14d6dd083dbb0a24",
       "frozen_factory": {
@@ -62,8 +60,6 @@
       "sha256": "5b890072a678acf41907eae2bf64af5ea6709c434932c7d17a2a96ba7641bef2",
       "plan": "docs/evidence/private-boundary-decode-confirmation-150x64.plan.json",
       "plan_sha256": "74a3d5e256169a7f8474a347a4e13f9832fa51799bf2aaef620024d80a7cb7bc",
-      "summary": "docs/evidence/private-boundary-decode-confirmation-150x64.summary.json",
-      "summary_sha256": "6938389d3d5798ac4758d5a3edbdd0caa46d0218b0221dab4979496452168cb3",
       "replay_file": "scripts/benchmark_private_boundary_decode_confirmation.py",
       "replay_sha256": "66635e50589731913260e2452b1071eb683c5892cf6304fe3e6b3b4ac402aa6a",
       "frozen_factory": {
@@ -81,8 +77,6 @@
       "sha256": "552f552ca376c85f0135558a83c7ab0d300dad874aedd9c57eb01cb57e9cc1d6",
       "plan": "docs/evidence/private-boundary-decode-confirmation-150x32.plan.json",
       "plan_sha256": "945140ac60e26d8ad52bbfd732cea7787d075196af72a4846716d6ca12044818",
-      "summary": "docs/evidence/private-boundary-decode-confirmation-150x32.summary.json",
-      "summary_sha256": "c34aaa0727a6417cc3c75d96e6a90ded0e48e42aee0444adebc6a8db27e80212",
       "replay_file": "scripts/benchmark_private_boundary_decode_confirmation.py",
       "replay_sha256": "66635e50589731913260e2452b1071eb683c5892cf6304fe3e6b3b4ac402aa6a",
       "frozen_factory": {
@@ -100,8 +94,6 @@
       "sha256": "333b652c4f09aff213012ecff083f40471c8f6a2418ab053eb29fb968d724c34",
       "plan": "docs/evidence/private-boundary-decode-confirmation-150x8.plan.json",
       "plan_sha256": "b938b213f2673d6fb27b553d846ff162637b6d2a2c0fd4b1ca61f29480749b7b",
-      "summary": "docs/evidence/private-boundary-decode-confirmation-150x8.summary.json",
-      "summary_sha256": "be59ead505959085152b1401ca7fb413b05760d128dd3967b4963421afccd975",
       "replay_file": "scripts/benchmark_private_boundary_decode_confirmation.py",
       "replay_sha256": "66635e50589731913260e2452b1071eb683c5892cf6304fe3e6b3b4ac402aa6a",
       "frozen_factory": {
@@ -180,10 +172,6 @@
       "adapter": "private-boundary-v1",
       "report": "docs/evidence/private-boundary-qwen-48-sdk.json",
       "sha256": "c117dd5f0d5b5706a8bc18451241d779a1871eb06c8b20b3dc55d3219c76f57a",
-      "summary": "docs/evidence/private-boundary-qwen-48-sdk.summary.json",
-      "summary_sha256": "ba10022d2034fa6682c861da4c3e0ffcee1746af2c63bc9dd0515a815ea22dd8",
-      "summary_source": "scripts/summarize_private_boundary_sdk.py",
-      "summary_source_sha256": "35d132adc429d65cceb69b8529fdb71e20e89df26548aad42db48a4dd24c69fa",
       "control": "docs/evidence/private-boundary-qwen-control.json",
       "control_sha256": "e92cc7210714bbeec49e8b6a674a2ed40d3dd41061b33d62bebed40d649dafa6",
       "replay_file": "scripts/benchmark_private_boundary.py",
@@ -198,10 +186,6 @@
       "adapter": "private-boundary-v1",
       "report": "docs/evidence/private-boundary-qwen-150-sdk.json",
       "sha256": "5f59094f24105ad26e024ba688c4d0015969d53ea39b1f95eb2d77b2cc5c6c6b",
-      "summary": "docs/evidence/private-boundary-qwen-150-sdk.summary.json",
-      "summary_sha256": "e46343cc8a253e12f1e193344bbce76eecefc49e428783ee63ef5e6b88934d83",
-      "summary_source": "scripts/summarize_private_boundary_sdk.py",
-      "summary_source_sha256": "35d132adc429d65cceb69b8529fdb71e20e89df26548aad42db48a4dd24c69fa",
       "control": "docs/evidence/private-boundary-qwen-control.json",
       "control_sha256": "e92cc7210714bbeec49e8b6a674a2ed40d3dd41061b33d62bebed40d649dafa6",
       "replay_file": "scripts/benchmark_private_boundary.py",
@@ -218,8 +202,6 @@
       "sha256": "0bc6061e24f41fdd12ae60c67c9e313ad8551fbefdb36e92bceadfd88e12e1ca",
       "plan": "docs/evidence/private-boundary-tiers-qwen25-2026-10-06.plan.json",
       "plan_sha256": "76a0816cbe5bae10df141072a54312949ca682883fb131e168a4652a073b3ea4",
-      "summary": "docs/evidence/private-boundary-tiers-qwen25-2026-10-06.summary.json",
-      "summary_sha256": "bd93e6bba34f96039791b17eb8bac09fa878b5eb221295a3dc60aa553bf2163c",
       "replay_file": "scripts/benchmark_private_boundary_tiers.py",
       "replay_sha256": "9429648310c62cb1f2c9941d0ae5fddc557391558630052c27fa4f589bcd9972",
       "frozen_factory": {"file": "benchmarks/research/private_boundary_tiers.py", "sha256": "b764d9af11e95bb86dc2e53dcfe00592560951238d4b28a66fbbd294746eb867"},
@@ -234,8 +216,6 @@
       "sha256": "56bcdfbcb53aba403cc406b4854cbf702de41d4b1e9cd0138d26dc7b84997df0",
       "plan": "docs/evidence/private-boundary-decode-qwen25-sdk.plan.json",
       "plan_sha256": "21fb23e53bde4276dcb3df4a57997a52d3689bd34e02a3b863fbb81e567341d1",
-      "summary": "docs/evidence/private-boundary-decode-qwen25-sdk.summary.json",
-      "summary_sha256": "109ac6ecafd507680a8837033f86808c5b2091e8771b3a69636bb260a590b89e",
       "replay_file": "scripts/benchmark_private_boundary_decode.py",
       "replay_sha256": "9ebc4ef1ae93b6095fe1cd58a185f92a823f4d70b9b8b3f22a369c81edaf4a2d",
       "frozen_factory": {"file": "benchmarks/research/private_boundary_decode.py", "sha256": "02db9015992714d77d64838ca068f4ca704bb73a79f14de62cb353294ddf6566"},
@@ -277,7 +257,6 @@
   "historical_exclusions": [
     {"report": "docs/evidence/private-boundary-profile/150x8.json", "sha256": "759833a9d6bdf037d8b9f099550e892836fe961ca8dca5077ecdfc07d6ea5c73", "reason": "Separate 18-client instrumented timing-attribution cohort with matching full-state commitments and zero swap growth. Exclusive elapsed bins and paired probe/control noise are research evidence; they do not revise ordinary serving rankings or supply an overhead-corrected latency measurement."},
     {"report": "docs/evidence/rejected/private-boundary-decode-confirmation-swap-rejected.json", "sha256": "6a32a8250891272161e0f94c6e2ebba930d55a39dbb16273266cbd612b973f65", "reason": "All 15 independent decode-confirmation clients completed, but one serial/residue client observed 80,084,992 bytes of host swap growth. The unchanged zero-growth audit rejects the complete cohort; no samples qualify for confirmation or fill later independently salted cohorts."},
-    {"report": "docs/evidence/private-boundary-tiers-qwen25-preflight-rejected.plan.json", "sha256": "99d6b088a283008348af259ef6f0ad7126180c5eb4616f2c448f19beede3d644", "reason": "Five-role host-memory preflight rejected before any client measurements. Same guards retained for the separate successful 24-client rerun; this plan supplies no performance samples."},
     {"report": "docs/evidence/private-boundary-qwen-150-incomplete.json", "sha256": "5569476af7c68b3fe46d1e0f3dd6952dc5675d6dce43379e6f322994d51faa63", "reason": "Incomplete paired cohort after host-memory admission changed. Saved control does not fill any replicate in the independently salted complete 150+8 cohort."},
     {"report": "docs/evidence/private-boundary-qwen-150-initial-blocked.json", "sha256": "2985c7282e4ef01220e05fa770e7f50d5c3babbf0ee92a96ff298e67bc002e3b", "reason": "Initial admission rejected before complete paired execution; no performance result or tier qualification."},
     {"report": "docs/evidence/research-sota-combinations-qwen25-interrupted.json", "sha256": "44b9191e77e87e1fbb36883b43629e74b8c4cf9c65d85160b205f90e515e0f49", "reason": "Corrected five-way screen stopped with 21 of 30 cells saved and no final summary. All saved cells completed, but the runner was absent when inspected; no exit cause was retained. Two full balanced rounds and one partial third round cannot establish the planned three-replicate frontier. Preserved independently; never pooled with a fresh-salt rerun."},
@@ -336,8 +315,7 @@
         "benchmarks/research/common.py": "f71a0b420cad306c050111adc5e78339162a5c8752f2593e47d77fff3990af37",
         "benchmarks/research/nonlinear_decoders.py": "590a39f225b6355cb276754b307ed94ad213c718b4a18ffd2cb5ad3541ef3a53",
         "benchmarks/research/nonlinear_dispatch.py": "947e387d2ff103a6b43ea4ff2c1e01887d3533fae0a49e0b4dfacccddb971771",
-        "benchmarks/research/nonlinear_material.py": "2532bfe06c55d8ca5737dc05e2caa05417a30b47b42995572b07da98f1766ffc",
-        "docs/evidence/research-nonlinear-material-qwen25-reproduction.json": "42511a8dd1bb285f81490320933fa5d86bcd7265e35c9f879e4de75497e9a1e1"
+        "benchmarks/research/nonlinear_material.py": "2532bfe06c55d8ca5737dc05e2caa05417a30b47b42995572b07da98f1766ffc"
       },
       "baseline": "masked-wire-unfused-full",
       "scope": "Same unfused Q12 mapping, optimized CPU implementation and overlapped dispatch; full versus fresh party-local seeded key packets. One cold 30+2-token response per isolated client, native shared 100/40 caps, cached checkpoint and two co-located CPU workers. Outputs match. Seeded material lowers request latency 14.79% and TCP-stream traffic 17.17%, while aggregate CPU rises 2.73%. Client peak RSS falls 1.36%. Physical wire, checkpoint download, Internet RTT, representative quality and independent operators remain unmeasured. Earlier dispatch and clear-SiLU cohorts retain separate identities.",
@@ -354,8 +332,7 @@
       "configuration_sources": {
         "benchmarks/research/common.py": "f71a0b420cad306c050111adc5e78339162a5c8752f2593e47d77fff3990af37",
         "benchmarks/research/nonlinear_decoders.py": "590a39f225b6355cb276754b307ed94ad213c718b4a18ffd2cb5ad3541ef3a53",
-        "benchmarks/research/nonlinear_dispatch.py": "947e387d2ff103a6b43ea4ff2c1e01887d3533fae0a49e0b4dfacccddb971771",
-        "docs/evidence/research-nonlinear-dispatch-qwen25-reproduction.json": "a2f62685807525412cceaf220e26f101fcdefba622ea727eb3c220b1f33f7582"
+        "benchmarks/research/nonlinear_dispatch.py": "947e387d2ff103a6b43ea4ff2c1e01887d3533fae0a49e0b4dfacccddb971771"
       },
       "baseline": "masked-wire-unfused-serial",
       "scope": "Same unfused Q12 mapping, with fresh one-use keys and trusted-client conversion/issuance. One cold 30+2-token Qwen2.5 response per isolated client, native shared 100/40 caps, cached checkpoint and two co-located CPU workers. Serial/overlap factories are in the linked Python file. Outputs and every TCP-stream direction match; overlap lowers latency 39.61% while client peak RSS rises 1.01%. Aggregate CPU is nearly equal. Changed numerics rank separately from clear SiLU. Physical wire, checkpoint download, Internet RTT, representative quality and independent operators remain unmeasured.",

@@ -272,7 +272,7 @@ def test_both_archives_include_only_assets_referenced_by_exported_tex(builder, m
     monkeypatch.setattr(builder, "DOWNLOADS", root / "downloads")
     builder.DOWNLOADS.mkdir(parents=True)
     spec = replace(builder.PAPERS["paper"], method_results_cells="explicit-cells-not-archived.json")
-    for path in ("LICENSE", "docs/scripts/build-papers.py", "paper/manuscript.md", "paper/web.lua",
+    for path in ("LICENSE", "docs/scripts/build-papers.py", "paper/manuscript.md", "paper/CLAIMS-AND-EVIDENCE.md", "paper/web.lua",
                  "paper/web.template.md", "paper/header.tex", "paper/pdf.lua", "paper/references.bib"):
         file = root / path
         file.parent.mkdir(parents=True, exist_ok=True)

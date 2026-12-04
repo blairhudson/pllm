@@ -54,7 +54,7 @@ test('fresh complete-worker evidence qualifies budgets without promoting histori
 });
 
 test('tier reader rejects changed sources, incomplete replicates, state and measurement windows', () => {
-  for (const file of [spec.report, spec.plan, spec.summary, spec.replay_file, spec.frozen_factory.file]) {
+  for (const file of [spec.report, spec.plan, spec.replay_file, spec.frozen_factory.file]) {
     assert.throws(() => adaptedCohorts(spec, (path) => path === file ? Buffer.from('{}') : read(path), helpers));
   }
   for (const change of [
@@ -65,25 +65,12 @@ test('tier reader rejects changed sources, incomplete replicates, state and meas
     (document) => { document.results[0].execution.details.response_state_audit.client_memory_owners = ['sdk']; },
     (document) => { document.results[0].metrics.find((metric) => metric.id === 'process.peak_rss').window = 'client_child_only'; },
     (document) => { document.results[0].metrics.find((metric) => metric.id === 'response.ttft').window = 'including_setup'; },
+    (document) => { document.results[0].execution.details.report.memory_guard.maximum_host_swap_growth_bytes = 1; },
+    (document) => { document.results[0].execution.details.response_state_audit.bindings[0].selections[0].checked_values = 0; },
   ]) {
     const document = JSON.parse(read(spec.report)); change(document);
     const raw = Buffer.from(JSON.stringify(document));
     assert.throws(() => adaptedCohorts({ ...spec, sha256: hash(raw) },
       (path) => path === spec.report ? raw : read(path), helpers));
-  }
-});
-
-test('cached summaries cannot hide an outlier, change tier eligibility or manufacture a metric win', () => {
-  for (const change of [
-    (summary) => { summary.groups['coupled-boundary'].maximum_client_peak_bytes = summary.groups['coupled-boundary'].medians['process.peak_rss']; },
-    (summary) => { summary.groups['coupled-boundary'].medians['network.all_link_stream_bytes'] = 1; },
-    (summary) => { delete summary.groups['coupled-boundary'].medians['process.peak_rss']; },
-    (summary) => { summary.groups['coupled-boundary'].observed_tiers.low = false; },
-    (summary) => { summary.checked_values--; },
-  ]) {
-    const summary = JSON.parse(read(spec.summary)); change(summary);
-    const raw = Buffer.from(JSON.stringify(summary));
-    assert.throws(() => adaptedCohorts({ ...spec, summary_sha256: hash(raw) },
-      (path) => path === spec.summary ? raw : read(path), helpers));
   }
 });

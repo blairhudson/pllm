@@ -7,11 +7,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.metadata
 import json
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
 import tempfile
@@ -29,14 +27,18 @@ from benchmarks.research.common import MODEL, REVISION
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICIES = ("dense", "full", "keep75", "keep50")
-PROMPTS = {
-    "short": "A public inventory lists three crates containing twelve, seven and nine books. "
-             "Explain why keeping an accurate inventory is useful.",
-    "long": "The following inventory journal is fictional and public. "
-            + " ".join(f"Crate {i} contains {(i * 7) % 31 + 4} books checked on day {i + 1}."
-                       for i in range(1, 25))
-            + " Explain why preserving this journal helps detect missing books."
-}
+SHORT_PROMPT = ("A public inventory lists three crates containing twelve, seven and nine books. "
+                "Explain why keeping an accurate inventory is useful.")
+CONTEXTS = ("short", "long")
+
+
+def journal_prompt(rows):
+    if type(rows) is not int or not 1 <= rows <= 24:
+        raise ValueError("journal rows must be between 1 and 24")
+    entries = " ".join(f"Crate {i} contains {(i * 7) % 31 + 4} books checked on day {i + 1}."
+                       for i in range(1, rows + 1))
+    return ("The following inventory journal is fictional and public. "
+            + entries + " Explain why preserving this journal helps detect missing books.")
 
 
 def dense():
@@ -84,21 +86,15 @@ def implementation():
 
 
 def run(directory, *, contexts=None, journal_rows=24):
-    if type(journal_rows) is not int or not 1 <= journal_rows <= 24:
-        raise ValueError("journal rows must be between 1 and 24")
-    workloads = dict(PROMPTS)
-    if journal_rows != 24:
-        workloads["long"] = ("The following inventory journal is fictional and public. "
-            + " ".join(f"Crate {i} contains {(i * 7) % 31 + 4} books checked on day {i + 1}."
-                       for i in range(1, journal_rows + 1))
-            + " Explain why preserving this journal helps detect missing books.")
+    workloads = {"short": SHORT_PROMPT, "long": journal_prompt(journal_rows)}
     if contexts:
         if len(contexts) != len(set(contexts)) or any(name not in workloads for name in contexts):
             raise ValueError("contexts must select distinct public workloads")
         workloads = {name: workloads[name] for name in contexts}
     directory.mkdir(parents=True, exist_ok=False)
     frozen = implementation()
-    targets = [f"benchmarks/research/retained_sdk.py:{name}" for name in POLICIES]
+    factory = Path(__file__).resolve().relative_to(ROOT).as_posix()
+    targets = [f"{factory}:{name}" for name in POLICIES]
     base = [sys.executable, "-m", "pllm", "benchmark", "run", "--factory", "--trust-python",
             "--backend", "native", "--wan", "--isolate-candidates", "--temperature", "0",
             "--capture-output-digest", "--max-output-tokens", "8", "--warmups", "0",
@@ -107,21 +103,6 @@ def run(directory, *, contexts=None, journal_rows=24):
         base.extend(["--experiment", target])
     environment = dict(os.environ, HF_HUB_OFFLINE="1", TOKENIZERS_PARALLELISM="false",
                        OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
-    metadata = {"schema": "pllm.retained_sdk_reproduction.v1", "targets": targets,
-                "runtime_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-                "factory_sha256": sha(__file__), "installed_package_sha256": frozen,
-                "environment": {"python": platform.python_version(), "platform": platform.platform(),
-                                "packages": {d.metadata["Name"]: d.version for d in importlib.metadata.distributions()}},
-                "workloads": {name: {"public_prompt": text, "prompt_sha256": hashlib.sha256(text.encode()).hexdigest(),
-                                      "output_cap": 8} for name, text in workloads.items()},
-                "journal_rows": journal_rows,
-                "execution": {"backend": "native", "wan_mbps": [100, 40], "fresh_clients": True,
-                              "blas_threads": 1, "native_threads_per_executor": 4,
-                              "cohort_salt": "private; separate salt per context; never retained",
-                              "repetitions": 1, "temperature": 0, "warmups": 0,
-                              "checkpoint_cache": "pre-positioned shared Hub/compiled cache",
-                              "bundle_cache": "fresh private dashboard cache per candidate"}}
-    (directory / "reproduction.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
     with tempfile.TemporaryDirectory(prefix="retained-sdk-", dir=directory) as temporary:
         for name, prompt in workloads.items():
             if implementation() != frozen:
@@ -129,9 +110,11 @@ def run(directory, *, contexts=None, journal_rows=24):
             prompt_path = Path(temporary) / "prompt.txt"
             prompt_path.write_text(prompt)
             arguments = base + ["--prompt-file", str(prompt_path)]
-            subprocess.run(arguments + ["--preflight-only", "--output", str(directory / f"{name}-preflight.json")],
+            preflight_path = Path(temporary) / "preflight.json"
+            subprocess.run(arguments + ["--preflight-only", "--output", str(preflight_path)],
                            cwd=ROOT, env=environment, check=True)
-            preflight = json.loads((directory / f"{name}-preflight.json").read_text())
+            preflight = json.loads(preflight_path.read_text())
+            preflight_path.unlink()
             if not preflight["admitted"]:
                 raise ValueError("retention SDK cohort failed memory admission")
             result = subprocess.run(arguments + ["--output", str(directory / f"{name}.json")],
@@ -151,7 +134,7 @@ def run(directory, *, contexts=None, journal_rows=24):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-directory", type=Path, required=True)
-    parser.add_argument("--context", choices=tuple(PROMPTS), action="append")
+    parser.add_argument("--context", choices=CONTEXTS, action="append")
     parser.add_argument("--journal-rows", type=int, default=24)
     args = parser.parse_args()
     run(args.output_directory.resolve(), contexts=args.context, journal_rows=args.journal_rows)

@@ -49,26 +49,26 @@ test('both independent boundary cohorts expose exact SDK recipes with honest own
   }
 });
 
-test('boundary rows reject changed raw sources, summaries, recipes, drivers and tier promotion', () => {
+test('boundary rows reject changed raw sources, recipes, drivers and tier promotion', () => {
   const spec = specs[0];
-  for (const file of [spec.report, spec.summary, spec.control, spec.summary_source, spec.replay_file, spec.frozen_factory.file]) {
+  for (const file of [spec.report, spec.control, spec.replay_file, spec.frozen_factory.file]) {
     assert.throws(() => adaptedCohorts(spec, (path) => path === file ? Buffer.from('{}') : read(path), helpers));
   }
   for (const change of [
-    (s) => { s.groups.coupled.medians.all_link_tcp_stream_bytes = 1; },
-    (s) => { s.groups.coupled.whole_client_peak_rss_bytes = 200000000; },
-    (s) => { s.groups.coupled.whole_client_memory_tier_qualified = true; },
-    (s) => { s.groups.coupled.experiment.pipeline.components.kernels.params.threads = 2; },
-    (s) => { s.groups.coupled.sample_count = 1; },
-    (s) => { s.cohort_commitment = '0'.repeat(64); },
+    (d) => { d.results[1].wan.total_stream_bytes = 1; },
+    (d) => { d.verification.maximum_client_rss_by_variant_bytes.coupled = 1; },
+    (d) => { d.memory_admission['48/coupled'].topology.estimate.pipeline_digest = '0'.repeat(64); },
+    (d) => { d.results[1].replicate = 1; },
+    (d) => { d.results[1].client.responses[0].trajectory[0].sampled_token = '0'.repeat(64); },
+    (d) => { d.cohort_commitment = 'invalid'; },
   ]) {
-    const summary = JSON.parse(read(spec.summary)); change(summary);
-    const raw = Buffer.from(JSON.stringify(summary));
-    assert.throws(() => adaptedCohorts({ ...spec, summary_sha256: hash(raw) },
-      (path) => path === spec.summary ? raw : read(path), helpers));
+    const document = JSON.parse(read(spec.report)); change(document);
+    const raw = Buffer.from(JSON.stringify(document));
+    assert.throws(() => adaptedCohorts({ ...spec, sha256: hash(raw) },
+      (path) => path === spec.report ? raw : read(path), helpers));
   }
   assert.throws(() => adaptedCohorts({ ...spec, evidenceTier: 'confirmation' }, read, helpers));
-  const pipeline = JSON.parse(read(spec.summary)).groups.coupled.experiment.pipeline;
+  const pipeline = adaptedCohorts(spec, read, helpers)[0].rows[1].pipeline;
   delete pipeline.components.boundary;
   assert.throws(() => executionPlacement(pipeline, ['client', 'preparation', 'inference', 'boundary_a', 'boundary_b']));
 });

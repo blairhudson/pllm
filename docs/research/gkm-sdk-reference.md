@@ -16,8 +16,7 @@ through both workers, with zero observed swap growth. Broader full-checkpoint
 quality and matched comparison remain open. A separate three-prompt
 [quality smoke](../../paper/artifacts/gkm-sdk/quality-smoke.json) already records
 bounded FP32-reference agreement; it is not complete-state equality. See the
-[Decoder contract](gkm-decoder-capacity.md) and
-[original preflight](../../paper/artifacts/gkm-sdk/decoder-capacity-v1/qwen-smoke-v2/preflight.json).
+[Decoder contract and historical admission results](gkm-decoder-capacity.md).
 
 ## Configuration and execution
 

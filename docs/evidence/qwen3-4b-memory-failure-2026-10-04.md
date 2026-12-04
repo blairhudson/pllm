@@ -22,9 +22,9 @@ the user subsequently reported host memory exhaustion and a host crash.
 
 ## Inadequate admission
 
-`qwen3-4b-preflight-2026-10-04.json` measures checkpoint identity, schedule
-geometry and selected retained storage only. Its explicit scope excludes peak
-memory. It was incorrectly used to justify increasing Docker's budget.
+The initial metadata-only preflight checked checkpoint identity, schedule
+geometry and selected retained storage. It excluded peak memory and was
+incorrectly used to justify increasing Docker's budget.
 
 Each provider owns quantized weights and a native snapshot, including both
 boundary-stage orientations even when the client bundle deduplicates a tied

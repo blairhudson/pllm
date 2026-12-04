@@ -162,8 +162,6 @@ before archival; summary replay loads no checkpoint or native execution owners.
   `56bcdfbcb53aba403cc406b4854cbf702de41d4b1e9cd0138d26dc7b84997df0`.
 - [Frozen suite, sources and admissions](../evidence/private-boundary-decode-qwen25-sdk.plan.json), SHA-256
   `21fb23e53bde4276dcb3df4a57997a52d3689bd34e02a3b863fbb81e567341d1`.
-- [Audited summary](../evidence/private-boundary-decode-qwen25-sdk.summary.json), SHA-256
-  `109ac6ecafd507680a8837033f86808c5b2091e8771b3a69636bb260a590b89e`.
 
 ```python
 import json
@@ -172,8 +170,7 @@ from benchmarks.research.private_boundary_decode import audit
 
 root = Path("docs/evidence/private-boundary-decode-qwen25-sdk")
 raw = json.loads(root.with_suffix(".json").read_bytes())
-saved = json.loads(root.with_suffix(".summary.json").read_bytes())
-assert audit(raw) == saved
+print(json.dumps(audit(raw), indent=2))
 ```
 
 The suite preserves build digest

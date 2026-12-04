@@ -19,35 +19,28 @@ const axes = {
   totalNetwork: ['network.all_link_stream_bytes', 1e6], full: ['request.0.full', 1],
 };
 const evidenceContracts = {
-  'private-boundary-tiers-v1': { plan: 'pllm.private_boundary_tiers_plan.v1',
-    summary: 'pllm.private_boundary_tiers.v1', cases: 8 },
-  'private-boundary-decode-v1': { plan: 'pllm.private_boundary_decode_plan.v1',
-    summary: 'pllm.private_boundary_decode.v1', cases: 5 },
+  'private-boundary-tiers-v1': { plan: 'pllm.private_boundary_tiers_plan.v1', cases: 8 },
+  'private-boundary-decode-v1': { plan: 'pllm.private_boundary_decode_plan.v1', cases: 5 },
 };
 
 export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) {
-  const summaryRaw = read(spec.summary), summary = JSON.parse(summaryRaw);
   const contract = evidenceContracts[spec.adapter];
-  check(hash(summaryRaw) === spec.summary_sha256 &&
-    contract && plan?.schema === contract.plan && plan.tiny === false &&
-    summary.schema === contract.summary && summary.complete === true &&
-    summary.all_logits_active_kv_positions_selections_rng_and_outputs_match === true &&
+  check(contract && plan?.schema === contract.plan && plan.tiny === false &&
     document.schema === 'pllm.benchmark_run.v1' && document.complete === true && digest(document.cohort),
   'Missing complete audited tier evidence');
   same(document.suite, plan.suite, 'Tier suite differs from frozen plan');
   const suite = document.suite, count = suite.sampling.processes;
-  check(suite.schema === 'pllm.benchmark_suite.v1' && count >= 3 && count === summary.replicates &&
+  check(suite.schema === 'pllm.benchmark_suite.v1' && Number.isInteger(count) && count >= 3 &&
     suite.sampling.order === 'balanced' && suite.sampling.warmups === 0 && suite.sampling.repetitions === 1 &&
     suite.cases.length === contract.cases && document.results.length === count * suite.cases.length &&
-    summary.clients === document.results.length && plan.preflight.length === suite.cases.length &&
+    plan.preflight.length === suite.cases.length &&
     plan.preflight.every((cell) => cell.admission.admitted === true), 'Incomplete repeated tier cohort');
   for (const file of [spec.replay_file, spec.frozen_factory.file]) {
     const entry = Object.entries(plan.frozen_sources).find(([name]) => name === file || name.endsWith(`/${file}`));
     check(entry && hash(read(file)) === entry[1], 'Tier measurement source changed');
   }
-  same(Object.keys(summary.groups).sort(), suite.cases.map((cell) => cell.name).sort(), 'Tier recipe set changed');
   const groups = new Map(), seen = new Set();
-  let reference = null, states = null, contracts = null, checkedValues = 0, maximumSwap = 0;
+  let reference = null, states = null, contracts = null;
   for (const result of document.results) {
     const e = result.execution, name = e.case.name;
     const selected = suite.cases.find((cell) => cell.name === name);
@@ -89,7 +82,6 @@ export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) 
       body: audit.bindings[0].numeric_body_fingerprint, tokens: run.tokens,
       output: run.generation.output_text_digest, wan: report.configuration.wan_emulation_digest,
       sampling: report.configuration.sampling, build: e.build };
-    same(identity, summary.identity, 'Tier summary identity changed');
     // Deliberately compare exact state and selected metric contracts across the
     // different role graphs. Ordinary privacy/body-coverage identities survive.
     const comparison = { identity, environment: result.environment.digest, suite: e.suite_digest,
@@ -113,6 +105,9 @@ export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) 
     });
     if (contracts) same(metricContracts, contracts, 'Tier metric owner, unit or window changed');
     contracts = metricContracts;
+    equalNumbers(measurements['response.ttft'], run.durations.ttft_seconds, 'Tier TTFT differs from raw duration');
+    equalNumbers(measurements['request.0.full'], run.durations.full_seconds, 'Tier request duration differs');
+    equalNumbers(measurements['response.decode_tps'], 7 / run.durations.generation_seconds, 'Tier N−1 decode differs from raw duration');
     const peak = measurements['process.peak_rss'], scenarioPeak = report.client_process_memory.after.lifetime_peak_rss_bytes;
     check(Number.isSafeInteger(peak) && peak >= scenarioPeak && scenarioPeak > 0 &&
       scenarioPeak === measurements['client.peak_rss'] &&
@@ -123,38 +118,27 @@ export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) 
     check(report.wan_readiness.emulation.native_stream_rate_snapshots_checked === true &&
       wan.conditions_digest === identity.wan && wan.total_stream_bytes === measurements['network.all_link_stream_bytes'],
     'Tier stream measurement or rate scope changed');
-    const swap = report.memory_guard.maximum_host_swap_growth_bytes;
-    check(Number.isSafeInteger(swap) && swap >= 0, 'Unknown tier swap evidence');
-    maximumSwap = Math.max(maximumSwap, swap);
-    for (const selection of states[0].selections) {
+    check(report.memory_guard.maximum_host_swap_growth_bytes === 0, 'Tier swap grew or was not measured');
+    const checkedValues = states[0].selections.reduce((total, selection) => {
       check(Number.isSafeInteger(selection.checked_values) && selection.checked_values > 0, 'Empty tier state check');
-      checkedValues += selection.checked_values;
-    }
+      return total + selection.checked_values;
+    }, 0);
+    check(e.oracle.checked_values === checkedValues, 'Tier state audit count differs');
     if (!groups.has(name)) groups.set(name, []);
     groups.get(name).push({ result, report, experiment, measurements, peak, wan });
   }
-  check(checkedValues === summary.checked_values && maximumSwap === summary.maximum_observed_swap_growth_bytes,
-    'Tier state or swap totals changed');
+  same([...groups.keys()].sort(), suite.cases.map(({ name }) => name).sort(), 'Tier recipe set changed');
+  const identity = reference.identity;
   const rows = [...groups].map(([name, samples]) => {
-    const first = samples[0], recorded = summary.groups[name];
+    const first = samples[0];
     check(samples.length === count, 'Missing tier recipe replicate');
-    same(recorded.experiment, first.experiment, 'Tier summarized recipe changed');
     for (const sample of samples) {
       same(sample.experiment, first.experiment, 'Tier recipe changed across replicates');
       check(sample.result.configuration_digest === first.result.configuration_digest &&
         sample.report.experiment.pipeline_digest === first.report.experiment.pipeline_digest,
       'Tier configuration binding changed');
     }
-    const maxima = Math.max(...samples.map((sample) => sample.peak));
-    check(recorded.maximum_client_peak_bytes === maxima, 'Tier maximum hid a replicate');
-    same(recorded.observed_tiers, Object.fromEntries([['low', 256 * 2 ** 20], ['medium', 2 * 2 ** 30], ['high', 16 * 2 ** 30]]
-      .map(([tier, maximum]) => [tier, maxima <= maximum])), 'Tier budget qualification changed');
-    same(Object.keys(recorded.medians).sort(), [...new Set([...Object.values(axes).map(([id]) => id),
-      'client.peak_rss', 'network.covered_body_bytes', 'target.latency'])].sort(), 'Tier summary metric set changed');
-    for (const [id, cached] of Object.entries(recorded.medians)) {
-      const values = samples.map((sample) => sample.measurements[id]);
-      same(cached, values.some((value) => value === null) ? null : median(values), 'Tier summary median changed');
-    }
+    const metricMedian = (id) => median(samples.map(({ measurements }) => measurements[id]));
     const pipeline = first.experiment.pipeline;
     const placement = helpers.executionPlacement(pipeline, first.report.configuration.roles, first.report.client_body_placement);
     const optional = (select, divisor = 1) => {
@@ -162,10 +146,10 @@ export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) 
       return observations.some((value) => value == null) ? null : median(observations) / divisor;
     };
     const values = { ...Object.fromEntries(helpers.metrics.map(({ id }) => [id, null])),
-      ...Object.fromEntries(Object.entries(axes).map(([axis, [id, divisor]]) => [axis, recorded.medians[id] / divisor])),
+      ...Object.fromEntries(Object.entries(axes).map(([axis, [id, divisor]]) => [axis, metricMedian(id) / divisor])),
       requestTps: median(samples.map(({ report }) => 8 / report.runs[0].durations.full_seconds)),
       clientNetwork: median(samples.map(({ wan }) => wan.client_stream_bytes)) / 1e6,
-      networkPerToken: recorded.medians['network.all_link_stream_bytes'] / 1e6 / 8,
+      networkPerToken: metricMedian('network.all_link_stream_bytes') / 1e6 / 8,
       aggregateCpu: optional(({ report }) => report.process_cpu_accounting?.aggregate_cold_first_response_cpu_seconds),
       providerPeak: optional(({ report }) => helpers.providerPeak(report.configuration.roles, report.runs[0].processes)),
       inferencePeak: optional(({ report }) => report.runs[0].processes?.inference?.rss_peak_bytes, 1e6),
@@ -173,7 +157,7 @@ export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) 
         ? report.native_process_memory.sampled_total_peak_rss_bytes : null, 1e6),
       bodyOffload: placement.clientMacPercent === null ? null : 100 - placement.clientMacPercent };
     return { id: name, label: name, file: spec.frozen_factory.file, fileSha256: spec.frozen_factory.sha256,
-      configurationDigest: first.result.configuration_digest, sourceLock: summary.identity.source,
+      configurationDigest: first.result.configuration_digest, sourceLock: identity.source,
       pipeline, experiment: first.experiment, reference: name === 'maintained' ? 'prepared' : null,
       paper: null, publicPrefixTokens: 0, placement, metrics: values, sampleCount: count,
       clientMemory: clientMemoryEvidence(samples.map((sample) => sample.peak), 'process_birth_through_target'),
@@ -186,15 +170,15 @@ export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) 
         source: spec.report.split('/').at(-1).replace(/\.json$/, ''), case: name,
         callable: 'pllm.metrics.BenchmarkCase.from_spec', argument: 'recordedCase',
         requiresOriginalBuildAndLifecycle: true },
-      scopedTimings: { completeTargetSeconds: recorded.medians['target.latency'] } };
+      scopedTimings: { completeTargetSeconds: metricMedian('target.latency') } };
   });
   const first = document.results[0].execution.details.report, pipeline = rows[0].pipeline;
   return [{ ...spec, baseline: 'maintained', model: pipeline.model.source,
-    identity: { model: pipeline.model.source, source: pipeline.model, body: summary.identity.body,
-      prompt: summary.identity.prompt, quantization: pipeline.components.quantization,
-      inputs: 150, outputs: 8, cap: 8, warm: false, output: summary.identity.output,
+    identity: { model: pipeline.model.source, source: pipeline.model, body: identity.body,
+      prompt: identity.prompt, quantization: pipeline.components.quantization,
+      inputs: 150, outputs: 8, cap: 8, warm: false, output: identity.output,
       nonlinear: null, state: null, verification: null, sampling: first.runs[0].sampling,
-      backend: 'native', wan: summary.identity.wan, links: null, wanBackend: 'native-shared-tcp-pacer', clientIsolation: true },
+      backend: 'native', wan: identity.wan, links: null, wanBackend: 'native-shared-tcp-pacer', clientIsolation: true },
     measurement: { requestScope: 'single audited cold request', phase: 'cold', sampleCount: count,
       clientRssLabel: 'Client RAM · complete worker lifetime', clientCpuLabel: 'Client CPU · cold first response',
       preparationCpuLabel: 'Prep CPU · birth to cold first response',
@@ -219,11 +203,10 @@ const boundaryFields = ['private_boundary_lookup_upload_bytes', 'private_boundar
   'private_boundary_head_upload_bytes', 'private_boundary_lookup_rows', 'private_boundary_head_calls'];
 const integer = (value) => Number.isSafeInteger(value) && value >= 0;
 const select = (value, fields) => Object.fromEntries(fields.map((key) => [key, value[key]]));
-const canonical = (value, spaced = false, key = '') => {
-  const comma = spaced ? ', ' : ',', colon = spaced ? ': ' : ':';
-  if (Array.isArray(value)) return `[${value.map((item) => canonical(item, spaced)).join(comma)}]`;
+export const canonical = (value, key = '') => {
+  if (Array.isArray(value)) return `[${value.map((item) => canonical(item)).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map((name) =>
-    `${JSON.stringify(name)}${colon}${canonical(value[name], spaced, name)}`).join(comma)}}`;
+    `${JSON.stringify(name)}:${canonical(value[name], name)}`).join(',')}}`;
   // SDK serializes these WAN fields as floats, even when integral. Other public
   // suite/build fields are integer/string/null; do not use JS's lossy 100 form.
   if (Number.isInteger(value) && ['download_mbps', 'upload_mbps'].includes(key)) return `${value}.0`;
@@ -293,9 +276,7 @@ function confirmationBodies(report, values, boundary, early, chunk, helpers) {
       boundaryFields.filter((key) => key.endsWith('_bytes')).reduce((sum, key) => sum + p[key], 0), 'Confirmation boundary bodies differ');
   }
   return { prepared: select(p, preparedFields), fixed: select(p, fixedFields), boundary: select(p, boundaryFields),
-    stages: measured, reply: p.inference_download_bytes, head: p.private_boundary_head_download_bytes,
-    total: values['network.covered_body_bytes'],
-    controls: report.topology_accounting.startup.lifecycle_control_serialized_body_bytes + report.topology_accounting.runs[0].lifecycle_control_serialized_body_bytes,
+    stages: measured, head: p.private_boundary_head_download_bytes,
     bound: 8 * (Math.ceil(rows / chunk) + p.inference_stage_calls - 1) };
 }
 
@@ -481,21 +462,17 @@ export function privateBoundaryByteDotCohorts(spec, document, plan, read, helper
 }
 
 function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
-  const summaryRaw = read(spec.summary), summary = JSON.parse(summaryRaw), suite = document.suite;
+  const suite = document.suite;
   const names = byteDot ? ['parallel-residues-native', 'parallel-residues-byte-dot'] : confirmationNames;
   const priorities = byteDot ? [...confirmationMetrics, 'topology.cold_cpu'] : confirmationMetrics;
   const adapter = byteDot ? 'private-boundary-byte-dot-v1' : 'private-boundary-decode-confirmation-v1';
   const schema = byteDot ? 'pllm.private_boundary_byte_dot' : 'pllm.private_boundary_decode_confirmation';
-  const cap = summary.output_cap;
-  check(spec.adapter === adapter && hash(summaryRaw) === spec.summary_sha256 &&
+  const cap = byteDot ? 8 : plan.output_cap;
+  check(spec.adapter === adapter &&
     plan.schema === `${schema}_plan.v1` && plan.tiny === false &&
-    summary.schema === `${schema}.v1` && summary.tiny === false &&
-    summary.complete === true && summary.all_logits_active_kv_positions_selections_rng_and_outputs_match === true &&
-    summary.cohort === document.cohort && digest(document.cohort) && (byteDot
-      ? cap === 8 && (plan.output_cap === undefined || plan.output_cap === 8)
-      : [8, 32, 64].includes(cap) && plan.output_cap === cap) &&
-    document.schema === 'pllm.benchmark_run.v1' && document.complete === true && document.results.length === names.length * 3 &&
-    summary.clients === names.length * 3 && summary.replicates === 3, 'Incomplete confirmation schema/cohort');
+    digest(document.cohort) && (byteDot ? (plan.output_cap === undefined || plan.output_cap === 8) : [8, 32, 64].includes(cap)) &&
+    document.schema === 'pllm.benchmark_run.v1' && document.complete === true && document.results.length === names.length * 3,
+  'Incomplete confirmation schema/cohort');
   same(suite, plan.suite, 'Confirmation frozen suite changed');
   same(suite.cases.map(({ name }) => name), names, 'Confirmation case membership changed');
   same(suite.sampling, { processes: 3, order: 'balanced', threads: 1, repetitions: 1, warmups: 0,
@@ -504,7 +481,6 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
     plan.preflight.length === names.length && plan.preflight.every((row) => row.admission.admitted === true), 'Confirmation admission incomplete');
   same(plan.public_input_counts, { '150': 150 }, 'Confirmation public prompt bound changed');
   same(plan.preflight.map(({ case: name }) => name), names, 'Confirmation preflight cells changed');
-  same(Object.keys(summary.groups).sort(), [...names].sort(), 'Confirmation summary groups changed');
   check(plan.frozen_sources && Object.values(plan.frozen_sources).every(digest), 'Confirmation frozen source hashes missing');
   const factoryPath = byteDot ? 'benchmarks/research/private_boundary_byte_dot.py' : 'benchmarks/research/private_boundary_decode_confirmation.py';
   check(spec.frozen_factory.file === factoryPath, 'Confirmation factory path changed');
@@ -539,7 +515,7 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
     }
   }
   const seen = new Set(), groups = new Map(names.map((name) => [name, []]));
-  let common = null, states = null, contracts = null, checkedValues = 0;
+  let common = null, states = null, contracts = null;
   const ownerNames = ['sdk', 'dashboard', 'native_wan_relay', 'audit', 'role_supervision'];
   const sampleContract = { effective_temperature: 0, mode: 'greedy', requested_temperature: 0, top_p: null };
   for (const result of document.results) {
@@ -612,14 +588,12 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
       check(selection.position === 150 + index && selection.cache_lengths.length > 0 &&
         selection.cache_lengths.every((length) => length === selection.position) && integer(selection.checked_values) && selection.checked_values > 0 &&
         ['logits_and_active_kv', 'selected_token', 'rng_before', 'rng_after'].every((key) => digest(selection[key])), 'Confirmation full state/position missing');
-      checkedValues += selection.checked_values;
     }
     same(e.oracle, { kind: 'salted_full_logit_kv_sampler_commitments', outcome: 'passed',
       checked_values: binding.selections.reduce((sum, selection) => sum + selection.checked_values, 0) }, 'Confirmation oracle changed');
     const identity = { source_lock_digest: report.configuration.source_lock_digest, prompt_digest: report.configuration.prompt_digest,
       wan_emulation_digest: report.configuration.wan_emulation_digest, sampling: report.configuration.sampling,
       body: binding.numeric_body_fingerprint, tokens: run.tokens, output: run.generation.output_text_digest, build: e.build };
-    same(identity, summary.identity, 'Confirmation summary identity changed');
     check(identity.source_lock_digest === plan.source_lock_digest && e.fixture.digest === identity.source_lock_digest &&
       result.model.source_lock_digest === identity.source_lock_digest &&
       e.comparison.source_digest === identity.source_lock_digest && Object.keys(e.comparison).length === 7 && Object.values(e.comparison).every(digest) &&
@@ -707,11 +681,9 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
         'preparation_padding_rows_issued', 'inference_stage_calls', ...rowNames.slice(1).map((key) => `prepared_stage_rows_${key}`)]) };
     groups.get(name).push({ result, report, experiment, values, peak, wan, body, work });
   }
-  check(checkedValues === summary.checked_values && summary.maximum_observed_swap_growth_bytes === 0 &&
-    summary.state_commitment === hash(canonical(states, true)) && (byteDot || summary.long_output_cap_reached === (summary.identity.tokens.output_tokens === cap)),
-  'Confirmation summary state/swap/EOS totals changed');
+  const identity = common.identity;
   const rows = names.map((name) => {
-    const samples = groups.get(name).sort((a, b) => a.result.execution.replicate - b.result.execution.replicate), recorded = summary.groups[name];
+    const samples = groups.get(name).sort((a, b) => a.result.execution.replicate - b.result.execution.replicate);
     check(samples.length === 3, 'Confirmation replicate missing');
     const first = samples[0];
     for (const sample of samples) {
@@ -722,37 +694,28 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
       check(sample.result.configuration_digest === first.result.configuration_digest &&
         sample.report.experiment.pipeline_digest === first.report.experiment.pipeline_digest, 'Confirmation configuration/pipeline binding changed');
     }
-    same(recorded.samples, samples.map((sample) => sample.values), 'Confirmation cached samples changed');
-    same(recorded.executed_work, samples.map((sample) => sample.work), 'Confirmation cached executed work changed');
-    if (byteDot) same(recorded.cold_first_cpu_seconds_by_role, samples.map(({ report }) =>
-      report.process_cpu_accounting.cold_first_response_cpu_seconds_by_role), 'Byte-dot cached per-role cold CPU changed');
-    same(Object.keys(recorded.medians).sort(), [...priorities].sort(), 'Confirmation median metric set changed');
-    for (const id of priorities) same(recorded.medians[id], samples.some((sample) => sample.values[id] === null)
-      ? null : median(samples.map((sample) => sample.values[id])), 'Confirmation cached median changed');
-    const maximum = Math.max(...samples.map((sample) => sample.peak));
-    check(recorded.maximum_client_peak_bytes === maximum, 'Confirmation hid whole-worker outlier');
-    same(recorded.observed_tiers, Object.fromEntries([['low', 256 * 2 ** 20], ['medium', 2 * 2 ** 30], ['high', 16 * 2 ** 30]]
-      .map(([tier, bound]) => [tier, maximum <= bound])), 'Confirmation tier labels changed');
     const pipeline = first.experiment.pipeline, placement = helpers.executionPlacement(pipeline, first.report.configuration.roles, first.report.client_body_placement);
     const outputs = first.work.output_tokens;
     const optional = (fn, divisor = 1) => samples.some((sample) => fn(sample) == null) ? null : median(samples.map(fn)) / divisor;
+    const metricMedian = (id, divisor = 1) => optional((sample) => sample.values[id], divisor);
+    const clientMemory = clientMemoryEvidence(samples.map((sample) => sample.peak), 'process_birth_through_target');
     const values = { ...Object.fromEntries(helpers.metrics.map(({ id }) => [id, null])),
-      ...Object.fromEntries(Object.entries(axes).map(([axis, [id, divisor]]) => [axis, recorded.medians[id] === null ? null : recorded.medians[id] / divisor])),
+      ...Object.fromEntries(Object.entries(axes).map(([axis, [id, divisor]]) => [axis, metricMedian(id, divisor)])),
       requestTps: median(samples.map(({ report }) => outputs / report.runs[0].durations.full_seconds)),
       clientNetwork: median(samples.map(({ wan }) => wan.client_stream_bytes)) / 1e6,
-      networkPerToken: recorded.medians['network.all_link_stream_bytes'] / 1e6 / outputs,
+      networkPerToken: metricMedian('network.all_link_stream_bytes', 1e6) / outputs,
       aggregateCpu: optional(({ report }) => report.process_cpu_accounting?.aggregate_cold_first_response_cpu_seconds),
       providerPeak: optional(({ report }) => helpers.providerPeak(report.configuration.roles, report.runs[0].processes)),
-      preparationPeak: recorded.medians['preparation.peak_rss'] / 1e6,
       inferencePeak: optional(({ report }) => report.runs[0].processes?.inference?.rss_peak_bytes, 1e6),
       totalPeak: optional(({ report }) => report.native_process_memory?.complete === true ? report.native_process_memory.sampled_total_peak_rss_bytes : null, 1e6),
       bodyOffload: placement.clientMacPercent === null ? null : 100 - placement.clientMacPercent };
     return { id: name, label: name, file: spec.frozen_factory.file, fileSha256: spec.frozen_factory.sha256,
-      configurationDigest: first.result.configuration_digest, sourceLock: summary.identity.source_lock_digest,
+      configurationDigest: first.result.configuration_digest, sourceLock: identity.source_lock_digest,
       pipeline, experiment: first.experiment, reference: name === 'maintained' ? 'prepared' : null,
       paper: null, publicPrefixTokens: 0, placement, metrics: values, sampleCount: 3,
-      observedTiers: recorded.observed_tiers, executedWork: recorded.executed_work,
-      clientMemory: clientMemoryEvidence(samples.map((sample) => sample.peak), 'process_birth_through_target'),
+      observedTiers: Object.fromEntries([['low', 256 * 2 ** 20], ['medium', 2 * 2 ** 30], ['high', 16 * 2 ** 30]]
+        .map(([tier, bound]) => [tier, clientMemory.maxPeakBytes <= bound])),
+      executedWork: samples.map(({ work }) => work), clientMemory,
       provenance: { report: spec.report, reportSha256: spec.sha256, plan: spec.plan, planSha256: spec.plan_sha256 },
       buildDigest: first.result.execution.build.digest, frozenSources: plan.frozen_sources,
       comparisonCommitments: first.result.execution.comparison, recordedCase: first.result.execution.case, samplingContract: suite.sampling,
@@ -765,11 +728,11 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
       replay: { originalDriver: spec.replay_file, originalDriverSha256: spec.replay_sha256,
         source: spec.report.split('/').at(-1).replace(/\.json$/, ''), case: name,
         callable: 'pllm.metrics.BenchmarkCase.from_spec', argument: 'recordedCase', requiresOriginalBuildAndLifecycle: true },
-      scopedTimings: { completeTargetSeconds: recorded.medians['target.latency'] } };
+      scopedTimings: { completeTargetSeconds: metricMedian('target.latency') } };
   });
-  const winner = names.at(-1), control = names[byteDot ? 0 : 1], reconciled = [];
+  const candidate = names.at(-1), control = names[byteDot ? 0 : 1];
   for (let rep = 0; rep < 3; rep++) {
-    const a = groups.get(control)[rep].body, b = groups.get(winner)[rep].body;
+    const a = groups.get(control)[rep].body, b = groups.get(candidate)[rep].body;
     for (const key of ['prepared', 'fixed', 'boundary']) same(a[key], b[key], 'Confirmation fixed boundary-arm work changed');
     same(Object.keys(a.stages).sort(), Object.keys(b.stages).sort(), 'Confirmation fixed stage set changed');
     let variation = 0;
@@ -778,33 +741,13 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
       variation += Math.abs(b.stages[stage]['inference->client'] - a.stages[stage]['inference->client']);
     }
     check(a.bound === b.bound && variation <= a.bound && (byteDot ? b.head === a.head : b.head < a.head), 'Confirmation server_ns bound/head reply changed');
-    const total = b.total - a.total, head = b.head - a.head, controls = b.controls - a.controls, metadata = b.reply - a.reply;
-    reconciled.push({ replicate: rep, covered_body_delta_bytes: total, head_reply_delta_bytes: head,
-      lifecycle_control_delta_bytes: controls, prepared_stage_reply_delta_bytes: metadata,
-      prepared_stage_reply_metadata_compatibility_bound_bytes: a.bound,
-      bootstrap_and_metadata_residual_bytes: total - head - controls - metadata });
   }
-  same(summary.body_reconciliation, { [winner]: reconciled }, 'Confirmation cached body savings changed');
-  const comparisons = {};
-  for (const name of byteDot ? [control] : [control, 'maintained']) {
-    comparisons[name] = {};
-    for (const id of priorities) {
-      const left = summary.groups[name].medians[id], right = summary.groups[winner].medians[id];
-      const known = left !== null && right !== null, min = id !== 'response.decode_tps';
-      comparisons[name][id] = { control: left, candidate: right, delta: known ? right - left : null,
-        improvement_fraction: known && left ? (min ? 1 - right / left : right / left - 1) : null,
-        candidate_wins: known ? (min ? right < left : right > left) : null,
-        paired_deltas: groups.get(name).map((sample, rep) => sample.values[id] === null || groups.get(winner)[rep].values[id] === null
-          ? null : groups.get(winner)[rep].values[id] - sample.values[id]) };
-    }
-  }
-  equalNumbers(summary.comparisons, { [winner]: comparisons }, 'Confirmation cached comparison/win changed');
   const first = groups.get(byteDot ? control : 'maintained')[0], pipeline = rows[0].pipeline, output = first.work.output_tokens;
   return [{ ...spec, baseline: byteDot ? control : 'maintained', model: pipeline.model.source,
-    identity: { model: pipeline.model.source, source: pipeline.model, body: summary.identity.body,
-      prompt: summary.identity.prompt_digest, quantization: pipeline.components.quantization, inputs: 150, outputs: output, cap,
-      warm: false, output: summary.identity.output, nonlinear: null, state: null, verification: null,
-      sampling: first.report.runs[0].sampling, backend: 'native', wan: summary.identity.wan_emulation_digest,
+    identity: { model: pipeline.model.source, source: pipeline.model, body: identity.body,
+      prompt: identity.prompt_digest, quantization: pipeline.components.quantization, inputs: 150, outputs: output, cap,
+      warm: false, output: identity.output, nonlinear: null, state: null, verification: null,
+      sampling: first.report.runs[0].sampling, backend: 'native', wan: identity.wan_emulation_digest,
       links: null, wanBackend: 'native-shared-tcp-pacer', clientIsolation: true },
     outputWorkload: { emittedTokens: output, outputCap: cap, sampledSelections: first.work.sampled_selections,
       executedDecodeSteps: first.work.executed_decode_steps, terminatedBeforeCap: first.work.terminated_before_cap },

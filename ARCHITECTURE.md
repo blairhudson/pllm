@@ -30,6 +30,14 @@ bounded execution, and returns typed handles or immutable bytes. Python retains 
 protocol, service, and application orchestration. SEAL/TenSEAL is a separate
 cryptographic dependency.
 
+The Python runtime shares checked checkpoint I/O and Safetensors shard parsing
+through `runtime/source_io.py` and `runtime/checkpoint_shards.py`. Each protocol
+owns its admitted inventory, tensor geometry, and source custody.
+`runtime/request_lifecycle.py` owns the protected request seat, cancellation,
+drain, retirement, and delivery handoff. GKM, FuseFSS, and Replicated clients
+share prompt preparation and response delivery through `runtime/protected_client.py`;
+their adapters own transport, verification, and role topology.
+
 ## Crates
 
 | Crate | Responsibility |
@@ -2060,8 +2068,7 @@ Pinned Qwen metadata admits 97 matrices and 1,537,852,928 imported source bytes,
 but its original 64-input/two-output whole-topology preflight requires 10.83 GiB
 against 8.11 GiB of safe host headroom. It rejects before tensor-value decoding or worker
 launch; that attempt establishes no checkpoint execution or measured resources.
-Contract and original evidence: `docs/research/gkm-decoder-capacity.md` and
-`paper/artifacts/gkm-sdk/decoder-capacity-v1/qwen-smoke-v2/preflight.json`.
+Contract and historical admission: `docs/research/gkm-decoder-capacity.md`.
 A separate source-present retry passes fresh host admission and executes the
 pinned Qwen checkpoint through two local worker processes. Four input tokens and
 two fixed-count outputs pass final native verification, with zero observed swap
@@ -2071,7 +2078,7 @@ client/worker RSS is 3.79 GiB. All 362 installed files and seven checkpoint file
 match before/after checks. This establishes bounded full-checkpoint functionality;
 independent complete-logit/KV comparison, source-model quality and matched
 performance remain open. Buffered acceptance supplies no decode-throughput
-measurement. Original receipts and read-only replay:
+measurement. Original benchmark report and experiment:
 `paper/artifacts/gkm-sdk/qwen-response.md`.
 `pllm.profiles` provides typed
 slot contracts for the two-service-role public baseline and shipped one-provider

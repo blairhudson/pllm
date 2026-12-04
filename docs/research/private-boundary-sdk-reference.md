@@ -218,8 +218,7 @@ shorter cold requests. No whole-client memory improvement follows.
 The two completed cohorts contain twelve fresh client responses. Both preserve
 full-vocabulary behavior and show a cached-source cold-delivery tradeoff; neither
 establishes missing-worker savings, independent operators or a warm-request win.
-The exact installed modules, extension and dependency commitments are retained in
-[`private-boundary-sdk-build.json`](../evidence/private-boundary-sdk-build.json).
+Both raw reports record the installed SDK build digest.
 
 ## Validation
 

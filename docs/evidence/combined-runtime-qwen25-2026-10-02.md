@@ -129,5 +129,5 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
 
 Other candidate names: `baseline`, `lean`, `lean_compressed`, `combined`, `metal`, `offset`.
 `--summarise` accepts their JSON files and validates the cohort without rerunning
-models. Detailed data: `combined-runtime-summary-qwen25-2026-10-02.json` and its
-seven SHA-256-bound candidate records.
+models. The seven `combined-runtime-*-qwen25-2026-10-02.json` candidate reports
+retain the measured data and cohort identities.

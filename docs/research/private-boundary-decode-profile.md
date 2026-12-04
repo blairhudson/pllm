@@ -1,8 +1,8 @@
 # Private-boundary decode timing attribution (opt-in research)
 
 Status: the separate 18-client 150+8 cohort completed with exact state parity
-and zero observed swap growth. Measurements and hash-bound replay are in
-`docs/research/private-boundary-decode-followup.md`. This document defines the
+and zero observed swap growth. See [measurements and attribution](private-boundary-decode-followup.md).
+This document defines the
 instrumentation contract; installed SDK execution and ordinary SOTA evidence
 retain their existing identities. Comparator subtraction does not measure a
 timing bin or isolate probe overhead.

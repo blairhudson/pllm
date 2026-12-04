@@ -6,13 +6,12 @@ Row replies reduce head payload 8.31%; complete TCP traffic falls 0.17%/0.91%
 and median decode throughput rises 2.41%/0.87% respectively. Full requests are
 1.18% slower at eight outputs and effectively unchanged at 64; aggregate CPU
 rises in both. These are incremental traffic/decode tradeoffs, not a new overall
-SOTA result. Receipt-backed replay preserves each separate cohort. Results below
-retain their original scopes and independent-confirmation gates.
+SOTA result. Results below retain their original scopes and
+independent-confirmation gates.
 
 The separate generated-source SDK smoke preserves 83,352 checked logit/KV values, complete state/output
 commitments and zero observed swap growth. Actual row-codec frames, certificate
-commitments and directed bodies reconcile, and receipt-backed replay reproduces
-the saved summary exactly. This tiny workload establishes functionality, not a
+commitments and directed bodies reconcile. This tiny workload establishes functionality, not a
 serving-speed, cold-network or client-memory-tier result.
 
 The [v6 benchmark report](../evidence/private-boundary-row-codec-tiny-v1/attempts/certified-head-tiny-cohort-v6.json)
@@ -24,8 +23,8 @@ against 6,444,630,016 available post-reserve bytes (6.00 GiB), retaining the 4 G
 host reserve. The exact admission-time snapshot was not recorded. That attempt
 produced no Qwen certificate or response cohort.
 
-After host memory was freed, a fresh admitted Qwen publication completed with zero
-observed swap growth. Its 11,364-byte certificate matches the independent full-row
+After host memory was freed, a [fresh Qwen publication](../evidence/private-boundary-row-codec-qwen25-v1/publication-v2/publication.json)
+completed with zero observed swap growth. Its 11,364-byte certificate matches the independent full-row
 scan: 1/11,794/139,982/159 rows use 21/22/23/24 bits respectively. Each worker's
 packed head payload is 435,362 bytes. Separate native pins bind the frozen 150+8
 and 150+64 recipes; both metadata preflights pass. Publication itself costs
@@ -84,9 +83,8 @@ is still required; the longer workload retains a separate cohort and gate.
 
 The first 150+64 attempt completed one control and rejected the other five cells
 before provider launch: safe headroom was 5.04–5.50 GiB against the unchanged
-6.03–6.04 GiB topology estimates. The raw attempt has no receipt or accepted
-summary and supplies no paired performance or tier result. Its original files
-remain under `150x64-rejected-v1/`; a fresh retry does not reuse that control.
+6.03–6.04 GiB topology estimates. The [partial report](../evidence/private-boundary-row-codec-qwen25-v1/150x64-rejected-v1/certified-head-qwen150x64-v1.json)
+supplies no paired performance or tier result. The fresh retry uses a new control.
 
 ## Pinned Qwen 150+64 initial screen
 

@@ -1,5 +1,6 @@
 """State/ledger counterexamples for the bounded frontier reference."""
 from dataclasses import replace
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -148,9 +149,18 @@ def test_authenticated_changed_contract_is_not_authority(changed):
         store.lookup([1, 2])
 
 
-def test_frozen_evidence_exact_read_only_replay():
-    path = Path(__file__).parents[1] / "docs/evidence/exact-reuse-frontier-reference-v2.json"
-    assert m.report() == json.loads(path.read_text())
+def test_frozen_evidence_preserves_measurements():
+    root = Path(__file__).parents[1]
+    path = root / "docs/evidence/exact-reuse-frontier-reference-v2.json"
+    expected = json.loads(path.read_text())
+    actual = m.report()
+    sources = actual.pop("source_sha256")
+    expected.pop("source_sha256")
+    actual["superseded_v1"].pop("current_source_mismatches")
+    expected["superseded_v1"].pop("current_source_mismatches")
+    assert actual == expected
+    source = "docs/evidence/decode-cache-sdk-qwen25-2026-10-06.json"
+    assert sources[source] == hashlib.sha256((root / source).read_bytes()).hexdigest()
 
 
 def test_directed_correction_conservation_including_burned_rows():
@@ -234,6 +244,8 @@ def test_v1_is_rejected_and_preserved_not_rewritten_as_v2():
     assert "scripts/probe_exact_reuse_frontier.py" in old["current_source_mismatches"]
     assert "tests/test_exact_reuse_frontier.py" in old["current_source_mismatches"]
     assert "docs/research/exact-reuse-frontier-reference.md" in old["current_source_mismatches"]
+    removed = "docs/evidence/decode-cache-sdk-qwen25-2026-10-06-summary.json"
+    assert old["current_source_mismatches"][removed]["current_sha256"] is None
     assert all(row["bytes_saved"] == 0 for row in data["conditional_sibling_scaling_not_measurements"])
 
 

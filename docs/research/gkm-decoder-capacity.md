@@ -121,8 +121,6 @@ A separate source-present Qwen metadata preflight at a 64-input/two-output bound
 requires 10.83 GiB of host allocation against 8.11 GiB of safe headroom. It rejects
 before tensor-value decoding or worker launch. This historical attempt establishes
 no execution or resource measurement.
-Original standard report:
-[memory preflight](../../paper/artifacts/gkm-sdk/decoder-capacity-v1/qwen-smoke-v2/preflight.json).
 
 A subsequent source-present retry passes fresh admission and completes four input
 tokens plus two verified outputs through separate local workers. The original

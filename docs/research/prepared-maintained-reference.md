@@ -77,8 +77,7 @@ default 64-row threshold keeps these small batches on integer kernels. Synthetic
 stage timing does not establish cold-first Preparation or complete-response gains.
 The earlier NumPy digit screen retains its own implementation and measurements.
 
-Evidence: `docs/evidence/research-prepared-native-kernels.json` and its
-`.frontier.json` companion.
+Evidence: [native kernel benchmark](../evidence/research-prepared-native-kernels.json).
 
 ### Generated serving control
 
@@ -89,8 +88,7 @@ correction-frame parity for resident and paged weights, plus complete tiny
 logits/KV and gateway requests through paged digit roles. The tiny study validates
 propagation and transport, not checkpoint performance.
 
-Evidence: `docs/evidence/research-prepared-study-tiny.json` and its
-`.frontier.json` companion.
+Evidence: [generated benchmark](../evidence/research-prepared-study-tiny.json).
 
 ### Real-checkpoint exploratory screen
 
@@ -136,10 +134,10 @@ workload. Paged weights and
 the indexed tokenizer retain explicit RSS/compute tradeoffs. No tenfold result
 or universal winning configuration follows from this screen.
 
-Evidence: `docs/evidence/research-prepared-study-qwen25.json`, `.plan.json`
-and `.frontier.json`. The corrected ten-case generated control is separately
-retained as `docs/evidence/research-prepared-study-tiny-r2.json` with matching
-plan/frontier files. Cached checkpoint distribution, public tokenizer publication
+Evidence: [Qwen benchmark](../evidence/research-prepared-study-qwen25.json).
+The corrected ten-case generated control has a
+[separate report](../evidence/research-prepared-study-tiny-r2.json).
+Cached checkpoint distribution, public tokenizer publication
 and delivery, physical wire, filesystem cache, representative quality and
 independent operators remain outside these measurements.
 
@@ -175,9 +173,8 @@ agreement is not byte-identical wire evidence. The client RSS changes here are
 kernel/concurrency ablations; they do not isolate lazy JSON-schema loading.
 Three process replicates are not confidence intervals or representative quality.
 
-Evidence: `docs/evidence/research-prepared-study-qwen25-confirm.json` and its
-`.plan.json` and `.frontier.json` companions. The frontier retains both cohorts
-and marks unconfirmed neighbors as missing in the confirmation cohort.
+Evidence: [confirmation report](../evidence/research-prepared-study-qwen25-confirm.json).
+Unconfirmed neighbors have no observations in this cohort.
 
 ## Matched installed-build response memory
 

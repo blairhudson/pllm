@@ -51,7 +51,7 @@ test('matched head choices keep observed Low ownership and topology-local screen
 });
 
 test('decode reader rejects changed sources, raw bodies and jointly rewritten cached totals', () => {
-  for (const file of [spec.report, spec.plan, spec.summary, spec.replay_file, spec.frozen_factory.file]) {
+  for (const file of [spec.report, spec.plan, spec.replay_file, spec.frozen_factory.file]) {
     assert.throws(() => adaptedCohorts(spec, (path) => path === file ? Buffer.from('{}') : read(path), helpers));
   }
   for (const change of [
@@ -67,23 +67,12 @@ test('decode reader rejects changed sources, raw bodies and jointly rewritten ca
         .traffic_attribution.audit_counters['role_link.boundary_a.setup_upload_bytes'];
     },
     (document) => { boundaryRow(document).execution.details.response_state_audit.client_memory_owners = ['sdk']; },
+    (document) => { boundaryRow(document).metrics.find((metric) => metric.id === 'response.decode_tps').value = 100; },
+    (document) => { boundaryRow(document).metrics.find((metric) => metric.id === 'process.peak_rss').value = 1; },
   ]) {
     const document = JSON.parse(read(spec.report)); change(document);
     const raw = Buffer.from(JSON.stringify(document));
     assert.throws(() => adaptedCohorts({ ...spec, sha256: hash(raw) },
       (path) => path === spec.report ? raw : read(path), helpers));
-  }
-});
-
-test('decode summary cannot manufacture a throughput winner or hide a memory outlier', () => {
-  for (const change of [
-    (summary) => { summary.groups['coupled-parallel-uniform_residues'].medians['response.decode_tps'] = 100; },
-    (summary) => { summary.groups['coupled-parallel-uniform_residues'].maximum_client_peak_bytes = 1; },
-    (summary) => { summary.checked_values--; },
-  ]) {
-    const summary = JSON.parse(read(spec.summary)); change(summary);
-    const raw = Buffer.from(JSON.stringify(summary));
-    assert.throws(() => adaptedCohorts({ ...spec, summary_sha256: hash(raw) },
-      (path) => path === spec.summary ? raw : read(path), helpers));
   }
 });

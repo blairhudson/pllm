@@ -8,9 +8,6 @@ ordinary benchmark commands and normal tests; build with uv/Maturin.
   with its original [benchmark output](qwen-response-v1/benchmark.json).
 - [Quality smoke](quality-smoke.json): three shared Qwen prompts through the
   standard quality command. Scope and rerun are in the experiment README.
-- [Original rejected preflight](decoder-capacity-v1/qwen-smoke-v2/preflight.json)
-  and [later admitted preflight](qwen-response-v1/preflight.json) retain separate
-  host observations.
 
 Numeric, ownership and execution contracts are in the
 [SDK reference](../../../docs/research/gkm-sdk-reference.md) and
