@@ -615,6 +615,29 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --output target/qwen-sigma-masked-projection-full.json
 ```
 
+#### Full-width SIGMA through the residual add
+
+The [masked residual run](qwen-sigma-masked-residual.json) carries all 896
+projected coordinates into the layer-zero MLP residual add. The client/dealer
+supplies a re-masked residual, and the evaluators return only the masked sum.
+The client opens the updated hidden state after both evaluator replies agree;
+it does not open the gated activation or the standalone down projection.
+
+All 3,584 Q24 residual outputs matched the integer oracle. Maximum absolute
+error versus FP32 was `0.008964` in prefill and `0.007140` in cached decode;
+both selected token IDs matched FP32. The residual frames added 57,920 bytes
+without adding evaluator-to-evaluator exchanges. The whole run used 162.37 MB
+across all links, including public weights, with 2.47 s generation time
+including the validation oracle. Normalization and the rest of the decoder
+remain in the trusted harness. Reuse the probe above:
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_sigma_masked_projection \
+  --probe "$build_dir/release/examples/masked_projection_probe" --masked-residual \
+  --output target/qwen-sigma-masked-residual.json
+```
+
 ### Encrypted cache and affine lookup
 
 These local operator runs use the existing `he` extra. CacheMir's fifth append

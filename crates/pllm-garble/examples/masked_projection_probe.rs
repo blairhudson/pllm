@@ -1,4 +1,4 @@
-//! Same-host process probe: masked gated SiLU → public-weight projection.
+//! Same-host process probe: masked gated SiLU → public-weight projection → residual.
 use pllm_garble::masked_wire_reference::{
     self as mw,
     public_projection::{frame_bytes, TiledProjection},
@@ -24,6 +24,8 @@ const GATE_BOUND: u64 = 6;
 const UP_BOUND: u64 = 4;
 const MASK: u64 = (1 << pllm_core::residual_silu_reference::RING_BITS) - 1;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+type Rows = Vec<Vec<i64>>;
 
 fn native<T>(result: std::result::Result<T, mw::Error>) -> Result<T> {
     result.map_err(|e| format!("masked projection: {e:?}").into())
@@ -58,7 +60,8 @@ fn worker(role: u8) -> Result<()> {
     let rows = number(&mut client)?;
     let lanes = number(&mut client)?;
     let outputs = number(&mut client)?;
-    if !(1..=MAX_ROWS).contains(&rows) {
+    let residual_mode = number(&mut client)?;
+    if !(1..=MAX_ROWS).contains(&rows) || residual_mode > 1 {
         return Err("invalid masked projection shape".into());
     }
     let count = native(TiledProjection::coefficient_count(lanes, outputs))?;
@@ -117,7 +120,13 @@ fn worker(role: u8) -> Result<()> {
                 }
             }
         }
-        client.write_all(&native(projected.finish_masked())?)?;
+        let output = if residual_mode == 1 {
+            let addend = receive(&mut client, projection_bytes)?;
+            native(projected.finish_masked_with_residual(&addend))?
+        } else {
+            native(projected.finish_masked())?
+        };
+        client.write_all(&output)?;
     }
     client.write_all(&(sent_peer_bytes as u64).to_le_bytes())?;
     Ok(())
@@ -144,7 +153,13 @@ impl Drop for Worker {
     }
 }
 
-fn run(gate: Vec<Vec<i64>>, up: Vec<Vec<i64>>, weights: Vec<u64>, outputs: usize) -> Result<Value> {
+fn run(
+    gate: Vec<Vec<i64>>,
+    up: Vec<Vec<i64>>,
+    weights: Vec<u64>,
+    outputs: usize,
+    residual: Option<Vec<Vec<i64>>>,
+) -> Result<Value> {
     let rows = gate.len();
     let lanes = gate.first().map_or(0, Vec::len);
     if !(1..=MAX_ROWS).contains(&rows) || rows != up.len() {
@@ -155,6 +170,14 @@ fn run(gate: Vec<Vec<i64>>, up: Vec<Vec<i64>>, weights: Vec<u64>, outputs: usize
     ))?;
     for (gate, up) in gate.iter().zip(&up) {
         native(projection.validate_inputs(gate, up))?;
+    }
+    if let Some(residual) = &residual {
+        if residual.len() != rows {
+            return Err("invalid residual row count".into());
+        }
+        for row in residual {
+            native(projection.validate_residual(row))?;
+        }
     }
     let started = Instant::now();
     let (a, child_a) = UnixStream::pair()?;
@@ -169,7 +192,7 @@ fn run(gate: Vec<Vec<i64>>, up: Vec<Vec<i64>>, weights: Vec<u64>, outputs: usize
     getrandom::fill(&mut session).map_err(|e| e.to_string())?;
     let coefficients: Vec<_> = weights.iter().flat_map(|word| word.to_le_bytes()).collect();
     for worker in &mut workers {
-        for dimension in [rows, lanes, outputs] {
+        for dimension in [rows, lanes, outputs, usize::from(residual.is_some())] {
             worker.write_all(&(dimension as u32).to_le_bytes())?;
         }
         worker.write_all(&session)?;
@@ -178,6 +201,7 @@ fn run(gate: Vec<Vec<i64>>, up: Vec<Vec<i64>>, weights: Vec<u64>, outputs: usize
     let mut material_bytes = 0;
     let mut correction_bytes = 0;
     let mut masked_input_bytes = 0;
+    let mut residual_bytes = 0;
     let mut dealer_seconds = 0.0;
     let mut released = Vec::with_capacity(rows);
     let projection_bytes = native(frame_bytes(outputs))?;
@@ -211,12 +235,22 @@ fn run(gate: Vec<Vec<i64>>, up: Vec<Vec<i64>>, weights: Vec<u64>, outputs: usize
                 + 8 * LAYOUT.rounds();
             first = end;
         }
+        let release = if let Some(residual) = &residual {
+            let issue = Instant::now();
+            let (release, addend) = native(released_row.prepare_residual(&residual[row]))?;
+            dealer_seconds += issue.elapsed().as_secs_f64();
+            for worker in &mut workers {
+                worker.write_all(&addend)?;
+                residual_bytes += addend.len();
+            }
+            release
+        } else {
+            native(released_row.finish_release())?
+        };
         let [left, right] = &mut workers;
         let left = receive(left, projection_bytes)?;
         let right = receive(right, projection_bytes)?;
-        released.push(native(
-            native(released_row.finish_release())?.decode(&left, &right),
-        )?);
+        released.push(native(release.decode(&left, &right))?);
     }
     let mut peer_bytes = 0;
     for (stream, process) in workers.iter_mut().zip(&mut processes) {
@@ -239,37 +273,50 @@ fn run(gate: Vec<Vec<i64>>, up: Vec<Vec<i64>>, weights: Vec<u64>, outputs: usize
         "peer_rounds": peer_rounds,
         "seconds": {"total": started.elapsed().as_secs_f64(), "client_dealer": dealer_seconds},
         "bytes": {
-            "setup_geometry_session_and_public_weights": 2 * (44 + coefficients.len()),
+            "setup_geometry_session_and_public_weights": 2 * (48 + coefficients.len()),
             "dealer_material": material_bytes,
             "dealer_projection_correction": correction_bytes,
             "masked_client_inputs": masked_input_bytes,
+            "masked_residual_addends": residual_bytes,
             "projected_client_outputs": 2 * rows * projection_bytes,
             "peer_frames_with_lengths": peer_bytes,
             "telemetry": 16,
         },
         "debug_assertions": cfg!(debug_assertions),
+        "masked_residual_add": residual.is_some(),
     }))
+}
+
+fn client(masked_residual: bool) -> Result<()> {
+    let reader = io::stdin().lock().take(160 << 20);
+    let (gate, up, weights, outputs, residual) = if masked_residual {
+        let (gate, up, weights, outputs, residual): (Rows, Rows, Vec<i64>, usize, Rows) =
+            serde_json::from_reader(reader)?;
+        (gate, up, weights, outputs, Some(residual))
+    } else {
+        let (gate, up, weights, outputs): (Rows, Rows, Vec<i64>, usize) =
+            serde_json::from_reader(reader)?;
+        (gate, up, weights, outputs, None)
+    };
+    let weights = weights
+        .into_iter()
+        .map(|value| {
+            if !(-(1 << 39)..1 << 39).contains(&value) {
+                return Err("invalid signed Q12 coefficient");
+            }
+            Ok(value as u64 & MASK)
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    println!("{}", run(gate, up, weights, outputs, residual)?);
+    Ok(())
 }
 
 fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("0") => worker(0),
         Some("1") => worker(1),
+        Some("--masked-residual") => client(true),
+        None => client(false),
         Some(_) => Err("unexpected masked projection argument".into()),
-        None => {
-            let (gate, up, weights, outputs): (Vec<Vec<i64>>, Vec<Vec<i64>>, Vec<i64>, usize) =
-                serde_json::from_reader(io::stdin().lock().take(160 << 20))?;
-            let weights = weights
-                .into_iter()
-                .map(|value| {
-                    if !(-(1 << 39)..1 << 39).contains(&value) {
-                        return Err("invalid signed Q12 coefficient");
-                    }
-                    Ok(value as u64 & MASK)
-                })
-                .collect::<std::result::Result<_, _>>()?;
-            println!("{}", run(gate, up, weights, outputs)?);
-            Ok(())
-        }
     }
 }

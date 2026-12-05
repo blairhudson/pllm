@@ -8,7 +8,10 @@ const MAX_OUTPUTS: usize = 4096;
 const MAX_COEFFICIENTS: usize = 1 << 23;
 const CORRECTION: &[u8; 8] = b"PLLMPJ01";
 const OUTPUT: &[u8; 8] = b"PLLMPJ02";
+const RESIDUAL_INPUT: &[u8; 8] = b"PLLMPJ03";
+const RESIDUAL_OUTPUT: &[u8; 8] = b"PLLMPJ04";
 const HEADER: usize = 8 + 32 + 32;
+const SIGNED_MAX: u64 = (1 << (N - 1)) - 1;
 const MAX_ACTIVATION_Q12: u64 = (GATE_BOUND * UP_BOUND * 4096) as u64;
 
 /// One immutable [outputs, lanes] coefficient matrix for one masked token row.
@@ -116,10 +119,7 @@ impl<'a> Projection<'a> {
 }
 
 fn check_sums(sums: &[u64], activation: u64) -> Result<(), Error> {
-    if sums
-        .iter()
-        .any(|&sum| sum > ((1 << (N - 1)) - 1) / activation)
-    {
+    if sums.iter().any(|&sum| sum > SIGNED_MAX / activation) {
         return Err(Error::Domain);
     }
     Ok(())
@@ -133,6 +133,7 @@ pub struct TiledProjection<'a> {
     outputs: usize,
     gate_bound: u64,
     up_bound: u64,
+    residual_limit: u64,
     digest: [u8; 32],
 }
 
@@ -185,18 +186,31 @@ impl<'a> TiledProjection<'a> {
             tiles.push(tile);
         }
         check_sums(&sums, activation)?;
+        let projection_bound = sums.into_iter().max().ok_or(Error::Domain)? * activation;
         Ok(Self {
             tiles,
             lanes,
             outputs,
             gate_bound,
             up_bound,
+            residual_limit: SIGNED_MAX - projection_bound,
             digest: hash.finalize().into(),
         })
     }
 
     pub fn validate_inputs(&self, gate_q24: &[i64], up_q24: &[i64]) -> Result<(), Error> {
         self.validate_tile_inputs(self.lanes, gate_q24, up_q24)
+    }
+
+    pub fn validate_residual(&self, residual_q24: &[i64]) -> Result<(), Error> {
+        if residual_q24.len() != self.outputs
+            || residual_q24
+                .iter()
+                .any(|x| x.unsigned_abs() > self.residual_limit)
+        {
+            return Err(Error::Domain);
+        }
+        Ok(())
     }
 
     fn validate_tile_inputs(
@@ -338,6 +352,49 @@ impl ProjectionRow<'_, '_> {
         Ok(frame(OUTPUT, &result.binding, &result.nonce, &result.masks))
     }
 
+    /// Fold a private Q24 residual into the final tile sum before release.
+    /// Each evaluator sees the masked projection and only a re-masked addend.
+    pub fn finish_masked_with_residual(self, addend: &[u8]) -> Result<Vec<u8>, Error> {
+        let mut result = self.finish(true)?;
+        let words = read_words(
+            addend,
+            RESIDUAL_INPUT,
+            &result.binding,
+            &result.nonce,
+            result.masks.len(),
+        )?;
+        for (projected, addend) in result.masks.iter_mut().zip(words) {
+            *projected = projected.wrapping_add(addend) & mask(N);
+        }
+        Ok(frame(
+            RESIDUAL_OUTPUT,
+            &result.binding,
+            &result.nonce,
+            &result.masks,
+        ))
+    }
+
+    /// Consume the projection release and issue a fresh mask for the sum.
+    /// Send the addend frame to both evaluators; retain only the sum release.
+    pub fn prepare_residual(self, residual_q24: &[i64]) -> Result<(Release, Vec<u8>), Error> {
+        self.projection.validate_residual(residual_q24)?;
+        let mut release = self.finish(false)?;
+        let mut addend = Zeroizing::new(Vec::with_capacity(residual_q24.len()));
+        for (&residual, projected_mask) in residual_q24.iter().zip(release.masks.iter_mut()) {
+            let sum_mask = random(N)?;
+            addend.push(
+                (residual as u64)
+                    .wrapping_add(sum_mask)
+                    .wrapping_sub(*projected_mask)
+                    & mask(N),
+            );
+            *projected_mask = sum_mask;
+        }
+        let packet = frame(RESIDUAL_INPUT, &release.binding, &release.nonce, &addend);
+        release.magic = RESIDUAL_OUTPUT;
+        Ok((release, packet))
+    }
+
     fn finish(self, evaluating: bool) -> Result<Release, Error> {
         if self.next != self.projection.tiles.len() || self.evaluating != Some(evaluating) {
             return Err(Error::Context);
@@ -346,15 +403,17 @@ impl ProjectionRow<'_, '_> {
             binding: self.binding,
             nonce: self.nonce.finalize().into(),
             masks: self.words,
+            magic: OUTPUT,
         })
     }
 }
 
-/// One-use client release authority for the projection result only.
+/// One-use client release authority for the declared final row.
 pub struct Release {
     binding: [u8; 32],
     nonce: [u8; 32],
     masks: Zeroizing<Vec<u64>>,
+    magic: &'static [u8; 8],
 }
 
 impl Client {
@@ -378,6 +437,7 @@ impl Client {
                 binding,
                 nonce: self.nonce,
                 masks: output_masks,
+                magic: OUTPUT,
             },
             frame(CORRECTION, &binding, &self.nonce, &correction),
         ))
@@ -390,7 +450,13 @@ impl Release {
         if left != right {
             return Err(Error::Context);
         }
-        let words = read_words(left, OUTPUT, &self.binding, &self.nonce, self.masks.len())?;
+        let words = read_words(
+            left,
+            self.magic,
+            &self.binding,
+            &self.nonce,
+            self.masks.len(),
+        )?;
         Ok(words
             .zip(self.masks.iter())
             .map(|(value, mask)| signed(value.wrapping_sub(*mask) & super::mask(N), N))
@@ -539,5 +605,50 @@ mod tests {
             TiledProjection::new(lanes, 1, &coefficients, 1, 1),
             Err(Error::Domain)
         ));
+    }
+
+    #[test]
+    fn masked_residual_consumes_projection_and_binds_the_sum_to_the_row() {
+        let projection = TiledProjection::new(1, 1, &[3], 1, 1).unwrap();
+        assert_eq!(
+            projection.validate_residual(&[i64::MIN]),
+            Err(Error::Domain)
+        );
+        assert_eq!(projection.validate_residual(&[]), Err(Error::Domain));
+        let complete_rows = |index| {
+            let mut issuer = projection
+                .row([3; 32], index, Layout::Unfused, MaterialEncoding::Full)
+                .unwrap();
+            let mut evaluator = projection
+                .row([3; 32], index, Layout::Unfused, MaterialEncoding::Full)
+                .unwrap();
+            let (context, width) = issuer.next_tile().unwrap();
+            let (mut client, _) = issue_reference(context, width).unwrap();
+            let output = MaskedOutput {
+                binding: client.binding,
+                nonce: client.nonce,
+                values: Zeroizing::new(vec![(client.outputs.as_ref().unwrap()[0] + 7) & mask(N)]),
+            };
+            let (_, correction) = issuer.prepare_next(&mut client, &[0], &[0]).unwrap();
+            evaluator.evaluate_next(output, &correction).unwrap();
+            (issuer, evaluator)
+        };
+        let (issuer, evaluator) = complete_rows(0);
+        let (release, addend) = issuer.prepare_residual(&[-37]).unwrap();
+        let (_, other_evaluator) = complete_rows(1);
+        assert_eq!(
+            other_evaluator.finish_masked_with_residual(&addend),
+            Err(Error::Context)
+        );
+        let result = evaluator.finish_masked_with_residual(&addend).unwrap();
+        assert_eq!(release.decode(&result, &result).unwrap(), vec![-16]);
+
+        let (issuer, evaluator) = complete_rows(0);
+        let (release, _) = issuer.prepare_residual(&[-37]).unwrap();
+        let projection = evaluator.finish_masked().unwrap();
+        assert_eq!(
+            release.decode(&projection, &projection),
+            Err(Error::Context)
+        );
     }
 }
