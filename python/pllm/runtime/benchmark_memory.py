@@ -1356,6 +1356,7 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
         embedding_work = concurrent_requests * embedding_work_bytes()
         client += embedding_work
     coded_work = 0
+    coded_process_work = 0
     if options.coded_reference_seed is not None:
         selected = [s for s in client_body if (s.layer_index, s.role) in options.client_linear_layer_roles]
         if len(selected) != 1:
@@ -1367,7 +1368,8 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
         if not quote["admitted"]:
             raise BenchmarkMemoryError("coded reference exceeds its native allowance")
         coded_work = concurrent_requests * quote["protocol_allocation_estimate_bytes"]
-        client += coded_work
+        coded_process_work = concurrent_requests * _PROCESS_BYTES
+        client += coded_work + coded_process_work
     gated_rescale_work = 0
     if options.gated_rescale is not None:
         from .gated_rescale import client_work_bytes as gated_rescale_work_bytes
@@ -1434,7 +1436,8 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
                  if encrypted_attention_work else {}),
               **({"local_ckks_provider_process_bytes": ckks_process_work} if ckks_process_work else {}),
               **({"client_repacked_embedding_work_bytes": embedding_work} if embedding_work else {}),
-              **({"client_coded_linear_work_bytes": coded_work} if coded_work else {}),
+               **({"client_coded_linear_work_bytes": coded_work} if coded_work else {}),
+               **({"local_coded_evaluator_process_bytes": coded_process_work} if coded_process_work else {}),
               **({"client_gated_rescale_work_bytes": gated_rescale_work} if gated_rescale_work else {}),
              "per_provider_nonlinear_work_bytes": nonlinear_worker,
              "provider_artifact_cache_disk_bytes": artifact_cache_roles,

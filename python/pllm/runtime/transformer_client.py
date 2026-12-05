@@ -1733,7 +1733,7 @@ class ClientBundle:
         return np.ascontiguousarray(result, dtype=np.float32)
 
     def local_coded_linear(self, stage_id: str, activation: np.ndarray, *, seed: bytes) -> np.ndarray:
-        from pllm import _native
+        from .coded_projection import project
 
         stage = self.stages[stage_id]
         if (
@@ -1746,7 +1746,7 @@ class ClientBundle:
         ):
             raise TransformerClientError("coded reference requires a resident local W8A8 matrix")
         quantized = quantize_activation_per_row(activation, bits=8)
-        payload = _native.coded_delegation_local(
+        payload = project(
             stage.out_features, stage.in_features, quantized.rows, seed,
             stage.client_weight.tobytes(), quantized.values.tobytes(),
         )

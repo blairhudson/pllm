@@ -2,6 +2,7 @@
 import json
 import struct
 
+import numpy as np
 import pytest
 
 from pllm import _native, Deployment, ExecutionBudget, Experiment, Model, Pipeline
@@ -10,6 +11,49 @@ from pllm.configuration import ConfigurationError
 from pllm.metrics import benchmark_operator, replay_operator_benchmark
 from pllm.profiles import MaskedLinearCpu
 from pllm.protocols import MaverickDelegatedLinear, ProtocolMethod
+
+
+def test_process_evaluator_checks_full_batch_and_tail(monkeypatch):
+    from pllm.runtime import coded_projection
+
+    rows, columns, queries = 65, 64, 9
+    weights = (np.arange(rows * columns) * 17).astype(np.int8).reshape(rows, columns)
+    inputs = (np.arange(queries * columns) * 29).astype(np.int8).reshape(queries, columns)
+    frames = []
+    encode = coded_projection.encode_frame
+
+    def observe(header, payload=b""):
+        frames.append((header.get("kind"), payload))
+        return encode(header, payload)
+
+    monkeypatch.setattr(coded_projection, "encode_frame", observe)
+    output = coded_projection.project(
+        rows, columns, queries, bytes(32), weights.tobytes(), inputs.tobytes(),
+    )
+    actual = np.frombuffer(output, dtype="<i4").reshape(queries, rows)
+    np.testing.assert_array_equal(actual, inputs.astype(np.int32) @ weights.astype(np.int32).T)
+    assert [kind for kind, _ in frames] == [None, "weights", "masked", "masked"]
+    assert frames[1][1] == weights.tobytes()
+    assert [len(payload) for _, payload in frames[2:]] == [8 * columns * 4, columns * 4]
+    assert frames[2][1] != inputs[:8].astype("<u4").tobytes()
+
+
+def test_coded_batch_refuses_a_modified_last_claim():
+    rows, cols, queries = 65, 64, 4
+    weights = bytes([127]) * (rows * cols)
+    inputs = bytes([128]) * (queries * cols)
+    field = json.loads(_native.coded_delegation_projection(rows, cols, queries))["field"]
+    matrix = _native.Matrix(weights, rows, cols)
+    executor = _native.Executor(threads=1)
+
+    def evaluate(masked):
+        claim = bytearray(executor.modular(matrix, masked, queries, field))
+        last, = struct.unpack_from("<I", claim, len(claim) - 4)
+        struct.pack_into("<I", claim, len(claim) - 4, (last + 1) % field)
+        return bytes(claim)
+
+    with pytest.raises(ValueError, match="coded check rejected response"):
+        _native.coded_delegation_batched(rows, cols, queries, bytes(32), weights, inputs, evaluate)
 
 
 def test_component_geometry_replay_and_asymmetric_material_owners():

@@ -18,7 +18,7 @@ def experiment(output):
         model_id, revision="7ae557604adf67be50417f59c2c2f167def9a775", local_files_only=True,
     )
     model = Model.path(str(source.path), model_id=model_id)
-    # Keep the uncertified coded evaluator inside the trusted SDK.
+    # Run the uncertified coded evaluator in a separate process on the trusted host.
     placement = ClientLinearRoles(
         layer_roles=((0, "qkv_projection"),),
         coded_reference_seed=MaverickDelegatedLinear().get_params()["public_code_seed"],

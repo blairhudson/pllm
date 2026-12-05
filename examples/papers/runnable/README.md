@@ -38,7 +38,7 @@ installed dependencies and cached checkpoint.
 | [PUMA](puma.py) | Clipped softmax vs. ordinary softmax in matched prepared W8A8 requests. | Full PLLM request; the trusted client applies softmax, and prepared masking relies on non-collusion. |
 | [FuseFSS](fusefss.py) | Secret-shared floor rescale and sign on 32 gated MLP channels in layer zero. | Full prepared PLLM request; the rescale dealer and evaluators run inside the trusted client. |
 | [SIGMA](sigma.py) | Masked-wire Q12 gated SiLU in the two-worker decoder. | Full PLLM request; workers handle masked/shared data and the trusted client holds the remaining decoder state. |
-| [Maverick](maverick.py) | RAA coded delegation for the complete first-layer Q/K/V projection. | Full prepared PLLM request; the coded evaluator stays inside the trusted client. |
+| [Maverick](maverick.py) | RAA coded delegation for the complete first-layer Q/K/V projection. | Local evaluator receives public weights and masked field elements; the SDK verifies each claim before use. This is an uncertified reference on one trusted host. |
 | [BumbleBee](bumblebee.py) | BFV lookup and coefficient repacking for every embedding feature. | Full prepared PLLM request; the trusted client holds the public embedding table, selects the vocabulary block, and evaluates the encrypted lookup. |
 | [NEXUS](nexus.py) | Repeated-squaring CKKS softmax on the first head of layer zero. | The SDK max-shifts scores, floors at −16, and retains the decryption key. A local provider process evaluates the encrypted rows. |
 | [THOR](thor.py) | Square/normalize CKKS softmax on the first head of layer zero. | The SDK range-fits scores and retains the decryption key. A local provider process evaluates the encrypted rows. |

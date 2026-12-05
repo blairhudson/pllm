@@ -210,6 +210,22 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --output target/qwen-sdk-gkm-eight.json --output-tokens 8
 ```
 
+### Maverick coded projection in a separate process
+
+The [Qwen SDK run](qwen-sdk-provider-maverick.json) delegates the complete
+layer-zero W8A8 Q/K/V projection during prefill and cached decode. The local
+evaluator receives public weights and masked field elements over an inherited
+socket. The SDK retains the masks, verifies every returned row with fresh
+independent checks, and only then supplies the projection to the decoder.
+Tests compare the full and partial batches against exact integer products and
+reject a modified final claim.
+
+The four-token prompt produced the same two output tokens as the earlier SDK
+run, and the prepared-worker audit passed. Request time was 11.07 s, with
+5.52 s from online start to first token. Prepared-topology traffic excludes the
+evaluator socket. This run uses the uncertified BabyBear reference on one
+trusted host; it does not qualify the paper's field or joint batch verifier.
+
 ### FuseFSS protected SiLU on Qwen
 
 This operator benchmark captures all 14,592 layer-zero gate-projection values
