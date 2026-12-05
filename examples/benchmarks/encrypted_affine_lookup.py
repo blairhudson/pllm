@@ -18,6 +18,12 @@ INDEX_BITS = 4
 
 def benchmark(*, denominators=None):
     """Check the default cell fixture or quantize caller-owned denominators."""
+    _, report = evaluate_reciprocals(denominators)
+    return report
+
+
+def evaluate_reciprocals(denominators):
+    """Return decrypted BFV results and oracle measurements for the local reference."""
     import _sealapi_cpp as seal
 
     # Four dyadic intervals [1,2), [2,4), [4,8), [8,16), four secants
@@ -98,12 +104,11 @@ def benchmark(*, denominators=None):
         expected[lane * CELLS] = offsets[index] + slopes[index] * local
     if decoded != expected:
         raise RuntimeError("encrypted lookup disagrees with the clear affine oracle")
-    max_reciprocal_error = max(
-        abs(Fraction(decoded[lane * CELLS], SCALE) - 1 / x) for lane, x in enumerate(inputs)
-    )
+    reciprocals = [Fraction(decoded[lane * CELLS], SCALE) for lane in range(len(cases))]
+    max_reciprocal_error = max(abs(y - 1 / x) for y, x in zip(reciprocals, inputs, strict=True))
     if denominators is None and max_reciprocal_error > Fraction(1, 100):
         raise RuntimeError("affine approximation exceeds the fixture's reciprocal error bound")
-    return {
+    return [float(value) for value in reciprocals], {
         "experiment": "rosetta-inspired-encrypted-affine-lookup",
         "scheme": "BFV", "degree": DEGREE, "plaintext_modulus": MODULUS,
         "segments": 4, "cells_per_segment": 4, "checked_outputs": len(cases),

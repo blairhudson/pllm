@@ -116,13 +116,12 @@ class _EncryptedSoftmaxBenchmark(_OperatorBenchmark):
                 started = time.perf_counter()
                 try:
                     for offset in range(0, len(scores), self.width):
-                        row = list(scores[offset:offset + self.width])
-                        request = client.request(row * (client.encoder.slot_count() // self.width))
-                        before = time.perf_counter()
-                        reply = provider.evaluate(request, lambda a, x: schedule.evaluate(a, x, method, self.width))
-                        evaluation_seconds += time.perf_counter() - before
-                        output.extend(client.receive(reply, schedule.DEPTH)[:self.width])
-                        frames.append((len(request), len(reply)))
+                        row, frame, duration = schedule.exchange_row(
+                            client, provider, scores[offset:offset + self.width], method,
+                        )
+                        evaluation_seconds += duration
+                        output.extend(row)
+                        frames.append(frame)
                 finally:
                     client.retire()
                     provider.retire()
@@ -142,7 +141,7 @@ class _EncryptedSoftmaxBenchmark(_OperatorBenchmark):
                 setup = tuple((name, size, 0) for name, size in sorted(measured["setup_frame_bytes"].items()))
                 resources.append((measured["parameters"], measured["secret_polynomial_bytes"], setup,
                                   (provider.request_bytes, provider.reply_bytes), counts))
-                del client, provider, request, reply
+                del client, provider
         if any(record != resources[0] for record in resources[1:]):
             raise RuntimeError("CKKS public-shape resources changed across samples")
         parameters, secret, setup, directions, _ = resources[0]

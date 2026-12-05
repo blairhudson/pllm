@@ -6,6 +6,8 @@ delta1=1, delta2=2, and unit-factor Goldschmidt iterations are PLLM adaptations.
 """
 from __future__ import annotations
 
+from time import perf_counter
+
 BOUND = 0.125
 DEPTH = 14
 THOR_EXP = (
@@ -77,3 +79,13 @@ def evaluate(a, x, method, width):
         squared = a.multiply(probabilities, probabilities)
         return normalize(a, squared, width, 2, squared_probabilities=True)
     raise ValueError("unknown encrypted softmax recipe")
+
+
+def exchange_row(client, provider, scores, method):
+    """Evaluate one bounded packed row through the existing local CKKS framing."""
+    width = len(scores)
+    request = client.request(list(scores) * (client.encoder.slot_count() // width))
+    started = perf_counter()
+    reply = provider.evaluate(request, lambda a, x: evaluate(a, x, method, width))
+    evaluation_seconds = perf_counter() - started
+    return client.receive(reply, DEPTH)[:width], (len(request), len(reply)), evaluation_seconds

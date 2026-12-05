@@ -1,0 +1,49 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "method": "nexus",
+  "input_tokens": 4,
+  "output_tokens": 2,
+  "generated_ids": [
+    34208,
+    916
+  ],
+  "control_ids": [
+    34208,
+    916
+  ],
+  "generated_text": " jumps over",
+  "scope": "Local first-layer operator adaptation in a Transformers decoder",
+  "generation_seconds": 2.2297180420719087,
+  "control_generation_seconds": 0.10187987517565489,
+  "prefill": {
+    "rows": 4,
+    "visible_tokens": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "max_abs_score_adaptation_error": 0.29496495759587726,
+    "max_abs_ckks_profile_error": 4.37090015298347e-06,
+    "max_abs_renormalized_error": 3.377892891653911e-05,
+    "max_score_divisor": 7.1669921875,
+    "request_bytes": 31473988,
+    "reply_bytes": 2113860,
+    "evaluation_seconds": 1.4857466663233936
+  },
+  "decode": {
+    "rows": 1,
+    "visible_tokens": [
+      5
+    ],
+    "max_abs_score_adaptation_error": 0.15894382217646594,
+    "max_abs_ckks_profile_error": 4.437137381185785e-06,
+    "max_abs_renormalized_error": 1.5296417798987827e-05,
+    "max_score_divisor": 5.85321044921875,
+    "request_bytes": 7868497,
+    "reply_bytes": 528465,
+    "evaluation_seconds": 0.37671279185451567
+  }
+}

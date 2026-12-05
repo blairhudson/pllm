@@ -1,0 +1,52 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "method": "cachemir",
+  "input_tokens": 4,
+  "output_tokens": 2,
+  "generated_ids": [
+    34208,
+    916
+  ],
+  "control_ids": [
+    34208,
+    916
+  ],
+  "generated_text": " jumps over",
+  "scope": "Local first-layer operator adaptation in a Transformers decoder",
+  "generation_seconds": 1.6612650000024587,
+  "control_generation_seconds": 0.09637208306230605,
+  "prefill": {
+    "visible_tokens": 4,
+    "appended_tokens": 4,
+    "ciphertexts_before": {
+      "key": 0,
+      "value": 0
+    },
+    "ciphertexts_after": {
+      "key": 2,
+      "value": 2
+    },
+    "checked_slots": 8192,
+    "max_abs_ckks_error": 2.8369734931185664e-06,
+    "max_abs_error_vs_slice_softmax": 2.916783506487497e-06,
+    "max_abs_change_vs_full_head": 0.0048317620530724525
+  },
+  "decode": {
+    "visible_tokens": 5,
+    "appended_tokens": 1,
+    "ciphertexts_before": {
+      "key": 2,
+      "value": 2
+    },
+    "ciphertexts_after": {
+      "key": 3,
+      "value": 4
+    },
+    "checked_slots": 8192,
+    "max_abs_ckks_error": 2.4985772111973253e-06,
+    "max_abs_error_vs_slice_softmax": 2.442194897506189e-06,
+    "max_abs_change_vs_full_head": 0.007615495473146439
+  }
+}

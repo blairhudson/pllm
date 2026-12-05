@@ -1,0 +1,71 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "method": "rosetta",
+  "input_tokens": 4,
+  "output_tokens": 2,
+  "generated_ids": [
+    34208,
+    916
+  ],
+  "control_ids": [
+    34208,
+    916
+  ],
+  "generated_text": " jumps over",
+  "scope": "Local first-layer operator adaptation in a Transformers decoder",
+  "generation_seconds": 0.8796122919302434,
+  "control_generation_seconds": 0.09803458396345377,
+  "prefill": {
+    "rows": 4,
+    "visible_tokens": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "experiment": "rosetta-inspired-encrypted-affine-lookup",
+    "scheme": "BFV",
+    "degree": 16384,
+    "plaintext_modulus": 65537,
+    "segments": 4,
+    "cells_per_segment": 4,
+    "checked_outputs": 4,
+    "checked_zero_slots": 16380,
+    "encrypted_index_bits": 4,
+    "rotations": 4,
+    "ciphertext_products": 5,
+    "final_noise_budget_bits": 203,
+    "max_abs_reciprocal_error": 0.0068557381582500625,
+    "max_abs_input_quantization_error": 0.02798909759791135,
+    "setup_seconds": 0.19702608394436538,
+    "evaluation_seconds": 0.17189424997195601,
+    "max_abs_softmax_error": 0.00685573815825008,
+    "max_abs_probability_mass_error": 0.018188198589823346
+  },
+  "decode": {
+    "rows": 1,
+    "visible_tokens": [
+      5
+    ],
+    "experiment": "rosetta-inspired-encrypted-affine-lookup",
+    "scheme": "BFV",
+    "degree": 16384,
+    "plaintext_modulus": 65537,
+    "segments": 4,
+    "cells_per_segment": 4,
+    "checked_outputs": 1,
+    "checked_zero_slots": 16383,
+    "encrypted_index_bits": 4,
+    "rotations": 4,
+    "ciphertext_products": 5,
+    "final_noise_budget_bits": 203,
+    "max_abs_reciprocal_error": 0.0035189916331325836,
+    "max_abs_input_quantization_error": 0.04307589765158415,
+    "setup_seconds": 0.18972233310341835,
+    "evaluation_seconds": 0.16392095806077123,
+    "max_abs_softmax_error": 0.0035189916331325732,
+    "max_abs_probability_mass_error": 0.009085769313547543
+  }
+}

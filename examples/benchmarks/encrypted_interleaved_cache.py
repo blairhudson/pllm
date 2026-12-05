@@ -30,7 +30,7 @@ VALUES = (
 QUERY = (.375, -.25, -.125, .375)
 
 
-def _oracle(keys, values, query):
+def dense_attention_oracle(keys, values, query):
     # Direct dense reference: it does not use ciphertext placement, masks,
     # rotations or the multiplication-tree implementation of the reciprocal.
     approximate, exact = [], []
@@ -50,6 +50,33 @@ def _oracle(keys, values, query):
     return approximate, exact
 
 
+def encrypt_row(seal, client, cache, row):
+    # Poison unused lanes so full-slot checks catch missing placement masks.
+    slots = [.9375] * cache.slots
+    for slot, value in zip((i for head in cache.outputs for i in head), row, strict=True):
+        slots[slot] = value
+    plain, cipher = seal.Plaintext(), seal.Ciphertext()
+    client.encoder.encode(slots * cache.repeats, float(2**40), plain)
+    client.encryptor.encrypt(plain, cipher)
+    return cipher
+
+
+def decode_attention(seal, client, cache, result, approximate):
+    plain = seal.Plaintext()
+    client.decryptor.decrypt(result, plain)
+    decoded = client.encoder.decode_double(plain)
+    output_slots = [slot for head in cache.outputs for slot in head]
+    expected = [0.0] * cache.slots
+    for slot, ref in zip(output_slots, approximate, strict=True):
+        expected[slot] = ref
+    if len(decoded) != cache.slots * cache.repeats or any(not math.isfinite(v) for v in decoded):
+        raise RuntimeError("encrypted attention decoded invalid slots")
+    error = max(abs(value - expected[i % cache.slots]) for i, value in enumerate(decoded))
+    if error > 1e-5:
+        raise RuntimeError("encrypted attention disagrees with the dense oracle")
+    return [decoded[slot] for slot in output_slots], error
+
+
 def benchmark(*, keys=KEYS, values=VALUES, query=QUERY):
     """Run the five-token boundary workload with generated or caller-owned rows."""
     import _sealapi_cpp as seal
@@ -60,9 +87,8 @@ def benchmark(*, keys=KEYS, values=VALUES, query=QUERY):
     if any(len(row) != HEADS * HEAD_DIM or not all(map(math.isfinite, row))
            for row in (*keys, *values, query)):
         raise ValueError("cache inputs require one finite value per head feature")
-    approximate, exact = _oracle(keys, values, query)
+    approximate, exact = dense_attention_oracle(keys, values, query)
     layout = json.loads(_native.ckks_interleaved_cache_layout(PERIOD, HEADS, HEAD_DIM, len(keys)))
-    output_slots = [slot for head in layout["output_slots"] for slot in head]
     with tempfile.TemporaryDirectory(prefix="pllm-ckks-kv-") as directory:
         client, provider, metadata = ckks_reference.setup(
             seal, _native, Path(directory), depth=7, rotation_steps=(1, 2, 4),
@@ -72,21 +98,12 @@ def benchmark(*, keys=KEYS, values=VALUES, query=QUERY):
         arithmetic = provider.arithmetic
         cache = InterleavedCKKSCache(arithmetic, layout)
 
-        def encrypt(row):
-            # Poison unused lanes: a missing append or read mask must fail the
-            # full-slot comparison, including inactive slots across all repeats.
-            slots = [.9375] * PERIOD
-            for slot, val in zip(output_slots, row, strict=True):
-                slots[slot] = val
-            plain, cipher = seal.Plaintext(), seal.Ciphertext()
-            client.encoder.encode(slots * cache.repeats, float(2**40), plain)
-            client.encryptor.encrypt(plain, cipher)
-            return cipher
-
         for key, value in zip(keys[:-1], values[:-1], strict=True):
-            cache.append(encrypt(key), encrypt(value))
+            cache.append(encrypt_row(seal, client, cache, key), encrypt_row(seal, client, cache, value))
         before = cache.ciphertext_counts
-        key, value, encrypted_query = encrypt(keys[-1]), encrypt(values[-1]), encrypt(query)
+        key = encrypt_row(seal, client, cache, keys[-1])
+        value = encrypt_row(seal, client, cache, values[-1])
+        encrypted_query = encrypt_row(seal, client, cache, query)
         started = time.perf_counter()
         cache.append(key, value)
         append_seconds = time.perf_counter() - started
@@ -95,27 +112,19 @@ def benchmark(*, keys=KEYS, values=VALUES, query=QUERY):
         result = cache.attention(encrypted_query)
         read_seconds = time.perf_counter() - started
         remaining_depth = arithmetic.level(result)
-        plain = seal.Plaintext()
-        client.decryptor.decrypt(result, plain)
-        decoded = client.encoder.decode_double(plain)
+        decoded, error = decode_attention(seal, client, cache, result, approximate)
         client.retire()
         provider.retire()
-    expected = [0.0] * PERIOD
-    for slot, ref in zip(output_slots, approximate, strict=True):
-        expected[slot] = ref
-    if len(decoded) != metadata["parameters"]["degree"] // 2 or any(not math.isfinite(v) for v in decoded):
-        raise RuntimeError("encrypted attention decoded nonfinite slots")
-    error = max(abs(value - expected[i % PERIOD]) for i, value in enumerate(decoded))
-    if error > 1e-5 or before != {"key": 2, "value": 2} or after != {"key": 3, "value": 4}:
-        raise RuntimeError("encrypted attention disagrees with the dense oracle or boundary layout")
+    if before != {"key": 2, "value": 2} or after != {"key": 3, "value": 4}:
+        raise RuntimeError("encrypted attention did not cross both packing boundaries")
     return {
         "experiment": "cachemir-inspired-encrypted-interleaved-cache",
         "scheme": "CKKS", "degree": metadata["parameters"]["degree"],
         "heads": HEADS, "head_dim": HEAD_DIM, "logical_slots": PERIOD,
-        "checked_slots": len(decoded), "attention_tokens": len(keys),
+        "checked_slots": cache.slots * cache.repeats, "attention_tokens": len(keys),
         "ciphertexts_before_append": before, "ciphertexts_after_append": after,
         "max_abs_ckks_error": error,
-        "max_abs_softmax_error": max(abs(decoded[slot] - ref) for slot, ref in zip(output_slots, exact, strict=True)),
+        "max_abs_softmax_error": max(abs(value - ref) for value, ref in zip(decoded, exact, strict=True)),
         "remaining_depth": remaining_depth, "operations": dict(arithmetic.counts),
         "setup_seconds": metadata["setup_seconds"], "boundary_append_seconds": append_seconds,
         "attention_read_seconds": read_seconds,
