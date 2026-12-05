@@ -1,0 +1,331 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "layer": 0,
+  "query_head": 0,
+  "scope": "One layer-zero head on Qwen. The trusted harness sends one fresh replicated K/V row per position and public Q18 output-projection coefficients once per role. Three resident evaluator processes store only adjacent K/V shares, transpose the local key prefix, and compute QK, causal softmax, weighted V and public output projection. The harness reconstructs projected output for Qwen and weights for its integer interval check; unprojected context never crosses the role boundary. The independent trusted reference retains clear K/V for this comparison. Actual selected token feeds cached decode; other heads, model operations and token selection are trusted. Same-host non-colluding reference with fresh per-row PRSS.",
+  "native_peer_bytes": 176552,
+  "native_peer_rounds": 483,
+  "first_token_seconds_with_oracle": 0.3514186670072377,
+  "generation_seconds_with_oracle": 0.3839883750770241,
+  "wall_seconds_with_probe_start_and_exit": 0.39798766607418656,
+  "control_seconds": 0.1179496250115335,
+  "selected_ids": [
+    34208,
+    916
+  ],
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "phases": [
+    {
+      "phase": "prefill",
+      "rows": [
+        {
+          "client_elapsed_ns": 6721041,
+          "client_reply_bytes_including_telemetry": 43275,
+          "client_request_bytes": 1385571,
+          "native_peer_bytes": [
+            [
+              0,
+              2340,
+              6623
+            ],
+            [
+              7863,
+              0,
+              1248
+            ],
+            [
+              2960,
+              7159,
+              0
+            ]
+          ],
+          "native_peer_rounds": 79,
+          "party_evaluation_ns": [
+            3960458,
+            4026709,
+            3961541
+          ],
+          "party_setup_ns": [
+            1243583,
+            733958,
+            74542
+          ],
+          "public_projection_setup_bytes": 1376256,
+          "resident_kv_tokens": 1,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              2997,
+              7526
+            ],
+            [
+              8782,
+              0,
+              1893
+            ],
+            [
+              3637,
+              8046,
+              0
+            ]
+          ],
+          "checked_projected_q36_values": 896,
+          "causal_width": 1,
+          "max_abs_q18_error_vs_clear_recipe": 4.275613113557952e-07,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 3.3871359542692048e-06,
+          "max_abs_score_encoding_error_vs_clear_dot": 0.0002691344236893656,
+          "max_abs_projected_error_vs_fp32": 1.5609934473914677e-06
+        },
+        {
+          "client_elapsed_ns": 3495875,
+          "client_reply_bytes_including_telemetry": 43323,
+          "client_request_bytes": 9315,
+          "native_peer_bytes": [
+            [
+              0,
+              3180,
+              7150
+            ],
+            [
+              8846,
+              0,
+              1464
+            ],
+            [
+              2276,
+              9238,
+              0
+            ]
+          ],
+          "native_peer_rounds": 90,
+          "party_evaluation_ns": [
+            3094917,
+            3093959,
+            3090000
+          ],
+          "party_setup_ns": [
+            89667,
+            85667,
+            48959
+          ],
+          "public_projection_setup_bytes": 0,
+          "resident_kv_tokens": 2,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              3933,
+              8141
+            ],
+            [
+              9869,
+              0,
+              2189
+            ],
+            [
+              2997,
+              10269,
+              0
+            ]
+          ],
+          "checked_projected_q36_values": 896,
+          "causal_width": 2,
+          "max_abs_q18_error_vs_clear_recipe": 4.925624685903074e-06,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.006261021937309874,
+          "max_abs_score_encoding_error_vs_clear_dot": 2.9507850143772885e-05,
+          "max_abs_projected_error_vs_fp32": 0.0001845037982093345
+        },
+        {
+          "client_elapsed_ns": 4171541,
+          "client_reply_bytes_including_telemetry": 43371,
+          "client_request_bytes": 9315,
+          "native_peer_bytes": [
+            [
+              0,
+              3064,
+              8686
+            ],
+            [
+              10150,
+              0,
+              1568
+            ],
+            [
+              2676,
+              10278,
+              0
+            ]
+          ],
+          "native_peer_rounds": 101,
+          "party_evaluation_ns": [
+            3723167,
+            3772042,
+            3723417
+          ],
+          "party_setup_ns": [
+            86458,
+            81334,
+            46250
+          ],
+          "public_projection_setup_bytes": 0,
+          "resident_kv_tokens": 3,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              3885,
+              9797
+            ],
+            [
+              11285,
+              0,
+              2365
+            ],
+            [
+              3477,
+              11413,
+              0
+            ]
+          ],
+          "checked_projected_q36_values": 896,
+          "causal_width": 3,
+          "max_abs_q18_error_vs_clear_recipe": 2.3418435584343644e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0030356772769661866,
+          "max_abs_score_encoding_error_vs_clear_dot": 0.00026174184654337296,
+          "max_abs_projected_error_vs_fp32": 7.294185171846657e-05
+        },
+        {
+          "client_elapsed_ns": 4155541,
+          "client_reply_bytes_including_telemetry": 43419,
+          "client_request_bytes": 9315,
+          "native_peer_bytes": [
+            [
+              0,
+              2600,
+              9603
+            ],
+            [
+              10575,
+              0,
+              2396
+            ],
+            [
+              2592,
+              9759,
+              0
+            ]
+          ],
+          "native_peer_rounds": 101,
+          "party_evaluation_ns": [
+            3765625,
+            3759083,
+            3763125
+          ],
+          "party_setup_ns": [
+            76750,
+            69833,
+            58667
+          ],
+          "public_projection_setup_bytes": 0,
+          "resident_kv_tokens": 4,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              3429,
+              10706
+            ],
+            [
+              11714,
+              0,
+              3189
+            ],
+            [
+              3389,
+              10898,
+              0
+            ]
+          ],
+          "checked_projected_q36_values": 896,
+          "causal_width": 4,
+          "max_abs_q18_error_vs_clear_recipe": 1.2880990993169306e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0022829805208959414,
+          "max_abs_score_encoding_error_vs_clear_dot": 5.5991982037539856e-05,
+          "max_abs_projected_error_vs_fp32": 4.021765593265059e-05
+        }
+      ]
+    },
+    {
+      "phase": "decode",
+      "rows": [
+        {
+          "client_elapsed_ns": 4641750,
+          "client_reply_bytes_including_telemetry": 43467,
+          "client_request_bytes": 9315,
+          "native_peer_bytes": [
+            [
+              0,
+              2448,
+              12042
+            ],
+            [
+              11026,
+              0,
+              2976
+            ],
+            [
+              2576,
+              11190,
+              0
+            ]
+          ],
+          "native_peer_rounds": 112,
+          "party_evaluation_ns": [
+            4211375,
+            4217583,
+            4216583
+          ],
+          "party_setup_ns": [
+            102416,
+            86125,
+            73750
+          ],
+          "public_projection_setup_bytes": 0,
+          "resident_kv_tokens": 5,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              3309,
+              13293
+            ],
+            [
+              12269,
+              0,
+              3853
+            ],
+            [
+              3477,
+              12413,
+              0
+            ]
+          ],
+          "checked_projected_q36_values": 896,
+          "causal_width": 5,
+          "max_abs_q18_error_vs_clear_recipe": 7.812588344591198e-06,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0033029564346438445,
+          "max_abs_score_encoding_error_vs_clear_dot": 0.00030859205409683454,
+          "max_abs_projected_error_vs_fp32": 0.00010424987664170438
+        }
+      ]
+    }
+  ],
+  "evaluator_processes": 3,
+  "socket_peer_bytes_including_setup_and_barriers": 204440,
+  "client_request_bytes": 1422831,
+  "client_reply_bytes_including_telemetry": 216855,
+  "all_role_link_bytes": 1844126,
+  "public_projection_setup_bytes": 1376256,
+  "checked_projected_q36_values": 4480
+}

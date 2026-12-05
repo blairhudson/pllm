@@ -16,7 +16,7 @@ PROMPT = "The quick brown fox"
 Q18 = 1 << 18
 
 
-def puma_attention_row(probe, scores, values, *, query=None, keys=None):
+def puma_attention_row(probe, scores, values, *, query=None, keys=None, projection=None):
     if not np.isfinite(scores).all() or np.max(np.abs(scores)) > 4096:
         raise ValueError("Qwen scores exceed the public Q18 interval")
     if not np.isfinite(values).all() or np.max(np.abs(values)) > 32:
@@ -32,6 +32,13 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None):
         # probe never returns reconstructed scores in shared-score mode.
         scores_q18 = np.rint((query_q18 @ key_t_q18) / Q18).astype(np.int64)
         inputs = [query_q18.tolist(), key_t_q18.ravel().tolist(), values_q18.ravel().tolist()]
+        if projection is not None:
+            inputs = [
+                query_q18.tolist(),
+                key_t_q18[:, -1].tolist(),
+                values_q18[-1].tolist(),
+                projection.ravel().tolist() if len(scores) == 1 else [],
+            ]
     probe.stdin.write(json.dumps(inputs) + "\n")
     probe.stdin.flush()
     line = probe.stdout.readline()
@@ -39,11 +46,25 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None):
         raise RuntimeError("PUMA softmax probe returned no result")
     report = json.loads(line)
     weights_q18 = np.asarray(report.pop("weights_q18"), dtype=np.int64)
-    context_q18 = np.asarray(report.pop("context_q18"), dtype=np.int64)
     # A complete signed dot product must round once, to either adjacent Q18 word.
     dot_q36 = weights_q18 @ values_q18
-    if not np.all((dot_q36 // Q18 <= context_q18) & (context_q18 <= -(-dot_q36 // Q18))):
-        raise RuntimeError("Replicated value reduction differs from the integer dot product")
+    lower, upper = dot_q36 // Q18, -(-dot_q36 // Q18)
+    if projection is None:
+        context_q18 = np.asarray(report.pop("context_q18"), dtype=np.int64)
+        if not np.all((lower <= context_q18) & (context_q18 <= upper)):
+            raise RuntimeError("Replicated value reduction differs from the integer dot product")
+        result = context_q18.astype(np.float64) / Q18
+        report["checked_context_q18_values"] = context_q18.size
+    else:
+        projected_q36 = np.asarray(report.pop("projected_q36"), dtype=np.int64)
+        positive, negative = projection.clip(min=0), projection.clip(max=0)
+        if not np.all(
+            (positive @ lower + negative @ upper <= projected_q36)
+            & (projected_q36 <= positive @ upper + negative @ lower)
+        ):
+            raise RuntimeError("Replicated projection differs from the integer rounding interval")
+        result = projected_q36.astype(np.float64) / Q18**2
+        report["checked_projected_q36_values"] = projected_q36.size
     probabilities = weights_q18.astype(np.float64) / Q18
     # Floating counterpart of the Q18 source recipe: strict cutoff, five
     # squarings, then the source reciprocal with two correction factors.
@@ -58,7 +79,6 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None):
     exact = np.exp(scores - scores.max())
     exact /= exact.sum()
     report["causal_width"] = len(scores)
-    report["checked_context_q18_values"] = context_q18.size
     report["max_abs_q18_error_vs_clear_recipe"] = float(np.max(np.abs(probabilities - reference)))
     report["max_abs_clear_recipe_error_vs_exact_softmax"] = float(np.max(np.abs(reference - exact)))
     if query is not None:
@@ -67,10 +87,12 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None):
         )
     if report["max_abs_q18_error_vs_clear_recipe"] > 0.004:
         raise RuntimeError(f"Replicated Q18 softmax exceeds the recipe error envelope: {report}")
-    return context_q18.astype(np.float64) / Q18, probabilities, report
+    return result, probabilities, report
 
 
-def attention(probe, eager, phases, shared_scores, module, query, key, value, attention_mask, scaling, **kwargs):
+def attention(
+    probe, eager, phases, shared_scores, projection_state, module, query, key, value, attention_mask, scaling, **kwargs
+):
     output, weights = eager(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
     if module.layer_idx != 0:
         return output, weights
@@ -80,18 +102,33 @@ def attention(probe, eager, phases, shared_scores, module, query, key, value, at
     q, k, v = (tensor[0, 0].numpy().astype(np.float64) for tensor in (query, key, value))
     scores = q @ k.T * scaling
     reports = []
+    projection = None if projection_state is None else projection_state["weights_q18"]
+    projected = []
     for row, width in enumerate(range(prefix - rows + 1, prefix + 1)):
         operands = {"query": q[row] * scaling, "keys": k[:width]} if shared_scores else {}
-        context, probabilities, report = puma_attention_row(probe, scores[row, :width], v[:width], **operands)
-        report["max_abs_context_error_vs_fp32"] = float(np.max(np.abs(context - output[0, row, 0].numpy())))
+        result, probabilities, report = puma_attention_row(
+            probe, scores[row, :width], v[:width], projection=projection, **operands,
+        )
+        reference = output[0, row, 0].numpy()
+        if projection is None:
+            report["max_abs_context_error_vs_fp32"] = float(np.max(np.abs(result - reference)))
+            output[0, row, 0] = output.new_tensor(result)
+        else:
+            error = result - projection_state["weights"] @ reference
+            report["max_abs_projected_error_vs_fp32"] = float(np.max(np.abs(error)))
+            projected.append(result)
+            output[0, row, 0].zero_()
         reports.append(report)
-        output[0, row, 0] = output.new_tensor(context)
         weights[0, 0, row, :width] = weights.new_tensor(probabilities)
+    if projection_state is not None:
+        projection_state["pending"] = projected
     phases.append({"phase": "prefill" if rows > 1 else "decode", "rows": reports})
     return output, weights
 
 
-def benchmark(executable, *, isolated=False, shared_scores=False):
+def benchmark(executable, *, isolated=False, shared_scores=False, resident_cache=False):
+    from contextlib import ExitStack
+
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from transformers.models.qwen2 import modeling_qwen2
@@ -104,6 +141,16 @@ def benchmark(executable, *, isolated=False, shared_scores=False):
     tokens = tokenizer(PROMPT, add_special_tokens=False, return_tensors="pt").input_ids
     control, control_seconds, _ = generate(model, tokens)
     phases = []
+    projection_state = None
+    if resident_cache:
+        o_proj = model.model.layers[0].self_attn.o_proj
+        public_weights = o_proj.weight.detach().numpy()[:, :64].astype(np.float64)
+        projection_state = {"weights": public_weights, "weights_q18": np.rint(public_weights * Q18).astype(np.int64)}
+
+        def add_projection(_module, _inputs, output):
+            projected = projection_state.pop("pending")
+            return output + output.new_tensor(np.asarray(projected)).unsqueeze(0)
+
     started = perf_counter()
     command = [str(executable)]
     if isolated:
@@ -111,8 +158,12 @@ def benchmark(executable, *, isolated=False, shared_scores=False):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
         try:
             eager = modeling_qwen2.eager_attention_forward
-            replacement = partial(attention, probe, eager, phases, shared_scores)
-            with patch.object(modeling_qwen2, "eager_attention_forward", replacement):
+            replacement = partial(attention, probe, eager, phases, shared_scores, projection_state)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(modeling_qwen2, "eager_attention_forward", replacement))
+                if resident_cache:
+                    hook = o_proj.register_forward_hook(add_projection)
+                    stack.callback(hook.remove)
                 selected, seconds, first_token_seconds = generate(model, tokens)
         finally:
             probe.stdin.close()
@@ -159,6 +210,19 @@ def benchmark(executable, *, isolated=False, shared_scores=False):
             "bounds depend on individual rows. QKV projections, KV storage and token selection stay "
             "in the trusted harness. Non-colluding local roles are assumed."
         )
+    if resident_cache:
+        report["scope"] = (
+            "One layer-zero head on Qwen. The trusted harness sends one fresh replicated K/V row per position "
+            "and public Q18 output-projection coefficients once per role. Three resident evaluator processes "
+            "store only adjacent K/V shares, transpose the local key prefix, and compute QK, causal softmax, "
+            "weighted V and public output projection. The harness reconstructs projected output for Qwen "
+            "and weights for its integer interval check; unprojected context never crosses the role boundary. "
+            "The independent trusted reference retains clear K/V for this comparison. Actual selected token "
+            "feeds cached decode; other heads, model operations and token selection are trusted. "
+            "Same-host non-colluding reference with fresh per-row PRSS."
+        )
+        report["public_projection_setup_bytes"] = sum(row["public_projection_setup_bytes"] for row in rows)
+        report["checked_projected_q36_values"] = sum(row["checked_projected_q36_values"] for row in rows)
     return report
 
 
@@ -167,13 +231,19 @@ def main():
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--processes", action="store_true", help="Run each role in a separate local process.")
     parser.add_argument("--shared-scores", action="store_true", help="Also compute QK on replicated shares.")
+    parser.add_argument("--resident-cache", action="store_true", help="Retain role-local K/V and project shared context.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
     if args.shared_scores and not args.processes:
         parser.error("--shared-scores requires --processes")
-    report = benchmark(args.probe.resolve(strict=True), isolated=args.processes, shared_scores=args.shared_scores)
+    if args.resident_cache and not args.shared_scores:
+        parser.error("--resident-cache requires --shared-scores")
+    report = benchmark(
+        args.probe.resolve(strict=True), isolated=args.processes,
+        shared_scores=args.shared_scores, resident_cache=args.resident_cache,
+    )
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)
         output.write("\n")

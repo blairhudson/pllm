@@ -5,6 +5,7 @@ use pllm_core::puma::{
     multiply::tensor::Frame,
     prss::{PublicContribution, SeedMessage},
 };
+use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 use std::{
     array,
     io::Read,
@@ -21,6 +22,9 @@ const MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_STEP_ROUNDS: usize = 128;
 const ACTIVE: u32 = 1 << 31;
 const SHARED_SCORES: u8 = 1 << 7;
+const RESIDENT_KV: u8 = 1 << 6;
+const PROJECTION_OUTPUTS: usize = 896;
+const PROJECTION_WORDS: usize = FEATURES * PROJECTION_OUTPUTS;
 type Result<T> = std::result::Result<T, String>;
 type Incoming = [Vec<Zeroizing<Vec<u8>>>; 3];
 
@@ -230,26 +234,79 @@ fn finish_product(
     checked(runtime.take_output())
 }
 
-fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, header: u8) -> Result<()> {
+#[derive(Default)]
+struct ResidentKv {
+    keys: [Zeroizing<Vec<u64>>; 2],
+    values: [Zeroizing<Vec<u64>>; 2],
+    projection: Option<Zeroizing<Vec<u64>>>,
+}
+
+impl ResidentKv {
+    fn read_append(
+        &mut self,
+        client: &mut UnixStream,
+        width: usize,
+    ) -> Result<([Zeroizing<Vec<u64>>; 2], [&[u64]; 2])> {
+        if self.keys[0].len() != (width - 1) * FEATURES {
+            return Err("PUMA resident prefix is out of sequence".into());
+        }
+        if self.projection.is_none() {
+            self.projection = Some(read_words(client, PROJECTION_WORDS)?);
+        }
+        for key in &mut self.keys {
+            key.extend_from_slice(&read_words(client, FEATURES)?);
+        }
+        for value in &mut self.values {
+            value.extend_from_slice(&read_words(client, FEATURES)?);
+        }
+        let keys = self.keys.each_ref().map(|key| {
+            let mut transposed = Zeroizing::new(vec![0; key.len()]);
+            for lane in 0..FEATURES {
+                for row in 0..width {
+                    transposed[lane * width + row] = key[row * FEATURES + lane];
+                }
+            }
+            transposed
+        });
+        Ok((keys, self.values.each_ref().map(|x| x.as_slice())))
+    }
+}
+
+fn evaluator_row(
+    client: &mut UnixStream,
+    mesh: &mut Mesh,
+    header: u8,
+    cache: &mut ResidentKv,
+) -> Result<()> {
     let shared_scores = header & SHARED_SCORES != 0;
-    let width = usize::from(header & !SHARED_SCORES);
-    if !(1..=5).contains(&width) {
+    let resident = header & RESIDENT_KV != 0;
+    let width = usize::from(header & !(SHARED_SCORES | RESIDENT_KV));
+    if !(1..=5).contains(&width) || (resident && !shared_scores) {
         return Err("invalid PUMA causal width".into());
     }
     let session = read(client)?;
     let input_len = if shared_scores { FEATURES } else { width };
     let input_a = read_words(client, input_len)?;
     let input_b = read_words(client, input_len)?;
-    let key_t = if shared_scores {
-        Some((
-            read_words(client, FEATURES * width)?,
-            read_words(client, FEATURES * width)?,
-        ))
+    let local_values;
+    let (key_t, [value_a, value_b]) = if resident {
+        let (keys, values) = cache.read_append(client, width)?;
+        (Some(keys), values)
     } else {
-        None
+        let keys = if shared_scores {
+            Some([
+                read_words(client, FEATURES * width)?,
+                read_words(client, FEATURES * width)?,
+            ])
+        } else {
+            None
+        };
+        local_values = [
+            read_words(client, width * FEATURES)?,
+            read_words(client, width * FEATURES)?,
+        ];
+        (keys, local_values.each_ref().map(|x| x.as_slice()))
     };
-    let value_a = read_words(client, width * FEATURES)?;
-    let value_b = read_words(client, width * FEATURES)?;
     let started = Instant::now();
     mesh.native_bytes = [0; 3];
     mesh.wire_bytes = [0; 3];
@@ -298,7 +355,7 @@ fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, header: u8) -> Result
     let setup_bytes = mesh.native_bytes;
     let mut rounds = 0;
     let started = Instant::now();
-    let input = if let Some((key_a, key_b)) = key_t {
+    let input = if let Some([key_a, key_b]) = key_t {
         let shape = checked(MatrixShape::new(1, FEATURES, width))?;
         let plan = checked(runtime.plan_norm_matmul(shape, checked(score_proof())?))?;
         let first = checked(begin_matmul(
@@ -338,16 +395,40 @@ fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, header: u8) -> Result
     let first = checked(begin_reduction(
         &mut runtime,
         &weights,
-        (&value_a, &value_b),
+        (value_a, value_b),
         bounds,
     ))?;
     let context = finish_product(mesh, &mut runtime, first)
         .map_err(|error| format!("value reduction: {error}"))?;
+    let mut projected = [Zeroizing::new(Vec::new()), Zeroizing::new(Vec::new())];
+    let result = if resident {
+        let coefficients = cache
+            .projection
+            .as_ref()
+            .ok_or("missing public projection")?;
+        let [first, second] = &mut projected;
+        first.resize(PROJECTION_OUTPUTS, 0);
+        second.resize(PROJECTION_OUTPUTS, 0);
+        checked(accumulate_resident(
+            coefficients,
+            &[context.first(), context.second()],
+            &mut [first, second],
+            checked(MatrixGeometry::new(
+                1,
+                FEATURES,
+                PROJECTION_OUTPUTS,
+                MatrixLayout::OutputInput,
+            ))?,
+            &mut || false,
+        ))?;
+        projected.each_ref().map(|x| x.as_slice())
+    } else {
+        [context.first(), context.second()]
+    };
     let evaluation_ns = started.elapsed().as_nanos() as u64;
     checked(client.write_all(&[0]))?;
-    for share in [weights, context] {
-        write_words(client, share.first())?;
-        write_words(client, share.second())?;
+    for share in [weights.first(), weights.second(), result[0], result[1]] {
+        write_words(client, share)?;
     }
     let native = array::from_fn::<_, 3, _>(|i| (mesh.native_bytes[i] - setup_bytes[i]) as u64);
     write_words(client, &native)?;
@@ -379,12 +460,13 @@ pub(super) fn evaluator(role: &str) -> Result<()> {
     };
     mesh.sockets[party.next() as usize] = Some(next);
     mesh.sockets[party.next().next() as usize] = Some(prev);
+    let mut cache = ResidentKv::default();
     for _ in 0..5 {
         let mut width = [0];
         if checked(client.read(&mut width))? == 0 {
             return Ok(());
         }
-        if let Err(error) = evaluator_row(&mut client, &mut mesh, width[0]) {
+        if let Err(error) = evaluator_row(&mut client, &mut mesh, width[0], &mut cache) {
             let bytes = error.as_bytes();
             let length = bytes.len().min(255);
             let _ = client.write_all(&[length as u8]);
@@ -398,6 +480,7 @@ pub(super) fn evaluator(role: &str) -> Result<()> {
 struct Evaluators {
     children: Vec<Child>,
     clients: Vec<UnixStream>,
+    resident_width: usize,
 }
 
 impl Evaluators {
@@ -405,6 +488,7 @@ impl Evaluators {
         let mut evaluators = Self {
             children: Vec::new(),
             clients: Vec::new(),
+            resident_width: 0,
         };
         let executable = checked(std::env::current_exe())?;
         // Pair i connects party i's next socket to party i+1's previous socket.
@@ -435,6 +519,7 @@ impl Evaluators {
 
     fn evaluate(&mut self, input: &[Vec<i64>]) -> Result<Value> {
         let started = Instant::now();
+        let mut projection = None;
         let (width, header, inputs) = match input {
             [scores, values] => {
                 let width = checked(checked_width(scores, values))?;
@@ -444,9 +529,25 @@ impl Evaluators {
                 let width = checked(checked_qkv_width(query, key_t, values))?;
                 (width, width as u8 | SHARED_SCORES, input)
             }
+            [query, key, value, public_weights] => {
+                let width = self.resident_width + 1;
+                if width > 5
+                    || checked(checked_qkv_width(query, key, value))? != 1
+                    || (width == 1
+                        && (public_weights.len() != PROJECTION_WORDS
+                            || public_weights.iter().any(|x| x.unsigned_abs() > (1 << 18))))
+                    || (width > 1 && !public_weights.is_empty())
+                {
+                    return Err("invalid PUMA resident setup or append".into());
+                }
+                if width == 1 {
+                    projection = Some(public_weights.iter().map(|&x| x as u64).collect::<Vec<_>>());
+                }
+                (width, width as u8 | SHARED_SCORES | RESIDENT_KV, &input[..3])
+            }
             _ => {
                 return Err(
-                    "expected scores and values or query, transposed keys, and values".into(),
+                    "expected scores and values, query and transposed K/V prefix, or resident K/V append".into(),
                 )
             }
         };
@@ -460,10 +561,15 @@ impl Evaluators {
         for (party, socket) in ROLES.into_iter().zip(&mut self.clients) {
             checked(socket.write_all(&[header]))?;
             checked(socket.write_all(&*session))?;
-            for input in &shares {
+            for (index, input) in shares.iter().enumerate() {
                 let (a, b) = pair(input, party);
                 write_words(socket, &a)?;
                 write_words(socket, &b)?;
+                if index == 0 {
+                    if let Some(coefficients) = &projection {
+                        write_words(socket, coefficients)?;
+                    }
+                }
             }
         }
         drop(shares);
@@ -474,6 +580,11 @@ impl Evaluators {
         let mut setup_ns = [0; 3];
         let mut evaluation_ns = [0; 3];
         let mut refusals = Vec::new();
+        let result_len = if header & RESIDENT_KV != 0 {
+            PROJECTION_OUTPUTS
+        } else {
+            FEATURES
+        };
         for (i, socket) in self.clients.iter_mut().enumerate() {
             let [failure] = match read(socket) {
                 Ok(status) => status,
@@ -494,8 +605,8 @@ impl Evaluators {
             outputs.push([
                 read_words(socket, width)?,
                 read_words(socket, width)?,
-                read_words(socket, FEATURES)?,
-                read_words(socket, FEATURES)?,
+                read_words(socket, result_len)?,
+                read_words(socket, result_len)?,
             ]);
             native_peer_bytes[i].copy_from_slice(&read_words(socket, 3)?);
             socket_peer_bytes[i].copy_from_slice(&read_words(socket, 3)?);
@@ -516,11 +627,27 @@ impl Evaluators {
             })))
         };
         let mut row = checked(row_output(output(0)?, output(2)?, mass))?;
+        if header & RESIDENT_KV != 0 {
+            self.resident_width = width;
+            let projected = row
+                .as_object_mut()
+                .expect("row object")
+                .remove("context_q18")
+                .unwrap();
+            row["projected_q36"] = projected;
+            row["resident_kv_tokens"] = json!(width);
+        }
         row["native_peer_bytes"] = json!(native_peer_bytes);
         row["native_peer_rounds"] = json!(rounds);
         row["socket_peer_bytes_including_setup_and_barriers"] = json!(socket_peer_bytes);
-        row["client_request_bytes"] = json!(3 * (33 + 16 * words));
-        row["client_reply_bytes_including_telemetry"] = json!(3 * (16 * (width + FEATURES) + 73));
+        let setup = projection
+            .as_ref()
+            .map_or(0, |weights| 3 * weights.len() * 8);
+        row["client_request_bytes"] = json!(3 * (33 + 16 * words) + setup);
+        row["client_reply_bytes_including_telemetry"] = json!(3 * (16 * (width + result_len) + 73));
+        if header & RESIDENT_KV != 0 {
+            row["public_projection_setup_bytes"] = json!(setup);
+        }
         row["party_setup_ns"] = json!(setup_ns);
         row["party_evaluation_ns"] = json!(evaluation_ns);
         row["client_elapsed_ns"] = json!(started.elapsed().as_nanos());

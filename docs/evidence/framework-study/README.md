@@ -307,6 +307,27 @@ barriers; client requests and replies added 125,190 bytes, for 329,630 bytes
 across role links. This covers one head of layer zero. Projection, K/V storage
 and token selection stay with the trusted harness.
 
+The [resident-cache run](qwen-puma-resident-cache.json) retains that head's
+replicated K/V in the same three evaluator processes through prefill and
+cached decode. Each process receives one new K/V share pair per position and
+public projection weights once. It reads its local prefix and applies the
+public output projection to its context shares. The harness reconstructs
+the Q36 projection contribution for Qwen and the softmax weights for the
+integer check. Unprojected context does not cross the evaluator boundary.
+The harness keeps independent clear K/V for its reference and selects the
+feedback token.
+
+Both tokens matched FP32. All 4,480 projection values passed the integer
+rounding interval check; maximum projection error versus FP32 was `0.000185`.
+The run used 483 native peer rounds and 1,844,126 role-link bytes, including
+1,376,256 bytes of public projection setup. In the paired run without resident
+K/V or protected projection, the same 483 rounds used 329,630 bytes.
+Resident K/V saved 61,440 bytes of client uploads before weight setup;
+returning 896 projection shares per role instead of 64 context shares
+increased replies by 199,680 bytes. This is one protected head with a
+five-position window; normalization, embedding and token selection remain
+outside the shared path.
+
 ```sh
 mkdir -p target
 build_dir=$(mktemp -d "$PWD/target/puma-softmax.XXXXXXXX")
@@ -320,7 +341,9 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
 ```
 
 For the shared-score run, add `--shared-scores` and use
-`--output target/qwen-puma-qkv.json`.
+`--output target/qwen-puma-qkv.json`. For resident K/V and shared projection,
+add both `--shared-scores --resident-cache` and use
+`--output target/qwen-puma-resident-cache.json`.
 
 ### Maverick coded projection in a separate process
 
