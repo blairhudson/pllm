@@ -296,11 +296,25 @@ It uses BFV SIMD rotations in place of TFHE blind rotation and omits CKKS
 conversion and HomComp. Both experiments use generated inputs and measure
 local operators only.
 
+The [encrypted denominator follow-up](rosetta-encrypted-denominator.json)
+encrypts the denominator bits instead of computing a cell index in plaintext.
+BFV comparisons against public midpoints select one of 64 quantized points on
+the same four-segment affine table. All 23 boundary cases and 16,361 masked
+slots matched the fixed-point oracle; maximum absolute error against the true
+reciprocal was `0.03031` (rounded up). The
+[Qwen SDK run](qwen-sdk-rosetta-encrypted-input.json) used this selection in
+prefill and cached decode, matched the original two-token output digest, and
+passed the no-plaintext-prompt and no-plaintext-token-ID checks. It took
+12.39 s for the request window. BFV still runs inside the client SDK and starts
+from bits of a client-computed denominator; there is no CKKS-to-TFHE switch.
+
 ```sh
 uv run --no-sync python -m examples.benchmarks.encrypted_interleaved_cache \
   --output target/cachemir-encrypted-interleaved-cache.json
 uv run --no-sync python -m examples.benchmarks.encrypted_affine_lookup \
   --output target/rosetta-encrypted-affine-lookup.json
+uv run --no-sync python -m examples.benchmarks.encrypted_affine_lookup \
+  --encrypted-denominator --output target/rosetta-encrypted-denominator.json
 ```
 
 ### PUMA-inspired clipped softmax on prepared PLLM

@@ -40,3 +40,14 @@ def test_encrypted_affine_lookup_checks_every_cell_and_masks_unused_slots():
     assert report["checked_zero_slots"] == report["degree"] - 48
     assert report["final_noise_budget_bits"] > 0
     assert report["max_abs_reciprocal_error"] < 0.01
+
+
+def test_encrypted_denominator_selects_across_cell_boundaries():
+    pytest.importorskip("_sealapi_cpp")
+    from examples.benchmarks.encrypted_affine_lookup import benchmark_encrypted_denominator
+
+    report = benchmark_encrypted_denominator()
+    assert report["checked_outputs"] == 23
+    assert report["checked_zero_slots"] == report["degree"] - 23
+    assert report["final_noise_budget_bits"] > 0
+    assert report["max_abs_reciprocal_error"] < 0.031

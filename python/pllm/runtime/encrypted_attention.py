@@ -36,7 +36,9 @@ def normalize_first_head(scores, probabilities, method, binding):
         raise ValueError("encrypted attention requires nonempty finite visible scores")
     if method == "bfv_affine_reciprocal":
         exponentials = [np.exp(row - row.max()) for row in rows]
-        inverses, _ = bfv_lookup.affine_reciprocals(seal, [float(row.sum()) for row in exponentials])
+        inverses, _ = bfv_lookup.affine_reciprocals(
+            seal, [float(row.sum()) for row in exponentials], encrypted_selection=True,
+        )
         normalized = [row * inverse for row, inverse in zip(exponentials, inverses, strict=True)]
     else:
         normalized = _ckks_rows(seal, rows, method.removeprefix("ckks_"), binding)

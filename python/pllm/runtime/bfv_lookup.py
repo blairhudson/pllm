@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 from fractions import Fraction
+from itertools import pairwise
+from math import ceil
 from time import perf_counter
 
 DEGREE, MODULUS, SCALE = 16384, 65537, 1024
 CELLS, INDEX_BITS = 16, 4
+_RECIPROCAL_STRIDE = 128
+_DENOMINATOR_BITS = 10
 
 
 def blind_rotate_rows(seal, evaluator, accumulator, index_bits, *, galois, relin):
@@ -42,8 +46,8 @@ def encrypted_affine_lookup(seal, evaluator, slope, offset, coordinate, index_bi
     return result
 
 
-def affine_reciprocals(seal, denominators=None):
-    """Evaluate a bounded batch of encrypted reciprocal selectors on public secants."""
+def affine_reciprocals(seal, denominators=None, *, encrypted_selection=False):
+    """Evaluate a bounded batch on public secants with either selector contract."""
     # Four dyadic segments, four secants per segment, four coordinates per cell.
     cells = [(Fraction((4 + i) << segment, 4), Fraction((5 + i) << segment, 4))
              for segment in range(4) for i in range(4)]
@@ -57,12 +61,12 @@ def affine_reciprocals(seal, denominators=None):
         cases = [(index, local) for index, local in grid if local != 2]
         inputs = [grid[case] for case in cases]
     else:
-        if not 1 <= len(denominators) <= DEGREE // (2 * CELLS):
+        stride = _RECIPROCAL_STRIDE if encrypted_selection else CELLS
+        if not 1 <= len(denominators) <= DEGREE // (2 * stride):
             raise ValueError("denominator count must fit in one BFV row")
         inputs = [Fraction(value) for value in denominators]
         if any(not 1 <= value < 16 for value in inputs):
             raise ValueError("denominators must be in [1, 16)")
-        cases = [min(grid, key=lambda case: abs(grid[case] - value)) for value in inputs]
 
     started = perf_counter()
     security = seal.SEC_LEVEL_TYPE.TC128
@@ -78,7 +82,8 @@ def affine_reciprocals(seal, denominators=None):
     encryptor = seal.Encryptor(context, generator.secret_key())
     decryptor = seal.Decryptor(context, generator.secret_key())
     galois, relin = seal.GaloisKeys(), seal.RelinKeys()
-    generator.create_galois_keys([pow(3, 1 << bit, 2 * DEGREE) for bit in range(INDEX_BITS)], galois)
+    rotations = 6 if encrypted_selection else INDEX_BITS
+    generator.create_galois_keys([pow(3, 1 << bit, 2 * DEGREE) for bit in range(rotations)], galois)
     generator.create_relin_keys(relin)
     setup_seconds = perf_counter() - started
 
@@ -93,6 +98,15 @@ def affine_reciprocals(seal, denominators=None):
         return cipher
 
     slots = encoder.slot_count()
+    if encrypted_selection:
+        return _select_reciprocals(
+            seal, seal.Evaluator(context), encoder, decryptor, encode, encrypt,
+            galois, relin, grid, inputs, offsets, slopes, setup_seconds,
+        )
+
+    if denominators is not None:
+        cases = [min(grid, key=lambda case: abs(grid[case] - value)) for value in inputs]
+
     pad = [0] * (slots - len(cases) * CELLS)
     encrypted_slope = encrypt([s % MODULUS for s in slopes] * len(cases) + pad)
     encrypted_offset = encrypt(offsets * len(cases) + pad)
@@ -133,6 +147,94 @@ def affine_reciprocals(seal, denominators=None):
         "max_abs_reciprocal_error": float(reciprocal_error),
         "max_abs_input_quantization_error": float(max(
             abs(grid[case] - value) for case, value in zip(cases, inputs, strict=True)
+        )),
+        "setup_seconds": setup_seconds, "evaluation_seconds": evaluation_seconds,
+    }
+
+
+def _encrypted_gt_public(seal, evaluator, bits, thresholds, encode, relin):
+    """Compare encrypted little-endian bits to a vector of public thresholds."""
+    states = []
+    for i, bit in enumerate(bits):
+        threshold_bits = [(value >> i) & 1 for value in thresholds]
+        complement = [1 - value for value in threshold_bits]
+        greater, equal = seal.Ciphertext(), seal.Ciphertext()
+        evaluator.multiply_plain(bit, encode(complement), greater)
+        evaluator.multiply_plain(bit, encode([(2 * value - 1) % MODULUS for value in threshold_bits]), equal)
+        evaluator.add_plain_inplace(equal, encode(complement))
+        states.append((equal, greater))
+
+    # Each step combines contiguous low/high blocks. The two terms in the
+    # resulting greater-than predicate are disjoint, so Boolean OR is addition.
+    while len(states) > 1:
+        combined = []
+        for (low_equal, low_gt), (high_equal, high_gt) in zip(states[::2], states[1::2]):
+            equal, greater = seal.Ciphertext(), seal.Ciphertext()
+            evaluator.multiply(high_equal, low_equal, equal)
+            evaluator.relinearize_inplace(equal, relin)
+            evaluator.multiply(high_equal, low_gt, greater)
+            evaluator.relinearize_inplace(greater, relin)
+            evaluator.add_inplace(greater, high_gt)
+            combined.append((equal, greater))
+        if len(states) % 2:
+            combined.append(states[-1])
+        states = combined
+    return states[0][1]
+
+
+def _select_reciprocals(seal, evaluator, encoder, decryptor, encode, encrypt, galois, relin,
+                        grid, inputs, offsets, slopes, setup_seconds):
+    # Midpoints of the public grid are exactly representable in Q5. Ceiling
+    # preserves the strict test x > midpoint, including the lower-cell tie rule.
+    thresholds = [31, *(int(16 * (a + b)) for a, b in pairwise(grid.values())), 512]
+    values = [offsets[index] + slopes[index] * local for index, local in grid]
+    stride = _RECIPROCAL_STRIDE
+    count, slots = len(inputs), encoder.slot_count()
+    tail = slots - count * stride
+    pad = [0] * (stride - len(values))
+    # Dummy slots keep the plaintext comparison masks nonzero even for the
+    # high threshold bit. The affine-value and release masks clear them.
+    packed_thresholds = (thresholds + [1023] + [0] * (len(pad) - 2)) * count + [0] * tail
+    packed_codes = [ceil(value * 32) for value in inputs]
+    encrypted_bits = tuple(
+        encrypt([(value >> bit) & 1 for value in packed_codes for _ in range(stride)] + [0] * tail)
+        for bit in range(_DENOMINATOR_BITS)
+    )
+
+    started = perf_counter()
+    greater = _encrypted_gt_public(seal, evaluator, encrypted_bits, packed_thresholds, encode, relin)
+    shifted = seal.Ciphertext()
+    evaluator.rotate_rows(greater, 1, galois, shifted)
+    evaluator.sub_inplace(greater, shifted)
+    evaluator.multiply_plain_inplace(greater, encode((values + pad) * count + [0] * tail))
+    for bit in range(6):
+        evaluator.rotate_rows(greater, 1 << bit, galois, shifted)
+        evaluator.add_inplace(greater, shifted)
+    evaluator.multiply_plain_inplace(
+        greater, encode(([1] + [0] * (stride - 1)) * count + [0] * tail),
+    )
+    evaluation_seconds = perf_counter() - started
+    noise_bits = decryptor.invariant_noise_budget(greater)
+    if noise_bits <= 0:
+        raise RuntimeError("BFV encrypted reciprocal selection exhausted its noise budget")
+    output = seal.Plaintext()
+    decryptor.decrypt(greater, output)
+    decoded = encoder.decode_uint64(output)
+    expected = [0] * slots
+    for lane, denominator in enumerate(inputs):
+        cell, local = min(grid, key=lambda case: abs(grid[case] - denominator))
+        expected[lane * stride] = offsets[cell] + slopes[cell] * local
+    if decoded != expected:
+        raise RuntimeError("encrypted reciprocal selection disagrees with the clear affine oracle")
+    reciprocals = [Fraction(decoded[lane * stride], SCALE) for lane in range(count)]
+    return [float(value) for value in reciprocals], {
+        "experiment": "rosetta-inspired-encrypted-denominator-selection",
+        "scheme": "BFV", "degree": DEGREE, "plaintext_modulus": MODULUS,
+        "denominator_bits": _DENOMINATOR_BITS, "input_fractional_bits": 5,
+        "public_grid_points": len(values), "checked_outputs": count,
+        "checked_zero_slots": slots - count, "final_noise_budget_bits": noise_bits,
+        "max_abs_reciprocal_error": float(max(
+            abs(value - 1 / denominator) for value, denominator in zip(reciprocals, inputs, strict=True)
         )),
         "setup_seconds": setup_seconds, "evaluation_seconds": evaluation_seconds,
     }

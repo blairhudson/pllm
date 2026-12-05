@@ -1,0 +1,15 @@
+{
+  "experiment": "rosetta-inspired-encrypted-denominator-selection",
+  "scheme": "BFV",
+  "degree": 16384,
+  "plaintext_modulus": 65537,
+  "denominator_bits": 10,
+  "input_fractional_bits": 5,
+  "public_grid_points": 64,
+  "checked_outputs": 23,
+  "checked_zero_slots": 16361,
+  "final_noise_budget_bits": 185,
+  "max_abs_reciprocal_error": 0.030303030303030304,
+  "setup_seconds": 0.2527765422128141,
+  "evaluation_seconds": 0.6230174161028117
+}
