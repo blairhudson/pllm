@@ -166,18 +166,19 @@ the effect of moving evaluation to another process.
 
 ### BumbleBee packed projection and BFV-to-share conversion
 
-The [Qwen projection benchmark](qwen-bumblebee-linear.json) replayed four
-prefill rows and the first generated token's cached-decode row through the
-full 896×896 layer-zero query projection. A separate process received public
-W8 weights and BFV evaluation material, multiplied the encrypted A8 rows, and
-subtracted a fresh mask across every slot. It returned ciphertexts encoding
-the client share; a separate test-oracle link carried the provider share.
-Reconstruction matched all 4,480 modular dot products. Evaluation took 1.11 s
-for prefill and 1.08 s for decode with 4.34 MB of one-time public setup.
+The [Qwen projection benchmark](qwen-bumblebee-linear.json) replaced the full
+896×896 layer-zero query projection during four-token prefill and one
+cached-decode step. A separate process received public W8 weights and BFV
+evaluation material, multiplied the encrypted A8 rows, and subtracted a fresh
+mask across every slot. It returned ciphertexts encoding the client share; a
+separate test-oracle link carried the provider share. The trusted harness
+reconstructed and dequantized the result before attention. All 4,480 signed
+dot products matched exactly, and both generated tokens matched the FP32
+control. Maximum FP32 projection difference from quantization was `0.05792`.
 
-This checks the projection and share conversion on real checkpoint tensors.
-The FP32 control supplies the feedback token, and the decoder does not consume
-the output shares.
+Operator time was 0.99 s for prefill and 0.98 s for decode, with 4.34 MB of
+one-time public setup. The experiment reconstructs at the projection boundary;
+the rest of attention does not run on shares.
 
 ```sh
 uv run python examples/benchmarks/qwen_bumblebee_linear.py --output target/qwen-bumblebee-linear.json

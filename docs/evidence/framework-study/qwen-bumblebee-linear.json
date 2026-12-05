@@ -2,29 +2,42 @@
   "model": "Qwen/Qwen2.5-0.5B-Instruct",
   "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
   "projection": "layer 0 Q",
-  "scope": "Packed BFV W8A8 projection replay on prefill and cached-decode inputs. Trusted test oracle reconstructs shares outside the decoder.",
+  "scope": "Packed BFV W8A8 projection in prefill and cached decode. The trusted harness reconstructs output shares and feeds the dequantized projection into attention.",
   "output_width": 896,
   "input_width": 896,
   "modulus": 1073692673,
-  "public_context_bytes": 4335631,
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "public_context_bytes": 4335446,
+  "setup_seconds": 0.11085054185241461,
   "phases": [
     {
       "phase": "prefill",
       "rows": 4,
       "exact_residues": 3584,
-      "encrypted_input_bytes": 432711,
-      "encrypted_client_share_bytes": 432525,
+      "encrypted_input_bytes": 432548,
+      "encrypted_client_share_bytes": 432587,
       "oracle_share_bytes": 14336,
-      "evaluation_seconds": 1.1106327909510583
+      "evaluation_seconds": 0.9797078329138458,
+      "operator_seconds": 0.9850229579024017,
+      "max_abs_error_vs_fp32_projection": 0.04392051696777344
     },
     {
       "phase": "decode",
       "rows": 1,
       "exact_residues": 896,
-      "encrypted_input_bytes": 432662,
-      "encrypted_client_share_bytes": 432520,
+      "encrypted_input_bytes": 432554,
+      "encrypted_client_share_bytes": 432578,
       "oracle_share_bytes": 3584,
-      "evaluation_seconds": 1.0833272081799805
+      "evaluation_seconds": 0.9773627910763025,
+      "operator_seconds": 0.9820304580498487,
+      "max_abs_error_vs_fp32_projection": 0.057915687561035156
     }
+  ],
+  "selected_ids": [
+    34208,
+    916
   ]
 }
