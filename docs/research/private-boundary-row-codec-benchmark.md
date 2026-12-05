@@ -202,47 +202,18 @@ Zero-output SDK telemetry is explicitly rejected as unsupported, not fabricated.
 
 ```sh
 .venv/bin/python scripts/summarize_private_boundary_row_codec.py \
-  target/row-codec-150x8.json --plan target/row-codec-150x8.plan.json \
-  --receipt target/row-codec-150x8.receipt.json
+  target/row-codec-150x8.json --plan target/row-codec-150x8.plan.json
 ```
 
-Summary prints to stdout only. It revalidates raw run and frozen plan, never
-loads providers/tensors, reads current checkpoint files, rewrites evidence or
-merges cohorts. Missing extension/execution failure cannot produce a summary.
+The summarizer checks one complete raw run against its plan without loading
+providers, tensors or local checkpoint files. The driver writes a summary only
+after the persisted run matches the SDK return value and all measurement checks
+pass. Interrupted or rejected runs keep their raw output. Git tracks experiment
+code; the SDK's `BuildRef` binds the installed build used for each run.
 
-Replay additionally requires a new terminal `.receipt.json`. Driver issues it
-only after the persisted raw report matches the SDK return value, post-run frozen
-source/input checks pass, and complete replay audit passes. Receipt binds cohort,
-canonical JSON digests of the **entire plan and raw report**, and a separate digest
-of the **entire public-prompt record** (path, SHA256 and size). An in-range size
-change is therefore rejected too. Receipt schema/status/post-run-check fields are
-strict; missing receipts cannot be manufactured from historical complete raw runs
-by this driver. Existing receipt paths reserve an output, like other companions.
-
-Interruption before issuance, failed post-run checks or audit rejection leaves no
-receipt/summary, even if SDK already checkpointed six complete raw workers. Raw
-attempts remain untouched. Receipt certifies the trusted driver's recorded checks,
-not cryptographic authentication: coordinated forgery of plan/report/receipt can
-recompute public hashes. JSON formatting is not part of canonical content digests.
-
-Replay requires the **current trusted verifier checkout** to match the frozen
-`verifier_sources` inventory exactly. This includes the driver, summarizer,
-repository-local transitive helper imports and package initializers; installed
-publisher, codec, transport, protocol, loader/model binding and response-audit/
-target Python sources are additionally frozen under `sdk/` keys and checked
-against each raw `BuildRef` SDK source manifest. Remaining SDK/native/dependency
-provenance remains separately committed by `BuildRef`.
-Missing/extra verifier entries, malformed SHA256 values, oversized manifests and
-changed current verifier bytes reject replay. The verifier inventory must also
-agree with `frozen_sources`; both manifests survive in the summary. Historical
-plans lacking this inventory are not upgraded or silently accepted. To replay an
-older verifier, independently inspect and select its trusted matching checkout;
-this tool never imports or executes source paths supplied by an evidence file.
-
-Before hashing or admission, each Experiment JSON is bounded to 1 MiB, delivery
+Before admission, each Experiment JSON is bounded to 1 MiB, delivery
 declaration to 64 KiB and prompt to 4096 bytes. Certificate reads are bounded to
-approved size plus one sentinel byte, with a 1 MiB ceiling. Other file hashing
-streams bytes rather than allocating whole files. Replay CLI bounds plan/run
+approved size plus one sentinel byte, with a 1 MiB ceiling. The CLI bounds plan/run
 reads to 8/256 MiB respectively. Workload digests are rebuilt independently from
 authoritative raw tokens, scenario, backend, WAN identity and sampling; matching
 duplicated digest strings alone are insufficient.
@@ -265,15 +236,10 @@ it does not discard unexpected metadata. Actual SDK codec/importer regression
 checks cover both layouts, missing fields and altered pins. The original v3
 attempt remains rejected; subsequent invocations retain separate frozen identities.
 
-Tiny v4 then passed the complete SDK/raw accounting audit but exposed the same
-hash-domain mistake at the outer plan check: the plan's public prompt-file SHA256
-cannot equal the SDK's privately salted prompt commitment. Fresh plans now record
-the bounded public file path, size and SHA256 against their frozen input manifest,
-plus independently rendered input-token counts. Replay validates those declarations
-and keeps the opaque cohort commitment separate. The frozen driver checks the file
-before and after execution and supplies its actual text to the ordinary private
-input channel. This is trusted-execution provenance, not public verification of a
-private hash preimage. Original v4 remains rejected; no evidence is rewritten.
+Tiny v4 exposed an invalid comparison between the public prompt file's SHA256
+and the SDK's privately salted prompt commitment. The driver reads the bounded
+prompt once and uses it for token counting and SDK input. Analysis compares
+planned and observed token counts and checks matched commitments within the cohort.
 
 Tiny v5 completed six workers but rejected `row_codec_planned_input_count_mismatch`:
 predictor counted 105 input tokens while actual requests counted 104. The public
@@ -281,15 +247,12 @@ prompt file ends in a newline. Ordinary SDK dashboard `/api/run` strips string
 prompts before validating and rendering them; the predictor previously rendered
 the raw newline. Prediction now applies that same `strip()` plus shared SDK
 `validate_context`, then uses the existing shared SDK renderer/tokenizer. Exact
-predicted/observed count equality remains mandatory. Raw file bytes, SHA256 and
-size remain frozen **without trimming**; those original bytes still enter private
-benchmark stdin and salted input identity. No rewritten fixture or historical
-v1–v5 evidence is accepted. The new v6 invocation and receipt pass this gate.
+predicted/observed count equality remains mandatory. The original text still enters
+private benchmark stdin and salted input identity. Tiny v6 passed this check.
 
 SDK currently inlines string stripping in its dashboard route rather than exposing
-a shared preparation helper. This scoped repair mirrors that operation locally,
-freezes dashboard/rendering source owners in verifier inventory, and tests the
-actual SDK route against prediction. A future SDK extraction of shared benchmark
+a shared preparation helper. This scoped repair mirrors that operation locally
+and tests the actual SDK route against prediction. A future SDK extraction of shared benchmark
 prompt preparation would remove this duplication; no global SDK/helper edit is
 needed for this repair. Regression invokes route without lifespan/providers and
 real tiny byte tokenizer/renderer, including generated-source template's exact
@@ -334,9 +297,7 @@ public workload from authoritative raw token usage, target scenario, raw backend
 WAN identity and configuration sampling (also checked against request sampling).
 It rejects missing/extra/version-changed witnesses, public or final hash mismatch,
 prompt/source cross-reference mismatch, measurement-version mismatch and mixed
-private commitments, including individually resealed changed cells. New SDK
-worker/helper/contract/context/coverage sources join the frozen verifier inventory
-and must match each raw `BuildRef`.
+private commitments, including individually resealed changed cells.
 
 These are **public consistency checks, not cryptographic authentication,
 attestation or proof that a claimed private input was executed**. A public reader
@@ -387,8 +348,8 @@ Ordinary `BenchmarkTarget.response(..., backend="native", state_audit=True)` and
 `benchmark_suite` execute six complete fresh clients, three per arm, serially,
 one new private salt, no warmups, one repetition, one thread, timeout 3600 seconds
 per worker, conservative 8 GiB admission budget. Native shared100/40 Mbps caps
-remain enabled. Source/build/artifact hashes are checked around execution; SDK
-also inspects build before and after cohort. Shared frontier lock prevents other
+remain enabled. The SDK inspects the build before and after the cohort and binds
+the checkpoint and certificate used by the workers. Shared frontier lock prevents other
 cooperating heavy runs. Do not edit SDK/build/source while a cohort runs.
 
 Installed SDK `order="balanced"` produces accepted AB/BA/BA for two arms and
@@ -476,8 +437,8 @@ once each, outside measured network totals.
 Exclusive progress reservation prevents overwriting earlier attempts. SDK writes
 completed arms atomically; interruption preserves incomplete raw cohort and
 rejected progress, with no fabricated summary. Interruption after final raw
-checkpoint but before post-checks likewise yields no terminal receipt. New attempt requires fresh paths.
-Historical cohorts and aggregate research documents remain untouched.
+checkpoint but before post-checks likewise yields no summary. New attempts
+require fresh paths.
 
 ## Bounded validation
 
@@ -494,7 +455,5 @@ state/RNG/history/token/output, numeric/source/build/environment bindings, raw
 body/TCP/stage/material evidence, CPU ownership/sums, RSS/swap, cache lifetime,
 metric windows/durations, cohort/order/completeness, frozen structural allowlist,
 artifact byte pin and fixed setup budgets, plus exclusive-output refusal.
-Additional regression tests reject fabricated workload digests, missing/changed
-verifier sources, malformed/oversized manifests and oversized operator inputs
-before hashing/admission; streaming hash and bounded certificate paths forbid
-`Path.read_bytes()`.
+Additional regression tests reject fabricated workload digests and oversized
+operator inputs before admission. Bounded reads cover plan inputs and certificates.

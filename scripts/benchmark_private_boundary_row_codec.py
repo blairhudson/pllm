@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -16,8 +15,6 @@ from pllm.metrics import BuildRef, benchmark_suite
 from benchmarks.research import private_boundary_row_codec as study
 from benchmarks.research.sota_combinations import Rejected, atomic_json, public_input_counts
 from scripts.benchmark_sota_combinations import fresh_output_paths
-
-hashes = study.hashes
 
 
 def main(argv=None):
@@ -37,9 +34,6 @@ def main(argv=None):
     if args.tiny and args.max_output_tokens != 8:
         parser.error("--tiny requires --max-output-tokens 8 (actual smoke cap 2)")
     plan_path, progress_path, summary_path = fresh_output_paths(args.output)
-    receipt_path = args.output.with_suffix(".receipt.json")
-    if receipt_path.exists():
-        raise FileExistsError("terminal receipt already exists")
     progress = {"schema": "pllm.private_boundary_row_codec_progress.v1", "status": "preflight",
         "measurement_complete": False}
     # Reserve companion exclusively, before lock acquisition. Never reuse partial output.
@@ -52,13 +46,12 @@ def main(argv=None):
     try:
         with FileLock(str(lock), timeout=0):
             input_paths = [args.control, args.candidate, args.certificate_accounting, args.prompt]
-            # Bound every operator input before hashing, admission or allocation.
+            # Read each bounded operator input once.
             limits = (1 << 20, 1 << 20, 64 << 10, 4096)
             if args.native_head_commitments is not None:
                 input_paths.append(args.native_head_commitments)
                 limits += (64 << 10,)
             raw = {str(path): study.bounded_read(path, limit) for path, limit in zip(input_paths, limits)}
-            input_hashes = {path: hashlib.sha256(data).hexdigest() for path, data in raw.items()}
             control_spec = json.loads(raw[str(args.control)])
             candidate_spec = json.loads(raw[str(args.candidate)])
             pin = study.validate_pair_specs(control_spec, candidate_spec,
@@ -73,13 +66,6 @@ def main(argv=None):
             if native is None and not args.preflight_only:
                 raise Rejected("row_codec_native_commitments_missing_or_invalid")
             prompt = raw[str(args.prompt)].decode("utf-8")
-            prompt_digest = input_hashes[str(args.prompt)]
-            verifier = study.verifier_sources()
-            sources = input_paths + [Path(pin["path"])]
-            frozen = study.verifier_sources() | hashes(sources)
-            if (hashes(input_paths) != input_hashes or frozen[str(Path(pin["path"]))] != pin["digest"]
-                    or any(frozen[name] != value for name, value in verifier.items())):
-                raise Rejected("sources_changed_during_input_read")
             control, candidate = Experiment.from_spec(control_spec), Experiment.from_spec(candidate_spec)
             if control.to_spec() != control_spec or candidate.to_spec() != candidate_spec:
                 raise Rejected("row_codec_noncanonical_frozen_experiment")
@@ -89,8 +75,7 @@ def main(argv=None):
             admission = study.preflight(suite)
             if any(not row["admission"]["admitted"] for row in admission):
                 atomic_json(plan_path, {"schema": "pllm.private_boundary_row_codec_plan.v1",
-                     "suite": suite.to_spec(), "preflight": admission, "frozen_sources": frozen,
-                     "verifier_sources": verifier,
+                     "suite": suite.to_spec(), "preflight": admission,
                     "tiny": args.tiny, "max_output_tokens": args.max_output_tokens, "certificate": certificate})
                 raise Rejected("topology_memory_limit")
             counts, source = public_input_counts(control.pipeline.model, control.pipeline.components.get("tokenizer"),
@@ -100,11 +85,8 @@ def main(argv=None):
                 raise Rejected("row_codec_public_prompt_token_count_invalid")
             plan = {"schema": "pllm.private_boundary_row_codec_plan.v1", "suite": suite.to_spec(),
                 "control": control_spec, "candidate": candidate_spec, "preflight": admission,
-                "frozen_sources": frozen, "tiny": args.tiny, "max_output_tokens": args.max_output_tokens,
-                "verifier_sources": verifier,
-                "public_input_counts": counts, "prompt_digest": prompt_digest,
-                "public_prompt": {"path": str(args.prompt), "sha256": prompt_digest,
-                    "size_bytes": len(raw[str(args.prompt)])}, "source_lock_digest": source,
+                "tiny": args.tiny, "max_output_tokens": args.max_output_tokens,
+                "public_input_counts": counts, "prompt_file": str(args.prompt), "source_lock_digest": source,
                 "certificate": certificate, "certificate_declaration": declaration,
                 "native_head_commitments": native,
                 "execution": "one private salt; six serial complete fresh SDK workers; native shared100/40",
@@ -113,8 +95,6 @@ def main(argv=None):
                 "pending": None if native is not None else "independent native commitment pins required to execute",
                 "output_policy": "natural EOS; no prompt, stop, budget or component rewriting"}
             atomic_json(plan_path, plan)
-            if study.verifier_sources() | hashes(sources) != frozen:
-                raise Rejected("sources_changed_during_preflight")
             if args.preflight_only:
                 progress["status"] = "admitted"
             else:
@@ -125,11 +105,8 @@ def main(argv=None):
                 document = study.bounded_json(args.output, 256 << 20)
                 if document != run.to_dict():
                     raise Rejected("row_codec_persisted_report_mismatch")
-                receipt = study.terminal_receipt(document, plan, sources)
                 from scripts.summarize_private_boundary_row_codec import summarize
-                summary = summarize(document, plan, receipt=receipt)
-                # Only audited, post-checked complete runs get terminal provenance.
-                atomic_json(receipt_path, receipt)
+                summary = summarize(document, plan)
                 atomic_json(summary_path, summary)
                 progress.update(status="completed", measurement_complete=True, clients=summary["clients"],
                     maximum_swap_growth_bytes=summary["maximum_observed_swap_growth_bytes"])

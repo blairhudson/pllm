@@ -18,17 +18,9 @@ from benchmarks.research import private_boundary_row_codec as study
 @pytest.fixture(autouse=True)
 def source_workload_overlay(monkeypatch):
     """Test owned uninstalled SDK sources; never pretend these fixtures ran SDK roles."""
-    import pllm
     from tests.test_benchmark_workload_binding import load_source_worker
-    worker = load_source_worker(monkeypatch)
-    def sources():
-        sdk = Path(pllm.__file__).parent
-        paths = {name: sdk / name[4:] if name.startswith("sdk/") else study.ROOT / name for name in study.VERIFIER_SOURCES}
-        for name in ("_benchmark_worker.py", "_benchmark_workload.py"):
-            paths["sdk/" + name] = study.ROOT / "python" / "pllm" / name
-        return {name: study.hashes([path])[str(path)] for name, path in paths.items()}
-    monkeypatch.setattr(study, "verifier_sources", sources)
-    return worker
+
+    return load_source_worker(monkeypatch)
 
 
 def bind_fixture(execution, worker):
@@ -138,9 +130,6 @@ def cohort(source_workload_overlay):
     templates = {r["execution"]["replicate"]: r for r in original["results"]
         if r["execution"]["case"]["name"] == study.confirmation.WINNER}
     build = deepcopy(templates[0]["execution"]["build"])
-    manifest = study.verifier_sources()
-    build["attributes"]["sdk_sources"].update({path: manifest["sdk/" + path] for path in study.SDK_SOURCES})
-    build["digest"] = digest(build["attributes"])
     suite = suite_for(BuildRef(expected_digest=build["digest"]))
     document = {"schema": "pllm.benchmark_run.v1", "suite": suite.to_spec(), "complete": True,
         "cohort": "e" * 64, "results": []}
@@ -381,55 +370,45 @@ def plan_for(document):
     certificate["artifact_bytes_verified"] = True  # Synthetic original plan assertion, not actual measurement.
     certificate["artifact_base64"] = archive()["artifact_base64"]
     config = document["results"][0]["execution"]["details"]["report"]["configuration"]
-    verifier = study.verifier_sources()
-    prompt = b"private synthetic test input; copied observations are NOT measurements"
-    public = {"path": "/synthetic/prompt.txt", "sha256": hashlib.sha256(prompt).hexdigest(),
-        "size_bytes": len(prompt)}
     return {"schema": "pllm.private_boundary_row_codec_plan.v1", "suite": document["suite"],
         "control": a, "candidate": b, "max_output_tokens": 8, "tiny": False,
-        "verifier_sources": verifier, "native_head_commitments": native_pins(),
-        "frozen_sources": {pin["path"]: pin["digest"], public["path"]: public["sha256"]} | verifier,
+        "native_head_commitments": native_pins(),
         "certificate_declaration": declaration,
         "certificate": certificate, "source_lock_digest": config["source_lock_digest"],
-        "prompt_digest": public["sha256"], "public_prompt": public, "public_input_counts": {"150": 150},
-        "pending": "synthetic pending integration"}
+        "prompt_file": "/synthetic/prompt.txt", "public_input_counts": {"150": 150}}
 
 
 def test_summary_read_only_without_local_artifact(cohort):
     from scripts.summarize_private_boundary_row_codec import summarize
     plan = plan_for(cohort)
     before = deepcopy((cohort, plan))
-    result = summarize(cohort, plan, receipt=study.receipt_record(cohort, plan))
+    result = summarize(cohort, plan)
     assert (cohort, plan) == before
     assert result["certificate"]["publisher_distribution_network_bytes"] is None
-    assert result["public_prompt"]["sha256"] == plan["prompt_digest"]
-    assert result["public_prompt"]["sha256"] != result["identity"]["prompt_digest"]
+    assert result["clients"] == 6
 
 
-@pytest.mark.parametrize("mutation", ("fixed_budget", "digest", "bytes_verified", "prompt", "source", "experiment",
-    "public_prompt_missing", "public_prompt_path", "public_prompt_sha256", "public_prompt_size_bytes", "input_count"))
+@pytest.mark.parametrize("mutation", ("fixed_budget", "digest", "bytes_verified", "source", "experiment",
+    "input_count", "wrong_tiny"))
 def test_replay_plan_tampering_rejected(cohort, mutation):
     from scripts.summarize_private_boundary_row_codec import summarize
     plan = plan_for(cohort)
     if mutation == "fixed_budget":
         plan["certificate"]["extra_setup_fixed_byte_budget"] += 1
     elif mutation == "digest":
-        plan["frozen_sources"]["/synthetic/certificate.bin"] = "f" * 64
+        plan["candidate"]["pipeline"]["components"]["boundary"]["params"]["head_certificate"]["digest"] = "f" * 64
     elif mutation == "bytes_verified":
         plan["certificate"]["artifact_bytes_verified"] = False
-    elif mutation in ("prompt", "source"):
-        plan[mutation + "_digest" if mutation == "prompt" else "source_lock_digest"] = "f" * 64
-    elif mutation == "public_prompt_missing":
-        del plan["public_prompt"]
-    elif mutation.startswith("public_prompt_"):
-        key = mutation.removeprefix("public_prompt_")
-        plan["public_prompt"][key] = 4097 if key == "size_bytes" else "f" * 64
+    elif mutation == "source":
+        plan["source_lock_digest"] = "f" * 64
     elif mutation == "input_count":
         plan["public_input_counts"]["150"] += 1
+    elif mutation == "wrong_tiny":
+        plan["tiny"] = "false"
     else:
         plan["candidate"]["pipeline"]["components"]["boundary"]["params"]["head_kernel"] = "byte_dot"
     with pytest.raises(study.Rejected):
-        summarize(cohort, plan, receipt=study.receipt_record(cohort, plan))
+        summarize(cohort, plan)
 
 
 def test_exclusive_output_no_sdk_call(tmp_path, monkeypatch):
@@ -585,24 +564,10 @@ def test_head_telemetry_does_not_change_state_or_output_identity(cohort):
         assert sum(pair["head_codec_partition"].values()) == pair["head_reply_delta_bytes"]
 
 
-@pytest.mark.parametrize("missing", ("raw", "certificate", "native", "sdk_source"))
+@pytest.mark.parametrize("missing", ("raw", "certificate", "native"))
 def test_certification_missing_evidence_rejected(cohort, missing):
     if missing == "raw":
         del cohort["results"][1]["execution"]["details"]["private_boundary_head"]
-    if missing == "sdk_source":
-        # Reseal the synthetic build so this exercises provenance, not a broken build hash.
-        from pllm._benchmark_contract import digest
-        build = deepcopy(cohort["results"][0]["execution"]["build"])
-        del build["attributes"]["sdk_sources"]["runtime/private_boundary_head_codec.py"]
-        build["digest"] = digest(build["attributes"])
-        for case in cohort["suite"]["cases"]:
-            case["build"]["expected_digest"] = build["digest"]
-        suite = study.BenchmarkSuite.from_spec(cohort["suite"])
-        for row in cohort["results"]:
-            execution = row["execution"]
-            case = next(c for c in suite.cases if c.name == execution["case"]["name"])
-            execution.update(build=deepcopy(build), case=case.to_spec(), case_digest=digest(case.to_spec()),
-                suite_digest=suite.digest)
     with pytest.raises(study.Rejected):
         study.audit(cohort, certificate=None if missing == "certificate" else archive(),
             native_commitments=None if missing == "native" else native_pins())
@@ -711,37 +676,6 @@ def test_frozen_certificate_archive_tamper_rejected(cohort, mutation):
         study.audit(cohort, certificate=certificate, native_commitments=native_pins())
 
 
-@pytest.mark.parametrize("mutation", ("missing", "extra", "malformed", "changed", "frozen", "oversized"))
-def test_verifier_provenance_rejected(cohort, mutation):
-    from scripts.summarize_private_boundary_row_codec import summarize
-    plan = plan_for(cohort)
-    path = "scripts/summarize_private_boundary_row_codec.py"
-    if mutation == "missing":
-        del plan["verifier_sources"][path]
-    elif mutation == "extra":
-        plan["verifier_sources"]["untrusted.py"] = "a" * 64
-    elif mutation == "malformed":
-        plan["verifier_sources"][path] = "not-a-digest"
-    elif mutation == "changed":
-        plan["verifier_sources"][path] = "f" * 64
-    elif mutation == "frozen":
-        plan["frozen_sources"] = {"/synthetic/certificate.bin": "a" * 64}
-    else:
-        plan["frozen_sources"].update({str(i): "a" * 64 for i in range(65)})
-    with pytest.raises(study.Rejected):
-        summarize(cohort, plan, receipt=study.receipt_record(cohort, plan))
-
-
-def test_current_verifier_bytes_checked(cohort, monkeypatch):
-    from scripts.summarize_private_boundary_row_codec import summarize
-    plan = plan_for(cohort)
-    observed = dict(plan["verifier_sources"])
-    observed["scripts/summarize_private_boundary_row_codec.py"] = "f" * 64
-    monkeypatch.setattr(study, "verifier_sources", lambda: observed)
-    with pytest.raises(study.Rejected, match="replay_verifier_changed"):
-        summarize(cohort, plan, receipt=study.receipt_record(cohort, plan))
-
-
 @pytest.mark.parametrize("limit", (4096, 64 << 10, 1 << 20))
 def test_bounded_read_never_uses_whole_file_read(tmp_path, monkeypatch, limit):
     path = tmp_path / "input"
@@ -749,13 +683,6 @@ def test_bounded_read_never_uses_whole_file_read(tmp_path, monkeypatch, limit):
     monkeypatch.setattr(Path, "read_bytes", lambda *a: pytest.fail("unbounded input read"))
     with pytest.raises(study.Rejected, match="input_size_invalid"):
         study.bounded_read(path, limit)
-
-
-def test_streaming_hash_no_read_bytes(tmp_path, monkeypatch):
-    path = tmp_path / "source"
-    path.write_bytes(b"public source")
-    monkeypatch.setattr(Path, "read_bytes", lambda *a: pytest.fail("unbounded hash read"))
-    assert study.hashes([path]) == {str(path): hashlib.sha256(b"public source").hexdigest()}
 
 
 def test_certificate_oversize_bounded(tmp_path, monkeypatch):
@@ -770,7 +697,7 @@ def test_certificate_oversize_bounded(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("index,limit", ((0, 1 << 20), (1, 1 << 20), (2, 64 << 10), (3, 4096)))
-def test_oversized_driver_inputs_rejected_before_hash_or_admission(tmp_path, monkeypatch, index, limit):
+def test_oversized_driver_inputs_rejected_before_admission(tmp_path, monkeypatch, index, limit):
     from contextlib import nullcontext
     from scripts import benchmark_private_boundary_row_codec as driver
     paths = [tmp_path / name for name in ("control", "candidate", "declaration", "prompt")]
@@ -778,7 +705,6 @@ def test_oversized_driver_inputs_rejected_before_hash_or_admission(tmp_path, mon
         path.write_bytes(b"{}")
     paths[index].write_bytes(b"x" * (limit + 1))
     monkeypatch.setattr(driver, "FileLock", lambda *a, **k: nullcontext())
-    monkeypatch.setattr(driver, "hashes", lambda *a: pytest.fail("hash before bounded validation"))
     monkeypatch.setattr(study, "preflight", lambda *a: pytest.fail("admission before bounded validation"))
     monkeypatch.setattr(driver.BuildRef, "capture", classmethod(lambda cls: pytest.fail("build before validation")))
     monkeypatch.setattr(driver, "benchmark_suite", lambda *a, **k: pytest.fail("must not execute"))
@@ -788,71 +714,6 @@ def test_oversized_driver_inputs_rejected_before_hash_or_admission(tmp_path, mon
     progress = json.loads(output.with_suffix(".progress.json").read_bytes())
     assert progress["failure_code"] == "row_codec_input_size_invalid"
     assert not progress["measurement_complete"] and not output.exists()
-
-
-@pytest.mark.parametrize("mutation", ("no_manifest", "bad_frozen_digest", "too_long_path", "wrong_tiny"))
-def test_replay_manifest_schema_rejected(cohort, mutation):
-    from scripts.summarize_private_boundary_row_codec import summarize
-    plan = plan_for(cohort)
-    if mutation == "no_manifest":
-        del plan["verifier_sources"]
-    elif mutation == "bad_frozen_digest":
-        plan["frozen_sources"]["unused"] = "not-a-digest"
-    elif mutation == "too_long_path":
-        plan["frozen_sources"]["x" * 4097] = "a" * 64
-    else:
-        plan["tiny"] = "false"
-    with pytest.raises(study.Rejected):
-        summarize(cohort, plan, receipt=study.receipt_record(cohort, plan))
-
-
-@pytest.mark.parametrize("mutation", ("missing", "in_range_size", "plan", "raw", "cohort", "status", "checks",
-    "prompt_binding", "schema", "extra"))
-def test_terminal_receipt_binds_original_records(cohort, mutation):
-    from scripts.summarize_private_boundary_row_codec import summarize
-    plan = plan_for(cohort)
-    receipt = study.receipt_record(cohort, plan)
-    if mutation == "missing":
-        receipt = None
-    elif mutation == "in_range_size":
-        plan["public_prompt"]["size_bytes"] += 1
-    elif mutation == "plan":
-        plan["pending"] = "changed"
-    elif mutation == "raw":
-        cohort["results"][0]["execution"]["details"]["new_field"] = True
-    elif mutation == "cohort":
-        receipt["cohort"] = "f" * 64
-    elif mutation == "status":
-        receipt["status"] = "rejected"
-    elif mutation == "checks":
-        receipt["post_run_checks"] = "pending"
-    elif mutation == "prompt_binding":
-        receipt["public_prompt_digest"] = "f" * 64
-    elif mutation == "schema":
-        receipt["schema"] = "unknown-v2"
-    else:
-        receipt["unapproved"] = True
-    with pytest.raises(study.Rejected, match="terminal_receipt"):
-        summarize(cohort, plan, receipt=receipt)
-
-
-def test_terminal_receipt_issuance_source_drift_and_interruption(cohort, monkeypatch):
-    plan = plan_for(cohort)
-    monkeypatch.setattr(study, "verifier_sources", lambda: plan["verifier_sources"])
-    inputs = {key: value for key, value in plan["frozen_sources"].items()
-        if key not in plan["verifier_sources"]}
-    monkeypatch.setattr(study, "hashes", lambda paths: inputs)
-    assert study.terminal_receipt(cohort, plan, []) == study.receipt_record(cohort, plan)
-    inputs[plan["public_prompt"]["path"]] = "f" * 64
-    with pytest.raises(study.Rejected, match="sources_changed_during_run"):
-        study.terminal_receipt(cohort, plan, [])
-
-    def interrupted(paths):
-        raise KeyboardInterrupt()
-
-    monkeypatch.setattr(study, "hashes", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        study.terminal_receipt(cohort, plan, [])
 
 
 @pytest.mark.parametrize("padding", ("\n", "\r\n", " \t\n", ""))
@@ -908,9 +769,9 @@ def test_real_dashboard_preparation_and_tiny_tokenizer(tmp_path, monkeypatch, pa
     assert len(generated_view.tokenizer().encode(unprepared, add_bos=True)) == 104 + len(padding.encode())
 
 
-@pytest.mark.parametrize("outcome", ("completed", "interrupted", "source_drift", "check_interrupted", "raw_drift",
+@pytest.mark.parametrize("outcome", ("completed", "interrupted", "check_interrupted", "raw_drift",
     "audit_rejected"))
-def test_driver_terminal_receipt_only_after_successful_post_checks(tmp_path, monkeypatch, outcome):
+def test_driver_summary_only_after_successful_post_checks(tmp_path, monkeypatch, outcome):
     """Synthetic SDK boundary only; exercise real driver persistence/check ordering."""
     from contextlib import nullcontext
     from types import SimpleNamespace
@@ -945,8 +806,6 @@ def test_driver_terminal_receipt_only_after_successful_post_checks(tmp_path, mon
         atomic_json(output, document)
         if outcome == "interrupted":
             raise KeyboardInterrupt()
-        if outcome == "source_drift":
-            prompt.write_bytes(b"changed public fixture\n")
         if outcome == "raw_drift":
             atomic_json(output, {**document, "changed": True})
         return SimpleNamespace(to_dict=lambda: document)
@@ -954,45 +813,30 @@ def test_driver_terminal_receipt_only_after_successful_post_checks(tmp_path, mon
     monkeypatch.setattr(driver, "public_input_counts", counts)
     monkeypatch.setattr(driver, "benchmark_suite", execute)
     def summarize(*a, **k):
+        if outcome == "check_interrupted":
+            raise KeyboardInterrupt()
         if outcome == "audit_rejected":
             raise study.Rejected("synthetic_audit_rejected")
         return {"clients": 6, "maximum_observed_swap_growth_bytes": 0}
 
     monkeypatch.setattr(replay, "summarize", summarize)
-    if outcome == "check_interrupted":
-        def interrupt(*a):
-            raise KeyboardInterrupt()
-        monkeypatch.setattr(study, "terminal_receipt", interrupt)
     code = driver.main(["--output", str(output), "--control", str(paths["control"]),
         "--candidate", str(paths["candidate"]), "--certificate-accounting", str(paths["accounting"]),
         "--native-head-commitments", str(paths["native"]), "--prompt", str(prompt), "--max-output-tokens", "8"])
     assert code == (0 if outcome == "completed" else 1)
     progress = json.loads(output.with_suffix(".progress.json").read_bytes())
     assert progress["measurement_complete"] is (outcome == "completed")
-    assert output.with_suffix(".receipt.json").exists() is (outcome == "completed")
+    assert not output.with_suffix(".receipt.json").exists()
     assert output.with_suffix(".summary.json").exists() is (outcome == "completed")
     assert json.loads(output.read_bytes())["complete"] is True  # Preserve raw complete attempts on rejection.
     if outcome == "completed":
         plan = json.loads(output.with_suffix(".plan.json").read_bytes())
-        receipt = json.loads(output.with_suffix(".receipt.json").read_bytes())
-        study.verify_receipt(document, plan, receipt)
-        assert plan["public_prompt"]["size_bytes"] == len(b"public fixture\n")
+        assert plan["prompt_file"] == str(prompt)
+        assert "frozen_sources" not in plan
     else:
         assert progress["failure_code"] == {"interrupted": "interrupted", "check_interrupted": "interrupted",
-            "source_drift": "sources_changed_during_run", "raw_drift": "row_codec_persisted_report_mismatch",
+            "raw_drift": "row_codec_persisted_report_mismatch",
             "audit_rejected": "synthetic_audit_rejected"}[outcome]
-
-
-def test_existing_receipt_reserves_output(tmp_path):
-    from scripts import benchmark_private_boundary_row_codec as driver
-    output = tmp_path / "run.json"
-    receipt = output.with_suffix(".receipt.json")
-    receipt.write_text("existing terminal provenance")
-    with pytest.raises(FileExistsError, match="terminal receipt"):
-        driver.main(["--output", str(output), "--control", "unused", "--candidate", "unused",
-            "--certificate-accounting", "unused", "--max-output-tokens", "8"])
-    assert receipt.read_text() == "existing terminal provenance"
-    assert not output.with_suffix(".progress.json").exists()
 
 
 @pytest.mark.parametrize("admitted", (False, True))

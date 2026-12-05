@@ -32,32 +32,6 @@ ROLES = kernel.ROLES
 preflight = tiers.preflight
 _require = screen._require
 CERTIFICATE_FIELD = "head_certificate"  # Observed SDK contract; parent must review integration.
-ROOT = Path(__file__).resolve().parents[2]
-# Complete repository-local import closure. Installed SDK/dependencies remain
-# separately committed by BuildRef; historical observations are not dependencies.
-VERIFIER_SOURCES = (
-    "benchmarks/__init__.py", "benchmarks/research/__init__.py",
-    "benchmarks/research/private_boundary_row_codec.py",
-    "benchmarks/research/private_boundary_byte_dot.py",
-    "benchmarks/research/private_boundary_decode.py",
-    "benchmarks/research/private_boundary_decode_confirmation.py",
-    "benchmarks/research/private_boundary_tiers.py",
-    "benchmarks/research/sota_combinations.py",
-    "benchmarks/research/historical_evidence.py",
-    "examples/prepared_sdk.py",
-    "scripts/benchmark_sota_combinations.py",
-    "scripts/benchmark_private_boundary_row_codec.py",
-    "scripts/summarize_private_boundary_row_codec.py",
-)
-SDK_SOURCES = ("runtime/private_boundary_certificate.py", "runtime/private_boundary_head_codec.py",
-    "runtime/private_boundary_transport.py", "runtime/benchmark_response_audit.py",
-    "runtime/benchmark_response_target.py",
-    "runtime/private_boundary_protocol.py", "runtime/private_boundary_loader.py",
-    "runtime/model_binding.py", "runtime/quantization.py", "_benchmark_worker.py",
-    "_benchmark_workload.py", "_benchmark_contract.py", "runtime/benchmark_context.py",
-    "runtime/topology_accounting.py", "runtime/dashboard.py", "deployment/execution.py",
-    "runtime/transformer_client.py")
-VERIFIER_SOURCES += tuple("sdk/" + name for name in SDK_SOURCES)
 SOURCE_FIELDS = ("source_digest", "checkpoint_digest", "model_config_digest", "head_weight_digest",
     "head_scales_digest", "lookup_digest", "vocabulary", "hidden", "activation_bits", "weight_bits",
     "signed_output_bound")
@@ -84,14 +58,6 @@ def bounded_json(path, limit):
     return value
 
 
-def hashes(paths):
-    result = {}
-    for path in paths:
-        with Path(path).open("rb") as stream:
-            result[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
-    return result
-
-
 def public_prompt_context(prompt):
     """Match dashboard /api/run string preparation before SDK rendering.
 
@@ -100,49 +66,6 @@ def public_prompt_context(prompt):
     """
     from pllm.runtime.benchmark_context import validate_context
     return validate_context(prompt.strip())
-
-
-def receipt_record(document, plan):
-    """Canonical public record bindings, not signatures or private-input proofs."""
-    from pllm._benchmark_contract import digest
-    return {"schema": "pllm.private_boundary_row_codec_receipt.v1", "status": "completed",
-        "post_run_checks": "passed", "cohort": document.get("cohort"),
-        "plan_digest": digest(plan), "raw_report_digest": digest(document),
-        "public_prompt_digest": digest(plan.get("public_prompt"))}
-
-
-def terminal_receipt(document, plan, sources):
-    """Driver-only issuance point: never issue on interruption or source drift."""
-    _require(verifier_sources() | hashes(sources) == plan["frozen_sources"],
-             "sources_changed_during_run")
-    _require(document.get("complete") is True, "row_codec_incomplete_cohort")
-    return receipt_record(document, plan)
-
-
-def verify_receipt(document, plan, receipt):
-    from pllm._benchmark_contract import digest
-    _require(type(receipt) is dict and digest(receipt) == digest(receipt_record(document, plan)),
-             "row_codec_terminal_receipt_missing_or_invalid")
-
-
-def verifier_sources():
-    import pllm
-    sdk = Path(pllm.__file__).parent
-    paths = {name: sdk / name[4:] if name.startswith("sdk/") else ROOT / name for name in VERIFIER_SOURCES}
-    return {name: hashes([path])[str(path)] for name, path in paths.items()}
-
-
-def validate_source_manifest(manifest):
-    _require(type(manifest) is dict and 0 < len(manifest) <= 64 and all(
-        type(path) is str and 0 < len(path) <= 4096 and type(value) is str
-        and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
-        for path, value in manifest.items()), "row_codec_source_manifest_invalid")
-
-
-def verify_verifier_sources(manifest):
-    validate_source_manifest(manifest)
-    _require(set(manifest) == set(VERIFIER_SOURCES), "row_codec_verifier_inventory_changed")
-    _require(manifest == verifier_sources(), "row_codec_replay_verifier_changed")
 
 
 def validate_pair_specs(control, candidate, *, max_output_tokens, tiny=False):
@@ -449,8 +372,7 @@ def _reconcile(bodies):
     return paired
 
 
-def audit(document, *, max_output_tokens=8, tiny=False, certificate=None, native_commitments=None,
-          source_manifest=None):
+def audit(document, *, max_output_tokens=8, tiny=False, certificate=None, native_commitments=None):
     """Read-only, single invocation audit. No historical evidence or repaired totals."""
     try:
         from pllm.metrics import BenchmarkRun
@@ -464,8 +386,6 @@ def audit(document, *, max_output_tokens=8, tiny=False, certificate=None, native
         _require(certificate is not None, "row_codec_frozen_certificate_missing")
         approved = certificate_evidence(certificate, pin)
         validate_native_commitments(native_commitments)
-        source_manifest = verifier_sources() if source_manifest is None else source_manifest
-        verify_verifier_sources(source_manifest)
         expected = matched_suite(control=experiments[0], candidate=experiments[1], build=suite.cases[0].build,
             max_output_tokens=max_output_tokens, tiny=tiny)
         _require(suite.to_spec() == expected.to_spec() and suite.cases[0].build.expected_digest,
@@ -494,8 +414,6 @@ def audit(document, *, max_output_tokens=8, tiny=False, certificate=None, native
                 and execution["isolation"]["fresh_process"] is True
                 and execution["isolation"]["controller_included"] is False, "row_codec_changed_or_mixed_cell")
             seen.add((name, rep))
-            _require(all(execution["build"]["attributes"]["sdk_sources"].get(path)
-                == source_manifest["sdk/" + path] for path in SDK_SOURCES), "row_codec_sdk_verifier_build_mismatch")
             report, metrics, bindings, current, work = confirmation._state_and_memory(row, cap, tiny)
             _require(report["runs"][0]["model_fingerprint"] == current["body"],
                      "row_codec_raw_numeric_body_mismatch")
