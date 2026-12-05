@@ -2422,6 +2422,23 @@ pub fn lower_decoder_runtime_schedule(
         .collect();
     plan.validate().map_err(|error| error.to_string())?;
     super::retained_decoder::validate_interleaved_ckks(&composition, plan)?;
+    if super::repacked_embedding(&composition) {
+        for graph in [&plan.prefill, &plan.decode] {
+            let mut token_lookups = graph.operations.iter().filter(|operation| {
+                grouping_class(operation, |left, right| left == right) == GroupingClass::TokenBoundary
+            });
+            if !(1..=8).contains(&graph.query_sequence)
+                || !token_lookups.next().is_some_and(|operation| {
+                    matches!(operation.output_shape.as_slice(), [1, _, 1..=4096])
+                })
+                || token_lookups.next().is_some()
+            {
+                return Err(
+                    "repacked BFV embedding requires a single token lookup with at most eight rows and 4096 features".into(),
+                );
+            }
+        }
+    }
     if super::encrypted_attention_softmax(&composition) {
         for graph in [&plan.prefill, &plan.decode] {
             let mut first_layer_softmax = graph.operations.iter().filter(|operation| {

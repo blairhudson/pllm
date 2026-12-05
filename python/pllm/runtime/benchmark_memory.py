@@ -1342,6 +1342,12 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
 
         encrypted_attention_work += concurrent_requests * interleaved_ckks_work_bytes()
     client += encrypted_attention_work
+    embedding_work = 0
+    if options.embedding_lookup is not None:
+        from .packed_embedding import client_work_bytes as embedding_work_bytes
+
+        embedding_work = concurrent_requests * embedding_work_bytes()
+        client += embedding_work
     client += inflight_owner + inflight_copy_work
     client += decode_owner
     client += (local_allocation["transport_import_overlap_bytes"]
@@ -1393,8 +1399,9 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
             "preparation_additional_paged_disk_bytes": preparation_disk + (largest if paged_preparation else 0),
              "client_mask_bytes": masks, "provider_correction_bytes": corrections,
              "client_nonlinear_work_bytes": nonlinear_client,
-             **({"client_encrypted_attention_work_bytes": encrypted_attention_work}
-                if encrypted_attention_work else {}),
+              **({"client_encrypted_attention_work_bytes": encrypted_attention_work}
+                 if encrypted_attention_work else {}),
+              **({"client_repacked_embedding_work_bytes": embedding_work} if embedding_work else {}),
              "per_provider_nonlinear_work_bytes": nonlinear_worker,
              "provider_artifact_cache_disk_bytes": artifact_cache_roles,
              "preparation_digit_workspace_bytes": digit_workspace,

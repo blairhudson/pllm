@@ -10,6 +10,7 @@ _ENCRYPTED_ATTENTION_SOFTMAX = (
     "bfv_affine_reciprocal", "ckks_repeated_squaring", "ckks_square_normalize",
 )
 _ATTENTION_SOFTMAX = ("clipped_exp5_f32", *_ENCRYPTED_ATTENTION_SOFTMAX)
+_REPACKED_EMBEDDING = "bfv_pack_lwes"
 
 
 class QuantizationScheme(ComponentRef, ABC):
@@ -43,6 +44,7 @@ class SymmetricPerRow(QuantizationScheme):
                 "activation_bits": {"enum": [4, 8]},
                 "causal_reduction": {"enum": ["prefix_f32"]},
                 "attention_softmax": {"enum": list(_ATTENTION_SOFTMAX)},
+                "embedding_lookup": {"enum": [_REPACKED_EMBEDDING]},
             },
             "required": ["weight_bits", "activation_bits"],
             "additionalProperties": False,
@@ -52,7 +54,8 @@ class SymmetricPerRow(QuantizationScheme):
 
     def __init__(self, *, weight_bits: int = 8, activation_bits: int = 8,
                  causal_reduction: str | None = None,
-                 attention_softmax: str | None = None) -> None:
+                 attention_softmax: str | None = None,
+                 embedding_lookup: str | None = None) -> None:
         if type(weight_bits) is not int or weight_bits not in {4, 8}:
             raise ConfigurationError("weight_bits must be 4 or 8")
         if type(activation_bits) is not int or activation_bits not in {4, 8}:
@@ -66,11 +69,17 @@ class SymmetricPerRow(QuantizationScheme):
                 raise ConfigurationError("unsupported attention_softmax")
             if causal_reduction is not None:
                 raise ConfigurationError("attention_softmax cannot be combined with causal_reduction")
+        if embedding_lookup is not None and (
+            embedding_lookup != _REPACKED_EMBEDDING or weight_bits != 8
+            or causal_reduction is not None or attention_softmax is not None
+        ):
+            raise ConfigurationError("embedding_lookup requires bfv_pack_lwes with ordinary 8-bit weights")
         super().__init__(
             self.descriptor.component,
             {"weight_bits": weight_bits, "activation_bits": activation_bits,
              **({"causal_reduction": causal_reduction} if causal_reduction is not None else {}),
-             **({"attention_softmax": attention_softmax} if attention_softmax is not None else {})},
+             **({"attention_softmax": attention_softmax} if attention_softmax is not None else {}),
+             **({"embedding_lookup": embedding_lookup} if embedding_lookup is not None else {})},
         )
 
     @classmethod

@@ -318,6 +318,59 @@ def test_interleaved_ckks_carries_state_through_protected_prefill_and_decode(exp
     assert checks["no_plaintext_token_ids_sent"]
 
 
+def test_repacked_bfv_embedding_rejects_more_than_eight_prefill_rows(tmp_path):
+    from pllm.profiles import MaskedLinearCpu
+    from pllm.quantization import SymmetricPerRow
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
+    model = pllm.Model.path(str(source))
+    composition = MaskedLinearCpu(model, quantization=SymmetricPerRow(embedding_lookup="bfv_pack_lwes"))
+    plan = pllm.lower_model((source / "config.json").read_bytes(), batch=1, max_input_tokens=9, max_new_tokens=2)
+    assert plan.runtime_schedule(MaskedLinearCpu(model)) is not None
+    with pytest.raises(ValueError, match="at most eight rows"):
+        plan.runtime_schedule(composition)
+
+
+@pytest.mark.integration
+@pytest.mark.he
+def test_repacked_bfv_embedding_executes_in_protected_prefill_and_decode(experiment, tmp_path, monkeypatch):
+    from pllm.metrics import Scenario
+    from pllm.quantization import SymmetricPerRow
+    from pllm.runtime.packed_embedding import client_repacked_rows
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+
+    pytest.importorskip("_sealapi_cpp")
+    phases = []
+
+    def check_rows(ids, vocabulary, width, gather, *, binding):
+        recovered = client_repacked_rows(ids, vocabulary, width, gather, binding=binding)
+        np.testing.assert_array_equal(recovered, gather(ids))
+        phases.append(ids.size)
+        return recovered
+
+    monkeypatch.setattr("pllm.runtime.packed_embedding.client_repacked_rows", check_rows)
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
+    experiment = experiment.with_params(
+        budget=pllm.ExecutionBudget(1, 4, 2),
+        pipeline__model=pllm.Model.path(str(source)),
+        pipeline__quantization=SymmetricPerRow(embedding_lookup="bfv_pack_lwes"),
+    )
+    m = measurement(tmp_path, inputs={"prompt": {"kind": "token_ids", "ids": [20, 21, 22, 23]}})
+    m.sampling = Sampling(processes=1, memory_bytes=4 << 30)
+    target = BenchmarkTarget.response(
+        experiment, scenario=Scenario.cold(max_output_tokens=2), local_dispatch=True,
+        expected_input_tokens=4, expected_output_tokens=2,
+    )
+    execute_target(target, m)
+    assert m.oracle["outcome"] == "passed"
+    assert phases == [4, 1]
+    checks = m.details["report"]["checks"]
+    assert checks["no_online_preparation_requests"]
+    assert checks["no_plaintext_prompt_bytes_sent"]
+    assert checks["no_plaintext_token_ids_sent"]
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("owner", ["python", "native"])
 @pytest.mark.parametrize("history", [False, True])

@@ -7,6 +7,7 @@ class SymmetricPerRow(QuantizationScheme):
     def __init__(
         self, *, weight_bits: int = 8, activation_bits: int = 8,
         causal_reduction: str | None = None, attention_softmax: str | None = None,
+        embedding_lookup: str | None = None,
     ) -> None: ...
     @classmethod
     def describe(cls) -> ComponentDescriptor: ...

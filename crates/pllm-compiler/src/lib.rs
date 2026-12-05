@@ -1957,6 +1957,17 @@ fn validate_decoder_linear_composition(
     {
         return Err("encrypted attention requires prepared masked linear and no prefix reuse".into());
     }
+    if repacked_embedding(pipeline)
+        && (pipeline
+            .components
+            .get("linear")
+            .is_none_or(|linear| linear.component != "pllm/masked-linear")
+            || ["boundary", "cache", "state", "verification", "nonlinear"]
+                .iter()
+                .any(|slot| pipeline.components.contains_key(*slot)))
+    {
+        return Err("repacked BFV embedding requires ordinary prepared masked linear".into());
+    }
     if pipeline.components.get("cache").is_some_and(|cache| {
         cache
             .params
@@ -2670,6 +2681,13 @@ fn encrypted_attention_softmax(pipeline: &ExperimentPipeline) -> bool {
     )
 }
 
+fn repacked_embedding(pipeline: &ExperimentPipeline) -> bool {
+    pipeline
+        .components
+        .get("quantization")
+        .is_some_and(|component| component.params.contains_key("embedding_lookup"))
+}
+
 fn valid_baseline_quantization(quantization: &ExperimentComponent) -> bool {
     let bits = |key: &str| {
         quantization
@@ -2690,7 +2708,13 @@ fn valid_baseline_quantization(quantization: &ExperimentComponent) -> bool {
                     .and_then(serde_json::Value::as_str)
                     == Some("prefix_f32")
                     || attention_softmax == Some("clipped_exp5_f32")
-                    || is_encrypted_attention_softmax(attention_softmax))))
+                     || is_encrypted_attention_softmax(attention_softmax)
+                     || (quantization
+                         .params
+                         .get("embedding_lookup")
+                         .and_then(serde_json::Value::as_str)
+                         == Some("bfv_pack_lwes")
+                         && bits("weight_bits") == Some(8)))))
         && matches!(bits("weight_bits"), Some(4 | 8))
         && matches!(bits("activation_bits"), Some(4 | 8))
 }

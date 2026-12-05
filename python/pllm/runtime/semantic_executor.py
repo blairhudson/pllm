@@ -96,6 +96,7 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         nonlinear_evaluator: Callable[[int, np.ndarray], np.ndarray] | None = None,
         causal_reduction: str | None = None,
         attention_softmax: str | None = None,
+        embedding_lookup: str | None = None,
         interleaved_ckks: Mapping[str, Any] | None = None,
         verification_lineage_limit: int = 1,
         boundary: object | None = None,
@@ -153,6 +154,16 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         ):
             raise TransformerClientError("unsupported attention softmax contract")
         self._attention_softmax = attention_softmax
+        self._embedding_binding = None
+        if embedding_lookup is not None:
+            from pllm.quantization import _REPACKED_EMBEDDING
+
+            stage = bundle.stages.get("token_lookup")
+            if (embedding_lookup != _REPACKED_EMBEDDING or self._compiled_binding is None
+                    or stage is None or stage.weight_bits != 8 or stage.client_weight is None
+                    or stage.client_aux_weight is not None or stage.out_features != self.hidden):
+                raise TransformerClientError("repacked BFV embedding requires its compiled local INT8 table")
+            self._embedding_binding = bytes.fromhex(self._compiled_binding.digest)
         if interleaved_ckks is not None:
             from .ckks_interleaved_cache import ClientInterleavedAttention
 
@@ -209,6 +220,8 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
             self._boundary.close()
 
     def _token_lookup(self, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        if self._embedding_binding is not None:
+            return self.bundle.local_token_lookup(ids, repacked_binding=self._embedding_binding), None
         if self._boundary is None:
             return super()._token_lookup(ids)
         result = self._boundary.token_lookup(ids)

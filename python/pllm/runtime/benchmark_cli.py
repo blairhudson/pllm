@@ -1499,14 +1499,13 @@ def build_comparison_report(
     numeric_contracts = []
     for experiment, candidate_report in candidates:
         components = experiment.pipeline.to_spec()["components"]
+        quantization = components.get("quantization", {}).get("params", {})
         numeric_contracts.append(json.dumps({
             "nonlinear": _comparison_nonlinear_component(components),
             "scheduler": _numeric_component(components.get("scheduler")),
             "state": components.get("state"),
-            "causal_reduction": components.get("quantization", {}).get("params", {}).get("causal_reduction"),
-            **({"attention_softmax": attention_softmax}
-               if (attention_softmax := components.get("quantization", {}).get("params", {}).get("attention_softmax"))
-               is not None else {}),
+            "causal_reduction": quantization.get("causal_reduction"),
+            **{key: quantization[key] for key in ("attention_softmax", "embedding_lookup") if key in quantization},
             **({"gkm": candidate_report["runtime_contract"]["numeric"]}
                if candidate_report.get("runtime_contract", {}).get("runtime_kind") == "gkm" else {}),
         }, sort_keys=True))

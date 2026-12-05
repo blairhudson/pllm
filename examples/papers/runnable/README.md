@@ -41,29 +41,30 @@ with the same installed dependencies and cached checkpoint.
 | [FuseFSS](fusefss.py) | Secret-shared floor rescale and sign on 32 gated MLP channels. | Local operator; the dealer and evaluators run in process. |
 | [SIGMA](sigma.py) | Masked-wire Q12 gated SiLU in the two-worker decoder. | Full PLLM request; workers handle masked/shared data and the trusted client holds the remaining decoder state. |
 | [Maverick](maverick.py) | Coded delegation for the complete first-layer query projection. | Local operator; no separate service. |
-| [BumbleBee](bumblebee.py) | BFV packed lookup of all embedding features. | Local operator; the vocabulary block is public, so the lookup only hides the offset. |
+| [BumbleBee](bumblebee.py) | BFV lookup and coefficient repacking for every embedding feature. | Full prepared PLLM request; the trusted client holds the public embedding table, selects the vocabulary block, and evaluates the encrypted lookup. |
 | [NEXUS](nexus.py) | Repeated-squaring CKKS softmax on the first head of layer zero. | Full prepared PLLM request; the client range-fits clear scores and evaluates CKKS locally. |
 | [THOR](thor.py) | Square/normalize CKKS softmax on the first head of layer zero. | Full prepared PLLM request; the client range-fits clear scores and evaluates CKKS locally. |
 | [CacheMir](cachemir.py) | Encrypted interleaved K/V persists across prefill and decode for two features of two heads in layer zero. | Full prepared PLLM request; the client evaluates CKKS and retires its cache with the response. The fifth token crosses both packing boundaries. |
 | [ROSETTA](rosetta.py) | BFV affine reciprocal lookup on the first head of layer zero. | Full prepared PLLM request; the client computes and encodes denominators and evaluates BFV locally. |
 
-The seven full PLLM requests run separate local roles and keep the prompt at
+The eight full PLLM requests run separate local roles and keep the prompt at
 the trusted client under their respective protocol assumptions. Co-location
 doesn't demonstrate non-collusion. GKM and SIGMA need several GiB of host
 headroom, and SIGMA can take many minutes. Normal admission and timeout checks
-apply. Each script defines its own PLLM composition. NEXUS, THOR, CacheMir, and
-ROSETTA use a four-token literal prompt and two output tokens. Their encrypted
-attention runs during prefill and cached decode. The other heads and layers use
-ordinary client-side attention, and the providers see only the normal prepared
-masked projection traffic. CacheMir's encrypted slice stays with the response
-and cannot be restored from a full-K/V snapshot.
+apply. Each script defines its own PLLM composition. BumbleBee, NEXUS, THOR,
+CacheMir, and ROSETTA use a four-token literal prompt and two output tokens.
+Their encrypted operators run during prefill and cached decode. The rest of
+attention uses ordinary client arithmetic, and providers see the normal
+prepared masked projection traffic. CacheMir's encrypted slice stays with
+the response and cannot be restored from a full-K/V snapshot. BumbleBee's
+vocabulary block and offset stay inside the client.
 
-The three operator examples use a trusted local Transformers decoder. Each
+The two operator examples use a trusted local Transformers decoder. Each
 feeds the first generated token back through the live PLLM operator to produce
 a second token and checks the operator against a numeric reference. On this
 prompt, the recorded runs generated ` jumps over`, matching the FP32 control.
 No prompt is sent to a remote service; these runs do not establish private
-serving for those three methods.
+serving for those two methods.
 
 See [recorded results and limitations][results] for the measured runs.
 

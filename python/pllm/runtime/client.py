@@ -3448,17 +3448,18 @@ class RuntimeClient(_DeliveryOwner):
                 composition = MaskedLinearCpu(Model(state.bundle.model_id), quantization=numeric)
         quantization = composition.components.get("quantization")
         explicit_attention = quantization is not None and "attention_softmax" in quantization.params
+        repacked_embedding = quantization is not None and "embedding_lookup" in quantization.params
         client_state = composition.components.get("state")
         encrypted_state = client_state is not None and "interleaved_ckks" in client_state.params
-        if encrypted_state or (
+        if repacked_embedding or encrypted_state or (
             explicit_attention and quantization.params["attention_softmax"] in _ENCRYPTED_ATTENTION_SOFTMAX
         ):
             try:
                 import _sealapi_cpp  # noqa: F401
             except ImportError as exc:
-                raise ModelError("encrypted attention requires PLLM's he extra") from exc
+                raise ModelError("selected encrypted client operator requires PLLM's he extra") from exc
             if self.prefill_cache_bytes:
-                raise ModelError("encrypted attention cannot use prefill reuse")
+                raise ModelError("selected encrypted client operator cannot use prefill reuse")
         try:
             plan = lower_model(
                 semantic_source_config(state.bundle.cfg),
@@ -3471,6 +3472,8 @@ class RuntimeClient(_DeliveryOwner):
                 raise
             # Existing import-only decoders stay on the already admitted
             # runtime graph until they lower into the shared semantic IR.
+            if repacked_embedding:
+                raise ModelError("repacked BFV embedding requires a semantic decoder adapter") from exc
             if explicit_attention:
                 raise ModelError("selected attention softmax requires a semantic decoder adapter") from exc
             if state.privacy_mode == "client_only" or "state" in composition.components:
@@ -3486,6 +3489,8 @@ class RuntimeClient(_DeliveryOwner):
         if not coverage.complete and not verified:
             # Existing runtime-only operators remain on their separately admitted
             # path until their generic compiler capabilities are implemented.
+            if repacked_embedding:
+                raise ModelError("repacked BFV embedding has incomplete compiler coverage")
             if explicit_attention:
                 raise ModelError("selected attention softmax has incomplete compiler coverage")
             if state.privacy_mode == "client_only" or "state" in composition.components:

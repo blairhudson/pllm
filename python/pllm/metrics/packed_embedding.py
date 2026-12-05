@@ -16,6 +16,11 @@ import tempfile
 import time
 
 from pllm.configuration import ConfigurationError
+from pllm.runtime.packed_embedding import (
+    _context, _DEGREE, _FRAME_BYTES, _PARAMETER_FRAME_BYTES, _WIDTHS,
+    table_allocation_bound,
+)
+from pllm.runtime.seal_frames import load_frame as _load_frame, save_frame as _save_frame
 from .operator_benchmarks import (
     _OperatorBenchmark, _sdk_digest, OperatorBenchmarkQuality, OperatorBenchmarkReport,
     OperatorBenchmarkResources, OperatorBenchmarkSample, OperatorCitation,
@@ -26,43 +31,6 @@ _SOURCE = OperatorCitation(
     "https://arxiv.org/abs/2405.16241", "5a242b1a65ceaaaa256a3f02fd0d3cc6eb40c249ca39c0e645502176520711be",
     "Sections 4.1–4.2 one-hot coefficient and 13-bit mixed-width packing; full ciphertext replies and local half-gates conversion replace PackLWEs and SiRNN",
 )
-_DEGREE, _MODULUS = 4096, 8192
-_FRAME_BYTES = 2 * _DEGREE * 8 + 4096
-_PARAMETER_FRAME_BYTES = 512
-_WIDTHS = {"int8": (8,), "int4": (4, 4), "mixed_4_3_3": (4, 3, 3)}
-
-
-from pllm.runtime.seal_frames import load_frame as _load_frame, save_frame as _save_frame
-
-
-def _context(seal, *, key_switching=False, coefficient_bits=50):
-    parameters = seal.EncryptionParameters(seal.SCHEME_TYPE.BFV)
-    parameters.set_poly_modulus_degree(_DEGREE)
-    parameters.set_coeff_modulus(seal.CoeffModulus.Create(_DEGREE,
-        [coefficient_bits, coefficient_bits] if key_switching else [coefficient_bits]))
-    parameters.set_plain_modulus(_MODULUS)
-    context = seal.SEALContext(parameters, True, seal.SEC_LEVEL_TYPE.TC128)
-    if not context.parameters_set():
-        raise RuntimeError("SEAL rejected the fixed 128-bit-security parameter set")
-    return parameters, context
-
-
-def table_allocation_bound(rows, columns, precision, repacking):
-    lanes_per_coefficient = len(_WIDTHS[precision])
-    padded_rows = 1 << (rows - 1).bit_length()
-    packed_columns = (columns + lanes_per_coefficient - 1) // lanes_per_coefficient
-    columns_per_polynomial = _DEGREE // padded_rows
-    polynomials = (packed_columns + columns_per_polynomial - 1) // columns_per_polynomial
-    allocation = 64 * (1 << 20) + 4 * rows * columns + 32 * polynomials * _DEGREE * 2
-    if allocation > 128 * (1 << 20):
-        raise ConfigurationError("embedding reference exceeds the 128 MiB allocation estimate")
-    if repacking is not None:
-        from .repacked_embedding import allocation_bound
-
-        allocation = allocation_bound(allocation, padded_rows, polynomials, packed_columns, repacking)
-    return padded_rows, polynomials, allocation
-
-
 def _sample(seal, native, texts, geometry, precision, token, directory):
     """One fresh HE keypair; each response and conversion is consumed serially."""
     sample_start = time.perf_counter()

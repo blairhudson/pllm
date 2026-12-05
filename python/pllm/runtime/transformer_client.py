@@ -1732,28 +1732,39 @@ class ClientBundle:
             result = result + stage.bias
         return np.ascontiguousarray(result, dtype=np.float32)
 
-    def local_token_lookup(self, token_ids: np.ndarray) -> np.ndarray:
+    def local_token_lookup(self, token_ids: np.ndarray, *, repacked_binding: bytes | None = None) -> np.ndarray:
         stage = self.stages["token_lookup"]
         if stage.client_weight is None or stage.client_weight_scales is None:
             raise TransformerClientError("token lookup has no local weight")
         ids = np.asarray(token_ids, dtype=np.int64).reshape(-1)
         if ids.size and (int(ids.min()) < 0 or int(ids.max()) >= stage.in_features):
             raise TransformerClientError("token id outside model vocabulary")
-        if stage.client_weight_layout == "embedding":
-            values = (_paged_gather_rows(stage.client_weight, ids) if isinstance(stage.client_weight, PagedGEMM)
-                      else stage.client_weight[ids])
+        transposed = stage.client_weight_layout == "transposed_embedding"
+        if stage.client_weight_layout not in {"embedding", "transposed_embedding"}:
+            raise TransformerClientError("token lookup has invalid local weight layout")
+
+        def gather(indices):
+            if isinstance(stage.client_weight, PagedGEMM):
+                return _paged_gather_rows(stage.client_weight, indices, columns=transposed)
+            return stage.client_weight[:, indices].T if transposed else stage.client_weight[indices]
+
+        if repacked_binding is None:
+            values = gather(ids)
+        else:
+            from .packed_embedding import client_repacked_rows
+
+            values = client_repacked_rows(
+                ids, stage.in_features, stage.out_features, gather, binding=repacked_binding,
+            )
+        if not transposed:
             result = (
                 values.astype(np.float32) * stage.client_weight_scales[ids, None]
             )
-        elif stage.client_weight_layout == "transposed_embedding":
-            values = (_paged_gather_rows(stage.client_weight, ids, columns=True) if isinstance(stage.client_weight, PagedGEMM)
-                      else stage.client_weight[:, ids].T)
+        else:
             qmax = signed_qmax(stage.activation_bits)
             integer = values.astype(np.int32) * qmax
             scales = np.full(ids.size, np.float32(1.0 / qmax), dtype=np.float32)
             result = dequantize_matmul(integer, scales, stage.client_weight_scales)
-        else:
-            raise TransformerClientError("token lookup has invalid local weight layout")
         if stage.client_aux_weight is not None:
             assert stage.client_aux_scales is not None
             qmax = signed_qmax(stage.activation_bits)

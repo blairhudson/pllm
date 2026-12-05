@@ -930,6 +930,7 @@ class RuntimeComposition:
     provider_artifact_cache_bytes: int = 0
     causal_reduction: str | None = None
     attention_softmax: str | None = None
+    embedding_lookup: str | None = None
     prepared_output_encoding: str = "raw"
     preparation_storage: str = "resident"
     preparation_kernel: str = "native"
@@ -1481,7 +1482,8 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             quantization.component != SymmetricPerRow.descriptor.component
             or set(quantization.params) not in ({"weight_bits", "activation_bits"},
                 {"weight_bits", "activation_bits", "causal_reduction"},
-                {"weight_bits", "activation_bits", "attention_softmax"})
+                {"weight_bits", "activation_bits", "attention_softmax"},
+                {"weight_bits", "activation_bits", "embedding_lookup"})
             or ("causal_reduction" in quantization.params
                 and quantization.params["causal_reduction"] != "prefix_f32")
             or any(
@@ -1504,6 +1506,13 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
                 and ("cache" in pipeline.components or identities.get("linear") != "pllm/masked-linear"))
         ):
             return None
+        if "embedding_lookup" in quantization.params and (
+            quantization.params["embedding_lookup"] != "bfv_pack_lwes"
+            or quantization.params["weight_bits"] != 8
+            or identities.get("linear") != "pllm/masked-linear"
+            or {"boundary", "cache", "state", "verification", "nonlinear"} & pipeline.components.keys()
+        ):
+            return None
         del identities["quantization"]
     bits = (
         {
@@ -1511,6 +1520,7 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             "activation_bits": quantization.params["activation_bits"],
             "causal_reduction": quantization.params.get("causal_reduction"),
             "attention_softmax": quantization.params.get("attention_softmax"),
+            "embedding_lookup": quantization.params.get("embedding_lookup"),
         }
         if quantization is not None and equalization_digest is None
         else {}

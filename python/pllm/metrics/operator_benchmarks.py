@@ -74,6 +74,8 @@ def _sdk_digest(runner: str) -> str:
         sources += (("pllm.passes", "__init__.py"), ("pllm.metrics", "token_pruning.py"))
     if runner in ("packed_embedding.py", "repacked_embedding.py", "encrypted_linear.py", "encrypted_softmax.py"):
         sources += (("pllm.runtime", "seal_frames.py"),)
+    if runner in ("packed_embedding.py", "repacked_embedding.py"):
+        sources += (("pllm.runtime", "packed_embedding.py"),)
     if runner == "encrypted_linear.py":
         sources += (("pllm.protocols", "packed_encrypted.py"), ("pllm.runtime", "ckks_reference.py"))
     if runner == "encrypted_softmax.py":
