@@ -15,6 +15,43 @@ trained request, a feasibility refusal and an operator experiment.
 | **CacheMir-inspired encrypted cache**: execute native interleaved placement over CKKS and read encrypted attention across K-tile and V-group boundaries. | Two heads, five tokens, periodic eight-slot layout, bounded polynomial softmax. Evaluation receives no decryption key. | [Encrypted KV and attention](cachemir-encrypted-interleaved-cache.json). |
 | **ROSETTA-inspired affine lookup**: use encrypted selector bits to rotate an encrypted affine accumulator. | Four dyadic segments and four cells per segment in exact BFV; index bits and local coordinates are supplied encrypted. | [Encrypted reciprocal lookup](rosetta-encrypted-affine-lookup.json): 48/48 exact fixed-point outputs, maximum absolute reciprocal error `0.00902`. |
 
+### All ten adaptations on Qwen2.5-0.5B-Instruct
+
+[GKM](../gkm-sdk/qwen-response.md) and [PUMA](puma-prepared-qwen-0.5b.json)
+already generate on the pinned checkpoint. The other eight use one local FP32
+Qwen forward pass on an eight-token public prompt and run PLLM operators on
+the resulting layer-zero tensors. The forward pass supplies inputs; the
+operators are checked separately from token generation.
+
+| Adaptation | Qwen inputs and checked result |
+|---|---|
+| SIGMA | Masked-wire `SiLU(gate) × up` on 32 channels of the last token. All 32 fixed-point results exact; maximum error vs. float SiLU product `0.00196`. |
+| FuseFSS | Floor rescale from Q24 to Q12 on the corresponding 32 gated MLP activations. All 64 floor/sign outputs exact. |
+| Maverick | Full 896×896 layer-zero query projection and one real activation, quantized to i8. All 896 integer dots exact; dequantized projection with source bias differs from FP32 by at most `0.038`. |
+| BumbleBee | One actual prompt token in a rebased 32-row vocabulary block, with 32 embedding features. BFV PackLWEs and party-local conversion match all 32 i8 coefficients exactly. |
+| NEXUS | Repeated-squaring CKKS softmax on an eight-score causal row. Eight outputs within `0.0002` of softmax on the adapted scores. |
+| THOR | Square/normalize CKKS softmax on the same row. Eight outputs within `0.0002` of softmax on the adapted scores. |
+| CacheMir | Selected two-feature post-RoPE Q/K slice and matching V from one GQA group, with Qwen's attention scale. The fifth append crosses both packing boundaries. All 8,192 slots agree with the dense approximation within `0.00001`. |
+| ROSETTA | BFV affine reciprocal on the eight max-shifted causal denominators from one Qwen attention head. All eight fixed-point outputs are exact; max error vs. the reciprocal of the original denominator is `0.00686`. |
+
+NEXUS and THOR center the score row and divide it by eight to fit the existing
+CKKS domain. This changes clear softmax probabilities by up to `0.0827` before
+encryption. CacheMir's coordinates were selected to fit its small-score profile.
+ROSETTA uses client-side segment/coordinate encoding before the encrypted
+lookup. These single-run checks cover the named operators and give no
+whole-model quality or serving comparison.
+
+Use the `quality` and `he` extras, with the pinned checkpoint already cached:
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
+  uv run --no-sync python -m examples.benchmarks.qwen_paper_operators \
+  --output target/qwen-paper-operators.json
+```
+
+The [ordinary benchmark output](qwen-paper-operators.json) includes native
+oracle checks, approximation errors and operator timings.
+
 ### Encrypted cache and affine lookup
 
 These local operator runs use the existing `he` extra. CacheMir's fifth append

@@ -12,6 +12,7 @@ from pllm.runtime import ckks_reference
 from pllm.runtime.ckks_interleaved_cache import InterleavedCKKSCache
 
 HEADS, HEAD_DIM, PERIOD = 2, 2, 8
+SCORE_BOUND = 0.25
 KEYS = (
     (.25, -.125, -.375, .125),
     (.125, .25, .5, -.25),
@@ -29,29 +30,38 @@ VALUES = (
 QUERY = (.375, -.25, -.125, .375)
 
 
-def _oracle():
+def _oracle(keys, values, query):
     # Direct dense reference: it does not use ciphertext placement, masks,
     # rotations or the multiplication-tree implementation of the reciprocal.
     approximate, exact = [], []
     for head in range(HEADS):
         columns = range(head * HEAD_DIM, (head + 1) * HEAD_DIM)
-        scores = [sum(QUERY[i] * key[i] for i in columns) / math.sqrt(HEAD_DIM) for key in KEYS]
+        scores = [sum(query[i] * key[i] for i in columns) / math.sqrt(HEAD_DIM) for key in keys]
+        if any(not abs(score) <= SCORE_BOUND for score in scores):
+            raise ValueError("attention slice scores must be in [-1/4, 1/4]")
         weights = [(1 + score / 2)**2 / len(scores) for score in scores]
         denominator = sum(weights)
         inverse = (1 - (1 - denominator)**4) / denominator
         exact_weights = [math.exp(score) for score in scores]
         for i in columns:
-            approximate.append(inverse * sum(w * value[i] for w, value in zip(weights, VALUES, strict=True)))
-            exact.append(sum(w * value[i] for w, value in zip(exact_weights, VALUES, strict=True))
+            approximate.append(inverse * sum(w * value[i] for w, value in zip(weights, values, strict=True)))
+            exact.append(sum(w * value[i] for w, value in zip(exact_weights, values, strict=True))
                          / sum(exact_weights))
     return approximate, exact
 
 
-def benchmark():
+def benchmark(*, keys=KEYS, values=VALUES, query=QUERY):
+    """Run the five-token boundary workload with generated or caller-owned rows."""
     import _sealapi_cpp as seal
     from pllm import _native
 
-    layout = json.loads(_native.ckks_interleaved_cache_layout(PERIOD, HEADS, HEAD_DIM, len(KEYS)))
+    if len(keys) != len(KEYS) or len(values) != len(KEYS):
+        raise ValueError("boundary workload requires five key rows and five value rows")
+    if any(len(row) != HEADS * HEAD_DIM or not all(map(math.isfinite, row))
+           for row in (*keys, *values, query)):
+        raise ValueError("cache inputs require one finite value per head feature")
+    approximate, exact = _oracle(keys, values, query)
+    layout = json.loads(_native.ckks_interleaved_cache_layout(PERIOD, HEADS, HEAD_DIM, len(keys)))
     output_slots = [slot for head in layout["output_slots"] for slot in head]
     with tempfile.TemporaryDirectory(prefix="pllm-ckks-kv-") as directory:
         client, provider, metadata = ckks_reference.setup(
@@ -73,16 +83,16 @@ def benchmark():
             client.encryptor.encrypt(plain, cipher)
             return cipher
 
-        for key, value in zip(KEYS[:-1], VALUES[:-1], strict=True):
+        for key, value in zip(keys[:-1], values[:-1], strict=True):
             cache.append(encrypt(key), encrypt(value))
         before = cache.ciphertext_counts
-        key, value, query = encrypt(KEYS[-1]), encrypt(VALUES[-1]), encrypt(QUERY)
+        key, value, encrypted_query = encrypt(keys[-1]), encrypt(values[-1]), encrypt(query)
         started = time.perf_counter()
         cache.append(key, value)
         append_seconds = time.perf_counter() - started
         after = cache.ciphertext_counts
         started = time.perf_counter()
-        result = cache.attention(query)
+        result = cache.attention(encrypted_query)
         read_seconds = time.perf_counter() - started
         remaining_depth = arithmetic.level(result)
         plain = seal.Plaintext()
@@ -90,7 +100,6 @@ def benchmark():
         decoded = client.encoder.decode_double(plain)
         client.retire()
         provider.retire()
-    approximate, exact = _oracle()
     expected = [0.0] * PERIOD
     for slot, ref in zip(output_slots, approximate, strict=True):
         expected[slot] = ref
@@ -103,7 +112,7 @@ def benchmark():
         "experiment": "cachemir-inspired-encrypted-interleaved-cache",
         "scheme": "CKKS", "degree": metadata["parameters"]["degree"],
         "heads": HEADS, "head_dim": HEAD_DIM, "logical_slots": PERIOD,
-        "checked_slots": len(decoded), "attention_tokens": len(KEYS),
+        "checked_slots": len(decoded), "attention_tokens": len(keys),
         "ciphertexts_before_append": before, "ciphertexts_after_append": after,
         "max_abs_ckks_error": error,
         "max_abs_softmax_error": max(abs(decoded[slot] - ref) for slot, ref in zip(output_slots, exact, strict=True)),

@@ -1,0 +1,1422 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox jumps over the fence",
+  "input_tokens": 8,
+  "reference_next_token": 11,
+  "scope": "public FP32 Qwen forward; independent local operator evaluations outside the decoder",
+  "operators": {
+    "sigma": {
+      "method": "masked-wire-gated-block",
+      "configuration_digest": "7c9f82650828ba3ddf9b01a26025967b3b78a6437e82aa158acb3a010516b22d",
+      "numeric_contract_digest": "9f7916215f40dc48e4700d0cad6766299f88ba7f5589181441a6e9446515bfbc",
+      "native_implementation_digest": "176222bf3e91fe37d72193a396e5db9997eee7802353ada4a6c0bbeae75217f9",
+      "sdk_implementation_digest": "fd51b8935c2bc61d6726ae4013b10ff6b9eb8a9f27ab4b6bf1117b8c1a38bc23",
+      "input_source": "caller-owned; supply inputs again for replay",
+      "resources": {
+        "raw_key_payload_bytes_per_party": [
+          36496,
+          36496
+        ],
+        "raw_key_payload_bits_per_party": [
+          291968,
+          291968
+        ],
+        "peer_frame_bytes_by_direction": [
+          1700,
+          1700
+        ],
+        "peer_payload_bits": 17216,
+        "peer_rounds": 8,
+        "public_table_bytes_per_party": 8192,
+        "protocol_allocation_estimate_bytes": 4999168,
+        "client_mask_payload_estimate_bytes": 480,
+        "client_entry_exit_payload_estimate_bytes": 800,
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "key_payload_bytes_by_operation": null,
+        "expanded_correlation_bytes_per_party": null,
+        "prf_field_evaluations_per_party": null,
+        "public_table_bytes_by_party": null,
+        "setup_frame_bytes_by_operation": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_scale_bits": null
+      },
+      "quality": {
+        "checked_outputs": 32,
+        "exact_integer_outputs": 32,
+        "float_reference": "Python float64 SiLU(gate) * up on supplied Q24 inputs; operator error only",
+        "maximum_absolute_error": 0.0019521970329254915,
+        "mean_absolute_error": 0.00045002969323383336,
+        "base_profile_exact_outputs": null,
+        "maximum_encoded_profile_error": null,
+        "absolute_tolerance": null,
+        "outputs_within_tolerance": null,
+        "maximum_profile_absolute_error": null,
+        "mean_profile_absolute_error": null,
+        "maximum_normalization_error": null
+      },
+      "samples": [
+        {
+          "issuance_seconds": 0.01779775,
+          "online_seconds": 0.009138917,
+          "clear_seconds": 1.6041e-05,
+          "native_call_process_cpu_seconds": 0.02751,
+          "peer_frame_bytes_by_phase": [
+            [
+              98,
+              98
+            ],
+            [
+              450,
+              450
+            ],
+            [
+              118,
+              118
+            ],
+            [
+              238,
+              238
+            ],
+            [
+              238,
+              238
+            ],
+            [
+              238,
+              238
+            ],
+            [
+              82,
+              82
+            ],
+            [
+              238,
+              238
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "correlation_expansion_seconds": 0.0,
+          "input_sharing_seconds": 0.0,
+          "evaluation_seconds": null,
+          "verification_seconds": null,
+          "homomorphic_operations": null,
+          "minimum_remaining_depth": null
+        }
+      ],
+      "citations": [
+        {
+          "paper_id": "sigma",
+          "title": "SIGMA: Secure GPT Inference with Function Secret Sharing",
+          "url": "https://petsymposium.org/popets/2024/popets-2024-0107.php",
+          "source_sha256": "f911b715b0e0523fa4d77f21c28c6a0440c5be781e67b5b30419f20e505a6ebf",
+          "scope": "Sections 2.5\u20132.6, 4.2.2, 5.1 and Figure 7: gap shifts, residual SiLU and masked wires; CPU/Q12 adaptation"
+        },
+        {
+          "paper_id": "grotto",
+          "title": "Grotto: Screaming fast (2 + 1)-PC for Z2^n via (2, 2)-DPFs",
+          "url": "https://eprint.iacr.org/2023/108",
+          "source_sha256": "f476bca15ac55a0b8f2c1df86f0dd98e7b370bbafc8facc29c7dd9bd99be391c",
+          "scope": "Sections 5\u20136: suffix-parity comparison using early-terminated Boolean DPFs"
+        },
+        {
+          "paper_id": "pika",
+          "title": "Pika: Secure Computation using Function Secret Sharing over Rings",
+          "url": "https://eprint.iacr.org/2022/826",
+          "source_sha256": "52af6d2c46f366ed3756982c0f2c24831743de4b2a5e5be6f5c9ab51af0710ba",
+          "scope": "Boolean-DPF signed lookup and sign correction; optional party-local random-field seeding is a PLLM encoding"
+        },
+        {
+          "paper_id": "fusefss",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "scope": "Section 4.3, Appendix E and I.1: multi-view masked-input fusion of shifts and predicates; charged complete-block post-processing"
+        }
+      ],
+      "environment": {
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.15",
+        "pllm": "0.1.0a2",
+        "native": "0.1.0-alpha.2"
+      },
+      "limitations": [
+        "Trusted local dealer/client and two in-process evaluators; no independent cryptographic review",
+        "Fixed floor/Q12 approximation; scoped masked-input fusion, not the general FuseFSS compiler or paper GPU systems",
+        "Key payloads count the selected full/seeded encoding including party-local seeds, excluding packet headers; client-mask and entry/exit bytes are estimates",
+        "Issuance includes key generation, encoding and local worker reconstruction; expanded keys retain the same allocation bound",
+        "Peer bytes are serialized local frames, not physical wire; public tables are separate storage",
+        "Allocation estimate is not measured peak memory; phase wall timings include local roles and client boundary",
+        "No protected float conversion, compiled tensor schedule, whole-model quality or serving recommendation",
+        "Caller-owned inputs and outputs are omitted; reports contain derived aggregate approximation errors"
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "configuration": {
+        "component": {
+          "component": "pllm/masked-wire-gated-multiply-q12/v1",
+          "params": {
+            "layout": "fused"
+          }
+        },
+        "lanes": 32,
+        "samples": 1,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "median_online_seconds": 0.009138917,
+      "median_issuance_seconds": 0.01779775,
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "paper_coverage": "component-reference",
+      "sdk_availability": "operator-benchmark",
+      "benchmark_status": "completed",
+      "resources_scope": "per-sample",
+      "whole_model_executable": false,
+      "independent_role_transport": false,
+      "privacy_reviewed": false,
+      "full_wire_bytes": null,
+      "peak_memory_bytes": null,
+      "checkpoint_quality": null
+    },
+    "fusefss": {
+      "method": "shared-signed-rescale",
+      "configuration_digest": "f3dc04dd4b7d47c641d5e70bf32573ba3af8900347f52f49d8bfb4490b1f63d4",
+      "numeric_contract_digest": "65ac0e62f65b67490063af2c9f11e5eb09d08b99b95f27c501060b77f07931e4",
+      "native_implementation_digest": "befa642a85721b7827fc4a24a09e6417137678e5efcd4d72ead011da40867f25",
+      "sdk_implementation_digest": "4db86f0df48c0fcfd828e992a44a7bab2d01dfbf908bb333c5bb4336dfbabdea",
+      "input_source": "caller-owned; supply inputs again for replay",
+      "resources": {
+        "raw_key_payload_bytes_per_party": [
+          32768,
+          32768
+        ],
+        "raw_key_payload_bits_per_party": [
+          262144,
+          262144
+        ],
+        "peer_frame_bytes_by_direction": [
+          206,
+          206
+        ],
+        "peer_payload_bits": 2048,
+        "peer_rounds": 1,
+        "public_table_bytes_per_party": 0,
+        "protocol_allocation_estimate_bytes": 524288,
+        "client_mask_payload_estimate_bytes": 128,
+        "client_entry_exit_payload_estimate_bytes": 768,
+        "role_names": [
+          "party_0",
+          "party_1"
+        ],
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "key_payload_bytes_by_operation": null,
+        "expanded_correlation_bytes_per_party": null,
+        "prf_field_evaluations_per_party": null,
+        "public_table_bytes_by_party": null,
+        "setup_frame_bytes_by_operation": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_scale_bits": null
+      },
+      "quality": {
+        "checked_outputs": 64,
+        "exact_integer_outputs": 64,
+        "float_reference": "Float64 x / 2**shift in output integer units; original-input sign checked independently",
+        "maximum_absolute_error": 0.99609375,
+        "mean_absolute_error": 0.6123275756835938,
+        "base_profile_exact_outputs": null,
+        "maximum_encoded_profile_error": null,
+        "absolute_tolerance": null,
+        "outputs_within_tolerance": null,
+        "maximum_profile_absolute_error": null,
+        "mean_profile_absolute_error": null,
+        "maximum_normalization_error": null
+      },
+      "samples": [
+        {
+          "issuance_seconds": 0.006583625,
+          "online_seconds": 0.010837541,
+          "clear_seconds": 4.25e-06,
+          "native_call_process_cpu_seconds": 0.017654,
+          "peer_frame_bytes_by_phase": [
+            [
+              206,
+              206
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "correlation_expansion_seconds": 0.0,
+          "input_sharing_seconds": 0.0,
+          "evaluation_seconds": null,
+          "verification_seconds": null,
+          "homomorphic_operations": null,
+          "minimum_remaining_depth": null
+        }
+      ],
+      "citations": [
+        {
+          "paper_id": "fusefss",
+          "title": "FuseFSS: Efficient Secure LLM Inference with Function Secret Sharing",
+          "url": "https://arxiv.org/abs/2606.09551",
+          "source_sha256": "6109399761ab0cc1ca6eb617fec1a811cbe59d474455ce3549467e5a5b77cbf0",
+          "scope": "Signed truncate/reduce and sign-extension fusion; bounded helper adaptation, not the general compiler or paper wire layout"
+        },
+        {
+          "paper_id": "fss-mixed",
+          "title": "Function Secret Sharing for Mixed-Mode and Fixed-Point Secure Computation",
+          "url": "https://eprint.iacr.org/2020/1392",
+          "source_sha256": "dc94c63a77a5cb52cfd12b186a327d045de4a1fc662060c1de6412b334f4fcf4",
+          "scope": "Figure 1 compact DCF; Section 4.1/Figure 14 universal interval-key backend when selected"
+        }
+      ],
+      "environment": {
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.15",
+        "pllm": "0.1.0a2",
+        "native": "0.1.0-alpha.2"
+      },
+      "limitations": [
+        "Trusted in-process dealer/client and two one-use evaluators; no independent security review or role transport",
+        "Bounded truncate/reduce plus sign-extension fusion; no FuseFSS general compiler or GPU-system reproduction",
+        "Floor is paper-derived; ties-even is PLLM's extension; original-input sign is a separate output",
+        "Generic 32-bit additive comparison outputs; these are not SIGMA's Boolean-DPF GapARS costs",
+        "Raw keys omit dealer metadata and offline framing; peer bytes include local frame headers, not physical wire",
+        "Client estimates count a transient input share and 32-bit input/output shares; no measured client transport",
+        "Online wall time includes input sharing and client reconstruction; issuance is separate; local roles run sequentially",
+        "Allocation is an estimate; no measured peak memory, Qwen numeric mapping, whole-decoder execution or serving recommendation",
+        "Inputs and outputs are omitted; aggregate rounding error is retained; custom inputs must be supplied for replay"
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "configuration": {
+        "component": {
+          "component": "pllm/shared-rescale/v1",
+          "params": {
+            "backend": "interval_dcf",
+            "bits": 32,
+            "layout": "fused",
+            "rounding": "floor",
+            "shift": 12
+          }
+        },
+        "lanes": 32,
+        "samples": 1,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "median_online_seconds": 0.010837541,
+      "median_issuance_seconds": 0.006583625,
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "paper_coverage": "component-reference",
+      "sdk_availability": "operator-benchmark",
+      "benchmark_status": "completed",
+      "resources_scope": "per-sample",
+      "whole_model_executable": false,
+      "independent_role_transport": false,
+      "privacy_reviewed": false,
+      "full_wire_bytes": null,
+      "peak_memory_bytes": null,
+      "checkpoint_quality": null
+    },
+    "maverick": {
+      "method": "maverick-raa-matvec",
+      "configuration_digest": "f130902447090b09af2958d35f908b7306675cf8edb02287aa1b9f9b23d60d82",
+      "numeric_contract_digest": "sha256:86bfa2e02436b10b43c345cc8858b2527e2ee6a6a5ca3f312e7d02546ec45c10",
+      "native_implementation_digest": "0eff20573b9dd451da6e8c2bafaa9ea61450b3141a94347635947d0a2cbf146c",
+      "sdk_implementation_digest": "dc5a4a98a274e3db037740d53403e55ad0bb63247820e13f97fda298e9d58727",
+      "input_source": "caller-owned",
+      "resources": {
+        "raw_key_payload_bytes_per_party": [
+          7168,
+          0
+        ],
+        "raw_key_payload_bits_per_party": [
+          57344,
+          0
+        ],
+        "peer_frame_bytes_by_direction": [
+          0,
+          0
+        ],
+        "peer_payload_bits": 0,
+        "peer_rounds": 0,
+        "public_table_bytes_per_party": 0,
+        "protocol_allocation_estimate_bytes": 53858560,
+        "client_mask_payload_estimate_bytes": 0,
+        "client_entry_exit_payload_estimate_bytes": 7168,
+        "role_names": [
+          "client",
+          "evaluator"
+        ],
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "key_payload_bytes_by_operation": [
+          [
+            "one-use-query-payload",
+            7168,
+            0
+          ]
+        ],
+        "expanded_correlation_bytes_per_party": null,
+        "prf_field_evaluations_per_party": null,
+        "public_table_bytes_by_party": [
+          51724288,
+          802816
+        ],
+        "setup_frame_bytes_by_operation": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_scale_bits": null
+      },
+      "quality": {
+        "checked_outputs": 896,
+        "exact_integer_outputs": 896,
+        "float_reference": "Exact Python signed-integer dot products; floating-point model fidelity not measured",
+        "maximum_absolute_error": 0.0,
+        "mean_absolute_error": 0.0,
+        "base_profile_exact_outputs": null,
+        "maximum_encoded_profile_error": null,
+        "absolute_tolerance": null,
+        "outputs_within_tolerance": null,
+        "maximum_profile_absolute_error": null,
+        "mean_profile_absolute_error": null,
+        "maximum_normalization_error": null
+      },
+      "samples": [
+        {
+          "issuance_seconds": 0.004178292,
+          "online_seconds": 0.0067709580000000005,
+          "clear_seconds": 0.001473875,
+          "native_call_process_cpu_seconds": 1.069415,
+          "peer_frame_bytes_by_phase": [],
+          "public_setup_seconds": 1.057182709,
+          "correlation_expansion_seconds": 0.0,
+          "input_sharing_seconds": 0.0,
+          "evaluation_seconds": 0.005090708,
+          "verification_seconds": 0.00168025,
+          "homomorphic_operations": null,
+          "minimum_remaining_depth": null
+        }
+      ],
+      "citations": [
+        {
+          "paper_id": "maverick",
+          "title": "Maverick: Private and Verifiable LLM Inference Made Practical via Matrix-Vector Multiplication Delegation",
+          "url": "https://arxiv.org/abs/2609.10264v1",
+          "source_sha256": "c9570fdeb51a26f9d707bcc7bf485f2001e7d3e15ebdf34815123935a1e8e2a0",
+          "scope": "Protocol 3, Eq. (1), Appendices A/B; BabyBear RAA algebra without distance or dual-LPN certification"
+        }
+      ],
+      "environment": {
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.15",
+        "pllm": "0.1.0a2",
+        "native": "0.1.0-alpha.2"
+      },
+      "limitations": [
+        "RAA distance and dual-LPN privacy are uncertified; conditional checks and fresh masks are not security proofs",
+        "Appendix B's cited field range q > 2^31 excludes BabyBear; the seeded code ensemble has no distance certificate",
+        "Privacy sparsity follows conditional Eq. (1); verification uses two fresh weight-41 challenges after the response",
+        "Public P, Q and code payload stay client-owned; the evaluator's public i8 matrix is counted separately",
+        "Key fields count total one-use masked-input/correction payload across serial queries, with only one query live at once",
+        "Boundary bytes estimate raw field requests/replies; no wire codec, measured peer frames or authenticated transport exists",
+        "Every sample builds fresh preprocessing; public setup, mask issuance, evaluation, verification and clear control are separate",
+        "online_seconds includes evaluation plus verification; issuance requires the input and must be added to complete query time",
+        "Native CPU includes setup/control; the independent Python oracle, import and distribution are outside those timings",
+        "Native allocation estimate prices copied weights, inputs, outputs and scratch; Python objects, allocator/RSS and OS cache are unmeasured",
+        "No public-seed input masks, reusable query handles, batch Protocol 2, decoder binding or checkpoint-quality result",
+        "The historical Qwen2.5 whole-body P+Q lower bound is 22.90 GB before code payload, scratch and distribution"
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "configuration": {
+        "component": {
+          "component": "pllm/maverick-delegated-linear/v1",
+          "params": {
+            "public_code_seed": "0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d"
+          }
+        },
+        "geometry": {
+          "columns": 896,
+          "rows": 896
+        },
+        "lanes": 1,
+        "samples": 1,
+        "schema": "pllm.operator_benchmark.v2"
+      },
+      "median_online_seconds": 0.0067709580000000005,
+      "median_issuance_seconds": 0.004178292,
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "paper_coverage": "component-reference",
+      "sdk_availability": "operator-benchmark",
+      "benchmark_status": "completed",
+      "resources_scope": "per-sample",
+      "whole_model_executable": false,
+      "independent_role_transport": false,
+      "privacy_reviewed": false,
+      "full_wire_bytes": null,
+      "peak_memory_bytes": null,
+      "checkpoint_quality": null,
+      "max_abs_dequantized_projection_error": 0.03794688731431961
+    },
+    "bumblebee": {
+      "method": "private-packed-embedding",
+      "configuration_digest": "4fead68e3dad4e8876da884f4329ee5cd07d1be7bd6568f094f16ad9d7726360",
+      "numeric_contract_digest": "sha256:f2d99b7689e35a3e346f28a39c53c809e8dad6396d84aa4a4cf24605b3a77c06",
+      "native_implementation_digest": "60b666d2185f08cc317e48c05884d7d31621f272a5a073661d88a3cb3005b600",
+      "sdk_implementation_digest": "1d507adf6359821594424dbda2029e429b1ef54813647d22b07c1a595a1c0c5b",
+      "input_source": "caller-owned",
+      "resources": {
+        "raw_key_payload_bytes_per_party": [
+          2058752,
+          1860352
+        ],
+        "raw_key_payload_bits_per_party": [
+          16470016,
+          14882816
+        ],
+        "peer_frame_bytes_by_direction": [
+          75648,
+          123776
+        ],
+        "peer_payload_bits": 1595392,
+        "peer_rounds": 65,
+        "public_table_bytes_per_party": 0,
+        "protocol_allocation_estimate_bytes": 97128448,
+        "client_mask_payload_estimate_bytes": 8196,
+        "client_entry_exit_payload_estimate_bytes": 0,
+        "role_names": [
+          "client-decryptor-and-conversion-evaluator",
+          "provider-and-conversion-garbler"
+        ],
+        "public_metadata_bytes_estimate": 241600,
+        "public_profile_bytes_estimate": null,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "key_payload_bytes_by_operation": [
+          [
+            "bfv-context-secret-and-public",
+            201216,
+            135680
+          ],
+          [
+            "repacking-galois-key-copies",
+            1626112,
+            1626112
+          ],
+          [
+            "packed-share-conversion",
+            231424,
+            98560
+          ]
+        ],
+        "expanded_correlation_bytes_per_party": null,
+        "prf_field_evaluations_per_party": null,
+        "public_table_bytes_by_party": [
+          0,
+          9216
+        ],
+        "setup_frame_bytes_by_operation": null,
+        "homomorphic_polynomial_degree": null,
+        "homomorphic_coefficient_bits": null,
+        "homomorphic_scale_bits": null
+      },
+      "quality": {
+        "checked_outputs": 32,
+        "exact_integer_outputs": 32,
+        "float_reference": "Independent Python signed-integer row oracle; fixed precision and numeric identity",
+        "maximum_absolute_error": 0.0,
+        "mean_absolute_error": 0.0,
+        "base_profile_exact_outputs": null,
+        "maximum_encoded_profile_error": null,
+        "absolute_tolerance": null,
+        "outputs_within_tolerance": null,
+        "maximum_profile_absolute_error": null,
+        "mean_profile_absolute_error": null,
+        "maximum_normalization_error": null
+      },
+      "samples": [
+        {
+          "issuance_seconds": 0.12085945764556527,
+          "online_seconds": 0.2064784592948854,
+          "clear_seconds": 1.3748649507761002e-06,
+          "native_call_process_cpu_seconds": 0.3270620000000002,
+          "peer_frame_bytes_by_phase": [
+            [
+              69632,
+              69632
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ],
+            [
+              110,
+              78
+            ],
+            [
+              78,
+              1614
+            ]
+          ],
+          "public_setup_seconds": 0.0034288340248167515,
+          "correlation_expansion_seconds": 0.0,
+          "input_sharing_seconds": 0.0,
+          "evaluation_seconds": null,
+          "verification_seconds": null,
+          "homomorphic_operations": null,
+          "minimum_remaining_depth": null
+        }
+      ],
+      "citations": [
+        {
+          "paper_id": "fastquery",
+          "title": "FastQuery: Communication-efficient Embedding Table Query for Private LLM Inference",
+          "url": "https://arxiv.org/abs/2405.16241",
+          "source_sha256": "5a242b1a65ceaaaa256a3f02fd0d3cc6eb40c249ca39c0e645502176520711be",
+          "scope": "Sections 2.2 and 4.1\u20134.2 one-hot, mixed-width and extracted-LWE output packing; explicit BFV trace/interleave and party-local half-gates adaptations, not SiRNN"
+        },
+        {
+          "paper_id": "bumblebee",
+          "title": "BumbleBee: Secure Two-party Inference Framework for Large Transformers",
+          "url": "https://eprint.iacr.org/2023/1678",
+          "source_sha256": "15583a86593998079d42b8b134dc4f4f5be9ca72a7ced8f31bba05f68893516a",
+          "scope": "Section IV coefficient trace and Figure 6 FFT-style interleaving; independently adapted to BFV one-hot embedding outputs"
+        }
+      ],
+      "environment": {
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.15",
+        "pllm": "0.1.0a2",
+        "native": "0.1.0-alpha.2",
+        "minimum_bfv_noise_budget_bits": "20"
+      },
+      "limitations": [
+        "N=4096, t=8192; 2 54-bit key-context primes with SEAL TC128 validation; one 54-bit online data prime",
+        "Fresh setup delivery is 1761792 padded bytes per sample, separate from online frames; both public-key copies and client secret polynomial are charged",
+        "Complete trace/interleave uses 255 public-geometry automorphisms per query; all other response coefficients receive uniform fresh masks",
+        "Extracted-LWE PackLWEs uses native sample extraction, constant-term embedding and trace/interleave; FastQuery's full system and SiRNN are not reproduced",
+        "Party-local input/output shares use local-dealer random-OT correlations; distributed OT setup, SiRNN and authenticated role transport are absent",
+        "Every sample creates fresh HE keys and retires serial one-use conversion state; benchmark oracle alone reconstructs final words",
+        "Honest-client one-hot assumption; no malicious-query proof, circuit privacy proof or independent cryptographic review",
+        "Frames include HE query/reply plus actual conversion phases; material, setup delivery, boundary estimates and public metadata remain distinct",
+        "Caller-owned integer codes; quantizer fitting, fine-tuning and full-checkpoint quality are separate",
+        "Tied client output head still retains the complete matrix: embedding relocation releases zero client weight bytes",
+        "No decoder placement, independent providers, physical-wire or measured whole-client RSS claim"
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "configuration": {
+        "component": {
+          "component": "pllm/private-embedding-lookup/v1",
+          "params": {
+            "conversion": "party_local",
+            "precision": "int8",
+            "repacking": "pack_lwes",
+            "vocabulary_size": 32
+          }
+        },
+        "lanes": 32,
+        "samples": 1,
+        "schema": "pllm.operator_benchmark.v1"
+      },
+      "median_online_seconds": 0.2064784592948854,
+      "median_issuance_seconds": 0.12085945764556527,
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "paper_coverage": "component-reference",
+      "sdk_availability": "operator-benchmark",
+      "benchmark_status": "completed",
+      "resources_scope": "per-sample",
+      "whole_model_executable": false,
+      "independent_role_transport": false,
+      "privacy_reviewed": false,
+      "full_wire_bytes": null,
+      "peak_memory_bytes": null,
+      "checkpoint_quality": null,
+      "max_abs_dequantized_embedding_error": 0.00011245906352996826
+    },
+    "nexus": {
+      "method": "packed-ckks-softmax",
+      "configuration_digest": "3a210ac958533ecaabbf3d99b11b9436503581d9eb5364acdafb3502f374ce80",
+      "numeric_contract_digest": "sha256:9a1a73bd598ec93de078a80103c6863b24d4a50fcefd77c128f6769df75f3516",
+      "native_implementation_digest": "fc25c91aca5b0a78ec3b4061e854d24e8a8b2971fc4fe9fec6d9188d50dbfc8f",
+      "sdk_implementation_digest": "a15b80ee9f81e72bc0ee50236991fe1459da9b3ce0d9be4132c884034264eebd",
+      "input_source": "caller-owned",
+      "resources": {
+        "raw_key_payload_bytes_per_party": [
+          12587008,
+          260190208
+        ],
+        "raw_key_payload_bits_per_party": [
+          100696064,
+          2081521664
+        ],
+        "peer_frame_bytes_by_direction": [
+          7868497,
+          528465
+        ],
+        "peer_payload_bits": 67175696,
+        "peer_rounds": 1,
+        "public_table_bytes_per_party": 0,
+        "protocol_allocation_estimate_bytes": 1334325248,
+        "client_mask_payload_estimate_bytes": 0,
+        "client_entry_exit_payload_estimate_bytes": 0,
+        "role_names": [
+          "client-key-owner",
+          "encrypted-evaluator"
+        ],
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "key_payload_bytes_by_operation": [
+          [
+            "secret-polynomial-and-public-key",
+            12587008,
+            0
+          ],
+          [
+            "provider-evaluation-keys",
+            0,
+            260190208
+          ]
+        ],
+        "expanded_correlation_bytes_per_party": null,
+        "prf_field_evaluations_per_party": null,
+        "public_table_bytes_by_party": [
+          0,
+          0
+        ],
+        "setup_frame_bytes_by_operation": [
+          [
+            "galois-keys",
+            125898752,
+            0
+          ],
+          [
+            "parameters",
+            512,
+            0
+          ],
+          [
+            "public-key",
+            8392704,
+            0
+          ],
+          [
+            "relinearization-keys",
+            125898752,
+            0
+          ]
+        ],
+        "homomorphic_polynomial_degree": 32768,
+        "homomorphic_coefficient_bits": [
+          50,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          50
+        ],
+        "homomorphic_scale_bits": 40
+      },
+      "quality": {
+        "checked_outputs": 8,
+        "exact_integer_outputs": 0,
+        "float_reference": "60-digit Decimal exp/sum softmax; separate Decimal Horner/direct-power profile error; no exact integer claim",
+        "maximum_absolute_error": 8.391769066751209e-06,
+        "mean_absolute_error": 4.965168774868217e-06,
+        "base_profile_exact_outputs": null,
+        "maximum_encoded_profile_error": null,
+        "absolute_tolerance": 0.0002,
+        "outputs_within_tolerance": 8,
+        "maximum_profile_absolute_error": 4.383502171190212e-06,
+        "mean_profile_absolute_error": 3.4284197156959906e-06,
+        "maximum_normalization_error": 2.741952424489824e-05
+      },
+      "samples": [
+        {
+          "issuance_seconds": 2.497233415953815,
+          "online_seconds": 0.5302562499418855,
+          "clear_seconds": 0.00015004188753664494,
+          "native_call_process_cpu_seconds": 2.781627,
+          "peer_frame_bytes_by_phase": [
+            [
+              7868497,
+              528465
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "correlation_expansion_seconds": 0.0,
+          "input_sharing_seconds": 0.0,
+          "evaluation_seconds": 0.4692922499962151,
+          "verification_seconds": null,
+          "homomorphic_operations": [
+            [
+              "ciphertext_additions",
+              7
+            ],
+            [
+              "ciphertext_multiplications",
+              13
+            ],
+            [
+              "ciphertext_negations",
+              1
+            ],
+            [
+              "modulus_switches",
+              2
+            ],
+            [
+              "plaintext_additions",
+              5
+            ],
+            [
+              "plaintext_multiplications",
+              2
+            ],
+            [
+              "relinearizations",
+              13
+            ],
+            [
+              "rescales",
+              15
+            ],
+            [
+              "rotations",
+              7
+            ],
+            [
+              "scale_normalizations",
+              15
+            ]
+          ],
+          "minimum_remaining_depth": 0
+        }
+      ],
+      "citations": [
+        {
+          "paper_id": "nexus",
+          "title": "NEXUS: Secure Transformer Inference Made Non-interactive",
+          "url": "https://www.ndss-symposium.org/wp-content/uploads/2025-868-paper.pdf",
+          "source_sha256": "c809182345f27f76e21d983d97dffa0d086dbcd17dabc265f0df9fb6ca9b70f2",
+          "scope": "Equation (4) repeated-squaring exponential; fixed public shift, narrow domain and three unrelaxed reciprocal iterations are PLLM adaptations; no secure maximum or bootstrap"
+        }
+      ],
+      "environment": {
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.15",
+        "pllm": "0.1.0a2",
+        "native": "0.1.0-alpha.2"
+      },
+      "limitations": [
+        "Fixed public score range [-1/8,1/8], power-of-two widths 1..32, and 1..64 serial rows; no private range fitting or clipping",
+        "SEAL TC128, degree 32768, [50]+[40]*14+[50] primes and scale 2^40; both complete schedules consume fourteen levels",
+        "Source exponential and square/normalize primitives use narrow-domain unrelaxed reciprocals, not paper relaxation schedules or complete systems",
+        "Every sample issues fresh keys; provider imports a separate public-only context and client alone decrypts final normalized outputs",
+        "One Galois key executes width-1 rotations per reduction; input rows repeat across slots and all ciphertext products/relinearizations are charged",
+        "Setup includes parameters, public, rotation and relinearization frames; full context/sequence padded request/reply frames remain separate",
+        "Raw-key fields are payload accounting, not native pool residency; preflight includes serialized copies, context scratch and 32 live ciphertexts under 2 GiB",
+        "Profile error isolates CKKS arithmetic from analytic softmax approximation and probability-mass error; reported outputs are aggregate only",
+        "Local lifecycle framing is not authenticated transport, malicious-result verification, circuit privacy or independent cryptographic review",
+        "No secure maximum, bootstrap, attention QK/value products, masking, model quality, autoregressive state or compiler-bound decoder",
+        "Physical wire and measured peak memory are unknown; large evaluation keys are not a client-memory improvement"
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "configuration": {
+        "component": {
+          "component": "pllm/packed-encrypted-softmax/v1",
+          "params": {
+            "method": "repeated_squaring"
+          }
+        },
+        "geometry": {
+          "width": 8
+        },
+        "lanes": 1,
+        "samples": 1,
+        "schema": "pllm.operator_benchmark.v2"
+      },
+      "median_online_seconds": 0.5302562499418855,
+      "median_issuance_seconds": 2.497233415953815,
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "paper_coverage": "component-reference",
+      "sdk_availability": "operator-benchmark",
+      "benchmark_status": "completed",
+      "resources_scope": "per-sample",
+      "whole_model_executable": false,
+      "independent_role_transport": false,
+      "privacy_reviewed": false,
+      "full_wire_bytes": null,
+      "peak_memory_bytes": null,
+      "checkpoint_quality": null,
+      "score_adaptation": {
+        "original_span": 1.900634765625,
+        "divisor_after_midrange_centering": 8,
+        "max_abs_softmax_change_from_adaptation": 0.08269967903152745
+      }
+    },
+    "thor": {
+      "method": "packed-ckks-softmax",
+      "configuration_digest": "087906b6007922e236eb76ab9570ee316ad9cf10e33402fd7220538a629c40d8",
+      "numeric_contract_digest": "sha256:92a60be4912b8d19bc0f222a0ea555ed0e0a858f486b5d55ce7d0897f029c1d7",
+      "native_implementation_digest": "fc25c91aca5b0a78ec3b4061e854d24e8a8b2971fc4fe9fec6d9188d50dbfc8f",
+      "sdk_implementation_digest": "a15b80ee9f81e72bc0ee50236991fe1459da9b3ce0d9be4132c884034264eebd",
+      "input_source": "caller-owned",
+      "resources": {
+        "raw_key_payload_bytes_per_party": [
+          12587008,
+          260190208
+        ],
+        "raw_key_payload_bits_per_party": [
+          100696064,
+          2081521664
+        ],
+        "peer_frame_bytes_by_direction": [
+          7868497,
+          528465
+        ],
+        "peer_payload_bits": 67175696,
+        "peer_rounds": 1,
+        "public_table_bytes_per_party": 0,
+        "protocol_allocation_estimate_bytes": 1334325248,
+        "client_mask_payload_estimate_bytes": 0,
+        "client_entry_exit_payload_estimate_bytes": 0,
+        "role_names": [
+          "client-key-owner",
+          "encrypted-evaluator"
+        ],
+        "public_metadata_bytes_estimate": null,
+        "public_profile_bytes_estimate": null,
+        "evaluator_ciphertext_bytes": null,
+        "evaluator_constant_label_bytes": null,
+        "key_payload_bytes_by_operation": [
+          [
+            "secret-polynomial-and-public-key",
+            12587008,
+            0
+          ],
+          [
+            "provider-evaluation-keys",
+            0,
+            260190208
+          ]
+        ],
+        "expanded_correlation_bytes_per_party": null,
+        "prf_field_evaluations_per_party": null,
+        "public_table_bytes_by_party": [
+          0,
+          128
+        ],
+        "setup_frame_bytes_by_operation": [
+          [
+            "galois-keys",
+            125898752,
+            0
+          ],
+          [
+            "parameters",
+            512,
+            0
+          ],
+          [
+            "public-key",
+            8392704,
+            0
+          ],
+          [
+            "relinearization-keys",
+            125898752,
+            0
+          ]
+        ],
+        "homomorphic_polynomial_degree": 32768,
+        "homomorphic_coefficient_bits": [
+          50,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          40,
+          50
+        ],
+        "homomorphic_scale_bits": 40
+      },
+      "quality": {
+        "checked_outputs": 8,
+        "exact_integer_outputs": 0,
+        "float_reference": "60-digit Decimal exp/sum softmax; separate Decimal Horner/direct-power profile error; no exact integer claim",
+        "maximum_absolute_error": 4.190333685732961e-06,
+        "mean_absolute_error": 2.7828979433080353e-06,
+        "base_profile_exact_outputs": null,
+        "maximum_encoded_profile_error": null,
+        "absolute_tolerance": 0.0002,
+        "outputs_within_tolerance": 8,
+        "maximum_profile_absolute_error": 4.19605439958004e-06,
+        "mean_profile_absolute_error": 2.784328927064872e-06,
+        "maximum_normalization_error": 1.388251617506775e-05
+      },
+      "samples": [
+        {
+          "issuance_seconds": 2.4323652079328895,
+          "online_seconds": 1.0165704998653382,
+          "clear_seconds": 0.00020150002092123032,
+          "native_call_process_cpu_seconds": 3.3751450000000007,
+          "peer_frame_bytes_by_phase": [
+            [
+              7868497,
+              528465
+            ]
+          ],
+          "public_setup_seconds": 0.0,
+          "correlation_expansion_seconds": 0.0,
+          "input_sharing_seconds": 0.0,
+          "evaluation_seconds": 0.9502910419832915,
+          "verification_seconds": null,
+          "homomorphic_operations": [
+            [
+              "ciphertext_additions",
+              31
+            ],
+            [
+              "ciphertext_multiplications",
+              21
+            ],
+            [
+              "ciphertext_negations",
+              2
+            ],
+            [
+              "modulus_switches",
+              11
+            ],
+            [
+              "plaintext_additions",
+              7
+            ],
+            [
+              "plaintext_multiplications",
+              17
+            ],
+            [
+              "relinearizations",
+              21
+            ],
+            [
+              "rescales",
+              38
+            ],
+            [
+              "rotations",
+              14
+            ],
+            [
+              "scale_normalizations",
+              38
+            ]
+          ],
+          "minimum_remaining_depth": 0
+        }
+      ],
+      "citations": [
+        {
+          "paper_id": "thor",
+          "title": "THOR: Secure Transformer Inference with Homomorphic Encryption",
+          "url": "https://eprint.iacr.org/2024/1881",
+          "source_sha256": "ddb57004b56ee8e00beffc4f563fd0921242753fda6c704065d4900b792439cd",
+          "scope": "Appendix C degree-15 exponential and Algorithm 3 square/normalize with delta1=1, delta2=2; narrow domain and two unrelaxed reciprocal iterations replace the paper's relaxation schedule"
+        }
+      ],
+      "environment": {
+        "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+        "python": "3.13.15",
+        "pllm": "0.1.0a2",
+        "native": "0.1.0-alpha.2"
+      },
+      "limitations": [
+        "Fixed public score range [-1/8,1/8], power-of-two widths 1..32, and 1..64 serial rows; no private range fitting or clipping",
+        "SEAL TC128, degree 32768, [50]+[40]*14+[50] primes and scale 2^40; both complete schedules consume fourteen levels",
+        "Source exponential and square/normalize primitives use narrow-domain unrelaxed reciprocals, not paper relaxation schedules or complete systems",
+        "Every sample issues fresh keys; provider imports a separate public-only context and client alone decrypts final normalized outputs",
+        "One Galois key executes width-1 rotations per reduction; input rows repeat across slots and all ciphertext products/relinearizations are charged",
+        "Setup includes parameters, public, rotation and relinearization frames; full context/sequence padded request/reply frames remain separate",
+        "Raw-key fields are payload accounting, not native pool residency; preflight includes serialized copies, context scratch and 32 live ciphertexts under 2 GiB",
+        "Profile error isolates CKKS arithmetic from analytic softmax approximation and probability-mass error; reported outputs are aggregate only",
+        "Local lifecycle framing is not authenticated transport, malicious-result verification, circuit privacy or independent cryptographic review",
+        "No secure maximum, bootstrap, attention QK/value products, masking, model quality, autoregressive state or compiler-bound decoder",
+        "Physical wire and measured peak memory are unknown; large evaluation keys are not a client-memory improvement"
+      ],
+      "schema": "pllm.operator_benchmark_report.v1",
+      "configuration": {
+        "component": {
+          "component": "pllm/packed-encrypted-softmax/v1",
+          "params": {
+            "method": "square_normalize"
+          }
+        },
+        "geometry": {
+          "width": 8
+        },
+        "lanes": 1,
+        "samples": 1,
+        "schema": "pllm.operator_benchmark.v2"
+      },
+      "median_online_seconds": 1.0165704998653382,
+      "median_issuance_seconds": 2.4323652079328895,
+      "scope": "bounded in-process operator; fresh invocation-local state/material as applicable per sample",
+      "paper_coverage": "component-reference",
+      "sdk_availability": "operator-benchmark",
+      "benchmark_status": "completed",
+      "resources_scope": "per-sample",
+      "whole_model_executable": false,
+      "independent_role_transport": false,
+      "privacy_reviewed": false,
+      "full_wire_bytes": null,
+      "peak_memory_bytes": null,
+      "checkpoint_quality": null,
+      "score_adaptation": {
+        "original_span": 1.900634765625,
+        "divisor_after_midrange_centering": 8,
+        "max_abs_softmax_change_from_adaptation": 0.08269967903152745
+      }
+    },
+    "cachemir": {
+      "experiment": "cachemir-inspired-encrypted-interleaved-cache",
+      "scheme": "CKKS",
+      "degree": 16384,
+      "heads": 2,
+      "head_dim": 2,
+      "logical_slots": 8,
+      "checked_slots": 8192,
+      "attention_tokens": 5,
+      "ciphertexts_before_append": {
+        "key": 2,
+        "value": 2
+      },
+      "ciphertexts_after_append": {
+        "key": 3,
+        "value": 4
+      },
+      "max_abs_ckks_error": 6.956686108590751e-06,
+      "max_abs_softmax_error": 6.9003041113530755e-06,
+      "remaining_depth": 0,
+      "operations": {
+        "plaintext_multiplications": 59,
+        "rescales": 117,
+        "scale_normalizations": 117,
+        "rotations": 82,
+        "ciphertext_additions": 45,
+        "modulus_switches": 46,
+        "ciphertext_multiplications": 58,
+        "relinearizations": 58,
+        "plaintext_additions": 16,
+        "ciphertext_negations": 2
+      },
+      "setup_seconds": 0.6230808750260621,
+      "boundary_append_seconds": 0.007802041945978999,
+      "attention_read_seconds": 0.8096117919776589,
+      "query_heads": [
+        0,
+        2
+      ],
+      "kv_head": 0,
+      "features": [
+        37,
+        38
+      ],
+      "query_position": 4,
+      "checkpoint_attention_scale": 0.125,
+      "max_abs_slice_score": 0.03291494451439092
+    },
+    "rosetta": {
+      "experiment": "rosetta-inspired-encrypted-affine-lookup",
+      "scheme": "BFV",
+      "degree": 16384,
+      "plaintext_modulus": 65537,
+      "segments": 4,
+      "cells_per_segment": 4,
+      "checked_outputs": 8,
+      "checked_zero_slots": 16376,
+      "encrypted_index_bits": 4,
+      "rotations": 4,
+      "ciphertext_products": 5,
+      "final_noise_budget_bits": 203,
+      "max_abs_reciprocal_error": 0.006850380230986188,
+      "max_abs_input_quantization_error": 0.054854539001160774,
+      "setup_seconds": 0.21406558295711875,
+      "evaluation_seconds": 0.18419987498782575
+    }
+  }
+}

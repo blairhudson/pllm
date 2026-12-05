@@ -16,8 +16,31 @@ CELLS = 16
 INDEX_BITS = 4
 
 
-def benchmark():
+def benchmark(*, denominators=None):
+    """Check the default cell fixture or quantize caller-owned denominators."""
     import _sealapi_cpp as seal
+
+    # Four dyadic intervals [1,2), [2,4), [4,8), [8,16), four secants
+    # apiece. Coordinate is in quarter-cell units; right endpoints belong
+    # to the next cell (local zero). Each case occupies one packed block.
+    cells = [(Fraction((4 + i) << segment, 4), Fraction((5 + i) << segment, 4))
+             for segment in range(4) for i in range(4)]
+    slopes = [round(SCALE * (1 / right - 1 / left) / 4) for left, right in cells]
+    offsets = [round(SCALE / left) for left, _ in cells]
+    grid = {
+        (index, local): left + (right - left) * Fraction(local, 4)
+        for index, (left, right) in enumerate(cells) for local in range(4)
+    }
+    if denominators is None:
+        cases = [(index, local) for index, local in grid if local != 2]
+        inputs = [grid[case] for case in cases]
+    else:
+        if not 1 <= len(denominators) <= DEGREE // (2 * CELLS):
+            raise ValueError("denominator count must fit in one BFV row")
+        inputs = [Fraction(value) for value in denominators]
+        if any(not 1 <= value < 16 for value in inputs):
+            raise ValueError("denominators must be in [1, 16)")
+        cases = [min(grid, key=lambda case: abs(grid[case] - value)) for value in inputs]
 
     started = time.perf_counter()
     security = seal.SEC_LEVEL_TYPE.TC128
@@ -47,14 +70,6 @@ def benchmark():
         encryptor.encrypt_symmetric(encode(values), result)
         return result
 
-    # Four dyadic intervals [1,2), [2,4), [4,8), [8,16), four secants
-    # apiece. Coordinate is in quarter-cell units; right endpoints belong
-    # to the next cell (local zero). Each case occupies one packed block.
-    cells = [(Fraction((4 + i) << segment, 4), Fraction((5 + i) << segment, 4))
-             for segment in range(4) for i in range(4)]
-    slopes = [round(SCALE * (1 / right - 1 / left) / 4) for left, right in cells]
-    offsets = [round(SCALE / left) for left, _ in cells]
-    cases = [(index, local) for index in range(CELLS) for local in (0, 1, 3)]
     slots = encoder.slot_count()
     pad = [0] * (slots - len(cases) * CELLS)
     encrypted_slope = encrypt([s % MODULUS for s in slopes] * len(cases) + pad)
@@ -79,15 +94,14 @@ def benchmark():
     decryptor.decrypt(result, output)
     decoded = encoder.decode_uint64(output)
     expected = [0] * slots
-    max_reciprocal_error = Fraction(0)
     for lane, (index, local) in enumerate(cases):
         expected[lane * CELLS] = offsets[index] + slopes[index] * local
-        left, right = cells[index]
-        x = left + (right - left) * Fraction(local, 4)
-        max_reciprocal_error = max(max_reciprocal_error, abs(Fraction(decoded[lane * CELLS], SCALE) - 1 / x))
     if decoded != expected:
         raise RuntimeError("encrypted lookup disagrees with the clear affine oracle")
-    if max_reciprocal_error > Fraction(1, 100):
+    max_reciprocal_error = max(
+        abs(Fraction(decoded[lane * CELLS], SCALE) - 1 / x) for lane, x in enumerate(inputs)
+    )
+    if denominators is None and max_reciprocal_error > Fraction(1, 100):
         raise RuntimeError("affine approximation exceeds the fixture's reciprocal error bound")
     return {
         "experiment": "rosetta-inspired-encrypted-affine-lookup",
@@ -97,6 +111,9 @@ def benchmark():
         "encrypted_index_bits": INDEX_BITS, "rotations": INDEX_BITS,
         "ciphertext_products": INDEX_BITS + 1, "final_noise_budget_bits": noise_bits,
         "max_abs_reciprocal_error": float(max_reciprocal_error),
+        "max_abs_input_quantization_error": float(max(
+            abs(grid[case] - value) for case, value in zip(cases, inputs, strict=True)
+        )),
         "setup_seconds": setup_seconds, "evaluation_seconds": evaluation_seconds,
     }
 
