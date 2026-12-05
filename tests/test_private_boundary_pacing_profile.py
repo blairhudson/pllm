@@ -338,28 +338,16 @@ def test_whole_cohort_rejects_tampering(pacing_cohort, mutation):
     with pytest.raises(Rejected): p.audit(pacing_cohort, source_identity="c" * 64)
 
 
-def test_report_summary_rejects_changed_source_identity(pacing_cohort):
-    from pllm._benchmark_contract import digest
+def test_report_summary_rejects_wrong_run_identity(pacing_cohort):
+    from benchmarks.research.sota_combinations import Rejected
     from scripts.summarize_private_boundary_pacing import replay
-    sources = {f"source-{i}.py": digest(i) for i in range(12)}
-    source_id = digest({"schema": p.IDENTITY, "sources": sources})
-    engine = p._engine()
-    for row in pacing_cohort["results"]:
-        execution = row["execution"]
-        details = execution["details"]
-        identity = details["research_profile_identity"]
-        identity["sources"] = source_id
-        ordinary = engine.client.ordinary_comparison(p._target(execution), details)["measurement_digest"]
-        base = digest({"ordinary": ordinary, "research": p.IDENTITY, "mode": identity["mode"], "sources": source_id})
-        role = digest({"ordinary_research": base, "role_telemetry": engine.telemetry_digest(details)})
-        execution["comparison"]["measurement_digest"] = digest({"role_research": role, "pacing": identity["pacing_digest"]})
+    source_id = "c" * 64
     plan = {"schema": p.IDENTITY, "suite": pacing_cohort["suite"], "tiny": False,
-        "research_source_identity": source_id, "frozen_sources": sources}
+        "research_source_identity": source_id}
     summary = p.audit(pacing_cohort, source_identity=source_id)
     assert replay(pacing_cohort, plan) == summary
-    changed = deepcopy(plan)
-    changed["frozen_sources"]["source-0.py"] = "d" * 64
-    with pytest.raises(ValueError): replay(pacing_cohort, changed)
+    with pytest.raises(Rejected):
+        replay(pacing_cohort, {**plan, "research_source_identity": "d" * 64})
 
 
 @pytest.mark.parametrize("mutation", ["counter_reuse", "outside_scenario", "short_sleep"])

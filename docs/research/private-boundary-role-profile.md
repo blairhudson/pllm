@@ -39,9 +39,8 @@ it is not silently classified as measured native work.
 
 The unchanged client profiler/auditor is loaded into a private module namespace,
 specialized to this identity, one recipe and admission function. Its original module
-globals and files are never edited. The driver freezes both new research sources
-and all reused research helpers, captures installed build, and checks sources again
-after execution. Raw results retain original source/numeric/privacy/state/workload
+globals and files are never edited. The driver gives workers a shared run ID and
+captures the installed build. Raw results retain source/numeric/privacy/state/workload
 and output commitments. New measurement digest additionally binds complete client
 and role telemetry; replay verifies binding, then reconstructs ordinary commitments
 through the existing strict auditor. This unkeyed integrity binding is not a signature
@@ -193,7 +192,7 @@ target/frontier-sdk-env/bin/python scripts/profile_private_boundary_roles.py \
   --output target/private-boundary-roles-qwen25.json
 ```
 
-Derive attribution from the benchmark report and its source identity:
+Derive attribution from the benchmark report and the run identity in its plan:
 
 ```sh
 target/frontier-sdk-env/bin/python - <<'PY'

@@ -87,8 +87,9 @@ nested `_post` timing relationship. Pacing's outer hook encloses the earlier
 client-profiler hook; both are bounded by the same paired exchange. Corrected
 read-only replay accepts those original intervals; the original rejection stays
 retained and a fresh v2 smoke uses the corrected source.
-Source locks additionally cover installed WAN, HTTPX and HTTPCore trace code.
-`audit(document, source_identity=..., tiny=...)` is read-only and reconstructs the
+A per-run ID ties worker traces to the plan. It occupies the existing
+`research_source_identity` field. `audit(document, source_identity=..., tiny=...)`
+is read-only and reconstructs the
 original cohort gates, exact role and tracing admission, integrity bindings,
 interval ownership, limiting deficits and counter conservation. No replay loads
 a checkpoint or substitutes newly measured data.
@@ -167,7 +168,5 @@ target/frontier-sdk-env/bin/python scripts/summarize_private_boundary_pacing.py 
   --plan docs/evidence/private-boundary-pacing-tiny.plan.json.gz
 ```
 
-The plan retains all eighteen source hashes, including the installed native-WAN,
-HTTPX and HTTPCore files. All matched the measured files at archival time. The
-benchmark's ordinary installed-build locks remain additional evidence; this
-replay does not require a checkpoint, native workload or host resource admission.
+The reader checks the plan's suite and run identity against the report. It needs
+no checkpoint, native workload or host resource admission.

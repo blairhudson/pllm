@@ -212,7 +212,7 @@ Control/probe median decode TPS is 4.938/4.931 for maintained execution,
 2.159/2.166 for serial/u32 and 3.285/3.307 for parallel/residue. These differences
 include instrumentation perturbation and run noise; no overhead subtraction is
 used. The [benchmark report](../evidence/private-boundary-profile/150x8.json)
-retains original timing spans. Its plan supplies the source identity used by the
+retains original timing spans. Its plan supplies the run identity used by the
 attribution reader. This separate
 research archive stays outside automatic ordinary SDK evidence discovery.
 
@@ -222,16 +222,13 @@ Read-only replay and interval aggregation, using the installed SDK interpreter:
 target/frontier-sdk-env/bin/python - <<'PY'
 import json, statistics
 from pathlib import Path
-from pllm._benchmark_contract import digest
-from benchmarks.research.private_boundary_decode_profile import IDENTITY, audit
+from benchmarks.research.private_boundary_decode_profile import audit
 root = Path('docs/evidence/private-boundary-profile')
 p = root / '150x8.json'
 document = json.loads(p.read_bytes())
 plan = json.loads(p.with_suffix('.plan.json').read_bytes())
-identity = digest({'schema': IDENTITY, 'sources': plan['frozen_sources']})
-assert identity == plan['research_source_identity']
 assert plan['suite'] == document['suite']
-summary = audit(document, source_identity=identity)
+summary = audit(document, source_identity=plan['research_source_identity'])
 for name in sorted({row['case'] for row in summary['profiles']}):
     windows = [row['timing']['after_first_output'] for row in summary['profiles']
                if row['case'] == name]

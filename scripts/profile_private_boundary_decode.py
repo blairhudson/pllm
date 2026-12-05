@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import secrets
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,8 +36,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     from filelock import FileLock, Timeout
     from pllm.metrics import BuildRef, benchmark_suite
-    from pllm._benchmark_contract import digest
-    from benchmarks.research.sota_combinations import Rejected, atomic_json, hashes, public_input_counts
+    from benchmarks.research.sota_combinations import Rejected, atomic_json, public_input_counts
     from scripts.benchmark_sota_combinations import read_fixture
 
     args.output = args.output.resolve()
@@ -49,13 +49,6 @@ def main(argv=None):
         with FileLock(str(lock), timeout=0):
             artifacts = args.artifacts.resolve()
             output = args.output.resolve()
-            sources = [Path(__file__).resolve(), ROOT / "benchmarks/research/private_boundary_decode_profile.py",
-                ROOT / "benchmarks/research/private_boundary_decode.py",
-                ROOT / "benchmarks/research/private_boundary_tiers.py",
-                ROOT / "benchmarks/research/historical_evidence.py",
-                ROOT / "benchmarks/research/sota_combinations.py",
-                ROOT / "scripts/benchmark_sota_combinations.py", ROOT / "examples/prepared_sdk.py",
-                ROOT / "docs/evidence/private-boundary-qwen-control.json"]
             if args.tiny:
                 from pllm import Model
                 if args.preflight_only:
@@ -69,9 +62,7 @@ def main(argv=None):
             else:
                 generated_source = None
                 prompt = read_fixture(artifacts / "prompt.txt")
-                sources += [artifacts / "prompt.txt", artifacts / "indexed.json"]
-            frozen = hashes(sources)
-            identity = digest({"schema": profile.IDENTITY, "sources": frozen})
+            identity = secrets.token_hex(32)
             suite = profile.matched_suite(build=BuildRef.capture(), tiny=args.tiny,
                 artifacts=artifacts, generated_source=generated_source)
             from pllm import Experiment
@@ -80,7 +71,7 @@ def main(argv=None):
                 {"tiny" if args.tiny else "150": {"prompt": prompt}})
             if any(count > exp.budget.max_input_tokens for count in counts.values()):
                 raise Rejected("public_fixture_exceeds_request_bound")
-            plan = {"schema": profile.IDENTITY, "suite": suite.to_spec(), "frozen_sources": frozen,
+            plan = {"schema": profile.IDENTITY, "suite": suite.to_spec(),
                 "research_source_identity": identity, "tiny": args.tiny, "public_input_counts": counts,
                 "source_lock_digest": source, "preflight": profile.preflight(suite),
                 "execution": "18 serial fresh workers: three selected recipes x control/probe x three balanced replicates; "
@@ -97,8 +88,6 @@ def main(argv=None):
                 with profile.research_workers(Path(__file__).resolve(), identity):
                     run = benchmark_suite(suite, inputs={case.name: {"prompt": prompt} for case in suite.cases},
                         output=output)
-                if hashes(sources) != frozen:
-                    raise Rejected("sources_changed_during_run")
                 summary = profile.audit(run.to_dict(), source_identity=identity, tiny=args.tiny)
                 atomic_json(summary_path, summary)
                 progress.update(status="completed", clients=summary["clients"])

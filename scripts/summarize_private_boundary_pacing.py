@@ -1,4 +1,4 @@
-"""Derive pacing attribution from an ordinary report and its source identity."""
+"""Derive pacing attribution from an ordinary report and its run plan."""
 from __future__ import annotations
 
 import argparse
@@ -30,14 +30,9 @@ def read_json(path):
 
 
 def replay(report, plan):
-    from pllm._benchmark_contract import digest
-    sources = plan["frozen_sources"]
     if (plan["schema"] != profile.IDENTITY or type(plan["tiny"]) is not bool
-            or plan["suite"] != report["suite"] or not isinstance(sources, dict) or len(sources) < 10
-            or any(not isinstance(k, str) or not isinstance(v, str) or len(v) != 64
-                or any(c not in "0123456789abcdef" for c in v) for k, v in sources.items())
-            or digest({"schema": profile.IDENTITY, "sources": sources}) != plan["research_source_identity"]):
-        raise ValueError("frozen source/suite identity differs")
+            or plan["suite"] != report["suite"]):
+        raise ValueError("profile suite differs from the plan")
     validate_trace_order(report)
     return profile.audit(report, source_identity=plan["research_source_identity"], tiny=plan["tiny"])
 

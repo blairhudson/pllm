@@ -1,7 +1,6 @@
 """Matched five-way SDK screen; workload-specific issuance, no runtime adapters."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -48,10 +47,6 @@ def atomic_json(path, document):
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
-
-
-def hashes(paths):
-    return {str(path): hashlib.sha256(Path(path).read_bytes()).hexdigest() for path in paths}
 
 
 def public_input_counts(model, tokenizer, inputs):
