@@ -143,6 +143,8 @@ def test_relative_interpreter_survives_isolated_working_directory(tmp_path, monk
 
 
 def test_implementation_lock_also_binds_observed_hardware(monkeypatch):
+    from importlib.metadata import version
+
     from pllm import _benchmark_build
 
     monkeypatch.setattr(_benchmark_build, "hardware_identity", lambda: {"cpu_model": "fixture-a"})
@@ -150,6 +152,7 @@ def test_implementation_lock_also_binds_observed_hardware(monkeypatch):
     monkeypatch.setattr(_benchmark_build, "hardware_identity", lambda: {"cpu_model": "fixture-b"})
     second = _benchmark_build.inspect()
     assert first["attributes"]["sdk_sources"] == second["attributes"]["sdk_sources"]
+    assert first["attributes"]["dependencies"]["numpy"] == {"version": version("numpy")}
     assert first["digest"] != second["digest"]
 
 

@@ -72,17 +72,9 @@ def inspect():
                  "fastapi", "starlette", "uvicorn", "websockets", "pydantic", "pydantic-core",
                  "huggingface-hub", "tenseal", "mlx"):
         try:
-            dist = importlib.metadata.distribution(name)
+            dependencies[name] = {"version": importlib.metadata.version(name)}
         except importlib.metadata.PackageNotFoundError:
             dependencies[name] = None
-            continue
-        files = {}
-        for entry in dist.files or ():
-            if str(entry).endswith((".py", ".so", ".dylib", ".pyd")):
-                path = dist.locate_file(entry)
-                if path.is_file():
-                    files[str(entry)] = file_digest(path)
-        dependencies[name] = {"version": dist.version, "files_digest": digest(files)}
     attributes = {"python": platform.python_version(), "implementation": platform.python_implementation(),
         "python_binary": file_digest(sys.executable), "sdk_sources": sources,
         "native_sha256": None if native is None or native.origin is None else file_digest(native.origin),
