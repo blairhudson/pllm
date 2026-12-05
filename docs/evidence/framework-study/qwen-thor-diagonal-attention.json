@@ -1,0 +1,70 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "layer": 0,
+  "query_head": 0,
+  "kv_head": 0,
+  "scope": "The client packs post-RoPE Q and K; the evaluator contracts upper-diagonal CKKS slots. The client decrypts scores, computes exact causal softmax and packs weights with V; the evaluator contracts those ciphertext slots and the client feeds context into Qwen. One local evaluator process receives only ciphertexts and public keys. No bootstrap.",
+  "physical_slots": 8192,
+  "positions": 8,
+  "head_width": 64,
+  "setup_bytes": 59220796,
+  "setup_seconds": 0.49010870791971684,
+  "all_link_bytes": 66595012,
+  "first_token_seconds_with_setup_and_oracle": 0.595853874925524,
+  "generation_seconds_with_oracle": 0.2032554168254137,
+  "control_seconds": 0.09699791599996388,
+  "selected_ids": [
+    34208,
+    916
+  ],
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "phases": [
+    {
+      "phase": "prefill",
+      "query_rows": 4,
+      "key_prefix": 4,
+      "score_lanes_checked": 64,
+      "context_lanes_checked": 512,
+      "max_abs_ckks_score_error": 0.0002473005870626821,
+      "max_abs_ckks_value_error": 5.951445406632283e-07,
+      "max_abs_context_error_vs_fp32": 5.951445406632283e-07,
+      "request_bytes": 2105578,
+      "reply_bytes": 1581530,
+      "operation_counts": {
+        "rotations": 11,
+        "ciphertext_multiplications": 2,
+        "relinearizations": 2,
+        "rescales": 2,
+        "scale_normalizations": 2,
+        "ciphertext_additions": 9
+      },
+      "seconds_with_oracle": 0.05999870807863772
+    },
+    {
+      "phase": "decode",
+      "query_rows": 1,
+      "key_prefix": 5,
+      "score_lanes_checked": 64,
+      "context_lanes_checked": 512,
+      "max_abs_ckks_score_error": 0.00024058273962168641,
+      "max_abs_ckks_value_error": 4.0604969441405264e-07,
+      "max_abs_context_error_vs_fp32": 4.913956204444236e-07,
+      "request_bytes": 2105578,
+      "reply_bytes": 1581530,
+      "operation_counts": {
+        "rotations": 11,
+        "ciphertext_multiplications": 2,
+        "relinearizations": 2,
+        "rescales": 2,
+        "scale_normalizations": 2,
+        "ciphertext_additions": 9
+      },
+      "seconds_with_oracle": 0.05771245900541544
+    }
+  ]
+}

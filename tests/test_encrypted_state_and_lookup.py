@@ -63,3 +63,35 @@ def test_nexus_softmax_keeps_logit_spread_and_excludes_padding():
     for row, actual in zip(rows, results, strict=True):
         expected = np.exp(row - row.max())
         np.testing.assert_allclose(actual, expected / expected.sum(), atol=0.001)
+
+
+def test_ckks_diagonal_attention_matches_dense_at_full_and_partial_prefixes(tmp_path):
+    seal = pytest.importorskip("_sealapi_cpp")
+    from pllm.runtime import ckks_provider
+    from pllm.runtime.ckks_diagonal_attention import FEATURES, POSITIONS, QUERIES, SLOTS, DiagonalAttention
+
+    client, provider = ckks_provider.open_session(
+        seal, _native, tmp_path, operator=ckks_provider.DIAGONAL_ATTENTION,
+        width=SLOTS, queries=QUERIES, binding=b"\0" * 32,
+    )
+    rng = np.random.default_rng(1)
+    try:
+        attention = DiagonalAttention(client, provider)
+        for rows, prefix in ((3, 3), (1, POSITIONS)):
+            query = rng.uniform(-1, 1, (rows, FEATURES))
+            key, value = rng.uniform(-1, 1, (2, prefix, FEATURES))
+            scale = 1 / np.sqrt(FEATURES)
+            expected_scores = np.zeros((POSITIONS, POSITIONS))
+            expected_scores[:rows, :prefix] = query @ key.T * scale
+            np.testing.assert_allclose(attention.scores(query, key, scale), expected_scores, atol=1e-5, rtol=0)
+            weights = rng.uniform(0, 1, (rows, prefix))
+            weights /= weights.sum(axis=1, keepdims=True)
+            expected_values = np.zeros((POSITIONS, FEATURES))
+            expected_values[:rows] = weights @ value
+            np.testing.assert_allclose(attention.values(weights, value), expected_values, atol=1e-5, rtol=0)
+        assert attention.operation_counts["rotations"] == 22
+        assert attention.operation_counts["rescales"] == QUERIES
+    finally:
+        client.retire()
+        provider.close()
+    assert provider.process.returncode == 0

@@ -174,6 +174,29 @@ checks narrow and wide logit spreads and a full eight-score row against clear
 softmax within `0.001`. The SDK separately checks the encrypted result against
 the repeated-squaring approximation within `0.0002` per probability.
 
+#### THOR upper-diagonal contractions in live Qwen attention
+
+The [Qwen diagonal benchmark](qwen-thor-diagonal-attention.json) packs eight
+upper diagonals in CKKS to compute the score matrix and the weighted value
+reduction for one full 64-feature head in layer zero. A separate local process
+evaluates both products during four-token prefill and cached decode. The client
+packs post-RoPE Q/K and decrypts scores at the softmax boundary; it then encrypts
+the exact causal weights with V. The returned context replaces that head's FP32
+output. Q/K/V projections, softmax and K/V cache remain client-side. There is no
+bootstrap or end-to-end encrypted THOR attention block in this experiment.
+
+Both generated IDs matched FP32. Across both phases, 128 score lanes and 1,024
+context lanes (including padding) matched the dense references within `0.000248`
+and `0.00000060`, respectively. Each phase used 11 rotations, two ciphertext
+products, and two rescales. The run used 66.60 MB of framed traffic, including
+59.22 MB of setup, and took 0.60 s to first token including setup and checks.
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_thor_diagonal_attention \
+  --output target/qwen-thor-diagonal-attention.json
+```
+
 #### Full CacheMir GQA group across both packing boundaries
 
 The [Qwen cache benchmark](qwen-cachemir-gqa.json) uses all seven query heads

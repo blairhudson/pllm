@@ -20,11 +20,15 @@ _MAX_HEADER = 1024
 _SOFTMAX = ("repeated_squaring", "square_normalize")
 _CACHE = "interleaved_cache"
 GQA_CACHE = "interleaved_gqa"
+DIAGONAL_ATTENTION = "diagonal_attention"
 
 
 def _options(operator, width, queries):
-    from . import ckks_interleaved_cache as cache, ckks_softmax
+    from . import ckks_diagonal_attention as diagonal, ckks_interleaved_cache as cache, ckks_softmax
 
+    if (operator == DIAGONAL_ATTENTION and type(width) is int and width == diagonal.SLOTS
+            and type(queries) is int and queries == diagonal.QUERIES):
+        return dict(depth=diagonal.DEPTH, rotation_steps=diagonal.ROTATIONS, live_ciphertexts=8)
     if operator == _CACHE and width == cache.PERIOD and queries == cache.TOKENS:
         return dict(depth=cache.DEPTH, rotation_steps=cache.ROTATIONS, live_ciphertexts=cache.LIVE_CIPHERTEXTS)
     gqa = cache.InterleavedGQACache
@@ -122,7 +126,7 @@ def open_session(seal, native, directory, *, operator, width, queries, binding):
 def _serve(channel, directory):
     import _sealapi_cpp as seal
     from pllm import _native
-    from . import ckks_interleaved_cache as interleaved, ckks_softmax
+    from . import ckks_diagonal_attention as diagonal, ckks_interleaved_cache as interleaved, ckks_softmax
 
     initial = recv_frame(channel, max_header=_MAX_HEADER, max_payload=0).header
     if set(initial) != {"operator", "width", "queries", "session", "binding"}:
@@ -172,7 +176,15 @@ def _serve(channel, directory):
                 "status": "ok", "active": cache.active, "ciphertext_counts": cache.ciphertext_counts,
                 "operation_counts": dict(provider.arithmetic.counts),
             }, output)
-        elif operator != GQA_CACHE and frame.header == {"operation": "evaluate"}:
+        elif operator == DIAGONAL_ATTENTION and frame.header == {"operation": "evaluate"}:
+            scores = provider.next_ordinal % 2 == 0
+
+            def contract(arithmetic, x):
+                return diagonal.evaluate(arithmetic, x, scores=scores)
+
+            output = provider.evaluate(frame.payload, contract)
+            reply = encode_frame({"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}, output)
+        elif operator not in (GQA_CACHE, DIAGONAL_ATTENTION) and frame.header == {"operation": "evaluate"}:
             header = {"status": "ok"}
             if cache is None:
                 def evaluate(arithmetic, x):
