@@ -884,7 +884,8 @@ unqualified. Ordinary pytest output is retained under ignored
 `target/fusefss-one-hot-fold-topology-{1,4}.log`.
 
 The separately bounded `qwen_checked_tensor_minimal_smoke` factory uses 3+1,
-enough for the pinned tokenizer's ordinary `user: hi` rendering. Its guarded
+enough for the pinned tokenizer's literal `user: hi` prefix. Qwen's chat
+template instead renders `hi` to 30 tokens, beyond the 3-token budget. Its guarded
 installed-wheel complete-topology admission passes at a 64,155,060-byte native
 combined reservation, 4,068,474,880 required host bytes (normal 25% margin), and
 37,476,300,632 required disk bytes (including the unchanged 2 GiB reserve).
@@ -901,6 +902,16 @@ report has `status=failed`, `complete=false` and no candidate result; this is no
 private-response acceptance or a performance measurement. The report and CLI
 output are `target/fusefss-qwen-3-plus-1-sdk.{json,log}`. Pressure guards remain
 enabled; a fresh capacity/pressure check is required before retrying.
+
+For the literal prefix, the runnable experiment encodes `user: hi` with the
+pinned local tokenizer and passes the resulting three IDs through native local
+dispatch. The FuseFSS runtime still checks the source and budget before sharing
+the input with the workers.
+
+```sh
+HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.papers.fusefss_qwen_minimal \
+  --output target/fusefss-qwen-3-plus-1-local-ids.json
+```
 
 Future ordinary failed benchmark JSON can include optional
 `failure.diagnostics` (`pllm.benchmark_failure_diagnostics.v1`). This fixed,
