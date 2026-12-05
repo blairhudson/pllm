@@ -71,8 +71,10 @@ returned ` jumps over` (IDs 34208, 916), matching the FP32 control.
 
 These are single-prompt local Transformers experiments with PLLM operators.
 They do not measure private model serving, transport, or representative
-generation quality. FuseFSS's 3→1 native preflight required 141.10 GiB disk
-headroom against 63.14 GiB available; no request started.
+generation quality. FuseFSS has no accepted checkpoint-backed response. Its
+metadata-only preflight quotes the full tape capacity; the launcher imports the
+bounded source first, then uses the native program's tape and replay-guard prices
+to admit the topology. See the [3→1 admission and execution results](../../research/fusefss-sdk-reference.md#shared-public-chunk-source-retry).
 
 BumbleBee selects a public block of up to 256 rows from Qwen's 151,936-row
 vocabulary. BFV encrypts the offset within that block. Each embedding is split
