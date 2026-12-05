@@ -401,9 +401,9 @@ uv run python -m benchmarks.research.confirm .artifacts/research-finalists-rerun
 The runner explicitly selects cross-kernel comparison. Its `--recompare` option
 instead validates an existing report against those factories and writes a separate
 `.comparison.json`; it does not run inference or change the original observations.
-Saved search trials live under `benchmarks/research/trials/`; final scored factories
-live under `benchmarks/research/finalists/`. Rejected trials remain in each search
-report with reasons. The four searches used budgets of 4 client-only, 48 prepared,
+The search runner includes measured Python factories and reasons for rejected
+trials in its report. Final scored factories live under `benchmarks/research/finalists/`.
+The four searches used budgets of 4 client-only, 48 prepared,
 24 two-worker and 32 public-prefix trials. All targeted full-request throughput;
 byte leaders were additionally selected from their measured observations.
 

@@ -25,7 +25,6 @@ export function searchResults(spec, read = (file) => fs.readFileSync(path.join(r
       throw new Error('Search measurement identity mismatch');
     }
     return { id: candidate.name, configurationDigest: candidate.configuration_digest,
-      file: candidate.configuration_file,
       metrics: evaluation.result.metrics, observations: reportMetrics(candidate.report), pipeline: candidate.pipeline };
   });
   return { ...spec, attempted: search.attempted, stopReason: search.stop_reason, trials,
@@ -139,10 +138,10 @@ ${table(['Experiment', ...definitions.map((metric) => `${metric.shortLabel} (${m
 ${search.attempted} attempts · ${search.trials.length} measurements · ${search.rejections.length} rejections. Stop: ${search.stopReason}.
 Uncapped native exploratory observations; these separate private salts cannot be ranked together or against the confirmed 100/40 cohort.
 
-${link('Search report and admission results', search.file)}
+${link('Search report and admission results', search.file)} · ${link('Python search runner', 'benchmarks/research/search.py')}
 
-${table(['Trial / Python', 'Request tokens/s', 'Request seconds', 'Covered bodies MB', 'Online bodies MB'], search.trials.map((trial) => [
-  link(trial.id, trial.file), number(metric(trial, 'request_tps')), number(metric(trial, 'full_seconds')),
+${table(['Trial', 'Request tokens/s', 'Request seconds', 'Covered bodies MB', 'Online bodies MB'], search.trials.map((trial) => [
+  trial.id, number(metric(trial, 'request_tps')), number(metric(trial, 'full_seconds')),
   number(metric(trial, 'covered_bytes') == null ? null : metric(trial, 'covered_bytes') / 1e6),
    number(metric(trial, 'online_bytes') == null ? null : metric(trial, 'online_bytes') / 1e6)]))}
 
@@ -162,7 +161,7 @@ description: "Every registered experiment, every exploratory observation and eve
 {/* Generated from checked canonical reports by docs/scripts/research-results.mjs. */}
 
 The [SOTA tables by model](/research/sota/) and [interactive frontier](/research/papers/#research-frontier) use these separately classified confirmation and screen cohorts.
-Every score links to its rerunnable Python configuration. Unknown values remain **Unmeasured**.
+Scored comparisons link to rerunnable Python configurations; exploratory trials link to their search runner and report. Unknown values remain **Unmeasured**.
 Read the [reproduction guide](/research/scorecard/) for workload identities, commands and measurement boundaries.
 
 The [eight research objectives](/research/problems/) explain why lower memory, CPU,

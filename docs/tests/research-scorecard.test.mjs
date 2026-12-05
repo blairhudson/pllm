@@ -427,7 +427,7 @@ test('research data retains every exploratory attempt without merging cohort ran
   assert.equal(data.searches.reduce((sum, search) => sum + search.rejections.length, 0), 36);
   assert.match(text, /Unmeasured/);
   assert.match(text, /cannot be ranked together/);
-  assert.match(text, /trial_ee35d158335adf1b.py/);
+  assert.match(text, /benchmarks\/research\/search\.py/);
   for (const search of data.searches) for (const trial of search.trials) {
     assert.ok(trial.observations.clientCpu > 0);
     assert.ok(trial.observations.aggregateCpu >= trial.observations.clientCpu);

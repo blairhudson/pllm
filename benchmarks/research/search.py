@@ -1,4 +1,4 @@
-"""Run SDK beam search and save every measured Experiment as a Python factory.
+"""Run SDK beam search and include each measured Python factory in its report.
 
 Each invocation is a separate cohort. Remeasure finalists with their matched
 controls before promoting a research score; single-trial search is exploratory.
@@ -28,13 +28,6 @@ def main():
         width=args.width, max_trials=args.trials)
     report = benchmark_search(search, (root / "prompt.txt").read_text(), max_output_tokens=8,
         progress=lambda candidate, message: print(f"[{candidate.index + 1}/{args.trials}] {message}", flush=True)).to_dict()
-    output_dir = Path(__file__).parent / "trials" / args.output.stem.replace("-", "_")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    for record in report["candidates"]:
-        source = record.pop("python_source")
-        path = output_dir / f"trial_{record['configuration_digest'][:16]}.py"
-        path.write_text(source)
-        record["configuration_file"] = str(path.relative_to(Path(__file__).resolve().parents[2]))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     print(json.dumps({key: report["search"][key] for key in (
