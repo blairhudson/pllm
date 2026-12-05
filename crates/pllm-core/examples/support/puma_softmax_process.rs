@@ -1,0 +1,505 @@
+//! Three local roles with dedicated peer sockets. The parent holds only the
+//! client sockets, splits inputs, and reconstructs the two terminal results.
+use super::*;
+use pllm_core::puma::{
+    multiply::tensor::Frame,
+    prss::{PublicContribution, SeedMessage},
+};
+use std::{
+    array,
+    io::Read,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+const MAX_STEP_ROUNDS: usize = 128;
+const ACTIVE: u32 = 1 << 31;
+type Result<T> = std::result::Result<T, String>;
+type Incoming = [Vec<Zeroizing<Vec<u8>>>; 3];
+
+fn checked<T, E: std::fmt::Debug>(result: std::result::Result<T, E>) -> Result<T> {
+    result.map_err(|error| format!("{error:?}"))
+}
+
+fn timed(socket: UnixStream) -> Result<UnixStream> {
+    checked(socket.set_read_timeout(Some(TIMEOUT)))?;
+    checked(socket.set_write_timeout(Some(TIMEOUT)))?;
+    Ok(socket)
+}
+
+fn read<const N: usize>(socket: &mut UnixStream) -> Result<[u8; N]> {
+    let mut data = [0; N];
+    checked(socket.read_exact(&mut data))?;
+    Ok(data)
+}
+
+fn write_words(socket: &mut UnixStream, words: &[u64]) -> Result<()> {
+    let bytes = Zeroizing::new(
+        words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    checked(socket.write_all(&bytes))
+}
+
+fn read_words(socket: &mut UnixStream, count: usize) -> Result<Zeroizing<Vec<u64>>> {
+    let mut bytes = Zeroizing::new(vec![0; count * 8]);
+    checked(socket.read_exact(&mut bytes))?;
+    Ok(Zeroizing::new(
+        bytes
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .collect(),
+    ))
+}
+
+struct Mesh {
+    party: Party,
+    sockets: [Option<UnixStream>; 3],
+    native_bytes: [usize; 3],
+    wire_bytes: [usize; 3],
+}
+
+impl Mesh {
+    /// Every role advertises whether it has work this round; only the addressed
+    /// peer gets each payload. Ordered sends avoid full-buffer deadlocks. Empty
+    /// envelopes make barriers explicit without relaying traffic via the client.
+    fn exchange(&mut self, outgoing: [Vec<&[u8]>; 3]) -> Result<Option<Incoming>> {
+        let local_active = outgoing.iter().any(|batch| !batch.is_empty());
+        let mut active = local_active;
+        let mut incoming = array::from_fn(|_| Vec::new());
+        for peer in ROLES {
+            let index = peer as usize;
+            let Some(socket) = self.sockets[index].as_mut() else {
+                continue;
+            };
+            let frames = &outgoing[index];
+            let header = frames.len() as u32 | if local_active { ACTIVE } else { 0 };
+            let send = |socket: &mut UnixStream| {
+                checked(socket.write_all(&header.to_le_bytes()))?;
+                for frame in frames {
+                    checked(socket.write_all(&(frame.len() as u32).to_le_bytes()))?;
+                    checked(socket.write_all(frame))?;
+                }
+                Ok::<(), String>(())
+            };
+            if (self.party as usize) < index {
+                send(socket)?;
+            }
+            let header = u32::from_le_bytes(read(socket)?);
+            let count = (header & !ACTIVE) as usize;
+            if count > 3 || (count != 0 && header & ACTIVE == 0) {
+                return Err("invalid PUMA peer frame count".into());
+            }
+            active |= header & ACTIVE != 0;
+            for _ in 0..count {
+                let length = u32::from_le_bytes(read(socket)?) as usize;
+                if !(1..=MAX_FRAME_BYTES).contains(&length) {
+                    return Err("invalid PUMA peer frame length".into());
+                }
+                let mut payload = Zeroizing::new(vec![0; length]);
+                checked(socket.read_exact(&mut payload))?;
+                incoming[index].push(payload);
+            }
+            if (self.party as usize) > index {
+                send(socket)?;
+            }
+            let bytes: usize = frames.iter().map(|frame| frame.len()).sum();
+            self.native_bytes[index] += bytes;
+            self.wire_bytes[index] += 4 + frames.len() * 4 + bytes;
+        }
+        Ok(active.then_some(incoming))
+    }
+
+    fn messages(
+        &mut self,
+        messages: impl IntoIterator<Item = Message>,
+    ) -> Result<[Option<Message>; 3]> {
+        let mut encoded = [None, None, None];
+        for message in messages {
+            let to = message.header().to as usize;
+            if encoded[to].replace(checked(message.encode())?).is_some() {
+                return Err("duplicate PUMA message destination".into());
+            }
+        }
+        let incoming = self
+            .exchange(
+                encoded
+                    .each_ref()
+                    .map(|x| x.iter().map(|x| x.as_bytes()).collect()),
+            )?
+            .ok_or("premature end of PUMA value reduction")?;
+        let mut result = [None, None, None];
+        for (sender, frames) in ROLES.into_iter().zip(incoming) {
+            if let Some(bytes) = single(frames)? {
+                result[sender as usize] =
+                    Some(checked(Message::decode(&bytes, sender, self.party))?);
+            }
+        }
+        Ok(result)
+    }
+}
+
+fn single<T>(mut frames: Vec<T>) -> Result<Option<T>> {
+    if frames.len() > 1 {
+        return Err("unexpected PUMA frame batch".into());
+    }
+    Ok(frames.pop())
+}
+
+fn tensor_step(mesh: &mut Mesh, evaluator: &mut Executor) -> Result<usize> {
+    let mut outgoing: Vec<Frame> = checked(evaluator.start_step())?
+        .into_iter()
+        .flatten()
+        .collect();
+    for rounds in 0..=MAX_STEP_ROUNDS {
+        let mut encoded: [_; 3] = array::from_fn(|_| Vec::new());
+        for frame in outgoing.drain(..) {
+            let to = frame.recipient() as usize;
+            encoded[to].push(checked(frame.encode())?);
+        }
+        let Some(incoming) = mesh.exchange(
+            encoded
+                .each_ref()
+                .map(|x| x.iter().map(|x| x.as_bytes()).collect()),
+        )?
+        else {
+            checked(evaluator.finish_step())?;
+            return Ok(rounds);
+        };
+        for (sender, frames) in ROLES.into_iter().zip(incoming) {
+            for bytes in frames {
+                outgoing.extend(
+                    checked(evaluator.receive_encoded(&bytes, sender))?
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+        }
+    }
+    Err("PUMA peer round bound exceeded".into())
+}
+
+fn value_product(
+    mesh: &mut Mesh,
+    runtime: &mut PartyRuntime,
+    weights: &ReplicatedShare,
+    values: (&[u64], &[u64]),
+    bounds: InputBounds,
+) -> Result<ReplicatedShare> {
+    let party = runtime.party();
+    let first = checked(begin_reduction(runtime, weights, values, bounds))?;
+    let mut product = mesh.messages([first])?;
+    let outgoing = checked(
+        runtime.rotate(
+            product[party.next() as usize]
+                .take()
+                .ok_or("missing PUMA product")?,
+        ),
+    )?;
+    let op = runtime
+        .truncation_operation()
+        .ok_or("missing PUMA truncation")?;
+    let mut opening = mesh.messages(outgoing.into_iter().flatten())?;
+    let outgoing = if party == op.evaluator_a() || party == op.evaluator_b() {
+        let mut masked = None;
+        let mut correlation = None;
+        for message in opening.iter_mut().filter_map(Option::take) {
+            match message.header().phase {
+                MessagePhase::MaskedInput => masked = Some(message),
+                MessagePhase::Correlation => correlation = Some(message),
+                _ => return Err("unexpected PUMA opening message".into()),
+            }
+        }
+        Some(checked(runtime.open(
+            masked.ok_or("missing PUMA masked input")?,
+            correlation.ok_or("missing PUMA correlation")?,
+        ))?)
+    } else {
+        None
+    };
+    let mut output = mesh.messages(outgoing)?;
+    if let Some(message) = output.iter_mut().find_map(Option::take) {
+        checked(runtime.reshare(message))?;
+    }
+    checked(runtime.take_output())
+}
+
+fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, width: usize) -> Result<()> {
+    if !(1..=5).contains(&width) {
+        return Err("invalid PUMA causal width".into());
+    }
+    let session = read(client)?;
+    let score_a = read_words(client, width)?;
+    let score_b = read_words(client, width)?;
+    let value_a = read_words(client, width * FEATURES)?;
+    let value_b = read_words(client, width * FEATURES)?;
+    let started = Instant::now();
+    mesh.native_bytes = [0; 3];
+    mesh.wire_bytes = [0; 3];
+    let (program, bounds, _) = checked(row_program(width))?;
+    let context = checked(Context::new(session, program.digest(), 0))?;
+    let reduction_work = checked(WorkBudget::product(FEATURES, true))?;
+    let work = checked(program.work_budget().checked_add(reduction_work))?;
+    let limits = checked(work.limits())?;
+    let party = mesh.party;
+    let mut setup = checked(SetupParty::new(context, party, limits))?;
+    let public = checked(setup.contribution())?.encode();
+    let incoming = mesh
+        .exchange(ROLES.map(|peer| (peer != party).then_some(&public[..]).into_iter().collect()))
+        .map_err(|error| format!("public setup: {error}"))?
+        .ok_or("missing PUMA public contributions")?;
+    for (peer, bytes) in ROLES.into_iter().zip(incoming) {
+        if peer != party {
+            checked(setup.receive_public(checked(PublicContribution::decode(
+                &single(bytes)?.ok_or("missing PUMA public contribution")?,
+                peer,
+            ))?))?;
+        }
+    }
+    let seed = checked(checked(setup.share_seed())?.encode())?;
+    let mut incoming = mesh
+        .exchange(ROLES.map(|peer| {
+            (peer == party.next().next())
+                .then_some(seed.as_bytes())
+                .into_iter()
+                .collect()
+        }))
+        .map_err(|error| format!("seed setup: {error}"))?
+        .ok_or("missing PUMA seeds")?;
+    let seed =
+        single(std::mem::take(&mut incoming[party.next() as usize]))?.ok_or("missing PUMA seed")?;
+    if incoming.iter().any(|batch| !batch.is_empty()) {
+        return Err("unexpected PUMA seed sender".into());
+    }
+    checked(setup.receive_seed(checked(SeedMessage::decode(&seed, party.next(), party))?))?;
+    let runtime = checked(setup.finish())?;
+    let input = checked(Operation::new(
+        runtime.context(),
+        0,
+        Party::P0,
+        width,
+        18,
+        Limits::default(),
+    ))?;
+    let input = checked(ReplicatedShare::from_local(
+        input,
+        party,
+        &score_a,
+        &score_b,
+        Limits::default(),
+    ))?;
+    drop((score_a, score_b, seed));
+    let setup_ns = started.elapsed().as_nanos() as u64;
+    let setup_bytes = mesh.native_bytes;
+    let mut rounds = 0;
+    let started = Instant::now();
+    let instructions = program.instructions();
+    let mut evaluator = checked(Executor::new(runtime, program, input))?;
+    for step in 0..instructions {
+        rounds += tensor_step(mesh, &mut evaluator)
+            .map_err(|error| format!("softmax step {step}: {error}"))?;
+    }
+    let (mut runtime, weights) = checked(evaluator.finish())?;
+    let context = value_product(mesh, &mut runtime, &weights, (&value_a, &value_b), bounds)
+        .map_err(|error| format!("value reduction: {error}"))?;
+    let evaluation_ns = started.elapsed().as_nanos() as u64;
+    checked(client.write_all(&[0]))?;
+    for share in [weights, context] {
+        write_words(client, share.first())?;
+        write_words(client, share.second())?;
+    }
+    let native = array::from_fn::<_, 3, _>(|i| (mesh.native_bytes[i] - setup_bytes[i]) as u64);
+    write_words(client, &native)?;
+    write_words(client, &mesh.wire_bytes.map(|bytes| bytes as u64))?;
+    write_words(client, &[rounds as u64 + 3, setup_ns, evaluation_ns])
+}
+
+pub(super) fn evaluator(role: &str) -> Result<()> {
+    let party = match role {
+        "0" => Party::P0,
+        "1" => Party::P1,
+        "2" => Party::P2,
+        _ => return Err("invalid PUMA evaluator role".into()),
+    };
+    let mut client = timed(UnixStream::from(checked(
+        io::stdin().as_fd().try_clone_to_owned(),
+    )?))?;
+    let next = timed(UnixStream::from(checked(
+        io::stdout().as_fd().try_clone_to_owned(),
+    )?))?;
+    let prev = timed(UnixStream::from(checked(
+        io::stderr().as_fd().try_clone_to_owned(),
+    )?))?;
+    let mut mesh = Mesh {
+        party,
+        sockets: [None, None, None],
+        native_bytes: [0; 3],
+        wire_bytes: [0; 3],
+    };
+    mesh.sockets[party.next() as usize] = Some(next);
+    mesh.sockets[party.next().next() as usize] = Some(prev);
+    for _ in 0..5 {
+        let mut width = [0];
+        if checked(client.read(&mut width))? == 0 {
+            return Ok(());
+        }
+        if let Err(error) = evaluator_row(&mut client, &mut mesh, width[0] as usize) {
+            let bytes = error.as_bytes();
+            let length = bytes.len().min(255);
+            let _ = client.write_all(&[length as u8]);
+            let _ = client.write_all(&bytes[..length]);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+struct Evaluators {
+    children: Vec<Child>,
+    clients: Vec<UnixStream>,
+}
+
+impl Evaluators {
+    fn launch() -> Result<Self> {
+        let mut evaluators = Self {
+            children: Vec::new(),
+            clients: Vec::new(),
+        };
+        let executable = checked(std::env::current_exe())?;
+        // Pair i connects party i's next socket to party i+1's previous socket.
+        // Consume each endpoint at spawn so the parent cannot read peer frames.
+        let mut peers = ROLES
+            .into_iter()
+            .map(|_| checked(UnixStream::pair()).map(|(a, b)| (Some(a), Some(b))))
+            .collect::<Result<Vec<_>>>()?;
+        for party in ROLES {
+            let i = party as usize;
+            let (client, worker) = checked(UnixStream::pair())?;
+            let client = timed(client)?;
+            let stdout = peers[i].0.take().unwrap();
+            let stderr = peers[party.next().next() as usize].1.take().unwrap();
+            let child = checked(
+                Command::new(&executable)
+                    .args(["--evaluator", &i.to_string()])
+                    .stdin(Stdio::from(OwnedFd::from(worker)))
+                    .stdout(Stdio::from(OwnedFd::from(stdout)))
+                    .stderr(Stdio::from(OwnedFd::from(stderr)))
+                    .spawn(),
+            )?;
+            evaluators.clients.push(client);
+            evaluators.children.push(child);
+        }
+        Ok(evaluators)
+    }
+
+    fn evaluate(&mut self, scores: &[i64], values: &[i64]) -> Result<Value> {
+        let started = Instant::now();
+        let width = checked(checked_width(scores, values))?;
+        let (_, _, mass) = checked(row_program(width))?;
+        let scores = checked(split(scores))?;
+        let values = checked(split(values))?;
+        let session = checked(random::<32>())?;
+        for (party, socket) in ROLES.into_iter().zip(&mut self.clients) {
+            checked(socket.write_all(&[width as u8]))?;
+            checked(socket.write_all(&*session))?;
+            for input in [&scores, &values] {
+                let (a, b) = pair(input, party);
+                write_words(socket, &a)?;
+                write_words(socket, &b)?;
+            }
+        }
+        drop((scores, values));
+        let mut outputs = Vec::with_capacity(3);
+        let mut native_peer_bytes = [[0; 3]; 3];
+        let mut socket_peer_bytes = [[0; 3]; 3];
+        let mut rounds = 0;
+        let mut setup_ns = [0; 3];
+        let mut evaluation_ns = [0; 3];
+        let mut refusals = Vec::new();
+        for (i, socket) in self.clients.iter_mut().enumerate() {
+            let [failure] = match read(socket) {
+                Ok(status) => status,
+                Err(error) => {
+                    refusals.push(format!("evaluator {i}: {error}"));
+                    continue;
+                }
+            };
+            if failure != 0 {
+                let mut details = vec![0; usize::from(failure)];
+                checked(socket.read_exact(&mut details))?;
+                refusals.push(format!(
+                    "evaluator {i}: {}",
+                    String::from_utf8_lossy(&details)
+                ));
+                continue;
+            }
+            outputs.push([
+                read_words(socket, width)?,
+                read_words(socket, width)?,
+                read_words(socket, FEATURES)?,
+                read_words(socket, FEATURES)?,
+            ]);
+            native_peer_bytes[i].copy_from_slice(&read_words(socket, 3)?);
+            socket_peer_bytes[i].copy_from_slice(&read_words(socket, 3)?);
+            let stats = read_words(socket, 3)?;
+            if outputs.len() > 1 && stats[0] != rounds {
+                return Err("PUMA evaluator round counts disagree".into());
+            }
+            rounds = stats[0];
+            setup_ns[i] = stats[1];
+            evaluation_ns[i] = stats[2];
+        }
+        if !refusals.is_empty() {
+            return Err(refusals.join("; "));
+        }
+        let output = |index: usize| {
+            checked(reconstruct(array::from_fn(|i| {
+                (&outputs[i][index][..], &outputs[i][index + 1][..])
+            })))
+        };
+        let mut row = checked(row_output(output(0)?, output(2)?, mass))?;
+        row["native_peer_bytes"] = json!(native_peer_bytes);
+        row["native_peer_rounds"] = json!(rounds);
+        row["socket_peer_bytes_including_setup_and_barriers"] = json!(socket_peer_bytes);
+        row["client_request_bytes"] = json!(3 * (33 + 16 * width * (1 + FEATURES)));
+        row["client_reply_bytes_including_telemetry"] = json!(3 * (16 * (width + FEATURES) + 73));
+        row["party_setup_ns"] = json!(setup_ns);
+        row["party_evaluation_ns"] = json!(evaluation_ns);
+        row["client_elapsed_ns"] = json!(started.elapsed().as_nanos());
+        Ok(row)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.clients.clear();
+        for child in &mut self.children {
+            if !checked(child.wait())?.success() {
+                return Err("PUMA evaluator exited unsuccessfully".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Evaluators {
+    fn drop(&mut self) {
+        self.clients.clear();
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+pub(super) fn serve() -> Result<()> {
+    let mut evaluators = Evaluators::launch()?;
+    super::serve(|scores, values| evaluators.evaluate(scores, values))?;
+    evaluators.finish()
+}

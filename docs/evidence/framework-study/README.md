@@ -277,6 +277,17 @@ accepts clear scores and V from the harness. Scores, projections, and K/V
 storage remain in the harness; setup traffic and real network transport are
 outside the frame counts. This does not change trained PUMA decoder admission.
 
+The [three-process rerun](qwen-puma-softmax-process.json) sent each evaluator
+only its adjacent score and V shares, with setup and evaluation traffic going
+directly over pairwise Unix sockets. The 320 context words passed the same
+integer check, and both generated IDs matched FP32. The 468 native rounds and
+173,252 native evaluation bytes matched the in-process schedule. Framed peer
+traffic including setup and barriers was 200,600 bytes; client requests and
+replies added 64,470 bytes, for 265,070 bytes across the role links. These counts
+exclude the trusted benchmark harness's own input pipe. This is a same-host,
+honest-role experiment; scoring, K/V storage, and token selection remain in
+the trusted harness.
+
 ```sh
 mkdir -p target
 build_dir=$(mktemp -d "$PWD/target/puma-softmax.XXXXXXXX")
@@ -284,6 +295,7 @@ CARGO_TARGET_DIR="$build_dir" cargo build --locked --offline -j 1 --release \
   -p pllm-core --example puma_softmax_probe
 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   uv run --no-sync python -m examples.benchmarks.qwen_puma_softmax \
+  --processes \
   --probe "$build_dir/release/examples/puma_softmax_probe" \
   --output target/qwen-puma-softmax.json
 ```

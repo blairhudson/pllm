@@ -77,7 +77,7 @@ def attention(probe, eager, phases, module, query, key, value, attention_mask, s
     return output, weights
 
 
-def benchmark(executable):
+def benchmark(executable, *, isolated=False):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from transformers.models.qwen2 import modeling_qwen2
@@ -91,9 +91,10 @@ def benchmark(executable):
     control, control_seconds, _ = generate(model, tokens)
     phases = []
     started = perf_counter()
-    with subprocess.Popen(
-        [str(executable)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-    ) as probe:
+    command = [str(executable)]
+    if isolated:
+        command.append("--processes")
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
         try:
             eager = modeling_qwen2.eager_attention_forward
             with patch.object(modeling_qwen2, "eager_attention_forward", partial(attention, probe, eager, phases)):
@@ -103,7 +104,7 @@ def benchmark(executable):
     if probe.returncode != 0 or selected != control or len(phases) != 2:
         raise RuntimeError("PUMA probe retirement, coverage, or generated-token parity failed")
     rows = [row for phase in phases for row in phase["rows"]]
-    return {
+    report = {
         "model": MODEL, "revision": REVISION, "prompt": PROMPT, "layer": 0, "query_head": 0,
         "scope": "Three party-local PUMA Q18 executors run max, clipped exponential, reciprocal, and shared "
                  "value reduction in one trusted subprocess. The harness sends clear logits and values to "
@@ -116,16 +117,36 @@ def benchmark(executable):
         "generation_seconds_with_oracle": seconds, "wall_seconds_with_probe_start_and_exit": perf_counter() - started,
         "control_seconds": control_seconds, "selected_ids": selected, "fp32_selected_ids": control, "phases": phases,
     }
+    if isolated:
+        report["scope"] = (
+            "Trusted local harness makes clear attention scores, shares scores and values with three "
+            "same-host evaluators, reconstructs the context for Qwen and weights for the oracle. "
+            "Evaluators exchange setup and Q18 frames directly over inherited pairwise sockets. "
+            "Each evaluator receives only its own adjacent input shares, public schedule and link metadata. "
+            "The benchmark assumes non-collusion and honest local roles; it does not qualify production privacy."
+        )
+        report["evaluator_processes"] = 3
+        report["socket_peer_bytes_including_setup_and_barriers"] = sum(
+            sum(sum(link) for link in row["socket_peer_bytes_including_setup_and_barriers"]) for row in rows
+        )
+        for field in ("client_request_bytes", "client_reply_bytes_including_telemetry"):
+            report[field] = sum(row[field] for row in rows)
+        report["all_role_link_bytes"] = sum(report[field] for field in (
+            "socket_peer_bytes_including_setup_and_barriers", "client_request_bytes",
+            "client_reply_bytes_including_telemetry",
+        ))
+    return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=Path, required=True)
+    parser.add_argument("--processes", action="store_true", help="Run each role in a separate local process.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark(args.probe.resolve(strict=True))
+    report = benchmark(args.probe.resolve(strict=True), isolated=args.processes)
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)
         output.write("\n")

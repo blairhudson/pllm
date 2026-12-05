@@ -1,0 +1,314 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "layer": 0,
+  "query_head": 0,
+  "scope": "Trusted local harness makes clear attention scores, shares scores and values with three same-host evaluators, reconstructs the context for Qwen and weights for the oracle. Evaluators exchange setup and Q18 frames directly over inherited pairwise sockets. Each evaluator receives only its own adjacent input shares, public schedule and link metadata. The benchmark assumes non-collusion and honest local roles; it does not qualify production privacy.",
+  "native_peer_bytes": 173252,
+  "native_peer_rounds": 468,
+  "first_token_seconds_with_oracle": 0.0705445830244571,
+  "generation_seconds_with_oracle": 0.1035875421948731,
+  "wall_seconds_with_probe_start_and_exit": 0.11527470801956952,
+  "control_seconds": 0.36507466714829206,
+  "selected_ids": [
+    34208,
+    916
+  ],
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "phases": [
+    {
+      "phase": "prefill",
+      "rows": [
+        {
+          "client_elapsed_ns": 5070833,
+          "client_reply_bytes_including_telemetry": 3339,
+          "client_request_bytes": 3219,
+          "native_peer_bytes": [
+            [
+              0,
+              2536,
+              6271
+            ],
+            [
+              7699,
+              0,
+              1140
+            ],
+            [
+              2708,
+              7355,
+              0
+            ]
+          ],
+          "native_peer_rounds": 76,
+          "party_evaluation_ns": [
+            2717417,
+            2715542,
+            2714250
+          ],
+          "party_setup_ns": [
+            252625,
+            191459,
+            60750
+          ],
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              3185,
+              7146
+            ],
+            [
+              8594,
+              0,
+              1769
+            ],
+            [
+              3361,
+              8234,
+              0
+            ]
+          ],
+          "causal_width": 1,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 3.3871359542692048e-06,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 3.3871359542692048e-06,
+          "max_abs_context_error_vs_fp32": 1.905485987663269e-06
+        },
+        {
+          "client_elapsed_ns": 3338500,
+          "client_reply_bytes_including_telemetry": 3387,
+          "client_request_bytes": 6339,
+          "native_peer_bytes": [
+            [
+              0,
+              2704,
+              8546
+            ],
+            [
+              7522,
+              0,
+              2624
+            ],
+            [
+              1396,
+              8790,
+              0
+            ]
+          ],
+          "native_peer_rounds": 87,
+          "party_evaluation_ns": [
+            3034500,
+            3035500,
+            3034666
+          ],
+          "party_setup_ns": [
+            83291,
+            80417,
+            47083
+          ],
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              3425,
+              9537
+            ],
+            [
+              8513,
+              0,
+              3345
+            ],
+            [
+              2105,
+              9793,
+              0
+            ]
+          ],
+          "causal_width": 2,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 5.56327728551409e-06,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.006263881422608114,
+          "max_abs_context_error_vs_fp32": 0.0005800053477287292
+        },
+        {
+          "client_elapsed_ns": 3892667,
+          "client_reply_bytes_including_telemetry": 3435,
+          "client_request_bytes": 9459,
+          "native_peer_bytes": [
+            [
+              0,
+              1476,
+              9938
+            ],
+            [
+              9826,
+              0,
+              2708
+            ],
+            [
+              2896,
+              8918,
+              0
+            ]
+          ],
+          "native_peer_rounds": 98,
+          "party_evaluation_ns": [
+            3488208,
+            3484416,
+            3487083
+          ],
+          "party_setup_ns": [
+            93958,
+            88625,
+            54083
+          ],
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              2257,
+              11049
+            ],
+            [
+              10929,
+              0,
+              3497
+            ],
+            [
+              3697,
+              10025,
+              0
+            ]
+          ],
+          "causal_width": 3,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 7.145942026026697e-06,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0030377524227722663,
+          "max_abs_context_error_vs_fp32": 0.00022482126951217651
+        },
+        {
+          "client_elapsed_ns": 4160500,
+          "client_reply_bytes_including_telemetry": 3483,
+          "client_request_bytes": 12579,
+          "native_peer_bytes": [
+            [
+              0,
+              2432,
+              10315
+            ],
+            [
+              9591,
+              0,
+              2552
+            ],
+            [
+              2344,
+              9543,
+              0
+            ]
+          ],
+          "native_peer_rounds": 98,
+          "party_evaluation_ns": [
+            3678541,
+            3679375,
+            3678167
+          ],
+          "party_setup_ns": [
+            90625,
+            85042,
+            50500
+          ],
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              3209,
+              11430
+            ],
+            [
+              10710,
+              0,
+              3337
+            ],
+            [
+              3153,
+              10630,
+              0
+            ]
+          ],
+          "causal_width": 4,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 2.2313566923670702e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0022825329386496757,
+          "max_abs_context_error_vs_fp32": 0.00013009458780288696
+        }
+      ]
+    },
+    {
+      "phase": "decode",
+      "rows": [
+        {
+          "client_elapsed_ns": 4442417,
+          "client_reply_bytes_including_telemetry": 3531,
+          "client_request_bytes": 15699,
+          "native_peer_bytes": [
+            [
+              0,
+              2344,
+              11946
+            ],
+            [
+              10950,
+              0,
+              2784
+            ],
+            [
+              2580,
+              10818,
+              0
+            ]
+          ],
+          "native_peer_rounds": 109,
+          "party_evaluation_ns": [
+            3739958,
+            3770708,
+            3746542
+          ],
+          "party_setup_ns": [
+            119375,
+            103666,
+            64791
+          ],
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              3193,
+              13177
+            ],
+            [
+              12177,
+              0,
+              3641
+            ],
+            [
+              3465,
+              12017,
+              0
+            ]
+          ],
+          "causal_width": 5,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 1.3341746381012598e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0033032123419479698,
+          "max_abs_context_error_vs_fp32": 0.00032871589064598083
+        }
+      ]
+    }
+  ],
+  "evaluator_processes": 3,
+  "socket_peer_bytes_including_setup_and_barriers": 200600,
+  "client_request_bytes": 47295,
+  "client_reply_bytes_including_telemetry": 17175,
+  "all_role_link_bytes": 265070
+}

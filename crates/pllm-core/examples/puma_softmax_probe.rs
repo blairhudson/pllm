@@ -1,5 +1,4 @@
-//! Local benchmark harness: fresh replicated shares, three party-local executors,
-//! and in-process delivery of native encoded frames. No network or privacy claim.
+//! Q18 attention benchmark with same-process and isolated-process evaluators.
 use pllm_core::puma::{
     multiply::{
         tensor::{Executor, Program},
@@ -12,6 +11,10 @@ use std::io::{self, BufRead, Write};
 use std::sync::Arc;
 use std::time::Instant;
 use zeroize::Zeroizing;
+
+#[cfg(unix)]
+#[path = "support/puma_softmax_process.rs"]
+mod process;
 
 const ROLES: [Party; 3] = [Party::P0, Party::P1, Party::P2];
 const SCORE_LIMIT: i64 = 4096 << 18;
@@ -34,19 +37,40 @@ fn split(values: &[i64]) -> Result<Zeroizing<Vec<[u64; 3]>>, Error> {
     Ok(shares)
 }
 
-fn reconstruct(shares: &[ReplicatedShare; 3]) -> Result<Vec<i64>, Error> {
+fn reconstruct(shares: [(&[u64], &[u64]); 3]) -> Result<Vec<i64>, Error> {
     for p in ROLES {
-        if shares[p as usize].second() != shares[p.next() as usize].first() {
+        if shares[p as usize].1 != shares[p.next() as usize].0 {
             return Err(Error::Binding);
         }
     }
-    Ok((0..shares[0].first().len())
+    Ok((0..shares[0].0.len())
         .map(|i| {
             shares
                 .iter()
-                .fold(0u64, |x, share| x.wrapping_add(share.first()[i])) as i64
+                .fold(0u64, |x, share| x.wrapping_add(share.0[i])) as i64
         })
         .collect())
+}
+
+fn begin_reduction(
+    runtime: &mut PartyRuntime,
+    weights: &ReplicatedShare,
+    values: (&[u64], &[u64]),
+    bounds: InputBounds,
+) -> Result<Message, Error> {
+    let shape = MatrixShape::new(1, weights.first().len(), FEATURES)?;
+    let plan = runtime.plan_matmul(shape, bounds)?;
+    let party = runtime.party();
+    let limits = Limits::default();
+    let left = plan.share_operand(
+        Operand::Left,
+        party,
+        weights.first(),
+        weights.second(),
+        limits,
+    )?;
+    let right = plan.share_operand(Operand::Right, party, values.0, values.1, limits)?;
+    runtime.begin(left, right)
 }
 
 fn reduce_values(
@@ -56,22 +80,10 @@ fn reduce_values(
     bounds: InputBounds,
     directed_bytes: &mut [[usize; 3]; 3],
 ) -> Result<[ReplicatedShare; 3], Error> {
-    let shape = MatrixShape::new(1, weights[0].first().len(), FEATURES)?;
     let mut inbox = Vec::new();
     for (party, weights) in parties.iter_mut().zip(weights) {
-        let plan = party.plan_matmul(shape, bounds)?;
-        let p = party.party();
-        let (a, b) = pair(values, p);
-        // Rebind each party's own weight pair directly to the matrix operand.
-        let left = plan.share_operand(
-            Operand::Left,
-            p,
-            weights.first(),
-            weights.second(),
-            Limits::default(),
-        )?;
-        let right = plan.share_operand(Operand::Right, p, &a, &b, Limits::default())?;
-        inbox.push(party.begin(left, right)?);
+        let (a, b) = pair(values, party.party());
+        inbox.push(begin_reduction(party, weights, (&a, &b), bounds)?);
     }
     let mut receive = |inbox: &mut Vec<Message>, p: Party, phase: MessagePhase| {
         let index = inbox
@@ -115,8 +127,7 @@ fn pair(shares: &[[u64; 3]], party: Party) -> (Zeroizing<Vec<u64>>, Zeroizing<Ve
     (first, second)
 }
 
-fn evaluate(scores: &[i64], values: &[i64]) -> Result<Value, Error> {
-    let started = Instant::now();
+fn checked_width(scores: &[i64], values: &[i64]) -> Result<usize, Error> {
     let width = scores.len();
     if !(1..=5).contains(&width)
         || values.len() != width * FEATURES
@@ -129,12 +140,30 @@ fn evaluate(scores: &[i64], values: &[i64]) -> Result<Value, Error> {
     {
         return Err(Error::Bounds);
     }
+    Ok(width)
+}
+
+fn row_program(width: usize) -> Result<(Program, InputBounds, u64), Error> {
     let (program, mass) =
         Program::softmax_certified_compact(1, width, Interval::new(-SCORE_LIMIT, SCORE_LIMIT)?)?;
-    let product_bounds = InputBounds {
+    let bounds = InputBounds {
         left: program.output_bounds(),
         right: Interval::new(-VALUE_LIMIT, VALUE_LIMIT)?,
     };
+    Ok((program, bounds, mass))
+}
+
+fn row_output(weights: Vec<i64>, context: Vec<i64>, mass: u64) -> Result<Value, Error> {
+    if weights.iter().any(|&x| x < 0) || weights.iter().sum::<i64>() as u64 > mass {
+        return Err(Error::Bounds);
+    }
+    Ok(json!({"weights_q18": weights, "context_q18": context}))
+}
+
+fn evaluate(scores: &[i64], values: &[i64]) -> Result<Value, Error> {
+    let started = Instant::now();
+    let width = checked_width(scores, values)?;
+    let (program, product_bounds, mass) = row_program(width)?;
     let program = Arc::new(program);
     let session = Context::new(*random::<32>()?, program.digest(), 0)?;
     let limits = program
@@ -226,27 +255,46 @@ fn evaluate(scores: &[i64], values: &[i64]) -> Result<Value, Error> {
     )?;
     rounds += 3; // Product rotation, masked opening with correlation, and reshare.
                  // Only the local oracle inspects weights, after the shared reduction.
-    let result = reconstruct(&weights)?;
-    if result.iter().any(|&x| x < 0) || result.iter().sum::<i64>() as u64 > mass {
-        return Err(Error::Bounds);
-    }
-    Ok(json!({
-        "weights_q18": result, "context_q18": reconstruct(&context)?,
-        "native_peer_bytes": directed_bytes, "native_peer_rounds": rounds,
-        "setup_ns": setup_ns, "evaluation_ns": started.elapsed().as_nanos(),
-    }))
+    let weights = reconstruct(weights.each_ref().map(|x| (x.first(), x.second())))?;
+    let context = reconstruct(context.each_ref().map(|x| (x.first(), x.second())))?;
+    let mut result = row_output(weights, context, mass)?;
+    result["native_peer_bytes"] = json!(directed_bytes);
+    result["native_peer_rounds"] = json!(rounds);
+    result["setup_ns"] = json!(setup_ns);
+    result["evaluation_ns"] = json!(started.elapsed().as_nanos());
+    Ok(result)
 }
 
-fn main() -> Result<(), String> {
+fn serve(mut evaluate: impl FnMut(&[i64], &[i64]) -> Result<Value, String>) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines().take(5) {
         let line = line.map_err(|error| error.to_string())?;
         let input: Zeroizing<[Vec<i64>; 2]> =
             Zeroizing::new(serde_json::from_str(&line).map_err(|error| error.to_string())?);
-        let output = evaluate(&input[0], &input[1]).map_err(|error| format!("{error:?}"))?;
+        let output = evaluate(&input[0], &input[1])?;
         writeln!(stdout, "{output}")
             .and_then(|()| stdout.flush())
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+fn main() -> Result<(), String> {
+    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => {
+            serve(|scores, values| evaluate(scores, values).map_err(|error| format!("{error:?}")))
+        }
+        #[cfg(unix)]
+        [flag] if flag == "--processes" => process::serve(),
+        #[cfg(unix)]
+        [flag, role] if flag == "--evaluator" => {
+            // stdout and stderr are inherited peer sockets in this branch.
+            std::panic::set_hook(Box::new(|_| {}));
+            if process::evaluator(role).is_err() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        _ => Err("expected no arguments or --processes".into()),
+    }
 }
