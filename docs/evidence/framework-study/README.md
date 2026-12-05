@@ -375,6 +375,27 @@ run, and the prepared-worker audit passed. Request time was 11.07 s, with
 evaluator socket. This run uses the uncertified BabyBear reference on one
 trusted host; it does not qualify the paper's field or joint batch verifier.
 
+The [Protocol 2 tile replay](qwen-maverick-protocol2.json) uses two independent
+64×64 Q8 query-projection tiles from Qwen layers zero and one. The client fixes
+all four original replies (two layers across prefill and cached decode) before
+sampling the primary challenges, then checks both auxiliary replies before
+releasing any tile results. All 256 field outputs matched independent dots, and
+altering either a late original or a late auxiliary reply withheld all results.
+Setup derived 2.62 MB of public matrices; a successful verification used 5,088
+logical payload bytes and took 1.36 ms after setup. FP32 drives generation in
+this replay. The bounded capsule runs in one process and does not certify its
+codes or qualify model-wide verification.
+
+```sh
+build_dir=$(mktemp -d "$PWD/target/maverick-protocol2.XXXXXXXX")
+CARGO_TARGET_DIR="$build_dir" cargo build --locked --offline -j 1 --release \
+  -p pllm-core --example maverick_protocol2_probe
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_maverick_protocol2 \
+  --probe "$build_dir/release/examples/maverick_protocol2_probe" \
+  --output target/qwen-maverick-protocol2.json
+```
+
 ### FuseFSS protected SiLU on Qwen
 
 This operator benchmark captures all 14,592 layer-zero gate-projection values

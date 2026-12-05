@@ -1,0 +1,45 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "scope": "Protocol 2 replay of two layer Q-projection tiles across prefill and cached decode. The FP32 control generates the feedback token. The accepted tiles do not drive generation. Native client and server objects share one trusted process; traffic counts are logical payload sizes. Public RAA codes are uncertified.",
+  "layers": [
+    0,
+    1
+  ],
+  "tile_shape": [
+    64,
+    64
+  ],
+  "control_selected_ids": [
+    34208,
+    916
+  ],
+  "q_fraction_bits": 8,
+  "max_signed_bound": 77250,
+  "max_abs_error_vs_float_tile_by_phase_and_layer": [
+    [
+      0.0017041821619159236,
+      0.012700728284187779
+    ],
+    [
+      0.00251108994437077,
+      0.011178878448163232
+    ]
+  ],
+  "charged_peak_bytes": 5989536,
+  "derived_publication_bytes": 2621440,
+  "honest": {
+    "auxiliary_reply_payload_bytes": 2048,
+    "masked_request_payload_bytes": 1024,
+    "original_reply_payload_bytes": 1024,
+    "primary_challenge_payload_bytes": 992,
+    "time_to_accept_seconds": 0.001359209,
+    "verified_field_outputs": 256
+  },
+  "preprocess_seconds": 0.0151335,
+  "rejected_tampering": [
+    "original",
+    "auxiliary"
+  ],
+  "validation_and_split_seconds": 0.006210834
+}
