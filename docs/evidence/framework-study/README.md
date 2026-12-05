@@ -93,6 +93,59 @@ for method in maverick rosetta nexus thor cachemir bumblebee fusefss; do
 done
 ```
 
+### FuseFSS protected SiLU on Qwen
+
+This operator benchmark captures all 14,592 layer-zero gate-projection values
+for the three-token Qwen prompt `user: hi`. It quantizes that FP32 projection
+to Q12, runs the native protected SiLU gate in tensor wavefronts, and checks
+every reconstructed word against an independent fixed-point oracle.
+
+The local coordinator runs both workers serially and measures dealer
+issuance/export, worker import, peer-frame handling and byte counts. It
+exchanges packets and frames in-process, so the timings exclude socket and
+peer wait. The benchmark does not measure a full MLP or decoder request.
+
+In the [paired release-mode run](qwen-fusefss-silu.json), all 14,592 Q12
+results matched exactly in each of four samples per build on Apple M5.
+The earlier full-scan contraction removed the one-hot buffer but showed no
+speedup. The faster variant also skips DCF subtrees whose table differences
+are all zero. For this SiLU table, 438 of 1,024 cyclic coefficient differences
+are nonzero. Across all masked openings, the variant expands at most 548
+internal nodes per SiLU lookup, down from 1,023. The atomic token one-hot
+path still traverses its full domain. Dealer material and peer-frame formats,
+one-use ownership, and conservative work and allocation quotes are unchanged.
+
+| Median per layer | Full scan | Sparse contraction |
+|---|---:|---:|
+| Local elapsed time | 11.79 s | 8.31 s |
+| Native process CPU time | 11.08 s | 8.03 s |
+| Both workers advancing peer frames | 5.98 s | 3.21 s |
+
+Each sample still exported 244,912,128 dealer packet bytes and exchanged
+35,284,472 peer-frame bytes across 755 local wavefront exchanges. The existing
+chunked interval lookup would use four DCF keys and 1,030 point evaluations per
+1,024-entry lookup. Even coalescing equal adjacent coefficients into one
+interval table leaves 439 point evaluations of depth ten. These are operation
+counts, not measured timings. The sparse experiment does not establish
+full-decoder latency or a completed private request.
+
+With the pinned checkpoint cached and the `quality` extra installed:
+
+```sh
+mkdir -p target
+build_dir=$(mktemp -d "$PWD/target/fusefss-silu.XXXXXXXX")
+CARGO_TARGET_DIR="$build_dir" cargo build --locked --offline -j 1 --release \
+  -p pllm-garble --example fusefss_silu
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
+  uv run --no-sync python -m examples.benchmarks.qwen_fusefss_silu \
+  "$build_dir/release/examples/fusefss_silu" --samples 4
+```
+
+To reproduce the comparison, build the same example at `90dcce19` for the
+full-scan baseline. Pass both release executables with distinct names. The
+driver uses the same activations for both and reverses the order every other
+sample.
+
 ### Encrypted cache and affine lookup
 
 These local operator runs use the existing `he` extra. CacheMir's fifth append

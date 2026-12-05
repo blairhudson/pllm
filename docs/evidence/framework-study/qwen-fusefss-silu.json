@@ -1,0 +1,134 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "user: hi",
+  "layer": 0,
+  "exact_q12_outputs_per_run": 14592,
+  "scope": "FP32 gate projection encoded to Q12; protected SiLU only. Trusted local coordinator, workers run serially in-process. Dealer packets are exported/imported and peer frames exchanged locally; no socket waits.",
+  "runs": {
+    "baseline": [
+      {
+        "dealer_packet_bytes": 244912128,
+        "debug_assertions": false,
+        "peer_frame_bytes": 35284472,
+        "peer_rounds": 755,
+        "quoted_dcf_evaluations_per_worker": 15029760,
+        "seconds": {
+          "both_workers_advance": 9.759916479,
+          "both_workers_feed": 0.503888939,
+          "both_workers_import": 3.6239275539999998,
+          "dealer_issue_and_export": 6.373752989,
+          "local_total": 20.427214125,
+          "child_cpu": 15.34
+        }
+      },
+      {
+        "dealer_packet_bytes": 244912128,
+        "debug_assertions": false,
+        "peer_frame_bytes": 35284472,
+        "peer_rounds": 755,
+        "quoted_dcf_evaluations_per_worker": 15029760,
+        "seconds": {
+          "both_workers_advance": 5.785789628,
+          "both_workers_feed": 0.269196921,
+          "both_workers_import": 1.830237925,
+          "dealer_issue_and_export": 3.3262551399999998,
+          "local_total": 11.305296334,
+          "child_cpu": 10.790000000000001
+        }
+      },
+      {
+        "dealer_packet_bytes": 244912128,
+        "debug_assertions": false,
+        "peer_frame_bytes": 35284472,
+        "peer_rounds": 755,
+        "quoted_dcf_evaluations_per_worker": 15029760,
+        "seconds": {
+          "both_workers_advance": 5.797775659,
+          "both_workers_feed": 0.278779439,
+          "both_workers_import": 1.8500372010000001,
+          "dealer_issue_and_export": 3.3684367760000002,
+          "local_total": 11.387996708,
+          "child_cpu": 10.639999999999993
+        }
+      },
+      {
+        "dealer_packet_bytes": 244912128,
+        "debug_assertions": false,
+        "peer_frame_bytes": 35284472,
+        "peer_rounds": 755,
+        "quoted_dcf_evaluations_per_worker": 15029760,
+        "seconds": {
+          "both_workers_advance": 6.168940513,
+          "both_workers_feed": 0.300157292,
+          "both_workers_import": 1.992615243,
+          "dealer_issue_and_export": 3.6193885420000003,
+          "local_total": 12.185274125,
+          "child_cpu": 11.370000000000001
+        }
+      }
+    ],
+    "sparse": [
+      {
+        "dealer_packet_bytes": 244912128,
+        "debug_assertions": false,
+        "peer_frame_bytes": 35284472,
+        "peer_rounds": 755,
+        "quoted_dcf_evaluations_per_worker": 15029760,
+        "seconds": {
+          "both_workers_advance": 4.901281325,
+          "both_workers_feed": 0.411961482,
+          "both_workers_import": 2.883508349,
+          "dealer_issue_and_export": 4.635610313,
+          "local_total": 12.9579715,
+          "child_cpu": 11.13
+        }
+      },
+      {
+        "dealer_packet_bytes": 244912128,
+        "debug_assertions": false,
+        "peer_frame_bytes": 35284472,
+        "peer_rounds": 755,
+        "quoted_dcf_evaluations_per_worker": 15029760,
+        "seconds": {
+          "both_workers_advance": 3.26501721,
+          "both_workers_feed": 0.265158937,
+          "both_workers_import": 1.810814158,
+          "dealer_issue_and_export": 3.1883353,
+          "local_total": 8.62120225,
+          "child_cpu": 8.39
+        }
+      },
+      {
+        "dealer_packet_bytes": 244912128,
+        "debug_assertions": false,
+        "peer_frame_bytes": 35284472,
+        "peer_rounds": 755,
+        "quoted_dcf_evaluations_per_worker": 15029760,
+        "seconds": {
+          "both_workers_advance": 3.14834509,
+          "both_workers_feed": 0.239235938,
+          "both_workers_import": 1.6387209820000002,
+          "dealer_issue_and_export": 2.882091848,
+          "local_total": 7.994255667,
+          "child_cpu": 7.6600000000000055
+        }
+      },
+      {
+        "dealer_packet_bytes": 244912128,
+        "debug_assertions": false,
+        "peer_frame_bytes": 35284472,
+        "peer_rounds": 755,
+        "quoted_dcf_evaluations_per_worker": 15029760,
+        "seconds": {
+          "both_workers_advance": 2.595365996,
+          "both_workers_feed": 0.205010064,
+          "both_workers_import": 1.4084866950000001,
+          "dealer_issue_and_export": 2.472178042,
+          "local_total": 6.752400084,
+          "child_cpu": 6.56
+        }
+      }
+    ]
+  }
+}

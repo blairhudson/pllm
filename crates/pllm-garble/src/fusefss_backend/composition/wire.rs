@@ -392,7 +392,7 @@ impl<'a> Plan<'a> {
                     budget.allocation()?;
                     let table = BoundedTable::retain(&self.tables[table])?;
                     dispatched = true;
-                    let party = one_hot::Party::import_material(
+                    let party = one_hot::Party::import_contracted(
                         spec, context, role, nonce, packet, guard, budget,
                     )?;
                     Primitive::BoundedLookup(Box::new(BoundedLookup::new(party, table, lease)))

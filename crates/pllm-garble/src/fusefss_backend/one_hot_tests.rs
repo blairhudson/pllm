@@ -16,9 +16,9 @@ fn context() -> Context {
         first_tensor_index: 7,
     }
 }
-fn forced(s: Spec, r: u64, r0: u64, budget: &Budget) -> [Party<'_>; 2] {
+fn forced(s: Spec, r: u64, r0: u64, materialize: bool, budget: &Budget) -> [Party<'_>; 2] {
     let mut first = true;
-    issue_with(s, context(), budget, |bytes| {
+    issue_with(s, context(), budget, materialize, |bytes| {
         if first && s.vocabulary > 1 {
             assert_eq!(bytes.len(), 16);
             bytes[..8].copy_from_slice(&r.to_le_bytes());
@@ -125,6 +125,47 @@ fn check(outputs: &[Output<'_>; 2], x: u64, v: usize) {
 }
 
 #[test]
+fn contracted_table_matches_materialized_shares_across_mask_wrap() {
+    let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    // Dense, sparse, and constant profiles exercise full, partial and
+    // empty traversals, including masked openings on either side of wrap.
+    let dense = std::array::from_fn(|i| A50_MASK - (i * i) as u64);
+    let sparse = std::array::from_fn(|i| if (62..=130).contains(&i) { 19 } else { 0 });
+    let constant = [47; CONTRACTED_ENTRIES];
+    for (coefficients, x, r) in [
+        (&dense, 0, 0),
+        (&dense, 0, 1023),
+        (&sparse, 1, 1023),
+        (&sparse, 911, 115),
+        (&sparse, 1023, 1023),
+        (&constant, 111, 389),
+    ] {
+        let [mut a, mut b] = forced(spec(1024), r, 774, false, &budget);
+        let af = a.start(A50_MASK).unwrap();
+        let bf = b.start((x + 1) & A50_MASK).unwrap();
+        for (party, peer) in [(&mut a, &bf), (&mut b, &af)] {
+            let expected = coefficients
+                .iter()
+                .zip(materialized_derivative(party, (x + r) & 1023).iter())
+                .fold(0u64, |sum, (&coefficient, &share)| {
+                    sum.wrapping_add(coefficient.wrapping_mul(share))
+                })
+                & A50_MASK;
+            assert_eq!(
+                *party.finish_contracted(peer.as_bytes(), coefficients).unwrap(),
+                expected,
+            );
+            assert!(party.is_consumed());
+            assert!(matches!(
+                party.finish_contracted(peer.as_bytes(), coefficients),
+                Err(Error::Consumed)
+            ));
+        }
+    }
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
 fn every_small_vocab_threshold_token_including_zero_wrap_and_padding() {
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     for v in 1usize..=16 {
@@ -134,7 +175,7 @@ fn every_small_vocab_threshold_token_including_zero_wrap_and_padding() {
             for x in 0..n {
                 // Only threshold/split test seam is controlled. Every invocation
                 // still uses fresh OS-random DCF roots and fresh issuance nonce.
-                let p = forced(s, r as u64, (r * 7 + x) as u64, &budget);
+                let p = forced(s, r as u64, (r * 7 + x) as u64, true, &budget);
                 if x == 0 {
                     for role in &p {
                         parity(role, true);
@@ -156,7 +197,7 @@ fn independent_mask_splits_and_a50_input_narrowing_only() {
     for r in 0..8 {
         for r0 in 0..8 {
             for share in [0, 1, (1 << 49) - 1, 1 << 49, A50_MASK - 1, A50_MASK] {
-                let (out, t) = execute(forced(spec(5), r, r0, &budget), 4, share);
+                let (out, t) = execute(forced(spec(5), r, r0, true, &budget), 4, share);
                 check(&out, 4, 5);
                 assert_eq!(t, (4 + r) & 7);
                 assert!(out[0].shares().iter().any(|&x| x > 7));
@@ -219,7 +260,7 @@ fn individual_party_fold_matches_materialization_at_large_public_wrap_and_paddin
         (MAX_VOCABULARY, 0, MAX_VOCABULARY - 1),
         (MAX_VOCABULARY, MAX_VOCABULARY - 1, 1),
     ] {
-        let pair = forced(spec(v), r as u64, A50_MASK, &budget);
+        let pair = forced(spec(v), r as u64, A50_MASK, true, &budget);
         let (out, t) = execute(pair, x as u64, A50_MASK - 7);
         assert_eq!(t, (x as u64 + r as u64) & (v.next_power_of_two() as u64 - 1));
         check(&out, x as u64, v);
@@ -441,7 +482,7 @@ fn all_allocations_admitted_before_entropy_and_export_lifetimes() {
     for fail in 0..4 {
         let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
         let mut calls = 0;
-        let result = issue_with(spec(5), context(), &budget, |bytes| {
+        let result = issue_with(spec(5), context(), &budget, true, |bytes| {
             let current = calls;
             calls += 1;
             if current == fail {
@@ -459,7 +500,7 @@ fn all_allocations_admitted_before_entropy_and_export_lifetimes() {
             let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
             budget.fail_after.store(fail, Ordering::SeqCst);
             let mut entropy = 0;
-            let result = issue_with(spec(v), context(), &budget, |bytes| {
+            let result = issue_with(spec(v), context(), &budget, true, |bytes| {
                 entropy += 1;
                 getrandom::fill(bytes).map_err(|_| PrimitiveError::Randomness)
             });
@@ -484,7 +525,7 @@ fn all_allocations_admitted_before_entropy_and_export_lifetimes() {
     let short = Budget::new(cost.combined_reservation_bytes - 1).unwrap();
     let mut entropy = false;
     assert!(matches!(
-        issue_with(spec(5), context(), &short, |_| {
+        issue_with(spec(5), context(), &short, true, |_| {
             entropy = true;
             Ok(())
         }),

@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 pub const MAX_VOCABULARY: usize = 1 << 18;
 const A50_MASK: u64 = (1u64 << 50) - 1;
+const CONTRACTED_ENTRIES: usize = 1024;
 const MAGIC: &[u8; 8] = b"PLLMFO01";
 // Existing wire envelope, distinct primitive kind. No new namespace/parser.
 const WIRE_KIND: u8 = 5;
@@ -162,9 +163,14 @@ struct Work {
     frame: Zeroizing<Vec<u8>>,
 }
 impl Work {
-    fn new(r: Resources, budget: &Budget) -> Result<Self, Error> {
-        let mut output = Zeroizing::new(allocate(r.vocabulary, budget)?);
-        output.resize(r.vocabulary, 0);
+    fn new(r: Resources, budget: &Budget, materialize: bool) -> Result<Self, Error> {
+        let output = if materialize {
+            let mut output = Zeroizing::new(allocate(r.vocabulary, budget)?);
+            output.resize(r.vocabulary, 0);
+            output
+        } else {
+            Zeroizing::new(Vec::new())
+        };
         let frame = Zeroizing::new(allocate(r.frame_bytes_per_party, budget)?);
         Ok(Self { output, frame })
     }
@@ -184,7 +190,24 @@ pub struct Party<'a> {
 }
 
 pub fn issue(spec: Spec, context: Context, budget: &Budget) -> Result<[Party<'_>; 2], Error> {
-    issue_with(spec, context, budget, |bytes| {
+    issue_os(spec, context, budget, true)
+}
+
+pub(super) fn issue_contracted(
+    spec: Spec,
+    context: Context,
+    budget: &Budget,
+) -> Result<[Party<'_>; 2], Error> {
+    issue_os(spec, context, budget, false)
+}
+
+fn issue_os(
+    spec: Spec,
+    context: Context,
+    budget: &Budget,
+    materialize: bool,
+) -> Result<[Party<'_>; 2], Error> {
+    issue_with(spec, context, budget, materialize, |bytes| {
         getrandom::fill(bytes).map_err(|_| PrimitiveError::Randomness)
     })
 }
@@ -192,15 +215,16 @@ fn issue_with(
     spec: Spec,
     context: Context,
     budget: &Budget,
+    materialize: bool,
     mut random: impl FnMut(&mut [u8]) -> Result<(), PrimitiveError>,
 ) -> Result<[Party<'_>; 2], Error> {
     let r = resources(spec)?;
     let binding = spec.binding(context)?;
     let mut reservation = budget.reserve(r.combined_reservation_bytes)?;
-    // Every online array/frame capacity and both key correction vectors are
+    // Every needed online array/frame capacity and both key correction vectors are
     // fallibly admitted before threshold/split/root/nonce entropy is requested.
-    let work_a = Work::new(r, budget)?;
-    let work_b = Work::new(r, budget)?;
+    let work_a = Work::new(r, budget, materialize)?;
+    let work_b = Work::new(r, budget, materialize)?;
     let (keys, shares) = if r.input_bits == 0 {
         ([None, None], Zeroizing::new([0, 0]))
     } else {
@@ -287,8 +311,8 @@ impl<'a> Party<'a> {
         Ok(frame)
     }
 
-    pub fn finish(&mut self, peer: &[u8]) -> Result<Output<'a>, Error> {
-        let State::Opened(secret, mut work, own) = self.state.take().ok_or(Error::Consumed)? else {
+    fn take_opening(&mut self, peer: &[u8]) -> Result<(Secret, Work, u64), Error> {
+        let State::Opened(secret, work, own) = self.state.take().ok_or(Error::Consumed)? else {
             return Err(Error::Context);
         };
         let mask = (1u64 << self.resources.input_bits) - 1;
@@ -305,7 +329,12 @@ impl<'a> Party<'a> {
         if other > mask {
             return Err(Error::Context);
         }
-        let t = own.wrapping_add(other) & mask;
+        Ok((secret, work, own.wrapping_add(other) & mask))
+    }
+
+    pub fn finish(&mut self, peer: &[u8]) -> Result<Output<'a>, Error> {
+        let (secret, mut work, t) = self.take_opening(peer)?;
+        let mask = (1u64 << self.resources.input_bits) - 1;
         if work.output.len() != self.resources.vocabulary
             || work.output.capacity() != self.resources.vocabulary
         {
@@ -345,6 +374,59 @@ impl<'a> Party<'a> {
         })
     }
 
+    /// Contract a full-domain public table against the cyclic derivative without
+    /// constructing one-hot shares. Keep the original frame, key and reservation.
+    pub(super) fn finish_contracted(
+        &mut self,
+        peer: &[u8],
+        coefficients: &[u64],
+    ) -> Result<Zeroizing<u64>, Error> {
+        let (secret, work, t) = self.take_opening(peer)?;
+        if !work.output.is_empty() || self.resources.vocabulary != CONTRACTED_ENTRIES {
+            return Err(Error::Context);
+        }
+        let coefficients: &[u64; CONTRACTED_ENTRIES] = coefficients
+            .try_into()
+            .map_err(|_| Error::Context)?;
+        let mask = CONTRACTED_ENTRIES - 1;
+        let t = t as usize;
+        let mut sum = Zeroizing::new(if self.id == 0 { coefficients[t] } else { 0 });
+        let key = secret.key.ok_or(Error::Context)?;
+
+        // Reindex the f(z-1) term: each DCF leaf f(z) is weighted by the
+        // difference of adjacent public coefficients. The role-zero boundary
+        // term is already in sum. Mark only nonzero weights; the bitmap uses
+        // 128 bytes of the existing 8192-byte output allowance.
+        let mut active_leaves = [0u64; CONTRACTED_ENTRIES / 64];
+        for (i, &coefficient) in coefficients.iter().enumerate() {
+            let z = t.wrapping_sub(i) & mask;
+            active_leaves[z / 64] |=
+                u64::from(coefficients[i.wrapping_sub(1) & mask] != coefficient) << (z % 64);
+        }
+        let active_words = active_leaves
+            .iter()
+            .enumerate()
+            .fold(0u64, |words, (i, &word)| words | (u64::from(word != 0) << i));
+        // Tree ranges have power-of-two length and start at a multiple of that
+        // length. Selection depends only on the public table and masked opening.
+        let includes = |start, len| {
+            let (word, offset, width) = if len >= 64 {
+                (active_words, start / 64, len / 64)
+            } else {
+                (active_leaves[start / 64], start % 64, len)
+            };
+            ((word >> offset) & ((1u64 << width) - 1)) != 0
+        };
+        key.eval_selected_visit(self.id, includes, |z, leaf| {
+            let i = t.wrapping_sub(z) & mask;
+            let difference = coefficients[i.wrapping_sub(1) & mask].wrapping_sub(coefficients[i]);
+            *sum = sum.wrapping_add(leaf.wrapping_mul(difference));
+        })
+        .map_err(primitive_error)?;
+        *sum &= A50_MASK;
+        Ok(sum)
+    }
+
     /// Consumes unused issuance ownership. Transport must authenticate envelope.
     pub fn export_material(mut self) -> Result<wire::MaterialPacket<'a>, Error> {
         let State::Ready(secret, _work) = self.state.take().ok_or(Error::Consumed)? else {
@@ -378,6 +460,31 @@ impl<'a> Party<'a> {
         guard: &mut wire::ImportGuard<'_>,
         budget: &'a Budget,
     ) -> Result<Self, Error> {
+        Self::import(spec, context, role, nonce, packet, guard, budget, true)
+    }
+
+    pub(super) fn import_contracted(
+        spec: Spec,
+        context: Context,
+        role: u8,
+        nonce: [u8; 32],
+        packet: wire::MaterialPacket<'_>,
+        guard: &mut wire::ImportGuard<'_>,
+        budget: &'a Budget,
+    ) -> Result<Self, Error> {
+        Self::import(spec, context, role, nonce, packet, guard, budget, false)
+    }
+
+    fn import(
+        spec: Spec,
+        context: Context,
+        role: u8,
+        nonce: [u8; 32],
+        packet: wire::MaterialPacket<'_>,
+        guard: &mut wire::ImportGuard<'_>,
+        budget: &'a Budget,
+        materialize: bool,
+    ) -> Result<Self, Error> {
         guard.claim(role, nonce)?;
         let r = resources(spec)?;
         let binding = spec.binding(context)?;
@@ -400,7 +507,7 @@ impl<'a> Party<'a> {
         };
         scan.finish()?;
         let lease = budget.reserve(r.party_reservation_bytes)?;
-        let work = Work::new(r, budget)?;
+        let work = Work::new(r, budget, materialize)?;
         let secret = if r.input_bits == 0 {
             Secret {
                 key: None,

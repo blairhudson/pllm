@@ -576,10 +576,26 @@ impl RingComparison {
     pub(crate) fn eval_all_visit(
         &self,
         party: u8,
+        visit: impl FnMut(usize, u64),
+    ) -> Result<(), Error> {
+        self.eval_selected_visit(party, |_, _| true, visit)
+    }
+
+    /// Evaluate a public subset of a full traversal. `includes(start, len)`
+    /// must return true for every subtree containing a requested leaf.
+    /// Selection may use the already-opened masked input and public coefficients;
+    /// it must not inspect any secret key state or leaf values.
+    pub(crate) fn eval_selected_visit(
+        &self,
+        party: u8,
+        includes: impl Fn(usize, usize) -> bool,
         mut visit: impl FnMut(usize, u64),
     ) -> Result<(), Error> {
         if party > 1 || self.input_bits > 18 {
             return Err(Error::Domain);
+        }
+        if !includes(0, 1 << self.input_bits) {
+            return Ok(());
         }
         type Node = ([u8; 16], u8, u64, usize, usize);
         let mut stack = Zeroizing::new([([0u8; 16], 0u8, 0u64, 0usize, 0usize); 19]);
@@ -607,7 +623,13 @@ impl RingComparison {
             let word = &self.key.words[*depth];
             let mut children = Zeroizing::new(expand::<u64>(seed, mask));
             // Push right then left: leaves emerge in ordinary unsigned/MSB order.
+            let child_depth = depth + 1;
+            let child_len = 1 << (usize::from(self.input_bits) - child_depth);
             for direction in [1usize, 0] {
+                let child_prefix = (prefix << 1) | direction;
+                if !includes(child_prefix * child_len, child_len) {
+                    continue;
+                }
                 let value = Zeroizing::new(
                     sum.add(
                         signed(
@@ -625,8 +647,8 @@ impl RingComparison {
                     children.0[direction],
                     next_control,
                     *value,
-                    depth + 1,
-                    (prefix << 1) | direction,
+                    child_depth,
+                    child_prefix,
                 );
                 len += 1;
             }

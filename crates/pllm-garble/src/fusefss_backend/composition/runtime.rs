@@ -41,9 +41,8 @@ impl<'a> BoundedTable<'a> {
 pub(super) struct BoundedLookup<'a> {
     pub(super) party: one_hot::Party<'a>,
     table: BoundedTable<'a>,
-    // Native reservation already covers Party (now inside this Box), key,
-    // state, output and frames. Extra lease covers actual adapter owner delta
-    // plus its one zeroizing contraction accumulator; no second output Vec.
+    // Keep the historical native reservation (including its output allowance)
+    // and adapter charge even when the scalar contraction needs no output Vec.
     _lease: Lease<'a>,
 }
 pub(super) fn bounded_lookup_extra_bytes() -> usize {
@@ -55,19 +54,7 @@ impl<'a> BoundedLookup<'a> {
         Self { party, table, _lease: lease }
     }
     fn finish(&mut self, peer: &[u8]) -> Result<Zeroizing<u64>, Error> {
-        let output = self.party.finish(peer)?;
-        let table = self.table.values();
-        if table.len() != 1024 || output.shares().len() != 1024 {
-            return Err(Error::Context);
-        }
-        let mut sum = Zeroizing::new(0u64);
-        for (&coefficient, &share) in table.iter().zip(output.shares()) {
-            *sum = sum.wrapping_add(coefficient.wrapping_mul(share)) & mask(50);
-        }
-        // Output retains its native lease through the FULL contraction; it
-        // zeroizes here, before caller retires the native/adapter owners.
-        drop(output);
-        Ok(sum)
+        self.party.finish_contracted(peer, self.table.values())
     }
 }
 
@@ -314,7 +301,9 @@ impl<'a> Plan<'a> {
                 one_hot::issue(spec, context, budget)?
                     .map(|party| Primitive::OneHot(Box::new(party)))
             }
-            Instruction::BoundedTableLookup(..) => self.issue_bounded_lookup(pc, context, one_hot::issue)?,
+            Instruction::BoundedTableLookup(..) => {
+                self.issue_bounded_lookup(pc, context, one_hot::issue_contracted)?
+            }
             _ => return Err(Error::Domain),
         };
         let [a, b] = pair;
