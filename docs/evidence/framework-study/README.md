@@ -174,6 +174,30 @@ checks narrow and wide logit spreads and a full eight-score row against clear
 softmax within `0.001`. The SDK separately checks the encrypted result against
 the repeated-squaring approximation within `0.0002` per probability.
 
+#### Full CacheMir GQA group across both packing boundaries
+
+The [Qwen cache benchmark](qwen-cachemir-gqa.json) uses all seven query heads
+and 64 features of one layer-zero GQA group. One process retains the encrypted
+K/V across every prefill row and cached decode. Decode adds token nine, taking
+K from four to five ciphertexts and V from four to eight. The provider computes
+encrypted dot scores and weighted V reads; the trusted client decrypts scores,
+normalizes with exact softmax, and encrypts the weights. K/V never returns to
+the client over the evaluator socket.
+
+Both generated IDs matched the FP32 control. Across 1,260 decoded score lanes
+and 16,128 decoded value lanes, maximum score error was `0.00112` and maximum
+attention error versus FP32 was `0.00000305`. The run used 39.06 MB of framed
+traffic, including 13.25 MB of setup, and took 0.56 s to the first token with
+setup and the numerical checks included. This is a local Transformers
+benchmark; it does not measure the prepared SDK, encrypted normalization,
+encrypted projection, or ciphertext refresh.
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  uv run --no-sync python examples/benchmarks/qwen_cachemir_gqa.py \
+  --output target/qwen-cachemir-gqa.json
+```
+
 ### BumbleBee packed projection and BFV-to-share conversion
 
 The [Qwen projection benchmark](qwen-bumblebee-linear.json) replaced the full

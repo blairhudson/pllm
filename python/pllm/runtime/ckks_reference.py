@@ -199,14 +199,18 @@ class Client:
             if (not 1 <= len(values) <= self.encoder.slot_count()
                     or any(not math.isfinite(v) or (unit_bound and abs(v) > 1) for v in values)):
                 raise ValueError("CKKS input exceeds the admitted slot count or numeric range")
-            plain, cipher = self.seal.Plaintext(), self.seal.Ciphertext()
-            self.encoder.encode(values, float(2**40), plain)
-            self.encryptor.encrypt(plain, cipher)
-            return _header(self.session, self.binding, ordinal, 0) + save_frame(
-                cipher, self.directory / "client-request", self.parameters["ciphertext_frame_bytes"])
+            return _header(self.session, self.binding, ordinal, 0) + self.encrypt_frame(values)
         except BaseException:
             self.retire()
             raise
+
+    def encrypt_frame(self, values):
+        if not self.alive:
+            raise ValueError("CKKS client is retired")
+        plain, cipher = self.seal.Plaintext(), self.seal.Ciphertext()
+        self.encoder.encode(values, float(2**40), plain)
+        self.encryptor.encrypt(plain, cipher)
+        return save_frame(cipher, self.directory / "client-request", self.parameters["ciphertext_frame_bytes"])
 
     def receive(self, frame, output_depth):
         if not self.alive or self.pending is None:
@@ -242,12 +246,15 @@ class Client:
 
 
 def _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts,
-                queries, binding, softmax_width, rotation_stride):
+                queries, binding, softmax_width=None, rotation_stride=1):
     if (type(queries) is not int or not 1 <= queries <= 64 or len(binding) != 32
             or type(rotation_stride) is not int or rotation_stride not in (1, 2, 4, 8, 16, 32, 64)
             or len(set(rotation_steps)) != len(rotation_steps)
             or any(type(step) is not int or step % rotation_stride != 0
-                   or not 1 <= step // rotation_stride <= 31 for step in rotation_steps)):
+                   or not (
+                       1 <= step // rotation_stride <= 31
+                       or (step > 0 and step & (step - 1) == 0)
+                   ) for step in rotation_steps)):
         raise ValueError("invalid CKKS reference session geometry")
     if softmax_width is None:
         metadata = json.loads(native.ckks_parameters(depth, len(rotation_steps), relinearization, live_ciphertexts))

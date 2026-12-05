@@ -1,0 +1,80 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox jumps over the lazy",
+  "layer": 0,
+  "kv_head": 0,
+  "query_heads": 7,
+  "head_width": 64,
+  "scope": "One full GQA group uses a separate local process for encrypted K/V append, score reads, and weighted V reads. Trusted client decrypts scores and re-encrypts exact softmax weights. Evaluator receives public material and ciphertext only. No cache refresh or remote transport.",
+  "setup_bytes": 13251383,
+  "setup_seconds": 0.16640462493523955,
+  "all_link_bytes": 39056317,
+  "first_token_seconds_with_setup_and_oracle": 0.5629228327888995,
+  "generation_seconds_with_oracle": 0.49978141696192324,
+  "control_seconds": 0.12767620803788304,
+  "selected_ids": [
+    5562,
+    13
+  ],
+  "fp32_selected_ids": [
+    5562,
+    13
+  ],
+  "phases": [
+    {
+      "phase": "prefill",
+      "rows": 8,
+      "prefix": 8,
+      "encrypted_cache_ciphertexts": {
+        "key": 4,
+        "value": 4
+      },
+      "score_lanes_checked": 1008,
+      "value_lanes_checked": 14336,
+      "max_abs_ckks_score_error": 0.0011160100609686197,
+      "max_abs_ckks_value_error": 2.5224826956070368e-06,
+      "max_abs_attention_error_vs_fp32": 2.545646924954209e-06,
+      "request_bytes": 17485764,
+      "reply_bytes": 3793932,
+      "operation_counts": {
+        "plaintext_multiplications": 40,
+        "rescales": 92,
+        "scale_normalizations": 92,
+        "modulus_switches": 52,
+        "ciphertext_multiplications": 52,
+        "relinearizations": 52,
+        "rotations": 220,
+        "ciphertext_additions": 184
+      },
+      "seconds_with_oracle": 0.3402898330241442
+    },
+    {
+      "phase": "decode",
+      "rows": 1,
+      "prefix": 9,
+      "encrypted_cache_ciphertexts": {
+        "key": 5,
+        "value": 8
+      },
+      "score_lanes_checked": 252,
+      "value_lanes_checked": 1792,
+      "max_abs_ckks_score_error": 0.0004917195351481496,
+      "max_abs_ckks_value_error": 2.9275100922869935e-06,
+      "max_abs_attention_error_vs_fp32": 3.042645416915634e-06,
+      "request_bytes": 3576773,
+      "reply_bytes": 948465,
+      "operation_counts": {
+        "plaintext_multiplications": 5,
+        "rescales": 18,
+        "scale_normalizations": 18,
+        "modulus_switches": 13,
+        "ciphertext_multiplications": 13,
+        "relinearizations": 13,
+        "rotations": 40,
+        "ciphertext_additions": 38
+      },
+      "seconds_with_oracle": 0.06581570883281529
+    }
+  ]
+}

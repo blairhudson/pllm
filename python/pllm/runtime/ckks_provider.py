@@ -19,6 +19,7 @@ _TIMEOUT = 30
 _MAX_HEADER = 1024
 _SOFTMAX = ("repeated_squaring", "square_normalize")
 _CACHE = "interleaved_cache"
+GQA_CACHE = "interleaved_gqa"
 
 
 def _options(operator, width, queries):
@@ -26,6 +27,9 @@ def _options(operator, width, queries):
 
     if operator == _CACHE and width == cache.PERIOD and queries == cache.TOKENS:
         return dict(depth=cache.DEPTH, rotation_steps=cache.ROTATIONS, live_ciphertexts=cache.LIVE_CIPHERTEXTS)
+    gqa = cache.InterleavedGQACache
+    if operator == GQA_CACHE and type(width) is int and width == gqa.SLOTS and queries == gqa.QUERY_COUNT:
+        return dict(depth=gqa.DEPTH, rotation_steps=gqa.ROTATIONS, live_ciphertexts=cache.LIVE_CIPHERTEXTS)
     if (
         type(width) is int and type(queries) is int and 1 <= queries <= 8
         and (
@@ -67,7 +71,8 @@ class Connection:
                 parent.sendall(frame)
                 self.setup_bytes += len(frame)
                 del frame
-            self._receive("ready", 0)
+            ready = self._receive("ready", 0)
+            self.setup_bytes += len(encode_frame(ready.header))
         except BaseException:
             self.close()
             raise
@@ -128,8 +133,7 @@ def _serve(channel, directory):
         raise ValueError("invalid CKKS provider session binding")
     options = _options(operator, width, queries)
     parameters = ckks._parameters(
-        _native, options["depth"], options["rotation_steps"], True, options["live_ciphertexts"],
-        queries, binding, options.get("softmax_width"), 1,
+        _native, relinearization=True, queries=queries, binding=binding, **options,
     )["parameters"]
 
     def read_key(name, size):
@@ -145,6 +149,8 @@ def _serve(channel, directory):
     if operator == _CACHE:
         layout = json.loads(_native.ckks_interleaved_cache_layout(width, 2, 2, interleaved.TOKENS))
         cache = interleaved.InterleavedCKKSCache(provider.arithmetic, layout)
+    elif operator == GQA_CACHE:
+        cache = interleaved.InterleavedGQACache(provider.arithmetic, _native)
     channel.sendall(encode_frame({"status": "ready"}))
     while provider.alive:
         try:
@@ -152,11 +158,21 @@ def _serve(channel, directory):
         except EOFError:
             return
         if cache is not None and frame.header == {"operation": "append", "position": cache.active}:
-            if len(frame.payload) != 2 * capacity or cache.active >= interleaved.TOKENS:
+            if len(frame.payload) != 2 * capacity or cache.active >= len(cache.tokens):
                 raise ValueError("invalid CKKS cache append")
             cache.append(provider.load_input(frame.payload[:capacity]), provider.load_input(frame.payload[capacity:]))
             reply = encode_frame({"status": "ok"})
-        elif frame.header == {"operation": "evaluate"}:
+        elif (operator == GQA_CACHE and frame.header.get("operation") == "read"
+                and set(frame.header) == {"operation", "family", "index"}):
+            def read_cache(_, x):
+                return cache.read(frame.header["family"], frame.header["index"], x)
+
+            output = provider.evaluate(frame.payload, read_cache)
+            reply = encode_frame({
+                "status": "ok", "active": cache.active, "ciphertext_counts": cache.ciphertext_counts,
+                "operation_counts": dict(provider.arithmetic.counts),
+            }, output)
+        elif operator != GQA_CACHE and frame.header == {"operation": "evaluate"}:
             header = {"status": "ok"}
             if cache is None:
                 def evaluate(arithmetic, x):
