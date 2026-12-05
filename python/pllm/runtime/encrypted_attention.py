@@ -1,4 +1,4 @@
-"""Bounded encrypted attention numerics inside the trusted client decoder."""
+"""Bounded encrypted attention for the trusted client decoder."""
 
 import json
 from pathlib import Path
@@ -47,18 +47,21 @@ def normalize_first_head(scores, probabilities, method, binding):
 
 def _ckks_rows(seal, rows, method, binding):
     from pllm import _native
+    from . import ckks_provider
 
     normalized = []
     with TemporaryDirectory(prefix="pllm-ckks-attention-") as directory:
-        client, evaluator, _ = ckks_softmax.setup_session(
-            seal, _native, Path(directory), width=WIDTH, queries=len(rows), binding=binding,
+        client, evaluator = ckks_provider.open_session(
+            seal, _native, Path(directory), operator=method, width=WIDTH, queries=len(rows), binding=binding,
         )
         try:
             for row in rows:
                 centered = row - (row.max() + row.min()) / 2
                 adapted = centered / max(1.0, np.abs(centered).max() / ckks_softmax.BOUND)
                 padded = adapted.tolist() + [0.0] * (WIDTH - len(row))
-                raw, _, _ = ckks_softmax.exchange_row(client, evaluator, padded, method)
+                request = client.request(padded * (client.encoder.slot_count() // WIDTH))
+                reply = evaluator.exchange("evaluate", request)
+                raw = client.receive(reply.payload, ckks_softmax.DEPTH)
                 decoded = np.asarray(raw[:len(row)])
                 if not (np.isfinite(decoded).all() and (decoded > 0).all()):
                     raise ValueError("encrypted attention decoded an invalid probability row")
@@ -70,5 +73,5 @@ def _ckks_rows(seal, rows, method, binding):
                 normalized.append(decoded)
         finally:
             client.retire()
-            evaluator.retire()
+            evaluator.close()
     return normalized

@@ -1,4 +1,4 @@
-"""Local CKKS reference for encrypted interleaved KV state and attention."""
+"""CKKS reference for encrypted interleaved KV state and attention."""
 from __future__ import annotations
 
 from functools import reduce
@@ -10,18 +10,19 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from .ckks_softmax import reciprocal
+from .seal_frames import save_frame
 
-_PERIOD = 8
-_ROTATIONS = (1, 2, 4)
-_DEPTH = 7
-_LIVE_CIPHERTEXTS = 32
-_TOKENS = 5
+PERIOD = 8
+ROTATIONS = (1, 2, 4)
+DEPTH = 7
+LIVE_CIPHERTEXTS = 32
+TOKENS = 5
 
 
 def client_work_bytes():
     from pllm import _native
 
-    metadata = json.loads(_native.ckks_parameters(_DEPTH, len(_ROTATIONS), True, _LIVE_CIPHERTEXTS))
+    metadata = json.loads(_native.ckks_parameters(DEPTH, len(ROTATIONS), True, LIVE_CIPHERTEXTS))
     return metadata["parameters"]["allocation_bytes_estimate"]
 
 
@@ -120,7 +121,7 @@ class InterleavedCKKSCache:
 
 
 class ClientInterleavedAttention:
-    """Own an encrypted attention slice for one response, alongside full client KV."""
+    """Own keys and a provider connection for one response's encrypted KV slice."""
 
     def __init__(self, spec, binding):
         self._heads = list(spec["query_heads"])
@@ -128,32 +129,35 @@ class ClientInterleavedAttention:
         self._features = slice(start, start + 2)
         self._binding = binding
         self._owners = None
+        self._active = 0
 
     def _open(self):
         import _sealapi_cpp as seal
         from pllm import _native
-        from . import ckks_reference
+        from . import ckks_provider
 
-        layout = json.loads(_native.ckks_interleaved_cache_layout(_PERIOD, 2, 2, _TOKENS))
-        with TemporaryDirectory(prefix="pllm-interleaved-ckks-") as directory:
-            client, provider, _ = ckks_reference.setup(
-                seal, _native, Path(directory), depth=_DEPTH, rotation_steps=_ROTATIONS,
-                relinearization=True, live_ciphertexts=_LIVE_CIPHERTEXTS, queries=2, binding=self._binding,
-            )
+        layout = json.loads(_native.ckks_interleaved_cache_layout(PERIOD, 2, 2, TOKENS))
+        directory = TemporaryDirectory(prefix="pllm-interleaved-ckks-")
         try:
-            cache = InterleavedCKKSCache(provider.arithmetic, layout)
+            client, provider = ckks_provider.open_session(
+                seal, _native, Path(directory.name), operator="interleaved_cache", width=PERIOD,
+                queries=TOKENS, binding=self._binding,
+            )
         except BaseException:
-            client.retire()
-            provider.retire()
+            directory.cleanup()
             raise
-        self._owners = client, provider, cache
+        self._owners = client, provider, directory, layout
 
     def reset(self):
         if self._owners is not None:
-            client, provider, _ = self._owners
+            client, provider, directory, _ = self._owners
             self._owners = None
+            self._active = 0
             client.retire()
-            provider.retire()
+            try:
+                provider.close()
+            finally:
+                directory.cleanup()
 
     def replace_final_row(self, queries, keys, values, output, *, group, position):
         """Append only new KV rows, and replace two features of two final-row heads."""
@@ -161,7 +165,7 @@ class ClientInterleavedAttention:
         q = queries[0, self._heads, -1, self._features].astype(np.float64)
         k = keys[0, key_heads, :, self._features].transpose(1, 0, 2).astype(np.float64)
         v = values[0, key_heads, :, self._features].transpose(1, 0, 2).astype(np.float64)
-        if k.shape != v.shape or not 1 <= k.shape[0] <= _TOKENS:
+        if k.shape != v.shape or not 1 <= k.shape[0] <= TOKENS:
             raise ValueError("interleaved CKKS key/value geometry differs from its bound")
         scores = np.einsum("hf,thf->th", q, k) / sqrt(queries.shape[-1])
         if not np.isfinite(v).all() or not np.all(np.abs(scores) <= 0.25):
@@ -170,32 +174,38 @@ class ClientInterleavedAttention:
             if position:
                 raise ValueError("interleaved CKKS state is missing its prefill")
             self._open()
-        client, _, cache = self._owners
-        if position != cache.active or k.shape[0] != position + queries.shape[2]:
+        client, provider, _, layout = self._owners
+        if position != self._active or k.shape[0] != position + queries.shape[2]:
             raise ValueError("interleaved CKKS cache and semantic position disagree")
-        slots = [slot for head in cache.outputs for slot in head]
+        slots = [slot for head in layout["output_slots"] for slot in head]
+        repeats = client.encoder.slot_count() // PERIOD
         seal = client.seal
 
-        def encrypt(row):
-            packed = np.zeros(cache.slots, dtype=np.float64)
+        def pack(row):
+            packed = np.zeros(PERIOD, dtype=np.float64)
             packed[slots] = row.ravel()
+            return packed.tolist() * repeats
+
+        def encrypt(row):
             plain, cipher = seal.Plaintext(), seal.Ciphertext()
-            client.encoder.encode(packed.tolist() * cache.repeats, float(2**40), plain)
+            client.encoder.encode(pack(row), float(2**40), plain)
             client.encryptor.encrypt(plain, cipher)
-            return cipher
+            return save_frame(cipher, client.directory / "append", provider.capacity)
 
         for key, value in zip(k[position:], v[position:], strict=True):
-            cache.append(encrypt(key), encrypt(value))
-        query = encrypt(q * sqrt(2 / queries.shape[-1]))
-        plain = seal.Plaintext()
-        client.decryptor.decrypt(cache.attention(query), plain)
-        decoded = np.asarray(client.encoder.decode_double(plain), dtype=np.float64)
+            provider.exchange("append", encrypt(key) + encrypt(value), position=self._active)
+            self._active += 1
+        query = client.request(pack(q * sqrt(2 / queries.shape[-1])), unit_bound=False)
+        reply = provider.exchange("evaluate", query)
+        if reply.header.get("active") != self._active:
+            raise ValueError("interleaved CKKS reply position differs")
+        decoded = np.asarray(client.receive(reply.payload, DEPTH), dtype=np.float64)
         weights = (1 + scores / 2)**2 / k.shape[0]
         denominator = weights.sum(axis=0)
         inverse = (1 - (1 - denominator)**4) / denominator
-        expected = np.zeros(cache.slots, dtype=np.float64)
+        expected = np.zeros(PERIOD, dtype=np.float64)
         expected[slots] = (np.einsum("th,thf->hf", weights, v) * inverse[:, None]).ravel()
-        if (decoded.shape != (cache.slots * cache.repeats,) or not np.isfinite(decoded).all()
-                or np.max(np.abs(decoded - np.tile(expected, cache.repeats))) > 1e-5):
+        if (decoded.shape != (PERIOD * repeats,)
+                or np.max(np.abs(decoded - np.tile(expected, repeats))) > 1e-5):
             raise ValueError("interleaved CKKS attention exceeded its dense approximation tolerance")
         output[0, self._heads, -1, self._features] = decoded[slots].reshape(2, 2)

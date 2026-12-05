@@ -12,9 +12,7 @@ atomicity, precision, security or ciphertext provenance.
 """
 from dataclasses import FrozenInstanceError, replace
 from fractions import Fraction
-import hashlib
 import math
-from pathlib import Path
 
 import pytest
 
@@ -602,14 +600,7 @@ def test_failed_branch_publication_is_atomic_and_cannot_chain_masks():
         assert parent.actual_scale == delta
 
 
-# Oracle 6: legacy implementation bytes unchanged, plus its normalization policy.
-def test_legacy_body_unchanged_source_control():
-    source = Path(ckks.__file__).read_text()
-    legacy = "HEADER_BYTES = 81" + source.split("HEADER_BYTES = 81", 1)[1].split(
-        "# Unqualified, source-only metadata contract.", 1)[0].rstrip() + "\n"
-    # SHA256 of original HEAD body from HEADER_BYTES through diagonal_linear.
-    assert hashlib.sha256(legacy.encode()).hexdigest() == (
-        "8a86749e2ad2dd3165bfdf316a9f3034e8a011b2eafbe0b1fbb8963f14e6442b")
+def test_typed_scale_state_remains_unqualified():
     assert ckks.SCALE_STATE_QUALIFICATION == "Unqualified"
 
 

@@ -40,9 +40,9 @@ installed dependencies and cached checkpoint.
 | [SIGMA](sigma.py) | Masked-wire Q12 gated SiLU in the two-worker decoder. | Full PLLM request; workers handle masked/shared data and the trusted client holds the remaining decoder state. |
 | [Maverick](maverick.py) | RAA coded delegation for the complete first-layer Q/K/V projection. | Full prepared PLLM request; the coded evaluator stays inside the trusted client. |
 | [BumbleBee](bumblebee.py) | BFV lookup and coefficient repacking for every embedding feature. | Full prepared PLLM request; the trusted client holds the public embedding table, selects the vocabulary block, and evaluates the encrypted lookup. |
-| [NEXUS](nexus.py) | Repeated-squaring CKKS softmax on the first head of layer zero. | Full prepared PLLM request; the client range-fits clear scores and evaluates CKKS locally. |
-| [THOR](thor.py) | Square/normalize CKKS softmax on the first head of layer zero. | Full prepared PLLM request; the client range-fits clear scores and evaluates CKKS locally. |
-| [CacheMir](cachemir.py) | Encrypted interleaved K/V persists across prefill and decode for two features of two heads in layer zero. | Full prepared PLLM request; the client evaluates CKKS and retires its cache with the response. The fifth token crosses both packing boundaries. |
+| [NEXUS](nexus.py) | Repeated-squaring CKKS softmax on the first head of layer zero. | The SDK range-fits scores and retains the decryption key. A local provider process evaluates the encrypted rows. |
+| [THOR](thor.py) | Square/normalize CKKS softmax on the first head of layer zero. | The SDK range-fits scores and retains the decryption key. A local provider process evaluates the encrypted rows. |
+| [CacheMir](cachemir.py) | Encrypted interleaved K/V persists across prefill and decode for two features of two heads in layer zero. | One local provider process owns the encrypted slice, appends rows, and reads it for attention. The fifth token crosses both packing boundaries. The process retires with the response. |
 | [ROSETTA](rosetta.py) | BFV affine reciprocal lookup on the first head of layer zero. | Full prepared PLLM request; the client computes and encodes denominators and evaluates BFV locally. |
 
 The PLLM requests run separate local roles and keep the prompt at
@@ -52,7 +52,10 @@ headroom, and SIGMA can take many minutes. Normal admission and timeout checks
 apply. Each script defines its own PLLM composition. The bounded adaptations
 use a four-token literal prompt and two output tokens. The selected operator
 runs in prefill and cached decode; providers see the normal prepared masked
-projection traffic. CacheMir's encrypted slice stays with the response and
+projection traffic. The CKKS provider runs on a local socket and receives public
+evaluation keys and ciphertexts. It is separate from the prepared projection
+workers. This demonstrates process separation within a trusted deployment.
+CacheMir's encrypted slice stays with the response and
 cannot be restored from a full-K/V snapshot. BumbleBee's vocabulary block
 and offset stay inside the client. The FuseFSS example adapts one operator;
 the separate [three-role decoder][fusefss-full] implements a wider private

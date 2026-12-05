@@ -1341,7 +1341,14 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
         from .ckks_interleaved_cache import client_work_bytes as interleaved_ckks_work_bytes
 
         encrypted_attention_work += concurrent_requests * interleaved_ckks_work_bytes()
-    client += encrypted_attention_work
+    # The request owns a separate interpreter while CKKS evaluation is live.
+    # Keep it in the local host estimate, alongside the two-party CKKS heap.
+    owns_ckks_provider = (
+        (options.attention_softmax or "").startswith("ckks_")
+        or (state is not None and "interleaved_ckks" in state.params)
+    )
+    ckks_process_work = concurrent_requests * _PROCESS_BYTES if owns_ckks_provider else 0
+    client += encrypted_attention_work + ckks_process_work
     embedding_work = 0
     if options.embedding_lookup is not None:
         from .packed_embedding import client_work_bytes as embedding_work_bytes
@@ -1425,6 +1432,7 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
              "client_nonlinear_work_bytes": nonlinear_client,
               **({"client_encrypted_attention_work_bytes": encrypted_attention_work}
                  if encrypted_attention_work else {}),
+              **({"local_ckks_provider_process_bytes": ckks_process_work} if ckks_process_work else {}),
               **({"client_repacked_embedding_work_bytes": embedding_work} if embedding_work else {}),
               **({"client_coded_linear_work_bytes": coded_work} if coded_work else {}),
               **({"client_gated_rescale_work_bytes": gated_rescale_work} if gated_rescale_work else {}),

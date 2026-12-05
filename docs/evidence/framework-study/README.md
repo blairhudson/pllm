@@ -86,7 +86,7 @@ local harness reconstructs the converted shares and applies the float scale.
 The block ID narrows the token to that block; this does not provide full-vocabulary
 token privacy.
 
-### Client operators in prepared Qwen SDK requests
+### Bounded operators in prepared Qwen SDK requests
 
 All seven bounded adaptations also ran through the normal prepared PLLM SDK
 path on the same checkpoint and literal four-token prompt.
@@ -95,12 +95,12 @@ checks passed: no plaintext prompt or token IDs were sent to providers, no
 preparation was requested during generation, and both provider processes
 retired cleanly.
 
-For attention, the trusted client evaluates the encrypted operator in layer zero during
-prefill and cached decode. NEXUS, THOR, and ROSETTA adapt the first head.
-CacheMir appends to an encrypted K/V slice for two features of two heads; the
-fifth append crosses both packing boundaries. The slice retires with the request
-and does not enter reusable snapshots. The rest of attention uses ordinary
-client arithmetic, and providers carry the usual masked-linear traffic.
+The original attention runs in the table below evaluated the encrypted operator
+inside the SDK during prefill and cached decode. NEXUS, THOR, and ROSETTA adapt
+the first head of layer zero. CacheMir appends to an encrypted K/V slice for two
+features of two heads; the fifth append crosses both packing boundaries. The slice
+retires with the request and does not enter reusable snapshots. The rest of
+attention uses ordinary client arithmetic.
 
 BumbleBee uses BFV lookup and coefficient repacking for all 896 embedding
 features during prefill and cached decode. The public embedding table,
@@ -141,6 +141,28 @@ done
 
 The local Transformers examples that produced the earlier operator reports are
 in Git at `b5ea7b8b`, under `examples/papers/runnable/`.
+
+### Process-separated CKKS evaluation
+
+NEXUS, THOR, and CacheMir now send public evaluation material and ciphertexts to
+a local provider process over an inherited socket. The SDK keeps the secret key.
+NEXUS and THOR evaluate the same bounded softmax schedules; the SDK still computes
+and range-fits scores. For CacheMir the provider owns the encrypted slice from
+the first prefill append through cached decode and evaluates attention on that
+slice. This is process separation within one trusted host.
+
+| Adaptation | Request time | First token |
+|---|---:|---:|
+| [NEXUS](qwen-sdk-provider-nexus.json) | 18.86 s | 9.90 s |
+| [THOR](qwen-sdk-provider-thor.json) | 21.48 s | 12.44 s |
+| [CacheMir](qwen-sdk-provider-cachemir.json) | 13.06 s | 6.97 s |
+
+Each rerun passed the prepared worker privacy checks and matched the prior
+four-input, two-output Qwen result. The SDK integration tests also check the
+CKKS process boundary, exact cache positions and ciphertext counts across
+prefill and decode, and process retirement. The reports' prepared topology
+traffic excludes the separate CKKS socket. Single-run timings do not isolate
+the effect of moving evaluation to another process.
 
 ### FuseFSS protected SiLU on Qwen
 

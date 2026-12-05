@@ -201,14 +201,24 @@ def test_encrypted_attention_rejects_context_beyond_its_compiled_bound(tmp_path)
 @pytest.mark.he
 @pytest.mark.parametrize("method", ["bfv_affine_reciprocal", "ckks_repeated_squaring", "ckks_square_normalize"])
 def test_encrypted_attention_executes_in_protected_prefill_and_decode(experiment, tmp_path, monkeypatch, method):
+    import os
+
     from pllm.metrics import Scenario
     from pllm.quantization import SymmetricPerRow
-    from pllm.runtime import encrypted_attention
+    from pllm.runtime import ckks_provider, encrypted_attention
     from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
 
     pytest.importorskip("_sealapi_cpp")
     phases = []
+    sessions = []
     original = encrypted_attention.normalize_first_head
+    open_session = ckks_provider.open_session
+
+    def check_session(*args, **kwargs):
+        client, provider = open_session(*args, **kwargs)
+        assert provider.process.pid != os.getpid()
+        sessions.append((client, provider))
+        return client, provider
 
     def check_head(scores, probabilities, selected, binding):
         assert selected == method
@@ -221,6 +231,7 @@ def test_encrypted_attention_executes_in_protected_prefill_and_decode(experiment
         phases.append(scores.shape[-2:])
 
     monkeypatch.setattr(encrypted_attention, "normalize_first_head", check_head)
+    monkeypatch.setattr(ckks_provider, "open_session", check_session)
     source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
     experiment = experiment.with_params(
         budget=pllm.ExecutionBudget(1, 4, 2),
@@ -239,6 +250,13 @@ def test_encrypted_attention_executes_in_protected_prefill_and_decode(experiment
     prefill, decode = phases
     assert prefill[0] == prefill[1] > 1
     assert decode == (1, prefill[1] + 1)
+    if method.startswith("ckks_"):
+        assert len(sessions) == 2
+        assert all(client.decryptor is None and provider.process.returncode == 0
+                   and provider.setup_bytes and provider.request_bytes and provider.reply_bytes
+                   for client, provider in sessions)
+    else:
+        assert not sessions
     checks = m.details["report"]["checks"]
     assert checks["no_online_preparation_requests"]
     assert checks["no_plaintext_token_ids_sent"]
@@ -269,8 +287,11 @@ def test_interleaved_ckks_rejects_context_and_slice_outside_compiled_bounds(tmp_
 @pytest.mark.integration
 @pytest.mark.he
 def test_interleaved_ckks_carries_state_through_protected_prefill_and_decode(experiment, tmp_path, monkeypatch):
+    import os
+
     from pllm.metrics import Scenario
-    from pllm.runtime.ckks_interleaved_cache import ClientInterleavedAttention, InterleavedCKKSCache
+    from pllm.runtime.ckks_interleaved_cache import ClientInterleavedAttention
+    from pllm.runtime.ckks_provider import Connection
     from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
     from pllm.state import ClientLocalKv
 
@@ -278,11 +299,14 @@ def test_interleaved_ckks_carries_state_through_protected_prefill_and_decode(exp
     phases = []
     owners = []
     original = ClientInterleavedAttention.replace_final_row
-    attention = InterleavedCKKSCache.attention
+    exchange = Connection.exchange
 
-    def check_append(cache, query):
-        phases.append((cache.active, cache.ciphertext_counts))
-        return attention(cache, query)
+    def check_exchange(provider, operation, payload, **header):
+        reply = exchange(provider, operation, payload, **header)
+        if operation == "evaluate":
+            assert provider.process.pid != os.getpid()
+            phases.append((provider.process, reply.header["active"], reply.header["ciphertext_counts"]))
+        return reply
 
     def check_replacement(owner, queries, keys, values, output, **kwargs):
         ordinary = output.copy()
@@ -293,7 +317,7 @@ def test_interleaved_ckks_carries_state_through_protected_prefill_and_decode(exp
         assert np.isfinite(output).all()
         owners.append(owner)
 
-    monkeypatch.setattr(InterleavedCKKSCache, "attention", check_append)
+    monkeypatch.setattr(Connection, "exchange", check_exchange)
     monkeypatch.setattr(ClientInterleavedAttention, "replace_final_row", check_replacement)
     source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
     experiment = experiment.with_params(
@@ -309,7 +333,10 @@ def test_interleaved_ckks_carries_state_through_protected_prefill_and_decode(exp
     )
     execute_target(target, m)
     assert m.oracle["outcome"] == "passed"
-    assert phases == [(4, {"key": 2, "value": 2}), (5, {"key": 3, "value": 4})]
+    assert len(phases) == 2
+    process = phases[0][0]
+    assert phases == [(process, 4, {"key": 2, "value": 2}), (process, 5, {"key": 3, "value": 4})]
+    assert process.returncode == 0
     assert len(owners) == 2 and owners[0] is owners[1]
     assert owners[0]._owners is None
     checks = m.details["report"]["checks"]

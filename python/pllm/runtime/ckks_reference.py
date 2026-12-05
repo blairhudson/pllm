@@ -154,10 +154,7 @@ class Provider:
             if (len(frame) != HEADER_BYTES + capacity
                     or frame[:HEADER_BYTES] != _header(self.session, self.binding, ordinal, 0)):
                 raise ValueError("CKKS request context, sequence or shape differs")
-            x = load_frame(self.seal.Ciphertext(), self.context, frame[HEADER_BYTES:],
-                           self.directory / "request", capacity)
-            if x.size() != 2 or x.parms_id() != self.context.first_parms_id() or x.scale != 2**40:
-                raise ValueError("CKKS request has an unadmitted size, level or scale")
+            x = self.load_input(frame[HEADER_BYTES:])
             self.request_bytes += len(frame)
             y = operation(self.arithmetic, x)
             if y.size() != 2:
@@ -175,6 +172,13 @@ class Provider:
     def retire(self):
         self.alive, self.remaining = False, 0
 
+    def load_input(self, frame):
+        x = load_frame(self.seal.Ciphertext(), self.context, frame, self.directory / "request",
+                       self.parameters["ciphertext_frame_bytes"])
+        if x.size() != 2 or x.parms_id() != self.context.first_parms_id() or x.scale != 2**40:
+            raise ValueError("CKKS request has an unadmitted size, level or scale")
+        return x
+
 
 class Client:
     def __init__(self, seal, context, public, secret, directory, parameters, session, binding, queries):
@@ -184,7 +188,7 @@ class Client:
         self.parameters, self.session, self.binding = parameters, session, binding
         self.remaining, self.next_ordinal, self.pending, self.alive = queries, 0, None, True
 
-    def request(self, values):
+    def request(self, values, *, unit_bound=True):
         if not self.alive or self.remaining == 0 or self.pending is not None:
             raise ValueError("CKKS client is retired or already has a pending request")
         ordinal = self.next_ordinal
@@ -193,8 +197,8 @@ class Client:
         self.pending = ordinal
         try:
             if (not 1 <= len(values) <= self.encoder.slot_count()
-                    or any(not math.isfinite(v) or abs(v) > 1 for v in values)):
-                raise ValueError("CKKS input requires bounded finite [-1,1] slots")
+                    or any(not math.isfinite(v) or (unit_bound and abs(v) > 1) for v in values)):
+                raise ValueError("CKKS input exceeds the admitted slot count or numeric range")
             plain, cipher = self.seal.Plaintext(), self.seal.Ciphertext()
             self.encoder.encode(values, float(2**40), plain)
             self.encryptor.encrypt(plain, cipher)
@@ -237,8 +241,8 @@ class Client:
         self.decryptor = self.encryptor = None
 
 
-def setup(seal, native, directory: Path, *, depth, rotation_steps, relinearization,
-          live_ciphertexts, queries, binding, softmax_width=None, rotation_stride=1):
+def _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts,
+                queries, binding, softmax_width, rotation_stride):
     if (type(queries) is not int or not 1 <= queries <= 64 or len(binding) != 32
             or type(rotation_stride) is not int or rotation_stride not in (1, 2, 4, 8, 16, 32, 64)
             or len(set(rotation_steps)) != len(rotation_steps)
@@ -255,42 +259,83 @@ def setup(seal, native, directory: Path, *, depth, rotation_steps, relinearizati
     p = metadata["parameters"]
     if any(step >= p["degree"] // 2 for step in rotation_steps):
         raise ValueError("CKKS rotation exceeds the admitted slot count")
-    started = time.perf_counter()
+    return metadata
+
+
+def _make_parameters(seal, p):
     params = seal.EncryptionParameters(seal.SCHEME_TYPE.CKKS)
     params.set_poly_modulus_degree(p["degree"])
     params.set_coeff_modulus(seal.CoeffModulus.Create(p["degree"], p["coefficient_bits"]))
+    return params
+
+
+def public_frame_sizes(p):
+    sizes = {"parameters": 512, "public-key": p["public_key_frame_bytes"]}
+    if p["rotation_keys"]:
+        sizes["galois-keys"] = p["rotation_keys"] * p["switching_key_frame_bytes"] + 4096
+    if p["relinearization"]:
+        sizes["relinearization-keys"] = p["switching_key_frame_bytes"] + 4096
+    return sizes
+
+
+def setup_client(seal, native, directory: Path, *, depth, rotation_steps, relinearization,
+                 live_ciphertexts, queries, binding, softmax_width=None, rotation_stride=1):
+    metadata = _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts,
+                           queries, binding, softmax_width, rotation_stride)
+    p = metadata["parameters"]
+    started = time.perf_counter()
+    params = _make_parameters(seal, p)
     local = _context(seal, params)
     kg, public = seal.KeyGenerator(local), seal.PublicKey()
     kg.create_public_key(public)
+    sizes = public_frame_sizes(p)
     frames = {}
-    frames["parameters"] = save_frame(params, directory / "parameters", 512)
-    frames["public-key"] = save_frame(public, directory / "public", p["public_key_frame_bytes"])
-    remote_params = load_frame(seal.EncryptionParameters(seal.SCHEME_TYPE.CKKS), None,
-        frames["parameters"], directory / "remote-parameters", 512)
-    remote = _context(seal, remote_params)
-    remote_public = load_frame(seal.PublicKey(), remote, frames["public-key"],
-        directory / "remote-public", p["public_key_frame_bytes"])
-    galois, relin = None, None
+    frames["parameters"] = save_frame(params, directory / "parameters", sizes["parameters"])
+    frames["public-key"] = save_frame(public, directory / "public", sizes["public-key"])
     if rotation_steps:
         keys = seal.GaloisKeys()
         kg.create_galois_keys([pow(3, step, 2 * p["degree"]) for step in rotation_steps], keys)
-        capacity = len(rotation_steps) * p["switching_key_frame_bytes"] + 4096
-        frames["galois-keys"] = save_frame(keys, directory / "galois", capacity)
-        galois = load_frame(seal.GaloisKeys(), remote, frames["galois-keys"], directory / "remote-galois", capacity)
+        frames["galois-keys"] = save_frame(keys, directory / "galois", sizes["galois-keys"])
         del keys
     if relinearization:
         keys = seal.RelinKeys()
         kg.create_relin_keys(keys)
-        capacity = p["switching_key_frame_bytes"] + 4096
-        frames["relinearization-keys"] = save_frame(keys, directory / "relin", capacity)
-        relin = load_frame(seal.RelinKeys(), remote, frames["relinearization-keys"], directory / "remote-relin", capacity)
+        frames["relinearization-keys"] = save_frame(
+            keys, directory / "relin", sizes["relinearization-keys"],
+        )
         del keys
     session = secrets.token_bytes(32)
     binding = hashlib.sha256(binding + json.dumps(p, sort_keys=True).encode()).digest()
     client = Client(seal, local, public, kg.secret_key(), directory, p, session, binding, queries)
-    provider = Provider(seal, remote, remote_public, galois, relin, directory, p, session, binding, queries)
     metadata["setup_frame_bytes"] = {name: len(frame) for name, frame in frames.items()}
     metadata["secret_polynomial_bytes"] = p["degree"] * len(p["coefficient_bits"]) * 8
+    metadata["setup_seconds"] = time.perf_counter() - started
+    return client, frames, metadata
+
+
+def import_provider(seal, directory, p, session, binding, queries, read):
+    sizes = public_frame_sizes(p)
+
+    def load(name, obj, context=None):
+        return load_frame(obj, context, read(name, sizes[name]), directory / name, sizes[name])
+
+    params = load("parameters", seal.EncryptionParameters(seal.SCHEME_TYPE.CKKS))
+    if params != _make_parameters(seal, p):
+        raise ValueError("CKKS parameters differ from the admitted schedule")
+    remote = _context(seal, params)
+    public = load("public-key", seal.PublicKey(), remote)
+    galois = load("galois-keys", seal.GaloisKeys(), remote) if p["rotation_keys"] else None
+    relin = load("relinearization-keys", seal.RelinKeys(), remote) if p["relinearization"] else None
+    return Provider(seal, remote, public, galois, relin, directory, p, session, binding, queries)
+
+
+def setup(seal, native, directory: Path, **options):
+    started = time.perf_counter()
+    client, frames, metadata = setup_client(seal, native, directory, **options)
+    provider = import_provider(
+        seal, directory, client.parameters, client.session, client.binding, client.remaining,
+        lambda name, _: frames.pop(name),
+    )
     metadata["setup_seconds"] = time.perf_counter() - started
     return client, provider, metadata
 

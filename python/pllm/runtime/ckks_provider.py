@@ -1,0 +1,186 @@
+"""Bounded ciphertext-only evaluation over a local, inherited socket.
+
+The helper is part of the local SDK deployment. Execution is isolated from
+the key owner; this is not an authenticated remote provider service.
+"""
+from contextlib import suppress
+import json
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from . import ckks_reference as ckks
+from .framing import encode_frame, recv_frame
+from .seal_frames import save_frame
+
+_TIMEOUT = 30
+_MAX_HEADER = 1024
+_SOFTMAX = ("repeated_squaring", "square_normalize")
+_CACHE = "interleaved_cache"
+
+
+def _options(operator, width, queries):
+    from . import ckks_interleaved_cache as cache, ckks_softmax
+
+    if operator == _CACHE and width == cache.PERIOD and queries == cache.TOKENS:
+        return dict(depth=cache.DEPTH, rotation_steps=cache.ROTATIONS, live_ciphertexts=cache.LIVE_CIPHERTEXTS)
+    if operator in _SOFTMAX and type(width) is int and width in (1, 2, 4, 8, 16, 32) \
+            and type(queries) is int and 1 <= queries <= 8:
+        return dict(depth=ckks_softmax.DEPTH, rotation_steps=(1,) if width > 1 else (),
+                    live_ciphertexts=32, softmax_width=width)
+    raise ValueError("invalid CKKS provider schedule")
+
+
+class Connection:
+    def __init__(self, client, frames, operator, width):
+        parent, child = socket.socketpair()
+        try:
+            with child:
+                self.process = subprocess.Popen(
+                    [sys.executable, "-I", "-m", "pllm.runtime.ckks_provider", str(child.fileno())],
+                    pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+        except BaseException:
+            parent.close()
+            raise
+        self._socket = parent
+        self.request_bytes = self.reply_bytes = self.setup_bytes = 0
+        self.capacity = client.parameters["ciphertext_frame_bytes"]
+        try:
+            parent.settimeout(_TIMEOUT)
+            initial = encode_frame({
+                "operator": operator, "width": width, "queries": client.remaining,
+                "session": client.session, "binding": client.binding,
+            })
+            parent.sendall(initial)
+            self.setup_bytes += len(initial)
+            for name in ckks.public_frame_sizes(client.parameters):
+                frame = encode_frame({"key": name}, frames.pop(name))
+                parent.sendall(frame)
+                self.setup_bytes += len(frame)
+                del frame
+            self._receive("ready", 0)
+        except BaseException:
+            self.close()
+            raise
+
+    def _receive(self, status, capacity):
+        try:
+            frame = recv_frame(self._socket, max_header=_MAX_HEADER, max_payload=capacity)
+        except (EOFError, OSError) as error:
+            raise ValueError("local CKKS provider disconnected") from error
+        if frame.header.get("status") != status or (capacity == 0 and frame.header != {"status": status}):
+            raise ValueError("local CKKS provider refused the frame")
+        return frame
+
+    def exchange(self, operation, payload, **header):
+        try:
+            request = encode_frame({"operation": operation, **header}, payload)
+            self._socket.sendall(request)
+            self.request_bytes += len(request)
+            reply = self._receive("ok", 0 if operation == "append" else ckks.HEADER_BYTES + self.capacity)
+            self.reply_bytes += len(encode_frame(reply.header)) + len(reply.payload)
+            return reply
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self._socket.close()
+        try:
+            self.process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+
+
+def open_session(seal, native, directory, *, operator, width, queries, binding):
+    client, frames, _ = ckks.setup_client(
+        seal, native, directory, queries=queries, binding=binding, relinearization=True,
+        **_options(operator, width, queries),
+    )
+    try:
+        return client, Connection(client, frames, operator, width)
+    except BaseException:
+        client.retire()
+        raise
+
+
+def _serve(channel, directory):
+    import _sealapi_cpp as seal
+    from pllm import _native
+    from . import ckks_interleaved_cache as interleaved, ckks_softmax
+
+    initial = recv_frame(channel, max_header=_MAX_HEADER, max_payload=0).header
+    if set(initial) != {"operator", "width", "queries", "session", "binding"}:
+        raise ValueError("invalid CKKS provider initialization")
+    operator, width, queries = initial["operator"], initial["width"], initial["queries"]
+    session, binding = initial["session"], initial["binding"]
+    if not all(type(value) is bytes and len(value) == 32 for value in (session, binding)):
+        raise ValueError("invalid CKKS provider session binding")
+    options = _options(operator, width, queries)
+    parameters = ckks._parameters(
+        _native, options["depth"], options["rotation_steps"], True, options["live_ciphertexts"],
+        queries, binding, options.get("softmax_width"), 1,
+    )["parameters"]
+
+    def read_key(name, size):
+        frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=size)
+        if frame.header != {"key": name}:
+            raise ValueError("unexpected CKKS public setup frame")
+        return frame.payload
+
+    provider = ckks.import_provider(seal, directory, parameters, session, binding, queries, read_key)
+    capacity = parameters["ciphertext_frame_bytes"]
+    cache = None
+    last_read = 0
+    if operator == _CACHE:
+        layout = json.loads(_native.ckks_interleaved_cache_layout(width, 2, 2, interleaved.TOKENS))
+        cache = interleaved.InterleavedCKKSCache(provider.arithmetic, layout)
+    channel.sendall(encode_frame({"status": "ready"}))
+    while provider.alive:
+        try:
+            frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=2 * capacity)
+        except EOFError:
+            return
+        if cache is not None and frame.header == {"operation": "append", "position": cache.active}:
+            if len(frame.payload) != 2 * capacity or cache.active >= interleaved.TOKENS:
+                raise ValueError("invalid CKKS cache append")
+            cache.append(provider.load_input(frame.payload[:capacity]), provider.load_input(frame.payload[capacity:]))
+            reply = encode_frame({"status": "ok"})
+        elif frame.header == {"operation": "evaluate"}:
+            header = {"status": "ok"}
+            if cache is None:
+                def evaluate(arithmetic, x):
+                    return ckks_softmax.evaluate(arithmetic, x, operator, width)
+            else:
+                if cache.active <= last_read:
+                    raise ValueError("CKKS cache read requires an append")
+                last_read = cache.active
+
+                def evaluate(_, x):
+                    return cache.attention(x)
+
+                header.update(active=cache.active, ciphertext_counts=cache.ciphertext_counts)
+            reply = encode_frame(header, provider.evaluate(frame.payload, evaluate))
+        else:
+            raise ValueError("invalid CKKS provider operation")
+        channel.sendall(reply)
+
+
+def _main(fd):
+    with socket.socket(fileno=fd) as channel, TemporaryDirectory(prefix="pllm-ckks-provider-") as directory:
+        try:
+            _serve(channel, Path(directory))
+        except Exception:
+            with suppress(OSError):
+                channel.sendall(encode_frame({"status": "failed"}))
+            return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(int(sys.argv[1])))

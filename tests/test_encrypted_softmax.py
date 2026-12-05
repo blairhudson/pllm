@@ -72,6 +72,26 @@ def test_invalid_private_range_and_geometry_reject_before_material(monkeypatch):
             _native.ckks_softmax_parameters(width)
 
 
+def test_provider_retires_on_replayed_ciphertext(tmp_path):
+    seal = pytest.importorskip("_sealapi_cpp")
+    from pllm.runtime.ckks_provider import open_session
+    from pllm.runtime.ckks_softmax import DEPTH
+
+    client, provider = open_session(
+        seal, _native, tmp_path, operator="repeated_squaring", width=1, queries=2, binding=b"x" * 32,
+    )
+    try:
+        request = client.request([0.0] * client.encoder.slot_count())
+        reply = provider.exchange("evaluate", request)
+        client.receive(reply.payload, DEPTH)
+        with pytest.raises(ValueError, match="refused"):
+            provider.exchange("evaluate", request)
+        assert provider.process.returncode == 1
+    finally:
+        client.retire()
+        provider.close()
+
+
 @pytest.mark.parametrize("method", ["repeated_squaring", "square_normalize"])
 def test_completed_sample_owners_release_before_next_setup(monkeypatch, method):
     pytest.importorskip("_sealapi_cpp")
