@@ -1,9 +1,11 @@
 """Fixed encrypted upper-diagonal attention, with only the context decrypted."""
 
+import math
+
 import numpy as np
 
 from .ckks_diagonal_attention import FEATURES, POSITIONS
-from .ckks_softmax import THOR_EXP, polynomial, reciprocal
+from .ckks_softmax import NEXUS_DENOMINATOR, THOR_EXP, polynomial, reciprocal, repeated_square
 
 ROWS = 4
 SHAPES = ((4, 4), (1, 5))
@@ -12,6 +14,9 @@ OUTPUT_DEPTH = 14
 ROW_SCALE = 0.875
 RECIPROCAL_ITERATIONS = 5
 CONTEXT_CKKS_ATOL = 5e-5
+NEXUS_ROW_SCALE = 1.25
+# A fourth reciprocal step would exhaust the level reserved for the output mask.
+NEXUS_RECIPROCAL_ITERATIONS = 3
 # At the fixed 2**40 plaintext scale, the last two masked coefficients can
 # encode as zero. On |score / 2| <= 1, their combined omission is below 2.3e-11.
 EXP_COEFFICIENTS = THOR_EXP[:14]
@@ -33,22 +38,47 @@ def _sum(a, x, stride, count):
     return result
 
 
-def evaluate(a, query, key, value, *, ordinal):
+def _layout(ordinal):
     rows, prefix = SHAPES[ordinal]
     active = prefix - rows + _ROW + 1
     mask = (_KEY < active) & (_ROW < rows)
-    # Fold the public mask and row scale into the polynomial coefficients
-    # before squaring, leaving one rescale level for the output mask.
-    scale = np.sqrt(np.where(mask, ROW_SCALE / active, 0.0))
-    coefficients = [_repeat(a, coefficient * scale) for coefficient in EXP_COEFFICIENTS]
+    return active, mask
 
+
+def _nexus_base_scale(context, active, mask):
+    # Snapping each squared ciphertext back to 2**40 multiplies its decoded
+    # value by 2**40 / dropped_prime. Fold the reciprocal geometric product
+    # into the base using only public parameters. Skip the initial Q·K level.
+    level = context.first_context_data().next_context_data()
+    correction = 0.0
+    for step in range(1, NEXUS_DENOMINATOR.bit_length()):
+        prime = level.parms().coeff_modulus()[-1].value()
+        correction += math.log(prime / 2**40) / 2**step
+        level = level.next_context_data()
+    return np.where(mask, math.exp(correction) * (NEXUS_ROW_SCALE / active) ** (1 / NEXUS_DENOMINATOR), 0)
+
+
+def evaluate(a, query, key, value, *, ordinal, nexus=False):
+    rows, _ = SHAPES[ordinal]
+    active, mask = _layout(ordinal)
     product = a.multiply(query, key)
     # Feature wraps are periodic: each feature receives the same diagonal scores.
     scores = _sum(a, _sum(a, product, ROTATIONS[1], 8), ROTATIONS[2], 8)
-    root = polynomial(a, scores, coefficients)
-    weights = a.multiply(root, root)
+    if nexus:
+        # Q already carries the public base scale and a zero on masked lanes.
+        base = a.add_plain(scores, _repeat(a, _nexus_base_scale(a.context, active, mask)))
+        weights = repeated_square(a, base)
+        iterations = NEXUS_RECIPROCAL_ITERATIONS
+    else:
+        # Fold the causal mask and row scale into the half-exponential so
+        # that squaring leaves enough depth to mask the final context.
+        scale = np.sqrt(np.where(mask, ROW_SCALE / active, 0.0))
+        coefficients = [_repeat(a, coefficient * scale) for coefficient in EXP_COEFFICIENTS]
+        root = polynomial(a, scores, coefficients)
+        weights = a.multiply(root, root)
+        iterations = RECIPROCAL_ITERATIONS
     denominator = _sum(a, weights, ROTATIONS[0], POSITIONS)
-    inverse = reciprocal(a, denominator, RECIPROCAL_ITERATIONS)
+    inverse = reciprocal(a, denominator, iterations)
     # Only diagonal-zero slots survive both reductions without crossing a
     # feature boundary. Clear the other lanes before returning the ciphertext.
     weighted = _sum(a, a.multiply(weights, value), ROTATIONS[0], POSITIONS)
@@ -57,22 +87,33 @@ def evaluate(a, query, key, value, *, ordinal):
 
 
 class EncryptedDiagonalAttention:
-    def __init__(self, client, provider):
+    def __init__(self, client, provider, *, nexus=False):
         self.client, self.provider = client, provider
+        self.nexus = nexus
         self.operation_counts = {}
 
     def context(self, query, key, value, scaling):
         if self.client.next_ordinal >= len(SHAPES):
             raise ValueError("encrypted diagonal attention schedule is complete")
-        rows, prefix = SHAPES[self.client.next_ordinal]
+        ordinal = self.client.next_ordinal
+        rows, prefix = SHAPES[ordinal]
         if (query.shape != (rows, FEATURES) or key.shape != (prefix, FEATURES)
                 or value.shape != key.shape or not all(np.isfinite(x).all() for x in (query, key, value))):
             raise ValueError("input differs from the fixed encrypted diagonal attention schedule")
 
         # Subtract a common key from every K vector. This implements a
         # softmax-invariant row shift without computing a plaintext score.
-        q = np.pad(query.T * (scaling / 2), ((0, 0), (0, ROWS - rows)))[:, None, :]
-        k = np.pad((key - key[0]).T, ((0, 0), (0, POSITIONS - prefix)))[:, _KEY]
+        q = np.pad(query.T * scaling, ((0, 0), (0, ROWS - rows)))[:, None, :]
+        relative_key = key - key[0]
+        if self.nexus:
+            # Split the public 1/256 factor across both inputs to avoid
+            # encoding Q at a much smaller magnitude before encryption.
+            divisor = math.sqrt(NEXUS_DENOMINATOR)
+            q = q * (_nexus_base_scale(self.client.context, *_layout(ordinal)) / divisor)
+            relative_key = relative_key / divisor
+        else:
+            q = q / 2
+        k = np.pad(relative_key.T, ((0, 0), (0, POSITIONS - prefix)))[:, _KEY]
         v = np.pad(value.T, ((0, 0), (0, POSITIONS - prefix)))[:, _KEY]
         request = self.client.request(_repeat(self.client, q), unit_bound=False)
         operands = self.client.encrypt_frame(_repeat(self.client, k)) + self.client.encrypt_frame(
@@ -81,4 +122,7 @@ class EncryptedDiagonalAttention:
         reply = self.provider.exchange("evaluate", request + operands)
         context = self.client.receive(reply.payload, OUTPUT_DEPTH)
         self.operation_counts = reply.header["operation_counts"]
-        return np.asarray(context[:FEATURES * POSITIONS * ROWS]).reshape(FEATURES, POSITIONS, ROWS)[:, 0, :rows].T
+        # Identical periodic tiles encode the same context. The median
+        # suppresses occasional per-slot decoding error spikes.
+        tiles = np.asarray(context).reshape(-1, FEATURES, POSITIONS, ROWS)
+        return np.median(tiles[:, :, 0, :rows], axis=0).T

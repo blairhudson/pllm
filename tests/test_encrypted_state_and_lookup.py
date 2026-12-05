@@ -97,26 +97,32 @@ def test_ckks_diagonal_attention_matches_dense_at_full_and_partial_prefixes(tmp_
     assert provider.process.returncode == 0
 
 
-def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path):
+@pytest.mark.parametrize("nexus", [False, True], ids=["thor", "nexus"])
+def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, nexus):
     seal = pytest.importorskip("_sealapi_cpp")
     from pllm.runtime import ckks_provider
     from pllm.runtime.ckks_diagonal_attention import FEATURES, POSITIONS
     from pllm.runtime.ckks_diagonal_chain import (
+        CONTEXT_CKKS_ATOL,
         EXP_COEFFICIENTS,
+        NEXUS_RECIPROCAL_ITERATIONS,
+        NEXUS_ROW_SCALE,
         RECIPROCAL_ITERATIONS,
         ROW_SCALE,
         SHAPES,
         EncryptedDiagonalAttention,
     )
+    from pllm.runtime.ckks_softmax import NEXUS_DENOMINATOR
 
+    operator = ckks_provider.NEXUS_DIAGONAL_ATTENTION if nexus else ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION
     client, provider = ckks_provider.open_session(
-        seal, _native, tmp_path, operator=ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION,
+        seal, _native, tmp_path, operator=operator,
         width=POSITIONS, queries=len(SHAPES), binding=b"\0" * 32,
     )
     rng = np.random.default_rng(1)
     key, value = rng.uniform(-0.45, 0.45, (2, 5, FEATURES))
     try:
-        attention = EncryptedDiagonalAttention(client, provider)
+        attention = EncryptedDiagonalAttention(client, provider, nexus=nexus)
         for rows, prefix in SHAPES:
             query = rng.uniform(-0.45, 0.45, (rows, FEATURES))
             scale = 1 / np.sqrt(FEATURES)
@@ -125,15 +131,22 @@ def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path):
             valid = np.arange(prefix)[None, :] < active[:, None]
             weights = np.where(valid, np.exp(scores), 0)
             weights /= weights.sum(axis=1, keepdims=True)
-            exp_root = np.polynomial.polynomial.polyval(scores / 2, EXP_COEFFICIENTS)
-            scaled = np.where(valid, exp_root**2 * ROW_SCALE / active[:, None], 0)
+            if nexus:
+                exponential = (1 + scores / NEXUS_DENOMINATOR) ** NEXUS_DENOMINATOR
+                row_scale, iterations = NEXUS_ROW_SCALE, NEXUS_RECIPROCAL_ITERATIONS
+            else:
+                exponential = np.polynomial.polynomial.polyval(scores / 2, EXP_COEFFICIENTS)**2
+                row_scale, iterations = ROW_SCALE, RECIPROCAL_ITERATIONS
+            scaled = np.where(valid, exponential * row_scale / active[:, None], 0)
             denominator = scaled.sum(axis=1)
-            inverse = (1 - (1 - denominator)**(2**RECIPROCAL_ITERATIONS)) / denominator
+            inverse = (1 - (1 - denominator)**(2**iterations)) / denominator
             expected = (scaled @ value[:prefix]) * inverse[:, None]
-            np.testing.assert_allclose(expected, weights @ value[:prefix], atol=1e-6, rtol=0)
+            np.testing.assert_allclose(expected, weights @ value[:prefix], atol=2e-5 if nexus else 1e-6, rtol=0)
             np.testing.assert_allclose(
                 attention.context(query, key[:prefix], value[:prefix], scale),
-                expected, atol=5e-5, rtol=0,
+                # Synthetic V reaches ±0.45; repeated squaring amplifies
+                # ciphertext noise before the contraction into these values.
+                expected, atol=1e-4 if nexus else CONTEXT_CKKS_ATOL, rtol=0,
             )
         assert client.next_ordinal == len(SHAPES)
         assert attention.operation_counts["rotations"] == 56

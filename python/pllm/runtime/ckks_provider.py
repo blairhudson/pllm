@@ -22,13 +22,15 @@ _CACHE = "interleaved_cache"
 GQA_CACHE = "interleaved_gqa"
 DIAGONAL_ATTENTION = "diagonal_attention"
 ENCRYPTED_DIAGONAL_ATTENTION = "encrypted_diagonal_attention"
+NEXUS_DIAGONAL_ATTENTION = "nexus_diagonal_attention"
+_ENCRYPTED_ATTENTION_OPERATORS = (ENCRYPTED_DIAGONAL_ATTENTION, NEXUS_DIAGONAL_ATTENTION)
 
 
 def _options(operator, width, queries):
     from . import ckks_diagonal_attention as diagonal, ckks_diagonal_chain as chain
     from . import ckks_interleaved_cache as cache, ckks_softmax
 
-    if (operator == ENCRYPTED_DIAGONAL_ATTENTION and type(width) is int and width == diagonal.POSITIONS
+    if (operator in _ENCRYPTED_ATTENTION_OPERATORS and type(width) is int and width == diagonal.POSITIONS
             and type(queries) is int and queries == len(chain.SHAPES)):
         return dict(depth=chain.OUTPUT_DEPTH, rotation_steps=chain.ROTATIONS, live_ciphertexts=32, attention_profile=True)
     if (operator == DIAGONAL_ATTENTION and type(width) is int and width == diagonal.SLOTS
@@ -162,7 +164,8 @@ def _serve(channel, directory):
     elif operator == GQA_CACHE:
         cache = interleaved.InterleavedGQACache(provider.arithmetic, _native)
     channel.sendall(encode_frame({"status": "ready"}))
-    payload_limit = 3 * capacity + ckks.HEADER_BYTES if operator == ENCRYPTED_DIAGONAL_ATTENTION else 2 * capacity
+    encrypted_attention = operator in _ENCRYPTED_ATTENTION_OPERATORS
+    payload_limit = 3 * capacity + ckks.HEADER_BYTES if encrypted_attention else 2 * capacity
     while provider.alive:
         try:
             frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=payload_limit)
@@ -191,7 +194,7 @@ def _serve(channel, directory):
 
             output = provider.evaluate(frame.payload, contract)
             reply = encode_frame({"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}, output)
-        elif operator == ENCRYPTED_DIAGONAL_ATTENTION and frame.header == {"operation": "evaluate"}:
+        elif encrypted_attention and frame.header == {"operation": "evaluate"}:
             if len(frame.payload) != payload_limit:
                 raise ValueError("invalid CKKS attention frame length")
             ordinal = provider.next_ordinal
@@ -201,7 +204,9 @@ def _serve(channel, directory):
             def evaluate(arithmetic, query):
                 key = provider.load_input(frame.payload[end_query:end_key])
                 value = provider.load_input(frame.payload[end_key:])
-                return chain.evaluate(arithmetic, query, key, value, ordinal=ordinal)
+                return chain.evaluate(
+                    arithmetic, query, key, value, ordinal=ordinal, nexus=operator == NEXUS_DIAGONAL_ATTENTION,
+                )
 
             output = provider.evaluate(frame.payload[:end_query], evaluate)
             reply = encode_frame({"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}, output)

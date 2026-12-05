@@ -71,18 +71,20 @@ def polynomial(a, x, coefficients=THOR_EXP):
     return a.add_plain(result, coefficients[0])
 
 
+def repeated_square(a, base):
+    for _ in range(8):
+        base = a.multiply(base, base)
+    return base
+
+
 def evaluate(a, x, method, width):
     if method == NEXUS_SHIFTED:
         # The client folds the public normalization factor into the base.
         # Padded positions enter as -1 and become zero before multiplication.
-        weights = a.add_plain(x, 1.0)
-        for _ in range(8):
-            weights = a.multiply(weights, weights)
+        weights = repeated_square(a, a.add_plain(x, 1.0))
         return a.multiply(weights, reciprocal(a, row_sum(a, weights, width), 5))
     if method == "repeated_squaring":
-        exponential = a.add_plain(a.multiply_plain(x, 1 / 256), 1 - BOUND / 256)
-        for _ in range(8):
-            exponential = a.multiply(exponential, exponential)
+        exponential = repeated_square(a, a.add_plain(a.multiply_plain(x, 1 / 256), 1 - BOUND / 256))
         return normalize(a, exponential, width, 3)
     if method == "square_normalize":
         exponential = polynomial(a, a.multiply_plain(x, 0.5))

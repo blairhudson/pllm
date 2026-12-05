@@ -1,0 +1,90 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "layer": 0,
+  "query_head": 0,
+  "kv_head": 0,
+  "scope": "The client encrypts post-RoPE Q, relative K and V. The evaluator computes diagonal scores, raises the masked exponential base to the 256th power, normalizes with a bounded reciprocal and contracts V without opening intermediates. The client decrypts only the context for use in Qwen. The clear harness checks the intermediate range and numerical parity; no bootstrap.",
+  "physical_slots": 16384,
+  "positions": 8,
+  "head_width": 64,
+  "setup_bytes": 511980352,
+  "setup_seconds": 4.782239708118141,
+  "all_link_bytes": 560248500,
+  "first_token_seconds_with_setup_and_oracle": 6.407180916052312,
+  "generation_seconds_with_oracle": 3.1773419168312103,
+  "control_seconds": 0.10713525000028312,
+  "selected_ids": [
+    34208,
+    916
+  ],
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "phases": [
+    {
+      "phase": "prefill",
+      "query_rows": 4,
+      "key_prefix": 4,
+      "context_lanes_checked": 256,
+      "shifted_score_range": [
+        -1.7917464999546726,
+        0.0
+      ],
+      "scaled_denominator_range": [
+        0.7285138595877623,
+        1.25
+      ],
+      "max_abs_approximation_error_vs_fp32": 6.852983006290503e-05,
+      "max_abs_ckks_error_vs_clear_recipe": 5.193027313443732e-06,
+      "request_bytes": 23605365,
+      "reply_bytes": 528709,
+      "operation_counts": {
+        "ciphertext_multiplications": 15,
+        "relinearizations": 15,
+        "rescales": 16,
+        "scale_normalizations": 16,
+        "rotations": 28,
+        "ciphertext_additions": 28,
+        "plaintext_additions": 5,
+        "ciphertext_negations": 1,
+        "modulus_switches": 3,
+        "plaintext_multiplications": 1
+      },
+      "seconds_with_oracle": 1.5728963750880212
+    },
+    {
+      "phase": "decode",
+      "query_rows": 1,
+      "key_prefix": 5,
+      "context_lanes_checked": 64,
+      "shifted_score_range": [
+        -1.4633004500526205,
+        0.0
+      ],
+      "scaled_denominator_range": [
+        0.6448129849097979,
+        0.6448129849097979
+      ],
+      "max_abs_approximation_error_vs_fp32": 4.148392348642116e-05,
+      "max_abs_ckks_error_vs_clear_recipe": 3.7933395006101156e-06,
+      "request_bytes": 23605365,
+      "reply_bytes": 528709,
+      "operation_counts": {
+        "ciphertext_multiplications": 15,
+        "relinearizations": 15,
+        "rescales": 16,
+        "scale_normalizations": 16,
+        "rotations": 28,
+        "ciphertext_additions": 28,
+        "plaintext_additions": 5,
+        "ciphertext_negations": 1,
+        "modulus_switches": 3,
+        "plaintext_multiplications": 1
+      },
+      "seconds_with_oracle": 1.5211980000603944
+    }
+  ]
+}

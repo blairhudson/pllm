@@ -220,6 +220,30 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --encrypted-softmax --output target/qwen-thor-encrypted-attention.json
 ```
 
+#### NEXUS repeated-squaring attention in live Qwen
+
+The [NEXUS rerun](qwen-nexus-encrypted-attention.json) uses the same bounded
+encrypted score-to-context path for one full layer-zero head. It replaces
+THOR's polynomial with eight squarings of a masked `(1 + score / 256)` base,
+followed by a three-step reciprocal. A shared first-key shift preserves the
+score spread. The clear harness checks the score and denominator ranges; the
+evaluator never opens scores or weights. The client decrypts the context and
+combines identical periodic tiles by median to reduce decoding noise.
+
+Three fresh-key runs matched both FP32 token IDs with real token feedback and
+checked all 320 context values per run. Maximum approximation error versus FP32
+was `0.00006853`; maximum CKKS error against the independent clear recipe was
+`0.00000520`. Each phase used 15 ciphertext products and 28 rotations. Framed
+traffic was 560.25 MB (511.98 MB setup); first token took 6.41–7.78 s including
+setup and checks. Projections, K/V storage and selection remain client-side.
+This tests a bounded Qwen adaptation without refresh or encrypted BERT argmax.
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_thor_diagonal_attention \
+  --nexus-softmax --output target/qwen-nexus-encrypted-attention.json
+```
+
 #### Full CacheMir GQA group across both packing boundaries
 
 The [Qwen cache benchmark](qwen-cachemir-gqa.json) uses all seven query heads

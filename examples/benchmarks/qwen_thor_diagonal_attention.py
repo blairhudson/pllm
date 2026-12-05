@@ -1,4 +1,4 @@
-"""Measure upper-diagonal CKKS score and value contractions in Qwen generation."""
+"""Measure diagonal CKKS attention with clear, THOR or NEXUS normalization."""
 
 import argparse
 from functools import partial
@@ -18,10 +18,13 @@ from pllm.runtime.ckks_diagonal_attention import FEATURES, POSITIONS, QUERIES, S
 from pllm.runtime.ckks_diagonal_chain import (
     CONTEXT_CKKS_ATOL,
     EXP_COEFFICIENTS,
+    NEXUS_RECIPROCAL_ITERATIONS,
+    NEXUS_ROW_SCALE,
     RECIPROCAL_ITERATIONS,
     ROW_SCALE,
     EncryptedDiagonalAttention,
 )
+from pllm.runtime.ckks_softmax import NEXUS_DENOMINATOR
 
 PROMPT = "The quick brown fox"
 
@@ -82,14 +85,19 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
     valid = np.arange(prefix)[None, :] < active[:, None]
     scores = q @ (k - k[0]).T * scaling
     if np.any(np.abs(scores[valid]) > 2):
-        raise ValueError("attention exceeds the qualified half-exponential interval")
-    root = np.polynomial.polynomial.polyval(scores / 2, EXP_COEFFICIENTS)
-    exponential = np.where(valid, root**2, 0)
-    scaled = exponential * (ROW_SCALE / active[:, None])
+        raise ValueError("attention exceeds the qualified exponential interval")
+    if engine.nexus:
+        exponential = (1 + scores / NEXUS_DENOMINATOR) ** NEXUS_DENOMINATOR
+        row_scale, iterations = NEXUS_ROW_SCALE, NEXUS_RECIPROCAL_ITERATIONS
+    else:
+        root = np.polynomial.polynomial.polyval(scores / 2, EXP_COEFFICIENTS)
+        exponential = root**2
+        row_scale, iterations = ROW_SCALE, RECIPROCAL_ITERATIONS
+    scaled = np.where(valid, exponential * (row_scale / active[:, None]), 0)
     denominator = scaled.sum(axis=1)
     if np.any(np.abs(1 - denominator) >= 1):
         raise ValueError("attention exceeds the reciprocal convergence interval")
-    residual = (1 - denominator) ** (2**RECIPROCAL_ITERATIONS)
+    residual = (1 - denominator) ** (2**iterations)
     expected = (scaled @ v) * ((1 - residual) / denominator)[:, None]
     context = engine.context(q, k, v, scaling)
     fp32 = output[0, :, 0].numpy()
@@ -113,7 +121,7 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
     return output, weights
 
 
-def benchmark(*, encrypted_softmax=False):
+def benchmark(*, encrypted_softmax=False, nexus=False):
     import _sealapi_cpp as seal
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -127,13 +135,17 @@ def benchmark(*, encrypted_softmax=False):
     tokens = tokenizer(PROMPT, add_special_tokens=False, return_tensors="pt").input_ids
     control, control_seconds, _ = generate(model, tokens)
     phases = []
-    if encrypted_softmax:
-        operator = ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION
+    if encrypted_softmax or nexus:
+        operator = ckks_provider.NEXUS_DIAGONAL_ATTENTION if nexus else ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION
         width, queries = POSITIONS, 2
-        engine_type, implementation = EncryptedDiagonalAttention, encrypted_attention
+        engine_type, implementation = partial(EncryptedDiagonalAttention, nexus=nexus), encrypted_attention
+        exponential = (
+            "raises the masked exponential base to the 256th power"
+            if nexus else "squares a degree-13 half-exponential polynomial"
+        )
         scope = (
             "The client encrypts post-RoPE Q, relative K and V. The evaluator computes diagonal scores, "
-            "squares a degree-13 half-exponential polynomial, normalizes with a bounded reciprocal and contracts V "
+            f"{exponential}, normalizes with a bounded reciprocal and contracts V "
             "without opening intermediates. The client decrypts only the context for use in Qwen. "
             "The clear harness checks the intermediate range and numerical parity; no bootstrap."
         )
@@ -182,12 +194,14 @@ def benchmark(*, encrypted_softmax=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--encrypted-softmax", action="store_true")
+    method = parser.add_mutually_exclusive_group()
+    method.add_argument("--encrypted-softmax", action="store_true", help="use THOR-inspired encrypted softmax")
+    method.add_argument("--nexus-softmax", action="store_true", help="use NEXUS-inspired encrypted softmax")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark(encrypted_softmax=args.encrypted_softmax)
+    report = benchmark(encrypted_softmax=args.encrypted_softmax, nexus=args.nexus_softmax)
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)
         output.write("\n")
