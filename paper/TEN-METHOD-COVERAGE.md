@@ -61,11 +61,11 @@ replay/tape limits and complete-checkpoint admission still block trained-model
 qualification; these results do not fill a complete-system ranking cell.
 
 **The requested ten-system ranking is not currently supported.**
-Six selected methods have executable component adaptations.
+All ten selected methods have runnable adaptations at the scopes above.
 None has a qualified, complete PLLM reimplementation under the proposed common comparison contract.
 Some SIGMA-derived components occur in complete PLLM responses, but those responses do not reproduce SIGMA.
 Gupta–Katz–Miers has related executable primitives and a source-qualified integration specification, but no admitted complete comparator.
-PUMA, CacheMir, and ROSETTA have planned interfaces without executable method implementations.
+PUMA, CacheMir, and ROSETTA have runnable adaptations with narrower backend or workload scopes than their sources.
 
 An absent implementation is an unresolved coverage result, not a measured failure.
 A failed adaptation does not establish failure of its source system.
@@ -233,8 +233,8 @@ The source identifiers below link to the detailed qualifications.
 | [PUMA](#puma) | Decoder and state interfaces remain pending. | No local method measurements exist. | Three-party arithmetic, lookup, nonlinear operations, and state are missing. |
 | [NEXUS](#nexus) | A bounded CKKS softmax operator exists. | Synthetic outputs pass. Checkpoint scores exceed the local range. | Complete attention, refresh, output handling, and state are missing. |
 | [THOR](#thor) | A different bounded CKKS softmax operator exists. | Synthetic outputs pass. Checkpoint scores exceed the local range. | Source kernels, approximation schedules, refresh, and decoder integration are missing. |
-| [CacheMir](#cachemir) | An encrypted-state interface remains pending. | No local method measurements exist. | Cache updates, packing, refresh, and token feedback are missing. |
-| [ROSETTA](#rosetta) | Scheme placement and conversion remain pending. | No local method measurements exist. | Conversions, segmented lookup, scheme selection, and complete decoding are missing. |
+| [CacheMir](#cachemir) | Bounded CKKS interleaved append and attention read. | Local two-head, five-token experiment crosses both cache boundaries. | Trained state, refresh, and token feedback remain pending. |
+| [ROSETTA](#rosetta) | Bounded BFV segmented affine lookup preserves the encrypted accumulator. | Local 48-case fixed-point reciprocal experiment. | CKKS/TFHE conversions, scheme selection, and complete decoding remain pending. |
 
 **Table conclusion:** zero of ten methods qualifies for the requested complete-system ranking.
 Component results remain useful within their own contracts.
@@ -545,19 +545,21 @@ The reviewed contribution concerns encrypted KV maintenance and cache-aware boot
 It does not substantiate the rewrite plan's “multi-token prediction” inclusion rationale.
 The selected method remains CacheMir.
 
-**Executable scope and differences.** [`EncryptedKvState`](../python/pllm/state/__init__.py#L193-L195) is a pending interface.
-No CacheMir executable method or complete encrypted-state implementation appears in the inspected inventory.
+**Executable scope and differences.** The [CKKS cache experiment](../docs/evidence/framework-study/README.md#encrypted-cache-and-affine-lookup)
+executes interleaved encrypted K/V append and attention across both packing boundaries on a generated fixture.
+The complete persistent decoder-state interface remains pending.
 
 The paper assumes a semi-honest client and server, private client input, and a server-held proprietary model.
 Its approximate RNS-CKKS representation, encrypted cache layout, and ciphertext refresh differ from exact client-held W8A8 state.
-PLLM's clear KV retention mechanisms do not implement CacheMir.
+The reference reuses the layout from PLLM's clear implementation and evaluates it on CKKS ciphertexts.
 
 **Measurements and missing contracts.** Source §7.1 measures modules to estimate end-to-end runtime.
 It estimates baseline costs from operation counts and measured primitive costs.
 Those author-reported estimates are not matched complete-request observations in PLLM.
-No local CacheMir execution, quality comparison, resource measurement, or measured failure exists in the inspected evidence.
+The [local report](../docs/evidence/framework-study/cachemir-encrypted-interleaved-cache.json)
+records bounded append and attention time and dense-oracle slot errors.
 
-Encrypted append/read/capacity transitions, attention packing, key ownership, refresh scheduling, output disclosure, and complete prefill/decode behavior remain missing.
+Trained geometry, cache-aware refresh, output disclosure, and complete prefill/decode behavior remain missing.
 Approximation quality and complete client/provider lifecycle measurements are also necessary.
 **Complete decoder: absent. Serving rank: unresolved.**
 
@@ -569,20 +571,22 @@ The [reviewed PDF](../papers/rosetta.pdf) has SHA-256 `b4c7195d32808881b2da8b3a6
 Locators are §2.4, p.5, §§3.1–3.3, §4, and §§5.1–5.4, pp.10–13.
 This audit cites the reviewed preprint without substituting a later proceedings version.
 
-**Executable scope and differences.** [`RosettaCkksTfheAssignment`](../python/pllm/passes/__init__.py#L155-L157) and registry entry `RosettaSchemeConversion` are pending interfaces.
-No executable ROSETTA method appears in the inspected inventory.
+**Executable scope and differences.** The [BFV lookup experiment](../docs/evidence/framework-study/README.md#encrypted-cache-and-affine-lookup)
+selects among encrypted affine candidates by conditionally rotating the encrypted accumulator.
+The CKKS/TFHE conversion and assignment interfaces remain pending.
 
 The source uses approximate CKKS arithmetic, TFHE segmented lookup, scheme conversion, and scheme-aware operator selection.
 Its client/server model assumes honest-but-curious parties, confidential model weights, private input, and public architecture.
-PLLM's bounded CKKS softmax and garbled lookup operators do not supply these conversions or this system contract.
+The reference uses BFV SIMD rotations and receives encrypted index bits and local coordinates directly.
 
 **Measurements and missing contracts.** Source §5.1 uses measured module costs to estimate end-to-end runtime.
 Section 5.3 reports one decode iteration without prefill.
 Section 5.4 evaluates model quality through ciphertext-aligned plaintext functions.
 These scopes do not establish matched encrypted complete-request costs or PLLM quality.
-No local ROSETTA execution, resource measurement, or measured failure exists in the inspected evidence.
+The [local report](../docs/evidence/framework-study/rosetta-encrypted-affine-lookup.json)
+records exact agreement with a 16-cell fixed-point profile and error against the true reciprocal.
 
-Bidirectional scheme conversion, key custody, segmented lookup precision, scheme selection, encrypted KV state, and complete token feedback remain missing.
+Bidirectional scheme conversion, source-profile lookup precision, scheme selection, trained encrypted KV state, and complete token feedback remain missing.
 Full-request timing, traffic, quality, and synchronized role-memory measurements are also necessary.
 **Complete decoder: absent. Serving rank: unresolved.**
 

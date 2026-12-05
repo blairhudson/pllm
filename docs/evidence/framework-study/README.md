@@ -12,6 +12,30 @@ trained request, a feasibility refusal and an operator experiment.
 | **PUMA-inspired clipped softmax on prepared PLLM**: put the [§4.3 approximation](https://arxiv.org/abs/2307.12533) in the ordinary client-owned attention path. | Public checkpoint, W8A8 masked linear stages, client-local attention and KV state, offline preparation. Uses FP32 clipped weights and reciprocal normalization. | [Paired SmolLM2 32+2 measurements](#puma-inspired-clipped-softmax-on-prepared-pllm). Both arms completed. Output text differed; the timings do not establish a speedup. |
 | **Replicated PUMA with public weights**: use three replicated-share workers and `weights="public"` because both candidate checkpoints are published. Keep private token feedback and full-vocabulary selection. | Drops weight confidentiality. Qwen RMSNorm epsilon `1e-6` would encode to zero: use `2^-18`, keep each source-order multiplication/truncation and require bounds on all stochastic results ([numeric choices §3](../../reproduction-contracts/shared-profile-resolution.md)). This changes model numerics; quality needs a trained comparison. | No accepted trained request. The [four-lane raw ring product](puma-ring-product.json) matches independent multiplication modulo `2^64` on 12/12 outputs. It omits truncation and model execution. Its three local roles each send 32 logical payload bytes; no network transport was measured. |
 | **FuseFSS-derived rescale**: isolate signed truncation and sign extension to compare fused/unfused evaluation on CPU. Keep floor and PLLM's ties-even extension in separate groups. | Trusted in-process dealer and two one-use evaluators. Signed 16-bit inputs, shift seven, 64 lanes; check rescaled value and original sign. No GPU, independent transport, general compiler or model-quality claim. | [All 12 controls](fusefss-shared-rescale.json): 384/384 integer outputs exact per configuration (three samples). For compact DCF with floor rounding, fusion cuts peer rounds from two to one and local frame bytes per direction from 668 to 334. Raw key payload **increases** from 41,088 to 59,776 bytes per evaluator. Median local online time was 0.240 ms unfused and 0.365 ms fused. |
+| **CacheMir-inspired encrypted cache**: execute native interleaved placement over CKKS and read encrypted attention across K-tile and V-group boundaries. | Two heads, five tokens, periodic eight-slot layout, bounded polynomial softmax. Evaluation receives no decryption key. | [Encrypted KV and attention](cachemir-encrypted-interleaved-cache.json). |
+| **ROSETTA-inspired affine lookup**: use encrypted selector bits to rotate an encrypted affine accumulator. | Four dyadic segments and four cells per segment in exact BFV; index bits and local coordinates are supplied encrypted. | [Encrypted reciprocal lookup](rosetta-encrypted-affine-lookup.json): 48/48 exact fixed-point outputs, maximum absolute reciprocal error `0.00902`. |
+
+### Encrypted cache and affine lookup
+
+These local operator runs use the existing `he` extra. CacheMir's fifth append
+increases the retained K tiles from two to three and the V ciphertexts from
+two to four. It derives both heads' attention over all five tokens without
+decrypting cached state, and compares every CKKS slot with a dense oracle.
+The run uses a bounded approximate softmax and no refresh.
+
+The ROSETTA run constructs every affine candidate from encrypted slope,
+coordinate and intercept, then applies four encrypted conditional rotations
+to that accumulator. The result stays encrypted until the client checks it.
+It uses BFV SIMD rotations in place of TFHE blind rotation and omits CKKS
+conversion and HomComp. Both experiments use generated inputs and measure
+local operators only.
+
+```sh
+uv run --no-sync python -m examples.benchmarks.encrypted_interleaved_cache \
+  --output target/cachemir-encrypted-interleaved-cache.json
+uv run --no-sync python -m examples.benchmarks.encrypted_affine_lookup \
+  --output target/rosetta-encrypted-affine-lookup.json
+```
 
 ### PUMA-inspired clipped softmax on prepared PLLM
 

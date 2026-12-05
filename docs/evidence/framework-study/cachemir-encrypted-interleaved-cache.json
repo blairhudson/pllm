@@ -1,0 +1,36 @@
+{
+  "experiment": "cachemir-inspired-encrypted-interleaved-cache",
+  "scheme": "CKKS",
+  "degree": 16384,
+  "heads": 2,
+  "head_dim": 2,
+  "logical_slots": 8,
+  "checked_slots": 8192,
+  "attention_tokens": 5,
+  "ciphertexts_before_append": {
+    "key": 2,
+    "value": 2
+  },
+  "ciphertexts_after_append": {
+    "key": 3,
+    "value": 4
+  },
+  "max_abs_ckks_error": 4.260122691557289e-06,
+  "max_abs_softmax_error": 0.0007115224756325603,
+  "remaining_depth": 0,
+  "operations": {
+    "plaintext_multiplications": 59,
+    "rescales": 117,
+    "scale_normalizations": 117,
+    "rotations": 82,
+    "ciphertext_additions": 45,
+    "modulus_switches": 46,
+    "ciphertext_multiplications": 58,
+    "relinearizations": 58,
+    "plaintext_additions": 16,
+    "ciphertext_negations": 2
+  },
+  "setup_seconds": 0.7331899160053581,
+  "boundary_append_seconds": 0.010796625167131424,
+  "attention_read_seconds": 1.1333767080213875
+}

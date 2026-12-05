@@ -1,0 +1,17 @@
+{
+  "experiment": "rosetta-inspired-encrypted-affine-lookup",
+  "scheme": "BFV",
+  "degree": 16384,
+  "plaintext_modulus": 65537,
+  "segments": 4,
+  "cells_per_segment": 4,
+  "checked_outputs": 48,
+  "checked_zero_slots": 16336,
+  "encrypted_index_bits": 4,
+  "rotations": 4,
+  "ciphertext_products": 5,
+  "final_noise_budget_bits": 202,
+  "max_abs_reciprocal_error": 0.009018841911764705,
+  "setup_seconds": 0.6096608750522137,
+  "evaluation_seconds": 0.6764039581175894
+}

@@ -163,6 +163,25 @@ impl Geometry {
         self.check_index(0, head, feature)?;
         Ok(self.embed(feature * self.t, head))
     }
+
+    /// Describe the next append without allocating a cache payload.
+    pub fn append_descriptor(self, active: usize) -> Result<AppendDescriptor, LayoutError> {
+        if active >= self.capacity {
+            return Err(LayoutError::Capacity);
+        }
+        Ok(AppendDescriptor {
+            token: active,
+            key_tile: active / self.t,
+            key_lane: active % self.t,
+            new_key_ciphertexts: usize::from(active % self.t == 0),
+            value_group: active / self.group_tokens,
+            new_value_ciphertexts: if active % self.group_tokens == 0 {
+                self.head_dim
+            } else {
+                0
+            },
+        })
+    }
 }
 
 /// Retained K: t tokens per tile, all heads in each tile.
@@ -348,22 +367,7 @@ impl<'a> RetainedCache<'a> {
     }
 
     pub fn append_descriptor(&self) -> Result<AppendDescriptor, LayoutError> {
-        let g = self.geometry;
-        if self.active == g.capacity {
-            return Err(LayoutError::Capacity);
-        }
-        Ok(AppendDescriptor {
-            token: self.active,
-            key_tile: self.active / g.t,
-            key_lane: self.active % g.t,
-            new_key_ciphertexts: usize::from(self.active % g.t == 0),
-            value_group: self.active / g.group_tokens,
-            new_value_ciphertexts: if self.active % g.group_tokens == 0 {
-                g.head_dim
-            } else {
-                0
-            },
-        })
+        self.geometry.append_descriptor(self.active)
     }
 
     /// Atomically append one [head,feature] K/V pair into previously empty slots.

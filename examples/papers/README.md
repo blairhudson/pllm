@@ -23,6 +23,10 @@ does not mean every method binds, executes, has measurements or qualifies securi
 Unknown HE parameter authority is explicitly `None` / **UNRESOLVED**, never an
 implicit default or a passing qualification.
 
+For runnable CacheMir and ROSETTA operator experiments, see
+[encrypted cache and affine lookup](../../docs/evidence/framework-study/README.md#encrypted-cache-and-affine-lookup).
+The operator runs use generated inputs; the canonical files declare full model workloads.
+
 All ten canonical benchmark factories now instantiate capability-typed SDK classes
 with named parameters instead of raw IDs. This completes source migration, not
 executable or qualified implementations of ten methods:
