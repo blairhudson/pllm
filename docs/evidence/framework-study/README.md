@@ -257,6 +257,37 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --output target/qwen-sdk-gkm-eight.json --output-tokens 8
 ```
 
+### Replicated PUMA causal weights and value reduction
+
+The [Qwen attention benchmark](qwen-puma-softmax.json) runs one layer-zero
+head over causal widths 1–5, covering four-token prefill and cached decode.
+Three replicated-share Q18 executors compute the maximum, clipped exponential,
+reciprocal, and weighted V sum. Each party passes its own softmax share directly
+into the matrix product. The trusted harness checks the resulting 320 context
+words against signed integer dot products with one stochastic truncation per
+word. It inserts the reconstructed context into the decoder; both generated
+IDs match the FP32 control.
+
+Maximum Q18 softmax error against the floating counterpart of the PUMA recipe
+was `0.0000162`. The recipe itself differed from exact softmax by up to
+`0.00627`, and the maximum context difference versus FP32 was `0.000584`.
+The five rows used 468 native exchange rounds and 173,252 bytes of encoded
+peer frames. The probe hosts all three roles in one trusted subprocess and
+accepts clear scores and V from the harness. Scores, projections, and K/V
+storage remain in the harness; setup traffic and real network transport are
+outside the frame counts. This does not change trained PUMA decoder admission.
+
+```sh
+mkdir -p target
+build_dir=$(mktemp -d "$PWD/target/puma-softmax.XXXXXXXX")
+CARGO_TARGET_DIR="$build_dir" cargo build --locked --offline -j 1 --release \
+  -p pllm-core --example puma_softmax_probe
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_puma_softmax \
+  --probe "$build_dir/release/examples/puma_softmax_probe" \
+  --output target/qwen-puma-softmax.json
+```
+
 ### Maverick coded projection in a separate process
 
 The [Qwen SDK run](qwen-sdk-provider-maverick.json) delegates the complete

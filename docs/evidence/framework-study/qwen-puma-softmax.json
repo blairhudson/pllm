@@ -1,0 +1,169 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "layer": 0,
+  "query_head": 0,
+  "scope": "Three party-local PUMA Q18 executors run max, clipped exponential, reciprocal, and shared value reduction in one trusted subprocess. The harness sends clear logits and values to that subprocess. The decoder consumes reconstructed context; reconstructed weights are available to the oracle and model instrumentation. Byte counts cover encoded native peer frames only. This numerical and wire-schedule benchmark has no provider isolation.",
+  "native_peer_bytes": 173252,
+  "native_peer_rounds": 468,
+  "first_token_seconds_with_oracle": 0.3812267908360809,
+  "generation_seconds_with_oracle": 0.4203166658990085,
+  "wall_seconds_with_probe_start_and_exit": 0.4294095409568399,
+  "control_seconds": 0.18582074996083975,
+  "selected_ids": [
+    34208,
+    916
+  ],
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "phases": [
+    {
+      "phase": "prefill",
+      "rows": [
+        {
+          "evaluation_ns": 5008459,
+          "native_peer_bytes": [
+            [
+              0,
+              3028,
+              5763
+            ],
+            [
+              8083,
+              0,
+              724
+            ],
+            [
+              2632,
+              7479,
+              0
+            ]
+          ],
+          "native_peer_rounds": 76,
+          "setup_ns": 538750,
+          "causal_width": 1,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 3.3871359542692048e-06,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 3.3871359542692048e-06,
+          "max_abs_context_error_vs_fp32": 1.905485987663269e-06
+        },
+        {
+          "evaluation_ns": 5865000,
+          "native_peer_bytes": [
+            [
+              0,
+              2932,
+              7198
+            ],
+            [
+              9082,
+              0,
+              972
+            ],
+            [
+              2820,
+              8578,
+              0
+            ]
+          ],
+          "native_peer_rounds": 87,
+          "setup_ns": 387458,
+          "causal_width": 2,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 5.56327728551409e-06,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.006263881422608114,
+          "max_abs_context_error_vs_fp32": 0.0005838200449943542
+        },
+        {
+          "evaluation_ns": 5775750,
+          "native_peer_bytes": [
+            [
+              0,
+              2968,
+              8542
+            ],
+            [
+              9522,
+              0,
+              1976
+            ],
+            [
+              2136,
+              10618,
+              0
+            ]
+          ],
+          "native_peer_rounds": 98,
+          "setup_ns": 497666,
+          "causal_width": 3,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 1.1927544302098303e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0030377524227722663,
+          "max_abs_context_error_vs_fp32": 0.00022482126951217651
+        },
+        {
+          "evaluation_ns": 3680250,
+          "native_peer_bytes": [
+            [
+              0,
+              2864,
+              10195
+            ],
+            [
+              8907,
+              0,
+              2832
+            ],
+            [
+              1632,
+              10347,
+              0
+            ]
+          ],
+          "native_peer_rounds": 98,
+          "setup_ns": 517667,
+          "causal_width": 4,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 1.6145695973912577e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0022825329386496757,
+          "max_abs_context_error_vs_fp32": 0.00013009458780288696
+        }
+      ]
+    },
+    {
+      "phase": "decode",
+      "rows": [
+        {
+          "evaluation_ns": 3098334,
+          "native_peer_bytes": [
+            [
+              0,
+              3124,
+              11210
+            ],
+            [
+              10854,
+              0,
+              2692
+            ],
+            [
+              1892,
+              11650,
+              0
+            ]
+          ],
+          "native_peer_rounds": 109,
+          "setup_ns": 444250,
+          "causal_width": 5,
+          "checked_context_q18_values": 64,
+          "max_abs_q18_error_vs_clear_recipe": 1.4699287861713595e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0033032123419479698,
+          "max_abs_context_error_vs_fp32": 0.00032490119338035583
+        }
+      ]
+    }
+  ]
+}
