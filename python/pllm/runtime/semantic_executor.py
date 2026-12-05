@@ -62,9 +62,6 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
     """Bundle-backed state and admission for the ordinary semantic executor."""
 
     _causal_reduction: str | None = None
-    _attention_softmax: str | None = None
-    _interleaved_attention = None
-    _interleaved_inputs = None
     _retained = None
     _mlp_tiling = None
     _attention_tiling = None
@@ -757,6 +754,10 @@ class SemanticLocalOperators:
 
     This mixin does not admit a protocol, bundle, source, or execution schedule.
     """
+
+    _attention_softmax: str | None = None
+    _interleaved_attention = None
+    _interleaved_inputs = None
 
     def _bound_local_kernel(self, operation, value):
         contract = getattr(self, "_phase_local_numeric", {}).get(operation.get("id"))

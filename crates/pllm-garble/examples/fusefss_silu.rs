@@ -15,22 +15,52 @@ use pllm_garble::{
 use serde_json::json;
 use std::{
     error::Error,
+    ffi::OsStr,
     io,
     time::{Duration, Instant},
 };
 
 const MASK: u64 = (1 << 50) - 1;
+const RANGE: InputRange = InputRange {
+    min: -(1 << 37),
+    max: (1 << 37) - 1,
+};
+
+#[cfg(unix)]
+#[path = "support/fusefss_silu_process.rs"]
+mod process;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let mode = std::env::args_os().nth(1);
+    #[cfg(unix)]
+    if mode.as_deref() == Some(OsStr::new("--worker-a")) {
+        return process::worker(0);
+    } else if mode.as_deref() == Some(OsStr::new("--worker-b")) {
+        return process::worker(1);
+    }
     let inputs: Vec<i64> = serde_json::from_reader(io::stdin().lock())?;
-    let range = InputRange {
-        min: -(1 << 37),
-        max: (1 << 37) - 1,
-    };
-    if inputs.is_empty() || inputs.iter().any(|&x| x < range.min || x > range.max) {
+    if inputs.is_empty() || inputs.iter().any(|&x| x < RANGE.min || x > RANGE.max) {
         return Err("expected at least one input in the signed38/Q12 SiLU range".into());
     }
-    run(&inputs, range).map_err(|error| format!("FuseFSS SiLU: {error:?}").into())
+    #[cfg(unix)]
+    if mode.as_deref() == Some(OsStr::new("--process-workers")) {
+        return process::run(&inputs);
+    }
+    if mode.is_some() {
+        return Err("unknown FuseFSS SiLU benchmark mode".into());
+    }
+    run(&inputs, RANGE).map_err(|error| format!("FuseFSS SiLU: {error:?}").into())
+}
+
+fn cache(budget: &Budget) -> Result<SourceTableCache<'_>, NativeError> {
+    SourceTableCache::new(
+        [1; 32],
+        Limits {
+            max_entries: 1,
+            max_retained_bytes: MAX_RETAINED_BYTES,
+        },
+        budget,
+    )
 }
 
 fn run(inputs: &[i64], range: InputRange) -> Result<(), NativeError> {
@@ -46,14 +76,7 @@ fn run(inputs: &[i64], range: InputRange) -> Result<(), NativeError> {
     let mut leaves = 0;
     let start = Instant::now();
     {
-        let cache = SourceTableCache::new(
-            [1; 32],
-            Limits {
-                max_entries: 1,
-                max_retained_bytes: MAX_RETAINED_BYTES,
-            },
-            &budget,
-        )?;
+        let cache = cache(&budget)?;
         let (scalar, _) = gates::silu_cached(range, &cache)?;
         let lanes = scalar.tensor_repetition_bound();
         drop(scalar);

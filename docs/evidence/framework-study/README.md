@@ -183,6 +183,22 @@ the output shares.
 uv run python examples/benchmarks/qwen_bumblebee_linear.py --output target/qwen-bumblebee-linear.json
 ```
 
+### Eight-token verified GKM request
+
+The [Qwen SDK run](qwen-sdk-gkm-eight.json) accepted all eight tokens from a
+30-token rendered prompt. Both workers completed the seven cached-decode
+steps. All eight tokens became available together after verification, 138.54 s
+after request start. The cold measurement took 151.65 s. The runtime audit
+recorded zero plaintext prompt bytes and zero plaintext token IDs sent to
+workers, with 355.74 MB of covered application bodies across the two worker
+links. The benchmark did not capture TCP stream byte counts.
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python examples/papers/runnable/gkm.py \
+  --output target/qwen-sdk-gkm-eight.json --output-tokens 8
+```
+
 ### FuseFSS protected SiLU on Qwen
 
 This operator benchmark captures all 14,592 layer-zero gate-projection values
@@ -235,6 +251,34 @@ To reproduce the comparison, build the same example at `90dcce19` for the
 full-scan baseline. Pass both release executables with distinct names. The
 driver uses the same activations for both and reverses the order every other
 sample.
+
+#### Two evaluator processes during generation
+
+The [process-separated run](qwen-fusefss-silu-process.json) replaces layer-zero
+SiLU across all 4,864 channels in the local Qwen decoder. Two evaluator
+processes receive one input share and fresh dealer material each, exchange
+peer frames directly, and return output shares. The trusted client is the
+dealer and reconstructs the result for the rest of the decoder. The first
+generated token feeds back into cached decode. In each of three release runs,
+all 19,456 Q12 outputs matched the independent oracle and both generated
+tokens matched the FP32 control. Maximum SiLU approximation error was `0.007753`.
+
+| Per phase | Prefill (3 tokens) | Decode (1 token) |
+|---|---:|---:|
+| Median operator wall time, including dealer and process startup/exit | 3.96 s | 1.36 s |
+| Dealer material across both links | 255.42 MB | 85.14 MB |
+| Peer frames across both directions | 35.29 MB | 11.76 MB |
+| Peer exchanges | 755 | 256 |
+
+The processes run on the same trusted host. Output shares are reconstructed at
+the SiLU boundary, so this does not establish a full private decoder. Reuse the
+release build above and run:
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_fusefss_silu \
+  "$build_dir/release/examples/fusefss_silu" --process-workers --samples 3
+```
 
 ### Encrypted cache and affine lookup
 

@@ -28,7 +28,7 @@ from pllm.state import ClientLocalKv
 from pllm.verification import PublishedLinearVerify
 
 
-def configuration():
+def configuration(output_tokens=2):
     model = Model.hf(
         "Qwen/Qwen2.5-0.5B-Instruct",
         revision="7ae557604adf67be50417f59c2c2f167def9a775",
@@ -58,16 +58,16 @@ def configuration():
             "kernels": Cpu(threads=1),
         }),
         Deployment.local(root="target/paper-benchmarks/gkm-deployment"),
-        ExecutionBudget(requests=1, max_input_tokens=32, max_new_tokens=2),
+        ExecutionBudget(requests=1, max_input_tokens=32, max_new_tokens=output_tokens),
     )
 
 
-def experiment(output):
+def experiment(output, *, output_tokens=2):
     target = BenchmarkTarget.response(
-        configuration(),
-        scenario=Scenario.cold(max_output_tokens=2),
+        configuration(output_tokens),
+        scenario=Scenario.cold(max_output_tokens=output_tokens),
         expected_input_tokens=30,
-        expected_output_tokens=2,
+        expected_output_tokens=output_tokens,
     )
     return benchmark(target, inputs={"prompt": "hi"}, output=output,
                      sampling=Sampling(processes=1, memory_bytes=10 << 30))
@@ -76,10 +76,12 @@ def experiment(output):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="write JSON to a new file")
+    parser.add_argument("--output-tokens", type=int, default=2, choices=range(1, 66),
+                        metavar="1..65", help="fixed greedy generation window (default: 2)")
     args = parser.parse_args(argv)
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    result, = experiment(args.output).results
+    result, = experiment(args.output, output_tokens=args.output_tokens).results
     status = result.to_dict()["status"]
     print(f"GKM: {status}; report: {args.output}")
     return int(status != "completed")

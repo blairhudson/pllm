@@ -1,0 +1,130 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "user: hi",
+  "layer": 0,
+  "exact_q12_outputs_per_run": 19456,
+  "scope": "Full-width Q12 SiLU in layer zero of a local Qwen decoder. Client/dealer sends one input share to each evaluator process; evaluators exchange frames directly and return output shares. The decoder consumes the reconstructed Q12 values in prefill and cached decode.",
+  "fp32_selected_ids": [
+    11,
+    358
+  ],
+  "runs": {
+    "fusefss_silu": [
+      {
+        "prefill": {
+          "client_setup_bytes": 72,
+          "client_share_bytes": 467056,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 255418368,
+          "debug_assertions": false,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 35290512,
+          "peer_rounds": 755,
+          "seconds": {
+            "process_wall": 4.033658375,
+            "child_cpu": 8.38
+          },
+          "exact_q12_outputs": 14592,
+          "max_abs_error_vs_fp32_silu": 0.007752200588583946
+        },
+        "decode": {
+          "client_setup_bytes": 72,
+          "client_share_bytes": 155696,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 85139456,
+          "debug_assertions": false,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 11763712,
+          "peer_rounds": 256,
+          "seconds": {
+            "process_wall": 1.674121333,
+            "child_cpu": 2.9699999999999993
+          },
+          "exact_q12_outputs": 4864,
+          "max_abs_error_vs_fp32_silu": 0.0077528804540634155
+        },
+        "selected_ids": [
+          11,
+          358
+        ]
+      },
+      {
+        "prefill": {
+          "client_setup_bytes": 72,
+          "client_share_bytes": 467056,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 255418368,
+          "debug_assertions": false,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 35290512,
+          "peer_rounds": 755,
+          "seconds": {
+            "process_wall": 3.9555652500000003,
+            "child_cpu": 7.92
+          },
+          "exact_q12_outputs": 14592,
+          "max_abs_error_vs_fp32_silu": 0.007752200588583946
+        },
+        "decode": {
+          "client_setup_bytes": 72,
+          "client_share_bytes": 155696,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 85139456,
+          "debug_assertions": false,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 11763712,
+          "peer_rounds": 256,
+          "seconds": {
+            "process_wall": 1.362125542,
+            "child_cpu": 2.76
+          },
+          "exact_q12_outputs": 4864,
+          "max_abs_error_vs_fp32_silu": 0.0077528804540634155
+        },
+        "selected_ids": [
+          11,
+          358
+        ]
+      },
+      {
+        "prefill": {
+          "client_setup_bytes": 72,
+          "client_share_bytes": 467056,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 255418368,
+          "debug_assertions": false,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 35290512,
+          "peer_rounds": 755,
+          "seconds": {
+            "process_wall": 3.961054834,
+            "child_cpu": 8.110000000000001
+          },
+          "exact_q12_outputs": 14592,
+          "max_abs_error_vs_fp32_silu": 0.007752200588583946
+        },
+        "decode": {
+          "client_setup_bytes": 72,
+          "client_share_bytes": 155696,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 85139456,
+          "debug_assertions": false,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 11763712,
+          "peer_rounds": 256,
+          "seconds": {
+            "process_wall": 1.3231572090000001,
+            "child_cpu": 2.7600000000000007
+          },
+          "exact_q12_outputs": 4864,
+          "max_abs_error_vs_fp32_silu": 0.0077528804540634155
+        },
+        "selected_ids": [
+          11,
+          358
+        ]
+      }
+    ]
+  }
+}

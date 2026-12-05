@@ -34,7 +34,7 @@ installed dependencies and cached checkpoint.
 
 | Example | What runs | Execution boundary |
 |---|---|---|
-| [GKM](gkm.py) | Two workers perform Q11/ring64 linear operations. The client verifies before releasing either token. | Full PLLM request; workers receive shares; the client holds clear KV and nonlinear state. |
+| [GKM](gkm.py) | Two workers perform Q11/ring64 linear operations. The client verifies the full response before releasing tokens. The eight-token run uses `--output-tokens 8`. | Full PLLM request; workers receive shares; the client holds clear KV and nonlinear state. |
 | [PUMA](puma.py) | Clipped softmax vs. ordinary softmax in matched prepared W8A8 requests. | Full PLLM request; the trusted client applies softmax, and prepared masking relies on non-collusion. |
 | [FuseFSS](fusefss.py) | Secret-shared floor rescale and sign on 32 gated MLP channels in layer zero. | Full prepared PLLM request; the rescale dealer and evaluators run inside the trusted client. |
 | [SIGMA](sigma.py) | Masked-wire Q12 gated SiLU in the two-worker decoder. | Full PLLM request; workers handle masked/shared data and the trusted client holds the remaining decoder state. |
