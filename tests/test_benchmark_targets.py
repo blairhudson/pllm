@@ -244,6 +244,80 @@ def test_encrypted_attention_executes_in_protected_prefill_and_decode(experiment
     assert checks["no_plaintext_token_ids_sent"]
 
 
+def test_interleaved_ckks_rejects_context_and_slice_outside_compiled_bounds(tmp_path):
+    from pllm.profiles import MaskedLinearCpu
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+    from pllm.state import ClientLocalKv
+
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
+    config = (source / "config.json").read_bytes()
+    model = pllm.Model.path(str(source))
+    state = ClientLocalKv(interleaved_ckks={"query_heads": [0, 1], "feature_start": 0})
+    plan = pllm.lower_model(config, batch=1, max_input_tokens=4, max_new_tokens=2)
+    with pytest.raises(ValueError, match="cannot enter full-KV continuation"):
+        plan.continuation_schedule(MaskedLinearCpu(model, state=state))
+    for input_tokens, start in [(5, 0), (4, 7)]:
+        plan = pllm.lower_model(config, batch=1, max_input_tokens=input_tokens, max_new_tokens=2)
+        composition = MaskedLinearCpu(
+            model, state=ClientLocalKv(interleaved_ckks={"query_heads": [0, 1], "feature_start": start}),
+        )
+        assert plan.runtime_schedule(MaskedLinearCpu(model)) is not None
+        with pytest.raises(ValueError, match="dense FP32 attention slice with at most five keys"):
+            plan.runtime_schedule(composition)
+
+
+@pytest.mark.integration
+@pytest.mark.he
+def test_interleaved_ckks_carries_state_through_protected_prefill_and_decode(experiment, tmp_path, monkeypatch):
+    from pllm.metrics import Scenario
+    from pllm.runtime.ckks_interleaved_cache import ClientInterleavedAttention, InterleavedCKKSCache
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+    from pllm.state import ClientLocalKv
+
+    pytest.importorskip("_sealapi_cpp")
+    phases = []
+    owners = []
+    original = ClientInterleavedAttention.replace_final_row
+    attention = InterleavedCKKSCache.attention
+
+    def check_append(cache, query):
+        phases.append((cache.active, cache.ciphertext_counts))
+        return attention(cache, query)
+
+    def check_replacement(owner, queries, keys, values, output, **kwargs):
+        ordinary = output.copy()
+        original(owner, queries, keys, values, output, **kwargs)
+        unchanged = np.ones(output.shape, dtype=bool)
+        unchanged[0, [0, 1], -1, :2] = False
+        np.testing.assert_array_equal(output[unchanged], ordinary[unchanged])
+        assert np.isfinite(output).all()
+        owners.append(owner)
+
+    monkeypatch.setattr(InterleavedCKKSCache, "attention", check_append)
+    monkeypatch.setattr(ClientInterleavedAttention, "replace_final_row", check_replacement)
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
+    experiment = experiment.with_params(
+        budget=pllm.ExecutionBudget(1, 4, 2),
+        pipeline__model=pllm.Model.path(str(source)),
+        pipeline__state=ClientLocalKv(interleaved_ckks={"query_heads": [0, 1], "feature_start": 0}),
+    )
+    m = measurement(tmp_path, inputs={"prompt": {"kind": "token_ids", "ids": [20, 21, 22, 23]}})
+    m.sampling = Sampling(processes=1, memory_bytes=4 << 30)
+    target = BenchmarkTarget.response(
+        experiment, scenario=Scenario.cold(max_output_tokens=2), local_dispatch=True,
+        expected_input_tokens=4, expected_output_tokens=2,
+    )
+    execute_target(target, m)
+    assert m.oracle["outcome"] == "passed"
+    assert phases == [(4, {"key": 2, "value": 2}), (5, {"key": 3, "value": 4})]
+    assert len(owners) == 2 and owners[0] is owners[1]
+    assert owners[0]._owners is None
+    checks = m.details["report"]["checks"]
+    assert checks["no_online_preparation_requests"]
+    assert checks["no_plaintext_prompt_bytes_sent"]
+    assert checks["no_plaintext_token_ids_sent"]
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("owner", ["python", "native"])
 @pytest.mark.parametrize("history", [False, True])

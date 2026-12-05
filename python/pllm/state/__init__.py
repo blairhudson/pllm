@@ -109,7 +109,7 @@ class ReplicatedPrivatePrefix(StateProtocol):
 
 
 class ClientLocalKv(StateProtocol):
-    """Client-owned KV, optionally retaining a static importance-selected prefix."""
+    """Client-owned KV with optional retention or a bounded encrypted attention slice."""
     __slots__ = ()
     descriptor = ComponentDescriptor(
         component="pllm/client-local-kv",
@@ -121,12 +121,18 @@ class ClientLocalKv(StateProtocol):
         lifecycle_phase="online",
         parameter_schema={"type": "object", "properties": {
             "retention": {"type": "object"},
+            "interleaved_ckks": {"type": "object", "required": ["query_heads", "feature_start"],
+                                 "additionalProperties": False, "properties": {
+                "query_heads": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
+                                "items": {"type": "integer", "minimum": 0, "maximum": 255}},
+                "feature_start": {"type": "integer", "minimum": 0, "maximum": 255},
+            }},
         }, "additionalProperties": False},
-        capabilities=("fixed-capacity-client-kv", "static-retained-client-kv"),
+        capabilities=("fixed-capacity-client-kv", "static-retained-client-kv", "interleaved-ckks-attention-slice"),
         role_eligibility=("client",),
     )
 
-    def __init__(self, *, retention=None) -> None:
+    def __init__(self, *, retention=None, interleaved_ckks: Mapping | None = None) -> None:
         from pllm.passes import KvCacheEviction
         if isinstance(retention, Mapping):
             if set(retention) != {"component", "params"} or retention["component"] != "pllm/kv-cache-eviction":
@@ -140,7 +146,19 @@ class ClientLocalKv(StateProtocol):
             if (params["implementation"] != "pllm/importance-kv-cache-eviction/v1"
                     or dynamic["numerator"] != dynamic["denominator"] or params["share_adjacent_layers"]):
                 raise ConfigurationError("client retention requires static selection without layer sharing")
-        super().__init__(self.descriptor.component, {} if retention is None else {"retention": retention.to_spec()})
+        params = {} if retention is None else {"retention": retention.to_spec()}
+        if interleaved_ckks is not None:
+            if retention is not None or not isinstance(interleaved_ckks, Mapping) or set(interleaved_ckks) != {
+                "query_heads", "feature_start"
+            }:
+                raise ConfigurationError("interleaved CKKS requires query_heads and feature_start without retention")
+            heads, start = interleaved_ckks["query_heads"], interleaved_ckks["feature_start"]
+            if (not isinstance(heads, (list, tuple)) or len(heads) != 2
+                    or any(type(head) is not int or not 0 <= head <= 255 for head in heads)
+                    or heads[0] >= heads[1] or type(start) is not int or not 0 <= start <= 255):
+                raise ConfigurationError("interleaved CKKS needs two ascending query heads and a bounded feature start")
+            params["interleaved_ckks"] = {"query_heads": list(heads), "feature_start": start}
+        super().__init__(self.descriptor.component, params)
 
     def get_params(self, deep: bool = True) -> dict[str, object]:
         return {key: value for key, value in super().get_params(deep).items() if key != "component"}

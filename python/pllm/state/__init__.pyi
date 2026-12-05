@@ -32,7 +32,8 @@ class ReplicatedPrivatePrefix(StateProtocol):
 
 class ClientLocalKv(StateProtocol):
     descriptor: ComponentDescriptor
-    def __init__(self, *, retention: KvCacheEviction | Mapping[str, Any] | None = ...) -> None: ...
+    def __init__(self, *, retention: KvCacheEviction | Mapping[str, Any] | None = ...,
+                 interleaved_ckks: Mapping[str, Any] | None = ...) -> None: ...
     @classmethod
     def describe(cls) -> ComponentDescriptor: ...
 

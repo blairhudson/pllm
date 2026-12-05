@@ -3448,7 +3448,11 @@ class RuntimeClient(_DeliveryOwner):
                 composition = MaskedLinearCpu(Model(state.bundle.model_id), quantization=numeric)
         quantization = composition.components.get("quantization")
         explicit_attention = quantization is not None and "attention_softmax" in quantization.params
-        if explicit_attention and quantization.params["attention_softmax"] in _ENCRYPTED_ATTENTION_SOFTMAX:
+        client_state = composition.components.get("state")
+        encrypted_state = client_state is not None and "interleaved_ckks" in client_state.params
+        if encrypted_state or (
+            explicit_attention and quantization.params["attention_softmax"] in _ENCRYPTED_ATTENTION_SOFTMAX
+        ):
             try:
                 import _sealapi_cpp  # noqa: F401
             except ImportError as exc:
@@ -3508,7 +3512,10 @@ class RuntimeClient(_DeliveryOwner):
             return None
         graphs = compiled._plan.to_dict()
         selected_state = json.loads(compiled._canonical_composition)["components"].get("state", {})
-        if selected_state.get("params", {}).get("retention") is not None:
+        state_params = selected_state.get("params", {})
+        if "interleaved_ckks" in state_params:
+            return None
+        if state_params.get("retention") is not None:
             raise ModelError("retained response-owned state cannot use a full-KV cache")
         for phase in ("prefill", "decode"):
             graph = graphs[phase]
@@ -6082,6 +6089,8 @@ class RuntimeClient(_DeliveryOwner):
         except BaseException:
             abandon_transformer_session()
             raise
+        if compiled is not None and runtime._interleaved_attention is not None:
+            cleanup.callback(runtime.close)
         message_id = new_id("msg")
         event_sequence = 0
         output_ids: list[int] = []
@@ -6765,7 +6774,8 @@ class RuntimeClient(_DeliveryOwner):
             if history_calls:
                 assistant_history["tool_calls"] = history_calls
             self.message_histories[response_id] = [*structured, assistant_history]
-            if bool(body.get("store", True)) and getattr(runtime, "_retained", None) is None:
+            if (bool(body.get("store", True)) and getattr(runtime, "_retained", None) is None
+                    and getattr(runtime, "_interleaved_attention", None) is None):
                 with self._transformer_conversation_lock:
                     self._transformer_conversations[response_id] = _TransformerConversationState(
                         model_id=model_id,

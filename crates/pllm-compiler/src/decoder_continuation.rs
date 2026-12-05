@@ -115,6 +115,14 @@ pub(crate) fn lower_decoder_continuation_from_schedule(
     if source.retained_state.is_some() {
         return Err("retained response-owned state cannot enter full-KV continuation".into());
     }
+    let numeric: serde_json::Value = serde_json::from_slice(composition)
+        .map_err(|e| format!("invalid continuation composition: {e}"))?;
+    if numeric["components"]["state"]["params"]
+        .get("interleaved_ckks")
+        .is_some()
+    {
+        return Err("encrypted interleaved state cannot enter full-KV continuation".into());
+    }
     let bound = plan.prefill.query_sequence;
     if !(2..=4096).contains(&bound) || plan.prefill.maximum_key_sequence != bound {
         return Err("continuation requires fixed compiler input token bound in [2, 4096]".into());
@@ -257,8 +265,6 @@ pub(crate) fn lower_decoder_continuation_from_schedule(
     }
     schedule.state_inputs = graph.state_inputs.clone();
     let working_bytes = live_working_bytes(&schedule)?;
-    let numeric: serde_json::Value = serde_json::from_slice(composition)
-        .map_err(|e| format!("invalid continuation composition: {e}"))?;
     let generated =
         numeric["components"]["cache"]["params"]["generated_prefixes"].as_bool() == Some(true);
     if generated

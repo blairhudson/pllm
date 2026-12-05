@@ -513,6 +513,8 @@ class CompiledRuntimeModel:
             for operation in stage.semantic_operations
         }
         local_tensors = {row["weight_id"]: row["key"] for row in self.to_spec()["local_tensors"]}
+        state = composition.components.get("state")
+        interleaved_ckks = state.params.get("interleaved_ckks") if state is not None else None
         runtime = SemanticDecoderRuntime(
             self._bundle,
             remote,
@@ -526,6 +528,7 @@ class CompiledRuntimeModel:
             nonlinear_evaluator=nonlinear_evaluator,
             causal_reduction=options.causal_reduction,
             attention_softmax=options.attention_softmax,
+            interleaved_ckks=interleaved_ckks,
             verification_lineage_limit=(FreivaldsVerify._MAX_CACHE_LINEAGE
                 if options.verification_component and options.prefix_cache_bytes else 1),
             boundary=boundary,

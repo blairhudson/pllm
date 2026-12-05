@@ -2421,6 +2421,7 @@ pub fn lower_decoder_runtime_schedule(
         .filter_map(super::linear_layer_role_pair)
         .collect();
     plan.validate().map_err(|error| error.to_string())?;
+    super::retained_decoder::validate_interleaved_ckks(&composition, plan)?;
     if super::encrypted_attention_softmax(&composition) {
         for graph in [&plan.prefill, &plan.decode] {
             let mut first_layer_softmax = graph.operations.iter().filter(|operation| {

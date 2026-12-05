@@ -16,7 +16,10 @@ pub(crate) fn validate_state_component(pipeline: &crate::ExperimentPipeline) -> 
         return Ok(());
     };
     if state.component != "pllm/client-local-kv"
-        || state.params.keys().any(|key| key != "retention")
+        || state
+            .params
+            .keys()
+            .any(|key| !matches!(key.as_str(), "retention" | "interleaved_ckks"))
         || !pipeline.components.get("linear").is_some_and(|linear| {
             matches!(
                 linear.component.as_str(),
@@ -35,6 +38,95 @@ pub(crate) fn validate_state_component(pipeline: &crate::ExperimentPipeline) -> 
     }
     if let Some(policy) = state.params.get("retention") {
         selected_policy(policy)?;
+    }
+    if let Some(slice) = state.params.get("interleaved_ckks") {
+        interleaved_slice(slice)?;
+        if state.params.contains_key("retention")
+            || pipeline.components.contains_key("boundary")
+            || pipeline.components.contains_key("cache")
+            || pipeline.components.contains_key("public_prefix")
+            || pipeline.components["linear"].component != "pllm/masked-linear"
+            || pipeline
+                .components
+                .get("quantization")
+                .is_some_and(|quantization| quantization.params.contains_key("attention_softmax"))
+        {
+            return Err(
+                "interleaved CKKS requires a prepared masked-linear decoder without retained or reusable KV"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn interleaved_slice(slice: &Value) -> Result<(u64, u64), String> {
+    let invalid = || "invalid interleaved CKKS attention slice".to_string();
+    let heads = slice["query_heads"].as_array().ok_or_else(invalid)?;
+    let [first, second] = heads.as_slice() else {
+        return Err(invalid());
+    };
+    let first = first.as_u64().ok_or_else(invalid)?;
+    let second = second.as_u64().ok_or_else(invalid)?;
+    let start = slice["feature_start"].as_u64().ok_or_else(invalid)?;
+    if slice.as_object().is_none_or(|params| params.len() != 2)
+        || first >= second
+        || second > 255
+        || start > 255
+    {
+        return Err(invalid());
+    }
+    Ok((second, start))
+}
+
+pub(crate) fn validate_interleaved_ckks(
+    pipeline: &crate::ExperimentPipeline,
+    plan: &DecoderPlan,
+) -> Result<(), String> {
+    let Some(slice) = pipeline
+        .components
+        .get("state")
+        .and_then(|state| state.params.get("interleaved_ckks"))
+    else {
+        return Ok(());
+    };
+    let (last_head, start) = interleaved_slice(slice)?;
+    for graph in [&plan.prefill, &plan.decode] {
+        let scores = one(graph, 0, ModelOperator::AttentionScores)?;
+        let values = one(graph, 0, ModelOperator::AttentionValues)?;
+        let scale = one(graph, 0, ModelOperator::AttentionScale)?;
+        let mask = one(graph, 0, ModelOperator::CausalMask)?;
+        let softmax = one(graph, 0, ModelOperator::Softmax)?;
+        let group = scores.attributes["group_size"].as_u64();
+        if graph.batch != 1
+            || graph.maximum_key_sequence > 5
+            || !matches!(&values.output_shape[..], [1, heads, _, width]
+                if *heads > last_head && *width >= start + 2
+                && scale.attributes["head_dim"].as_u64() == Some(*width))
+            || scale.inputs.len() != 1
+            || scale.inputs.first() != Some(&scores.id)
+            || mask.inputs.first() != Some(&scale.id)
+            || softmax.inputs.len() != 1
+            || softmax.inputs.first() != Some(&mask.id)
+            || values.inputs.first() != Some(&softmax.id)
+            || group.is_none_or(|group| group == 0)
+            || values.attributes["group_size"].as_u64() != group
+            || scores.attributes.get("key_layout").is_some()
+            || values.attributes.get("value_layout").is_some()
+            || mask
+                .attributes
+                .as_object()
+                .is_none_or(|attrs| !attrs.is_empty())
+            || softmax.attributes.get("output_dtype").is_some()
+            || graph
+                .state_outputs
+                .iter()
+                .any(|state| !matches!(state.kind, StateKind::Key | StateKind::Value))
+        {
+            return Err(
+                "interleaved CKKS needs a dense FP32 attention slice with at most five keys".into(),
+            );
+        }
     }
     Ok(())
 }

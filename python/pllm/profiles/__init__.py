@@ -1252,6 +1252,9 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             ClientLocalKv.from_params(state.params)
         except (ConfigurationError, TypeError, ValueError):
             return None
+        if ("interleaved_ckks" in state.params and
+                (identities.get("linear") != "pllm/masked-linear" or "boundary" in pipeline.components)):
+            return None
         del identities["state"]
     nonlinear = pipeline.components.get("nonlinear")
     nonlinear_layout = None

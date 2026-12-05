@@ -63,6 +63,8 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
 
     _causal_reduction: str | None = None
     _attention_softmax: str | None = None
+    _interleaved_attention = None
+    _interleaved_inputs = None
     _retained = None
     _mlp_tiling = None
     _attention_tiling = None
@@ -94,6 +96,7 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         nonlinear_evaluator: Callable[[int, np.ndarray], np.ndarray] | None = None,
         causal_reduction: str | None = None,
         attention_softmax: str | None = None,
+        interleaved_ckks: Mapping[str, Any] | None = None,
         verification_lineage_limit: int = 1,
         boundary: object | None = None,
         _private_boundary_binding: object | None = None,
@@ -150,6 +153,15 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         ):
             raise TransformerClientError("unsupported attention softmax contract")
         self._attention_softmax = attention_softmax
+        if interleaved_ckks is not None:
+            from .ckks_interleaved_cache import ClientInterleavedAttention
+
+            if (self._compiled_binding is None or nonlinear_evaluator is not None
+                    or causal_reduction is not None or attention_softmax is not None):
+                raise TransformerClientError("interleaved CKKS requires a compiled ordinary decoder")
+            self._interleaved_attention = ClientInterleavedAttention(
+                interleaved_ckks, bytes.fromhex(self._compiled_binding.digest),
+            )
         from pllm.verification import FreivaldsVerify
         if type(verification_lineage_limit) is not int or not 1 <= verification_lineage_limit <= FreivaldsVerify._MAX_CACHE_LINEAGE:
             raise TransformerClientError("invalid verified lineage bound")
@@ -190,7 +202,9 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
             boundary._runtime_owner = weakref.ref(self)
 
     def close(self) -> None:
-        """Retire the response boundary; transport drains in-flight calls safely."""
+        """Retire response-owned protected resources."""
+        if self._interleaved_attention is not None:
+            self._interleaved_attention.reset()
         if self._boundary is not None:
             self._boundary.close()
 
@@ -327,6 +341,8 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         self._reset_state()
 
     def _reset_state(self) -> None:
+        if self._interleaved_attention is not None:
+            self._interleaved_attention.reset()
         self._clear_recurrent_work()
         for state in getattr(self, "_hybrid_states", {}).values():
             state.fill(0)
@@ -369,6 +385,8 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         return self._phase_recurrent_results.pop(identity)
 
     def snapshot(self) -> RuntimeSnapshot:
+        if self._interleaved_attention is not None:
+            raise TransformerClientError("encrypted interleaved state cannot enter full-KV snapshots")
         if self._tiered is not None:
             raise TransformerClientError("tiered research state requires its authenticated checkpoint owner")
         if self._retained is not None:
@@ -380,6 +398,8 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
 
     def install_continuation(self, contract: DecoderContinuationSchedule) -> None:
         """Bind a native extension without changing the original stage schema."""
+        if self._interleaved_attention is not None:
+            raise TransformerClientError("encrypted interleaved state cannot enter cached continuation")
         if self._capsule is not None:
             raise TransformerClientError("execution capsule continuation is not admitted")
         if self._tiered is not None:
@@ -439,6 +459,8 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
                 raise TransformerClientError("semantic snapshot full-KV shape/numeric mismatch")
 
     def restore(self, snapshot: RuntimeSnapshot) -> None:
+        if self._interleaved_attention is not None:
+            raise TransformerClientError("encrypted interleaved state cannot restore full-KV snapshots")
         if not self._window_contracts and not self._hybrid_contracts:
             self._validate_full_snapshot(snapshot)
         basis = snapshot.state_basis
@@ -1184,6 +1206,8 @@ class SemanticLocalOperators:
                 raise TransformerClientError("semantic cache suffix lacks a retained prefix")
             return stored[: cache.length].transpose(1, 0, 2)[None]
         elif kind == "attention_scores":
+            if layer == 0 and self._interleaved_attention is not None:
+                self._interleaved_inputs = source, values[inputs[1]]
             if self._causal_reduction is not None:
                 from .causal_reduction import scores
                 positions = (attention_positions if attention_positions is not None else
@@ -1289,7 +1313,19 @@ class SemanticLocalOperators:
                 result[0, :, :, row, :] = np.einsum(
                     "kgt,tkd->kgd", grouped[0, :, :, row, :], cache[0].transpose(1, 0, 2)
                 )
-            return result.reshape(batch, heads, sequence, cache.shape[-1])
+            result = result.reshape(batch, heads, sequence, cache.shape[-1])
+            if layer == 0 and self._interleaved_attention is not None:
+                if self._interleaved_inputs is None:
+                    raise TransformerClientError("interleaved CKKS attention inputs are missing")
+                queries, keys = self._interleaved_inputs
+                self._interleaved_inputs = None
+                try:
+                    self._interleaved_attention.replace_final_row(
+                        queries, keys, cache, result, group=group, position=self.position,
+                    )
+                except (ValueError, RuntimeError, OSError) as exc:
+                    raise TransformerClientError("interleaved CKKS attention failed") from exc
+            return result
         elif kind == "residual_add":
             return source + values[inputs[1]]
         elif kind == "silu":
@@ -1474,6 +1510,9 @@ class SemanticDecoderRuntime(SemanticLocalOperators, _SemanticDecoderState):
                 self._tiered.finish(self, ids, result)
             return result
         except BaseException:
+            if self._interleaved_attention is not None:
+                self._interleaved_attention.reset()
+                self._continuation_failed = True
             if self._boundary is not None:
                 self._boundary.abort()
             for state in getattr(self, "_phase_recurrent_states", []):
@@ -1494,6 +1533,7 @@ class SemanticDecoderRuntime(SemanticLocalOperators, _SemanticDecoderState):
                 self._continuation_failed = True
             raise
         finally:
+            self._interleaved_inputs = None
             self._phase_local_numeric = {}
             self._phase_numeric_rows = 0
             self._phase_recurrent_results = {}

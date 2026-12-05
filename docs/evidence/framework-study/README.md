@@ -90,7 +90,7 @@ With the pinned checkpoint cached and the `quality` and `he` extras installed,
 rerun the four examples that still use this local decoder:
 
 ```sh
-for method in maverick cachemir bumblebee fusefss; do
+for method in maverick bumblebee fusefss; do
   HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
     uv run --no-sync python "examples/papers/runnable/$method.py" \
     --output "target/qwen-generation-$method.json"
@@ -99,23 +99,26 @@ done
 
 ### Encrypted attention in prepared Qwen SDK requests
 
-ROSETTA, NEXUS, and THOR also ran through the normal prepared PLLM SDK path
+ROSETTA, NEXUS, THOR, and CacheMir also ran through the normal prepared PLLM SDK path
 on the same checkpoint and literal four-token prompt. Each request returned two
-tokens with the same output-text digest across all three methods. The benchmark
+tokens with the same output-text digest across all four methods. The benchmark
 checks passed: no plaintext prompt or token IDs were sent to providers, no
 preparation was requested during generation, and both provider processes
 retired cleanly.
 
-The trusted client evaluates the encrypted operator on the first head of layer
-zero in prefill and cached decode. It fits CKKS scores into the admitted range
-or encodes BFV denominators locally. Other heads use ordinary client attention,
-and preparation and inference carry the usual masked-linear traffic.
+The trusted client evaluates the encrypted operator in layer zero during
+prefill and cached decode. NEXUS, THOR, and ROSETTA adapt the first head.
+CacheMir appends to an encrypted K/V slice for two features of two heads; the
+fifth append crosses both packing boundaries. The slice retires with the request
+and does not enter reusable snapshots. The rest of attention uses ordinary
+client arithmetic, and providers carry the usual masked-linear traffic.
 
 | Adaptation | Request time | First token |
 |---|---:|---:|
 | [ROSETTA](qwen-sdk-rosetta.json) | 17.82 s | 9.69 s |
 | [NEXUS](qwen-sdk-nexus.json) | 29.74 s | 16.94 s |
 | [THOR](qwen-sdk-thor.json) | 30.07 s | 18.13 s |
+| [CacheMir](qwen-sdk-cachemir.json) | 23.38 s | 12.08 s |
 
 These single-run times come from the benchmark's request window; they exclude
 provider startup and don't establish a speedup or an FP32 quality result.
@@ -123,7 +126,7 @@ Use the `he` extra and cached checkpoint to reproduce the raw reports:
 
 ```sh
 mkdir -p target/paper-examples
-for method in rosetta nexus thor; do
+for method in rosetta nexus thor cachemir; do
   HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
     uv run --no-sync python "examples/papers/runnable/$method.py" \
     --output "target/paper-examples/$method.json"

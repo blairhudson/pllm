@@ -1334,9 +1334,14 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
         from .encrypted_attention import client_work_bytes
 
         encrypted_attention_work = concurrent_requests * client_work_bytes(options.attention_softmax)
-        client += encrypted_attention_work
     else:
         encrypted_attention_work = 0
+    state = pipeline.components.get("state")
+    if state is not None and "interleaved_ckks" in state.params:
+        from .ckks_interleaved_cache import client_work_bytes as interleaved_ckks_work_bytes
+
+        encrypted_attention_work += concurrent_requests * interleaved_ckks_work_bytes()
+    client += encrypted_attention_work
     client += inflight_owner + inflight_copy_work
     client += decode_owner
     client += (local_allocation["transport_import_overlap_bytes"]

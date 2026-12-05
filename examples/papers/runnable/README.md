@@ -44,25 +44,26 @@ with the same installed dependencies and cached checkpoint.
 | [BumbleBee](bumblebee.py) | BFV packed lookup of all embedding features. | Local operator; the vocabulary block is public, so the lookup only hides the offset. |
 | [NEXUS](nexus.py) | Repeated-squaring CKKS softmax on the first head of layer zero. | Full prepared PLLM request; the client range-fits clear scores and evaluates CKKS locally. |
 | [THOR](thor.py) | Square/normalize CKKS softmax on the first head of layer zero. | Full prepared PLLM request; the client range-fits clear scores and evaluates CKKS locally. |
-| [CacheMir](cachemir.py) | Encrypted interleaved K/V persists across prefill and decode for a small slice. | Local operator; the fifth token crosses both packing boundaries. |
+| [CacheMir](cachemir.py) | Encrypted interleaved K/V persists across prefill and decode for two features of two heads in layer zero. | Full prepared PLLM request; the client evaluates CKKS and retires its cache with the response. The fifth token crosses both packing boundaries. |
 | [ROSETTA](rosetta.py) | BFV affine reciprocal lookup on the first head of layer zero. | Full prepared PLLM request; the client computes and encodes denominators and evaluates BFV locally. |
 
-The six full PLLM requests run separate local roles and keep the prompt at
+The seven full PLLM requests run separate local roles and keep the prompt at
 the trusted client under their respective protocol assumptions. Co-location
 doesn't demonstrate non-collusion. GKM and SIGMA need several GiB of host
 headroom, and SIGMA can take many minutes. Normal admission and timeout checks
-apply. Each script defines its own PLLM composition. NEXUS, THOR, and ROSETTA
-use a four-token literal prompt and two output tokens. Their encrypted
+apply. Each script defines its own PLLM composition. NEXUS, THOR, CacheMir, and
+ROSETTA use a four-token literal prompt and two output tokens. Their encrypted
 attention runs during prefill and cached decode. The other heads and layers use
 ordinary client-side attention, and the providers see only the normal prepared
-masked projection traffic.
+masked projection traffic. CacheMir's encrypted slice stays with the response
+and cannot be restored from a full-K/V snapshot.
 
-The four operator examples use a trusted local Transformers decoder. Each
+The three operator examples use a trusted local Transformers decoder. Each
 feeds the first generated token back through the live PLLM operator to produce
 a second token and checks the operator against a numeric reference. On this
 prompt, the recorded runs generated ` jumps over`, matching the FP32 control.
 No prompt is sent to a remote service; these runs do not establish private
-serving for those four methods.
+serving for those three methods.
 
 See [recorded results and limitations][results] for the measured runs.
 
