@@ -1,5 +1,9 @@
 # Paper experiments
 
+Start with the [ten runnable Qwen examples](runnable/README.md): one short
+file per paper, with the execution and prompt-privacy scope for each. The
+canonical declarations and historical experiments below have different scopes.
+
 ## Canonical benchmark sources (desired contracts first)
 
 The ten canonical benchmarks are one source each:

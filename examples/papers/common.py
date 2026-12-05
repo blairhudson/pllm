@@ -16,6 +16,20 @@ MODEL = Model.hf(
 BUDGET = ExecutionBudget(requests=32, max_input_tokens=64, max_new_tokens=8)
 
 
+def report_arguments(description, argv=None):
+    return parse_report_arguments(argparse.ArgumentParser(description=description), argv)
+
+
+def parse_report_arguments(parser, argv=None):
+    parser.add_argument("--output", type=Path, required=True, help="write JSON to a new file")
+    args = parser.parse_args(argv)
+    if args.output.exists():
+        parser.error("output exists; choose a fresh report path")
+    if not args.output.parent.is_dir():
+        parser.error("output directory does not exist")
+    return args
+
+
 def _positive_int(value: str) -> int:
     number = int(value)
     if number <= 0:

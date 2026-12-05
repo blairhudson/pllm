@@ -66,7 +66,8 @@ for a complete gateway example.
 
 PLLM does not automatically translate papers into implementations, invent missing
 evidence, or rank incomparable systems. Start with the
-[Research guide](https://pllm.run/research/) and
+[ten runnable Qwen paper adaptations](examples/papers/runnable/README.md), the
+[Research guide](https://pllm.run/research/), and
 [chronological paper bibliography](https://pllm.run/research/papers/).
 
 ## Documentation

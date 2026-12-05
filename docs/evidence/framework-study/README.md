@@ -17,6 +17,9 @@ trained request, a feasibility refusal and an operator experiment.
 
 ### All ten adaptations on Qwen2.5-0.5B-Instruct
 
+See [one runnable Python example per paper](../../../examples/papers/runnable/README.md)
+for setup, commands, and the prompt-privacy boundary of each run.
+
 [GKM](../gkm-sdk/qwen-response.md), [PUMA](puma-prepared-qwen-0.5b.json), and
 [SIGMA-inspired masked-wire gating](../../research/nonlinear-decoders.md#completed-seeded-material-response-pair)
 have completed Qwen generation. The table below records eight separate operator
@@ -88,8 +91,8 @@ With the pinned checkpoint cached and the `quality` and `he` extras installed:
 ```sh
 for method in maverick rosetta nexus thor cachemir bumblebee fusefss; do
   HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
-    uv run --no-sync python -m examples.benchmarks.qwen_paper_generation \
-    "$method" --output "target/qwen-generation-$method.json"
+    uv run --no-sync python -m "examples.papers.runnable.$method" \
+    --output "target/qwen-generation-$method.json"
 done
 ```
 
