@@ -12,6 +12,8 @@ from time import perf_counter
 import numpy as np
 
 from pllm.metrics.encrypted_softmax import _oracles
+from pllm.metrics.packed_embedding import table_allocation_bound
+from pllm.metrics.repacked_embedding import lookup_sample
 from pllm.protocols import MaverickDelegatedLinear
 from pllm.runtime import ckks_reference, ckks_softmax
 from pllm.runtime.ckks_interleaved_cache import InterleavedCKKSCache
@@ -31,6 +33,8 @@ ATTENTION_PATH = "pllm_local_generation"
 CKKS_METHODS = {"nexus": "repeated_squaring", "thor": "square_normalize"}
 CACHE_HEADS = [0, 2]
 CACHE_FEATURES = slice(37, 39)
+EMBEDDING_BLOCK_ROWS = 256
+EMBEDDING_TILE_WIDTH = 128
 
 
 def _coded_projection(torch, projection, records, _, inputs, output):
@@ -57,6 +61,55 @@ def _coded_projection(torch, projection, records, _, inputs, output):
         "native": json.loads(measurements),
     })
     return replacement
+
+
+def _packed_embeddings(torch, weights, records, tokens):
+    import _sealapi_cpp as seal
+    from pllm import _native
+
+    precision, repacking = "int8", "pack_lwes"
+    binding = b"generation-packed-embedding".ljust(32, b"\0")
+    rows = []
+    blocks = []
+    checked = tiles = 0
+    min_noise = float("inf")
+    max_error = 0.0
+    with TemporaryDirectory(prefix="pllm-generation-embedding-") as directory:
+        for token in tokens.flatten().tolist():
+            # Only the row offset within this public block is passed to BFV lookup.
+            block, offset = divmod(token, EMBEDDING_BLOCK_ROWS)
+            start = block * EMBEDDING_BLOCK_ROWS
+            table = weights[start:start + EMBEDDING_BLOCK_ROWS].numpy()
+            quantized = quantize_weight_per_row(table, bits=8)
+            codes = []
+            for column in range(0, table.shape[1], EMBEDDING_TILE_WIDTH):
+                tile = quantized.values[:, column:column + EMBEDDING_TILE_WIDTH]
+                row_count, width = tile.shape
+                padded, polynomials, _ = table_allocation_bound(row_count, width, precision, repacking)
+                texts, raw_shape = _native.packed_embedding_table(row_count, width, precision, tile.tobytes())
+                shape = json.loads(raw_shape)
+                if shape["padded_rows"] != padded or shape["polynomials"] != polynomials:
+                    raise RuntimeError("packed embedding geometry differs from preflight")
+                actual, _, _, _, noise = lookup_sample(
+                    seal, _native, texts, shape, precision, offset, Path(directory), repacking, True, binding,
+                )
+                if actual != tile[offset].tolist():
+                    raise RuntimeError("repacked embedding differs from the signed checkpoint codes")
+                codes.extend(actual)
+                checked += width
+                tiles += 1
+                min_noise = min(min_noise, noise)
+            recovered = np.asarray(codes, dtype=np.float32) * quantized.scales[offset]
+            max_error = max(max_error, float(np.abs(recovered - table[offset]).max()))
+            rows.append(recovered)
+            blocks.append(block)
+    records.append({
+        "embedding_rows": len(rows), "public_block_rows": EMBEDDING_BLOCK_ROWS,
+        "public_blocks": blocks, "feature_width": weights.shape[1], "repacked_tiles": tiles,
+        "checked_integer_outputs": checked, "minimum_bfv_noise_budget_bits": min_noise,
+        "max_abs_embedding_difference": max_error,
+    })
+    return torch.from_numpy(np.stack(rows)).reshape(*tokens.shape, weights.shape[1])
 
 
 def _ckks_rows(torch, client, provider, method, visible_rows):
@@ -193,15 +246,18 @@ def _encrypted_cache(torch, stack, records):
     return partial(_cached_attention, torch, seal, client, cache, records)
 
 
-def _generate(torch, model, prompt):
+def _generate(torch, model, prompt, embed=None):
+    def model_input(tokens):
+        return {"input_ids": tokens} if embed is None else {"inputs_embeds": embed(tokens)}
+
     started = perf_counter()
     positions = torch.arange(prompt.shape[-1])
     causal = torch.zeros((1, 1, len(positions), len(positions)))
     causal.masked_fill_(positions[:, None] < positions, float("-inf"))
-    prefill = model(prompt, attention_mask=causal, use_cache=True, logits_to_keep=1)
+    prefill = model(**model_input(prompt), attention_mask=causal, use_cache=True, logits_to_keep=1)
     first = _next_token(torch, prefill.logits)
     decode = model(
-        first, attention_mask=torch.zeros((1, 1, 1, len(positions) + 1)),
+        **model_input(first), attention_mask=torch.zeros((1, 1, 1, len(positions) + 1)),
         past_key_values=prefill.past_key_values, use_cache=True, logits_to_keep=1,
     )
     second = _next_token(torch, decode.logits)
@@ -229,12 +285,15 @@ def benchmark(method):
         raise RuntimeError("expected four prompt tokens with the pinned tokenizer")
 
     records = []
+    embed = None
     with torch.inference_mode(), ExitStack() as stack:
         control, control_seconds = _generate(torch, model, prompt)
         if method == "maverick":
             projection = model.model.layers[0].self_attn.q_proj
             hook = projection.register_forward_hook(partial(_coded_projection, torch, projection, records))
             stack.callback(hook.remove)
+        elif method == "bumblebee":
+            embed = partial(_packed_embeddings, torch, model.model.embed_tokens.weight.detach(), records)
         else:
             evaluate_rows = _bfv_rows
             if method in CKKS_METHODS:
@@ -258,11 +317,14 @@ def benchmark(method):
             stack.callback(qwen.ALL_ATTENTION_FUNCTIONS.__delitem__, ATTENTION_PATH)
             model.config._attn_implementation = ATTENTION_PATH
             stack.callback(setattr, model.config, "_attn_implementation", "eager")
-        tokens, elapsed = _generate(torch, model, prompt)
+        tokens, elapsed = _generate(torch, model, prompt, embed)
         expected = [4, 1]
         if method == "maverick":
             if [record["query_rows"] for record in records] != expected:
                 raise RuntimeError("expected live coded projection during both phases")
+        elif method == "bumblebee":
+            if [record["embedding_rows"] for record in records] != expected:
+                raise RuntimeError("expected live packed embeddings during both phases")
         elif method == "cachemir":
             if ([record["appended_tokens"] for record in records] != expected
                     or records[1]["ciphertexts_before"] != {"key": 2, "value": 2}
@@ -275,7 +337,10 @@ def benchmark(method):
         "model": MODEL.source, "revision": MODEL.revision, "prompt": PROMPT, "method": method,
         "input_tokens": 4, "output_tokens": 2, "generated_ids": tokens, "control_ids": control,
         "generated_text": tokenizer.decode(tokens),
-        "scope": "Local first-layer operator adaptation in a Transformers decoder",
+        "scope": (
+            "Local packed embedding lookup with public vocabulary blocks in a Transformers decoder"
+            if method == "bumblebee" else "Local first-layer operator adaptation in a Transformers decoder"
+        ),
         "generation_seconds": elapsed, "control_generation_seconds": control_seconds,
         "prefill": records[0], "decode": records[1],
     }
@@ -283,7 +348,7 @@ def benchmark(method):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("method", choices=("maverick", "rosetta", *CKKS_METHODS, "cachemir"))
+    parser.add_argument("method", choices=("maverick", "rosetta", *CKKS_METHODS, "cachemir", "bumblebee"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists():

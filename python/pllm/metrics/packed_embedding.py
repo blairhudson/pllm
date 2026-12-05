@@ -47,6 +47,22 @@ def _context(seal, *, key_switching=False, coefficient_bits=50):
     return parameters, context
 
 
+def table_allocation_bound(rows, columns, precision, repacking):
+    lanes_per_coefficient = len(_WIDTHS[precision])
+    padded_rows = 1 << (rows - 1).bit_length()
+    packed_columns = (columns + lanes_per_coefficient - 1) // lanes_per_coefficient
+    columns_per_polynomial = _DEGREE // padded_rows
+    polynomials = (packed_columns + columns_per_polynomial - 1) // columns_per_polynomial
+    allocation = 64 * (1 << 20) + 4 * rows * columns + 32 * polynomials * _DEGREE * 2
+    if allocation > 128 * (1 << 20):
+        raise ConfigurationError("embedding reference exceeds the 128 MiB allocation estimate")
+    if repacking is not None:
+        from .repacked_embedding import allocation_bound
+
+        allocation = allocation_bound(allocation, padded_rows, polynomials, packed_columns, repacking)
+    return padded_rows, polynomials, allocation
+
+
 def _sample(seal, native, texts, geometry, precision, token, directory):
     """One fresh HE keypair; each response and conversion is consumed serially."""
     sample_start = time.perf_counter()
@@ -133,17 +149,11 @@ class _PackedEmbeddingBenchmark(_OperatorBenchmark):
         params = self.component.get_params()
         rows, precision = params["vocabulary_size"], params["precision"]
         widths = _WIDTHS[precision]
-        padded_rows = 1 << (rows - 1).bit_length()
-        packed_columns = (self.lanes + len(widths) - 1) // len(widths)
-        columns_per_polynomial = _DEGREE // padded_rows
-        polynomials = (packed_columns + columns_per_polynomial - 1) // columns_per_polynomial
-        allocation = 64 * (1 << 20) + 4 * rows * self.lanes + 32 * polynomials * _DEGREE * 2
-        if allocation > 128 * (1 << 20):
-            raise ConfigurationError("embedding reference exceeds the 128 MiB allocation estimate")
-        variant = params.get("repacking", "none") != "none" or params.get("conversion", "local") != "local"
-        if variant:
-            from .repacked_embedding import allocation_bound
-            allocation = allocation_bound(allocation, padded_rows, polynomials, packed_columns, params["repacking"])
+        repacking = params.get("repacking", "none")
+        variant = repacking != "none" or params.get("conversion", "local") != "local"
+        padded_rows, polynomials, allocation = table_allocation_bound(
+            rows, self.lanes, precision, repacking if variant else None,
+        )
         source = "public-fixture" if table is None and token is None else "caller-owned"
         if source == "public-fixture":
             table = [((i * 19 + 3) % (1 << widths[i % self.lanes % len(widths)]))

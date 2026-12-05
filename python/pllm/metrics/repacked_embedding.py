@@ -75,7 +75,8 @@ def _convert(native, precision, client_share, provider_share, plan, session, ind
                     "boundary": 0, "phases": phases, "allocation": r["allocation_bytes"]}, issuance, time.perf_counter() - start
 
 
-def _sample(seal, native, texts, shape, precision, token, directory, repacking, party_local, plan):
+def lookup_sample(seal, native, texts, shape, precision, token, directory, repacking, party_local, plan):
+    """Evaluate a preflighted packed tile, returning codes at the trusted local boundary."""
     started = time.perf_counter()
     stride, count = shape["padded_rows"], shape["polynomials"]
     _, elements, operations = _packing_geometry(stride, count, len(shape["positions"]), repacking)
@@ -202,7 +203,7 @@ def run_variant(benchmark, table, token, source, texts, shape, public_setup, all
         expected = list(table[token * benchmark.lanes:(token + 1) * benchmark.lanes])
         clear = time.perf_counter() - start
         with tempfile.TemporaryDirectory(prefix="pllm-repacked-embedding-") as directory:
-            output, stats, issuance, online, noise = _sample(seal, _native, texts, shape, params["precision"], token,
+            output, stats, issuance, online, noise = lookup_sample(seal, _native, texts, shape, params["precision"], token,
                 Path(directory), repacking, party_local, bytes.fromhex(benchmark.digest))
         if output != expected:
             raise RuntimeError("repacked embedding differs from independent signed row oracle")

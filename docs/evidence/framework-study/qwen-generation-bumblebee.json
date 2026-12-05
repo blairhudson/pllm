@@ -1,0 +1,47 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "method": "bumblebee",
+  "input_tokens": 4,
+  "output_tokens": 2,
+  "generated_ids": [
+    34208,
+    916
+  ],
+  "control_ids": [
+    34208,
+    916
+  ],
+  "generated_text": " jumps over",
+  "scope": "Local packed embedding lookup with public vocabulary blocks in a Transformers decoder",
+  "generation_seconds": 44.25557045801543,
+  "control_generation_seconds": 0.10637545795179904,
+  "prefill": {
+    "embedding_rows": 4,
+    "public_block_rows": 256,
+    "public_blocks": [
+      3,
+      15,
+      54,
+      151
+    ],
+    "feature_width": 896,
+    "repacked_tiles": 28,
+    "checked_integer_outputs": 3584,
+    "minimum_bfv_noise_budget_bits": 19,
+    "max_abs_embedding_difference": 0.00020347058307379484
+  },
+  "decode": {
+    "embedding_rows": 1,
+    "public_block_rows": 256,
+    "public_blocks": [
+      133
+    ],
+    "feature_width": 896,
+    "repacked_tiles": 7,
+    "checked_integer_outputs": 896,
+    "minimum_bfv_noise_budget_bits": 20,
+    "max_abs_embedding_difference": 0.0002326061949133873
+  }
+}

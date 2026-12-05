@@ -21,7 +21,7 @@ trained request, a feasibility refusal and an operator experiment.
 [SIGMA-inspired masked-wire gating](../../research/nonlinear-decoders.md#completed-seeded-material-response-pair)
 have completed Qwen generation. The table below records eight separate operator
 checks driven by tensors from one local FP32 Qwen forward pass. See
-[live generation](#live-qwen-generation-with-five-local-adaptations) for
+[live generation](#live-qwen-generation-with-six-local-adaptations) for
 operators that have also been exercised inside the decoder.
 
 | Adaptation | Qwen inputs and checked result |
@@ -53,13 +53,13 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
 The [ordinary benchmark output](qwen-paper-operators.json) includes native
 oracle checks, approximation errors and operator timings.
 
-### Live Qwen generation with five local adaptations
+### Live Qwen generation with six local adaptations
 
-Five local experiments replace part of layer zero during both prefill and
-cached decode. Each takes the same four-token public prompt `The quick brown
-fox` and generates two greedy tokens, feeding the first token back through
-the decoder to produce the second. All five returned ` jumps over` (token IDs
-34208, 916), matching the FP32 control on this prompt.
+Six local experiments replace an operator in the embedding or first decoder
+layer during both prefill and cached decode. Each takes the same four-token
+public prompt `The quick brown fox` and generates two greedy tokens, feeding
+the first token back through the decoder to produce the second. All six
+returned ` jumps over` (IDs 34208, 916), matching the FP32 control.
 
 | Adaptation | Live replacement and checks |
 |---|---|
@@ -67,17 +67,24 @@ the decoder to produce the second. All five returned ` jumps over` (token IDs
 | [ROSETTA](qwen-generation-rosetta.json) | BFV affine reciprocal normalizes one head. Five decrypted outputs match the fixed-point oracle exactly. The host computes the exponentials and encodes the denominator; there is no CKKS-to-index conversion. |
 | [NEXUS](qwen-generation-nexus.json) and [THOR](qwen-generation-thor.json) | CKKS normalizes five causal rows for one head, at visible lengths 1–5. The host fits scores into the CKKS range, removes padding, and renormalizes decoded weights. Range adaptation changes clear softmax by up to 0.295; CKKS outputs match their adapted profiles within `0.0002`. |
 | [CacheMir](qwen-generation-cachemir.json) | Encrypted K/V persists from prefill to decode. The fifth append crosses both packing boundaries (K: 2→3, V: 2→4). The final row of each phase consumes two features from each of two query heads. All 8,192 slots per read match the dense slice oracle within `0.00001`. |
+| [BumbleBee](qwen-generation-bumblebee.json) | BFV PackLWEs and party-local conversion recover all 896 INT8 embedding features for each prompt token and the generated feedback token. All 4,480 codes match exactly; the dequantized vectors differ from FP32 by at most `0.000233`. |
 
 These are single-prompt local Transformers experiments with PLLM operators.
 They do not measure private model serving, transport, or representative
 generation quality. FuseFSS's 3→1 native preflight required 141.10 GiB disk
-headroom against 63.14 GiB available; no request started. BumbleBee's current
-private lookup admits at most 4,096 rows; Qwen has 151,936 embedding rows.
+headroom against 63.14 GiB available; no request started.
+
+BumbleBee selects a public block of up to 256 rows from Qwen's 151,936-row
+vocabulary. BFV encrypts the offset within that block. Each embedding is split
+into seven 128-feature tiles to fit the existing repacking bounds. The trusted
+local harness reconstructs the converted shares and applies the float scale.
+The block ID narrows the token to that block; this does not provide full-vocabulary
+token privacy.
 
 With the pinned checkpoint cached and the `quality` and `he` extras installed:
 
 ```sh
-for method in maverick rosetta nexus thor cachemir; do
+for method in maverick rosetta nexus thor cachemir bumblebee; do
   HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
     uv run --no-sync python -m examples.benchmarks.qwen_paper_generation \
     "$method" --output "target/qwen-generation-$method.json"
