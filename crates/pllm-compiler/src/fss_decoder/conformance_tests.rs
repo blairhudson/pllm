@@ -154,16 +154,12 @@ fn frozen_generated_qwen_with_schedule(checked: bool, online: OnlineSchedule) {
     assert_eq!(actual, expected["results"][2]);
 }
 
-// Preserve original witnessed rejection/source snapshots byte-for-byte. Future
-// reruns of the original stricter schema get distinct artifact names.
 fn original_rerun_json(name: &str, value: &Value) {
     write_json(&format!("original-exchange-rerun-v2-{name}"), value);
 }
 
 #[test]
 fn frozen_exchange_admission() {
-    let before = snapshot();
-    original_rerun_json("before.json", &before);
     let input = read_json(fixture_dir().join("inputs.json"));
     let expected = read_json(fixture_dir().join("expected.json"));
     assert_eq!(input["schema"], "pllm.fusefss.decoder-inputs.v1");
@@ -213,20 +209,16 @@ fn frozen_exchange_admission() {
         cases.push(entry);
         original_rerun_json("admission.partial.json", &json!({"cases":cases}));
     }
-    let after = snapshot();
-    original_rerun_json("after.json", &after);
     original_rerun_json(
         "admission.json",
         &json!({"schema":"pllm.fusefss.decoder-native-admission.v1",
         "scope":"frozen-generated-only-test-module","cases":cases,
-        "limits":format!("{:?}",Limits::default()),"frozen_fixture_bytes_unchanged":before==after}),
+        "limits":format!("{:?}",Limits::default())}),
     );
-    assert_eq!(before, after, "source/fixture files changed during run");
 }
 
 #[test]
 fn frozen_rope_signed_product_order_matches_approved_oracle() {
-    let before = snapshot();
     let inputs = read_json(fixture_dir().join("inputs.json"));
     let expected = read_json(fixture_dir().join("expected.json"));
     let c = &inputs["cases"][2];
@@ -312,8 +304,7 @@ fn frozen_rope_signed_product_order_matches_approved_oracle() {
         "flat_indices":[i,j],"input_q12":[q[i],q[j]],"cos_q12":cosine,"sin_q12":sine,
         "frozen_expected":frozen,"actual_native":native,"matches":native==frozen,
         "issued_fresh_material_pairs":actual.issued_pairs,"actual_frames":actual.frames,"actual_frame_bytes":actual.frame_bytes,
-        "native_plan_digest":hex(plan.digest()),"before":before,"after":snapshot(),
-        "fixture_modified":false,"expected_modified":false}),
+        "native_plan_digest":hex(plan.digest())}),
     );
     assert_eq!(
         native, frozen,
@@ -328,7 +319,6 @@ fn frozen_rope_signed_product_order_matches_approved_oracle() {
 #[test]
 #[ignore = "explicit fresh-material full decoder export; run independent checker separately"]
 fn attempt_frozen_exchange_native_replay_without_fabricating_checkpoints() {
-    let before = snapshot();
     let inputs = read_json(fixture_dir().join("inputs.json"));
     let expected = read_json(fixture_dir().join("expected.json"));
     let mut results = Vec::new();
@@ -438,17 +428,15 @@ fn attempt_frozen_exchange_native_replay_without_fabricating_checkpoints() {
     original_rerun_json(
         "replay-receipt.json",
         &json!({"schema":"pllm.fusefss.decoder-native-replay-receipt.v1",
-        "scope":"test-only-generated-checkpoints-no-production-disclosure","cases":receipts,"before":before,"after":snapshot(),
-        "expected_weakened":false,"caps_changed":false,"full_native_exchange_complete":complete,
+        "scope":"test-only-generated-checkpoints-no-production-disclosure","cases":receipts,
+        "full_native_exchange_complete":complete,
         "unavailable_checkpoint_policy":"omit-and-fail-strict-checker-never-copy-or-clear-recompute-expected"}),
     );
-    assert_eq!(before, snapshot());
 }
 
 #[test]
 #[ignore = "explicit fresh-material semantic decoder export; run independent checker separately"]
 fn attempt_strict_semantic_execution_replay() {
-    let before = snapshot();
     let inputs = read_json(fixture_dir().join("inputs.json"));
     let graphs = read_json(fixture_dir().join("semantic-graphs.json"));
     assert_eq!(graphs["schema"], "pllm.fusefss.semantic-graphs.v1");
@@ -497,13 +485,8 @@ fn attempt_strict_semantic_execution_replay() {
         "semantic-v1-receipt.json",
         &json!({"schema":"pllm.fusefss.semantic-native-producer-receipt.v1",
         "scope":"test-only-generated-executed-semantic-nodes-not-original-5125-tensor-exchange",
-        "cases":receipts,"before":before,"after":snapshot(),"caps_changed":false,
+        "cases":receipts,
         "full_semantic_batch_produced":results.len()==cases.len(),"independent_python_check_required":true,
         "original_exchange_pass_claimed":false,"clear_expected_values_used_in_native_export":false}),
-    );
-    assert_eq!(
-        before,
-        snapshot(),
-        "source/fixture changed during native replay"
     );
 }

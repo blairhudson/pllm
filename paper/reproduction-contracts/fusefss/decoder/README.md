@@ -30,9 +30,8 @@ python3 -B -m unittest discover -s crates/pllm-compiler/tests/fixtures/fss_decod
 
 In the [decoder test fixtures](../../../../crates/pllm-compiler/tests/fixtures/fss_decoder/),
 `inputs.json` freezes all source bits and public graph choices. `expected.json`
-freezes every captured intermediate tensor, selection and state. `source-lock.json`
-retains the historical source snapshot and pins fixture bytes. Existing frozen
-scalar LUT bytes are reused with independently checked hashes; norm, activation,
+freezes every captured intermediate tensor, selection and state. Git tracks fixture
+revisions. Existing scalar LUT bytes are reused; norm, activation,
 softmax, contractions, rotations, GQA and feedback arithmetic are composed locally,
 without calling gate-set functions. Tests alone compare scalar stages to existing
 gate-set reference. [Exchange schema](EXCHANGE.md) is ready for later native

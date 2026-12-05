@@ -51,15 +51,15 @@ Future native producer must export this exact bounded diagnostic schema, then:
 python3 -B crates/pllm-compiler/tests/fixtures/fss_decoder/check_outputs.py native-output.json
 ```
 
-Checker verifies source/input/output hashes, regenerates Python expected tensors,
-checks frozen expected, then compares every producer value with exact types and
+The checker regenerates Python expected tensors, compares the checked-in
+expectations, then compares every producer value with exact types and
 fields. It launches no producer. Passing an oracle copy is only checker self-test,
 never native evidence. Native receipt/build identity must be recorded separately.
 
 Mutation controls in tests alter every major stage, states, types, shapes, fields,
 causal/GQA declarations and source inputs. Expected outputs cannot update during
 checking; explicit `freeze.py --write` is sole regeneration action. Review changed
-source/input/expected hashes before accepting a new freeze.
+the fixture diff before accepting regenerated results.
 
 ## Producer parsing and layout recipe
 

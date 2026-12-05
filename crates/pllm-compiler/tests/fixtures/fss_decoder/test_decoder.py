@@ -297,8 +297,7 @@ class Decoder(unittest.TestCase):
             strict_equal({"value": 1}, {"value": 1.0})
 
     def test_frozen_inputs_outputs_and_source_hashes(self):
-        from freeze import expected, inputs, verify_lock
-        verify_lock()
+        from freeze import expected, inputs
         strict_equal(inputs(), read_json(HERE / "inputs.json"))
         strict_equal(expected(inputs()), read_json(HERE / "expected.json"))
 

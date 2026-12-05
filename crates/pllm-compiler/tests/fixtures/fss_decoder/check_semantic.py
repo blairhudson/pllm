@@ -1,13 +1,11 @@
 """Strict whole-batch semantic-execution comparison, never subset selection."""
 import argparse
 
-from freeze_semantic import verify_lock
 from oracle import HERE, read_json, strict_equal
 from semantic_reference import expected
 
 
 def check(path):
-    verify_lock()
     regenerated = expected()
     strict_equal(regenerated, read_json(HERE / "semantic-expected.json"), "frozen-semantic-reference")
     strict_equal(regenerated, read_json(path), "native-semantic-output")

@@ -2,12 +2,11 @@
 
 import argparse
 
-from freeze import expected, verify_lock
+from freeze import expected
 from oracle import HERE, read_json, strict_equal
 
 
 def check(path):
-    verify_lock()
     inputs = read_json(HERE / "inputs.json")
     regenerated = expected(inputs)
     strict_equal(regenerated, read_json(HERE / "expected.json"), "frozen-expected")

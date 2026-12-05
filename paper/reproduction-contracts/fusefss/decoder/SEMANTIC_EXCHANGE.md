@@ -11,11 +11,11 @@ evidence README's contrary interpretation is historical, not normative.
 
 `semantic-graphs.json` freezes **every** operation, dependency, declared shape,
 attribute and ID/index from the previously captured public source-model lowering
-snapshot, bound by its SHA-256. It contains no private native results. Independently
+fixture. It contains no private native results. Independently
 prescribed `blueprint()` validates architecture-specific complete node order:
 58 GPT-2, 62 Qwen2/Llama, 66 Qwen3 nodes per selection, three selections each,
 **918 observations total**. A producer cannot submit a different graph or choose
-which tensors pass. Graph modification is a source-lock failure. This is a frozen
+which tensors pass. The checker compares the graph against the tracked fixture. This is a
 reviewed public semantic graph, not a claim that two unrelated model lowerings
 independently generated identical IR.
 
@@ -85,17 +85,15 @@ the original schema independently; its existing checker remains strict.
 ## Checker, mutation controls and claim ceiling
 
 The [semantic checker](../../../../crates/pllm-compiler/tests/fixtures/fss_decoder/check_semantic.py)
-regenerates all expected node/state/source values independently, checks fixture
-digests in both locks, then performs exact recursive
+regenerates all expected node/state/source values independently, then performs exact recursive
 type/field/list-order/value equality. Missing, extra, reordered, wrong-family,
 changed source words, integer-vs-bool/float, wrong padding, changed selections,
 changed graph, incomplete vocabulary and wrong final IDs reject. No producer
 subset or allowlist is accepted. Primitive traces supplied as extras also reject.
 
 `freeze_semantic.py --check` verifies frozen fixtures; `--write` updates only
-semantic expected outputs and their lock. `freeze.py --check` verifies original
-fixtures and outputs. The checks validate fixture digests and independently
-computed values; source history belongs in Git. Admission, resource/cap proofs,
+semantic expected outputs. `freeze.py --check` recomputes the original fixtures
+and outputs. Git tracks fixture history. Admission, resource/cap proofs,
 fresh preprocessing, frames, source/build identity, transport/SDK qualification,
 whole-method status and checkpoint quality remain separate evidence. No full
 native run or cap changes are authorized by this contract.

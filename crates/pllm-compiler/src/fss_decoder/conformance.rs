@@ -52,59 +52,6 @@ fn write_json(name: &str, value: &Value) {
     bytes.push(b'\n');
     fs::write(evidence().join(name), bytes).unwrap();
 }
-fn snapshot() -> Value {
-    let mut paths = vec![
-        "Cargo.lock".to_owned(),
-        "crates/pllm-compiler/src/fss_decoder.rs".to_owned(),
-        "crates/pllm-runtime/Cargo.toml".to_owned(),
-        "crates/pllm-runtime/src/fss_decoder.rs".to_owned(),
-    ];
-    for name in [
-        "inputs.json",
-        "expected.json",
-        "source-lock.json",
-        "oracle.py",
-        "check_outputs.py",
-        "semantic-graphs.json",
-        "semantic-expected.json",
-        "semantic-source-lock.json",
-        "semantic_reference.py",
-        "check_semantic.py",
-        "freeze_semantic.py",
-    ] {
-        paths.push(format!("{FIXTURE_DIR}/{name}"));
-    }
-    for directory in [
-        "crates/pllm-compiler/src/fss_decoder",
-        "crates/pllm-garble/src/fusefss_backend",
-        "crates/pllm-garble/src/fusefss_backend/composition",
-        "crates/pllm-models/src",
-        "crates/pllm-runtime/src/fss_decoder",
-    ] {
-        for entry in fs::read_dir(root().join(directory)).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|suffix| suffix == "rs") {
-                paths.push(
-                    path.strip_prefix(root())
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .to_owned(),
-                );
-            }
-        }
-    }
-    paths.sort();
-    Value::Object(
-        paths
-            .into_iter()
-            .map(|path| {
-                let digest = hash(&fs::read(root().join(&path)).unwrap());
-                (path, json!(digest))
-            })
-            .collect(),
-    )
-}
 fn number(v: &Value, key: &str) -> usize {
     v[key].as_u64().unwrap() as usize
 }

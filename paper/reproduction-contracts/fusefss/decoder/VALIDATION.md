@@ -15,8 +15,7 @@ Qwen2/Qwen3/Llama dense-profile controls each `[4,4,4]`. Prefix `[2,4]` retained
 final client array. Zero EOS never short-circuits control. Vocabulary only seven.
 
 Canonical JSON sizes remain approximately 79 KiB inputs and 1 MiB expected.
-`source-lock.json` preserves the historical snapshot. The checker validates
-fixture payload hashes and compares results against the independent oracle.
+Git preserves fixture history. The checker compares results against the independent oracle.
 
 Coverage includes:
 

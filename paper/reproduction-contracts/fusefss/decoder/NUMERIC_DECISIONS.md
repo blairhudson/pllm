@@ -88,4 +88,4 @@ importer must freeze its own F32 coefficients.
 `python/pllm/runtime/semantic_attention.py` physical causal GQA axes;
 `python/pllm/runtime/semantic_numeric.py` (separate BF16 semantics);
 `python/pllm/runtime/tiny_llama.py` generated Qwen2/Qwen3/Llama declarations.
-Frozen fixture hashes live in the decoder test fixtures' `source-lock.json`.
+Git tracks revisions to the decoder test fixtures.
