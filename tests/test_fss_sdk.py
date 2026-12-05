@@ -92,7 +92,9 @@ def assert_retired(core):
     raise AssertionError("FSS native/HTTP owners did not retire")
 
 
-def test_sdk_exact_f3_final_only_fixed_count_and_three_real_children(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prompt", ["hello", {"kind": "token_ids", "ids": [1]}],
+                         ids=["text", "token-ids"])
+def test_sdk_exact_f3_final_only_fixed_count_and_three_real_children(tmp_path, monkeypatch, prompt):
     from pllm.runtime import fss_source, servers
     experiment = fixture_experiment(tmp_path)
     expected_pins = dict(fss_source.resolve_client_source(experiment).snapshot_pins)
@@ -127,7 +129,7 @@ def test_sdk_exact_f3_final_only_fixed_count_and_three_real_children(tmp_path, m
         assert all(s.running and s.pid != os.getpid() for s in statuses)
         assert spawned_pins == [expected_pins] * 3
         client._core._result_hook = captured.append
-        response = client.responses.create(input="hello", max_output_tokens=2, store=False)
+        response = client.responses.create(input=prompt, max_output_tokens=2, store=False)
         result, = captured
         assert tuple(f.name for f in dataclasses.fields(result)) == ("selected",)
         assert result.selected == F3_EXPECTED

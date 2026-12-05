@@ -21,6 +21,7 @@ from .fss_tape import (MaterialTape, TapeResources, capacity_limits, DISK_HEADRO
                        MAX_METADATA_BYTES, MAX_PACKET_BYTES)
 from . import fss_protocol as p
 from .fss_source import _policy, _check_contract_policy
+from .prompt_input import _OwnedIds
 
 
 DECODER_TIMEOUT_LIMIT = 24 * 60 * 60
@@ -405,7 +406,7 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
     if delivery != configured_delivery:
         raise ValueError("FuseFSS native source material delivery differs")
     if (type(timeout) not in (float, int) or not math.isfinite(timeout) or not 0 < timeout <= timeout_limit(capacity)
-            or type(ids) not in (tuple, list) or not 1 <= len(ids) <= 16
+            or type(ids) not in (tuple, list, _OwnedIds) or not 1 <= len(ids) <= 16
             or any(type(i) is not int or not 0 <= i < source.contract["vocabulary"] for i in ids)
             or type(outputs) is not int or not 1 <= outputs <= 4 or not callable(attempt)):
         raise ValueError("FuseFSS request exceeds its bounded transport contract")
@@ -490,7 +491,9 @@ def execute_request(experiment, source, ids, outputs, connections, timeout, atte
                 manifests.append(value["manifest"])
                 boundary(role, "admit", "validated")
             boundary("client", "client_request", "entered")
-            native = _native.FssClientRequest(contract, bytes.fromhex(peers.request_id), tuple(manifests), ids)
+            # Native admission accepts only exact built-in sequences.
+            tokens = tuple(ids) if type(ids) is _OwnedIds else ids
+            native = _native.FssClientRequest(contract, bytes.fromhex(peers.request_id), tuple(manifests), tokens)
             payload = pack({"request_frame": native.request_bytes()}, limit=CONTROL_LIMIT)
             boundary("client", "client_request", "validated")
             for index in range(3):
