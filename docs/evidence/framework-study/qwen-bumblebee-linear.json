@@ -1,0 +1,30 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "projection": "layer 0 Q",
+  "scope": "Packed BFV W8A8 projection replay on prefill and cached-decode inputs. Trusted test oracle reconstructs shares outside the decoder.",
+  "output_width": 896,
+  "input_width": 896,
+  "modulus": 1073692673,
+  "public_context_bytes": 4335631,
+  "phases": [
+    {
+      "phase": "prefill",
+      "rows": 4,
+      "exact_residues": 3584,
+      "encrypted_input_bytes": 432711,
+      "encrypted_client_share_bytes": 432525,
+      "oracle_share_bytes": 14336,
+      "evaluation_seconds": 1.1106327909510583
+    },
+    {
+      "phase": "decode",
+      "rows": 1,
+      "exact_residues": 896,
+      "encrypted_input_bytes": 432662,
+      "encrypted_client_share_bytes": 432520,
+      "oracle_share_bytes": 3584,
+      "evaluation_seconds": 1.0833272081799805
+    }
+  ]
+}

@@ -65,6 +65,25 @@ def test_largest_configured_w8_modulus_is_exact() -> None:
     assert np.array_equal(actual, expected)
 
 
+def test_ciphertext_conversion_keeps_separate_fresh_output_shares(dense_client):
+    weight = (np.arange(99, dtype=np.int16).reshape(9, 11) % 15 - 7).astype(np.int8)
+    activation = np.arange(-38, 39, dtype=np.int8).reshape(7, 11)
+    server = TiledBFVServer(dense_client.public_context, weight)
+    payloads = dense_client.encrypt_many(activation)
+    group_sizes = dense_client.group_sizes(len(activation))
+    expected = activation @ weight.astype(np.int64).T % MODULUS
+
+    responses, provider_share = server.evaluate_to_shares(payloads)
+    client_share = dense_client.decrypt_many(responses, group_sizes)
+    np.testing.assert_array_equal((client_share + provider_share) % MODULUS, expected)
+    assert not np.array_equal(client_share, expected)
+
+    fresh_responses, fresh_provider_share = server.evaluate_to_shares(payloads)
+    fresh_client_share = dense_client.decrypt_many(fresh_responses, group_sizes)
+    np.testing.assert_array_equal((fresh_client_share + fresh_provider_share) % MODULUS, expected)
+    assert not np.array_equal(fresh_provider_share, provider_share)
+
+
 def test_public_server_context_has_no_secret_key(
     dense_client: TiledBFVClient,
 ) -> None:

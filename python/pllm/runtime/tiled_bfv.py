@@ -12,6 +12,8 @@ from typing import Any, Sequence
 import msgpack
 import numpy as np
 
+from .secure_random import uniform_residues
+
 
 POLY_MODULUS_DEGREE = 8192
 SEGMENT_TARGET = 2048
@@ -286,7 +288,8 @@ class TiledBFVClient:
             raise TiledBFVError("masks must contain integers")
         if array.shape[0] < 1:
             raise TiledBFVError("at least one mask is required")
-        modular = (array % self.plain_modulus).astype(np.int64, copy=False)
+        wide = array.astype(np.uint64 if array.dtype.kind == "u" else np.int64, copy=False)
+        modular = (wide % self.plain_modulus).astype(np.int64, copy=False)
         payloads: list[bytes] = []
         offset = 0
         for streams in self.group_sizes(int(array.shape[0])):
@@ -469,13 +472,35 @@ class TiledBFVServer:
         *,
         cancel_event: threading.Event | None = None,
     ) -> list[bytes]:
+        requests = self._parse_requests(payloads)
+        with self._lock:
+            return self._evaluate_locked(requests, cancel_event)
+
+    def evaluate_to_shares(
+        self,
+        payloads: Sequence[bytes],
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[list[bytes], np.ndarray]:
+        """Return encrypted client shares and a separate provider share modulo p.
+
+        Only the ciphertext envelopes go to the key owner. The provider must
+        retain its share or deliver it to a separate share holder.
+        """
+        requests = self._parse_requests(payloads)
+        shares = np.empty((sum(request["streams"] for request in requests), self.output_width),
+                          dtype=np.uint32)
+        with self._lock:
+            responses = self._evaluate_locked(requests, cancel_event, shares)
+        return responses, shares
+
+    def _parse_requests(self, payloads):
         if isinstance(payloads, (bytes, bytearray)):
             raise TiledBFVError("payloads must be a sequence of request envelopes")
         requests = [self._parse_request(payload) for payload in payloads]
         if not requests:
             raise TiledBFVError("at least one request payload is required")
-        with self._lock:
-            return self._evaluate_locked(requests, cancel_event)
+        return requests
 
     def _parse_request(self, payload: bytes) -> dict[str, Any]:
         envelope = _unpack(payload, "request", _REQUEST_KEYS)
@@ -511,6 +536,7 @@ class TiledBFVServer:
         self,
         requests: list[dict[str, Any]],
         cancel_event: threading.Event | None,
+        shares: np.ndarray | None = None,
     ) -> list[bytes]:
         outputs: list[list[bytes]] = [[] for _ in requests]
         for output_start in range(0, self.output_width, self.output_tile_width):
@@ -518,9 +544,25 @@ class TiledBFVServer:
             values = self._evaluate_output(
                 requests, output_start, self.evaluator, self.encoder, cancel_event
             )
-            for output, value in zip(outputs, values, strict=True):
-                output.append(value)
+            row_start = 0
+            for output, request, value in zip(outputs, requests, values, strict=True):
+                if shares is not None:
+                    row_end = row_start + request["streams"]
+                    column_end = min(output_start + self.output_tile_width, self.output_width)
+                    self._subtract_share(value, shares[row_start:row_end, output_start:column_end])
+                    row_start = row_end
+                output.append(_save_seal(value))
         return self._pack_responses(requests, outputs)
+
+    def _subtract_share(self, ciphertext, share):
+        # The recipient decrypts every slot, including padding and intermediate
+        # diagonal terms outside the output slices. Mask all of them.
+        slots = uniform_residues(self.plain_modulus, (self.slot_count,)).astype(np.int64)
+        for row, base in zip(share, self._bases[:len(share)], strict=True):
+            row[:] = slots[base:base + len(row)]
+        plaintext = self.seal.Plaintext()
+        self.encoder.encode(slots.tolist(), plaintext)
+        self.evaluator.sub_plain_inplace(ciphertext, plaintext)
 
     def _evaluate_output(
         self,
@@ -529,7 +571,7 @@ class TiledBFVServer:
         evaluator: Any,
         encoder: Any,
         cancel_event: threading.Event | None,
-    ) -> list[bytes]:
+    ) -> list[Any]:
         output_width = min(self.output_tile_width, self.output_width - output_start)
         accumulators: list[Any | None] = [None] * len(requests)
         for input_tile_index, input_start in enumerate(
@@ -570,7 +612,7 @@ class TiledBFVServer:
                 accumulator = self.seal.Ciphertext()
                 evaluator.multiply_plain(source, zero_plaintext, accumulator)
             accumulators[index] = accumulator
-        return [_save_seal(accumulator) for accumulator in accumulators]
+        return accumulators
 
     @staticmethod
     def _check_cancelled(cancel_event: threading.Event | None) -> None:

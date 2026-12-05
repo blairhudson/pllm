@@ -164,6 +164,25 @@ prefill and decode, and process retirement. The reports' prepared topology
 traffic excludes the separate CKKS socket. Single-run timings do not isolate
 the effect of moving evaluation to another process.
 
+### BumbleBee packed projection and BFV-to-share conversion
+
+The [Qwen projection benchmark](qwen-bumblebee-linear.json) replayed four
+prefill rows and the first generated token's cached-decode row through the
+full 896×896 layer-zero query projection. A separate process received public
+W8 weights and BFV evaluation material, multiplied the encrypted A8 rows, and
+subtracted a fresh mask across every slot. It returned ciphertexts encoding
+the client share; a separate test-oracle link carried the provider share.
+Reconstruction matched all 4,480 modular dot products. Evaluation took 1.11 s
+for prefill and 1.08 s for decode with 4.34 MB of one-time public setup.
+
+This checks the projection and share conversion on real checkpoint tensors.
+The FP32 control supplies the feedback token, and the decoder does not consume
+the output shares.
+
+```sh
+uv run python examples/benchmarks/qwen_bumblebee_linear.py --output target/qwen-bumblebee-linear.json
+```
+
 ### FuseFSS protected SiLU on Qwen
 
 This operator benchmark captures all 14,592 layer-zero gate-projection values
