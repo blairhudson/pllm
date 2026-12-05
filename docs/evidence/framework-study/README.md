@@ -146,8 +146,8 @@ in Git at `b5ea7b8b`, under `examples/papers/runnable/`.
 
 NEXUS, THOR, and CacheMir now send public evaluation material and ciphertexts to
 a local provider process over an inherited socket. The SDK keeps the secret key.
-NEXUS and THOR evaluate the same bounded softmax schedules; the SDK still computes
-and range-fits scores. For CacheMir the provider owns the encrypted slice from
+The first NEXUS and THOR process runs kept their earlier bounded softmax
+schedules; the SDK computed and range-fit scores. For CacheMir the provider owns the encrypted slice from
 the first prefill append through cached decode and evaluates attention on that
 slice. This is process separation within one trusted host.
 
@@ -163,6 +163,16 @@ CKKS process boundary, exact cache positions and ciphertext counts across
 prefill and decode, and process retirement. The reports' prepared topology
 traffic excludes the separate CKKS socket. Single-run timings do not isolate
 the effect of moving evaluation to another process.
+
+The [max-shifted NEXUS rerun](qwen-sdk-nexus-max-shift.json) replaces score
+compression with a row-max shift and a floor at −16. The provider evaluates
+the 256th-power exponential and reciprocal, with padding contributing zero.
+The SDK still computes the scores and their maximum. The first head of layer
+zero covered prefill and cached decode; the output digest matched the previous
+run. The request took 18.25 s (9.93 s to first token). A focused numerical test
+checks narrow and wide logit spreads and a full eight-score row against clear
+softmax within `0.001`. The SDK separately checks the encrypted result against
+the repeated-squaring approximation within `0.0002` per probability.
 
 ### BumbleBee packed projection and BFV-to-share conversion
 

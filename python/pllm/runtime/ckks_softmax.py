@@ -10,6 +10,10 @@ from time import perf_counter
 
 BOUND = 0.125
 DEPTH = 14
+NEXUS_SHIFTED = "nexus_shifted"
+NEXUS_WIDTH = 8
+NEXUS_DENOMINATOR = 256
+NEXUS_FLOOR = -16.0
 THOR_EXP = (
     9.9999e-1, 9.9999e-1, 5.0002e-1, 1.6667e-1, 4.1653e-2, 8.3316e-3,
     1.3920e-3, 1.9871e-4, 2.4471e-5, 2.7286e-6, 2.9466e-7, 2.6438e-8,
@@ -68,6 +72,13 @@ def polynomial(a, x):
 
 
 def evaluate(a, x, method, width):
+    if method == NEXUS_SHIFTED:
+        # The client folds the public normalization factor into the base.
+        # Padded positions enter as -1 and become zero before multiplication.
+        weights = a.add_plain(x, 1.0)
+        for _ in range(8):
+            weights = a.multiply(weights, weights)
+        return a.multiply(weights, reciprocal(a, row_sum(a, weights, width), 5))
     if method == "repeated_squaring":
         exponential = a.add_plain(a.multiply_plain(x, 1 / 256), 1 - BOUND / 256)
         for _ in range(8):

@@ -1,6 +1,7 @@
 """Numerical regressions for the bounded encrypted operator experiments."""
 import json
 
+import numpy as np
 import pytest
 
 from pllm import _native
@@ -51,3 +52,14 @@ def test_encrypted_denominator_selects_across_cell_boundaries():
     assert report["checked_zero_slots"] == report["degree"] - 23
     assert report["final_noise_budget_bits"] > 0
     assert report["max_abs_reciprocal_error"] < 0.031
+
+
+def test_nexus_softmax_keeps_logit_spread_and_excludes_padding():
+    seal = pytest.importorskip("_sealapi_cpp")
+    from pllm.runtime.encrypted_attention import _ckks_rows
+
+    rows = [np.array([0., -1., -3.]), np.array([4., -12., -100.]), np.zeros(8)]
+    results = _ckks_rows(seal, rows, "repeated_squaring", b"\0" * 32)
+    for row, actual in zip(rows, results, strict=True):
+        expected = np.exp(row - row.max())
+        np.testing.assert_allclose(actual, expected / expected.sum(), atol=0.001)

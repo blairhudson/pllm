@@ -26,8 +26,13 @@ def _options(operator, width, queries):
 
     if operator == _CACHE and width == cache.PERIOD and queries == cache.TOKENS:
         return dict(depth=cache.DEPTH, rotation_steps=cache.ROTATIONS, live_ciphertexts=cache.LIVE_CIPHERTEXTS)
-    if operator in _SOFTMAX and type(width) is int and width in (1, 2, 4, 8, 16, 32) \
-            and type(queries) is int and 1 <= queries <= 8:
+    if (
+        type(width) is int and type(queries) is int and 1 <= queries <= 8
+        and (
+            (operator in _SOFTMAX and width in (1, 2, 4, 8, 16, 32))
+            or (operator == ckks_softmax.NEXUS_SHIFTED and width == ckks_softmax.NEXUS_WIDTH)
+        )
+    ):
         return dict(depth=ckks_softmax.DEPTH, rotation_steps=(1,) if width > 1 else (),
                     live_ciphertexts=32, softmax_width=width)
     raise ValueError("invalid CKKS provider schedule")
