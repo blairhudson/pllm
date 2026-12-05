@@ -37,6 +37,13 @@ and [Rust backend review §4](../../paper/methods/rust-he-backend-qualification.
 describe a distinct, blocked torus qualification: its widths, errors and keys do
 not qualify this RNS round trip. No torus inverse-trace or Lattigo adoption.
 
+The [Torus64 rotation reference](../../crates/pllm-core/src/torus_cmux.rs)
+can now rotate an encrypted accumulator given an LWE whose components already
+lie on the `2N` rotation grid. Its degree-eight synthetic test checks all 16
+rotations against an independent polynomial oracle, including negacyclic sign
+changes, and rejects off-grid inputs before mutation. It does not implement
+`Quant4096`, derive an index from CKKS, or qualify keys, noise, or CKKS recovery.
+
 ## 2. One exact proposed scalar function
 
 Define `RNE` as mathematical nearest integer, ties to even, including negatives;

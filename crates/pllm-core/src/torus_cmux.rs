@@ -22,7 +22,7 @@
 //! secret, clear selector, decryptor, epoch label or callback. No heap allocation,
 //! factory, registration, privilege, runtime activation or constant-time claim.
 //! Degree-eight tests are deterministic SYNTHETIC fixtures, NOT security
-//! parameters, cryptographic RNG, blind rotation or a complete HE implementation.
+//! parameters, cryptographic RNG, or a complete HE implementation.
 //!
 //! Quotes/limits are primitive-local only, NOT original cumulative admission.
 //! Missing trusted original encrypted-material/key/backing/attempt owner remains
@@ -30,6 +30,7 @@
 //! OriginalSourcePlan owns model source, not GGSW material. No caller labels can
 //! repair that gap. Existing external implementations are not dependencies.
 
+use crate::coefficient_layout::monomial_shift;
 pub use crate::coefficient_layout::LayoutError as Error;
 
 pub const DIGITS: usize = 8;
@@ -74,6 +75,17 @@ pub struct Quote {
 pub struct Limits {
     pub max_work_events: usize,
     pub max_caller_bytes: usize,
+}
+
+/// Local buffers and named work events for exact grid-aligned blind rotation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RotationQuote {
+    pub lwe_words: usize,
+    pub accumulator_words: usize,
+    pub key_words: usize,
+    pub scratch_words: usize,
+    pub caller_bytes: usize,
+    pub work_events: usize,
 }
 
 fn mul(a: usize, b: usize) -> Result<usize, Error> {
@@ -148,9 +160,27 @@ pub fn cmux_into(
     if limits.max_work_events < q.work.total_events || limits.max_caller_bytes < q.caller_bytes {
         return Err(Error::ResourceLimit);
     }
-    // No fallible operations remain. All u64 coefficients are canonical torus
-    // words; no odd-modulus canonicality scan or rounding profile is applicable.
-    let n = geometry.degree;
+    cmux(
+        geometry.degree,
+        q,
+        f,
+        t,
+        encrypted_selector,
+        output,
+        scratch,
+    );
+    Ok(())
+}
+
+fn cmux(
+    n: usize,
+    q: Quote,
+    f: &[u64],
+    t: &[u64],
+    encrypted_selector: &[u64],
+    output: &mut [u64],
+    scratch: &mut [u64],
+) {
     let (delta, digits) = scratch.split_at_mut(q.glwe_words);
     for k in 0..q.glwe_words {
         delta[k] = t[k].wrapping_sub(f[k]);
@@ -165,8 +195,8 @@ pub fn cmux_into(
             for out_component in 0..COMPONENTS {
                 for i in 0..n {
                     for j in 0..n {
-                        let product = digits[i]
-                            .wrapping_mul(encrypted_selector[row + out_component * n + j]);
+                        let product =
+                            digits[i].wrapping_mul(encrypted_selector[row + out_component * n + j]);
                         let k = i + j;
                         let at = out_component * n + k % n;
                         output[at] = if k < n {
@@ -179,5 +209,95 @@ pub fn cmux_into(
             }
         }
     }
+}
+
+pub fn quote_aligned_rotation(
+    geometry: Geometry,
+    dimension: usize,
+) -> Result<RotationQuote, Error> {
+    rotation_quote(quote(geometry)?, dimension)
+}
+
+fn rotation_quote(cmux: Quote, dimension: usize) -> Result<RotationQuote, Error> {
+    if !(1..=MAX_DEGREE).contains(&dimension) {
+        return Err(Error::InvalidGeometry);
+    }
+    let lwe_words = add(dimension, 1)?;
+    let key_words = mul(dimension, cmux.ggsw_words)?;
+    let scratch_words = add(mul(2, cmux.glwe_words)?, cmux.scratch_words)?;
+    let caller_words = add(
+        add(lwe_words, key_words)?,
+        add(mul(2, cmux.glwe_words)?, scratch_words)?,
+    )?;
+    // One alignment check per LWE word, one initial rotation, then a rotation,
+    // CMUX and copy per mask. Count each written coefficient as one event.
+    let per_mask = add(mul(2, cmux.glwe_words)?, cmux.work.total_events)?;
+    let work_events = add(add(lwe_words, cmux.glwe_words)?, mul(dimension, per_mask)?)?;
+    Ok(RotationQuote {
+        lwe_words,
+        accumulator_words: cmux.glwe_words,
+        key_words,
+        scratch_words,
+        caller_bytes: mul(caller_words, size_of::<u64>())?,
+        work_events,
+    })
+}
+
+/// Rotate a GLWE accumulator by the negative phase index of a grid-aligned LWE.
+///
+/// The LWE is body-first `[B, A...]`, phase `B - A·s`. Each word must be a
+/// multiple of `2^64 / (2N)`. The key concatenates one GGSW encryption per
+/// binary LWE secret coefficient, in LWE mask order and under the accumulator
+/// key. The output GLWE uses the same layout and key as the accumulator.
+/// No component rounding, key generation, or noise/security guarantee.
+/// Every refusal precedes mutation; the caller owns all storage and its wipe.
+pub fn blind_rotate_aligned_into(
+    geometry: Geometry,
+    accumulator: &[u64],
+    lwe: &[u64],
+    rotation_key: &[u64],
+    output: &mut [u64],
+    scratch: &mut [u64],
+    limits: Limits,
+) -> Result<(), Error> {
+    let cmux_quote = quote(geometry)?;
+    let Some((&body, masks)) = lwe.split_first() else {
+        return Err(Error::BufferLength);
+    };
+    let q = rotation_quote(cmux_quote, masks.len())?;
+    if accumulator.len() != q.accumulator_words
+        || rotation_key.len() != q.key_words
+        || output.len() != q.accumulator_words
+        || scratch.len() != q.scratch_words
+    {
+        return Err(Error::BufferLength);
+    }
+    if q.caller_bytes > limits.max_caller_bytes || q.work_events > limits.max_work_events {
+        return Err(Error::ResourceLimit);
+    }
+    let n = geometry.degree;
+    let shift_bits = 64 - (2 * n).ilog2();
+    let alignment_mask = (1_u64 << shift_bits) - 1;
+    if lwe.iter().any(|word| word & alignment_mask != 0) {
+        return Err(Error::NonCanonical);
+    }
+    let body_index = (body >> shift_bits) as usize;
+    rotate(n, accumulator, (2 * n - body_index) % (2 * n), output);
+    let (rotated, scratch) = scratch.split_at_mut(q.accumulator_words);
+    let (next, scratch) = scratch.split_at_mut(q.accumulator_words);
+    for (&mask, selector) in masks
+        .iter()
+        .zip(rotation_key.chunks_exact(cmux_quote.ggsw_words))
+    {
+        rotate(n, output, (mask >> shift_bits) as usize, rotated);
+        cmux(n, cmux_quote, output, rotated, selector, next, scratch);
+        output.copy_from_slice(next);
+    }
     Ok(())
+}
+
+fn rotate(n: usize, input: &[u64], shift: usize, output: &mut [u64]) {
+    for (input, output) in input.chunks_exact(n).zip(output.chunks_exact_mut(n)) {
+        monomial_shift(input, shift, output, u64::wrapping_neg);
+    }
 }

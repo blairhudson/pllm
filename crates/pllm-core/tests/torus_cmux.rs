@@ -3,7 +3,8 @@
 //! Decryption lives only in this client-side test module, never in the kernel.
 use num_bigint::BigInt;
 use pllm_core::torus_cmux::{
-    cmux_into, quote, Error, Geometry, Limits, COMPONENTS, DIGITS, MAX_DEGREE,
+    blind_rotate_aligned_into, cmux_into, quote, quote_aligned_rotation, Error, Geometry, Limits,
+    COMPONENTS, DIGITS, MAX_DEGREE,
 };
 
 const N: usize = 8;
@@ -282,4 +283,136 @@ fn every_refusal_is_atomic_for_output_and_scratch() {
     // Exact work/storage/scratch accepted, including shared immutable inputs.
     assert_eq!(evaluate(&f, &f, &rows), f);
     assert_eq!(evaluate(&f, &t, &rows), oracle(&f, &t, &rows));
+}
+
+#[test]
+fn aligned_lwe_rotates_encrypted_accumulator_across_entire_negacyclic_grid() {
+    let accumulator_key = [1, 0, 1, 1, 0, 0, 1, 0];
+    let lwe_key = [1, 0, 1];
+    let rotation_key: Vec<_> = lwe_key
+        .iter()
+        .flat_map(|&bit| synthetic_selector(bit, &accumulator_key).0)
+        .collect();
+    let message: Vec<_> = (1..=N as u64).map(|i| i << 48).collect();
+    let mask: Vec<_> = (1..=N as u64)
+        .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .collect();
+    let accumulator = client_encrypt(&message, &mask, &accumulator_key, &[2; N]);
+    let q = quote_aligned_rotation(G, lwe_key.len()).unwrap();
+    assert_eq!(q.key_words, rotation_key.len());
+    let mut output = vec![0; q.accumulator_words];
+    let mut scratch = vec![0; q.scratch_words];
+    let limits = Limits {
+        max_caller_bytes: q.caller_bytes,
+        max_work_events: q.work_events,
+    };
+    let masks = [3, 7, 12];
+    let mask_dot: usize = masks.iter().zip(lwe_key).map(|(a, s)| a * s as usize).sum();
+    let cell = |index: usize| ((index % (2 * N)) as u64) << (64 - (2 * N).ilog2());
+    let error_bound = BigInt::from(2 + lwe_key.len() * 16 * N * 255);
+
+    for index in 0..2 * N {
+        let lwe = [
+            cell(index + mask_dot),
+            cell(masks[0]),
+            cell(masks[1]),
+            cell(masks[2]),
+        ];
+        blind_rotate_aligned_into(
+            G,
+            &accumulator,
+            &lwe,
+            &rotation_key,
+            &mut output,
+            &mut scratch,
+            limits,
+        )
+        .unwrap();
+
+        let exponent = (2 * N - index) % (2 * N);
+        let mut monomial = vec![BigInt::from(0); N];
+        monomial[exponent % N] = BigInt::from(if exponent < N { 1 } else { -1 });
+        let expected = polynomial(&integers(&message), &monomial);
+        let phase = client_decrypt(&output, &accumulator_key);
+        for (&word, expected) in phase.iter().zip(expected) {
+            let circular = residue(BigInt::from(word) - expected);
+            assert!(BigInt::from(circular).min(modulus() - circular) <= error_bound);
+        }
+    }
+}
+
+#[test]
+fn aligned_rotation_declines_rounding_and_preflights_before_mutation() {
+    let q = quote_aligned_rotation(G, 2).unwrap();
+    let accumulator = vec![1; q.accumulator_words];
+    let key = vec![1; q.key_words];
+    let mut output = vec![17; q.accumulator_words];
+    let mut scratch = vec![19; q.scratch_words];
+    let limits = Limits {
+        max_caller_bytes: q.caller_bytes,
+        max_work_events: q.work_events,
+    };
+    assert_eq!(
+        q.caller_bytes,
+        (3 + 2 * 32 * N + 2 * (2 * N) + 7 * N) * size_of::<u64>()
+    );
+    assert_eq!(
+        q.work_events,
+        3 + 2 * N + 2 * (4 * N + quote(G).unwrap().work.total_events)
+    );
+    for i in 0..q.lwe_words {
+        let mut off_grid = [0; 3];
+        off_grid[i] = 1;
+        assert_eq!(
+            blind_rotate_aligned_into(
+                G,
+                &accumulator,
+                &off_grid,
+                &key,
+                &mut output,
+                &mut scratch,
+                limits,
+            ),
+            Err(Error::NonCanonical)
+        );
+    }
+    for cap in [
+        Limits {
+            max_caller_bytes: q.caller_bytes - 1,
+            ..limits
+        },
+        Limits {
+            max_work_events: q.work_events - 1,
+            ..limits
+        },
+    ] {
+        assert_eq!(
+            blind_rotate_aligned_into(
+                G,
+                &accumulator,
+                &[0; 3],
+                &key,
+                &mut output,
+                &mut scratch,
+                cap,
+            ),
+            Err(Error::ResourceLimit)
+        );
+    }
+    assert_eq!(
+        blind_rotate_aligned_into(
+            G,
+            &accumulator,
+            &[0; 3],
+            &key[1..],
+            &mut output,
+            &mut scratch,
+            limits,
+        ),
+        Err(Error::BufferLength)
+    );
+    assert_eq!(output, vec![17; q.accumulator_words]);
+    assert_eq!(scratch, vec![19; q.scratch_words]);
+    assert_eq!(quote_aligned_rotation(G, 0), Err(Error::InvalidGeometry));
+    assert_eq!(quote_aligned_rotation(G, MAX_DEGREE + 1), Err(Error::InvalidGeometry));
 }

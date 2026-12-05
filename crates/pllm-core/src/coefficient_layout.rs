@@ -38,6 +38,24 @@ pub enum LayoutError {
     Index,
 }
 
+// Callers validate equal polynomial extents and reduce shift modulo 2N.
+pub(crate) fn monomial_shift(
+    input: &[u64],
+    shift: usize,
+    output: &mut [u64],
+    negate: impl Fn(u64) -> u64,
+) {
+    let degree = input.len();
+    for (i, &word) in input.iter().enumerate() {
+        let at = i + shift;
+        output[at % degree] = if at & degree == 0 {
+            word
+        } else {
+            negate(word)
+        };
+    }
+}
+
 /// Closed degree ceilings for validated coefficient-ring descriptors.
 /// No caller-supplied unbounded maximum is accepted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -132,14 +150,7 @@ impl CoefficientRing {
         }
         self.canonical(input)?;
         let shift = exponent.rem_euclid((2 * self.degree) as i64) as usize;
-        for (i, &v) in input.iter().enumerate() {
-            let at = i + shift;
-            output[at % self.degree] = if at / self.degree % 2 == 0 {
-                v
-            } else {
-                self.neg(v)
-            };
-        }
+        monomial_shift(input, shift, output, |v| self.neg(v));
         Ok(())
     }
 
