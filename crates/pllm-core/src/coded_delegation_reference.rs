@@ -30,6 +30,31 @@ pub struct RaaDelegationResources {
 }
 
 impl RaaDelegationResources {
+    /// Shared allocation and work quote for bounded serial signed-i8 evaluation.
+    pub fn evaluation_quote(
+        rows: usize,
+        columns: usize,
+        queries: usize,
+    ) -> Result<(usize, bool), String> {
+        if !(1..=256).contains(&queries) {
+            return Err("coded reference requires 1..=256 serial queries".into());
+        }
+        let resources = Self::for_shape(rows, columns)?;
+        let products = queries
+            .checked_mul(rows * columns)
+            .ok_or("coded reference product count overflow")?;
+        let bytes = resources.persistent_payload_bytes
+            + resources.max_live_query_payload_bytes
+            + 2 * rows * columns
+            + 2 * queries * columns
+            + 12 * queries * rows
+            + 256 * (rows + columns);
+        Ok((
+            bytes,
+            bytes <= RAA_MAX_PREPROCESS_BYTES && products <= 64 << 20,
+        ))
+    }
+
     /// Geometry only: a successful result is not a privacy or runtime admission.
     pub fn for_shape(rows: usize, columns: usize) -> Result<Self, String> {
         if !(64..=RAA_MAX_DIMENSION).contains(&rows) || !(64..=RAA_MAX_DIMENSION).contains(&columns)

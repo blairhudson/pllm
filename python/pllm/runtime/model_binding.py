@@ -515,6 +515,13 @@ class CompiledRuntimeModel:
         local_tensors = {row["weight_id"]: row["key"] for row in self.to_spec()["local_tensors"]}
         state = composition.components.get("state")
         interleaved_ckks = state.params.get("interleaved_ckks") if state is not None else None
+        coded_linear = None
+        if options.coded_reference_seed is not None:
+            selected = [stage for stage in self._stages
+                        if (stage.layer_index, stage.role) in options.client_linear_layer_roles]
+            if len(selected) != 1:
+                raise RuntimeBindingError("coded reference requires one compiled client stage")
+            coded_linear = (selected[0].stage_id, bytes.fromhex(options.coded_reference_seed))
         runtime = SemanticDecoderRuntime(
             self._bundle,
             remote,
@@ -529,6 +536,7 @@ class CompiledRuntimeModel:
             causal_reduction=options.causal_reduction,
             attention_softmax=options.attention_softmax,
             embedding_lookup=options.embedding_lookup,
+            coded_linear=coded_linear,
             interleaved_ckks=interleaved_ckks,
             verification_lineage_limit=(FreivaldsVerify._MAX_CACHE_LINEAGE
                 if options.verification_component and options.prefix_cache_bytes else 1),

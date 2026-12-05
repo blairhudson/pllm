@@ -51,6 +51,8 @@ pub struct DecoderRuntimeStep {
     pub outputs: Vec<DecoderRuntimeOutput>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub terminal_row_only: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gated_rescale: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1972,27 +1974,28 @@ fn linear_role(graph: &DecoderGraph, group: &RemoteGroup<'_, '_>) -> Option<&'st
         return Some("attention_output");
     }
     let producer = graph.operations.iter().find(|op| op.id == *source)?;
-    if producer.operator == ModelOperator::Multiply && producer.inputs.len() == 2 {
-        let inputs: Vec<_> = producer
-            .inputs
+    gated_mlp_product(graph, producer).then_some("mlp_down")
+}
+
+fn gated_mlp_product(graph: &DecoderGraph, producer: &ModelOperation) -> bool {
+    if producer.operator != ModelOperator::Multiply || producer.inputs.len() != 2 {
+        return false;
+    }
+    let inputs: Vec<_> = producer
+        .inputs
+        .iter()
+        .filter_map(|id| graph.operations.iter().find(|op| op.id == *id))
+        .collect();
+    inputs
+        .iter()
+        .filter(|op| matches!(op.operator, ModelOperator::Silu | ModelOperator::GeluTanh))
+        .count()
+        == 1
+        && inputs
             .iter()
-            .filter_map(|id| graph.operations.iter().find(|op| op.id == *id))
-            .collect();
-        if inputs
-            .iter()
-            .filter(|op| matches!(op.operator, ModelOperator::Silu | ModelOperator::GeluTanh))
+            .filter(|op| op.operator == ModelOperator::Linear)
             .count()
             == 1
-            && inputs
-                .iter()
-                .filter(|op| op.operator == ModelOperator::Linear)
-                .count()
-                == 1
-        {
-            return Some("mlp_down");
-        }
-    }
-    None
 }
 
 /// Denied by default for all existing internal/delegated callers. Only the
@@ -2223,6 +2226,7 @@ fn lower_phase_with_admission(
                 weight_ids,
                 outputs,
                 terminal_row_only: false,
+                gated_rescale: false,
             });
             continue;
         }
@@ -2260,6 +2264,7 @@ fn lower_phase_with_admission(
             executor: DecoderRuntimeExecutor::ClientLocal,
             weight_ids: Vec::new(),
             terminal_row_only: false,
+            gated_rescale: false,
             outputs: vec![DecoderRuntimeOutput {
                 operation_id: operation.id.clone(),
                 output_shape: operation.output_shape.clone(),
@@ -2543,6 +2548,74 @@ pub fn lower_decoder_runtime_schedule(
         &client_linear_layer_roles,
         local_admission,
     )?;
+    if composition
+        .components
+        .get("placement")
+        .is_some_and(|placement| placement.params.contains_key("coded_reference_seed"))
+    {
+        use pllm_core::coded_delegation_reference::RaaDelegationResources;
+        for (phase, graph) in [(&prefill, &plan.prefill), (&decode, &plan.decode)] {
+            let mut selected = phase.steps.iter().filter(|step| {
+                step.layer.is_some() && step.executor == DecoderRuntimeExecutor::ClientLinear
+            });
+            let step = selected
+                .next()
+                .ok_or("coded reference requires one client linear stage")?;
+            if selected.next().is_some() || step.input_ids.len() != 1 {
+                return Err(
+                    "coded reference requires one client linear stage with one input".into(),
+                );
+            }
+            let producer = graph
+                .operations
+                .iter()
+                .find(|operation| operation.id == step.input_ids[0])
+                .ok_or("coded reference requires a semantic activation input")?;
+            let columns = last_width(producer)? as usize;
+            let rows = step
+                .outputs
+                .iter()
+                .map(|output| output.stage_width as usize)
+                .sum();
+            let (_, admitted) = RaaDelegationResources::evaluation_quote(
+                rows,
+                columns,
+                graph.query_sequence as usize,
+            )?;
+            if !admitted {
+                return Err(
+                    "coded reference exceeds 256 MiB allocation or 64M product bound".into(),
+                );
+            }
+        }
+    }
+    if super::gated_rescale(&composition) {
+        for (phase, graph) in [(&mut prefill, &plan.prefill), (&mut decode, &plan.decode)] {
+            if graph.batch != 1 || !(1..=8).contains(&graph.query_sequence) {
+                return Err("gated rescale requires batch one and at most eight rows".into());
+            }
+            let mut stages = phase.steps.iter_mut().filter(|step| {
+                step.layer == Some(0)
+                    && step.executor == DecoderRuntimeExecutor::RemoteStage
+                    && step.operators == [ModelOperator::Linear]
+                    && step.input_ids.len() == 1
+                    && graph.operations.iter().any(|op| {
+                        op.id == step.input_ids[0]
+                            && op.output_shape.last().is_some_and(|&width| width >= 32)
+                            && gated_mlp_product(graph, op)
+                    })
+            });
+            let stage = stages
+                .next()
+                .ok_or("gated rescale requires a layer-zero gated MLP down projection")?;
+            if stages.next().is_some() {
+                return Err(
+                    "gated rescale requires a unique layer-zero gated MLP down projection".into(),
+                );
+            }
+            stage.gated_rescale = true;
+        }
+    }
     let nonlinear = composition
         .components
         .get("nonlinear")

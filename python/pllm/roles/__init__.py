@@ -367,7 +367,7 @@ CLIENT_LINEAR_ROLES = ("attention_output", "mlp_down", "mlp_gate_up", "qkv_proje
 class ClientLinearRoles(ClientPlacement):
     """Own selected semantic roles, layer/role pairs and an optional prefix."""
 
-    __slots__ = ("roles", "prefix_layers", "layer_roles")
+    __slots__ = ("roles", "prefix_layers", "layer_roles", "coded_reference_seed")
     descriptor = ComponentDescriptor(
         component="pllm/client-owned-linear-roles/v1",
         provider="pllm",
@@ -400,6 +400,7 @@ class ClientLinearRoles(ClientPlacement):
                     },
                 },
                 "prefix_layers": {"type": "integer", "minimum": 1, "maximum": 8},
+                "coded_reference_seed": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
             },
         },
         capabilities=("client-owned-semantic-weights", "prepared-remote-body"),
@@ -407,7 +408,8 @@ class ClientLinearRoles(ClientPlacement):
     )
 
     def __init__(self, roles: tuple[str, ...] | list[str] = (), *, prefix_layers: int = 0,
-                 layer_roles: tuple[tuple[int, str], ...] | list = ()) -> None:
+                 layer_roles: tuple[tuple[int, str], ...] | list = (),
+                 coded_reference_seed: str | None = None) -> None:
         if (
             not isinstance(roles, (tuple, list))
             or len(roles) > 4 or (not roles and not layer_roles)
@@ -426,18 +428,28 @@ class ClientLinearRoles(ClientPlacement):
             raise ValueError("layer roles must be distinct")
         if type(prefix_layers) is not int or not 0 <= prefix_layers <= 8:
             raise ValueError("client prefix_layers must be in [0, 8]")
+        if coded_reference_seed is not None and (
+            type(coded_reference_seed) is not str or len(coded_reference_seed) != 64
+            or any(c not in "0123456789abcdef" for c in coded_reference_seed)
+            or roles or prefix_layers or len(pairs) != 1
+        ):
+            raise ValueError("coded reference requires one client layer/role pair and a 32-byte hex seed")
         canonical = tuple(sorted(roles))
         super().__init__(self.descriptor.component, {
             "roles": list(canonical), **({"prefix_layers": prefix_layers} if prefix_layers else {}),
             **({"layer_roles": [list(pair) for pair in pairs]} if pairs else {}),
+            **({"coded_reference_seed": coded_reference_seed} if coded_reference_seed is not None else {}),
         })
         object.__setattr__(self, "roles", canonical)
         object.__setattr__(self, "layer_roles", pairs)
         object.__setattr__(self, "prefix_layers", prefix_layers)
+        object.__setattr__(self, "coded_reference_seed", coded_reference_seed)
 
     def get_params(self, deep: bool = True) -> dict[str, object]:
         return {"roles": self.roles, **({"prefix_layers": self.prefix_layers} if self.prefix_layers else {}),
-                **({"layer_roles": self.layer_roles} if self.layer_roles else {})}
+                 **({"layer_roles": self.layer_roles} if self.layer_roles else {}),
+                 **({"coded_reference_seed": self.coded_reference_seed}
+                    if self.coded_reference_seed is not None else {})}
 
     @classmethod
     def describe(cls) -> ComponentDescriptor:

@@ -1968,6 +1968,58 @@ fn validate_decoder_linear_composition(
     {
         return Err("repacked BFV embedding requires ordinary prepared masked linear".into());
     }
+    if gated_rescale(pipeline)
+        && (pipeline
+            .components
+            .get("linear")
+            .is_none_or(|linear| linear.component != "pllm/masked-linear")
+            || [
+                "boundary",
+                "cache",
+                "state",
+                "verification",
+                "nonlinear",
+                "delivery",
+                "placement",
+            ]
+            .iter()
+            .any(|slot| pipeline.components.contains_key(*slot)))
+    {
+        return Err("gated rescale requires ordinary prepared masked W8A8 linear".into());
+    }
+    if pipeline
+        .components
+        .get("placement")
+        .is_some_and(|placement| placement.params.contains_key("coded_reference_seed"))
+        && (pipeline
+            .components
+            .get("linear")
+            .is_none_or(|linear| linear.component != "pllm/masked-linear")
+            || [
+                "boundary",
+                "cache",
+                "state",
+                "verification",
+                "nonlinear",
+                "delivery",
+            ]
+            .iter()
+            .any(|slot| pipeline.components.contains_key(*slot))
+            || pipeline.components.get("quantization").is_some_and(|q| {
+                q.component != "pllm/symmetric-per-row-quantization/v1"
+                    || q.params.len() != 2
+                    || q.params
+                        .get("weight_bits")
+                        .and_then(serde_json::Value::as_u64)
+                        != Some(8)
+                    || q.params
+                        .get("activation_bits")
+                        .and_then(serde_json::Value::as_u64)
+                        != Some(8)
+            }))
+    {
+        return Err("coded reference requires ordinary prepared masked W8A8 linear".into());
+    }
     if pipeline.components.get("cache").is_some_and(|cache| {
         cache
             .params
@@ -2564,11 +2616,26 @@ fn validate_masked_linear_composition(
             .get("roles")
             .and_then(serde_json::Value::as_array);
         let layer_roles = placement.params.get("layer_roles");
+        let coded_seed = placement.params.get("coded_reference_seed");
         let role_placement = placement.component == "pllm/client-owned-linear-roles/v1"
-            && placement
-                .params
-                .keys()
-                .all(|key| matches!(key.as_str(), "roles" | "prefix_layers" | "layer_roles"))
+            && placement.params.keys().all(|key| {
+                matches!(
+                    key.as_str(),
+                    "roles" | "prefix_layers" | "layer_roles" | "coded_reference_seed"
+                )
+            })
+            && coded_seed.is_none_or(|seed| {
+                seed.as_str().is_some_and(|seed| {
+                    seed.len() == 64
+                        && seed
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }) && roles.is_some_and(Vec::is_empty)
+                    && layer_roles
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|rows| rows.len() == 1)
+                    && !placement.params.contains_key("prefix_layers")
+            })
             && placement
                 .params
                 .get("prefix_layers")
@@ -2688,6 +2755,13 @@ fn repacked_embedding(pipeline: &ExperimentPipeline) -> bool {
         .is_some_and(|component| component.params.contains_key("embedding_lookup"))
 }
 
+fn gated_rescale(pipeline: &ExperimentPipeline) -> bool {
+    pipeline
+        .components
+        .get("quantization")
+        .is_some_and(|component| component.params.contains_key("gated_rescale"))
+}
+
 fn valid_baseline_quantization(quantization: &ExperimentComponent) -> bool {
     let bits = |key: &str| {
         quantization
@@ -2708,13 +2782,20 @@ fn valid_baseline_quantization(quantization: &ExperimentComponent) -> bool {
                     .and_then(serde_json::Value::as_str)
                     == Some("prefix_f32")
                     || attention_softmax == Some("clipped_exp5_f32")
-                     || is_encrypted_attention_softmax(attention_softmax)
-                     || (quantization
-                         .params
-                         .get("embedding_lookup")
-                         .and_then(serde_json::Value::as_str)
-                         == Some("bfv_pack_lwes")
-                         && bits("weight_bits") == Some(8)))))
+                    || is_encrypted_attention_softmax(attention_softmax)
+                    || (quantization
+                        .params
+                        .get("embedding_lookup")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("bfv_pack_lwes")
+                        && bits("weight_bits") == Some(8))
+                    || (quantization
+                        .params
+                        .get("gated_rescale")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("shared_q24_to_q12")
+                        && bits("weight_bits") == Some(8)
+                        && bits("activation_bits") == Some(8)))))
         && matches!(bits("weight_bits"), Some(4 | 8))
         && matches!(bits("activation_bits"), Some(4 | 8))
 }

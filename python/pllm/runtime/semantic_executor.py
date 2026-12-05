@@ -97,6 +97,7 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         causal_reduction: str | None = None,
         attention_softmax: str | None = None,
         embedding_lookup: str | None = None,
+        coded_linear: tuple[str, bytes] | None = None,
         interleaved_ckks: Mapping[str, Any] | None = None,
         verification_lineage_limit: int = 1,
         boundary: object | None = None,
@@ -111,6 +112,9 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
         ):
             raise TransformerClientError("local tensors require their private compiled runtime owner")
         self._compiled_binding = _local_tensor_binding
+        if coded_linear is not None and self._compiled_binding is None:
+            raise TransformerClientError("coded reference requires its compiled runtime owner")
+        self._coded_linear = coded_linear
         boundary_selected = "private_boundary" in schedule
         if boundary_selected != ("private_boundary" in bundle.privacy):
             raise TransformerClientError("private boundary bundle and schedule ownership differ")
@@ -1479,7 +1483,15 @@ class SemanticDecoderRuntime(SemanticLocalOperators, _SemanticDecoderState):
             input_value = values[step["input_ids"][0]]
             terminal = bool(step.get("terminal_row_only", False)) and not continuation
             work = input_value[..., -1:, :] if terminal else input_value
-            if step["executor"] == "client_linear" and self.bundle.stages[stage_id].client_weight is not None:
+            if step.get("gated_rescale", False):
+                from .gated_rescale import rescale_activation
+
+                work = rescale_activation(work, bytes.fromhex(self._state_binding_digest))
+            if self._coded_linear is not None and stage_id == self._coded_linear[0]:
+                if step["executor"] != "client_linear":
+                    raise TransformerClientError("coded reference requires a client-owned stage")
+                output = self.bundle.local_coded_linear(stage_id, work, seed=self._coded_linear[1])
+            elif step["executor"] == "client_linear" and self.bundle.stages[stage_id].client_weight is not None:
                 output = self.bundle.local_linear(stage_id, work)
             else:
                 output = self.remote(stage_id, work)

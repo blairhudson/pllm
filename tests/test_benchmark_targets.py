@@ -371,6 +371,117 @@ def test_repacked_bfv_embedding_executes_in_protected_prefill_and_decode(experim
     assert checks["no_plaintext_token_ids_sent"]
 
 
+def test_coded_reference_rejects_unsupported_stage_geometry(tmp_path):
+    from pllm.profiles import MaskedLinearCpu
+    from pllm.roles import ClientLinearRoles
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint", hidden_size=32)
+    model = pllm.Model.path(str(source))
+    plan = pllm.lower_model((source / "config.json").read_bytes(), batch=1, max_input_tokens=4, max_new_tokens=2)
+    placement = ClientLinearRoles(layer_roles=((0, "qkv_projection"),), coded_reference_seed="0d" * 32)
+    ordinary = ClientLinearRoles(layer_roles=((0, "qkv_projection"),))
+    assert plan.runtime_schedule(MaskedLinearCpu(model, placement=ordinary)) is not None
+    with pytest.raises(ValueError, match="dimensions in 64"):
+        plan.runtime_schedule(MaskedLinearCpu(model, placement=placement))
+
+
+@pytest.mark.integration
+def test_coded_reference_runs_selected_client_stage_in_prefill_and_decode(experiment, tmp_path, monkeypatch):
+    from pllm.metrics import Scenario
+    from pllm.roles import ClientLinearRoles
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+    from pllm.runtime.transformer_client import ClientBundle
+
+    original = ClientBundle.local_coded_linear
+    phases = []
+
+    def check_projection(bundle, stage_id, activation, *, seed):
+        result = original(bundle, stage_id, activation, seed=seed)
+        np.testing.assert_array_equal(result, bundle.local_linear(stage_id, activation))
+        phases.append((stage_id, activation.shape[-2]))
+        return result
+
+    monkeypatch.setattr(ClientBundle, "local_coded_linear", check_projection)
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint", hidden_size=64, head_dim=16)
+    experiment = experiment.with_params(
+        budget=pllm.ExecutionBudget(1, 4, 2),
+        pipeline__model=pllm.Model.path(str(source)),
+        pipeline__placement=ClientLinearRoles(
+            layer_roles=((0, "qkv_projection"),), coded_reference_seed="0d" * 32,
+        ),
+    )
+    m = measurement(tmp_path, inputs={"prompt": {"kind": "token_ids", "ids": [20, 21, 22, 23]}})
+    m.sampling = Sampling(processes=1, memory_bytes=4 << 30)
+    target = BenchmarkTarget.response(
+        experiment, scenario=Scenario.cold(max_output_tokens=2), local_dispatch=True,
+        expected_input_tokens=4, expected_output_tokens=2,
+    )
+    execute_target(target, m)
+    assert m.oracle["outcome"] == "passed"
+    assert len(phases) == 2 and phases[0][0] == phases[1][0]
+    assert [rows for _, rows in phases] == [4, 1]
+    checks = m.details["report"]["checks"]
+    assert checks["no_online_preparation_requests"]
+    assert checks["no_plaintext_prompt_bytes_sent"]
+    assert checks["no_plaintext_token_ids_sent"]
+
+
+def test_gated_rescale_rejects_more_than_eight_prefill_rows(tmp_path):
+    from pllm.profiles import MaskedLinearCpu
+    from pllm.quantization import SymmetricPerRow
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
+    model = pllm.Model.path(str(source))
+    plan = pllm.lower_model((source / "config.json").read_bytes(), batch=1, max_input_tokens=9, max_new_tokens=2)
+    pipeline = MaskedLinearCpu(model, quantization=SymmetricPerRow(gated_rescale="shared_q24_to_q12"))
+    with pytest.raises(ValueError, match="at most eight rows"):
+        plan.runtime_schedule(pipeline)
+
+
+@pytest.mark.integration
+def test_gated_rescale_runs_layer_zero_in_prefill_and_decode(experiment, tmp_path, monkeypatch):
+    from pllm.metrics import Scenario
+    from pllm.quantization import SymmetricPerRow
+    from pllm.runtime import gated_rescale
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+
+    original = gated_rescale.rescale_activation
+    phases = []
+
+    def check_rescale(activation, binding):
+        result = original(activation, binding)
+        channels = gated_rescale.CHANNELS
+        expected = np.floor(activation[..., :channels].astype(np.float64) * 4096) / 4096
+        np.testing.assert_array_equal(result[..., :channels], expected)
+        np.testing.assert_array_equal(result[..., channels:], activation[..., channels:])
+        phases.append((activation.shape[-2], binding))
+        return result
+
+    monkeypatch.setattr(gated_rescale, "rescale_activation", check_rescale)
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint", num_hidden_layers=2)
+    experiment = experiment.with_params(
+        budget=pllm.ExecutionBudget(1, 4, 2),
+        pipeline__model=pllm.Model.path(str(source)),
+        pipeline__quantization=SymmetricPerRow(gated_rescale="shared_q24_to_q12"),
+    )
+    m = measurement(tmp_path, inputs={"prompt": {"kind": "token_ids", "ids": [20, 21, 22, 23]}})
+    m.sampling = Sampling(processes=1, memory_bytes=4 << 30)
+    target = BenchmarkTarget.response(
+        experiment, scenario=Scenario.cold(max_output_tokens=2), local_dispatch=True,
+        expected_input_tokens=4, expected_output_tokens=2,
+    )
+    execute_target(target, m)
+    assert m.oracle["outcome"] == "passed"
+    assert [rows for rows, _ in phases] == [4, 1]
+    assert len(phases[0][1]) == 32 and phases[0][1] == phases[1][1]
+    checks = m.details["report"]["checks"]
+    assert checks["no_online_preparation_requests"]
+    assert checks["no_plaintext_prompt_bytes_sent"]
+    assert checks["no_plaintext_token_ids_sent"]
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("owner", ["python", "native"])
 @pytest.mark.parametrize("history", [False, True])

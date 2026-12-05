@@ -1,95 +1,40 @@
-"""FuseFSS: evaluate fused secret-shared floor rescaling and sign in Qwen's MLP."""
+"""FuseFSS: run bounded shared floor rescale in a prepared PLLM request."""
 
 import argparse
-from contextlib import ExitStack
-import json
 from pathlib import Path
-from secrets import token_bytes
-from time import perf_counter
 
-from pllm import _native
-
-MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
-REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
-PROMPT = "The quick brown fox"
-CHANNELS = 32
+from pllm import Deployment, ExecutionBudget, Experiment, Model
+from pllm.kernels import Cpu
+from pllm.metrics import BenchmarkCase, BenchmarkSuite, BenchmarkTarget, Sampling, Scenario, benchmark_suite
+from pllm.profiles import MaskedLinearCpu
+from pllm.quantization import SymmetricPerRow
+from pllm.runtime.hf_hub import resolve_huggingface_source
 
 
-def fused_rescale(torch, np, records, inputs):
-    (activation,) = inputs
-    selected = activation[..., :CHANNELS]
-    # An in-process dealer and two evaluators fuse Q24 → Q12 floor and sign.
-    bits, shift = 32, 12
-    limit = 1 << (bits - 1)
-    scaled = np.floor(selected.numpy().astype(np.float64) * (1 << (2 * shift)))
-    if not np.isfinite(scaled).all() or ((scaled < -limit) | (scaled >= limit)).any():
-        raise ValueError("MLP activation exceeds the signed Q24 input range")
-    codes = scaled.astype("<i8")
-    encoded, measurements = _native.shared_rescale_benchmark(
-        codes.tobytes(), (bits, shift, "floor", "fused", "interval_dcf"),
-        b"generation-fused-rescale-q24".ljust(32, b"\0"), token_bytes(32),
+def experiment(output):
+    model_id = "Qwen/Qwen2.5-0.5B-Instruct"
+    source = resolve_huggingface_source(
+        model_id, revision="7ae557604adf67be50417f59c2c2f167def9a775", local_files_only=True,
     )
-    decoded = np.frombuffer(encoded, dtype="<i4").reshape(*codes.shape, 2)
-    recovered, sign = decoded[..., 0], decoded[..., 1]
-    if not np.array_equal(recovered, codes // (1 << shift)) or not np.array_equal(sign, codes >= 0):
-        raise RuntimeError("fused rescale differs from the clear floor and sign oracle")
-    replacement = activation.clone()
-    replacement[..., :CHANNELS] = torch.from_numpy(recovered.astype(np.float32) / (1 << shift))
-    records.append({
-        "activation_rows": activation.shape[-2], "channels": CHANNELS,
-        "checked_integer_outputs": 2 * codes.size,
-        "max_abs_activation_difference": (replacement[..., :CHANNELS] - selected).abs().max().item(),
-        "native": json.loads(measurements),
-    })
-    return (replacement,)
-
-
-def generate(torch, model, prompt):
-    started = perf_counter()
-    positions = torch.arange(prompt.shape[-1])
-    causal = torch.zeros((1, 1, len(positions), len(positions)))
-    causal.masked_fill_(positions[:, None] < positions, float("-inf"))
-    prefill = model(input_ids=prompt, attention_mask=causal, use_cache=True, logits_to_keep=1)
-    first = prefill.logits[:, -1].argmax(dim=-1, keepdim=True)
-    decode = model(
-        input_ids=first, attention_mask=torch.zeros((1, 1, 1, len(positions) + 1)),
-        past_key_values=prefill.past_key_values, use_cache=True, logits_to_keep=1,
+    model = Model.path(str(source.path), model_id=model_id)
+    # The dealer and two rescale evaluators stay inside the trusted SDK.
+    pipeline = MaskedLinearCpu(
+        model, kernels=Cpu(threads=1),
+        quantization=SymmetricPerRow(gated_rescale="shared_q24_to_q12"),
     )
-    if not torch.isfinite(prefill.logits).all() or not torch.isfinite(decode.logits).all():
-        raise RuntimeError("nonfinite live decoder logits")
-    return [first.item(), decode.logits[:, -1].argmax().item()], perf_counter() - started
-
-
-def experiment():
-    import numpy as np
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    source = {"revision": REVISION, "local_files_only": True}
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, **source)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL, dtype=torch.float32, attn_implementation="eager", **source,
-    ).eval()
-    prompt = tokenizer(PROMPT, add_special_tokens=False, return_tensors="pt").input_ids
-    if prompt.shape != (1, 4):
-        raise RuntimeError("expected four prompt tokens with the pinned tokenizer")
-    records = []
-    with torch.inference_mode(), ExitStack() as stack:
-        control, control_seconds = generate(torch, model, prompt)
-        projection = model.model.layers[0].mlp.down_proj
-        hook = projection.register_forward_pre_hook(lambda _, inputs: fused_rescale(torch, np, records, inputs))
-        stack.callback(hook.remove)
-        tokens, elapsed = generate(torch, model, prompt)
-    if [record["activation_rows"] for record in records] != [4, 1]:
-        raise RuntimeError("expected live fused rescale during prefill and cached decode")
-    return {
-        "model": MODEL, "revision": REVISION, "prompt": PROMPT, "method": "fusefss",
-        "input_tokens": 4, "output_tokens": 2, "generated_ids": tokens, "control_ids": control,
-        "generated_text": tokenizer.decode(tokens),
-        "scope": "Local first-layer operator adaptation in a Transformers decoder",
-        "generation_seconds": elapsed, "control_generation_seconds": control_seconds,
-        "prefill": records[0], "decode": records[1],
-    }
+    request = Experiment(
+        "fusefss", pipeline, Deployment.local(root=".pllm/papers/fusefss-rescale"), ExecutionBudget(1, 4, 2),
+    )
+    target = BenchmarkTarget.response(
+        request, backend="native", scenario=Scenario.cold(max_output_tokens=2), local_dispatch=True,
+        expected_input_tokens=4, expected_output_tokens=2,
+    )
+    suite = BenchmarkSuite((BenchmarkCase("fusefss", target),), Sampling(
+        processes=1, repetitions=1, warmups=0, memory_bytes=6 << 30, timeout_seconds=180,
+    ))
+    # Literal "The quick brown fox" in the pinned tokenizer; no chat template.
+    prompt = {"kind": "token_ids", "ids": [785, 3974, 13876, 38835]}
+    return benchmark_suite(suite, output=output, inputs={"fusefss": {"prompt": prompt}})
 
 
 def main(argv=None):
@@ -98,12 +43,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = experiment()
-    document = json.dumps(report, indent=2, allow_nan=False) + "\n"
-    with args.output.open("x", encoding="utf-8") as stream:
-        stream.write(document)
-    print(f"Generated {report['generated_text']!r}; report: {args.output}")
+    result = experiment(args.output).results[0].to_dict()
+    print(f"FuseFSS: {result['status']}; report: {args.output}")
+    return int(result["status"] != "completed")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

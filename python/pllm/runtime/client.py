@@ -3449,6 +3449,13 @@ class RuntimeClient(_DeliveryOwner):
         quantization = composition.components.get("quantization")
         explicit_attention = quantization is not None and "attention_softmax" in quantization.params
         repacked_embedding = quantization is not None and "embedding_lookup" in quantization.params
+        gated_rescale = quantization is not None and "gated_rescale" in quantization.params
+        if gated_rescale and self.prefill_cache_bytes:
+            raise ModelError("gated rescale cannot use prefill reuse")
+        placement = composition.components.get("placement")
+        coded_linear = placement is not None and "coded_reference_seed" in placement.params
+        if coded_linear and self.prefill_cache_bytes:
+            raise ModelError("coded reference cannot use prefill reuse")
         client_state = composition.components.get("state")
         encrypted_state = client_state is not None and "interleaved_ckks" in client_state.params
         if repacked_embedding or encrypted_state or (
@@ -3472,8 +3479,8 @@ class RuntimeClient(_DeliveryOwner):
                 raise
             # Existing import-only decoders stay on the already admitted
             # runtime graph until they lower into the shared semantic IR.
-            if repacked_embedding:
-                raise ModelError("repacked BFV embedding requires a semantic decoder adapter") from exc
+            if repacked_embedding or coded_linear or gated_rescale:
+                raise ModelError("selected client operator requires a semantic decoder adapter") from exc
             if explicit_attention:
                 raise ModelError("selected attention softmax requires a semantic decoder adapter") from exc
             if state.privacy_mode == "client_only" or "state" in composition.components:
@@ -3489,8 +3496,8 @@ class RuntimeClient(_DeliveryOwner):
         if not coverage.complete and not verified:
             # Existing runtime-only operators remain on their separately admitted
             # path until their generic compiler capabilities are implemented.
-            if repacked_embedding:
-                raise ModelError("repacked BFV embedding has incomplete compiler coverage")
+            if repacked_embedding or coded_linear or gated_rescale:
+                raise ModelError("selected client operator has incomplete compiler coverage")
             if explicit_attention:
                 raise ModelError("selected attention softmax has incomplete compiler coverage")
             if state.privacy_mode == "client_only" or "state" in composition.components:

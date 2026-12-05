@@ -11,6 +11,7 @@ _ENCRYPTED_ATTENTION_SOFTMAX = (
 )
 _ATTENTION_SOFTMAX = ("clipped_exp5_f32", *_ENCRYPTED_ATTENTION_SOFTMAX)
 _REPACKED_EMBEDDING = "bfv_pack_lwes"
+_FUSED_RESCALE = "shared_q24_to_q12"
 
 
 class QuantizationScheme(ComponentRef, ABC):
@@ -45,6 +46,7 @@ class SymmetricPerRow(QuantizationScheme):
                 "causal_reduction": {"enum": ["prefix_f32"]},
                 "attention_softmax": {"enum": list(_ATTENTION_SOFTMAX)},
                 "embedding_lookup": {"enum": [_REPACKED_EMBEDDING]},
+                "gated_rescale": {"enum": [_FUSED_RESCALE]},
             },
             "required": ["weight_bits", "activation_bits"],
             "additionalProperties": False,
@@ -55,7 +57,8 @@ class SymmetricPerRow(QuantizationScheme):
     def __init__(self, *, weight_bits: int = 8, activation_bits: int = 8,
                  causal_reduction: str | None = None,
                  attention_softmax: str | None = None,
-                 embedding_lookup: str | None = None) -> None:
+                 embedding_lookup: str | None = None,
+                 gated_rescale: str | None = None) -> None:
         if type(weight_bits) is not int or weight_bits not in {4, 8}:
             raise ConfigurationError("weight_bits must be 4 or 8")
         if type(activation_bits) is not int or activation_bits not in {4, 8}:
@@ -74,12 +77,18 @@ class SymmetricPerRow(QuantizationScheme):
             or causal_reduction is not None or attention_softmax is not None
         ):
             raise ConfigurationError("embedding_lookup requires bfv_pack_lwes with ordinary 8-bit weights")
+        if gated_rescale is not None and (
+            gated_rescale != _FUSED_RESCALE or (weight_bits, activation_bits) != (8, 8)
+            or any(option is not None for option in (causal_reduction, attention_softmax, embedding_lookup))
+        ):
+            raise ConfigurationError("gated_rescale requires shared_q24_to_q12 with ordinary W8A8")
         super().__init__(
             self.descriptor.component,
             {"weight_bits": weight_bits, "activation_bits": activation_bits,
              **({"causal_reduction": causal_reduction} if causal_reduction is not None else {}),
              **({"attention_softmax": attention_softmax} if attention_softmax is not None else {}),
-             **({"embedding_lookup": embedding_lookup} if embedding_lookup is not None else {})},
+             **({"embedding_lookup": embedding_lookup} if embedding_lookup is not None else {}),
+             **({"gated_rescale": gated_rescale} if gated_rescale is not None else {})},
         )
 
     @classmethod

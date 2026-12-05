@@ -915,6 +915,7 @@ class RuntimeComposition:
     client_prefix_layers: int = 0
     client_linear_roles: tuple[str, ...] = ()
     client_linear_layer_roles: tuple[tuple[int, str], ...] = ()
+    coded_reference_seed: str | None = None
     inventory_policy: str = "prewarm"
     prepared_inventory_rows: int = 64
     background_inventory_refill: bool = True
@@ -931,6 +932,7 @@ class RuntimeComposition:
     causal_reduction: str | None = None
     attention_softmax: str | None = None
     embedding_lookup: str | None = None
+    gated_rescale: str | None = None
     prepared_output_encoding: str = "raw"
     preparation_storage: str = "resident"
     preparation_kernel: str = "native"
@@ -1458,8 +1460,19 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             {"client_prefix_layers": placement.params["layers"]}
             if prefix_valid
             else {"client_linear_roles": tuple(roles), "client_prefix_layers": placement.params.get("prefix_layers", 0),
-                  "client_linear_layer_roles": tuple(tuple(pair) for pair in placement.params.get("layer_roles", ()))}
+                   "client_linear_layer_roles": tuple(tuple(pair) for pair in placement.params.get("layer_roles", ()))}
         )
+        coded_seed = placement.params.get("coded_reference_seed")
+        if coded_seed is not None:
+            if {"boundary", "cache", "state", "verification", "nonlinear", "delivery"} & pipeline.components.keys():
+                return None
+            coded_quantization = pipeline.components.get("quantization")
+            if coded_quantization is not None and (
+                coded_quantization.component != SymmetricPerRow.descriptor.component
+                or dict(coded_quantization.params) != {"weight_bits": 8, "activation_bits": 8}
+            ):
+                return None
+            placement_options["coded_reference_seed"] = coded_seed
         del identities["placement"]
     quantization = pipeline.components.get("quantization")
     equalization_digest = None
@@ -1483,7 +1496,8 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             or set(quantization.params) not in ({"weight_bits", "activation_bits"},
                 {"weight_bits", "activation_bits", "causal_reduction"},
                 {"weight_bits", "activation_bits", "attention_softmax"},
-                {"weight_bits", "activation_bits", "embedding_lookup"})
+                {"weight_bits", "activation_bits", "embedding_lookup"},
+                {"weight_bits", "activation_bits", "gated_rescale"})
             or ("causal_reduction" in quantization.params
                 and quantization.params["causal_reduction"] != "prefix_f32")
             or any(
@@ -1513,6 +1527,14 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             or {"boundary", "cache", "state", "verification", "nonlinear"} & pipeline.components.keys()
         ):
             return None
+        if "gated_rescale" in quantization.params and (
+            quantization.params["gated_rescale"] != "shared_q24_to_q12"
+            or (quantization.params["weight_bits"], quantization.params["activation_bits"]) != (8, 8)
+            or identities.get("linear") != "pllm/masked-linear"
+            or {"boundary", "cache", "state", "verification", "nonlinear", "delivery", "placement"}
+            & pipeline.components.keys()
+        ):
+            return None
         del identities["quantization"]
     bits = (
         {
@@ -1521,6 +1543,7 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
             "causal_reduction": quantization.params.get("causal_reduction"),
             "attention_softmax": quantization.params.get("attention_softmax"),
             "embedding_lookup": quantization.params.get("embedding_lookup"),
+            "gated_rescale": quantization.params.get("gated_rescale"),
         }
         if quantization is not None and equalization_digest is None
         else {}

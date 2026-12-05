@@ -86,21 +86,10 @@ local harness reconstructs the converted shares and applies the float scale.
 The block ID narrows the token to that block; this does not provide full-vocabulary
 token privacy.
 
-With the pinned checkpoint cached and the `quality` extra installed, rerun
-the examples that still use this local decoder:
+### Client operators in prepared Qwen SDK requests
 
-```sh
-for method in maverick fusefss; do
-  HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
-    uv run --no-sync python "examples/papers/runnable/$method.py" \
-    --output "target/qwen-generation-$method.json"
-done
-```
-
-### Encrypted client operators in prepared Qwen SDK requests
-
-ROSETTA, NEXUS, THOR, CacheMir, and BumbleBee also ran through the normal
-prepared PLLM SDK path on the same checkpoint and literal four-token prompt.
+All seven bounded adaptations also ran through the normal prepared PLLM SDK
+path on the same checkpoint and literal four-token prompt.
 Each request returned two tokens with the same output-text digest. The benchmark
 checks passed: no plaintext prompt or token IDs were sent to providers, no
 preparation was requested during generation, and both provider processes
@@ -118,6 +107,15 @@ features during prefill and cached decode. The public embedding table,
 selected block, and offset stay inside the SDK client. In this run the lookup
 recovered all 4,480 signed INT8 values exactly against the checkpoint table.
 
+Maverick's prepared request keeps the complete layer-zero Q/K/V projection
+in the client. It uses the RAA coded evaluator for the grouped W8A8 matrix;
+other body projections use prepared workers. FuseFSS runs shared floor
+rescale and sign on 32 gated MLP channels in layer zero. Its dealer and both
+evaluators run in the client; reconstructed Q12 values go into the ordinary
+masked down projection. Both operators run in prefill and cached decode.
+The integration tests compare the coded projection with the ordinary local
+W8A8 projection and the rescale with an independent floor calculation.
+
 | Adaptation | Request time | First token |
 |---|---:|---:|
 | [ROSETTA](qwen-sdk-rosetta.json) | 17.82 s | 9.69 s |
@@ -125,6 +123,8 @@ recovered all 4,480 signed INT8 values exactly against the checkpoint table.
 | [THOR](qwen-sdk-thor.json) | 30.07 s | 18.13 s |
 | [CacheMir](qwen-sdk-cachemir.json) | 23.38 s | 12.08 s |
 | [BumbleBee](qwen-sdk-bumblebee.json) | 30.45 s | 22.00 s |
+| [Maverick](qwen-sdk-maverick.json) | 31.87 s | 17.23 s |
+| [FuseFSS](qwen-sdk-fusefss.json) | 21.59 s | 12.24 s |
 
 These single-run times come from the benchmark's request window; they exclude
 provider startup and don't establish a speedup or an FP32 quality result.
@@ -132,7 +132,7 @@ Use the `he` extra and cached checkpoint to reproduce the raw reports:
 
 ```sh
 mkdir -p target/paper-examples
-for method in rosetta nexus thor cachemir bumblebee; do
+for method in rosetta nexus thor cachemir bumblebee maverick fusefss; do
   HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
     uv run --no-sync python "examples/papers/runnable/$method.py" \
     --output "target/paper-examples/$method.json"

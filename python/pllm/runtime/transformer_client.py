@@ -1732,6 +1732,33 @@ class ClientBundle:
             result = result + stage.bias
         return np.ascontiguousarray(result, dtype=np.float32)
 
+    def local_coded_linear(self, stage_id: str, activation: np.ndarray, *, seed: bytes) -> np.ndarray:
+        from pllm import _native
+
+        stage = self.stages[stage_id]
+        if (
+            not isinstance(stage.client_weight, np.ndarray)
+            or stage.client_weight.dtype != np.int8
+            or stage.client_weight_scales is None
+            or stage.client_weight_layout != "linear"
+            or stage.weight_bits != 8 or stage.activation_bits != 8
+            or activation.shape[-1] != stage.in_features
+        ):
+            raise TransformerClientError("coded reference requires a resident local W8A8 matrix")
+        quantized = quantize_activation_per_row(activation, bits=8)
+        payload = _native.coded_delegation_local(
+            stage.out_features, stage.in_features, quantized.rows, seed,
+            stage.client_weight.tobytes(), quantized.values.tobytes(),
+        )
+        result = dequantize_matmul(
+            np.frombuffer(payload, dtype="<i4").reshape(quantized.rows, stage.out_features),
+            quantized.scales, stage.client_weight_scales,
+            output_shape=quantized.original_shape[:-1] + (stage.out_features,),
+        )
+        if stage.bias is not None:
+            result = result + stage.bias
+        return np.ascontiguousarray(result, dtype=np.float32)
+
     def local_token_lookup(self, token_ids: np.ndarray, *, repacked_binding: bytes | None = None) -> np.ndarray:
         stage = self.stages["token_lookup"]
         if stage.client_weight is None or stage.client_weight_scales is None:
