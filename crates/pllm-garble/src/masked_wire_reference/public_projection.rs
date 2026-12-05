@@ -5,6 +5,7 @@ use super::*;
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 
 const MAX_OUTPUTS: usize = 4096;
+const MAX_COEFFICIENTS: usize = 1 << 23;
 const CORRECTION: &[u8; 8] = b"PLLMPJ01";
 const OUTPUT: &[u8; 8] = b"PLLMPJ02";
 const HEADER: usize = 8 + 32 + 32;
@@ -21,6 +22,18 @@ impl<'a> Projection<'a> {
     /// Coefficients are signed Q12 encoded as canonical ring residues. Check the
     /// entire dot product against the signed ring bound before preparing masks.
     pub fn new(lanes: usize, outputs: usize, coefficients: &'a [u64]) -> Result<Self, Error> {
+        let mut sums = vec![0; outputs.min(MAX_OUTPUTS)];
+        let projection = Self::with_sums(lanes, outputs, coefficients, &mut sums)?;
+        check_sums(&sums, MAX_ACTIVATION_Q12)?;
+        Ok(projection)
+    }
+
+    fn with_sums(
+        lanes: usize,
+        outputs: usize,
+        coefficients: &'a [u64],
+        sums: &mut [u64],
+    ) -> Result<Self, Error> {
         if !(1..=MAX_LANES).contains(&lanes) || !(1..=MAX_OUTPUTS).contains(&outputs) {
             return Err(Error::Resource);
         }
@@ -33,17 +46,13 @@ impl<'a> Projection<'a> {
         hash.update(b"pllm.masked-wire.public-projection.q12-q24.v1\0");
         hash.update((lanes as u32).to_le_bytes());
         hash.update((outputs as u32).to_le_bytes());
-        for row in coefficients.chunks_exact(lanes) {
-            let mut abs_sum = 0;
+        for (row, sum) in coefficients.chunks_exact(lanes).zip(sums) {
             for &word in row {
                 if word > mask(N) {
                     return Err(Error::Domain);
                 }
-                abs_sum += signed(word, N).unsigned_abs();
+                *sum += signed(word, N).unsigned_abs();
                 hash.update(word.to_le_bytes());
-            }
-            if abs_sum > ((1 << (N - 1)) - 1) / MAX_ACTIVATION_Q12 {
-                return Err(Error::Domain);
             }
         }
         Ok(Self {
@@ -81,6 +90,15 @@ impl<'a> Projection<'a> {
     /// Consume the producer's masked output without revealing its activation.
     /// Evaluators see W(x+r) and the independently blinded correction Wr−s.
     pub fn evaluate(&self, output: MaskedOutput, correction: &[u8]) -> Result<Vec<u8>, Error> {
+        let (binding, values) = self.project(&output, correction)?;
+        Ok(frame(OUTPUT, &binding, &output.nonce, &values))
+    }
+
+    fn project(
+        &self,
+        output: &MaskedOutput,
+        correction: &[u8],
+    ) -> Result<([u8; 32], Zeroizing<Vec<u64>>), Error> {
         let binding = self.binding(&output.binding);
         let words = read_words(
             correction,
@@ -93,7 +111,242 @@ impl<'a> Projection<'a> {
         for (value, correction) in projected.iter_mut().zip(words) {
             *value = value.wrapping_sub(correction) & mask(N);
         }
-        Ok(frame(OUTPUT, &binding, &output.nonce, &projected))
+        Ok((binding, projected))
+    }
+}
+
+fn check_sums(sums: &[u64], activation: u64) -> Result<(), Error> {
+    if sums
+        .iter()
+        .any(|&sum| sum > ((1 << (N - 1)) - 1) / activation)
+    {
+        return Err(Error::Domain);
+    }
+    Ok(())
+}
+
+/// Complete public projection tiled only at the masked producer's lane bound.
+/// Coefficient layout is tile-major, with each tile stored as [outputs, lanes].
+pub struct TiledProjection<'a> {
+    tiles: Vec<Projection<'a>>,
+    lanes: usize,
+    outputs: usize,
+    gate_bound: u64,
+    up_bound: u64,
+    digest: [u8; 32],
+}
+
+impl<'a> TiledProjection<'a> {
+    pub fn coefficient_count(lanes: usize, outputs: usize) -> Result<usize, Error> {
+        if !(1..=8192).contains(&lanes) || !(1..=MAX_OUTPUTS).contains(&outputs) {
+            return Err(Error::Resource);
+        }
+        let count = lanes * outputs;
+        if count > MAX_COEFFICIENTS {
+            return Err(Error::Resource);
+        }
+        Ok(count)
+    }
+
+    /// Bounds are whole units. The trusted input owner checks them before
+    /// encoding; the evaluators only learn the public declarations.
+    pub fn new(
+        lanes: usize,
+        outputs: usize,
+        coefficients: &'a [u64],
+        gate_bound: u64,
+        up_bound: u64,
+    ) -> Result<Self, Error> {
+        if !(1..=GATE_BOUND as u64).contains(&gate_bound)
+            || !(1..=UP_BOUND as u64).contains(&up_bound)
+            || coefficients.len() != Self::coefficient_count(lanes, outputs)?
+        {
+            return Err(Error::Domain);
+        }
+        // The source residual correction is nonnegative and below 1.0, so the
+        // gate envelope also bounds absolute SiLU. Whole-unit bounds remain
+        // exact under both GapARS floors, including negative extremes.
+        let activation = gate_bound * up_bound * 4096;
+        let mut sums = vec![0; outputs];
+        let mut hash = Sha256::new()
+            .chain_update(b"pllm.masked-wire.tiled-projection.v1\0")
+            .chain_update(gate_bound.to_le_bytes())
+            .chain_update(up_bound.to_le_bytes());
+        let mut tiles = Vec::new();
+        for first in (0..lanes).step_by(MAX_LANES) {
+            let end = (first + MAX_LANES).min(lanes);
+            let tile = Projection::with_sums(
+                end - first,
+                outputs,
+                &coefficients[first * outputs..end * outputs],
+                &mut sums,
+            )?;
+            hash.update(tile.digest());
+            tiles.push(tile);
+        }
+        check_sums(&sums, activation)?;
+        Ok(Self {
+            tiles,
+            lanes,
+            outputs,
+            gate_bound,
+            up_bound,
+            digest: hash.finalize().into(),
+        })
+    }
+
+    pub fn validate_inputs(&self, gate_q24: &[i64], up_q24: &[i64]) -> Result<(), Error> {
+        self.validate_tile_inputs(self.lanes, gate_q24, up_q24)
+    }
+
+    fn validate_tile_inputs(
+        &self,
+        lanes: usize,
+        gate_q24: &[i64],
+        up_q24: &[i64],
+    ) -> Result<(), Error> {
+        if gate_q24.len() != lanes
+            || up_q24.len() != lanes
+            || gate_q24
+                .iter()
+                .any(|x| x.unsigned_abs() > self.gate_bound << 24)
+            || up_q24
+                .iter()
+                .any(|x| x.unsigned_abs() > self.up_bound << 24)
+        {
+            return Err(Error::Domain);
+        }
+        Ok(())
+    }
+
+    pub fn row(
+        &self,
+        session: [u8; 32],
+        first: u64,
+        layout: Layout,
+        material: MaterialEncoding,
+    ) -> Result<ProjectionRow<'_, 'a>, Error> {
+        first.checked_add(self.lanes as u64).ok_or(Error::Domain)?;
+        let binding =
+            binding_with_material(self.context(session, first), self.lanes, layout, material);
+        Ok(ProjectionRow {
+            projection: self,
+            session,
+            first,
+            layout,
+            material,
+            binding,
+            nonce: Sha256::new()
+                .chain_update(b"pllm.masked-wire.projected-row.v1\0")
+                .chain_update(binding),
+            words: Zeroizing::new(vec![0; self.outputs]),
+            next: 0,
+            evaluating: None,
+        })
+    }
+
+    fn context(&self, session: [u8; 32], first_tensor_index: u64) -> Context {
+        Context {
+            plan: self.digest,
+            session,
+            operation: [1; 32],
+            first_tensor_index,
+        }
+    }
+}
+
+/// Accumulates masked tiles on an evaluator, or their output masks on the
+/// trusted issuer. The combined frame binds the ordered per-tile issuances.
+pub struct ProjectionRow<'p, 'a> {
+    projection: &'p TiledProjection<'a>,
+    session: [u8; 32],
+    first: u64,
+    layout: Layout,
+    material: MaterialEncoding,
+    binding: [u8; 32],
+    nonce: Sha256,
+    words: Zeroizing<Vec<u64>>,
+    next: usize,
+    evaluating: Option<bool>,
+}
+
+impl ProjectionRow<'_, '_> {
+    pub fn next_tile(&self) -> Option<(Context, usize)> {
+        let lanes = self
+            .projection
+            .tiles
+            .get(self.next)?
+            .geometry
+            .input_elements();
+        let context = self
+            .projection
+            .context(self.session, self.first + (self.next * MAX_LANES) as u64);
+        Some((context, lanes))
+    }
+
+    fn tile(&self, binding: [u8; 32]) -> Result<&Projection<'_>, Error> {
+        let (context, lanes) = self.next_tile().ok_or(Error::Consumed)?;
+        if binding != binding_with_material(context, lanes, self.layout, self.material) {
+            return Err(Error::Context);
+        }
+        Ok(&self.projection.tiles[self.next])
+    }
+
+    fn add(&mut self, nonce: [u8; 32], words: &[u64]) {
+        self.nonce.update(nonce);
+        for (sum, word) in self.words.iter_mut().zip(words) {
+            *sum = sum.wrapping_add(*word) & mask(N);
+        }
+        self.next += 1;
+    }
+
+    pub fn prepare_next(
+        &mut self,
+        client: &mut Client,
+        gate: &[i64],
+        up: &[i64],
+    ) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        if self.evaluating == Some(true) {
+            return Err(Error::Context);
+        }
+        let tile = self.tile(client.binding)?;
+        self.projection
+            .validate_tile_inputs(tile.geometry.input_elements(), gate, up)?;
+        let input = transport::encode_input(client, gate, up)?;
+        let (release, correction) = client.prepare_public_projection(tile)?;
+        self.evaluating = Some(false);
+        self.add(release.nonce, &release.masks);
+        Ok((input, correction))
+    }
+
+    pub fn evaluate_next(&mut self, output: MaskedOutput, correction: &[u8]) -> Result<(), Error> {
+        if self.evaluating == Some(false) {
+            return Err(Error::Context);
+        }
+        let (_, projected) = self.tile(output.binding)?.project(&output, correction)?;
+        self.evaluating = Some(true);
+        self.add(output.nonce, &projected);
+        Ok(())
+    }
+
+    pub fn finish_release(self) -> Result<Release, Error> {
+        self.finish(false)
+    }
+
+    pub fn finish_masked(self) -> Result<Vec<u8>, Error> {
+        let result = self.finish(true)?;
+        Ok(frame(OUTPUT, &result.binding, &result.nonce, &result.masks))
+    }
+
+    fn finish(self, evaluating: bool) -> Result<Release, Error> {
+        if self.next != self.projection.tiles.len() || self.evaluating != Some(evaluating) {
+            return Err(Error::Context);
+        }
+        Ok(Release {
+            binding: self.binding,
+            nonce: self.nonce.finalize().into(),
+            masks: self.words,
+        })
     }
 }
 
@@ -226,6 +479,64 @@ mod tests {
         assert_eq!(release.decode(&packet, &correction), Err(Error::Context));
         assert!(matches!(
             Projection::new(1, 1, &[1 << 20]),
+            Err(Error::Domain)
+        ));
+    }
+
+    #[test]
+    fn tiled_projection_binds_tail_and_checks_the_total_accumulator_range() {
+        let lanes = MAX_LANES + 1;
+        let mut coefficients = vec![0; lanes];
+        coefficients[0] = 3;
+        coefficients[MAX_LANES] = mask(N) - 1;
+        let projection = TiledProjection::new(lanes, 1, &coefficients, 1, 1).unwrap();
+        let row = || {
+            projection
+                .row([3; 32], 0, Layout::Unfused, MaterialEncoding::Full)
+                .unwrap()
+        };
+        let mut issuer = row();
+        let mut evaluator = row();
+        assert_eq!(row().finish_masked(), Err(Error::Context));
+        while let Some((context, width)) = issuer.next_tile() {
+            let (mut client, _) = issue_reference(context, width).unwrap();
+            let output = MaskedOutput {
+                binding: client.binding,
+                nonce: client.nonce,
+                values: Zeroizing::new(
+                    client
+                        .outputs
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(|&r| (r + 7) & mask(N))
+                        .collect(),
+                ),
+            };
+            let mut inputs = vec![0; width];
+            inputs[0] = (1 << 24) + 1;
+            assert_eq!(
+                issuer.prepare_next(&mut client, &inputs, &inputs),
+                Err(Error::Domain)
+            );
+            inputs[0] = 0;
+            let (_, correction) = issuer.prepare_next(&mut client, &inputs, &inputs).unwrap();
+            evaluator.evaluate_next(output, &correction).unwrap();
+        }
+        let masked = evaluator.finish_masked().unwrap();
+        assert_eq!(
+            issuer
+                .finish_release()
+                .unwrap()
+                .decode(&masked, &masked)
+                .unwrap(),
+            vec![7]
+        );
+
+        coefficients[0] = 1 << 26;
+        coefficients[MAX_LANES] = 1 << 26;
+        assert!(matches!(
+            TiledProjection::new(lanes, 1, &coefficients, 1, 1),
             Err(Error::Domain)
         ));
     }

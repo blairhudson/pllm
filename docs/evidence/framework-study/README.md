@@ -447,29 +447,30 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
 
 ### SIGMA masked gated SiLU into public down projection
 
-The [process-separated Qwen run](qwen-sigma-masked-projection.json)
+The [full-width Qwen run](qwen-sigma-masked-projection-full.json)
 keeps the Q12 `SiLU(gate) × up` output masked as it goes into the
 public-weight down projection. Two evaluators receive masked gate/up inputs
 and one-use material from the trusted client/dealer. They evaluate the gate,
 project the masked result, and subtract a dealer correction that both removes
-the old mask and adds a fresh output mask. The client releases the Q24 projected
-result after both frames match. No gated activation, prompt, or token ID is
-sent in plaintext to either evaluator.
+the old mask and adds a fresh output mask. Each evaluator sums the masked
+projections of all 19 tiles and returns one masked Q24 row. The client releases
+the projection after both frames match. No gated activation, prompt, or token
+ID is sent in plaintext to either evaluator.
 
-This covers 32 of 4,864 layer-zero channels, projecting their contribution
-to all 896 hidden dimensions. The trusted decoder computes the remaining
-channels in FP32 and feeds the first generated token back through cached
-decode. Both tokens matched the FP32 control. This same-host run assumes
-non-colluding evaluators; it does not include protected normalization or
-softmax in the chain.
+This replaces the entire 4,864-channel layer-zero gated activation and down
+projection to 896 hidden dimensions, extending the [32-channel run](qwen-sigma-masked-projection.json).
+The trusted decoder feeds the first generated token back through cached decode.
+Both tokens matched FP32. This same-host run assumes non-colluding evaluators;
+the gate/up projections, residual, normalization, and softmax still run in
+the trusted harness.
 
 | Per phase | Prefill (3 tokens) | Decode (1 token) |
 |---|---:|---:|
 | Q24 outputs matching independent integer oracle | 2,688 | 896 |
-| Maximum absolute error vs. FP32 projected contribution | 0.000756 | 0.000204 |
-| Peer exchanges | 33 | 11 |
-| All-link bytes, including public weight setup | 658,452 | 525,388 |
-| Operator wall time, including setup and dealer | 30.2 ms | 14.1 ms |
+| Maximum absolute error vs. FP32 projection | 0.008964 | 0.007140 |
+| Peer exchanges | 627 | 209 |
+| All-link bytes, including public weight setup | 86,865,412 | 75,442,076 |
+| Operator wall time, including setup and dealer | 0.583 s | 0.274 s |
 
 With the cached checkpoint and `quality` extra:
 
@@ -478,10 +479,10 @@ mkdir -p target
 build_dir=$(mktemp -d "$PWD/target/sigma-projection.XXXXXXXX")
 CARGO_TARGET_DIR="$build_dir" cargo build --locked --offline -j 1 --release \
   -p pllm-garble --example masked_projection_probe
-HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   uv run --no-sync python -m examples.benchmarks.qwen_sigma_masked_projection \
   --probe "$build_dir/release/examples/masked_projection_probe" \
-  --output target/qwen-sigma-masked-projection.json
+  --output target/qwen-sigma-masked-projection-full.json
 ```
 
 ### Encrypted cache and affine lookup

@@ -13,8 +13,7 @@ from examples.papers.common import MODEL
 
 Q12 = 1 << 12
 Q24 = 1 << 24
-RING_MASK = (1 << 40) - 1
-CHANNELS = 32
+TILE_LANES = 256
 
 
 def projected_oracle(gate, up, weights):
@@ -31,7 +30,7 @@ def projected_oracle(gate, up, weights):
     return projected
 
 
-def benchmark(executable):
+def benchmark(executable, selected_channels):
     import torch
     from torch.nn import functional as F
 
@@ -43,31 +42,36 @@ def benchmark(executable):
     width, channels = mlp.down_proj.weight.shape
     if (width, channels) != (896, 4864) or mlp.down_proj.bias is not None:
         raise ValueError("unexpected Qwen layer-zero down projection")
-    selected_weights = mlp.down_proj.weight[:, :CHANNELS]
-    weights = (selected_weights.double() * Q12).floor().to(torch.int64).tolist()
-    residues = [weight & RING_MASK for row in weights for weight in row]
+    if not 1 <= selected_channels <= channels:
+        raise ValueError("selected channels exceed Qwen MLP width")
+    selected_weights = mlp.down_proj.weight[:, :selected_channels]
+    quantized = (selected_weights.double() * Q12).floor().to(torch.int64)
+    weights = quantized.tolist()
+    tiled_weights = torch.cat([tile.flatten() for tile in quantized.split(TILE_LANES, dim=1)]).tolist()
     phases = iter(("prefill", "decode"))
     reports = {}
 
     def replace(hidden_states):
         phase = next(phases)
         gate, up = mlp.gate_proj(hidden_states), mlp.up_proj(hidden_states)
-        gate_tile, up_tile = gate[0, :, :CHANNELS], up[0, :, :CHANNELS]
+        gate_tile, up_tile = gate[0, :, :selected_channels], up[0, :, :selected_channels]
+        if not (torch.isfinite(gate_tile).all() and torch.isfinite(up_tile).all()):
+            raise ValueError("nonfinite masked projection inputs")
         gate_q24 = (gate_tile.double() * Q24).floor().to(torch.int64).tolist()
         up_q24 = (up_tile.double() * Q24).floor().to(torch.int64).tolist()
         before = os.times()
         result = subprocess.run(
             [executable.resolve()],
-            input=json.dumps([gate_q24, up_q24, residues, width]),
+            input=json.dumps([gate_q24, up_q24, tiled_weights, width]),
             text=True,
             stdout=subprocess.PIPE,
             check=True,
-            timeout=90,
+            timeout=240,
         )
         after = os.times()
         report = json.loads(result.stdout)
-        if report["debug_assertions"]:
-            raise RuntimeError("build masked_projection_probe in release mode")
+        if report["debug_assertions"] or report["max_tile_lanes"] != TILE_LANES or report["evaluator_processes"] != 2:
+            raise RuntimeError("expected release probe with two evaluators and matching tile width")
         values = report.pop("outputs_q24")
         if values != projected_oracle(gate_q24, up_q24, weights):
             raise RuntimeError(f"{phase}: projected result differs from the Q24 integer oracle")
@@ -81,8 +85,10 @@ def benchmark(executable):
             after.children_user - before.children_user + after.children_system - before.children_system
         )
         reports[phase] = report
-        remaining = F.silu(gate[..., CHANNELS:]) * up[..., CHANNELS:]
-        return projected + F.linear(remaining, mlp.down_proj.weight[:, CHANNELS:])
+        if selected_channels < channels:
+            remaining = F.silu(gate[..., selected_channels:]) * up[..., selected_channels:]
+            projected = projected + F.linear(remaining, mlp.down_proj.weight[:, selected_channels:])
+        return projected
 
     start = perf_counter()
     with patch.object(mlp, "forward", replace):
@@ -95,13 +101,13 @@ def benchmark(executable):
         "revision": MODEL.revision,
         "prompt": PROMPT,
         "scope": (
-            "Same-host non-colluding evaluator reference. The trusted harness supplies the first 32 "
+            f"Same-host non-colluding evaluator reference. The trusted harness supplies {selected_channels} "
             "layer-zero gate/up channels after FP32 projection. Two separate evaluators run SIGMA "
             "Q12 gated SiLU and its public-weight Q24 down projection to all 896 outputs. The gated "
-            "wire remains masked between the two operations; the client receives only masked "
-            "projected outputs from the two evaluators. The trusted decoder uses the released "
-            "projection with the remaining FP32 channels; an independent oracle is computed only "
-            "for validation."
+            "wire remains masked between the two operations; each evaluator accumulates masked Q24 "
+            "tile projections and returns one final masked row. The trusted decoder uses the released "
+            "projection for prefill and actual token-feedback decode. Any unselected channels use FP32; "
+            "an independent oracle is computed only for validation."
         ),
         "provider_view": {
             "public": ["dimensions", "phase row counts", "session binding", "Q12 projection weights"],
@@ -112,7 +118,7 @@ def benchmark(executable):
             "plaintext_prompt_or_token_ids_sent": False,
             "clear_gated_wire_sent": False,
         },
-        "channels": CHANNELS,
+        "channels": selected_channels,
         "output_width": width,
         "control_ids": control,
         "selected_ids": selected,
@@ -126,10 +132,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--channels", type=int, default=4864)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark(args.probe)
+    report = benchmark(args.probe, args.channels)
     with args.output.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")

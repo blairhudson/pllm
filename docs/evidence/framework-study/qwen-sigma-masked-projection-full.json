@@ -1,0 +1,85 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "user: hi",
+  "scope": "Same-host non-colluding evaluator reference. The trusted harness supplies 4864 layer-zero gate/up channels after FP32 projection. Two separate evaluators run SIGMA Q12 gated SiLU and its public-weight Q24 down projection to all 896 outputs. The gated wire remains masked between the two operations; each evaluator accumulates masked Q24 tile projections and returns one final masked row. The trusted decoder uses the released projection for prefill and actual token-feedback decode. Any unselected channels use FP32; an independent oracle is computed only for validation.",
+  "provider_view": {
+    "public": [
+      "dimensions",
+      "phase row counts",
+      "session binding",
+      "Q12 projection weights"
+    ],
+    "protected": [
+      "one party's one-use material",
+      "masked gate/up inputs",
+      "masked projection correction",
+      "masked peer frames",
+      "masked projected output"
+    ],
+    "plaintext_prompt_or_token_ids_sent": false,
+    "clear_gated_wire_sent": false
+  },
+  "channels": 4864,
+  "output_width": 896,
+  "control_ids": [
+    11,
+    358
+  ],
+  "selected_ids": [
+    11,
+    358
+  ],
+  "generation_seconds_with_oracle": 2.141557916998863,
+  "fp32_control_seconds": 0.10078862495720387,
+  "prefill": {
+    "bytes": {
+      "dealer_material": 14881560,
+      "dealer_projection_correction": 825360,
+      "masked_client_inputs": 300504,
+      "peer_frames_with_lengths": 1084140,
+      "projected_client_outputs": 43440,
+      "setup_geometry_session_and_public_weights": 69730392,
+      "telemetry": 16
+    },
+    "debug_assertions": false,
+    "evaluator_processes": 2,
+    "gate_bound": 6,
+    "max_tile_lanes": 256,
+    "peer_rounds": 627,
+    "seconds": {
+      "client_dealer": 0.35060758,
+      "total": 0.583053041,
+      "child_cpu": 1.01
+    },
+    "up_bound": 4,
+    "max_abs_error_vs_fp32_projection": 0.008963465690612793,
+    "exact_q24_outputs": 2688,
+    "all_link_bytes": 86865412
+  },
+  "decode": {
+    "bytes": {
+      "dealer_material": 4960520,
+      "dealer_projection_correction": 275120,
+      "masked_client_inputs": 100168,
+      "peer_frames_with_lengths": 361380,
+      "projected_client_outputs": 14480,
+      "setup_geometry_session_and_public_weights": 69730392,
+      "telemetry": 16
+    },
+    "debug_assertions": false,
+    "evaluator_processes": 2,
+    "gate_bound": 6,
+    "max_tile_lanes": 256,
+    "peer_rounds": 209,
+    "seconds": {
+      "client_dealer": 0.117217125,
+      "total": 0.274365209,
+      "child_cpu": 0.6100000000000001
+    },
+    "up_bound": 4,
+    "max_abs_error_vs_fp32_projection": 0.007139921188354492,
+    "exact_q24_outputs": 896,
+    "all_link_bytes": 75442076
+  }
+}
