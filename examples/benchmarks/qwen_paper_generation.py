@@ -2,9 +2,8 @@
 
 import argparse
 from importlib import import_module
-
-from examples.papers.common import parse_report_arguments
-from examples.papers.qwen_generation import write_report
+import json
+from pathlib import Path
 
 
 METHODS = ("maverick", "rosetta", "nexus", "thor", "cachemir", "bumblebee", "fusefss")
@@ -19,8 +18,13 @@ def benchmark(method):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("method", choices=METHODS)
-    args = parse_report_arguments(parser, argv)
-    write_report(benchmark(args.method), args.output)
+    parser.add_argument("--output", type=Path, required=True, help="write JSON to a new file")
+    args = parser.parse_args(argv)
+    if args.output.exists() or not args.output.parent.is_dir():
+        parser.error("--output must be a new file in an existing directory")
+    document = json.dumps(benchmark(args.method), indent=2, allow_nan=False) + "\n"
+    with args.output.open("x", encoding="utf-8") as stream:
+        stream.write(document)
 
 
 if __name__ == "__main__":

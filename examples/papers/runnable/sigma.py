@@ -1,21 +1,42 @@
 """SIGMA: run masked-wire Q12 gated SiLU in the two-worker PLLM decoder."""
 
-from pllm import benchmark
-from pllm.metrics import BenchmarkTarget, Sampling, Scenario
+import argparse
+from pathlib import Path
 
-from benchmarks.research.nonlinear_decoders import configuration
-from examples.papers.common import MODEL, report_arguments
+from pllm import Deployment, ExecutionBudget, Experiment, Model, benchmark
+from pllm.metrics import BenchmarkTarget, Sampling, Scenario
+from pllm.nonlinear import MaskedWireGatedMultiplyQ12
+from pllm.profiles import TwoOnlineOffsetCpu
+from pllm.protocols import ClientBundleTransport, TwoOnlineOffsetLinear
+from pllm.quantization import SymmetricPerRow
+
+
+def configuration():
+    model = Model.hf(
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        revision="7ae557604adf67be50417f59c2c2f167def9a775",
+        local_files_only=True,
+    )
+    return Experiment(
+        "sigma-masked-wire",
+        TwoOnlineOffsetCpu(
+            model,
+            quantization=SymmetricPerRow(weight_bits=8, activation_bits=8),
+            nonlinear=MaskedWireGatedMultiplyQ12(
+                layout="unfused", dispatch="overlap", material_encoding="seeded",
+            ),
+            linear=TwoOnlineOffsetLinear(),
+            delivery=ClientBundleTransport("artifacts", compression="zlib", storage="paged", batch_objects=64),
+        ),
+        Deployment.local(root="."),
+        ExecutionBudget(max_input_tokens=64, max_new_tokens=2, requests=1),
+    )
 
 
 def experiment(output):
     # Public weights, protected linear and gated MLP regions, trusted client decoder state.
-    masked_wire = configuration("unfused", model=MODEL).with_params(
-        name="sigma-masked-wire",
-        pipeline__nonlinear__dispatch="overlap",
-        pipeline__nonlinear__material_encoding="seeded",
-    )
     target = BenchmarkTarget.response(
-        masked_wire, scenario=Scenario.cold(max_output_tokens=2),
+        configuration(), scenario=Scenario.cold(max_output_tokens=2),
         expected_input_tokens=30, expected_output_tokens=2,
     )
     return benchmark(target, inputs={"prompt": "Hi"}, output=output,
@@ -23,7 +44,11 @@ def experiment(output):
 
 
 def main(argv=None):
-    args = report_arguments(__doc__, argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True, help="write JSON to a new file")
+    args = parser.parse_args(argv)
+    if args.output.exists() or not args.output.parent.is_dir():
+        parser.error("--output must be a new file in an existing directory")
     result, = experiment(args.output).results
     status = result.to_dict()["status"]
     print(f"SIGMA: {status}; report: {args.output}")

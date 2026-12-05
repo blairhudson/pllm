@@ -91,7 +91,7 @@ With the pinned checkpoint cached and the `quality` and `he` extras installed:
 ```sh
 for method in maverick rosetta nexus thor cachemir bumblebee fusefss; do
   HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
-    uv run --no-sync python -m "examples.papers.runnable.$method" \
+    uv run --no-sync python "examples/papers/runnable/$method.py" \
     --output "target/qwen-generation-$method.json"
 done
 ```

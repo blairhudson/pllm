@@ -1,6 +1,6 @@
 # Paper experiments
 
-Start with the [ten runnable Qwen examples](runnable/README.md): one short
+Start with the [ten runnable Qwen examples](runnable/README.md): one standalone
 file per paper, with the execution and prompt-privacy scope for each. The
 canonical declarations and historical experiments below have different scopes.
 

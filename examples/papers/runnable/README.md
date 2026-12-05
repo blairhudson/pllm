@@ -1,6 +1,6 @@
 # Ten runnable paper adaptations
 
-One Python file per paper, all on the open-weight
+One standalone Python file per paper, all on the open-weight
 [`Qwen/Qwen2.5-0.5B-Instruct` checkpoint][qwen] at revision
 `7ae557604adf67be50417f59c2c2f167def9a775`. The examples use PLLM's runtime
 and operators to reproduce the techniques listed below. They do not try to
@@ -25,12 +25,14 @@ offline and write an ordinary JSON report to a new file:
 ```sh
 mkdir -p target/paper-examples
 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=2 VECLIB_MAXIMUM_THREADS=2 \
-  uv run --no-sync python -m examples.papers.runnable.fusefss \
+  uv run --no-sync python examples/papers/runnable/fusefss.py \
   --output target/paper-examples/fusefss.json
 ```
 
 Replace `fusefss` in both places with any file stem below. Use the fixed public
 prompts: the local operator reports include the prompt and generated text.
+You can copy any script out of the repo and run `python /path/to/script.py`
+with the same installed dependencies and cached checkpoint.
 
 | Example | What runs | Execution boundary |
 |---|---|---|
@@ -49,9 +51,7 @@ The three full PLLM requests run separate local roles and keep the prompt at
 the trusted client under their respective protocol assumptions. Co-location
 doesn't demonstrate non-collusion. GKM and SIGMA need several GiB of host
 headroom, and SIGMA can take many minutes. Normal admission and timeout checks
-apply. The shared compositions are defined in [GKM](../gkm.py),
-[prepared PUMA](../puma_prepared.py), and the
-[masked-wire decoder recipe](../../../benchmarks/research/nonlinear_decoders.py).
+apply. Each script defines its own PLLM composition.
 
 The seven operator examples use a trusted local Transformers decoder. Each
 feeds the first generated token back through the live PLLM operator to produce

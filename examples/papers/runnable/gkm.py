@@ -1,15 +1,70 @@
 """GKM: generate against public weights with two workers and verify before output."""
 
-from pllm import benchmark
-from pllm.metrics import BenchmarkTarget, Sampling, Scenario
+import argparse
+from pathlib import Path
 
-from examples.papers.common import report_arguments
-from examples.papers.gkm import benchmark_experiment
+from pllm import Deployment, ExecutionBudget, Experiment, Model, Pipeline, benchmark
+from pllm.kernels import Cpu
+from pllm.metrics import BenchmarkTarget, Sampling, Scenario
+from pllm.nonlinear import F32Activation
+from pllm.numeric import Q11I16Ring64Boundary
+from pllm.operators import (
+    F32Add,
+    F32AddBias,
+    F32CausalAttention,
+    F32Multiply,
+    F32RmsNorm,
+    F32Rotary,
+    FullVocabularyHead,
+    GreedySelection,
+)
+from pllm.protocols import (
+    OpenWeightVerifiableOutsourcing,
+    TwoShareInput,
+    VerifiedPublicF32Lookup,
+)
+from pllm.roles import TwoOnlineDelegationRoles
+from pllm.state import ClientLocalKv
+from pllm.verification import PublishedLinearVerify
+
+
+def configuration():
+    model = Model.hf(
+        "Qwen/Qwen2.5-0.5B-Instruct",
+        revision="7ae557604adf67be50417f59c2c2f167def9a775",
+        local_files_only=True,
+    )
+    return Experiment(
+        "gkm-benchmark",
+        Pipeline(model, components={
+            "linear": OpenWeightVerifiableOutsourcing(
+                capacity="decoder", sharing="full", generation="fixed_length_greedy",
+            ),
+            "input": TwoShareInput(),
+            "lookup": VerifiedPublicF32Lookup(),
+            "numeric": Q11I16Ring64Boundary(),
+            "rmsnorm": F32RmsNorm(epsilon="source"),
+            "rotary": F32Rotary(configuration="source"),
+            "attention": F32CausalAttention(heads="source", kv="state"),
+            "activation": F32Activation(function="source"),
+            "multiply": F32Multiply(),
+            "bias": F32AddBias(placement="after-reconstruction"),
+            "add": F32Add(),
+            "head": FullVocabularyHead(linear="linear", rows="last-prefill-and-each-decode"),
+            "selection": GreedySelection(eos="continue", logits="complete"),
+            "verification": PublishedLinearVerify(acceptance="request"),
+            "topology": TwoOnlineDelegationRoles(),
+            "state": ClientLocalKv(),
+            "kernels": Cpu(threads=1),
+        }),
+        Deployment.local(root="target/paper-benchmarks/gkm-deployment"),
+        ExecutionBudget(requests=1, max_input_tokens=32, max_new_tokens=2),
+    )
 
 
 def experiment(output):
     target = BenchmarkTarget.response(
-        benchmark_experiment(),  # Two shares, Q11/ring64, client-local KV, final verification.
+        configuration(),
         scenario=Scenario.cold(max_output_tokens=2),
         expected_input_tokens=30,
         expected_output_tokens=2,
@@ -19,7 +74,11 @@ def experiment(output):
 
 
 def main(argv=None):
-    args = report_arguments(__doc__, argv)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True, help="write JSON to a new file")
+    args = parser.parse_args(argv)
+    if args.output.exists() or not args.output.parent.is_dir():
+        parser.error("--output must be a new file in an existing directory")
     result, = experiment(args.output).results
     status = result.to_dict()["status"]
     print(f"GKM: {status}; report: {args.output}")
