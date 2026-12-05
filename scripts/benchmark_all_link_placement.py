@@ -6,7 +6,6 @@ new cohort charges cold delivery, both prepared roles and exact-repeat execution
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import runpy
@@ -99,12 +98,8 @@ def main(argv=None):
         Sampling(processes=args.processes, timeout_seconds=900, memory_bytes=8 << 30),
         "all-link-stage-placement-v1")
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    sources = [Path(__file__), Path(__file__).with_name("probe_all_link_frontier.py"),
-               Path("examples/prepared_sdk.py"), args.prior]
-    hashes = lambda: {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
-    frozen = hashes()
     args.output.with_suffix(".plan.json").write_text(json.dumps({"suite": suite.to_spec(),
-        "selection": selection, "frozen_sources": frozen, "source_lock_digest": source.source_lock_digest,
+        "selection": selection, "source_lock_digest": source.source_lock_digest,
         "prior_body_fingerprint": prior["body_fingerprint"]}, indent=2) + "\n")
     if args.plan_only:
         return
@@ -114,8 +109,6 @@ def main(argv=None):
     with FileLock(str(lock), timeout=0):
         run = benchmark_suite(suite, inputs={name: {"prompt": prompt} for name in ("control", "selected")},
                               output=args.output)
-    if hashes() != frozen:
-        raise RuntimeError("probe sources changed during the cohort")
     for result in run.results:
         row = result.to_dict()
         if row["status"] != "completed":

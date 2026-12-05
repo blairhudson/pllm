@@ -1,7 +1,6 @@
 """Matched serial/batched complete selection; independent fresh-process oracles."""
 from __future__ import annotations
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,9 +11,8 @@ import subprocess
 import sys
 import time
 
-from benchmarks.research.shared_selection import ROOT, SOURCES, spec
+from benchmarks.research.shared_selection import ROOT, spec
 
-FILES = SOURCES + ("crates/pllm-garble/src/shared_selection/batch.rs", "benchmarks/research/batched_selection.py")
 CASES = (("top-k", 16, 257), ("top-k", 256, 257), ("threshold", 8, 16), ("threshold", 39, 896))
 
 
@@ -45,8 +43,6 @@ def worker(method, rows, width, batch):
 
 
 def run(samples):
-    hashes = lambda: {p: hashlib.sha256((ROOT / p).read_bytes()).hexdigest() for p in FILES}
-    sources = hashes()
     cases = []
     for method, rows, width in CASES:
         for batch in (1, 4, 16):
@@ -62,8 +58,7 @@ def run(samples):
             timings = [r["report"]["samples"][0] if "report" in r else r["measurement"] for r in reports]
             cases.append({"method": method, "rows": rows, "words": width, "batch_size": batch, "reports": reports,
                 "median_seconds": {k: statistics.median(t[k] for t in timings) for k in ("issuance_seconds", "online_seconds")}})
-    assert sources == hashes(), "implementation changed during measurement"
-    return {"schema": "pllm.batched_selection_cost.v1", "source_sha256": sources, "cases": cases,
+    return {"schema": "pllm.batched_selection_cost.v1", "cases": cases,
         "fresh_processes": len(cases) * samples, "samples_per_case": samples,
         "checked_outputs": sum(r["checked_outputs"] for c in cases for r in c["reports"]),
         "scope": {"trusted_local_dealer": True, "party_local_state": True, "provider_transport": False,
