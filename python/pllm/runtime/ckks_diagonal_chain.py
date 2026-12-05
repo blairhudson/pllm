@@ -64,6 +64,7 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False):
     product = a.multiply(query, key)
     # Feature wraps are periodic: each feature receives the same diagonal scores.
     scores = _sum(a, _sum(a, product, ROTATIONS[1], 8), ROTATIONS[2], 8)
+    del product
     if nexus:
         # Q already carries the public base scale and a zero on masked lanes.
         base = a.add_plain(scores, _repeat(a, _nexus_base_scale(a.context, active, mask)))
@@ -87,9 +88,12 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False):
 
 
 class EncryptedDiagonalAttention:
-    def __init__(self, client, provider, *, nexus=False):
+    def __init__(self, client, provider, *, nexus=False, resident_cache=False):
+        if nexus and resident_cache:
+            raise ValueError("resident diagonal cache requires the polynomial softmax schedule")
         self.client, self.provider = client, provider
         self.nexus = nexus
+        self.resident_cache = resident_cache
         self.operation_counts = {}
 
     def context(self, query, key, value, scaling):
@@ -97,28 +101,37 @@ class EncryptedDiagonalAttention:
             raise ValueError("encrypted diagonal attention schedule is complete")
         ordinal = self.client.next_ordinal
         rows, prefix = SHAPES[ordinal]
-        if (query.shape != (rows, FEATURES) or key.shape != (prefix, FEATURES)
+        first = prefix - rows if self.resident_cache else 0
+        if (query.shape != (rows, FEATURES) or key.shape != (prefix - first, FEATURES)
                 or value.shape != key.shape or not all(np.isfinite(x).all() for x in (query, key, value))):
             raise ValueError("input differs from the fixed encrypted diagonal attention schedule")
 
-        # Subtract a common key from every K vector. This implements a
-        # softmax-invariant row shift without computing a plaintext score.
+        # A common first-key shift preserves the score spread. With a
+        # resident cache, send raw K and an encrypted broadcast anchor once.
         q = np.pad(query.T * scaling, ((0, 0), (0, ROWS - rows)))[:, None, :]
-        relative_key = key - key[0]
+        packed_keys = key if self.resident_cache else key - key[0]
         if self.nexus:
             # Split the public 1/256 factor across both inputs to avoid
             # encoding Q at a much smaller magnitude before encryption.
             divisor = math.sqrt(NEXUS_DENOMINATOR)
             q = q * (_nexus_base_scale(self.client.context, *_layout(ordinal)) / divisor)
-            relative_key = relative_key / divisor
+            packed_keys = packed_keys / divisor
         else:
             q = q / 2
-        k = np.pad(relative_key.T, ((0, 0), (0, POSITIONS - prefix)))[:, _KEY]
-        v = np.pad(value.T, ((0, 0), (0, POSITIONS - prefix)))[:, _KEY]
+            if self.resident_cache:
+                # Invalid diagonals contain the anchor after the provider
+                # subtracts it from zero padding. Keep those scores at zero
+                # rather than evaluating the polynomial outside its domain.
+                q = q * _layout(ordinal)[1]
+        padding = ((0, 0), (first, POSITIONS - prefix))
+        k = np.pad(packed_keys.T, padding)[:, _KEY]
+        v = np.pad(value.T, padding)[:, _KEY]
         request = self.client.request(_repeat(self.client, q), unit_bound=False)
         operands = self.client.encrypt_frame(_repeat(self.client, k)) + self.client.encrypt_frame(
             _repeat(self.client, v),
         )
+        if self.resident_cache and first == 0:
+            operands += self.client.encrypt_frame(_repeat(self.client, key[0, :, None, None]))
         reply = self.provider.exchange("evaluate", request + operands)
         context = self.client.receive(reply.payload, OUTPUT_DEPTH)
         self.operation_counts = reply.header["operation_counts"]

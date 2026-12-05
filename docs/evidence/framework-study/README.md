@@ -268,6 +268,30 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   --output target/qwen-cachemir-gqa.json
 ```
 
+#### Resident encrypted K/V through encrypted normalization
+
+The [resident attention run](qwen-cachemir-resident-attention.json) closes
+the score-to-context path for one layer-zero Qwen head. The evaluator holds
+encrypted K/V and the broadcast first-key anchor. At decode it adds only the
+new K/V row to the cached ciphertexts, then runs diagonal scores, bounded
+polynomial softmax and the value contraction. The client decrypts only the
+context and feeds the selected token back into Qwen.
+
+Both token IDs matched FP32 across four prefill rows and one cached decode.
+Across 320 context values, maximum CKKS error against the clear recipe was
+`0.00000663`; maximum recipe error versus FP32 was `0.000000904`. First token
+took 6.44 s including setup and numerical checks. Traffic totaled 568.12 MB,
+including 511.98 MB of setup. Decode still sends two full-width ciphertexts;
+the sparse update saves retransmitting old values, with no wire-byte saving
+at this packing size. This experiment starts with client-side projections
+and uses a fixed two-phase diagonal layout without bootstrapping.
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_thor_diagonal_attention \
+  --resident-cache --output target/qwen-cachemir-resident-attention.json
+```
+
 ### BumbleBee packed projection and BFV-to-share conversion
 
 The [Qwen projection benchmark](qwen-bumblebee-linear.json) replaced the full

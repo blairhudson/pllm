@@ -23,7 +23,10 @@ GQA_CACHE = "interleaved_gqa"
 DIAGONAL_ATTENTION = "diagonal_attention"
 ENCRYPTED_DIAGONAL_ATTENTION = "encrypted_diagonal_attention"
 NEXUS_DIAGONAL_ATTENTION = "nexus_diagonal_attention"
-_ENCRYPTED_ATTENTION_OPERATORS = (ENCRYPTED_DIAGONAL_ATTENTION, NEXUS_DIAGONAL_ATTENTION)
+RESIDENT_DIAGONAL_ATTENTION = "resident_diagonal_attention"
+_ENCRYPTED_ATTENTION_OPERATORS = (
+    ENCRYPTED_DIAGONAL_ATTENTION, NEXUS_DIAGONAL_ATTENTION, RESIDENT_DIAGONAL_ATTENTION,
+)
 
 
 def _options(operator, width, queries):
@@ -157,6 +160,8 @@ def _serve(channel, directory):
     provider = ckks.import_provider(seal, directory, parameters, session, binding, queries, read_key)
     capacity = parameters["ciphertext_frame_bytes"]
     cache = None
+    resident_pair = None
+    negative_anchor = None
     last_read = 0
     if operator == _CACHE:
         layout = json.loads(_native.ckks_interleaved_cache_layout(width, 2, 2, interleaved.TOKENS))
@@ -167,8 +172,11 @@ def _serve(channel, directory):
     encrypted_attention = operator in _ENCRYPTED_ATTENTION_OPERATORS
     payload_limit = 3 * capacity + ckks.HEADER_BYTES if encrypted_attention else 2 * capacity
     while provider.alive:
+        resident = operator == RESIDENT_DIAGONAL_ATTENTION
+        send_anchor = resident and provider.next_ordinal == 0
+        frame_limit = payload_limit + (capacity if send_anchor else 0)
         try:
-            frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=payload_limit)
+            frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=frame_limit)
         except EOFError:
             return
         if cache is not None and frame.header == {"operation": "append", "position": cache.active}:
@@ -195,15 +203,25 @@ def _serve(channel, directory):
             output = provider.evaluate(frame.payload, contract)
             reply = encode_frame({"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}, output)
         elif encrypted_attention and frame.header == {"operation": "evaluate"}:
-            if len(frame.payload) != payload_limit:
+            if len(frame.payload) != frame_limit:
                 raise ValueError("invalid CKKS attention frame length")
             ordinal = provider.next_ordinal
             end_query = ckks.HEADER_BYTES + capacity
             end_key = end_query + capacity
 
             def evaluate(arithmetic, query):
+                nonlocal resident_pair, negative_anchor
                 key = provider.load_input(frame.payload[end_query:end_key])
-                value = provider.load_input(frame.payload[end_key:])
+                end_value = end_key + capacity
+                value = provider.load_input(frame.payload[end_key:end_value])
+                if send_anchor:
+                    negative_anchor = arithmetic.negate(provider.load_input(frame.payload[end_value:]))
+                if resident_pair is not None:
+                    key = arithmetic.add(resident_pair[0], key)
+                    value = arithmetic.add(resident_pair[1], value)
+                if resident:
+                    resident_pair = (key, value)
+                    key = arithmetic.add(key, negative_anchor)
                 return chain.evaluate(
                     arithmetic, query, key, value, ordinal=ordinal, nexus=operator == NEXUS_DIAGONAL_ATTENTION,
                 )

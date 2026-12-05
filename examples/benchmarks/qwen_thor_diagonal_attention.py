@@ -99,7 +99,8 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
         raise ValueError("attention exceeds the reciprocal convergence interval")
     residual = (1 - denominator) ** (2**iterations)
     expected = (scaled @ v) * ((1 - residual) / denominator)[:, None]
-    context = engine.context(q, k, v, scaling)
+    start = prefix - rows if engine.resident_cache else 0
+    context = engine.context(q, k[start:], v[start:], scaling)
     fp32 = output[0, :, 0].numpy()
     approximation_error = float(np.max(np.abs(expected - fp32)))
     ckks_error = float(np.max(np.abs(context - expected)))
@@ -121,7 +122,7 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
     return output, weights
 
 
-def benchmark(*, encrypted_softmax=False, nexus=False):
+def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False):
     import _sealapi_cpp as seal
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -135,10 +136,14 @@ def benchmark(*, encrypted_softmax=False, nexus=False):
     tokens = tokenizer(PROMPT, add_special_tokens=False, return_tensors="pt").input_ids
     control, control_seconds, _ = generate(model, tokens)
     phases = []
-    if encrypted_softmax or nexus:
-        operator = ckks_provider.NEXUS_DIAGONAL_ATTENTION if nexus else ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION
+    if encrypted_softmax or nexus or resident_cache:
+        if resident_cache:
+            operator = ckks_provider.RESIDENT_DIAGONAL_ATTENTION
+        else:
+            operator = ckks_provider.NEXUS_DIAGONAL_ATTENTION if nexus else ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION
         width, queries = POSITIONS, 2
-        engine_type, implementation = partial(EncryptedDiagonalAttention, nexus=nexus), encrypted_attention
+        engine_type = partial(EncryptedDiagonalAttention, nexus=nexus, resident_cache=resident_cache)
+        implementation = encrypted_attention
         exponential = (
             "raises the masked exponential base to the 256th power"
             if nexus else "squares a degree-13 half-exponential polynomial"
@@ -149,6 +154,11 @@ def benchmark(*, encrypted_softmax=False, nexus=False):
             "without opening intermediates. The client decrypts only the context for use in Qwen. "
             "The clear harness checks the intermediate range and numerical parity; no bootstrap."
         )
+        if resident_cache:
+            scope += (
+                " The evaluator retains encrypted K/V and a broadcast first-key shift across "
+                "prefill and decode; only the newly appended K/V row is supplied during decode."
+            )
     else:
         operator = ckks_provider.DIAGONAL_ATTENTION
         width, queries = SLOTS, QUERIES
@@ -197,11 +207,14 @@ def main():
     method = parser.add_mutually_exclusive_group()
     method.add_argument("--encrypted-softmax", action="store_true", help="use THOR-inspired encrypted softmax")
     method.add_argument("--nexus-softmax", action="store_true", help="use NEXUS-inspired encrypted softmax")
+    method.add_argument("--resident-cache", action="store_true", help="keep one encrypted K/V pair across decode")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark(encrypted_softmax=args.encrypted_softmax, nexus=args.nexus_softmax)
+    report = benchmark(
+        encrypted_softmax=args.encrypted_softmax, nexus=args.nexus_softmax, resident_cache=args.resident_cache,
+    )
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)
         output.write("\n")

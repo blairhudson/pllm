@@ -97,8 +97,8 @@ def test_ckks_diagonal_attention_matches_dense_at_full_and_partial_prefixes(tmp_
     assert provider.process.returncode == 0
 
 
-@pytest.mark.parametrize("nexus", [False, True], ids=["thor", "nexus"])
-def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, nexus):
+@pytest.mark.parametrize("recipe", ["thor", "nexus", "resident"])
+def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, recipe):
     seal = pytest.importorskip("_sealapi_cpp")
     from pllm.runtime import ckks_provider
     from pllm.runtime.ckks_diagonal_attention import FEATURES, POSITIONS
@@ -114,17 +114,28 @@ def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, n
     )
     from pllm.runtime.ckks_softmax import NEXUS_DENOMINATOR
 
-    operator = ckks_provider.NEXUS_DIAGONAL_ATTENTION if nexus else ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION
+    operator = {
+        "thor": ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION,
+        "nexus": ckks_provider.NEXUS_DIAGONAL_ATTENTION,
+        "resident": ckks_provider.RESIDENT_DIAGONAL_ATTENTION,
+    }[recipe]
+    nexus, resident = recipe == "nexus", recipe == "resident"
     client, provider = ckks_provider.open_session(
         seal, _native, tmp_path, operator=operator,
         width=POSITIONS, queries=len(SHAPES), binding=b"\0" * 32,
     )
     rng = np.random.default_rng(1)
     key, value = rng.uniform(-0.45, 0.45, (2, 5, FEATURES))
+    if resident:
+        # Raw padding minus a large anchor would put inactive scores
+        # outside the exponential's domain. Valid relative scores are unchanged.
+        key[:, 0] -= 512
     try:
-        attention = EncryptedDiagonalAttention(client, provider, nexus=nexus)
+        attention = EncryptedDiagonalAttention(client, provider, nexus=nexus, resident_cache=resident)
         for rows, prefix in SHAPES:
             query = rng.uniform(-0.45, 0.45, (rows, FEATURES))
+            if resident:
+                query[:, 0] = 0.5
             scale = 1 / np.sqrt(FEATURES)
             scores = query @ (key[:prefix] - key[0]).T * scale
             active = np.arange(prefix - rows + 1, prefix + 1)
@@ -142,14 +153,18 @@ def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, n
             inverse = (1 - (1 - denominator)**(2**iterations)) / denominator
             expected = (scaled @ value[:prefix]) * inverse[:, None]
             np.testing.assert_allclose(expected, weights @ value[:prefix], atol=2e-5 if nexus else 1e-6, rtol=0)
+            first = prefix - rows if resident else 0
             np.testing.assert_allclose(
-                attention.context(query, key[:prefix], value[:prefix], scale),
+                attention.context(query, key[first:prefix], value[first:prefix], scale),
                 # Synthetic V reaches ±0.45; repeated squaring amplifies
                 # ciphertext noise before the contraction into these values.
                 expected, atol=1e-4 if nexus else CONTEXT_CKKS_ATOL, rtol=0,
             )
         assert client.next_ordinal == len(SHAPES)
         assert attention.operation_counts["rotations"] == 56
+        if resident:
+            # 40 per attention, two anchor shifts, two cache additions.
+            assert attention.operation_counts["ciphertext_additions"] == 84
     finally:
         client.retire()
         provider.close()
