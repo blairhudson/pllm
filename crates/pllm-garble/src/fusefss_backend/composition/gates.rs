@@ -153,7 +153,7 @@ fn tr_positive(b: &mut Builder<'_>, x: Value, shift: u8) -> Result<Value, Error>
 
 /// Source-effective signed38/Q12 SiLU, retaining ORIGINAL input in Phi.
 pub fn silu(range: InputRange, budget: &Budget) -> Result<(Plan<'_>, OutputLayout), Error> {
-    silu_inner(range, budget, None)
+    silu_inner(range, None, budget, None)
 }
 /// Same immutable schedule/numeric identity, retaining a request-owned source
 /// Table rather than copying/hashing its payload at every scalar invocation.
@@ -161,10 +161,22 @@ pub fn silu_cached<'a>(
     range: InputRange,
     cache: &super::cache::SourceTableCache<'a>,
 ) -> Result<(Plan<'a>, OutputLayout), Error> {
-    silu_inner(range, cache.budget(), Some(cache))
+    silu_inner(range, None, cache.budget(), Some(cache))
+}
+
+/// Source SiLU followed by a shared multiply and Q24-to-Q12 signed floor.
+/// The split rescale is the same numerical contract with two conversion gates.
+pub fn gated_silu_cached<'a>(
+    gate: InputRange,
+    up: InputRange,
+    split_rescale: bool,
+    cache: &super::cache::SourceTableCache<'a>,
+) -> Result<(Plan<'a>, OutputLayout), Error> {
+    silu_inner(gate, Some((up, split_rescale)), cache.budget(), Some(cache))
 }
 fn silu_inner<'a>(
     range: InputRange,
+    gated: Option<(InputRange, bool)>,
     budget: &'a Budget,
     cache: Option<&super::cache::SourceTableCache<'a>>,
 ) -> Result<(Plan<'a>, OutputLayout), Error> {
@@ -179,9 +191,28 @@ fn silu_inner<'a>(
     sub(lo.min(0), 65_536)?;
     signed50(hi.max(0))?;
     let _scratch = budget.reserve(LOWERING_SCRATCH_BYTES)?;
-    let mut b = match cache {
-        Some(c) => builder_source(b"silu", &[range], &[], 0, budget, c.numeric_revision())?,
-        None => builder(b"silu", &[range], &[], 0, budget)?,
+    let revision = cache.map_or_else(source_digest, |c| c.numeric_revision());
+    let mut b = if let Some((up, split)) = gated {
+        let (up_lo, up_hi) = up.checked()?;
+        // The source table's nonnegative correction is below 16 Q12 units.
+        // Conservatively bound both endpoints of the raw signed multiply.
+        let silu_lo = -(16 * 4096);
+        let silu_hi = hi.max(0);
+        for x in [silu_lo, silu_hi] {
+            for y in [up_lo, up_hi] {
+                mul(x, y)?;
+            }
+        }
+        builder_source(
+            b"gated-silu",
+            &[range, up],
+            &[],
+            usize::from(split),
+            budget,
+            revision,
+        )?
+    } else {
+        builder_source(b"silu", &[range], &[], 0, budget, revision)?
     };
     let table = match cache {
         Some(c) => b.source_table(c, super::cache::Kind::Silu)?,
@@ -214,6 +245,37 @@ fn silu_inner<'a>(
     let correction = b.bounded_table_lookup(index, table)?;
     let selected = b.select(negative, zero, original)?;
     let result = b.sub(selected, correction)?;
+    if let Some((_, split)) = gated {
+        let up = b.input(1)?;
+        let product = b.multiply(result, up)?;
+        let result = if split {
+            let truncated = b.convert(
+                product,
+                Operation::Tr {
+                    shift: 12,
+                    range: SignedRange::full_ring(50)?,
+                },
+                38,
+            )?;
+            b.convert(
+                truncated,
+                Operation::SignExtend {
+                    range: SignedRange::full_ring(38)?,
+                },
+                50,
+            )?
+        } else {
+            b.convert(
+                product,
+                Operation::Ars {
+                    shift: 12,
+                    range: SignedRange::full_ring(50)?,
+                },
+                50,
+            )?
+        };
+        return finish(b, &[result], &[]);
+    }
     finish(b, &[result], &[("floor", &[y]), ("index", &[index])])
 }
 

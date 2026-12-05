@@ -38,13 +38,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else if mode.as_deref() == Some(OsStr::new("--worker-b")) {
         return process::worker(1);
     }
+    #[cfg(unix)]
+    if mode.as_deref() == Some(OsStr::new("--process-projection")) {
+        return process::run_projection();
+    }
     let inputs: Vec<i64> = serde_json::from_reader(io::stdin().lock())?;
     if inputs.is_empty() || inputs.iter().any(|&x| x < RANGE.min || x > RANGE.max) {
         return Err("expected at least one input in the signed38/Q12 SiLU range".into());
     }
     #[cfg(unix)]
     if mode.as_deref() == Some(OsStr::new("--process-workers")) {
-        return process::run(&inputs);
+        return process::run(&inputs, None);
     }
     if mode.is_some() {
         return Err("unknown FuseFSS SiLU benchmark mode".into());

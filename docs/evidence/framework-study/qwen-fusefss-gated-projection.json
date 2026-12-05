@@ -1,0 +1,203 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "user: hi",
+  "scope": "Same-host reference covering the entire layer-zero gated MLP activation and down projection. Trusted harness computes gate/up projections, splits Q12 inputs and issues one-use material. Two evaluators compute source SiLU, multiply, signed floor and public Q12 down projection; only final Q24 projection shares return to the client. The trusted decoder consumes the result in prefill and actual token-feedback decode. All-role bytes include public weight setup, one-use dealer packets, client share frames, peer frames and telemetry.",
+  "provider_view": {
+    "public": [
+      "shape",
+      "rescale schedule",
+      "public Q12 down weights"
+    ],
+    "protected": [
+      "one role's input shares, dealer packets, peer frames and projected output shares"
+    ],
+    "clear_intermediate_gated_activation_sent": false,
+    "plaintext_prompt_or_token_ids_sent": false
+  },
+  "channels": 4864,
+  "output_width": 896,
+  "control_ids": [
+    11,
+    358
+  ],
+  "fp32_control_seconds": 0.10273887496441603,
+  "runs": {
+    "joined_ars": [
+      {
+        "selected_ids": [
+          11,
+          358
+        ],
+        "generation_seconds_with_oracle": 6.757274416973814,
+        "prefill": {
+          "client_setup_bytes": 69730402,
+          "client_share_bytes": 510048,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 314136576,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 41131968,
+          "peer_rounds": 852,
+          "seconds": {
+            "dealer_issue_and_export": 2.3824321920004414,
+            "process_wall": 4.153267917,
+            "child_cpu": 8.58,
+            "through_integer_verification": 4.849397333804518
+          },
+          "max_abs_error_vs_fp32": 0.00765538215637207,
+          "exact_q24_outputs": 2688,
+          "all_role_link_bytes": 425509010
+        },
+        "decode": {
+          "client_setup_bytes": 69730402,
+          "client_share_bytes": 170016,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 104712192,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 13710656,
+          "peer_rounds": 284,
+          "seconds": {
+            "dealer_issue_and_export": 0.7869644809998179,
+            "process_wall": 1.474014833,
+            "child_cpu": 3.12,
+            "through_integer_verification": 1.8094931670930237
+          },
+          "max_abs_error_vs_fp32": 0.0080413818359375,
+          "exact_q24_outputs": 896,
+          "all_role_link_bytes": 188323282
+        }
+      },
+      {
+        "selected_ids": [
+          11,
+          358
+        ],
+        "generation_seconds_with_oracle": 6.36132995900698,
+        "prefill": {
+          "client_setup_bytes": 69730402,
+          "client_share_bytes": 510048,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 314136576,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 41131968,
+          "peer_rounds": 852,
+          "seconds": {
+            "dealer_issue_and_export": 2.3561832480002955,
+            "process_wall": 4.137238458,
+            "child_cpu": 8.479999999999995,
+            "through_integer_verification": 4.479944207938388
+          },
+          "max_abs_error_vs_fp32": 0.00765538215637207,
+          "exact_q24_outputs": 2688,
+          "all_role_link_bytes": 425509010
+        },
+        "decode": {
+          "client_setup_bytes": 69730402,
+          "client_share_bytes": 170016,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 104712192,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 13710656,
+          "peer_rounds": 284,
+          "seconds": {
+            "dealer_issue_and_export": 0.786629721999828,
+            "process_wall": 1.470438792,
+            "child_cpu": 3.120000000000001,
+            "through_integer_verification": 1.8063088341150433
+          },
+          "max_abs_error_vs_fp32": 0.0080413818359375,
+          "exact_q24_outputs": 896,
+          "all_role_link_bytes": 188323282
+        }
+      }
+    ],
+    "split_tr_sign_extend": [
+      {
+        "selected_ids": [
+          11,
+          358
+        ],
+        "generation_seconds_with_oracle": 6.445856207981706,
+        "prefill": {
+          "client_setup_bytes": 69730402,
+          "client_share_bytes": 510048,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 310050816,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 43935648,
+          "peer_rounds": 894,
+          "seconds": {
+            "dealer_issue_and_export": 2.406682226000228,
+            "process_wall": 4.199457791,
+            "child_cpu": 8.65,
+            "through_integer_verification": 4.539378707995638
+          },
+          "max_abs_error_vs_fp32": 0.00765538215637207,
+          "exact_q24_outputs": 2688,
+          "all_role_link_bytes": 424226930
+        },
+        "decode": {
+          "client_setup_bytes": 69730402,
+          "client_share_bytes": 170016,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 103350272,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 14645216,
+          "peer_rounds": 298,
+          "seconds": {
+            "dealer_issue_and_export": 0.7987716769998406,
+            "process_wall": 1.495488542,
+            "child_cpu": 3.1899999999999986,
+            "through_integer_verification": 1.8331065410748124
+          },
+          "max_abs_error_vs_fp32": 0.0080413818359375,
+          "exact_q24_outputs": 896,
+          "all_role_link_bytes": 187895922
+        }
+      },
+      {
+        "selected_ids": [
+          11,
+          358
+        ],
+        "generation_seconds_with_oracle": 6.442176792072132,
+        "prefill": {
+          "client_setup_bytes": 69730402,
+          "client_share_bytes": 510048,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 310050816,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 43935648,
+          "peer_rounds": 894,
+          "seconds": {
+            "dealer_issue_and_export": 2.4012462960004903,
+            "process_wall": 4.181128833,
+            "child_cpu": 8.650000000000002,
+            "through_integer_verification": 4.522969292011112
+          },
+          "max_abs_error_vs_fp32": 0.00765538215637207,
+          "exact_q24_outputs": 2688,
+          "all_role_link_bytes": 424226930
+        },
+        "decode": {
+          "client_setup_bytes": 69730402,
+          "client_share_bytes": 170016,
+          "client_telemetry_bytes": 16,
+          "dealer_packet_bytes": 103350272,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 14645216,
+          "peer_rounds": 298,
+          "seconds": {
+            "dealer_issue_and_export": 0.7939039659998411,
+            "process_wall": 1.489795542,
+            "child_cpu": 3.1900000000000004,
+            "through_integer_verification": 1.844850833993405
+          },
+          "max_abs_error_vs_fp32": 0.0080413818359375,
+          "exact_q24_outputs": 896,
+          "all_role_link_bytes": 187895922
+        }
+      }
+    ]
+  }
+}

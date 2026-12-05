@@ -419,6 +419,32 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
   "$build_dir/release/examples/fusefss_silu" --process-workers --samples 3
 ```
 
+#### Full-width FuseFSS gated SiLU through public down projection
+
+The [paired Qwen run](qwen-fusefss-gated-projection.json) keeps all 4,864
+layer-zero SiLU results shared through the gate/up multiply, signed Q24→Q12
+floor, and public Q12 down projection. Each evaluator accumulates its own
+projected shares; the trusted client receives only the final 896 Q24 values per
+row after combining those shares. The client computes the original gate/up
+projections and issues fresh dealer material for each tensor chunk.
+
+Both rescale schedules matched all 3,584 Q24 oracle outputs in each of two
+samples and produced the same two tokens as FP32, with actual cached feedback.
+Maximum projection error versus FP32 was `0.008042`. Joined arithmetic right
+shift used 1,136 peer exchanges across prefill and decode, versus 1,192 for
+separate truncation and sign extension. Total traffic increased from 612.12 MB
+to 613.83 MB including setup and dealer material. End-to-end benchmark times
+overlapped (6.36–6.76 s joined; 6.44–6.45 s split), so this run shows fewer
+rounds without a demonstrated wall-time gain. It covers one MLP layer in a
+same-host reference, with the rest of decoding in the trusted harness.
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_fusefss_gated_projection \
+  --probe "$build_dir/release/examples/fusefss_silu" \
+  --output target/qwen-fusefss-gated-projection.json --samples 2
+```
+
 ### SIGMA masked gated SiLU into public down projection
 
 The [process-separated Qwen run](qwen-sigma-masked-projection.json)

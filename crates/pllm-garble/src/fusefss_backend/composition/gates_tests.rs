@@ -9,6 +9,37 @@ fn full_budget() -> Budget {
 }
 
 #[test]
+fn gated_silu_rescale_modes_preserve_signed_floor_without_releasing_intermediates() {
+    use super::super::cache::{Limits, SourceTableCache};
+    let budget = full_budget();
+    let cache = SourceTableCache::new(
+        [82; 32],
+        Limits {
+            max_entries: 1,
+            max_retained_bytes: super::super::MAX_PLAN_BYTES,
+        },
+        &budget,
+    )
+    .unwrap();
+    let bound = range(-8192, 8192);
+    for split in [false, true] {
+        let (plan, layout) = gated_silu_cached(bound, bound, split, &cache).unwrap();
+        assert_eq!(layout.final_outputs, 0..1);
+        assert!(layout.intermediates.is_empty());
+        let plan = plan.repeat_tensor(2).unwrap();
+        let mask = (1 << 50) - 1;
+        assert_eq!(
+            protected(&plan, &[-4096, 4095, 4096, -4095]),
+            [(1u64 << 50) - 1101, (1u64 << 50) - 2995].map(|word| word & mask)
+        );
+    }
+    assert!(matches!(
+        gated_silu_cached(bound, range(-(1 << 48), 1 << 48), false, &cache),
+        Err(Error::Domain)
+    ));
+}
+
+#[test]
 fn complete_public_copy_cost_counts_every_lookup_and_active_row() {
     let budget = full_budget();
     // Independently counted 256-entry chunks, including complete zero-support
