@@ -16,14 +16,23 @@ PROMPT = "The quick brown fox"
 Q18 = 1 << 18
 
 
-def puma_attention_row(probe, scores, values):
+def puma_attention_row(probe, scores, values, *, query=None, keys=None):
     if not np.isfinite(scores).all() or np.max(np.abs(scores)) > 4096:
         raise ValueError("Qwen scores exceed the public Q18 interval")
     if not np.isfinite(values).all() or np.max(np.abs(values)) > 32:
         raise ValueError("Qwen values exceed the public Q18 interval")
-    scores_q18 = np.rint(scores * Q18).astype(np.int64)
     values_q18 = np.rint(values * Q18).astype(np.int64)
-    probe.stdin.write(json.dumps([scores_q18.tolist(), values_q18.ravel().tolist()]) + "\n")
+    if query is None:
+        scores_q18 = np.rint(scores * Q18).astype(np.int64)
+        inputs = [scores_q18.tolist(), values_q18.ravel().tolist()]
+    else:
+        query_q18 = np.rint(query * Q18).astype(np.int64)
+        key_t_q18 = np.rint(keys.T * Q18).astype(np.int64)
+        # Independent clear score reference from the original operands. The
+        # probe never returns reconstructed scores in shared-score mode.
+        scores_q18 = np.rint((query_q18 @ key_t_q18) / Q18).astype(np.int64)
+        inputs = [query_q18.tolist(), key_t_q18.ravel().tolist(), values_q18.ravel().tolist()]
+    probe.stdin.write(json.dumps(inputs) + "\n")
     probe.stdin.flush()
     line = probe.stdout.readline()
     if not line:
@@ -52,12 +61,16 @@ def puma_attention_row(probe, scores, values):
     report["checked_context_q18_values"] = context_q18.size
     report["max_abs_q18_error_vs_clear_recipe"] = float(np.max(np.abs(probabilities - reference)))
     report["max_abs_clear_recipe_error_vs_exact_softmax"] = float(np.max(np.abs(reference - exact)))
+    if query is not None:
+        report["max_abs_score_encoding_error_vs_clear_dot"] = float(
+            np.max(np.abs(scores_q18 / Q18 - scores))
+        )
     if report["max_abs_q18_error_vs_clear_recipe"] > 0.004:
         raise RuntimeError(f"Replicated Q18 softmax exceeds the recipe error envelope: {report}")
     return context_q18.astype(np.float64) / Q18, probabilities, report
 
 
-def attention(probe, eager, phases, module, query, key, value, attention_mask, scaling, **kwargs):
+def attention(probe, eager, phases, shared_scores, module, query, key, value, attention_mask, scaling, **kwargs):
     output, weights = eager(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
     if module.layer_idx != 0:
         return output, weights
@@ -68,7 +81,8 @@ def attention(probe, eager, phases, module, query, key, value, attention_mask, s
     scores = q @ k.T * scaling
     reports = []
     for row, width in enumerate(range(prefix - rows + 1, prefix + 1)):
-        context, probabilities, report = puma_attention_row(probe, scores[row, :width], v[:width])
+        operands = {"query": q[row] * scaling, "keys": k[:width]} if shared_scores else {}
+        context, probabilities, report = puma_attention_row(probe, scores[row, :width], v[:width], **operands)
         report["max_abs_context_error_vs_fp32"] = float(np.max(np.abs(context - output[0, row, 0].numpy())))
         reports.append(report)
         output[0, row, 0] = output.new_tensor(context)
@@ -77,7 +91,7 @@ def attention(probe, eager, phases, module, query, key, value, attention_mask, s
     return output, weights
 
 
-def benchmark(executable, *, isolated=False):
+def benchmark(executable, *, isolated=False, shared_scores=False):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from transformers.models.qwen2 import modeling_qwen2
@@ -97,7 +111,8 @@ def benchmark(executable, *, isolated=False):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
         try:
             eager = modeling_qwen2.eager_attention_forward
-            with patch.object(modeling_qwen2, "eager_attention_forward", partial(attention, probe, eager, phases)):
+            replacement = partial(attention, probe, eager, phases, shared_scores)
+            with patch.object(modeling_qwen2, "eager_attention_forward", replacement):
                 selected, seconds, first_token_seconds = generate(model, tokens)
         finally:
             probe.stdin.close()
@@ -135,6 +150,15 @@ def benchmark(executable, *, isolated=False):
             "socket_peer_bytes_including_setup_and_barriers", "client_request_bytes",
             "client_reply_bytes_including_telemetry",
         ))
+    if shared_scores:
+        report["scope"] = (
+            "Trusted local Qwen harness shares Q18 scaled Q, transposed K and V with three same-host "
+            "evaluators. They compute QK, causal softmax and weighted V in one replicated-share session "
+            "per row without returning intermediate scores. The harness reconstructs context for Qwen "
+            "and probability weights for the oracle. Public norms bound score accumulation; no input "
+            "bounds depend on individual rows. QKV projections, KV storage and token selection stay "
+            "in the trusted harness. Non-colluding local roles are assumed."
+        )
     return report
 
 
@@ -142,11 +166,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--processes", action="store_true", help="Run each role in a separate local process.")
+    parser.add_argument("--shared-scores", action="store_true", help="Also compute QK on replicated shares.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark(args.probe.resolve(strict=True), isolated=args.processes)
+    if args.shared_scores and not args.processes:
+        parser.error("--shared-scores requires --processes")
+    report = benchmark(args.probe.resolve(strict=True), isolated=args.processes, shared_scores=args.shared_scores)
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)
         output.write("\n")

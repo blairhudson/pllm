@@ -257,7 +257,7 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --output target/qwen-sdk-gkm-eight.json --output-tokens 8
 ```
 
-### Replicated PUMA causal weights and value reduction
+### Replicated PUMA causal attention
 
 The [Qwen attention benchmark](qwen-puma-softmax.json) runs one layer-zero
 head over causal widths 1–5, covering four-token prefill and cached decode.
@@ -288,6 +288,25 @@ exclude the trusted benchmark harness's own input pipe. This is a same-host,
 honest-role experiment; scoring, K/V storage, and token selection remain in
 the trusted harness.
 
+The [shared-score run](qwen-puma-qkv.json) moves the score product to the same
+three evaluators. Each gets adjacent shares of scaled Q, transposed K, and V.
+One replicated-share session per row carries the scores into causal softmax
+and the weights into the V product without opening either intermediate at a
+role. The trusted harness receives final context shares and a copy of the
+weight shares for its numerical check; it never receives score shares. Fixed
+public operand norms (16 for scaled Q, 256 for K) bound the complete score
+dot product before one Q18 truncation. The harness checks those bounds before
+sharing; the evaluators do not learn the observed norms.
+
+Both Qwen tokens matched FP32, and all 320 context words passed the integer
+check. The Q18 softmax differed from the clear recipe by at most `0.0000201`;
+the recipe differed from exact softmax by `0.00627`. Context differed from
+FP32 by at most `0.000581`. Scoring added three native rounds per row, for
+483 total. Framed peer traffic was 204,440 bytes including setup and
+barriers; client requests and replies added 125,190 bytes, for 329,630 bytes
+across role links. This covers one head of layer zero. Projection, K/V storage
+and token selection stay with the trusted harness.
+
 ```sh
 mkdir -p target
 build_dir=$(mktemp -d "$PWD/target/puma-softmax.XXXXXXXX")
@@ -299,6 +318,9 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --probe "$build_dir/release/examples/puma_softmax_probe" \
   --output target/qwen-puma-softmax.json
 ```
+
+For the shared-score run, add `--shared-scores` and use
+`--output target/qwen-puma-qkv.json`.
 
 ### Maverick coded projection in a separate process
 

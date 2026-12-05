@@ -1,8 +1,9 @@
 //! Q18 attention benchmark with same-process and isolated-process evaluators.
 use pllm_core::puma::{
     multiply::{
+        norm::RowEnergyProof,
         tensor::{Executor, Program},
-        InputBounds, Interval, MatrixShape, Operand, PartyRuntime, SetupParty,
+        InputBounds, Interval, MatrixShape, Operand, PartyRuntime, Plan, SetupParty,
     },
     Context, Error, Limits, Message, MessagePhase, Operation, Party, ReplicatedShare, WorkBudget,
 };
@@ -20,6 +21,8 @@ const ROLES: [Party; 3] = [Party::P0, Party::P1, Party::P2];
 const SCORE_LIMIT: i64 = 4096 << 18;
 const VALUE_LIMIT: i64 = 32 << 18;
 const FEATURES: usize = 64;
+const QUERY_NORM_LIMIT: i64 = 16 << 18;
+const KEY_NORM_LIMIT: i64 = 256 << 18;
 
 fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, Error> {
     let mut bytes = Zeroizing::new([0; N]);
@@ -60,16 +63,19 @@ fn begin_reduction(
 ) -> Result<Message, Error> {
     let shape = MatrixShape::new(1, weights.first().len(), FEATURES)?;
     let plan = runtime.plan_matmul(shape, bounds)?;
+    begin_matmul(runtime, plan, (weights.first(), weights.second()), values)
+}
+
+fn begin_matmul(
+    runtime: &mut PartyRuntime,
+    plan: Plan,
+    lhs: (&[u64], &[u64]),
+    rhs: (&[u64], &[u64]),
+) -> Result<Message, Error> {
     let party = runtime.party();
     let limits = Limits::default();
-    let left = plan.share_operand(
-        Operand::Left,
-        party,
-        weights.first(),
-        weights.second(),
-        limits,
-    )?;
-    let right = plan.share_operand(Operand::Right, party, values.0, values.1, limits)?;
+    let left = plan.share_operand(Operand::Left, party, lhs.0, lhs.1, limits)?;
+    let right = plan.share_operand(Operand::Right, party, rhs.0, rhs.1, limits)?;
     runtime.begin(left, right)
 }
 
@@ -127,20 +133,70 @@ fn pair(shares: &[[u64; 3]], party: Party) -> (Zeroizing<Vec<u64>>, Zeroizing<Ve
     (first, second)
 }
 
-fn checked_width(scores: &[i64], values: &[i64]) -> Result<usize, Error> {
-    let width = scores.len();
+fn check_values(width: usize, values: &[i64]) -> Result<(), Error> {
     if !(1..=5).contains(&width)
         || values.len() != width * FEATURES
         || values
             .iter()
             .any(|&x| !(-VALUE_LIMIT..=VALUE_LIMIT).contains(&x))
-        || scores
-            .iter()
-            .any(|&x| !(-SCORE_LIMIT..=SCORE_LIMIT).contains(&x))
+    {
+        return Err(Error::Bounds);
+    }
+    Ok(())
+}
+
+fn checked_width(scores: &[i64], values: &[i64]) -> Result<usize, Error> {
+    let width = scores.len();
+    check_values(width, values)?;
+    if scores
+        .iter()
+        .any(|&x| !(-SCORE_LIMIT..=SCORE_LIMIT).contains(&x))
     {
         return Err(Error::Bounds);
     }
     Ok(width)
+}
+
+fn checked_qkv_width(query: &[i64], key_t: &[i64], values: &[i64]) -> Result<usize, Error> {
+    let width = values.len() / FEATURES;
+    check_values(width, values)?;
+    let energy_ok = |mut row: std::slice::Iter<'_, i64>, stride: usize, limit: i64| {
+        row.by_ref()
+            .step_by(stride)
+            .try_fold(0i128, |sum, &x| {
+                if !(-limit..=limit).contains(&x) {
+                    return Err(Error::Bounds);
+                }
+                let x = i128::from(x);
+                Ok(sum + x * x)
+            })
+            .is_ok_and(|energy| energy <= i128::from(limit).pow(2))
+    };
+    if query.len() != FEATURES
+        || key_t.len() != FEATURES * width
+        || !energy_ok(query.iter(), 1, QUERY_NORM_LIMIT)
+        || (0..width).any(|col| !energy_ok(key_t[col..].iter(), width, KEY_NORM_LIMIT))
+    {
+        return Err(Error::Bounds);
+    }
+    Ok(width)
+}
+
+fn score_proof() -> Result<RowEnergyProof, Error> {
+    let proof = RowEnergyProof::new(
+        FEATURES,
+        InputBounds {
+            left: Interval::new(-QUERY_NORM_LIMIT, QUERY_NORM_LIMIT)?,
+            right: Interval::new(-KEY_NORM_LIMIT, KEY_NORM_LIMIT)?,
+        },
+        (QUERY_NORM_LIMIT as u128).pow(2),
+        (KEY_NORM_LIMIT as u128).pow(2),
+    )?;
+    let output = proof.output_bounds()?;
+    if output.lower() < -SCORE_LIMIT || output.upper() > SCORE_LIMIT {
+        return Err(Error::Bounds);
+    }
+    Ok(proof)
 }
 
 fn row_program(width: usize) -> Result<(Program, InputBounds, u64), Error> {
@@ -265,13 +321,13 @@ fn evaluate(scores: &[i64], values: &[i64]) -> Result<Value, Error> {
     Ok(result)
 }
 
-fn serve(mut evaluate: impl FnMut(&[i64], &[i64]) -> Result<Value, String>) -> Result<(), String> {
+fn serve(mut evaluate: impl FnMut(&[Vec<i64>]) -> Result<Value, String>) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
     for line in io::stdin().lock().lines().take(5) {
         let line = line.map_err(|error| error.to_string())?;
-        let input: Zeroizing<[Vec<i64>; 2]> =
+        let input: Zeroizing<Vec<Vec<i64>>> =
             Zeroizing::new(serde_json::from_str(&line).map_err(|error| error.to_string())?);
-        let output = evaluate(&input[0], &input[1])?;
+        let output = evaluate(&input)?;
         writeln!(stdout, "{output}")
             .and_then(|()| stdout.flush())
             .map_err(|error| error.to_string())?;
@@ -281,9 +337,10 @@ fn serve(mut evaluate: impl FnMut(&[i64], &[i64]) -> Result<Value, String>) -> R
 
 fn main() -> Result<(), String> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => {
-            serve(|scores, values| evaluate(scores, values).map_err(|error| format!("{error:?}")))
-        }
+        [] => serve(|input| match input {
+            [scores, values] => evaluate(scores, values).map_err(|error| format!("{error:?}")),
+            _ => Err("expected scores and values".into()),
+        }),
         #[cfg(unix)]
         [flag] if flag == "--processes" => process::serve(),
         #[cfg(unix)]

@@ -20,6 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_STEP_ROUNDS: usize = 128;
 const ACTIVE: u32 = 1 << 31;
+const SHARED_SCORES: u8 = 1 << 7;
 type Result<T> = std::result::Result<T, String>;
 type Incoming = [Vec<Zeroizing<Vec<u8>>>; 3];
 
@@ -187,15 +188,12 @@ fn tensor_step(mesh: &mut Mesh, evaluator: &mut Executor) -> Result<usize> {
     Err("PUMA peer round bound exceeded".into())
 }
 
-fn value_product(
+fn finish_product(
     mesh: &mut Mesh,
     runtime: &mut PartyRuntime,
-    weights: &ReplicatedShare,
-    values: (&[u64], &[u64]),
-    bounds: InputBounds,
+    first: Message,
 ) -> Result<ReplicatedShare> {
     let party = runtime.party();
-    let first = checked(begin_reduction(runtime, weights, values, bounds))?;
     let mut product = mesh.messages([first])?;
     let outgoing = checked(
         runtime.rotate(
@@ -232,13 +230,24 @@ fn value_product(
     checked(runtime.take_output())
 }
 
-fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, width: usize) -> Result<()> {
+fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, header: u8) -> Result<()> {
+    let shared_scores = header & SHARED_SCORES != 0;
+    let width = usize::from(header & !SHARED_SCORES);
     if !(1..=5).contains(&width) {
         return Err("invalid PUMA causal width".into());
     }
     let session = read(client)?;
-    let score_a = read_words(client, width)?;
-    let score_b = read_words(client, width)?;
+    let input_len = if shared_scores { FEATURES } else { width };
+    let input_a = read_words(client, input_len)?;
+    let input_b = read_words(client, input_len)?;
+    let key_t = if shared_scores {
+        Some((
+            read_words(client, FEATURES * width)?,
+            read_words(client, FEATURES * width)?,
+        ))
+    } else {
+        None
+    };
     let value_a = read_words(client, width * FEATURES)?;
     let value_b = read_words(client, width * FEATURES)?;
     let started = Instant::now();
@@ -247,7 +256,10 @@ fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, width: usize) -> Resu
     let (program, bounds, _) = checked(row_program(width))?;
     let context = checked(Context::new(session, program.digest(), 0))?;
     let reduction_work = checked(WorkBudget::product(FEATURES, true))?;
-    let work = checked(program.work_budget().checked_add(reduction_work))?;
+    let mut work = checked(program.work_budget().checked_add(reduction_work))?;
+    if shared_scores {
+        work = checked(work.checked_add(checked(WorkBudget::product(width, true))?))?;
+    }
     let limits = checked(work.limits())?;
     let party = mesh.party;
     let mut setup = checked(SetupParty::new(context, party, limits))?;
@@ -280,27 +292,42 @@ fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, width: usize) -> Resu
         return Err("unexpected PUMA seed sender".into());
     }
     checked(setup.receive_seed(checked(SeedMessage::decode(&seed, party.next(), party))?))?;
-    let runtime = checked(setup.finish())?;
-    let input = checked(Operation::new(
-        runtime.context(),
-        0,
-        Party::P0,
-        width,
-        18,
-        Limits::default(),
-    ))?;
-    let input = checked(ReplicatedShare::from_local(
-        input,
-        party,
-        &score_a,
-        &score_b,
-        Limits::default(),
-    ))?;
-    drop((score_a, score_b, seed));
+    let mut runtime = checked(setup.finish())?;
+    drop(seed);
     let setup_ns = started.elapsed().as_nanos() as u64;
     let setup_bytes = mesh.native_bytes;
     let mut rounds = 0;
     let started = Instant::now();
+    let input = if let Some((key_a, key_b)) = key_t {
+        let shape = checked(MatrixShape::new(1, FEATURES, width))?;
+        let plan = checked(runtime.plan_norm_matmul(shape, checked(score_proof())?))?;
+        let first = checked(begin_matmul(
+            &mut runtime,
+            plan,
+            (&input_a, &input_b),
+            (&key_a, &key_b),
+        ))?;
+        rounds += 3;
+        finish_product(mesh, &mut runtime, first)
+            .map_err(|error| format!("score product: {error}"))?
+    } else {
+        let input = checked(Operation::new(
+            runtime.context(),
+            0,
+            Party::P0,
+            width,
+            18,
+            Limits::default(),
+        ))?;
+        checked(ReplicatedShare::from_local(
+            input,
+            party,
+            &input_a,
+            &input_b,
+            Limits::default(),
+        ))?
+    };
+    drop((input_a, input_b));
     let instructions = program.instructions();
     let mut evaluator = checked(Executor::new(runtime, program, input))?;
     for step in 0..instructions {
@@ -308,7 +335,13 @@ fn evaluator_row(client: &mut UnixStream, mesh: &mut Mesh, width: usize) -> Resu
             .map_err(|error| format!("softmax step {step}: {error}"))?;
     }
     let (mut runtime, weights) = checked(evaluator.finish())?;
-    let context = value_product(mesh, &mut runtime, &weights, (&value_a, &value_b), bounds)
+    let first = checked(begin_reduction(
+        &mut runtime,
+        &weights,
+        (&value_a, &value_b),
+        bounds,
+    ))?;
+    let context = finish_product(mesh, &mut runtime, first)
         .map_err(|error| format!("value reduction: {error}"))?;
     let evaluation_ns = started.elapsed().as_nanos() as u64;
     checked(client.write_all(&[0]))?;
@@ -351,7 +384,7 @@ pub(super) fn evaluator(role: &str) -> Result<()> {
         if checked(client.read(&mut width))? == 0 {
             return Ok(());
         }
-        if let Err(error) = evaluator_row(&mut client, &mut mesh, width[0] as usize) {
+        if let Err(error) = evaluator_row(&mut client, &mut mesh, width[0]) {
             let bytes = error.as_bytes();
             let length = bytes.len().min(255);
             let _ = client.write_all(&[length as u8]);
@@ -400,23 +433,40 @@ impl Evaluators {
         Ok(evaluators)
     }
 
-    fn evaluate(&mut self, scores: &[i64], values: &[i64]) -> Result<Value> {
+    fn evaluate(&mut self, input: &[Vec<i64>]) -> Result<Value> {
         let started = Instant::now();
-        let width = checked(checked_width(scores, values))?;
+        let (width, header, inputs) = match input {
+            [scores, values] => {
+                let width = checked(checked_width(scores, values))?;
+                (width, width as u8, input)
+            }
+            [query, key_t, values] => {
+                let width = checked(checked_qkv_width(query, key_t, values))?;
+                (width, width as u8 | SHARED_SCORES, input)
+            }
+            _ => {
+                return Err(
+                    "expected scores and values or query, transposed keys, and values".into(),
+                )
+            }
+        };
         let (_, _, mass) = checked(row_program(width))?;
-        let scores = checked(split(scores))?;
-        let values = checked(split(values))?;
+        let words = inputs.iter().map(Vec::len).sum::<usize>();
+        let shares = inputs
+            .iter()
+            .map(|x| checked(split(x)))
+            .collect::<Result<Vec<_>>>()?;
         let session = checked(random::<32>())?;
         for (party, socket) in ROLES.into_iter().zip(&mut self.clients) {
-            checked(socket.write_all(&[width as u8]))?;
+            checked(socket.write_all(&[header]))?;
             checked(socket.write_all(&*session))?;
-            for input in [&scores, &values] {
+            for input in &shares {
                 let (a, b) = pair(input, party);
                 write_words(socket, &a)?;
                 write_words(socket, &b)?;
             }
         }
-        drop((scores, values));
+        drop(shares);
         let mut outputs = Vec::with_capacity(3);
         let mut native_peer_bytes = [[0; 3]; 3];
         let mut socket_peer_bytes = [[0; 3]; 3];
@@ -469,7 +519,7 @@ impl Evaluators {
         row["native_peer_bytes"] = json!(native_peer_bytes);
         row["native_peer_rounds"] = json!(rounds);
         row["socket_peer_bytes_including_setup_and_barriers"] = json!(socket_peer_bytes);
-        row["client_request_bytes"] = json!(3 * (33 + 16 * width * (1 + FEATURES)));
+        row["client_request_bytes"] = json!(3 * (33 + 16 * words));
         row["client_reply_bytes_including_telemetry"] = json!(3 * (16 * (width + FEATURES) + 73));
         row["party_setup_ns"] = json!(setup_ns);
         row["party_evaluation_ns"] = json!(evaluation_ns);
@@ -500,6 +550,6 @@ impl Drop for Evaluators {
 
 pub(super) fn serve() -> Result<()> {
     let mut evaluators = Evaluators::launch()?;
-    super::serve(|scores, values| evaluators.evaluate(scores, values))?;
+    super::serve(|input| evaluators.evaluate(input))?;
     evaluators.finish()
 }
