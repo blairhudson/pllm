@@ -694,7 +694,7 @@ def main():
                         model_type="qwen2", with_qkv_bias=True).resolve()), model_id="publication-lifecycle-tiny")
                 prompt = "abcde " * 14
             else:
-                prompt, _ = read_fixture(args.artifacts / "prompt.txt")
+                prompt = read_fixture(args.artifacts / "prompt.txt")
             with output.with_suffix(".prompt.txt").open("x") as file:
                 file.write(prompt)
             recipes = tiers.recipes(tiny=args.tiny, artifacts=args.artifacts, generated_source=generated)

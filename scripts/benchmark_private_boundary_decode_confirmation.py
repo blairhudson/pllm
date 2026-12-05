@@ -55,7 +55,7 @@ def main(argv=None):
                 prompt = "abcde " * 14
             else:
                 generated_source = None
-                prompt, _ = read_fixture(args.artifacts / "prompt.txt")
+                prompt = read_fixture(args.artifacts / "prompt.txt")
             suite = matched_suite(build=BuildRef.capture(), max_output_tokens=args.max_output_tokens,
                 tiny=args.tiny, artifacts=args.artifacts, generated_source=generated_source)
             exp = Experiment.from_spec(suite.cases[0].target.to_spec()["parameters"]["model"]["experiment"])

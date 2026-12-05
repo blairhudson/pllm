@@ -65,7 +65,7 @@ def main(argv=None):
                 prompt = "abcde " * 14
             else:
                 generated = None
-                prompt, _ = read_fixture(artifacts / "prompt.txt")
+                prompt = read_fixture(artifacts / "prompt.txt")
                 sources += [artifacts / "prompt.txt", artifacts / "indexed.json"]
             frozen = hashes(sources)
             identity = digest({"schema": profile.IDENTITY, "sources": frozen})

@@ -248,7 +248,7 @@ next-token marginal cost. Exact unused-output-material bytes remain null. The
 table's disclosure retains all three replicates and all five combinations;
 headline base/per-token cells stay unknown until the residual is attributed.
 
-## Replay
+## Reproduce
 
 Run from the repository root with the installed-wheel interpreter. The generated
 transport smoke uses the same five public component combinations:
@@ -272,11 +272,10 @@ target/frontier-sdk-env/bin/python scripts/benchmark_sota_combinations.py \
 ```
 
 Each output name must be fresh. Companion `.plan.json`, `.progress.json` and
-`.summary.json` files preserve the exact targets, original build, fixture hashes,
+`.summary.json` files preserve the exact targets, build, fixture descriptions,
 admission and comparison outcome. Failed or interrupted runs retain their
 completed cells; they do not resume one-use sessions or become a complete cohort.
-`--replay-plan PATH` requires the original build, paths, configurations and public
-fixture identities before execution. A changed wheel produces a new cohort.
+Each invocation produces a new cohort from the current experiment code.
 
 The private comparison salt is fresh for each complete invocation and is never
 published. Cold and repeat requests share one client within each case; different

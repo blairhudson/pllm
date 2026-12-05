@@ -52,7 +52,7 @@ def main(argv=None):
                 prompt = "abcde " * 14
             else:
                 generated = None
-                prompt, _ = read_fixture(artifacts / "prompt.txt")
+                prompt = read_fixture(artifacts / "prompt.txt")
                 sources += [artifacts / "prompt.txt", artifacts / "indexed.json"]
             # HTTP trace event implementation participates in the source lock too.
             import httpcore

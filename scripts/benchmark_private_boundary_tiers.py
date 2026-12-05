@@ -42,7 +42,7 @@ def main(argv=None):
                 prompt = "abcde " * 14
             else:
                 generated_source = None
-                prompt, _ = read_fixture(args.artifacts / "prompt.txt")
+                prompt = read_fixture(args.artifacts / "prompt.txt")
             suite = matched_suite(build=BuildRef.capture(), processes=args.processes,
                                   tiny=args.tiny, artifacts=args.artifacts, generated_source=generated_source)
             from pllm import Experiment
