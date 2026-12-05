@@ -18,7 +18,7 @@ const metrics = relationshipMetrics.map((id) => scopedMetric(card.metrics.find((
 const result = relationshipTable(cohort, values.topology, metrics, tier?.maxBytes ?? null, values['include-topologies']);
 console.log(JSON.stringify({ schema: 'pllm.research_metric_relationships.v1',
   title: cohort.title, model: cohort.model, identity: cohort.identity, evidenceTier: cohort.evidenceTier,
-  report: cohort.report, reportSha256: cohort.reportSha256, measurement: cohort.measurement ?? null,
+  report: cohort.report, measurement: cohort.measurement ?? null,
   method: 'One existing configuration summary per point; pairwise-complete raw Pearson and average-tie-rank Spearman. No cross-cohort pooling, causal inference or significance test. Leave-one-out ranges are sensitivity, not confidence intervals.',
   metrics, ...result,
   rows: result.rows.map((row) => ({ id: row.id, label: row.label, metrics: row.metrics,

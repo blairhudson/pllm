@@ -226,9 +226,8 @@ export function ResearchScorecard() {
         its RAM is the largest request-window telemetry sample, including the opening sample. TTFT measures online start to first output;
         decode throughput uses the later N−1 outputs. All-link traffic covers the recorded cold lifecycle across every directed role link.
         Whole-response MB/token includes that lifecycle's base cost; it is not incremental generation traffic.</p>}
-      <p><a href={repository + cohort.report}>Canonical report ↗</a> · <a href={withBasePath('/research/scorecard/')}>Commands and methodology</a></p>
-      <p>Report SHA-256: <code>{cohort.reportSha256}</code></p>
-      {rows.map((row) => <details key={row.id}><summary>{row.label}</summary><p>Configuration: <code>{row.configurationDigest}</code><br />Python SHA-256: <code>{row.fileSha256}</code></p>
+      <p><a href={repository + cohort.report}>Benchmark report ↗</a> · <a href={withBasePath('/research/scorecard/')}>Commands and methodology</a></p>
+      {rows.map((row) => <details key={row.id}><summary>{row.label}</summary><p>Configuration: <code>{row.configurationDigest}</code></p>
         <dl>{data.metrics.map((metric) => <div key={metric.id}><dt>{metric.label}</dt><dd>{number(row.metrics[metric.id as MetricKey])} {metric.unit}</dd></div>)}</dl>
         <pre>{JSON.stringify(row.pipeline, null, 2)}</pre></details>)}
     </details>

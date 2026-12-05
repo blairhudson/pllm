@@ -37,7 +37,7 @@ test('historical memory-blocked attempt remains supported without borrowing fres
   historical.status = 'memory-blocked-attempt';
   const base = 'docs/evidence/private-boundary-row-codec-qwen25-v1/150x64-rejected-v1/certified-head-qwen150x64-v1';
   historical.archive = {
-    report: { file: `${base}.json`, sha256: 'bf143b709597079c9bca9035a9861badb394771df4f09705f16bdd58a25f269f' },
+    report: { file: `${base}.json` },
   };
   const calls = [];
   const [entry] = rowCodecCoverage([historical], (file) => { calls.push(file); return read(file); });
@@ -61,15 +61,16 @@ test('legacy pending coverage remains valid without reading target or archive fi
   assert.match(entries[0].blockers[0], /not registered/);
 });
 
-test('only registered benchmark reports are hash checked', () => {
+test('registered benchmark reports must match their workload and attempt status', () => {
   const manifest = registry().row_codec_coverage;
   const calls = [];
   rowCodecCoverage(manifest, (file) => { calls.push(file); return read(file); });
   assert.deepEqual(calls, manifest.flatMap((entry) => Object.values(entry.archive).map(({ file }) => file)));
-  for (const file of calls) {
-    assert.throws(() => rowCodecCoverage(manifest, (path) => path === file ? Buffer.from('changed') : read(path)),
-      /Row-codec archive bytes changed/);
-  }
+  assert.equal(rowCodecCoverage(manifest, (file) => JSON.stringify(JSON.parse(read(file)))).length, 2);
+  assert.throws(() => rowCodecCoverage(manifest, (file) => file === calls[0] ? read(calls[1]) : read(file)),
+    /Row-codec report does not match coverage/);
+  assert.throws(() => rowCodecCoverage(manifest, (file) => file === calls[0] ? '{}' : read(file)),
+    /Row-codec report does not match coverage/);
 });
 
 test('coverage rejects fabricated observations, promotion, pooling and unknown fields', () => {
@@ -85,7 +86,6 @@ test('coverage rejects fabricated observations, promotion, pooling and unknown f
     (entry) => { entry.roles.pop(); },
     (entry) => { entry.status = 'memory-blocked-attempt'; },
     (entry) => { entry.archive.report.file = 'target/certified-head-qwen150x8-v1.json'; },
-    (entry) => { entry.archive.report.sha256 = 'not-a-hash'; },
     (entry) => { entry.archive.report.metrics = {}; },
     (entry) => { delete entry.archive.report; },
     (entry) => { entry.archive.progress = entry.archive.report; },

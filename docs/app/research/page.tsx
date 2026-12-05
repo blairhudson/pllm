@@ -11,8 +11,7 @@ export const metadata = {
   alternates: { canonical: '/research/', types: { 'text/markdown': markdownPathForRoute('/research/') } },
 };
 export default function Research() {
-  // Generation verifies original archive bytes before publishing this artifact.
-  // Keep repository IO/auditors out of the server-component module graph.
+  // Scorecard generation reads the benchmark reports.
   const coverage = scorecard.rowCodecCoverage;
   return <main id="main-content" className={styles.researchPage}>
     <div dangerouslySetInnerHTML={{ __html: prefixHtml(readFileSync(join(process.cwd(), 'content/research.html'), 'utf8')) }} />

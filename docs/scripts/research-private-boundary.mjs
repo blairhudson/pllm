@@ -1,4 +1,4 @@
-/** Hash-bound original SDK evidence plus its reproducible, read-only validation. */
+/** Read saved SDK measurements and check their comparison contract. */
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { clientMemoryEvidence } from './research-memory.mjs';
@@ -14,9 +14,7 @@ const median = (values) => {
 };
 
 export function privateBoundaryCohorts(spec, document, read, helpers) {
-  const controlRaw = read(spec.control);
-  check(hash(controlRaw) === spec.control_sha256, 'Private-boundary control source changed');
-  const control = JSON.parse(controlRaw);
+  const control = JSON.parse(read(spec.control));
   check(document.schema === 'pllm.private_boundary_sdk_benchmark.v1' &&
     document.scope === 'matched-sdk-response' && spec.evidenceTier === 'screen' &&
     document.complete === true && document.tiny === false && document.source_case === 'source-present' &&
@@ -26,11 +24,6 @@ export function privateBoundaryCohorts(spec, document, read, helpers) {
     document.verification.exact_full_state_parity === true && document.verification.checked_responses === document.planned_cells &&
     [document.cohort_commitment, document.source_lock_digest, document.build.expected_digest].every(digest),
   'Incomplete or changed boundary cohort');
-  check(document.driver_implementation['benchmark_private_boundary.py'] === spec.replay_sha256,
-    'Original boundary measurement driver missing');
-  for (const [file, expected] of Object.entries(document.driver_implementation)) {
-    check(hash(read(`scripts/${file}`)) === expected, 'Original boundary measurement driver changed');
-  }
   const first = document.results[0], response = first.client.responses[0], inputTokens = response.input_tokens;
   check(Number.isInteger(inputTokens) && inputTokens > 0 && inputTokens <= 4089 &&
     response.trajectory.length === 8 && [response.body_fingerprint, response.state.output, first.wan.conditions_digest].every(digest),
@@ -94,7 +87,7 @@ export function privateBoundaryCohorts(spec, document, read, helpers) {
       networkPerToken: measured.all_link_tcp_stream_bytes / 1e6 / 8 };
     const roles = Object.keys(samples[0].wan.role_parties);
     return { id: variant, label: variant === 'baseline' ? 'Local tied boundary control' : 'Private lookup + full head',
-      file: spec.frozen_factory.file, fileSha256: spec.frozen_factory.sha256,
+      file: spec.factory,
       configurationDigest: hash('pllm.configuration.v1\0' + canonical(experiment)),
       sourceLock: document.source_lock_digest, pipeline, experiment,
       reference: variant === 'baseline' ? 'prepared' : null, paper: null, publicPrefixTokens: 0,
@@ -102,9 +95,9 @@ export function privateBoundaryCohorts(spec, document, read, helpers) {
       // The measured subprocess peak omits a separate client-owned relay/parent.
       clientMemory: clientMemoryEvidence(samples.map(() => null), 'whole_client_unknown_parent_relay_excluded'),
       observedClientSubprocessPeakBytes: maximum,
-      provenance: { report: spec.report, reportSha256: spec.sha256, plan: null, planSha256: null },
-      buildDigest: document.build.expected_digest, frozenSources: document.driver_implementation,
-      replay: { originalDriver: spec.replay_file, originalDriverSha256: spec.replay_sha256,
+      provenance: { report: spec.report, plan: null },
+      buildDigest: document.build.expected_digest,
+      replay: { originalDriver: spec.replay_file,
         source: spec.report.split('/').at(-1).replace(/\.json$/, ''), case: variant,
         callable: 'recorded_contract', requiresOriginalBuildAndLifecycle: true },
       scopedTimings: { completeCellSeconds: measured.complete_case_seconds,

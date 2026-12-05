@@ -14,10 +14,6 @@ const hash = (value) => createHash('sha256').update(value).digest('hex');
 const names = ['parallel-residues-native', 'parallel-residues-byte-dot'];
 const driver = 'scripts/benchmark_private_boundary_byte_dot.py';
 const factory = 'benchmarks/research/private_boundary_byte_dot.py';
-const sourceFiles = [driver, factory, 'benchmarks/research/private_boundary_decode_confirmation.py',
-  'benchmarks/research/private_boundary_decode.py', 'benchmarks/research/private_boundary_tiers.py',
-  'benchmarks/research/historical_evidence.py', 'benchmarks/research/sota_combinations.py',
-  'scripts/benchmark_sota_combinations.py', 'examples/prepared_sdk.py', 'docs/evidence/private-boundary-qwen-control.json'];
 const canonical = (v, key = '') => {
   if (Array.isArray(v)) return `[${v.map((x) => canonical(x)).join(',')}]`;
   if (v && typeof v === 'object') return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canonical(v[k], k)}`).join(',')}}`;
@@ -111,24 +107,15 @@ function fixture() {
   const report = reportOf(document.results[0]);
   const plan = { schema: 'pllm.private_boundary_byte_dot_plan.v1', tiny: false, suite: structuredClone(suite),
     source_lock_digest: report.configuration.source_lock_digest, public_input_counts: { '150': 150 },
-    preflight: names.map((name) => ({ case: name, admission: { admitted: true } })),
-    frozen_sources: { ...Object.fromEntries(sourceFiles.map((file) => [file, hash(read(file))])),
-      'SYNTHETIC-TEST-ONLY/prompt.txt': hash('SYNTHETIC public fixture pin'),
-      'SYNTHETIC-TEST-ONLY/indexed.json': hash('SYNTHETIC public tokenizer pin') } };
+    preflight: names.map((name) => ({ case: name, admission: { admitted: true } })) };
   const spec = { id: 'SYNTHETIC-TEST-ONLY-byte-dot', adapter: 'private-boundary-byte-dot-v1', evidenceTier: 'confirmation',
     report: 'test-only/report.json', plan: 'test-only/plan.json',
-    replay_file: driver, replay_sha256: hash(read(driver)), frozen_factory: { file: factory, sha256: hash(read(factory)) } };
+    replay_file: driver, factory };
   return { document, plan, spec };
 }
 
-function evaluate(f, changeRead = null, mutateSpec = null) {
-  const files = new Map(), spec = { ...f.spec };
-  for (const [field, value, pin] of [['report', f.document, 'sha256'], ['plan', f.plan, 'plan_sha256']]) {
-    const raw = Buffer.from(JSON.stringify(value)); files.set(spec[field], raw); spec[pin] = hash(raw);
-  }
-  mutateSpec?.(spec);
-  const reader = (file) => changeRead?.(file) ?? files.get(file) ?? read(file);
-  return privateBoundaryByteDotCohorts(spec, f.document, f.plan, reader, helpers);
+function evaluate(f) {
+  return privateBoundaryByteDotCohorts(f.spec, f.document, f.plan, helpers);
 }
 const candidate = (f) => f.document.results.at(-1);
 
@@ -157,10 +144,6 @@ const mutations = {
   cap: (f) => { f.plan.output_cap = 32; },
   suite: (f) => { f.plan.suite.cases.pop(); },
   preflight: (f) => { f.plan.preflight[1].admission.admitted = false; },
-  frozenSource: (f) => { f.plan.frozen_sources[factory] = 'f'.repeat(64); },
-  missingSource: (f) => { delete f.plan.frozen_sources['examples/prepared_sdk.py']; },
-  missingArtifactPin: (f) => { delete f.plan.frozen_sources['SYNTHETIC-TEST-ONLY/prompt.txt']; },
-  snapshotEscape: (f) => { f.spec.source_snapshots = {}; },
   buildAttributes: (f) => { candidate(f).execution.build.attributes.forged = true; },
   caseDigest: (f) => { candidate(f).execution.case_digest = '0'.repeat(64); },
   suiteDigest: (f) => { candidate(f).execution.suite_digest = '0'.repeat(64); },
@@ -194,16 +177,8 @@ const mutations = {
   headPayload: (f) => { reportOf(candidate(f)).runs[0].privacy.private_boundary_head_download_bytes++; },
   trafficResidual: (f) => { reportOf(candidate(f)).traffic_decomposition.covered_lifecycle.unattributed_all_link_body_bytes--; },
 };
-for (const [name, mutate] of Object.entries(mutations)) test(`reject rehashed synthetic tamper: ${name}`, () => {
+for (const [name, mutate] of Object.entries(mutations)) test(`reject invalid synthetic measurement: ${name}`, () => {
   const f = fixture(); mutate(f); assert.throws(() => evaluate(f));
-});
-
-test('report, plan, driver and factory pins bind exact bytes', () => {
-  const f = fixture();
-  for (const field of ['sha256', 'plan_sha256', 'replay_sha256']) {
-    assert.throws(() => evaluate(f, null, (spec) => { spec[field] = '0'.repeat(64); }));
-  }
-  for (const file of [factory, driver]) assert.throws(() => evaluate(f, (path) => path === file ? Buffer.from('forged source') : null));
 });
 
 test('largest finalized whole-worker outlier controls tier, not median', () => {

@@ -15,20 +15,17 @@ const table = (head, rows) => [head, head.map(() => '---'), ...rows].map((row) =
 const link = (title, file) => `[${title}](${repository}${file})`;
 
 export function searchResults(spec, read = (file) => fs.readFileSync(path.join(root, file))) {
-  const raw = read(spec.file);
-  if (hash(raw) !== spec.sha256) throw new Error('Search evidence changed');
-  const document = JSON.parse(raw);
+  const document = JSON.parse(read(spec.file));
   const search = document.search;
   if (search.evaluations.length + search.rejections.length !== search.attempted ||
       document.candidates.length !== search.evaluations.length) throw new Error('Search attempts do not reconcile');
   const trials = document.candidates.map((candidate) => {
-    if (hash(read(candidate.configuration_file)) !== candidate.configuration_sha256) throw new Error('Search Python configuration changed');
     const evaluation = search.evaluations.find((item) => item.trial_id === candidate.name);
     if (evaluation?.result.configuration_digest !== candidate.configuration_digest || !candidate.report.checks.passed) {
       throw new Error('Search measurement identity mismatch');
     }
     return { id: candidate.name, configurationDigest: candidate.configuration_digest,
-      file: candidate.configuration_file, fileSha256: candidate.configuration_sha256,
+      file: candidate.configuration_file,
       metrics: evaluation.result.metrics, observations: reportMetrics(candidate.report), pipeline: candidate.pipeline };
   });
   return { ...spec, attempted: search.attempted, stopReason: search.stop_reason, trials,
@@ -36,23 +33,17 @@ export function searchResults(spec, read = (file) => fs.readFileSync(path.join(r
 }
 
 export function qualityResults(spec, read = (file) => fs.readFileSync(path.join(root, file))) {
-  const raw = read(spec.report), calibrationRaw = read(spec.calibration_report);
-  if (hash(raw) !== spec.sha256 || hash(calibrationRaw) !== spec.calibration_sha256) {
-    throw new Error('Quality or calibration evidence changed');
-  }
-  for (const [file, expected] of Object.entries(spec.configuration_sources)) {
-    if (hash(read(file)) !== expected) throw new Error('Quality configuration source changed');
-  }
-  const document = JSON.parse(raw), calibration = JSON.parse(calibrationRaw);
+  const document = JSON.parse(read(spec.report)), calibration = JSON.parse(read(spec.calibration_report));
   const prompts = JSON.parse(read(spec.evaluation_prompts));
-  const calibrationPrompts = JSON.parse(read(spec.calibration_prompts));
+  const calibrationInput = read(spec.calibration_prompts);
+  const calibrationPrompts = JSON.parse(calibrationInput);
   if (document.schema_version !== 'pllm.reference_quality_benchmark.v1' ||
       document.scope !== 'local-compiled-clear-kernel-prefill-reference' ||
       document.cohort.phase !== 'prefill' || document.cohort.prompt_count !== prompts.length ||
       document.cohort.input_token_counts.length !== prompts.length ||
       calibration.schema !== 'pllm.public_equalization_build.v1' ||
       calibration.source_lock_digest !== document.model.source_lock_digest ||
-      calibration.calibration_file_sha256 !== hash(read(spec.calibration_prompts)) ||
+      calibration.calibration_file_sha256 !== hash(calibrationInput) ||
       calibration.calibration_token_counts.length !== calibrationPrompts.length ||
       calibrationPrompts.some((prompt) => prompts.includes(prompt))) {
     throw new Error('Quality/calibration source, held-out cohort or scope differs');
@@ -60,7 +51,7 @@ export function qualityResults(spec, read = (file) => fs.readFileSync(path.join(
   const names = new Set();
   const rows = document.candidates.map((candidate) => {
     const config = spec.candidates[candidate.name];
-    if (!config || names.has(candidate.name) || hash(read(config.file)) !== config.sha256 ||
+    if (!config || names.has(candidate.name) ||
         candidate.configuration_digest !== config.configuration_digest || candidate.sample_count !== prompts.length) {
       throw new Error('Quality Python configuration or sample identity differs');
     }
@@ -127,7 +118,7 @@ These quality observations do not populate the performance chart's unmeasured wh
 
 ${cohort.scope}
 
-${link('Canonical report', cohort.report)} · SHA-256: \`${cohort.reportSha256}\`
+${link('Benchmark report', cohort.report)}
 
 ${table(['Experiment / Python', ...axes.map((metric) => `${metric.shortLabel} (${metric.unit})`)], cohort.rows.map((row) => [
   link(row.label, row.file), ...axes.map((metric) => number(row.metrics[metric.id]))]))}
@@ -148,7 +139,7 @@ ${table(['Experiment', ...definitions.map((metric) => `${metric.shortLabel} (${m
 ${search.attempted} attempts · ${search.trials.length} measurements · ${search.rejections.length} rejections. Stop: ${search.stopReason}.
 Uncapped native exploratory observations; these separate private salts cannot be ranked together or against the confirmed 100/40 cohort.
 
-${link('Complete search evidence, parameters and admission records', search.file)} · SHA-256: \`${search.sha256}\`
+${link('Search report and admission results', search.file)}
 
 ${table(['Trial / Python', 'Request tokens/s', 'Request seconds', 'Covered bodies MB', 'Online bodies MB'], search.trials.map((trial) => [
   link(trial.id, trial.file), number(metric(trial, 'request_tps')), number(metric(trial, 'full_seconds')),

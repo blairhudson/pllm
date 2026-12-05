@@ -298,8 +298,8 @@ sample excludes weights held by its separate local engine.
 The original comparison retained a failed aggregate **same-backend** guard while
 all individual checks passed. The published
 [explicit cross-kernel analysis](https://github.com/blairhudson/pllm/blob/main/docs/evidence/research-finalists-qwen25.comparison.json)
-uses the SDK's `--compare-kernels` policy, preserving every original measurement
-and binding the original report by SHA-256. Source locks match within each role
+uses the SDK's `--compare-kernels` policy and preserves every original measurement.
+Source locks match within each role
 graph; model, numeric body, workload and captured outputs match across graphs.
 This is a whole-response component comparison, not a CPU-only speedup claim.
 
@@ -518,7 +518,7 @@ uv run python -m pllm benchmark run --factory --trust-python \
 The four-way report deliberately retains the aggregate rejection for mixed
 verified/unverified contracts. Individual runtime checks must pass. Extract a
 same-verifier pair through the ordinary SDK comparison policy; extraction checks
-factory identities and binds the unchanged original observations by SHA-256:
+that the selected Experiments match the original observations:
 
 ```bash
 uv run python -m benchmarks.research.paper_cohorts .artifacts/paper-controls-rerun.json \

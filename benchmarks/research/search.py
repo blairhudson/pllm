@@ -6,7 +6,6 @@ controls before promoting a research score; single-trial search is exploratory.
 import argparse
 import os
 from pathlib import Path
-import hashlib
 import json
 
 from benchmarks.research.combinations import search_space
@@ -36,7 +35,6 @@ def main():
         path = output_dir / f"trial_{record['configuration_digest'][:16]}.py"
         path.write_text(source)
         record["configuration_file"] = str(path.relative_to(Path(__file__).resolve().parents[2]))
-        record["configuration_sha256"] = hashlib.sha256(source.encode()).hexdigest()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     print(json.dumps({key: report["search"][key] for key in (

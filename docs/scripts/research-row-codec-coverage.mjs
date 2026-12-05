@@ -1,6 +1,5 @@
 /** Historical benchmark coverage only; no chart scores. */
 import { isDeepStrictEqual } from 'node:util';
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 
 const check = (condition, message) => { if (!condition) throw new Error(message); };
@@ -39,12 +38,19 @@ export function rowCodecCoverage(entries = [], read = readOriginal) {
       const directory = accepted ? `150x${entry.outputCap}` : '150x64-rejected-v1';
       const version = accepted ? { 8: 'v1', 64: 'v2' }[entry.outputCap] : 'v1';
       const pointer = entry.archive.report;
-      check(pointer && isDeepStrictEqual(Object.keys(pointer).sort(), ['file', 'sha256']) &&
-        pointer.file === `${archiveRoot}${directory}/certified-head-qwen150x${entry.outputCap}-${version}.json` &&
-        typeof pointer.sha256 === 'string' && /^[a-f0-9]{64}$/.test(pointer.sha256),
+      check(pointer && isDeepStrictEqual(Object.keys(pointer), ['file']) &&
+        pointer.file === `${archiveRoot}${directory}/certified-head-qwen150x${entry.outputCap}-${version}.json`,
       'Invalid row-codec archive pointer');
-      check(createHash('sha256').update(read(pointer.file)).digest('hex') === pointer.sha256,
-        `Row-codec archive bytes changed: ${pointer.file}`);
+      const report = JSON.parse(read(pointer.file));
+      check(report?.schema === 'pllm.benchmark_run.v1' && report.complete === true &&
+        report.results?.length === 6 && report.results.every((result) =>
+          result.execution?.case?.target?.parameters?.model?.experiment?.budget?.max_new_tokens === entry.outputCap) &&
+        (accepted ? report.results.every((result) => result.status === 'completed') :
+          report.results.filter((result) => result.status === 'completed' &&
+            result.execution.case.name === names[0]).length === 1 &&
+          report.results.filter((result) => result.status === 'blocked' &&
+            result.execution.failure_code === 'topology_memory_limit').length === 5),
+      `Row-codec report does not match coverage: ${pointer.file}`);
       blockers = accepted ? [auditBlocker] : [
         'Only one control completed; five cells blocked by topology_memory_limit before providers (safe headroom 5.04–5.50 GiB versus 6.03–6.04 GiB required).',
         'This attempt has no completed balanced six-client 150+64 cohort.', auditBlocker];

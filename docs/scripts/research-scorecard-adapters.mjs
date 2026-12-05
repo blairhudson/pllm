@@ -20,18 +20,6 @@ const aggregate = (samples, keys) => Object.fromEntries(keys.map((key) => [key,
   samples.some((sample) => sample[key] == null) ? null : median(samples.map((sample) => sample[key]))]));
 const empty = (helpers) => Object.fromEntries(helpers.metrics.map(({ id }) => [id, null]));
 
-function readBound(spec, read) {
-  const raw = read(spec.report);
-  requireEvidence(hash(raw) === spec.sha256, `Scorecard evidence changed: ${spec.report}`);
-  const planRaw = spec.plan ? read(spec.plan) : null;
-  if (planRaw) requireEvidence(hash(planRaw) === spec.plan_sha256, 'Scorecard plan changed');
-  if (spec.adapter !== 'private-boundary-decode-confirmation-v1') {
-    requireEvidence(hash(read(spec.replay_file)) === spec.replay_sha256, 'Scorecard replay source changed');
-    if (spec.frozen_factory) requireEvidence(hash(read(spec.frozen_factory.file)) === spec.frozen_factory.sha256, 'Frozen replay factory changed');
-  }
-  return { document: JSON.parse(raw), plan: planRaw ? JSON.parse(planRaw) : null };
-}
-
 function checkedWan(wan) {
   requireEvidence(wan?.schema === 'pllm.native_wan.v1' && wan.enforced === true && digest(wan.conditions_digest), 'Unchecked native WAN scope');
   const edges = Object.entries(wan.directed_stream_bytes);
@@ -185,14 +173,14 @@ function ordinaryMetrics(report, index, helpers) {
 }
 
 function rowBase(spec, name, pipeline, configurationDigest, sourceLock, placement) {
-  return { id: name, label: name, file: spec.frozen_factory?.file ?? spec.replay_file,
-    fileSha256: spec.frozen_factory?.sha256 ?? spec.replay_sha256, configurationDigest,
-    replay: { originalDriver: spec.replay_file, originalDriverSha256: spec.replay_sha256,
+  return { id: name, label: name, file: spec.factory ?? spec.replay_file,
+    configurationDigest,
+    replay: { originalDriver: spec.replay_file,
       source: spec.report.replace(/^.*\//, '').replace(/\.json$/, ''), case: name,
       callable: spec.adapter === 'epoch-prefix-v1' ? 'recorded_contract' : 'case',
       requiresOriginalBuildAndLifecycle: true },
     pipeline, sourceLock, paper: null, reference: null, publicPrefixTokens: 0, placement,
-    provenance: { report: spec.report, reportSha256: spec.sha256, plan: spec.plan ?? null, planSha256: spec.plan_sha256 ?? null } };
+    provenance: { report: spec.report, plan: spec.plan ?? null } };
 }
 
 export function benchmarkSuiteCohorts(spec, document, plan, helpers) {
@@ -266,7 +254,6 @@ export function benchmarkSuiteCohorts(spec, document, plan, helpers) {
             'process_birth_through_scenario'),
           measurementContracts: firstSample.result.metrics.map(({ value, ...contract }) => contract),
           experimentBindings: samples.map(({ result, report }) => ({ replicate: result.execution.replicate, ...report.experiment })),
-          frozenSources: plan.frozen_sources ?? {},
           buildDigest: firstSample.result.execution.build.digest,
           comparisonCommitments: firstSample.result.execution.comparison,
           recordedCase: firstSample.result.execution.case, samplingContract: suite.sampling,
@@ -535,7 +522,6 @@ export function epochPrefixCohorts(spec, document, helpers) {
   requireEvidence(document.schema === 'pllm.epoch_prefix_sdk_benchmark.v1' && document.complete === true &&
     document.results.length === 36 && Object.keys(document.experiments).length === 12 &&
     digest(document.workload_commitment) && digest(document.source_lock_digest) && digest(document.build.expected_digest) &&
-    Object.keys(document.frozen_sources).length === 5 && Object.values(document.frozen_sources).every(digest) &&
     document.memory_guard.failed === false && document.memory_guard.maximum_swap_growth_bytes === 0 &&
     document.checks.exact_state_and_output_match === true && document.checks.checked_response_states === 60 &&
     document.checks.workload_lifecycles_checked === true && document.checks.pending_joins_checked === true,
@@ -617,7 +603,7 @@ export function epochPrefixCohorts(spec, document, helpers) {
       return { ...row,
         sampleCount: 3, researchSelector: null, measurementContracts: [], metrics: aggregate(values, Object.keys(empty(helpers))),
         clientMemory: clientMemoryEvidence(samples.map((cell) => cell.client.client_peak_rss_bytes), 'complete_cell_process_lifetime'),
-        experiment, frozenSources: document.frozen_sources, buildDigest: document.build.expected_digest,
+        experiment, buildDigest: document.build.expected_digest,
         scopedTimings: { firstTextSeconds: median(samples.map((cell) => median(cell.client.responses.map((response) => response.first_text_seconds)))),
           textDeltaDecodeTps: median(samples.map((cell) => median(cell.client.responses.map((response) => response.decode_tps)))),
           groupSeconds: median(samples.map((cell) => cell.client.group_seconds)),
@@ -649,18 +635,19 @@ export function adaptedCohorts(spec, read, helpers) {
   if (['private-boundary-row-codec-v1', 'private-boundary-row-codec-coverage-v1'].includes(spec.adapter)) {
     throw new Error('Row-codec evidence is coverage-only pending independent read-only audit; no summary-to-score fallback');
   }
-  const { document, plan } = readBound(spec, read);
+  const document = JSON.parse(read(spec.report));
+  const plan = spec.plan ? JSON.parse(read(spec.plan)) : null;
   if (spec.adapter === 'benchmark-suite-v1') return benchmarkSuiteCohorts(spec, document, plan, helpers);
   if (spec.adapter === 'epoch-prefix-v1') return epochPrefixCohorts(spec, document, helpers);
   if (spec.adapter === 'private-boundary-v1') return privateBoundaryCohorts(spec, document, read, { ...helpers, checkedWan });
   if (spec.adapter === 'private-boundary-decode-confirmation-v1') {
-    return privateBoundaryDecodeConfirmationCohorts(spec, document, plan, read, { ...helpers, checkRun, checkedWan, checkedResponseBodies });
+    return privateBoundaryDecodeConfirmationCohorts(spec, document, plan, { ...helpers, checkRun, checkedWan, checkedResponseBodies });
   }
   if (spec.adapter === 'private-boundary-byte-dot-v1') {
-    return privateBoundaryByteDotCohorts(spec, document, plan, read, { ...helpers, checkRun, checkedWan, checkedResponseBodies });
+    return privateBoundaryByteDotCohorts(spec, document, plan, { ...helpers, checkRun, checkedWan, checkedResponseBodies });
   }
   if (['private-boundary-tiers-v1', 'private-boundary-decode-v1'].includes(spec.adapter)) {
-    return privateBoundaryTierCohorts(spec, document, plan, read, { ...helpers, checkRun, checkedWan, checkedResponseBodies });
+    return privateBoundaryTierCohorts(spec, document, plan, { ...helpers, checkRun, checkedWan, checkedResponseBodies });
   }
   throw new Error('Unknown scorecard evidence adapter');
 }

@@ -109,8 +109,8 @@ test('SDK adapter rejects mutated matched gates, incomplete cells and changed me
   const changedPlan = structuredClone(plan);
   changedPlan.study.variants.find((variant) => variant.name === 'digit8').parameters.pipeline__preparation__min_rows++;
   assert.throws(() => benchmarkSuiteCohorts(spec, document, changedPlan, helpers), /suite\/plan/);
-  for (const target of [spec.report, spec.plan, spec.replay_file]) {
-    assert.throws(() => adaptedCohorts(spec, (file) => file === target ? Buffer.from('{}') : read(file), helpers), /changed/);
+  for (const target of [spec.report, spec.plan]) {
+    assert.throws(() => adaptedCohorts(spec, (file) => file === target ? Buffer.from('{}') : read(file), helpers));
   }
 });
 
@@ -572,7 +572,7 @@ test('reconciled registry has no duplicate confirmation path and retains isolate
 
 test('completed five-way screen retains separate request windows and partial real-body partitions', () => {
   const spec = specs.find((entry) => entry.id === 'qwen25-sota-combinations-screen');
-  const views = adaptedCohorts({ ...spec, frozen_factory: manifest.historical_factory }, read, helpers);
+  const views = adaptedCohorts({ ...spec, factory: manifest.historical_factory }, read, helpers);
   assert.equal(views.length, 4);
   assert.deepEqual(views.map((view) => [view.identity.inputs, view.identity.requestIndex]), [[150, 0], [150, 1], [288, 0], [288, 1]]);
   for (const view of views) {
@@ -659,8 +659,9 @@ print("frozen contracts passed")
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /frozen contracts passed/);
   const { spec } = load(fixtureIds.maintained);
-  const frozen = { ...spec, frozen_factory: manifest.historical_factory };
-  const [view] = adaptedCohorts(frozen, read, helpers);
-  assert.ok(view.rows.every((row) => row.file === manifest.historical_factory.file));
-  assert.throws(() => adaptedCohorts(frozen, (file) => file === manifest.historical_factory.file ? Buffer.from('changed') : read(file), helpers), /factory changed/);
+  const [view] = adaptedCohorts({ ...spec, factory: manifest.historical_factory }, (file) => {
+    assert.ok(file === spec.report || file === spec.plan, `unexpected read: ${file}`);
+    return read(file);
+  }, helpers);
+  assert.ok(view.rows.every((row) => row.file === manifest.historical_factory));
 });

@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildScorecard, executionPlacement, metrics, providerPeak } from '../scripts/research-scorecard.mjs';
 import { adaptedCohorts } from '../scripts/research-scorecard-adapters.mjs';
@@ -9,7 +8,6 @@ import { componentCombination, memoryBudgetRows, scopedMetric, sotaTable } from 
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = (file) => fs.readFileSync(root + file);
-const hash = (value) => createHash('sha256').update(value).digest('hex');
 const specs = JSON.parse(read('docs/data/research/benchmark-cohorts.json')).adapted_cohorts.filter((spec) => spec.adapter === 'private-boundary-v1');
 const helpers = { metrics, executionPlacement, providerPeak };
 
@@ -49,9 +47,9 @@ test('both independent boundary cohorts expose exact SDK recipes with honest own
   }
 });
 
-test('boundary rows reject changed raw sources, recipes, drivers and tier promotion', () => {
+test('boundary rows reject invalid reports, controls and tier promotion', () => {
   const spec = specs[0];
-  for (const file of [spec.report, spec.control, spec.replay_file, spec.frozen_factory.file]) {
+  for (const file of [spec.report, spec.control]) {
     assert.throws(() => adaptedCohorts(spec, (path) => path === file ? Buffer.from('{}') : read(path), helpers));
   }
   for (const change of [
@@ -64,7 +62,7 @@ test('boundary rows reject changed raw sources, recipes, drivers and tier promot
   ]) {
     const document = JSON.parse(read(spec.report)); change(document);
     const raw = Buffer.from(JSON.stringify(document));
-    assert.throws(() => adaptedCohorts({ ...spec, sha256: hash(raw) },
+    assert.throws(() => adaptedCohorts(spec,
       (path) => path === spec.report ? raw : read(path), helpers));
   }
   assert.throws(() => adaptedCohorts({ ...spec, evidenceTier: 'confirmation' }, read, helpers));

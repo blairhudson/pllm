@@ -1,7 +1,6 @@
 /** Evidence-backed scorecards. Never combine independently salted cohorts. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { defaultMetrics, priorities, sotaMetrics } from '../lib/research-rankings.mjs';
@@ -11,7 +10,6 @@ import { clientMemoryEvidence } from './research-memory.mjs';
 import { rowCodecCoverage } from './research-row-codec-coverage.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const hash = (value) => createHash('sha256').update(value).digest('hex');
 
 export const metrics = [
   { id: 'covered', label: 'Covered bodies / output token', unit: 'MB/token', direction: 'min' },
@@ -215,7 +213,7 @@ function nonlinearNumericContract(component) {
 }
 
 export function cohortRows(cohort, document, read = (file) => fs.readFileSync(path.join(root, file))) {
-  if (cohort.adapter) return historicalRows(cohort, document, read, metrics, executionPlacement);
+  if (cohort.adapter) return historicalRows(cohort, document, metrics, executionPlacement);
   if (!Array.isArray(document.candidates) || document.candidates.length < 2) {
     throw new Error('Require a canonical multi-Experiment cohort with its shared salt');
   }
@@ -232,13 +230,9 @@ export function cohortRows(cohort, document, read = (file) => fs.readFileSync(pa
       observations = observations.filter((candidate) => selected.includes(candidate.name));
       if (observations.length !== selected.length) throw new Error('Reanalysis selection is missing observations');
     }
-    if (hash(original) !== document.analysis_of.sha256 ||
-        !isDeepStrictEqual(observations, document.candidates)) {
+    if (!isDeepStrictEqual(observations, document.candidates)) {
       throw new Error('Reanalysis changed original measurements');
     }
-  }
-  for (const [file, expected] of Object.entries(cohort.configuration_sources ?? {})) {
-    if (hash(read(file)) !== expected) throw new Error(`Measured configuration source changed: ${file}`);
   }
   const publisher = cohort.publisher_report ? JSON.parse(read(cohort.publisher_report)) : null;
   const calibration = cohort.calibration_report ? JSON.parse(read(cohort.calibration_report)) : null;
@@ -250,8 +244,6 @@ export function cohortRows(cohort, document, read = (file) => fs.readFileSync(pa
     names.add(candidate.name);
     const spec = cohort.candidates[candidate.name];
     if (!spec || !spec.file.endsWith('.py')) throw new Error('Every score needs its Python configuration');
-    const fileSha256 = hash(read(spec.file));
-    if (fileSha256 !== spec.sha256) throw new Error(`Measured Python configuration changed: ${spec.file}`);
     const report = candidate.report;
     if (!report.checks?.passed || report.runs?.length !== 1 || report.warmup_runs?.length) {
       throw new Error('Require checked single-response, zero-warmup evidence');
@@ -300,8 +292,7 @@ export function cohortRows(cohort, document, read = (file) => fs.readFileSync(pa
           publisher.model === candidate.pipeline.model.source &&
           publisher.revision === candidate.pipeline.model.revision &&
           /^[a-f0-9]{40}$/.test(publisher.revision) &&
-          /^[a-f0-9]{64}$/.test(publisher.source_sha256) &&
-          Object.values(cohort.configuration_sources ?? {}).includes(publisher.configuration_source_sha256);
+          /^[a-f0-9]{64}$/.test(publisher.source_sha256);
       }
       if (!publisherMatches ||
           selected.component !== implementation || selected.params.digest !== artifact?.digest ||
@@ -335,7 +326,7 @@ export function cohortRows(cohort, document, read = (file) => fs.readFileSync(pa
     }
     const metricValues = reportMetrics(report, artifactBytes);
     const placement = executionPlacement(candidate.pipeline, config.roles, report.client_body_placement);
-    return { id: candidate.name, label: spec.label, file: spec.file, fileSha256,
+    return { id: candidate.name, label: spec.label, file: spec.file,
       configurationDigest: candidate.configuration_digest, pipeline: candidate.pipeline,
       sourceLock: config.source_lock_digest, paper: spec.paper ?? null,
       reference: baselineKind(spec, candidate.pipeline, placement, candidate.name === cohort.baseline),
@@ -361,12 +352,12 @@ export function buildScorecard({ trafficAttributionConsumer = null } = {}) {
     status: implementations[paper.id]?.status ?? 'Not implemented',
   }));
   const read = (file) => fs.readFileSync(path.join(root, file));
-  const cohorts = [...manifest.cohorts.map((cohort) => {
-      const raw = fs.readFileSync(path.join(root, cohort.report));
-      const value = cohortRows(cohort, JSON.parse(raw));
-      return { ...value, reportSha256: hash(raw) };
-    }), ...(manifest.adapted_cohorts ?? []).flatMap((spec) => adaptedCohorts({ ...spec, frozen_factory: spec.frozen_factory ?? manifest.historical_factory }, read,
-      { metrics, executionPlacement, providerPeak, trafficAttributionConsumer }).map((value) => ({ ...value, reportSha256: spec.sha256 })))];
+  const cohorts = [
+    ...manifest.cohorts.map((cohort) => cohortRows(cohort, JSON.parse(read(cohort.report)), read)),
+    ...(manifest.adapted_cohorts ?? []).flatMap((spec) => adaptedCohorts(
+      { ...spec, factory: spec.factory ?? manifest.historical_factory }, read,
+      { metrics, executionPlacement, providerPeak, trafficAttributionConsumer })),
+  ];
   for (const value of cohorts) {
       for (const row of value.rows) {
         if (row.paper && !implementations[row.paper]) throw new Error('Scored paper has no implementation record');

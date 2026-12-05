@@ -34,9 +34,8 @@ function Combination({ row }: { row: Row }) {
     </div>)}</dl>
     <p>Configuration digest <code>{row.configurationDigest}</code></p>
     <p>Source lock <code>{row.sourceLock}</code></p>
-    {'provenance' in row && <p><a href={repository + row.provenance.report}>Original evidence ↗</a>
-      {row.provenance.plan && <> · <a href={repository + row.provenance.plan}>Frozen plan ↗</a></>}
-      <br />Evidence SHA-256 <code>{row.provenance.reportSha256}</code></p>}
+    {'provenance' in row && <p><a href={repository + row.provenance.report}>Benchmark report ↗</a>
+      {row.provenance.plan && <> · <a href={repository + row.provenance.plan}>Benchmark plan ↗</a></>}</p>}
     {'buildDigest' in row && <p>Installed build <code>{row.buildDigest}</code></p>}
     {'experimentBindings' in row && <details><summary>Original per-replicate Experiment bindings</summary>
       <pre>{JSON.stringify(row.experimentBindings, null, 2)}</pre></details>}

@@ -1,9 +1,7 @@
 /** Schema-specific historical adapters. No invented canonical observations. */
-import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { clientMemoryEvidence } from './research-memory.mjs';
 
-const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const require = (condition, message) => { if (!condition) throw new Error(message); };
 const finite = (value) => { require(Number.isFinite(value) && value >= 0, 'Invalid historical metric'); return value; };
 const mb = (value) => value === null ? null : value / 1e6;
@@ -87,13 +85,9 @@ function resultObservation(record, document) {
       coldRepeatDecodeTpsSummary: observedMetric(record, 'response.decode_tps', 'per_second', 'after_first_output', 'target') } };
 }
 
-export function historicalRows(cohort, document, read, metricDefinitions, placement) {
+export function historicalRows(cohort, document, metricDefinitions, placement) {
   require(cohort.adapter === 'pllm.benchmark_run.v1' && cohort.adapter === document.schema && document.complete === true && Array.isArray(document.results),
     'Incomplete or unsupported historical schema');
-  const raw = read(cohort.report);
-  require(digest(raw) === cohort.sha256 && isDeepStrictEqual(JSON.parse(raw), document), 'Historical source identity changed');
-  const factory = read(cohort.factory.file);
-  require(digest(factory) === cohort.factory.sha256 && String(factory).includes(cohort.sha256), 'Historical factory identity changed');
   const observations = document.results.filter((record) => cohort.cases.includes(record.execution.case.name));
   const byCase = new Map(), identities = new Set();
   for (const record of observations) {
@@ -114,8 +108,8 @@ export function historicalRows(cohort, document, read, metricDefinitions, placem
     const metrics = Object.fromEntries(metricDefinitions.map(({ id }) => [id, null]));
     for (const key of Object.keys(first.values)) metrics[key] = median(records.map((record) => record.values[key]));
     const graph = placement(first.pipeline, ['client', 'preparation', 'inference'], first.report?.client_body_placement);
-    return { id: name, label: cohort.labels?.[name] ?? name, file: cohort.factory.file,
-      fileSha256: cohort.factory.sha256, configurationDigest: first.configurationDigest, pipeline: first.pipeline,
+    return { id: name, label: cohort.labels?.[name] ?? name, file: cohort.factory,
+      configurationDigest: first.configurationDigest, pipeline: first.pipeline,
       sourceLock: first.sourceLock, paper: null, papers: [], reference: null, publicPrefixTokens: 0, placement: graph,
       metrics, researchSelector: first.selector ? { selection: first.selector, pipeline_component: false } : null,
       clientMemory: clientMemoryEvidence(records.map((record) => record.clientPeakBytes), 'process_birth_through_scenario'),
@@ -130,7 +124,7 @@ export function historicalRows(cohort, document, read, metricDefinitions, placem
       require(Number.isSafeInteger(request[key]) && request[key] > 0, 'Invalid historical scenario token count');
       return sum + request[key];
     }, 0)]));
-  return { ...cohort, model: rows[0].pipeline.model.source, rows, reportSha256: cohort.sha256,
+  return { ...cohort, model: rows[0].pipeline.model.source, rows,
     identity: { ...identity, ...totals, requestCount: identity.workload.length,
       tokenCountScope: 'cold + repeat scenario totals', warm: false, clientIsolation: true },
     measurement: { requestScope: 'cold + repeat scenario', phase: 'cold + repeat', sampleCount: cohort.replicates,

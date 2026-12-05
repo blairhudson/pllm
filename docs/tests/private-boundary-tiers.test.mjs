@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildScorecard, executionPlacement, metrics, providerPeak } from '../scripts/research-scorecard.mjs';
 import { adaptedCohorts } from '../scripts/research-scorecard-adapters.mjs';
@@ -9,7 +8,6 @@ import { leaders, memoryBudgetRows, sotaTable } from '../lib/research-rankings.m
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = (file) => fs.readFileSync(root + file);
-const hash = (value) => createHash('sha256').update(value).digest('hex');
 const spec = JSON.parse(read('docs/data/research/benchmark-cohorts.json')).adapted_cohorts
   .find((item) => item.adapter === 'private-boundary-tiers-v1');
 const helpers = { metrics, executionPlacement, providerPeak };
@@ -53,8 +51,8 @@ test('fresh complete-worker evidence qualifies budgets without promoting histori
   }
 });
 
-test('tier reader rejects changed sources, incomplete replicates, state and measurement windows', () => {
-  for (const file of [spec.report, spec.plan, spec.replay_file, spec.frozen_factory.file]) {
+test('tier reader rejects invalid reports, incomplete replicates, state and measurement windows', () => {
+  for (const file of [spec.report, spec.plan]) {
     assert.throws(() => adaptedCohorts(spec, (path) => path === file ? Buffer.from('{}') : read(path), helpers));
   }
   for (const change of [
@@ -70,7 +68,7 @@ test('tier reader rejects changed sources, incomplete replicates, state and meas
   ]) {
     const document = JSON.parse(read(spec.report)); change(document);
     const raw = Buffer.from(JSON.stringify(document));
-    assert.throws(() => adaptedCohorts({ ...spec, sha256: hash(raw) },
+    assert.throws(() => adaptedCohorts(spec,
       (path) => path === spec.report ? raw : read(path), helpers));
   }
 });

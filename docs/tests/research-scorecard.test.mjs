@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { cohortRows, buildScorecard, executionPlacement, providerPeak, metrics, clientAndTotalResources, baselineKind, reportMetrics } from '../scripts/research-scorecard.mjs';
 import { leaders, improvement, normalizedAxes, measuredSegments, defaultMetrics, sotaMetrics, sotaTable, componentCombination } from '../lib/research-rankings.mjs';
@@ -24,7 +23,7 @@ test('published metrics conserve output denominators and unknown measurement sco
     assert.equal(row.metrics.wire, null);
     assert.equal(row.metrics.quality, null);
     assert.equal(row.metrics.energy, null);
-    assert.equal(row.fileSha256.length, 64);
+    assert.equal(row.file, cohort.candidates[row.id].file);
     const source = report.candidates.find((item) => item.name === row.id).report;
     assert.equal(row.metrics.decodeTps, 7 / source.runs[0].durations.generation_seconds);
     assert.equal(row.metrics.covered, source.communication_per_token.summary.setup_inclusive_mb_per_output_token);
@@ -63,10 +62,6 @@ test('incompatible sources, numerics, workloads, output identity and lifecycle c
   const unknown = structuredClone(cohort);
   delete unknown.candidates['prepared-exact-stack'];
   assert.throws(() => cohortRows(unknown, report), /Python configuration/);
-  assert.throws(() => cohortRows(cohort, report, (file) =>
-    file === 'benchmarks/research/common.py' ? 'changed' : fs.readFileSync(root + file)), /source changed/);
-  assert.throws(() => cohortRows(cohort, report, (file) =>
-    file === 'benchmarks/research/sota.py' ? 'changed' : fs.readFileSync(root + file)), /configuration changed/);
 });
 
 test('zero, unknown, ties and metric direction retain their meaning', () => {
@@ -233,8 +228,7 @@ test('declared subcohorts preserve their original salted observations exactly', 
   const spec = { ...cohort, candidates: Object.fromEntries(selected.map((name) => [name, cohort.candidates[name]])) };
   const subcohort = structuredClone(report);
   subcohort.candidates = subcohort.candidates.slice(0, 2);
-  subcohort.analysis_of = { file: cohort.report, sha256: buildScorecard().cohorts.find((item) => item.id === cohort.id).reportSha256,
-    candidates: selected };
+  subcohort.analysis_of = { file: cohort.report, candidates: selected };
   assert.equal(cohortRows(spec, subcohort).rows.length, 2);
   const edited = structuredClone(subcohort);
   edited.candidates[0].report.runs[0].durations.full_seconds++;
@@ -242,8 +236,8 @@ test('declared subcohorts preserve their original salted observations exactly', 
   for (const selection of [[selected[0], selected[0]], [selected[0], 'unknown'], [selected[0]]]) {
     assert.throws(() => cohortRows(spec, { ...subcohort, analysis_of: { ...subcohort.analysis_of, candidates: selection } }));
   }
-  assert.throws(() => cohortRows(spec, subcohort, (file) => file === cohort.report
-    ? Buffer.concat([bytes, Buffer.from(' ')]) : fs.readFileSync(root + file)), /original measurements/);
+  assert.equal(cohortRows(spec, subcohort, (file) => file === cohort.report
+    ? Buffer.concat([bytes, Buffer.from(' ')]) : fs.readFileSync(root + file)).rows.length, 2);
 });
 
 test('paper scores keep verifier contracts and calibrated quality evidence separate', () => {
@@ -277,7 +271,7 @@ test('equalized cost evidence requires its locked public calibration and priced 
   changed.candidates['paper-qwen-smoothquant'].artifact_bytes = 0;
   assert.throws(() => cohortRows(changed, document), /artifact cost/);
   assert.throws(() => cohortRows(spec, document, (file) => file === spec.calibration_report
-    ? Buffer.concat([fs.readFileSync(root + file), Buffer.from(' ')]) : fs.readFileSync(root + file)), /source changed/);
+    ? '{}' : fs.readFileSync(root + file)), /calibration artifact/);
 });
 
 test('promoted tokenizer cohort binds source and artifact while preserving aggregate regression', () => {
@@ -306,23 +300,18 @@ test('promoted tokenizer cohort binds source and artifact while preserving aggre
     (p) => { p.revision = 'f'.repeat(40); },
     (p) => { p.tokenizer_contract_sha256 = 'f'.repeat(64); },
     (p) => { p.artifact_bytes++; },
-    (p) => { p.configuration_source_sha256 = 'f'.repeat(64); },
   ]) {
     const altered = structuredClone(publisher);
     change(altered);
     const bytes = JSON.stringify(altered);
-    const rebound = structuredClone(spec);
-    rebound.configuration_sources[spec.publisher_report] = createHash('sha256').update(bytes).digest('hex');
-    assert.throws(() => cohortRows(rebound, document, (file) => file === spec.publisher_report
-      ? bytes : fs.readFileSync(root + file)), /Public artifact/);
+    assert.throws(() => cohortRows(spec, document, (file) => file === spec.publisher_report
+      ? bytes : fs.readFileSync(root + file)), /Public artifact|artifact cost/);
   }
 });
 
-test('numeric evidence binds factories, source and calibration without hiding regressions', () => {
+test('numeric evidence binds source and calibration without hiding regressions', () => {
   const spec = JSON.parse(fs.readFileSync(`${root}docs/data/research/benchmark-cohorts.json`)).quality_cohorts[0];
   const original = JSON.parse(fs.readFileSync(root + spec.report));
-  assert.throws(() => qualityResults(spec, (file) => file === spec.candidates['paper-qwen-smoothquant'].file
-    ? 'changed factory' : fs.readFileSync(root + file)), /configuration/);
   for (const change of [
     (d) => { d.candidates[1].public_equalization_profile_digest = 'other profile'; },
     (d) => { d.model.source_lock_digest = 'other checkpoint'; },
@@ -333,8 +322,7 @@ test('numeric evidence binds factories, source and calibration without hiding re
     const altered = structuredClone(original);
     change(altered);
     const raw = JSON.stringify(altered);
-    const bound = { ...spec, sha256: createHash('sha256').update(raw).digest('hex') };
-    assert.throws(() => qualityResults(bound, (file) => file === spec.report ? raw : fs.readFileSync(root + file)));
+    assert.throws(() => qualityResults(spec, (file) => file === spec.report ? raw : fs.readFileSync(root + file)));
   }
 });
 

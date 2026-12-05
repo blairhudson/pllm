@@ -17,7 +17,7 @@ const priority = ['client.peak_rss', 'client.cold_cpu', 'preparation.cold_cpu', 
   'request.0.full', 'target.latency', 'process.peak_rss'];
 const old = JSON.parse(read('docs/data/research/benchmark-cohorts.json')).adapted_cohorts
   .find((entry) => entry.adapter === 'private-boundary-decode-v1');
-const archive = JSON.parse(read(old.report)), archivePlan = JSON.parse(read(old.plan));
+const archive = JSON.parse(read(old.report));
 const factory = 'benchmarks/research/private_boundary_decode_confirmation.py';
 const driver = 'scripts/benchmark_private_boundary_decode_confirmation.py';
 const helpers = { executionPlacement, metrics, providerPeak };
@@ -75,54 +75,30 @@ function fixture(cap = 8, output = cap, burned = 0, discarded = 0) {
   const report = document.results[0].execution.details.report;
   const plan = { schema: 'pllm.private_boundary_decode_confirmation_plan.v1', tiny: false, output_cap: cap,
     source_lock_digest: report.configuration.source_lock_digest, suite: structuredClone(document.suite),
-    public_input_counts: { '150': 150 }, preflight: names.map((name) => ({ case: name, admission: { admitted: true } })),
-    frozen_sources: { ...archivePlan.frozen_sources, [driver]: hash(read(driver)), [factory]: hash(read(factory)) } };
+    public_input_counts: { '150': 150 }, preflight: names.map((name) => ({ case: name, admission: { admitted: true } })) };
   const spec = { ...old, id: 'test-only-confirmation', adapter: 'private-boundary-decode-confirmation-v1', evidenceTier: 'confirmation',
     report: 'in-memory/report.json', plan: 'in-memory/plan.json',
-    replay_file: driver, replay_sha256: hash(read(driver)), frozen_factory: { file: factory, sha256: hash(read(factory)) } };
+    replay_file: driver, factory };
   return { document, plan, spec };
 }
 
-function evaluate(f, corruptRead = null) {
-  const spec = { ...f.spec }, files = new Map();
-  for (const [field, value, digestField] of [['report', f.document, 'sha256'], ['plan', f.plan, 'plan_sha256']]) {
-    const raw = Buffer.from(JSON.stringify(value)); files.set(spec[field], raw); spec[digestField] = hash(raw);
-  }
-  return adaptedCohorts(spec, (path) => corruptRead?.(path) ?? files.get(path) ?? read(path), helpers);
+function evaluate({ spec, document, plan }) {
+  const files = new Map([[spec.report, document], [spec.plan, plan]]);
+  return adaptedCohorts(spec, (path) => {
+    assert.ok(files.has(path), `unexpected read: ${path}`);
+    return JSON.stringify(files.get(path));
+  }, helpers);
 }
 const boundary = (f) => f.document.results.findLast((r) => r.execution.case.name === names[2]);
 
-const initialHash = '2720640b8928f044cc65b6f2b361b5d88882202a323de4fe34a28f2fd007772c';
-function historicalSourceFixture() {
-  const f = fixture();
-  f.plan.frozen_sources[factory] = initialHash;
-  f.spec.frozen_factory = { file: factory, sha256: initialHash };
-  return f;
-}
-
-test('historical confirmation uses recorded source identity without copied helpers', () => {
-  const f = historicalSourceFixture(), before = structuredClone(f);
-  const [view] = evaluate(f, (path) => {
-    assert.ok(!path.endsWith('.py'), 'must not read live or copied sources');
-    return null;
-  });
+test('historical confirmation links experiment code using only the report and plan', () => {
+  const f = fixture(), before = structuredClone(f);
+  const [view] = evaluate(f);
   assert.deepEqual(f, before);
   for (const row of view.rows) {
     assert.equal(row.file, factory);
-    assert.equal(row.fileSha256, initialHash);
     assert.equal(row.replay.originalDriver, driver);
   }
-});
-
-const sourceMutations = {
-  missingFactory: (f) => { delete f.plan.frozen_sources[factory]; },
-  wrongPlanHash: (f) => { f.plan.frozen_sources[factory] = hash(read(factory)); },
-  wrongFactoryPath: (f) => { f.spec.frozen_factory.file = driver; },
-  wrongDriverHash: (f) => { f.spec.replay_sha256 = '0'.repeat(64); },
-};
-for (const [name, mutate] of Object.entries(sourceMutations)) test(`recorded source identity rejects ${name}`, () => {
-  const f = historicalSourceFixture(); mutate(f);
-  assert.throws(() => evaluate(f));
 });
 
 test('raw SDK metrics outside scorecard priorities are still checked', () => {
@@ -206,13 +182,6 @@ test('whole-worker maximum, not median or child peak, controls Low eligibility',
   assert.equal(memoryBudgetRows(view.rows, 256 * 2 ** 20).rows.length, 2);
 });
 
-test('exact report and plan bytes cannot be substituted', () => {
-  const f = fixture();
-  for (const file of [f.spec.report, f.spec.plan]) {
-    assert.throws(() => evaluate(f, (path) => path === file ? Buffer.from('{}') : null));
-  }
-});
-
 const mutations = {
   missing: (f) => f.document.results.pop(),
   duplicate: (f) => { boundary(f).execution.replicate = 0; },
@@ -223,7 +192,6 @@ const mutations = {
   build: (f) => { boundary(f).execution.build.digest = '0'.repeat(64); },
   buildAttributes: (f) => { boundary(f).execution.build.attributes.version = 'different'; },
   planSuite: (f) => { f.plan.suite.sampling.processes = 4; },
-  frozenSource: (f) => { f.plan.frozen_sources[factory] = '0'.repeat(64); },
   sourceLock: (f) => { f.plan.source_lock_digest = '0'.repeat(64); },
   bounds: (f) => { boundary(f).execution.case.target.parameters.model.experiment.budget.max_new_tokens = 64; },
   state: (f) => { boundary(f).execution.details.response_state_audit.bindings[0].selections[0].logits_and_active_kv = '0'.repeat(64); },
@@ -261,7 +229,7 @@ const mutations = {
     if (['response.ttft', 'request.0.ttft'].includes(m.id)) m.window = 'after_first_output';
   } },
 };
-for (const [name, mutate] of Object.entries(mutations)) test(`reject rehashed negative control: ${name}`, () => {
+for (const [name, mutate] of Object.entries(mutations)) test(`reject invalid measurement: ${name}`, () => {
   const f = fixture(32, 7, 20); mutate(f); assert.throws(() => evaluate(f));
 });
 

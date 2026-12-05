@@ -39,7 +39,7 @@ identity, RAM qualification or status from earlier decode/byte-dot cohorts.
   into the fresh accepted v2 screen.
 
 The [coverage registry](../data/research/benchmark-cohorts.json) pins the two
-completed benchmark reports by SHA-256. Coverage verifies report identity;
+completed benchmark reports. Coverage checks output caps and completion status;
 it assigns no chart scores.
 
 Both chart cohort commitments, serving metrics, observed RAM tiers and

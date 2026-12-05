@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -11,8 +10,7 @@ from pllm.runtime.benchmark_cli import build_comparison_report
 
 
 def extract(report_path: Path, targets: list[str]) -> dict:
-    raw = report_path.read_bytes()
-    original = json.loads(raw)
+    original = json.loads(report_path.read_bytes())
     if original.get("schema_version") != "pllm.loopback_benchmark_comparison.v1":
         raise ValueError("require one canonical multi-Experiment report with its original cohort salt")
     if len(targets) < 2 or len(set(targets)) != len(targets):
@@ -44,7 +42,7 @@ def extract(report_path: Path, targets: list[str]) -> dict:
     if result["candidates"] != records:
         raise ValueError("reanalysis changed original measurements")
     result["analysis_of"] = {
-        "file": report_path.as_posix(), "sha256": hashlib.sha256(raw).hexdigest(),
+        "file": report_path.as_posix(),
         "candidates": [candidate["name"] for candidate in records],
     }
     return result

@@ -23,7 +23,7 @@ const evidenceContracts = {
   'private-boundary-decode-v1': { plan: 'pllm.private_boundary_decode_plan.v1', cases: 5 },
 };
 
-export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) {
+export function privateBoundaryTierCohorts(spec, document, plan, helpers) {
   const contract = evidenceContracts[spec.adapter];
   check(contract && plan?.schema === contract.plan && plan.tiny === false &&
     document.schema === 'pllm.benchmark_run.v1' && document.complete === true && digest(document.cohort),
@@ -35,10 +35,6 @@ export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) 
     suite.cases.length === contract.cases && document.results.length === count * suite.cases.length &&
     plan.preflight.length === suite.cases.length &&
     plan.preflight.every((cell) => cell.admission.admitted === true), 'Incomplete repeated tier cohort');
-  for (const file of [spec.replay_file, spec.frozen_factory.file]) {
-    const entry = Object.entries(plan.frozen_sources).find(([name]) => name === file || name.endsWith(`/${file}`));
-    check(entry && hash(read(file)) === entry[1], 'Tier measurement source changed');
-  }
   const groups = new Map(), seen = new Set();
   let reference = null, states = null, contracts = null;
   for (const result of document.results) {
@@ -156,17 +152,17 @@ export function privateBoundaryTierCohorts(spec, document, plan, read, helpers) 
       totalPeak: optional(({ report }) => report.native_process_memory?.complete === true
         ? report.native_process_memory.sampled_total_peak_rss_bytes : null, 1e6),
       bodyOffload: placement.clientMacPercent === null ? null : 100 - placement.clientMacPercent };
-    return { id: name, label: name, file: spec.frozen_factory.file, fileSha256: spec.frozen_factory.sha256,
+    return { id: name, label: name, file: spec.factory,
       configurationDigest: first.result.configuration_digest, sourceLock: identity.source,
       pipeline, experiment: first.experiment, reference: name === 'maintained' ? 'prepared' : null,
       paper: null, publicPrefixTokens: 0, placement, metrics: values, sampleCount: count,
       clientMemory: clientMemoryEvidence(samples.map((sample) => sample.peak), 'process_birth_through_target'),
-      provenance: { report: spec.report, reportSha256: spec.sha256, plan: spec.plan, planSha256: spec.plan_sha256 },
-      buildDigest: first.result.execution.build.digest, frozenSources: plan.frozen_sources,
+      provenance: { report: spec.report, plan: spec.plan },
+      buildDigest: first.result.execution.build.digest,
       comparisonCommitments: first.result.execution.comparison,
       recordedCase: first.result.execution.case, samplingContract: suite.sampling,
       measurementContracts: first.result.metrics.map(({ value, ...contract }) => contract),
-      replay: { originalDriver: spec.replay_file, originalDriverSha256: spec.replay_sha256,
+      replay: { originalDriver: spec.replay_file,
         source: spec.report.split('/').at(-1).replace(/\.json$/, ''), case: name,
         callable: 'pllm.metrics.BenchmarkCase.from_spec', argument: 'recordedCase',
         requiresOriginalBuildAndLifecycle: true },
@@ -452,16 +448,16 @@ function byteDotTraffic(report, detail) {
 }
 
 /** New three-arm read-only confirmation adapter; no legacy contract relaxation. */
-export function privateBoundaryDecodeConfirmationCohorts(spec, document, plan, read, helpers) {
-  return auditedBoundaryCohorts(spec, document, plan, read, helpers, false);
+export function privateBoundaryDecodeConfirmationCohorts(spec, document, plan, helpers) {
+  return auditedBoundaryCohorts(spec, document, plan, helpers, false);
 }
 
 /** Independent two-arm contract; never rewrite byte-dot inputs as confirmation data. */
-export function privateBoundaryByteDotCohorts(spec, document, plan, read, helpers) {
-  return auditedBoundaryCohorts(spec, document, plan, read, helpers, true);
+export function privateBoundaryByteDotCohorts(spec, document, plan, helpers) {
+  return auditedBoundaryCohorts(spec, document, plan, helpers, true);
 }
 
-function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
+function auditedBoundaryCohorts(spec, document, plan, helpers, byteDot) {
   const suite = document.suite;
   const names = byteDot ? ['parallel-residues-native', 'parallel-residues-byte-dot'] : confirmationNames;
   const priorities = byteDot ? [...confirmationMetrics, 'topology.cold_cpu'] : confirmationMetrics;
@@ -481,39 +477,6 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
     plan.preflight.length === names.length && plan.preflight.every((row) => row.admission.admitted === true), 'Confirmation admission incomplete');
   same(plan.public_input_counts, { '150': 150 }, 'Confirmation public prompt bound changed');
   same(plan.preflight.map(({ case: name }) => name), names, 'Confirmation preflight cells changed');
-  check(plan.frozen_sources && Object.values(plan.frozen_sources).every(digest), 'Confirmation frozen source hashes missing');
-  const factoryPath = byteDot ? 'benchmarks/research/private_boundary_byte_dot.py' : 'benchmarks/research/private_boundary_decode_confirmation.py';
-  check(spec.frozen_factory.file === factoryPath, 'Confirmation factory path changed');
-  // Source digests describe the measured revision. Rendering an existing report
-  // must not require that revision's helper files in the current checkout.
-  for (const [file, expected] of [[spec.replay_file, spec.replay_sha256], [factoryPath, spec.frozen_factory.sha256]]) {
-    const entries = Object.entries(plan.frozen_sources).filter(([name]) => name === file || name.endsWith(`/${file}`));
-    check(entries.length === 1 && entries[0][1] === expected, 'Confirmation recorded measurement source changed');
-  }
-  if (byteDot) {
-    check(spec.source_snapshots === undefined && spec.replay_file === 'scripts/benchmark_private_boundary_byte_dot.py',
-      'Byte-dot driver path changed or registered a source snapshot');
-    for (const [path, expected] of [[spec.report, spec.sha256], [spec.plan, spec.plan_sha256],
-      [spec.replay_file, spec.replay_sha256], [spec.frozen_factory.file, spec.frozen_factory.sha256]]) {
-      check(digest(expected) && hash(read(path)) === expected, 'Byte-dot registered evidence/source hash changed');
-    }
-    for (const file of ['scripts/benchmark_private_boundary_byte_dot.py', factoryPath,
-      'benchmarks/research/private_boundary_decode_confirmation.py', 'benchmarks/research/private_boundary_decode.py',
-      'benchmarks/research/private_boundary_tiers.py', 'benchmarks/research/historical_evidence.py',
-      'benchmarks/research/sota_combinations.py', 'scripts/benchmark_sota_combinations.py',
-      'examples/prepared_sdk.py', 'docs/evidence/private-boundary-qwen-control.json']) {
-      check(Object.entries(plan.frozen_sources).filter(([name, expected]) =>
-        (name === file || name.endsWith(`/${file}`)) && digest(expected)).length === 1, 'Byte-dot required frozen source absent');
-    }
-    for (const file of ['prompt.txt', 'indexed.json']) check(Object.entries(plan.frozen_sources)
-      .filter(([name, expected]) => (name === file || name.endsWith(`/${file}`)) && digest(expected)).length === 1,
-    'Byte-dot source-present public artifact pin absent');
-    for (const [name, expected] of Object.entries(plan.frozen_sources)) {
-      if (!name.endsWith('.py') && !name.startsWith('docs/evidence/')) continue;
-      const path = name.startsWith('/') ? name.slice(name.lastIndexOf('/scripts/') + 1) : name;
-      check(!path.startsWith('/') && hash(read(path)) === expected, 'Byte-dot frozen helper changed');
-    }
-  }
   const seen = new Set(), groups = new Map(names.map((name) => [name, []]));
   let common = null, states = null, contracts = null;
   const ownerNames = ['sdk', 'dashboard', 'native_wan_relay', 'audit', 'role_supervision'];
@@ -709,15 +672,15 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
       inferencePeak: optional(({ report }) => report.runs[0].processes?.inference?.rss_peak_bytes, 1e6),
       totalPeak: optional(({ report }) => report.native_process_memory?.complete === true ? report.native_process_memory.sampled_total_peak_rss_bytes : null, 1e6),
       bodyOffload: placement.clientMacPercent === null ? null : 100 - placement.clientMacPercent };
-    return { id: name, label: name, file: spec.frozen_factory.file, fileSha256: spec.frozen_factory.sha256,
+    return { id: name, label: name, file: spec.factory,
       configurationDigest: first.result.configuration_digest, sourceLock: identity.source_lock_digest,
       pipeline, experiment: first.experiment, reference: name === 'maintained' ? 'prepared' : null,
       paper: null, publicPrefixTokens: 0, placement, metrics: values, sampleCount: 3,
       observedTiers: Object.fromEntries([['low', 256 * 2 ** 20], ['medium', 2 * 2 ** 30], ['high', 16 * 2 ** 30]]
         .map(([tier, bound]) => [tier, clientMemory.maxPeakBytes <= bound])),
       executedWork: samples.map(({ work }) => work), clientMemory,
-      provenance: { report: spec.report, reportSha256: spec.sha256, plan: spec.plan, planSha256: spec.plan_sha256 },
-      buildDigest: first.result.execution.build.digest, frozenSources: plan.frozen_sources,
+      provenance: { report: spec.report, plan: spec.plan },
+      buildDigest: first.result.execution.build.digest,
       comparisonCommitments: first.result.execution.comparison, recordedCase: first.result.execution.case, samplingContract: suite.sampling,
       experimentBindings: samples.map(({ result, report }) => ({ replicate: result.execution.replicate, ...report.experiment })),
        measurementContracts: first.result.metrics.map(({ value, ...contract }) => contract),
@@ -725,7 +688,7 @@ function auditedBoundaryCohorts(spec, document, plan, read, helpers, byteDot) {
          owners: [...byteDotRoles], window: 'role_birth_or_client_benchmark_start_through_first_response',
          measurement_scope: 'sum_of_all_five_role_process_cpu', source: 'process_cpu_accounting.cold_first_response_cpu_seconds_by_role',
          cleanup_included: false }] } : {}),
-      replay: { originalDriver: spec.replay_file, originalDriverSha256: spec.replay_sha256,
+      replay: { originalDriver: spec.replay_file,
         source: spec.report.split('/').at(-1).replace(/\.json$/, ''), case: name,
         callable: 'pllm.metrics.BenchmarkCase.from_spec', argument: 'recordedCase', requiresOriginalBuildAndLifecycle: true },
       scopedTimings: { completeTargetSeconds: metricMedian('target.latency') } };

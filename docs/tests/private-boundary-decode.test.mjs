@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildScorecard, executionPlacement, metrics, providerPeak } from '../scripts/research-scorecard.mjs';
 import { adaptedCohorts } from '../scripts/research-scorecard-adapters.mjs';
@@ -9,7 +8,6 @@ import { leaders, memoryBudgetRows, sotaTable } from '../lib/research-rankings.m
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const read = (file) => fs.readFileSync(root + file);
-const hash = (value) => createHash('sha256').update(value).digest('hex');
 const spec = JSON.parse(read('docs/data/research/benchmark-cohorts.json')).adapted_cohorts
   .find((entry) => entry.adapter === 'private-boundary-decode-v1');
 const helpers = { metrics, executionPlacement, providerPeak };
@@ -50,8 +48,8 @@ test('matched head choices keep observed Low ownership and topology-local screen
   assert.equal(card.cohorts.find((entry) => entry.adapter === 'private-boundary-tiers-v1').rows.length, 8);
 });
 
-test('decode reader rejects changed sources, raw bodies and jointly rewritten cached totals', () => {
-  for (const file of [spec.report, spec.plan, spec.replay_file, spec.frozen_factory.file]) {
+test('decode reader rejects invalid reports, raw bodies and jointly rewritten cached totals', () => {
+  for (const file of [spec.report, spec.plan]) {
     assert.throws(() => adaptedCohorts(spec, (path) => path === file ? Buffer.from('{}') : read(path), helpers));
   }
   for (const change of [
@@ -72,7 +70,7 @@ test('decode reader rejects changed sources, raw bodies and jointly rewritten ca
   ]) {
     const document = JSON.parse(read(spec.report)); change(document);
     const raw = Buffer.from(JSON.stringify(document));
-    assert.throws(() => adaptedCohorts({ ...spec, sha256: hash(raw) },
+    assert.throws(() => adaptedCohorts(spec,
       (path) => path === spec.report ? raw : read(path), helpers));
   }
 });
