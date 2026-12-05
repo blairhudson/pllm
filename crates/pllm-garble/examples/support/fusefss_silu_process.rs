@@ -3,7 +3,10 @@
 use super::{cache, gates, Context, ImportGuard, Schedule, MASK, RANGE};
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 use pllm_garble::fusefss_backend::{
-    composition::{cache::SourceTableCache, Event, Plan},
+    composition::{
+        cache::{Limits, SourceTableCache, MAX_RETAINED_BYTES},
+        Event, Plan,
+    },
     Budget, Error, MAX_ALLOCATION_BYTES,
 };
 use serde_json::json;
@@ -28,6 +31,17 @@ const GATED_RANGE: gates::InputRange = gates::InputRange {
     max: 128 << 12,
 };
 const MAX_GATED_Q12: u64 = 128 * 128 * 4096;
+const ATTENTION_MODE: u8 = 3;
+const MAX_ATTENTION_TOKENS: usize = 8;
+const MAX_ATTENTION_CHANNELS: usize = 64;
+const ATTENTION_SCORE: gates::InputRange = gates::InputRange {
+    min: -(4096 << 12),
+    max: 4096 << 12,
+};
+const ATTENTION_VALUE: gates::InputRange = gates::InputRange {
+    min: -(32 << 12),
+    max: 32 << 12,
+};
 type Result<T> = std::result::Result<T, Box<dyn StdError>>;
 
 pub(super) struct Projection {
@@ -126,7 +140,7 @@ fn scalar<'a>(cache: &SourceTableCache<'a>, projection: Option<&Projection>) -> 
 }
 
 fn native<T>(result: std::result::Result<T, Error>) -> Result<T> {
-    result.map_err(|error| format!("FuseFSS SiLU: {error:?}").into())
+    result.map_err(|error| format!("FuseFSS: {error:?}").into())
 }
 
 fn timed(socket: UnixStream) -> io::Result<UnixStream> {
@@ -202,7 +216,11 @@ pub(super) fn worker(role: u8) -> Result<()> {
     if !(1..=MAX_INPUTS).contains(&count) {
         return Err("invalid FuseFSS input count".into());
     }
-    let projection = match read::<1>(&mut client)?[0] {
+    let mode = read::<1>(&mut client)?[0];
+    if mode == ATTENTION_MODE {
+        return attention_worker(role, session, count, &mut client, &mut peer);
+    }
+    let projection = match mode {
         0 => None,
         mode @ (1 | 2) => {
             let lanes = u32::from_le_bytes(read(&mut client)?) as usize;
@@ -236,46 +254,27 @@ pub(super) fn worker(role: u8) -> Result<()> {
             let plan = native(scalar(&cache, projection.as_ref())?.repeat_tensor(width))?;
             let schedule = native(Schedule::new(&plan))?;
             let context = context(plan.digest(), session, first, projection.as_ref());
-            let mut evaluator = native(schedule.runtime(role, context, &input))?;
-            let mut guard = native(ImportGuard::new_indexed(
-                plan.resources().secret_steps,
+            peer_bytes += evaluate(
+                &plan,
+                &schedule,
                 &budget,
-            ))?;
-            let mut event = native(evaluator.poll())?;
-            loop {
-                event = match event {
-                    Event::NeedMaterial { pc } => {
-                        let nonce = read(&mut client)?;
-                        let quote = native(plan.step_transport_resources(pc))?;
-                        let packet = receive(&mut client, quote.packet_bytes_bound)?;
-                        let material =
-                            plan.import_step_bytes(pc, context, role, nonce, &packet, &mut guard);
-                        native(evaluator.feed_result(material))?
+                context,
+                role,
+                &input,
+                &mut client,
+                &mut peer,
+                |output, client| {
+                    if output.len() != width {
+                        return Err("invalid FuseFSS evaluator output".into());
                     }
-                    Event::Frame(frame) => {
-                        // Opposite send/receive order avoids full-buffer deadlocks.
-                        if role == 0 {
-                            peer_bytes += send(&mut peer, frame.as_bytes())? as u64;
-                        }
-                        let other = receive(&mut peer, schedule.resources().largest_frame_bytes)?;
-                        if role == 1 {
-                            peer_bytes += send(&mut peer, frame.as_bytes())? as u64;
-                        }
-                        native(evaluator.advance(&other))?
+                    if let Some(p) = &projection {
+                        p.accumulate(offset, output, &mut projected)?;
+                    } else {
+                        send(client, &encode(output))?;
                     }
-                    Event::Output(output) => {
-                        if !evaluator.is_consumed() || output.shares().len() != width {
-                            return Err("invalid FuseFSS evaluator output".into());
-                        }
-                        if let Some(p) = &projection {
-                            p.accumulate(offset, output.shares(), &mut projected)?;
-                        } else {
-                            send(&mut client, &encode(output.shares()))?;
-                        }
-                        break;
-                    }
-                };
-            }
+                    Ok(())
+                },
+            )?;
         }
         if projection.is_some() {
             for word in projected.iter_mut() {
@@ -286,6 +285,214 @@ pub(super) fn worker(role: u8) -> Result<()> {
         }
     }
     client.write_all(&peer_bytes.to_le_bytes())?;
+    Ok(())
+}
+
+fn evaluate(
+    plan: &Plan<'_>,
+    schedule: &Schedule<'_, '_>,
+    budget: &Budget,
+    context: Context,
+    role: u8,
+    input: &[u64],
+    client: &mut UnixStream,
+    peer: &mut UnixStream,
+    publish: impl FnOnce(&[u64], &mut UnixStream) -> Result<()>,
+) -> Result<u64> {
+    let mut evaluator = native(schedule.runtime(role, context, input))?;
+    let mut guard = native(ImportGuard::new_indexed(
+        plan.resources().secret_steps,
+        budget,
+    ))?;
+    let mut event = native(evaluator.poll())?;
+    let mut peer_bytes = 0;
+    loop {
+        event = match event {
+            Event::NeedMaterial { pc } => {
+                let nonce = read(client)?;
+                let quote = native(plan.step_transport_resources(pc))?;
+                let packet = receive(client, quote.packet_bytes_bound)?;
+                let material =
+                    plan.import_step_bytes(pc, context, role, nonce, &packet, &mut guard);
+                native(evaluator.feed_result(material))?
+            }
+            Event::Frame(frame) => {
+                // Opposite send/receive order avoids full-buffer deadlocks.
+                if role == 0 {
+                    peer_bytes += send(peer, frame.as_bytes())? as u64;
+                }
+                let other = receive(peer, schedule.resources().largest_frame_bytes)?;
+                if role == 1 {
+                    peer_bytes += send(peer, frame.as_bytes())? as u64;
+                }
+                native(evaluator.advance(&other))?
+            }
+            Event::Output(output) => {
+                if !evaluator.is_consumed() {
+                    return Err("invalid FuseFSS evaluator output".into());
+                }
+                publish(output.shares(), client)?;
+                return Ok(peer_bytes);
+            }
+        };
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AttentionShape {
+    tokens: usize,
+    channels: usize,
+}
+
+impl AttentionShape {
+    fn new(tokens: usize, channels: usize) -> Result<Self> {
+        if !(1..=MAX_ATTENTION_TOKENS).contains(&tokens)
+            || !(1..=MAX_ATTENTION_CHANNELS).contains(&channels)
+        {
+            return Err("invalid FuseFSS attention shape".into());
+        }
+        Ok(Self { tokens, channels })
+    }
+
+    fn input_count(self) -> usize {
+        self.tokens * (1 + self.channels)
+    }
+
+    fn plan(self, budget: &Budget) -> Result<Plan<'_>> {
+        let cache = native(SourceTableCache::new(
+            [4; 32],
+            Limits {
+                max_entries: 3,
+                max_retained_bytes: MAX_RETAINED_BYTES,
+            },
+            budget,
+        ))?;
+        Ok(native(gates::attention_value_cached(
+            &[ATTENTION_SCORE; MAX_ATTENTION_TOKENS][..self.tokens],
+            &[true; MAX_ATTENTION_TOKENS][..self.tokens],
+            self.channels,
+            ATTENTION_VALUE,
+            &cache,
+        ))?
+        .0)
+    }
+
+    fn context(self, plan: &Plan<'_>, session: [u8; 32]) -> Context {
+        Context {
+            plan: plan.digest(),
+            session,
+            operation: Sha256::new()
+                .chain_update(b"pllm.fusefss.attention-value-q24.v1\0")
+                .chain_update((self.tokens as u32).to_le_bytes())
+                .chain_update((self.channels as u32).to_le_bytes())
+                .finalize()
+                .into(),
+            first_tensor_index: 0,
+        }
+    }
+}
+
+fn attention_worker(
+    role: u8,
+    session: [u8; 32],
+    tokens: usize,
+    client: &mut UnixStream,
+    peer: &mut UnixStream,
+) -> Result<()> {
+    let channels = u32::from_le_bytes(read(client)?) as usize;
+    let shape = AttentionShape::new(tokens, channels)?;
+    let budget = native(Budget::new(MAX_ALLOCATION_BYTES))?;
+    let plan = shape.plan(&budget)?;
+    let schedule = native(Schedule::new(&plan))?;
+    let (input, _) = words(client, shape.input_count())?;
+    let peer_bytes = evaluate(
+        &plan,
+        &schedule,
+        &budget,
+        shape.context(&plan, session),
+        role,
+        &input,
+        client,
+        peer,
+        |output, client| {
+            if output.len() != channels {
+                return Err("invalid FuseFSS context length".into());
+            }
+            send(client, &encode(output))?;
+            Ok(())
+        },
+    )?;
+    client.write_all(&peer_bytes.to_le_bytes())?;
+    Ok(())
+}
+
+pub(super) fn run_attention() -> Result<()> {
+    let (scores, values): (Vec<i64>, Vec<Vec<i64>>) =
+        serde_json::from_reader(io::stdin().lock().take(16 << 10))?;
+    let shape = AttentionShape::new(scores.len(), values.first().map_or(0, Vec::len))?;
+    if values.len() != shape.tokens
+        || scores
+            .iter()
+            .any(|x| !(ATTENTION_SCORE.min..=ATTENTION_SCORE.max).contains(x))
+        || values.iter().any(|row| {
+            row.len() != shape.channels
+                || row
+                    .iter()
+                    .any(|x| !(ATTENTION_VALUE.min..=ATTENTION_VALUE.max).contains(x))
+        })
+    {
+        return Err("invalid FuseFSS attention inputs".into());
+    }
+    let started = Instant::now();
+    let budget = native(Budget::new(MAX_ALLOCATION_BYTES))?;
+    let plan = shape.plan(&budget)?;
+    let schedule = native(Schedule::new(&plan))?;
+    let mut session = [0; 32];
+    getrandom::fill(&mut session).map_err(|error| error.to_string())?;
+    let (mut workers, mut processes) = spawn_workers()?;
+    let mut client_setup_bytes = 0;
+    for channel in &mut workers {
+        channel.write_all(&session)?;
+        channel.write_all(&(shape.tokens as u32).to_le_bytes())?;
+        channel.write_all(&[ATTENTION_MODE])?;
+        channel.write_all(&(shape.channels as u32).to_le_bytes())?;
+        client_setup_bytes += 41;
+    }
+    let mut client_share_bytes = send_inputs(
+        &mut workers,
+        scores.into_iter().chain(values.into_iter().flatten()),
+    )?;
+    let (dealer_packet_bytes, dealer_issue_seconds) = send_material(
+        &mut workers,
+        &plan,
+        &schedule,
+        shape.context(&plan, session),
+    )?;
+    let mut context = Vec::with_capacity(shape.channels);
+    client_share_bytes += release(&mut workers, shape.channels, &mut context)?;
+    // Include the two evaluator telemetry words in client traffic.
+    client_share_bytes += 16;
+    let resources = schedule.resources();
+    let peer_frame_bytes = finish_workers(
+        &mut workers,
+        &mut processes,
+        2 * resources.rounds * (4 + resources.largest_frame_bytes),
+    )?;
+    println!(
+        "{}",
+        json!({
+            "context_q24": context,
+            "client_setup_bytes": client_setup_bytes,
+            "client_share_bytes": client_share_bytes,
+            "dealer_packet_bytes": dealer_packet_bytes,
+            "dealer_issue_seconds": dealer_issue_seconds,
+            "dealer_material_steps": schedule.material_steps().count(),
+            "peer_frame_bytes": peer_frame_bytes,
+            "peer_rounds": resources.rounds,
+            "process_wall_seconds": started.elapsed().as_secs_f64(),
+            "evaluator_processes": processes.len(),
+        }),
+    );
     Ok(())
 }
 
@@ -316,6 +523,68 @@ impl Drop for Worker {
     }
 }
 
+fn spawn_workers() -> Result<([UnixStream; 2], [Worker; 2])> {
+    let (a, a_child) = UnixStream::pair()?;
+    let (b, b_child) = UnixStream::pair()?;
+    let (a_peer, b_peer) = UnixStream::pair()?;
+    let worker_a = Worker::spawn("--worker-a", a_child, a_peer)?;
+    let worker_b = Worker::spawn("--worker-b", b_child, b_peer)?;
+    Ok(([timed(a)?, timed(b)?], [worker_a, worker_b]))
+}
+
+fn finish_workers(
+    workers: &mut [UnixStream; 2],
+    processes: &mut [Worker; 2],
+    peer_bytes_bound: usize,
+) -> Result<u64> {
+    let peer_bytes =
+        u64::from_le_bytes(read(&mut workers[0])?) + u64::from_le_bytes(read(&mut workers[1])?);
+    if peer_bytes > peer_bytes_bound as u64 {
+        return Err("FuseFSS peer traffic exceeded schedule bound".into());
+    }
+    for process in processes {
+        process.finish()?;
+    }
+    Ok(peer_bytes)
+}
+
+fn send_inputs(
+    workers: &mut [UnixStream; 2],
+    input: impl IntoIterator<Item = i64>,
+) -> Result<usize> {
+    let (mut left, mut right) = (Zeroizing::new(Vec::new()), Zeroizing::new(Vec::new()));
+    for x in input {
+        let mut random = [0; 8];
+        getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+        let share = u64::from_le_bytes(random) & MASK;
+        left.push(share);
+        right.push((x as u64).wrapping_sub(share) & MASK);
+    }
+    Ok(send(&mut workers[0], &encode(&left))? + send(&mut workers[1], &encode(&right))?)
+}
+
+fn send_material(
+    workers: &mut [UnixStream; 2],
+    plan: &Plan<'_>,
+    schedule: &Schedule<'_, '_>,
+    context: Context,
+) -> Result<(usize, f64)> {
+    let mut bytes = 0;
+    let mut seconds = 0.0;
+    for pc in schedule.material_steps() {
+        let started = Instant::now();
+        let material = native(plan.issue_step(pc, context))?;
+        let [left, right] = material.map(|share| share.export_packet());
+        let packets = [native(left)?, native(right)?];
+        seconds += started.elapsed().as_secs_f64();
+        for (channel, packet) in workers.iter_mut().zip(packets) {
+            channel.write_all(&packet.nonce())?;
+            bytes += 32 + send(channel, packet.as_bytes())?;
+        }
+    }
+    Ok((bytes, seconds))
+}
+
 pub(super) fn run(inputs: &[i64], gated: Option<(&[i64], &Projection)>) -> Result<()> {
     let projection = gated.map(|(_, p)| p);
     let row_len = projection.map_or(inputs.len(), |p| p.lanes);
@@ -325,12 +594,7 @@ pub(super) fn run(inputs: &[i64], gated: Option<(&[i64], &Projection)>) -> Resul
     let start = Instant::now();
     let mut session = [0; 32];
     getrandom::fill(&mut session).map_err(|error| error.to_string())?;
-    let (a, a_child) = UnixStream::pair()?;
-    let (b, b_child) = UnixStream::pair()?;
-    let (a_peer, b_peer) = UnixStream::pair()?;
-    let mut worker_a = Worker::spawn("--worker-a", a_child, a_peer)?;
-    let mut worker_b = Worker::spawn("--worker-b", b_child, b_peer)?;
-    let mut workers = [timed(a)?, timed(b)?];
+    let (mut workers, mut processes) = spawn_workers()?;
     let public_weights = projection.map(|p| encode(&p.coefficients));
     let mut setup_bytes = 0;
     for channel in &mut workers {
@@ -361,31 +625,14 @@ pub(super) fn run(inputs: &[i64], gated: Option<(&[i64], &Projection)>) -> Resul
             let plan = native(scalar(&cache, projection)?.repeat_tensor(values.len()))?;
             let schedule = native(Schedule::new(&plan))?;
             let context = context(plan.digest(), session, first, projection);
-            let (mut left, mut right) = (Zeroizing::new(Vec::new()), Zeroizing::new(Vec::new()));
-            for (lane, &gate) in values.iter().enumerate() {
+            let input = values.iter().enumerate().flat_map(|(lane, &gate)| {
                 let up = gated.map(|(up, _)| up[first + lane]);
-                for x in std::iter::once(gate).chain(up) {
-                    let mut random = [0; 8];
-                    getrandom::fill(&mut random).map_err(|error| error.to_string())?;
-                    let share = u64::from_le_bytes(random) & MASK;
-                    left.push(share);
-                    right.push((x as u64).wrapping_sub(share) & MASK);
-                }
-            }
-            for (channel, share) in workers.iter_mut().zip([left, right]) {
-                share_bytes += send(channel, &encode(&share))?;
-            }
-            for pc in schedule.material_steps() {
-                let started = Instant::now();
-                let material = native(plan.issue_step(pc, context))?;
-                let [left, right] = material.map(|share| share.export_packet());
-                let packets = [native(left)?, native(right)?];
-                dealer_seconds += started.elapsed().as_secs_f64();
-                for (channel, packet) in workers.iter_mut().zip(packets) {
-                    channel.write_all(&packet.nonce())?;
-                    material_bytes += 32 + send(channel, packet.as_bytes())?;
-                }
-            }
+                std::iter::once(gate).chain(up)
+            });
+            share_bytes += send_inputs(&mut workers, input)?;
+            let (bytes, seconds) = send_material(&mut workers, &plan, &schedule, context)?;
+            material_bytes += bytes;
+            dealer_seconds += seconds;
             if projection.is_none() {
                 share_bytes += release(&mut workers, values.len(), &mut outputs)?;
             }
@@ -397,13 +644,7 @@ pub(super) fn run(inputs: &[i64], gated: Option<(&[i64], &Projection)>) -> Resul
             share_bytes += release(&mut workers, p.outputs, &mut outputs)?;
         }
     }
-    let peer_bytes =
-        u64::from_le_bytes(read(&mut workers[0])?) + u64::from_le_bytes(read(&mut workers[1])?);
-    if peer_bytes > peer_bytes_bound as u64 {
-        return Err("FuseFSS peer traffic exceeded schedule bound".into());
-    }
-    worker_a.finish()?;
-    worker_b.finish()?;
+    let peer_bytes = finish_workers(&mut workers, &mut processes, peer_bytes_bound)?;
     println!(
         "{}",
         json!({

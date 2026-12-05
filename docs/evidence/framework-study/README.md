@@ -581,6 +581,29 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --output target/qwen-fusefss-gated-projection.json --samples 2
 ```
 
+#### FuseFSS shared softmax through the value sum
+
+The [Qwen attention run](qwen-fusefss-attention.json) combines protected max,
+negative exponential, denominator, reciprocal, and weighted value accumulation
+in one program. Two evaluator processes receive one score/value share each and
+return only Q24 context shares. Neither evaluator opens the softmax weights.
+
+For one layer-zero head, all 320 context values matched an independent Q24
+oracle across four prefill rows and one cached decode row. Both generated token
+IDs matched FP32, with maximum context error `0.000869`. The run used 126 peer
+rounds and 1,099,482 bytes across role links, including 816,992 bytes of dealer
+packets. The trusted harness computes Q·K, issues fresh material, and runs the
+remaining model operations. The same-host evaluator pair restarts per row.
+
+Reuse the `fusefss_silu` build above:
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_fusefss_attention \
+  --probe "$build_dir/release/examples/fusefss_silu" \
+  --output target/qwen-fusefss-attention.json
+```
+
 ### SIGMA masked gated SiLU into public down projection
 
 The [full-width Qwen run](qwen-sigma-masked-projection-full.json)

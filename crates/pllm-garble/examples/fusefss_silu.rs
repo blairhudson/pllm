@@ -41,6 +41,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
     if mode.as_deref() == Some(OsStr::new("--process-projection")) {
         return process::run_projection();
+    } else if mode.as_deref() == Some(OsStr::new("--process-attention")) {
+        return process::run_attention();
     }
     let inputs: Vec<i64> = serde_json::from_reader(io::stdin().lock())?;
     if inputs.is_empty() || inputs.iter().any(|&x| x < RANGE.min || x > RANGE.max) {

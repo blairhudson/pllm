@@ -233,6 +233,49 @@ fn masked_max_and_source_rounded_sum_controls() {
 }
 
 #[test]
+fn protected_attention_value_opens_only_signed_context() {
+    use super::super::cache::{Limits, SourceTableCache};
+    let budget = full_budget();
+    let cache = SourceTableCache::new(
+        [83; 32],
+        Limits {
+            max_entries: 3,
+            max_retained_bytes: super::super::MAX_PLAN_BYTES,
+        },
+        &budget,
+    )
+    .unwrap();
+    let scores = [0, 99_999, -4096];
+    let active = [true, false, true];
+    let ranges = [range(-100_000, 100_000); 3];
+    let values = [-4096, 8192, 32768, -32768, 4096, -4096];
+    let value_range = range(-32768, 32768);
+    let (plan, layout) = attention_value_cached(&ranges, &active, 2, value_range, &cache).unwrap();
+    assert_eq!(layout.final_outputs, 0..2);
+    assert!(layout.intermediates.is_empty());
+    let weights = clear_softmax(&scores, &active).3;
+    let expected = [0, 1].map(|channel| {
+        let dot: i64 = weights
+            .iter()
+            .zip(values.chunks_exact(2))
+            .map(|(&weight, token)| weight as i64 * token[channel])
+            .sum();
+        dot.rem_euclid(1 << 50) as u64
+    });
+    assert_eq!(
+        protected(&plan, &[scores.as_slice(), &values].concat()),
+        expected
+    );
+    assert!(matches!(
+        attention_value_cached(&ranges, &active, 2, range(0, 1 << 48), &cache),
+        Err(Error::Domain)
+    ));
+    let (different_range, _) =
+        attention_value_cached(&ranges, &active, 2, range(-32768, 65536), &cache).unwrap();
+    assert_ne!(plan.digest(), different_range.digest());
+}
+
+#[test]
 fn independent_controls_match_frozen_fixtures() {
     let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
         "../../../tests/fixtures/fusefss/gate-set/fixtures.json"

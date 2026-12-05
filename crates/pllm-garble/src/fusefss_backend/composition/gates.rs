@@ -82,6 +82,18 @@ fn builder_source<'a>(
     budget: &'a Budget,
     source: [u8; 32],
 ) -> Result<Builder<'a>, Error> {
+    builder_source_with_values(gate, ranges, active, parameter, budget, source, None)
+}
+
+fn builder_source_with_values<'a>(
+    gate: &[u8],
+    ranges: &[InputRange],
+    active: &[bool],
+    parameter: usize,
+    budget: &'a Budget,
+    source: [u8; 32],
+    values: Option<(usize, InputRange)>,
+) -> Result<Builder<'a>, Error> {
     // Internally computed commitment to numerically checked metadata. This is
     // not a caller-supplied proof digest. Streaming avoids unreserved buffers and
     // preserves Builder's fixed contract-size ceiling for full 1024-entry rows.
@@ -100,9 +112,18 @@ fn builder_source<'a>(
     for &bit in active {
         contract.update([u8::from(bit)]);
     }
-    let contract: [u8; 32] = contract.finalize().into();
-    let widths = [50u8; 1024];
-    Builder::new(source, &contract, &widths[..ranges.len()], budget)
+    let mut input_count = ranges.len();
+    if let Some((channels, value_range)) = values {
+        contract.update((channels as u64).to_le_bytes());
+        contract.update(value_range.min.to_le_bytes());
+        contract.update(value_range.max.to_le_bytes());
+        input_count = input_count
+            .checked_mul(channels.checked_add(1).ok_or(Error::Resource)?)
+            .ok_or(Error::Resource)?;
+    }
+    static WIDTHS: [u8; super::MAX_INPUTS] = [50; super::MAX_INPUTS];
+    let widths = WIDTHS.get(..input_count).ok_or(Error::Resource)?;
+    Builder::new(source, &contract.finalize(), widths, budget)
 }
 
 fn finish<'a>(
@@ -369,7 +390,7 @@ pub fn softmax<'a>(
     active: &[bool],
     budget: &'a Budget,
 ) -> Result<(Plan<'a>, OutputLayout), Error> {
-    softmax_inner(ranges, active, budget, None)
+    softmax_inner(ranges, active, budget, None, None)
 }
 /// Cached source constants only; every lookup/input still receives fresh native
 /// material and executes every original public-table evaluation.
@@ -378,27 +399,61 @@ pub fn softmax_cached<'a>(
     active: &[bool],
     cache: &super::cache::SourceTableCache<'a>,
 ) -> Result<(Plan<'a>, OutputLayout), Error> {
-    softmax_inner(ranges, active, cache.budget(), Some(cache))
+    softmax_inner(ranges, active, cache.budget(), Some(cache), None)
 }
+
+/// Source softmax followed by a shared weighted value sum. Inputs are Q12
+/// scores followed by token-major Q12 values (`scores.len() × channels`).
+/// Only the Q24 context is returned, with no opening of probability weights
+/// or extra truncation. `value_range` is an assumed public bound at ingress.
+pub fn attention_value_cached<'a>(
+    scores: &[InputRange],
+    active: &[bool],
+    channels: usize,
+    value_range: InputRange,
+    cache: &super::cache::SourceTableCache<'a>,
+) -> Result<(Plan<'a>, OutputLayout), Error> {
+    if !(1..=4096).contains(&channels) {
+        return Err(Error::Domain);
+    }
+    softmax_inner(
+        scores,
+        active,
+        cache.budget(),
+        Some(cache),
+        Some((channels, value_range)),
+    )
+}
+
 fn softmax_inner<'a>(
     ranges: &[InputRange],
     active: &[bool],
     budget: &'a Budget,
     cache: Option<&super::cache::SourceTableCache<'a>>,
+    values: Option<(usize, InputRange)>,
 ) -> Result<(Plan<'a>, OutputLayout), Error> {
     let k = check_softmax(ranges, active)?;
+    if let Some((_, value_range)) = values {
+        let (lo, hi) = value_range.checked()?;
+        // Each source Q12 weight is in [0, 4096]. Bound every partial
+        // sum, including when all active tokens have the same sign.
+        mul(4096 * k as i128, lo.abs().max(hi.abs()))?;
+    }
     let _scratch = budget.reserve(LOWERING_SCRATCH_BYTES)?;
-    let mut b = match cache {
-        Some(c) => builder_source(
-            b"softmax-public-causal-mask",
-            ranges,
-            active,
-            k,
-            budget,
-            c.numeric_revision(),
-        )?,
-        None => builder(b"softmax-public-causal-mask", ranges, active, k, budget)?,
+    let gate: &[u8] = if values.is_some() {
+        b"softmax-weighted-values-q24"
+    } else {
+        b"softmax-public-causal-mask"
     };
+    let mut b = builder_source_with_values(
+        gate,
+        ranges,
+        active,
+        k,
+        budget,
+        cache.map_or_else(source_digest, |c| c.numeric_revision()),
+        values,
+    )?;
     let (tables, inverse_table) = match cache {
         Some(c) => (
             (
@@ -449,6 +504,21 @@ fn softmax_inner<'a>(
             let product = b.multiply(exps[i], inverse)?;
             outputs[i] = tr_positive(&mut b, product, 12)?;
         }
+    }
+    if let Some((channels, _)) = values {
+        let mut context = Vec::with_capacity(channels);
+        for channel in 0..channels {
+            let mut sum = zero;
+            for (token, &enabled) in active.iter().enumerate() {
+                if enabled {
+                    let value = b.input(ranges.len() + token * channels + channel)?;
+                    let weighted = b.multiply(outputs[token], value)?;
+                    sum = b.add(sum, weighted)?;
+                }
+            }
+            context.push(sum);
+        }
+        return finish(b, &context, &[]);
     }
     finish(
         b,
