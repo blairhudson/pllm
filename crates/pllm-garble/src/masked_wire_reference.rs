@@ -21,6 +21,7 @@ pub mod arithmetic;
 mod coins;
 pub mod matrix;
 mod product;
+pub mod public_projection;
 // D29 prerequisite owner, deliberately not a public Multiply. Canonical-record
 // review still gates region activation; private issuance is exercised by tests.
 #[allow(dead_code)]
