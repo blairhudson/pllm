@@ -1,0 +1,90 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "method": "fusefss",
+  "input_tokens": 4,
+  "output_tokens": 2,
+  "generated_ids": [
+    34208,
+    916
+  ],
+  "control_ids": [
+    34208,
+    916
+  ],
+  "generated_text": " jumps over",
+  "scope": "Local first-layer operator adaptation in a Transformers decoder",
+  "generation_seconds": 0.17410108307376504,
+  "control_generation_seconds": 0.165673625189811,
+  "prefill": {
+    "activation_rows": 4,
+    "channels": 32,
+    "checked_integer_outputs": 256,
+    "max_abs_activation_difference": 0.00024161767214536667,
+    "native": {
+      "backend": "interval_dcf",
+      "bits": 32,
+      "clear_ns": 10042,
+      "comparison_evaluations_per_lane": 3,
+      "comparison_widths": [
+        12,
+        32
+      ],
+      "issuance_ns": 26284458,
+      "lanes": 128,
+      "layout": "fused",
+      "native_implementation_digest": "befa642a85721b7827fc4a24a09e6417137678e5efcd4d72ead011da40867f25",
+      "native_version": "0.1.0-alpha.2",
+      "online_ns": 43376083,
+      "party_key_payload_bytes": 131072,
+      "peer_frame_bytes": 1180,
+      "peer_payload_bits": 8192,
+      "phase_frame_bytes": [
+        [
+          590,
+          590
+        ]
+      ],
+      "protocol_allocation_estimate_bytes": 1900544,
+      "rounding": "floor",
+      "rounds": 1,
+      "shift": 12
+    }
+  },
+  "decode": {
+    "activation_rows": 1,
+    "channels": 32,
+    "checked_integer_outputs": 64,
+    "max_abs_activation_difference": 0.00024155527353286743,
+    "native": {
+      "backend": "interval_dcf",
+      "bits": 32,
+      "clear_ns": 3417,
+      "comparison_evaluations_per_lane": 3,
+      "comparison_widths": [
+        12,
+        32
+      ],
+      "issuance_ns": 6521792,
+      "lanes": 32,
+      "layout": "fused",
+      "native_implementation_digest": "befa642a85721b7827fc4a24a09e6417137678e5efcd4d72ead011da40867f25",
+      "native_version": "0.1.0-alpha.2",
+      "online_ns": 10718917,
+      "party_key_payload_bytes": 32768,
+      "peer_frame_bytes": 412,
+      "peer_payload_bits": 2048,
+      "phase_frame_bytes": [
+        [
+          206,
+          206
+        ]
+      ],
+      "protocol_allocation_estimate_bytes": 524288,
+      "rounding": "floor",
+      "rounds": 1,
+      "shift": 12
+    }
+  }
+}

@@ -906,12 +906,22 @@ enabled; a fresh capacity/pressure check is required before retrying.
 For the literal prefix, the runnable experiment encodes `user: hi` with the
 pinned local tokenizer and passes the resulting three IDs through native local
 dispatch. The FuseFSS runtime still checks the source and budget before sharing
-the input with the workers.
+the input with the workers. With the token-ID handoff fixed, the full decoder
+passed admission and reached online evaluation. After 99 minutes in measurement
+it was cancelled with no accepted token. Sampling a live worker located it in
+the SiLU bounded lookup, whose one-hot evaluator visits all 1,024 DCF leaves
+per lookup. The client was waiting for the worker finish receipts. The dealer,
+both workers and client exited; no benchmark report was published. The
+reproducer uses the normal 900-second timeout for startup and measurement.
 
 ```sh
 HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.papers.fusefss_qwen_minimal \
   --output target/fusefss-qwen-3-plus-1-local-ids.json
 ```
+
+The [bounded live generation experiment](../evidence/framework-study/qwen-generation-fusefss.json)
+uses the fused rescale primitive in layer zero of local Qwen prefill and cached
+decode. It generated two tokens; it does not exercise the full private decoder.
 
 Future ordinary failed benchmark JSON can include optional
 `failure.diagnostics` (`pllm.benchmark_failure_diagnostics.v1`). This fixed,

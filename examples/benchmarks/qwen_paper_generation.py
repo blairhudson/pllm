@@ -6,6 +6,7 @@ from functools import partial
 import json
 from math import sqrt
 from pathlib import Path
+from secrets import token_bytes
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
@@ -35,6 +36,7 @@ CACHE_HEADS = [0, 2]
 CACHE_FEATURES = slice(37, 39)
 EMBEDDING_BLOCK_ROWS = 256
 EMBEDDING_TILE_WIDTH = 128
+RESCALE_CHANNELS = 32
 
 
 def _coded_projection(torch, projection, records, _, inputs, output):
@@ -61,6 +63,36 @@ def _coded_projection(torch, projection, records, _, inputs, output):
         "native": json.loads(measurements),
     })
     return replacement
+
+
+def _fused_rescale(torch, records, _, inputs):
+    from pllm import _native
+
+    (activation,) = inputs
+    selected = activation[..., :RESCALE_CHANNELS]
+    bits, shift = 32, 12
+    limit = 1 << (bits - 1)
+    q24 = np.floor(selected.numpy().astype(np.float64) * (1 << (2 * shift)))
+    if not np.isfinite(q24).all() or ((q24 < -limit) | (q24 >= limit)).any():
+        raise ValueError("MLP activation exceeds the signed Q24 input range")
+    codes = q24.astype("<i8")
+    encoded, measurements = _native.shared_rescale_benchmark(
+        codes.tobytes(), (bits, shift, "floor", "fused", "interval_dcf"),
+        b"generation-fused-rescale-q24".ljust(32, b"\0"), token_bytes(32),
+    )
+    decoded = np.frombuffer(encoded, dtype="<i4").reshape(*codes.shape, 2)
+    recovered, nonnegative = decoded[..., 0], decoded[..., 1]
+    if not np.array_equal(recovered, codes // (1 << shift)) or not np.array_equal(nonnegative, codes >= 0):
+        raise RuntimeError("fused rescale differs from the clear floor and sign oracle")
+    replacement = activation.clone()
+    replacement[..., :RESCALE_CHANNELS] = torch.from_numpy(recovered.astype(np.float32) / (1 << shift))
+    records.append({
+        "activation_rows": activation.shape[-2], "channels": RESCALE_CHANNELS,
+        "checked_integer_outputs": 2 * codes.size,
+        "max_abs_activation_difference": (replacement[..., :RESCALE_CHANNELS] - selected).abs().max().item(),
+        "native": json.loads(measurements),
+    })
+    return (replacement,)
 
 
 def _packed_embeddings(torch, weights, records, tokens):
@@ -292,6 +324,10 @@ def benchmark(method):
             projection = model.model.layers[0].self_attn.q_proj
             hook = projection.register_forward_hook(partial(_coded_projection, torch, projection, records))
             stack.callback(hook.remove)
+        elif method == "fusefss":
+            projection = model.model.layers[0].mlp.down_proj
+            hook = projection.register_forward_pre_hook(partial(_fused_rescale, torch, records))
+            stack.callback(hook.remove)
         elif method == "bumblebee":
             embed = partial(_packed_embeddings, torch, model.model.embed_tokens.weight.detach(), records)
         else:
@@ -322,6 +358,9 @@ def benchmark(method):
         if method == "maverick":
             if [record["query_rows"] for record in records] != expected:
                 raise RuntimeError("expected live coded projection during both phases")
+        elif method == "fusefss":
+            if [record["activation_rows"] for record in records] != expected:
+                raise RuntimeError("expected live fused rescale during both phases")
         elif method == "bumblebee":
             if [record["embedding_rows"] for record in records] != expected:
                 raise RuntimeError("expected live packed embeddings during both phases")
@@ -348,7 +387,7 @@ def benchmark(method):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("method", choices=("maverick", "rosetta", *CKKS_METHODS, "cachemir", "bumblebee"))
+    parser.add_argument("method", choices=("maverick", "rosetta", *CKKS_METHODS, "cachemir", "bumblebee", "fusefss"))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists():

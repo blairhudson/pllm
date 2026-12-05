@@ -50,7 +50,7 @@ def main(argv=None):
     report = run_loopback_benchmark(
         model=str(root), model_id=model.source, tiny=False, experiment=experiment,
         prompt={"kind": "token_ids", "ids": ids}, max_output_tokens=1, backend="native",
-        local_dispatch=True, timeout_seconds=14_400, repetitions=1, warmups=0,
+        local_dispatch=True, timeout_seconds=900, repetitions=1, warmups=0,
         capture_output_digest=True, progress=lambda message: print(message, flush=True),
     )
     write_atomic_json(args.output, report, replace=False)
