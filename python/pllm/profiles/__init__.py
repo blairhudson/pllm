@@ -11,7 +11,13 @@ from pllm.kernels import AppleMetal, Cpu, KernelBackend
 from pllm.numeric import SourceFloat32
 from pllm.nonlinear import MaskedWireGatedMultiplyQ12, NonlinearProtocol
 from pllm.preparation import ModelAwareCorrections, PreparationProvider, PreparedInventory
-from pllm.quantization import PublicPerChannelEqualized, QuantizationScheme, SymmetricPerRow
+from pllm.quantization import (
+    _ATTENTION_SOFTMAX,
+    _ENCRYPTED_ATTENTION_SOFTMAX,
+    PublicPerChannelEqualized,
+    QuantizationScheme,
+    SymmetricPerRow,
+)
 from pllm.protocols import (
     BlindedLinear,
     ClientBundleTransport,
@@ -1488,9 +1494,11 @@ def resolve_runtime_composition(pipeline: Pipeline) -> RuntimeComposition | None
         ):
             return None
         if "attention_softmax" in quantization.params and (
-            quantization.params["attention_softmax"] != "clipped_exp5_f32"
+            quantization.params["attention_softmax"] not in _ATTENTION_SOFTMAX
             or identities.get("linear") not in {"pllm/masked-linear", "pllm/cleartext-linear"}
             or {"boundary", "verification", "state", "nonlinear"} & pipeline.components.keys()
+            or (quantization.params["attention_softmax"] in _ENCRYPTED_ATTENTION_SOFTMAX
+                and ("cache" in pipeline.components or identities.get("linear") != "pllm/masked-linear"))
         ):
             return None
         del identities["quantization"]

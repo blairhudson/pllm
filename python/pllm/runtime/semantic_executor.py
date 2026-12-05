@@ -12,7 +12,9 @@ from typing import Any, cast
 import numpy as np
 
 from pllm.modeling import DecoderContinuationSchedule, ModelPlan
+from pllm.quantization import _ATTENTION_SOFTMAX, _ENCRYPTED_ATTENTION_SOFTMAX
 
+from .prompt_input import _OwnedIds
 from .semantic_attention import (
     SemanticAttentionError,
     mask_causal_scores,
@@ -143,7 +145,7 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
             raise TransformerClientError("unsupported causal reduction contract")
         self._causal_reduction = causal_reduction
         if attention_softmax is not None and (
-            attention_softmax != "clipped_exp5_f32" or causal_reduction is not None
+            attention_softmax not in _ATTENTION_SOFTMAX or causal_reduction is not None
             or nonlinear_evaluator is not None or self._compiled_binding is None
         ):
             raise TransformerClientError("unsupported attention softmax contract")
@@ -574,18 +576,18 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
                 self._check_integer_token_values(ids, upper=shape[0] - 1)
 
     @staticmethod
-    def _token_container_size(ids: list[int] | np.ndarray) -> int:
+    def _token_container_size(ids: list[int] | np.ndarray | _OwnedIds) -> int:
         # Exact types avoid user __len__/__iter__/__array__ hooks. In particular,
         # inspect only the outer list; never recursively traverse a nested row.
-        if type(ids) is list:
+        if type(ids) in (list, _OwnedIds):
             return len(ids)
         if type(ids) is not np.ndarray or ids.ndim != 1 or ids.dtype.kind not in ("i", "u"):
             raise TransformerClientError("semantic token IDs must be a one-dimensional integer array")
         return int(ids.size)
 
     @staticmethod
-    def _check_integer_token_values(ids: list[int] | np.ndarray, *, upper: int = (1 << 63) - 1) -> None:
-        if type(ids) is list:
+    def _check_integer_token_values(ids: list[int] | np.ndarray | _OwnedIds, *, upper: int = (1 << 63) - 1) -> None:
+        if type(ids) in (list, _OwnedIds):
             scalar_types = (int, np.int8, np.uint8, np.int16, np.uint16,
                             np.int32, np.uint32, np.int64, np.uint64,
                             np.longlong, np.ulonglong)
@@ -600,7 +602,7 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
             raise TransformerClientError("semantic token ID exceeds the integer domain")
 
     @classmethod
-    def _integer_token_ids(cls, ids: list[int] | np.ndarray) -> np.ndarray:
+    def _integer_token_ids(cls, ids: list[int] | np.ndarray | _OwnedIds) -> np.ndarray:
         cls._check_integer_token_values(ids)
         return np.asarray(ids, dtype=np.int64)
 
@@ -627,7 +629,7 @@ class _SemanticDecoderState(MaskedTransformerClientRuntime):
                     or domain == "segments"):
                 raise TransformerClientError("request IDs exceed their declared lookup domain")
 
-    def prepare_ids(self, ids: list[int]) -> tuple[list[int], np.ndarray, list[LayerCache]]:
+    def prepare_ids(self, ids: list[int] | _OwnedIds) -> tuple[list[int], np.ndarray, list[LayerCache]]:
         count = self._token_container_size(ids)
         if count:
             self._admit_request_extent(count, fresh=True)
@@ -1247,7 +1249,18 @@ class SemanticLocalOperators:
                 raise TransformerClientError("semantic softmax dtype is unsupported")
             centered = source - source.max(axis=-1, keepdims=True)
             probabilities = np.exp(centered).astype(np.float32)
-            return probabilities / probabilities.sum(axis=-1, keepdims=True)
+            probabilities /= probabilities.sum(axis=-1, keepdims=True)
+            if layer == 0 and self._attention_softmax in _ENCRYPTED_ATTENTION_SOFTMAX:
+                from .encrypted_attention import normalize_first_head
+
+                try:
+                    normalize_first_head(
+                        source, probabilities, self._attention_softmax,
+                        bytes.fromhex(self._compiled_binding.digest),
+                    )
+                except (ValueError, RuntimeError, OSError) as exc:
+                    raise TransformerClientError("encrypted attention evaluation failed") from exc
+            return probabilities
         elif kind == "attention_values":
             if self._causal_reduction is not None:
                 from .causal_reduction import values as weighted_values

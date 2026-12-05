@@ -1946,7 +1946,16 @@ fn validate_decoder_linear_composition(
             .iter()
             .any(|slot| pipeline.components.contains_key(*slot)))
     {
-        return Err("clipped attention softmax requires ordinary client-owned attention".into());
+        return Err("selected attention softmax requires ordinary client-owned attention".into());
+    }
+    if encrypted_attention_softmax(pipeline)
+        && (pipeline
+            .components
+            .get("linear")
+            .is_none_or(|linear| linear.component != "pllm/masked-linear")
+            || pipeline.components.contains_key("cache"))
+    {
+        return Err("encrypted attention requires prepared masked linear and no prefix reuse".into());
     }
     if pipeline.components.get("cache").is_some_and(|cache| {
         cache
@@ -2644,6 +2653,23 @@ fn validate_masked_linear_composition(
     Ok(MaskedLinearComposition::Verified)
 }
 
+fn is_encrypted_attention_softmax(value: Option<&str>) -> bool {
+    matches!(
+        value,
+        Some("bfv_affine_reciprocal" | "ckks_repeated_squaring" | "ckks_square_normalize")
+    )
+}
+
+fn encrypted_attention_softmax(pipeline: &ExperimentPipeline) -> bool {
+    is_encrypted_attention_softmax(
+        pipeline
+            .components
+            .get("quantization")
+            .and_then(|quantization| quantization.params.get("attention_softmax"))
+            .and_then(serde_json::Value::as_str),
+    )
+}
+
 fn valid_baseline_quantization(quantization: &ExperimentComponent) -> bool {
     let bits = |key: &str| {
         quantization
@@ -2651,6 +2677,10 @@ fn valid_baseline_quantization(quantization: &ExperimentComponent) -> bool {
             .get(key)
             .and_then(serde_json::Value::as_u64)
     };
+    let attention_softmax = quantization
+        .params
+        .get("attention_softmax")
+        .and_then(serde_json::Value::as_str);
     quantization.component == "pllm/symmetric-per-row-quantization/v1"
         && (quantization.params.len() == 2
             || (quantization.params.len() == 3
@@ -2659,11 +2689,8 @@ fn valid_baseline_quantization(quantization: &ExperimentComponent) -> bool {
                     .get("causal_reduction")
                     .and_then(serde_json::Value::as_str)
                     == Some("prefix_f32")
-                    || quantization
-                        .params
-                        .get("attention_softmax")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("clipped_exp5_f32"))))
+                    || attention_softmax == Some("clipped_exp5_f32")
+                    || is_encrypted_attention_softmax(attention_softmax))))
         && matches!(bits("weight_bits"), Some(4 | 8))
         && matches!(bits("activation_bits"), Some(4 | 8))
 }

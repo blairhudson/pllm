@@ -6,6 +6,12 @@ from pllm.configuration import ComponentDescriptor, ComponentRef, ConfigurationE
 from pllm.components._model_capabilities import PendingModelCapability, model_capability_stub
 
 
+_ENCRYPTED_ATTENTION_SOFTMAX = (
+    "bfv_affine_reciprocal", "ckks_repeated_squaring", "ckks_square_normalize",
+)
+_ATTENTION_SOFTMAX = ("clipped_exp5_f32", *_ENCRYPTED_ATTENTION_SOFTMAX)
+
+
 class QuantizationScheme(ComponentRef, ABC):
     __slots__ = ()
 
@@ -36,7 +42,7 @@ class SymmetricPerRow(QuantizationScheme):
                 "weight_bits": {"enum": [4, 8]},
                 "activation_bits": {"enum": [4, 8]},
                 "causal_reduction": {"enum": ["prefix_f32"]},
-                "attention_softmax": {"enum": ["clipped_exp5_f32"]},
+                "attention_softmax": {"enum": list(_ATTENTION_SOFTMAX)},
             },
             "required": ["weight_bits", "activation_bits"],
             "additionalProperties": False,
@@ -56,10 +62,10 @@ class SymmetricPerRow(QuantizationScheme):
         ):
             raise ConfigurationError("causal_reduction must be prefix_f32 or None")
         if attention_softmax is not None:
-            if not isinstance(attention_softmax, str) or attention_softmax != "clipped_exp5_f32":
-                raise ConfigurationError("attention_softmax must be clipped_exp5_f32 or None")
+            if not isinstance(attention_softmax, str) or attention_softmax not in _ATTENTION_SOFTMAX:
+                raise ConfigurationError("unsupported attention_softmax")
             if causal_reduction is not None:
-                raise ConfigurationError("clipped_exp5_f32 cannot be combined with causal_reduction")
+                raise ConfigurationError("attention_softmax cannot be combined with causal_reduction")
         super().__init__(
             self.descriptor.component,
             {"weight_bits": weight_bits, "activation_bits": activation_bits,

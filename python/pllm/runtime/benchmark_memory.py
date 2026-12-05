@@ -1328,6 +1328,15 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
     # authenticated private DB snapshot disk, and capsule parse/copy overlap.
     public_artifact_work = (32 * MiB if tokenizer else 0) + (4 * capsule.params["size_bytes"] if capsule else 0)
     client = _PROCESS_BYTES + bundle_work + masks + verification + tensors + cache_bytes + gpu_client + public_artifact_work + nonlinear_client
+    from pllm.quantization import _ENCRYPTED_ATTENTION_SOFTMAX
+
+    if options.attention_softmax in _ENCRYPTED_ATTENTION_SOFTMAX:
+        from .encrypted_attention import client_work_bytes
+
+        encrypted_attention_work = concurrent_requests * client_work_bytes(options.attention_softmax)
+        client += encrypted_attention_work
+    else:
+        encrypted_attention_work = 0
     client += inflight_owner + inflight_copy_work
     client += decode_owner
     client += (local_allocation["transport_import_overlap_bytes"]
@@ -1379,6 +1388,8 @@ def estimate_plan_memory(plan, pipeline, *, max_input_tokens, max_output_tokens,
             "preparation_additional_paged_disk_bytes": preparation_disk + (largest if paged_preparation else 0),
              "client_mask_bytes": masks, "provider_correction_bytes": corrections,
              "client_nonlinear_work_bytes": nonlinear_client,
+             **({"client_encrypted_attention_work_bytes": encrypted_attention_work}
+                if encrypted_attention_work else {}),
              "per_provider_nonlinear_work_bytes": nonlinear_worker,
              "provider_artifact_cache_disk_bytes": artifact_cache_roles,
              "preparation_digit_workspace_bytes": digit_workspace,

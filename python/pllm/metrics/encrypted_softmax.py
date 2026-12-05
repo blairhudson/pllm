@@ -13,7 +13,7 @@ import tempfile
 import time
 
 from pllm.configuration import ConfigurationError
-from pllm.runtime import ckks_reference as ckks, ckks_softmax as schedule
+from pllm.runtime import ckks_softmax as schedule
 from .operator_benchmarks import (
     _OperatorBenchmark, _sdk_digest, OperatorBenchmarkQuality, OperatorBenchmarkReport,
     OperatorBenchmarkResources, OperatorBenchmarkSample, OperatorCitation,
@@ -108,10 +108,10 @@ class _EncryptedSoftmaxBenchmark(_OperatorBenchmark):
         for _ in range(self.samples):
             cpu = time.process_time()
             with tempfile.TemporaryDirectory(prefix="pllm-ckks-softmax-") as directory:
-                client, provider, measured = ckks.setup(seal, _native, Path(directory),
-                    depth=schedule.DEPTH, rotation_steps=(1,) if self.width > 1 else (),
-                    relinearization=True, live_ciphertexts=32, queries=self.lanes,
-                    binding=bytes.fromhex(self.digest), softmax_width=self.width)
+                client, provider, measured = schedule.setup_session(
+                    seal, _native, Path(directory), width=self.width, queries=self.lanes,
+                    binding=bytes.fromhex(self.digest),
+                )
                 frames, output, evaluation_seconds = [], [], 0.0
                 started = time.perf_counter()
                 try:

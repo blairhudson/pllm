@@ -180,6 +180,70 @@ def test_clipped_softmax_executes_in_protected_prefill_and_decode(experiment, tm
     assert m.details["report"]["checks"]["no_online_preparation_requests"]
 
 
+def test_encrypted_attention_rejects_context_beyond_its_compiled_bound(tmp_path):
+    from pllm.profiles import MaskedLinearCpu
+    from pllm.quantization import SymmetricPerRow
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
+    config = (source / "config.json").read_bytes()
+    model = pllm.Model.path(str(source))
+    plan = pllm.lower_model(config, batch=1, max_input_tokens=8, max_new_tokens=2)
+    composition = MaskedLinearCpu(
+        model, quantization=SymmetricPerRow(attention_softmax="ckks_square_normalize"),
+    )
+    assert plan.runtime_schedule(MaskedLinearCpu(model)) is not None
+    with pytest.raises(ValueError, match="at most eight keys"):
+        plan.runtime_schedule(composition)
+
+
+@pytest.mark.integration
+@pytest.mark.he
+@pytest.mark.parametrize("method", ["bfv_affine_reciprocal", "ckks_repeated_squaring", "ckks_square_normalize"])
+def test_encrypted_attention_executes_in_protected_prefill_and_decode(experiment, tmp_path, monkeypatch, method):
+    from pllm.metrics import Scenario
+    from pllm.quantization import SymmetricPerRow
+    from pllm.runtime import encrypted_attention
+    from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
+
+    pytest.importorskip("_sealapi_cpp")
+    phases = []
+    original = encrypted_attention.normalize_first_head
+
+    def check_head(scores, probabilities, selected, binding):
+        assert selected == method
+        assert len(binding) == 32
+        ordinary = probabilities.copy()
+        original(scores, probabilities, selected, binding)
+        np.testing.assert_array_equal(probabilities[:, 1:], ordinary[:, 1:])
+        np.testing.assert_array_equal(probabilities[0, 0][np.isneginf(scores[0, 0])], 0)
+        assert np.isfinite(probabilities).all()
+        phases.append(scores.shape[-2:])
+
+    monkeypatch.setattr(encrypted_attention, "normalize_first_head", check_head)
+    source = create_tiny_llama_checkpoint(tmp_path / "checkpoint")
+    experiment = experiment.with_params(
+        budget=pllm.ExecutionBudget(1, 4, 2),
+        pipeline__model=pllm.Model.path(str(source)),
+        pipeline__quantization=SymmetricPerRow(attention_softmax=method),
+    )
+    m = measurement(tmp_path, inputs={"prompt": {"kind": "token_ids", "ids": [20, 21, 22, 23]}})
+    m.sampling = Sampling(processes=1, memory_bytes=4 << 30)
+    target = BenchmarkTarget.response(
+        experiment, scenario=Scenario.cold(max_output_tokens=2), local_dispatch=True,
+        expected_input_tokens=4, expected_output_tokens=2,
+    )
+    execute_target(target, m)
+    assert m.oracle["outcome"] == "passed"
+    assert len(phases) == 2
+    prefill, decode = phases
+    assert prefill[0] == prefill[1] > 1
+    assert decode == (1, prefill[1] + 1)
+    checks = m.details["report"]["checks"]
+    assert checks["no_online_preparation_requests"]
+    assert checks["no_plaintext_token_ids_sent"]
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("owner", ["python", "native"])
 @pytest.mark.parametrize("history", [False, True])

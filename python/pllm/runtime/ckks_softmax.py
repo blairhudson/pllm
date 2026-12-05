@@ -89,3 +89,12 @@ def exchange_row(client, provider, scores, method):
     reply = provider.evaluate(request, lambda a, x: evaluate(a, x, method, width))
     evaluation_seconds = perf_counter() - started
     return client.receive(reply, DEPTH)[:width], (len(request), len(reply)), evaluation_seconds
+
+
+def setup_session(seal, native, directory, *, width, queries, binding):
+    from .ckks_reference import setup
+
+    return setup(
+        seal, native, directory, depth=DEPTH, rotation_steps=(1,) if width > 1 else (),
+        relinearization=True, live_ciphertexts=32, queries=queries, binding=binding, softmax_width=width,
+    )

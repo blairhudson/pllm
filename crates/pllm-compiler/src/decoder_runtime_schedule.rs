@@ -2421,6 +2421,25 @@ pub fn lower_decoder_runtime_schedule(
         .filter_map(super::linear_layer_role_pair)
         .collect();
     plan.validate().map_err(|error| error.to_string())?;
+    if super::encrypted_attention_softmax(&composition) {
+        for graph in [&plan.prefill, &plan.decode] {
+            let mut first_layer_softmax = graph.operations.iter().filter(|operation| {
+                operation.layer == Some(0) && operation.operator == ModelOperator::Softmax
+            });
+            if graph.batch != 1
+                || graph.maximum_key_sequence > 8
+                || !first_layer_softmax
+                    .next()
+                    .is_some_and(|operation| operation.attributes.get("output_dtype").is_none())
+                || first_layer_softmax.next().is_some()
+            {
+                return Err(
+                    "encrypted attention requires one layer-zero FP32 softmax and at most eight keys"
+                        .into(),
+                );
+            }
+        }
+    }
     if composition
         .components
         .get("quantization")
