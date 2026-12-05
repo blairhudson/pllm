@@ -915,9 +915,13 @@ both workers and client exited; no benchmark report was published. The
 reproducer uses the normal 900-second timeout for startup and measurement.
 
 ```sh
-HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.papers.fusefss_qwen_minimal \
+HF_HUB_OFFLINE=1 uv run --no-sync python examples/papers/fusefss_qwen_minimal.py \
   --output target/fusefss-qwen-3-plus-1-local-ids.json
 ```
+
+With sparse SiLU traversal in a release build, the 3+1 run reached measurement
+but exited with `owned dashboard operation failed` and published no report.
+No accepted token was verified.
 
 The [bounded live generation experiment](../evidence/framework-study/qwen-generation-fusefss.json)
 uses the fused rescale primitive in layer zero of local Qwen prefill and cached
