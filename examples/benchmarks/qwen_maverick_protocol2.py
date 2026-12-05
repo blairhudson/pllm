@@ -9,6 +9,10 @@ import numpy as np
 
 from examples.benchmarks.qwen_bumblebee_linear import MODEL, REVISION, _generate
 
+SOURCES = {
+    MODEL: REVISION,
+    "Qwen/Qwen3-4B": "1cfa9a7208912126459214e8b04321603b3df60c",
+}
 FIELD = 2_013_265_921
 DIMENSION = 64
 LAYERS = (0, 1)
@@ -25,13 +29,14 @@ def _code(rng, dimension):
     }
 
 
-def benchmark(binary):
+def benchmark(binary, source=MODEL):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    options = {"revision": REVISION, "local_files_only": True}
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, **options)
-    model = AutoModelForCausalLM.from_pretrained(MODEL, dtype=torch.float32, **options).eval()
+    revision = SOURCES[source]
+    options = {"revision": revision, "local_files_only": True}
+    tokenizer = AutoTokenizer.from_pretrained(source, **options)
+    model = AutoModelForCausalLM.from_pretrained(source, dtype=torch.float32, **options).eval()
     tokens = tokenizer("The quick brown fox", return_tensors="pt", add_special_tokens=False).input_ids
     if tokens.shape != (1, 4):
         raise ValueError("expected four tokens from the pinned Qwen tokenizer")
@@ -80,7 +85,7 @@ def benchmark(binary):
     errors = np.max(np.abs(signed / (Q8 * Q8) - float_reference), axis=-1)
     report["honest"]["verified_field_outputs"] = int(expected.size)
     return {
-        "model": MODEL, "revision": REVISION,
+        "model": source, "revision": revision,
         "scope": (
             "Protocol 2 replay of two layer Q-projection tiles across prefill and cached decode. "
             "The FP32 control generates the feedback token. The accepted tiles do not drive "
@@ -98,12 +103,14 @@ def benchmark(binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--probe", required=True, type=Path)
+    parser.add_argument("--model", choices=SOURCES, default=MODEL)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
+    report = benchmark(args.probe, args.model)
     with args.output.open("x") as output:
-        json.dump(benchmark(args.probe), output, indent=2)
+        json.dump(report, output, indent=2)
         output.write("\n")
     print(args.output)
 

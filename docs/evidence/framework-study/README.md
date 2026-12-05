@@ -468,6 +468,12 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --output target/qwen-maverick-protocol2.json
 ```
 
+Add `--model Qwen/Qwen3-4B` to replay the same tile geometry on Maverick's
+source-anchor model. It requires the complete local checkpoint at
+`1cfa9a7208912126459214e8b04321603b3df60c`, including all three weight shards.
+The Qwen3 path was checked with a generated checkpoint; the trained 4B run
+stopped before execution because the three local shards were missing.
+
 ### FuseFSS protected SiLU on Qwen
 
 This operator benchmark captures all 14,592 layer-zero gate-projection values
