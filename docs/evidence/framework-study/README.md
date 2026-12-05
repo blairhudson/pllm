@@ -241,6 +241,20 @@ the rest of attention does not run on shares.
 uv run python examples/benchmarks/qwen_bumblebee_linear.py --output target/qwen-bumblebee-linear.json
 ```
 
+The [shared RoPE run](qwen-bumblebee-shared-rope.json) keeps the query
+projection split through the public rotary transform. Each party applies the
+same fixed-point transform to its own share. The harness opens the rotated
+query, adds the public rotated bias and feeds it into attention; the first
+selected token feeds cached decode. All 4,480 rotated residues matched an
+independent integer oracle, and both selected tokens matched FP32. Maximum
+error was `0.03677` versus W8A8 with exact RoPE and `0.05788` versus FP32.
+This covers tiled slot BFV; coefficient OLT and circuit privacy remain open.
+
+```sh
+uv run python examples/benchmarks/qwen_bumblebee_linear.py \
+  --shared-rope --output target/qwen-bumblebee-shared-rope.json
+```
+
 ### Eight-token verified GKM request
 
 The [Qwen SDK run](qwen-sdk-gkm-eight.json) accepted all eight tokens from a

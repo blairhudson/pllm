@@ -1,0 +1,49 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "projection": "layer 0 Q",
+  "scope": "Packed BFV W8A8 projection with a public fixed-point RoPE consumer on each additive share. The evaluator holds no decryption key and receives no plaintext token IDs or activations. The trusted harness reconstructs only the rotated share output, adds the public rotated bias, and supplies it to attention. The clear projection runs separately as the FP32 oracle. This uses tiled slot BFV and does not qualify coefficient OLT or circuit privacy.",
+  "output_width": 896,
+  "input_width": 896,
+  "modulus": 1073692673,
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "public_context_bytes": 4336051,
+  "setup_seconds": 0.12865320802666247,
+  "phases": [
+    {
+      "phase": "prefill",
+      "rows": 4,
+      "exact_residues": 3584,
+      "encrypted_input_bytes": 432545,
+      "encrypted_client_share_bytes": 432576,
+      "oracle_share_bytes": 14336,
+      "evaluation_seconds": 0.9805456670001149,
+      "operator_seconds": 0.989595792023465,
+      "max_abs_error_vs_w8a8_exact_rope": 0.026705840686250593,
+      "max_abs_error_vs_fp32_rotated_query": 0.04391670227050781
+    },
+    {
+      "phase": "decode",
+      "rows": 1,
+      "exact_residues": 896,
+      "encrypted_input_bytes": 432669,
+      "encrypted_client_share_bytes": 432691,
+      "oracle_share_bytes": 3584,
+      "evaluation_seconds": 0.9713682499714196,
+      "operator_seconds": 0.9766124591697007,
+      "max_abs_error_vs_w8a8_exact_rope": 0.03677074710830652,
+      "max_abs_error_vs_fp32_rotated_query": 0.05788421630859375
+    }
+  ],
+  "selected_ids": [
+    34208,
+    916
+  ],
+  "generation_seconds_with_oracle": 2.0630340829957277,
+  "rotation_fraction_bits": 6,
+  "public_signed_bound": 335260950,
+  "public_rotation_array_bytes": 86016
+}
