@@ -22,9 +22,7 @@ Apple-M CPU-first and common-Qwen work are already authorized by D1/D3 in
 
 ## 1. Evidence identity and scope
 
-PDF identities are the four entries in
-[source-lock.v1.json](../methods/source-lock.v1.json). References below use
-one-based PDF pages. New source inspections retain the previous immutable pins:
+References below use one-based pages of the following editions:
 
 | Prefix | Repository and commit |
 | --- | --- |

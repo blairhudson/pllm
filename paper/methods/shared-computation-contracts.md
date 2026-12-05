@@ -50,8 +50,7 @@ reachable through a mutable URL.
 All five relevant PDF hashes, including BumbleBee's older cache, were recomputed.
 B's final snapshot is `bumblebee-final.pdf` under `fetched_snapshot_base` in
 [prior-art-sources.json](../prior-art-sources.json). A verified identical copy now
-lives at [r22-bumblebee-final.pdf](../../papers/r22-bumblebee-final.pdf), recorded
-in the [ten-source lock](source-lock.v1.json). The historical record is unchanged.
+lives at [r22-bumblebee-final.pdf](../../papers/r22-bumblebee-final.pdf).
 The local [older BumbleBee PDF](../../papers/r22-bumblebee.pdf), SHA-256
 `15583a86593998079d42b8b134dc4f4f5be9ca72a7ced8f31bba05f68893516a`, differs from
 the final, including the LLaMA evaluation. In **both reviewed byte sets**, OLT and

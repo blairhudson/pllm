@@ -10,8 +10,8 @@ benchmark results.
 | [Shared computation](shared-computation-contracts.md) | SIGMA; FuseFSS; BumbleBee; PUMA |
 | [Encrypted computation](encrypted-computation-contracts.md) | NEXUS; THOR; CacheMir; ROSETTA |
 
-[Source lock v1](source-lock.v1.json) records all ten governing PDFs, their byte
-lengths, hashes, and local cache paths. The
+[Manuscript Appendix F](../manuscript.md#appendix-f-governing-sources-and-method-contracts)
+cites the ten governing papers. The
 [coverage audit](../TEN-METHOD-COVERAGE.md) records existing implementation scope.
 The [reproduction workflow](../reproduction-contracts/README.md) defines approval,
 validation, and benchmark requirements. Independent contract reviews are retained

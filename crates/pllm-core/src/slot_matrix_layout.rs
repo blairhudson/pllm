@@ -1,8 +1,8 @@
 //! Checked public diagonal address maps and clear-slot algebra, not HE execution.
 //!
 //! Source: `papers/thor.pdf`, SHA-256
-//! `ddb57004b56ee8e00beffc4f563fd0921242753fda6c704065d4900b792439cd`,
-//! frozen by `paper/methods/source-lock.v1.json`. Definitions 3.1, 3.3,
+//! `ddb57004b56ee8e00beffc4f563fd0921242753fda6c704065d4900b792439cd`.
+//! Definitions 3.1, 3.3,
 //! Corollary 3.8 / Eq. (10), Algorithm 1's block decomposition, Appendix B.2–3.
 //! `ckks_layout::diagonals` is a distinct bounded matrix-vector layout; its
 //! cryptographic admission and numeric restrictions are deliberately not reused

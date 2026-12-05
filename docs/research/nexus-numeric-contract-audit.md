@@ -11,8 +11,7 @@ claim.
 - Final paper: *Secure Transformer Inference Made Non-interactive*, NDSS 2025,
   DOI `10.14722/ndss.2025.230868`; `papers/r21-nexus.pdf`, SHA-256
   `c809182345f27f76e21d983d97dffa0d086dbcd17dabc265f0df9fb6ca9b70f2`.
-  Lock: `paper/methods/source-lock.v1.json:71–78`. Page references below use
-  printed PDF pages.
+  References below use printed PDF pages.
 - Artifact: `zju-abclab/NEXUS` commit
   `e15058c7f8f58fcf037c4709211109cb1be7d1e0` (20 September 2024, before final
   paper). Artifact paths/lines below refer to immutable raw files at

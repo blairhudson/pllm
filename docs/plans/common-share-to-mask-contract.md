@@ -611,7 +611,7 @@ preprocessing from authenticated operand contribution. Reuse or extend the
 model-neutral root prepare/encode boundary; do **not** move `RootInputFor`
 wholesale to an evaluator: it contains the full mask and both common owners.
 
-The selected SIGMA private-model scenario ([source pin](../../paper/methods/source-lock.v1.json), PoPETs 2024(4), pp. 61–79)
+The selected SIGMA private-model scenario ([PoPETs 2024(4), pp. 61–79](https://petsymposium.org/popets/2024/popets-2024-0107.php))
 protects client input and proprietary model (Introduction, p. 61); gamma/beta are model-owner parameters (§3.1.6, Eq. 1, pp. 64–65),
 not end-client inputs assigned for convenience. Dealer preprocessing is independent of both parties' inputs (§2.2, p. 63);
 an input-wire owner receives its mask and contributes `xhat = x + r` to its peer, **not the dealer** (§§2.4.1–2.4.2).

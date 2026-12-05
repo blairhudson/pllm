@@ -7,8 +7,8 @@ algebra** (D25 in `paper/methods/DECISIONS.md`). Original read-only source audit
 ## Pinned source and existing gate
 
 `papers/thor.pdf` SHA-256 independently verified as
-`ddb57004b56ee8e00beffc4f563fd0921242753fda6c704065d4900b792439cd`,
-matching `paper/methods/source-lock.v1.json`. Scope follows
+`ddb57004b56ee8e00beffc4f563fd0921242753fda6c704065d4900b792439cd`.
+Scope follows
 `paper/methods/encrypted-computation-contracts.md` §5.2.
 
 Existing owners: `crates/pllm-core/src/slot_matrix_layout.rs` (`Layout`,

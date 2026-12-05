@@ -37,11 +37,6 @@ def renderer(monkeypatch):
     return module
 
 
-@pytest.fixture
-def sources():
-    return json.loads((ROOT / "paper/methods/source-lock.v1.json").read_text())
-
-
 def cell(path, *, name="gkm", method="gupta-katz-miers", case=None, scope="trained_checkpoint_response"):
     document = json.loads(path.read_text())
     return {"name": name, "method": method, "era": "historical", "scope": scope,
@@ -115,9 +110,9 @@ class SyntheticReport:
                                  "record": self.run.compare("control", "candidate", "request.0.full")}]}
 
 
-def test_frozen_gkm_preserves_actual_source_counts_numeric_cost_windows_and_unknowns(renderer, sources):
+def test_frozen_gkm_preserves_actual_source_counts_numeric_cost_windows_and_unknowns(renderer):
     original = json.loads(FROZEN.read_text())
-    rows = renderer.method_rows({"cells": [cell(FROZEN)]}, source_lock=sources)
+    rows = renderer.method_rows({"cells": [cell(FROZEN)]})
     row = rows[0]
     assert row["status"] == "accepted_bounded_response" and row["era"] == "historical"
     assert row["qualification"] == "not established by this renderer"
@@ -136,11 +131,11 @@ def test_frozen_gkm_preserves_actual_source_counts_numeric_cost_windows_and_unkn
     assert row["comparisons"] == []
 
 
-def test_failed_fss_and_missing_eight_methods_never_become_zero_or_success(renderer, sources):
+def test_failed_fss_and_missing_eight_methods_never_become_zero_or_success(renderer):
     selection = {"cells": [cell(FROZEN), {"name": "fss-last-attempt", "method": "fusefss",
         "scope": "trained_checkpoint_response", "era": "current_candidate", "status": "timeout",
         "reason": "no accepted response; failure cause unassigned"}]}
-    rows = renderer.method_rows(selection, source_lock=sources)
+    rows = renderer.method_rows(selection)
     assert len(rows) == 10
     assert rows[1]["status"] == "timeout"
     assert rows[1]["provenance"] is None
@@ -148,9 +143,9 @@ def test_failed_fss_and_missing_eight_methods_never_become_zero_or_success(rende
     assert all(r[k] is None for r in rows[1:] for k in renderer.METRICS)
 
 
-def test_existing_comparison_record_only_and_independent_literal_ratio(renderer, sources, tmp_path):
+def test_existing_comparison_record_only_and_independent_literal_ratio(renderer, tmp_path):
     fixture = SyntheticReport(tmp_path)
-    rows = renderer.method_rows(fixture.selection(), source_lock=sources)
+    rows = renderer.method_rows(fixture.selection())
     comparison = rows[0]["comparisons"][0]["record"]
     assert comparison["status"] == "comparable"
     assert comparison["control_median"] == 8 and comparison["candidate_median"] == 4
@@ -159,11 +154,11 @@ def test_existing_comparison_record_only_and_independent_literal_ratio(renderer,
     selection = fixture.selection()
     selection["comparisons"][0]["record"]["candidate_median"] = 0
     with pytest.raises(ValueError, match="comparison record differs"):
-        renderer.method_rows(selection, source_lock=sources)
+        renderer.method_rows(selection)
 
 
 @pytest.mark.parametrize("drift", ["privacy_digest", "numeric_digest", "measurement_window"])
-def test_ordinary_mismatched_contracts_remain_unranked(renderer, sources, tmp_path, drift):
+def test_ordinary_mismatched_contracts_remain_unranked(renderer, tmp_path, drift):
     fixture = SyntheticReport(tmp_path)
     result = fixture.document["results"][1]
     if drift == "measurement_window":
@@ -171,11 +166,11 @@ def test_ordinary_mismatched_contracts_remain_unranked(renderer, sources, tmp_pa
     else:
         result["execution"]["comparison"][drift] = "d" * 64
     fixture.save()
-    rows = renderer.method_rows(fixture.selection(), source_lock=sources)
+    rows = renderer.method_rows(fixture.selection())
     assert rows[0]["comparisons"][0]["record"]["status"] == "unranked"
 
 
-def test_separate_salts_cannot_pool_even_same_build_workload_and_output(renderer, sources, tmp_path):
+def test_separate_salts_cannot_pool_even_same_build_workload_and_output(renderer, tmp_path):
     fixture = SyntheticReport(tmp_path)
     selection = fixture.selection()
     other = copy.deepcopy(fixture.document)
@@ -185,23 +180,23 @@ def test_separate_salts_cannot_pool_even_same_build_workload_and_output(renderer
     other_path = tmp_path / "different-salt.json"
     other_path.write_text(json.dumps(other))
     selection["cells"][1] = cell(other_path, name="candidate", case="candidate")
-    rows = renderer.method_rows(selection, source_lock=sources)
+    rows = renderer.method_rows(selection)
     assert rows[0]["comparisons"][0]["record"]["status"] == "unranked"
     assert rows[0]["provenance"]["cohort"] != rows[1]["provenance"]["cohort"]
 
 
-def test_legacy_controls_keep_only_their_own_scope_and_comparison(renderer, sources, tmp_path):
+def test_legacy_controls_keep_only_their_own_scope_and_comparison(renderer, tmp_path):
     fixture = SyntheticReport(tmp_path)
     for result in fixture.document["results"]:
         result["execution"]["details"]["report"].pop("runtime_contract")
     fixture.save()
-    rows = renderer.method_rows(fixture.selection(scope="historical_control"), source_lock=sources)
+    rows = renderer.method_rows(fixture.selection(scope="historical_control"))
     assert rows[0]["status"] == "completed_scoped_only"
     assert rows[0]["comparisons"][0]["record"]["status"] == "comparable"
     assert rows[0]["qualification"] == "not established by this renderer"
 
 
-def test_retained_legacy_cohort_matches_ordinary_helper_without_becoming_ten_method_evidence(renderer, sources):
+def test_retained_legacy_cohort_matches_ordinary_helper_without_becoming_ten_method_evidence(renderer):
     from pllm.metrics import BenchmarkRun
 
     path = ROOT / "docs/evidence/private-boundary-decode-confirmation-150x8.json"
@@ -214,7 +209,7 @@ def test_retained_legacy_cohort_matches_ordinary_helper_without_becoming_ten_met
     record = run.compare("maintained", "coupled-serial-u32", "network.all_link_stream_bytes")
     rows = renderer.method_rows({"cells": selected, "comparisons": [{
         "control": "maintained", "candidate": "coupled-serial-u32",
-        "metric": "network.all_link_stream_bytes", "record": record}]}, source_lock=sources)
+        "metric": "network.all_link_stream_bytes", "record": record}]})
     retained = [r for r in rows if r["method"] == "retained-boundary-control"]
     assert len(retained) == 6  # Each original process replicate remains separate.
     assert retained[0]["comparisons"][0]["record"] == record
@@ -223,37 +218,37 @@ def test_retained_legacy_cohort_matches_ordinary_helper_without_becoming_ten_met
     assert len({r["provenance"]["cohort"] for r in retained}) == 1
 
 
-def test_gkm_runtime_cannot_be_relabelled_as_another_method(renderer, sources):
+def test_gkm_runtime_cannot_be_relabelled_as_another_method(renderer):
     selected = cell(FROZEN, method="puma")
     with pytest.raises(ValueError, match="another method"):
-        renderer.method_rows({"cells": [selected]}, source_lock=sources)
+        renderer.method_rows({"cells": [selected]})
 
 
-def test_frozen_cohort_is_explicit_not_auto_selected(renderer, sources):
+def test_frozen_cohort_is_explicit_not_auto_selected(renderer):
     selected = cell(FROZEN)
     selected["cohort"] = "0" * 64
     with pytest.raises(ValueError, match="frozen cohort"):
-        renderer.method_rows({"cells": [selected]}, source_lock=sources)
+        renderer.method_rows({"cells": [selected]})
 
 
 @pytest.mark.parametrize("claim", ["whole_method_complete", "publication_qualified"])
-def test_passing_checks_do_not_authorize_whole_method_completion(renderer, sources, claim):
+def test_passing_checks_do_not_authorize_whole_method_completion(renderer, claim):
     selected = cell(FROZEN)
     selected[claim] = True
     with pytest.raises(ValueError, match="whole-method/publication"):
-        renderer.method_rows({"cells": [selected]}, source_lock=sources)
+        renderer.method_rows({"cells": [selected]})
 
 
-def test_generated_probe_cannot_enter_trained_response_scope(renderer, sources, tmp_path):
+def test_generated_probe_cannot_enter_trained_response_scope(renderer, tmp_path):
     fixture = SyntheticReport(tmp_path)
     fixture.document["results"][0]["execution"]["fixture"]["kind"] = "generated_checkpoint"
     fixture.save()
     with pytest.raises(ValueError, match="component/generated"):
-        renderer.method_rows(fixture.selection(), source_lock=sources)
+        renderer.method_rows(fixture.selection())
 
 
 @pytest.mark.parametrize("missing", ["vocabulary", "body", "counts", "source_lock", "source_kind"])
-def test_unknown_native_identity_cannot_supply_accepted_trained_row(renderer, sources, tmp_path, missing):
+def test_unknown_native_identity_cannot_supply_accepted_trained_row(renderer, tmp_path, missing):
     fixture = SyntheticReport(tmp_path)
     report = fixture.document["results"][0]["execution"]["details"]["report"]
     if missing == "vocabulary":
@@ -267,25 +262,25 @@ def test_unknown_native_identity_cannot_supply_accepted_trained_row(renderer, so
     else:
         report["configuration"].pop("tiny")
     fixture.save()
-    rows = renderer.method_rows(fixture.selection(), source_lock=sources)
+    rows = renderer.method_rows(fixture.selection())
     assert rows[0]["status"] == "completed_scoped_only"
     assert rows[0]["decode_tokens_per_second"] is None
     assert rows[0]["comparisons"][0]["record"]["status"] == "unranked"
 
 
-def test_failed_attempt_retained_and_no_throughput_from_success_subset(renderer, sources, tmp_path):
+def test_failed_attempt_retained_and_no_throughput_from_success_subset(renderer, tmp_path):
     fixture = SyntheticReport(tmp_path)
     fixture.document["results"][1]["status"] = "failed"
     fixture.document["results"][1]["execution"]["failure_code"] = "synthetic_failure"
     fixture.save()
-    rows = renderer.method_rows(fixture.selection(), source_lock=sources)
+    rows = renderer.method_rows(fixture.selection())
     assert rows[1]["status"] == "failed" and rows[1]["reason"] == "synthetic_failure"
     assert rows[1]["decode_tokens_per_second"] is None
     assert rows[1]["metric_contracts"]["request.0.decode_tps"]["value"] is None
     assert rows[0]["comparisons"][0]["record"]["status"] == "unranked"
 
 
-def test_failed_before_source_admission_remains_failed_not_a_probe_error(renderer, sources, tmp_path):
+def test_failed_before_source_admission_remains_failed_not_a_probe_error(renderer, tmp_path):
     fixture = SyntheticReport(tmp_path)
     result = fixture.document["results"][1]
     result["status"] = "timeout"
@@ -293,25 +288,25 @@ def test_failed_before_source_admission_remains_failed_not_a_probe_error(rendere
     result["execution"]["fixture"] = {"kind": "none", "digest": None, "metadata": {}}
     result["execution"]["details"].pop("report")
     fixture.save()
-    rows = renderer.method_rows(fixture.selection(), source_lock=sources)
+    rows = renderer.method_rows(fixture.selection())
     assert rows[1]["status"] == "timeout" and rows[1]["output_tokens"] is None
     assert rows[1]["decode_tokens_per_second"] is None
 
 
-def test_incomplete_cohort_missing_attempt_not_dropped_or_filled(renderer, sources, tmp_path):
+def test_incomplete_cohort_missing_attempt_not_dropped_or_filled(renderer, tmp_path):
     fixture = SyntheticReport(tmp_path)
     fixture.document["complete"] = False
     fixture.document["results"].pop()
     fixture.save()
-    rows = renderer.method_rows(fixture.selection(), source_lock=sources)
+    rows = renderer.method_rows(fixture.selection())
     assert rows[1]["cell"] == "candidate" and rows[1]["status"] == "unmeasured"
     assert rows[1]["full_seconds"] is None
     assert rows[0]["comparisons"][0]["record"]["status"] == "unranked"
 
 
-def test_csv_markdown_preserve_units_scope_and_actual_report_cli(renderer, sources, tmp_path, capsys):
+def test_csv_markdown_preserve_units_scope_and_actual_report_cli(renderer, tmp_path, capsys):
     fixture = SyntheticReport(tmp_path)
-    rows = renderer.method_rows(fixture.selection(), source_lock=sources)
+    rows = renderer.method_rows(fixture.selection())
     csv_rows = list(csv.DictReader(io.StringIO(renderer.render(rows, "csv"))))
     first = csv_rows[0]
     assert float(first["process_peak_rss_bytes"]) == 1024

@@ -16,9 +16,8 @@ conditions, not benchmark results against the source systems.
 | [Shared computation](../methods/shared-computation-contracts.md) | SIGMA; FuseFSS; BumbleBee; PUMA |
 | [Encrypted inference](../methods/encrypted-computation-contracts.md) | NEXUS; THOR; CacheMir; ROSETTA |
 
-The [ten-source lock](../methods/source-lock.v1.json) pins the governing PDF
-bytes and cache paths. The final BumbleBee PDF now has a verified persistent
-cache copy; its older cache and historical records remain separate.
+[Manuscript Appendix F](../manuscript.md#appendix-f-governing-sources-and-method-contracts)
+cites the governing editions. BumbleBee uses the final NDSS edition.
 
 Independent reviews in this directory check the canonical contracts above. They
 do not supply competing implementation specifications or approve adaptations.

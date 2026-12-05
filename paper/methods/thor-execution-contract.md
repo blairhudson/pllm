@@ -15,7 +15,7 @@ parameter set. Keep these tracks separate:
 
 | Track | Authority and current limit |
 | --- | --- |
-| Original-paper BERT | Locked THOR PDF in `source-lock.v1.json`, SHA-256 `ddb57004b56ee8e00beffc4f563fd0921242753fda6c704065d4900b792439cd`; [method contract §5](encrypted-computation-contracts.md#5-thor-contract). Evaluated checkpoint/context binding and numerical reconciliation remain missing. |
+| Original-paper BERT | [THOR, ePrint 2024/1881](https://eprint.iacr.org/2024/1881); [method contract §5](encrypted-computation-contracts.md#5-thor-contract). Evaluated checkpoint/context binding and numerical reconciliation remain missing. |
 | Generated-RNS original-BERT adaptation | Retain BERT functionality and THOR algorithm; independently qualify explicitly generated OpenFHE parameters and enumerate departures. D68 approves direction only. |
 | Exact recovered basis alternative | Artifact cache has 30 Q + 4 P, 1759 total bits, degree 65536. Exact ordered basis, roots, drop order, rounding and HYBRID partitions require independent mapping; neither qualified nor selected as the generated route. |
 | Common-model extension | D3/D60 common Qwen decoder/generation work has separate graph, numerics, state and acceptance. Approval of that comparison neither forces Qwen into this BERT contract nor qualifies original-paper execution. |

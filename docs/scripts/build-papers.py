@@ -29,7 +29,6 @@ import time
 import zipfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 PAPER_DIR = ROOT / "paper"
@@ -344,12 +343,6 @@ def public_method_result_rows(rows: list[dict]) -> list[dict]:
             "params": selected(value.get("params"), (
                 "sharing", "generation", "capacity", "acceptance", "weight_bits", "activation_bits"))}
 
-    def paper_text(value):
-        if isinstance(value, str) and len(value) <= 1024 and not re.search(
-                r"[<>\[\]`\\\n\r\t]|(?:^|\s)(?:/|~/|[A-Za-z]:)", value):
-            return value
-        return "withheld_nonpublic_metadata"
-
     published = []
     for row in rows:
         # Only fixed renderer columns and selected scalar report metadata survive.
@@ -360,15 +353,7 @@ def public_method_result_rows(rows: list[dict]) -> list[dict]:
         for key in ("input_tokens", "output_tokens"):
             out[key] = [v if type(v) is int else None for v in row[key]] if row.get(key) is not None else None
         source = row.get("source") or {}
-        paper = source.get("paper_source_lock_entry") or {}
-        # Governing paper metadata comes from the existing repository source lock.
-        # URLs are retained only as credential-free public HTTPS references.
-        url = urlsplit(paper.get("url", ""))
-        out["source"] = {"paper": {k: paper_text(paper[k]) for k in ("id", "name", "sha256") if k in paper},
-            "paper_version": paper_text(paper["version"]) if "version" in paper else None,
-            "paper_url": paper.get("url") if url.scheme == "https" and url.netloc
-                and not url.username and not url.password and not re.search(r"[<>\[\]`\s]", paper["url"]) else None,
-            "historical_reference": public_reference(source.get("historical_source_reference")),
+        out["source"] = {"historical_reference": public_reference(source.get("historical_source_reference")),
             "model": selected(source.get("model"), ("id", "checkpoint_digest", "source_lock_digest")),
             "declared_revision": label((source.get("source_specification") or {}).get("revision")),
             "fixture_kind": label((source.get("fixture") or {}).get("kind")),
@@ -464,8 +449,7 @@ def build_method_results(name: str, spec: Paper) -> tuple[Path, ...]:
                 raise ValueError("public cell labels must be bounded identifiers")
             cells.append(normalized)
         renderer = method_results_renderer()
-        rows = renderer.method_rows({"cells": cells},
-            source_lock=json.loads((ROOT / "paper/methods/source-lock.v1.json").read_text()), base=ROOT)
+        rows = renderer.method_rows({"cells": cells}, base=ROOT)
         rows = public_method_result_rows(rows)
         contents = {"md": renderer.render(rows, "markdown"), "csv": renderer.render(rows, "csv")}
         directory = BUILD_DIR / "method-results"

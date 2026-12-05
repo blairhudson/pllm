@@ -162,7 +162,8 @@ def test_paper_spec_and_download_flag_route_actual_sanitized_assets(builder, cel
     assert accepted["input_tokens"] == "[4]" and accepted["output_tokens"] == "[2]"
     assert accepted["decode_tokens_per_second"] == "unknown"
     source = json.loads(accepted["source"])
-    assert source["paper_version"] == "ePrint 2026/1849, hash-pinned revision"
+    assert accepted["method"] == "gupta-katz-miers"
+    assert "Appendix F of paper/manuscript.md" in accepted["presentation_limits"]
     assert source["model"]["id"] == "7ae557604adf67be50417f59c2c2f167def9a775"
     assert source["model"]["source_lock_digest"] == "880f80ec61274d3c80e2a0c1336394b9e955d53ff98436a426a680a460a592e7"
     assert json.loads(accepted["numeric"])["runtime"]["local_numeric_profile"] == "semantic.float32.dense-full-kv.client-bias-after-div22.v1"

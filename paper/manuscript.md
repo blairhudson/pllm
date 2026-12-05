@@ -44,7 +44,7 @@ preserves its declared computation; **RQ2**, how full-request costs change an
 operator-level result; and **RQ3**, which configurations fit a client budget.
 
 The contributions are execution contracts, a tiered evaluation design, independent
-mechanism controls, and reanalysis of four historical cohorts. Ten source-locked
+mechanism controls, and reanalysis of four historical cohorts. Ten cited
 mappings define coverage; GKM and public-weight PUMA are the first pair selected
 for matched trained evaluation. **Historical trained-checkpoint response execution is 1/10; publication-qualified
 methods are 0/10.** Generated decoders, components, and historical measurements
@@ -791,20 +791,19 @@ CrypTen supplies secure tensor computation and a machine-learning interface
 A citation alone is not evidence of a PLLM reproduction.
 
 The planned study selects ten methods from the dated primary-source review.
-The following table identifies the governing versions. The source lock records the exact
-PDF hashes in `paper/methods/source-lock.v1.json`. Mutable publication links do
-not replace those hashes.
+The following table cites the governing versions. Git records changes to the
+citations and method contracts.
 
 | Selected method | Governing source | Comparison focus |
 | :--- | :--- | :--- |
-| Gupta–Katz–Miers | ePrint 2026/1849, hash-pinned revision [@gupta2026outsourcing] | Private lookup and verified public linear delegation |
+| Gupta–Katz–Miers | ePrint 2026/1849, reviewed revision [@gupta2026outsourcing] | Private lookup and verified public linear delegation |
 | Maverick | [arXiv:2609.10264v1](https://arxiv.org/abs/2609.10264v1) | Coded private and verifiable delegation |
 | SIGMA | PoPETs 2024(4), pp. 61–79 [@gupta2024sigma] | Function secret sharing and protected decoder operations |
 | FuseFSS | arXiv:2606.09551v1 [@ma2026fusefss] | Fused function secret sharing |
 | BumbleBee | NDSS 2025 final paper [@lu2025bumblebee] | Two-party transformer protocols and conversions |
 | PUMA | [arXiv:2307.12533v3](https://arxiv.org/abs/2307.12533v3) | Three-party replicated arithmetic |
 | NEXUS | NDSS 2025, DOI 10.14722/ndss.2025.230868 [@zhang2025nexus] | Non-interactive encrypted transformer inference |
-| THOR | ePrint 2024/1881, hash-pinned revision [@moon2024thor] | Homomorphic transformer operations |
+| THOR | ePrint 2024/1881, reviewed revision [@moon2024thor] | Homomorphic transformer operations |
 | CacheMir | [arXiv:2602.11470v1](https://arxiv.org/abs/2602.11470v1) | Encrypted autoregressive state |
 | ROSETTA | [arXiv:2609.16915v1](https://arxiv.org/abs/2609.16915v1) | Encrypted kernels and scheme conversion |
 

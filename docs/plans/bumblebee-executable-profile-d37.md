@@ -40,7 +40,7 @@ requested. Original C8 document and artifact are preserved separately.
 Governing final paper: `papers/r22-bumblebee-final.pdf`, NDSS 2025,
 SHA-256 `184bbe5104f183d4df66db2413f89c96c6c814e0b0ec6297f19745a1fa6e203b`.
 Its bytes were checked locally for this preparation. See the existing
-[source lock](../../paper/methods/source-lock.v1.json),
+[NDSS final paper](https://www.ndss-symposium.org/wp-content/uploads/2025-57-paper.pdf),
 [B-N1 packet](bumblebee-executable-profile.md),
 [source-resolution section 4](../../paper/reproduction-contracts/shared-profile-resolution.md#4-bumblebee-conversion-choices-are-concrete-final-paper-identity-is-not),
 and [D21 indexing corrections](bumblebee-indexing-corrections.md).

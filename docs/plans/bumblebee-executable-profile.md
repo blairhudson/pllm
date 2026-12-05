@@ -27,8 +27,7 @@ preference and D4's bounded Poulpy experiment do not adopt this candidate.
 ## Candidate facts that are actually sourced
 
 Governing bytes: [NDSS final](../../papers/r22-bumblebee-final.pdf), SHA-256
-`184bbe5104f183d4df66db2413f89c96c6c814e0b0ec6297f19745a1fa6e203b`,
-locked in [source-lock.v1.json](../../paper/methods/source-lock.v1.json).
+`184bbe5104f183d4df66db2413f89c96c6c814e0b0ec6297f19745a1fa6e203b`.
 
 | Boundary | Candidate source contract; not an invented default |
 | --- | --- |

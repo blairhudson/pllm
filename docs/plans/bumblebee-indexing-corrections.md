@@ -6,8 +6,8 @@ claim that BumbleBee inference is implemented. B-N1's final-paper numerical/HE
 manifest remains unresolved; the artifact's Q16 profile is not substituted.
 
 Specification: NDSS 2025 final PDF, SHA-256
-`184bbe5104f183d4df66db2413f89c96c6c814e0b0ec6297f19745a1fa6e203b`,
-locked in `paper/methods/source-lock.v1.json`. The shared-computation contract and
+`184bbe5104f183d4df66db2413f89c96c6c814e0b0ec6297f19745a1fa6e203b`.
+The shared-computation contract and
 `paper/reproduction-contracts/shared-profile-resolution.md` section 4.4 permit
 pure packing/interleaving/conversion algebra independently of B-N1.
 

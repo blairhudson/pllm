@@ -147,7 +147,7 @@ COMMON common-mask primitive and separate approval of the composed transcript
 and its implementation are prerequisites, not consequences of this design.
 D17 requires fresh uniform full-output-ring arithmetic masks; literal one-bit
 arithmetic-output masks remain prohibited. Boolean masks remain one bit.
-Source provenance remains `paper/methods/source-lock.v1.json`. Governing cached paper:
+Governing cached paper:
 `papers/r13-sigma.pdf`, previously locally SHA-256 verified as
 `f911b715b0e0523fa4d77f21c28c6a0440c5be781e67b5b30419f20e505a6ebf`.
 Fig.12 returns shares of a masked value; masked-output reconstruction and
