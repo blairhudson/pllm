@@ -95,6 +95,7 @@ class EncryptedDiagonalAttention:
         self.nexus = nexus
         self.resident_cache = resident_cache
         self.operation_counts = {}
+        self.cache_remaining_levels = None
 
     def context(self, query, key, value, scaling):
         if self.client.next_ordinal >= len(SHAPES):
@@ -135,6 +136,7 @@ class EncryptedDiagonalAttention:
         reply = self.provider.exchange("evaluate", request + operands)
         context = self.client.receive(reply.payload, OUTPUT_DEPTH)
         self.operation_counts = reply.header["operation_counts"]
+        self.cache_remaining_levels = reply.header.get("cache_remaining_levels")
         # Identical periodic tiles encode the same context. The median
         # suppresses occasional per-slot decoding error spikes.
         tiles = np.asarray(context).reshape(-1, FEATURES, POSITIONS, ROWS)

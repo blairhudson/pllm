@@ -279,8 +279,9 @@ context and feeds the selected token back into Qwen.
 
 Both token IDs matched FP32 across four prefill rows and one cached decode.
 Across 320 context values, maximum CKKS error against the clear recipe was
-`0.00000663`; maximum recipe error versus FP32 was `0.000000904`. First token
-took 6.44 s including setup and numerical checks. Traffic totaled 568.12 MB,
+`0.00000665`; maximum recipe error versus FP32 was `0.000000904`. Both
+cached ciphertexts retained all 14 usable rescale levels after each read.
+First token took 8.51 s including setup and numerical checks. Traffic totaled 568.12 MB,
 including 511.98 MB of setup. Decode still sends two full-width ciphertexts;
 the sparse update saves retransmitting old values, with no wire-byte saving
 at this packing size. This experiment starts with client-side projections

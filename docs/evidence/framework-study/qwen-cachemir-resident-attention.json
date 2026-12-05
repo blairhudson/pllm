@@ -5,16 +5,16 @@
   "layer": 0,
   "query_head": 0,
   "kv_head": 0,
-  "scope": "The client encrypts post-RoPE Q, relative K and V. The evaluator computes diagonal scores, squares a degree-13 half-exponential polynomial, normalizes with a bounded reciprocal and contracts V without opening intermediates. The client decrypts only the context for use in Qwen. The clear harness checks the intermediate range and numerical parity; no bootstrap. The evaluator retains encrypted K/V and a broadcast first-key shift across prefill and decode; only the newly appended K/V row is supplied during decode.",
+  "scope": "The client encrypts post-RoPE Q, raw K and V. The evaluator computes diagonal scores, squares a degree-13 half-exponential polynomial, normalizes with a bounded reciprocal and contracts V without opening intermediates. The client decrypts only the context for use in Qwen. The clear harness checks the intermediate range and numerical parity; no bootstrap. The evaluator retains encrypted K/V and applies an encrypted broadcast first-key shift across prefill and decode; only the newly appended K/V row is supplied during decode.",
   "physical_slots": 16384,
   "positions": 8,
   "head_width": 64,
   "setup_bytes": 511980355,
-  "setup_seconds": 4.370832916814834,
-  "all_link_bytes": 568116919,
-  "first_token_seconds_with_setup_and_oracle": 6.442857541842386,
-  "generation_seconds_with_oracle": 4.017005458008498,
-  "control_seconds": 0.10102370800450444,
+  "setup_seconds": 5.582193041918799,
+  "all_link_bytes": 568116971,
+  "first_token_seconds_with_setup_and_oracle": 8.514454666757956,
+  "generation_seconds_with_oracle": 5.5527725839056075,
+  "control_seconds": 0.1035095420666039,
   "selected_ids": [
     34208,
     916
@@ -38,9 +38,9 @@
         0.8749825000875001
       ],
       "max_abs_approximation_error_vs_fp32": 5.940258340497717e-07,
-      "max_abs_ckks_error_vs_clear_recipe": 6.271560893583716e-06,
+      "max_abs_ckks_error_vs_clear_recipe": 6.247944695003671e-06,
       "request_bytes": 31473781,
-      "reply_bytes": 528709,
+      "reply_bytes": 528735,
       "operation_counts": {
         "ciphertext_negations": 2,
         "ciphertext_additions": 41,
@@ -53,7 +53,11 @@
         "modulus_switches": 10,
         "plaintext_additions": 7
       },
-      "seconds_with_oracle": 2.0247202499303967
+      "seconds_with_oracle": 2.66785587486811,
+      "cache_remaining_levels": [
+        14,
+        14
+      ]
     },
     {
       "phase": "decode",
@@ -69,9 +73,9 @@
         0.451836391364748
       ],
       "max_abs_approximation_error_vs_fp32": 9.030375125174128e-07,
-      "max_abs_ckks_error_vs_clear_recipe": 6.6210689517454124e-06,
+      "max_abs_ckks_error_vs_clear_recipe": 6.644007591899426e-06,
       "request_bytes": 23605365,
-      "reply_bytes": 528709,
+      "reply_bytes": 528735,
       "operation_counts": {
         "ciphertext_negations": 1,
         "ciphertext_additions": 43,
@@ -84,7 +88,11 @@
         "modulus_switches": 10,
         "plaintext_additions": 7
       },
-      "seconds_with_oracle": 1.9153089579194784
+      "seconds_with_oracle": 2.527506790822372,
+      "cache_remaining_levels": [
+        14,
+        14
+      ]
     }
   ]
 }

@@ -227,7 +227,10 @@ def _serve(channel, directory):
                 )
 
             output = provider.evaluate(frame.payload[:end_query], evaluate)
-            reply = encode_frame({"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}, output)
+            header = {"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}
+            if resident_pair is not None:
+                header["cache_remaining_levels"] = [provider.arithmetic.level(part) for part in resident_pair]
+            reply = encode_frame(header, output)
         elif operator in (*_SOFTMAX, ckks_softmax.NEXUS_SHIFTED, _CACHE) and frame.header == {"operation": "evaluate"}:
             header = {"status": "ok"}
             if cache is None:

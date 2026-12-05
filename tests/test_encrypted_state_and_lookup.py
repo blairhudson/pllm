@@ -160,6 +160,9 @@ def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, r
                 # ciphertext noise before the contraction into these values.
                 expected, atol=1e-4 if nexus else CONTEXT_CKKS_ATOL, rtol=0,
             )
+            if resident:
+                entry_level = client.context.first_context_data().chain_index()
+                assert attention.cache_remaining_levels == [entry_level, entry_level]
         assert client.next_ordinal == len(SHAPES)
         assert attention.operation_counts["rotations"] == 56
         if resident:

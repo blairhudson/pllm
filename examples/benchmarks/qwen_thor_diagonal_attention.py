@@ -119,6 +119,8 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
         "operation_counts": {name: total - counts.get(name, 0) for name, total in engine.operation_counts.items()},
         "seconds_with_oracle": perf_counter() - started,
     })
+    if engine.resident_cache:
+        phases[-1]["cache_remaining_levels"] = engine.cache_remaining_levels
     return output, weights
 
 
@@ -148,15 +150,16 @@ def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False):
             "raises the masked exponential base to the 256th power"
             if nexus else "squares a degree-13 half-exponential polynomial"
         )
+        key_input = "raw K" if resident_cache else "relative K"
         scope = (
-            "The client encrypts post-RoPE Q, relative K and V. The evaluator computes diagonal scores, "
+            f"The client encrypts post-RoPE Q, {key_input} and V. The evaluator computes diagonal scores, "
             f"{exponential}, normalizes with a bounded reciprocal and contracts V "
             "without opening intermediates. The client decrypts only the context for use in Qwen. "
             "The clear harness checks the intermediate range and numerical parity; no bootstrap."
         )
         if resident_cache:
             scope += (
-                " The evaluator retains encrypted K/V and a broadcast first-key shift across "
+                " The evaluator retains encrypted K/V and applies an encrypted broadcast first-key shift across "
                 "prefill and decode; only the newly appended K/V row is supplied during decode."
             )
     else:
