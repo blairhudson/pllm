@@ -1527,7 +1527,12 @@ fn authenticated_cursor_zero_dispatch_keeps_unfunded_lookup_body_closed() {
                 Arc::as_ptr(&compact.custody.as_ref().unwrap().directory))
         };
         p.compact_start().expect("barrier fixture: start retained publisher");
+        let scan = p.shape_only_scan_work();
+        let started = std::time::Instant::now();
         collect(&mut p, &values);
+        let collection_time = started.elapsed();
+        eprintln!("tiny fixture collection: values={} frames={} scan_quote={} elapsed_ns={}",
+            scan.values, scan.frames, scan.total_work, collection_time.as_nanos());
         // Construction/collection are not the obstruction. The real original
         // importer/lowering path reaches semantic TokenLookup dispatch, but
         // must refuse before entering the unpriced operator body.
