@@ -45,6 +45,11 @@ pub fn softmax_parameters(width: usize) -> Result<Parameters, String> {
     bounded_parameters(14, usize::from(width > 1), true, 32, 14, 2 << 30)
 }
 
+/// Fixed research profile for a bounded encrypted attention chain.
+pub fn attention_parameters() -> Result<Parameters, String> {
+    bounded_parameters(14, 3, true, 32, 14, 2 << 30)
+}
+
 fn bounded_parameters(
     depth: usize,
     rotation_keys: usize,
@@ -203,5 +208,14 @@ mod tests {
             assert!(softmax_parameters(width).is_err());
         }
         assert!(parameters(14, 1, true, 32).is_err());
+    }
+
+    #[test]
+    fn attention_reserves_a_level_for_the_output_mask() {
+        let p = attention_parameters().unwrap();
+        assert_eq!(p.depth, 14);
+        assert_eq!(p.coefficient_bits.len() - 2, p.depth);
+        assert!(p.coefficient_bits.iter().sum::<u32>() <= 881);
+        assert!(p.allocation_bytes_estimate < 2 << 30);
     }
 }

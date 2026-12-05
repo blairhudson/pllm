@@ -102,7 +102,10 @@ class Arithmetic:
         if self.level(x) < 1:
             raise ValueError("CKKS multiplication requires an unused rescale level")
         plain, result = self.seal.Plaintext(), self.seal.Ciphertext()
-        self.encoder.encode(value, x.parms_id(), self.scale, plain)
+        # Encode at the prime this multiplication will drop. The rescale then
+        # restores the ciphertext's scale without systematic plaintext bias.
+        moduli = self.context.get_context_data(x.parms_id()).parms().coeff_modulus()
+        self.encoder.encode(value, x.parms_id(), float(moduli[-1].value()), plain)
         self.evaluator.multiply_plain(x, plain, result)
         self.counts["plaintext_multiplications"] += 1
         return self._rescale(result)
@@ -246,7 +249,7 @@ class Client:
 
 
 def _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts,
-                queries, binding, softmax_width=None, rotation_stride=1):
+                 queries, binding, softmax_width=None, rotation_stride=1, attention_profile=False):
     if (type(queries) is not int or not 1 <= queries <= 64 or len(binding) != 32
             or type(rotation_stride) is not int or rotation_stride not in (1, 2, 4, 8, 16, 32, 64)
             or len(set(rotation_steps)) != len(rotation_steps)
@@ -256,7 +259,15 @@ def _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts
                        or (step > 0 and step & (step - 1) == 0)
                    ) for step in rotation_steps)):
         raise ValueError("invalid CKKS reference session geometry")
-    if softmax_width is None:
+    if attention_profile:
+        from .ckks_diagonal_chain import OUTPUT_DEPTH, ROTATIONS
+
+        if (depth, rotation_steps, relinearization, live_ciphertexts, softmax_width, rotation_stride) != (
+            OUTPUT_DEPTH, ROTATIONS, True, 32, None, 1,
+        ):
+            raise ValueError("CKKS attention requires its fixed admitted schedule")
+        metadata = json.loads(native.ckks_attention_parameters())
+    elif softmax_width is None:
         metadata = json.loads(native.ckks_parameters(depth, len(rotation_steps), relinearization, live_ciphertexts))
     else:
         metadata = json.loads(native.ckks_softmax_parameters(softmax_width))
@@ -286,9 +297,10 @@ def public_frame_sizes(p):
 
 
 def setup_client(seal, native, directory: Path, *, depth, rotation_steps, relinearization,
-                 live_ciphertexts, queries, binding, softmax_width=None, rotation_stride=1):
+                 live_ciphertexts, queries, binding, softmax_width=None, rotation_stride=1,
+                 attention_profile=False):
     metadata = _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts,
-                           queries, binding, softmax_width, rotation_stride)
+                           queries, binding, softmax_width, rotation_stride, attention_profile)
     p = metadata["parameters"]
     started = time.perf_counter()
     params = _make_parameters(seal, p)

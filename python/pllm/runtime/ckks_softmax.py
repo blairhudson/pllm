@@ -54,11 +54,11 @@ def normalize(a, x, width, iterations, *, squared_probabilities=False):
     return a.multiply(scaled, inverse)
 
 
-def polynomial(a, x):
+def polynomial(a, x, coefficients=THOR_EXP):
     # Balanced powers, not Horner's fifteen dependent ciphertext products.
     powers = {1: x}
-    terms = [a.multiply_plain(x, THOR_EXP[1])]
-    for k, coefficient in enumerate(THOR_EXP[2:], 2):
+    terms = [a.multiply_plain(x, coefficients[1])]
+    for k, coefficient in enumerate(coefficients[2:], 2):
         low = k // 2
         powers[k] = a.multiply(powers[low], powers[k - low])
         terms.append(a.multiply_plain(powers[k], coefficient))
@@ -68,7 +68,7 @@ def polynomial(a, x):
     result = terms[0]
     for term in terms[1:]:
         result = a.add(result, term)
-    return a.add_plain(result, THOR_EXP[0])
+    return a.add_plain(result, coefficients[0])
 
 
 def evaluate(a, x, method, width):

@@ -197,6 +197,29 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --output target/qwen-thor-diagonal-attention.json
 ```
 
+The [encrypted-chain rerun](qwen-thor-encrypted-attention.json) keeps diagonal
+scores, causal weights and weighted V in one CKKS evaluator. The client shifts
+K by its first row, which shifts every score in a query row by the same amount
+without changing its spread. The evaluator squares a degree-13 adaptation of
+THOR's half-exponential, then normalizes once using a bounded reciprocal. This
+cancels the first normalization algebraically rather than reproducing THOR's
+two approximate normalization passes. The client decrypts only the context.
+
+All 320 context values were checked, and both generated IDs matched FP32; the
+first generated ID fed cached decode. Max approximation error versus FP32 was
+`0.000000904`; max CKKS error against the clear recipe was `0.0000210`. Each
+phase used 24 ciphertext products, 28 rotations and 14 serial rescale levels.
+Setup took 4.39 s and accounted for 511.98 MB of the 560.25 MB framed traffic.
+First token took 6.30 s including setup and checks. Provider inputs are public
+evaluation material and ciphertexts with fixed geometry. Projections, K/V
+storage and token selection stay client-side; no refresh or BERT run was tested.
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_thor_diagonal_attention \
+  --encrypted-softmax --output target/qwen-thor-encrypted-attention.json
+```
+
 #### Full CacheMir GQA group across both packing boundaries
 
 The [Qwen cache benchmark](qwen-cachemir-gqa.json) uses all seven query heads

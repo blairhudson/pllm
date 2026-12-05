@@ -15,6 +15,13 @@ from examples.benchmarks.qwen_cachemir_gqa import MODEL, REVISION, generate
 from pllm import _native
 from pllm.runtime import ckks_provider
 from pllm.runtime.ckks_diagonal_attention import FEATURES, POSITIONS, QUERIES, SLOTS, DiagonalAttention
+from pllm.runtime.ckks_diagonal_chain import (
+    CONTEXT_CKKS_ATOL,
+    EXP_COEFFICIENTS,
+    RECIPROCAL_ITERATIONS,
+    ROW_SCALE,
+    EncryptedDiagonalAttention,
+)
 
 PROMPT = "The quick brown fox"
 
@@ -62,7 +69,51 @@ def attention(engine, eager, phases, module, query, key, value, attention_mask, 
     return output, weights
 
 
-def benchmark():
+def encrypted_attention(engine, eager, phases, module, query, key, value, attention_mask, scaling, **kwargs):
+    output, weights = eager(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
+    if module.layer_idx != 0:
+        return output, weights
+    q, k, v = (tensor[0, 0].numpy().astype(np.float64) for tensor in (query, key, value))
+    counts = engine.operation_counts
+    request_bytes, reply_bytes = engine.provider.request_bytes, engine.provider.reply_bytes
+    started = perf_counter()
+    rows, prefix = len(q), len(k)
+    active = np.arange(prefix - rows + 1, prefix + 1)
+    valid = np.arange(prefix)[None, :] < active[:, None]
+    scores = q @ (k - k[0]).T * scaling
+    if np.any(np.abs(scores[valid]) > 2):
+        raise ValueError("attention exceeds the qualified half-exponential interval")
+    root = np.polynomial.polynomial.polyval(scores / 2, EXP_COEFFICIENTS)
+    exponential = np.where(valid, root**2, 0)
+    scaled = exponential * (ROW_SCALE / active[:, None])
+    denominator = scaled.sum(axis=1)
+    if np.any(np.abs(1 - denominator) >= 1):
+        raise ValueError("attention exceeds the reciprocal convergence interval")
+    residual = (1 - denominator) ** (2**RECIPROCAL_ITERATIONS)
+    expected = (scaled @ v) * ((1 - residual) / denominator)[:, None]
+    context = engine.context(q, k, v, scaling)
+    fp32 = output[0, :, 0].numpy()
+    approximation_error = float(np.max(np.abs(expected - fp32)))
+    ckks_error = float(np.max(np.abs(context - expected)))
+    if ckks_error > CONTEXT_CKKS_ATOL or approximation_error > 1e-4:
+        raise ValueError(f"encrypted attention exceeds tolerance: {ckks_error=}, {approximation_error=}")
+    output[0, :, 0] = output.new_tensor(context)
+    phases.append({
+        "phase": "prefill" if rows > 1 else "decode", "query_rows": rows, "key_prefix": prefix,
+        "context_lanes_checked": context.size,
+        "shifted_score_range": [float(scores[valid].min()), float(scores[valid].max())],
+        "scaled_denominator_range": [float(denominator.min()), float(denominator.max())],
+        "max_abs_approximation_error_vs_fp32": approximation_error,
+        "max_abs_ckks_error_vs_clear_recipe": ckks_error,
+        "request_bytes": engine.provider.request_bytes - request_bytes,
+        "reply_bytes": engine.provider.reply_bytes - reply_bytes,
+        "operation_counts": {name: total - counts.get(name, 0) for name, total in engine.operation_counts.items()},
+        "seconds_with_oracle": perf_counter() - started,
+    })
+    return output, weights
+
+
+def benchmark(*, encrypted_softmax=False):
     import _sealapi_cpp as seal
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -76,20 +127,41 @@ def benchmark():
     tokens = tokenizer(PROMPT, add_special_tokens=False, return_tensors="pt").input_ids
     control, control_seconds, _ = generate(model, tokens)
     phases = []
-    operator = ckks_provider.DIAGONAL_ATTENTION
+    if encrypted_softmax:
+        operator = ckks_provider.ENCRYPTED_DIAGONAL_ATTENTION
+        width, queries = POSITIONS, 2
+        engine_type, implementation = EncryptedDiagonalAttention, encrypted_attention
+        scope = (
+            "The client encrypts post-RoPE Q, relative K and V. The evaluator computes diagonal scores, "
+            "squares a degree-13 half-exponential polynomial, normalizes with a bounded reciprocal and contracts V "
+            "without opening intermediates. The client decrypts only the context for use in Qwen. "
+            "The clear harness checks the intermediate range and numerical parity; no bootstrap."
+        )
+    else:
+        operator = ckks_provider.DIAGONAL_ATTENTION
+        width, queries = SLOTS, QUERIES
+        engine_type, implementation = DiagonalAttention, attention
+        scope = (
+            "The client packs post-RoPE Q and K; the evaluator contracts upper-diagonal CKKS slots. "
+            "The client decrypts scores, computes exact causal softmax and packs weights with V; "
+            "the evaluator contracts those ciphertext slots and the client feeds context into Qwen. "
+            "One local evaluator process receives only ciphertexts and public keys. No bootstrap."
+        )
     with TemporaryDirectory(prefix="pllm-ckks-diagonal-") as directory:
         started = perf_counter()
         client, provider = ckks_provider.open_session(
-            seal, _native, Path(directory), operator=operator, width=SLOTS, queries=QUERIES,
+            seal, _native, Path(directory), operator=operator, width=width, queries=queries,
             binding=hashlib.sha256(f"{operator}|{MODEL}|{REVISION}|0|0".encode()).digest(),
         )
         setup_seconds = perf_counter() - started
         try:
-            engine = DiagonalAttention(client, provider)
+            engine = engine_type(client, provider)
             eager = modeling_qwen2.eager_attention_forward
-            with patch.object(modeling_qwen2, "eager_attention_forward", partial(attention, engine, eager, phases)):
+            with patch.object(
+                modeling_qwen2, "eager_attention_forward", partial(implementation, engine, eager, phases),
+            ):
                 selected, seconds, first_token_seconds = generate(model, tokens)
-            if client.next_ordinal != QUERIES:
+            if client.next_ordinal != queries:
                 raise RuntimeError("incomplete encrypted diagonal attention schedule")
         finally:
             client.retire()
@@ -98,11 +170,8 @@ def benchmark():
         raise RuntimeError("CKKS evaluator retirement or generated-token parity failed")
     return {
         "model": MODEL, "revision": REVISION, "prompt": PROMPT, "layer": 0, "query_head": 0, "kv_head": 0,
-        "scope": "The client packs post-RoPE Q and K; the evaluator contracts upper-diagonal CKKS slots. "
-                 "The client decrypts scores, computes exact causal softmax and packs weights with V; "
-                 "the evaluator contracts those ciphertext slots and the client feeds context into Qwen. "
-                 "One local evaluator process receives only ciphertexts and public keys. No bootstrap.",
-        "physical_slots": SLOTS, "positions": POSITIONS, "head_width": FEATURES,
+        "scope": scope, "physical_slots": client.parameters["degree"] // 2,
+        "positions": POSITIONS, "head_width": FEATURES,
         "setup_bytes": provider.setup_bytes, "setup_seconds": setup_seconds,
         "all_link_bytes": provider.setup_bytes + provider.request_bytes + provider.reply_bytes,
         "first_token_seconds_with_setup_and_oracle": setup_seconds + first_token_seconds,
@@ -113,11 +182,12 @@ def benchmark():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--encrypted-softmax", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark()
+    report = benchmark(encrypted_softmax=args.encrypted_softmax)
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)
         output.write("\n")

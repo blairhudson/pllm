@@ -50,6 +50,16 @@ fn ckks_softmax_parameters(width: usize) -> PyResult<String> {
 }
 
 #[pyfunction]
+fn ckks_attention_parameters() -> PyResult<String> {
+    Ok(
+        json!({"parameters": ckks_layout::attention_parameters().map_err(invalid)?,
+        "native_implementation_digest": digest(),
+        "native_version": env!("CARGO_PKG_VERSION")})
+        .to_string(),
+    )
+}
+
+#[pyfunction]
 fn ckks_diagonals(
     py: Python<'_>,
     weights: &[u8],
@@ -135,6 +145,7 @@ fn ckks_interleaved_cache_layout(
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(ckks_parameters, module)?)?;
     module.add_function(wrap_pyfunction!(ckks_softmax_parameters, module)?)?;
+    module.add_function(wrap_pyfunction!(ckks_attention_parameters, module)?)?;
     module.add_function(wrap_pyfunction!(ckks_diagonals, module)?)?;
     module.add_function(wrap_pyfunction!(ckks_interleaved_cache_layout, module)?)?;
     Ok(())

@@ -21,11 +21,16 @@ _SOFTMAX = ("repeated_squaring", "square_normalize")
 _CACHE = "interleaved_cache"
 GQA_CACHE = "interleaved_gqa"
 DIAGONAL_ATTENTION = "diagonal_attention"
+ENCRYPTED_DIAGONAL_ATTENTION = "encrypted_diagonal_attention"
 
 
 def _options(operator, width, queries):
-    from . import ckks_diagonal_attention as diagonal, ckks_interleaved_cache as cache, ckks_softmax
+    from . import ckks_diagonal_attention as diagonal, ckks_diagonal_chain as chain
+    from . import ckks_interleaved_cache as cache, ckks_softmax
 
+    if (operator == ENCRYPTED_DIAGONAL_ATTENTION and type(width) is int and width == diagonal.POSITIONS
+            and type(queries) is int and queries == len(chain.SHAPES)):
+        return dict(depth=chain.OUTPUT_DEPTH, rotation_steps=chain.ROTATIONS, live_ciphertexts=32, attention_profile=True)
     if (operator == DIAGONAL_ATTENTION and type(width) is int and width == diagonal.SLOTS
             and type(queries) is int and queries == diagonal.QUERIES):
         return dict(depth=diagonal.DEPTH, rotation_steps=diagonal.ROTATIONS, live_ciphertexts=8)
@@ -126,7 +131,8 @@ def open_session(seal, native, directory, *, operator, width, queries, binding):
 def _serve(channel, directory):
     import _sealapi_cpp as seal
     from pllm import _native
-    from . import ckks_diagonal_attention as diagonal, ckks_interleaved_cache as interleaved, ckks_softmax
+    from . import ckks_diagonal_attention as diagonal, ckks_diagonal_chain as chain
+    from . import ckks_interleaved_cache as interleaved, ckks_softmax
 
     initial = recv_frame(channel, max_header=_MAX_HEADER, max_payload=0).header
     if set(initial) != {"operator", "width", "queries", "session", "binding"}:
@@ -156,9 +162,10 @@ def _serve(channel, directory):
     elif operator == GQA_CACHE:
         cache = interleaved.InterleavedGQACache(provider.arithmetic, _native)
     channel.sendall(encode_frame({"status": "ready"}))
+    payload_limit = 3 * capacity + ckks.HEADER_BYTES if operator == ENCRYPTED_DIAGONAL_ATTENTION else 2 * capacity
     while provider.alive:
         try:
-            frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=2 * capacity)
+            frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=payload_limit)
         except EOFError:
             return
         if cache is not None and frame.header == {"operation": "append", "position": cache.active}:
@@ -184,7 +191,21 @@ def _serve(channel, directory):
 
             output = provider.evaluate(frame.payload, contract)
             reply = encode_frame({"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}, output)
-        elif operator not in (GQA_CACHE, DIAGONAL_ATTENTION) and frame.header == {"operation": "evaluate"}:
+        elif operator == ENCRYPTED_DIAGONAL_ATTENTION and frame.header == {"operation": "evaluate"}:
+            if len(frame.payload) != payload_limit:
+                raise ValueError("invalid CKKS attention frame length")
+            ordinal = provider.next_ordinal
+            end_query = ckks.HEADER_BYTES + capacity
+            end_key = end_query + capacity
+
+            def evaluate(arithmetic, query):
+                key = provider.load_input(frame.payload[end_query:end_key])
+                value = provider.load_input(frame.payload[end_key:])
+                return chain.evaluate(arithmetic, query, key, value, ordinal=ordinal)
+
+            output = provider.evaluate(frame.payload[:end_query], evaluate)
+            reply = encode_frame({"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}, output)
+        elif operator in (*_SOFTMAX, ckks_softmax.NEXUS_SHIFTED, _CACHE) and frame.header == {"operation": "evaluate"}:
             header = {"status": "ok"}
             if cache is None:
                 def evaluate(arithmetic, x):
