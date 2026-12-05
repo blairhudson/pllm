@@ -84,14 +84,15 @@ def test_finalist_export_remains_replayable_after_artifact_directory_moves(monke
     monkeypatch.setattr(research, "ROOT", tmp_path)
     monkeypatch.setattr(research, "selected_candidates", lambda _: ({"candidate": candidate, "selected_for": []},))
     monkeypatch.setattr(research.sys, "argv", ["confirm", str(output), "--search", f"test={report}", "--export-only"])
-    manifests = []
+    selections = []
     for directory in (tmp_path / "first", tmp_path / "moved"):
         monkeypatch.setenv("PLLM_RESEARCH_ARTIFACTS", str(directory))
         research.main()
         selected = json.loads(output.with_suffix(".selection.json").read_text())["finalists"][0]
         namespace = {}
-        exec((tmp_path / selected["file"]).read_text(), namespace)
+        source = (tmp_path / selected["file"]).read_text()
+        exec(source, namespace)
         assert namespace["experiment"]().configuration_digest() == selected["configuration_digest"]
-        manifests.append(selected)
-    assert manifests[0]["file_sha256"] == manifests[1]["file_sha256"]
-    assert manifests[0]["configuration_digest"] != manifests[1]["configuration_digest"]
+        selections.append((source, selected["configuration_digest"]))
+    assert selections[0][0] == selections[1][0]
+    assert selections[0][1] != selections[1][1]

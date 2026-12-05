@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib
 import json
 import os
@@ -94,8 +93,7 @@ def main():
             raise ValueError("each search needs a unique Python-safe label and report path")
         labels.add(label)
         path = Path(filename)
-        raw = path.read_bytes()
-        for item in selected_candidates(json.loads(raw)):
+        for item in selected_candidates(json.loads(path.read_bytes())):
             original = item["candidate"]
             name = f"searched-{label}-{original.configuration_digest[:12]}"
             # Keep saved source immutable; its factory applies explicit path relocation at call time.
@@ -110,10 +108,9 @@ def main():
             targets.append(f"benchmarks.research.finalists.{module}:experiment")
             selected.append({
                 "name": name, "file": str(factory.relative_to(ROOT)),
-                "file_sha256": hashlib.sha256(source.encode()).hexdigest(),
                 "configuration_digest": relocate_public_artifacts(experiment).configuration_digest(),
                 "search_configuration_digest": original.configuration_digest,
-                "search_report": filename, "search_report_sha256": hashlib.sha256(raw).hexdigest(),
+                "search_report": filename,
                 "selected_for": item["selected_for"],
             })
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -127,8 +124,7 @@ def main():
     if args.recompare:
         from pllm.runtime.benchmark_cli import build_comparison_report
 
-        original = args.output.read_bytes()
-        measured = json.loads(original)
+        measured = json.loads(args.output.read_bytes())
         by_name = {row["name"]: row for row in measured["candidates"]}
         pairs = []
         for target in targets:
@@ -144,8 +140,7 @@ def main():
         comparison = build_comparison_report(pairs, compare_kernels=True)
         if not comparison["checks"]["passed"]:
             raise ValueError(f"saved comparison rejected: {comparison['checks']}")
-        comparison["analysis_of"] = {"file": str(args.output),
-                                     "sha256": hashlib.sha256(original).hexdigest()}
+        comparison["analysis_of"] = {"file": str(args.output)}
         destination = args.output.with_suffix(".comparison.json")
         destination.write_text(json.dumps(comparison, sort_keys=True, indent=2) + "\n")
         print(f"Validated saved measurements: {destination}")

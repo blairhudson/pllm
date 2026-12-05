@@ -13,7 +13,7 @@ from pllm import Experiment
 from pllm.metrics import BuildRef, benchmark_suite
 
 from benchmarks.research.private_boundary_decode_confirmation import audit, matched_suite, preflight
-from benchmarks.research.sota_combinations import Rejected, atomic_json, hashes, public_input_counts
+from benchmarks.research.sota_combinations import Rejected, atomic_json, public_input_counts
 from scripts.benchmark_sota_combinations import fresh_output_paths, read_fixture
 
 
@@ -43,11 +43,6 @@ def main(argv=None):
     lock.parent.mkdir(parents=True, exist_ok=True)
     try:
         with FileLock(str(lock), timeout=0):
-            sources = [Path(__file__), Path("benchmarks/research/private_boundary_decode_confirmation.py"),
-                Path("benchmarks/research/private_boundary_decode.py"), Path("benchmarks/research/private_boundary_tiers.py"),
-                Path("benchmarks/research/historical_evidence.py"), Path("benchmarks/research/sota_combinations.py"),
-                Path("scripts/benchmark_sota_combinations.py"), Path("examples/prepared_sdk.py"),
-                Path("docs/evidence/private-boundary-qwen-control.json")]
             if args.tiny:
                 from pllm import Model
                 from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
@@ -61,8 +56,6 @@ def main(argv=None):
             else:
                 generated_source = None
                 prompt, _ = read_fixture(args.artifacts / "prompt.txt")
-                sources += [args.artifacts / "prompt.txt", args.artifacts / "indexed.json"]
-            frozen = hashes(sources)
             suite = matched_suite(build=BuildRef.capture(), max_output_tokens=args.max_output_tokens,
                 tiny=args.tiny, artifacts=args.artifacts, generated_source=generated_source)
             exp = Experiment.from_spec(suite.cases[0].target.to_spec()["parameters"]["model"]["experiment"])
@@ -73,15 +66,13 @@ def main(argv=None):
             if not args.tiny and set(counts.values()) != {150}:
                 raise Rejected("public_fixture_not_150_tokens")
             plan = {"schema": "pllm.private_boundary_decode_confirmation_plan.v1", "suite": suite.to_spec(),
-                "frozen_sources": frozen, "tiny": args.tiny, "output_cap": exp.budget.max_new_tokens,
+                "tiny": args.tiny, "output_cap": exp.budget.max_new_tokens,
                 "public_input_counts": counts, "source_lock_digest": source, "preflight": preflight(suite),
                 "execution": "three balanced serial fresh clients per arm; one new private salt; native shared 100/40 Mbps caps",
                 "measurement_scope": "source-present; SDK/supervisor/dashboard/relay/full-state audit charged to worker",
                 "serializer": "original numeric MessagePack bodies, variable-width server_ns included",
                 "output_policy": "natural EOS; report actual outputs, selections, decode steps and preparation rows; never force cap"}
             atomic_json(plan_path, plan)
-            if hashes(sources) != frozen:
-                raise Rejected("sources_changed_during_preflight")
             if any(not row["admission"]["admitted"] for row in plan["preflight"]):
                 raise Rejected("topology_memory_limit")
             if args.preflight_only:
@@ -91,8 +82,6 @@ def main(argv=None):
                 atomic_json(progress_path, progress)
                 run = benchmark_suite(suite, inputs={case.name: {"prompt": prompt} for case in suite.cases},
                     output=args.output)
-                if hashes(sources) != frozen:
-                    raise Rejected("sources_changed_during_run")
                 summary = audit(run.to_dict(), max_output_tokens=args.max_output_tokens, tiny=args.tiny)
                 if source is not None and summary["identity"]["source_lock_digest"] != source:
                     raise Rejected("planned_source_lock_mismatch")

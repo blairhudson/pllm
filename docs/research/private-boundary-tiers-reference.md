@@ -135,9 +135,8 @@ independent-provider privacy result or representative generation-quality claim.
 
 ## Replay
 
-The driver is `scripts/benchmark_private_boundary_tiers.py`. It freezes its source,
-helper and public artifact hashes, checks input tokenization, and preflights every
-recipe before running the ordinary `benchmark_suite`. It writes the exact suite,
+The driver is `scripts/benchmark_private_boundary_tiers.py`. It checks input
+tokenization and preflights every recipe before running `benchmark_suite`. It writes the suite,
 admissions, raw typed results and a read-only summary. Original failed attempts
 remain separate; failed or missing cells cannot supply a complete comparison.
 
@@ -154,12 +153,10 @@ target/frontier-sdk-env/bin/python scripts/benchmark_private_boundary_tiers.py \
   --processes 3 --output target/private-boundary-tiers-qwen-v2.json
 ```
 
-Choose a new output path for another run. Archived immutable files:
+Choose a new output path for another run. Original benchmark output:
 
 - [Raw ordinary SDK results](../evidence/private-boundary-tiers-qwen25-2026-10-06.json)
-  — SHA-256 `0bc6061e24f41fdd12ae60c67c9e313ad8551fbefdb36e92bceadfd88e12e1ca`.
-- [Frozen suite, source hashes and admissions](../evidence/private-boundary-tiers-qwen25-2026-10-06.plan.json)
-  — SHA-256 `76a0816cbe5bae10df141072a54312949ca682883fb131e168a4652a073b3ea4`.
+- [Suite and admissions](../evidence/private-boundary-tiers-qwen25-2026-10-06.plan.json)
 
 The earlier five-role preflight rejected on host headroom before any measurements.
 It contributes no clients or samples to the successful rerun.

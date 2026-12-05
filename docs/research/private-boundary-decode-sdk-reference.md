@@ -146,7 +146,7 @@ Residual remains charged: do not describe total stream/body savings as exact cod
 payload savings. Cross-topology maintained comparisons retain different worker
 and trust contracts. No historical pooling or threshold weakening is permitted.
 
-## Frozen evidence and read-only replay
+## Benchmark output and read-only analysis
 
 The executed command was:
 
@@ -155,13 +155,11 @@ target/frontier-sdk-env/bin/python scripts/benchmark_private_boundary_decode.py 
   --output target/private-boundary-decode-qwen-v1.json
 ```
 
-Use a new output path for another measurement. Original source hashes were checked
-before archival; summary replay loads no checkpoint or native execution owners.
+Use a new output path for another measurement. Analysis loads no checkpoint or
+native execution owners.
 
-- [Raw SDK results](../evidence/private-boundary-decode-qwen25-sdk.json), SHA-256
-  `56bcdfbcb53aba403cc406b4854cbf702de41d4b1e9cd0138d26dc7b84997df0`.
-- [Frozen suite, sources and admissions](../evidence/private-boundary-decode-qwen25-sdk.plan.json), SHA-256
-  `21fb23e53bde4276dcb3df4a57997a52d3689bd34e02a3b863fbb81e567341d1`.
+- [Raw SDK results](../evidence/private-boundary-decode-qwen25-sdk.json)
+- [Suite and admissions](../evidence/private-boundary-decode-qwen25-sdk.plan.json)
 
 ```python
 import json

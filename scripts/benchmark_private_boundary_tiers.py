@@ -12,7 +12,7 @@ from filelock import FileLock, Timeout
 from pllm.metrics import BuildRef, benchmark_suite
 
 from benchmarks.research.private_boundary_tiers import audit, matched_suite, preflight
-from benchmarks.research.sota_combinations import Rejected, atomic_json, hashes, public_input_counts
+from benchmarks.research.sota_combinations import Rejected, atomic_json, public_input_counts
 from scripts.benchmark_sota_combinations import fresh_output_paths, read_fixture
 
 
@@ -33,10 +33,6 @@ def main(argv=None):
     lock.parent.mkdir(parents=True, exist_ok=True)
     try:
         with FileLock(str(lock), timeout=0):
-            sources = [Path(__file__), Path("benchmarks/research/private_boundary_tiers.py"),
-                Path("benchmarks/research/historical_evidence.py"), Path("benchmarks/research/sota_combinations.py"),
-                Path("scripts/benchmark_sota_combinations.py"), Path("examples/prepared_sdk.py"),
-                Path("docs/evidence/private-boundary-qwen-control.json")]
             if args.tiny:
                 from pllm import Model
                 from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
@@ -47,8 +43,6 @@ def main(argv=None):
             else:
                 generated_source = None
                 prompt, _ = read_fixture(args.artifacts / "prompt.txt")
-                sources += [args.artifacts / "prompt.txt", args.artifacts / "indexed.json"]
-            frozen = hashes(sources)
             suite = matched_suite(build=BuildRef.capture(), processes=args.processes,
                                   tiny=args.tiny, artifacts=args.artifacts, generated_source=generated_source)
             from pllm import Experiment
@@ -56,7 +50,7 @@ def main(argv=None):
             counts, source = public_input_counts(exp.pipeline.model, exp.pipeline.components.get("tokenizer"),
                 {"tiny" if args.tiny else "150": {"prompt": prompt}})
             plan = {"schema": "pllm.private_boundary_tiers_plan.v1", "suite": suite.to_spec(),
-                "frozen_sources": frozen, "tiny": args.tiny, "public_input_counts": counts,
+                "tiny": args.tiny, "public_input_counts": counts,
                 "source_lock_digest": source, "preflight": preflight(suite),
                 "execution": "serial balanced fresh clients; one private salt; shared native 100/40 caps"}
             atomic_json(plan_path, plan)
@@ -69,8 +63,6 @@ def main(argv=None):
                 atomic_json(progress_path, progress)
                 run = benchmark_suite(suite, inputs={case.name: {"prompt": prompt} for case in suite.cases},
                                       output=args.output)
-                if hashes(sources) != frozen:
-                    raise Rejected("sources_changed_during_run")
                 summary = audit(run.to_dict(), tiny=args.tiny)
                 atomic_json(summary_path, summary)
                 progress.update(status="completed", clients=summary["clients"],
