@@ -60,9 +60,6 @@ class AllocationPlanTests(unittest.TestCase):
         a = c["allocator"]
         self.assertEqual(a["charged_ceiling_bytes"], P["CHARGE_CEILING"])
         self.assertEqual(a["charged_ceiling_bytes"] + c["guard_reserve_bytes"] + a["non_rust_runtime_allowance_bytes"] + a["page_table_allowance_bytes"], c["owner_ceiling_bytes"])
-        sources = json.loads((HERE / "staged_admission.sources.json").read_text())["supplementary_sources"]
-        upstream_lock = next(s for s in sources if s["path"] == "Cargo.lock")
-        self.assertEqual(c["solver_dependency_plan"]["upstream_lock_sha256"], upstream_lock["sha256"])
         self.assertFalse(c["hard_cap_enforcement_proves_completion"])
 
     def test_explicit_leaf_phases_match_aggregate_and_stay_partial(self):

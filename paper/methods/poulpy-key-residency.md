@@ -2,7 +2,7 @@
 
 **Verdict: public phase boundaries permit fewer than 33 resident automorphism keys, but admission remains blocked.** An arithmetic-preserving public-API schedule can hold three baby-rotation keys, retire them, then hold up to seven giant-rotation keys. The existing phase implementations do **not** support a one/two-key evicting cache: they retain simultaneous borrowed key views. The complete conservative owner peak is **`null`**, not 8 GiB or the size of one key.
 
-Source-only review, 2026-10-17. No resolution, compilation, key allocation, upstream execution, HE execution or timing measurement. This document and its [source-derived JSON](poulpy-key-residency.sources.json) are the only new artifacts. The frozen eager contract, receipts and parent-owned harness remain authoritative and unchanged by this review.
+Source-only review, 2026-10-17. No compilation, key allocation, HE execution or timing measurement.
 
 ## 1. Fixed profile and evidence
 
@@ -14,7 +14,7 @@ Source-only review, 2026-10-17. No resolution, compilation, key allocation, upst
 - Original maximum two sequential refreshes, one CPU thread, owner ceiling 8,589,934,592 bytes, separate host reserve 4,294,967,296 bytes, guard charge 67,108,864 bytes, zero additional swap/swapout, 600-second execution deadline and separately bounded setup. No concurrent build or HE workload is admissible.
 - The existing whole-public fixture, independent binary-rational oracle, valid/padding-slot comparisons, rejection requirements and torus-only scope remain fixed. No source-method RNS mapping, production-security claim, paper-numerics qualification or Qwen inference claim follows.
 
-The JSON records SHA-256 hashes for **49 immutable source files**. Each local file's Git blob hash was independently checked against the pinned GitHub tree response before using its bytes. Source IDs below resolve through that manifest; line ranges refer to that exact commit. The frozen `benchmarks/native/poulpy_refresh/contract.json` hash is recorded separately.
+Source IDs below resolve through the [original review's path index](https://github.com/blairhudson/pllm/blob/4e3364e538c7197f94c4945bbb3ae8e2e70c5bf0/paper/methods/poulpy-key-residency.sources.json). Line ranges refer to the cited Poulpy commit.
 
 ## 2. What the public interfaces actually permit
 

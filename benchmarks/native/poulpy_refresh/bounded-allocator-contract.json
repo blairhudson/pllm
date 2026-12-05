@@ -37,8 +37,6 @@
   "local_abi_evidence": {
     "observed_kernel": {"osversion": "25F84", "release": "25.5.0", "build": "xnu-12377.121.10~1/RELEASE_ARM64_T8142"},
     "sdk_root": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
-    "sys_mman_h_sha256": "07adbf7f11a601e6461ca508a2deca037103008600608f8dbe93a4b0887d46e9",
-    "unistd_h_sha256": "8d535079658f063bcef358ef4c1c1b52b8e88dacfc22cbf4db0f6bf8abe40637",
     "constants": {"PROT_READ": 1, "PROT_WRITE": 2, "MAP_PRIVATE": 2, "MAP_ANON": 4096, "MAP_FAILED": -1},
     "meaning": "header/API identity, not a proof of XNU metadata allocation sizes"
   },
@@ -60,22 +58,10 @@
     "other_stages_and_io": {"source_completion_bound_bytes": null, "gate": "close affine/ModUp/split/re-entry/client codec, bounded parser/digest/checkpoint and file-cache ownership"}
   },
   "solver_dependency_plan": {
-    "upstream_lock_sha256": "4f841f88c4b03c5ecea115f3277c52757bb874ab2536c5d85ca046445c902a39",
-    "consumer_lock_exists": false,
-    "download_or_resolution_performed": false,
-    "policy": "freeze effective standalone dependency graph before build; require these exact solver identities/checksums, inspect feature-selected sources and bigint allocation paths; upstream lock is a reference, not a consumer lock",
+    "policy": "build with the standalone Cargo.lock; inspect feature-selected sources and bigint allocation paths before admitting execution",
     "public_setup_entry": "poulpy_ckks::layouts::compile_eval_mod via public EvalModPlan; cosine module itself is crate-private",
     "source_topology": {"matrix_entries_upper": 1089, "local_taylor_iterations_upper": 101, "epsilon_steps": 256, "folded_degree": 15, "precision_bits": 256},
-    "operations_to_bound": ["DBig pi parse and base conversion", "256-bit Context add/sub/mul/div and normalization", "IBig/UBig capacity/reallocation/temporary buffers", "clones and rounded Vec capacities", "to_f64 and ordinary subtraction in fbig_to_scalar", "panic/error-path and allocation-failure behavior"],
-    "upstream_solver_closure": [
-      {"name": "dashu-float", "version": "0.6.2", "checksum": "4be5a53987dee3a7e9e874aad24cd42cf074f0aa1e6b4d1230189837ea672a49"},
-      {"name": "dashu-int", "version": "0.6.2", "checksum": "64a0490b40a6a3f6427970035f17f76fd59c01d3cd9f9140809672863a0d64c8"},
-      {"name": "dashu-base", "version": "0.6.1", "checksum": "861a614e79388a4c72aa66b0bdabc91e3a4f30d53e0c8d962953e207d75884d0"},
-      {"name": "cfg-if", "version": "1.0.4", "checksum": "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"},
-      {"name": "num-modular", "version": "0.6.5", "checksum": "bd8e500409e6cd603b03e477c26a6caecdc27ac58979a53e881c75eafc079f44"},
-      {"name": "num-order", "version": "1.2.0", "checksum": "537b596b97c40fcf8056d153049eb22f481c17ebce72a513ec9286e4986d1bb6"},
-      {"name": "static_assertions", "version": "1.1.0", "checksum": "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"}
-    ]
+    "operations_to_bound": ["DBig pi parse and base conversion", "256-bit Context add/sub/mul/div and normalization", "IBig/UBig capacity/reallocation/temporary buffers", "clones and rounded Vec capacities", "to_f64 and ordinary subtraction in fbig_to_scalar", "panic/error-path and allocation-failure behavior"]
   },
   "admitted": false,
   "hard_cap_enforcement_proves_completion": false

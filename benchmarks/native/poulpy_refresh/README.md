@@ -171,29 +171,13 @@ one test thread (zero failures/ignored). These storage/refill/cleanup checks do
 not qualify HE arithmetic, trusted key origin, secure sampling, complete resource
 bounds or a refresh backend. Capacity refusal and encrypted admission stay closed.
 
-## Frozen dependency identities
+## Locked dependencies
 
-The standalone consumer lock now exists. The ordinary Python dependency test
-compares all seven frozen solver package versions/checksums and four immutable
-Poulpy Git identities, without rewriting historical source manifests. Standard
-consumer-only `cargo update -p cfg-if --precise 1.0.4` corrected the initial
-`1.0.5` drift; standard `cargo fetch --locked` acquired the missing packages.
-The ordinary identity test now passes. Root Cargo.lock was not changed by this
-lane. Exact checksums remain in the normal consumer Cargo.lock and match the
-unchanged frozen allocator contract.
+Use the standalone `Cargo.toml` and `Cargo.lock` with `--locked`. Cargo owns
+package versions, registry checksums, and the pinned Poulpy revision.
 
-All seven solver packages use the exact source ID
-`registry+https://github.com/rust-lang/crates.io-index`. All four Poulpy packages
-use `git+https://github.com/poulpy-fhe/poulpy?rev=<commit>#<commit>`, with both
-commit fields equal to `ca3532570ff62b96599a74f7adb85de7726b0446`. The test rejects
-missing/duplicate pinned packages and changed/missing versions, registry checksums
-or source IDs; unrelated packages are outside this identity-only gate. Historical
-`consumer_lock_exists`/`download_or_resolution_performed` fields in the unchanged
-allocator contract describe its pre-resolution snapshot, not current lock status.
-
-Earlier locked offline metadata for `aarch64-apple-darwin` succeeded. Its observed
-solver identities and enabled features follow; the Python identity gate does not
-rerun metadata or validate feature selection:
+Earlier locked offline metadata for `aarch64-apple-darwin` reported these solver
+features:
 
 | Package | Version | Features |
 |---|---|---|

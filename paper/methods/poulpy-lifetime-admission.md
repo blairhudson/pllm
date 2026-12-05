@@ -32,11 +32,10 @@ No HE, native dependency build, dependency resolution/download, model or estimat
 execution. No source-method implementation is called.
 
 The [separate helper](../../benchmarks/native/poulpy_refresh/staged_admission.py)
-does not allocate HE-sized buffers or enable execution. Its
-[source manifest](../../benchmarks/native/poulpy_refresh/staged_admission.sources.json)
-inherits the original S01–S81 identifiers and adds A-series immutable hashes.
-Original manifests, eager receipts, parameters and parent-owned build guard are
-preserved. Resource totals below are **source calculations/declared budgets, not
+does not allocate HE-sized buffers or enable execution. The [owner-bound
+review](poulpy-staged-owner-bound.md) indexes S01–S81. The [original review's path
+index](https://github.com/blairhudson/pllm/blob/4e3364e538c7197f94c4945bbb3ae8e2e70c5bf0/benchmarks/native/poulpy_refresh/staged_admission.sources.json)
+indexes the supplementary A-series references. Resource totals below are **source calculations/declared budgets, not
 memory measurements**. The independent OS probe is explicitly identified below.
 
 ## 1. The matrix-aware query is now closed
@@ -85,7 +84,7 @@ Primary sizing paths: `S07:313–377`, `S22:75–117,257–291`,
 `S52:38–52,646–648,737–739`, `S71:268–303`, `S73:183–216,551–555`.
 The NTT automorphism-add plan uses zero scratch (`A13:155–157`), so it does
 not exceed the gadget staging term inside the lazy branch.
-The manifest identifies wrapper/normalization leaf sources as well.
+The supplementary citations identify wrapper and normalization leaf sources.
 
 Updated factor-2 subset:
 
@@ -389,17 +388,8 @@ also remain separate completion obligations.
 
 ## 7. Remaining dependency and proof gates
 
-The machine-readable contract freezes the upstream Dashu closure's **seven**
-registry package identities/checksums: the three Dashu packages above,
-`cfg-if 1.0.4`, `num-modular 0.6.5`, `num-order 1.2.0`, and
-`static_assertions 1.1.0`. It binds upstream Cargo.lock hash
-`4f841f88c4b03c5ecea115f3277c52757bb874ab2536c5d85ca046445c902a39`.
-This is reference closure evidence; no standalone consumer lock or downloaded
-dependency source has been manufactured.
-
-After dependency acquisition/build is separately permitted, freeze the complete
-actual consumer lock and feature graph, require those exact solver identities,
-and inspect allocation capacities of decimal/base conversion, Context operations,
+Use the standalone Cargo lock and inspect feature-selected allocation capacities
+of decimal/base conversion, Context operations,
 IBig/UBig temporaries, cloning and scalar conversion. Use the bounded 1,089-entry,
 101-local-iteration, 256-bit topology from section 4; a rounded 256-bit result
 still does not bound temporary limbs. A solver substituted with precomputed or
@@ -419,16 +409,13 @@ identity or abstract collection API guarantees cannot supply that upper bound.
 
 ```sh
 python3 -m unittest discover -s benchmarks/native/poulpy_refresh/tests -p test_staged_admission.py -v
-python3 benchmarks/native/poulpy_refresh/staged_admission.py --source-dir /path/to/existing/pinned/poulpy
+python3 benchmarks/native/poulpy_refresh/staged_admission.py
 python3 -m unittest discover -s benchmarks/native/poulpy_refresh/tests -p 'test_*.py' -v
 python3 benchmarks/native/poulpy_refresh/allocator_plan.py
-python3 benchmarks/native/poulpy_refresh/allocator_probe.py
 ```
 
-The second command reports source-derived certificates and exits **78** even
-when hashes pass. **94 source hashes verified** (81 inherited, 13 supplementary);
-supplementary Git blobs also matched the exact commit's metadata. Five dedicated
-tests cover scratch dominance/streamed terms,
+The second command reports source-derived bounds and exits **78** because
+admission remains blocked. Dedicated tests cover scratch dominance/streamed terms,
 negative retention policies, private-vector cumulative versus live payload,
 borrow-safe same-role refill, and invalid lifetime/size operations. They execute
 no upstream primitive. `complete_owner_upper_bound_bytes`,
@@ -465,15 +452,5 @@ rustc --edition=2021 --test benchmarks/native/poulpy_refresh/src/bounded_allocat
 target/poulpy-allocator-tests
 ```
 
-The separately guarded qualification gate remains `allocator_probe.py`: Rust 1.85.1
-only, no Cargo/dependencies/downloads, codegen units 1, serial unit tests. It reuses
-the unchanged aggregate process-group guard/lock, 4-GiB host reserve, zero extra
-swap, 512-MiB/120-second compile ceiling and 128-MiB/30-second run ceiling. A later
-repeat under `nightly-2026-05-14` is required before qualification integration.
-
-Recorded guarded attempt:
-[`20261017T212955-allocator-f7348f37/result.json`](../../benchmarks/native/poulpy_refresh/receipts/20261017T212955-allocator-f7348f37/result.json):
-**114,262,016 bytes** free+speculative versus required **4,831,838,208**; exit 78,
-`child_launched=false`, no measured native peak. Original and earlier attempt
-receipts are preserved. Header/API hashes, source hashes and test commands are
-frozen in the dedicated contract/receipts.
+The earlier qualification attempt refused launch on host headroom and produced
+no native peak measurement.

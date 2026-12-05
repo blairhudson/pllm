@@ -21,7 +21,7 @@ allocator-inclusive bound remains unavailable; no encrypted execution is admitte
 
 This rejects that concrete allocation policy, **not every seven-key schedule**. The existing matrix-aware public DFT query avoids its oversized plaintext proxy. That route still has a specific unclosed owner-envelope gate: allocation/reclamation of private VMP preparation buffers and retired key buffers under the frozen default allocator. A Rust `drop` is not a source-level physical-page reclamation guarantee. No invented overhead allowance closes that gap.
 
-Source review, 2026-10-17. The original review added this file and [its manifest](poulpy-staged-owner-bound.sources.json). The appendix adds separate integer/lifetime helpers, an uncompiled qualification allocator and dedicated tests under `benchmarks/native/poulpy_refresh/`; the original manifests, [residency design](poulpy-key-residency.md), eager contract/executable, receipts and parent-owned guard remain unchanged. No dependency resolution, compilation, upstream execution, cryptographic allocation, HE/estimator/model execution or commit. Resource totals are source deductions and explicitly labelled candidate budgets, **not measured RSS or performance results**. The appendix separately records a tiny macOS mapping API observation.
+Source review, 2026-10-17. The [residency design](poulpy-key-residency.md) and integer/lifetime helpers under `benchmarks/native/poulpy_refresh/` describe the proposed schedule. Resource totals are source deductions and candidate budgets, **not measured RSS or performance results**.
 
 ## 1. Fixed scope and meaning of the result
 
@@ -35,7 +35,7 @@ There are three different quantities:
 2. **Logical payload envelope:** source-derived coefficient/table/vector storage; excludes allocator capacity, headers, retained freed pages and OS storage effects unless explicitly included.
 3. **Admitted total envelope:** all owners plus the frozen guard, runtime/allocator retention and attributable I/O effects. This remains `null` for the tighter schedule. No smaller payload number is substituted for it.
 
-The manifest includes an independently executable integer replay, immutable hashes and source locators. Source IDs S01–S49 inherit the separately hash-frozen prior manifest; S50–S81 extend it. All **81** local source files were matched to Git blobs in the untruncated tree at the exact commit, then SHA-256 checked. Links use that commit, not a moving branch.
+Source IDs S01–S49 are indexed in the [residency design](poulpy-key-residency.md); S50–S81 use the [original review's path index](https://github.com/blairhudson/pllm/blob/4e3364e538c7197f94c4945bbb3ae8e2e70c5bf0/paper/methods/poulpy-staged-owner-bound.sources.json).
 
 ## 2. Decisive certificate: direct public phase scratch exceeds the cap
 
