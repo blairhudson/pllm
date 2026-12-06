@@ -1,11 +1,12 @@
 //! Three local roles with dedicated peer sockets. The parent holds only the
-//! client sockets, splits inputs, and reconstructs the two terminal results.
+//! client sockets, splits inputs, and reconstructs the requested outputs.
 use super::*;
 use pllm_core::puma::{
-    multiply::tensor::Frame,
+    multiply::{arithmetic::rescaled_bounds, tensor::Frame},
     prss::{PublicContribution, SeedMessage},
 };
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
+use sha2::{Digest, Sha256};
 use std::{
     array,
     io::Read,
@@ -24,9 +25,15 @@ const ACTIVE: u32 = 1 << 31;
 const SHARED_SCORES: u8 = 1 << 7;
 const RESIDENT_KV: u8 = 1 << 6;
 const RESIDUAL_ADD: u8 = 1 << 5;
+const RMS_NORM: u8 = 1 << 4;
+const FINISH_BLOCK: u8 = 1 << 3;
 const PROJECTION_OUTPUTS: usize = 896;
 const PROJECTION_WORDS: usize = FEATURES * PROJECTION_OUTPUTS;
 const RESIDUAL_Q36_LIMIT: u64 = 4096 << 36;
+const NORM_RESIDUAL_Q36_LIMIT: u64 = 4 << 36;
+const PROJECTION_ROW_L1_Q18_LIMIT: u64 = 4 << 18;
+const NORM_GAMMA_Q18_LIMIT: u64 = 2 << 18;
+const Q18_SHIFT: u8 = 18;
 type Result<T> = std::result::Result<T, String>;
 type Incoming = [Vec<Zeroizing<Vec<u8>>>; 3];
 
@@ -194,6 +201,23 @@ fn tensor_step(mesh: &mut Mesh, evaluator: &mut Executor) -> Result<usize> {
     Err("PUMA peer round bound exceeded".into())
 }
 
+fn run_tensor(
+    mesh: &mut Mesh,
+    runtime: PartyRuntime,
+    program: Program,
+    input: ReplicatedShare,
+    label: &str,
+    rounds: &mut usize,
+) -> Result<(PartyRuntime, ReplicatedShare)> {
+    let instructions = program.instructions();
+    let mut evaluator = checked(Executor::new(runtime, program, input))?;
+    for step in 0..instructions {
+        *rounds += tensor_step(mesh, &mut evaluator)
+            .map_err(|error| format!("{label} step {step}: {error}"))?;
+    }
+    checked(evaluator.finish())
+}
+
 fn finish_product(
     mesh: &mut Mesh,
     runtime: &mut PartyRuntime,
@@ -208,6 +232,15 @@ fn finish_product(
                 .ok_or("missing PUMA product")?,
         ),
     )?;
+    finish_truncation(mesh, runtime, outgoing)
+}
+
+fn finish_truncation(
+    mesh: &mut Mesh,
+    runtime: &mut PartyRuntime,
+    outgoing: [Option<Message>; 2],
+) -> Result<ReplicatedShare> {
+    let party = runtime.party();
     let op = runtime
         .truncation_operation()
         .ok_or("missing PUMA truncation")?;
@@ -241,6 +274,8 @@ struct ResidentKv {
     keys: [Zeroizing<Vec<u64>>; 2],
     values: [Zeroizing<Vec<u64>>; 2],
     projection: Option<Zeroizing<Vec<u64>>>,
+    gamma: Option<Vec<i64>>,
+    pending_residual: Vec<[Zeroizing<Vec<u64>>; 2]>,
 }
 
 impl ResidentKv {
@@ -248,12 +283,27 @@ impl ResidentKv {
         &mut self,
         client: &mut UnixStream,
         width: usize,
-    ) -> Result<([Zeroizing<Vec<u64>>; 2], [&[u64]; 2])> {
+        normalize: bool,
+    ) -> Result<[Zeroizing<Vec<u64>>; 2]> {
         if self.keys[0].len() != (width - 1) * FEATURES {
             return Err("PUMA resident prefix is out of sequence".into());
         }
         if self.projection.is_none() {
-            self.projection = Some(read_words(client, PROJECTION_WORDS)?);
+            let projection = read_words(client, PROJECTION_WORDS)?;
+            if normalize {
+                if !bounded_projection(&projection) {
+                    return Err("PUMA projection exceeds the RMSNorm row bound".into());
+                }
+                let gamma = read_words(client, PROJECTION_OUTPUTS)?;
+                self.gamma = Some(gamma.iter().map(|&x| x as i64).collect());
+            }
+            self.projection = Some(projection);
+        }
+        if normalize != self.gamma.is_some() {
+            return Err("PUMA resident RMSNorm mode changed".into());
+        }
+        if normalize && width == 5 && !self.pending_residual.is_empty() {
+            return Err("PUMA prefill block must finish before decode".into());
         }
         for key in &mut self.keys {
             key.extend_from_slice(&read_words(client, FEATURES)?);
@@ -270,8 +320,40 @@ impl ResidentKv {
             }
             transposed
         });
-        Ok((keys, self.values.each_ref().map(|x| x.as_slice())))
+        Ok(keys)
     }
+}
+
+fn bounded_projection(projection: &[u64]) -> bool {
+    projection.chunks_exact(FEATURES).all(|row| {
+        row.iter()
+            .map(|&x| u128::from((x as i64).unsigned_abs()))
+            .sum::<u128>()
+            <= u128::from(PROJECTION_ROW_L1_Q18_LIMIT)
+    })
+}
+
+fn norm_program(mass: u64, gamma: &[i64]) -> Result<(Interval, Program)> {
+    if gamma
+        .iter()
+        .any(|x| x.unsigned_abs() > NORM_GAMMA_Q18_LIMIT)
+    {
+        return Err("PUMA RMSNorm gain exceeds the public bound".into());
+    }
+    // Nonnegative softmax mass bounds each weighted-value lane. Account for
+    // the value reduction's final stochastic rescale before the public dot.
+    let context_bound = (mass * VALUE_LIMIT as u64).div_ceil(1 << 18);
+    let residual_bound =
+        (context_bound * PROJECTION_ROW_L1_Q18_LIMIT + NORM_RESIDUAL_Q36_LIMIT) as i64;
+    let interval = checked(Interval::new(-residual_bound, residual_bound))?;
+    let (norm, _) = checked(Program::rms_norm_certified_compact(
+        1,
+        PROJECTION_OUTPUTS,
+        checked(rescaled_bounds(interval, Q18_SHIFT))?,
+        gamma,
+    ))
+    .map_err(|error| format!("RMSNorm bounds: {error}"))?;
+    Ok((interval, norm))
 }
 
 fn evaluator_row(
@@ -283,8 +365,13 @@ fn evaluator_row(
     let shared_scores = header & SHARED_SCORES != 0;
     let resident = header & RESIDENT_KV != 0;
     let add_residual = header & RESIDUAL_ADD != 0;
-    let width = usize::from(header & !(SHARED_SCORES | RESIDENT_KV | RESIDUAL_ADD));
-    if !(1..=5).contains(&width) || (resident && !shared_scores) || (add_residual && !resident) {
+    let normalize = header & RMS_NORM != 0;
+    let width = usize::from(header & !(SHARED_SCORES | RESIDENT_KV | RESIDUAL_ADD | RMS_NORM));
+    if !(1..=5).contains(&width)
+        || (resident && !shared_scores)
+        || (add_residual && !resident)
+        || (normalize && !add_residual)
+    {
         return Err("invalid PUMA causal width".into());
     }
     let session = read(client)?;
@@ -293,8 +380,8 @@ fn evaluator_row(
     let input_b = read_words(client, input_len)?;
     let local_values;
     let (key_t, [value_a, value_b]) = if resident {
-        let (keys, values) = cache.read_append(client, width)?;
-        (Some(keys), values)
+        let keys = cache.read_append(client, width, normalize)?;
+        (Some(keys), cache.values.each_ref().map(|x| x.as_slice()))
     } else {
         let keys = if shared_scores {
             Some([
@@ -321,13 +408,33 @@ fn evaluator_row(
     let started = Instant::now();
     mesh.native_bytes = [0; 3];
     mesh.wire_bytes = [0; 3];
-    let (program, bounds, _) = checked(row_program(width))?;
-    let context = checked(Context::new(session, program.digest(), 0))?;
+    let (program, bounds, mass) = checked(row_program(width))?;
+    let normalization = cache
+        .gamma
+        .as_ref()
+        .filter(|_| normalize)
+        .map(|gamma| norm_program(mass, gamma))
+        .transpose()?;
+    let mut schedule = program.digest();
     let reduction_work = checked(WorkBudget::product(FEATURES, true))?;
     let mut work = checked(program.work_budget().checked_add(reduction_work))?;
     if shared_scores {
         work = checked(work.checked_add(checked(WorkBudget::product(width, true))?))?;
     }
+    if let Some((bounds, norm)) = &normalization {
+        schedule = Sha256::new()
+            .chain_update(b"pllm.puma.resident-attention-rmsnorm.q18.v1")
+            .chain_update(schedule)
+            .chain_update([Q18_SHIFT])
+            .chain_update(bounds.lower().to_le_bytes())
+            .chain_update(bounds.upper().to_le_bytes())
+            .chain_update(norm.digest())
+            .finalize()
+            .into();
+        work = checked(work.checked_add(checked(WorkBudget::rescale(PROJECTION_OUTPUTS))?))?;
+        work = checked(work.checked_add(norm.work_budget()))?;
+    }
+    let context = checked(Context::new(session, schedule, 0))?;
     let limits = checked(work.limits())?;
     let party = mesh.party;
     let mut setup = checked(SetupParty::new(context, party, limits))?;
@@ -396,13 +503,7 @@ fn evaluator_row(
         ))?
     };
     drop((input_a, input_b));
-    let instructions = program.instructions();
-    let mut evaluator = checked(Executor::new(runtime, program, input))?;
-    for step in 0..instructions {
-        rounds += tensor_step(mesh, &mut evaluator)
-            .map_err(|error| format!("softmax step {step}: {error}"))?;
-    }
-    let (mut runtime, weights) = checked(evaluator.finish())?;
+    let (mut runtime, weights) = run_tensor(mesh, runtime, program, input, "softmax", &mut rounds)?;
     let first = checked(begin_reduction(
         &mut runtime,
         &weights,
@@ -443,15 +544,69 @@ fn evaluator_row(
     } else {
         [context.first(), context.second()]
     };
+    let normalized;
+    let result = if let Some((bounds, norm)) = normalization {
+        let input = checked(Operation::new(
+            runtime.context(),
+            0,
+            Party::P0,
+            PROJECTION_OUTPUTS,
+            Q18_SHIFT,
+            Limits::default(),
+        ))?;
+        let input = checked(ReplicatedShare::from_local(
+            input,
+            party,
+            result[0],
+            result[1],
+            Limits::default(),
+        ))?;
+        let (_, outgoing) = checked(runtime.begin_rescale(input, Q18_SHIFT, bounds))
+            .map_err(|error| format!("start residual rescale: {error}"))?;
+        let rescaled = finish_truncation(mesh, &mut runtime, outgoing)
+            .map_err(|error| format!("finish residual rescale: {error}"))?;
+        rounds += 2;
+        let (_runtime, output) = run_tensor(mesh, runtime, norm, rescaled, "RMSNorm", &mut rounds)?;
+        normalized = output;
+        [normalized.first(), normalized.second()]
+    } else {
+        result
+    };
     let evaluation_ns = started.elapsed().as_nanos() as u64;
     checked(client.write_all(&[0]))?;
     for share in [weights.first(), weights.second(), result[0], result[1]] {
         write_words(client, share)?;
     }
+    if normalize {
+        cache.pending_residual.push(projected);
+    }
     let native = array::from_fn::<_, 3, _>(|i| (mesh.native_bytes[i] - setup_bytes[i]) as u64);
     write_words(client, &native)?;
     write_words(client, &mesh.wire_bytes.map(|bytes| bytes as u64))?;
     write_words(client, &[rounds as u64 + 3, setup_ns, evaluation_ns])
+}
+
+fn finish_block(client: &mut UnixStream, cache: &mut ResidentKv) -> Result<()> {
+    let width = cache.keys[0].len() / FEATURES;
+    if !matches!((width, cache.pending_residual.len()), (4, 4) | (5, 1)) {
+        return Err("invalid PUMA block finish position".into());
+    }
+    let mut output = std::mem::take(&mut cache.pending_residual);
+    for row in &mut output {
+        for share in row {
+            let mlp = read_words(client, PROJECTION_OUTPUTS)?;
+            for (word, addend) in share.iter_mut().zip(mlp.iter()) {
+                *word = word.wrapping_add(*addend);
+            }
+        }
+    }
+    checked(client.write_all(&[0]))?;
+    for row in output {
+        for share in row {
+            write_words(client, &share)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn evaluator(role: &str) -> Result<()> {
@@ -479,12 +634,17 @@ pub(super) fn evaluator(role: &str) -> Result<()> {
     mesh.sockets[party.next() as usize] = Some(next);
     mesh.sockets[party.next().next() as usize] = Some(prev);
     let mut cache = ResidentKv::default();
-    for _ in 0..5 {
+    for _ in 0..7 {
         let mut width = [0];
         if checked(client.read(&mut width))? == 0 {
             return Ok(());
         }
-        if let Err(error) = evaluator_row(&mut client, &mut mesh, width[0], &mut cache) {
+        let result = if width == [FINISH_BLOCK] {
+            finish_block(&mut client, &mut cache)
+        } else {
+            evaluator_row(&mut client, &mut mesh, width[0], &mut cache)
+        };
+        if let Err(error) = result {
             let bytes = error.as_bytes();
             let length = bytes.len().min(255);
             let _ = client.write_all(&[length as u8]);
@@ -499,7 +659,8 @@ struct Evaluators {
     children: Vec<Child>,
     clients: Vec<UnixStream>,
     resident_width: usize,
-    resident_residual: bool,
+    resident_flags: u8,
+    finished_width: usize,
 }
 
 impl Evaluators {
@@ -508,7 +669,8 @@ impl Evaluators {
             children: Vec::new(),
             clients: Vec::new(),
             resident_width: 0,
-            resident_residual: false,
+            resident_flags: 0,
+            finished_width: 0,
         };
         let executable = checked(std::env::current_exe())?;
         // Pair i connects party i's next socket to party i+1's previous socket.
@@ -539,7 +701,11 @@ impl Evaluators {
 
     fn evaluate(&mut self, input: &[Vec<i64>]) -> Result<Value> {
         let started = Instant::now();
+        if let [mlp] = input {
+            return self.finish_block(mlp);
+        }
         let mut projection = None;
+        let mut gamma = None;
         let (width, header, inputs) = match input {
             [scores, values] => {
                 let width = checked(checked_width(scores, values))?;
@@ -549,28 +715,49 @@ impl Evaluators {
                 let width = checked(checked_qkv_width(query, key_t, values))?;
                 (width, width as u8 | SHARED_SCORES, input)
             }
-            [query, key, value, public_weights] | [query, key, value, public_weights, _] => {
+            [query, key, value, public_weights, ..] if input.len() <= 6 => {
                 let width = self.resident_width + 1;
                 let residual = input.get(4);
+                let norm = input.get(5);
+                let mut flags = if residual.is_some() { RESIDUAL_ADD } else { 0 };
+                let residual_bound = if norm.is_some() {
+                    flags |= RMS_NORM;
+                    NORM_RESIDUAL_Q36_LIMIT
+                } else {
+                    RESIDUAL_Q36_LIMIT
+                };
                 if width > 5
                     || checked(checked_qkv_width(query, key, value))? != 1
                     || (width == 1
                         && (public_weights.len() != PROJECTION_WORDS
                             || public_weights.iter().any(|x| x.unsigned_abs() > (1 << 18))))
                     || (width > 1 && !public_weights.is_empty())
-                    || (width > 1 && residual.is_some() != self.resident_residual)
+                    || (width > 1 && flags != self.resident_flags)
+                    || (width == 5 && norm.is_some() && self.finished_width != 4)
                     || residual.is_some_and(|values| {
                         values.len() != PROJECTION_OUTPUTS
-                            || values.iter().any(|x| x.unsigned_abs() > RESIDUAL_Q36_LIMIT)
+                            || values.iter().any(|x| x.unsigned_abs() > residual_bound)
+                    })
+                    || norm.is_some_and(|values| {
+                        if width == 1 {
+                            values.len() != PROJECTION_OUTPUTS
+                                || values.iter().any(|x| x.unsigned_abs() > NORM_GAMMA_Q18_LIMIT)
+                        } else {
+                            !values.is_empty()
+                        }
                     })
                 {
                     return Err("invalid PUMA resident setup or append".into());
                 }
                 if width == 1 {
-                    projection = Some(public_weights.iter().map(|&x| x as u64).collect::<Vec<_>>());
+                    let weights: Vec<_> = public_weights.iter().map(|&x| x as u64).collect();
+                    if norm.is_some() && !bounded_projection(&weights) {
+                        return Err("PUMA projection exceeds the RMSNorm row bound".into());
+                    }
+                    projection = Some(weights);
+                    gamma = norm.map(|values| values.iter().map(|&x| x as u64).collect::<Vec<_>>());
                 }
-                let extra = if residual.is_some() { RESIDUAL_ADD } else { 0 };
-                (width, width as u8 | SHARED_SCORES | RESIDENT_KV | extra, &input[..3])
+                (width, width as u8 | SHARED_SCORES | RESIDENT_KV | flags, &input[..3])
             }
             _ => {
                 return Err(
@@ -596,6 +783,9 @@ impl Evaluators {
                 write_words(socket, &b)?;
                 if index == 0 {
                     if let Some(coefficients) = &projection {
+                        write_words(socket, coefficients)?;
+                    }
+                    if let Some(coefficients) = &gamma {
                         write_words(socket, coefficients)?;
                     }
                 }
@@ -658,13 +848,15 @@ impl Evaluators {
         let mut row = checked(row_output(output(0)?, output(2)?, mass))?;
         if header & RESIDENT_KV != 0 {
             self.resident_width = width;
-            self.resident_residual = header & RESIDUAL_ADD != 0;
+            self.resident_flags = header & (RESIDUAL_ADD | RMS_NORM);
             let projected = row
                 .as_object_mut()
                 .expect("row object")
                 .remove("context_q18")
                 .unwrap();
-            let name = if self.resident_residual {
+            let name = if header & RMS_NORM != 0 {
+                "normalized_hidden_q18"
+            } else if header & RESIDUAL_ADD != 0 {
                 "updated_hidden_q36"
             } else {
                 "projected_q36"
@@ -679,15 +871,64 @@ impl Evaluators {
             .as_ref()
             .map_or(0, |weights| 3 * weights.len() * 8);
         let words = words + residual.map_or(0, Vec::len);
-        row["client_request_bytes"] = json!(3 * (33 + 16 * words) + setup);
+        let norm_setup = gamma.as_ref().map_or(0, |gamma| 3 * gamma.len() * 8);
+        row["client_request_bytes"] = json!(3 * (33 + 16 * words) + setup + norm_setup);
         row["client_reply_bytes_including_telemetry"] = json!(3 * (16 * (width + result_len) + 73));
         if header & RESIDENT_KV != 0 {
             row["public_projection_setup_bytes"] = json!(setup);
+        }
+        if header & RMS_NORM != 0 {
+            row["public_norm_setup_bytes"] = json!(norm_setup);
         }
         row["party_setup_ns"] = json!(setup_ns);
         row["party_evaluation_ns"] = json!(evaluation_ns);
         row["client_elapsed_ns"] = json!(started.elapsed().as_nanos());
         Ok(row)
+    }
+
+    fn finish_block(&mut self, mlp: &[i64]) -> Result<Value> {
+        let rows = self.resident_width - self.finished_width;
+        if self.resident_flags & RMS_NORM == 0
+            || !matches!((self.finished_width, self.resident_width), (0, 4) | (4, 5))
+            || mlp.len() != rows * PROJECTION_OUTPUTS
+            || mlp.iter().any(|x| x.unsigned_abs() > RESIDUAL_Q36_LIMIT)
+        {
+            return Err("invalid PUMA block finish input".into());
+        }
+        let shares = checked(split(mlp))?;
+        for (party, socket) in ROLES.into_iter().zip(&mut self.clients) {
+            checked(socket.write_all(&[FINISH_BLOCK]))?;
+            for row in shares.chunks_exact(PROJECTION_OUTPUTS) {
+                let (first, second) = pair(row, party);
+                write_words(socket, &first)?;
+                write_words(socket, &second)?;
+            }
+        }
+        let mut outputs = Vec::with_capacity(3);
+        for socket in &mut self.clients {
+            if read::<1>(socket)? != [0] {
+                return Err("PUMA evaluator refused block finish".into());
+            }
+            outputs.push(
+                (0..2 * rows)
+                    .map(|_| read_words(socket, PROJECTION_OUTPUTS))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+        }
+        let hidden = (0..rows)
+            .map(|row| {
+                checked(reconstruct(array::from_fn(|i| {
+                    (&outputs[i][2 * row][..], &outputs[i][2 * row + 1][..])
+                })))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.finished_width = self.resident_width;
+        let bytes = 3 * (1 + 16 * mlp.len());
+        Ok(json!({
+            "block_hidden_q36": hidden,
+            "client_request_bytes": bytes,
+            "client_reply_bytes_including_telemetry": bytes,
+        }))
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -713,6 +954,6 @@ impl Drop for Evaluators {
 
 pub(super) fn serve() -> Result<()> {
     let mut evaluators = Evaluators::launch()?;
-    super::serve(|input| evaluators.evaluate(input))?;
+    super::serve(7, |input| evaluators.evaluate(input))?;
     evaluators.finish()
 }

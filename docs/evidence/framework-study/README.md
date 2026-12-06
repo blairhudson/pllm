@@ -427,8 +427,27 @@ check. Maximum error versus the clear FP32-path reference was `0.000185`;
 both generated tokens matched FP32. The add used no extra peer rounds
 (483 total). Relative to the resident-cache projection probe, it added
 215,040 bytes of client uploads and kept replies unchanged, for 2,059,166
-total role-link bytes. Shared RMSNorm and whole-block truncation qualification
-remain open.
+total role-link bytes.
+
+The [resident RMSNorm run](qwen-puma-resident-rmsnorm.json) keeps the Q36
+attention residual in the evaluator roles and uses Q18 truncation and the
+source-order RMSNorm over all 896 hidden coordinates. The trusted harness opens
+the normalized result for Qwen's clear MLP, then shares the MLP output for the
+evaluators to add to the retained residual. Only that block output returns to
+Qwen for the next layer; softmax weights still return to the trusted oracle.
+
+All three fresh-share runs passed 4,480 Q18 normalization and 4,480 Q36
+block-output interval checks each. Both tokens matched FP32 in each run, with
+the first selected token driving cached decode. Maximum RMSNorm error against
+the clear PUMA recipe was `0.02735`; maximum clear-recipe error against exact
+RMSNorm was `0.04203`; maximum block-output error against Qwen FP32 was
+`0.06695`. The run used 813 peer rounds and 3,985,052 role-link bytes,
+including 21,504 bytes to distribute the public RMSNorm gain. The final
+residual add used no peer rounds. First token took 0.166–0.435 seconds
+including the oracle, compared with 0.143 seconds in the paired residual-only
+run. This covers one protected head feeding full-width normalization. The MLP,
+other heads, embeddings and token selection remain in the trusted harness;
+trained decoder admission and whole-block truncation qualification are unchanged.
 
 ```sh
 mkdir -p target
@@ -448,6 +467,8 @@ add both `--shared-scores --resident-cache` and use
 `--output target/qwen-puma-resident-cache.json`.
 For the residual handoff add `--residual-add` to that command and write
 `--output target/qwen-puma-resident-residual.json`.
+For the shared normalization run add `--rmsnorm` to the residual handoff
+command and write `--output target/qwen-puma-resident-rmsnorm.json`.
 
 ### Maverick coded projection in a separate process
 

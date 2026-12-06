@@ -1,0 +1,362 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "layer": 0,
+  "query_head": 0,
+  "scope": "Three same-host, non-colluding evaluator roles retain adjacent K/V shares for one Qwen layer-zero head. They evaluate QK, clipped softmax, weighted V, public output projection, residual add, Q36 to Q18 truncation and full-width Q18 RMSNorm. Unnormalized residual shares stay with the evaluators. The trusted harness reconstructs RMSNorm output for the clear MLP and shares the MLP result. Evaluators add it to the retained residual locally and return block-output shares. Probability shares also go to the trusted oracle. Actual selected token feeds cached decode. Other heads, projections, model operations and token selection remain trusted. This is a numerical reference.",
+  "native_peer_bytes": 1633562,
+  "native_peer_rounds": 813,
+  "first_token_seconds_with_oracle": 0.43545825011096895,
+  "generation_seconds_with_oracle": 0.49126687506213784,
+  "wall_seconds_with_probe_start_and_exit": 0.5066377921029925,
+  "control_seconds": 0.13902937504462898,
+  "selected_ids": [
+    34208,
+    916
+  ],
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "phases": [
+    {
+      "phase": "prefill",
+      "rows": [
+        {
+          "client_elapsed_ns": 19649125,
+          "client_reply_bytes_including_telemetry": 43275,
+          "client_request_bytes": 1450083,
+          "native_peer_bytes": [
+            [
+              0,
+              32316,
+              68929
+            ],
+            [
+              70245,
+              0,
+              45436
+            ],
+            [
+              46900,
+              55769,
+              0
+            ]
+          ],
+          "native_peer_rounds": 145,
+          "party_evaluation_ns": [
+            13460750,
+            13460375,
+            13462375
+          ],
+          "party_setup_ns": [
+            2321083,
+            1338791,
+            316917
+          ],
+          "public_norm_setup_bytes": 21504,
+          "public_projection_setup_bytes": 1376256,
+          "resident_kv_tokens": 1,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              33469,
+              70484
+            ],
+            [
+              71812,
+              0,
+              46581
+            ],
+            [
+              48069,
+              57324,
+              0
+            ]
+          ],
+          "max_abs_normalized_error_vs_clear_recipe": 0.013444046370310048,
+          "max_abs_clear_norm_recipe_error_vs_exact_rmsnorm": 0.032505353575681184,
+          "checked_normalized_hidden_q18_values": 896,
+          "causal_width": 1,
+          "max_abs_q18_error_vs_clear_recipe": 3.3871359542692048e-06,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 3.3871359542692048e-06,
+          "max_abs_score_encoding_error_vs_clear_dot": 0.0002691344236893656,
+          "max_abs_normalized_error_vs_fp32": 0.045920749696716
+        },
+        {
+          "client_elapsed_ns": 16905166,
+          "client_reply_bytes_including_telemetry": 43323,
+          "client_request_bytes": 52323,
+          "native_peer_bytes": [
+            [
+              0,
+              46172,
+              56344
+            ],
+            [
+              71832,
+              0,
+              31800
+            ],
+            [
+              47052,
+              70356,
+              0
+            ]
+          ],
+          "native_peer_rounds": 156,
+          "party_evaluation_ns": [
+            14046083,
+            14044334,
+            14044250
+          ],
+          "party_setup_ns": [
+            552750,
+            503917,
+            443541
+          ],
+          "public_norm_setup_bytes": 0,
+          "public_projection_setup_bytes": 0,
+          "resident_kv_tokens": 2,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              47413,
+              57995
+            ],
+            [
+              73523,
+              0,
+              33005
+            ],
+            [
+              48293,
+              72027,
+              0
+            ]
+          ],
+          "max_abs_normalized_error_vs_clear_recipe": 0.015233726321500995,
+          "max_abs_clear_norm_recipe_error_vs_exact_rmsnorm": 0.02556925704595603,
+          "checked_normalized_hidden_q18_values": 896,
+          "causal_width": 2,
+          "max_abs_q18_error_vs_clear_recipe": 1.7962558907846926e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.006261021937309874,
+          "max_abs_score_encoding_error_vs_clear_dot": 2.9507850143772885e-05,
+          "max_abs_normalized_error_vs_fp32": 0.009036064876657424
+        },
+        {
+          "client_elapsed_ns": 17816542,
+          "client_reply_bytes_including_telemetry": 43371,
+          "client_request_bytes": 52323,
+          "native_peer_bytes": [
+            [
+              0,
+              61252,
+              71636
+            ],
+            [
+              43744,
+              0,
+              45788
+            ],
+            [
+              18372,
+              87032,
+              0
+            ]
+          ],
+          "native_peer_rounds": 167,
+          "party_evaluation_ns": [
+            14935708,
+            14946834,
+            14938167
+          ],
+          "party_setup_ns": [
+            562208,
+            510125,
+            454416
+          ],
+          "public_norm_setup_bytes": 0,
+          "public_projection_setup_bytes": 0,
+          "resident_kv_tokens": 3,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              62557,
+              73419
+            ],
+            [
+              45523,
+              0,
+              47085
+            ],
+            [
+              19677,
+              88819,
+              0
+            ]
+          ],
+          "max_abs_normalized_error_vs_clear_recipe": 0.02120030397167838,
+          "max_abs_clear_norm_recipe_error_vs_exact_rmsnorm": 0.038893720261908626,
+          "checked_normalized_hidden_q18_values": 896,
+          "causal_width": 3,
+          "max_abs_q18_error_vs_clear_recipe": 1.8543234337531356e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0030356772769661866,
+          "max_abs_score_encoding_error_vs_clear_dot": 0.00026174184654337296,
+          "max_abs_normalized_error_vs_fp32": 0.01459863730493538
+        },
+        {
+          "client_elapsed_ns": 18205791,
+          "client_reply_bytes_including_telemetry": 43419,
+          "client_request_bytes": 52323,
+          "native_peer_bytes": [
+            [
+              0,
+              46724,
+              57717
+            ],
+            [
+              72777,
+              0,
+              31632
+            ],
+            [
+              47336,
+              72741,
+              0
+            ]
+          ],
+          "native_peer_rounds": 167,
+          "party_evaluation_ns": [
+            15315375,
+            15325792,
+            15315292
+          ],
+          "party_setup_ns": [
+            535375,
+            510250,
+            450125
+          ],
+          "public_norm_setup_bytes": 0,
+          "public_projection_setup_bytes": 0,
+          "resident_kv_tokens": 4,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              48021,
+              59504
+            ],
+            [
+              74560,
+              0,
+              32925
+            ],
+            [
+              48653,
+              74520,
+              0
+            ]
+          ],
+          "max_abs_normalized_error_vs_clear_recipe": 0.0011021262275114907,
+          "max_abs_clear_norm_recipe_error_vs_exact_rmsnorm": 0.04202601431936337,
+          "checked_normalized_hidden_q18_values": 896,
+          "causal_width": 4,
+          "max_abs_q18_error_vs_clear_recipe": 1.034339191924305e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0022829805208959414,
+          "max_abs_score_encoding_error_vs_clear_dot": 5.5991982037539856e-05,
+          "max_abs_normalized_error_vs_fp32": 0.040605805088736346
+        }
+      ]
+    },
+    {
+      "phase": "decode",
+      "rows": [
+        {
+          "client_elapsed_ns": 20495042,
+          "client_reply_bytes_including_telemetry": 43467,
+          "client_request_bytes": 52323,
+          "native_peer_bytes": [
+            [
+              0,
+              45348,
+              75084
+            ],
+            [
+              59612,
+              0,
+              47532
+            ],
+            [
+              33224,
+              72860,
+              0
+            ]
+          ],
+          "native_peer_rounds": 178,
+          "party_evaluation_ns": [
+            17227500,
+            17228167,
+            17230292
+          ],
+          "party_setup_ns": [
+            599375,
+            538292,
+            476750
+          ],
+          "public_norm_setup_bytes": 0,
+          "public_projection_setup_bytes": 0,
+          "resident_kv_tokens": 5,
+          "socket_peer_bytes_including_setup_and_barriers": [
+            [
+              0,
+              46693,
+              77011
+            ],
+            [
+              61491,
+              0,
+              48917
+            ],
+            [
+              34621,
+              74739,
+              0
+            ]
+          ],
+          "max_abs_normalized_error_vs_clear_recipe": 0.00035408940569836567,
+          "max_abs_clear_norm_recipe_error_vs_exact_rmsnorm": 0.031072434217682243,
+          "checked_normalized_hidden_q18_values": 896,
+          "causal_width": 5,
+          "max_abs_q18_error_vs_clear_recipe": 1.5075595249158802e-05,
+          "max_abs_clear_recipe_error_vs_exact_softmax": 0.0033029564346438445,
+          "max_abs_score_encoding_error_vs_clear_dot": 0.00030859205409683454,
+          "max_abs_normalized_error_vs_fp32": 0.02668934066980011
+        }
+      ]
+    }
+  ],
+  "evaluator_processes": 3,
+  "socket_peer_bytes_including_setup_and_barriers": 1678730,
+  "client_request_bytes": 1874421,
+  "client_reply_bytes_including_telemetry": 431901,
+  "all_role_link_bytes": 3985052,
+  "public_projection_setup_bytes": 1376256,
+  "public_norm_setup_bytes": 21504,
+  "checked_normalized_hidden_q18_values": 4480,
+  "checked_block_hidden_q36_values": 4480,
+  "block_finishes": [
+    {
+      "client_reply_bytes_including_telemetry": 172035,
+      "client_request_bytes": 172035,
+      "checked_block_hidden_q36_values": 3584,
+      "max_abs_block_error_vs_fp32": 0.06684435957868118
+    },
+    {
+      "client_reply_bytes_including_telemetry": 43011,
+      "client_request_bytes": 43011,
+      "checked_block_hidden_q36_values": 896,
+      "max_abs_block_error_vs_fp32": 0.010667945141904056
+    }
+  ]
+}

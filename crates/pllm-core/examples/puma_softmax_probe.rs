@@ -321,9 +321,12 @@ fn evaluate(scores: &[i64], values: &[i64]) -> Result<Value, Error> {
     Ok(result)
 }
 
-fn serve(mut evaluate: impl FnMut(&[Vec<i64>]) -> Result<Value, String>) -> Result<(), String> {
+fn serve(
+    requests: usize,
+    mut evaluate: impl FnMut(&[Vec<i64>]) -> Result<Value, String>,
+) -> Result<(), String> {
     let mut stdout = io::stdout().lock();
-    for line in io::stdin().lock().lines().take(5) {
+    for line in io::stdin().lock().lines().take(requests) {
         let line = line.map_err(|error| error.to_string())?;
         let input: Zeroizing<Vec<Vec<i64>>> =
             Zeroizing::new(serde_json::from_str(&line).map_err(|error| error.to_string())?);
@@ -337,7 +340,7 @@ fn serve(mut evaluate: impl FnMut(&[Vec<i64>]) -> Result<Value, String>) -> Resu
 
 fn main() -> Result<(), String> {
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => serve(|input| match input {
+        [] => serve(5, |input| match input {
             [scores, values] => evaluate(scores, values).map_err(|error| format!("{error:?}")),
             _ => Err("expected scores and values".into()),
         }),
