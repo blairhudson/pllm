@@ -1,5 +1,5 @@
 ---
-title: "PLLM: Measuring Private Language Model Inference Across the Full Request"
+title: "PLLM: high-performance private LLM multi-party inference runtime for autonomous research"
 description: "PLLM compares a baseline, ten private inference adaptations, and its own vocabulary-boundary design on one open-weight workload."
 author:
   - "Blair Hudson"

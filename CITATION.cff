@@ -18,7 +18,7 @@ keywords:
   - offline correlations
 preferred-citation:
   type: article
-  title: "PLLM: Measuring Private Language Model Inference Across the Full Request"
+  title: "PLLM: high-performance private LLM multi-party inference runtime for autonomous research"
   authors:
     - family-names: Hudson
       given-names: Blair
