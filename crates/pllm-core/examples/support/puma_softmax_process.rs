@@ -23,8 +23,10 @@ const MAX_STEP_ROUNDS: usize = 128;
 const ACTIVE: u32 = 1 << 31;
 const SHARED_SCORES: u8 = 1 << 7;
 const RESIDENT_KV: u8 = 1 << 6;
+const RESIDUAL_ADD: u8 = 1 << 5;
 const PROJECTION_OUTPUTS: usize = 896;
 const PROJECTION_WORDS: usize = FEATURES * PROJECTION_OUTPUTS;
+const RESIDUAL_Q36_LIMIT: u64 = 4096 << 36;
 type Result<T> = std::result::Result<T, String>;
 type Incoming = [Vec<Zeroizing<Vec<u8>>>; 3];
 
@@ -280,8 +282,9 @@ fn evaluator_row(
 ) -> Result<()> {
     let shared_scores = header & SHARED_SCORES != 0;
     let resident = header & RESIDENT_KV != 0;
-    let width = usize::from(header & !(SHARED_SCORES | RESIDENT_KV));
-    if !(1..=5).contains(&width) || (resident && !shared_scores) {
+    let add_residual = header & RESIDUAL_ADD != 0;
+    let width = usize::from(header & !(SHARED_SCORES | RESIDENT_KV | RESIDUAL_ADD));
+    if !(1..=5).contains(&width) || (resident && !shared_scores) || (add_residual && !resident) {
         return Err("invalid PUMA causal width".into());
     }
     let session = read(client)?;
@@ -306,6 +309,14 @@ fn evaluator_row(
             read_words(client, width * FEATURES)?,
         ];
         (keys, local_values.each_ref().map(|x| x.as_slice()))
+    };
+    let residual = if add_residual {
+        Some([
+            read_words(client, PROJECTION_OUTPUTS)?,
+            read_words(client, PROJECTION_OUTPUTS)?,
+        ])
+    } else {
+        None
     };
     let started = Instant::now();
     mesh.native_bytes = [0; 3];
@@ -421,6 +432,13 @@ fn evaluator_row(
             ))?,
             &mut || false,
         ))?;
+        if let Some(residual) = residual {
+            for (projected, residual) in projected.iter_mut().zip(residual) {
+                for (out, addend) in projected.iter_mut().zip(residual.iter()) {
+                    *out = out.wrapping_add(*addend);
+                }
+            }
+        }
         projected.each_ref().map(|x| x.as_slice())
     } else {
         [context.first(), context.second()]
@@ -481,6 +499,7 @@ struct Evaluators {
     children: Vec<Child>,
     clients: Vec<UnixStream>,
     resident_width: usize,
+    resident_residual: bool,
 }
 
 impl Evaluators {
@@ -489,6 +508,7 @@ impl Evaluators {
             children: Vec::new(),
             clients: Vec::new(),
             resident_width: 0,
+            resident_residual: false,
         };
         let executable = checked(std::env::current_exe())?;
         // Pair i connects party i's next socket to party i+1's previous socket.
@@ -529,32 +549,41 @@ impl Evaluators {
                 let width = checked(checked_qkv_width(query, key_t, values))?;
                 (width, width as u8 | SHARED_SCORES, input)
             }
-            [query, key, value, public_weights] => {
+            [query, key, value, public_weights] | [query, key, value, public_weights, _] => {
                 let width = self.resident_width + 1;
+                let residual = input.get(4);
                 if width > 5
                     || checked(checked_qkv_width(query, key, value))? != 1
                     || (width == 1
                         && (public_weights.len() != PROJECTION_WORDS
                             || public_weights.iter().any(|x| x.unsigned_abs() > (1 << 18))))
                     || (width > 1 && !public_weights.is_empty())
+                    || (width > 1 && residual.is_some() != self.resident_residual)
+                    || residual.is_some_and(|values| {
+                        values.len() != PROJECTION_OUTPUTS
+                            || values.iter().any(|x| x.unsigned_abs() > RESIDUAL_Q36_LIMIT)
+                    })
                 {
                     return Err("invalid PUMA resident setup or append".into());
                 }
                 if width == 1 {
                     projection = Some(public_weights.iter().map(|&x| x as u64).collect::<Vec<_>>());
                 }
-                (width, width as u8 | SHARED_SCORES | RESIDENT_KV, &input[..3])
+                let extra = if residual.is_some() { RESIDUAL_ADD } else { 0 };
+                (width, width as u8 | SHARED_SCORES | RESIDENT_KV | extra, &input[..3])
             }
             _ => {
                 return Err(
-                    "expected scores and values, query and transposed K/V prefix, or resident K/V append".into(),
+                    "expected scores and values, query and transposed K/V prefix, or resident K/V append with optional residual".into(),
                 )
             }
         };
         let (_, _, mass) = checked(row_program(width))?;
         let words = inputs.iter().map(Vec::len).sum::<usize>();
+        let residual = input.get(4);
         let shares = inputs
             .iter()
+            .chain(residual)
             .map(|x| checked(split(x)))
             .collect::<Result<Vec<_>>>()?;
         let session = checked(random::<32>())?;
@@ -629,12 +658,18 @@ impl Evaluators {
         let mut row = checked(row_output(output(0)?, output(2)?, mass))?;
         if header & RESIDENT_KV != 0 {
             self.resident_width = width;
+            self.resident_residual = header & RESIDUAL_ADD != 0;
             let projected = row
                 .as_object_mut()
                 .expect("row object")
                 .remove("context_q18")
                 .unwrap();
-            row["projected_q36"] = projected;
+            let name = if self.resident_residual {
+                "updated_hidden_q36"
+            } else {
+                "projected_q36"
+            };
+            row[name] = projected;
             row["resident_kv_tokens"] = json!(width);
         }
         row["native_peer_bytes"] = json!(native_peer_bytes);
@@ -643,6 +678,7 @@ impl Evaluators {
         let setup = projection
             .as_ref()
             .map_or(0, |weights| 3 * weights.len() * 8);
+        let words = words + residual.map_or(0, Vec::len);
         row["client_request_bytes"] = json!(3 * (33 + 16 * words) + setup);
         row["client_reply_bytes_including_telemetry"] = json!(3 * (16 * (width + result_len) + 73));
         if header & RESIDENT_KV != 0 {

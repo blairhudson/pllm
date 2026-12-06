@@ -414,6 +414,22 @@ increased replies by 199,680 bytes. This is one protected head with a
 five-position window; normalization, embedding and token selection remain
 outside the shared path.
 
+The [resident-cache residual run](qwen-puma-resident-residual.json) extends the
+same Qwen head through the attention residual add. The trusted harness shares
+the residual plus the other heads' FP32 projection contribution; each evaluator
+adds its adjacent shares to its protected Q36 projection. Qwen consumes the
+reconstructed updated hidden state at post-attention RMSNorm. Only the trusted
+oracle reconstructs the probability weights. No evaluator receives plaintext
+prompts, token IDs, K/V, or residuals.
+
+All 4,480 updated hidden-state values passed the integer rounding interval
+check. Maximum error versus the clear FP32-path reference was `0.000185`;
+both generated tokens matched FP32. The add used no extra peer rounds
+(483 total). Relative to the resident-cache projection probe, it added
+215,040 bytes of client uploads and kept replies unchanged, for 2,059,166
+total role-link bytes. Shared RMSNorm and whole-block truncation qualification
+remain open.
+
 ```sh
 mkdir -p target
 build_dir=$(mktemp -d "$PWD/target/puma-softmax.XXXXXXXX")
@@ -430,6 +446,8 @@ For the shared-score run, add `--shared-scores` and use
 `--output target/qwen-puma-qkv.json`. For resident K/V and shared projection,
 add both `--shared-scores --resident-cache` and use
 `--output target/qwen-puma-resident-cache.json`.
+For the residual handoff add `--residual-add` to that command and write
+`--output target/qwen-puma-resident-residual.json`.
 
 ### Maverick coded projection in a separate process
 

@@ -16,7 +16,7 @@ PROMPT = "The quick brown fox"
 Q18 = 1 << 18
 
 
-def puma_attention_row(probe, scores, values, *, query=None, keys=None, projection=None):
+def puma_attention_row(probe, scores, values, *, query=None, keys=None, projection=None, residual=None):
     if not np.isfinite(scores).all() or np.max(np.abs(scores)) > 4096:
         raise ValueError("Qwen scores exceed the public Q18 interval")
     if not np.isfinite(values).all() or np.max(np.abs(values)) > 32:
@@ -39,6 +39,11 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None, projecti
                 values_q18[-1].tolist(),
                 projection.ravel().tolist() if len(scores) == 1 else [],
             ]
+            if residual is not None:
+                if not np.isfinite(residual).all() or np.max(np.abs(residual)) > 4096:
+                    raise ValueError("Qwen residual exceeds the public Q36 interval")
+                residual = np.rint(residual * Q18**2).astype(np.int64)
+                inputs.append(residual.tolist())
     probe.stdin.write(json.dumps(inputs) + "\n")
     probe.stdin.flush()
     line = probe.stdout.readline()
@@ -56,15 +61,18 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None, projecti
         result = context_q18.astype(np.float64) / Q18
         report["checked_context_q18_values"] = context_q18.size
     else:
-        projected_q36 = np.asarray(report.pop("projected_q36"), dtype=np.int64)
+        field = "projected_q36" if residual is None else "updated_hidden_q36"
+        projected_q36 = np.asarray(report.pop(field), dtype=np.int64)
         positive, negative = projection.clip(min=0), projection.clip(max=0)
-        if not np.all(
-            (positive @ lower + negative @ upper <= projected_q36)
-            & (projected_q36 <= positive @ upper + negative @ lower)
-        ):
+        lower_bound = positive @ lower + negative @ upper
+        upper_bound = positive @ upper + negative @ lower
+        if residual is not None:
+            lower_bound += residual
+            upper_bound += residual
+        if not np.all((lower_bound <= projected_q36) & (projected_q36 <= upper_bound)):
             raise RuntimeError("Replicated projection differs from the integer rounding interval")
         result = projected_q36.astype(np.float64) / Q18**2
-        report["checked_projected_q36_values"] = projected_q36.size
+        report[f"checked_{field}_values"] = projected_q36.size
     probabilities = weights_q18.astype(np.float64) / Q18
     # Floating counterpart of the Q18 source recipe: strict cutoff, five
     # squarings, then the source reciprocal with two correction factors.
@@ -90,43 +98,57 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None, projecti
     return result, probabilities, report
 
 
-def attention(
-    probe, eager, phases, shared_scores, projection_state, module, query, key, value, attention_mask, scaling, **kwargs
+def evaluate_rows(
+    probe, phases, shared_scores, q, k, v, scaling, head, weights, *, projection_state=None, residual=None,
 ):
-    output, weights = eager(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
-    if module.layer_idx != 0:
-        return output, weights
-    rows, prefix = query.shape[2], key.shape[2]
-    if (rows, prefix) not in ((4, 4), (1, 5)):
-        raise ValueError("Qwen attention geometry differs from the benchmark")
-    q, k, v = (tensor[0, 0].numpy().astype(np.float64) for tensor in (query, key, value))
+    rows, prefix = len(q), len(k)
     scores = q @ k.T * scaling
     reports = []
     projection = None if projection_state is None else projection_state["weights_q18"]
     projected = []
     for row, width in enumerate(range(prefix - rows + 1, prefix + 1)):
         operands = {"query": q[row] * scaling, "keys": k[:width]} if shared_scores else {}
+        addend = None if residual is None else residual[row]
         result, probabilities, report = puma_attention_row(
-            probe, scores[row, :width], v[:width], projection=projection, **operands,
+            probe, scores[row, :width], v[:width], projection=projection, residual=addend, **operands,
         )
-        reference = output[0, row, 0].numpy()
+        reference = head[row].numpy()
         if projection is None:
             report["max_abs_context_error_vs_fp32"] = float(np.max(np.abs(result - reference)))
-            output[0, row, 0] = output.new_tensor(result)
+            head[row] = head.new_tensor(result)
         else:
-            error = result - projection_state["weights"] @ reference
-            report["max_abs_projected_error_vs_fp32"] = float(np.max(np.abs(error)))
+            reference = projection_state["weights"] @ reference
+            metric = "max_abs_projected_error_vs_fp32"
+            if addend is not None:
+                reference += addend
+                metric = "max_abs_updated_hidden_error_vs_fp32"
+            report[metric] = float(np.max(np.abs(result - reference)))
             projected.append(result)
-            output[0, row, 0].zero_()
         reports.append(report)
         weights[0, 0, row, :width] = weights.new_tensor(probabilities)
-    if projection_state is not None:
-        projection_state["pending"] = projected
     phases.append({"phase": "prefill" if rows > 1 else "decode", "rows": reports})
+    return np.asarray(projected)
+
+
+def attention(
+    probe, eager, phases, shared_scores, projection_state, module, query, key, value, attention_mask, scaling, **kwargs
+):
+    output, weights = eager(module, query, key, value, attention_mask, scaling=scaling, **kwargs)
+    if module.layer_idx != 0:
+        return output, weights
+    if (query.shape[2], key.shape[2]) not in ((4, 4), (1, 5)):
+        raise ValueError("Qwen attention geometry differs from the benchmark")
+    q, k, v = (tensor[0, 0].numpy().astype(np.float64) for tensor in (query, key, value))
+    head = output[0, :, 0]
+    if projection_state is None:
+        evaluate_rows(probe, phases, shared_scores, q, k, v, scaling, head, weights)
+    else:
+        projection_state["pending"] = q, k, v, scaling, head.clone(), weights
+        head.zero_()
     return output, weights
 
 
-def benchmark(executable, *, isolated=False, shared_scores=False, resident_cache=False):
+def benchmark(executable, *, isolated=False, shared_scores=False, resident_cache=False, residual_add=False):
     from contextlib import ExitStack
 
     import torch
@@ -143,13 +165,27 @@ def benchmark(executable, *, isolated=False, shared_scores=False, resident_cache
     phases = []
     projection_state = None
     if resident_cache:
-        o_proj = model.model.layers[0].self_attn.o_proj
+        layer = model.model.layers[0]
+        o_proj = layer.self_attn.o_proj
         public_weights = o_proj.weight.detach().numpy()[:, :64].astype(np.float64)
         projection_state = {"weights": public_weights, "weights_q18": np.rint(public_weights * Q18).astype(np.int64)}
 
         def add_projection(_module, _inputs, output):
-            projected = projection_state.pop("pending")
-            return output + output.new_tensor(np.asarray(projected)).unsqueeze(0)
+            # The public projection has already handled the other heads.
+            addend = None
+            if residual_add:
+                addend = (projection_state.pop("residual") + output)[0].double().numpy()
+            projected = evaluate_rows(
+                probe, phases, shared_scores, *projection_state.pop("pending"),
+                projection_state=projection_state, residual=addend,
+            )
+            result = output.new_tensor(projected).unsqueeze(0)
+            return result if residual_add else output + result
+
+        def residual_layer(hidden_states, **kwargs):
+            projection_state["residual"] = hidden_states
+            updated, _ = layer.self_attn(hidden_states=layer.input_layernorm(hidden_states), **kwargs)
+            return updated + layer.mlp(layer.post_attention_layernorm(updated))
 
     started = perf_counter()
     command = [str(executable)]
@@ -164,6 +200,8 @@ def benchmark(executable, *, isolated=False, shared_scores=False, resident_cache
                 if resident_cache:
                     hook = o_proj.register_forward_hook(add_projection)
                     stack.callback(hook.remove)
+                if residual_add:
+                    stack.enter_context(patch.object(layer, "forward", residual_layer))
                 selected, seconds, first_token_seconds = generate(model, tokens)
         finally:
             probe.stdin.close()
@@ -222,7 +260,18 @@ def benchmark(executable, *, isolated=False, shared_scores=False, resident_cache
             "Same-host non-colluding reference with fresh per-row PRSS."
         )
         report["public_projection_setup_bytes"] = sum(row["public_projection_setup_bytes"] for row in rows)
-        report["checked_projected_q36_values"] = sum(row["checked_projected_q36_values"] for row in rows)
+        if residual_add:
+            report["scope"] = (
+                "Three same-host, non-colluding evaluator roles retain adjacent K/V shares for one Qwen layer-zero "
+                "head. They evaluate QK, clipped softmax, weighted V and the public output projection. The trusted "
+                "harness adds the other heads' projected contribution to the residual and shares this Q36 addend. "
+                "Evaluators add it locally and return updated hidden-state shares. Probability shares also go to "
+                "the trusted measurement oracle. The updated state enters Qwen's post-attention RMSNorm; actual "
+                "selected token feeds cached decode. Other model operations and token selection remain trusted."
+            )
+            report["checked_updated_hidden_q36_values"] = sum(row["checked_updated_hidden_q36_values"] for row in rows)
+        else:
+            report["checked_projected_q36_values"] = sum(row["checked_projected_q36_values"] for row in rows)
     return report
 
 
@@ -232,6 +281,7 @@ def main():
     parser.add_argument("--processes", action="store_true", help="Run each role in a separate local process.")
     parser.add_argument("--shared-scores", action="store_true", help="Also compute QK on replicated shares.")
     parser.add_argument("--resident-cache", action="store_true", help="Retain role-local K/V and project shared context.")
+    parser.add_argument("--residual-add", action="store_true", help="Add shares of the residual to the shared projection.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
@@ -240,9 +290,12 @@ def main():
         parser.error("--shared-scores requires --processes")
     if args.resident_cache and not args.shared_scores:
         parser.error("--resident-cache requires --shared-scores")
+    if args.residual_add and not args.resident_cache:
+        parser.error("--residual-add requires --resident-cache")
     report = benchmark(
         args.probe.resolve(strict=True), isolated=args.processes,
         shared_scores=args.shared_scores, resident_cache=args.resident_cache,
+        residual_add=args.residual_add,
     )
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)
