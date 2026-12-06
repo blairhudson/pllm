@@ -5,7 +5,7 @@ The canonical sources and their roles are:
 | Source | Role | Build target |
 | --- | --- | --- |
 | `manuscript.md` | Framework and benchmark paper | `paper` |
-| `low-memory.md` | Low-tier coupled-boundary method paper | `low-memory` |
+| `low-memory.md` | Tied Vocabulary Offload (TVO) method paper | `low-memory` |
 | `whitepaper.md` | Accessible two-page introduction | `whitepaper` |
 
 The technical manuscripts are working drafts, not completed publications.
@@ -69,8 +69,7 @@ An extracted archive can run its included builder directly:
 The build enforces US Letter output with total-document guards of 20 pages for
 the framework paper, 16 for the method paper, and two for the whitepaper. The
 technical limits include references/appendices and are not arXiv requirements;
-the approved framework rewrite targets six main-text pages, while the method
-paper target remains 8–10 pages. It writes PDFs under `docs/build/papers/`,
+both manuscripts keep the main findings in the text. The build writes PDFs under `docs/build/papers/`,
 copies downloadable PDFs and deterministic source archives to
 `docs/public/downloads/`, and renders the website pages under
 `docs/content/research/`. All these outputs are ignored by Git. The ordinary
@@ -100,17 +99,13 @@ and generated figure snapshots for distribution, without committing those output
 
 ## Scope boundary
 
-Paper 1 introduces private multi-party inference, the need for comparable
-execution/evidence contracts, client-memory tiers, and independent mechanism
-implementations. Its older WAN, CPU, paging and quality case studies remain in a
-historical appendix with their original scope. New matched findings remain gated.
+Paper 1 introduces PLLM, defines client and remote resource metrics, and
+compares ten paper adaptations with the prepared baseline on a matched full
+SDK request. Protection scope and missing counters limit comparisons.
 
-Paper 2 studies coupled private lookup and full-head sharing under Low's 256 MiB
-ceiling. Communication is primary; complete-request latency is secondary. The
-conditional abstract composition argument is written; concrete primitive review,
-current-system measurements, provider-capacity normalization and independent
-confirmation remain required. Historical cold-request gains do not establish a
-warm/source-cold win, lowest memory, or a field-wide SOTA result.
+Paper 2 studies TVO against its paired local-table baseline. It reports the
+cold-request saving, recurring per-request cost and one measured session
+crossover. This evidence does not establish a universal crossover or field-wide lead.
 
 The whitepaper remains a short introduction. No paper build supplies independent
 operators, Internet performance, broad quality, physical wire or an unmeasured

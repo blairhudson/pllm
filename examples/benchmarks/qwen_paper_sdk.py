@@ -1,8 +1,8 @@
-"""Run matched Qwen SDK requests for GKM, SIGMA, PUMA, and PLLM's vocabulary boundary.
+"""Run Qwen SDK experiments for GKM, SIGMA, PUMA, and PLLM's vocabulary boundary.
 
-The other seven paper examples already use these exact prompt IDs and output
-length in examples/papers/runnable. This experiment reuses their workload for
-the three examples whose standalone commands default to chat-formatted input.
+The other seven paper examples in examples/papers/runnable already use these
+prompt IDs and the default two-token output. This experiment reuses that
+workload for three examples whose standalone commands use chat-formatted input.
 """
 
 import argparse
@@ -24,7 +24,7 @@ from pllm.runtime.hf_hub import resolve_huggingface_source
 from examples.papers.runnable import gkm, puma, sigma
 
 
-def experiment(arm, output):
+def experiment(arm, output, *, requests=1, output_tokens=2, processes=1):
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
     source = resolve_huggingface_source(
         model_id,
@@ -32,7 +32,9 @@ def experiment(arm, output):
         local_files_only=True,
     )
     model = Model.path(str(source.path), model_id=model_id)
-    budget = ExecutionBudget(1, 4, 2)
+    budget = ExecutionBudget(requests, 4, output_tokens)
+    scenario = (Scenario.cold(max_output_tokens=output_tokens) if requests == 1
+                else Scenario.repeat(count=requests, max_output_tokens=output_tokens))
     if arm == "gkm":
         experiments = {"gkm": gkm.configuration()}
         memory_bytes, timeout_seconds = 10 << 30, 300
@@ -53,6 +55,8 @@ def experiment(arm, output):
         )
         if arm == "boundary":
             memory_bytes = 8 << 30
+            # The deadline covers the complete session, including all decode steps.
+            timeout_seconds = max(timeout_seconds, 60 + requests * (30 + 6 * output_tokens))
             prepared = experiments["prepared"]
             experiments = {
                 "prepared": prepared,
@@ -75,10 +79,10 @@ def experiment(arm, output):
             BenchmarkTarget.response(
                 config.with_params(pipeline__model=model, budget=budget),
                 backend="native",
-                scenario=Scenario.cold(max_output_tokens=2),
+                scenario=scenario,
                 local_dispatch=True,
                 expected_input_tokens=4,
-                expected_output_tokens=2,
+                expected_output_tokens=output_tokens,
             ),
         )
         for name, config in experiments.items()
@@ -86,7 +90,7 @@ def experiment(arm, output):
     suite = BenchmarkSuite(
         cases,
         Sampling(
-            processes=1,
+            processes=processes,
             repetitions=1,
             warmups=0,
             memory_bytes=memory_bytes,
@@ -104,10 +108,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("arm", choices=("gkm", "sigma", "puma", "boundary"))
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--requests", type=int, default=1, help="requests in the same SDK session")
+    parser.add_argument("--output-tokens", type=int, default=2)
+    parser.add_argument("--processes", type=int, default=1, help="fresh benchmark processes per case")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    results = [result.to_dict() for result in experiment(args.arm, args.output).results]
+    report = experiment(args.arm, args.output, requests=args.requests,
+                        output_tokens=args.output_tokens, processes=args.processes)
+    results = [result.to_dict() for result in report.results]
     for row in results:
         print(
             f"{row['execution']['case']['name']}: {row['status']} ({row['execution']['failure_code']})"

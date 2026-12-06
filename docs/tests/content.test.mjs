@@ -1167,9 +1167,14 @@ test('public copy uses standard technical English', () => {
   }
 });
 
-test('technical draft preserves archived evidence and explicit unfinished gates', () => {
+test('framework benchmark and offload paper separate current findings from archived evidence', () => {
   const root = path.join(siteRoot, '..');
   const paper = fs.readFileSync(path.join(root, 'paper/manuscript.md'), 'utf8');
+  const method = fs.readFileSync(path.join(root, 'paper/low-memory.md'), 'utf8');
+  assert.match(paper, /Ten adaptations against the prepared baseline/);
+  assert.doesNotMatch(paper, /Tied Vocabulary Offload|coupled vocabulary boundary/i);
+  assert.match(method, /^title: "Tied Vocabulary Offload for Private LLM Inference"/m);
+  assert.match(method, /Only one session per arm reached request 14/);
   const whitepaper = fs.readFileSync(path.join(root, 'paper/whitepaper.md'), 'utf8');
   const citation = fs.readFileSync(path.join(root, 'CITATION.cff'), 'utf8');
   const evidence = (name) => JSON.parse(fs.readFileSync(path.join(siteRoot, 'evidence', name), 'utf8'));
@@ -1178,14 +1183,11 @@ test('technical draft preserves archived evidence and explicit unfinished gates'
   assert.equal(wan.cohort.input_tokens, 39);
   assert.equal(wan.cohort.output_tokens, 8);
   for (const row of wan.runs) {
-    assert.ok(paper.includes(`| ${row.full_seconds.toFixed(2)} | ${row.decode_tokens_per_second.toFixed(4)} |`));
     assert.equal(row.decode_output_tokens, row.generated_output_tokens - 1);
   }
   const offset = wan.runs.find((row) => row.name === 'offset-control');
   const seedFirst = wan.runs.find((row) => row.name === 'seed-first');
   assert.equal(seedFirst.online_body_bytes, offset.online_body_bytes);
-  const gain = (seedFirst.decode_tokens_per_second / offset.decode_tokens_per_second).toFixed(2);
-  assert.ok(paper.includes(`${gain}\\times`));
   const cold = JSON.parse(fs.readFileSync(
     path.join(siteRoot, 'evidence/slalom-prepared-topologies-cold-cpu-2026-09-26.json'), 'utf8',
   ));
@@ -1194,7 +1196,6 @@ test('technical draft preserves archived evidence and explicit unfinished gates'
     const roleSum = Object.values(row.cpu_seconds_by_role).reduce((sum, value) => sum + value, 0);
     assert.ok(Math.abs(roleSum - row.cold_first_response_cpu_seconds) < 1e-6);
     assert.ok(row.cold_first_response_cpu_seconds >= row.startup_cpu_seconds);
-    assert.ok(paper.includes(row.cold_first_response_cpu_seconds.toFixed(2)));
   }
   const coldVerified = cold.results.find((row) => row.topology === 'Freivalds-verified prepared');
   const coldOffset = cold.results.find((row) => row.topology === 'two-online-offset comparator');
@@ -1211,12 +1212,7 @@ test('technical draft preserves archived evidence and explicit unfinished gates'
     assert.equal(rows.length, 2);
     return rows.reduce((sum, row) => sum + row.after_issuance.lifetime_peak_rss_bytes, 0) / rows.length;
   };
-  const memoryGain = (peak('resident') / peak('paged')).toFixed(2);
-  assert.ok(paper.includes(`${memoryGain}\\times`));
-  for (const gate of ['P1-D/E2', 'P1-D/E3', 'P1-E/A1']) assert.ok(paper.includes(`[${gate}:`));
-  assert.ok(paper.includes('29,592'));
-  assert.ok(paper.includes('This paper is a draft.'));
-  assert.ok(paper.includes('54605c1bcc699d801bc3b62d9b02c17d69a56f0e'));
+  assert.ok(peak('resident') > peak('paged'));
   assert.ok(!fs.existsSync(path.join(root, 'pllm-paper-v2.md')));
   assert.doesNotMatch(whitepaper, /\$\$/);
   const title = paper.match(/^title: "(.+)"$/m)[1];

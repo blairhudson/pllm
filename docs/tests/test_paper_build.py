@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -98,7 +99,7 @@ class PaperBuildTests(unittest.TestCase):
     def test_web_citations_remain_markdown_links(self) -> None:
         for name, citation in (
             ("paper", "[doi.org/10.14722/ndss.2025.230868]"),
-            ("low-memory", "[www.usenix.org/conference/"),
+            ("low-memory", "[doi.org/10.1145/3649329.3657374]"),
         ):
             with self.subTest(paper=name):
                 web = (ROOT / f"docs/content/research/{name}.mdx").read_text()
@@ -175,7 +176,7 @@ class PaperBuildTests(unittest.TestCase):
         for name, source, limit, marker in (
             ("paper", "manuscript.md", 20, "Resource costs of one cold SDK request per case"),
             ("low-memory", "low-memory.md", 16,
-             "A tenfold claim must use unrounded matched peak observations"),
+             "Request 14 is the first observed endpoint"),
         ):
             with self.subTest(paper=name), tempfile.TemporaryDirectory(
                 prefix=f"pllm-{name}-arxiv-test-",
@@ -227,8 +228,9 @@ class PaperBuildTests(unittest.TestCase):
 
     def test_result_tables_keep_scope_captions_on_the_same_pdf_page(self) -> None:
         for name, row_marker, caption in (
-            ("paper", "19.77 / 59.81", "Resource costs of one cold SDK request per case"),
+            ("paper", "840.94 / 0.00", "Resource costs of one cold SDK request per case"),
             ("paper", "716.10 / 840.94", "Response performance and covered"),
+            ("low-memory", "577.16", "Cumulative session traffic"),
             ("low-memory", "230.56", "Retained source-present cohorts"),
         ):
             with self.subTest(paper=name, table=caption):
@@ -236,7 +238,8 @@ class PaperBuildTests(unittest.TestCase):
                     ["pdftotext", "-layout", str(DOWNLOADS / f"{name}.pdf"), "-"],
                     text=True,
                 )
-                pages = [" ".join(page.split()) for page in text.split("\f")]
+                pages = [" ".join(unicodedata.normalize("NFKC", page).split())
+                         for page in text.split("\f")]
                 self.assertTrue(
                     any(row_marker in page and caption in page for page in pages),
                     "A floating table must retain its evidence-scope caption",

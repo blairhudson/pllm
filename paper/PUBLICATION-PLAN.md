@@ -24,11 +24,13 @@ The original scaffolds below remain the design record. The current comparison
 rules are normative in `COMPARISON-CONTRACT.md` and `comparison-contract.v1.json`;
 current gate status is in `CLAIMS-AND-EVIDENCE.md`.
 
-- **Paper 1 compares twelve full SDK cases.** The current manuscript explains
+- **Paper 1 compares eleven full SDK cases.** The current manuscript explains
   private inference and its metrics, reports matched Qwen requests for the
-  prepared baseline, ten adaptations, and PLLM's coupled vocabulary boundary,
+  prepared baseline and ten adaptations,
   and derives research directions from their cost and protection trade-offs.
-  Source-system qualification remains a separate goal.
+  Paper 2 studies Tied Vocabulary Offload against its own paired local-table
+  baseline, including the observed session traffic crossover. Source-system
+  qualification remains a separate goal.
 - **Paper 1 now has executed framework evidence.** Installed-wheel conformance
   covers the tiled-prefill extension, incompatible configurations, exact generated
   state, independent FP32 references, the ordinary benchmark and SDK/gateway.

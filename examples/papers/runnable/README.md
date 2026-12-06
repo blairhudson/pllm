@@ -73,7 +73,7 @@ repository root:
 ```sh
 mkdir -p target/paper-sdk
 export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-for arm in gkm sigma puma boundary; do
+for arm in gkm sigma puma; do
   uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk "$arm" \
     --output "target/paper-sdk/$arm.json"
 done
@@ -83,9 +83,8 @@ for method in fusefss maverick bumblebee nexus thor cachemir rosetta; do
 done
 ```
 
-Use the prepared control and coupled case from the `boundary` run. Use the
-`clipped` case from `puma`. The SDK adapter fixes landed in `e331233a`; the
-matched boundary runner landed in `6e16ee7a`.
+Use `prepared` from the `puma` report for the baseline and `clipped` from the
+same report for PUMA. The SDK adapter fixes landed in `e331233a`.
 
 Read first text, request time, client CPU, client RSS, and setup-inclusive
 traffic from `response.ttft`, `request.0.full`, `client.cold_cpu`,
@@ -102,6 +101,21 @@ reports.
 Tier uses unrounded `process.peak_rss` through target finalization, equal to
 `client.peak_rss` in these reports. Check output digests and the plaintext
 transfer counters before comparing measurements.
+
+### Reproduce the separate Tied Vocabulary Offload study
+
+With the same environment, run the paired local-table and TVO arms:
+
+```sh
+uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk boundary --output target/paper-sdk/boundary.json
+uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk boundary --requests 16 --output-tokens 8 --output target/paper-sdk/session.json
+uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk boundary --requests 2 --output-tokens 8 --processes 3 --output target/paper-sdk/repeat.json
+python examples/benchmarks/read_boundary_session.py target/paper-sdk/session.json
+```
+
+The [method paper](../../../paper/low-memory.md) uses its own paired baseline.
+The reader also accepts the retained `boundary-session-16x8.json` and
+`boundary-repeat-2x8.json` reports under `docs/evidence/framework-study/`.
 
 [qwen]: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775
 [results]: ../../../docs/evidence/framework-study/README.md#all-ten-adaptations-on-qwen25-05b-instruct
