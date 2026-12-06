@@ -19,17 +19,46 @@ pdf: "paper.pdf"
 source: "paper-source.zip"
 arxiv: "paper-arxiv-source.zip"
 abstract: |
-  Which private inference method should a memory-limited client use? The answer depends on what the providers learn, how much work stays on the client, and when an application may use the result. PLLM binds these choices to an executable decoder and measures complete requests. We compare ten adaptations of published techniques with a prepared baseline on the same open-weight Qwen checkpoint. All eleven requests return the same two tokens. SIGMA has the lowest SDK memory peak (207 MiB) but sends 716 MB online. GKM has the lowest setup-inclusive traffic on covered links (87 MB) but releases text only after verification, 76 seconds into the request. These are leaders on particular measurements of the adaptations; different protection boundaries and missing evaluator counters preclude a ranking of the source systems.
+  Private LLM inference lets a client delegate computation without disclosing its prompt, intermediate states or output to the providers, under stated trust assumptions. This could make idle consumer hardware useful for confidential workloads, but cheap remote compute offers little advantage if the client still needs a large machine or a fast link. We introduce PLLM, review ten published approaches and benchmark their adaptations against a prepared baseline on the same open-weight Qwen request. All eleven return the same two tokens. SIGMA has the lowest client memory peak (207 MiB) but sends 716 MB online. GKM sends the fewest setup-inclusive bytes on covered links (87 MB) but releases text only after verification, 76 seconds into the request. These trade-offs identify targets for better designs; the measurements do not establish deployment prices or rank the original systems.
 ---
 
 # 1 Private inference in PLLM
 
-A client wants providers to run an open-weight language model without learning
-its prompt or response. Protecting only the original text is insufficient:
-token IDs, intermediate activations and the attention keys and values saved
-for the next token can also reveal it. *Prefill* processes the prompt; *cached
-decode* feeds a selected token back through the model. A useful benchmark must
-exercise both phases and say which party sees each value.
+Private LLM inference is distributed inference with a confidentiality
+requirement. Consider a law firm asking a model to summarize a privileged
+memo. It wants to buy computation without giving the seller the memo, the
+summary, or the ability to infer their contents from intermediate values.
+Encrypting a connection protects the text in transit; a conventional inference
+server still reads it. A private protocol must say what each provider, or
+permitted coalition of providers, can learn throughout the request. Even the
+token indices used to look up embeddings and the attention keys and values
+retained between tokens can reveal content. Request length and timing may
+remain visible. Here the model weights are public; the firm's data are not.
+
+Confidential computing offers a related route: the client can attest a trusted
+execution environment (TEE) and entrust plaintext to code running inside it.
+For example, Azure's confidential GPU offering extends protection from an AMD
+EPYC CPU to an NVIDIA H100 [@azureconfidentialgpu]. A consumer device can have
+security hardware without offering such an attested path for general GPU
+computation. Cryptographic protocols offer a different basis for trust:
+providers can compute on encrypted values or on shares that are individually
+uninformative. In principle, this opens idle Apple M-series machines and
+consumer GPUs to enterprise workloads whose owners cannot disclose the data
+to the machine operators.
+
+When is that capacity worth using? For a client that can run the same model
+on trusted hardware, offloading must beat the cost of that alternative:
+using its own machine or renting an acceptable GPU instance, for example at an
+AWS spot or on-demand hourly rate. The comparison must include the work the
+client still performs. It must also deliver an answer over the available
+wide-area network (WAN) and preserve confidentiality under the actual provider
+arrangement. A low hourly rate cannot compensate for an infeasible uplink or
+for two nominally independent workers controlled by the same operator.
+
+PLLM is a runtime for testing these choices on a complete request. *Prefill* processes
+the prompt; *cached decode* feeds a selected token back through the model. We
+exercise both, asking where each method puts the computation, who can see the
+state, and which cost a new design would need to improve.
 
 ## 1.1 Trust and the prepared baseline
 
@@ -69,6 +98,12 @@ operator. A successful request establishes execution, not cryptographic review.
 
 # 2 What to measure in private inference
 
+**Confidentiality comes first.** Specify protected values, permitted
+disclosures, who may collude, and whether the client can verify a reply.
+Compare costs only among designs that meet the client's requirements.
+Text equality on a short prompt tests the execution path. Numerical agreement
+with a clear reference and quality on held-out tasks require different tests.
+
 **Memory determines feasibility.** Measure the trusted client's resident
 memory high-water mark in a fresh process. The client budgets are Low (256 MiB),
 Medium (2 GiB) and High (16 GiB). A process above a ceiling rules that tier out;
@@ -87,6 +122,9 @@ Client-facing traffic matters on a constrained uplink; between-provider traffic
 still costs the system. Separate startup and preparation from recurring online
 transfers. Serialized bodies exclude transport headers and retransmissions.
 Unobserved evaluator links are missing data, not zero-cost computation.
+For WAN feasibility, also count sequential exchanges: a small reply can still
+cost a full round trip before the next layer can start. Measure uplink and
+downlink separately and test at the intended bandwidth and round-trip time.
 
 **Latency ends at usable output.** First text measures interactivity from online
 dispatch. Full-request time includes request preparation. Accepted tokens divided
@@ -94,14 +132,69 @@ by full-request seconds applies to streaming and buffered responses alike; it
 is not the rate of decoding after the first token. Verification can postpone
 release until the whole answer is available.
 
-**Protection and quality determine eligibility.** Before comparing two costs,
-match the trust model, permitted disclosures, arithmetic and acceptance rule.
-Text equality on a short prompt tests the execution path. Numerical agreement
-with a clear reference and quality on held-out tasks require different tests.
+**Cost per accepted response is the economic test.** Add client compute and
+storage costs, the price of all remote workers for their billed time, and
+transfer charges; divide by the number of accepted responses. Use the same
+workload, session length and service deadline for the trusted alternative.
+CPU-seconds and bytes explain where a bill might arise; neither is a price.
 
 # 3 Ten adaptations against the prepared baseline
 
-## 3.1 Workload
+## 3.1 What the ten papers contribute
+
+The papers differ first in what they ask a provider to do. Some delegate
+linear algebra and leave the client to check the answer. Others move
+nonlinear functions to parties holding shares, or evaluate on ciphertexts
+to avoid waiting for the client between layers. The distinctions matter most
+on a small client or a long network path. Below, each account identifies the
+source contribution and the narrower operation measured in PLLM.
+
+**Verifiable delegation.** Gupta, Katz and Miers (GKM) split open-weight
+inference across two non-colluding servers; material published by the model
+owner lets the client verify their work [@gupta2026outsourcing]. Our GKM
+request delegates fixed-point linear operations, keeps nonlinear state on
+the client and gates release on whole-response verification. Maverick targets
+matrix–vector products with pseudorandom input masks and a batch verification
+protocol with transparent preprocessing [@merbaum2026maverick]. Our request
+delegates the first layer's query, key and value projections and checks their
+claims. The two rows therefore charge different amounts of verification.
+
+**Computing on shares.** SIGMA uses function secret sharing (FSS): offline
+keys let two online parties evaluate nonlinear functions such as SiLU on
+masked inputs, with GPU acceleration in the source system [@gupta2024sigma].
+Our two workers evaluate masked gated SiLU; the client keeps the remaining
+decoder state. FuseFSS replaces bespoke protocols with a compiler that batches
+comparisons and interval lookups for piecewise functions [@ma2026fusefss].
+Our request exercises shared floor rescaling on 32 gated channels in the first
+layer, with both evaluators inside the client. PUMA instead designs low-cost
+approximations for three-party computation on replicated shares, including
+softmax without retraining the model [@dong2023puma]. We measure its clipped
+softmax in the client. Neither local substitution measures the original
+system's network savings.
+
+**Packing encrypted computation.** BumbleBee reduces communication in
+two-party inference by packing matrix products into ciphertexts and using
+specialized protocols for nonlinear activations [@lu2025bumblebee]. Our
+client performs encrypted embedding lookup and repacking locally. NEXUS
+targets one encrypted input and one encrypted result: it compresses
+ciphertexts and folds packed slots to avoid intermediate client exchanges
+[@zhang2025nexus]. THOR also avoids interaction, but organizes matrices by
+diagonal and uses iterative approximations for nonlinear functions
+[@moon2024thor]. For each we send its softmax approximation on one attention
+head to a separate encrypted evaluator. Neither row measures a fully
+non-interactive decoder.
+
+**Reusing state during generation.** CacheMir packs encrypted attention keys
+and values for reuse across tokens and chooses where to refresh ciphertexts
+with that cache in mind [@yu2026cachemir]. Our evaluator retains an encrypted
+cache slice across prefill and decode. ROSETTA targets a different decode
+cost: it assigns nonlinear operators to approximate packed arithmetic (CKKS)
+or segmented encrypted table lookups (TFHE) [@yu2026rosetta]. Our client
+tests a reciprocal lookup in one head using integer homomorphic encryption
+(BFV); it does not execute ROSETTA's scheme conversion. Such a substitution
+can test the role of a lookup, but cannot establish the hybrid protocol's cost.
+
+## 3.2 Workload
 
 Each cold SDK process ran one request on an Apple M5, with single-threaded
 numerical kernels, a cached Qwen2.5-0.5B-Instruct checkpoint, and no warmup.
@@ -114,29 +207,6 @@ The baseline is the unmodified `prepared` arm paired with PUMA's `clipped`
 arm. Eight adaptations use prepared W8A8 (eight-bit weights and activations)
 for the remaining linear layers. These and the control use SDK build
 `c1597df820df`; GKM and SIGMA use `41730964f2a7`, with the same native binary.
-
-## 3.2 What each adaptation executes
-
-**Two online workers.** GKM delegates Q11 linear arithmetic over a 64-bit ring;
-the client keeps clear nonlinear state and verifies the entire response before
-release [@gupta2026outsourcing]. SIGMA evaluates masked-wire gated SiLU with
-party keys at two workers; the remaining decoder state stays with the client
-[@gupta2024sigma].
-
-**Client-side operators.** FuseFSS applies shared floor rescaling on 32 gated
-channels in layer zero; its evaluators run inside the client [@ma2026fusefss].
-PUMA changes the client's softmax to its clipped approximation, without
-replicated execution [@dong2023puma]. BumbleBee evaluates encrypted embedding
-lookup and repacking locally [@lu2025bumblebee]. ROSETTA evaluates a BFV
-reciprocal lookup in one head, without the source system's full scheme
-conversion [@yu2026rosetta].
-
-**Separate evaluators.** Maverick delegates the first layer's query, key and
-value projections and checks each returned claim [@merbaum2026maverick].
-NEXUS and THOR evaluate different encrypted softmax approximations on one
-head [@zhang2025nexus; @moon2024thor]. CacheMir retains an encrypted slice of
-the KV cache across prefill and decode [@yu2026cachemir]. The three CKKS
-adaptations leave decryption keys with the client.
 
 ## 3.3 Measurements
 
@@ -185,7 +255,10 @@ Traffic comparisons exclude the four incomplete ledgers in Table 1.
 peak below 256 MiB; the other ten fell between 256 MiB and 2 GiB. Of SIGMA's
 716.10 MB online, 595.26 MB came from party keys. For this placement, reducing
 key delivery under the same one-use rules matters more than shaving a few
-milliseconds from a local operator. Whole-client and simultaneous remote peaks
+milliseconds from a local operator. At a 40 Mbit/s client uplink, SIGMA's
+657.30 MB of online uploads alone require at least 131 s, compared with
+38.08 s for the entire loopback request. This transfer bound excludes network
+delays. Whole-client and simultaneous remote peaks
 are needed before recommending a deployment tier.
 
 **The best traffic result changes with the clock.** Prepared execution used
@@ -203,6 +276,14 @@ from their traffic accounts. Future comparisons should meter every link and
 worker, fix provider capacity and trust, then repeat across fresh processes,
 prompt lengths and held-out tasks. Within each feasible client tier, the target
 is a faster accepted response at a known cost to *both* client and providers.
+
+For idle-capacity deployment, the next comparison is against trusted local
+execution and an equivalently trusted rental, at observed utilization and
+prices. Repeat each eligible design on independent hosts with asymmetric WAN
+links. A useful improvement beats the best measured alternative within its
+memory tier on cost per accepted response while meeting the same deadline,
+quality and confidentiality requirements. The loopback runs identify what to
+improve; they measure neither that price crossover nor WAN performance.
 
 **Reproduction.** The pinned checkpoint, cold-request commands and mapping
 from ordinary SDK report fields to both tables are in

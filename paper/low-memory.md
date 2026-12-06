@@ -29,7 +29,10 @@ weights. Their inputs are private: the token index reveals text, and the final
 hidden vector encodes the preceding context. A client can keep both operations
 local after downloading the weights once. For a short session or a small client,
 that download can dominate the cost of the first answer. For a long session it
-may be cheaper than sending a full set of scores for every token.
+may be cheaper than sending a full set of scores for every token. This is a
+practical question for an enterprise buying idle compute: can it avoid
+provisioning memory on its trusted client without moving the bottleneck to
+the client's network link?
 
 TVO tests this placement decision in a complete decoder. Two workers each
 hold one immutable vocabulary matrix for both operations. The prepared decoder
@@ -140,8 +143,12 @@ the one-time delivery saving with the extra cost per generated token at the
 expected session length. A persistent local copy changes that comparison from
 the first request. Replicating the crossing across prompt lengths, link speeds
 and provider budgets would make this rule useful beyond the measured host.
-The present evidence supports a win over the paired baseline for cold traffic;
-it does not establish superiority over other private inference protocols.
+For a deployment decision, price the two added workers and the client's
+remaining work against keeping the table on trusted hardware. The paced link
+tests bandwidth pressure, not Internet round-trip delays or independence of
+the operators. The present evidence supports a win over the paired baseline
+for cold traffic; it establishes neither a lower bill nor superiority over
+other private inference protocols.
 
 **Reproduction.** The `boundary` arm of `examples/benchmarks/qwen_paper_sdk.py`
 defines the short comparison and persistent-session workloads. The ordinary

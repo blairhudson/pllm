@@ -10,7 +10,7 @@ benchmark results.
 | [Shared computation](shared-computation-contracts.md) | SIGMA; FuseFSS; BumbleBee; PUMA |
 | [Encrypted computation](encrypted-computation-contracts.md) | NEXUS; THOR; CacheMir; ROSETTA |
 
-[Manuscript §3.2](../manuscript.md#32-what-each-adaptation-executes)
+[Manuscript §3.1](../manuscript.md#31-what-the-ten-papers-contribute)
 cites the ten governing papers. The
 [coverage audit](../TEN-METHOD-COVERAGE.md) records existing implementation scope.
 The [reproduction workflow](../reproduction-contracts/README.md) defines approval,
