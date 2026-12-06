@@ -1,6 +1,6 @@
 ---
 title: "PLLM: Measuring Private Language Model Inference Across the Full Request"
-description: "PLLM compares ten private inference adaptations on one open-weight workload, with explicit protection boundaries and request metrics."
+description: "PLLM compares a baseline, ten private inference adaptations, and its own vocabulary-boundary design on one open-weight workload."
 author:
   - "Blair Hudson"
 affiliation: "deployscience labs"
@@ -19,7 +19,7 @@ pdf: "paper.pdf"
 source: "paper-source.zip"
 arxiv: "paper-arxiv-source.zip"
 abstract: |
-  Private language model inference lets a client use remote computation while it keeps prompts and responses private under a stated security model. PLLM connects a common SDK to a compiler, runtime, and benchmark that record where computation occurs, what each party sees, and when results become available. We compare ten adaptations of published techniques on short, full SDK requests with the same open-weight Qwen checkpoint. All ten return the same two tokens. In the prepared control, covered traffic is 8.05 MB online and 213.86 MB with setup. SIGMA has the smallest SDK process memory peak and the most covered traffic. GKM releases text only after request-end verification. These results show why a common workload still requires separate accounts of protection, lifecycle, and cost.
+  Private language model inference lets a client use remote computation while it keeps prompts and responses private under a stated security model. PLLM connects a common SDK to a compiler, runtime, and benchmark that record where computation occurs, what each party sees, and when results become available. We compare a prepared baseline, ten adaptations of published techniques, and PLLM's own vocabulary-boundary design. All twelve cases complete full SDK requests with the same open-weight Qwen checkpoint. With two additional workers, the vocabulary-boundary design reduces SDK peak memory from 462 to 210 MiB and increases online traffic. SIGMA has the smallest SDK memory peak but sends 716 MB online on covered links. GKM releases text only after request-end verification. These results show why a common workload still requires separate accounts of protection, setup, and accepted output.
 ---
 
 *This manuscript is a draft.*
@@ -39,8 +39,9 @@ see each value during both phases. Recent reviews identify comparison and
 reproducibility as open problems [@chen2026sok; @das2026comparability;
 @albadawi2026sok; @kei2026sok].
 
-We contribute a common execution and measurement interface [@pllm2026], a full-request
-comparison of ten adaptations, and an analysis of where their costs occur.
+We contribute a common execution and measurement interface [@pllm2026], a
+coupled vocabulary-boundary design, and a full-request comparison of that
+design with a prepared baseline and ten adaptations.
 The comparison fixes the checkpoint and request. It records differences in
 arithmetic, privacy boundaries, and acceptance rules.
 
@@ -118,10 +119,11 @@ It includes any verification that must finish before the first text appears.
 setup that first-text time omits. The wider benchmark lifecycle also includes
 provider startup and cleanup.
 
-**Decode rate** describes the pace after the first output. It divides the
-remaining $N-1$ tokens by the time to generate them. If verification buffers all
-output, release timing cannot measure decode rate. With two tokens, the rate
-describes one interval.
+**Accepted throughput** divides accepted tokens by full-request time. This
+measure applies to both streaming and buffered responses. At a fixed output
+length it is another expression of request time. **Streaming decode rate**
+measures the pace after the first exposed token. With two tokens it describes
+one interval, and a buffered release does not supply this measure.
 
 **CPU time** measures work that wall time can hide when processes operate in
 parallel. Client CPU shows the work that remains at the trusted endpoint.
@@ -147,7 +149,7 @@ results. An audit of plaintext transfers does not prove privacy. Output agreemen
 on one prompt checks execution. Exact decoder state, numerical error against a
 reference, and quality across different prompts answer separate questions.
 
-# 3 Ten adaptations on one workload
+# 3 Twelve SDK cases on one workload
 
 ## 3.1 Request and comparison scope
 
@@ -158,35 +160,56 @@ for cached decode. No isolated operator measurements enter Table 1.
 
 Each case uses a fresh process, an existing checkpoint cache, and single-threaded
 numerical kernels on the same Apple M5 host. We use one cold sample per case and
-no warmups. The prepared W8A8 control uses eight-bit weights and activations.
-GKM and SIGMA use a later SDK build with request-path fixes. The report build
-digests begin with `41730964f2a7` for those two cases and `c1597df820df` for the rest.
+no warmups. The prepared W8A8 baseline uses eight-bit weights and activations.
+We take the baseline from the same benchmark invocation as the coupled boundary.
+This pair, GKM, and SIGMA use the SDK build with digest prefix `41730964f2a7`.
+The other eight use `c1597df820df`. Both builds use the same native binary.
 
 Eight adaptations use prepared execution for their other linear layers. SIGMA
 and Gupta–Katz–Miers (GKM) use two online workers. GKM uses signed 16-bit weights
 with 11 fractional bits and arithmetic modulo $2^{64}$. Appendix F links each
 adaptation to its source and distinguishes the common workload from original-model validation.
 
-## 3.2 Measurements
+## 3.2 PLLM's coupled vocabulary boundary
 
-| SDK case | First text (s) | Request (s) | Decode (tok/s) | CPU (s) | RSS (MiB) | Online / with setup (MB) |
+Before the ten adaptations, we built a design that delegates both token lookup
+and the full output head while keeping the prepared decoder body. In the baseline,
+the client stores the public vocabulary matrix for both operations. The coupled
+design adds two online workers. Each stores one copy of the tied matrix and
+uses it for both operations. The client sends one distributed point function
+key to each worker and combines the two replies to recover the selected
+embedding. For the head, each worker projects a fresh share of the hidden state.
+The client reconstructs all vocabulary scores and selects the next token.
+Attention, nonlinear work, and cache state remain at the client.
+
+The contribution is the placement of both operations around the same prepared
+body [@pllm2026boundaryevidence]. The lookup and linear sharing primitives have
+prior art [@boyle2015fss; @boyle2016fss]. Neither boundary worker may combine its
+view with the other. The prepared body still requires separation of Preparation
+and Inference. The same-host run measures this implementation. It does not
+establish security against joint observations across roles.
+
+## 3.3 Measurements
+
+| SDK case | First text (s) | Request (s) | Accepted tok/s | CPU (s) | RSS (MiB) | Online / with setup (MB) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prepared control | 5.28 | 10.53 | 0.381 | 6.48 | 463 | 8.05 / 213.86 |
-| FuseFSS | 5.20 | 10.43 | 0.383 | 6.46 | 465 | 8.05 / 213.86 |
-| PUMA | 5.29 | 10.62 | 0.376 | 6.61 | 465 | 8.05 / 213.86 |
-| Maverick | 5.38 | 10.70 | 0.372 | 6.65 | 524 | 8.01 / 214.65 |
-| ROSETTA | 5.99 | 12.00 | 0.299 | 8.15 | 777 | 8.05 / 213.86 |
-| CacheMir | 6.82 | 12.90 | 0.290 | 7.14 | 880 | 8.05 / 213.86 |
-| NEXUS | 9.95 | 18.25 | 0.176 | 10.17 | 1,552 | 8.05 / 213.86 |
-| THOR | 11.57 | 20.25 | 0.165 | 10.18 | 1,555 | 8.05 / 213.86 |
-| BumbleBee | 17.27 | 25.50 | 0.179 | 21.49 | 499 | 8.05 / 213.86 |
-| SIGMA | 27.35 | 38.08 | 0.106 | 34.68 | 207 | 716.10 / 840.94 |
-| GKM | 76.06 | 76.79 | — | 51.01 | 1,880 | 44.52 / 87.23 |
+| Prepared baseline | 4.98 | 9.96 | 0.201 | 6.28 | 462 | 8.05 / 213.86 |
+| PLLM coupled boundary | 6.96 | 11.97 | 0.167 | 8.26 | 210 | 10.51 / 79.58 |
+| FuseFSS | 5.20 | 10.43 | 0.192 | 6.46 | 465 | 8.05 / 213.86 |
+| PUMA | 5.29 | 10.62 | 0.188 | 6.61 | 465 | 8.05 / 213.86 |
+| Maverick | 5.38 | 10.70 | 0.187 | 6.65 | 524 | 8.01 / 214.65 |
+| ROSETTA | 5.99 | 12.00 | 0.167 | 8.15 | 777 | 8.05 / 213.86 |
+| CacheMir | 6.82 | 12.90 | 0.155 | 7.14 | 880 | 8.05 / 213.86 |
+| NEXUS | 9.95 | 18.25 | 0.110 | 10.17 | 1,552 | 8.05 / 213.86 |
+| THOR | 11.57 | 20.25 | 0.099 | 10.18 | 1,555 | 8.05 / 213.86 |
+| BumbleBee | 17.27 | 25.50 | 0.078 | 21.49 | 499 | 8.05 / 213.86 |
+| SIGMA | 27.35 | 38.08 | 0.053 | 34.68 | 207 | 716.10 / 840.94 |
+| GKM | 76.06 | 76.79 | 0.026 | 51.01 | 1,880 | 44.52 / 87.23 |
 
 **Table 1.** One cold SDK request per case. Client CPU covers benchmark start
 through the first full response. Client RSS is the SDK process high-water mark.
-Body traffic covers the recorded links. MB is decimal. MiB is binary.
-The dash means unavailable.
+Accepted tokens per second use full-request time. Body traffic covers the
+recorded links. MB is decimal. MiB is binary.
 
 Maverick uses coded delegation for the first layer's query, key, and value
 projections. Its evaluator process receives public weights and masked values. The SDK
@@ -211,7 +234,7 @@ workers for gated SiLU, an activation calculation. The client keeps the
 rest of the decoder state in clear form. GKM keeps clear nonlinear computation
 and KV state at the client and checks the full response before release.
 
-All eleven cases return ` jumps over` and record zero plaintext prompt bytes or
+All twelve cases return ` jumps over` and record zero plaintext prompt bytes or
 token IDs sent to workers. These audits cover the recorded runtime paths.
 The prepared traffic ledger omits the separate CKKS and Maverick evaluator
 sockets. The named-provider CPU and memory counters omit these processes too.
@@ -222,59 +245,81 @@ Appendix G gives the exact report fields and accounting limits.
 
 ## 4.1 What the measurements show
 
-**Setup changes the traffic result.** The prepared control records 8.05 MB
-online and 213.86 MB with setup, about 27 times as much. GKM records more
-online traffic than the control but less in its wider ledger. This reversal
-shows why one traffic number is inadequate. Different link coverage prevents
-a total-traffic ranking.
+**The vocabulary boundary trades client memory for recurring work.** Against its
+paired baseline, it reduces SDK peak RSS by 54% and setup-inclusive covered
+traffic by 63%. The client bundle falls from 145.98 MB to 9.24 MB, while
+delivery of prepared body corrections stays at 59.80 MB. Online traffic
+rises from 8.05 to 10.51 MB. Full-head replies account for 2.43 MB across
+the two output tokens. The request takes 2.02 s longer and uses 1.98 more
+seconds of client CPU. Almost all the extra wall time occurs before first
+text in this pair. The placement reduces cold client memory and bundle delivery
+here. Longer sessions need a separate measure of the recurring work at both
+additional workers. The traffic saving excludes checkpoint distribution.
 
-**A small client can come with large traffic.** SIGMA records the lowest SDK
+**Setup changes which cost matters.** The prepared baseline records 8.05 MB
+online and 213.86 MB with setup, about 27 times as much. GKM records more
+online traffic but less setup-inclusive traffic in its own ledger. A method
+that saves online bytes can still cost more for a client that makes one request.
+For repeat use, the answer depends on which material the protocol can reuse.
+Differences in link coverage prevent a total-traffic ranking.
+
+**Low device memory can shift cost to the network.** SIGMA records the lowest SDK
 process peak at 207 MiB. It also records 716.10 MB online. Party keys account
-for 595.26 MB of that traffic. Reducing key delivery is a useful target for
-this implementation. The SDK peak alone does not qualify it for a whole-client
-memory tier.
+for 595.26 MB of that traffic. This makes key delivery a concrete target for
+research on clients with limited memory and bandwidth. A design can fit an
+individual SDK process and still fail a deployment budget. That budget must
+also include the other processes and the link rate.
 
 **Verification changes when output has value.** GKM delivers its first accepted
 text at 76.06 s in a 76.79 s request. It releases no tentative tokens.
-The request therefore behaves like buffered delivery. These times do not isolate
-the cost of verification from the rest of GKM's execution.
+The application cannot use an early token, even if the decoder computes it.
+That matters for an interactive client more than for a task that uses the
+complete answer. These measurements do not isolate the cost of verification.
 
-**Placement changes the meaning of overhead.** FuseFSS and PUMA finish within
-0.10 s of the control with their evaluated changes inside the trusted client.
-One sample cannot establish a speed difference. The separate-process CKKS cases
-take 12.90 to 20.25 s but cover different computations. Similar covered traffic
-does not imply similar evaluator cost. BumbleBee takes 17.27 s to first text
-on a path that includes client-side encrypted lookup. The table does not
-isolate that operation's cost from the rest of prefill.
+**Placement changes what a small overhead buys.** FuseFSS and PUMA finish
+within 0.11 s of the original prepared run (10.53 s) on the same SDK build.
+Their evaluated changes run inside the trusted client. These times do not
+predict the cost when independent providers run those operations. The CKKS
+cases take 12.90 to 20.25 s with similar recorded traffic, and their ledgers omit
+evaluator links. Client CPU helps identify work that remains local, but it cannot
+separate evaluation, key handling, and serialization across roles.
 
 ## 4.2 What the field should measure next
 
-**Keep protected values across operations.** A single encrypted or shared
-operation can return a value to the client before the next operation.
-Compare protected chains that retain shares or ciphertexts through attention,
-cache updates, and nonlinear computation. Count conversions, keys, extra rounds,
-and any clear state that remains. Test the chain with actual token feedback.
+**Measure when setup pays off.** Vary the number of requests per session, input
+length, output length, and link delay. Separate reusable public material from
+fresh private material. Measure bytes and rounds on every evaluator link, and
+account for CPU and memory over the same windows. For vocabulary placement,
+measure when the recurring lookup and head traffic outweigh the smaller client
+bundle. Vary vocabulary size and hold total provider capacity fixed. Test
+whether compact head replies preserve private selection and exact token feedback.
 
-**Measure accepted output and all roles together.** Treat streaming and
-request-end verification as separate delivery contracts. Count each
-instrumented link by phase, including evaluator sockets. Measure provider and
-client resources over common windows. Evaluate cold setup and reuse of public
-artifacts separately. Use fresh private material when the protocol requires it.
+**Target the dominant cost without changing protection.** For SIGMA, compare
+fewer or more compact key transfers under the same one-use rules. For encrypted
+and shared computation, compare returning intermediate values to the client
+with keeping them protected across attention, cache updates, and nonlinear work.
+Measure conversions and rounds with actual token feedback. Compare only
+deployments with equivalent role, corruption, and disclosure assumptions.
 
-**Compare like protection before ranking.** Group cases by who can see state,
-which parties may collude, and what a verifier checks. Fix workload and resource
-budgets within each group. Use repeated measurements for uncertainty and
-different prompts and lengths for generality. Show failed admission and rejected
-responses alongside accepted ones. A common two-token result cannot establish
-task quality or source-paper fidelity.
+**Design for time to trusted output.** Compare per-token or bounded-batch
+verification with request-end verification under the same soundness target.
+Report first accepted text, full-request time, and streaming decode separately.
+Use longer outputs and report withheld or rejected results. Faster display of
+unverified tokens does not improve time to trusted output.
+
+**Test correctness and quality before ranking.** Compare protected results
+with the same clear arithmetic, then compare that arithmetic with an independent
+model reference. Use repeated runs, held-out prompts, and longer contexts.
+Report uncertainty and failed admission alongside accepted responses. A common
+two-token result cannot establish task quality or source-paper fidelity.
 
 # 5 Conclusion
 
-PLLM compares ten adaptations on one SDK workload and records where each
-adaptation puts its work. Setup traffic, client memory, and accepted output
-describe different costs. Report them together with numerical and protection
-boundaries. Broader workloads, complete role accounting, and independent
-reproduction remain open. Appendix H gives the reproduction procedure.
+PLLM compares ten adaptations, a prepared baseline, and a coupled vocabulary
+boundary on one SDK workload. Setup traffic, client memory, and accepted output
+describe different costs. Future comparisons should measure these costs together
+under defined security and resource budgets. Appendix H gives the reproduction
+procedure.
 
 ```{=latex}
 \clearpage
@@ -827,14 +872,18 @@ They do not satisfy the ten-method acceptance gate.
 
 ## G.1 Matched SDK request accounting
 
-Table 1 uses `response.ttft`, `request.0.full`, `response.decode_tps`,
-`client.cold_cpu`, `client.peak_rss`, and `network.covered_body_bytes`.
+Table 1 uses `response.ttft`, `request.0.full`, `client.cold_cpu`,
+`client.peak_rss`, and `network.covered_body_bytes`. Accepted throughput is the
+reported accepted output count divided by `request.0.full`. Streaming decode
+rate remains in each report that measures it.
 Online bytes come from `online_all_link_serialized_body_bytes` in the run's
 topology ledger. The ledger identifies the covered links and phases.
 The output audit checks the response digest and the plaintext transfer counters.
 
-The prepared control includes 205.81 MB in its startup body counter. The
-prepared ledger omits the evaluator links in Maverick, NEXUS, THOR, and CacheMir.
+The prepared baseline includes 205.81 MB in its startup body counter. The
+coupled boundary records 69.07 MB at startup and includes both boundary worker
+links. Its setup-inclusive count includes boundary admission and retirement.
+The prepared ledger omits the evaluator links in Maverick, NEXUS, THOR, and CacheMir.
 The delegated ledger covers the two worker links. It omits model descriptors,
 monitoring requests, and cold checkpoint distribution. For SIGMA, it includes
 a 124.84 MB client bundle separately from online bodies. The two ledgers do
@@ -915,15 +964,17 @@ revision of each historical measurement.
 
 Use the ordinary benchmark report with its versioned experiment definition.
 Table 1 uses the common checkpoint revision in Listing 1 and local model files.
-`examples/benchmarks/qwen_paper_sdk.py` supplies the matched GKM, SIGMA, and
-PUMA commands. Its PUMA arm gives the prepared control and clipped-softmax case.
+`examples/benchmarks/qwen_paper_sdk.py` supplies the matched GKM, SIGMA, PUMA,
+and coupled-boundary commands. The boundary arm runs the prepared baseline and
+the coupled case with the same prepared body and an 8 GiB admission budget.
+The PUMA arm runs its prepared control and clipped-softmax case.
 `examples/papers/runnable/README.md` gives the other seven commands.
 Use `HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`, and `VECLIB_MAXIMUM_THREADS=1`.
 
 ```sh
 mkdir -p target/paper-sdk
 export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-for arm in gkm sigma puma; do
+for arm in gkm sigma puma boundary; do
   uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk "$arm" \
     --output "target/paper-sdk/$arm.json"
 done
@@ -933,11 +984,12 @@ for method in fusefss maverick bumblebee nexus thor cachemir rosetta; do
 done
 ```
 
-The source checkout with the matched adapter fixes is `e331233a`.
-The original reports are in the local `target/paper-comparison.vVLOmbcB/`
-directory. Use `matched-gkm.json` and `matched-sigma.json` for those cases.
-Use `sdk-puma.json` and `sdk-<method>.json` for the other cases. These report
-files are local outputs. The repository contains the experiment definitions.
+The source checkout with the matched adapter fixes is `e331233a`. The original
+adaptation reports are local outputs under `target/paper-comparison.vVLOmbcB/`.
+Use `matched-gkm.json`, `matched-sigma.json`, the `clipped` case in `sdk-puma.json`,
+and `sdk-<method>.json` for the other adaptations. The baseline and coupled
+boundary come from `target/qwen-sdk-boundary.KFqrWz7o/matched-boundary.json`.
+The repository contains the experiment definitions.
 
 Standard uv/Maturin commands build the wheel. Tests of an installed wheel disable
 checkout import precedence with `pytest -o pythonpath=`. `CONTRIBUTING.md` gives

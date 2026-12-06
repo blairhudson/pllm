@@ -1,4 +1,4 @@
-"""Run matched Qwen SDK requests for GKM, SIGMA, and PUMA's prepared pair.
+"""Run matched Qwen SDK requests for GKM, SIGMA, PUMA, and PLLM's vocabulary boundary.
 
 The other seven paper examples already use these exact prompt IDs and output
 length in examples/papers/runnable. This experiment reuses their workload for
@@ -17,6 +17,8 @@ from pllm.metrics import (
     Scenario,
     benchmark_suite,
 )
+from pllm.profiles import MaskedLinearCpu
+from pllm.roles import PreparedBoundaryRoles, PrivateLookupAndFullHead
 from pllm.runtime.hf_hub import resolve_huggingface_source
 
 from examples.papers.runnable import gkm, puma, sigma
@@ -37,7 +39,7 @@ def experiment(arm, output):
     elif arm == "sigma":
         experiments = {"sigma": sigma.configuration()}
         memory_bytes, timeout_seconds = 6 << 30, 3600
-    elif arm == "puma":
+    elif arm in {"puma", "boundary"}:
         original = puma.configuration()
         experiments = {
             case.name: Experiment.from_spec(
@@ -49,6 +51,21 @@ def experiment(arm, output):
             original.sampling.memory_bytes,
             original.sampling.timeout_seconds,
         )
+        if arm == "boundary":
+            memory_bytes = 8 << 30
+            prepared = experiments["prepared"]
+            experiments = {
+                "prepared": prepared,
+                "coupled-boundary": prepared.with_params(
+                    name="coupled-boundary",
+                    pipeline=MaskedLinearCpu(
+                        prepared.pipeline.model,
+                        **prepared.pipeline.components,
+                        boundary=PrivateLookupAndFullHead(),
+                        topology=PreparedBoundaryRoles(),
+                    ),
+                ),
+            }
     else:
         raise ValueError(f"unknown paper adaptation: {arm}")
 
@@ -85,7 +102,7 @@ def experiment(arm, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arm", choices=("gkm", "sigma", "puma"))
+    parser.add_argument("arm", choices=("gkm", "sigma", "puma", "boundary"))
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
