@@ -19,7 +19,7 @@ pdf: "paper.pdf"
 source: "paper-source.zip"
 arxiv: "paper-arxiv-source.zip"
 abstract: |
-  Private language model inference lets a client use remote computation while it keeps prompts and responses private under a stated security model. PLLM connects a common SDK to a compiler, runtime, and benchmark that record where computation occurs, what each party sees, and when results become available. We compare a prepared baseline, ten adaptations of published techniques, and PLLM's own vocabulary-boundary design. All twelve cases complete full SDK requests with the same open-weight Qwen checkpoint. With two additional workers, the vocabulary-boundary design reduces SDK peak memory from 462 to 210 MiB and increases online traffic. SIGMA has the smallest SDK memory peak but sends 716 MB online on covered links. GKM releases text only after request-end verification. These results show why a common workload still requires separate accounts of protection, setup, and accepted output.
+  Private language model inference lets a client use remote computation while it keeps prompts and responses private under a stated security model. PLLM uses nested client memory ceilings to study how far computation and storage can move off the client. Within each tier, it measures the performance of the client, providers, and network. We compare a prepared baseline, ten adaptations of published techniques, and PLLM's own vocabulary-boundary design. All twelve cases complete full SDK requests with the same open-weight Qwen checkpoint. The vocabulary-boundary design reduces SDK peak memory from 462 to 210 MiB, within the 256 MiB Low tier, and increases online traffic. SIGMA also fits Low but sends 716 MB online on covered links. GKM releases text only after request-end verification. The results identify costs to reduce within each tier while preserving protection.
 ---
 
 *This manuscript is a draft.*
@@ -44,6 +44,11 @@ coupled vocabulary-boundary design, and a full-request comparison of that
 design with a prepared baseline and ten adaptations.
 The comparison fixes the checkpoint and request. It records differences in
 arithmetic, privacy boundaries, and acceptance rules.
+
+Our research has two steps. First, move model work and storage off the client
+to reach a smaller client memory tier. Then improve the performance of the
+client and its remote providers within that tier. Appendix C.3 defines the
+memory ceilings.
 
 ## 1.1 How a private request works
 
@@ -136,6 +141,12 @@ increasing provider memory. A deployment budget requires simultaneous
 measurements across the relevant processes. The sum of separate process peaks
 cannot give that result. Appendix C defines the full-client tiers.
 
+The tiers are nested: Low allows 256 MiB, Medium allows 2 GiB, and High
+allows 16 GiB. A smaller client peak can make an execution available to more
+clients. Within a tier, latency, traffic, and total compute show whether the
+client and the providers benefit from the choice of what to offload. Client CPU
+shows how much work remains on the device.
+
 **Communication** measures data that can limit slow links and add provider cost.
 Count each directed transfer once. Separate online bodies from setup-inclusive
 traffic because keys, public bundles, and private corrections can change the result.
@@ -191,25 +202,30 @@ establish security against joint observations across roles.
 
 ## 3.3 Measurements
 
-| SDK case | First text (s) | Request (s) | Accepted tok/s | CPU (s) | RSS (MiB) | Online / with setup (MB) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Prepared baseline | 4.98 | 9.96 | 0.201 | 6.28 | 462 | 8.05 / 213.86 |
-| PLLM coupled boundary | 6.96 | 11.97 | 0.167 | 8.26 | 210 | 10.51 / 79.58 |
-| FuseFSS | 5.20 | 10.43 | 0.192 | 6.46 | 465 | 8.05 / 213.86 |
-| PUMA | 5.29 | 10.62 | 0.188 | 6.61 | 465 | 8.05 / 213.86 |
-| Maverick | 5.38 | 10.70 | 0.187 | 6.65 | 524 | 8.01 / 214.65 |
-| ROSETTA | 5.99 | 12.00 | 0.167 | 8.15 | 777 | 8.05 / 213.86 |
-| CacheMir | 6.82 | 12.90 | 0.155 | 7.14 | 880 | 8.05 / 213.86 |
-| NEXUS | 9.95 | 18.25 | 0.110 | 10.17 | 1,552 | 8.05 / 213.86 |
-| THOR | 11.57 | 20.25 | 0.099 | 10.18 | 1,555 | 8.05 / 213.86 |
-| BumbleBee | 17.27 | 25.50 | 0.078 | 21.49 | 499 | 8.05 / 213.86 |
-| SIGMA | 27.35 | 38.08 | 0.053 | 34.68 | 207 | 716.10 / 840.94 |
-| GKM | 76.06 | 76.79 | 0.026 | 51.01 | 1,880 | 44.52 / 87.23 |
+| SDK case | Tier | RSS (MiB) | CPU (s) | First text (s) | Request (s) | Accepted tok/s | Online / total (MB) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| PLLM coupled boundary | Low | 210 | 8.26 | 6.96 | 11.97 | 0.167 | 10.51 / 79.58 |
+| SIGMA | Low | 207 | 34.68 | 27.35 | 38.08 | 0.053 | 716.10 / 840.94 |
+| Prepared baseline | Medium | 462 | 6.28 | 4.98 | 9.96 | 0.201 | 8.05 / 213.86 |
+| FuseFSS | Medium | 465 | 6.46 | 5.20 | 10.43 | 0.192 | 8.05 / 213.86 |
+| PUMA | Medium | 465 | 6.61 | 5.29 | 10.62 | 0.188 | 8.05 / 213.86 |
+| Maverick | Medium | 524 | 6.65 | 5.38 | 10.70 | 0.187 | 8.01 / 214.65 |
+| ROSETTA | Medium | 777 | 8.15 | 5.99 | 12.00 | 0.167 | 8.05 / 213.86 |
+| CacheMir | Medium | 880 | 7.14 | 6.82 | 12.90 | 0.155 | 8.05 / 213.86 |
+| NEXUS | Medium | 1,552 | 10.17 | 9.95 | 18.25 | 0.110 | 8.05 / 213.86 |
+| THOR | Medium | 1,555 | 10.18 | 11.57 | 20.25 | 0.099 | 8.05 / 213.86 |
+| BumbleBee | Medium | 499 | 21.49 | 17.27 | 25.50 | 0.078 | 8.05 / 213.86 |
+| GKM | Medium | 1,880 | 51.01 | 76.06 | 76.79 | 0.026 | 44.52 / 87.23 |
 
 **Table 1.** One cold SDK request per case. Client CPU covers benchmark start
 through the first full response. Client RSS is the SDK process high-water mark.
-Accepted tokens per second use full-request time. Body traffic covers the
-recorded links. MB is decimal. MiB is binary.
+Tier is the smallest ceiling that fits the measured complete-client peak.
+Accepted tokens per second use full-request time. Total traffic includes setup
+on the covered links. MB is decimal. MiB is binary.
+
+Two cases fit Low in this workload. All twelve fit Medium and High because the
+ceilings are nested. The workload does not test any case above 2 GiB. A sample
+below a ceiling gives evidence for that run only.
 
 Maverick uses coded delegation for the first layer's query, key, and value
 projections. Its evaluator process receives public weights and masked values. The SDK
@@ -245,7 +261,7 @@ Appendix G gives the exact report fields and accounting limits.
 
 ## 4.1 What the measurements show
 
-**The vocabulary boundary trades client memory for recurring work.** Against its
+**Boundary offload moves the prepared body into Low.** Against its
 paired baseline, it reduces SDK peak RSS by 54% and setup-inclusive covered
 traffic by 63%. The client bundle falls from 145.98 MB to 9.24 MB, while
 delivery of prepared body corrections stays at 59.80 MB. Online traffic
@@ -255,6 +271,8 @@ seconds of client CPU. Almost all the extra wall time occurs before first
 text in this pair. The placement reduces cold client memory and bundle delivery
 here. Longer sessions need a separate measure of the recurring work at both
 additional workers. The traffic saving excludes checkpoint distribution.
+The client CPU increase shows why offloaded model work does not always reduce
+the work left at the client. It still sends requests and reconstructs replies.
 
 **Setup changes which cost matters.** The prepared baseline records 8.05 MB
 online and 213.86 MB with setup, about 27 times as much. GKM records more
@@ -266,9 +284,10 @@ Differences in link coverage prevent a total-traffic ranking.
 **Low device memory can shift cost to the network.** SIGMA records the lowest SDK
 process peak at 207 MiB. It also records 716.10 MB online. Party keys account
 for 595.26 MB of that traffic. This makes key delivery a concrete target for
-research on clients with limited memory and bandwidth. A design can fit an
-individual SDK process and still fail a deployment budget. That budget must
-also include the other processes and the link rate.
+research on clients with limited memory and bandwidth. SIGMA and the coupled
+boundary differ by about 3.5 MiB in client RSS and by more than 26 s in full-request
+time. Their protection and provider roles differ. The Low ceiling identifies
+which placements fit, while the other metrics show what each placement costs.
 
 **Verification changes when output has value.** GKM delivers its first accepted
 text at 76.06 s in a 76.79 s request. It releases no tentative tokens.
@@ -285,6 +304,16 @@ evaluator links. Client CPU helps identify work that remains local, but it canno
 separate evaluation, key handling, and serialization across roles.
 
 ## 4.2 What the field should measure next
+
+**Improve system performance within each client tier.** Compare placements of
+weights, activations, and cache state under one client memory ceiling.
+Measure how much model work moves to providers and how much protocol work it
+adds. Hold the workload, quality, privacy assumptions, provider capacity, and
+network conditions fixed. Compare first accepted text, throughput, complete
+traffic, and CPU and memory costs across all roles. In Medium and High, test
+whether keeping selected data on the client removes enough exchanges to improve
+the full request. Use larger models and longer contexts to test where Low and
+Medium stop fitting.
 
 **Measure when setup pays off.** Vary the number of requests per session, input
 length, output length, and link delay. Separate reusable public material from
@@ -316,10 +345,11 @@ two-token result cannot establish task quality or source-paper fidelity.
 # 5 Conclusion
 
 PLLM compares ten adaptations, a prepared baseline, and a coupled vocabulary
-boundary on one SDK workload. Setup traffic, client memory, and accepted output
-describe different costs. Future comparisons should measure these costs together
-under defined security and resource budgets. Appendix H gives the reproduction
-procedure.
+boundary on one SDK workload. Vocabulary offload brings the prepared execution
+into Low while adding request time and online traffic. That trade-off illustrates
+the research objective: fit smaller clients, then improve end-to-end performance
+within each tier under matched protection and provider budgets. Appendix H gives
+the reproduction procedure.
 
 ```{=latex}
 \clearpage
@@ -876,6 +906,8 @@ Table 1 uses `response.ttft`, `request.0.full`, `client.cold_cpu`,
 `client.peak_rss`, and `network.covered_body_bytes`. Accepted throughput is the
 reported accepted output count divided by `request.0.full`. Streaming decode
 rate remains in each report that measures it.
+The tier uses the unrounded `process.peak_rss` through target finalization.
+It equals `client.peak_rss` in these reports.
 Online bytes come from `online_all_link_serialized_body_bytes` in the run's
 topology ledger. The ledger identifies the covered links and phases.
 The output audit checks the response digest and the plaintext transfer counters.
