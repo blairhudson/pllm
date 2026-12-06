@@ -1,0 +1,123 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "scope": "Live Q8 layer-zero Q/K projection tiles; each 2-row batch passes Protocol 2 before local attention updates KV or returns logits. Cached decode uses the selected prefill token. The remainder of Qwen executes locally in FP32. Each batch starts a new same-process native client/evaluator reference with public uncertified RAA codes.",
+  "prompts_or_token_ids_sent_to_evaluator": false,
+  "evaluator_view": [
+    "public setup",
+    "masked Q8 requests",
+    "primary challenges"
+  ],
+  "tile_shape": [
+    64,
+    64
+  ],
+  "q_fraction_bits": 8,
+  "prompt_tokens": 4,
+  "control_selected_ids": [
+    34208,
+    916
+  ],
+  "verified_selected_ids": [
+    34208,
+    916
+  ],
+  "generation_seconds_including_oracles_and_fault_checks": 0.1948141660541296,
+  "prefill": [
+    {
+      "max_signed_bound": 53699,
+      "max_abs_error_vs_float_tile": [
+        [
+          0.003468386375899968,
+          0.004472483121446658
+        ],
+        [
+          0.004195244043195601,
+          0.003500821256204656
+        ]
+      ],
+      "probe_wall_seconds_including_setup_and_fault_checks": 0.04862741706892848,
+      "charged_peak_bytes": 5989536,
+      "derived_publication_bytes": 2621440,
+      "honest": {
+        "auxiliary_reply_payload_bytes": 2048,
+        "masked_request_payload_bytes": 1024,
+        "original_reply_payload_bytes": 1024,
+        "primary_challenge_payload_bytes": 992,
+        "time_to_accept_seconds": 0.001304375,
+        "verified_field_outputs": 256
+      },
+      "preprocess_seconds": 0.010646042,
+      "rejected_tampering": [
+        "original",
+        "auxiliary"
+      ],
+      "validation_and_split_seconds": 0.005305833,
+      "live_field_outputs": 256
+    },
+    {
+      "max_signed_bound": 36046,
+      "max_abs_error_vs_float_tile": [
+        [
+          0.001923016351326634,
+          0.0023070943968264146
+        ],
+        [
+          0.0017041821619159236,
+          0.0014611648312410352
+        ]
+      ],
+      "probe_wall_seconds_including_setup_and_fault_checks": 0.028250333154574037,
+      "charged_peak_bytes": 5989536,
+      "derived_publication_bytes": 2621440,
+      "honest": {
+        "auxiliary_reply_payload_bytes": 2048,
+        "masked_request_payload_bytes": 1024,
+        "original_reply_payload_bytes": 1024,
+        "primary_challenge_payload_bytes": 992,
+        "time_to_accept_seconds": 0.001245875,
+        "verified_field_outputs": 256
+      },
+      "preprocess_seconds": 0.010249125,
+      "rejected_tampering": [
+        "original",
+        "auxiliary"
+      ],
+      "validation_and_split_seconds": 0.0052765,
+      "live_field_outputs": 256
+    }
+  ],
+  "decode": [
+    {
+      "max_signed_bound": 38912,
+      "max_abs_error_vs_float_tile": [
+        [
+          0.00251108994437077,
+          0.004175552830758988
+        ],
+        [
+          0.0,
+          0.0
+        ]
+      ],
+      "probe_wall_seconds_including_setup_and_fault_checks": 0.029375709127634764,
+      "charged_peak_bytes": 5989536,
+      "derived_publication_bytes": 2621440,
+      "honest": {
+        "auxiliary_reply_payload_bytes": 2048,
+        "masked_request_payload_bytes": 1024,
+        "original_reply_payload_bytes": 1024,
+        "primary_challenge_payload_bytes": 992,
+        "time_to_accept_seconds": 0.001259542,
+        "verified_field_outputs": 256
+      },
+      "preprocess_seconds": 0.010207583,
+      "rejected_tampering": [
+        "original",
+        "auxiliary"
+      ],
+      "validation_and_split_seconds": 0.00526675,
+      "live_field_outputs": 128
+    }
+  ]
+}

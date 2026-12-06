@@ -474,6 +474,16 @@ source-anchor model. It requires the complete local checkpoint at
 The Qwen3 path was checked with a generated checkpoint; the trained 4B run
 stopped before execution because the three local shards were missing.
 
+Add `--live` and choose a new output path to feed accepted results into Qwen
+attention. The [live Qwen 0.5B run](qwen-maverick-protocol2-live.json) delegates
+the 64×64 Q8 tile of both layer-zero Q and K. All 640 live outputs and 128
+padding outputs matched the integer oracle. The real prefill token drove cached
+decode, and both selected IDs matched FP32. Changed original and auxiliary
+replies were rejected in separate checks for every batch. Each batch charged
+2.62 MB of publication and 5,088 bytes of logical verifier traffic. The
+remaining projections run locally in FP32, and each batch uses a fresh
+same-process reference with uncertified codes.
+
 ### FuseFSS protected SiLU on Qwen
 
 This operator benchmark captures all 14,592 layer-zero gate-projection values
