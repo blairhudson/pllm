@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import re
 import shutil
 import subprocess
 import sys
@@ -111,6 +110,7 @@ class PaperBuildTests(unittest.TestCase):
                 self.assertIn(f"/downloads/{name}-arxiv-source.zip", web)
         web = (ROOT / "docs/content/research/paper.mdx").read_text()
         self.assertRegex(web, r"```(?:[ \t]*text)?\nSpecification\n")
+        self.assertNotRegex(web, r"pllm\.run|github\.com/blairhudson/pllm")
 
     def test_technical_archives_preserve_distinct_sources(self) -> None:
         for name, source in (("paper", "manuscript.md"), ("low-memory", "low-memory.md")):
@@ -189,6 +189,11 @@ class PaperBuildTests(unittest.TestCase):
                         expected.add("docs/build/papers/figures/low-memory-history.png")
                     self.assertEqual(set(archive.namelist()), expected)
                     self.assertIn(f"paper/{source}", archive.read("README.txt").decode())
+                    if name == "paper":
+                        self.assertNotRegex(
+                            archive.read("main.tex").decode(),
+                            r"pllm\.run|github\.com/blairhudson/pllm",
+                        )
                     archive.extractall(directory)
                 if engine := shutil.which("tectonic"):
                     command = [engine, "--only-cached", "main.tex"]
@@ -258,17 +263,8 @@ class PaperFigureIntegrationTests(unittest.TestCase):
                     self.assertEqual(names.count("paper/CLAIMS-AND-EVIDENCE.md"), 1)
                     manuscript = archive.read("paper/manuscript.md")
                     self.assertEqual(manuscript, (ROOT / "paper/manuscript.md").read_bytes())
-                    link = re.search(
-                        r"\[the claim-to-evidence matrix\]\(([^)]+)\)",
-                        manuscript.decode(),
-                    )
-                    self.assertIsNotNone(link)
-                    relative = link.group(1).removeprefix(
-                        "https://github.com/blairhudson/pllm/blob/main/"
-                    ).split("#")[0]
-                    sibling = Path(relative)
-                    self.assertEqual(sibling.as_posix(), "paper/CLAIMS-AND-EVIDENCE.md")
-                    self.assertEqual(archive.read(sibling.as_posix()), (ROOT / sibling).read_bytes())
+                    sibling = "paper/CLAIMS-AND-EVIDENCE.md"
+                    self.assertEqual(archive.read(sibling), (ROOT / sibling).read_bytes())
                     self.assertEqual(names, sorted(names))
                     self.assertEqual(len(names), len(set(names)))
                     for member in archive.infolist():

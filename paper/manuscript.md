@@ -105,17 +105,14 @@ Retirement does not prove secure erasure.
 For example, `MlpPrefillTiling` splits some prefill operations into smaller
 groups without changing the calculation. The compiler checks which operations
 use the intermediate values. An installed-wheel test suite passes 29 tests,
-with 29,592 byte-equal logits and active KV values on generated fixtures. The
-[implementation evidence](https://github.com/blairhudson/pllm/blob/main/paper/IMPLEMENTATION-EVIDENCE.md)
-records those tests separately from model-quality checks.
+with 29,592 byte-equal logits and active KV values on generated fixtures.
+These tests check numerical agreement and decoder state.
 
 # 2 What to measure in private inference
 
 A request trades client work for protected computation, extra data, and setup.
 We track memory, CPU, disk, and network separately for the client and for all
 remote roles combined, including Preparation and any auxiliary evaluator.
-The [research objectives](https://pllm.run/research/problems/) give the
-serving questions behind these measurements.
 Latency and throughput show what those resource costs buy the user.
 A faster operation can still give a slower response if it adds a conversion,
 more messages, or a final verification step. Each measurement needs a window
@@ -219,23 +216,24 @@ establish security against joint observations across roles.
 
 | SDK case | Tier | Peak RSS (MiB) | CPU (s) | Disk | Network (MB) |
 | :--- | :--- | ---: | ---: | :---: | ---: |
-| *Prepared baseline* | *Medium* | *462 / —* | *6.28 / 9.28* | *— / —* | _154.05 / **59.81**_ |
-| [SIGMA]{data-paper-rule=above} | Low | 207 / — | 34.68 / 25.39 | — / — | **840.94** / 0.00 |
-| FuseFSS | Medium | 465 / — | 6.46 / 9.43 | — / — | 154.05 / **59.81** |
-| PUMA | Medium | 465 / — | 6.61 / 9.58 | — / — | 154.05 / **59.81** |
+| *Prepared baseline* | *Medium* | *462 / —* | _**6.28** / 9.28_ | *— / —* | *154.05 / 59.81* |
+| [SIGMA]{data-paper-rule=above} | Low | **207** / — | 34.68 / 25.39 | — / — | 840.94 / **0.00** |
+| FuseFSS | Medium | 465 / — | 6.46 / 9.43 | — / — | 154.05 / 59.81 |
+| PUMA | Medium | 465 / — | 6.61 / 9.58 | — / — | 154.05 / 59.81 |
 | Maverick | Medium | 524 / — | 6.65 / 9.34* | — / — | 155.06 / 59.59* |
-| ROSETTA | Medium | 777 / — | 8.15 / 9.00 | — / — | 154.05 / **59.81** |
-| CacheMir | Medium | 880 / — | 7.14 / 9.57* | — / — | 154.05 / **59.81**\* |
-| NEXUS | Medium | 1,552 / — | 10.17 / 9.65* | — / — | 154.05 / **59.81**\* |
-| THOR | Medium | 1,555 / — | 10.18 / 9.59* | — / — | 154.05 / **59.81**\* |
-| BumbleBee | Medium | 499 / — | 21.49 / 9.62 | — / — | 154.05 / **59.81** |
-| GKM | Medium | **1,880** / — | **51.01** / **36.41** | — / — | 87.23 / 0.00 |
-| [PLLM novel approach A]{data-paper-rule=above} | Low | 210 / — | 8.26 / 12.79 | — / — | 19.77 / **59.81** |
+| ROSETTA | Medium | 777 / — | 8.15 / **9.00** | — / — | 154.05 / 59.81 |
+| CacheMir | Medium | 880 / — | 7.14 / 9.57* | — / — | 154.05 / 59.81* |
+| NEXUS | Medium | 1,552 / — | 10.17 / 9.65* | — / — | 154.05 / 59.81* |
+| THOR | Medium | 1,555 / — | 10.18 / 9.59* | — / — | 154.05 / 59.81* |
+| BumbleBee | Medium | 499 / — | 21.49 / 9.62 | — / — | 154.05 / 59.81 |
+| GKM | Medium | 1,880 / — | 51.01 / 36.41 | — / — | 87.23 / **0.00** |
+| [PLLM novel approach A]{data-paper-rule=above} | Low | 210 / — | 8.26 / 12.79 | — / — | **19.77** / 59.81 |
 
 **Table 1.** Resource costs of one cold SDK request per case. Pairs show client /
 aggregate remote for RSS, CPU, and disk, and client-facing / between-remotes
-for network. Bold marks the highest reported value for each metric, including
-ties. Client RSS is the SDK process high-water mark and assigns the tier.
+for network. Bold marks the lowest reported cost on each side, including
+ties and excluding asterisked values. Client RSS is the SDK process high-water
+mark and assigns the tier.
 CPU runs from benchmark startup for the client and process start for named
 remote roles, through the first complete response. Network counts serialized
 bodies, including setup and recorded teardown. Between-remotes bytes are the
@@ -248,21 +246,23 @@ decimal; MiB is binary.
 
 | SDK case | First text (s) | Request (s) | Accepted tok/s | Covered online / total (MB) |
 | :--- | ---: | ---: | ---: | ---: |
-| *Prepared baseline* | *4.98* | *9.96* | ***0.201*** | *8.05 / 213.86* |
-| [SIGMA]{data-paper-rule=above} | 27.35 | 38.08 | 0.053 | **716.10** / **840.94** |
-| FuseFSS | 5.20 | 10.43 | 0.192 | 8.05 / 213.86 |
-| PUMA | 5.29 | 10.62 | 0.188 | 8.05 / 213.86 |
+| *Prepared baseline* | ***4.98*** | ***9.96*** | ***0.201*** | _**8.05** / 213.86_ |
+| [SIGMA]{data-paper-rule=above} | 27.35 | 38.08 | 0.053 | 716.10 / 840.94 |
+| FuseFSS | 5.20 | 10.43 | 0.192 | **8.05** / 213.86 |
+| PUMA | 5.29 | 10.62 | 0.188 | **8.05** / 213.86 |
 | Maverick | 5.38 | 10.70 | 0.187 | 8.01 / 214.65 |
-| ROSETTA | 5.99 | 12.00 | 0.167 | 8.05 / 213.86 |
+| ROSETTA | 5.99 | 12.00 | 0.167 | **8.05** / 213.86 |
 | CacheMir | 6.82 | 12.90 | 0.155 | 8.05 / 213.86 |
 | NEXUS | 9.95 | 18.25 | 0.110 | 8.05 / 213.86 |
 | THOR | 11.57 | 20.25 | 0.099 | 8.05 / 213.86 |
-| BumbleBee | 17.27 | 25.50 | 0.078 | 8.05 / 213.86 |
-| GKM | **76.06** | **76.79** | 0.026 | 44.52 / 87.23 |
-| [PLLM novel approach A]{data-paper-rule=above} | 6.96 | 11.97 | 0.167 | 10.51 / 79.58 |
+| BumbleBee | 17.27 | 25.50 | 0.078 | **8.05** / 213.86 |
+| GKM | 76.06 | 76.79 | 0.026 | 44.52 / 87.23 |
+| [PLLM novel approach A]{data-paper-rule=above} | 6.96 | 11.97 | 0.167 | 10.51 / **79.58** |
 
 **Table 2.** Response performance and covered traffic for the same requests.
-Bold marks the highest reported value for each metric, including ties.
+Bold marks the shortest times, highest accepted throughput, and lowest
+covered traffic, including ties. Traffic highlights exclude cases with
+omitted evaluator links (asterisked in Table 1).
 Accepted tokens per second use full-request time. Total traffic includes setup.
 
 Two cases fit Low in this workload. All twelve fit Medium and High because the
@@ -298,11 +298,7 @@ The prepared traffic ledger omits the separate CKKS and Maverick evaluator
 sockets. The named-provider CPU and memory counters omit these processes too.
 The available counters cannot give comparable all-role CPU or whole-host memory.
 The two-worker ledger excludes model descriptors and monitoring. Both ledgers
-exclude cold checkpoint distribution and transport overhead. The
-[benchmark guide](https://github.com/blairhudson/pllm/blob/main/examples/papers/runnable/README.md#reproduce-the-sdk-comparison)
-gives the commands and report fields. See
-[the claim-to-evidence matrix](https://github.com/blairhudson/pllm/blob/main/paper/CLAIMS-AND-EVIDENCE.md)
-for implementation evidence and historical results.
+exclude cold checkpoint distribution and transport overhead.
 
 # 4 Interpretation and research directions
 
