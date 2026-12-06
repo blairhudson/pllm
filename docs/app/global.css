@@ -137,6 +137,10 @@
   background: color-mix(in srgb, var(--accent) 88%, white);
 }
 
+#nd-page tr:has([data-paper-rule='above']) > td {
+  border-top: 1px solid var(--muted);
+}
+
 #nd-page .prose figure {
   margin: 1.5rem 0 2rem;
   max-width: 100%;

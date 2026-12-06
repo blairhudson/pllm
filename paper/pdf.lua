@@ -63,6 +63,11 @@ function Table(element)
   table.insert(output, "\\begin{tabularx}{\\linewidth}{@{}" .. table.concat(columns) .. "@{}}")
   table.insert(output, "\\toprule")
   for index, row in ipairs(all_rows) do
+    local first_block = row.cells[1].contents[1]
+    local first_inline = first_block and first_block.content and first_block.content[1]
+    if first_inline and first_inline.t == "Span" and first_inline.attributes["data-paper-rule"] == "above" then
+      table.insert(output, "\\midrule")
+    end
     local cells = {}
     for _, cell in ipairs(row.cells) do table.insert(cells, latex(cell.contents)) end
     table.insert(output, table.concat(cells, " & ") .. " \\\\")

@@ -39,7 +39,7 @@ see each value during both phases. Recent reviews identify comparison and
 reproducibility as open problems [@chen2026sok; @das2026comparability;
 @albadawi2026sok; @kei2026sok].
 
-We contribute a common execution and measurement interface [@pllm2026], a
+We contribute a common execution and measurement interface, a
 coupled vocabulary-boundary design, and a full-request comparison of that
 design with a prepared baseline and ten adaptations.
 The comparison fixes the checkpoint and request. It records differences in
@@ -196,7 +196,7 @@ THOR [@moon2024thor], [CacheMir](https://arxiv.org/abs/2602.11470v1), and
 [ROSETTA](https://arxiv.org/abs/2609.16915v1). The comparison measures
 PLLM adaptations on common weights. It does not validate the original systems.
 
-## 3.2 PLLM's coupled vocabulary boundary
+## 3.2 PLLM novel approach A: coupled vocabulary boundary
 
 Before the ten adaptations, we built a design that delegates both token lookup
 and the full output head while keeping the prepared decoder body. In the baseline,
@@ -209,7 +209,7 @@ The client reconstructs all vocabulary scores and selects the next token.
 Attention, nonlinear work, and cache state remain at the client.
 
 The contribution is the placement of both operations around the same prepared
-body [@pllm2026boundaryevidence]. The lookup and linear sharing primitives have
+body. The lookup and linear sharing primitives have
 prior art [@boyle2015fss; @boyle2016fss]. Neither boundary worker may combine its
 view with the other. The prepared body still requires separation of Preparation
 and Inference. The same-host run measures this implementation. It does not
@@ -219,9 +219,8 @@ establish security against joint observations across roles.
 
 | SDK case | Tier | Peak RSS (MiB) | CPU (s) | Disk | Network (MB) |
 | :--- | :--- | ---: | ---: | :---: | ---: |
-| PLLM coupled boundary | Low | 210 / — | 8.26 / 12.79 | — / — | 19.77 / 59.81 |
-| SIGMA | Low | 207 / — | 34.68 / 25.39 | — / — | 840.94 / 0.00 |
-| Prepared baseline | Medium | 462 / — | 6.28 / 9.28 | — / — | 154.05 / 59.81 |
+| *Prepared baseline* | *Medium* | *462 / —* | *6.28 / 9.28* | *— / —* | *154.05 / 59.81* |
+| [SIGMA]{data-paper-rule=above} | Low | 207 / — | 34.68 / 25.39 | — / — | 840.94 / 0.00 |
 | FuseFSS | Medium | 465 / — | 6.46 / 9.43 | — / — | 154.05 / 59.81 |
 | PUMA | Medium | 465 / — | 6.61 / 9.58 | — / — | 154.05 / 59.81 |
 | Maverick | Medium | 524 / — | 6.65 / 9.34* | — / — | 155.06 / 59.59* |
@@ -231,6 +230,7 @@ establish security against joint observations across roles.
 | THOR | Medium | 1,555 / — | 10.18 / 9.59* | — / — | 154.05 / 59.81* |
 | BumbleBee | Medium | 499 / — | 21.49 / 9.62 | — / — | 154.05 / 59.81 |
 | GKM | Medium | 1,880 / — | 51.01 / 36.41 | — / — | 87.23 / 0.00 |
+| [PLLM novel approach A]{data-paper-rule=above} | Low | 210 / — | 8.26 / 12.79 | — / — | 19.77 / 59.81 |
 
 **Table 1.** Resource costs of one cold SDK request per case. Pairs show client /
 aggregate remote for RSS, CPU, and disk, and client-facing / between-remotes
@@ -247,9 +247,8 @@ decimal; MiB is binary.
 
 | SDK case | First text (s) | Request (s) | Accepted tok/s | Covered online / total (MB) |
 | :--- | ---: | ---: | ---: | ---: |
-| PLLM coupled boundary | 6.96 | 11.97 | 0.167 | 10.51 / 79.58 |
-| SIGMA | 27.35 | 38.08 | 0.053 | 716.10 / 840.94 |
-| Prepared baseline | 4.98 | 9.96 | 0.201 | 8.05 / 213.86 |
+| *Prepared baseline* | *4.98* | *9.96* | *0.201* | *8.05 / 213.86* |
+| [SIGMA]{data-paper-rule=above} | 27.35 | 38.08 | 0.053 | 716.10 / 840.94 |
 | FuseFSS | 5.20 | 10.43 | 0.192 | 8.05 / 213.86 |
 | PUMA | 5.29 | 10.62 | 0.188 | 8.05 / 213.86 |
 | Maverick | 5.38 | 10.70 | 0.187 | 8.01 / 214.65 |
@@ -259,6 +258,7 @@ decimal; MiB is binary.
 | THOR | 11.57 | 20.25 | 0.099 | 8.05 / 213.86 |
 | BumbleBee | 17.27 | 25.50 | 0.078 | 8.05 / 213.86 |
 | GKM | 76.06 | 76.79 | 0.026 | 44.52 / 87.23 |
+| [PLLM novel approach A]{data-paper-rule=above} | 6.96 | 11.97 | 0.167 | 10.51 / 79.58 |
 
 **Table 2.** Response performance and covered traffic for the same requests.
 Accepted tokens per second use full-request time. Total traffic includes setup.
