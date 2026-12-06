@@ -345,12 +345,16 @@ fn main() -> Result<(), String> {
             _ => Err("expected scores and values".into()),
         }),
         #[cfg(unix)]
-        [flag] if flag == "--processes" => process::serve(),
+        [flag] if flag == "--processes" => process::serve(false),
         #[cfg(unix)]
-        [flag, role] if flag == "--evaluator" => {
+        [flag, mode] if flag == "--processes" && mode == "--keep-softmax-shared" => {
+            process::serve(true)
+        }
+        #[cfg(unix)]
+        [flag, role, mode] if flag == "--evaluator" => {
             // stdout and stderr are inherited peer sockets in this branch.
             std::panic::set_hook(Box::new(|_| {}));
-            if process::evaluator(role).is_err() {
+            if process::evaluator(role, mode).is_err() {
                 std::process::exit(1);
             }
             Ok(())

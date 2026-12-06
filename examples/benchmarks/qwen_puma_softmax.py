@@ -35,6 +35,32 @@ def multiply_q18(left, right):
     return rescale_interval(np.minimum.reduce(products), np.maximum.reduce(products))
 
 
+def softmax_weight_bounds(score_products):
+    """Enclose every score and PUMA softmax rounding without opening the weights."""
+    score_lo, score_hi = rescale_interval(score_products, score_products)
+    shifted_lo, shifted_hi = score_lo - score_hi.max(), score_hi - score_lo.max()
+    cutoff = -14 * Q18
+    exp_lo = Q18 + np.maximum(shifted_lo, cutoff + 1) // 32
+    exp_hi = Q18 - (-shifted_hi.clip(min=cutoff + 1, max=0) // 32)
+    for _ in range(5):
+        exp_lo, exp_hi = rescale_interval(exp_lo**2, exp_hi**2)
+    exp_lo = np.where(shifted_lo > cutoff, exp_lo, 0)
+    exp_hi = np.where(shifted_hi > cutoff, exp_hi, 0)
+    inverses = []
+    for total in range(max(Q18, int(exp_lo.sum())), int(exp_hi.sum()) + 1):
+        factor = 1 << (36 - total.bit_length())
+        scaled_lo, scaled_hi = multiply_q18((total, total), (factor, factor))
+        guess = (763940 - 2 * scaled_hi, 763940 - 2 * scaled_lo)
+        inverse = multiply_q18(guess, (factor, factor))
+        product_lo, product_hi = multiply_q18((total, total), inverse)
+        error = (Q18 - product_hi, Q18 - product_lo)
+        correction = multiply_q18(inverse, (Q18 + error[0], Q18 + error[1]))
+        square_lo, square_hi = multiply_q18(error, error)
+        inverses.append(multiply_q18(correction, (Q18 + square_lo, Q18 + square_hi)))
+    inverse = (min(lo for lo, _ in inverses), max(hi for _, hi in inverses))
+    return multiply_q18((exp_lo, exp_hi), inverse)
+
+
 def check_rmsnorm(result, hidden, gamma):
     """Bound every floor/ceil choice in the source Q18 sequence."""
     lo, hi = rescale_interval(*hidden)
@@ -93,7 +119,8 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None, projecti
         key_t_q18 = np.rint(keys.T * Q18).astype(np.int64)
         # Independent clear score reference from the original operands. The
         # probe never returns reconstructed scores in shared-score mode.
-        scores_q18 = np.rint((query_q18 @ key_t_q18) / Q18).astype(np.int64)
+        score_products = query_q18 @ key_t_q18
+        scores_q18 = np.rint(score_products / Q18).astype(np.int64)
         inputs = [query_q18.tolist(), key_t_q18.ravel().tolist(), values_q18.ravel().tolist()]
         if projection is not None:
             inputs = [
@@ -110,10 +137,19 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None, projecti
             if gamma is not None:
                 inputs.append(gamma.tolist() if len(scores) == 1 else [])
     report = exchange(probe, inputs)
-    weights_q18 = np.asarray(report.pop("weights_q18"), dtype=np.int64)
+    weights = report.pop("weights_q18", None)
     # A complete signed dot product must round once, to either adjacent Q18 word.
-    dot_q36 = weights_q18 @ values_q18
-    lower, upper = rescale_interval(dot_q36, dot_q36)
+    if weights is None:
+        if query is None or gamma is None or report["softmax_reply_bytes"] != 0:
+            raise RuntimeError("Expected PUMA audit weights outside the shared softmax schedule")
+        weight_lo, weight_hi = softmax_weight_bounds(score_products)
+    else:
+        weight_lo = weight_hi = np.asarray(weights, dtype=np.int64)
+    positive, negative = values_q18.clip(min=0), values_q18.clip(max=0)
+    lower, upper = rescale_interval(
+        weight_lo @ positive + weight_hi @ negative,
+        weight_hi @ positive + weight_lo @ negative,
+    )
     hidden_bounds = None
     if projection is None:
         context_q18 = np.asarray(report.pop("context_q18"), dtype=np.int64)
@@ -141,7 +177,7 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None, projecti
             report.update(check_rmsnorm(normalized, hidden_bounds, gamma))
             report["checked_normalized_hidden_q18_values"] = normalized.size
             result = normalized.astype(np.float64) / Q18
-    probabilities = weights_q18.astype(np.float64) / Q18
+    probabilities = None if weights is None else weight_lo.astype(np.float64) / Q18
     # Floating counterpart of the Q18 source recipe: strict cutoff, five
     # squarings, then the source reciprocal with two correction factors.
     shifted = (scores_q18 - scores_q18.max()) / Q18
@@ -155,14 +191,17 @@ def puma_attention_row(probe, scores, values, *, query=None, keys=None, projecti
     exact = np.exp(scores - scores.max())
     exact /= exact.sum()
     report["causal_width"] = len(scores)
-    report["max_abs_q18_error_vs_clear_recipe"] = float(np.max(np.abs(probabilities - reference)))
+    if probabilities is None:
+        report["max_softmax_interval_q18_words"] = int(np.max(weight_hi - weight_lo))
+    else:
+        report["max_abs_q18_error_vs_clear_recipe"] = float(np.max(np.abs(probabilities - reference)))
+        if report["max_abs_q18_error_vs_clear_recipe"] > 0.004:
+            raise RuntimeError(f"Replicated Q18 softmax exceeds the recipe error envelope: {report}")
     report["max_abs_clear_recipe_error_vs_exact_softmax"] = float(np.max(np.abs(reference - exact)))
     if query is not None:
         report["max_abs_score_encoding_error_vs_clear_dot"] = float(
             np.max(np.abs(scores_q18 / Q18 - scores))
         )
-    if report["max_abs_q18_error_vs_clear_recipe"] > 0.004:
-        raise RuntimeError(f"Replicated Q18 softmax exceeds the recipe error envelope: {report}")
     return result, probabilities, report, hidden_bounds
 
 
@@ -198,7 +237,8 @@ def evaluate_rows(
             report[metric] = float(np.max(np.abs(result - reference)))
             projected.append(result)
         reports.append(report)
-        weights[0, 0, row, :width] = weights.new_tensor(probabilities)
+        if probabilities is not None:
+            weights[0, 0, row, :width] = weights.new_tensor(probabilities)
     phases.append({"phase": "prefill" if rows > 1 else "decode", "rows": reports})
     return np.asarray(projected)
 
@@ -223,6 +263,7 @@ def attention(
 
 def benchmark(
     executable, *, isolated=False, shared_scores=False, resident_cache=False, residual_add=False, rmsnorm=False,
+    keep_softmax_shared=False,
 ):
     from contextlib import ExitStack
 
@@ -302,6 +343,8 @@ def benchmark(
     command = [str(executable)]
     if isolated:
         command.append("--processes")
+    if keep_softmax_shared:
+        command.append("--keep-softmax-shared")
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as probe:
         try:
             eager = modeling_qwen2.eager_attention_forward
@@ -321,6 +364,8 @@ def benchmark(
     if rmsnorm and len(block_finishes) != len(phases):
         raise RuntimeError("PUMA RMSNorm block did not finish both phases")
     rows = [row for phase in phases for row in phase["rows"]]
+    if keep_softmax_shared and any(row["softmax_reply_bytes"] != 0 for row in rows):
+        raise RuntimeError("A shared softmax row returned probability shares")
     report = {
         "model": MODEL, "revision": REVISION, "prompt": PROMPT, "layer": 0, "query_head": 0,
         "scope": "Three party-local PUMA Q18 executors run max, clipped exponential, reciprocal, and shared "
@@ -343,6 +388,7 @@ def benchmark(
             "The benchmark assumes non-collusion and honest local roles; it does not qualify production privacy."
         )
         report["evaluator_processes"] = 3
+        report["softmax_reply_bytes"] = sum(row["softmax_reply_bytes"] for row in rows)
         report["socket_peer_bytes_including_setup_and_barriers"] = sum(
             sum(sum(link) for link in row["socket_peer_bytes_including_setup_and_barriers"]) for row in rows
         )
@@ -379,8 +425,10 @@ def benchmark(
                 "head. They evaluate QK, clipped softmax, weighted V, public output projection, residual add, Q36 to "
                 "Q18 truncation and full-width Q18 RMSNorm. Unnormalized residual shares stay with the evaluators. "
                 "The trusted harness reconstructs RMSNorm output for the clear MLP and shares the MLP result. "
-                "Evaluators add it to the retained residual locally and return block-output shares. Probability shares "
-                "also go to the trusted oracle. Actual selected token feeds cached decode. Other heads, projections, "
+                "Evaluators add it to the retained residual locally and return block-output shares. "
+                + ("Probability shares stay with evaluators; the trusted oracle derives integer bounds from Q/K. "
+                   if keep_softmax_shared else "Probability shares also go to the trusted oracle. ")
+                + "Actual selected token feeds cached decode. Other heads, projections, "
                 "model operations and token selection remain trusted. This is a numerical reference."
             )
             report["public_norm_setup_bytes"] = sum(row["public_norm_setup_bytes"] for row in rows)
@@ -414,6 +462,7 @@ def main():
     parser.add_argument("--resident-cache", action="store_true", help="Retain role-local K/V and project shared context.")
     parser.add_argument("--residual-add", action="store_true", help="Add shares of the residual to the shared projection.")
     parser.add_argument("--rmsnorm", action="store_true", help="Normalize the shared residual before the trusted MLP.")
+    parser.add_argument("--keep-softmax-shared", action="store_true", help="Skip softmax openings in the RMSNorm probe.")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
@@ -426,10 +475,13 @@ def main():
         parser.error("--residual-add requires --resident-cache")
     if args.rmsnorm and not args.residual_add:
         parser.error("--rmsnorm requires --residual-add")
+    if args.keep_softmax_shared and not args.rmsnorm:
+        parser.error("--keep-softmax-shared requires --rmsnorm")
     report = benchmark(
         args.probe.resolve(strict=True), isolated=args.processes,
         shared_scores=args.shared_scores, resident_cache=args.resident_cache,
         residual_add=args.residual_add, rmsnorm=args.rmsnorm,
+        keep_softmax_shared=args.keep_softmax_shared,
     )
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)

@@ -361,6 +361,7 @@ fn evaluator_row(
     mesh: &mut Mesh,
     header: u8,
     cache: &mut ResidentKv,
+    keep_softmax_shared: bool,
 ) -> Result<()> {
     let shared_scores = header & SHARED_SCORES != 0;
     let resident = header & RESIDENT_KV != 0;
@@ -371,6 +372,7 @@ fn evaluator_row(
         || (resident && !shared_scores)
         || (add_residual && !resident)
         || (normalize && !add_residual)
+        || (keep_softmax_shared && !normalize)
     {
         return Err("invalid PUMA causal width".into());
     }
@@ -574,7 +576,11 @@ fn evaluator_row(
     };
     let evaluation_ns = started.elapsed().as_nanos() as u64;
     checked(client.write_all(&[0]))?;
-    for share in [weights.first(), weights.second(), result[0], result[1]] {
+    if !keep_softmax_shared {
+        write_words(client, weights.first())?;
+        write_words(client, weights.second())?;
+    }
+    for share in result {
         write_words(client, share)?;
     }
     if normalize {
@@ -609,7 +615,12 @@ fn finish_block(client: &mut UnixStream, cache: &mut ResidentKv) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn evaluator(role: &str) -> Result<()> {
+pub(super) fn evaluator(role: &str, mode: &str) -> Result<()> {
+    let keep_softmax_shared = match mode {
+        "shared" => true,
+        "audit" => false,
+        _ => return Err("invalid PUMA softmax output mode".into()),
+    };
     let party = match role {
         "0" => Party::P0,
         "1" => Party::P1,
@@ -642,7 +653,13 @@ pub(super) fn evaluator(role: &str) -> Result<()> {
         let result = if width == [FINISH_BLOCK] {
             finish_block(&mut client, &mut cache)
         } else {
-            evaluator_row(&mut client, &mut mesh, width[0], &mut cache)
+            evaluator_row(
+                &mut client,
+                &mut mesh,
+                width[0],
+                &mut cache,
+                keep_softmax_shared,
+            )
         };
         if let Err(error) = result {
             let bytes = error.as_bytes();
@@ -661,16 +678,18 @@ struct Evaluators {
     resident_width: usize,
     resident_flags: u8,
     finished_width: usize,
+    keep_softmax_shared: bool,
 }
 
 impl Evaluators {
-    fn launch() -> Result<Self> {
+    fn launch(keep_softmax_shared: bool) -> Result<Self> {
         let mut evaluators = Self {
             children: Vec::new(),
             clients: Vec::new(),
             resident_width: 0,
             resident_flags: 0,
             finished_width: 0,
+            keep_softmax_shared,
         };
         let executable = checked(std::env::current_exe())?;
         // Pair i connects party i's next socket to party i+1's previous socket.
@@ -687,7 +706,15 @@ impl Evaluators {
             let stderr = peers[party.next().next() as usize].1.take().unwrap();
             let child = checked(
                 Command::new(&executable)
-                    .args(["--evaluator", &i.to_string()])
+                    .args([
+                        "--evaluator",
+                        &i.to_string(),
+                        if keep_softmax_shared {
+                            "shared"
+                        } else {
+                            "audit"
+                        },
+                    ])
                     .stdin(Stdio::from(OwnedFd::from(worker)))
                     .stdout(Stdio::from(OwnedFd::from(stdout)))
                     .stderr(Stdio::from(OwnedFd::from(stderr)))
@@ -765,6 +792,9 @@ impl Evaluators {
                 )
             }
         };
+        if self.keep_softmax_shared && header & RMS_NORM == 0 {
+            return Err("keeping softmax shared requires the RMSNorm schedule".into());
+        }
         let (_, _, mass) = checked(row_program(width))?;
         let words = inputs.iter().map(Vec::len).sum::<usize>();
         let residual = input.get(4);
@@ -804,6 +834,7 @@ impl Evaluators {
         } else {
             FEATURES
         };
+        let weight_words = if self.keep_softmax_shared { 0 } else { width };
         for (i, socket) in self.clients.iter_mut().enumerate() {
             let [failure] = match read(socket) {
                 Ok(status) => status,
@@ -822,8 +853,8 @@ impl Evaluators {
                 continue;
             }
             outputs.push([
-                read_words(socket, width)?,
-                read_words(socket, width)?,
+                read_words(socket, weight_words)?,
+                read_words(socket, weight_words)?,
                 read_words(socket, result_len)?,
                 read_words(socket, result_len)?,
             ]);
@@ -845,7 +876,11 @@ impl Evaluators {
                 (&outputs[i][index][..], &outputs[i][index + 1][..])
             })))
         };
-        let mut row = checked(row_output(output(0)?, output(2)?, mass))?;
+        let mut row = if self.keep_softmax_shared {
+            json!({"context_q18": output(2)?})
+        } else {
+            checked(row_output(output(0)?, output(2)?, mass))?
+        };
         if header & RESIDENT_KV != 0 {
             self.resident_width = width;
             self.resident_flags = header & (RESIDUAL_ADD | RMS_NORM);
@@ -873,7 +908,9 @@ impl Evaluators {
         let words = words + residual.map_or(0, Vec::len);
         let norm_setup = gamma.as_ref().map_or(0, |gamma| 3 * gamma.len() * 8);
         row["client_request_bytes"] = json!(3 * (33 + 16 * words) + setup + norm_setup);
-        row["client_reply_bytes_including_telemetry"] = json!(3 * (16 * (width + result_len) + 73));
+        row["client_reply_bytes_including_telemetry"] =
+            json!(3 * (16 * (weight_words + result_len) + 73));
+        row["softmax_reply_bytes"] = json!(3 * 16 * weight_words);
         if header & RESIDENT_KV != 0 {
             row["public_projection_setup_bytes"] = json!(setup);
         }
@@ -952,8 +989,8 @@ impl Drop for Evaluators {
     }
 }
 
-pub(super) fn serve() -> Result<()> {
-    let mut evaluators = Evaluators::launch()?;
+pub(super) fn serve(keep_softmax_shared: bool) -> Result<()> {
+    let mut evaluators = Evaluators::launch(keep_softmax_shared)?;
     super::serve(7, |input| evaluators.evaluate(input))?;
     evaluators.finish()
 }

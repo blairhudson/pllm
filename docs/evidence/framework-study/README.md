@@ -449,6 +449,16 @@ run. This covers one protected head feeding full-width normalization. The MLP,
 other heads, embeddings and token selection remain in the trusted harness;
 trained decoder admission and whole-block truncation qualification are unchanged.
 
+The [shared-softmax run](qwen-puma-shared-softmax.json) uses the same schedule
+without returning any probability shares. The trusted oracle bounds the value
+sum from quantized Q/K/V and the PUMA equations, then checks normalization and
+the block output. Across three fresh-share runs, both tokens matched FP32 and
+all 4,480 Q18 normalization and 4,480 Q36 block-output checks passed per run.
+The widest softmax bound spanned 66 Q18 words. The run used the same 813 peer
+rounds and saved 720 reply bytes versus the audit run, for 3,984,332 total
+role-link bytes. First token took 0.174–0.592 seconds including the oracle,
+versus 0.163 seconds in the paired audit run.
+
 ```sh
 mkdir -p target
 build_dir=$(mktemp -d "$PWD/target/puma-softmax.XXXXXXXX")
@@ -469,6 +479,8 @@ For the residual handoff add `--residual-add` to that command and write
 `--output target/qwen-puma-resident-residual.json`.
 For the shared normalization run add `--rmsnorm` to the residual handoff
 command and write `--output target/qwen-puma-resident-rmsnorm.json`.
+To keep probabilities shared, also add `--keep-softmax-shared` and write
+`--output target/qwen-puma-shared-softmax.json`.
 
 ### Maverick coded projection in a separate process
 
