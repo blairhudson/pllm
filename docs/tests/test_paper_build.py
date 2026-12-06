@@ -21,7 +21,10 @@ DOWNLOADS = ROOT / "docs/public/downloads"
 
 class PaperBuildTests(unittest.TestCase):
     def test_abstracts_use_full_width_and_body_typography(self) -> None:
-        for name in ("paper", "low-memory"):
+        for name, first_heading in (
+            ("paper", "1 Private inference in PLLM"),
+            ("low-memory", "1 Introduction"),
+        ):
             with self.subTest(paper=name):
                 layout = ET.fromstring(subprocess.check_output([
                     "pdftohtml", "-xml", "-stdout", "-zoom", "1", "-i",
@@ -37,7 +40,7 @@ class PaperBuildTests(unittest.TestCase):
                            if text.startswith("This manuscript is a draft."))
                 abstract = [line for line, _ in rows[start:end]]
                 introduction = next(i for i, (_, text) in enumerate(rows)
-                                    if text == "1 Introduction")
+                                    if text == first_heading)
                 # Use the first body row after the heading, not mutable prose.
                 body = rows[introduction + 1][0]
                 self.assertGreater(float(body.attrib["top"]),
@@ -169,7 +172,7 @@ class PaperBuildTests(unittest.TestCase):
 
     def test_arxiv_archive_compiles_without_repository_inputs(self) -> None:
         for name, source, limit, marker in (
-            ("paper", "manuscript.md", 20, "P1-D"),
+            ("paper", "manuscript.md", 20, "One cold SDK request per case"),
             ("low-memory", "low-memory.md", 16,
              "A tenfold claim must use unrounded matched peak observations"),
         ):
@@ -205,7 +208,7 @@ class PaperBuildTests(unittest.TestCase):
                 self.assertLessEqual(int(pages), limit)
                 self.assertIn("612 x 792 pts", info)
                 text = subprocess.check_output(["pdftotext", str(directory / "main.pdf"), "-"], text=True)
-                self.assertIn(marker, " ".join(text.split()), "Draft evidence gates must survive publication")
+                self.assertIn(marker, " ".join(text.split()), "Evidence scope must survive publication")
 
     def test_generated_outputs_are_untracked(self) -> None:
         output = subprocess.check_output([
@@ -216,9 +219,9 @@ class PaperBuildTests(unittest.TestCase):
         ], cwd=ROOT, text=True)
         self.assertEqual(output, "", "Generated papers must not be committed")
 
-    def test_historical_tables_keep_scope_captions_on_the_same_pdf_page(self) -> None:
+    def test_result_tables_keep_scope_captions_on_the_same_pdf_page(self) -> None:
         for name, row_marker, caption in (
-            ("paper", "Serial digit8 issuance", "Original 150+8 tier cohort"),
+            ("paper", "716.10 / 840.94", "One cold SDK request per case"),
             ("paper", "Offset seed-first", "Local link-emulation results (W1)"),
             ("low-memory", "230.56", "Retained source-present cohorts"),
         ):
