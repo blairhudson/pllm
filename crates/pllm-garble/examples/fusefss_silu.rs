@@ -42,7 +42,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if mode.as_deref() == Some(OsStr::new("--process-projection")) {
         return process::run_projection();
     } else if mode.as_deref() == Some(OsStr::new("--process-attention")) {
-        return process::run_attention();
+        return process::run_attention(false);
+    } else if mode.as_deref() == Some(OsStr::new("--process-attention-split")) {
+        return process::run_attention(true);
     }
     let inputs: Vec<i64> = serde_json::from_reader(io::stdin().lock())?;
     if inputs.is_empty() || inputs.iter().any(|&x| x < RANGE.min || x > RANGE.max) {

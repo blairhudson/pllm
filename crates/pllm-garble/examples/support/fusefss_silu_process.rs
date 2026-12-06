@@ -32,6 +32,7 @@ const GATED_RANGE: gates::InputRange = gates::InputRange {
 };
 const MAX_GATED_Q12: u64 = 128 * 128 * 4096;
 const ATTENTION_MODE: u8 = 3;
+const ATTENTION_SPLIT_MODE: u8 = 4;
 const MAX_ATTENTION_TOKENS: usize = 8;
 const MAX_ATTENTION_CHANNELS: usize = 64;
 const ATTENTION_SCORE: gates::InputRange = gates::InputRange {
@@ -217,8 +218,15 @@ pub(super) fn worker(role: u8) -> Result<()> {
         return Err("invalid FuseFSS input count".into());
     }
     let mode = read::<1>(&mut client)?[0];
-    if mode == ATTENTION_MODE {
-        return attention_worker(role, session, count, &mut client, &mut peer);
+    if matches!(mode, ATTENTION_MODE | ATTENTION_SPLIT_MODE) {
+        return attention_worker(
+            role,
+            session,
+            count,
+            mode == ATTENTION_SPLIT_MODE,
+            &mut client,
+            &mut peer,
+        );
     }
     let projection = match mode {
         0 => None,
@@ -358,7 +366,7 @@ impl AttentionShape {
         self.tokens * (1 + self.channels)
     }
 
-    fn plan(self, budget: &Budget) -> Result<Plan<'_>> {
+    fn plans(self, budget: &Budget, split: bool) -> Result<Vec<Plan<'_>>> {
         let cache = native(SourceTableCache::new(
             [4; 32],
             Limits {
@@ -367,14 +375,29 @@ impl AttentionShape {
             },
             budget,
         ))?;
-        Ok(native(gates::attention_value_cached(
-            &[ATTENTION_SCORE; MAX_ATTENTION_TOKENS][..self.tokens],
-            &[true; MAX_ATTENTION_TOKENS][..self.tokens],
-            self.channels,
-            ATTENTION_VALUE,
-            &cache,
-        ))?
-        .0)
+        let scores = [ATTENTION_SCORE; MAX_ATTENTION_TOKENS];
+        let active = [true; MAX_ATTENTION_TOKENS];
+        let scores = &scores[..self.tokens];
+        let active = &active[..self.tokens];
+        if split {
+            let (softmax, _) = native(gates::softmax_cached(scores, active, &cache))?;
+            let (sum, _) = native(gates::weighted_values(
+                active,
+                self.channels,
+                ATTENTION_VALUE,
+                budget,
+            ))?;
+            Ok(vec![softmax, sum])
+        } else {
+            let (combined, _) = native(gates::attention_value_cached(
+                scores,
+                active,
+                self.channels,
+                ATTENTION_VALUE,
+                &cache,
+            ))?;
+            Ok(vec![combined])
+        }
     }
 
     fn context(self, plan: &Plan<'_>, session: [u8; 32]) -> Context {
@@ -396,20 +419,45 @@ fn attention_worker(
     role: u8,
     session: [u8; 32],
     tokens: usize,
+    split: bool,
     client: &mut UnixStream,
     peer: &mut UnixStream,
 ) -> Result<()> {
     let channels = u32::from_le_bytes(read(client)?) as usize;
     let shape = AttentionShape::new(tokens, channels)?;
     let budget = native(Budget::new(MAX_ALLOCATION_BYTES))?;
-    let plan = shape.plan(&budget)?;
-    let schedule = native(Schedule::new(&plan))?;
-    let (input, _) = words(client, shape.input_count())?;
-    let peer_bytes = evaluate(
-        &plan,
+    let plans = shape.plans(&budget, split)?;
+    let (mut input, _) = words(client, shape.input_count())?;
+    let mut peer_bytes = 0;
+    if let [softmax, _] = plans.as_slice() {
+        let schedule = native(Schedule::new(softmax))?;
+        let mut probabilities = Zeroizing::new(vec![0; tokens]);
+        peer_bytes += evaluate(
+            softmax,
+            &schedule,
+            &budget,
+            shape.context(softmax, session),
+            role,
+            &input[..tokens],
+            client,
+            peer,
+            |output, _| {
+                if output.len() != tokens {
+                    return Err("invalid FuseFSS probability share length".into());
+                }
+                probabilities.copy_from_slice(output);
+                Ok(())
+            },
+        )?;
+        input[..tokens].copy_from_slice(&probabilities);
+    }
+    let plan = plans.last().expect("attention builds at least one circuit");
+    let schedule = native(Schedule::new(plan))?;
+    peer_bytes += evaluate(
+        plan,
         &schedule,
         &budget,
-        shape.context(&plan, session),
+        shape.context(plan, session),
         role,
         &input,
         client,
@@ -426,7 +474,7 @@ fn attention_worker(
     Ok(())
 }
 
-pub(super) fn run_attention() -> Result<()> {
+pub(super) fn run_attention(split: bool) -> Result<()> {
     let (scores, values): (Vec<i64>, Vec<Vec<i64>>) =
         serde_json::from_reader(io::stdin().lock().take(16 << 10))?;
     let shape = AttentionShape::new(scores.len(), values.first().map_or(0, Vec::len))?;
@@ -445,8 +493,7 @@ pub(super) fn run_attention() -> Result<()> {
     }
     let started = Instant::now();
     let budget = native(Budget::new(MAX_ALLOCATION_BYTES))?;
-    let plan = shape.plan(&budget)?;
-    let schedule = native(Schedule::new(&plan))?;
+    let plans = shape.plans(&budget, split)?;
     let mut session = [0; 32];
     getrandom::fill(&mut session).map_err(|error| error.to_string())?;
     let (mut workers, mut processes) = spawn_workers()?;
@@ -454,7 +501,12 @@ pub(super) fn run_attention() -> Result<()> {
     for channel in &mut workers {
         channel.write_all(&session)?;
         channel.write_all(&(shape.tokens as u32).to_le_bytes())?;
-        channel.write_all(&[ATTENTION_MODE])?;
+        let mode = if split {
+            ATTENTION_SPLIT_MODE
+        } else {
+            ATTENTION_MODE
+        };
+        channel.write_all(&[mode])?;
         channel.write_all(&(shape.channels as u32).to_le_bytes())?;
         client_setup_bytes += 41;
     }
@@ -462,22 +514,27 @@ pub(super) fn run_attention() -> Result<()> {
         &mut workers,
         scores.into_iter().chain(values.into_iter().flatten()),
     )?;
-    let (dealer_packet_bytes, dealer_issue_seconds) = send_material(
-        &mut workers,
-        &plan,
-        &schedule,
-        shape.context(&plan, session),
-    )?;
+    let mut dealer_packet_bytes = 0;
+    let mut dealer_issue_seconds = 0.0;
+    let mut dealer_material_steps = 0;
+    let mut peer_rounds = 0;
+    let mut peer_bound = 0;
+    for plan in &plans {
+        let schedule = native(Schedule::new(plan))?;
+        let (bytes, seconds) =
+            send_material(&mut workers, plan, &schedule, shape.context(plan, session))?;
+        dealer_packet_bytes += bytes;
+        dealer_issue_seconds += seconds;
+        dealer_material_steps += schedule.material_steps().count();
+        let resources = schedule.resources();
+        peer_rounds += resources.rounds;
+        peer_bound += 2 * resources.rounds * (4 + resources.largest_frame_bytes);
+    }
     let mut context = Vec::with_capacity(shape.channels);
     client_share_bytes += release(&mut workers, shape.channels, &mut context)?;
     // Include the two evaluator telemetry words in client traffic.
     client_share_bytes += 16;
-    let resources = schedule.resources();
-    let peer_frame_bytes = finish_workers(
-        &mut workers,
-        &mut processes,
-        2 * resources.rounds * (4 + resources.largest_frame_bytes),
-    )?;
+    let peer_frame_bytes = finish_workers(&mut workers, &mut processes, peer_bound)?;
     println!(
         "{}",
         json!({
@@ -486,9 +543,9 @@ pub(super) fn run_attention() -> Result<()> {
             "client_share_bytes": client_share_bytes,
             "dealer_packet_bytes": dealer_packet_bytes,
             "dealer_issue_seconds": dealer_issue_seconds,
-            "dealer_material_steps": schedule.material_steps().count(),
+            "dealer_material_steps": dealer_material_steps,
             "peer_frame_bytes": peer_frame_bytes,
-            "peer_rounds": resources.rounds,
+            "peer_rounds": peer_rounds,
             "process_wall_seconds": started.elapsed().as_secs_f64(),
             "evaluator_processes": processes.len(),
         }),

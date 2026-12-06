@@ -413,9 +413,6 @@ pub fn attention_value_cached<'a>(
     value_range: InputRange,
     cache: &super::cache::SourceTableCache<'a>,
 ) -> Result<(Plan<'a>, OutputLayout), Error> {
-    if !(1..=4096).contains(&channels) {
-        return Err(Error::Domain);
-    }
     softmax_inner(
         scores,
         active,
@@ -423,6 +420,73 @@ pub fn attention_value_cached<'a>(
         Some(cache),
         Some((channels, value_range)),
     )
+}
+
+/// Consume additive Q12 probability shares and token-major Q12 value shares
+/// from a separate circuit. Only the Q24 context shares leave this circuit.
+/// Active probabilities must reconstruct to codes in `[0, 4096]`.
+pub fn weighted_values<'a>(
+    active: &[bool],
+    channels: usize,
+    value_range: InputRange,
+    budget: &'a Budget,
+) -> Result<(Plan<'a>, OutputLayout), Error> {
+    const PROBABILITY_RANGES: [InputRange; 1024] = [InputRange { min: 0, max: 4096 }; 1024];
+    let ranges = PROBABILITY_RANGES
+        .get(..active.len())
+        .ok_or(Error::Domain)?;
+    let k = check_softmax(ranges, active)?;
+    check_value_sum(k, channels, value_range)?;
+    let _scratch = budget.reserve(LOWERING_SCRATCH_BYTES)?;
+    let mut b = builder_source_with_values(
+        b"weighted-values-q24",
+        ranges,
+        active,
+        k,
+        budget,
+        source_digest(),
+        Some((channels, value_range)),
+    )?;
+    let zero = b.constant(50, 0)?;
+    let mut probabilities = [zero; 1024];
+    for (token, &enabled) in active.iter().enumerate() {
+        if enabled {
+            probabilities[token] = b.input(token)?;
+        }
+    }
+    value_sum(b, active, channels, zero, &probabilities[..active.len()])
+}
+
+fn check_value_sum(k: usize, channels: usize, value_range: InputRange) -> Result<(), Error> {
+    if !(1..=4096).contains(&channels) {
+        return Err(Error::Domain);
+    }
+    let (lo, hi) = value_range.checked()?;
+    // Bound every partial sum, including when all tokens have the same sign.
+    mul(4096 * k as i128, lo.abs().max(hi.abs()))?;
+    Ok(())
+}
+
+fn value_sum<'a>(
+    mut b: Builder<'a>,
+    active: &[bool],
+    channels: usize,
+    zero: Value,
+    probabilities: &[Value],
+) -> Result<(Plan<'a>, OutputLayout), Error> {
+    let mut context = Vec::with_capacity(channels);
+    for channel in 0..channels {
+        let mut sum = zero;
+        for (token, &enabled) in active.iter().enumerate() {
+            if enabled {
+                let value = b.input(active.len() + token * channels + channel)?;
+                let weighted = b.multiply(probabilities[token], value)?;
+                sum = b.add(sum, weighted)?;
+            }
+        }
+        context.push(sum);
+    }
+    finish(b, &context, &[])
 }
 
 fn softmax_inner<'a>(
@@ -433,11 +497,8 @@ fn softmax_inner<'a>(
     values: Option<(usize, InputRange)>,
 ) -> Result<(Plan<'a>, OutputLayout), Error> {
     let k = check_softmax(ranges, active)?;
-    if let Some((_, value_range)) = values {
-        let (lo, hi) = value_range.checked()?;
-        // Each source Q12 weight is in [0, 4096]. Bound every partial
-        // sum, including when all active tokens have the same sign.
-        mul(4096 * k as i128, lo.abs().max(hi.abs()))?;
+    if let Some((channels, value_range)) = values {
+        check_value_sum(k, channels, value_range)?;
     }
     let _scratch = budget.reserve(LOWERING_SCRATCH_BYTES)?;
     let gate: &[u8] = if values.is_some() {
@@ -506,19 +567,7 @@ fn softmax_inner<'a>(
         }
     }
     if let Some((channels, _)) = values {
-        let mut context = Vec::with_capacity(channels);
-        for channel in 0..channels {
-            let mut sum = zero;
-            for (token, &enabled) in active.iter().enumerate() {
-                if enabled {
-                    let value = b.input(ranges.len() + token * channels + channel)?;
-                    let weighted = b.multiply(outputs[token], value)?;
-                    sum = b.add(sum, weighted)?;
-                }
-            }
-            context.push(sum);
-        }
-        return finish(b, &context, &[]);
+        return value_sum(b, active, channels, zero, &outputs[..ranges.len()]);
     }
     finish(
         b,

@@ -1,0 +1,114 @@
+{
+  "model": "Qwen/Qwen2.5-0.5B-Instruct",
+  "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+  "prompt": "The quick brown fox",
+  "layer": 0,
+  "query_head": 0,
+  "schedule": "split-circuits",
+  "scope": "One Qwen head. The trusted harness computes QK and shares scores and V with two non-colluding evaluator processes. The evaluators consume their probability shares locally in the value sum and return only Q24 context shares. The harness issues input-independent dealer material and independently computes clear controls. Processes restart per row. Selected token feedback drives cached decode; remaining model operations stay with the trusted harness.",
+  "selected_ids": [
+    34208,
+    916
+  ],
+  "fp32_selected_ids": [
+    34208,
+    916
+  ],
+  "checked_context_values": 320,
+  "max_abs_approximation_error_vs_fp32": 0.0008688494563102722,
+  "protocol_error_q24": 0,
+  "peer_rounds": 126,
+  "dealer_material_steps": 1215,
+  "dealer_issue_seconds": 0.01256424699999999,
+  "client_setup_bytes": 410,
+  "client_share_bytes": 20880,
+  "dealer_packet_bytes": 816992,
+  "peer_frame_bytes": 261200,
+  "all_role_link_bytes": 1099482,
+  "first_token_seconds_with_oracle": 0.18143837503157556,
+  "generation_seconds_with_oracle": 0.25188775011338294,
+  "wall_seconds": 0.25203329091891646,
+  "control_seconds": 0.13078362494707108,
+  "phases": [
+    {
+      "phase": "prefill",
+      "rows": [
+        {
+          "client_setup_bytes": 82,
+          "client_share_bytes": 2096,
+          "dealer_issue_seconds": 0.0008900830000000003,
+          "dealer_material_steps": 81,
+          "dealer_packet_bytes": 53872,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 17664,
+          "peer_rounds": 17,
+          "process_wall_seconds": 0.008841709,
+          "checked_context_values": 64,
+          "causal_width": 1,
+          "max_abs_approximation_error_vs_fp32": 0.0001217033714056015
+        },
+        {
+          "client_setup_bytes": 82,
+          "client_share_bytes": 3136,
+          "dealer_issue_seconds": 0.001709995000000001,
+          "dealer_material_steps": 162,
+          "dealer_packet_bytes": 108096,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 34944,
+          "peer_rounds": 21,
+          "process_wall_seconds": 0.01348975,
+          "checked_context_values": 64,
+          "causal_width": 2,
+          "max_abs_approximation_error_vs_fp32": 0.0008688494563102722
+        },
+        {
+          "client_setup_bytes": 82,
+          "client_share_bytes": 4176,
+          "dealer_issue_seconds": 0.0024109159999999986,
+          "dealer_material_steps": 243,
+          "dealer_packet_bytes": 162320,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 52224,
+          "peer_rounds": 25,
+          "process_wall_seconds": 0.017395125,
+          "checked_context_values": 64,
+          "causal_width": 3,
+          "max_abs_approximation_error_vs_fp32": 0.00040768086910247803
+        },
+        {
+          "client_setup_bytes": 82,
+          "client_share_bytes": 5216,
+          "dealer_issue_seconds": 0.0033702519999999955,
+          "dealer_material_steps": 324,
+          "dealer_packet_bytes": 219240,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 69520,
+          "peer_rounds": 29,
+          "process_wall_seconds": 0.023567083,
+          "checked_context_values": 64,
+          "causal_width": 4,
+          "max_abs_approximation_error_vs_fp32": 0.0003767088055610657
+        }
+      ]
+    },
+    {
+      "phase": "decode",
+      "rows": [
+        {
+          "client_setup_bytes": 82,
+          "client_share_bytes": 6256,
+          "dealer_issue_seconds": 0.004183000999999995,
+          "dealer_material_steps": 405,
+          "dealer_packet_bytes": 273464,
+          "evaluator_processes": 2,
+          "peer_frame_bytes": 86848,
+          "peer_rounds": 34,
+          "process_wall_seconds": 0.027751667,
+          "checked_context_values": 64,
+          "causal_width": 5,
+          "max_abs_approximation_error_vs_fp32": 8.345767855644226e-05
+        }
+      ]
+    }
+  ]
+}

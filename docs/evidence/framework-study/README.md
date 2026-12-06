@@ -595,6 +595,16 @@ rounds and 1,099,482 bytes across role links, including 816,992 bytes of dealer
 packets. The trusted harness computes Q·K, issues fresh material, and runs the
 remaining model operations. The same-host evaluator pair restarts per row.
 
+The [split-circuit run](qwen-fusefss-attention-split.json) keeps the same math
+and bounds. Each evaluator passes its own probability share into a separate
+value-sum circuit without sending it back to the harness. Four runs of each
+schedule, in balanced order, all matched the 320 Q24 outputs and both FP32
+token IDs. Both schedules used 1,215 dealer material steps, 126 rounds, and
+1,099,482 all-link bytes. Median time to first token (including the oracle)
+was 177 ms combined and 184 ms split; median two-token generation was 247 ms
+and 255 ms, respectively. This comparison isolates the circuit boundary;
+the two schedules use the same cryptographic gates and source tables.
+
 Reuse the `fusefss_silu` build above:
 
 ```sh
@@ -603,6 +613,8 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --probe "$build_dir/release/examples/fusefss_silu" \
   --output target/qwen-fusefss-attention.json
 ```
+
+Add `--split` and choose a separate `--output` path to run the split schedule.
 
 ### SIGMA masked gated SiLU into public down projection
 

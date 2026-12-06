@@ -266,6 +266,13 @@ fn protected_attention_value_opens_only_signed_context() {
         protected(&plan, &[scores.as_slice(), &values].concat()),
         expected
     );
+    let (split, split_layout) = weighted_values(&active, 2, value_range, &budget).unwrap();
+    assert_eq!(layout, split_layout);
+    let probabilities: Vec<_> = weights.iter().map(|&weight| weight as i64).collect();
+    assert_eq!(
+        protected(&split, &[probabilities.as_slice(), &values].concat()),
+        expected
+    );
     assert!(matches!(
         attention_value_cached(&ranges, &active, 2, range(0, 1 << 48), &cache),
         Err(Error::Domain)
