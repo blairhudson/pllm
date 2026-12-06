@@ -26,10 +26,6 @@ abstract: |
   A historical nine-client Qwen2.5 confirmation, with 150 input and eight output tokens, records 23.70% fewer all-link TCP-stream bytes and 24.18% shorter requests than its maintained prepared control. The largest complete-client peak is 224.13 MiB, below the 256 MiB budget, but decode is 32.68% slower and online first text 8.00% later. These CPU-loopback measurements use source-present workers, cold client caches, and local 100/40 Mbps pacing. They establish neither a tenfold memory reduction nor Internet performance, representative model quality, or superiority to qualified contemporary complete systems. A fresh matched campaign and independent security, quality, and comparison review remain necessary.
 ---
 
-*This manuscript is a draft. Novelty, review of the concrete primitives, and the
-publication comparison are open items. The previous results below are not a new
-SOTA claim.*
-
 # 1 Introduction
 
 Moving transformer-body weights to providers leaves vocabulary lookup, output
@@ -49,7 +45,9 @@ two-server design of Gupta, Katz and Miers (GKM) [@gupta2026outsourcing]. The
 composition studied here binds exact quantized state, tied-weight ownership, and
 bounded lifecycles to complete-client measurement. Historical evidence identifies
 a cold-delivery/recurring-work tradeoff, not a competitive frontier or tenfold
-memory improvement. Detailed contracts and proofs are retained in the appendices.
+memory improvement. Novelty assessment, independent review of the concrete
+primitives, and a matched comparison with contemporary systems remain open.
+Detailed contracts and proofs are retained in the appendices.
 
 # 2 Problem and comparison class
 

@@ -35,11 +35,9 @@ class PaperBuildTests(unittest.TestCase):
                 fonts = {font.attrib["id"]: font.attrib for font in page.findall("fontspec")}
                 rows = [(line, "".join(line.itertext())) for line in page.findall("text")]
                 start = next(i for i, (_, text) in enumerate(rows) if text == "Abstract") + 1
-                end = next(i for i, (_, text) in enumerate(rows)
-                           if text.startswith("This manuscript is a draft."))
-                abstract = [line for line, _ in rows[start:end]]
                 introduction = next(i for i, (_, text) in enumerate(rows)
                                     if text == first_heading)
+                abstract = [line for line, _ in rows[start:introduction]]
                 # Use the first body row after the heading, not mutable prose.
                 body = rows[introduction + 1][0]
                 self.assertGreater(float(body.attrib["top"]),
@@ -54,13 +52,13 @@ class PaperBuildTests(unittest.TestCase):
                 right = max(float(line.attrib["left"]) + float(line.attrib["width"])
                             for line in abstract)
                 body_right = max(float(line.attrib["left"]) + float(line.attrib["width"])
-                                 for line, _ in rows[end:])
+                                 for line, _ in rows[introduction:])
                 self.assertAlmostEqual(left, float(body.attrib["left"]), delta=1.5)
                 self.assertGreater(right - left, 0.95 * (body_right - left))
                 self.assertLess(
                     max(float(line.attrib["top"]) + float(line.attrib["height"])
                         for line in abstract),
-                    float(rows[end][0].attrib["top"]),
+                    float(rows[introduction][0].attrib["top"]),
                     "Full-width abstract must not overlap either body column",
                 )
 

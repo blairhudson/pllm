@@ -22,8 +22,6 @@ abstract: |
   Private language model inference lets a client use remote computation while keeping prompts and responses private under stated security assumptions. PLLM studies how far computation and storage can move off the client, then compares client and aggregate remote costs within each client-memory tier. We compare a prepared baseline, ten adaptations of published techniques, and PLLM's own vocabulary-boundary design on full SDK requests using the same open-weight Qwen checkpoint. Compared with the baseline, the vocabulary-boundary design cuts SDK peak memory from 462 to 210 MiB and setup-inclusive client-facing traffic from 154.05 to 19.77 MB, while increasing remote CPU from 9.28 to 12.79 seconds. SIGMA also fits within 256 MiB but sends 716 MB online on covered links. The results identify costs to reduce within each tier and show why complete remote memory, disk, and link measurements are needed to assess offload.
 ---
 
-*This manuscript is a draft.*
-
 # 1 Private inference in PLLM
 
 An application can use an open-weight language model without giving its input
