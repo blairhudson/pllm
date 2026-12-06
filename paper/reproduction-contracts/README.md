@@ -16,7 +16,7 @@ conditions, not benchmark results against the source systems.
 | [Shared computation](../methods/shared-computation-contracts.md) | SIGMA; FuseFSS; BumbleBee; PUMA |
 | [Encrypted inference](../methods/encrypted-computation-contracts.md) | NEXUS; THOR; CacheMir; ROSETTA |
 
-[Manuscript Appendix F](../manuscript.md#appendix-f-governing-sources-and-method-contracts)
+[Manuscript §3.1](../manuscript.md#31-request-and-comparison-scope)
 cites the governing editions. BumbleBee uses the final NDSS edition.
 
 Independent reviews in this directory check the canonical contracts above. They

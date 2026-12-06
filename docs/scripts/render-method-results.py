@@ -32,7 +32,7 @@ This is a trusted-publisher presentation adapter, not source authentication,
 receipt verification, cryptographic review or a publication completion gate.
 Accepted response checks do not establish whole-method completeness, source-model
 quality, independent operators or publication qualification. Paper citations live
-in Appendix F of paper/manuscript.md. No model/native imports.
+in Section 3.1 of paper/manuscript.md. No model/native imports.
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ NOTE = (
     "physical whole-client peak. Windows/exclusions remain report-specific. "
     "Report hashes identify bytes, not authenticity or cryptographic security; immutable "
     "source-bound inputs and publisher declarations remain trusted. "
-    "See Appendix F of paper/manuscript.md for study paper citations."
+    "See Section 3.1 of paper/manuscript.md for study paper citations."
 )
 
 

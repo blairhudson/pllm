@@ -63,6 +63,46 @@ arithmetic path.
 
 See [recorded results and limitations][results] for the measured runs.
 
+## Reproduce the SDK comparison
+
+The [framework paper](../../../paper/manuscript.md#33-measurements) compares one
+cold request per case: four prompt tokens and two greedy output tokens.
+Install the checkout and cache the pinned checkpoint as above. Run from the
+repository root:
+
+```sh
+mkdir -p target/paper-sdk
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+for arm in gkm sigma puma boundary; do
+  uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk "$arm" \
+    --output "target/paper-sdk/$arm.json"
+done
+for method in fusefss maverick bumblebee nexus thor cachemir rosetta; do
+  uv run --no-sync python "examples/papers/runnable/$method.py" \
+    --output "target/paper-sdk/$method.json"
+done
+```
+
+Use the prepared control and coupled case from the `boundary` run. Use the
+`clipped` case from `puma`. The SDK adapter fixes landed in `e331233a`; the
+matched boundary runner landed in `6e16ee7a`.
+
+Read first text, request time, client CPU, client RSS, and setup-inclusive
+traffic from `response.ttft`, `request.0.full`, `client.cold_cpu`,
+`client.peak_rss`, and `network.covered_body_bytes`. Calculate accepted tokens
+per second using the accepted output count and full-request time. Online
+traffic is `online_all_link_serialized_body_bytes` in the topology ledger.
+Sum the named remote roles in `cold_first_response_cpu_seconds_by_role` for
+remote CPU. Add `client_serialized_body_bytes` across the startup and measured
+run ledgers for client-facing traffic. Subtract this from the covered total
+to get bytes between remote roles. The prepared ledger and named-role CPU
+counters omit the auxiliary evaluators for Maverick, NEXUS, THOR, and CacheMir.
+Simultaneous aggregate remote RSS and disk metrics are unavailable in these
+reports.
+Tier uses unrounded `process.peak_rss` through target finalization, equal to
+`client.peak_rss` in these reports. Check output digests and the plaintext
+transfer counters before comparing measurements.
+
 [qwen]: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775
 [results]: ../../../docs/evidence/framework-study/README.md#all-ten-adaptations-on-qwen25-05b-instruct
 [fusefss-full]: ../../../docs/research/fusefss-sdk-reference.md

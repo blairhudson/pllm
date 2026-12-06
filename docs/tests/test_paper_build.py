@@ -99,12 +99,15 @@ class PaperBuildTests(unittest.TestCase):
                 self.assertEqual(render(writer), render(writer, filtered=False))
 
     def test_web_citations_remain_markdown_links(self) -> None:
-        for name in ("paper", "low-memory"):
+        for name, citation in (
+            ("paper", "[doi.org/10.14722/ndss.2025.230868]"),
+            ("low-memory", "[www.usenix.org/conference/"),
+        ):
             with self.subTest(paper=name):
                 web = (ROOT / f"docs/content/research/{name}.mdx").read_text()
                 self.assertNotIn('class="uri"', web)
                 self.assertNotIn("[@", web, "Citations must be resolved")
-                self.assertIn("[www.usenix.org/conference/", web)
+                self.assertIn(citation, web)
                 self.assertIn(f"/downloads/{name}-arxiv-source.zip", web)
         web = (ROOT / "docs/content/research/paper.mdx").read_text()
         self.assertRegex(web, r"```(?:[ \t]*text)?\nSpecification\n")
@@ -172,7 +175,7 @@ class PaperBuildTests(unittest.TestCase):
 
     def test_arxiv_archive_compiles_without_repository_inputs(self) -> None:
         for name, source, limit, marker in (
-            ("paper", "manuscript.md", 20, "One cold SDK request per case"),
+            ("paper", "manuscript.md", 20, "Resource costs of one cold SDK request per case"),
             ("low-memory", "low-memory.md", 16,
              "A tenfold claim must use unrounded matched peak observations"),
         ):
@@ -221,8 +224,8 @@ class PaperBuildTests(unittest.TestCase):
 
     def test_result_tables_keep_scope_captions_on_the_same_pdf_page(self) -> None:
         for name, row_marker, caption in (
-            ("paper", "716.10 / 840.94", "One cold SDK request per case"),
-            ("paper", "Offset seed-first", "Local link-emulation results (W1)"),
+            ("paper", "19.77 / 59.81", "Resource costs of one cold SDK request per case"),
+            ("paper", "716.10 / 840.94", "Response performance and covered"),
             ("low-memory", "230.56", "Retained source-present cohorts"),
         ):
             with self.subTest(paper=name, table=caption):
@@ -260,7 +263,10 @@ class PaperFigureIntegrationTests(unittest.TestCase):
                         manuscript.decode(),
                     )
                     self.assertIsNotNone(link)
-                    sibling = Path("paper/manuscript.md").parent / link.group(1).split("#")[0]
+                    relative = link.group(1).removeprefix(
+                        "https://github.com/blairhudson/pllm/blob/main/"
+                    ).split("#")[0]
+                    sibling = Path(relative)
                     self.assertEqual(sibling.as_posix(), "paper/CLAIMS-AND-EVIDENCE.md")
                     self.assertEqual(archive.read(sibling.as_posix()), (ROOT / sibling).read_bytes())
                     self.assertEqual(names, sorted(names))
