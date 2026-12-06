@@ -19,6 +19,7 @@ from pllm.runtime.masked_wire import ClientRegions, WorkerRegions, encode_input,
 from pllm.runtime.model_binding import compile_runtime_model
 from pllm.runtime.offset_reference import TwoOnlineOffsetTransport
 from pllm.runtime.offset_worker import create_offset_worker_app
+from pllm.runtime.planned_client import _resolve_owned
 from pllm.runtime.tiny_llama import create_tiny_llama_checkpoint
 from pllm.runtime.transformer_client import ClientBundle
 from pllm.runtime.transformer_engine import MaskedTransformerEngine
@@ -144,11 +145,12 @@ def test_whole_decoder_http_matches_independent_nonlinear_oracle(tmp_path, monke
     try:
         snapshots = []
         for reference in (False, True):
-            with TwoOnlineOffsetTransport(compiled, model_id="nonlinear-test",
-                worker_a=transports[0], worker_b=transports[1], api_key_a=keys[0], api_key_b=keys[1]) as remote:
+            with TwoOnlineOffsetTransport._allocate_owner() as remote:
+                _resolve_owned(remote._construct_owned(compiled, model_id="nonlinear-test",
+                    worker_a=transports[0], worker_b=transports[1], api_key_a=keys[0], api_key_b=keys[1]))
                 with monkeypatch.context() as m:
                     if reference:
-                        m.setattr(remote._nonlinear, "run", lambda phase, step, g, u: _oracle(g, u))
+                        m.setattr(remote, "gated_block", lambda phase, step, g, u: _oracle(g, u))
                     session = compiled.session(remote)
                     session.prefill_ids([0, 2])
                     prefill = session.logits.copy()

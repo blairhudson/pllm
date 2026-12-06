@@ -4724,8 +4724,16 @@ class RuntimeClient(_DeliveryOwner):
                 # or freeing any source, transport or one-use material owner.
                 raise _ClientBorrowedError("client close requires retired foreground and preparation owners; close streams and retry")
             self._closing = True
-            offset_transports = tuple(self._active_offset_transports.values())
-            self._active_offset_transports.clear()
+            offset_transports = tuple(self._active_offset_transports.items())
+        for session_id, transport in offset_transports:
+            retire(transport.abort)
+            if transport.retired:
+                with self._activity_lock:
+                    self._active_offset_transports.pop(session_id, None)
+        if errors:
+            _raise_cleanup_errors(errors, primary, private=True)
+
+        with self._activity_lock:
             boundary_transports = tuple(self._active_boundary_transports.values())
             self._active_boundary_transports.clear()
         for transport in boundary_transports:
@@ -4742,8 +4750,6 @@ class RuntimeClient(_DeliveryOwner):
                 retire(attempt.close)
             if self._inflight_prefix_owner is not None:
                 retire(self._inflight_prefix_owner.close)
-        for transport in offset_transports:
-            retire(transport.abort)
         retire(self._provider_executor.shutdown, wait=True, cancel_futures=True)
         if self.decode_cache is not None:
             for response_id in tuple(self._decode_publications):
@@ -5793,30 +5799,46 @@ class RuntimeClient(_DeliveryOwner):
         if offset_execution:
             assert compiled is not None
             from .offset_reference import TwoOnlineOffsetTransport
+            from .planned_client import _resolve_owned
 
             worker_a, key_a = self._offset_workers["worker_a"]
             worker_b, key_b = self._offset_workers["worker_b"]
-            offset_transport = TwoOnlineOffsetTransport(
+            continuation = (self._decoder_continuation(compiled)
+                            if self.prefill_cache_mode == "prefix" else None)
+            offset_transport = TwoOnlineOffsetTransport._allocate_owner()
+            session_value = {"id": new_id("offset_session"), "response_id": new_id("resp")}
+            offset_session_id = session_value["id"]
+            offset_needs_abort = False
+
+            def retire_offset():
+                nonlocal offset_needs_abort
+                try:
+                    if offset_needs_abort and not offset_transport.retired:
+                        offset_needs_abort = False
+                        offset_transport.abort()
+                finally:
+                    if offset_transport.retired:
+                        with self._activity_lock:
+                            self._active_offset_transports.pop(offset_session_id, None)
+
+            cleanup.callback(retire_offset)
+            with self._activity_lock:
+                if self._closing:
+                    raise ProtocolError("client closed while opening worker sessions", 409)
+                self._active_offset_transports[offset_session_id] = offset_transport
+            _resolve_owned(offset_transport._construct_owned(
                 compiled,
                 model_id=model_id,
                 worker_a=worker_a,
                 worker_b=worker_b,
                 api_key_a=key_a,
                 api_key_b=key_b,
-                continuation=(self._decoder_continuation(compiled)
-                              if self.prefill_cache_mode == "prefix" else None),
-            )
-            session_value = {"id": new_id("offset_session"), "response_id": new_id("resp")}
+                continuation=continuation,
+            ))
+            offset_needs_abort = True
             if offset_transport.continuation is not None:
                 session_value["decoder_continuation"] = offset_transport.continuation
             provider = None
-            with self._activity_lock:
-                already_closing = self._closing
-                if not already_closing:
-                    self._active_offset_transports[session_value["id"]] = offset_transport
-            if already_closing:
-                offset_transport.abort()
-                raise ProtocolError("client closed while opening worker sessions", 409)
         elif client_owned:
             session_value = {"id": new_id("client_session"), "response_id": new_id("resp")}
             provider = None
@@ -5913,8 +5935,6 @@ class RuntimeClient(_DeliveryOwner):
                             self._cancel_prepared_inventory(state.prepared_inventory)
                             state.prepared_inventory = None
                 calls.append(cancel_inventory)
-            elif offset_transport is not None:
-                calls.append(offset_transport.abort)
             _cleanup_calls(calls, primary=sys.exception())
 
         cleanup.callback(lambda: abandon_transformer_session() if initializing else None)
@@ -6859,11 +6879,7 @@ class RuntimeClient(_DeliveryOwner):
                         and not self.background_inventory_refill and state.public_prefix_binding is None):
                     self.audit.generation_attribution_supported_responses += 1
             if offset_transport is not None:
-                with self._activity_lock:
-                    if self._active_offset_transports.get(session_id) is offset_transport:
-                        self._active_offset_transports.pop(session_id, None)
-                if not session_completed:
-                    retire(offset_transport.abort)
+                retire(retire_offset)
                 for role, values in offset_transport.http_body_costs.items():
                     tracked = self.audit.role_link_bodies.setdefault(role, {})
                     for metric, count in values.items():

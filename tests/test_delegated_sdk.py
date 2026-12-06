@@ -172,6 +172,24 @@ def test_sdk_two_workers_complete_state_oracle_and_retirement(tmp_path, family, 
     assert all(not item.running for item in topology.statuses)
 
 
+def test_sdk_accepts_direct_token_ids_in_verified_request(tmp_path):
+    experiment, cfg, arrays = experiment_fixture(tmp_path)
+    ids = [3, 4]
+    captured = []
+    with OpenAI(experiment=experiment) as client:
+        client._core._result_hook = captured.append
+        response = client.responses.create(
+            input={"kind": "token_ids", "ids": ids}, max_output_tokens=2,
+        )
+        assert response.usage.input_tokens == len(ids)
+        assert response.usage.output_tokens == 2
+        result, = captured
+        assert (result.logits, result.kv, result.selected, result.executed, result.position) == clear_oracle(
+            cfg, arrays, tuple(ids), 1,
+        )
+        assert active_sessions(client._core) == [0, 0]
+
+
 @pytest.mark.parametrize("sharing", ["full", "seeded"])
 @pytest.mark.parametrize("execution", [None, "source_stage_batch_v1"])
 def test_stream_and_failed_final_barrier_expose_no_events(tmp_path, monkeypatch, sharing, execution):

@@ -887,10 +887,13 @@ def execute_request(experiment, source, token_ids, output_tokens, connections, t
     Opaque native constructor resources never returned remain outside custody.
     Remote retirement is best effort, not acknowledged destruction.
     """
+    from .prompt_input import _OwnedIds
+
     capacity = getattr(source, "capacity", "capsule")
     expanded = capacity == "decoder"
     if (type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 3600
-            or type(token_ids) not in (list, tuple) or not 1 <= len(token_ids) <= (512 if expanded else 32)
+            or type(token_ids) not in (list, tuple, _OwnedIds)
+            or not 1 <= len(token_ids) <= (512 if expanded else 32)
             or any(type(token) is not int or not 0 <= token < source.contract["vocabulary"] for token in token_ids)
             or type(output_tokens) is not int or not 1 <= output_tokens <= (65 if expanded else 9) or not callable(cancelled)):
         raise ValueError("GKM request exceeds the bounded transport contract")
