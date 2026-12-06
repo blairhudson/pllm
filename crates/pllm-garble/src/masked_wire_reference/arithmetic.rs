@@ -35,6 +35,9 @@ pub enum Gate {
     /// Exact signed floor in the original ring, conditional on the quarter-ring
     /// public promise above. No saturation or runtime range disclosure.
     GapArs { shift: u8 },
+    /// Same signed floor and quarter-ring promise, with a full-width output
+    /// mask in a larger ring. The masked input itself stays in the input ring.
+    GapArsWide { shift: u8, output_bits: u8 },
     /// One-bit XOR-masked [signed input >= 0], including zero.
     Drelu,
 }
@@ -53,6 +56,13 @@ impl Spec {
         let (comparison, output, frames) = match self.gate {
             Gate::Tr { shift } if shift > 0 && shift < self.bits => (shift, self.bits - shift, 2),
             Gate::GapArs { shift } if shift > 0 && shift < self.bits - 1 => (shift, self.bits, 2),
+            Gate::GapArsWide { shift, output_bits }
+                if shift > 0
+                    && shift < self.bits - 1
+                    && (self.bits + 1..=64).contains(&output_bits) =>
+            {
+                (shift, output_bits, 2)
+            }
             Gate::Drelu => (self.bits - 1, 1, 1),
             _ => return Err(Error::Domain),
         };
@@ -135,12 +145,12 @@ pub(crate) fn resources_for_context<C: AllocationContext>(spec: Spec) -> Result<
     let key = profile.resources();
     let constants = match spec.gate {
         Gate::Tr { .. } => 2 * usize::from(output_bits),
-        Gate::GapArs { .. } => 3 * usize::from(output_bits),
+        Gate::GapArs { .. } | Gate::GapArsWide { .. } => 3 * usize::from(output_bits),
         Gate::Drelu => 1,
     };
     let per_lane_random = match spec.gate {
         Gate::Tr { .. } => 64,
-        Gate::GapArs { .. } => 72,
+        Gate::GapArs { .. } | Gate::GapArsWide { .. } => 72,
         Gate::Drelu => 48,
     };
     let material = spec.lanes * size_of::<Lane>();
@@ -379,14 +389,14 @@ pub(crate) fn issue_reserved_with<C: AllocationContext>(
         let rout = Zeroizing::new(draw(output_bits, &mut fill)?);
         masks[index] = *rout;
         let (point, constants) = match spec.gate {
-            Gate::Tr { shift } | Gate::GapArs { shift } => {
-                let gap = matches!(spec.gate, Gate::GapArs { .. });
+            Gate::Tr { shift } | Gate::GapArs { shift } | Gate::GapArsWide { shift, .. } => {
+                let gap = !matches!(spec.gate, Gate::Tr { .. });
                 let boolean = Zeroizing::new(draw(1, &mut fill)?);
                 let carry = Zeroizing::new(split(*boolean, output_bits, &mut fill)?);
                 let wrap = Zeroizing::new(if gap {
                     split(
                         (*rin >> (spec.bits - 1)) << (spec.bits - shift),
-                        spec.bits,
+                        output_bits,
                         &mut fill,
                     )?
                 } else {
@@ -467,7 +477,11 @@ fn binding(spec: Spec, context: Context, nonce: [u8; 32]) -> [u8; 32] {
         Gate::Tr { shift } => [0, shift],
         Gate::GapArs { shift } => [1, shift],
         Gate::Drelu => [2, 0],
+        Gate::GapArsWide { shift, .. } => [3, shift],
     });
+    if let Gate::GapArsWide { output_bits, .. } = spec.gate {
+        hash.update([output_bits]);
+    }
     for part in [
         context.plan,
         context.session,
@@ -516,9 +530,10 @@ impl<C: AllocationContext> PartyFor<C> {
     }
 
     fn finish_carry(&self, state: &mut Execution, peer: &[u8]) -> Result<(), Error> {
-        let (shift, gap) = match self.spec.gate {
-            Gate::Tr { shift } => (shift, false),
-            Gate::GapArs { shift } => (shift, true),
+        let (shift, gap, output_bits) = match self.spec.gate {
+            Gate::Tr { shift } => (shift, false, self.spec.bits - shift),
+            Gate::GapArs { shift } => (shift, true, self.spec.bits),
+            Gate::GapArsWide { shift, output_bits } => (shift, true, output_bits),
             Gate::Drelu => return Err(Error::Domain),
         };
         for (index, word) in peer[HEADER..].chunks_exact(8).enumerate() {
@@ -529,6 +544,7 @@ impl<C: AllocationContext> PartyFor<C> {
                 self.spec.bits,
                 shift,
                 gap,
+                output_bits,
                 &state.lanes[index].constants,
                 opened,
             );
@@ -554,11 +570,11 @@ impl<C: AllocationContext> PartyFor<C> {
             state.input[index] = input;
             hash.update(input.to_le_bytes());
             state.local[index] = match self.spec.gate {
-                Gate::Tr { shift } | Gate::GapArs { shift } => {
+                Gate::Tr { shift } | Gate::GapArs { shift } | Gate::GapArsWide { shift, .. } => {
                     let adjusted = rescale::adjusted(
                         input,
                         self.spec.bits,
-                        matches!(self.spec.gate, Gate::GapArs { .. }),
+                        !matches!(self.spec.gate, Gate::Tr { .. }),
                     );
                     u64::from(lane.key.less(adjusted & mask(shift)).map_err(primitive)?)
                         ^ (lane.constants[0] & 1)

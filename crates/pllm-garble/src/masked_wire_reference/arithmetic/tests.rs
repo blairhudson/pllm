@@ -167,7 +167,7 @@ fn execute<'a>(
     ])
 }
 fn signed(value: u64, bits: u8) -> i128 {
-    let value = i128::from(value);
+    let value = i128::from(value & mask(bits));
     if value >= 1i128 << (bits - 1) {
         value - (1i128 << bits)
     } else {
@@ -184,6 +184,9 @@ fn oracle(spec: Spec, x: u64) -> u64 {
         Gate::GapArs { shift } => {
             signed(x, spec.bits).div_euclid(1i128 << shift) as u64 & mask(spec.bits)
         }
+        Gate::GapArsWide { shift, output_bits } => {
+            signed(x, spec.bits).div_euclid(1i128 << shift) as u64 & mask(output_bits)
+        }
         Gate::Drelu => u64::from(signed(x, spec.bits) >= 0),
     }
 }
@@ -195,6 +198,10 @@ fn exhaustive_small_inputs_every_input_mask_floor_sign_and_public_gap_domain() {
         for gate in (1..bits)
             .map(|shift| Gate::Tr { shift })
             .chain((1..bits - 1).map(|shift| Gate::GapArs { shift }))
+            .chain((1..bits - 1).map(|shift| Gate::GapArsWide {
+                shift,
+                output_bits: bits + 7,
+            }))
             .chain([Gate::Drelu])
         {
             let spec = Spec {
@@ -205,7 +212,7 @@ fn exhaustive_small_inputs_every_input_mask_floor_sign_and_public_gap_domain() {
             let budget = Budget::new(resources(spec).unwrap().combined_reservation_bytes).unwrap();
             for rin in 0..modulus {
                 for x in 0..modulus {
-                    if matches!(gate, Gate::GapArs { .. })
+                    if matches!(gate, Gate::GapArs { .. } | Gate::GapArsWide { .. })
                         && !(-(1i128 << (bits - 2))..(1i128 << (bits - 2)))
                             .contains(&signed(x, bits))
                     {
@@ -319,10 +326,19 @@ fn exact_resources_rng_aes_frames_maximum_tile_and_retained_owners() {
     for gate in [
         Gate::Tr { shift: 12 },
         Gate::GapArs { shift: 12 },
+        Gate::GapArsWide {
+            shift: 12,
+            output_bits: 50,
+        },
         Gate::Drelu,
     ] {
+        let bits = if matches!(gate, Gate::GapArsWide { .. }) {
+            40
+        } else {
+            64
+        };
         let spec = Spec {
-            bits: 64,
+            bits,
             gate,
             lanes: MAX_LANES,
         };
@@ -330,6 +346,7 @@ fn exact_resources_rng_aes_frames_maximum_tile_and_retained_owners() {
         let (comparison, output_bits, frames, scalars, constants) = match gate {
             Gate::Tr { shift } => (shift.max(8), 64 - shift, 2, 4, 2),
             Gate::GapArs { shift } => (shift.max(8), 64, 2, 5, 3),
+            Gate::GapArsWide { shift, output_bits } => (shift.max(8), output_bits, 2, 5, 3),
             Gate::Drelu => (63, 1, 1, 2, 1),
         };
         let depth = usize::from(comparison - 7);
@@ -530,7 +547,7 @@ fn public_validation_exact_admission_and_entropy_failure_precede_material() {
         };
         let per_lane_calls = match gate {
             Gate::Tr { .. } => 5,
-            Gate::GapArs { .. } => 6,
+            Gate::GapArs { .. } | Gate::GapArsWide { .. } => 6,
             Gate::Drelu => 3,
         };
         let calls = 1 + spec.lanes * per_lane_calls;

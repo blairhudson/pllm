@@ -93,8 +93,14 @@ fn run<'b>(parties: &mut [Party<'b>; 2], input: &[u64]) -> [MaskedOutput<'b>; 2]
 fn material_roundtrip_all_gates_and_ring_widths() {
     for bits in [3, 8, 38, 50, 64] {
         for shift in 1..bits {
-            for gate in [Gate::Tr { shift }, Gate::GapArs { shift }, Gate::Drelu] {
+            for gate in [
+                Gate::Tr { shift },
+                Gate::GapArs { shift },
+                Gate::GapArsWide { shift, output_bits: 64 },
+                Gate::Drelu,
+            ] {
                 if matches!(gate, Gate::GapArs { .. }) && shift == bits - 1 { continue; }
+                if matches!(gate, Gate::GapArsWide { .. }) && (bits == 64 || shift == bits - 1) { continue; }
                 let budget = Budget::new(64 << 20).unwrap();
                 let spec = Spec { bits, lanes: 3, gate };
                 let (masks, [left, right]) = issue_pair(spec, 7, &budget);
@@ -127,6 +133,7 @@ fn material_roundtrip_all_gates_and_ring_widths() {
                         Gate::Tr { shift } => (0, shift),
                         Gate::GapArs { shift } => (1, shift),
                         Gate::Drelu => (2, 0),
+                        Gate::GapArsWide { shift, .. } => (3, shift),
                     };
                     let mut description = b"pllm.masked-wire.arithmetic-material.v1\0".to_vec();
                     for domain in [super::super::DOMAIN.as_bytes(), Profile::DOMAIN.as_bytes()] {
@@ -157,7 +164,7 @@ fn material_roundtrip_all_gates_and_ring_widths() {
                     };
                     let expected = match gate {
                         Gate::Drelu => u64::from(value >= 0),
-                        Gate::Tr { shift } | Gate::GapArs { shift } =>
+                        Gate::Tr { shift } | Gate::GapArs { shift } | Gate::GapArsWide { shift, .. } =>
                             value.div_euclid(1i128 << shift) as u64 & mask(spec.geometry().unwrap().1),
                     };
                     assert_eq!(actual, expected, "{spec:?} lane {index}");

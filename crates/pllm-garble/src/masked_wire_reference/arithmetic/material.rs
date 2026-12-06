@@ -173,6 +173,7 @@ fn descriptor(spec: Spec, role: u8, binding: [u8; 32]) -> Result<[u8; 32], Error
         Gate::Tr { shift } => (0, shift),
         Gate::GapArs { shift } => (1, shift),
         Gate::Drelu => (2, 0),
+        Gate::GapArsWide { shift, .. } => (3, shift),
     };
     let mut hash = Sha256::new();
     hash.update(DOMAIN);

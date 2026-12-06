@@ -679,6 +679,15 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --output target/qwen-sigma-masked-residual.json
 ```
 
+The native `public_projection::residual_floor` handoff extends this boundary
+by one operation: the evaluator passes its masked Q24 sum directly to
+SIGMA GapARS, yielding a masked Q12 row in the 50-bit ring required by the
+normalization reference. The evaluator never widens the masked 40-bit word
+directly. Issuance checks the combined projection and residual bound and
+samples full-width output masks. This is a local reference with synthetic
+regression coverage. Process transport and inverse-square-root normalization
+remain open; the Qwen report above still ends at the Q24 residual sum.
+
 ### Encrypted cache and affine lookup
 
 These local operator runs use the existing `he` extra. CacheMir's fifth append

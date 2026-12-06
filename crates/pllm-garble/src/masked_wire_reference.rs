@@ -194,6 +194,7 @@ impl Shift {
             self.n,
             self.shift,
             self.gap,
+            if self.gap { self.n } else { self.n - self.shift },
             &self.constants,
             opened_bit,
         )

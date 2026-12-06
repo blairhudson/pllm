@@ -10,6 +10,7 @@ pub(super) fn finish(
     bits: u8,
     shift: u8,
     gap: bool,
+    output_bits: u8,
     constants: &[u64; 3],
     opened_bit: u64,
 ) -> u64 {
@@ -24,5 +25,5 @@ pub(super) fn finish(
         .wrapping_add(constants[2])
         .wrapping_add(wrap)
         .wrapping_sub(carry)
-        & super::mask(if gap { bits } else { bits - shift })
+        & super::mask(output_bits)
 }

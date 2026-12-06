@@ -4,6 +4,8 @@
 use super::*;
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 
+pub mod residual_floor;
+
 const MAX_OUTPUTS: usize = 4096;
 const MAX_COEFFICIENTS: usize = 1 << 23;
 const CORRECTION: &[u8; 8] = b"PLLMPJ01";
@@ -355,6 +357,16 @@ impl ProjectionRow<'_, '_> {
     /// Fold a private Q24 residual into the final tile sum before release.
     /// Each evaluator sees the masked projection and only a re-masked addend.
     pub fn finish_masked_with_residual(self, addend: &[u8]) -> Result<Vec<u8>, Error> {
+        let result = self.masked_residual(addend)?;
+        Ok(frame(
+            result.magic,
+            &result.binding,
+            &result.nonce,
+            &result.masks,
+        ))
+    }
+
+    fn masked_residual(self, addend: &[u8]) -> Result<Release, Error> {
         let mut result = self.finish(true)?;
         let words = read_words(
             addend,
@@ -366,12 +378,8 @@ impl ProjectionRow<'_, '_> {
         for (projected, addend) in result.masks.iter_mut().zip(words) {
             *projected = projected.wrapping_add(addend) & mask(N);
         }
-        Ok(frame(
-            RESIDUAL_OUTPUT,
-            &result.binding,
-            &result.nonce,
-            &result.masks,
-        ))
+        result.magic = RESIDUAL_OUTPUT;
+        Ok(result)
     }
 
     /// Consume the projection release and issue a fresh mask for the sum.

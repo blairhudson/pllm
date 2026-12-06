@@ -1643,6 +1643,7 @@ impl<C: AllocationContext> LocalDealerFor<C> {
                     Some(range.shift(shift)),
                 )
             }
+            arithmetic::Gate::GapArsWide { .. } => return Err(Error::Unsupported),
             arithmetic::Gate::Drelu => (
                 Numeric::new(1, 0, Interpretation::Predicate).map_err(|_| Error::Domain)?,
                 None,
