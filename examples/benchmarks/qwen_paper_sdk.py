@@ -1,9 +1,4 @@
-"""Run Qwen SDK experiments for GKM, SIGMA, PUMA, and PLLM's vocabulary boundary.
-
-The other seven paper examples in examples/papers/runnable already use these
-prompt IDs and the default two-token output. This experiment reuses that
-workload for three examples whose standalone commands use chat-formatted input.
-"""
+"""Run matched Qwen SDK experiments for the paper adaptations and vocabulary boundary."""
 
 import argparse
 from pathlib import Path
@@ -19,20 +14,31 @@ from pllm.metrics import (
     Scenario,
     benchmark_suite,
 )
+from pllm.preparation import PreparedInventory
 from pllm.profiles import MaskedLinearCpu
 from pllm.protocols import ClientBundleTransport
 from pllm.roles import PreparedBoundaryRoles, PrivateLookupAndFullHead
 from pllm.runtime.hf_hub import resolve_huggingface_source
 
-from examples.papers.runnable import gkm, puma, sigma
+from examples.papers.runnable import (
+    bumblebee, cachemir, fusefss, gkm, maverick, nexus, puma, rosetta, sigma, thor,
+)
+
+
+PREPARED_ADAPTATIONS = {
+    module.__name__.rsplit(".", 1)[-1]: module.configuration
+    for module in (bumblebee, cachemir, fusefss, maverick, nexus, rosetta, thor)
+}
 
 
 def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=False,
-               compact_head=False, paged_bundles=False, rtt_ms=None):
+               compact_head=False, paged_bundles=False, rtt_ms=None, public_model_ready=False):
     if (compact_head or paged_bundles) and arm != "boundary":
         raise ValueError("compact head and paged bundles are only available for the boundary comparison")
     if rtt_ms is not None and not wan:
         raise ValueError("simulated RTT requires WAN")
+    if public_model_ready and requests != 1:
+        raise ValueError("public model staging requires one request per SDK process")
     delay = None if rtt_ms is None else LinkConditions(latency_ms=rtt_ms / 2)
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
     source = resolve_huggingface_source(
@@ -55,8 +61,8 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
                 name="sigma-radix", pipeline__nonlinear__layout="radix",
             )
         memory_bytes, timeout_seconds = 6 << 30, 3600
-    elif arm in {"puma", "boundary"}:
-        original = puma.configuration()
+    elif arm in {"puma", "boundary"} or arm in PREPARED_ADAPTATIONS:
+        original = PREPARED_ADAPTATIONS.get(arm, puma.configuration)()
         experiments = {
             case.name: Experiment.from_spec(
                 case.target.to_spec()["parameters"]["model"]["experiment"]
@@ -97,6 +103,11 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
     else:
         raise ValueError(f"unknown paper adaptation: {arm}")
 
+    if public_model_ready and arm not in {"gkm", "sigma", "sigma-radix"}:
+        for name, config in experiments.items():
+            components = dict(config.pipeline.components)
+            components["inventory"] = PreparedInventory("request-sized", refill="on-demand")
+            experiments[name] = config.with_params(pipeline=MaskedLinearCpu(config.pipeline.model, **components))
     network = BENCHMARK_WAN if wan else None
     cases = tuple(
         BenchmarkCase(
@@ -108,6 +119,7 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
                 link_conditions=delay,
                 scenario=scenario,
                 local_dispatch=True,
+                public_model_ready=public_model_ready,
                 expected_input_tokens=4,
                 expected_output_tokens=output_tokens,
             ),
@@ -133,7 +145,7 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arm", choices=("gkm", "sigma", "sigma-radix", "puma", "boundary"))
+    parser.add_argument("arm", choices=("gkm", "sigma", "sigma-radix", "puma", "boundary", *PREPARED_ADAPTATIONS))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--requests", type=int, default=1, help="requests in the same SDK session")
     parser.add_argument("--output-tokens", type=int, default=2)
@@ -145,7 +157,9 @@ def main():
     parser.add_argument("--paged-bundles", action="store_true",
                         help="for the boundary comparison, use the same paged artifacts in both arms")
     parser.add_argument("--rtt-ms", type=float,
-                        help="simulated round-trip delay per inter-party hop; requires --wan")
+                         help="simulated round-trip delay per inter-party hop; requires --wan")
+    parser.add_argument("--public-model-ready", action="store_true",
+                        help="stage authenticated public artifacts before the fresh private request")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
@@ -155,10 +169,12 @@ def main():
         parser.error("--paged-bundles requires the boundary arm")
     if args.rtt_ms is not None and not args.wan:
         parser.error("--rtt-ms requires --wan")
+    if args.public_model_ready and args.requests != 1:
+        parser.error("--public-model-ready requires one request per SDK process")
     report = experiment(args.arm, args.output, requests=args.requests,
                          output_tokens=args.output_tokens, processes=args.processes, wan=args.wan,
                          compact_head=args.compact_head, paged_bundles=args.paged_bundles,
-                         rtt_ms=args.rtt_ms)
+                          rtt_ms=args.rtt_ms, public_model_ready=args.public_model_ready)
     results = [result.to_dict() for result in report.results]
     for row in results:
         print(
