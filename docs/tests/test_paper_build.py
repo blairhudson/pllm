@@ -176,7 +176,7 @@ class PaperBuildTests(unittest.TestCase):
         for name, source, limit, marker in (
             ("paper", "manuscript.md", 20, "Resource costs of one cold SDK request per case"),
             ("low-memory", "low-memory.md", 16,
-             "Request 14 is the first observed endpoint"),
+             "first endpoint at which TVO had higher cumulative"),
         ):
             with self.subTest(paper=name), tempfile.TemporaryDirectory(
                 prefix=f"pllm-{name}-arxiv-test-",
@@ -238,15 +238,15 @@ class PaperBuildTests(unittest.TestCase):
         )
         results = text.split("Repeated requests.", 1)[1].split("4 When to keep the table", 1)[0]
         repeated, longer = results.split("Longer responses.", 1)
-        self.assertIn("Table 1. Cumulative session", repeated)
-        self.assertIn("Table 2. Retained source-present", longer)
+        self.assertIn("Table 1. Cumulative message-body", repeated)
+        self.assertIn("Table 2. Cold requests with the checkpoint present", longer)
 
     def test_result_tables_keep_scope_captions_on_the_same_pdf_page(self) -> None:
         for name, row_marker, caption in (
             ("paper", "840.94 / 0.00", "Resource costs of one cold SDK request per case"),
             ("paper", "716.10 / 840.94", "Response performance and covered"),
-            ("low-memory", "577.16", "Cumulative session traffic"),
-            ("low-memory", "230.56", "Retained source-present cohorts"),
+            ("low-memory", "577.16", "Cumulative message-body traffic"),
+            ("low-memory", "230.56", "Cold requests with the checkpoint present"),
         ):
             with self.subTest(paper=name, table=caption):
                 text = subprocess.check_output(
