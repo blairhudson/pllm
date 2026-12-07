@@ -240,7 +240,7 @@ def execute_response(p, m):
     except ValueError:
         raise TargetUnavailable("response_input_contract") from None
     from pllm.configuration import Experiment
-    from pllm.deployment import WanConditions
+    from pllm.deployment import LinkConditions, WanConditions
     from pllm.metrics import benchmark_memory
     from pllm.model_loader import expected_model_id
     from .benchmark_cli import run_loopback_benchmark
@@ -275,6 +275,12 @@ def execute_response(p, m):
         if (experiment.canonical_bytes() != inputs.canonical
                 or experiment.pipeline.profile != inputs.label):
             raise TargetUnavailable("token_input_experiment_identity_changed", status="blocked")
+    from .benchmark_delegated import admit_options, is_buffered, is_replicated, is_fss
+
+    delegated = is_buffered(experiment)
+    runtime_kind = "fss" if is_fss(experiment) else "replicated" if is_replicated(experiment) else "gkm"
+    if scenario.count > 64 and (delegated or p["backend"] != "native"):
+        raise TargetUnavailable("extended_repeat_requires_native_streaming", status="blocked")
     if m.sampling.resource_policy is not None and p["backend"] == "native":
         from pllm.profiles import resolve_runtime_composition
         composition = resolve_runtime_composition(experiment.pipeline)
@@ -294,10 +300,6 @@ def execute_response(p, m):
     from .response_execution import _LoopbackRefusalAttempt, preflight_token_source
     source_input = preflight_token_source(experiment,
         prompt if scenario.kind == "sequence" else (prompt,))
-    from .benchmark_delegated import admit_options, is_buffered, is_replicated, is_fss
-
-    delegated = is_buffered(experiment)
-    runtime_kind = "fss" if is_fss(experiment) else "replicated" if is_replicated(experiment) else "gkm"
     if delegated:
         if (p.get("concurrent_requests", 1) != 1 or any(p.get(key) for key in (
                 "client_stage", "client_mlp", "client_metadata", "client_attention"))
@@ -320,6 +322,9 @@ def execute_response(p, m):
         experiment = experiment.with_params(deployment__root=str(m.directory / "roles"))
     bindings = tuple(retain_source_preview(binding, source_input) for binding in bindings)
     wan = None if p["wan"] is None else WanConditions.from_spec(p["wan"])
+    link_options = {}
+    if "link_conditions" in p:
+        link_options["docker_network"] = LinkConditions.from_spec(p["link_conditions"])
     if runtime_kind == "fss":
         from .benchmark_memory import execution_memory_admission as benchmark_memory
     if source_input is not None:
@@ -358,7 +363,7 @@ def execute_response(p, m):
                 backend=p["backend"], wan=wan, emulate_wan=wan is not None,
                 memory_budget_bytes=m.sampling.memory_bytes,
                 local_dispatch=p.get("local_dispatch", False), _input_bindings=bindings,
-                _refusal_attempt=attempt)
+                _refusal_attempt=attempt, **link_options)
         except Exception as error:
             if error is attempt.marker:
                 refusal = error
@@ -437,11 +442,20 @@ def execute_response(p, m):
         boundary["numeric"] = report["runtime_contract"]["numeric"]
         m.details["runtime_contract"] = report["runtime_contract"]
     config, runs = report["configuration"], report["runs"]
+    network_identity = {}
+    if "link_conditions" in p:
+        delay_digest = link_options["docker_network"].digest
+        emulation = report.get("wan_readiness", {}).get("emulation", {})
+        if (emulation.get("native_delay_snapshots_checked") is not True
+                or emulation.get("link_conditions_digest") != delay_digest):
+            raise TargetUnavailable("response_link_conditions_unverified", status="failed")
+        network_identity["link_conditions"] = delay_digest
     m.comparison.update(source_digest=config["source_lock_digest"],
         numeric_digest=digest({"bodies": [r["model_fingerprint"] for r in runs], "contract": boundary["numeric"]}),
         privacy_digest=digest(boundary["privacy"]), state_digest=digest({"lifecycle": scenario.to_spec()}),
         workload_digest=digest({"tokens": [r["tokens"] for r in runs], "scenario": scenario.to_spec(),
-            "backend": config["provider_backend"], "wan": config.get("wan_emulation_digest"), "sampling": config["sampling"]}),
+            "backend": config["provider_backend"], "wan": config.get("wan_emulation_digest"),
+            "sampling": config["sampling"], **network_identity}),
         output_digest=digest([r["generation"]["output_text_digest"] for r in runs]),
         measurement_digest=digest({"schema": report["schema_version"], "scenario": scenario.to_spec(), "cached_checkpoint": True}))
     if delegated:

@@ -9,6 +9,7 @@ import argparse
 from pathlib import Path
 
 from pllm import ExecutionBudget, Experiment, Model
+from pllm.deployment import LinkConditions
 from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.metrics import (
     BenchmarkCase,
@@ -19,13 +20,20 @@ from pllm.metrics import (
     benchmark_suite,
 )
 from pllm.profiles import MaskedLinearCpu
+from pllm.protocols import ClientBundleTransport
 from pllm.roles import PreparedBoundaryRoles, PrivateLookupAndFullHead
 from pllm.runtime.hf_hub import resolve_huggingface_source
 
 from examples.papers.runnable import gkm, puma, sigma
 
 
-def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=False):
+def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=False,
+               compact_head=False, paged_bundles=False, rtt_ms=None):
+    if (compact_head or paged_bundles) and arm != "boundary":
+        raise ValueError("compact head and paged bundles are only available for the boundary comparison")
+    if rtt_ms is not None and not wan:
+        raise ValueError("simulated RTT requires WAN")
+    delay = None if rtt_ms is None else LinkConditions(latency_ms=rtt_ms / 2)
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
     source = resolve_huggingface_source(
         model_id,
@@ -57,16 +65,26 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
         if arm == "boundary":
             memory_bytes = 8 << 30
             # The deadline covers the complete session, including all decode steps.
-            timeout_seconds = max(timeout_seconds, 60 + requests * (30 + 6 * output_tokens))
+            setup_seconds = 300 if wan else 60
+            request_seconds = 60 if wan else 30
+            timeout_seconds = max(timeout_seconds, setup_seconds + requests * (request_seconds + 6 * output_tokens))
             prepared = experiments["prepared"]
+            components = dict(prepared.pipeline.components)
+            if paged_bundles:
+                components["delivery"] = ClientBundleTransport(
+                    "artifacts", compression="zlib", batch_objects=64, storage="paged",
+                )
+                prepared = prepared.with_params(pipeline=MaskedLinearCpu(prepared.pipeline.model, **components))
+            boundary = (PrivateLookupAndFullHead("parallel", "uniform_residues")
+                        if compact_head else PrivateLookupAndFullHead())
             experiments = {
                 "prepared": prepared,
                 "coupled-boundary": prepared.with_params(
                     name="coupled-boundary",
                     pipeline=MaskedLinearCpu(
                         prepared.pipeline.model,
-                        **prepared.pipeline.components,
-                        boundary=PrivateLookupAndFullHead(),
+                        **components,
+                        boundary=boundary,
                         topology=PreparedBoundaryRoles(),
                     ),
                 ),
@@ -82,6 +100,7 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
                 config.with_params(pipeline__model=model, budget=budget),
                 backend="native",
                 wan=network,
+                link_conditions=delay,
                 scenario=scenario,
                 local_dispatch=True,
                 expected_input_tokens=4,
@@ -116,11 +135,25 @@ def main():
     parser.add_argument("--processes", type=int, default=1, help="fresh benchmark processes per case")
     parser.add_argument("--wan", action="store_true",
                         help="simulate shared 40 Mbps upload and download per party; default: unshaped local")
+    parser.add_argument("--compact-head", action="store_true",
+                        help="for the boundary comparison, use parallel uniformly packed score replies")
+    parser.add_argument("--paged-bundles", action="store_true",
+                        help="for the boundary comparison, use the same paged artifacts in both arms")
+    parser.add_argument("--rtt-ms", type=float,
+                        help="simulated round-trip delay per inter-party hop; requires --wan")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
+    if args.compact_head and args.arm != "boundary":
+        parser.error("--compact-head requires the boundary arm")
+    if args.paged_bundles and args.arm != "boundary":
+        parser.error("--paged-bundles requires the boundary arm")
+    if args.rtt_ms is not None and not args.wan:
+        parser.error("--rtt-ms requires --wan")
     report = experiment(args.arm, args.output, requests=args.requests,
-                         output_tokens=args.output_tokens, processes=args.processes, wan=args.wan)
+                         output_tokens=args.output_tokens, processes=args.processes, wan=args.wan,
+                         compact_head=args.compact_head, paged_bundles=args.paged_bundles,
+                         rtt_ms=args.rtt_ms)
     results = [result.to_dict() for result in report.results]
     for row in results:
         print(

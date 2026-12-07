@@ -17,6 +17,8 @@ import pytest
 
 from pllm import Deployment, ExecutionBudget, Experiment, Model
 from pllm._benchmark_contract import BenchmarkSuite, BenchmarkTarget, Scenario, TargetUnavailable
+from pllm.deployment import LinkConditions
+from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.profiles import MaskedLinearCpu
 
 
@@ -81,6 +83,13 @@ def test_output_expectation_cannot_exceed_selected_scenario_cap():
         target(scenario=Scenario.cold(max_output_tokens=2), expected_output_tokens=8)
     with pytest.raises(ValueError, match="serial"):
         target(concurrent_requests=2, expected_input_tokens=64)
+
+
+def test_link_delay_requires_native_wan():
+    with pytest.raises(ValueError, match="requires native WAN"):
+        target(link_conditions=LinkConditions(latency_ms=15))
+    with pytest.raises(ValueError, match="support delay only"):
+        target(wan=BENCHMARK_WAN, link_conditions=LinkConditions(bytes_per_second=10000))
 
 
 def test_unrequested_check_does_not_touch_legacy_report(executor):
@@ -216,6 +225,30 @@ def test_original_execution_exception_is_not_replaced_by_count_failure(executor,
         executor.execute_response(parameters, m)
     assert error.value is original
     assert "report" not in m.details
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_128_requests_execute_in_one_native_wan_session(executor, mocked_response, verified):
+    m, value, calls = mocked_response
+    value["runs"] = [deepcopy(value["runs"][0]) for _ in range(128)]
+    delay = LinkConditions(latency_ms=15)
+    value["wan_readiness"] = {"emulation": {
+        "link_conditions_digest": delay.digest, "native_delay_snapshots_checked": verified,
+    }}
+    extended = experiment().with_params(budget__requests=128)
+    selected = BenchmarkTarget.response(extended, scenario=Scenario.repeat(count=128),
+        wan=BENCHMARK_WAN, link_conditions=delay, expected_output_tokens=8)
+    parameters = BenchmarkTarget.from_spec(selected.to_spec()).to_spec()["parameters"]
+    if verified:
+        executor.execute_response(parameters, m)
+        assert m.comparison["output_digest"]
+    else:
+        with pytest.raises(TargetUnavailable, match="response_link_conditions_unverified"):
+            executor.execute_response(parameters, m)
+    assert len(calls) == 1
+    assert calls[0]["repetitions"] == 128
+    assert calls[0]["wan"] == BENCHMARK_WAN
+    assert calls[0]["docker_network"] == delay
 
 
 @pytest.mark.parametrize("mode", ["verified", "stage_exit", "stage_rethrows", "measurement",

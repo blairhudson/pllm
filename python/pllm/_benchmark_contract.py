@@ -189,7 +189,7 @@ class Scenario:
     def __post_init__(self):
         identity(self.name, "scenario name")
         choice(self.kind, {"cold", "repeat", "sequence"}, "scenario kind")
-        bounded_int(self.count, 1, 64, "request count")
+        bounded_int(self.count, 1, 128 if self.kind == "repeat" else 64, "request count")
         bounded_int(self.max_output_tokens, 1, 1024, "output tokens")
         if self.kind == "cold" and self.count != 1:
             raise ValueError("cold scenarios have exactly one request")
@@ -411,7 +411,7 @@ class BenchmarkTarget:
     def response(cls, experiment, *, scenario=None, backend="native", wan=None, client_stage=None,
                  client_mlp=None, client_metadata=False, concurrent_requests=1, client_attention=None,
                   state_audit=False, expected_input_tokens=None, expected_output_tokens=None,
-                  local_dispatch=False):
+                  local_dispatch=False, link_conditions=None):
         """Ordinary responses with optional exact authoritative usage checks.
 
         Expectations describe public per-request counts, not forced generation
@@ -425,6 +425,8 @@ class BenchmarkTarget:
         parameters = {"model": _model(experiment, None, local_input=local_dispatch is True),
             "scenario": scenario.to_spec(), "backend": backend,
             "wan": None if wan is None else wan.to_spec()}
+        if link_conditions is not None:
+            parameters["link_conditions"] = link_conditions.to_spec()
         if type(local_dispatch) is not bool:
             raise ValueError("local dispatch must be a boolean")
         if local_dispatch:
@@ -494,7 +496,8 @@ def _validate_target(document):
     if kind == "response" and "state_audit" in p:
         fields[kind] = fields[kind] | {"state_audit"}
     if kind == "response":
-        fields[kind] |= {key for key in ("expected_input_tokens", "expected_output_tokens") if key in p}
+        fields[kind] |= {key for key in ("expected_input_tokens", "expected_output_tokens",
+                                       "link_conditions") if key in p}
         if "local_dispatch" in p:
             fields[kind].add("local_dispatch")
     if kind == "preparation" and "output_columns" in p:
@@ -589,6 +592,13 @@ def _validate_target(document):
                 raise ValueError("recurrence requires local memory storage")
     elif kind == "response":
         Scenario(**p["scenario"])
+        if "link_conditions" in p:
+            from pllm.deployment import LinkConditions
+            if p["backend"] != "native" or p["wan"] is None:
+                raise ValueError("response link delay requires native WAN emulation")
+            link = LinkConditions.from_spec(p["link_conditions"])
+            if link.bytes_per_second is not None or link.loss_fraction:
+                raise ValueError("native WAN response links support delay only")
         if "local_dispatch" in p and p["local_dispatch"] is not True:
             raise ValueError("local dispatch requires explicit opt-in")
         # ExecutionBudget/Scenario are ceilings; these optional fields instead
