@@ -296,4 +296,39 @@ improve; they measure neither that price crossover nor WAN performance.
 commands and mapping from SDK report fields to both tables. The measurements compare the tested
 adaptations; they do not establish a state-of-the-art source system.
 
+# Appendix A. FuseFSS in the SDK
+
+FuseFSS had the shortest measured request in Table 2 (10.43 s). The listing
+takes the pinned Qwen checkpoint as a PLLM `Model` and builds the cold request
+target. The dealer and both rescale evaluators stay in the trusted client.
+
+```python
+from pllm import Deployment, ExecutionBudget, Experiment
+from pllm.kernels import Cpu
+from pllm.metrics import BenchmarkTarget, Scenario
+from pllm.profiles import MaskedLinearCpu
+from pllm.quantization import SymmetricPerRow
+
+def fusefss_target(model):
+    pipeline = MaskedLinearCpu(
+        model, kernels=Cpu(threads=1),
+        quantization=SymmetricPerRow(
+            gated_rescale="shared_q24_to_q12",
+        ),
+    )
+    run = Experiment(
+        "fusefss", pipeline,
+        Deployment.local(root=".pllm/papers/fusefss-rescale"),
+        ExecutionBudget(1, 4, 2),
+    )
+    return BenchmarkTarget.response(
+        run, backend="native", local_dispatch=True,
+        scenario=Scenario.cold(max_output_tokens=2),
+        expected_input_tokens=4, expected_output_tokens=2,
+    )
+```
+
+`examples/papers/runnable/fusefss.py` supplies the four prompt tokens,
+executes this target and writes the benchmark report.
+
 # References

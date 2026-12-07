@@ -158,4 +158,34 @@ reports `boundary-session-16x8.json` and `boundary-repeat-2x8.json` retain
 the session observations. The cold length study and its replay commands are
 recorded in `docs/research/private-boundary-decode-followup.md`.
 
+# Appendix A. Tied Vocabulary Offload in the SDK
+
+The input `prepared` is the baseline PLLM `Experiment` with a local vocabulary
+table. The SDK change below assigns private lookup and full-head scoring to
+the same two workers. Both arms use the same model, decoder components,
+deployment and request budget.
+
+```python
+from pllm.profiles import MaskedLinearCpu
+from pllm.roles import (
+    PreparedBoundaryRoles, PrivateLookupAndFullHead,
+)
+
+def tied_vocabulary_offload(prepared):
+    body = prepared.pipeline
+    pipeline = MaskedLinearCpu(
+        body.model, **body.components,
+        boundary=PrivateLookupAndFullHead(),
+        topology=PreparedBoundaryRoles(),
+    )
+    return prepared.with_params(
+        name="coupled-boundary", pipeline=pipeline,
+    )
+```
+
+The `boundary` arm of `examples/benchmarks/qwen_paper_sdk.py` runs the
+original and modified experiments on identical prompt tokens. Use one request
+with two output tokens for the first-response comparison, or 16 requests with
+eight output tokens each for Table 1.
+
 # References
