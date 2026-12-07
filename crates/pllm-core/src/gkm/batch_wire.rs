@@ -1,9 +1,12 @@
 //! Consuming source-stage aggregates over the original scalar window owners.
 use super::*;
 use crate::gkm::batch::{BatchPayload, WorkerBatchPayload, AGGREGATE_HEADER_BYTES};
-use crate::gkm::{BatchAdmission, BatchDescriptor};
+use crate::gkm::{
+    reconstruct_signed, BatchAdmission, BatchDescriptor, BatchEncoding, BatchWireSizes,
+};
 
 const BATCH_MAGIC: &[u8; 8] = b"PLGKMB01";
+const PACKED_BATCH_MAGIC: &[u8; 8] = b"PLGKMB02";
 
 pub struct ClientBatchWireWindow {
     client: ClientWireWindow,
@@ -199,25 +202,148 @@ fn descriptor(
     Ok(descriptor)
 }
 
-fn row_length(
-    publication: &Publication,
-    descriptor: BatchDescriptor,
-    kind: u8,
-    worker: Worker,
-    profile: SharingProfile,
-) -> Result<usize, Error> {
-    let (rows, columns) = shape(publication, descriptor.step)?;
-    let (input, output) = match descriptor.step {
-        Step::Lookup => (rows.div_ceil(8), columns),
-        Step::Linear(_) => (columns, rows),
-    };
-    let [request, reply] = crate::gkm::batch::row_payload_lengths(descriptor.step, input, output)?;
-    match kind {
-        REQUEST if worker == Worker::One && profile == SharingProfile::Aes128WindowV1 => Ok(0),
-        REQUEST => Ok(request),
-        REPLY => Ok(reply),
-        _ => Err(Error::Binding),
+fn signed_width(bound: u64) -> u32 {
+    65 - bound.leading_zeros()
+}
+
+struct PackedLinear<'a> {
+    input_width: u32,
+    output_bounds: &'a [u64],
+}
+
+impl PackedLinear<'_> {
+    fn reply_widths(&self) -> impl ExactSizeIterator<Item = u32> + '_ {
+        self.output_bounds.iter().copied().map(signed_width)
     }
+}
+
+struct RowLayout<'a> {
+    packed: Option<PackedLinear<'a>>,
+    request_bits: usize,
+    reply_bits: usize,
+}
+
+impl<'a> RowLayout<'a> {
+    fn new(
+        publication: &'a Publication,
+        step: Step,
+        encoding: BatchEncoding,
+    ) -> Result<Self, Error> {
+        if let (BatchEncoding::PackedLinear, Step::Linear(id)) = (encoding, step) {
+            let matrix = &publication.matrices[publication.matrix_index(&id)?];
+            let bound = *matrix.output_bounds.iter().max().ok_or(Error::Shape)?;
+            if bound >= 1 << 63 {
+                return Err(Error::Bound);
+            }
+            // All reply moduli divide this input modulus. The ring64 kernel
+            // can keep its existing arithmetic, including role one's AES stream.
+            let input_width = signed_width(bound);
+            let packed = PackedLinear {
+                input_width,
+                output_bounds: &matrix.output_bounds,
+            };
+            let reply_bits = packed.reply_widths().try_fold(0usize, |sum, width| {
+                sum.checked_add(width as usize).ok_or(Error::Limit)
+            })?;
+            return Ok(Self {
+                packed: Some(packed),
+                request_bits: matrix
+                    .columns
+                    .checked_mul(input_width as usize)
+                    .ok_or(Error::Limit)?,
+                reply_bits,
+            });
+        }
+        let (rows, columns) = shape(publication, step)?;
+        let (input, output) = match step {
+            Step::Lookup => (rows.div_ceil(8), columns),
+            Step::Linear(_) => (columns, rows),
+        };
+        let [request, reply] = crate::gkm::batch::row_payload_lengths(step, input, output)?;
+        Ok(Self {
+            packed: None,
+            request_bits: request.checked_mul(8).ok_or(Error::Limit)?,
+            reply_bits: reply.checked_mul(8).ok_or(Error::Limit)?,
+        })
+    }
+
+    fn request_bits(&self, worker: Worker, profile: SharingProfile) -> usize {
+        if worker == Worker::One && profile == SharingProfile::Aes128WindowV1 {
+            0
+        } else {
+            self.request_bits
+        }
+    }
+
+    fn sizes(
+        &self,
+        descriptor: BatchDescriptor,
+        profile: SharingProfile,
+    ) -> Result<BatchWireSizes, Error> {
+        Ok(BatchWireSizes {
+            request_bytes: [
+                encoded_length(
+                    descriptor,
+                    self.request_bits(Worker::Zero, profile).div_ceil(8),
+                )?,
+                encoded_length(
+                    descriptor,
+                    self.request_bits(Worker::One, profile).div_ceil(8),
+                )?,
+            ],
+            reply_bytes: [encoded_length(descriptor, self.reply_bits.div_ceil(8))?; 2],
+        })
+    }
+}
+
+fn low_bits(word: u64, width: u32) -> u64 {
+    word & (u64::MAX >> (64 - width))
+}
+
+// LSB-first, reset at each row. The last byte has canonical zero padding.
+fn write_words(out: &mut WireBytes, words: impl IntoIterator<Item = (u64, u32)>) {
+    let mut carry = 0u8;
+    let mut used = 0;
+    for (word, width) in words {
+        let bits = (u128::from(low_bits(word, width)) << used) | u128::from(carry);
+        let full_bytes = (used + width) / 8;
+        out.extend(&bits.to_le_bytes()[..full_bytes as usize]);
+        carry = (bits >> (full_bytes * 8)) as u8;
+        used = (used + width) % 8;
+    }
+    if used != 0 {
+        out.extend(&[carry]);
+    }
+}
+
+// Only used on rows whose byte length and padding were validated by `decode`
+// against the same source-bound widths.
+fn packed_words<'a>(
+    row: &'a [u8],
+    widths: impl ExactSizeIterator<Item = u32> + 'a,
+) -> impl ExactSizeIterator<Item = u64> + 'a {
+    let mut start = 0;
+    widths.map(move |width| {
+        let end = start + width as usize;
+        let slice = &row[start / 8..end.div_ceil(8)];
+        let mut bytes = [0; 16];
+        bytes[..slice.len()].copy_from_slice(slice);
+        let value = low_bits((u128::from_le_bytes(bytes) >> (start % 8)) as u64, width);
+        start = end;
+        value
+    })
+}
+
+fn batch_magic(encoding: BatchEncoding) -> &'static [u8; 8] {
+    match encoding {
+        BatchEncoding::Ring64 => BATCH_MAGIC,
+        BatchEncoding::PackedLinear => PACKED_BATCH_MAGIC,
+    }
+}
+
+fn full_words(row: &[u8]) -> impl ExactSizeIterator<Item = u64> + '_ {
+    row.chunks_exact(8)
+        .map(|bytes| u64::from_le_bytes(bytes.try_into().expect("full share word")))
 }
 
 fn encoded_length(descriptor: BatchDescriptor, row_length: usize) -> Result<usize, Error> {
@@ -238,7 +364,7 @@ fn encode_header(
     permit: FramePermit,
 ) -> Result<WireBytes, Error> {
     let mut out = WireBytes::allocate_leased(length, lease, permit, true)?;
-    out.extend(BATCH_MAGIC);
+    out.extend(batch_magic(admission.encoding));
     out.extend(&[
         kind,
         if binding.profile == SharingProfile::FullShares {
@@ -295,20 +421,15 @@ fn decode<'a>(
     admission: &BatchAdmission,
     ordinal: usize,
     descriptor: BatchDescriptor,
+    row_bits: usize,
 ) -> Result<&'a [u8], Error> {
-    let row_length = row_length(
-        publication,
-        descriptor,
-        kind,
-        expected.worker,
-        expected.profile,
-    )?;
+    let row_length = row_bits.div_ceil(8);
     let length = encoded_length(descriptor, row_length)?;
     if bytes.len() != length || length > admission.resources().max_aggregate_bytes {
         return Err(Error::Shape);
     }
     let mut cursor = Cursor::new(bytes);
-    if cursor.take(8)? != BATCH_MAGIC || cursor.byte()? != kind {
+    if cursor.take(8)? != batch_magic(admission.encoding) || cursor.byte()? != kind {
         return Err(Error::Binding);
     }
     let profile = match cursor.byte()? {
@@ -366,11 +487,13 @@ fn decode<'a>(
             return Err(Error::Shape);
         }
         let row = cursor.take(row_length)?;
-        if kind == REQUEST && descriptor.step == Step::Lookup && row_length != 0 {
-            let used = publication.row_hashes.len() % 8;
-            if used != 0 && row[row.len() - 1] >> used != 0 {
-                return Err(Error::Shape);
-            }
+        let used = if kind == REQUEST && descriptor.step == Step::Lookup && !row.is_empty() {
+            publication.row_hashes.len() % 8
+        } else {
+            row_bits % 8
+        };
+        if used != 0 && row[row.len() - 1] >> used != 0 {
+            return Err(Error::Shape);
         }
     }
     cursor.finish()?;
@@ -385,6 +508,19 @@ fn next_row<'a>(cursor: &mut Cursor<'a>) -> Result<&'a [u8], Error> {
 impl ClientBatchWireWindow {
     pub fn request_id(&self) -> [u8; 32] {
         self.client.request_id()
+    }
+
+    pub fn next_wire_sizes(&self) -> Result<BatchWireSizes, Error> {
+        let Some(ClientState::Ready(window)) = &self.client.state else {
+            return Err(Error::Retired);
+        };
+        if self.pending {
+            return Err(Error::Schedule);
+        }
+        let admission = admission(&window._lease)?;
+        let descriptor = descriptor(&admission, self.ordinal, window.completed)?;
+        RowLayout::new(&window.publication, descriptor.step, admission.encoding)?
+            .sizes(descriptor, window.profile)
     }
 
     pub fn start_frames(&mut self) -> Result<[WireBytes; 2], Error> {
@@ -506,27 +642,13 @@ impl ClientBatchWireWindow {
                 }
             }
         }
-        let lengths = [Worker::Zero, Worker::One].map(|role| {
-            row_length(
-                &window.publication,
-                descriptor,
-                REQUEST,
-                role,
-                window.profile,
-            )
-            .and_then(|n| encoded_length(descriptor, n))
-        });
-        let [left, right] =
-            FramePermit::aggregate_pair(&window._lease, [lengths[0]?, lengths[1]?])?;
+        let layout = RowLayout::new(&window.publication, descriptor.step, admission.encoding)?;
+        let lengths = layout.sizes(descriptor, window.profile)?.request_bytes;
+        let [left, right] = FramePermit::aggregate_pair(&window._lease, lengths)?;
         let encode = |role: Worker, permit: FramePermit| -> Result<WireBytes, Error> {
             let binding = window.binding(role)?;
-            let stride = row_length(
-                &window.publication,
-                descriptor,
-                REQUEST,
-                role,
-                window.profile,
-            )?;
+            let stride = layout.request_bits(role, window.profile).div_ceil(8);
+            let index = usize::from(role == Worker::One);
             let mut out = encode_header(
                 REQUEST,
                 binding,
@@ -534,14 +656,28 @@ impl ClientBatchWireWindow {
                 &admission,
                 self.ordinal,
                 descriptor,
-                encoded_length(descriptor, stride)?,
+                lengths[index],
                 &window._lease,
                 permit,
             )?;
-            let shares = &payload.shares[usize::from(role == Worker::One)];
+            let shares = &payload.shares[index];
             for row in 0..descriptor.rows as usize {
                 out.extend(&(stride as u64).to_le_bytes());
-                out.extend(&shares[row * stride..(row + 1) * stride]);
+                if let Some(packed) = &layout.packed {
+                    if stride != 0 {
+                        let source_stride = shares.len() / descriptor.rows as usize;
+                        let source = &shares[row * source_stride..(row + 1) * source_stride];
+                        write_words(
+                            &mut out,
+                            full_words(source).map(|word| (word, packed.input_width)),
+                        );
+                    }
+                } else {
+                    out.extend(&shares[row * stride..(row + 1) * stride]);
+                }
+            }
+            if out.len() != lengths[index] {
+                return Err(Error::Shape);
             }
             Ok(out)
         };
@@ -580,6 +716,8 @@ impl ClientBatchWireWindow {
         }
         let admission = admission(&window._lease)?;
         let descriptor = descriptor(&admission, self.ordinal, window.completed)?;
+        let publication = Arc::clone(&window.publication);
+        let layout = RowLayout::new(&publication, descriptor.step, admission.encoding)?;
         for (role, bytes) in [(Worker::Zero, zero), (Worker::One, one)] {
             decode(
                 bytes,
@@ -589,6 +727,7 @@ impl ClientBatchWireWindow {
                 &admission,
                 self.ordinal,
                 descriptor,
+                layout.reply_bits,
             )?;
         }
         let freeze = |bytes: &[u8]| -> Result<WireScratch<u8>, Error> {
@@ -608,31 +747,26 @@ impl ClientBatchWireWindow {
             match descriptor.step {
                 Step::Linear(id) => {
                     let stage = window.publication.matrix_index(&id)?;
-                    let matrix = &window.publication.matrices[stage];
-                    let columns = matrix.columns;
-                    let pending = PendingLinear {
-                        stage,
-                        input: Zeroizing::new(payload::copy(
-                            &payload.input[row * columns..(row + 1) * columns],
-                        )?),
-                        shares: [Zeroizing::new(Vec::new()), Zeroizing::new(Vec::new())],
-                        slots: [ResponseSlot::new(), ResponseSlot::new()],
-                        window,
-                    };
-                    let decode = |role, bytes: &[u8]| -> Result<LinearResponse, Error> {
-                        let share = pending.share(role);
-                        let mut words = WireScratch::filled(share.lease, share.rows, 0u64)?;
-                        for (word, bytes) in words.iter_mut().zip(bytes.chunks_exact(8)) {
-                            *word = u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Shape)?);
-                        }
-                        LinearResponse::from_untrusted(&share, share.binding(), &words)
-                    };
-                    let left = decode(Worker::Zero, a)?;
-                    let right = decode(Worker::One, b)?;
-                    acknowledge_seeded_reply(&pending.window);
-                    window = pending
-                        .freeze_first(Ok(left))?
-                        .freeze_second_with(Ok(right), rng)?;
+                    let columns = window.publication.matrices[stage].columns;
+                    let input = &payload.input[row * columns..(row + 1) * columns];
+                    acknowledge_seeded_reply(&window);
+                    if let Some(packed) = &layout.packed {
+                        let left = packed_words(a, packed.reply_widths());
+                        let right = packed_words(b, packed.reply_widths());
+                        let signed =
+                            left.zip(right)
+                                .zip(packed.reply_widths())
+                                .map(|((a, b), width)| {
+                                    let shift = 64 - width;
+                                    ((a.wrapping_add(b) << shift) as i64) >> shift
+                                });
+                        window.accept_linear_row(stage, input, signed, rng)?;
+                    } else {
+                        let signed = full_words(a)
+                            .zip(full_words(b))
+                            .map(|(a, b)| reconstruct_signed(a, b));
+                        window.accept_linear_row(stage, input, signed, rng)?;
+                    }
                 }
                 Step::Lookup => {
                     let pending = PendingLookup {
@@ -697,6 +831,17 @@ impl WorkerBatchWireWindow {
         self.worker.sharing_profile()
     }
 
+    pub fn next_wire_sizes(&self) -> Result<BatchWireSizes, Error> {
+        let admission = admission(&self.worker.run.lease)?;
+        let descriptor = descriptor(&admission, self.ordinal, self.worker.completed)?;
+        RowLayout::new(
+            &self.worker.source.budget.publication,
+            descriptor.step,
+            admission.encoding,
+        )?
+        .sizes(descriptor, self.worker.binding.profile)
+    }
+
     pub fn execute(&mut self, bytes: &[u8]) -> Result<WireBytes, Error> {
         let result = self.execute_inner(bytes);
         if result.is_err() {
@@ -716,6 +861,7 @@ impl WorkerBatchWireWindow {
         expected.ordinal = self.worker.completed as u32;
         expected.step = descriptor.step;
         expected.artifact = artifact(publication, descriptor.step)?;
+        let layout = RowLayout::new(publication, descriptor.step, admission.encoding)?;
         let body = decode(
             bytes,
             REQUEST,
@@ -724,15 +870,10 @@ impl WorkerBatchWireWindow {
             &admission,
             self.ordinal,
             descriptor,
+            layout.request_bits(expected.worker, expected.profile),
         )?;
         let dimensions = shape(publication, descriptor.step)?;
-        let stride = row_length(
-            publication,
-            descriptor,
-            REPLY,
-            expected.worker,
-            expected.profile,
-        )?;
+        let stride = layout.reply_bits.div_ceil(8);
         let length = encoded_length(descriptor, stride)?;
         let permit = FramePermit::aggregate(&self.worker.run.lease, length)?;
         let mut out = encode_header(
@@ -781,13 +922,19 @@ impl WorkerBatchWireWindow {
                 let request = next_row(&mut cursor)?;
                 match descriptor.step {
                     Step::Linear(_) => {
-                        for (value, bytes) in workspace.linear_input
-                            [token * input_width..(token + 1) * input_width]
-                            .iter_mut()
-                            .zip(request.chunks_exact(8))
-                        {
-                            *value =
-                                u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Shape)?);
+                        let target = &mut workspace.linear_input
+                            [token * input_width..(token + 1) * input_width];
+                        if let Some(packed) = &layout.packed {
+                            let widths = std::iter::repeat_n(packed.input_width, target.len());
+                            for (value, word) in
+                                target.iter_mut().zip(packed_words(request, widths))
+                            {
+                                *value = word;
+                            }
+                        } else {
+                            for (value, word) in target.iter_mut().zip(full_words(request)) {
+                                *value = word;
+                            }
                         }
                     }
                     Step::Lookup => workspace.selectors
@@ -808,8 +955,12 @@ impl WorkerBatchWireWindow {
                 )?;
                 for row in workspace.linear_output.chunks_exact(output_width) {
                     out.extend(&(stride as u64).to_le_bytes());
-                    for value in row {
-                        out.extend(&value.to_le_bytes());
+                    if let Some(packed) = &layout.packed {
+                        write_words(&mut out, row.iter().copied().zip(packed.reply_widths()));
+                    } else {
+                        for value in row {
+                            out.extend(&value.to_le_bytes());
+                        }
                     }
                 }
             }

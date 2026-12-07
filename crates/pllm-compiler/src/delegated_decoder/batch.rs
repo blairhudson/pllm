@@ -4,9 +4,14 @@ use super::{
     owner_product, owner_sum, reject, stage_id, DecoderRuntimeExecutor, GkmDecoderContract,
     ModelOperator, Step, GKM_DECODER_EXECUTION_BYTES,
 };
-use pllm_core::gkm::{BatchDescriptor, BatchPlan, BatchResources, Capacity, SharingProfile};
+use pllm_core::gkm::{
+    BatchDescriptor, BatchEncoding, BatchPlan, BatchResources, Capacity, SharingProfile,
+};
 use pllm_types::Digest;
 use serde::Serialize;
+
+pub(super) const BATCH_EXECUTION: &str = "source_stage_batch_v1";
+pub(super) const PACKED_BATCH_EXECUTION: &str = "source_stage_batch_packed_v1";
 
 /// Private metadata quote, not runtime admission or an execution capability.
 /// Only the SDK execution identity may serialize this record; never the original
@@ -14,7 +19,7 @@ use serde::Serialize;
 #[derive(Serialize)]
 pub(super) struct SourceStageBatchContract {
     schema_version: &'static str,
-    execution: &'static str,
+    pub(super) execution: &'static str,
     batch_plan: Digest,
     sharing_profile: &'static str,
     descriptors: Vec<SourceStageBatchDescriptor>,
@@ -25,8 +30,8 @@ pub(super) struct SourceStageBatchContract {
     worker_payload_bytes: usize,
 }
 
-/// Trusted source-stage geometry and exact native frame lengths, in execution
-/// order. Lookup has no matrix stage/input columns; output_width is table width.
+/// Trusted source-stage geometry and ring64 frame ceilings, in execution order.
+/// Packed lengths are derived from authenticated source bounds by the live owner.
 #[derive(Serialize)]
 struct SourceStageBatchDescriptor {
     batch_index: usize,
@@ -84,9 +89,18 @@ impl SourceStageBatchContract {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn derive(
         decoder: &GkmDecoderContract,
         profile: SharingProfile,
+    ) -> Result<Self, String> {
+        Self::derive_with_encoding(decoder, profile, BatchEncoding::Ring64)
+    }
+
+    pub(super) fn derive_with_encoding(
+        decoder: &GkmDecoderContract,
+        profile: SharingProfile,
+        encoding: BatchEncoding,
     ) -> Result<Self, String> {
         if decoder.transport_resources.is_none() {
             return Err(reject(
@@ -203,7 +217,10 @@ impl SourceStageBatchContract {
         }
         Ok(Self {
             schema_version: "pllm.gkm.source-stage-batch-contract.v1",
-            execution: "source_stage_batch_v1",
+            execution: match encoding {
+                BatchEncoding::Ring64 => BATCH_EXECUTION,
+                BatchEncoding::PackedLinear => PACKED_BATCH_EXECUTION,
+            },
             batch_plan: Digest::from_sha256(plan.digest()),
             sharing_profile: match profile {
                 SharingProfile::FullShares => "full",
@@ -461,7 +478,10 @@ mod tests {
                         std::iter::repeat_n(descriptor.step, descriptor.rows as usize)
                     })
                     .collect();
-                assert_eq!(flattened, contract.window_plan().expect("valid scalar window"));
+                assert_eq!(
+                    flattened,
+                    contract.window_plan().expect("valid scalar window")
+                );
                 assert_eq!(flattened.len(), contract.window_steps);
                 assert_eq!(descriptors.len(), 10 * (1 + decode_steps));
                 let mut next_claim = 0;

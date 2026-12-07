@@ -21,8 +21,8 @@ from pllm.configuration import Experiment
 from pllm.deployment.resources import reserve_incremental_memory
 
 from .delegated_protocol import ROLES, digest, limits, pack, unpack, unpack_admission
-from .delegated_protocol import (BATCH_EXECUTION, BATCH_HTTP_BACKEND, BATCH_HTTP_CHUNK_BYTES,
-                                 BATCH_HTTP_SERVER_BODY_BYTES, batch_contract)
+from .delegated_protocol import (BATCH_EXECUTIONS, BATCH_HTTP_BACKEND, BATCH_HTTP_CHUNK_BYTES,
+                                 BATCH_HTTP_SERVER_BODY_BYTES, batch_contract, batch_wire_lengths)
 from .delegated_protocol import clear_failure_frames as _clear_failure_frames
 from .delegated_source import admit_source
 from .delegated_transport import request_memory_bytes
@@ -381,7 +381,7 @@ class _Owner:
         self.closed = False
         self.reservation = None
         self.retirement = None
-        self.batch_selected = experiment.pipeline.components["linear"].params.get("execution") == BATCH_EXECUTION
+        self.batch_selected = experiment.pipeline.components["linear"].params.get("execution") in BATCH_EXECUTIONS
         self.batch = None
         self.batch_index = 0
         self.batch_operation_outstanding = False
@@ -696,8 +696,9 @@ def create_delegated_worker_app(experiment: Experiment, role: str, api_key: str,
                         if owner.batch_index >= len(owner.batch["descriptors"]):
                             raise ValueError("GKM batch descriptor exhausted")
                         descriptor = owner.batch["descriptors"][owner.batch_index]
-                        expected = descriptor["request_bytes"][ROLES.index(role)]
-                        reply_size = descriptor["reply_bytes"][ROLES.index(role)]
+                        requests, replies = batch_wire_lengths(owner.batch, descriptor, owner.active)
+                        index = ROLES.index(role)
+                        expected, reply_size = requests[index], replies[index]
                     raw = await asyncio.wait_for(_body(request, expected,
                         **({"exact": expected} if descriptor is not None else {})),
                                                  timeout=max(0, owner.deadline - time.monotonic()))

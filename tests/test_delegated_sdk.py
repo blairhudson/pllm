@@ -14,6 +14,7 @@ from pllm.configuration import Deployment, ExecutionBudget, Experiment
 from pllm.profiles import OpenWeightVerifiableCpu
 from pllm.protocols import OpenWeightVerifiableOutsourcing
 from pllm.runtime import delegated_transport as transport
+from pllm.runtime.delegated_protocol import BATCH_EXECUTION, PACKED_BATCH_EXECUTION
 from pllm.runtime.delegated_source import AdmittedSource
 from pllm.runtime.client import ProtocolError
 
@@ -117,9 +118,11 @@ def test_quality_continuation_rejects_before_transport_material(tmp_path, monkey
 
 @pytest.mark.parametrize("family", ["qwen2", "qwen3", "llama"])
 @pytest.mark.parametrize("tied", [False, True])
-@pytest.mark.parametrize("sharing", ["full", "seeded"])
+@pytest.mark.parametrize(("sharing", "execution"), [
+    ("full", None), ("seeded", None), ("full", BATCH_EXECUTION),
+    ("seeded", BATCH_EXECUTION), ("seeded", PACKED_BATCH_EXECUTION),
+])
 @pytest.mark.parametrize("capacity", ["capsule", "decoder"])
-@pytest.mark.parametrize("execution", [None, "source_stage_batch_v1"])
 def test_sdk_two_workers_complete_state_oracle_and_retirement(tmp_path, family, tied, sharing,
                                                             capacity, execution, record_property):
     experiment, cfg, arrays = experiment_fixture(tmp_path, family=family, tied=tied, sharing=sharing,

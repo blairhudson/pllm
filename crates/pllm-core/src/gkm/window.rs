@@ -687,8 +687,7 @@ impl Window {
         &mut self,
         stage: usize,
         input: &[i64],
-        zero: &[u64],
-        one: &[u64],
+        signed: impl ExactSizeIterator<Item = i64>,
         rng: &mut impl Entropy,
     ) -> Result<(), Error> {
         self._lease.ensure_open()?;
@@ -696,14 +695,10 @@ impl Window {
         if self.plan.get(self.completed) != Some(&Step::Linear(matrix.id)) {
             return Err(Error::Schedule);
         }
-        if input.len() != matrix.columns || zero.len() != matrix.rows || one.len() != matrix.rows {
+        if input.len() != matrix.columns || signed.len() != matrix.rows {
             return Err(Error::Shape);
         }
-        let signed = Zeroizing::new(payload::collect(
-            zero.iter()
-                .zip(one.iter())
-                .map(|(&a, &b)| reconstruct_signed(a, b)),
-        )?);
+        let signed = Zeroizing::new(payload::collect(signed)?);
         if signed
             .iter()
             .zip(matrix.output_bounds.iter())
@@ -953,8 +948,11 @@ impl HalfLinear {
         pending.window.accept_linear_row(
             pending.stage,
             &pending.input,
-            &self.first.values,
-            &response.values,
+            self.first
+                .values
+                .iter()
+                .zip(response.values.iter())
+                .map(|(&a, &b)| reconstruct_signed(a, b)),
             rng,
         )?;
         Ok(pending.window)

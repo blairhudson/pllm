@@ -12,15 +12,18 @@ from pllm.protocols import OpenWeightVerifiableOutsourcing
 from pllm.runtime import delegated_client as adapter
 from pllm.runtime import delegated_transport as transport
 from pllm.runtime.client import ProtocolError
-from pllm.runtime.delegated_protocol import BATCH_EXECUTION
 from pllm.runtime.delegated_decoder import GkmDecoderResult
+from pllm.runtime.delegated_protocol import BATCH_EXECUTION, PACKED_BATCH_EXECUTION
+from pllm.runtime.request_lifecycle import _Attempt
 
 
-@pytest.fixture(params=[None, BATCH_EXECUTION], ids=["scalar", "batch"])
+@pytest.fixture(params=[None, BATCH_EXECUTION, PACKED_BATCH_EXECUTION], ids=["scalar", "batch", "packed"])
 def client(request, monkeypatch):
     monkeypatch.setattr(Experiment, "resolve", lambda _: SimpleNamespace(
         client_runtime="compiled_gkm_v1", model="fake-gkm"))
     params = {} if request.param is None else {"execution": request.param}
+    if request.param == PACKED_BATCH_EXECUTION:
+        params["sharing"] = "seeded"
     experiment = Experiment("batch-audit", OpenWeightVerifiableCpu(Model.path("/unused"),
         linear=OpenWeightVerifiableOutsourcing(**params)), Deployment.local(root="/unused"),
         ExecutionBudget(requests=4, max_input_tokens=2, max_new_tokens=1))
@@ -52,7 +55,7 @@ def test_real_transport_snapshot_passes_selected_schema_and_exports_distinct_tot
     batch = execution is not None
     owner = peers(batch)
     snapshot = owner.audit()
-    attempt = adapter._Attempt(core, {})
+    attempt = _Attempt(core, {})
     attempt.record_audit(snapshot)
     assert attempt.transport_audit == snapshot
     core.audit.begin_transport()
@@ -92,7 +95,7 @@ def test_batch_counter_totals_and_missing_measurements_stay_unknown(client):
 @pytest.mark.parametrize("bad", [True, -1, 1.0, None, 1 << 63])
 def test_new_counters_retain_exact_integer_and_bound_validation(client, name, bad):
     core, _ = client
-    attempt = adapter._Attempt(core, {})
+    attempt = _Attempt(core, {})
     with pytest.raises(ValueError, match="counter snapshot"):
         attempt.record_audit({name: bad})
     assert attempt.transport_audit is None
@@ -100,7 +103,7 @@ def test_new_counters_retain_exact_integer_and_bound_validation(client, name, ba
 
 def test_snapshot_stays_single_use_and_selector_specific(client):
     core, execution = client
-    attempt = adapter._Attempt(core, {})
+    attempt = _Attempt(core, {})
     unsupported = "batch_exchanges" if execution is None else "unbounded_custom_metric"
     with pytest.raises(ValueError, match="counter snapshot"):
         attempt.record_audit({unsupported: 1})
@@ -121,7 +124,7 @@ def test_failed_exchange_omits_unknown_batch_counts_not_fake_zero(client):
     owner.calls_known = owner.server_known = False
     snapshot = owner.audit()
     assert not {"batch_exchanges", "native_scalar_claims", "inference_stage_calls"} & snapshot.keys()
-    attempt = adapter._Attempt(core, {})
+    attempt = _Attempt(core, {})
     attempt.record_audit(snapshot)
     core.audit.finish_transport(attempt.transport_audit)
     assert "batch_exchanges" not in core.audit.to_dict()
@@ -133,7 +136,7 @@ def test_batch_alias_mismatch_is_rejected_without_recording_snapshot(client):
         return
     snapshot = peers().audit()
     snapshot["online_steps"] = snapshot["batch_exchanges"]
-    attempt = adapter._Attempt(core, {})
+    attempt = _Attempt(core, {})
     with pytest.raises(ValueError, match="scalar-step counters differ"):
         attempt.record_audit(snapshot)
     assert attempt.transport_audit is None

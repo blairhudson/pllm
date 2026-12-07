@@ -1064,7 +1064,9 @@ def _matches_gkm_components(
             or capacity not in {"capsule", "decoder"} or sharing not in {"full", "seeded"}):
         return False
     if execution is not None and (
-            type(execution) is not str or execution != "source_stage_batch_v1"):
+            type(execution) is not str
+            or execution not in ("source_stage_batch_v1", "source_stage_batch_packed_v1")
+            or execution == "source_stage_batch_packed_v1" and sharing != "seeded"):
         return False
     expected = {
         "linear": OpenWeightVerifiableOutsourcing(

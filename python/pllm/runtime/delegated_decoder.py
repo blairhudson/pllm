@@ -18,7 +18,7 @@ import numpy as np
 
 from pllm import _native
 from . import semantic_executor
-from .delegated_protocol import clear_failure_frames
+from .delegated_protocol import BATCH_EXECUTIONS, clear_failure_frames
 from .semantic_executor import SemanticLocalOperators
 from ._component_binding import LOOKUP, LINEAR, OUTPUT_HEAD, checked_operator
 from .transformer_client import LayerCache
@@ -26,7 +26,6 @@ from .transformer_client import LayerCache
 
 _MAX_CONFIG_BYTES = 16 << 10
 _MAX_CONFIG_DEPTH = 64
-_BATCH_EXECUTION = "source_stage_batch_v1"
 
 
 def _batch_output(raw, rows, width):
@@ -223,9 +222,9 @@ class _Request(SemanticLocalOperators):
         # Only the consuming native owner selects execution. Decoder/source
         # identity deliberately stays unchanged; caller metadata cannot opt in.
         execution = getattr(native, "execution", lambda: None)()
-        if execution not in (None, _BATCH_EXECUTION):
+        if execution is not None and execution not in BATCH_EXECUTIONS:
             raise ValueError("GKM native execution profile is unsupported")
-        self._batch = execution == _BATCH_EXECUTION
+        self._batch = execution is not None
         self._phase_index = self._batch_claims = 0
         self._graphs = {phase: contract["plan"][phase] for phase in ("prefill", "decode")}
         self._coefficients = {

@@ -17,7 +17,7 @@ use super::{
 const PLAN_DOMAIN: &[u8] = b"pllm.gkm.source-stage-batch.v1";
 const SCALAR_DOMAIN: &[u8] = b"pllm.gkm.batch-scalar-schedule.v1";
 
-/// PLGKMB01: magic(8), kind/profile(2), numeric/publication/session(96),
+/// PLGKMB01/02: magic(8), kind/profile(2), numeric/publication/session(96),
 /// sequence(8), context/scalar-plan(64), scalar-count(4), batch-plan(32),
 /// batch-ordinal/first-claim/count(12), step(33), artifact(32), role(1),
 /// request-id(32), dimensions(8), total encoded length(8). Rows follow as
@@ -38,6 +38,12 @@ pub struct BatchResources {
 pub struct BatchWireSizes {
     pub request_bytes: [usize; 2],
     pub reply_bytes: [usize; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BatchEncoding {
+    Ring64,
+    PackedLinear,
 }
 
 pub(super) fn aggregate_length(rows: u32, stride: usize) -> Result<usize, Error> {
@@ -86,6 +92,7 @@ pub struct BatchAdmission {
     pub(super) publication: [u8; 32],
     pub(super) plan: BatchPlan,
     pub(super) profile: SharingProfile,
+    pub(super) encoding: BatchEncoding,
     pub(super) capacity: Capacity,
     resources: BatchResources,
     payload_live: AtomicBool,
@@ -105,9 +112,23 @@ impl BatchAdmission {
         plan: BatchPlan,
         profile: SharingProfile,
     ) -> Result<Self, Error> {
+        Self::with_encoding(publication, plan, profile, BatchEncoding::Ring64)
+    }
+
+    pub fn with_encoding(
+        publication: &Publication,
+        plan: BatchPlan,
+        profile: SharingProfile,
+        encoding: BatchEncoding,
+    ) -> Result<Self, Error> {
         if publication.resources.ownership != PublicationOwnership::StreamedSingleWindow {
             return Err(Error::Binding);
         }
+        if encoding == BatchEncoding::PackedLinear && profile != SharingProfile::Aes128WindowV1 {
+            return Err(Error::Binding);
+        }
+        // Reserve the existing ring64 envelope. Only on-wire rows shrink;
+        // worker math and the verifier retain their existing full-word workspace.
         let resources = BatchResources::for_stage_iter(
             publication
                 .matrices
@@ -141,6 +162,7 @@ impl BatchAdmission {
             publication: publication.digest,
             plan: owned.plan,
             profile,
+            encoding,
             capacity: publication.capacity,
             resources,
             payload_live: AtomicBool::new(false),

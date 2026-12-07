@@ -4,10 +4,11 @@
 use pllm_types::{canonical_bytes, canonical_digest, Digest};
 use serde::Serialize;
 
-use super::batch::SourceStageBatchContract;
+use super::batch::{SourceStageBatchContract, BATCH_EXECUTION, PACKED_BATCH_EXECUTION};
 use super::{reject, GkmDecoderContract};
-use crate::{ExperimentDeployment, ExperimentDocument, ExperimentPipeline};
 use crate::component_binding::SelectedComponents;
+use crate::{ExperimentDeployment, ExperimentDocument, ExperimentPipeline};
+use pllm_core::gkm::BatchEncoding;
 
 pub const PROTOCOL: &str = "pllm/open-weight-verifiable-outsourcing/v1";
 pub const VERIFIER: &str = "pllm/published-linear-verify/v1";
@@ -605,6 +606,20 @@ mod batch_metadata_tests {
             .get_mut("linear")
             .unwrap()
             .params
+            .insert("execution".to_owned(), json!(PACKED_BATCH_EXECUTION));
+        assert!(validate_pipeline(&pipeline).is_err());
+        pipeline
+            .components
+            .get_mut("linear")
+            .unwrap()
+            .params
+            .insert("sharing".to_owned(), json!("seeded"));
+        validate_pipeline(&pipeline).unwrap();
+        pipeline
+            .components
+            .get_mut("linear")
+            .unwrap()
+            .params
             .insert("execution".to_owned(), json!("unknown"));
         assert!(validate_pipeline(&pipeline).is_err());
     }
@@ -658,7 +673,11 @@ pub(crate) fn validate_pipeline(pipeline: &ExperimentPipeline) -> Result<(), Str
         let mut actual = serde_json::to_value(&component.params).unwrap();
         if slot == "linear" {
             if let Some(execution) = actual.as_object_mut().unwrap().remove("execution") {
-                if execution != "source_stage_batch_v1" {
+                if execution != BATCH_EXECUTION
+                    && !(execution == PACKED_BATCH_EXECUTION
+                        && actual.get("sharing").and_then(serde_json::Value::as_str)
+                            == Some("seeded"))
+                {
                     return Err(reject("unsupported SDK execution"));
                 }
             }
@@ -774,9 +793,16 @@ impl GkmRuntimeContract {
             true,
             selected,
         )?;
-        let batch = document.pipeline.components["linear"]
+        let encoding = document.pipeline.components["linear"]
             .params
-            .contains_key("execution");
+            .get("execution")
+            .map(|value| {
+                if value == PACKED_BATCH_EXECUTION {
+                    BatchEncoding::PackedLinear
+                } else {
+                    BatchEncoding::Ring64
+                }
+            });
         let profile = if document.pipeline.components["linear"]
             .params
             .get("sharing")
@@ -787,8 +813,8 @@ impl GkmRuntimeContract {
         } else {
             pllm_core::gkm::SharingProfile::FullShares
         };
-        if batch {
-            SourceStageBatchContract::derive(&envelope, profile)?;
+        if let Some(encoding) = encoding {
+            SourceStageBatchContract::derive_with_encoding(&envelope, profile, encoding)?;
         }
         let decoder = if input_rows as u64 == document.budget.max_input_tokens
             && output_tokens as u64 == document.budget.max_new_tokens
@@ -805,11 +831,11 @@ impl GkmRuntimeContract {
                 selected,
             )?
         };
-        let batch_execution = if batch {
-            Some(SourceStageBatchContract::derive(&decoder, profile)?)
-        } else {
-            None
-        };
+        let batch_execution = encoding
+            .map(|encoding| {
+                SourceStageBatchContract::derive_with_encoding(&decoder, profile, encoding)
+            })
+            .transpose()?;
         Ok(Self {
             schema_version: SCHEMA,
             configuration: crate::configuration_digest_bytes(experiment),
@@ -840,7 +866,7 @@ impl GkmRuntimeContract {
     pub fn execution(&self) -> Option<&'static str> {
         self.batch_execution
             .as_ref()
-            .map(|_| "source_stage_batch_v1")
+            .map(|metadata| metadata.execution)
     }
 
     /// Scalar starts and each scalar-equivalent row retain this bound.
@@ -872,10 +898,15 @@ impl GkmRuntimeContract {
         let Some(metadata) = &self.batch_execution else {
             return Ok(None);
         };
-        let admission = pllm_core::gkm::BatchAdmission::new(
+        let admission = pllm_core::gkm::BatchAdmission::with_encoding(
             publication,
             self.decoder.batch_plan()?,
             self.sharing_profile(),
+            if metadata.execution == PACKED_BATCH_EXECUTION {
+                BatchEncoding::PackedLinear
+            } else {
+                BatchEncoding::Ring64
+            },
         )
         .map_err(|error| error.to_string())?;
         metadata.check_resources(admission.resources())?;

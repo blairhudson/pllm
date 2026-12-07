@@ -52,7 +52,9 @@ mod window;
 #[cfg(test)]
 mod batch_kernel_tests;
 
-pub use batch::{BatchAdmission, BatchDescriptor, BatchPlan, BatchResources, BatchWireSizes};
+pub use batch::{
+    BatchAdmission, BatchDescriptor, BatchEncoding, BatchPlan, BatchResources, BatchWireSizes,
+};
 pub use capacity::Capacity;
 pub use lookup::FloatTable;
 pub use numeric::{encode_input, encode_weight, reconstruct_signed, rescale_signed, I16Matrix};

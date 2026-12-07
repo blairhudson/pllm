@@ -261,6 +261,16 @@ fn fixture(capacity: Capacity, seeded: bool, rows: usize) -> Fixture {
 }
 
 fn fixture_stages(capacity: Capacity, seeded: bool, rows: usize, steps: &[Step]) -> Fixture {
+    fixture_encoded(capacity, seeded, BatchEncoding::Ring64, rows, steps)
+}
+
+fn fixture_encoded(
+    capacity: Capacity,
+    seeded: bool,
+    encoding: BatchEncoding,
+    rows: usize,
+    steps: &[Step],
+) -> Fixture {
     let id = [7; 32];
     let matrix = I16Matrix::from_encoded(
         3,
@@ -307,7 +317,7 @@ fn fixture_stages(capacity: Capacity, seeded: bool, rows: usize, steps: &[Step])
     let resources =
         BatchResources::for_streamed_single_window(&[(id, 3, 5)], 9, 3, &plan(), profile, capacity)
             .unwrap();
-    let admission = BatchAdmission::new(&public, plan(), profile).unwrap();
+    let admission = BatchAdmission::with_encoding(&public, plan(), profile, encoding).unwrap();
     assert_eq!(*admission.resources(), resources);
     let source = public.export_wire().unwrap();
     let native = Client::new(Arc::clone(&public), public.digest()).unwrap();
@@ -324,7 +334,7 @@ fn fixture_stages(capacity: Capacity, seeded: bool, rows: usize, steps: &[Step])
             )
             .unwrap(),
         );
-        let admission = BatchAdmission::new(&local, plan(), profile).unwrap();
+        let admission = BatchAdmission::with_encoding(&local, plan(), profile, encoding).unwrap();
         let mut source =
             WorkerWire::new(Arc::clone(&local), public.digest(), role, &stages, &table).unwrap();
         let window = source
@@ -464,9 +474,19 @@ fn every_batch_issue_and_freeze_payload_allocation_failure_burns_owner() {
 fn batch_lookup_authentication_and_final_linear_verification_remain_authoritative() {
     let _accounting = crate::gkm::tests::process_accounting_guard();
     for capacity in [Capacity::Capsule, Capacity::Decoder] {
-        for seeded in [false, true] {
+        for (seeded, encoding) in [
+            (false, BatchEncoding::Ring64),
+            (true, BatchEncoding::Ring64),
+            (true, BatchEncoding::PackedLinear),
+        ] {
             for corrupt_lookup in [false, true] {
-                let mut fixture = fixture(capacity, seeded, 2);
+                let mut fixture = fixture_encoded(
+                    capacity,
+                    seeded,
+                    encoding,
+                    2,
+                    &[Step::Lookup, Step::Linear([7; 32]), Step::Lookup],
+                );
                 for (stage, linear) in [false, true, false].into_iter().enumerate() {
                     let request = if linear {
                         fixture.client.linear(&[-1, 2, -3, 4, -5, -1, 2, -3, 4, -5])
@@ -656,8 +676,13 @@ fn both_complete_role_packets_stay_frozen_before_every_independent_row_challenge
         }
     }
     for capacity in [Capacity::Capsule, Capacity::Decoder] {
-        for seeded in [false, true] {
-            let mut fixture = fixture_stages(capacity, seeded, 5, &[Step::Linear([7; 32])]);
+        for (seeded, encoding) in [
+            (false, BatchEncoding::Ring64),
+            (true, BatchEncoding::Ring64),
+            (true, BatchEncoding::PackedLinear),
+        ] {
+            let mut fixture =
+                fixture_encoded(capacity, seeded, encoding, 5, &[Step::Linear([7; 32])]);
             let input: Vec<_> = (0..5).flat_map(|_| [-1, 2, -3, 4, -5]).collect();
             let request = fixture.client.linear(&input).unwrap();
             let a = fixture.workers[0].execute(request[0].as_bytes()).unwrap();
@@ -680,6 +705,29 @@ fn both_complete_role_packets_stay_frozen_before_every_independent_row_challenge
                 worker.finish().unwrap();
             }
         }
+    }
+}
+
+#[test]
+fn packed_linear_rejects_wrong_version_and_nonzero_padding() {
+    let _accounting = crate::gkm::tests::process_accounting_guard();
+    for offset in [0, AGGREGATE_HEADER_BYTES + 8 + 7] {
+        let mut fixture = fixture_encoded(
+            Capacity::Capsule,
+            true,
+            BatchEncoding::PackedLinear,
+            2,
+            &[Step::Linear([7; 32])],
+        );
+        let [zero, _] = fixture.client.linear(&[0; 10]).unwrap();
+        let mut malformed = zero.as_bytes().to_vec();
+        // Five 12-bit shares occupy 60 bits; the top four are padding.
+        malformed[offset] ^= 0x80;
+        assert!(fixture.workers[0].execute(&malformed).is_err());
+        assert!(matches!(
+            fixture.workers[0].execute(zero.as_bytes()),
+            Err(Error::Retired)
+        ));
     }
 }
 

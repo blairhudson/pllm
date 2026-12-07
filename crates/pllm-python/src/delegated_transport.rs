@@ -284,8 +284,19 @@ impl PyClient {
         Ok(self.inner.as_ref().ok_or_else(retired)?.execution())
     }
 
+    fn next_wire_sizes(&self) -> PyResult<([usize; 2], [usize; 2])> {
+        let sizes = self
+            .inner
+            .as_ref()
+            .ok_or_else(retired)?
+            .next_wire_sizes()
+            .map_err(crate::invalid)?;
+        Ok((sizes.request_bytes, sizes.reply_bytes))
+    }
+
     fn bound_step(&self, phase: &str, operation_id: &str) -> PyResult<u8> {
-        self.inner.as_ref()
+        self.inner
+            .as_ref()
             .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("invalid bound decoder step"))?
             .bound_step(phase, operation_id)
             .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid bound decoder step"))
@@ -582,6 +593,16 @@ impl PyWorker {
             .detach(|| GkmTransportWorker::new(contract, &borrowed, publication, pin, role, start))
             .map_err(crate::invalid)?;
         Ok(Self { inner: Some(inner) })
+    }
+
+    fn next_wire_sizes(&self) -> PyResult<([usize; 2], [usize; 2])> {
+        let sizes = self
+            .inner
+            .as_ref()
+            .ok_or_else(retired)?
+            .next_wire_sizes()
+            .map_err(crate::invalid)?;
+        Ok((sizes.request_bytes, sizes.reply_bytes))
     }
 
     #[pyo3(signature = (*args, **kwargs))]

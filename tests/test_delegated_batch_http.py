@@ -399,7 +399,11 @@ def test_native_exchange_drops_requests_before_acceptance():
 
     # Native frame subclasses stand in for lifetime probes only; production
     # exchange requires exact bytes and checks them in the separate tests above.
-    peers.exchange_batch = lambda frames, descriptor: (bytes(11), bytes(13))
+    def exchange_frames(frames, descriptor, *, wire_lengths):
+        assert wire_lengths == (descriptor["request_bytes"], descriptor["reply_bytes"])
+        return bytes(11), bytes(13)
+
+    peers.exchange_batch = exchange_frames
     native = transport._NativeExchange(Native(), peers, 0)
     assert native.linear_batch(0, bytes(16)) == bytes(24)
     assert peers.phase == "decode"

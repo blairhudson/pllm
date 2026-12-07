@@ -7,18 +7,21 @@ import struct
 import pytest
 
 from pllm import _native
+from pllm.runtime.delegated_protocol import BATCH_EXECUTION, PACKED_BATCH_EXECUTION
 
 from test_delegated_transport_binding import _canonical, admitted  # noqa: F401
 
 
-@pytest.fixture(params=tuple(itertools.product(("full", "seeded"),
-                                               ("capsule", "decoder"), (1, 2))))
+@pytest.fixture(params=tuple(itertools.product(
+    (("full", BATCH_EXECUTION), ("seeded", BATCH_EXECUTION), ("seeded", PACKED_BATCH_EXECUTION)),
+    ("capsule", "decoder"), (1, 2),
+)))
 def batch_source(request, admitted):
-    sharing, capacity, rows = request.param
+    (sharing, execution), capacity, rows = request.param
     scalar_args, _, tensors = admitted
     experiment = json.loads(scalar_args[0])
     parameters = experiment["pipeline"]["components"]["linear"]["params"]
-    parameters.update(sharing=sharing, execution="source_stage_batch_v1")
+    parameters.update(sharing=sharing, execution=execution)
     if capacity == "decoder":
         parameters["capacity"] = capacity
     experiment["budget"].update(max_input_tokens=rows, max_new_tokens=2)
@@ -62,17 +65,29 @@ class BatchWindow:
             self.close()
             raise
 
-    def replies(self, frames, descriptor):
-        assert tuple(map(len, frames)) == tuple(descriptor["request_bytes"])
+    def replies(self, frames, descriptor, sizes):
+        request_bytes, reply_bytes = map(tuple, sizes)
+        assert tuple(map(len, frames)) == request_bytes
+        for worker in self.workers:
+            assert tuple(map(tuple, worker.next_wire_sizes())) == (request_bytes, reply_bytes)
         result = tuple(worker.execute(frame)
                        for worker, frame in zip(self.workers, frames, strict=True))
-        assert tuple(map(len, result)) == tuple(descriptor["reply_bytes"])
+        assert tuple(map(len, result)) == reply_bytes
+        packed_linear = self.client.execution() == PACKED_BATCH_EXECUTION and descriptor["kind"] == "linear"
+        if packed_linear:
+            assert request_bytes[0] < descriptor["request_bytes"][0]
+            assert request_bytes[1] == descriptor["request_bytes"][1]
+            assert reply_bytes[0] == reply_bytes[1] < descriptor["reply_bytes"][0]
+        else:
+            assert request_bytes == tuple(descriptor["request_bytes"])
+            assert reply_bytes == tuple(descriptor["reply_bytes"])
         return result
 
     def lookup(self):
         descriptor = self.contract["batch_execution"]["descriptors"][0]
+        sizes = self.client.next_wire_sizes()
         frames = self.client.lookup_batch((0,) * descriptor["rows"])
-        return self.client.accept_batch(*self.replies(frames, descriptor))
+        return self.client.accept_batch(*self.replies(frames, descriptor, sizes))
 
     def close(self):
         self.client.abort()
@@ -96,9 +111,12 @@ def test_complete_batch_bindings_match_local_arithmetic(batch_window, batch_sour
         seeded=json.loads(args[0])["pipeline"]["components"]["linear"]["params"]["sharing"]
         == "seeded")
     try:
-        assert batch_window.client.execution() == "source_stage_batch_v1"
+        execution = contract["batch_execution"]["execution"]
+        assert batch_window.client.execution() == execution
+        magic = b"PLGKMB02" if execution == PACKED_BATCH_EXECUTION else b"PLGKMB01"
         for descriptor in contract["batch_execution"]["descriptors"]:
             rows = descriptor["rows"]
+            sizes = batch_window.client.next_wire_sizes()
             if descriptor["kind"] == "lookup":
                 tokens = (0,) * rows
                 expected = reference.lookup_batch(tokens=tokens)
@@ -108,8 +126,8 @@ def test_complete_batch_bindings_match_local_arithmetic(batch_window, batch_sour
                 values = struct.pack("<f", 0.25) * (rows * descriptor["columns"])
                 expected = reference.linear_batch(stage=stage, values=values)
                 frames = batch_window.client.linear_batch(stage=stage, values=values)
-            assert all(frame.startswith(b"PLGKMB01") for frame in frames)
-            replies = batch_window.replies(frames, descriptor)
+            assert all(frame.startswith(magic) for frame in frames)
+            replies = batch_window.replies(frames, descriptor, sizes)
             actual = batch_window.client.accept_batch(zero=replies[0], one=replies[1])
             assert actual == expected
             assert len(actual) == 4 * rows * descriptor["output_width"]

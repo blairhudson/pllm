@@ -29,7 +29,8 @@ from .client import ProtocolError
 from ._component_binding import CLIENT_BRIDGE_ESTIMATE_BYTES, has_decoder_bridge
 from .delegated_decoder import _execute_verified_window, _validate_decode_tokens, result_payload_limit
 from .delegated_protocol import clear_failure_frames, digest, limits, pack, read_json, unpack
-from .delegated_protocol import (BATCH_EXECUTION, BATCH_HTTP_CHUNK_BYTES, batch_contract, batch_memory_bytes,
+from .delegated_protocol import (BATCH_EXECUTIONS, BATCH_HTTP_CHUNK_BYTES,
+                                 batch_contract, batch_memory_bytes, batch_wire_lengths,
                                  batch_input_bytes, batch_output_bytes)
 
 
@@ -639,15 +640,17 @@ class _Peers:
             raise ProtocolError("GKM batch operation differs from trusted descriptor")
         return descriptor
 
-    def exchange_batch(self, frames, descriptor):
+    def exchange_batch(self, frames, descriptor, *, wire_lengths=None):
         self.check()
+        request_lengths, reply_lengths = wire_lengths or (
+            descriptor["request_bytes"], descriptor["reply_bytes"])
         if (self.batch is None or descriptor is not self.batch["descriptors"][self.batch_index]
                 or type(frames) is not tuple or len(frames) != 2
                 or any(type(frame) is not bytes or len(frame) != expected
-                       for frame, expected in zip(frames, descriptor["request_bytes"], strict=True))):
+                       for frame, expected in zip(frames, request_lengths, strict=True))):
             raise ProtocolError("GKM batch request length differs from trusted descriptor")
         replies = tuple(self.post(role, "step", frame, phase="online", limit=expected, expected=expected)
-                        for role, (frame, expected) in enumerate(zip(frames, descriptor["reply_bytes"], strict=True)))
+                        for role, (frame, expected) in enumerate(zip(frames, reply_lengths, strict=True)))
         self.batch_index += 1
         self.batch_exchanges += 1
         self.scalar_claims += descriptor["rows"]
@@ -769,7 +772,8 @@ class _NativeExchange:
 
     def execution(self):
         selected = getattr(self.native, "execution", lambda: None)()
-        expected = BATCH_EXECUTION if getattr(self.peers, "batch", None) is not None else None
+        batch = getattr(self.peers, "batch", None)
+        expected = batch["execution"] if batch is not None else None
         if selected != expected:
             raise ProtocolError("GKM native execution differs from admitted HTTP contract")
         return selected
@@ -813,9 +817,10 @@ class _NativeExchange:
             raise ProtocolError("GKM batch linear input differs from trusted descriptor")
         frames = replies = result = None
         try:
+            wire_lengths = batch_wire_lengths(self.peers.batch, descriptor, self.native)
             frames = self.native.linear_batch(stage, values)
             values = None
-            replies = self.peers.exchange_batch(frames, descriptor)
+            replies = self.peers.exchange_batch(frames, descriptor, wire_lengths=wire_lengths)
             frames = None
             result = self.native.accept_batch(*replies)
             if type(result) is not bytes or len(result) != batch_output_bytes(descriptor):
@@ -907,10 +912,10 @@ def execute_request(experiment, source, token_ids, output_tokens, connections, t
     selected = None if linear is None else linear.params.get("execution")
     batch = None
     if selected is not None:
-        if selected != BATCH_EXECUTION:
+        if selected not in BATCH_EXECUTIONS:
             raise ProtocolError("GKM unsupported HTTP execution selector")
         batch = batch_contract(json.loads(contract_bytes))
-        if batch is None:
+        if batch is None or batch["execution"] != selected:
             raise ProtocolError("GKM batch HTTP metadata differs from Experiment")
         _check_batch_http_connections(connections.values())
     result_payload_limit(source.contract, capacity=capacity)

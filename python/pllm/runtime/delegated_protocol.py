@@ -15,6 +15,8 @@ DECODER_PUBLICATION_BYTES = 32 << 20
 DECODER_ADMISSION_BYTES = DECODER_PUBLICATION_BYTES + DECODER_FRAME_BYTES + (32 << 10)
 DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 BATCH_EXECUTION = "source_stage_batch_v1"
+PACKED_BATCH_EXECUTION = "source_stage_batch_packed_v1"
+BATCH_EXECUTIONS = (BATCH_EXECUTION, PACKED_BATCH_EXECUTION)
 BATCH_HTTP_CHUNK_BYTES = 64 << 10
 BATCH_HTTP_SERVER_BODY_BYTES = 2 * BATCH_HTTP_CHUNK_BYTES
 BATCH_HTTP_CLIENT_BACKEND_BYTES = 8 * BATCH_HTTP_CHUNK_BYTES
@@ -25,14 +27,14 @@ BATCH_HTTP_BACKEND = "pllm.gkm.asyncio-h11-bounded.v1"
 def batch_contract(runtime):
     """Validate trusted native metadata, never infer lengths from peer frames.
 
-    ``descriptors`` is the compiler handshake seam. Missing exact native
-    per-role lengths fail closed. A/R/S are
+    Descriptor lengths are exact for ring64 and ceilings for packed execution.
+    Actual packed lengths come from the source-bound live native owner. A/R/S are
     native owners, not a substitute for Python copy or runtime backing prices.
     """
     batch = runtime.get("batch_execution")
     if batch is None:
         return None
-    if (type(batch) is not dict or batch.get("execution") != BATCH_EXECUTION
+    if (type(batch) is not dict or batch.get("execution") not in BATCH_EXECUTIONS
             or batch.get("schema_version") != "pllm.gkm.source-stage-batch-contract.v1"):
         raise ValueError("GKM invalid batch execution metadata")
     digest(batch.get("batch_plan"))
@@ -76,6 +78,18 @@ def batch_contract(runtime):
             or batch["compiler_encoded_input_peak_bytes"] != encoded):
         raise ValueError("GKM batch compiler input quote differs")
     return batch
+
+
+def batch_wire_lengths(batch, descriptor, native):
+    ceilings = descriptor["request_bytes"], descriptor["reply_bytes"]
+    if batch["execution"] == BATCH_EXECUTION:
+        return ceilings
+    lengths = native.next_wire_sizes()
+    if any(type(size) is not int or not 0 < size <= ceiling
+           for pair, limits in zip(lengths, ceilings, strict=True)
+           for size, ceiling in zip(pair, limits, strict=True)):
+        raise ValueError("GKM packed frame exceeds admitted ring64 ceiling")
+    return lengths
 
 
 def batch_copy_prices(runtime):

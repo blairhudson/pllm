@@ -907,7 +907,7 @@ def _delegated_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound,
                       memory_safety_margin_percent=25, *, runtime_contract: bytes | None = None):
     """Price the bounded source/verified-window owners, never an int8 schedule."""
     from .delegated_decoder import decoder_contract
-    from .delegated_protocol import BATCH_EXECUTION, batch_memory_bytes
+    from .delegated_protocol import BATCH_EXECUTIONS, batch_memory_bytes
 
     capacity = pipeline.components["linear"].params.get("capacity", "capsule")
     expanded = capacity == "decoder"
@@ -938,7 +938,7 @@ def _delegated_memory(config, pipeline, rows, outputs, cache_bytes, cache_bound,
         from pllm.configuration import Deployment, ExecutionBudget, Experiment
         from .delegated_decoder import _encode_config
 
-        if execution != BATCH_EXECUTION:
+        if execution not in BATCH_EXECUTIONS:
             raise BenchmarkMemoryError("GKM unsupported execution selector")
         try:
             if runtime_contract is None:

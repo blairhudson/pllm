@@ -360,8 +360,8 @@ class OpenWeightVerifiableOutsourcing(ProtocolMethod):
     Native source/workload admission and request-end verification are required.
     Seeded sharing gives worker One fresh, purpose-separated AES window streams;
     worker Zero receives complementary shares. Its privacy assumes the AES PRG.
-    Optional source_stage_batch_v1 execution requires separate native stage,
-    aggregate-frame and outer-copy admission; omission retains scalar execution.
+    Optional source-stage batching requires separate native stage, aggregate-frame
+    and outer-copy admission. Packed linear frames require seeded sharing.
     This declaration does not certify full-size execution or cryptographic security.
     """
 
@@ -382,7 +382,9 @@ class OpenWeightVerifiableOutsourcing(ProtocolMethod):
                 "sharing": {"type": "string", "enum": ["full", "seeded"]},
                 "generation": {"type": "string", "const": "fixed_length_greedy"},
                 "capacity": {"type": "string", "const": "decoder"},
-                "execution": {"type": "string", "const": "source_stage_batch_v1"},
+                "execution": {"type": "string", "enum": [
+                    "source_stage_batch_v1", "source_stage_batch_packed_v1",
+                ]},
             },
             "required": ["sharing", "generation"],
         },
@@ -398,7 +400,7 @@ class OpenWeightVerifiableOutsourcing(ProtocolMethod):
     def __init__(self, *, sharing: Literal["full", "seeded"] = "full",
                    generation: Literal["fixed_length_greedy"] = "fixed_length_greedy",
                    capacity: Literal["capsule", "decoder"] = "capsule",
-                   execution: Literal["source_stage_batch_v1"] | None = None) -> None:
+                   execution: Literal["source_stage_batch_v1", "source_stage_batch_packed_v1"] | None = None) -> None:
         if type(sharing) is not str or sharing not in {"full", "seeded"}:
             raise ConfigurationError("GKM remote sharing must be full or seeded")
         if type(generation) is not str or generation != "fixed_length_greedy":
@@ -406,8 +408,11 @@ class OpenWeightVerifiableOutsourcing(ProtocolMethod):
         if type(capacity) is not str or capacity not in {"capsule", "decoder"}:
             raise ConfigurationError("GKM capacity must be capsule or decoder")
         if execution is not None and (
-                type(execution) is not str or execution != "source_stage_batch_v1"):
-            raise ConfigurationError("GKM execution must be source_stage_batch_v1 or omitted")
+                type(execution) is not str
+                or execution not in ("source_stage_batch_v1", "source_stage_batch_packed_v1")):
+            raise ConfigurationError("GKM unsupported execution selector")
+        if execution == "source_stage_batch_packed_v1" and sharing != "seeded":
+            raise ConfigurationError("GKM packed execution requires seeded sharing")
         super().__init__(self.descriptor.component, {"sharing": sharing, "generation": generation,
             **({"capacity": capacity} if capacity != "capsule" else {}),
             **({"execution": execution} if execution is not None else {})})

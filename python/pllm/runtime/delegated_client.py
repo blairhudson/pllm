@@ -6,7 +6,7 @@ import math
 
 from .client import ProtocolError
 from .delegated_decoder import GkmDecoderResult, result_payload_limit
-from .delegated_protocol import BATCH_EXECUTION, clear_failure_frames
+from .delegated_protocol import BATCH_EXECUTIONS, clear_failure_frames
 from .protected_client import ProtectedClient, _ProtectedAudit, _counter_fields, _RECORD_COUNT, _RECORD_BYTES
 from .tokenizer_admission import _DescriptorPolicy
 
@@ -56,7 +56,7 @@ class DelegatedClient(ProtectedClient):
         return _RECORD_COUNT, _RECORD_BYTES
 
     def _configure_counter_fields(self, experiment):
-        if experiment.pipeline.components["linear"].params.get("execution") == BATCH_EXECUTION:
+        if experiment.pipeline.components["linear"].params.get("execution") in BATCH_EXECUTIONS:
             self.counter_fields = self.counter_fields | _BATCH_TRANSPORT_FIELDS
 
     def _validate_transport_audit(self, counters):

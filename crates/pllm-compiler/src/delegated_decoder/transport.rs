@@ -244,8 +244,23 @@ impl GkmTransportClient {
         self.contract.execution()
     }
 
-    pub fn bound_step(&self, phase: &str, operation_id: &str) -> Result<u8, crate::InvalidBoundStep> {
-        if self.window.is_none() { return Err(crate::InvalidBoundStep); }
+    pub fn next_wire_sizes(&self) -> Result<gkm::BatchWireSizes, String> {
+        match &self.window {
+            Some(ClientWindow::Batch(window)) => {
+                window.next_wire_sizes().map_err(|e| e.to_string())
+            }
+            _ => Err(reject("batch client unavailable")),
+        }
+    }
+
+    pub fn bound_step(
+        &self,
+        phase: &str,
+        operation_id: &str,
+    ) -> Result<u8, crate::InvalidBoundStep> {
+        if self.window.is_none() {
+            return Err(crate::InvalidBoundStep);
+        }
         self.contract.decoder().bound_step(phase, operation_id)
     }
 
@@ -532,6 +547,15 @@ pub struct GkmTransportWorker {
 }
 
 impl GkmTransportWorker {
+    pub fn next_wire_sizes(&self) -> Result<gkm::BatchWireSizes, String> {
+        match &self.window {
+            Some(WorkerWindow::Batch(window)) => {
+                window.next_wire_sizes().map_err(|e| e.to_string())
+            }
+            _ => Err(reject("batch worker unavailable")),
+        }
+    }
+
     pub fn native_publication_resources(&self) -> Result<gkm::PublicationResources, String> {
         self.window
             .as_ref()

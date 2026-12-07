@@ -90,7 +90,7 @@ cryptographic review follows.
 ## Exact-width transport screen
 
 The [width audit](../../examples/benchmarks/gkm_width_audit.py) prices an
-unimplemented wire change against seeded GKM on the same pinned checkpoint.
+exact-width wire format against seeded GKM on the same pinned checkpoint.
 It uses the enforced integer input bound `B` and each public Q11 row `w` to
 compute `1 + bit_length(B × sum(abs(w)))`. The result fits that signed width,
 so the client can add the low bits of both worker replies modulo that width
@@ -120,7 +120,7 @@ The cached-source scalar estimate for 4+2 is 80.50 MB, within 0.2% of the
 historical seeded 80.37 MB TCP-stream measurement above. The audit models
 HTTP framing with an allowance and does not measure latency.
 
-**Decision:** neither variant meets the 20% cold-client gate at 150+8. The
+Neither variant meets the 20% empty-client gate at 150+8. The
 23.9% cached-source joint estimate answers a different question. To clear
 20% with the same 253.63 MB joint reduction, client source delivery would
 need to fall below about 207 MB. GKM already describes authenticated verifier
@@ -130,4 +130,24 @@ belongs in the comparator, not in an exact-packing novelty claim.
 ```sh
 uv run --no-sync python -m examples.benchmarks.gkm_width_audit \
   "$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
+```
+
+### Matched cached-source benchmark
+
+[`gkm_packed_transport.py`](../../examples/benchmarks/gkm_packed_transport.py)
+compares ring64 and exact-width seeded batches in fresh SDK processes.
+Both arms start with the same reusable public checkpoint cached at the
+client and both workers. The simulated access links enforce 100 Mbps
+download and 40 Mbps upload per party, with 30 ms RTT. The timed request
+still charges source reads, fresh verification publication and seeds,
+lookup, all linear stages, and final verification. Traffic is all-link TCP
+stream payload during the request; checkpoint delivery is outside that
+window. The comparison requires identical accepted state commitments for
+logits, active KV, history, and token selections.
+
+```sh
+HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.benchmarks.gkm_packed_transport \
+  4+2 --output target/gkm-packed-4x2.json
+HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.benchmarks.gkm_packed_transport \
+  150+8 --output target/gkm-packed-150x8.json
 ```

@@ -598,11 +598,12 @@ def _bind_runtime(experiment, experiment_bytes, config_bytes, decoder_bytes,
         expected["sharing_profile"] = "gkm.seeded.aes128.duplicate-le64.two-purpose.window.v1"
     execution = experiment.pipeline.components["linear"].params.get("execution")
     if execution is not None:
-        from .delegated_protocol import BATCH_EXECUTION, batch_memory_bytes
+        from .delegated_protocol import BATCH_EXECUTIONS, batch_memory_bytes
 
-        if execution != BATCH_EXECUTION or "batch_execution" not in bound:
+        if execution not in BATCH_EXECUTIONS or "batch_execution" not in bound:
             raise DelegatedSourceError("GKM native batch execution differs from Experiment")
-        if not batch_memory_bytes(bound, _capacity(decoder)):
+        if (not batch_memory_bytes(bound, _capacity(decoder))
+                or bound["batch_execution"]["execution"] != execution):
             raise DelegatedSourceError("GKM native batch execution metadata is missing")
         expected["batch_execution"] = bound["batch_execution"]
     if (set(bound) != {*expected, "decoder"}
