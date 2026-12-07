@@ -191,9 +191,7 @@ encoding, so compare the actual serialized packets for that case.
 
 These isolated SDK operator runs measure **46.8% less key material**. The
 added frame bytes are counted once here; the current HTTP runtime relays
-them through the client. They do not establish full-request WAN performance,
-independent security review, or a comparison against a complete FuseFSS
-deployment.
+them through the client.
 
 Run the paired full SDK comparison on the same Qwen workload with:
 
@@ -204,6 +202,22 @@ HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk \
 
 Both arms use seeded material, overlapping dispatch and the same simulated
 40 Mbps upload and download per party. They differ only in the carry layout.
+
+| One cold Qwen2.5-0.5B-Instruct SDK request per arm, 4 input / 2 output tokens | Original | Split carry |
+| --- | ---: | ---: |
+| Party keys (MB) | 595.26 | 316.85 |
+| All-link TCP payload (MB, including setup) | 868.80 | 592.13 |
+| First token (s) | 925.97 | 866.37 |
+| Full request (s) | 1,164.23 | 1,088.84 |
+| Client process peak RSS (MiB) | 210.63 | 212.78 |
+
+Both arms returned the same output text and passed the SDK checks for no
+plaintext prompt bytes or token IDs sent. Split carry cut all-link traffic by
+31.8% and request time by 6.5%. Both still processed 2,280 chunks serially,
+with 11 peer exchanges per chunk. The result establishes a traffic reduction
+against this PLLM SIGMA adaptation; interactive WAN latency, independent
+security review and comparison against a complete FuseFSS deployment remain
+open.
 
 ## Original raw material accounting
 
