@@ -1699,6 +1699,8 @@ class ProcessMemorySampler:
                         raise ValueError("nonlocal resource domain")
                     process = psutil.Process(pid)
                     identity = (pid, process.create_time())
+                    if role in native_roles and self.identities.setdefault(role, identity) != identity:
+                        raise ValueError("role process replaced during measurement")
                     rss = process.memory_info().rss
                     if role not in native_roles and psutil.Process(pid).create_time() != identity[1]:
                         # Recheck registered helper birth with a fresh handle:
@@ -1706,8 +1708,6 @@ class ProcessMemorySampler:
                         raise ValueError("client helper identity changed during RSS read")
                     readings[role] = (*identity, rss)
                     if role in native_roles:
-                        if self.identities.setdefault(role, identity) != identity:
-                            raise ValueError("role process replaced during measurement")
                         total += rss
                         observed[role] = rss
                 except (psutil.Error, OSError, ValueError):
