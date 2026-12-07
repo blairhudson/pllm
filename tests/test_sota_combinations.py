@@ -181,13 +181,12 @@ def test_frozen_placement_matches_selected_case(tmp_path):
         sota.placement_pairs(path)
 
 
-def test_atomic_progress_and_source_hashes(tmp_path):
+def test_atomic_progress_replaces_report(tmp_path):
     path = tmp_path / "nested/progress.json"
     sota.atomic_json(path, {"complete": False, "results": []})
-    before = sota.hashes([path])
+    assert json.loads(path.read_text()) == {"complete": False, "results": []}
     sota.atomic_json(path, {"complete": False, "results": [{"status": "blocked"}]})
-    assert before != sota.hashes([path])
-    assert json.loads(path.read_text())["results"][0]["status"] == "blocked"
+    assert json.loads(path.read_text()) == {"complete": False, "results": [{"status": "blocked"}]}
     assert list(path.parent.glob(".progress.json-*")) == []
 
 
