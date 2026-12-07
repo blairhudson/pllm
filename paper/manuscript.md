@@ -200,8 +200,8 @@ to workers. This audit cannot detect all possible disclosures.
 
 The baseline is the unmodified `prepared` arm paired with PUMA's `clipped`
 arm. Eight adaptations use prepared W8A8 (eight-bit weights and activations)
-for the remaining linear layers. These and the control use SDK build
-`c1597df820df`; GKM and SIGMA use `41730964f2a7`, with the same native binary.
+for the remaining linear layers. GKM and SIGMA used a different SDK version
+from the other cases, but all cases used the same native binary.
 
 ## 3.3 Measurements
 
