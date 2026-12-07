@@ -63,13 +63,19 @@ class Measurement:
         from pllm._benchmark_workload import (
             PRIVATE_INPUT_SCHEMA, binding_digest, measurement_binding, workload_binding,
         )
-        from pllm.runtime.benchmark_context import context_bytes
+        from pllm.runtime.benchmark_context import context_bytes, validate_context
         config = self.details["report"]["configuration"]
         if set(self.inputs) != {"prompt"}:
             raise ValueError("state audit private input contract changed")
+        context = self.inputs["prompt"]
+        if isinstance(context, dict):
+            # IPC restores raw JSON, while the response driver hashes owned IDs.
+            params = target.to_spec()["parameters"]
+            context = validate_context(context, budget=params["model"]["experiment"]["budget"],
+                                       output_tokens=params["scenario"]["max_output_tokens"])
         # Independent cross-reference to the response driver's salted prompt hash.
         prompt = hashlib.sha256(b"pllm.benchmark.prompt.v1\0" + self.salt
-                                + context_bytes(self.inputs["prompt"])).hexdigest()
+                                + context_bytes(context)).hexdigest()
         if prompt != config["prompt_digest"] or self.fixture["digest"] != config["source_lock_digest"]:
             raise ValueError("response fixture/private prompt commitment mismatch")
         binding = workload_binding(self.comparison["workload_digest"], self.commitment({

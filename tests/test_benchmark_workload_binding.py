@@ -35,10 +35,10 @@ def worker(monkeypatch):
 
 def target(audit=True):
     from pllm import Deployment, ExecutionBudget, Experiment, Model
-    from pllm.metrics import BenchmarkTarget
+    from pllm.metrics import BenchmarkTarget, Scenario
     from pllm.profiles import ClientOnlyCpu
     exp = Experiment("binding-only", ClientOnlyCpu(Model.tiny()), Deployment.local(root="local://binding"), ExecutionBudget(1, 128, 2))
-    return BenchmarkTarget.response(exp, state_audit=audit)
+    return BenchmarkTarget.response(exp, scenario=Scenario.cold(max_output_tokens=2), state_audit=audit)
 
 
 def canonical(value):
@@ -51,6 +51,8 @@ def measurement(worker, tmp_path, *, prompt="private sentinel Ω not for publica
     m = worker.Measurement({"sampling": Sampling(processes=1).to_spec(), "salt": salt.hex(),
                             "inputs": {"prompt": prompt}, "directory": str(tmp_path)})
     context = prompt.encode() if isinstance(prompt, str) else canonical(prompt)
+    if isinstance(prompt, dict):
+        context = b"\xffpllm.benchmark.token_ids.v1\0" + context
     prompt_hash = hashlib.sha256(b"pllm.benchmark.prompt.v1\0" + salt + context).hexdigest()
     m.fixture = {"kind": "checkpoint", "digest": "1" * 64, "metadata": {"cached_checkpoint": True}}
     m.details = {"report": {"configuration": {"prompt_digest": prompt_hash, "source_lock_digest": "1" * 64}}}
@@ -77,6 +79,24 @@ def test_actual_measurement_domain_separated_private_commit_and_replay(worker, t
     published = json.dumps({"details": m.details, "comparison": m.comparison, "fixture": m.fixture})
     assert "private sentinel" not in published and "private Ω message" not in published
     assert (b"x" * 32).hex() not in published
+
+
+def test_state_audit_binds_raw_token_ipc_to_owned_prompt_hash(worker, tmp_path):
+    prompt = {"kind": "token_ids", "ids": [785, 3974, 13876, 38835]}
+    m = measurement(worker, tmp_path, prompt=prompt)
+    m.finalize_workload(target())
+    binding = m.details["workload_binding"]
+    assert binding["prompt_commitment"] == m.details["report"]["configuration"]["prompt_digest"]
+    assert binding["private_inputs_commitment"] == hmac.new(
+        b"x" * 32, canonical({"schema": "pllm.benchmark.private_inputs.v1", "inputs": {"prompt": prompt}}),
+        hashlib.sha256,
+    ).hexdigest()
+    assert m.inputs == {"prompt": prompt}
+
+    m = measurement(worker, tmp_path, prompt={"kind": "token_ids", "ids": [785] * 33})
+    with pytest.raises(ValueError, match="native prompt seal"):
+        m.finalize_workload(target())
+    assert "workload_binding" not in m.details
 
 
 def test_salt_or_private_inputs_change_identity_without_public_token_changes(worker, tmp_path):
