@@ -135,6 +135,7 @@ def test_lookup_and_full_head_preserve_geometry_without_local_fallback(boundary_
         calls.append(("head", rows.copy()))
         return np.repeat(rows.sum(axis=-1, keepdims=True), 32, axis=-1)
     runtime._boundary = SimpleNamespace(token_lookup=lookup, linear=lambda stage_id, rows: head(rows))
+    runtime._embedding_binding = None
     runtime.cfg = {"hidden_size": 8}
     runtime.bundle = SimpleNamespace(stages={"lm_head": SimpleNamespace(in_features=8, out_features=32)})
     runtime.remote = lambda *args: pytest.fail("boundary routed to ordinary remote")
@@ -164,12 +165,17 @@ def test_invalid_lookup_results_rejected(result):
     runtime = object.__new__(SemanticDecoderRuntime)
     runtime.cfg = {"hidden_size": 8}
     runtime._boundary = SimpleNamespace(token_lookup=lambda ids: result)
+    runtime._embedding_binding = None
     with pytest.raises(TransformerClientError, match="lookup shape/type"):
         runtime._token_lookup(np.array([1, 2, 3], dtype=np.int64))
 
 
-def test_semantic_failure_burns_boundary():
+def test_semantic_failure_burns_boundary(boundary_plan):
     runtime = object.__new__(SemanticDecoderRuntime)
+    _, runtime._graphs, _ = boundary_plan
+    runtime.position = 0
+    runtime.cfg = {"vocab_size": 32}
+    runtime._interleaved_attention = None
     burned = []
     runtime._boundary = SimpleNamespace(abort=lambda: burned.append(True))
     runtime._tiered = runtime._retained = runtime._attention_tiling = None
