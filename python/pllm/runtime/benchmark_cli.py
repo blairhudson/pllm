@@ -2018,11 +2018,11 @@ def _run_loopback_benchmark(
         source_present = experiment is not None and (
             resolved.client_runtime in {"compiled_offset_v1", "compiled_gkm_v1"}
         )
-        if (not (prepared or source_present) or backend != "native" or docker or warmups
-                or repetitions != 1 or prompt_sequence is not None):
+        if (not (prepared or (source_present and repetitions == 1))
+                or backend != "native" or docker or warmups or prompt_sequence is not None):
             raise ValueError(
-                "public model staging requires one fresh native prepared, offset, or GKM response; "
-                "prepared execution requires on-demand inventory"
+                "public model staging requires native prepared responses with on-demand inventory, "
+                "or one native offset or GKM response, without warmups or prompt sequences"
             )
     if type(prefill_cache_mib) is not int or not 0 <= prefill_cache_mib <= 256:
         raise ValueError("prefill cache must be in [0, 256] MiB")
@@ -2417,16 +2417,18 @@ def _run_loopback_benchmark(
         report["configuration"]["public_model_ready"] = True
         report["public_model_setup"] = dashboard_app.state.dashboard_runtime._public_model_setup
         checks = report["checks"]
-        inventory = runs[0]["inventory"] if len(runs) == 1 else {}
-        fresh_material = (
-            inventory.get("generated") == inventory.get("required") and inventory.get("required", 0) > 0
-            if prepared else inventory.get("required") == 0 and len(runs) == 1
-            and runs[0]["privacy"].get("online_steps", 0) > 0
-        )
+        def staged_request(run):
+            inventory, privacy = run["inventory"], run["privacy"]
+            required = inventory.get("required")
+            fresh_material = (
+                type(required) is int and required > 0 and inventory.get("generated") == required
+                if prepared else required == 0 and privacy.get("online_steps", 0) > 0
+            )
+            return privacy.get("bundle_network_bytes") == 0 and inventory.get("reused") == 0 and fresh_material
+
         checks["public_model_ready"] = (
-            report["public_model_setup"] is not None and len(runs) == 1
-            and runs[0]["privacy"].get("bundle_network_bytes") == 0
-            and inventory.get("reused") == 0 and fresh_material
+            report["public_model_setup"] is not None and len(runs) == repetitions
+            and all(staged_request(run) for run in runs)
         )
         checks["passed"] = checks["passed"] and checks["public_model_ready"]
     if "preparation" in roles and inventory_audit is not None:

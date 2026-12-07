@@ -37,8 +37,8 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
         raise ValueError("compact head and paged bundles are only available for the boundary comparison")
     if rtt_ms is not None and not wan:
         raise ValueError("simulated RTT requires WAN")
-    if public_model_ready and requests != 1:
-        raise ValueError("public model staging requires one request per SDK process")
+    if public_model_ready and requests != 1 and arm in {"gkm", "sigma", "sigma-radix"}:
+        raise ValueError("public model staging for GKM or SIGMA requires one request per SDK process")
     delay = None if rtt_ms is None else LinkConditions(latency_ms=rtt_ms / 2)
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
     source = resolve_huggingface_source(
@@ -159,7 +159,7 @@ def main():
     parser.add_argument("--rtt-ms", type=float,
                          help="simulated round-trip delay per inter-party hop; requires --wan")
     parser.add_argument("--public-model-ready", action="store_true",
-                        help="stage authenticated public artifacts before the fresh private request")
+                        help="stage authenticated public artifacts before timed requests")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
@@ -169,8 +169,8 @@ def main():
         parser.error("--paged-bundles requires the boundary arm")
     if args.rtt_ms is not None and not args.wan:
         parser.error("--rtt-ms requires --wan")
-    if args.public_model_ready and args.requests != 1:
-        parser.error("--public-model-ready requires one request per SDK process")
+    if args.public_model_ready and args.requests != 1 and args.arm in {"gkm", "sigma", "sigma-radix"}:
+        parser.error("--public-model-ready with GKM or SIGMA requires one request per SDK process")
     report = experiment(args.arm, args.output, requests=args.requests,
                          output_tokens=args.output_tokens, processes=args.processes, wan=args.wan,
                          compact_head=args.compact_head, paged_bundles=args.paged_bundles,

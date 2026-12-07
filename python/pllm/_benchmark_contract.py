@@ -609,8 +609,8 @@ def _validate_target(document):
             raise ValueError("local dispatch requires explicit opt-in")
         if "public_model_ready" in p and (
                 p["public_model_ready"] is not True or p["backend"] != "native"
-                or p["scenario"]["kind"] != "cold" or "concurrent_requests" in p):
-            raise ValueError("public model staging requires one fresh native response")
+                or p["scenario"]["kind"] == "sequence" or "concurrent_requests" in p):
+            raise ValueError("public model staging requires a cold or repeated native response scenario")
         # ExecutionBudget/Scenario are ceilings; these optional fields instead
         # require observed authoritative equality for every completed request.
         expected = {key for key in ("expected_input_tokens", "expected_output_tokens") if key in p}

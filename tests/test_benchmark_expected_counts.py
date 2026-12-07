@@ -92,16 +92,20 @@ def test_link_delay_requires_native_wan():
         target(wan=BENCHMARK_WAN, link_conditions=LinkConditions(bytes_per_second=10000))
 
 
-def test_public_model_ready_has_distinct_identity_and_requires_fresh_native_response():
+def test_public_model_ready_has_distinct_identity_and_requires_cold_or_repeat_native_response():
     original = target()
     assert target(public_model_ready=False).digest == original.digest
     staged = target(public_model_ready=True)
     assert staged.digest != original.digest
     assert BenchmarkTarget.from_spec(staged.to_spec()).digest == staged.digest
-    with pytest.raises(ValueError, match="fresh native response"):
+    repeated = target(public_model_ready=True, scenario=Scenario.repeat(count=2))
+    assert BenchmarkTarget.from_spec(repeated.to_spec()).digest == repeated.digest
+    with pytest.raises(ValueError, match="cold or repeated native response"):
         target(public_model_ready=True, scenario=Scenario.sequence(count=2))
-    with pytest.raises(ValueError, match="fresh native response"):
+    with pytest.raises(ValueError, match="cold or repeated native response"):
         target(public_model_ready=True, backend="docker")
+    with pytest.raises(ValueError, match="cold or repeated native response"):
+        target(public_model_ready=True, concurrent_requests=2)
 
 
 def test_unrequested_check_does_not_touch_legacy_report(executor):
