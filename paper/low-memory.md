@@ -46,6 +46,8 @@ ends of a tied quantized decoder and measuring both the saved download and the
 recurring cost. Unlike a design that delegates the body to the same pair, TVO
 adds two workers to the prepared body.
 
+![Figure 1. TVO keeps the prepared decoder and puts a copy of the tied table on each vocabulary worker. For lookup, each gets one private query key; for scoring, one hidden-state share. The client combines their replies. Neither pair of providers may collude.](figures/tvo-topology.png)
+
 # 2 Execution and protection
 
 **Private read.** The client splits the point function for a token into two DPF
@@ -138,7 +140,7 @@ compact replies. Each length is a separate cold workload, not a session extensio
 
 :::
 
-![Client memory and TCP-stream traffic for individual cold requests (same recorded build, different private salts). Each panel shows one output length under the same access pacing. The dashed line marks 256 MiB.](figures/low-memory-history.png)
+![Figure 2. Client memory and TCP-stream traffic for individual cold requests (same recorded build, different private salts). Each panel shows one output length under the same access pacing. The dashed line marks 256 MiB.](figures/low-memory-history.png)
 
 # 4 When to keep the table
 

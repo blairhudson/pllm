@@ -111,6 +111,46 @@ def request_execution() -> str:
     return svg(560, 294, parts)
 
 
+def private_topology(*, vocabulary_workers: bool = False) -> str:
+    def vertical_arrow(x: int, start: int, end: int) -> str:
+        base = end - 10 if end > start else end + 10
+        return (f'<line x1="{x}" y1="{start}" x2="{x}" y2="{base}" '
+                f'stroke="{TEAL}" stroke-width="3"/>'
+                f'<polygon points="{x-7},{base} {x},{end} {x+7},{base}" fill="{TEAL}"/>')
+
+    parts = [
+        rect(4, 4, 202, 66), rect(358, 4, 218, 66),
+        text(105, 33, "Preparation", 25, anchor="middle", weight=700),
+        text(105, 58, "offline only", 21, anchor="middle"),
+        text(467, 33, "Inference", 25, anchor="middle", weight=700),
+        text(467, 58, "public weights", 21, anchor="middle"),
+        text(282, 30, "one-use row", 21, anchor="middle"),
+        arrow(212, 46, 352),
+        vertical_arrow(25, 137, 74), text(42, 113, "mask seeds", 21),
+        vertical_arrow(368, 137, 74), vertical_arrow(565, 74, 137),
+        text(380, 99, "masked input", 21),
+        text(552, 126, "masked result", 21, anchor="end"),
+        rect(4, 141, 572, 92, fill=TEAL_LIGHT),
+        text(290, 170, "Trusted client", 26, anchor="middle", weight=700),
+        text(290, 197, "Prompt, decoder state, sampling and output", 21, anchor="middle"),
+        text(290, 222, "No vocabulary table" if vocabulary_workers else "Local vocabulary table",
+             21, anchor="middle"),
+    ]
+    if not vocabulary_workers:
+        return svg(580, 238, parts)
+
+    for x, name in ((4, "Worker A"), (300, "Worker B")):
+        parts.extend([
+            vertical_arrow(x + 22, 238, 320), vertical_arrow(x + 250, 320, 238),
+            text(x + 34, 269, "key or share", 21),
+            text(x + 238, 297, "partial reply", 21, anchor="end"),
+            rect(x, 324, 276, 69),
+            text(x + 138, 354, name, 25, weight=700, anchor="middle"),
+            text(x + 138, 382, "Tied vocabulary table", 21, anchor="middle"),
+        ])
+    return svg(580, 398, parts)
+
+
 def research_loop() -> str:
     steps = [
         ("PROPOSE", "Named objective", "Pinned control"),
@@ -284,6 +324,8 @@ def render_png(source: Path, target: Path, magick: str, font_path: str) -> None:
 
 def main() -> None:
     generators = {
+        "prepared-topology": private_topology,
+        "tvo-topology": lambda: private_topology(vocabulary_workers=True),
         "request-execution": request_execution,
         "mechanics": mechanics, "research-loop": research_loop,
         "qwen-baseline": baseline, "low-memory-history": low_memory_history,

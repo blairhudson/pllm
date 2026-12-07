@@ -103,7 +103,8 @@ def test_default_build_preserves_jobs_limits_and_does_not_import_renderer(builde
     assert jobs["build_web"].call_count == jobs["source_archive"].call_count == 3
     assert jobs["arxiv_archive"].call_count == 2
     jobs["run"].assert_called_once_with([sys.executable, str(ROOT / "docs/scripts/render-paper-figures.py"),
-        "--only", "request-execution", "low-memory-history", "mechanics", "research-loop"])
+        "--only", "prepared-topology", "request-execution", "tvo-topology", "low-memory-history",
+        "mechanics", "research-loop"])
     assert not list(builder.DOWNLOADS.glob("*method-results*"))
 
 
@@ -131,7 +132,7 @@ def test_explicit_assets_obey_selected_papers_and_pdf_only_filter(builder, cells
     jobs["build_web"].assert_not_called()
     if target == "low-memory":
         jobs["run"].assert_called_once_with([sys.executable, str(ROOT / "docs/scripts/render-paper-figures.py"),
-                                           "--only", "low-memory-history"])
+                                           "--only", "tvo-topology", "low-memory-history"])
 
 
 def test_unselected_missing_source_is_not_read_and_selected_missing_source_fails_before_build(builder, monkeypatch, tmp_path):

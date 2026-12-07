@@ -184,8 +184,9 @@ class PaperBuildTests(unittest.TestCase):
                 directory = Path(temporary)
                 with ZipFile(DOWNLOADS / f"{name}-arxiv-source.zip") as archive:
                     expected = {"main.tex", "README.txt", "LICENSE"}
-                    figure = "low-memory-history" if name == "low-memory" else "request-execution"
-                    expected.add(f"docs/build/papers/figures/{figure}.png")
+                    figures = (("tvo-topology", "low-memory-history") if name == "low-memory"
+                               else ("prepared-topology", "request-execution"))
+                    expected.update(f"docs/build/papers/figures/{figure}.png" for figure in figures)
                     self.assertEqual(set(archive.namelist()), expected)
                     self.assertIn(f"paper/{source}", archive.read("README.txt").decode())
                     if name == "paper":
@@ -309,7 +310,7 @@ class PaperFigureIntegrationTests(unittest.TestCase):
             browser.assert_not_called()
             self.assertEqual(run.call_args_list[0].args[0], [
                 sys.executable, str(ROOT / "docs/scripts/render-paper-figures.py"),
-                "--only", "low-memory-history",
+                "--only", "tvo-topology", "low-memory-history",
             ])
             relative = "docs/build/papers/figures/low-memory-history.png"
             image = (ROOT / relative).read_bytes()
@@ -324,16 +325,19 @@ class PaperFigureIntegrationTests(unittest.TestCase):
                 self.assertNotIn("paper/whitepaper.md", archive.namelist())
                 self.assertNotIn("docs/evidence/current-runtime-2026-09-11.json", archive.namelist())
             with ZipFile(downloads / "low-memory-arxiv-source.zip") as archive:
-                self.assertEqual(set(archive.namelist()), {"main.tex", "README.txt", "LICENSE", relative})
+                self.assertEqual(set(archive.namelist()), {"main.tex", "README.txt", "LICENSE", relative,
+                                                           "docs/build/papers/figures/tvo-topology.png"})
                 self.assertIn("{" + relative + "}", archive.read("main.tex").decode())
                 self.assertEqual(archive.read(relative), image)
 
     def test_target_selection_keeps_other_paper_assets_and_page_guards(self) -> None:
         self.assertEqual({name: spec.max_pages for name, spec in self.builder.PAPERS.items()},
                          {"paper": 20, "low-memory": 16, "whitepaper": 2})
-        for target, figures in (("paper", ("request-execution",)), ("low-memory", ("low-memory-history",)),
+        framework = ("prepared-topology", "request-execution")
+        tvo = ("tvo-topology", "low-memory-history")
+        for target, figures in (("paper", framework), ("low-memory", tvo),
                                 ("whitepaper", ("mechanics", "research-loop")),
-                                ("all", ("request-execution", "low-memory-history", "mechanics", "research-loop"))):
+                                ("all", (*framework, *tvo, "mechanics", "research-loop"))):
             with (self.subTest(target=target),
                   mock.patch.object(self.builder, "pdf_engine", return_value="unused"),
                   mock.patch.object(self.builder, "browser_engine", return_value="unused"),

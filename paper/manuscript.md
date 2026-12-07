@@ -35,6 +35,8 @@ token indices used to look up embeddings and the attention keys and values
 retained between tokens can reveal content. Request length and timing may
 remain visible. Here the model weights are public; the firm's data are not.
 
+![Figure 1. One way to serve the firm's request. Before the request, Preparation supplies Inference with a one-use correction. During the request, only Inference handles masked values. The providers must not collude.](figures/prepared-topology.png)
+
 Confidential computing offers a related route: the client can attest a trusted
 execution environment (TEE) and entrust plaintext to code running inside it.
 For example, Azure's confidential GPU offering extends protection from an AMD
@@ -78,7 +80,7 @@ does not demonstrate that independent operators hold their secrets.
 
 ## 1.2 From configuration to execution
 
-![Figure 1. From an experiment specification to an accepted SDK response. Only admitted schedules proceed to execution.](figures/request-execution.png)
+![Figure 2. From an experiment specification to an accepted SDK response. Only admitted schedules proceed to execution.](figures/request-execution.png)
 
 An immutable experiment names an operator, its permitted inputs and where it
 executes. The compiler binds these choices to a schedule; unsupported

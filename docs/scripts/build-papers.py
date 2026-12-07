@@ -54,9 +54,9 @@ class Paper:
 PAPERS = {
     # Total-document guards include references/appendices, not venue page limits.
     "paper": Paper("manuscript.md", "paper.pdf", "paper.mdx", 20, True,
-                   figures=("request-execution",)),
+                   figures=("prepared-topology", "request-execution")),
     "low-memory": Paper("low-memory.md", "low-memory.pdf", "low-memory.mdx", 16, True,
-                        figures=("low-memory-history",),
+                        figures=("tvo-topology", "low-memory-history"),
                         figure_inputs=("paper/artifacts/historical-results-v1.json",)),
     "whitepaper": Paper("whitepaper.md", "whitepaper.pdf", "whitepaper.mdx", 2,
                         figures=("mechanics", "research-loop"),
