@@ -206,13 +206,31 @@ def test_fused_complete_block_preserves_numerics_and_prices_all_work(lanes):
     assert replay.quality == b.quality and replay.resources == b.resources
 
 
+def test_seeded_radix_trades_six_opened_bits_for_smaller_complete_block():
+    baseline = MaskedWireGatedMultiplyQ12(material_encoding="seeded")
+    lanes = 256
+    original, radix = (
+        benchmark_operator(component, lanes=lanes, samples=1)
+        for component in (baseline, baseline.with_params(layout="radix"))
+    )
+    a, b = original.resources, radix.resources
+    assert original.quality == radix.quality
+    assert original.numeric_contract_digest == radix.numeric_contract_digest
+    assert a.peer_rounds == b.peer_rounds == 11
+    assert b.peer_payload_bits - a.peer_payload_bits == 2 * 6 * lanes
+    assert a.combined_raw_key_payload_bytes > b.combined_raw_key_payload_bytes
+    assert a.combined_raw_key_payload_bytes + a.peer_frame_bytes > (
+        b.combined_raw_key_payload_bytes + b.peer_frame_bytes
+    )
+
+
 @pytest.mark.parametrize("layout", ["", "automatic", [], True])
 def test_fusion_configuration_rejects_before_issuance(layout):
     with pytest.raises(ValueError):
         MaskedWireGatedMultiplyQ12(layout=layout)
 
 
-@pytest.mark.parametrize("layout", ["unfused", "fused"])
+@pytest.mark.parametrize("layout", ["unfused", "fused", "radix"])
 @pytest.mark.parametrize("lanes", [1, 64, 256])
 def test_seeded_material_replays_same_outputs_and_prices_asymmetric_party_payloads(layout, lanes):
     full = MaskedWireGatedMultiplyQ12(layout=layout)

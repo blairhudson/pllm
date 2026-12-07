@@ -26,6 +26,7 @@ pub mod public_projection;
 // review still gates region activation; private issuance is exercised by tests.
 #[allow(dead_code)]
 mod elementwise_product;
+mod radix_carry;
 mod rescale;
 mod seeded_codec;
 pub mod selection;
@@ -34,6 +35,7 @@ pub mod transport;
 pub mod typed;
 use coins::Coins;
 pub use coins::MaterialEncoding;
+use radix_carry::RadixCarry;
 
 #[cfg(test)]
 mod issuance_profile;
@@ -70,11 +72,25 @@ const FUSED_WIDTHS: [&[u8]; 8] = [
     &[1],
     &[N],
 ];
+const RADIX_WIDTHS: [&[u8]; ROUNDS] = [
+    &[1; 2 * radix_carry::WIDTH],
+    WIDTHS[1],
+    WIDTHS[2],
+    WIDTHS[3],
+    WIDTHS[4],
+    WIDTHS[5],
+    WIDTHS[6],
+    WIDTHS[7],
+    WIDTHS[8],
+    &[1; radix_carry::WIDTH],
+    WIDTHS[10],
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
     Unfused,
     Fused,
+    Radix,
 }
 
 impl Layout {
@@ -85,18 +101,33 @@ impl Layout {
         match self {
             Self::Unfused => &WIDTHS,
             Self::Fused => &FUSED_WIDTHS,
+            Self::Radix => &RADIX_WIDTHS,
         }
     }
     fn sign_bits(self) -> u8 {
         match self {
-            Self::Unfused => Y,
+            Self::Unfused | Self::Radix => Y,
             Self::Fused => INPUT_GATE_BITS,
         }
     }
     fn reduce_bits(self) -> (u8, u8) {
         match self {
-            Self::Unfused => (M, 6),
+            Self::Unfused | Self::Radix => (M, 6),
             Self::Fused => (INPUT_GATE_BITS, 18),
+        }
+    }
+    fn packet_tag(self) -> u8 {
+        match self {
+            Self::Unfused => 0,
+            Self::Fused => 1,
+            Self::Radix => 2,
+        }
+    }
+    fn carry_width(self) -> usize {
+        if self == Self::Radix {
+            radix_carry::WIDTH
+        } else {
+            1
         }
     }
 }
@@ -194,7 +225,11 @@ impl Shift {
             self.n,
             self.shift,
             self.gap,
-            if self.gap { self.n } else { self.n - self.shift },
+            if self.gap {
+                self.n
+            } else {
+                self.n - self.shift
+            },
             &self.constants,
             opened_bit,
         )
@@ -459,16 +494,56 @@ impl Multiply {
     }
 }
 
+enum GapShift {
+    Dpf(Shift),
+    Radix(RadixCarry),
+}
+
+impl GapShift {
+    fn issue(layout: Layout, rin: u64, rout: u64, coins: &mut Coins) -> Result<[Self; 2], Error> {
+        if layout == Layout::Radix {
+            Ok(RadixCarry::issue(rin, rout, coins)?.map(Self::Radix))
+        } else {
+            Ok(Shift::issue_with(N, 12, true, rin, rout, coins)?.map(Self::Dpf))
+        }
+    }
+    fn start(&self, party: u8, input: u64, output: &mut Vec<u64>) {
+        match self {
+            Self::Dpf(shift) => output.push(shift.start(party, input)),
+            Self::Radix(shift) => output.extend(shift.start(input)),
+        }
+    }
+    fn finish(&self, party: u8, input: u64, opened: &[u64]) -> u64 {
+        match self {
+            Self::Dpf(shift) => shift.finish(party, input, opened[0]),
+            Self::Radix(shift) => shift.finish(party, input, opened),
+        }
+    }
+    fn bits(layout: Layout) -> usize {
+        if layout == Layout::Radix {
+            radix_carry::KEY_BITS
+        } else {
+            Shift::bits(N, 12, true)
+        }
+    }
+    fn encode(&self, out: &mut impl BitSink) {
+        match self {
+            Self::Dpf(shift) => shift.encode(out),
+            Self::Radix(shift) => shift.encode(out),
+        }
+    }
+}
+
 struct Lane {
-    gate: Shift,
-    up: Shift,
+    gate: GapShift,
+    up: GapShift,
     reduce: Shift,
     signs: Signs,
     clip: Select,
     relu: Select,
     lookup: Lookup,
     product: Multiply,
-    output: Shift,
+    output: GapShift,
 }
 impl Lane {
     fn encode(&self, out: &mut impl BitSink) {
@@ -512,7 +587,7 @@ pub fn resources_with_layout(lanes: usize, layout: Layout) -> Result<Resources, 
         return Err(Error::Resource);
     }
     let (reduce_bits, reduce_shift) = layout.reduce_bits();
-    let per_lane = 3 * Shift::bits(N, 12, true)
+    let per_lane = 3 * GapShift::bits(layout)
         + Shift::bits(reduce_bits, reduce_shift, false)
         + Key::encoded_bits(layout.sign_bits() - 1)
         + 2
@@ -677,8 +752,8 @@ pub fn issue_reference_with_material(
         ]);
         inputs.push([r[0], r[1]]);
         outputs.push(r[11]);
-        let gate = Shift::issue_with(N, 12, true, r[0], r[2], &mut coins)?;
-        let up = Shift::issue_with(N, 12, true, r[1], r[3], &mut coins)?;
+        let gate = GapShift::issue(layout, r[0], r[2], &mut coins)?;
+        let up = GapShift::issue(layout, r[1], r[3], &mut coins)?;
         // floor(floor(g / 2^12) / 2^6) == floor(g / 2^18).
         // The same public gate bound proves a signed 31-bit input view and
         // 13-bit output. Predicate thresholds are lifted by 18 bits, so the
@@ -717,7 +792,7 @@ pub fn issue_reference_with_material(
         let lookup = Lookup::issue_with(r[7], r[9], &mut coins)?;
         let product =
             Multiply::issue_with(r[8].wrapping_sub(r[9]) & mask(N), r[3], r[10], &mut coins)?;
-        let output = Shift::issue_with(N, 12, true, r[10], r[11], &mut coins)?;
+        let output = GapShift::issue(layout, r[10], r[11], &mut coins)?;
         for (b, ((((((((gate, up), reduce), signs), clip), relu), lookup), product), output)) in
             gate.into_iter()
                 .zip(up)
@@ -820,6 +895,9 @@ fn binding_with_material(
     if layout == Layout::Fused {
         h.update(b"masked-input-fusion.v1\0");
     }
+    if layout == Layout::Radix {
+        h.update(b"radix-carry.v1\0");
+    }
     if material == MaterialEncoding::Seeded {
         h.update(b"party-key-coins.v1\0");
     }
@@ -850,14 +928,12 @@ impl Party {
             self.cancel();
             return Err(Error::Context);
         }
-        let mut output = Vec::with_capacity(self.lanes * 2);
+        let mut output = Vec::with_capacity(self.lanes * self.layout.widths()[0].len());
         for (i, (&values, key)) in input.values.iter().zip(&self.keys).enumerate() {
             self.state[i][0] = values[0];
             self.state[i][1] = values[1];
-            output.extend([
-                key.gate.start(self.id, values[0]),
-                key.up.start(self.id, values[1]),
-            ]);
+            key.gate.start(self.id, values[0], &mut output);
+            key.up.start(self.id, values[1], &mut output);
             if self.layout == Layout::Fused {
                 output.push(key.reduce.start(self.id, values[0] & mask(INPUT_GATE_BITS)));
                 output.extend(key.signs.eval(self.id, values[0] & mask(INPUT_GATE_BITS)));
@@ -933,14 +1009,14 @@ impl Party {
             self.cancel();
             return Ok(Step::Done(output));
         }
-        let mut next = Vec::with_capacity(self.lanes * 2);
+        let mut next = Vec::with_capacity(self.lanes * self.layout.widths()[phase + 1].len());
         for (lane, k) in self.keys.iter().enumerate() {
             let s = &mut self.state[lane];
             let x = &opened[lane * self.layout.widths()[phase].len()..];
             if self.layout == Layout::Fused && phase == 0 {
                 next.extend([
-                    k.gate.finish(self.id, s[0], x[0]),
-                    k.up.finish(self.id, s[1], x[1]),
+                    k.gate.finish(self.id, s[0], &x[..1]),
+                    k.up.finish(self.id, s[1], &x[1..2]),
                     k.reduce.finish(self.id, s[0] & mask(INPUT_GATE_BITS), x[2]),
                 ]);
                 s[5] = x[3];
@@ -960,10 +1036,13 @@ impl Party {
             } else {
                 phase
             } {
-                0 => next.extend([
-                    k.gate.finish(self.id, s[0], x[0]),
-                    k.up.finish(self.id, s[1], x[1]),
-                ]),
+                0 => {
+                    let width = self.layout.carry_width();
+                    next.extend([
+                        k.gate.finish(self.id, s[0], &x[..width]),
+                        k.up.finish(self.id, s[1], &x[width..2 * width]),
+                    ]);
+                }
                 1 => {
                     s[2] = x[0];
                     s[3] = x[1];
@@ -989,9 +1068,12 @@ impl Party {
                 7 => next.push(k.product.eval(self.id, x[0], s[3])),
                 8 => {
                     s[0] = x[0];
-                    next.push(k.output.start(self.id, x[0]));
+                    k.output.start(self.id, x[0], &mut next);
                 }
-                9 => next.push(k.output.finish(self.id, s[0], x[0])),
+                9 => next.push(
+                    k.output
+                        .finish(self.id, s[0], &x[..self.layout.carry_width()]),
+                ),
                 _ => return Err(Error::Context),
             }
         }
@@ -1177,7 +1259,7 @@ mod tests {
                 }
             }
         }
-        for layout in [Layout::Unfused, Layout::Fused] {
+        for layout in [Layout::Unfused, Layout::Fused, Layout::Radix] {
             for up in [-(128 << 24), -1, 0, 1, 128 << 24] {
                 let (mut c, [mut a, mut b]) =
                     issue_reference_with_layout(context(), gates.len(), layout).unwrap();

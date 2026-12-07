@@ -1410,7 +1410,7 @@ def _comparison_nonlinear_component(components: dict[str, Any]) -> Any:
         # other parameters so future numeric choices remain independent.
         return {**nonlinear, "params": {
             key: value for key, value in nonlinear.get("params", {}).items()
-            if not (key == "layout" and value in ("unfused", "fused")
+            if not (key == "layout" and value in ("unfused", "fused", "radix")
                     or key == "dispatch" and value in ("serial", "overlap")
                     or key == "material_encoding" and value in ("full", "seeded"))
         }}

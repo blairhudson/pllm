@@ -19,10 +19,28 @@ pub(super) fn finish(
         .wrapping_mul(opened_bit)
         .wrapping_add(constants[0])
         .wrapping_sub(2u64.wrapping_mul(opened_bit).wrapping_mul(constants[0]));
-    let wrap = constants[1].wrapping_mul(1 - (input >> (bits - 1)));
+    finish_with_carry(
+        party,
+        input,
+        bits,
+        shift,
+        output_bits,
+        [constants[2], constants[1], carry],
+    )
+}
+
+pub(super) fn finish_with_carry(
+    party: u8,
+    input: u64,
+    bits: u8,
+    shift: u8,
+    output_bits: u8,
+    [bias, wrap, carry]: [u64; 3],
+) -> u64 {
+    let wrap = wrap.wrapping_mul(1 - (input >> (bits - 1)));
     u64::from(party)
         .wrapping_mul(input >> shift)
-        .wrapping_add(constants[2])
+        .wrapping_add(bias)
         .wrapping_add(wrap)
         .wrapping_sub(carry)
         & super::mask(output_bits)

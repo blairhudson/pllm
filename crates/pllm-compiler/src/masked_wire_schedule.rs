@@ -16,7 +16,7 @@ pub(crate) fn valid(component: &crate::ExperimentComponent) -> bool {
         && component
             .params
             .get("layout")
-            .is_none_or(|value| matches!(value.as_str(), Some("fused" | "unfused")))
+            .is_none_or(|value| matches!(value.as_str(), Some("fused" | "unfused" | "radix")))
         && component
             .params
             .get("dispatch")

@@ -47,8 +47,13 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
     if arm == "gkm":
         experiments = {"gkm": gkm.configuration()}
         memory_bytes, timeout_seconds = 10 << 30, 300
-    elif arm == "sigma":
-        experiments = {"sigma": sigma.configuration()}
+    elif arm in {"sigma", "sigma-radix"}:
+        baseline = sigma.configuration()
+        experiments = {"sigma": baseline}
+        if arm == "sigma-radix":
+            experiments["sigma-radix"] = baseline.with_params(
+                name="sigma-radix", pipeline__nonlinear__layout="radix",
+            )
         memory_bytes, timeout_seconds = 6 << 30, 3600
     elif arm in {"puma", "boundary"}:
         original = puma.configuration()
@@ -128,7 +133,7 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arm", choices=("gkm", "sigma", "puma", "boundary"))
+    parser.add_argument("arm", choices=("gkm", "sigma", "sigma-radix", "puma", "boundary"))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--requests", type=int, default=1, help="requests in the same SDK session")
     parser.add_argument("--output-tokens", type=int, default=2)

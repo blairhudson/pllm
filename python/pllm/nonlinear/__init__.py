@@ -166,7 +166,9 @@ class MaskedWireGatedMultiplyQ12(NonlinearProtocol):
     Gate and up ranges are [-48, 48] and [-128, 128]. The fixed residual
     table and floor shifts produce Q12 output. ``layout="fused"`` computes the
     input gate shifts and predicates through public masked views, preserving
-    the numeric contract. Operator benchmarks use a local dealer. The CPU
+    the numeric contract. ``layout="radix"`` uses two 6-bit digits for the
+    12-bit floor-shift carries, with the same output and rounds as unfused.
+    Operator benchmarks use a local dealer. The CPU
     two-offset Experiment uses client-issued material and authenticated
     party-local workers, with peer frames relayed through the trusted client.
     ``dispatch="overlap"`` overlaps one future chunk's issuance with paired
@@ -187,7 +189,7 @@ class MaskedWireGatedMultiplyQ12(NonlinearProtocol):
         lifecycle_phase="runtime",
         parameter_schema={
             "type": "object", "properties": {
-                "layout": {"enum": ["unfused", "fused"]},
+                "layout": {"enum": ["unfused", "fused", "radix"]},
                 "dispatch": {"enum": ["serial", "overlap"]},
                 "material_encoding": {"enum": ["full", "seeded"]},
             },
@@ -199,8 +201,8 @@ class MaskedWireGatedMultiplyQ12(NonlinearProtocol):
     )
 
     def __init__(self, *, layout: str = "unfused", dispatch: str = "serial", material_encoding: str = "full") -> None:
-        if type(layout) is not str or layout not in {"unfused", "fused"}:
-            raise ConfigurationError("layout must be unfused or fused")
+        if type(layout) is not str or layout not in {"unfused", "fused", "radix"}:
+            raise ConfigurationError("layout must be unfused, fused or radix")
         if type(dispatch) is not str or dispatch not in {"serial", "overlap"}:
             raise ConfigurationError("dispatch must be serial or overlap")
         if type(material_encoding) is not str or material_encoding not in {"full", "seeded"}:

@@ -12,7 +12,7 @@ pub(super) fn bits(lanes: usize, layout: Layout, party: u8) -> Result<usize, Err
         return Err(Error::Domain);
     }
     let (n, shift) = layout.reduce_bits();
-    let roots: usize = [12, 12, shift, layout.sign_bits() - 1, 10, 12]
+    let roots: usize = [shift, layout.sign_bits() - 1, 10]
         .into_iter()
         .map(|width| {
             if width > 7 {
@@ -24,12 +24,17 @@ pub(super) fn bits(lanes: usize, layout: Layout, party: u8) -> Result<usize, Err
             }
         })
         .sum();
+    let gap_fields = if layout == Layout::Radix {
+        usize::from(party == 0) * radix_carry::KEY_BITS
+    } else {
+        128 + usize::from(party == 0) * 3 * N as usize
+    };
     let shares = if party == 0 {
-        9 * N as usize + 2 * (n - shift) as usize + 2 + 80 + 9 * N as usize
+        2 * (n - shift) as usize + 2 + 80 + 9 * N as usize
     } else {
         0
     };
-    Ok(resource.party_key_bits - lanes * (roots + shares))
+    Ok(resource.party_key_bits - lanes * (roots + shares + 3 * gap_fields))
 }
 
 pub(super) struct Writer {

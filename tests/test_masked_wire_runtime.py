@@ -70,7 +70,7 @@ def test_native_compiler_rejects_unimplemented_nonlinear_compositions(tmp_path, 
         plan.runtime_schedule(Pipeline.from_spec(spec))
 
 
-@pytest.mark.parametrize("layout", ["unfused", "fused"])
+@pytest.mark.parametrize("layout", ["unfused", "fused", "radix"])
 @pytest.mark.parametrize("dispatch", ["serial", "overlap"])
 @pytest.mark.parametrize("material_encoding", ["full", "seeded"])
 def test_bound_transport_matches_integer_oracle_and_burns_replay(tmp_path, layout, dispatch, material_encoding):

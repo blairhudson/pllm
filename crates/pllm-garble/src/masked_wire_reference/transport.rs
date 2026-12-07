@@ -49,9 +49,17 @@ fn read_select(input: &mut impl BitSource, bits: u8, rows: usize) -> Result<Sele
     Ok(Select { bits, coefficients })
 }
 
+fn read_gap_shift(input: &mut impl BitSource, layout: Layout) -> Result<GapShift, Error> {
+    if layout == Layout::Radix {
+        Ok(GapShift::Radix(RadixCarry::decode(input)?))
+    } else {
+        Ok(GapShift::Dpf(read_shift(input, N, 12, true)?))
+    }
+}
+
 fn read_lane(input: &mut impl BitSource, layout: Layout) -> Result<Lane, Error> {
-    let gate = read_shift(input, N, 12, true)?;
-    let up = read_shift(input, N, 12, true)?;
+    let gate = read_gap_shift(input, layout)?;
+    let up = read_gap_shift(input, layout)?;
     let (n, shift) = layout.reduce_bits();
     let reduce = read_shift(input, n, shift, false)?;
     let signs = Signs {
@@ -79,7 +87,7 @@ fn read_lane(input: &mut impl BitSource, layout: Layout) -> Result<Lane, Error> 
             input.random(N.into(), RandomField::FirstParty)? as u64,
         ]),
     };
-    let output = read_shift(input, N, 12, true)?;
+    let output = read_gap_shift(input, layout)?;
     Ok(Lane {
         gate,
         up,
@@ -169,7 +177,7 @@ pub fn export_party(mut party: Party) -> Result<Zeroizing<Vec<u8>>, Error> {
     bytes.extend(party.binding);
     bytes.extend(party.nonce);
     bytes.push(party.id);
-    bytes.push(u8::from(party.layout == Layout::Fused));
+    bytes.push(party.layout.packet_tag());
     bytes.extend((party.lanes as u16).to_le_bytes());
     if let Some(seed) = &party.seed {
         bytes.extend_from_slice(&**seed);
@@ -219,7 +227,7 @@ pub fn import_party_with_material(
             }
         || bytes[8..40] != expected_binding
         || bytes[72] != party
-        || bytes[73] != u8::from(layout == Layout::Fused)
+        || bytes[73] != layout.packet_tag()
         || bytes[74..76] != (lanes as u16).to_le_bytes()
     {
         return Err(Error::Context);
@@ -393,7 +401,7 @@ mod tests {
 
     #[test]
     fn party_local_packets_execute_both_complete_layouts_and_exact_frame_costs() {
-        for layout in [Layout::Unfused, Layout::Fused] {
+        for layout in [Layout::Unfused, Layout::Fused, Layout::Radix] {
             for material in [MaterialEncoding::Full, MaterialEncoding::Seeded] {
                 let gate = [-(48 << 24), -1, 0, 1, 48 << 24];
                 let up = [128 << 24, -4097, -1, 1, -(128 << 24)];

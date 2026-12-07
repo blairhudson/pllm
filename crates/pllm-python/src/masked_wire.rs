@@ -21,6 +21,8 @@ fn implementation_digest() -> &'static str {
             include_bytes!("masked_wire/transport.rs").as_slice(),
             include_bytes!("../../pllm-garble/src/masked_wire_reference.rs").as_slice(),
             include_bytes!("../../pllm-garble/src/masked_wire_reference/coins.rs").as_slice(),
+            include_bytes!("../../pllm-garble/src/masked_wire_reference/radix_carry.rs").as_slice(),
+            include_bytes!("../../pllm-garble/src/masked_wire_reference/rescale.rs").as_slice(),
             include_bytes!("../../pllm-garble/src/masked_wire_reference/seeded_codec.rs")
                 .as_slice(),
             include_bytes!("../../pllm-garble/src/masked_wire_reference/transport.rs").as_slice(),
@@ -41,8 +43,9 @@ fn parse_layout(layout: &str) -> PyResult<Layout> {
     match layout {
         "unfused" => Ok(Layout::Unfused),
         "fused" => Ok(Layout::Fused),
+        "radix" => Ok(Layout::Radix),
         _ => Err(invalid(
-            "masked-wire layout must be unfused or fused".into(),
+            "masked-wire layout must be unfused, fused or radix".into(),
         )),
     }
 }

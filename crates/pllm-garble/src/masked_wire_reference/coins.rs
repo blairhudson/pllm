@@ -77,4 +77,12 @@ impl Coins {
             None => share(value, bits),
         }
     }
+
+    pub(super) fn xor_word(&mut self, value: u64) -> Result<[u64; 2], Error> {
+        let left = match self.tapes.as_mut() {
+            Some(tapes) => tapes[0].word() as u64,
+            None => random(64)?,
+        };
+        Ok([left, value ^ left])
+    }
 }

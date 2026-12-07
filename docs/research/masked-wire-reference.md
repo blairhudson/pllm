@@ -3,7 +3,7 @@
 The installed component additionally supports experimental two-offset decoder
 execution. See the [SDK decoder guide](/sdk/evaluate/paper-operators/#experimental-decoder-execution)
 and `benchmarks/research/nonlinear_decoders.py`. Generated Qwen2/Qwen3 tests match
-independent integer-oracle prefill/decode logits and KV for both layouts; SDK and
+independent integer-oracle prefill/decode logits and KV for the original layouts; SDK and
 gateway requests use two authenticated worker processes. The trusted client owns
 float/Q24 conversion, fresh online issuance and opaque peer relay. New historical
 cost or quality claims require a separate measured cohort; the results below keep
@@ -162,7 +162,50 @@ cancellation and completion burn that party's retained keys. The reference
 caller cancels its peer when an attempt fails. There is no authenticated
 transport or malicious-result verification.
 
-## Complete raw material accounting
+## Split-carry layout
+
+The experimental `layout="radix"` keeps the same bounded Q24-to-Q12 block and
+eleven peer phases. It replaces only the three 40/12 GapARS carry keys. For
+masked low word `x` and secret mask low word `r`, split each into two 6-bit
+digits. Then `x < r` is the high-digit less-than predicate plus the product of
+the high-digit equality and low-digit less-than predicates. This comparison
+identity is prior art; see [CrypTFlow2, §3.1](https://arxiv.org/abs/2010.06457).
+[SIGMA, §4.2.1](https://petsymposium.org/popets/2024/popets-2024-0107.pdf)
+uses a single Boolean DPF for this carry.
+
+Here the dealer XOR-shares three 64-entry Boolean tables, each with its own
+fresh output mask. The workers open only the three masked results. Arithmetic
+shares of the three masks and the equality-mask × low-mask product let each
+worker evaluate its carry share locally. The public gap, wrap correction, input
+and output masks, and one-use material lifecycle are unchanged. Each carry now
+opens three bits instead of one in the same phase. The full key uses 404 rather
+than 1,026 bits per party per shift; the seeded packet uses a different
+encoding, so compare the actual serialized packets for that case.
+
+| Seeded complete block, 256 lanes | Original | Split carry |
+| --- | ---: | ---: |
+| Key packets, both parties | 260,928 bytes | 138,816 bytes |
+| Peer frames, both directions | 18,932 bytes | 19,316 bytes |
+| Peer phases | 11 | 11 |
+| Outputs matching the integer oracle | 1,280 / 1,280 | 1,280 / 1,280 |
+
+These isolated SDK operator runs measure **46.8% less key material**. The
+added frame bytes are counted once here; the current HTTP runtime relays
+them through the client. They do not establish full-request WAN performance,
+independent security review, or a comparison against a complete FuseFSS
+deployment.
+
+Run the paired full SDK comparison on the same Qwen workload with:
+
+```bash
+HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk \
+  sigma-radix --wan --rtt-ms 30 --output target/qwen-sigma-radix-wan.json
+```
+
+Both arms use seeded material, overlapping dispatch and the same simulated
+40 Mbps upload and download per party. They differ only in the carry layout.
+
+## Original raw material accounting
 
 All fields are counted from actual packed secret-payload serialization; metadata
 and eventual dealer transport framing are additional. Expanded lookup vectors
