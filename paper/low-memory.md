@@ -34,7 +34,9 @@ practical question for an enterprise buying idle compute: can it avoid
 provisioning memory on its trusted client without moving the bottleneck to
 the client's network link?
 
-TVO tests this placement decision in a complete decoder. Two workers each
+The PLLM framework paper defines the prepared baseline and the full-request
+metrics we use to evaluate vocabulary placement [@hudson2026pllmframework].
+TVO changes where the baseline stores and uses the vocabulary table. Two workers each
 hold one immutable vocabulary matrix for both operations. The prepared decoder
 body, attention, nonlinear operations, client KV cache and sampler remain
 unchanged. Distributed point functions (DPFs) for private reads and additive
