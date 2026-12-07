@@ -139,7 +139,7 @@ def main():
     parser.add_argument("--output-tokens", type=int, default=2)
     parser.add_argument("--processes", type=int, default=1, help="fresh benchmark processes per case")
     parser.add_argument("--wan", action="store_true",
-                        help="simulate shared 40 Mbps upload and download per party; default: unshaped local")
+                        help="simulate shared 100 Mbps down / 40 Mbps up per party; default: unshaped local")
     parser.add_argument("--compact-head", action="store_true",
                         help="for the boundary comparison, use parallel uniformly packed score replies")
     parser.add_argument("--paged-bundles", action="store_true",

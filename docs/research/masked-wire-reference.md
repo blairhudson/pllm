@@ -193,15 +193,17 @@ These isolated SDK operator runs measure **46.8% less key material**. The
 added frame bytes are counted once here; the current HTTP runtime relays
 them through the client.
 
-Run the paired full SDK comparison on the same Qwen workload with:
+Run a new paired full SDK comparison on the same Qwen workload at the current
+100 Mbps down / 40 Mbps up benchmark default with:
 
 ```bash
 HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk \
   sigma-radix --wan --rtt-ms 30 --output target/qwen-sigma-radix-wan.json
 ```
 
-Both arms use seeded material, overlapping dispatch and the same simulated
-40 Mbps upload and download per party. They differ only in the carry layout.
+The historical run below used simulated **40 Mbps download and 40 Mbps upload
+per party**, with 30 ms RTT per inter-party hop. Both arms used seeded material
+and overlapping dispatch. Only the carry layout differed.
 
 | One cold Qwen2.5-0.5B-Instruct SDK request per arm, 4 input / 2 output tokens | Original | Split carry |
 | --- | ---: | ---: |

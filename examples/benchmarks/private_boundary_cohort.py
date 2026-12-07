@@ -710,7 +710,7 @@ def main(argv=None):
     parser.add_argument("--replicates", type=int, default=3)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
-    parser.add_argument("--wan", action="store_true", help="Require simulated symmetric 40 Mbps access per party")
+    parser.add_argument("--wan", action="store_true", help="Require simulated shared 100 Mbps down / 40 Mbps up per party")
     parser.add_argument("--source-case", choices=("source-present", "missing-workers"), default="source-present")
     args = parser.parse_args(argv)
     if args.worker:
@@ -747,7 +747,7 @@ def main(argv=None):
         "driver_implementation": DRIVER_IMPLEMENTATION,
         "tiny": args.tiny, "scope": "tiny-sdk-transport-control" if args.tiny else "matched-sdk-response",
         "source_delivery_scope": "prepositioned source; distribution unmeasured",
-        "network_scope": "native shared 40 Mbps down / 40 Mbps up" if args.wan else "unshaped local child processes",
+        "network_scope": "native shared 100 Mbps down / 40 Mbps up" if args.wan else "unshaped local child processes",
         "sampler_fixture": {"seed": SAMPLER_SEED, "temperature": 0,
             "cryptographic_randomness_frozen": False, "diagnostic_cost_charged_equally": True},
         "build": build, "source_lock_digest": resolve_model(base.pipeline.model).source_lock_digest,

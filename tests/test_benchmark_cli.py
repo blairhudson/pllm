@@ -1072,7 +1072,7 @@ def test_wan_cli_dispatches_enforcement_explicitly(monkeypatch, capsys, options,
     monkeypatch.setattr(benchmark_cli, "run_loopback_benchmark", run)
     main(["benchmark", "run", "--tiny", "--format", "json", *options])
     assert captured["emulate_wan"] is enforced
-    assert captured["wan"].download_mbps == 40
+    assert captured["wan"].download_mbps == 100
     assert captured["wan"].upload_mbps == (8 if "--wan-upload-mbps" in options else 40)
     if "--wan-party" in options:
         assert captured["wan"].access("client").upload_mbps == 4

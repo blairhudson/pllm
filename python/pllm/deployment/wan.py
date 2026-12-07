@@ -95,4 +95,4 @@ class WanConditions(PublicRecord):
 
 
 # Standard measurement profile. Older experiments retain their declared access rates.
-BENCHMARK_WAN = WanConditions(download_mbps=40, upload_mbps=40)
+BENCHMARK_WAN = WanConditions()

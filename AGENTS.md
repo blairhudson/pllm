@@ -8,10 +8,11 @@
   `target/` also holds experiment diagnostics.
 - Experiment evidence is a reusable `.py` experiment plus the ordinary benchmark
   output. Use normal tests for correctness.
-- Measure WAN performance on simulated links with enforced symmetric 40 Mbps
-  access per party, shared across concurrent flows in each direction. Apply the
-  same profile to every comparison arm. Label unshaped runs as local, bandwidth
-  calculations as estimates, and historical measurements with their actual rates.
+- Measure WAN performance on simulated links with enforced 100 Mbps download
+  and 40 Mbps upload per party, shared across concurrent flows in each direction.
+  Apply the same profile to every comparison arm. Label unshaped runs as local,
+  bandwidth calculations as estimates, and historical measurements with their
+  actual rates.
 - Do not add receipt collections, copied source trees, environment dumps, nested
   evidence archives, or custom archive/replay verifiers as completion gates.
 - Keep build products and temporary diagnostics in ignored `target/` or `dist/`.
