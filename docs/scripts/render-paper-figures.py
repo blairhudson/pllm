@@ -94,6 +94,23 @@ def mechanics() -> str:
     return svg(1200, 397, parts)
 
 
+def request_execution() -> str:
+    stages = [
+        ("Specify the experiment", "Model, operators, roles and workload budget"),
+        ("Compile and admit", "Bind checkpoint, arithmetic, placement and state"),
+        ("Run the SDK request", "Prefill, select tokens, decode and accept output"),
+    ]
+    parts = []
+    for index, (label, detail) in enumerate(stages):
+        y = 4 + 104 * index
+        parts.extend([rect(4, y, 552, 78, fill=TEAL_LIGHT if index == 2 else PANEL),
+                      text(280, y + 32, label, 27, weight=700, anchor="middle"),
+                      text(280, y + 62, detail, 22, anchor="middle")])
+        if index < len(stages) - 1:
+            parts.append(f'<path d="M277 {y + 80} h6 v12 h6 l-9 10 -9 -10 h6 Z" fill="{TEAL}"/>')
+    return svg(560, 294, parts)
+
+
 def research_loop() -> str:
     steps = [
         ("PROPOSE", "Named objective", "Pinned control"),
@@ -267,6 +284,7 @@ def render_png(source: Path, target: Path, magick: str, font_path: str) -> None:
 
 def main() -> None:
     generators = {
+        "request-execution": request_execution,
         "mechanics": mechanics, "research-loop": research_loop,
         "qwen-baseline": baseline, "low-memory-history": low_memory_history,
     }

@@ -19,7 +19,7 @@ pdf: "paper.pdf"
 source: "paper-source.zip"
 arxiv: "paper-arxiv-source.zip"
 abstract: |
-  Private LLM inference lets a client delegate computation without disclosing its prompt, intermediate states or output to the providers, under stated trust assumptions. This could make idle consumer hardware useful for confidential workloads, but cheap remote compute offers little advantage if the client still needs a large machine or a fast link. We introduce PLLM, review ten published approaches and benchmark their adaptations against a prepared baseline on the same open-weight Qwen request. All eleven return the same two tokens. SIGMA has the lowest client memory peak (207 MiB) but sends 716 MB online. GKM sends the fewest setup-inclusive bytes on covered links (87 MB) but releases text only after verification, 76 seconds into the request. These trade-offs identify targets for better designs; the measurements do not establish deployment prices or rank the original systems.
+  Private LLM inference lets a client delegate computation without disclosing its prompt, intermediate states or output to the providers, under stated trust assumptions. This could make idle consumer hardware useful for confidential workloads, but cheap remote compute offers little advantage if the client still needs a large machine or a fast link. We introduce PLLM, review ten published approaches and benchmark their adaptations against a prepared baseline on the same open-weight Qwen request. All eleven return the same two tokens. SIGMA has the lowest client memory peak (207 MiB) but sends 716 MB online. GKM sends the fewest setup-inclusive bytes on covered links (87 MB) but releases text only after verification, 76 seconds into the request. We are releasing PLLM and its source code so researchers can reproduce these findings and implement and compare new private inference methods on the same benchmark.
 ---
 
 # 1 Private inference in PLLM
@@ -78,14 +78,7 @@ does not demonstrate that independent operators hold their secrets.
 
 ## 1.2 From configuration to execution
 
-    Specification
-      Model + components + provider roles + workload budget
-          |
-    Compilation and admission
-      Bind checkpoint, arithmetic, stage placement and state
-          |
-    SDK response
-      Prefill -> select -> cached decode -> accept output
+![Figure 1. From an experiment specification to an accepted SDK response. Only admitted schedules proceed to execution.](figures/request-execution.png)
 
 An immutable experiment names an operator, its permitted inputs and where it
 executes. The compiler binds these choices to a schedule; unsupported
@@ -210,7 +203,15 @@ for the remaining linear layers. These and the control use SDK build
 
 ## 3.3 Measurements
 
-| SDK case | SDK RSS (MiB) | CPU (s) | Network (MB) |
+Table 1 shows the cost of reducing client memory: SIGMA had the smallest
+client peak (207 MiB) and the most client-facing traffic (840.94 MB including
+setup). Table 2 shows why bytes alone do not predict response time. GKM sent
+the fewest bytes on covered links including setup (87.23 MB), yet released
+its first text last (76.06 s).
+
+::: {.column-tables}
+
+| SDK case | RSS (MiB) | CPU (s) | Network (MB) |
 | :--- | ---: | ---: | ---: |
 | *Prepared baseline* | *463* | *6.48 / 9.55* | *154.05 / 59.81* |
 | [SIGMA]{data-paper-rule=above} | **207** | 34.68 / 25.39 | 840.94 / **0.00** |
@@ -224,14 +225,14 @@ for the remaining linear layers. These and the control use SDK build
 | BumbleBee | 499 | 21.49 / 9.62 | 154.05 / 59.81 |
 | GKM | 1,880 | 51.01 / 36.41 | **87.23** / **0.00** |
 
-**Table 1.** Resource costs of one cold SDK request per case. CPU: client /
+**Table 1.** Resource costs of one cold SDK request per case. RSS: SDK process peak. CPU: client /
 named remote roles through first response (SIGMA uses provider lifetime).
 Network: client-facing / between-provider message bodies, including setup.
 An asterisk marks omitted evaluator CPU and links. Simultaneous remote RSS
 and disk use on either side are unmeasured for every row. Bold marks the best
 reported values, excluding incomplete evaluator counters.
 
-| SDK case | First text (s) | Request (s) | Accepted tok/s | Online / total (MB) |
+| SDK case | First | Full | Tok/s | Online / total |
 | :--- | ---: | ---: | ---: | ---: |
 | *Prepared baseline* | *5.28* | *10.53* | *0.190* | _**8.05** / 213.86_ |
 | [SIGMA]{data-paper-rule=above} | 27.35 | 38.08 | 0.053 | 716.10 / 840.94 |
@@ -246,8 +247,12 @@ reported values, excluding incomplete evaluator counters.
 | GKM | 76.06 | 76.79 | 0.026 | 44.52 / **87.23** |
 
 **Table 2.** Response performance and covered traffic for the same requests.
+First and full: seconds to first text and to request completion, respectively.
+Tok/s: accepted tokens per full-request second. Traffic: decimal MB.
 Bold marks the best observations, including ties at the precision shown.
 Traffic comparisons exclude the four incomplete ledgers in Table 1.
+
+:::
 
 # 4 Interpretation and research directions
 
@@ -285,9 +290,10 @@ memory tier on cost per accepted response while meeting the same deadline,
 quality and confidentiality requirements. The loopback runs identify what to
 improve; they measure neither that price crossover nor WAN performance.
 
-**Reproduction.** The pinned checkpoint, cold-request commands and mapping
-from ordinary SDK report fields to both tables are in
-`examples/papers/runnable/README.md`. The measurements compare the tested
+**Code and reproduction.** The PLLM source code is available at
+<https://github.com/blairhudson/pllm>. In that repository,
+`examples/papers/runnable/README.md` gives the checkpoint revision, cold-request
+commands and mapping from SDK report fields to both tables. The measurements compare the tested
 adaptations; they do not establish a state-of-the-art source system.
 
 # References

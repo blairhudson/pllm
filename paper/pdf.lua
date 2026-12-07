@@ -44,7 +44,8 @@ function Table(element)
   if not FORMAT:match("latex") then return nil end
 
   local all_rows = rows(element)
-  local spanning = #element.colspecs > 3
+  local column_table = element.classes:includes("column-table")
+  local spanning = #element.colspecs > 3 and not column_table
 
   local columns = {}
   for _, spec in ipairs(element.colspecs) do
@@ -56,6 +57,7 @@ function Table(element)
     spanning and "\\begin{table*}[t]" or "\\par\\medskip\\noindent\\begin{minipage}{\\linewidth}",
     "\\centering\\small",
   }
+  if column_table then table.insert(output, "\\setlength{\\tabcolsep}{2pt}") end
   local manual_caption = element.attributes["pllm-manual-caption"] == "true"
   if #element.caption.long > 0 and not manual_caption then
     table.insert(output, spanning and "\\caption{" .. latex(element.caption.long) .. "}" or "\\textbf{" .. latex(element.caption.long) .. "}\\par\\smallskip")
@@ -151,5 +153,13 @@ end
 
 return {
   { Blocks = attach_table_captions },
+  { Div = function(div)
+      if div.classes:includes("column-tables") then
+        return div:walk({ Table = function(tbl)
+          tbl.classes:insert("column-table")
+          return tbl
+        end })
+      end
+    end },
   { Meta = Meta, Str = Str, Table = Table, Code = Code, Figure = Figure },
 }

@@ -103,7 +103,7 @@ def test_default_build_preserves_jobs_limits_and_does_not_import_renderer(builde
     assert jobs["build_web"].call_count == jobs["source_archive"].call_count == 3
     assert jobs["arxiv_archive"].call_count == 2
     jobs["run"].assert_called_once_with([sys.executable, str(ROOT / "docs/scripts/render-paper-figures.py"),
-        "--only", "low-memory-history", "mechanics", "research-loop"])
+        "--only", "request-execution", "low-memory-history", "mechanics", "research-loop"])
     assert not list(builder.DOWNLOADS.glob("*method-results*"))
 
 
@@ -272,7 +272,7 @@ def test_both_archives_include_only_assets_referenced_by_exported_tex(builder, m
     monkeypatch.setattr(builder, "BUILD_DIR", root / "docs/build/papers")
     monkeypatch.setattr(builder, "DOWNLOADS", root / "downloads")
     builder.DOWNLOADS.mkdir(parents=True)
-    spec = replace(builder.PAPERS["paper"], method_results_cells="explicit-cells-not-archived.json")
+    spec = replace(builder.PAPERS["paper"], figures=(), method_results_cells="explicit-cells-not-archived.json")
     for path in ("LICENSE", "docs/scripts/build-papers.py", "paper/manuscript.md", "paper/CLAIMS-AND-EVIDENCE.md", "paper/web.lua",
                  "paper/web.template.md", "paper/header.tex", "paper/pdf.lua", "paper/references.bib"):
         file = root / path

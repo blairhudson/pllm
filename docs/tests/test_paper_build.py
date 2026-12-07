@@ -108,8 +108,8 @@ class PaperBuildTests(unittest.TestCase):
                 self.assertIn(citation, web)
                 self.assertIn(f"/downloads/{name}-arxiv-source.zip", web)
         web = (ROOT / "docs/content/research/paper.mdx").read_text()
-        self.assertRegex(web, r"```(?:[ \t]*text)?\nSpecification\n")
-        self.assertNotRegex(web, r"pllm\.run|github\.com/blairhudson/pllm")
+        self.assertIn('src="/downloads/figures/request-execution.png"', web)
+        self.assertIn("(https://github.com/blairhudson/pllm)", web)
 
     def test_technical_archives_preserve_distinct_sources(self) -> None:
         for name, source in (("paper", "manuscript.md"), ("low-memory", "low-memory.md")):
@@ -184,15 +184,12 @@ class PaperBuildTests(unittest.TestCase):
                 directory = Path(temporary)
                 with ZipFile(DOWNLOADS / f"{name}-arxiv-source.zip") as archive:
                     expected = {"main.tex", "README.txt", "LICENSE"}
-                    if name == "low-memory":
-                        expected.add("docs/build/papers/figures/low-memory-history.png")
+                    figure = "low-memory-history" if name == "low-memory" else "request-execution"
+                    expected.add(f"docs/build/papers/figures/{figure}.png")
                     self.assertEqual(set(archive.namelist()), expected)
                     self.assertIn(f"paper/{source}", archive.read("README.txt").decode())
                     if name == "paper":
-                        self.assertNotRegex(
-                            archive.read("main.tex").decode(),
-                            r"pllm\.run|github\.com/blairhudson/pllm",
-                        )
+                        self.assertIn("https://github.com/blairhudson/pllm", archive.read("main.tex").decode())
                     archive.extractall(directory)
                 if engine := shutil.which("tectonic"):
                     command = [engine, "--only-cached", "main.tex"]
@@ -225,6 +222,14 @@ class PaperBuildTests(unittest.TestCase):
             "paper/*.pdf", "paper/figures",
         ], cwd=ROOT, text=True)
         self.assertEqual(output, "", "Generated papers must not be committed")
+
+    def test_framework_results_appear_between_measurements_and_interpretation(self) -> None:
+        text = subprocess.check_output(
+            ["pdftotext", "-raw", str(DOWNLOADS / "paper.pdf"), "-"], text=True,
+        )
+        results = text.split("3.3 Measurements", 1)[1].split("4 Interpretation", 1)[0]
+        self.assertIn("Table 1. Resource costs", results)
+        self.assertIn("Table 2. Response performance", results)
 
     def test_result_tables_keep_scope_captions_on_the_same_pdf_page(self) -> None:
         for name, row_marker, caption in (
@@ -317,9 +322,9 @@ class PaperFigureIntegrationTests(unittest.TestCase):
     def test_target_selection_keeps_other_paper_assets_and_page_guards(self) -> None:
         self.assertEqual({name: spec.max_pages for name, spec in self.builder.PAPERS.items()},
                          {"paper": 20, "low-memory": 16, "whitepaper": 2})
-        for target, figures in (("paper", ()), ("low-memory", ("low-memory-history",)),
+        for target, figures in (("paper", ("request-execution",)), ("low-memory", ("low-memory-history",)),
                                 ("whitepaper", ("mechanics", "research-loop")),
-                                ("all", ("low-memory-history", "mechanics", "research-loop"))):
+                                ("all", ("request-execution", "low-memory-history", "mechanics", "research-loop"))):
             with (self.subTest(target=target),
                   mock.patch.object(self.builder, "pdf_engine", return_value="unused"),
                   mock.patch.object(self.builder, "browser_engine", return_value="unused"),
