@@ -319,9 +319,9 @@ def request_comparison() -> str:
         rows = list(csv.DictReader(source))
     panels = (
         ("SDK peak (MiB)", "client_peak_bytes", 2**20, (192, 512, 2048)),
-        ("Full request (s)", "full_seconds", 1, (20, 60, 180)),
-        ("Online (MB)", "online_body_bytes", 10**6, (6, 20, 60)),
-        ("Full request (MB)", "request_body_bytes", 10**6, (8, 32, 128)),
+        ("Full request (s)", "full_seconds", 1, (20, 100, 500, 2000)),
+        ("Online (MB)", "online_body_bytes", 10**6, (6, 30, 150, 1000)),
+        ("Full request (MB)", "request_body_bytes", 10**6, (8, 40, 200, 1000)),
     )
     parts = []
     for index, row in enumerate(rows):

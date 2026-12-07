@@ -90,7 +90,8 @@ and plaintext transfer counters. The WAN report verifies shared stream caps
 and delay from relay snapshots. `public_model_setup` records client staging
 separately; `runs[0].privacy.bundle_network_bytes` is zero during the request.
 The [retained reports](../../../docs/evidence/framework-study/qwen-sdk-wan)
-include two SIGMA attempts blocked by host memory pressure.
+include one completed SIGMA retry and two earlier attempts blocked by host
+memory pressure.
 
 Read first output, request time, and lifetime SDK-process RSS from
 `response.ttft`, `request.0.full`, and `process.peak_rss`. Calculate returned
@@ -100,9 +101,11 @@ roles in `run_window_cpu_seconds_by_role`. Use
 `online_all_link_serialized_body_bytes` for online traffic and
 `all_link_serialized_body_bytes` for full-request traffic, including fresh
 preparation. Subtract `client_serialized_body_bytes` from the full-request
-total to get bytes between remote roles. The prepared ledger and named-role
-CPU counters omit the local auxiliary evaluators. Simultaneous aggregate
-remote RSS and disk metrics are unavailable for the comparison.
+total to get bytes on direct links between remote roles. SIGMA relays peer
+frames through the client, so both legs are already included in the
+client-facing bytes. The prepared ledger and named-role CPU counters omit the
+local auxiliary evaluators. Simultaneous aggregate remote RSS and disk metrics
+are unavailable for the comparison.
 
 ### Reproduce the separate Tied Vocabulary Offload study
 

@@ -19,7 +19,7 @@ pdf: "paper.pdf"
 source: "paper-source.zip"
 arxiv: "paper-arxiv-source.zip"
 abstract: |
-  Private LLM inference lets providers compute on a request while limiting what they can learn about the prompt, intermediate states and output. Using idle consumer hardware for confidential workloads requires knowing what the client still pays in computation, memory and traffic. PLLM enforces where each adapted operation runs and times the complete request. We compare Qwen SDK requests with public weights staged before timing and request-specific preparation charged. Provider links use simulated 100 Mbps download and 40 Mbps upload per party, with 30 ms round-trip delay. The prepared baseline took 26.22 s and transferred 12.78 MB. GKM took 146.52 s and transferred 87.23 MB, releasing text only after verification. Completed cases returned the same two tokens, but the adaptations protect different operations. PLLM provides a reproducible benchmark for measuring these tradeoffs.
+  Private LLM inference lets providers compute on a request while limiting what they can learn about the prompt, intermediate states and output. Using idle consumer hardware for confidential workloads requires knowing what the client still pays in computation, memory and traffic. PLLM enforces where each adapted operation runs and times the complete request. We compare Qwen SDK requests with public weights staged before timing and request-specific preparation charged. Provider links use simulated 100 Mbps download and 40 Mbps upload per party, with 30 ms round-trip delay. The prepared baseline took 26.22 s and transferred 12.78 MB. The SIGMA adaptation had the lowest client peak memory (217 MiB), but took 19.2 minutes and transferred 716.10 MB of message bodies. All cases returned the same two tokens, but the adaptations protect different operations. PLLM provides a reproducible benchmark for measuring these tradeoffs.
 ---
 
 # 1 Private inference in PLLM
@@ -224,8 +224,11 @@ weights and activations) for the remaining linear layers.
 The prepared baseline took 26.22 s and exchanged 12.78 MB including fresh
 private preparation. GKM exchanged 87.23 MB, including its request-scoped
 verification publication and admission, and released its first verified text
-145.67 s after online dispatch. The host memory-pressure guard stopped both
-SIGMA attempts; no SIGMA measurement enters the comparison.
+145.67 s after online dispatch. SIGMA completed on a third attempt with a
+later SDK build after two host memory-pressure stops. It took 1,151.63 s
+and exchanged 716.10 MB of message bodies, including 595.26 MB of fresh
+party keys. The client relayed the workers' protocol messages, so both legs
+of each relay are counted as client-facing traffic.
 
 ![Figure 3. One completed request per row with public weights already staged. Lower values lie to the left on each logarithmic axis. Solid vertical lines mark the prepared baseline; the dashed line marks 256 MiB. Hollow traffic markers omit an evaluator link.](figures/request-comparison.png){.wide}
 
@@ -233,8 +236,8 @@ SIGMA attempts; no SIGMA measurement enters the comparison.
 
 | SDK case | MiB | CPU: client / roles | MB: client / peer |
 | :--- | ---: | ---: | ---: |
-| *Prepared baseline* | **461** | 7.11 / **1.17** | *8.07 / 4.71* |
-| [SIGMA]{data-paper-rule=above} | — | — | — |
+| *Prepared baseline* | *461* | 7.11 / **1.17** | *8.07 / 4.71* |
+| [SIGMA]{data-paper-rule=above} | **217** | 158.10 / 76.60 | 716.10 / 0.00 |
 | FuseFSS | 466 | **6.15** / 1.53 | 8.07 / 4.71 |
 | PUMA | 466 | **6.15** / 1.65 | 8.07 / 4.71 |
 | Maverick | 520 | 8.36 / 1.42* | 8.04 / 4.69* |
@@ -256,7 +259,7 @@ aggregate worker RSS and disk use are unavailable for this comparison.
 | SDK case | First output (s) | Full (s) | MB: online / full |
 | :--- | ---: | ---: | ---: |
 | *Prepared baseline* | *9.62* | *26.22* | **8.05 / 12.78** |
-| [SIGMA]{data-paper-rule=above} | — | — | — |
+| [SIGMA]{data-paper-rule=above} | 913.29 | 1,151.63 | 716.10 / 716.10 |
 | FuseFSS | **9.32** | **25.90** | **8.05 / 12.78** |
 | PUMA | 9.36 | 25.94 | **8.05 / 12.78** |
 | Maverick | 11.47 | 29.34 | 8.01 / 12.73* |
@@ -284,6 +287,14 @@ GKM uses pinned public files instead of the prepared bundle. Its 87.23 MB
 includes work charged to the request, and its late release buys a different
 property: verification of the delegated work. Report public provisioning
 separately and vary session length to assess its effect on deployment cost.
+
+**Client memory alone misses remote protocol costs.** SIGMA's paged
+two-worker adaptation used 53% less peak client memory than the prepared
+baseline on this request, but took about 44 times as long. The measured
+path relays 11 dependent exchanges per 256-lane chunk through the client.
+Batching independent chunks and measuring the resulting round trips and
+key traffic would test whether the lower-memory placement can meet a WAN
+deadline.
 
 **Small differences need replication and comparable protection.** FuseFSS
 recorded the shortest request, but both it and PUMA finished within 0.33 s of

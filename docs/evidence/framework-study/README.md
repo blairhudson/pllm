@@ -26,10 +26,11 @@ Qwen with four input tokens and two greedy output tokens, public weight
 bundles staged before timing, and 100 Mbps down / 40 Mbps up per party with
 30 ms RTT on the provider links. The `puma.json` report includes the prepared
 control and clipped-softmax case. The four auxiliary evaluator links stay
-local and are omitted from the message-body and provider CPU totals. Both
-SIGMA attempts hit the benchmark's host memory-pressure guard and provide no
-matched timing. Earlier unshaped runs and the operator probes below have
-separate measurement scopes.
+local and are omitted from the message-body and provider CPU totals. The
+[completed SIGMA retry](qwen-sdk-wan/sigma.json) used the same request and
+WAN settings on a later SDK build, after two attempts stopped on host memory
+pressure. Earlier unshaped runs and the operator probes below have separate
+measurement scopes.
 
 [GKM](../gkm-sdk/qwen-response.md), [PUMA](puma-prepared-qwen-0.5b.json), and
 [SIGMA-inspired masked-wire gating](../../research/nonlinear-decoders.md#completed-seeded-material-response-pair)
