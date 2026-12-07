@@ -158,7 +158,24 @@ def response_metrics(report, m):
     total = (snapshots[-1].get("after", {}).get("wan_emulation", {}).get("total_stream_bytes")
              if snapshots and emulation.get("native_stream_rate_snapshots_checked") is True else None)
     m.metric("network.all_link_stream_bytes", total, kind="bytes", role="all-links", statistic="sum",
-             window="relay_start_through_scenario", scope="tcp_stream_payload")
+              window="relay_start_through_scenario", scope="tcp_stream_payload")
+    if report["configuration"].get("public_model_ready"):
+        setup = report["public_model_setup"]
+        m.metric("public_model.client_staging", setup["client_staging_seconds"],
+                 window="public_model_client_staging", scope="authenticated_bundle_and_provider_commitments")
+        m.metric("public_model.bundle_bytes", setup["bundle_network_bytes"], kind="bytes",
+                 statistic="sum", window="public_model_client_staging", scope="covered_bundle_bodies")
+        request_totals = []
+        if emulation.get("native_stream_rate_snapshots_checked") is True:
+            for sample in snapshots:
+                before, after = (sample.get(edge, {}).get("wan_emulation", {}).get("total_stream_bytes")
+                                 for edge in ("before", "after"))
+                if type(before) is int and type(after) is int and 0 <= before <= after:
+                    request_totals.append(after - before)
+        m.metric("network.request_all_link_stream_bytes",
+                 sum(request_totals) if request_totals and len(request_totals) == len(runs) else None,
+                 kind="bytes", role="all-links", statistic="sum",
+                 window="measured_request_windows", scope="tcp_stream_payload")
     body = report.get("communication_per_token", {}).get("summary", {})
     rate, count = body.get("setup_inclusive_mb_per_output_token"), body.get("generated_output_tokens")
     summary = report.get("summary", {})
@@ -362,7 +379,8 @@ def execute_response(p, m):
                 temperature=0, capture_output_digest=True, _cohort_salt=m.salt,
                 backend=p["backend"], wan=wan, emulate_wan=wan is not None,
                 memory_budget_bytes=m.sampling.memory_bytes,
-                local_dispatch=p.get("local_dispatch", False), _input_bindings=bindings,
+                 local_dispatch=p.get("local_dispatch", False), _input_bindings=bindings,
+                 public_model_ready=p.get("public_model_ready", False),
                 _refusal_attempt=attempt, **link_options)
         except Exception as error:
             if error is attempt.marker:
@@ -464,7 +482,11 @@ def execute_response(p, m):
             "generation_policy": "fixed_length_greedy", "kv_reuse": False})
         m.limitations.append("Final-only buffered output: TTFT measures final token disclosure; emission TPS is unsupported."
             if runtime_kind in {"replicated", "fss"} else
-            "Request-end verified buffered output: TTFT is first accepted text; emission TPS is unsupported.")
+             "Request-end verified buffered output: TTFT is first accepted text; emission TPS is unsupported.")
+    if config.get("public_model_ready"):
+        m.comparison["measurement_digest"] = digest({"response": m.comparison["measurement_digest"],
+            "public_model_ready": True})
+        m.limitations.append("Request timing starts after public model staging; disk paging and fresh private preparation remain in scope.")
     from .topology_accounting import ACCOUNTING_SCHEMA, accounting_coverage_identity
     coverage = accounting_coverage_identity(report.get("topology_accounting"))
     if coverage not in {ACCOUNTING_SCHEMA, "historical_coverage_not_recorded"}:
@@ -486,7 +508,8 @@ def execute_response(p, m):
         m.limitations += ["Allocation tracing changes CPU, latency and RSS; compare only identically traced responses.",
                          "Traced construction bytes include function temporaries; they are not removable metadata or native peaks."]
     m.fixture = {"kind": "generated_checkpoint" if experiment.pipeline.model.kind == "tiny" else "checkpoint",
-        "digest": config["source_lock_digest"], "metadata": {"cached_checkpoint": True, "owned_client_cache": "fresh"}}
+        "digest": config["source_lock_digest"], "metadata": {"cached_checkpoint": True,
+            "owned_client_cache": "public_model_ready" if config.get("public_model_ready") else "fresh"}}
     m.oracle = {"kind": "ordinary_role_runtime_checks", "outcome": "passed", "checked_values": sum(r["tokens"]["output_tokens"] for r in runs)}
     if p.get("state_audit"):
         if (len(stage_records) != 1 or stage_records[0]["failed"]

@@ -1,4 +1,4 @@
-"""Screen cold-request WAN-aware placement against paged and fixed SDK controls."""
+"""Screen WAN-aware placement against paged and fixed SDK controls."""
 from __future__ import annotations
 
 import argparse
@@ -27,12 +27,12 @@ PROMPT = (785, 3974, 13876, 38835)
 WAN = WanConditions(download_mbps=100, upload_mbps=40)
 
 
-def wan_selection(plan, pipeline, *, input_rows, output_tokens, rtt_ms):
-    """Estimate saved serial exchange and transfer time, charging cold weights.
+def wan_selection(plan, pipeline, *, input_rows, output_tokens, rtt_ms, public_model_ready=False):
+    """Estimate saved serial exchange and transfer time.
 
     Price packed arithmetic bodies, a 32-bit correction per output, and raw
-    public weight delivery. Compute, framing, compression and overlap are not
-    modeled. The benchmark measures their combined effect.
+    public weight delivery unless already staged. Compute, framing, compression
+    and overlap are not modeled. The benchmark measures their combined effect.
     """
     schedule = plan.runtime_schedule(pipeline).to_dict()
     operations = {op["id"]: op for op in plan.prefill["operations"]}
@@ -54,7 +54,8 @@ def wan_selection(plan, pipeline, *, input_rows, output_tokens, rtt_ms):
         active_rows = rows + output_tokens - 1
         online_bits = (stage.in_features + stage.out_features) * width * active_rows
         correction_bits = stage.out_features * 32 * active_rows
-        weight_bits = stage.out_features * (stage.in_features * stage.weight_bits + 32)
+        weight_bits = (0 if public_model_ready else
+                       stage.out_features * (stage.in_features * stage.weight_bits + 32))
         scores.append(round(output_tokens * rtt_ms * 1000
                             + (online_bits + correction_bits - weight_bits) / edge_rate))
         items.append({"id": group, "macs": macs})
@@ -67,7 +68,7 @@ def wan_selection(plan, pipeline, *, input_rows, output_tokens, rtt_ms):
     return tuple(sorted(item["id"] for item in chosen)), score
 
 
-def comparison(*, output_tokens, rtt_ms, processes):
+def comparison(*, output_tokens, rtt_ms, processes, public_model_ready=False):
     source = resolve_huggingface_source(MODEL, revision=REVISION, local_files_only=True)
     model = Model.path(str(source.path), model_id=MODEL)
     baseline = build_experiment(model).with_params(
@@ -78,7 +79,8 @@ def comparison(*, output_tokens, rtt_ms, processes):
     plan = lower_model(config, batch=1, max_input_tokens=len(PROMPT), max_new_tokens=output_tokens)
     fixed, _ = placement_pairs()
     selected, savings = wan_selection(plan, baseline.pipeline, input_rows=len(PROMPT),
-                                     output_tokens=output_tokens, rtt_ms=rtt_ms)
+                                     output_tokens=output_tokens, rtt_ms=rtt_ms,
+                                     public_model_ready=public_model_ready)
     print(f"Selected {len(selected)} groups; estimated net saving {savings / 1e6:.3f} s", flush=True)
     variants = {"paged": baseline}
     for name, groups in (("fixed", fixed), ("wan-aware", selected)):
@@ -96,6 +98,7 @@ def comparison(*, output_tokens, rtt_ms, processes):
     cases = tuple(BenchmarkCase(name, BenchmarkTarget.response(
         experiment, backend="native", wan=WAN, link_conditions=delay,
         scenario=Scenario.cold(max_output_tokens=output_tokens), local_dispatch=True,
+        public_model_ready=public_model_ready,
         expected_input_tokens=len(PROMPT), expected_output_tokens=output_tokens,
     )) for name, experiment in variants.items())
     return BenchmarkSuite(cases, Sampling(processes=processes, order="balanced",
@@ -108,10 +111,13 @@ def main():
     parser.add_argument("--output-tokens", type=int, choices=(2, 8), default=8)
     parser.add_argument("--rtt-ms", type=float, default=30)
     parser.add_argument("--processes", type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument("--public-model-ready", action="store_true",
+                        help="Stage authenticated public artifacts outside each fresh private request")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    suite = comparison(output_tokens=args.output_tokens, rtt_ms=args.rtt_ms, processes=args.processes)
+    suite = comparison(output_tokens=args.output_tokens, rtt_ms=args.rtt_ms, processes=args.processes,
+                       public_model_ready=args.public_model_ready)
     report = benchmark_suite(suite, output=args.output, inputs={
         case.name: {"prompt": {"kind": "token_ids", "ids": list(PROMPT)}}
         for case in suite.cases

@@ -1935,6 +1935,7 @@ def _run_loopback_benchmark(
     memory_budget_bytes: int | None = None,
     memory_safety_margin_percent: int = 25,
     local_dispatch: bool = False,
+    public_model_ready: bool = False,
     _input_bindings=None,
 ) -> dict[str, Any] | str:
     from pllm.deployment.wan import BENCHMARK_WAN, WanConditions
@@ -2006,6 +2007,15 @@ def _run_loopback_benchmark(
         raise ValueError("inventory policy must be prewarm or request-sized")
     if bundle_compression not in {"none", "zlib", "artifacts", "artifacts-zlib"}:
         raise ValueError("bundle compression must be none, zlib, artifacts, or artifacts-zlib")
+    if type(public_model_ready) is not bool:
+        raise ValueError("public model readiness must be a boolean")
+    if public_model_ready and (
+        experiment is None or resolved.client_runtime != "masked_transformer_v1"
+        or resolved.privacy_mode != "public" or not resolved.requires_preparation
+        or inventory_policy != "request-sized" or resolved.background_inventory_refill
+        or backend != "native" or docker or warmups or repetitions != 1 or prompt_sequence is not None
+    ):
+        raise ValueError("public model staging requires one fresh native prepared response with on-demand inventory")
     if type(prefill_cache_mib) is not int or not 0 <= prefill_cache_mib <= 256:
         raise ValueError("prefill cache must be in [0, 256] MiB")
     if experiment is not None:
@@ -2106,6 +2116,7 @@ def _run_loopback_benchmark(
                 *(prompt_sequence or (prompt,)), *((warmup_prompt,) if warmup_prompt is not None else ())
             )) + 256)),
         request_timeout_seconds=timeout_seconds,
+        _stage_public_model=public_model_ready,
     )
     origin = f"http://127.0.0.1:{port}"
     dashboard_app = create_dashboard_app(config)
@@ -2394,6 +2405,17 @@ def _run_loopback_benchmark(
             "scope": "0.25-second host pressure samples; not a peak client-memory measurement",
         }
     report["configuration"]["provider_backend"] = "docker" if docker else "native"
+    if public_model_ready:
+        report["configuration"]["public_model_ready"] = True
+        report["public_model_setup"] = dashboard_app.state.dashboard_runtime._public_model_setup
+        checks = report["checks"]
+        checks["public_model_ready"] = (
+            report["public_model_setup"] is not None and len(runs) == 1
+            and runs[0]["privacy"].get("bundle_network_bytes") == 0
+            and runs[0]["inventory"]["reused"] == 0
+            and runs[0]["inventory"]["generated"] == runs[0]["inventory"]["required"] > 0
+        )
+        checks["passed"] = checks["passed"] and checks["public_model_ready"]
     if "preparation" in roles and inventory_audit is not None:
         from .prepared_accounting import material_accounting
         report["prepared_material_accounting"] = material_accounting(inventory_audit.to_dict())
@@ -2466,6 +2488,7 @@ def run_loopback_benchmark(
     memory_budget_bytes: int | None = None,
     memory_safety_margin_percent: int = 25,
     local_dispatch: bool = False,
+    public_model_ready: bool = False,
     _input_bindings=None,
     _refusal_attempt=None,
 ) -> dict[str, Any]:
@@ -2522,6 +2545,7 @@ def run_loopback_benchmark(
             temperature=temperature,
             capture_output_digest=capture_output_digest,
             local_dispatch=local_dispatch,
+            public_model_ready=public_model_ready,
             _input_bindings=_input_bindings,
         )
         cleanup_owner.escaped_outcome = _lifecycle_carrier(

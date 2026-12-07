@@ -351,6 +351,7 @@ class DashboardConfig:
     memory_safety_margin_percent: int = 25
     memory_input_tokens: int | None = None
     request_timeout_seconds: float = 300.0
+    _stage_public_model: bool = False
 
     def __post_init__(self) -> None:
         _validate_request_temperature(self.temperature)
@@ -991,6 +992,7 @@ class DashboardRuntime:
         self._topology_close_outcome = "incomplete"
         self._topology_close_snapshot: bytes | None = None
         self._client: OpenAI | None = None
+        self._public_model_setup: dict[str, int | float] | None = None
         self._state: dict[str, Any] = {
             "phase": "starting",
             "startup_step": "dashboard",
@@ -1806,6 +1808,21 @@ class DashboardRuntime:
                 endpoints=endpoints,
             )
             if self._topology.requires_preparation and not self._fss:
+                if getattr(self.config, "_stage_public_model", False):
+                    # Resolve and authenticate public pages without a prompt, KV,
+                    # seeds or inventory. Leave their existing storage policy intact.
+                    before_staging = self._audit_snapshot()
+                    started = time.monotonic()
+                    self._background_result(await self._background_call(
+                        self._client._core._transformer_state, self.config.model_id,
+                    ))
+                    after_staging = self._audit_snapshot()
+                    if after_staging["preparation_attempts"] != before_staging["preparation_attempts"]:
+                        raise RuntimeError("public model staging attempted private preparation")
+                    self._public_model_setup = {
+                        "client_staging_seconds": time.monotonic() - started,
+                        "bundle_network_bytes": after_staging["bundle_network_bytes"] - before_staging["bundle_network_bytes"],
+                    }
                 before_preparation = self._audit_snapshot()
                 if not self._defer_inventory:
                     if input_preflight is not None:
@@ -1868,10 +1885,10 @@ class DashboardRuntime:
             from .planned_client import _OwnedFatalCapsule, _WorkerOutcome, _capture_worker, _settle_owned
             from .benchmark_failure import capture_failure
             diagnosed = _capture_worker(lambda: capture_failure(self))
-            def display():
+            def display(error=exc):
                 private = bool(getattr(self, "_input_bindings", ()))
                 self._set(phase="error", error="local input startup failed" if private
-                          else f"startup failed: {type(exc).__name__}: {exc}")
+                          else f"startup failed: {type(error).__name__}: {error}")
             displayed = _capture_worker(display)
             outcome = _settle_owned(_WorkerOutcome(error=exc), secondary=(diagnosed, displayed))
         else:

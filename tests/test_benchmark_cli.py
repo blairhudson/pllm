@@ -348,6 +348,25 @@ def test_request_sized_benchmark_prepares_only_offline_rows_needed_by_response()
 
 
 @pytest.mark.integration
+def test_public_model_staging_keeps_fresh_preparation_in_request(tmp_path) -> None:
+    from examples.prepared_sdk import build_experiment
+
+    report = run_loopback_benchmark(
+        model="unused", model_id=None, tiny=False, prompt="private",
+        experiment=build_experiment(root=str(tmp_path / "roles")), backend="native",
+        max_output_tokens=1, warmups=0, repetitions=1, timeout_seconds=120,
+        public_model_ready=True,
+    )
+    assert report["checks"]["public_model_ready"]
+    assert report["public_model_setup"]["bundle_network_bytes"] > 0
+    assert report["topology_accounting"]["startup"]["all_link_serialized_body_bytes"] == 0
+    run, = report["runs"]
+    assert run["privacy"]["bundle_network_bytes"] == 0
+    assert run["inventory"]["generated"] == run["inventory"]["required"] > 0
+    assert run["inventory"]["reused"] == 0
+
+
+@pytest.mark.integration
 def test_opt_in_compressed_bundle_runs_with_prepared_roles() -> None:
     report = run_loopback_benchmark(
         model="unused", model_id=None, tiny=True, prompt="private",

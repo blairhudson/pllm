@@ -411,12 +411,14 @@ class BenchmarkTarget:
     def response(cls, experiment, *, scenario=None, backend="native", wan=None, client_stage=None,
                  client_mlp=None, client_metadata=False, concurrent_requests=1, client_attention=None,
                   state_audit=False, expected_input_tokens=None, expected_output_tokens=None,
-                  local_dispatch=False, link_conditions=None):
+                  local_dispatch=False, link_conditions=None, public_model_ready=False):
         """Ordinary responses with optional exact authoritative usage checks.
 
         Expectations describe public per-request counts, not forced generation
         or private token values. None preserves the original canonical target.
         Natural EOS remains enabled; a different completed count fails the check.
+        Public model readiness stages artifacts before a fresh native prepared
+        response; request timing still includes private preparation.
         """
         if scenario is None:
             scenario = Scenario.cold()
@@ -431,6 +433,10 @@ class BenchmarkTarget:
             raise ValueError("local dispatch must be a boolean")
         if local_dispatch:
             parameters["local_dispatch"] = True
+        if type(public_model_ready) is not bool:
+            raise ValueError("public model readiness must be a boolean")
+        if public_model_ready:
+            parameters["public_model_ready"] = True
         bounded_int(concurrent_requests, 1, 8, "concurrent requests")
         # Omit the serial default to preserve existing target identities.
         if concurrent_requests != 1:
@@ -497,7 +503,7 @@ def _validate_target(document):
         fields[kind] = fields[kind] | {"state_audit"}
     if kind == "response":
         fields[kind] |= {key for key in ("expected_input_tokens", "expected_output_tokens",
-                                       "link_conditions") if key in p}
+                                        "link_conditions", "public_model_ready") if key in p}
         if "local_dispatch" in p:
             fields[kind].add("local_dispatch")
     if kind == "preparation" and "output_columns" in p:
@@ -601,6 +607,10 @@ def _validate_target(document):
                 raise ValueError("native WAN response links support delay only")
         if "local_dispatch" in p and p["local_dispatch"] is not True:
             raise ValueError("local dispatch requires explicit opt-in")
+        if "public_model_ready" in p and (
+                p["public_model_ready"] is not True or p["backend"] != "native"
+                or p["scenario"]["kind"] != "cold" or "concurrent_requests" in p):
+            raise ValueError("public model staging requires one fresh native response")
         # ExecutionBudget/Scenario are ceilings; these optional fields instead
         # require observed authoritative equality for every completed request.
         expected = {key for key in ("expected_input_tokens", "expected_output_tokens") if key in p}

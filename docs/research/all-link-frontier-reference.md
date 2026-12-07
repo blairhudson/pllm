@@ -216,6 +216,40 @@ HF_HUB_OFFLINE=1 .venv/bin/python -m examples.benchmarks.wan_placement \
   --output-tokens 8 --output target/wan-placement-100-40-rtt30-4x8.json
 ```
 
+### WAN placement with public artifacts staged
+
+The same three arms were rerun with the authenticated public bundle staged
+before each fresh private SDK request. Provider startup and client bundle
+staging were outside the request; disk paging, fresh private preparation and
+online execution stayed inside. The WAN-aware selector prices no public weight
+delivery in the request and selected 38 groups for both workloads.
+
+| Input + output tokens | Full request (s): paged / fixed / WAN-aware | Request to first token (s): paged / fixed / WAN-aware | Request all-link TCP streams (MB): paged / fixed / WAN-aware |
+| --- | --- | --- | --- |
+| 4 + 2 | 22.78 / 16.58 / 16.54 | 17.28 / 13.12 / 13.12 | 12.07 / 10.36 / 10.34 |
+| 4 + 8 | 58.16 / 39.18 / 39.27 | 17.04 / 13.90 / 13.97 | 26.48 / 22.68 / 22.65 |
+
+Separate client staging sent 124.91 / 155.47 / 155.82 MB of covered public
+bundle bodies, taking 28.0–28.7 / 36.5–36.6 / 36.5–36.8 seconds. This measures
+bundle staging, excluding original checkpoint distribution and provider
+startup. No request sent public bundle bytes, plaintext prompt bytes or token
+IDs. All six requests used fresh inventory and matched output digests within
+their workload. Both selective placements retained at least 90% of prefill
+and decode body linear MACs remotely. SDK-process lifetime peak RSS was
+205–218 MiB, including staging; aggregate process-memory coverage was
+incomplete.
+
+Fixed placement cut full-request time by 27% and 33% versus paged. WAN-aware
+placement differed from fixed by only −0.045 s and +0.093 s. One request per
+cell provides no evidence of a repeatable planner advantage or a SOTA result.
+
+```sh
+HF_HUB_OFFLINE=1 .venv/bin/python -m examples.benchmarks.wan_placement \
+  --public-model-ready --output-tokens 2 --output target/wan-placement-public-ready-100-40-rtt30-4x2.json
+HF_HUB_OFFLINE=1 .venv/bin/python -m examples.benchmarks.wan_placement \
+  --public-model-ready --output-tokens 8 --output target/wan-placement-public-ready-100-40-rtt30-4x8.json
+```
+
 ## 3. Lossless bit-plane coding of public weights
 
 Masked tensors are not ordinary compressible activations. Public W8 artifacts
