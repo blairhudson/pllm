@@ -350,6 +350,8 @@ def supervision(runtime, monkeypatch):
 
         def start(self):
             state.events.append("guard-start")
+            if state.mode == "pressure_at_start":
+                raise memory.BenchmarkMemoryError("benchmark stopped: macOS memory pressure is warning")
 
         def close(self):
             state.events.append("guard-close")
@@ -504,4 +506,23 @@ def test_controller_watchdog_snapshot_failure_preserves_abort(factory, supervisi
         assert row["execution"]["details"] == {"controller_memory_watchdog": expected}
     assert supervision.events == ["tracker-start", "guard-start", signal.SIGTERM,
         "guard-close", signal.SIGKILL, "wait", "tracker-join", "finalize"] * 4
+    assert len(supervision.finalized) == 4 and all(payload is None for payload, _ in supervision.finalized)
+
+
+def test_controller_watchdog_startup_pressure_blocks_before_dispatch(factory, supervision, tmp_path, capsys):
+    supervision.mode = "pressure_at_start"
+    observation = {"pressure": "warning", "available_bytes": 123, "swap_used_bytes": 0}
+    supervision.diagnostics = {"failure_observation": observation}
+    output = tmp_path / "startup-pressure.json"
+    main(arguments(factory, "--prompt", "private fixture", "--output", output))
+    document = json.loads(capsys.readouterr().out)["data"]["report"]
+    assert document["complete"] is True and len(document["results"]) == 4
+    for row in document["results"]:
+        assert row["status"] == "blocked" and row["execution"]["failure_code"] == "host_pressure"
+        details = row["execution"]["details"]["controller_memory_watchdog"]
+        assert details["failure_observation"] == observation
+        assert details["error_class"] == "BenchmarkMemoryError"
+    assert not supervision.requests
+    assert supervision.events == ["tracker-start", "guard-start", "guard-close",
+        signal.SIGKILL, "wait", "tracker-join", "finalize"] * 4
     assert len(supervision.finalized) == 4 and all(payload is None for payload, _ in supervision.finalized)

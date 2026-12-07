@@ -175,7 +175,7 @@ def _execute(case, sampling, inputs, salt, directory, *, _resources=None):
     from pllm._benchmark_worker import PROTOCOL
     if _resources is not None:
         return _execute_with_resources(case, sampling, inputs, salt, directory, _resources)
-    from pllm.runtime.benchmark_memory import MemoryWatchdog, host_memory
+    from pllm.runtime.benchmark_memory import BenchmarkMemoryError, MemoryWatchdog, host_memory
     host = host_memory()
     pressure = []
     target_spec = _response_dispatch_spec(case, inputs)
@@ -221,7 +221,13 @@ def _execute(case, sampling, inputs, salt, directory, *, _resources=None):
                                         "available": host.available}}, abort)
     payload = None
     try:
-        monitor.start()
+        try:
+            monitor.start()
+        except BenchmarkMemoryError as error:
+            watchdog_details = _controller_memory_watchdog_details(monitor)
+            watchdog_details.update(error_class=type(error).__name__, error_message=str(error)[:512])
+            return {"status": "blocked", "failure_code": "host_pressure",
+                "details": {"controller_memory_watchdog": watchdog_details}}
         try:
             stdout, _ = process.communicate(body, timeout=sampling.timeout_seconds)
         except subprocess.TimeoutExpired:
