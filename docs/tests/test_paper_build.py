@@ -231,6 +231,15 @@ class PaperBuildTests(unittest.TestCase):
         self.assertIn("Table 1. Resource costs", results)
         self.assertIn("Table 2. Response performance", results)
 
+    def test_tvo_results_appear_with_their_discussion(self) -> None:
+        text = subprocess.check_output(
+            ["pdftotext", "-raw", str(DOWNLOADS / "low-memory.pdf"), "-"], text=True,
+        )
+        results = text.split("Repeated requests.", 1)[1].split("4 When to keep the table", 1)[0]
+        repeated, longer = results.split("Longer responses.", 1)
+        self.assertIn("Table 1. Cumulative session", repeated)
+        self.assertIn("Table 2. Retained source-present", longer)
+
     def test_result_tables_keep_scope_captions_on_the_same_pdf_page(self) -> None:
         for name, row_marker, caption in (
             ("paper", "840.94 / 0.00", "Resource costs of one cold SDK request per case"),

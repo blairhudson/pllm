@@ -87,7 +87,9 @@ checkpoint present. Startup was charged once. Each request used the same four
 input tokens and produced eight tokens; all 32 responses had the same text
 digest. Table 1 counts directed message bodies on covered links, in decimal MB.
 
-| Completed requests | Generated tokens | Local table (MB) | TVO (MB) |
+::: {.column-tables}
+
+| Requests | Output tokens | Local (MB) | TVO (MB) |
 | :--- | ---: | ---: | ---: |
 | 0 | 0 | 205.81 | 69.07 |
 | 4 | 32 | 277.72 | 180.26 |
@@ -97,6 +99,8 @@ digest. Table 1 counts directed message bodies on covered links, in decimal MB.
 
 **Table 1.** Cumulative session traffic. Request 14 is the first observed
 endpoint at which TVO has sent more. No individual token crossing was measured.
+
+:::
 
 TVO saved 136.74 MB at startup but added about 9.82 MB per eight-token
 request. Median request time increased from 25.04 to 27.31 s; median first
@@ -116,7 +120,9 @@ Within each workload, configurations agreed on checked logits, active KV
 and output selections. This checks exact execution on these inputs, not
 representative task quality.
 
-| Output tokens | Placement | TCP MB | Request s | Decode tok/s | Max client MiB |
+::: {.column-tables}
+
+| Tokens | Placement | MB | Seconds | Tok/s | MiB |
 | ---: | :--- | ---: | ---: | ---: | ---: |
 | 8 | Local table | 478.65 | 98.96 | 4.92 | 234.20 |
 | 8 | TVO | 365.22 | 75.03 | 3.31 | 224.13 |
@@ -125,9 +131,12 @@ representative task quality.
 | 64 | Local table | 613.15 | 124.07 | 4.80 | 235.11 |
 | 64 | TVO | 553.61 | 105.28 | 3.26 | 230.56 |
 
-**Table 2.** Retained source-present cohorts. Traffic, request time and decode
-rate are medians; memory is the largest client-process peak. TVO uses parallel
+**Table 2.** Retained source-present cohorts. Tokens are output tokens.
+TCP traffic (MB), request time (seconds) and decode rate (tok/s) are medians.
+Memory (MiB) is the largest client-process peak. TVO uses parallel
 compact replies. Each length is a separate cold workload, not a session extension.
+
+:::
 
 ![Client memory and TCP-stream traffic for individual cold requests (same recorded build, different private salts). Each panel shows one output length under the same access pacing. The dashed line marks 256 MiB.](figures/low-memory-history.png)
 
