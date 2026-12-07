@@ -319,28 +319,29 @@ def request_comparison() -> str:
         rows = list(csv.DictReader(source))
     panels = (
         ("SDK peak (MiB)", "client_peak_bytes", 2**20, (192, 512, 2048)),
-        ("Full request (s)", "full_seconds", 1, (8, 24, 96)),
-        ("Online (MB)", "online_body_bytes", 10**6, (6, 64, 1000)),
-        ("Incl. setup (MB)", "setup_inclusive_body_bytes", 10**6, (64, 256, 1024)),
+        ("Full request (s)", "full_seconds", 1, (20, 60, 180)),
+        ("Online (MB)", "online_body_bytes", 10**6, (6, 20, 60)),
+        ("Full request (MB)", "request_body_bytes", 10**6, (8, 32, 128)),
     )
     parts = []
     for index, row in enumerate(rows):
         y = 79 + index * 30
         parts += [text(4, y + 6, row["case"], 19),
-                  f'<rect x="159" y="{y}" width="922" height="1" fill="{LINE}"/>']
+                  f'<rect x="184" y="{y}" width="897" height="1" fill="{LINE}"/>']
+    bottom = 62 + len(rows) * 30
     for column, (label, key, unit, ticks) in enumerate(panels):
-        left = 163 + column * 238
+        left, width = 188 + column * 232, 188
 
         def coordinate(value: float) -> float:
-            return left + 200 * math.log(value / ticks[0]) / math.log(ticks[-1] / ticks[0])
+            return left + width * math.log(value / ticks[0]) / math.log(ticks[-1] / ticks[0])
 
-        parts.append(text(left + 100, 24, label, 21, anchor="middle", weight=700))
+        parts.append(text(left + width / 2, 24, label, 21, anchor="middle", weight=700))
         for tick in ticks:
             parts.append(text(coordinate(tick), 54, str(tick), 17, anchor="middle", color=MUTED))
         baseline = coordinate(float(rows[0][key]) / unit)
-        parts.append(f'<rect x="{baseline}" y="65" width="2" height="327" fill="{MUTED}"/>')
+        parts.append(f'<rect x="{baseline}" y="65" width="2" height="{bottom - 65}" fill="{MUTED}"/>')
         if key == "client_peak_bytes":
-            for y in range(65, 392, 12):
+            for y in range(65, bottom - 5, 12):
                 parts.append(f'<rect x="{coordinate(256)}" y="{y}" width="2" height="6" fill="{INK}"/>')
         for index, row in enumerate(rows):
             x = coordinate(float(row[key]) / unit)
@@ -348,7 +349,7 @@ def request_comparison() -> str:
             hollow = key.endswith("body_bytes") and row["evaluator_link_omitted"] == "1"
             parts.append(f'<circle cx="{x}" cy="{y}" r="6" fill="{"white" if hollow else TEAL}" '
                          f'stroke="{INK}" stroke-width="2"/>')
-    return svg(1114, 399, parts)
+    return svg(1114, bottom + 7, parts)
 
 
 def tvo_session_traffic() -> str:

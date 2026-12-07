@@ -19,7 +19,7 @@ pdf: "paper.pdf"
 source: "paper-source.zip"
 arxiv: "paper-arxiv-source.zip"
 abstract: |
-  Private LLM inference lets providers compute on a request while limiting what they can learn about the prompt, intermediate states and output. Using idle consumer hardware for confidential workloads requires knowing what the client still pays in computation, memory and traffic. PLLM enforces where each adapted operation runs and times the complete request: changing the arithmetic on the client and delegating it to a provider are distinct experiments. We ran ten adaptations and a prepared baseline once each on the same open-weight Qwen request; all returned the same two tokens. The SIGMA adaptation had the lowest client-process peak (207 MiB) but exchanged 716 MB online. Among cases counting message bodies on every participating link, GKM exchanged the fewest bytes including setup (87 MB); it withheld output until verification and released text 76 s after online dispatch. We release PLLM and its source code so researchers can reproduce the benchmark and compare new methods on the same workload.
+  Private LLM inference lets providers compute on a request while limiting what they can learn about the prompt, intermediate states and output. Using idle consumer hardware for confidential workloads requires knowing what the client still pays in computation, memory and traffic. PLLM enforces where each adapted operation runs and times the complete request. We compare Qwen SDK requests with public weights staged before timing and request-specific preparation charged. Provider links use simulated 100 Mbps download and 40 Mbps upload per party, with 30 ms round-trip delay. The prepared baseline took 26.22 s and transferred 12.78 MB. GKM took 146.52 s and transferred 87.23 MB, releasing text only after verification. Completed cases returned the same two tokens, but the adaptations protect different operations. PLLM provides a reproducible benchmark for measuring these tradeoffs.
 ---
 
 # 1 Private inference in PLLM
@@ -195,102 +195,98 @@ scheme conversion.
 
 ## 3.2 Workload
 
-We ran one request per case, each in a fresh SDK process on one Apple M5
-with loopback providers, single-threaded numerical kernels, a cached
-Qwen2.5-0.5B-Instruct checkpoint and no warmup. The prompt `The quick brown fox`
-contains four tokens; selecting the second output token requires one cached
-decode step after prefill. All eleven requests returned ` jumps over` and
-stopped at the configured limit. The SDK status was `incomplete` because of
+We sampled one request per case in a fresh SDK process on one Apple M5, with
+single-threaded numerical kernels, a pinned Qwen2.5-0.5B-Instruct checkpoint
+already on disk and no inference warmup. Native TCP relays enforced 100 Mbps
+download and 40 Mbps upload per party, shared across concurrent flows in each
+direction, and added 30 ms round-trip delay per inter-party hop. The auxiliary
+evaluators for Maverick, CacheMir, NEXUS and THOR used unshaped local links.
+The relay does not simulate packet loss or congestion on a live Internet path.
+
+The roles loaded from a cached public checkpoint, and the SDK staged any
+client weight bundle before request timing. No timed request transferred
+a public weight bundle. In-request disk paging, fresh private preparation
+and verification were timed. The prompt `The quick brown fox` contains four
+tokens; selecting the second output token requires one cached decode step after
+prefill. Each completed request returned ` jumps over` and stopped at the
+configured limit. The SDK status was `incomplete` because of
 `max_output_tokens`: the fixed-length benchmark succeeded, but did not test
 whether a user would accept the answer. SDK counters recorded zero plaintext
 prompts or token IDs sent to workers. They do not test what metadata or
 colluding providers could reveal.
 
-The baseline is the unmodified `prepared` arm of the same benchmark as
-PUMA's `clipped` arm. All adaptations except GKM and SIGMA use prepared W8A8 (eight-bit
-weights and activations) for the remaining linear layers. GKM and SIGMA used a different SDK version
-from the other cases, but all cases used the same native binary.
+The baseline is the `prepared` arm of the same benchmark as PUMA's `clipped`
+arm. All adaptations except GKM and SIGMA use prepared W8A8 (eight-bit
+weights and activations) for the remaining linear layers.
 
 ## 3.3 Measurements
 
-SIGMA combined the smallest client-process peak (207 MiB) with the most
-recorded client-facing traffic (840.94 MB including setup; Table 1). Among
-cases counting message bodies on every participating link, GKM had the least traffic including setup
-(87.23 MB), yet released its first text last, 76.06 s after online dispatch
-(Table 2).
+The prepared baseline took 26.22 s and exchanged 12.78 MB including fresh
+private preparation. GKM exchanged 87.23 MB, including its request-scoped
+verification publication and admission, and released its first verified text
+145.67 s after online dispatch. The host memory-pressure guard stopped both
+SIGMA attempts; no SIGMA measurement enters the comparison.
 
-![Figure 3. One cold request per row; lower values lie to the left on each logarithmic axis. Solid vertical lines mark the prepared baseline; the dashed line marks 256 MiB. Hollow traffic markers omit an evaluator link. Tables 1 and 2 give the values and accounting boundaries.](figures/request-comparison.png){.wide}
+![Figure 3. One completed request per row with public weights already staged. Lower values lie to the left on each logarithmic axis. Solid vertical lines mark the prepared baseline; the dashed line marks 256 MiB. Hollow traffic markers omit an evaluator link.](figures/request-comparison.png){.wide}
 
 ::: {.column-tables}
 
 | SDK case | MiB | CPU: client / roles | MB: client / peer |
 | :--- | ---: | ---: | ---: |
-| *Prepared baseline* | *463* | *6.48 / 9.55* | *154.05 / 59.81* |
-| [SIGMA]{data-paper-rule=above} | **207** | 34.68 / 25.39 | 840.94 / 0.00 |
-| FuseFSS | 465 | **6.46** / 9.43 | 154.05 / 59.81 |
-| PUMA | 465 | 6.61 / 9.58 | 154.05 / 59.81 |
-| Maverick | 524 | 6.65 / 9.34* | 155.06 / 59.59* |
-| ROSETTA | 777 | 8.15 / **9.00** | 154.05 / 59.81 |
-| CacheMir | 880 | 7.14 / 9.57* | 154.05 / 59.81* |
-| NEXUS | 1,552 | 10.17 / 9.65* | 154.05 / 59.81* |
-| THOR | 1,555 | 10.18 / 9.59* | 154.05 / 59.81* |
-| BumbleBee | 499 | 21.49 / 9.62 | 154.05 / 59.81 |
-| GKM | 1,880 | 51.01 / 36.41 | **87.23** / 0.00 |
+| *Prepared baseline* | **461** | 7.11 / **1.17** | *8.07 / 4.71* |
+| [SIGMA]{data-paper-rule=above} | — | — | — |
+| FuseFSS | 466 | **6.15** / 1.53 | 8.07 / 4.71 |
+| PUMA | 466 | **6.15** / 1.65 | 8.07 / 4.71 |
+| Maverick | 520 | 8.36 / 1.42* | 8.04 / 4.69* |
+| ROSETTA | 777 | 9.98 / 1.48 | 8.07 / 4.71 |
+| CacheMir | 882 | 6.61 / 1.17* | 8.07 / 4.71* |
+| NEXUS | 1,548 | 10.53 / 1.02* | 8.07 / 4.71* |
+| THOR | 1,432 | 10.65 / 1.32* | 8.07 / 4.71* |
+| BumbleBee | 500 | 22.73 / 1.48 | 8.07 / 4.71 |
+| GKM | 1,747 | 58.40 / 44.58 | 87.23 / 0.00 |
 
-**Table 1.** Resource costs of one cold SDK request per case. RSS: peak resident
-memory of the SDK process in MiB. CPU: client / summed provider CPU-seconds
-through first response, including SIGMA. MB: client-facing / between-provider
-message bodies including setup. Zero between providers describes the topology.
-In starred rows the CPU sum excludes the auxiliary evaluator and both network
-figures exclude its links. Bold marks the lowest observations with comparable
-windows and coverage. Simultaneous worker memory and disk use on either side
-were unmeasured in every case.
+**Table 1.** Resource costs. RSS: SDK process high-water mark, including public staging.
+CPU: client / summed provider CPU-seconds over the request window. MB:
+client-facing / between-provider message bodies over the same window. A
+zero between providers describes the topology. Bold marks the lowest
+comparable RSS and CPU observations. Asterisks mark omitted evaluator CPU
+and links. Dashes denote unavailable results. Simultaneous
+aggregate worker RSS and disk use are unavailable for this comparison.
 
-| SDK case | First output (s) | Full (s) | Online / incl. setup |
+| SDK case | First output (s) | Full (s) | MB: online / full |
 | :--- | ---: | ---: | ---: |
-| *Prepared baseline* | *5.28* | *10.53* | _**8.05** / 213.86_ |
-| [SIGMA]{data-paper-rule=above} | 27.35 | 38.08 | 716.10 / 840.94 |
-| FuseFSS | **5.20** | **10.43** | **8.05** / 213.86 |
-| PUMA | 5.29 | 10.62 | **8.05** / 213.86 |
-| Maverick | 5.38 | 10.70 | 8.01 / 214.65* |
-| ROSETTA | 5.99 | 12.00 | **8.05** / 213.86 |
-| CacheMir | 6.82 | 12.90 | 8.05 / 213.86* |
-| NEXUS | 9.95 | 18.25 | 8.05 / 213.86* |
-| THOR | 11.57 | 20.25 | 8.05 / 213.86* |
-| BumbleBee | 17.27 | 25.50 | **8.05** / 213.86 |
-| GKM | 76.06 | 76.79 | 44.52 / **87.23** |
+| *Prepared baseline* | *9.62* | *26.22* | **8.05 / 12.78** |
+| [SIGMA]{data-paper-rule=above} | — | — | — |
+| FuseFSS | **9.32** | **25.90** | **8.05 / 12.78** |
+| PUMA | 9.36 | 25.94 | **8.05 / 12.78** |
+| Maverick | 11.47 | 29.34 | 8.01 / 12.73* |
+| ROSETTA | 11.71 | 29.70 | **8.05 / 12.78** |
+| CacheMir | 11.25 | 28.61 | 8.05 / 12.78* |
+| NEXUS | 15.94 | 35.65 | 8.05 / 12.78* |
+| THOR | 16.25 | 36.31 | 8.05 / 12.78* |
+| BumbleBee | 22.70 | 41.66 | **8.05 / 12.78** |
+| GKM | 145.67 | 146.52 | 44.52 / 87.23 |
 
-**Table 2.** Response performance and covered traffic for the same requests.
-First output: online dispatch to first token, except for GKM, which times
-release of verified text. Full: request start to completion, including
-preparation. Last column: online /
-setup-inclusive message-body traffic in decimal MB. Asterisks mark pairs
-that omit evaluator traffic and are excluded from traffic comparisons.
-Bold marks minimum latency or traffic, including ties
-at the precision shown.
+**Table 2.** Response performance. First output: online dispatch to first token or, for GKM, release
+of verified text. Full: request start to completion, including fresh private
+preparation. Traffic counts message bodies on covered links in decimal MB.
+Asterisks mark omitted evaluator traffic; bold marks minima and ties at the
+precision shown among rows with comparable coverage.
 
 :::
 
 # 4 Interpretation and research directions
 
-**The smallest client peak came with the largest measured upload.** SIGMA alone recorded an SDK
-peak below 256 MiB; the other ten fell between 256 MiB and 2 GiB. Of SIGMA's
-716.10 MB online, 595.26 MB came from party keys. At a 40 Mbit/s client uplink, SIGMA's
-657.30 MB of online uploads alone require at least 131 s, compared with
-38.08 s for the entire loopback request. This floor excludes round-trip
-waits, protocol overhead and competing traffic. A testable next step is to
-reduce key-delivery bytes while preserving one-use material, then remeasure
-the request. To establish client fit, measure whole-device memory. To size
-the providers, measure their simultaneous peak separately.
-
-**Including setup reverses the traffic comparison.** Prepared execution used
-8.05 MB online but 213.86 MB including setup. GKM used more online (44.52 MB)
-yet less overall (87.23 MB). The smaller transfer bought no early output:
-GKM released verified text only after 76.06 s online. Vary session length
-before generalizing this traffic ordering.
+**Public provisioning changes which bytes matter.** Staging the public bundle
+transferred 145.98 MB to the prepared client before timing. With that cost
+already paid, its timed request exchanged 8.05 MB online and 12.78 MB overall.
+GKM uses pinned public files instead of the prepared bundle. Its 87.23 MB
+includes work charged to the request, and its late release buys a different
+property: verification of the delegated work. Report public provisioning
+separately and vary session length to assess its effect on deployment cost.
 
 **Small differences need replication and comparable protection.** FuseFSS
-recorded the shortest request, but both it and PUMA finished within 0.11 s of
+recorded the shortest request, but both it and PUMA finished within 0.33 s of
 the baseline. One observation each cannot resolve a speedup, and both changed
 operators inside the trusted client. The ledgers omit evaluator CPU and links
 for Maverick, CacheMir, NEXUS and THOR; BumbleBee and ROSETTA perform their
@@ -301,33 +297,38 @@ preserve answer quality on held-out tasks?
 
 For idle-capacity deployment, the next comparison is against trusted local
 execution and an equivalently trusted rental, at observed utilization and
-prices. Independent hosts and asymmetric WAN links are needed to measure the
-delay between operators that loopback omits. Here, the lowest client RSS,
-lowest setup-inclusive traffic among fully counted cases, and shortest observed
-request belonged to three different adaptations. These runs do not establish
-which delivers acceptable answers most cheaply over a WAN.
+prices. A simulated access link isolates bandwidth and delay on one host.
+Independent hosts are needed to establish deployed traffic, latency, custody
+and cost. Whole-device memory and simultaneous provider memory are separate
+measurements from the SDK-process peak.
 
 **Code and reproduction.** The PLLM source code is available at
 <https://github.com/blairhudson/pllm>. In that repository,
-`examples/papers/runnable/README.md` gives the checkpoint revision, cold-request
+`examples/papers/runnable/README.md` gives the checkpoint revision, WAN-request
 commands and mapping from SDK report fields to both tables.
 
 # Appendix A. FuseFSS in the SDK
 
-FuseFSS had the shortest observed request (10.43 s, Table 2). The listing
-takes the pinned Qwen checkpoint as a PLLM `Model` and builds the cold request
+FuseFSS had the shortest observed request (25.90 s, Table 2). The listing
+takes the pinned Qwen checkpoint as a PLLM `Model` and builds the WAN request
 target. The dealer and both rescale evaluators stay in the trusted client.
 
 ```python
 from pllm import Deployment, ExecutionBudget, Experiment
+from pllm.deployment import LinkConditions
+from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.kernels import Cpu
 from pllm.metrics import BenchmarkTarget, Scenario
+from pllm.preparation import PreparedInventory
 from pllm.profiles import MaskedLinearCpu
 from pllm.quantization import SymmetricPerRow
 
 def fusefss_target(model):
     pipeline = MaskedLinearCpu(
         model, kernels=Cpu(threads=1),
+        inventory=PreparedInventory(
+            "request-sized", refill="on-demand",
+        ),
         quantization=SymmetricPerRow(
             gated_rescale="shared_q24_to_q12",
         ),
@@ -339,12 +340,14 @@ def fusefss_target(model):
     )
     return BenchmarkTarget.response(
         run, backend="native", local_dispatch=True,
+        wan=BENCHMARK_WAN, public_model_ready=True,
+        link_conditions=LinkConditions(latency_ms=15.0),
         scenario=Scenario.cold(max_output_tokens=2),
         expected_input_tokens=4, expected_output_tokens=2,
     )
 ```
 
-`examples/papers/runnable/fusefss.py` supplies the four prompt tokens,
-executes this target and writes the benchmark report.
+`examples/benchmarks/qwen_paper_sdk.py` supplies the four prompt tokens,
+executes the matched target and writes the benchmark report.
 
 # References

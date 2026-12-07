@@ -65,48 +65,51 @@ See [recorded results and limitations][results] for the measured runs.
 
 ## Reproduce the SDK comparison
 
-The [framework paper](../../../paper/manuscript.md#33-measurements) compares one
-cold request per case: four prompt tokens and two greedy output tokens.
-Install the checkout and cache the pinned checkpoint as above. Run from the
-repository root:
+The [framework paper](../../../paper/manuscript.md#33-measurements) compares
+one fresh private request per case: four prompt tokens and two greedy output
+tokens. Install the checkout and cache the pinned checkpoint as above. The
+runner stages any public weight bundles before each timed request, then
+charges fresh private preparation and evaluation. The main SDK provider links
+share 100 Mbps down and 40 Mbps up per party, with 30 ms simulated RTT per hop.
+The auxiliary evaluators for Maverick, NEXUS, THOR and CacheMir stay on
+unshaped local sockets.
+Run the cases sequentially from the repository root:
 
 ```sh
-mkdir -p target/paper-sdk
+mkdir -p target/paper-sdk-wan
 export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
-for arm in gkm sigma puma; do
+for arm in puma fusefss maverick rosetta cachemir nexus thor bumblebee gkm sigma; do
   uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk "$arm" \
-    --output "target/paper-sdk/$arm.json"
-done
-for method in fusefss maverick bumblebee nexus thor cachemir rosetta; do
-  uv run --no-sync python "examples/papers/runnable/$method.py" \
-    --output "target/paper-sdk/$method.json"
+    --wan --rtt-ms 30 --public-model-ready --output "target/paper-sdk-wan/$arm.json"
 done
 ```
 
 Use `prepared` from the `puma` report for the baseline and `clipped` from the
-same report for PUMA. The SDK adapter fixes landed in `e331233a`.
+same report for PUMA. Check `public_model_ready`, token counts, output digests,
+and plaintext transfer counters. The WAN report verifies shared stream caps
+and delay from relay snapshots. `public_model_setup` records client staging
+separately; `runs[0].privacy.bundle_network_bytes` is zero during the request.
+The [retained reports](../../../docs/evidence/framework-study/qwen-sdk-wan)
+include two SIGMA attempts blocked by host memory pressure.
 
-Read first text, request time, client CPU, client RSS, and setup-inclusive
-traffic from `response.ttft`, `request.0.full`, `client.cold_cpu`,
-`client.peak_rss`, and `network.covered_body_bytes`. Calculate returned tokens
-per second using the returned output count and full-request time. Online
-traffic is `online_all_link_serialized_body_bytes` in the topology ledger.
-Sum the named remote roles in `cold_first_response_cpu_seconds_by_role` for
-remote CPU. Add `client_serialized_body_bytes` across the startup and measured
-run ledgers for client-facing traffic. Subtract this from the covered total
-to get bytes between remote roles. The prepared ledger and named-role CPU
-counters omit the auxiliary evaluators for Maverick, NEXUS, THOR, and CacheMir.
-Simultaneous aggregate remote RSS and disk metrics are unavailable in these
-reports.
-Tier uses unrounded `process.peak_rss` through target finalization, equal to
-`client.peak_rss` in these reports. Check output digests and the plaintext
-transfer counters before comparing measurements.
+Read first output, request time, and lifetime SDK-process RSS from
+`response.ttft`, `request.0.full`, and `process.peak_rss`. Calculate returned
+tokens per second using the returned output count and full-request time.
+In `topology_accounting.runs[0]`, read client CPU and sum the named remote
+roles in `run_window_cpu_seconds_by_role`. Use
+`online_all_link_serialized_body_bytes` for online traffic and
+`all_link_serialized_body_bytes` for full-request traffic, including fresh
+preparation. Subtract `client_serialized_body_bytes` from the full-request
+total to get bytes between remote roles. The prepared ledger and named-role
+CPU counters omit the local auxiliary evaluators. Simultaneous aggregate
+remote RSS and disk metrics are unavailable for the comparison.
 
 ### Reproduce the separate Tied Vocabulary Offload study
 
 With the same environment, run the paired local-table and TVO arms:
 
 ```sh
+mkdir -p target/paper-sdk
 uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk boundary --output target/paper-sdk/boundary.json
 uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk boundary --requests 16 --output-tokens 8 --output target/paper-sdk/session.json
 uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk boundary --requests 2 --output-tokens 8 --processes 3 --output target/paper-sdk/repeat.json

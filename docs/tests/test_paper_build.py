@@ -174,7 +174,7 @@ class PaperBuildTests(unittest.TestCase):
 
     def test_arxiv_archive_compiles_without_repository_inputs(self) -> None:
         for name, source, limit, marker in (
-            ("paper", "manuscript.md", 20, "Resource costs of one cold SDK request per case"),
+            ("paper", "manuscript.md", 20, "SDK process high-water mark, including public staging."),
             ("low-memory", "low-memory.md", 16,
              "cumulative serial TVO traffic exceeded local placement"),
         ):
@@ -245,8 +245,8 @@ class PaperBuildTests(unittest.TestCase):
 
     def test_result_tables_keep_scope_captions_on_the_same_pdf_page(self) -> None:
         for name, row_marker, caption in (
-            ("paper", "840.94 / 0.00", "Resource costs of one cold SDK request per case"),
-            ("paper", "716.10 / 840.94", "Response performance and covered"),
+            ("paper", "87.23 / 0.00", "Resource costs."),
+            ("paper", "44.52 / 87.23", "Response performance."),
             ("low-memory", "577.16", "Cumulative message-body traffic"),
             ("low-memory", "230.56", "Cold requests with the checkpoint present"),
         ):

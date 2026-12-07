@@ -7,10 +7,12 @@ No historical record supplies missing replicates in a new campaign.
 
 ## Paper 1 gates
 
-[The framework paper](manuscript.md) compares ten adaptations with a prepared
-baseline on one matched Qwen workload through
-full SDK requests. Each case has one cold sample, and the
-cases have different numerical, protection, and acceptance boundaries. This
+[The framework paper](manuscript.md) compares adaptations with a prepared
+baseline on one matched Qwen workload through full SDK requests. Its
+[ordinary WAN reports](../docs/evidence/framework-study/qwen-sdk-wan)
+record simulated 100 Mbps down / 40 Mbps up per party and 30 ms RTT,
+with public weight bundles staged before timing. The cases have different
+numerical, protection, and acceptance boundaries. This
 comparison is separate from the ten source-system reimplementations in the
 [framework rewrite plan](FRAMEWORK-REWRITE-PLAN.md), for which **publication
 qualification remains 0/10**. Substantial protocol, numeric, state, security,
@@ -51,7 +53,7 @@ document their own execution identities. None supplies another category by itsel
 | Does the compiler preserve semantic and execution identity? | [§1.2](manuscript.md#12-from-configuration-to-execution) | `../crates/pllm-compiler/src/decoder_runtime_schedule.rs`, `../python/pllm/runtime/model_binding.py`: phase steps, source-plan/composition digests, state handoff and bound runtime stages | Schedule completeness does not prove a protected decoder, numerical fidelity or protocol privacy |
 | Can a reusable extension preserve decoder state? | [§1.2](manuscript.md#12-from-configuration-to-execution) | `../crates/pllm-compiler/src/mlp_tiling.rs`; `IMPLEMENTATION-EVIDENCE.md`; historical outputs in `artifacts/conformance/`. Source/schedule/composition/tile binding, exclusive consumers, generated exact-state and independent FP32 controls | Generated fixtures and the separate functionality replay do not establish task quality or matched runtime performance |
 | Which papers define the ten-method study? | [§3.1](manuscript.md#31-what-the-ten-papers-contribute) | `methods/DECISIONS.md` records approved profiles. `PRIOR-ART-REVIEW.md` and `COMPETITOR-QUALIFICATION.md` map primary sources and upstream code | BumbleBee targets the final NDSS paper, not the differing released Q16 profile. Source-model validation and common-Qwen extensions remain distinct. Further substantial adaptations need approval |
-| Does any selected method accept trained-checkpoint output? | [§3](manuscript.md#3-ten-adaptations-against-the-prepared-baseline) | Ten adaptations complete the matched Qwen request. Separately, `artifacts/gkm-sdk/qwen-response.md` binds the earlier trained GKM run to its Qwen source, wheel and local workers. | GKM's broader source-model quality, workloads and accepted comparison profile remain open. No source-system serving rank follows |
+| Does any selected method accept trained-checkpoint output? | [§3](manuscript.md#3-ten-adaptations-against-the-prepared-baseline) | Completed Qwen SDK cases agree on the two returned tokens. Separately, `artifacts/gkm-sdk/qwen-response.md` binds the earlier trained GKM run to its Qwen source, wheel and local workers. | GKM's broader source-model quality, workloads and accepted comparison profile remain open. No source-system serving rank follows |
 | Are native/compiler advances whole-method results? | [§3.1](manuscript.md#31-what-the-ten-papers-contribute) | SIGMA's owning activation, compiler and private binding slices, plus PUMA prepared-tensor owner work, advance reusable execution contracts. Generated PUMA/FuseFSS SDK controls have their own references and ordinary tests in `IMPLEMENTATION-STATUS.md` | Native test counts and unregistered/private bindings are implementation milestones. They do not establish trained output, complete-method acceptance, reviewed cryptography or publication measurements. A timed-out trained FuseFSS attempt supplies no accepted output or assigned failure cause |
 | Do metrics charge all owners and phases? | [§2](manuscript.md#2-what-to-measure-in-private-inference); [§3.3](manuscript.md#33-measurements) | Ordinary benchmark reports identify covered links and phases. `../docs/research/publication-lifecycle-reference.md` describes the bounded local observer and its same-vector role/host sums. | The matched SDK ledgers omit evaluator links in four cases. These reports do not measure simultaneous aggregate remote RSS or disk use. An absent metric is unknown |
 | Does first text measure accepted generation? | [§2](manuscript.md#2-what-to-measure-in-private-inference); [§4](manuscript.md#4-interpretation-and-research-directions) | [Acceptance and request semantics](methods/sdk-integration.md#acceptance-and-request-semantics); `artifacts/gkm-sdk/qwen-response.md`; `../examples/papers/README.md`. GKM accepts after final verification. PUMA's bounded private-prefix path discloses final IDs | Buffered text release is not N−1 model decode throughput. ID-only output cannot supply undisclosed logit errors. The ordinary quality command is not a representative task-quality campaign |
