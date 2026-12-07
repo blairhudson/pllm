@@ -356,7 +356,7 @@ def admission(exp, wan):
 def run_case(exp, workload, variant, replicate, salt, run, *, wan=False,
              source_case="source-present", source_lock_digest=None, driver_implementation=None):
     import psutil
-    from pllm.deployment import WanConditions
+    from pllm.deployment.wan import BENCHMARK_WAN
     from pllm.runtime.servers import build_roles, TopologyError
     from pllm.runtime.topology_accounting import source_delivery_accounting
 
@@ -377,7 +377,7 @@ def run_case(exp, workload, variant, replicate, salt, run, *, wan=False,
     network = None
     with tempfile.TemporaryDirectory(prefix="pllm-private-boundary-") as root:
         try:
-            topology = build_roles(exp, **({"wan": WanConditions()} if wan else {}), log_dir=Path(root) / "logs")
+            topology = build_roles(exp, **({"wan": BENCHMARK_WAN} if wan else {}), log_dir=Path(root) / "logs")
         except TopologyError as error:
             if variant == "coupled" and wan:
                 raise BenchmarkBlocked("native_five_role_wan_unavailable") from error
@@ -420,7 +420,7 @@ def run_case(exp, workload, variant, replicate, salt, run, *, wan=False,
         if wan:
             network = topology._native_network.pacer.snapshot()
             if (network["total_stream_bytes"] != sum(network["directed_stream_bytes"].values())
-                    or network["conditions_digest"] != WanConditions().digest or not network["enforced"]):
+                    or network["conditions_digest"] != BENCHMARK_WAN.digest or not network["enforced"]):
                 raise RuntimeError("native WAN conservation unavailable")
             # Boundary directions must exist; no three-role WAN relabelled five-role.
             boundary_edges = {f"{source}->{destination}"
@@ -643,7 +643,7 @@ def validate_result(result, *, source_case="source-present", wan=False, source_l
     if not wan and result.get("wan") is not None:
         raise RuntimeError("unshaped local run cannot claim WAN/TCP measurements")
     if wan:
-        from pllm.deployment import WanConditions
+        from pllm.deployment.wan import BENCHMARK_WAN
         network = result.get("wan")
         expected_edges = {f"{source}->{destination}" for source, destination in (
             ("client", "inference"), ("inference", "client"), ("client", "preparation"),
@@ -652,7 +652,7 @@ def validate_result(result, *, source_case="source-present", wan=False, source_l
             expected_edges |= {f"{source}->{destination}" for role in ("boundary_a", "boundary_b")
                               for source, destination in (("client", role), (role, "client"))}
         if (type(network) is not dict or network.get("enforced") is not True
-                or network.get("conditions_digest") != WanConditions().digest
+                or network.get("conditions_digest") != BENCHMARK_WAN.digest
                 or type(network.get("directed_stream_bytes")) is not dict
                 or not expected_edges <= network["directed_stream_bytes"].keys()
                 or not all(_count(value) for value in network["directed_stream_bytes"].values())
@@ -710,7 +710,7 @@ def main(argv=None):
     parser.add_argument("--replicates", type=int, default=3)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--preflight-only", action="store_true")
-    parser.add_argument("--wan", action="store_true", help="Require native shared 100 Mbps down / 40 Mbps up graph")
+    parser.add_argument("--wan", action="store_true", help="Require simulated symmetric 40 Mbps access per party")
     parser.add_argument("--source-case", choices=("source-present", "missing-workers"), default="source-present")
     args = parser.parse_args(argv)
     if args.worker:
@@ -747,7 +747,7 @@ def main(argv=None):
         "driver_implementation": DRIVER_IMPLEMENTATION,
         "tiny": args.tiny, "scope": "tiny-sdk-transport-control" if args.tiny else "matched-sdk-response",
         "source_delivery_scope": "prepositioned source; distribution unmeasured",
-        "network_scope": "native shared 100 Mbps down / 40 Mbps up" if args.wan else "unshaped local child processes",
+        "network_scope": "native shared 40 Mbps down / 40 Mbps up" if args.wan else "unshaped local child processes",
         "sampler_fixture": {"seed": SAMPLER_SEED, "temperature": 0,
             "cryptographic_randomness_frozen": False, "diagnostic_cost_charged_equally": True},
         "build": build, "source_lock_digest": resolve_model(base.pipeline.model).source_lock_digest,

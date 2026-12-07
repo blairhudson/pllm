@@ -92,3 +92,7 @@ class WanConditions(PublicRecord):
             raise NetworkError("role_parties must contain arrays")
         data["role_parties"] = tuple(tuple(p) for p in data["role_parties"])
         return cls(**data)
+
+
+# Standard measurement profile. Older experiments retain their declared access rates.
+BENCHMARK_WAN = WanConditions(download_mbps=40, upload_mbps=40)

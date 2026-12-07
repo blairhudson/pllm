@@ -385,10 +385,10 @@ def build_parser() -> _Parser:
     benchmark_run.add_argument("--link-conditions",
                                help="LinkConditions JSON; native WAN supports delay, Docker also supports loss")
     wan_mode = benchmark_run.add_mutually_exclusive_group()
-    wan_mode.add_argument("--wan", action="store_true", help="enforce shared 100/40 Mbps party caps: native TCP pacing or Docker kernel shaping")
+    wan_mode.add_argument("--wan", action="store_true", help="enforce shared 40 Mbps upload and download per party: native TCP pacing or Docker kernel shaping")
     wan_mode.add_argument("--wan-estimate", action="store_true", help="calculate WAN bandwidth floors without throttling execution")
     benchmark_run.add_argument("--wan-profile", help="WanConditions JSON; enables local rate enforcement unless --wan-estimate")
-    benchmark_run.add_argument("--wan-download-mbps", type=float, help="shared per-party download Mbps (default: 100); implies --wan")
+    benchmark_run.add_argument("--wan-download-mbps", type=float, help="shared per-party download Mbps (default: 40); implies --wan")
     benchmark_run.add_argument("--wan-upload-mbps", type=float, help="shared per-party upload Mbps (default: 40); implies --wan")
     benchmark_run.add_argument("--wan-party", action="append", default=[], metavar="PARTY:DOWN:UP",
                                help="per-party Mbps override; repeatable; implies --wan unless --wan-estimate")
@@ -959,7 +959,7 @@ def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry
         "save_best": str(args.save_best) if args.save_best is not None else None,
         "sampling": _sampling_choice(effective_temperature),
     }
-    from pllm.deployment import PartyAccess, WanConditions
+    from pllm.deployment.wan import BENCHMARK_WAN, PartyAccess, WanConditions
     try:
         if args.wan_profile and (args.wan_download_mbps is not None or args.wan_upload_mbps is not None or args.wan_party):
             raise ValueError("choose --wan-profile or WAN rate flags")
@@ -970,8 +970,8 @@ def _benchmark(args: argparse.Namespace, output_format: str, no_input: bool, dry
                 raise ValueError("--wan-party requires PARTY:DOWN:UP in Mbps")
             parties.append(PartyAccess(fields[0], float(fields[1]), float(fields[2])))
         wan = (WanConditions.from_file(args.wan_profile) if args.wan_profile else WanConditions(
-            download_mbps=100 if args.wan_download_mbps is None else args.wan_download_mbps,
-            upload_mbps=40 if args.wan_upload_mbps is None else args.wan_upload_mbps,
+            download_mbps=BENCHMARK_WAN.download_mbps if args.wan_download_mbps is None else args.wan_download_mbps,
+            upload_mbps=BENCHMARK_WAN.upload_mbps if args.wan_upload_mbps is None else args.wan_upload_mbps,
             parties=tuple(parties)))
     except (ValueError, OSError) as exc:
         raise ResolutionError("BENCHMARK_WAN_PROFILE", str(exc)) from exc

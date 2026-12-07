@@ -9,6 +9,7 @@ import argparse
 from pathlib import Path
 
 from pllm import ExecutionBudget, Experiment, Model
+from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.metrics import (
     BenchmarkCase,
     BenchmarkSuite,
@@ -24,7 +25,7 @@ from pllm.runtime.hf_hub import resolve_huggingface_source
 from examples.papers.runnable import gkm, puma, sigma
 
 
-def experiment(arm, output, *, requests=1, output_tokens=2, processes=1):
+def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=False):
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
     source = resolve_huggingface_source(
         model_id,
@@ -73,12 +74,14 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1):
     else:
         raise ValueError(f"unknown paper adaptation: {arm}")
 
+    network = BENCHMARK_WAN if wan else None
     cases = tuple(
         BenchmarkCase(
             name,
             BenchmarkTarget.response(
                 config.with_params(pipeline__model=model, budget=budget),
                 backend="native",
+                wan=network,
                 scenario=scenario,
                 local_dispatch=True,
                 expected_input_tokens=4,
@@ -111,11 +114,13 @@ def main():
     parser.add_argument("--requests", type=int, default=1, help="requests in the same SDK session")
     parser.add_argument("--output-tokens", type=int, default=2)
     parser.add_argument("--processes", type=int, default=1, help="fresh benchmark processes per case")
+    parser.add_argument("--wan", action="store_true",
+                        help="simulate shared 40 Mbps upload and download per party; default: unshaped local")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
     report = experiment(args.arm, args.output, requests=args.requests,
-                        output_tokens=args.output_tokens, processes=args.processes)
+                         output_tokens=args.output_tokens, processes=args.processes, wan=args.wan)
     results = [result.to_dict() for result in report.results]
     for row in results:
         print(

@@ -1937,7 +1937,7 @@ def _run_loopback_benchmark(
     local_dispatch: bool = False,
     _input_bindings=None,
 ) -> dict[str, Any] | str:
-    from pllm.deployment import WanConditions
+    from pllm.deployment.wan import BENCHMARK_WAN, WanConditions
     from .benchmark_delegated import admit_options, is_buffered
     from .prompt_input import admit_benchmark_prompts
     from .response_execution import preflight_token_source
@@ -1962,7 +1962,7 @@ def _run_loopback_benchmark(
     if type(emulate_wan) is not bool:
         raise TypeError("emulate_wan must be boolean")
     if emulate_wan:
-        wan = wan or WanConditions()
+        wan = wan or BENCHMARK_WAN
         docker = backend != "native"
         if docker_network is not None and docker_network.bytes_per_second is not None:
             raise ValueError("WAN emulation owns rates; Docker link rate cannot also be set")

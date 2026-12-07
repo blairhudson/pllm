@@ -10,7 +10,7 @@ import argparse
 from pathlib import Path
 
 from pllm import Deployment, ExecutionBudget, Experiment, Model
-from pllm.deployment import WanConditions
+from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.metrics import BenchmarkCase, BenchmarkSuite, BenchmarkTarget, BuildRef, Sampling, Scenario, benchmark_suite
 from pllm.preparation import PreparedInventory
 from pllm.profiles import MaskedLinearCpu
@@ -29,7 +29,7 @@ def suite(*, model=None, processes=1, memory_bytes=3 << 30):
             Deployment.local(root=f".pllm/private-boundary-bench/{name}"),
             ExecutionBudget(requests=1, max_input_tokens=128, max_new_tokens=2))
         cases.append(BenchmarkCase(name, BenchmarkTarget.response(experiment,
-            scenario=Scenario.cold(max_output_tokens=2), backend="native", wan=WanConditions()), build=build))
+            scenario=Scenario.cold(max_output_tokens=2), backend="native", wan=BENCHMARK_WAN), build=build))
     return BenchmarkSuite(cases, Sampling(processes=processes, memory_bytes=memory_bytes,
                                          timeout_seconds=240))
 
