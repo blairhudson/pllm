@@ -86,3 +86,48 @@ quality, source-style batched prefill, independent confirmation and the frozen
 publication comparison remain open. Final-only release cannot supply model
 decode throughput. No claim of thin-client memory savings or independent
 cryptographic review follows.
+
+## Exact-width transport screen
+
+The [width audit](../../examples/benchmarks/gkm_width_audit.py) prices an
+unimplemented wire change against seeded GKM on the same pinned checkpoint.
+It uses the enforced integer input bound `B` and each public Q11 row `w` to
+compute `1 + bit_length(B × sum(abs(w)))`. The result fits that signed width,
+so the client can add the low bits of both worker replies modulo that width
+and pass the identical signed integer to the existing final verifier. Of
+456,064 rows, 370,302 require 47 bits; the range is 44–52.
+
+The joint estimate also packs the client's explicit input share at each
+matrix's largest output width. Changing that share by a multiple of this
+modulus cannot change any packed dot product after reconstruction. Both
+widths depend only on public weights and bounds. The estimates retain
+fresh seeds, the full vocabulary head, lookup traffic, request-scoped
+publication to both workers, and final verification.
+
+| Qwen input + output | Client source | Seeded batched baseline | Reply-only saving | Joint saving |
+| --- | --- | ---: | ---: | ---: |
+| 4 + 2 | Cached | 79.83 MB | 9.6% | 11.5% |
+| 4 + 2 | Empty | 1,079.42 MB | 0.7% | 0.9% |
+| 150 + 8 | Cached | 1,061.47 MB | 19.2% | 23.9% |
+| 150 + 8 | Empty | 2,061.06 MB | 9.9% | 12.3% |
+
+Estimates, not request measurements. Both workers already have the source.
+The empty-client ledger charges 999.59 MB for the raw pinned checkpoint and
+admitted metadata: the current SDK reads every source tensor on the client
+to construct its verification publication. The cached-source estimate still
+charges for publication construction's traffic (42.67 MB to both workers).
+The cached-source scalar estimate for 4+2 is 80.50 MB, within 0.2% of the
+historical seeded 80.37 MB TCP-stream measurement above. The audit models
+HTTP framing with an allowance and does not measure latency.
+
+**Decision:** neither variant meets the 20% cold-client gate at 150+8. The
+23.9% cached-source joint estimate answers a different question. To clear
+20% with the same 253.63 MB joint reduction, client source delivery would
+need to fall below about 207 MB. GKM already describes authenticated verifier
+publication by an honest model owner; a slim client based on that path
+belongs in the comparator, not in an exact-packing novelty claim.
+
+```sh
+uv run --no-sync python -m examples.benchmarks.gkm_width_audit \
+  "$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
+```
