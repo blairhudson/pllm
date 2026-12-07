@@ -404,8 +404,10 @@ def test_repeated_prefill_benchmark_burns_only_decode_reservation() -> None:
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("combined", [False, True])
-def test_two_worker_experiment_runs_through_standard_benchmark(tmp_path: Path, combined: bool) -> None:
+@pytest.mark.parametrize(("combined", "public_model_ready"), [(False, False), (True, False), (False, True)])
+def test_two_worker_experiment_runs_through_standard_benchmark(
+    tmp_path: Path, combined: bool, public_model_ready: bool,
+) -> None:
     from pllm import Deployment, ExecutionBudget, Model
     from pllm.profiles import TwoOnlineOffsetCpu
     from pllm.protocols import ClientBundleTransport, TwoOnlineOffsetLinear
@@ -432,6 +434,8 @@ def test_two_worker_experiment_runs_through_standard_benchmark(tmp_path: Path, c
         prompt="A", max_output_tokens=2, warmups=0,
         repetitions=1, timeout_seconds=120, experiment=experiment,
         prompt_sequence=("A" * 24, "A" * 24, "A" * 24 + " B") if combined else None, temperature=0,
+        backend="native" if public_model_ready else None,
+        public_model_ready=public_model_ready,
     )
     assert report["checks"]["passed"]
     assert report["summary"]["completed_runs"] == (3 if combined else 1)
@@ -453,6 +457,12 @@ def test_two_worker_experiment_runs_through_standard_benchmark(tmp_path: Path, c
     if combined:
         assert report["runs"][1]["privacy"]["prefill_cache_hits"] == 1
         assert report["runs"][2]["privacy"]["prefill_prefix_tokens_reused"] > 0
+    if public_model_ready:
+        assert report["checks"]["public_model_ready"]
+        assert report["public_model_setup"]["bundle_network_bytes"] > 0
+        run, = report["runs"]
+        assert run["privacy"]["bundle_network_bytes"] == 0
+        assert run["inventory"]["required"] == run["inventory"]["reused"] == 0
 
 
 @pytest.mark.integration

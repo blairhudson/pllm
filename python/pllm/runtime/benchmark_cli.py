@@ -2009,13 +2009,21 @@ def _run_loopback_benchmark(
         raise ValueError("bundle compression must be none, zlib, artifacts, or artifacts-zlib")
     if type(public_model_ready) is not bool:
         raise ValueError("public model readiness must be a boolean")
-    if public_model_ready and (
-        experiment is None or resolved.client_runtime != "masked_transformer_v1"
-        or resolved.privacy_mode != "public" or not resolved.requires_preparation
-        or inventory_policy != "request-sized" or resolved.background_inventory_refill
-        or backend != "native" or docker or warmups or repetitions != 1 or prompt_sequence is not None
-    ):
-        raise ValueError("public model staging requires one fresh native prepared response with on-demand inventory")
+    if public_model_ready:
+        prepared = (
+            experiment is not None and resolved.client_runtime == "masked_transformer_v1"
+            and resolved.privacy_mode == "public" and resolved.requires_preparation
+            and inventory_policy == "request-sized" and not resolved.background_inventory_refill
+        )
+        source_present = experiment is not None and (
+            resolved.client_runtime in {"compiled_offset_v1", "compiled_gkm_v1"}
+        )
+        if (not (prepared or source_present) or backend != "native" or docker or warmups
+                or repetitions != 1 or prompt_sequence is not None):
+            raise ValueError(
+                "public model staging requires one fresh native prepared, offset, or GKM response; "
+                "prepared execution requires on-demand inventory"
+            )
     if type(prefill_cache_mib) is not int or not 0 <= prefill_cache_mib <= 256:
         raise ValueError("prefill cache must be in [0, 256] MiB")
     if experiment is not None:
@@ -2409,11 +2417,16 @@ def _run_loopback_benchmark(
         report["configuration"]["public_model_ready"] = True
         report["public_model_setup"] = dashboard_app.state.dashboard_runtime._public_model_setup
         checks = report["checks"]
+        inventory = runs[0]["inventory"] if len(runs) == 1 else {}
+        fresh_material = (
+            inventory.get("generated") == inventory.get("required") and inventory.get("required", 0) > 0
+            if prepared else inventory.get("required") == 0 and len(runs) == 1
+            and runs[0]["privacy"].get("online_steps", 0) > 0
+        )
         checks["public_model_ready"] = (
             report["public_model_setup"] is not None and len(runs) == 1
             and runs[0]["privacy"].get("bundle_network_bytes") == 0
-            and runs[0]["inventory"]["reused"] == 0
-            and runs[0]["inventory"]["generated"] == runs[0]["inventory"]["required"] > 0
+            and inventory.get("reused") == 0 and fresh_material
         )
         checks["passed"] = checks["passed"] and checks["public_model_ready"]
     if "preparation" in roles and inventory_audit is not None:

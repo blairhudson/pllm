@@ -1551,6 +1551,17 @@ class DashboardRuntime:
             int(inventory.get("burned", 0)) + self._inventory_burned_total,
         )
 
+    def _record_public_model_setup(self, before: dict[str, int], started: float) -> None:
+        after = self._audit_snapshot()
+        if any(after.get(key, 0) != before.get(key, 0) for key in (
+            "preparation_attempts", "online_steps", "nonlinear_party_key_bytes",
+        )):
+            raise RuntimeError("public model staging attempted private execution")
+        self._public_model_setup = {
+            "client_staging_seconds": time.monotonic() - started,
+            "bundle_network_bytes": after["bundle_network_bytes"] - before["bundle_network_bytes"],
+        }
+
     def _discover_model_identity(self) -> tuple[str | None, str | None]:
         if self._delegated:
             from collections.abc import Mapping
@@ -1794,6 +1805,16 @@ class DashboardRuntime:
                         pass  # Optional local diagnostics never gate startup.
             if self._stopping.is_set():
                 raise RuntimeError("dashboard stopped during startup")
+            stage_public = getattr(self.config, "_stage_public_model", False)
+            if stage_public and not self._delegated:
+                # Authenticate the public state before taking any private setup
+                # baseline. Preserve the bundle's resident or paged storage policy.
+                before_staging = self._audit_snapshot()
+                started = time.monotonic()
+                self._background_result(await self._background_call(
+                    self._client._core._transformer_state, self.config.model_id,
+                ))
+                self._record_public_model_setup(before_staging, started)
             endpoints = {status.role: status.url for status in self._topology.statuses}
             before_offset_startup = (
                 self._audit_snapshot() if set(endpoints) == set(self._worker_roles) else None
@@ -1808,21 +1829,6 @@ class DashboardRuntime:
                 endpoints=endpoints,
             )
             if self._topology.requires_preparation and not self._fss:
-                if getattr(self.config, "_stage_public_model", False):
-                    # Resolve and authenticate public pages without a prompt, KV,
-                    # seeds or inventory. Leave their existing storage policy intact.
-                    before_staging = self._audit_snapshot()
-                    started = time.monotonic()
-                    self._background_result(await self._background_call(
-                        self._client._core._transformer_state, self.config.model_id,
-                    ))
-                    after_staging = self._audit_snapshot()
-                    if after_staging["preparation_attempts"] != before_staging["preparation_attempts"]:
-                        raise RuntimeError("public model staging attempted private preparation")
-                    self._public_model_setup = {
-                        "client_staging_seconds": time.monotonic() - started,
-                        "bundle_network_bytes": after_staging["bundle_network_bytes"] - before_staging["bundle_network_bytes"],
-                    }
                 before_preparation = self._audit_snapshot()
                 if not self._defer_inventory:
                     if input_preflight is not None:
@@ -1842,9 +1848,16 @@ class DashboardRuntime:
                     }
             if input_preflight is not None:
                 input_preflight()
+            if stage_public and self._delegated:
+                # GKM admits its pinned public files during model discovery and
+                # has no ordinary client bundle. Request-time file reads remain.
+                before_staging = self._audit_snapshot()
+                started = time.monotonic()
             self._model_fingerprint, self.source_lock_digest = self._background_result(await self._background_call(
                 self._discover_model_identity
             ))
+            if stage_public and self._delegated:
+                self._record_public_model_setup(before_staging, started)
             if before_offset_startup is not None:
                 after_offset_startup = self._audit_snapshot()
                 with self._lock:
