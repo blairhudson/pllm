@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from cryptography.exceptions import InvalidTag
 
+from examples.benchmarks.conversation_restore import prepare_turn
 import pllm
 from pllm.preparation import PreparedInventory
 from pllm.quantization import SymmetricPerRow
@@ -39,6 +40,11 @@ def commitment(client, response_id):
         "pending": hashlib.sha256(json.dumps(saved.pending_token_ids).encode()).hexdigest()}
 
 
+def send_prepared(client, chat, text, max_output_tokens):
+    prepare_turn(client, chat, client._core.experiment.model, text, max_output_tokens)
+    return chat.send(text)
+
+
 @pytest.mark.parametrize("family", ["qwen2", "qwen3", "llama"])
 def test_prepared_checkpoint_exact_restart_and_fresh_inventory(tmp_path, family):
     _, experiment = experiment_at(tmp_path, family)
@@ -47,12 +53,12 @@ def test_prepared_checkpoint_exact_restart_and_fresh_inventory(tmp_path, family)
         with roles.client(background_inventory_refill=False) as client, client.conversation(
             max_state_bytes=1 << 20, temperature=0, max_output_tokens=3
         ) as chat:
-            first = chat.send("Explain trees.")
+            first = send_prepared(client, chat, "Explain trees.", 3)
             first_state = commitment(client, first.id)
             head = chat.checkpoint(root, key, page_rows=8)
             assert ConversationCheckpoint.from_spec(head.to_spec()) == head
             assert chat.response_id == first.id
-            expected = chat.send("And roots?")
+            expected = send_prepared(client, chat, "And roots?", 3)
             expected_state = commitment(client, expected.id)
         for path in root.iterdir():
             assert b"Explain trees" not in path.read_bytes()
@@ -64,7 +70,7 @@ def test_prepared_checkpoint_exact_restart_and_fresh_inventory(tmp_path, family)
             assert result.id != first.id and result.output_text == first.output_text
             assert commitment(client, result.id) == first_state
             assert client.privacy_audit.prepared_stage_rows_issued == 0
-            result = chat.send("And roots?")
+            result = send_prepared(client, chat, "And roots?", 3)
             assert result.output_text == expected.output_text and result.usage == expected.usage
             assert commitment(client, result.id) == expected_state
             assert client.privacy_audit.prepared_stage_rows_issued > 0
@@ -77,7 +83,7 @@ def test_prepared_checkpoint_exact_restart_and_fresh_inventory(tmp_path, family)
 import json, os, sys
 import pllm
 from pllm.state import ConversationCheckpoint
-from test_conversation_checkpoint import commitment
+from test_conversation_checkpoint import commitment, send_prepared
 p=json.load(sys.stdin)
 with pllm.OpenAI(experiment=pllm.Experiment.from_spec(p['experiment']),
     base_url=os.environ['PLLM_CHECKPOINT_TEST_INFERENCE'], api_key=os.environ['PLLM_CHECKPOINT_TEST_INFERENCE_KEY'],
@@ -85,7 +91,7 @@ with pllm.OpenAI(experiment=pllm.Experiment.from_spec(p['experiment']),
     preparation_api_key=os.environ['PLLM_CHECKPOINT_TEST_PREPARATION_KEY'], background_inventory_refill=False) as client:
     with client.conversation(max_state_bytes=1<<20, temperature=0, max_output_tokens=3) as chat:
         chat.restore(p['directory'], bytes.fromhex(p['key']), ConversationCheckpoint.from_spec(p['head']))
-        result=chat.send('And roots?')
+        result=send_prepared(client, chat, 'And roots?', 3)
         print(json.dumps(commitment(client, result.id)))
 """
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).parent.resolve()),
@@ -103,11 +109,21 @@ with pllm.OpenAI(experiment=pllm.Experiment.from_spec(p['experiment']),
 def test_failed_writes_and_imports_preserve_the_completed_chain(tmp_path, monkeypatch):
     _, experiment = experiment_at(tmp_path)
     root, key = tmp_path / "checkpoint", os.urandom(32)
+    layer_one_pages = []
+    original = _Storage._write
+
+    def record_page(owner, raw, metadata):
+        record = original(owner, raw, metadata)
+        if metadata.get("layer") == 1:
+            layer_one_pages.append(root / record["name"])
+        return record
+
     with build_roles(experiment, engine_threads=1) as roles, roles.client() as client:
         with client.conversation(max_state_bytes=1 << 20, temperature=0, max_output_tokens=2) as chat:
-            first = chat.send("First.")
-            head = chat.checkpoint(root, key)
-            original = _Storage._write
+            first = send_prepared(client, chat, "First.", 2)
+            with monkeypatch.context() as patch:
+                patch.setattr(_Storage, "_write", record_page)
+                head = chat.checkpoint(root, key)
 
             def fail_metadata(owner, raw, metadata):
                 if "conversation" in metadata:
@@ -119,19 +135,29 @@ def test_failed_writes_and_imports_preserve_the_completed_chain(tmp_path, monkey
                 with pytest.raises(OSError, match="injected"):
                     chat.checkpoint(tmp_path / "failed", key)
             assert chat.response_id == first.id
-            chat.send("Still usable.")
+            send_prepared(client, chat, "Still usable.", 2)
         with client.conversation(max_state_bytes=1 << 20) as chat:
             with pytest.raises(InvalidTag):
                 chat.restore(root, os.urandom(32), head)
             assert chat.response_id is None and not client._core._transformer_conversations
-            # Corrupt a numeric page after manifest authentication. No partially
-            # restored cache or response may escape.
-            pages = [p for p in root.iterdir() if p.name not in {".writer", head.name, head.state.name}]
-            page = pages[-1]
+            # Force a failure after layer zero's slab has already moved to the
+            # snapshot, and verify it is erased without publishing a response.
+            page = layer_one_pages[0]
             raw = page.read_bytes()
             page.write_bytes(bytes([raw[0] ^ 1]) + raw[1:])
-            with pytest.raises(ValueError, match="trusted commitment"):
-                chat.restore(root, key, head)
+            restored_layers = []
+            load = _Storage.load
+
+            def capture_loaded_layer(owner, runtime, layer):
+                load(owner, runtime, layer)
+                restored_layers.append(runtime.caches[layer])
+
+            with monkeypatch.context() as patch:
+                patch.setattr(_Storage, "load", capture_loaded_layer)
+                with pytest.raises(ValueError, match="trusted commitment"):
+                    chat.restore(root, key, head)
+            assert len(restored_layers) == 1
+            assert not np.any(restored_layers[0].key) and not np.any(restored_layers[0].value)
             assert chat.response_id is None and not client._core.cache
             page.write_bytes(raw)
             restored = chat.restore(root, key, head)
@@ -148,7 +174,7 @@ def test_checkpoint_requires_canonical_state(tmp_path):
     _, experiment = prefix_experiment(tmp_path)
     with build_roles(experiment, engine_threads=1) as roles, roles.client() as client:
         with client.conversation(max_state_bytes=1 << 20, temperature=0, max_output_tokens=2) as chat:
-            chat.send("First.")
+            send_prepared(client, chat, "First.", 2)
             with pytest.raises(ValueError, match="prefix_f32"):
                 chat.checkpoint(tmp_path / "invalid", b"k" * 32)
             assert not (tmp_path / "invalid").exists()
@@ -168,7 +194,7 @@ async def test_async_restore_cancellation_drains_and_retires_state(tmp_path, mon
     entered, release = threading.Event(), threading.Event()
     with build_roles(experiment, engine_threads=1) as roles, roles.client() as client:
         with client.conversation(max_state_bytes=1 << 20, temperature=0, max_output_tokens=2) as chat:
-            chat.send("First.")
+            send_prepared(client, chat, "First.", 2)
             head = chat.checkpoint(root, key)
         original = _Storage.snapshot
 

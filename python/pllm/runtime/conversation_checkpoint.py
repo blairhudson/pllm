@@ -114,9 +114,16 @@ class _Storage(ContextGraphExecution):
         try:
             for layer in range(self.layers):
                 self.load(runtime, layer)
-                caches.append(runtime.caches[layer])
+                target = self._retire_pending
+                if (self.active != layer or target is None or target["layer"] != layer
+                        or target["retiring"] or runtime.caches[layer] is not target["cache"]):
+                    raise ValueError("checkpoint layer slab owner differs")
+                # Transfer the loaded slab to the snapshot instead of erasing it
+                # at tiered retirement. The exception path now owns its erasure.
+                caches.append(target["cache"])
                 runtime.caches[layer] = LayerCache()
                 self.active = None
+                self._retire_pending = None
             snapshot = RuntimeSnapshot(runtime.position, caches, {}, runtime._state_binding_digest,
                 runtime._snapshot_basis._with_owner(response_id))
             runtime._validate_full_snapshot(snapshot)
