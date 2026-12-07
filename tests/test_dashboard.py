@@ -94,6 +94,13 @@ def test_otel_store_keeps_bounded_span_details() -> None:
     assert snapshot["protocol_spans"][-1] == {**expected, "sequence": 1}
     assert snapshot["protocol_cursor"] == 1
     assert store.snapshot(protocol_after=1)["protocol_spans"] == []
+    cursor = store.start_protocol_window()
+    assert cursor == 1
+    assert store.snapshot()["protocol_truncated"] is True
+    store.ingest_traces(request.SerializeToString())
+    next_window = store.snapshot(protocol_after=cursor)
+    assert next_window["protocol_truncated"] is False
+    assert next_window["protocol_spans"] == [{**expected, "sequence": 2}]
 
 
 def test_otel_store_reports_protocol_cursor_gaps() -> None:

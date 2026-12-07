@@ -657,7 +657,7 @@ def execute_run(runtime, run_id, prompt, max_output_tokens, *, initial=None, _re
             with suppress(Exception):
                 window.start(capture)
         capture.audit_before = runtime._audit_snapshot()
-        capture.protocol_start_cursor = runtime.store.protocol_cursor()
+        capture.protocol_start_cursor = runtime.store.start_protocol_window()
         topology = runtime._topology
         if topology is not None and {item.role for item in topology.statuses} in (
                 {"worker_a", "worker_b"}, {"worker_a", "worker_b", "worker_c"},

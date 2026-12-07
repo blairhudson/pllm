@@ -28,6 +28,14 @@ HEADER = struct.Struct("<8sBB32s32s")
 DOMAIN = b"pllm/private-boundary/uniform-head-residues/v1\0"
 
 
+def reconstruct_u32_head(a: bytes, b: bytes, vocabulary: int) -> np.ndarray:
+    """Combine two ring32 shares in a single output buffer, then reinterpret the sign."""
+    if len(a) != vocabulary * 4 or len(b) != vocabulary * 4:
+        raise BoundaryError("boundary head reply width differs")
+    combined = np.add(np.frombuffer(a, "<u4"), np.frombuffer(b, "<u4"), dtype=np.uint32)
+    return combined.view(np.int32).reshape(1, vocabulary)
+
+
 class HeadOutputCodec:
     """One bounded layout owner; construct only from trusted compiled descriptor.
 
@@ -153,15 +161,12 @@ class HeadOutputCodec:
         if self.descriptor.head_output_encoding == "u32":
             # Preserve exact historical ring32 centering; no output bound
             # enforcement added to the legacy path.
-            combined = (np.frombuffer(a, "<u4").astype(np.int64)
-                        + np.frombuffer(b, "<u4")) % (1 << 32)
-            values = np.where(combined >= 1 << 31, combined - (1 << 32), combined)
-        else:
-            from pllm import _native
+            return reconstruct_u32_head(a, b, self.descriptor.vocabulary).astype(np.int64)
+        from pllm import _native
 
-            raw = _native.offset_reconstruct_rows(a, b, self.widths, 1)
-            values = np.frombuffer(raw, "<i8")
-            bound = min(self.bound, self.descriptor.signed_output_bound)
-            if np.any(values < -bound) or np.any(values > bound):
-                raise BoundaryError("head output exceeds admitted signed bound")
+        raw = _native.offset_reconstruct_rows(a, b, self.widths, 1)
+        values = np.frombuffer(raw, "<i8")
+        bound = min(self.bound, self.descriptor.signed_output_bound)
+        if np.any(values < -bound) or np.any(values > bound):
+            raise BoundaryError("head output exceeds admitted signed bound")
         return values.reshape(1, self.descriptor.vocabulary)

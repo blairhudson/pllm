@@ -43,7 +43,7 @@ class Harness:
             activation_bits=bits, signed_output_bound=257 * ((1 << (bits - 1)) - 1))
         self.admission = BoundaryAdmission(self.d.digest, "c" * 64, 150, 4)
         self.requests = []
-        self.fail_open = self.bad_reply = self.overflow = False
+        self.fail_open = self.bad_reply = self.overflow = self.negative_overflow = False
         self.clients = [httpx.Client(base_url=f"http://127.0.0.1:{8001 + p}",
                                     transport=httpx.MockTransport(self.handle)) for p in (0, 1)]
 
@@ -75,6 +75,8 @@ class Harness:
                 output = self.matrix.wrap32(values)
                 if self.overflow:
                     output = np.full((1, 4), 1 << 29, dtype="<u4")
+                if self.negative_overflow:
+                    output = np.full((1, 4), 1 << 30, dtype="<u4")
                 frames = [output.astype("<u4", copy=False).tobytes()]
             else:
                 frames = self.roots[p].evaluate_batch(row["frames"])
@@ -186,7 +188,7 @@ def test_partial_open_rolls_back_both_roles_and_counts_all_control_bodies():
         h.close()
 
 
-@pytest.mark.parametrize("failure", ["bad_reply", "overflow"])
+@pytest.mark.parametrize("failure", ["bad_reply", "overflow", "negative_overflow"])
 def test_wrong_party_or_signed_bound_burns_both(failure):
     h = Harness()
     t = h.transport().open(h.admission)

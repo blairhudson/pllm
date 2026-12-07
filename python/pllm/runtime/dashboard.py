@@ -241,6 +241,12 @@ class OTelStore:
         with self._lock:
             return self._protocol_sequence
 
+    def start_protocol_window(self) -> int:
+        """Release spans below the new response's visible cursor; keep sequence and counters."""
+        with self._lock:
+            self._protocol_spans.clear()
+            return self._protocol_sequence
+
     def stage_body_snapshot(
         self,
         *,

@@ -280,7 +280,7 @@ def test_local_exact_token_dispatch_keeps_root_through_retirement(monkeypatch, l
     runtime._set = lambda **kwargs: None
     topology.statuses = tuple(NS(role=role) for role in ROLES)
     topology.worker_process_metrics = lambda: {}
-    runtime.store = NS(protocol_cursor=lambda: 0, begin_run_window=lambda *a, **kw: None)
+    runtime.store = NS(start_protocol_window=lambda: 0, begin_run_window=lambda *a, **kw: None)
     saved_delta = diagnostics.barrier_delta
     loop = asyncio.new_event_loop()
     event_thread = threading.Thread(target=loop.run_forever)

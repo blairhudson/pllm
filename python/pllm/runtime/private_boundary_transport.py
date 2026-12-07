@@ -18,7 +18,7 @@ from .planned_client import (
     _WorkerOutcome, _capture_worker, _owned_outcome_snapshot, _resolve_owned,
     _settle_owned,
 )
-from .private_boundary_head_codec import HeadOutputCodec
+from .private_boundary_head_codec import HeadOutputCodec, reconstruct_u32_head
 from .private_boundary_protocol import (
     BoundaryAdmission, BoundaryDescriptor, BoundaryError, MAX_BODY_BYTES,
     MAX_CONTROL_BYTES, ROLES, SCHEMA, canonical, context_bytes,
@@ -545,12 +545,10 @@ class PrivateBoundaryTransport:
                         admission=self._admission, paired_session=self._session,
                         epoch=self._epoch, sequence=sequence)
                 else:
-                    if any(len(r[0]) != self.descriptor.vocabulary * 4 for r in replies):
-                        raise BoundaryError("boundary head reply width differs")
-                    a, b = (np.frombuffer(r[0], "<u4").astype(np.int64).reshape(1, -1) for r in replies)
-                    combined = (a + b) % (1 << 32)
-                    centered = np.where(combined >= 1 << 31, combined - (1 << 32), combined)
-                if np.any(np.abs(centered) > self.descriptor.signed_output_bound):
+                    centered = reconstruct_u32_head(replies[0][0], replies[1][0], self.descriptor.vocabulary)
+                del replies
+                bound = self.descriptor.signed_output_bound
+                if centered.min() < -bound or centered.max() > bound:
                     raise BoundaryError("boundary head exceeds signed output bound")
                 result = dequantize_matmul(centered, quantized.scales, self._scales,
                                           output_shape=quantized.original_shape[:-1] + (self.descriptor.vocabulary,))

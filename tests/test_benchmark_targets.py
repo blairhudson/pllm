@@ -3457,7 +3457,7 @@ def _integrated_response_harness(monkeypatch, **cleanup_options):
         harness.counts["report"] += 1
         return response_execution.finish_run(runtime, capture, status, error)
 
-    runtime.store = SimpleNamespace(protocol_cursor=lambda: 0,
+    runtime.store = SimpleNamespace(start_protocol_window=lambda: 0,
         begin_run_window=begin_run_window, finish_run_window=finish_run_window,
         snapshot=lambda: {"traffic": {}, "services": {"pllm-preparation": {"cpu_seconds": 0}}})
     runtime._audit_snapshot = lambda **kwargs: {}
