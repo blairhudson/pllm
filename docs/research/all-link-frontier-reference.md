@@ -178,6 +178,44 @@ PLLM_RUN_CLIENT_LINEAR_PARITY=1 target/frontier-sdk-env/bin/python -m pytest \
   -o pythonpath= -q tests/test_client_linear_roles.py
 ```
 
+### Cold WAN placement screen
+
+[`wan_placement.py`](../../examples/benchmarks/wan_placement.py) asks whether
+pricing cold weight delivery and serial exchanges improves on the fixed
+38-group placement above. [Maverick](https://arxiv.org/abs/2609.10264)
+already uses client-side placement to reduce bandwidth; its GPU-client
+heuristic prioritizes narrow matrices under a memory budget. This screen
+uses the prepared SDK, charges the public weights at the effective link
+rate, and budgets at least 90% remote body linear MACs in each phase.
+
+Each cell is one cold native SDK request on the same pinned Qwen2.5-0.5B
+W8A8 source at enforced 100 Mbps down / 40 Mbps up per party and 30 ms
+simulated RTT. The paged control retains paged client vocabulary boundaries
+and keeps all body matrices remote.
+
+| Input + output tokens | Full response (s): paged / fixed / WAN-aware | Cold first text (s): paged / fixed / WAN-aware | Covered all-link bodies (MB): paged / fixed / WAN-aware |
+| --- | --- | --- | --- |
+| 4 + 2 | 49.49 / 52.89 / 49.72 | 43.91 / 49.50 / 44.18 | 136.43 / 165.35 / 136.43 |
+| 4 + 8 | 85.40 / 76.96 / 77.46 | 47.03 / 52.89 / 53.70 | 150.47 / 177.44 / 177.06 |
+
+All arms completed with matching text digests for each workload and no
+plaintext prompt bytes or token IDs sent. At two output tokens the planner
+picked zero groups, matching the paged placement and avoiding 28.92 MB of
+fixed-placement traffic. At eight it picked 38 groups; it recovered most
+of the fixed placement's full-response advantage over paged, but was 0.50 s
+slower than fixed and took 6.67 s longer to first text than paged. This is a
+single-run crossover screen, with no measured win over the best static arm
+on either workload. SDK-process peak RSS through the report was 201–216 MiB;
+the full-lifetime owned-family exit bound was about 885 MiB, so the screen
+does not qualify a 256 MiB owned-memory limit.
+
+```sh
+HF_HUB_OFFLINE=1 .venv/bin/python -m examples.benchmarks.wan_placement \
+  --output-tokens 2 --output target/wan-placement-100-40-rtt30-4x2.json
+HF_HUB_OFFLINE=1 .venv/bin/python -m examples.benchmarks.wan_placement \
+  --output-tokens 8 --output target/wan-placement-100-40-rtt30-4x8.json
+```
+
 ## 3. Lossless bit-plane coding of public weights
 
 Masked tensors are not ordinary compressible activations. Public W8 artifacts

@@ -102,14 +102,10 @@ def conserved_control(document):
     }
 
 
-def choose_placement(items, *, budget, horizon):
-    """Exact 0/1 optimization; raw public weights/scales delivered once.
-
-    The budget is dense per-row body MACs, not a measured runtime CPU budget.
-    Items are disjoint compiled matrix groups, and may be selected only once.
-    """
-    if type(horizon) is not int or horizon < 1 or budget < 0:
-        raise ValueError("invalid placement horizon/budget")
+def select_groups(items, *, budget, scores):
+    """Maximize integer scores for disjoint groups subject to a MAC budget."""
+    if budget < 0 or len(items) != len(scores):
+        raise ValueError("invalid placement budget or scores")
     if len({x["id"] for x in items}) != len(items):
         raise ValueError("duplicate matrix group")
     unit = math.gcd(*(x["macs"] for x in items)) if items else 1
@@ -117,15 +113,23 @@ def choose_placement(items, *, budget, horizon):
     if capacity > 100_000:
         raise ValueError("placement state exceeds bounded screen")
     states = {0: (0, ())}
-    for index, item in enumerate(items):
+    for index, (item, value) in enumerate(zip(items, scores, strict=True)):
         cost = item["macs"] // unit
-        value = horizon * item["pair_stage_bytes"] - item["weight_and_scale_bytes"]
         for used, (saving, indices) in list(states.items()):
             next_used = used + cost
             if next_used <= capacity and saving + value > states.get(next_used, (-1, ()))[0]:
                 states[next_used] = (saving + value, (*indices, index))
     _, (saving, indices) = max(states.items(), key=lambda pair: (pair[1][0], -pair[0]))
-    chosen = [items[i] for i in indices]
+    return [items[i] for i in indices], saving
+
+
+def choose_placement(items, *, budget, horizon):
+    """Exact 0/1 optimization; raw public weights/scales delivered once."""
+    if type(horizon) is not int or horizon < 1:
+        raise ValueError("invalid placement horizon")
+    scores = [horizon * item["pair_stage_bytes"] - item["weight_and_scale_bytes"]
+              for item in items]
+    chosen, saving = select_groups(items, budget=budget, scores=scores)
     return {"horizon_pairs": horizon, "saved_body_bytes_estimate": saving,
             "selected": [x["id"] for x in chosen],
             "client_dense_macs_per_row": sum(x["macs"] for x in chosen),
