@@ -88,8 +88,8 @@ same report for PUMA. The SDK adapter fixes landed in `e331233a`.
 
 Read first text, request time, client CPU, client RSS, and setup-inclusive
 traffic from `response.ttft`, `request.0.full`, `client.cold_cpu`,
-`client.peak_rss`, and `network.covered_body_bytes`. Calculate accepted tokens
-per second using the accepted output count and full-request time. Online
+`client.peak_rss`, and `network.covered_body_bytes`. Calculate returned tokens
+per second using the returned output count and full-request time. Online
 traffic is `online_all_link_serialized_body_bytes` in the topology ledger.
 Sum the named remote roles in `cold_first_response_cpu_seconds_by_role` for
 remote CPU. Add `client_serialized_body_bytes` across the startup and measured

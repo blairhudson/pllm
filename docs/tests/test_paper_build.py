@@ -176,7 +176,7 @@ class PaperBuildTests(unittest.TestCase):
         for name, source, limit, marker in (
             ("paper", "manuscript.md", 20, "Resource costs of one cold SDK request per case"),
             ("low-memory", "low-memory.md", 16,
-             "first endpoint at which TVO had higher cumulative"),
+             "cumulative serial TVO traffic exceeded local placement"),
         ):
             with self.subTest(paper=name), tempfile.TemporaryDirectory(
                 prefix=f"pllm-{name}-arxiv-test-",
@@ -184,8 +184,9 @@ class PaperBuildTests(unittest.TestCase):
                 directory = Path(temporary)
                 with ZipFile(DOWNLOADS / f"{name}-arxiv-source.zip") as archive:
                     expected = {"main.tex", "README.txt", "LICENSE"}
-                    figures = (("tvo-topology", "low-memory-history") if name == "low-memory"
-                               else ("prepared-topology", "request-execution"))
+                    figures = (("tvo-topology", "tvo-session-traffic", "low-memory-history")
+                               if name == "low-memory"
+                               else ("prepared-topology", "request-execution", "request-comparison"))
                     expected.update(f"docs/build/papers/figures/{figure}.png" for figure in figures)
                     self.assertEqual(set(archive.namelist()), expected)
                     self.assertIn(f"paper/{source}", archive.read("README.txt").decode())
@@ -213,7 +214,8 @@ class PaperBuildTests(unittest.TestCase):
                 self.assertLessEqual(int(pages), limit)
                 self.assertIn("612 x 792 pts", info)
                 text = subprocess.check_output(["pdftotext", str(directory / "main.pdf"), "-"], text=True)
-                self.assertIn(marker, " ".join(text.split()), "Evidence scope must survive publication")
+                extracted = " ".join(unicodedata.normalize("NFKC", text).split())
+                self.assertIn(marker, extracted, "Evidence scope must survive publication")
 
     def test_generated_outputs_are_untracked(self) -> None:
         output = subprocess.check_output([
@@ -310,7 +312,7 @@ class PaperFigureIntegrationTests(unittest.TestCase):
             browser.assert_not_called()
             self.assertEqual(run.call_args_list[0].args[0], [
                 sys.executable, str(ROOT / "docs/scripts/render-paper-figures.py"),
-                "--only", "tvo-topology", "low-memory-history",
+                "--only", "tvo-topology", "tvo-session-traffic", "low-memory-history",
             ])
             relative = "docs/build/papers/figures/low-memory-history.png"
             image = (ROOT / relative).read_bytes()
@@ -326,15 +328,16 @@ class PaperFigureIntegrationTests(unittest.TestCase):
                 self.assertNotIn("docs/evidence/current-runtime-2026-09-11.json", archive.namelist())
             with ZipFile(downloads / "low-memory-arxiv-source.zip") as archive:
                 self.assertEqual(set(archive.namelist()), {"main.tex", "README.txt", "LICENSE", relative,
-                                                           "docs/build/papers/figures/tvo-topology.png"})
+                                                           "docs/build/papers/figures/tvo-topology.png",
+                                                           "docs/build/papers/figures/tvo-session-traffic.png"})
                 self.assertIn("{" + relative + "}", archive.read("main.tex").decode())
                 self.assertEqual(archive.read(relative), image)
 
     def test_target_selection_keeps_other_paper_assets_and_page_guards(self) -> None:
         self.assertEqual({name: spec.max_pages for name, spec in self.builder.PAPERS.items()},
                          {"paper": 20, "low-memory": 16, "whitepaper": 2})
-        framework = ("prepared-topology", "request-execution")
-        tvo = ("tvo-topology", "low-memory-history")
+        framework = ("prepared-topology", "request-execution", "request-comparison")
+        tvo = ("tvo-topology", "tvo-session-traffic", "low-memory-history")
         for target, figures in (("paper", framework), ("low-memory", tvo),
                                 ("whitepaper", ("mechanics", "research-loop")),
                                 ("all", (*framework, *tvo, "mechanics", "research-loop"))):

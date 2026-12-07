@@ -143,6 +143,14 @@ function Figure(element)
     return nil
   end
   local caption = latex(element.caption.long)
+  if image.classes:includes("wide") or element.classes:includes("wide") then
+    return pandoc.RawBlock("latex", table.concat({
+      "\\begin{figure*}[t]\\centering",
+      "\\includegraphics[width=\\linewidth]{docs/build/papers/" .. image.src .. "}",
+      "\\par\\smallskip\\raggedright\\footnotesize\\emph{" .. caption .. "}",
+      "\\end{figure*}",
+    }, "\n"))
+  end
   return pandoc.RawBlock("latex", table.concat({
     "\\par\\smallskip\\noindent\\begin{minipage}{\\linewidth}\\centering",
     "\\includegraphics[width=0.89\\linewidth]{docs/build/papers/" .. image.src .. "}",

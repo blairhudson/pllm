@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
+import math
 import shutil
 import statistics
 import subprocess
@@ -27,9 +29,9 @@ TEAL_LIGHT = "#d8efeb"
 PANEL = "#f2f7f6"
 LINE = "#b9d4cf"
 LOW_MEMORY_ARMS = (
-    ("maintained", "Maintained prepared", INK, "circle"),
-    ("coupled-serial-u32", "Coupled serial / u32", "#a55324", "square"),
-    ("coupled-parallel-uniform_residues", "Coupled parallel / residue", TEAL, "triangle"),
+    ("maintained", "Local table", INK, "circle"),
+    ("coupled-serial-u32", "Serial 32-bit TVO", "#a55324", "square"),
+    ("coupled-parallel-uniform_residues", "Parallel compact TVO", TEAL, "triangle"),
 )
 
 
@@ -98,7 +100,7 @@ def request_execution() -> str:
     stages = [
         ("Specify the experiment", "Model, operators, roles and workload budget"),
         ("Compile and admit", "Bind checkpoint, arithmetic, placement and state"),
-        ("Run the SDK request", "Prefill, select tokens, decode and accept output"),
+        ("Run the SDK request", "Prefill, select tokens, decode and return output"),
     ]
     parts = []
     for index, (label, detail) in enumerate(stages):
@@ -306,10 +308,80 @@ def low_memory_history() -> str:
                       f'RSS {memory} bytes; TCP {traffic} bytes</title>',
                       point_marker(x, y, color, shape), '</g>']
         parts.append('</g>')
-    parts += [text(430, 1176, "Complete-client lifetime peak RSS (MiB)", 28, anchor="middle"),
+    parts += [text(430, 1176, "Benchmark client lifetime peak RSS (MiB)", 28, anchor="middle"),
               text(40, 1217, "Axes truncated; identical scales in each panel.", 26, color=MUTED),
               text(40, 1252, "CPU loopback · source-present cold clients", 26, color=MUTED)]
     return svg(780, 1273, parts)
+
+
+def request_comparison() -> str:
+    with (ROOT / "paper/artifacts/request-comparison.csv").open() as source:
+        rows = list(csv.DictReader(source))
+    panels = (
+        ("SDK peak (MiB)", "client_peak_bytes", 2**20, (192, 512, 2048)),
+        ("Full request (s)", "full_seconds", 1, (8, 24, 96)),
+        ("Online (MB)", "online_body_bytes", 10**6, (6, 64, 1000)),
+        ("Incl. setup (MB)", "setup_inclusive_body_bytes", 10**6, (64, 256, 1024)),
+    )
+    parts = []
+    for index, row in enumerate(rows):
+        y = 79 + index * 30
+        parts += [text(4, y + 6, row["case"], 19),
+                  f'<rect x="159" y="{y}" width="922" height="1" fill="{LINE}"/>']
+    for column, (label, key, unit, ticks) in enumerate(panels):
+        left = 163 + column * 238
+
+        def coordinate(value: float) -> float:
+            return left + 200 * math.log(value / ticks[0]) / math.log(ticks[-1] / ticks[0])
+
+        parts.append(text(left + 100, 24, label, 21, anchor="middle", weight=700))
+        for tick in ticks:
+            parts.append(text(coordinate(tick), 54, str(tick), 17, anchor="middle", color=MUTED))
+        baseline = coordinate(float(rows[0][key]) / unit)
+        parts.append(f'<rect x="{baseline}" y="65" width="2" height="327" fill="{MUTED}"/>')
+        if key == "client_peak_bytes":
+            for y in range(65, 392, 12):
+                parts.append(f'<rect x="{coordinate(256)}" y="{y}" width="2" height="6" fill="{INK}"/>')
+        for index, row in enumerate(rows):
+            x = coordinate(float(row[key]) / unit)
+            y = 79 + index * 30
+            hollow = key.endswith("body_bytes") and row["evaluator_link_omitted"] == "1"
+            parts.append(f'<circle cx="{x}" cy="{y}" r="6" fill="{"white" if hollow else TEAL}" '
+                         f'stroke="{INK}" stroke-width="2"/>')
+    return svg(1114, 399, parts)
+
+
+def tvo_session_traffic() -> str:
+    report = ROOT / "docs/evidence/framework-study/boundary-session-16x8.json"
+    parts = [text(6, 25, "Cumulative covered traffic (MB)", 22, weight=700),
+             rect(66 + 13 * 30, 51, 30, 210, fill=TEAL_LIGHT, stroke=TEAL_LIGHT, radius=0)]
+    for tick in (0, 200, 400, 600):
+        y = 261 - tick * 0.30
+        parts += [text(52, y + 6, str(tick), 18, anchor="end"),
+                  f'<rect x="66" y="{y}" width="480" height="1" fill="{LINE}"/>']
+    for tick in (0, 4, 8, 12, 16):
+        parts.append(text(66 + tick * 30, 286, str(tick), 18, anchor="middle"))
+    parts.append(text(306, 315, "Completed eight-token requests", 20, anchor="middle"))
+    for result in json.loads(report.read_text())["results"]:
+        execution = result["execution"]
+        local = execution["case"]["name"] == "prepared"
+        ledger = execution["details"]["report"]["topology_accounting"]
+        total = 0
+        points = []
+        color = INK if local else TEAL
+        for index, entry in enumerate([ledger["startup"], *ledger["runs"]]):
+            total += entry["all_link_serialized_body_bytes"]
+            points.append((66 + index * 30, 261 - total / 10**6 * 0.30))
+        path = " ".join(f"{x},{y}" for x, y in points)
+        parts.append(f'<polyline points="{path}" fill="none" stroke="{color}" stroke-width="2"/>')
+        for x, y in points:
+            if local:
+                parts.append(f'<circle cx="{x}" cy="{y}" r="3.5" fill="{color}"/>')
+            else:
+                parts.append(f'<rect x="{x-3}" y="{y-3}" width="6" height="6" fill="{color}"/>')
+        parts.append(text(82, points[0][1] - 10, "Local table" if local else "Serial TVO", 18,
+                          color=color, weight=700))
+    return svg(572, 326, parts)
 
 
 def render_png(source: Path, target: Path, magick: str, font_path: str) -> None:
@@ -327,6 +399,8 @@ def main() -> None:
         "prepared-topology": private_topology,
         "tvo-topology": lambda: private_topology(vocabulary_workers=True),
         "request-execution": request_execution,
+        "request-comparison": request_comparison,
+        "tvo-session-traffic": tvo_session_traffic,
         "mechanics": mechanics, "research-loop": research_loop,
         "qwen-baseline": baseline, "low-memory-history": low_memory_history,
     }
