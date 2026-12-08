@@ -331,9 +331,11 @@ def test_wrong_batch_request_rejects_before_http():
     assert peers.batch_index == peers.batch_exchanges == peers.scalar_claims == 0
 
 
-@pytest.mark.parametrize("declared,blocks,accepted", [("13", [b"d"] * 13, True), ("12", [], False),
-    (None, [], False), ("13", [b"d" * 12], False), ("13", [b"d" * 14], False)])
-def test_exact_reply_declaration_before_collector_allocation(monkeypatch, declared, blocks, accepted):
+@pytest.mark.parametrize("status,declared,blocks,accepted", [
+    (200, "13", [b"d"] * 13, True), (200, "12", [], False), (200, None, [], False),
+    (200, "13", [b"d" * 12], False), (200, "13", [b"d" * 14], False), (404, "0", [], False),
+])
+def test_exact_reply_declaration_before_collector_allocation(monkeypatch, status, declared, blocks, accepted):
     peers = peers_stub()
     allocations = []
 
@@ -346,9 +348,10 @@ def test_exact_reply_declaration_before_collector_allocation(monkeypatch, declar
     class Response:
         headers = httpx.Headers({"x-pllm-server-ns": "12", **({"content-length": declared} if declared is not None else {})})
         request = SimpleNamespace(content=b"q" * 9)
-        status_code = 200
+        status_code = status
 
         async def aiter_raw(self):
+            assert status == 200, "rejection body must not be read"
             for block in blocks:
                 yield block
 
@@ -366,8 +369,13 @@ def test_exact_reply_declaration_before_collector_allocation(monkeypatch, declar
         if accepted:
             assert await call == b"d" * 13
         else:
-            with pytest.raises(ProtocolError):
+            with pytest.raises(ProtocolError) as caught:
                 await call
+            if status != 200:
+                assert caught.value.request_failure_context == {
+                    "stage": "transport", "role": "worker_b", "code": "worker_http_rejected", "http_status": status,
+                }
+                assert peers.unknown == {"role_link.worker_b.online_download_bytes"}
 
     asyncio.run(run())
     assert allocations == ([13] if declared == "13" else [])

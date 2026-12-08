@@ -499,6 +499,13 @@ class _Peers:
                 self.calls_known = self.server_known = False
             raise
 
+    def _worker_rejection(self, role, status):
+        error = ProtocolError("GKM worker rejected its one-use request", status)
+        if self.namespace == "delegation":
+            error.annotate_request_failure({"stage": "transport", "role": self.roles[role],
+                "code": "worker_http_rejected", "http_status": status})
+        return error
+
     async def _post(self, role, action, payload, *, phase, limit, timeout, expected=None):
         prefix = f"role_link.{self.roles[role]}.{phase}_"
         observed = 0
@@ -538,6 +545,11 @@ class _Peers:
                 self.counts[prefix + "upload_bytes"] += sent
                 if phase == "online":
                     self.phase_bytes[self.phase] += sent
+                if expected is not None and response.status_code != 200:
+                    # Reject before interpreting control errors as fixed-size batch
+                    # data. The error body is not read, so its size is unknown.
+                    self.unknown.add(prefix + "download_bytes")
+                    raise self._worker_rejection(role, response.status_code)
                 if response.headers.get("content-encoding", "identity") != "identity":
                     raise ProtocolError("GKM worker changed response encoding")
                 if expected is not None:
@@ -559,11 +571,7 @@ class _Peers:
                 if expected is not None and observed != expected:
                     raise ProtocolError("GKM truncated batch reply")
                 if response.status_code != 200:
-                    error = ProtocolError("GKM worker rejected its one-use request", response.status_code)
-                    if self.namespace == "delegation":
-                        error.annotate_request_failure({"stage": "transport", "role": self.roles[role],
-                            "code": "worker_http_rejected", "http_status": response.status_code})
-                    raise error
+                    raise self._worker_rejection(role, response.status_code)
                 if phase == "online":
                     self.calls += 1
                     elapsed = response.headers.get("x-pllm-server-ns", "")
