@@ -32,6 +32,15 @@ WAN settings on a later SDK build, after two attempts stopped on host memory
 pressure. Earlier unshaped runs and the operator probes below have separate
 measurement scopes.
 
+For these three methods, the best full-request evidence has different scope:
+[seeded GKM](#seeded-gkm-on-the-matched-wan-request) completes the verified Qwen
+request on two CPU workers, with fresh verification publication charged in the
+request. The full protected [FuseFSS 4+2 decoder](../../research/fusefss-sdk-reference.md#paper-1-geometry-pinned-qwen-42-pricing)
+stops at admission; the WAN row measures a rescale adaptation.
+[Maverick's two-level verifier](#maverick-coded-projection-in-a-separate-process)
+has a live tile result; the WAN row omits the batch verifier and local evaluator
+traffic. These rows compare PLLM adaptations rather than the published systems.
+
 [GKM](../gkm-sdk/qwen-response.md), [PUMA](puma-prepared-qwen-0.5b.json), and
 [SIGMA-inspired masked-wire gating](../../research/nonlinear-decoders.md#completed-seeded-material-response-pair)
 have completed Qwen generation. The table below records eight separate operator

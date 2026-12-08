@@ -28,6 +28,10 @@ Only after that succeeds, use the same command with the final node ID ``[4]``.
 Source-only success is not full-topology admission; full-graph rejection remains
 a failure, never a skip or a retry with reduced caps or safety margins.
 
+For the Paper 1 geometry (four inputs, two selections), use the separate
+``test_pinned_qwen_paper_workload_topology_admission`` node under the same
+topology opt-in. Both selection prefixes must be admitted.
+
 The separate ``[3]`` workload uses ``qwen_checked_tensor_minimal_smoke`` and fits
 ordinary role-prefixed ``user: hi`` input. Its result cannot replace the original
 4+1 workload's admission or execution result; all guards and ceilings stay fixed.
@@ -87,6 +91,16 @@ def test_pinned_qwen_checked_tensor_source_admission(initial_rows, monkeypatch):
 def test_pinned_qwen_checked_tensor_topology_admission(initial_rows, monkeypatch):
     """Require full graph capacity, without starting children or making material."""
     _complete_topology_admission(_qualified_qwen_source(initial_rows, monkeypatch))
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
+    os.environ.get("PLLM_RUN_FSS_TOPOLOGY_ADMISSION") != "1",
+    reason="opt in to pinned Qwen native-priced complete-topology admission",
+)
+def test_pinned_qwen_paper_workload_topology_admission(monkeypatch):
+    """Price both private-feedback selections before launching any role."""
+    _complete_topology_admission(_qualified_qwen_source(4, monkeypatch, selections=2))
 
 
 @pytest.mark.slow
@@ -165,7 +179,7 @@ def test_pinned_qwen_checked_tensor_raw_transport(initial_rows, monkeypatch):
 
 
 @contextmanager
-def _qualified_qwen_source(initial_rows, monkeypatch):
+def _qualified_qwen_source(initial_rows, monkeypatch, *, selections=1):
     """One guarded native owner shared by independent source/graph admission tests."""
     import pllm
     from pllm.deployment.resources import reserve_incremental_disk, reserve_incremental_memory
@@ -193,15 +207,17 @@ def _qualified_qwen_source(initial_rows, monkeypatch):
 
     experiment = qwen_checked_tensor_smoke().with_params(
         budget__max_input_tokens=initial_rows,
+        budget__max_new_tokens=selections,
     )
-    if initial_rows == 3:
+    if initial_rows == 3 and selections == 1:
         assert experiment == qwen_checked_tensor_minimal_smoke()
     model = experiment.pipeline.model
     assert model.kind == "huggingface"
     assert model.source == "Qwen/Qwen2.5-0.5B-Instruct"
     assert model.revision == "7ae557604adf67be50417f59c2c2f167def9a775"
     assert model.local_files_only is True
-    assert experiment.budget.requests == experiment.budget.max_new_tokens == 1
+    assert experiment.budget.requests == 1
+    assert experiment.budget.max_new_tokens == selections
     profile = "fusefss.dense-rope-checked-ranges-ring50-q12.v1"
     assert experiment.pipeline.components["linear"].params["numeric_profile"] == profile
 
@@ -229,7 +245,7 @@ def _qualified_qwen_source(initial_rows, monkeypatch):
             "f69322057253c4fb853c10e73da5d84111262e0fb1edba33933b9e5b8caf59fd"
         )
         pins = dict(source.snapshot_pins)
-        contract_bytes = source.runtime_contract(experiment, initial_rows, 1)
+        contract_bytes = source.runtime_contract(experiment, initial_rows, selections)
         contract = json.loads(contract_bytes)
         assert contract["configuration"] == experiment.configuration_digest()
         assert contract["composition"] == experiment.pipeline.digest()
@@ -242,9 +258,10 @@ def _qualified_qwen_source(initial_rows, monkeypatch):
         assert contract["numeric_profile"] == profile
         assert contract["material_delivery"] == "batch-v1"
         assert contract["online_schedule"] == "tensor-v1"
-        assert contract["input_rows"] == contract["maximum_sequence"] == initial_rows
-        assert contract["output_tokens"] == 1
-        assert contract["selection_prefix_rows"] == [initial_rows]
+        assert contract["input_rows"] == initial_rows
+        assert contract["maximum_sequence"] == initial_rows + selections - 1
+        assert contract["output_tokens"] == selections
+        assert contract["selection_prefix_rows"] == list(range(initial_rows, initial_rows + selections))
         assert contract["width"] == 896
         assert contract["vocabulary"] == 151936
         assert contract["ring_bits"] == 50
@@ -281,7 +298,7 @@ def _qualified_qwen_source(initial_rows, monkeypatch):
                             experiment,
                             expected_pins=pins,
                             input_rows=initial_rows,
-                            outputs=1,
+                            outputs=selections,
                             cancelled=cancelled.is_set,
                             source=source,
                         )
@@ -294,7 +311,7 @@ def _qualified_qwen_source(initial_rows, monkeypatch):
                         # Rejection is a test failure, never successful evidence.
                         pytest.fail(
                             f"Pinned FuseFSS source admission rejected "
-                            f"(initial_rows={initial_rows}, selections=1, profile={profile}, "
+                            f"(initial_rows={initial_rows}, selections={selections}, profile={profile}, "
                             f"source_pins={pins}): {error}",
                             pytrace=False,
                         )
@@ -305,7 +322,7 @@ def _qualified_qwen_source(initial_rows, monkeypatch):
                     assert manifest["contract"] == hashlib.sha256(contract_bytes).hexdigest()
                     assert manifest["profile"] == profile
                     assert manifest["initial"] == initial_rows
-                    assert manifest["selections"] == 1
+                    assert manifest["selections"] == selections
                     assert manifest["vocabulary"] == 151936
                     assert resources["schema"] == "pllm.fss.program_resources.v1"
                     assert resources["scope"] == "bounded-native-program-before-role-transport"
@@ -313,7 +330,7 @@ def _qualified_qwen_source(initial_rows, monkeypatch):
                     assert resources["numeric_profile"] == profile
                     assert resources["online_schedule"] == "tensor-v1"
                     assert resources["initial_tokens"] == initial_rows
-                    assert resources["selections"] == 1
+                    assert resources["selections"] == selections
                     assert resources["vocabulary"] == 151936
                     assert resources["program_digest"] == manifest["program"]
                     assert resources["source_digest"] == manifest["source"]

@@ -136,6 +136,32 @@ def test_report_preserves_raw_description_and_forces_no_admission(
         assert not output.exists()
 
 
+def test_paper_quote_funds_and_prices_exact_geometry(study, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    from examples.papers.fusefss import qwen_checked_tensor_smoke
+
+    original = qwen_checked_tensor_smoke()
+    resolve = Mock(return_value=SimpleNamespace(configuration=original))
+    describe = Mock(return_value={})
+    monkeypatch.setattr(study, "resolve_target", resolve)
+    monkeypatch.setattr(study, "describe_source", describe)
+
+    assert study.resource_quote(workload="paper-4x2") == {"execution_admitted": False}
+
+    resolve.assert_called_once_with(
+        "examples/papers/fusefss.py:qwen_checked_tensor_smoke",
+        factory=True, no_input=True, trust_python=True, output_format="json",
+    )
+    configuration = study.build_roles.call_args.args[0]
+    assert configuration == original.with_params(budget__max_input_tokens=4, budget__max_new_tokens=2)
+    describe.assert_called_once_with(
+        configuration, _source=study._test_source,
+        _expected_pins=study._test_source.snapshot_pins, _custody=study._test_custody,
+        input_rows=4, outputs=2, cancelled=ANY, lifecycle=ANY,
+        on_failure=study._test_topology._observe_failure,
+    )
+
+
 def test_unknown_work_policy_rejected_before_factory(study, monkeypatch):
     resolve = Mock()
     describe = Mock()

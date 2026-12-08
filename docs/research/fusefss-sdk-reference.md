@@ -927,6 +927,40 @@ The [bounded live generation experiment](../evidence/framework-study/qwen-genera
 uses the fused rescale primitive in layer zero of local Qwen prefill and cached
 decode. It generated two tokens; it does not exercise the full private decoder.
 
+#### Paper 1 geometry: pinned Qwen 4+2 pricing
+
+The installed-wheel test `test_pinned_qwen_paper_workload_topology_admission`
+failed before role launch. Public range construction succeeded; pricing first
+crossed the 32 GiB fresh-material ceiling at the second selection's SiLU
+(node 417, kernel 4699): 34,362,208,400 bytes against 34,359,738,368.
+This is the first failed increment, not the complete shortfall.
+
+The default descriptive quote continued past that refusal and stopped at the
+`2^38` work ceiling. A second **pricing-only** pass using `mixed-work-40` and
+peer-frame observation reached the end of the same 4- and 5-row selections:
+
+| Resource | Complete quote | Execution ceiling | Minimum reduction to fit |
+| --- | ---: | ---: | ---: |
+| Fresh private material | 43,856,445,072 bytes | 34,359,738,368 bytes | 21.65% |
+| Cumulative work | 301,846,398,558 units | 274,877,906,944 units | 8.93% |
+| Peer frames | 6,064,105,928 bytes | 8,589,934,592 bytes | — |
+
+The higher work limit applies only to description. These totals are neither
+material-wire bytes nor measured WAN traffic, latency or disk use. No dealer
+material was issued and no request or worker was started. Fitting both
+cumulative caps is necessary; full topology funding and accepted generation
+would still need separate validation. Use the
+[reusable exact reductions](../../paper/methods/fusefss-decoder-feasibility.md#5-cheapest-reusable-exact-improvements-in-dependency-order)
+to target material and work together. Batching transport alone cannot close
+the fresh-material gap.
+
+```sh
+env -u PYTHONPATH HF_HUB_OFFLINE=1 .venv/bin/python \
+  examples/papers/fusefss_resource_quote.py --workload paper-4x2 \
+  --work-policy mixed-work-40 --observe-peer-frames \
+  --output target/fusefss-paper-4x2-extended-quote.json
+```
+
 Future ordinary failed benchmark JSON can include optional
 `failure.diagnostics` (`pllm.benchmark_failure_diagnostics.v1`). This fixed,
 allowlisted record is capped at 4 KiB and captures the first failure before cleanup: observed lifecycle

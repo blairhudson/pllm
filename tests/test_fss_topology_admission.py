@@ -116,6 +116,7 @@ def setup(tmp_path, monkeypatch, request):
         assert exp is experiment and source is state.source and expected_pins == pins
         if lifecycle is not None or on_failure is not None:
             assert callable(lifecycle) and callable(on_failure)
+            assert _custody is not None
         assert not cancelled()
         assert state.leases == {"qualification.memory": metadata_price(), "qualification.disk": 2 * GiB}
         assert state.topology.memory_admission["estimate"]["native_total_peak_bytes"] > 384 << 20
@@ -130,9 +131,10 @@ def setup(tmp_path, monkeypatch, request):
         owner = NS(close=close, metadata=lambda: json.dumps(program_metadata).encode())
         state.loaded = fss_source.LoadedFssSource(source, source.contract_bytes, owner,
                                                  json.dumps(manifest).encode(), b"{}")
-        assert _custody.source is source and _custody.pins == pins
-        _custody.begin()
-        _custody.acquired(3, state.loaded)
+        if _custody is not None:
+            assert _custody.source is source and _custody.pins == pins
+            _custody.begin()
+            _custody.acquired(3, state.loaded)
         return state.loaded
     monkeypatch.setattr(fss_source, "load_role_source", load)
 
