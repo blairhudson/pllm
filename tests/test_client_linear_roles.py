@@ -178,7 +178,9 @@ def test_layer_roles_exact_sdk_state_and_fresh_remote_inventory(tmp_path: Path, 
         spec = Experiment(spec.name, pipeline, spec.deployment, spec.budget)
         with build_roles(spec, engine_threads=1) as topology:
             with topology.client(bundle_cache_mode="off", background_inventory_refill=False) as client:
-                response = client.responses.create(input="Exact stage placement", max_output_tokens=2, temperature=0)
+                prompt = "Exact stage placement"
+                client.prepare_response(prompt, max_output_tokens=2)
+                response = client.responses.create(input=prompt, max_output_tokens=2, temperature=0)
                 results.append((response.output_text, observed.copy(), client.privacy_audit.inference_stage_calls))
                 observed.clear()
                 state = client._core._transformer_state("role-placement")
@@ -189,8 +191,12 @@ def test_layer_roles_exact_sdk_state_and_fresh_remote_inventory(tmp_path: Path, 
                 assert client.privacy_audit.preparation_requests_during_online == 0
             if selection:
                 with TestClient(topology.gateway_app(local_api_key="stage-placement")) as gateway:
-                    reply = gateway.post("/v1/responses", headers={"Authorization": "Bearer stage-placement"},
-                        json={"model": topology.model_id, "input": "Exact stage placement",
+                    headers = {"Authorization": "Bearer stage-placement"}
+                    ready = gateway.post("/v1/preprocess", headers=headers,
+                        json={"model": topology.model_id, "count": response.usage.input_tokens + 1})
+                    assert ready.status_code == 200, ready.text
+                    reply = gateway.post("/v1/responses", headers=headers,
+                        json={"model": topology.model_id, "input": prompt,
                               "max_output_tokens": 2, "temperature": 0})
                     assert reply.status_code == 200, reply.text
                     text = "".join(part["text"] for item in reply.json()["output"]
@@ -230,8 +236,10 @@ def test_roles_preserve_two_child_prefill_decode_and_reject_weight_drift(
                 background_inventory_refill=False,
                 bundle_cache_mode="off",
             ) as client:
+                prompt = "Public role placement parity."
+                client.prepare_response(prompt, max_output_tokens=2)
                 result = client.responses.create(
-                    input="Public role placement parity.", max_output_tokens=2, temperature=0
+                    input=prompt, max_output_tokens=2, temperature=0
                 )
                 audit = client.privacy_audit
                 assert audit.plaintext_prompt_bytes_sent == audit.plaintext_token_ids_sent == 0

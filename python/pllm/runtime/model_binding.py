@@ -24,6 +24,7 @@ from pllm.runtime.quantization import (
 )
 from pllm.runtime.public_equalization import equalize_activation
 from pllm.runtime.semantic_stages import (
+    _graph_consumers,
     client_owns_linear,
     prepared_phase_rows,
     semantic_fused_roles,
@@ -1918,17 +1919,20 @@ def _compile_runtime_model(
 
     schedule_stage_ids: dict[tuple[str, int], str] = {}
     expected_dims: dict[str, tuple[int, int]] = {}
+    consumers_by_phase = {phase: _graph_consumers(phases[phase][1]) for phase in phases}
     for phase in ("prefill", "decode"):
         phase_schedule = runtime_schedule_spec.get(phase)
         if not isinstance(phase_schedule, dict):
             raise RuntimeBindingError(f"native {phase} runtime schedule is malformed")
+        operations = phases[phase][1]
+        consumers = consumers_by_phase[phase]
         used_stages: set[str] = set()
         for step in phase_schedule.get("steps") or ():
             if not isinstance(step, dict):
                 continue
             layer = step.get("layer")
             role = (
-                semantic_stage_role(step, prefill_ops if phase == "prefill" else decode_ops)
+                semantic_stage_role(step, operations, _consumers=consumers)
                 if step.get("weight_ids")
                 else None
             )
@@ -1954,11 +1958,7 @@ def _compile_runtime_model(
                 input_ids = step.get("input_ids")
                 if not isinstance(input_ids, list) or len(input_ids) != 1:
                     raise RuntimeBindingError(f"native {phase} output head must have one input")
-                source = (
-                    prefill_ops.get(input_ids[0])
-                    if phase == "prefill"
-                    else decode_ops.get(input_ids[0])
-                )
+                source = operations.get(input_ids[0])
                 if source is None:
                     raise RuntimeBindingError(f"native {phase} output head input is unknown")
                 input_width = _last_dim(
@@ -1990,7 +1990,6 @@ def _compile_runtime_model(
                     raise RuntimeBindingError(
                         f"native {phase} remote linear stage must have one input"
                     )
-                operations = prefill_ops if phase == "prefill" else decode_ops
                 source = operations.get(input_ids[0])
                 if source is None:
                     raise RuntimeBindingError(f"native {phase} remote linear input is unknown")
@@ -2011,9 +2010,8 @@ def _compile_runtime_model(
                 raise RuntimeBindingError(
                     f"native {phase} runtime stage does not match its semantic operation"
                 )
-            operations = prefill_ops if phase == "prefill" else decode_ops
             try:
-                expected_role = semantic_stage_role(step, operations)
+                expected_role = role or semantic_stage_role(step, operations, _consumers=consumers)
             except ValueError as exc:
                 raise RuntimeBindingError("remote stage topology is not implemented") from exc
             if remote_stage.role != expected_role:
@@ -2455,6 +2453,7 @@ def _compile_runtime_model(
         ):
             raise RuntimeBindingError(f"native {phase} runtime schedule is malformed")
         phase_operations = phases[phase][1]
+        consumers = consumers_by_phase[phase]
         for order, step in enumerate(phase_schedule["steps"]):
             if (
                 not isinstance(step, dict)
@@ -2514,7 +2513,7 @@ def _compile_runtime_model(
             stage_offset = 0
             remote_stage = None
             layer = step.get("layer")
-            role = semantic_stage_role(step, phase_operations) if weight_ids else None
+            role = semantic_stage_role(step, phase_operations, _consumers=consumers) if weight_ids else None
             expected_executor = (
                 "client_linear"
                 if client_owned

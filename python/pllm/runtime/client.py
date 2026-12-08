@@ -4592,6 +4592,7 @@ class RuntimeClient(_DeliveryOwner):
             ids = tokenizer.encode(rendered, add_bos=add_bos)
         full_ids = ids or [int(state.bundle.config["bos_token_id"])]
         cached = None
+        compiled = None
         if self.prefill_cache_bytes and store:
             compiled = self._compiled_public_decoder(
                 state,
@@ -4627,7 +4628,10 @@ class RuntimeClient(_DeliveryOwner):
             return required
         demand = None
         if self.preparation_allocation == "demand":
-            compiled = self._compiled_public_decoder(state, max_input_tokens=len(full_ids), max_new_tokens=max_output_tokens)
+            if compiled is None:
+                compiled = self._compiled_public_decoder(
+                    state, max_input_tokens=len(full_ids), max_new_tokens=max_output_tokens,
+                )
             if compiled is None:
                 raise ModelError("demand preparation requires a complete compiled schedule")
             if self._decode_epochs_enabled():
