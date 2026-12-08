@@ -142,11 +142,16 @@ impl FloatTable {
                 let count = TILE.min(width - first);
                 tile[..count]
                     .copy_from_slice(&self.bytes[row * width + first..row * width + first + count]);
-                for (feature, &byte) in tile[..count].iter().enumerate() {
-                    for token in 0..batch {
-                        let mask = 0u8
-                            .wrapping_sub((selectors[token * stride + row / 8] >> (row % 8)) & 1);
-                        output[token * width + first + feature] ^= byte & mask;
+                for (selector, target) in selectors
+                    .chunks_exact(stride)
+                    .zip(output.chunks_exact_mut(width))
+                {
+                    let mask = 0u8.wrapping_sub((selector[row / 8] >> (row % 8)) & 1);
+                    // Contiguous writes let the compiler vectorize the same
+                    // dense work for both selector values.
+                    for (dst, &byte) in target[first..first + count].iter_mut().zip(&tile[..count])
+                    {
+                        *dst ^= byte & mask;
                     }
                 }
             }
