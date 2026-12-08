@@ -959,6 +959,12 @@ reports 33,105,059,472 fresh private-material bytes across both holders, below t
 unchanged 32 GiB ceiling. Cumulative work is 305,903,231,454 units, 11.29%
 above its unchanged execution ceiling of 274,877,906,944 units.
 
+Linear wavefront traversal (`84df1ad4`) lowers the quote to 223,002,376,158
+work units, 27.10% below the previous quote and 18.87% below the execution
+ceiling. Quoted material, peer frames, and record counts are unchanged.
+The descriptive walk passes these cumulative checks; it does not fund the
+complete topology or run inference.
+
 Even after cumulative admission, the current transport makes a matched WAN run
 long. The follow-up quote with narrower SiLU comparisons reports 26,592,302
 material records per holder. `batch-v1` sends at most 64 records per request and
