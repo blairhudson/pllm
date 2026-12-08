@@ -145,6 +145,11 @@ stream payload during the request; checkpoint delivery is outside that
 window. The comparison requires identical accepted state commitments for
 logits, active KV, history, and token selections.
 
+One matched 4+2 pair passed the verifier and matched all 359,168 audited
+values. Exact-width transport reduced request traffic from 79.78 to 70.57 MB
+(-11.5%). Full-request time was 104.29 s for ring64 and 102.36 s for packed;
+one pair does not establish a latency improvement.
+
 ```sh
 HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.benchmarks.gkm_packed_transport \
   4+2 --output target/gkm-packed-4x2.json

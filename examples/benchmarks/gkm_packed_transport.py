@@ -19,15 +19,11 @@ EXECUTIONS = {
     "ring64": BATCH_EXECUTION,
     "packed": PACKED_BATCH_EXECUTION,
 }
-# Paper 1's raw four IDs; the longer fixture is Qwen's pinned chat rendering of 121 "hello"s.
-LONG_PROMPT_IDS = [
-    151644, 8948, 198, 2610, 525, 1207, 16948, 11, 3465, 553, 54364, 14817, 13,
-    1446, 525, 264, 10950, 17847, 13, 151645, 198, 151644, 872, 198, 14990,
-    *([23811] * 120), 151645, 198, 151644, 77091, 198,
-]
+# Paper 1's four raw IDs. The 150-token fixture uses Qwen's pinned chat template
+# because local token-ID input is limited to 32 tokens by the native prompt seal.
 PROMPTS = {
     "4+2": {"kind": "token_ids", "ids": [785, 3974, 13876, 38835]},
-    "150+8": {"kind": "token_ids", "ids": LONG_PROMPT_IDS},
+    "150+8": "hello" + " hello" * 120,
 }
 
 
