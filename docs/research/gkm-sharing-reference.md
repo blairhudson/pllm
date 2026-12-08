@@ -145,10 +145,21 @@ stream payload during the request; checkpoint delivery is outside that
 window. The comparison requires identical accepted state commitments for
 logits, active KV, history, and token selections.
 
-One matched 4+2 pair passed the verifier and matched all 359,168 audited
-values. Exact-width transport reduced request traffic from 79.78 to 70.57 MB
-(-11.5%). Full-request time was 104.29 s for ring64 and 102.36 s for packed;
-one pair does not establish a latency improvement.
+| Qwen input + output | Ring64 request bytes | Packed request bytes | Traffic reduction | Ring64 full request | Packed full request |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 + 2 | 79,779,101 | 70,568,672 | 11.5% | 104.29 s | 102.36 s |
+| 150 + 8 | 1,061,262,630 | 807,628,947 | 23.9% | 250.39 s | 221.33 s |
+
+Both arms passed the final verifier in each matched pair. The state
+commitments matched across 359,168 audited logit and KV values at 4+2 and
+8,760,320 at 150+8, as did the history and token selections. The 150+8 pair
+used the same matrix kernel and overlapping worker exchanges in both arms.
+Packing saved 253.63 MB (decimal), clearing the 20% traffic target with the
+reusable checkpoint cached. Sampled client peak RSS was 1,880 MiB for ring64
+and 1,839 MiB for packed at 150+8. Each row is one pair on one Apple M5;
+the observed timing difference needs replication. This comparison measures
+an improvement over seeded ring64 GKM, without establishing a ranking
+against other verified inference methods.
 
 ```sh
 HF_HUB_OFFLINE=1 uv run --no-sync python -m examples.benchmarks.gkm_packed_transport \
