@@ -36,7 +36,8 @@ For these three methods, the best full-request evidence has different scope:
 [seeded GKM](#seeded-gkm-on-the-matched-wan-request) completes the verified Qwen
 request on two CPU workers, with fresh verification publication charged in the
 request. The full protected [FuseFSS 4+2 decoder](../../research/fusefss-sdk-reference.md#paper-1-geometry-pinned-qwen-42-pricing)
-stops at admission; the WAN row measures a rescale adaptation.
+passes cumulative pricing and stops at the batch transport's 64 MiB aggregate
+reservation gate; the WAN row measures a rescale adaptation.
 [Maverick's two-level verifier](#maverick-coded-projection-in-a-separate-process)
 has a live tile result; the WAN row omits the batch verifier and local evaluator
 traffic. These rows compare PLLM adaptations rather than the published systems.

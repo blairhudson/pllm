@@ -965,6 +965,14 @@ ceiling. Quoted material, peer frames, and record counts are unchanged.
 The descriptive walk passes these cumulative checks; it does not fund the
 complete topology or run inference.
 
+The installed-wheel topology test then imported the pinned 4+2 program and
+reached transport pricing. With `batch-v1`, the combined reservation was
+69,617,380 bytes against the unchanged 64 MiB ceiling (67,108,864 bytes).
+The 2,508,516-byte shortfall is a live-owner reservation, separate from the
+cumulative material and work checks. The quote includes 2,123,888 bytes for
+native batch queues and 11,014,144 bytes for Python batch overlap. The test
+stopped before host resource reservation, worker launch, or key issuance.
+
 Even after cumulative admission, the current transport makes a matched WAN run
 long. The follow-up quote with narrower SiLU comparisons reports 26,592,302
 material records per holder. `batch-v1` sends at most 64 records per request and
