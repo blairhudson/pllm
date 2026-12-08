@@ -68,6 +68,13 @@ def response_metrics(report, m):
     from .topology_accounting import ACCOUNTING_SCHEMA, accounting_coverage_identity
     provider_lifetime_metrics(report, m)
     client_memory_metrics(report, m)
+    native_memory = report.get("native_process_memory")
+    if isinstance(native_memory, dict) and "sampled_provider_peak_rss_bytes" in native_memory:
+        peak = native_memory["sampled_provider_peak_rss_bytes"]
+        m.metric("providers.sampled_peak_rss", peak,
+                 kind="memory", role="providers", window="startup_through_responses",
+                 scope="same_sample_sum_of_live_provider_process_rss",
+                 reason="complete_provider_rss_unavailable" if peak is None else None)
     coverage = accounting_coverage_identity(report.get("topology_accounting"))
     body_scope = "covered_application_bodies"
     if coverage not in {ACCOUNTING_SCHEMA, "historical_coverage_not_recorded"}:

@@ -1666,6 +1666,7 @@ class ProcessMemorySampler:
         self.interval = interval
         self.stop_event = threading.Event()
         self.peak = 0
+        self.provider_peak = None
         self.samples = 0
         self.max_sample_seconds = 0.0
         self.error = False
@@ -1722,6 +1723,9 @@ class ProcessMemorySampler:
             if set(observed) != native_roles:
                 return
             self.peak = max(self.peak, total)
+            if len(native_roles) > 1:
+                provider_total = total - observed["client"]
+                self.provider_peak = max(self.provider_peak or 0, provider_total)
             self.samples += 1
             from .benchmark_failure import ROLES
             with self._snapshot_lock:
@@ -1778,6 +1782,7 @@ class ProcessMemorySampler:
         return {
             "schema": "pllm.native_process_memory.v1",
             "sampled_total_peak_rss_bytes": None if self.error or not self.samples else self.peak,
+            "sampled_provider_peak_rss_bytes": None if self.error else self.provider_peak,
             "samples": self.samples, "sample_interval_seconds": self.interval,
             "maximum_sample_span_seconds": self.max_sample_seconds,
             "complete": not self.error,

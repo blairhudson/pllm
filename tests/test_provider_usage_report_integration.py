@@ -160,6 +160,7 @@ def ordinary(monkeypatch, tmp_path, offline_benchmark_dashboard):
         # Impossible tiny RSS values must stay sampled only.
         self.samples = 1
         self.peak = 123
+        self.provider_peak = 78
 
     offline_benchmark_dashboard(after_close=topology.close)
     monkeypatch.setattr(sampler, "sample", sample)
@@ -253,8 +254,10 @@ def test_real_owner_finalization_reaches_sdk_and_canonical_report_without_changi
         assert record["peak_rss_bytes"] not in (123, 321, 456)
         assert ordinary.processes[role].stdout.read() == b'D'  # Actual exit includes atexit.
     assert report["native_process_memory"]["sampled_total_peak_rss_bytes"] == 123
+    assert report["native_process_memory"]["sampled_provider_peak_rss_bytes"] == 78
     old_report = deepcopy(report)
     del old_report["provider_lifetime_usage"]
+    del old_report["native_process_memory"]["sampled_provider_peak_rss_bytes"]
     baseline = Measurement({"sampling": ordinary.suite.sampling.to_spec(), "salt": "ab" * 32,
         "inputs": {}, "directory": "."})
     old_bytes = canonical(old_report)
@@ -262,8 +265,11 @@ def test_real_owner_finalization_reaches_sdk_and_canonical_report_without_changi
     assert canonical(old_report) == old_bytes
     added = [row for row in ordinary.measured.metrics if ".lifetime_" in row["id"]]
     assert len(added) == 4
-    assert [row for row in ordinary.measured.metrics if row not in added] == baseline.metrics
+    assert [row for row in ordinary.measured.metrics
+            if row not in added and row["id"] != "providers.sampled_peak_rss"] == baseline.metrics
     metrics = {row["id"]: row for row in ordinary.measured.metrics}
+    assert metrics["providers.sampled_peak_rss"]["value"] == 78
+    assert metrics["providers.sampled_peak_rss"]["window"] == "startup_through_responses"
     assert metrics["preparation.peak_rss"]["value"] == 321
     assert metrics["preparation.peak_rss"]["window"] == "request_windows"
     assert metrics["preparation.cold_cpu"]["value"] == .125

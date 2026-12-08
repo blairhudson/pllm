@@ -260,7 +260,7 @@ def test_cached_sampler_values_are_same_window_and_need_no_abort_scan(monkeypatc
 
 
 def test_native_rss_report_excludes_provider_retirement(monkeypatch):
-    values = {1: 100, 2: 50}
+    values = {1: 100, 2: 50, 3: 25}
 
     def process(pid):
         if pid not in values:
@@ -269,11 +269,12 @@ def test_native_rss_report_excludes_provider_retirement(monkeypatch):
 
     monkeypatch.setattr(benchmark_resources.os, "getpid", lambda: 1)
     monkeypatch.setattr(benchmark_resources.psutil, "Process", process)
-    runtime = NS(_topology=NS(_process_lock=threading.Lock(), _processes={"worker_a": NS(pid=2)}))
+    runtime = NS(_topology=NS(_process_lock=threading.Lock(),
+                             _processes={"worker_a": NS(pid=2), "worker_b": NS(pid=3)}))
     sampler = benchmark_resources.ProcessMemorySampler(runtime, interval=60)
     sampler.start()
     try:
-        values[2] = 75
+        values.update({1: 50, 2: 40, 3: 60})
         sampler.finish_measurement()
     finally:
         del values[2]
@@ -282,6 +283,7 @@ def test_native_rss_report_excludes_provider_retirement(monkeypatch):
     assert report["complete"]
     assert report["samples"] == 2
     assert report["sampled_total_peak_rss_bytes"] == 175
+    assert report["sampled_provider_peak_rss_bytes"] == 100
     assert sampler.failure_snapshot()["sampling_incomplete"]
 
 
