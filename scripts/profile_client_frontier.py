@@ -34,6 +34,8 @@ def main():
     parser.add_argument("--allocations", action="store_true")
     parser.add_argument("--array-owners", action="store_true",
                         help="observe weakly held decoder array roots; excludes temporary native scratch")
+    parser.add_argument("--request-cpu", action="store_true",
+                        help="time SDK request phases with the request thread's CPU clock")
     parser.add_argument("--fusefss", action="store_true",
                         help="profile the corresponding Paper 1 FuseFSS arm, up to 8+8")
     parser.add_argument("--max-output-tokens", type=int, default=8)
@@ -74,9 +76,13 @@ def main():
     from pllm.deployment import LinkConditions, WanConditions
 
     root = Path(__file__).resolve().parents[1]
-    sources = [Path(__file__).resolve(), *(Path(module.__file__).resolve()
-               for module in (bundle_artifacts, client, http_response, model_binding,
-                              paged, semantic_executor, semantic_stages, transformer_client))]
+    modules = [bundle_artifacts, client, http_response, model_binding, paged,
+               semantic_executor, semantic_stages, transformer_client]
+    if args.request_cpu:
+        from pllm import modeling
+        from pllm.runtime import response_execution
+        modules.extend((modeling, response_execution))
+    sources = [Path(__file__).resolve(), *(Path(module.__file__).resolve() for module in modules)]
 
     def source_label(path):
         return str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
@@ -262,6 +268,28 @@ def main():
                             (transformer_client.ClientBundle, "local_token_lookup"),
                             (transformer_client.ClientBundle, "local_linear")):
             array_watch(owner, name)
+
+    if args.request_cpu:
+        original_request = response_execution._execute_bound_run
+
+        @wraps(original_request)
+        def measure_request(*values, **kwargs):
+            token = execution_phase.set("request")
+            try:
+                return timed("total", original_request, *values, **kwargs)
+            finally:
+                execution_phase.reset(token)
+
+        originals.append((response_execution, "_execute_bound_run", original_request))
+        response_execution._execute_bound_run = measure_request
+        for name in ("_count_response_input_tokens", "_compiled_public_decoder",
+                     "_prepared_rows_for_response", "_prepare_inventory", "_make_tokenizer",
+                     "_decoder_continuation"):
+            time_watch(client.RuntimeClient, name, name.strip("_"))
+        for name in ("_compile_runtime_model", "_finite_f32_digest", "_tokenizer_digest"):
+            time_watch(model_binding, name, name.strip("_"))
+        for name in ("coverage", "runtime_schedule", "continuation_schedule"):
+            time_watch(modeling.ModelPlan, name, name)
 
     def interrupted(*_):
         raise KeyboardInterrupt()
