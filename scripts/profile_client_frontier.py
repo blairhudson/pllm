@@ -25,18 +25,27 @@ import weakref
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", required=True, help="trusted Python module:factory")
-    parser.add_argument("--prompt-file", required=True, type=Path)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--experiment", help="trusted Python module:factory")
+    selection.add_argument("--fixed-placement", choices=("4+2", "8+8", "150+8"),
+                           help="profile the staged WAN comparison's fixed-placement arm")
+    parser.add_argument("--prompt-file", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--allocations", action="store_true")
     parser.add_argument("--array-owners", action="store_true",
                         help="observe weakly held decoder array roots; excludes temporary native scratch")
+    parser.add_argument("--fusefss", action="store_true",
+                        help="profile the corresponding Paper 1 FuseFSS arm, up to 8+8")
     parser.add_argument("--max-output-tokens", type=int, default=8)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("output already exists")
+    if (args.experiment is None) != (args.prompt_file is None):
+        parser.error("--prompt-file is required with --experiment only")
     if not 1 <= args.max_output_tokens <= 32:
         parser.error("output bound must be 1..32")
+    if args.fusefss and args.fixed_placement not in ("4+2", "8+8"):
+        parser.error("--fusefss requires --fixed-placement 4+2 or 8+8")
 
     from pllm.runtime.benchmark_memory import process_memory
     phases, events, originals, timings = {}, [], [], {}
@@ -59,17 +68,20 @@ def main():
         tracemalloc.start(1)
     from pllm.runtime import (
         bundle_artifacts, client, http_response, model_binding, paged, semantic_executor,
-        transformer_client,
+        semantic_stages, transformer_client,
     )
     from pllm.runtime.benchmark_cli import run_loopback_benchmark
-    from pllm.deployment import WanConditions
+    from pllm.deployment import LinkConditions, WanConditions
 
     root = Path(__file__).resolve().parents[1]
     sources = [Path(__file__).resolve(), *(Path(module.__file__).resolve()
                for module in (bundle_artifacts, client, http_response, model_binding,
-                               paged, semantic_executor, transformer_client))]
-    source_hashes = {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-                     for path in sources}
+                              paged, semantic_executor, semantic_stages, transformer_client))]
+
+    def source_label(path):
+        return str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+
+    source_hashes = {source_label(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in sources}
 
     def allocation_sample():
         return [{"file": row.traceback[0].filename, "line": row.traceback[0].lineno,
@@ -78,7 +90,7 @@ def main():
 
     def timed(label, function, *values, exchange=False, server=False, **kwargs):
         key = execution_phase.get() + "." + label
-        wall, cpu = time.perf_counter(), time.process_time()
+        wall, cpu, thread_cpu = time.perf_counter(), time.process_time(), time.thread_time()
         received, server_seconds, succeeded = 0, 0., False
         sent = sum(map(len, values[1])) if exchange else 0
         try:
@@ -90,15 +102,18 @@ def main():
             succeeded = True
             return result
         finally:
-            elapsed, compute = time.perf_counter() - wall, time.process_time() - cpu
+            elapsed, compute, thread_compute = (
+                time.perf_counter() - wall, time.process_time() - cpu, time.thread_time() - thread_cpu,
+            )
             with lock:
                 row = timings.setdefault(key, {"calls": 0, "failures": 0,
-                    "wall_seconds": 0., "cpu_seconds": 0., "upload_payload_bytes": 0,
+                    "wall_seconds": 0., "cpu_seconds": 0., "thread_cpu_seconds": 0., "upload_payload_bytes": 0,
                     "download_payload_bytes": 0, "reported_server_seconds": 0.})
                 row["calls"] += 1
                 row["failures"] += int(not succeeded)
                 row["wall_seconds"] += elapsed
                 row["cpu_seconds"] += compute
+                row["thread_cpu_seconds"] += thread_compute
                 row["upload_payload_bytes"] += sent
                 row["download_payload_bytes"] += received
                 row["reported_server_seconds"] += server_seconds
@@ -223,6 +238,24 @@ def main():
         time_watch(transformer_client, name, name)
     for name in ("_from_raw_executor", "clear", "wrap32", "gather_rows", "gather_columns"):
         time_watch(paged.PagedGEMM, name, "paged_" + name.strip("_"))
+    if args.fixed_placement:
+        time_watch(semantic_stages, "_graph_consumers", "stage_consumer_index")
+        if hasattr(model_binding, "_graph_consumers"):
+            time_watch(model_binding, "_graph_consumers", "stage_consumer_index")
+        original_local = transformer_client.ClientBundle.local_linear
+
+        @wraps(original_local)
+        def local_linear(bundle, stage_id, *values, **kwargs):
+            kind = "body_linear" if bundle.stages[stage_id].layer_index is not None else "boundary_linear"
+            token = execution_phase.set(f"{execution_phase.get()}.{kind}")
+            try:
+                return timed("total", original_local, bundle, stage_id, *values, **kwargs)
+            finally:
+                execution_phase.reset(token)
+
+        originals.append((transformer_client.ClientBundle, "local_linear", original_local))
+        transformer_client.ClientBundle.local_linear = local_linear
+        time_watch(semantic_executor.SemanticDecoderRuntime, "_local", "local_operator")
     if args.array_owners:
         for owner, name in ((semantic_executor.SemanticDecoderRuntime, "_local"),
                             (transformer_client.PreparedRemoteLinear, "__call__"),
@@ -233,15 +266,34 @@ def main():
     def interrupted(*_):
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, interrupted)
-    module, factory = args.experiment.split(":", 1)
-    experiment = getattr(importlib.import_module(module), factory)()
     report = None
     try:
+        options = {}
+        wan = WanConditions()
+        output_tokens = args.max_output_tokens
+        if args.fixed_placement:
+            from examples.benchmarks.fusefss_placement import (
+                PROMPTS, WAN, WORKLOADS, fixed_experiment, fusefss_experiment,
+            )
+
+            experiment = fixed_experiment(args.fixed_placement)
+            if args.fusefss:
+                experiment = fusefss_experiment(experiment)
+            experiment = experiment.with_params(deployment__root=str(args.output.with_suffix(".roles")))
+            prompt = PROMPTS[args.fixed_placement]
+            output_tokens = WORKLOADS[args.fixed_placement][1]
+            wan = WAN
+            options = dict(local_dispatch=True, public_model_ready=True,
+                           docker_network=LinkConditions(latency_ms=15),
+                           memory_budget_bytes=8 << 30)
+        else:
+            module, factory = args.experiment.split(":", 1)
+            experiment = getattr(importlib.import_module(module), factory)()
+            prompt = args.prompt_file.read_text().strip()
         report = run_loopback_benchmark(model="unused", model_id=None, tiny=False,
-            experiment=experiment, prompt=args.prompt_file.read_text().strip(),
-            max_output_tokens=args.max_output_tokens, warmups=0, repetitions=1,
+            experiment=experiment, prompt=prompt, max_output_tokens=output_tokens, warmups=0, repetitions=1,
             timeout_seconds=1800, temperature=0, capture_output_digest=True,
-            backend="native", wan=WanConditions(), emulate_wan=True)
+            backend="native", wan=wan, emulate_wan=True, **options)
     finally:
         for owner, name, descriptor in reversed(originals):
             setattr(owner, name, descriptor)
@@ -253,7 +305,7 @@ def main():
         document = {"schema": "pllm.client_frontier_profile.v2", "scope": __doc__,
             "initial": initial, "final": final, "phases": phases, "events": events,
             "phase_timings": timings,
-            "timing_scope": "nested wall and process-wide client CPU; server-reported stage elapsed; "
+            "timing_scope": "nested wall, whole client-process CPU, and calling-thread CPU; server-reported stage elapsed; "
                 "exchange payloads exclude outer HTTP/WebSocket envelopes; pacing and network wait "
                 "are not isolated from provider/serialization time",
             "python_allocations": allocations, "phase_python_allocations": allocation_points,
@@ -262,8 +314,8 @@ def main():
                 "not process RSS, unreturned scratch, or a complete owner inventory",
             "report": report,
             "source_sha256": source_hashes,
-            "sources_unchanged": all(hashlib.sha256(path.read_bytes()).hexdigest()
-                == source_hashes[str(path.relative_to(root))] for path in sources)}
+             "sources_unchanged": all(hashlib.sha256(path.read_bytes()).hexdigest()
+                 == source_hashes[source_label(path)] for path in sources)}
         with args.output.open("x") as stream:
             json.dump(document, stream, indent=2, sort_keys=True, allow_nan=False)
             stream.write("\n")

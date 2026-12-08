@@ -68,6 +68,17 @@ def wan_selection(plan, pipeline, *, input_rows, output_tokens, rtt_ms, public_m
     return tuple(sorted(item["id"] for item in chosen)), score
 
 
+def placed_variant(baseline, name, groups, config, *, rows):
+    if not groups:
+        return baseline.with_params(name=name)
+    components = dict(baseline.pipeline.components)
+    components["placement"] = ClientLinearRoles(layer_roles=groups)
+    pipeline = Pipeline.from_profile(baseline.pipeline.profile, model=baseline.pipeline.model, components=components)
+    variant = baseline.with_params(name=name, pipeline=pipeline)
+    print(f"{name}: {native_placement_check(variant, config, rows=rows)}", flush=True)
+    return variant
+
+
 def comparison(*, output_tokens, rtt_ms, processes, public_model_ready=False):
     source = resolve_huggingface_source(MODEL, revision=REVISION, local_files_only=True)
     model = Model.path(str(source.path), model_id=MODEL)
@@ -84,16 +95,7 @@ def comparison(*, output_tokens, rtt_ms, processes, public_model_ready=False):
     print(f"Selected {len(selected)} groups; estimated net saving {savings / 1e6:.3f} s", flush=True)
     variants = {"paged": baseline}
     for name, groups in (("fixed", fixed), ("wan-aware", selected)):
-        if groups:
-            components = dict(baseline.pipeline.components)
-            components["placement"] = ClientLinearRoles(layer_roles=groups)
-            pipeline = Pipeline.from_profile(baseline.pipeline.profile, model=model, components=components)
-            variant = baseline.with_params(name=name, pipeline=pipeline)
-            evidence = native_placement_check(variant, config, rows=len(PROMPT))
-            print(f"{name}: {evidence}", flush=True)
-            variants[name] = variant
-        else:
-            variants[name] = baseline.with_params(name=name)
+        variants[name] = placed_variant(baseline, name, groups, config, rows=len(PROMPT))
     delay = LinkConditions(latency_ms=rtt_ms / 2)
     cases = tuple(BenchmarkCase(name, BenchmarkTarget.response(
         experiment, backend="native", wan=WAN, link_conditions=delay,
