@@ -501,6 +501,44 @@ def test_bulk_preloads_survive_until_activation_then_use_normal_timeout(
         rendezvous.activate(activation)
 
 
+def test_expiring_session_retires_only_its_own_ready_and_activated_rows(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import pllm.runtime.correction_rendezvous as rendezvous_module
+
+    now = 10.0
+    monkeypatch.setattr(rendezvous_module.time, "monotonic", lambda: now)
+    rendezvous = CorrectionRendezvous(timeout=10, capacity=4, max_bytes=100, session_idle_timeout=5)
+    first = session_authorization(session_id="first")
+    rendezvous.register_session(first)
+    rendezvous.authorize_session(first, len(first.pack()))
+    first_bulk = bulk_correction(rows=2, session_id=first.session_id)
+    rendezvous.preload_bulk(first_bulk, 10)
+    rendezvous.activate(row_activation(first_bulk, 0))
+
+    now = 14.0
+    second = session_authorization(session_id="second")
+    rendezvous.register_session(second)
+    rendezvous.authorize_session(second, len(second.pack()))
+    second_bulk = bulk_correction(rows=2, session_id=second.session_id)
+    rendezvous.preload_bulk(second_bulk, 10)
+
+    now = 16.0
+    stats = rendezvous.stats()
+    assert (stats["sessions"], stats["entries"], stats["bytes"], stats["failures"]) == (1, 2, 10, 2)
+    with pytest.raises(RendezvousError, match="not active"):
+        rendezvous.activate(row_activation(first_bulk, 1))
+
+    async def consume():
+        activation = row_activation(second_bulk, 0)
+        entry = rendezvous.activate(activation)
+        return await rendezvous.correction(activation, entry)
+
+    np.testing.assert_array_equal(asyncio.run(consume()).correction, second_bulk.correction[:1])
+    rendezvous.terminal(second.session_id)
+    assert rendezvous.stats()["bytes"] == 0
+
+
 def test_bulk_preload_metadata_consumption_replay_and_exact_byte_accounting():
     async def scenario():
         authorization = session_authorization()

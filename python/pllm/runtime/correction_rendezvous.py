@@ -23,7 +23,7 @@ class RendezvousError(ProtocolError):
 @dataclass(slots=True)
 class _Entry:
     created: float
-    correction_future: concurrent.futures.Future[CorrectionPush]
+    correction_future: concurrent.futures.Future[CorrectionPush] | None = None
     correction: CorrectionPush | None = None
     correction_bytes: int = 0
     activated: bool = False
@@ -35,6 +35,7 @@ class _Entry:
 class _Session:
     expected: SessionAuthorization
     burned: set[bytes]
+    active: set[bytes]
     last_active: float
     authorized: bool = False
 
@@ -67,6 +68,8 @@ class CorrectionRendezvous:
         self.session_idle_timeout = float(session_idle_timeout)
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, bytes], _Entry] = {}
+        # Ready, unclaimed rows expire with their session, not the attempt timer.
+        self._expiring: set[tuple[str, bytes]] = set()
         self._sessions: dict[str, _Session] = {}
         self._bytes = 0
         self.authorizations = 0
@@ -90,7 +93,7 @@ class CorrectionRendezvous:
             if len(self._sessions) >= self.session_capacity:
                 raise RendezvousError("correction session capacity exceeded")
             self._sessions[authorization.session_id] = _Session(
-                authorization, set(), now
+                authorization, set(), set(), now
             )
 
     def authorize_session(
@@ -118,23 +121,26 @@ class CorrectionRendezvous:
 
     def _cancel_entry_locked(self, entry: _Entry) -> None:
         self._bytes -= entry.correction_bytes
-        entry.correction_future.cancel()
+        if entry.correction_future is not None:
+            entry.correction_future.cancel()
 
     def _burn_locked(self, key: tuple[str, bytes], *, failure: bool = True) -> None:
         entry = self._entries.pop(key, None)
         if entry is not None:
+            self._expiring.discard(key)
             self._cancel_entry_locked(entry)
         session = self._sessions.get(key[0])
         if session is not None:
+            session.active.discard(key[1])
             session.burned.add(key[1])
         if failure:
             self.failures += 1
 
     def _cleanup_locked(self, now: float) -> None:
         cutoff = now - self.timeout
-        for key, entry in list(self._entries.items()):
-            if not entry.preloaded and entry.created <= cutoff:
-                self._burn_locked(key)
+        expired = [key for key in self._expiring if self._entries[key].created <= cutoff]
+        for key in expired:
+            self._burn_locked(key)
         session_cutoff = now - self.session_idle_timeout
         for session_id, session in list(self._sessions.items()):
             if session.last_active <= session_cutoff:
@@ -152,11 +158,10 @@ class CorrectionRendezvous:
             raise RendezvousError("attempt was already consumed or burned")
         entry = self._entries.get(key)
         if entry is None:
-            active_for_session = sum(item[0] == key[0] for item in self._entries)
             if len(self._entries) >= self.capacity:
                 self.failures += 1
                 raise RendezvousError("correction rendezvous capacity exceeded")
-            if len(session.burned) + active_for_session >= session.expected.max_attempts:
+            if len(session.burned) + len(session.active) >= session.expected.max_attempts:
                 self.failures += 1
                 raise RendezvousError("session attempt capacity exceeded")
             entry = _Entry(
@@ -164,6 +169,8 @@ class CorrectionRendezvous:
                 concurrent.futures.Future(),
             )
             self._entries[key] = entry
+            self._expiring.add(key)
+            session.active.add(key[1])
             self.attempts += 1
         return entry
 
@@ -184,8 +191,10 @@ class CorrectionRendezvous:
             entry.correction = correction
             entry.correction_bytes = payload_bytes
             self._bytes += payload_bytes
+            future = entry.correction_future
+            assert future is not None
             try:
-                entry.correction_future.set_result(correction)
+                future.set_result(correction)
             except concurrent.futures.InvalidStateError as exc:
                 self._burn_locked(key)
                 raise RendezvousError("correction arrived after attempt cancellation") from exc
@@ -227,9 +236,8 @@ class CorrectionRendezvous:
                 raise RendezvousError("duplicate correction push")
             if len(self._entries) + correction.rows > self.capacity:
                 raise RendezvousError("correction rendezvous capacity exceeded")
-            active_for_session = sum(key[0] == correction.session_id for key in self._entries)
             if (
-                len(session.burned) + active_for_session + correction.rows
+                len(session.burned) + len(session.active) + correction.rows
                 > session.expected.max_attempts
             ):
                 raise RendezvousError("session attempt capacity exceeded")
@@ -258,16 +266,11 @@ class CorrectionRendezvous:
                     correction=values[row_index : row_index + 1].copy(),
                     server_ns=correction.server_ns,
                 )
-                future: concurrent.futures.Future[CorrectionPush] = (
-                    concurrent.futures.Future()
-                )
-                future.set_result(row_correction)
                 entries.append(
                     (
                         key,
                         _Entry(
                             created=now,
-                            correction_future=future,
                             correction=row_correction,
                             correction_bytes=per_row_bytes + (row_index < remainder),
                             preloaded=True,
@@ -276,6 +279,7 @@ class CorrectionRendezvous:
                 )
 
             self._entries.update(entries)
+            session.active.update(key[1] for key in keys)
             self._bytes += payload_bytes
             session.last_active = now
             self.attempts += correction.rows
@@ -318,6 +322,7 @@ class CorrectionRendezvous:
             if entry.preloaded:
                 entry.created = now
                 entry.preloaded = False
+                self._expiring.add(key)
             entry.activation_metadata = metadata
             if entry.correction is not None and entry.correction.metadata() != metadata:
                 self._burn_locked(key)
@@ -330,9 +335,16 @@ class CorrectionRendezvous:
             if self._entries.get(key) is not entry:
                 raise RendezvousError("attempt was concurrently burned")
             future = entry.correction_future
+            ready = entry.correction
             remaining = max(0.0, self.timeout - (time.monotonic() - entry.created))
         try:
-            correction = await asyncio.wait_for(asyncio.wrap_future(future), remaining)
+            if future is None:
+                assert ready is not None
+                if remaining == 0:
+                    raise asyncio.TimeoutError
+                correction = ready
+            else:
+                correction = await asyncio.wait_for(asyncio.wrap_future(future), remaining)
             if correction.metadata() != self._request_metadata(request):
                 raise RendezvousError("correction and activation metadata mismatch")
         except asyncio.TimeoutError as exc:
@@ -437,18 +449,17 @@ class CorrectionRendezvous:
             self._terminal_locked(session_id)
 
     def _terminal_locked(self, session_id: str) -> None:
-        self._sessions.pop(session_id, None)
-        for key, entry in list(self._entries.items()):
-            if key[0] == session_id:
-                self._entries.pop(key)
-                self._cancel_entry_locked(entry)
-                self.failures += 1
+        session = self._sessions.pop(session_id, None)
+        if session is not None:
+            for attempt_id in session.active:
+                self._burn_locked((session_id, attempt_id))
 
     def close(self) -> None:
         with self._lock:
             for entry in self._entries.values():
                 self._cancel_entry_locked(entry)
             self._entries.clear()
+            self._expiring.clear()
             self._sessions.clear()
             self._bytes = 0
 
