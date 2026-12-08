@@ -973,6 +973,19 @@ cumulative material and work checks. The quote includes 2,123,888 bytes for
 native batch queues and 11,014,144 bytes for Python batch overlap. The test
 stopped before host resource reservation, worker launch, or key issuance.
 
+Bounding the live embedding selector gather to 4 MiB splits each of the
+4- and 5-row selections into two batches without dropping any lookup. The
+pinned topology test then passed native transport pricing at 64,755,428 bytes
+(61.76 MiB). The extra embedding scans raised public copy to 31,949,001,957
+bytes, still below 32 GiB. Cumulative private material, work, and material
+record counts were unchanged.
+
+The next gate rejected the complete topology on free disk: 61,193,276,816
+bytes required, 44,126,167,040 available. The requirement includes
+47,125,050,768 bytes for the two encrypted holder tapes and their separate
+native replay guards. The host passed the memory check. No roles launched
+and no inference results were produced.
+
 Even after cumulative admission, the current transport makes a matched WAN run
 long. The follow-up quote with narrower SiLU comparisons reports 26,592,302
 material records per holder. `batch-v1` sends at most 64 records per request and
@@ -989,6 +1002,10 @@ env -u PYTHONPATH HF_HUB_OFFLINE=1 .venv/bin/python \
   examples/papers/fusefss_resource_quote.py --workload paper-4x2 \
   --work-policy mixed-work-40 --observe-peer-frames \
   --output target/fusefss-paper-4x2-extended-quote.json
+
+env -u PYTHONPATH HF_HUB_OFFLINE=1 HF_HUB_CACHE="$HOME/.cache/huggingface/hub" \
+  PLLM_RUN_FSS_TOPOLOGY_ADMISSION=1 .venv/bin/python -m pytest -o pythonpath= -s \
+  tests/test_fss_checkpoint_admission.py::test_pinned_qwen_paper_workload_topology_admission
 ```
 
 Future ordinary failed benchmark JSON can include optional

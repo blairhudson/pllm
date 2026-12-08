@@ -1699,18 +1699,19 @@ impl Program {
     pub fn capacity(&self) -> Capacity {
         self.source.capacity()
     }
-    /// Public read batching is bounded by existing logical activation geometry.
-    /// The resulting gather owner is priced above and every kernel still checks
-    /// the unchanged combined live envelope before any private execution.
+    /// Bound the resident selector gather independently of logical graph size.
+    /// A smaller batch trades public table scans for lower live memory. The
+    /// compiler charges the gather and the runtime charges every full scan.
     pub(super) fn embedding_batch_rows(&self) -> Result<usize, Error> {
+        const MAX_SELECTOR_BYTES: usize = 4 << 20;
         if self.sequence == 0 || self.vocabulary == 0 {
             return Err(Error::Domain);
         }
         match self.capacity() {
             Capacity::Capsule => Ok(1),
             Capacity::Decoder => {
-                let rows =
-                    (self.capacity().max_graph_values() / self.vocabulary).min(self.sequence);
+                let rows = (MAX_SELECTOR_BYTES / std::mem::size_of::<u64>() / self.vocabulary)
+                    .min(self.sequence);
                 if rows == 0 {
                     return Err(Error::Resource);
                 }

@@ -321,14 +321,14 @@ fn embedding_limit_rejects_before_even_the_first_kernel_or_file_scan() {
 
 #[test]
 fn embedding_bounded_batch_tail_preserves_every_selected_row_and_fresh_kernel() {
-    // Geometry regression, not a trained-model fixture. Five rows require two
+    // Geometry regression, not a trained-model fixture. Five rows require three
     // scans at this vocabulary; the final one-row batch must neither reuse a
     // prior selector nor overwrite any earlier output. Only this node executes.
     let vocabulary = Capacity::Decoder.max_vocabulary();
     let mut p = embedding(Capacity::Decoder, true, false, vocabulary, 1, 5, 1);
-    assert_eq!(p.embedding_batch_rows().unwrap(), 4);
+    assert_eq!(p.embedding_batch_rows().unwrap(), 2);
     p.resources.live_array_bytes_per_party =
-        4 * vocabulary * 8 + 2 * super::super::capacity::SOURCE_READ_BYTES + 4096;
+        2 * vocabulary * 8 + 2 * super::super::capacity::SOURCE_READ_BYTES + 4096;
     struct ClearSelectors {
         invocations: Vec<Context>,
     }
@@ -362,7 +362,7 @@ fn embedding_bounded_batch_tail_preserves_every_selected_row_and_fresh_kernel() 
     assert_eq!(state.resources.kernels, 5);
     assert_eq!(
         state.resources.public_copy_bytes - before,
-        2 * vocabulary * 16 + 5 * 3 * std::mem::size_of::<cache::Stats>()
+        3 * vocabulary * 16 + 5 * 3 * std::mem::size_of::<cache::Stats>()
     );
     drop(state);
     assert_eq!(driver.invocations.len(), 5);
