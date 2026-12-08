@@ -929,7 +929,8 @@ decode. It generated two tokens; it does not exercise the full private decoder.
 
 #### Paper 1 geometry: pinned Qwen 4+2 pricing
 
-The installed-wheel test `test_pinned_qwen_paper_workload_topology_admission`
+Before narrowing SiLU comparisons, the installed-wheel test
+`test_pinned_qwen_paper_workload_topology_admission`
 failed before role launch. Public range construction succeeded; pricing first
 crossed the 32 GiB fresh-material ceiling at the second selection's SiLU
 (node 417, kernel 4699): 34,362,208,400 bytes against 34,359,738,368.
@@ -949,10 +950,25 @@ The higher work limit applies only to description. These totals are neither
 material-wire bytes nor measured WAN traffic, latency or disk use. No dealer
 material was issued and no request or worker was started. Fitting both
 cumulative caps is necessary; full topology funding and accepted generation
-would still need separate validation. Use the
+would still need separate validation. The
 [reusable exact reductions](../../paper/methods/fusefss-decoder-feasibility.md#5-cheapest-reusable-exact-improvements-in-dependency-order)
-to target material and work together. Batching transport alone cannot close
-the fresh-material gap.
+target material and work together.
+
+With narrower SiLU comparisons (`cf336cc4`), the same descriptive quote
+reports 33,105,059,472 fresh private-material bytes across both holders, below the
+unchanged 32 GiB ceiling. Cumulative work is 305,903,231,454 units, 11.29%
+above its unchanged execution ceiling of 274,877,906,944 units.
+
+Even after cumulative admission, the current transport makes a matched WAN run
+long. The follow-up quote with narrower SiLU comparisons reports 26,592,302
+material records per holder. `batch-v1` sends at most 64 records per request and
+the dealer waits for each holder's acknowledgement before sending the next
+request. That requires at least 831,010 serial round trips across both holders:
+**6.93 hours at 30 ms RTT from material-delivery round trips alone**. This is a
+lower bound for the current transport and quoted geometry, not a measurement.
+It excludes bandwidth, key generation, smaller batches, tape writes and
+online peer exchanges. Public checkpoint staging does not remove these fresh
+one-use records from full-request accounting.
 
 ```sh
 env -u PYTHONPATH HF_HUB_OFFLINE=1 .venv/bin/python \
