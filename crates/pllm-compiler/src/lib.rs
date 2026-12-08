@@ -550,50 +550,60 @@ pub fn decoder_coverage(
     {
         *occurrences.entry(operation.operator).or_default() += 1;
     }
-    let reshape_executable = lower_model_reshape_regions(plan, DecoderMode::Prefill).is_ok()
+    // Regional diagnostics only contribute to the report when there is no
+    // admitted whole-decoder schedule. Their separate numeric contracts do not
+    // validate or alter a successfully scheduled runtime.
+    let diagnose_regions = !baseline_runtime_complete;
+    let reshape_executable = diagnose_regions
+        && lower_model_reshape_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_model_reshape_regions(plan, DecoderMode::Decode).is_ok();
-    let residual_executable = lower_model_residual_regions(plan, DecoderMode::Prefill).is_ok()
+    let residual_executable = diagnose_regions
+        && lower_model_residual_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_model_residual_regions(plan, DecoderMode::Decode).is_ok();
-    let output_head_executable = lower_model_output_head_regions(plan, DecoderMode::Prefill)
-        .is_ok()
+    let output_head_executable = diagnose_regions
+        && lower_model_output_head_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_model_output_head_regions(plan, DecoderMode::Decode).is_ok();
-    let last_token_executable = lower_model_last_token_regions(plan, DecoderMode::Prefill).is_ok()
+    let last_token_executable = diagnose_regions
+        && lower_model_last_token_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_model_last_token_regions(plan, DecoderMode::Decode).is_ok();
-    let greedy_executable = lower_model_greedy_token_selection_regions(plan, DecoderMode::Prefill)
-        .is_ok()
+    let greedy_executable = diagnose_regions
+        && lower_model_greedy_token_selection_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_model_greedy_token_selection_regions(plan, DecoderMode::Decode).is_ok();
-    let feedback_executable = lower_model_token_feedback_regions(plan, DecoderMode::Prefill)
-        .is_ok()
+    let feedback_executable = diagnose_regions
+        && lower_model_token_feedback_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_model_token_feedback_regions(plan, DecoderMode::Decode).is_ok();
-    let softmax_executable = lower_model_softmax_q30_regions(plan, DecoderMode::Prefill).is_ok()
+    let softmax_executable = diagnose_regions
+        && lower_model_softmax_q30_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_model_softmax_q30_regions(plan, DecoderMode::Decode).is_ok();
-    let attention_values_executable =
-        lower_model_attention_values_q10_regions(plan, DecoderMode::Prefill).is_ok()
-            && lower_model_attention_values_q10_regions(plan, DecoderMode::Decode).is_ok();
-    let attention_scores_executable =
-        lower_model_attention_scores_q20_regions(plan, DecoderMode::Prefill).is_ok()
-            && lower_model_attention_scores_q20_regions(plan, DecoderMode::Decode).is_ok();
-    let rms_norm_q10_executable = lower_rms_norm_q10_direct_regions(plan, DecoderMode::Prefill)
-        .is_ok()
+    let attention_values_executable = diagnose_regions
+        && lower_model_attention_values_q10_regions(plan, DecoderMode::Prefill).is_ok()
+        && lower_model_attention_values_q10_regions(plan, DecoderMode::Decode).is_ok();
+    let attention_scores_executable = diagnose_regions
+        && lower_model_attention_scores_q20_regions(plan, DecoderMode::Prefill).is_ok()
+        && lower_model_attention_scores_q20_regions(plan, DecoderMode::Decode).is_ok();
+    let rms_norm_q10_executable = diagnose_regions
+        && lower_rms_norm_q10_direct_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_rms_norm_q10_direct_regions(plan, DecoderMode::Decode).is_ok();
-    let gated_multiply_q7_executable =
-        model_gated_multiply_q7_chunked_executable(plan, DecoderMode::Prefill)
-            && model_gated_multiply_q7_chunked_executable(plan, DecoderMode::Decode);
-    let token_lookup_executable = lower_model_token_lookup_q10_regions(plan, DecoderMode::Prefill)
-        .is_ok()
+    let gated_multiply_q7_executable = diagnose_regions
+        && model_gated_multiply_q7_chunked_executable(plan, DecoderMode::Prefill)
+        && model_gated_multiply_q7_chunked_executable(plan, DecoderMode::Decode);
+    let token_lookup_executable = diagnose_regions
+        && lower_model_token_lookup_q10_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_model_token_lookup_q10_regions(plan, DecoderMode::Decode).is_ok();
-    let rms_norm_reference = lower_rms_norm_f32_direct_regions(plan, DecoderMode::Prefill).is_ok()
+    let rms_norm_reference = diagnose_regions
+        && lower_rms_norm_f32_direct_regions(plan, DecoderMode::Prefill).is_ok()
         && lower_rms_norm_f32_direct_regions(plan, DecoderMode::Decode).is_ok();
-    let provenance_q10_coverage = provenance_primitives::model_provenance_q10_coverage(plan);
+    let provenance_q10_coverage =
+        diagnose_regions.then(|| provenance_primitives::model_provenance_q10_coverage(plan));
     let operators = occurrences
         .into_iter()
         .map(|(operator, occurrences)| {
-            let descriptor_coverage = match operator {
-                ModelOperator::RotaryEmbedding => Some(&provenance_q10_coverage.rope),
-                ModelOperator::KvCacheAppend => Some(&provenance_q10_coverage.cache_append),
-                ModelOperator::CacheSuffix => Some(&provenance_q10_coverage.cache_view),
+            let descriptor_coverage = provenance_q10_coverage.as_ref().and_then(|coverage| match operator {
+                ModelOperator::RotaryEmbedding => Some(&coverage.rope),
+                ModelOperator::KvCacheAppend => Some(&coverage.cache_append),
+                ModelOperator::CacheSuffix => Some(&coverage.cache_view),
                 _ => None,
-            };
+            });
             let descriptor_executable = descriptor_coverage.is_some_and(Result::is_ok);
             let executable = baseline_runtime_complete
                 || operator == ModelOperator::Linear
