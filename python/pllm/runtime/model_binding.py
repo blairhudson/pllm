@@ -14,7 +14,7 @@ import msgpack
 import numpy as np
 
 from pllm.configuration import Model, Pipeline
-from pllm.modeling import ModelPlan, lower_model
+from pllm.modeling import DecoderRuntimeSchedule, ModelPlan, lower_model
 from pllm.runtime.quantization import (
     choose_plain_modulus,
     choose_wire_bits,
@@ -259,6 +259,7 @@ class CompiledRuntimeModel:
         "_local_operations",
         "_runtime_config_digest",
         "_canonical_composition",
+        "_runtime_schedule",
         "_runtime_schedule_digest",
         "_stages",
         "_tokenizer_digest",
@@ -282,6 +283,7 @@ class CompiledRuntimeModel:
         local_operations: tuple[str, ...],
         runtime_config_digest: str,
         canonical_composition: bytes,
+        runtime_schedule: DecoderRuntimeSchedule,
         runtime_schedule_digest: str,
         tokenizer_digest: str,
         local_tensors: dict,
@@ -296,6 +298,7 @@ class CompiledRuntimeModel:
         self._local_operations = local_operations
         self._runtime_config_digest = runtime_config_digest
         self._canonical_composition = canonical_composition
+        self._runtime_schedule = runtime_schedule
         self._runtime_schedule_digest = runtime_schedule_digest
         self._tokenizer_digest = tokenizer_digest
         self._local_tensors = local_tensors
@@ -368,8 +371,7 @@ class CompiledRuntimeModel:
 
     def prepared_stage_phase_rows(self, prefill_rows: int, decode_steps: int, *, continuation: bool = False) -> dict[str, dict[str, int]]:
         """Exact schedule row counts before the authorization burn-only minimum."""
-        composition = Pipeline.from_spec(json.loads(self._canonical_composition))
-        schedule = self._plan.runtime_schedule(composition).to_dict()
+        schedule = self._runtime_schedule.to_dict()
         bindings = {op: ((stage.stage_id, stage.role)
                         if self._bundle.stages[stage.stage_id].client_weight is None
                         and not ("private_boundary" in self._bundle.privacy
@@ -1637,10 +1639,15 @@ def _compile_runtime_model(
         raise RuntimeBindingError("client bundle config does not reproduce the model plan")
     if reconstructed.to_dict().get("config_digest") != document.get("config_digest"):
         raise RuntimeBindingError("client bundle config digest does not match the plan")
-    try:
-        runtime_schedule = plan.runtime_schedule(composition)
-    except Exception as exc:
-        raise RuntimeBindingError("native whole-decoder runtime scheduling failed") from exc
+    # The native schedule depends only on the immutable plan and composition.
+    # Revalidate the current bundle against that schedule on every runtime bind.
+    if _previous_binding is not None and canonical_composition == _previous_binding._canonical_composition:
+        runtime_schedule = _previous_binding._runtime_schedule
+    else:
+        try:
+            runtime_schedule = plan.runtime_schedule(composition)
+        except Exception as exc:
+            raise RuntimeBindingError("native whole-decoder runtime scheduling failed") from exc
     runtime_schedule_spec = runtime_schedule.to_dict()
     if (
         not runtime_schedule.complete
@@ -2817,6 +2824,7 @@ def _compile_runtime_model(
         local_operations=tuple(sorted(local_operations)),
         runtime_config_digest=runtime_config_digest,
         canonical_composition=canonical_composition,
+        runtime_schedule=runtime_schedule,
         runtime_schedule_digest=runtime_schedule_digest,
         tokenizer_digest=tokenizer_digest,
         local_tensors=retained_local_tensors,

@@ -613,6 +613,23 @@ def test_runtime_rejects_post_bind_mutation(tmp_path: Path):
     assert runtime.bundle is bundle
 
 
+def test_prepared_demand_and_runtime_reuse_the_bound_schedule(tmp_path, monkeypatch):
+    from pllm.runtime.semantic_stages import scheduled_prepared_phase_rows
+
+    engine, bundle, config = _bundle(tmp_path)
+    plan = _plan(config)
+    composition = _composition()
+    expected = scheduled_prepared_phase_rows(plan, composition, 5, 2)
+    compiled = compile_runtime_model(plan, bundle, composition=composition)
+
+    def unexpected_schedule(*_args):
+        pytest.fail("native scheduling repeated for the same bound plan")
+
+    monkeypatch.setattr(ModelPlan, "runtime_schedule", unexpected_schedule)
+    assert compiled.prepared_stage_phase_rows(5, 2) == expected
+    assert compiled.runtime(_remote(engine, bundle.model_id, bundle)).bundle is bundle
+
+
 def test_token_lookup_has_one_stage_and_rejects_aliases(tmp_path: Path):
     engine, bundle, config = _bundle(tmp_path)
     plan = _plan(config)

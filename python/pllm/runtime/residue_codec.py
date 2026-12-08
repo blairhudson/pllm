@@ -73,7 +73,7 @@ def compiled_row_layout(compiled, *, namespace: str = "offset", packed_input: bo
         widths = stage.output_residue_bits
         if (type(widths) is not bytes or len(widths) != stage.out_features
             or stage.seeded_profile is None
-            or any(not 1 <= width <= stage.seeded_profile.wire_bits for width in widths)):
+            or (widths and (min(widths) < 1 or max(widths) > stage.seeded_profile.wire_bits))):
             raise ProtocolError("compiled stage lacks an exact residue layout")
         maximum_rows = 1 if stage.op == "lm_head" else prefill_rows
         if namespace == "prepared" and (maximum_rows > MAX_ROWS or maximum_rows * stage.out_features > MAX_VALUES):
