@@ -14,7 +14,7 @@ Q12 = 1 << 12
 MASK = (1 << 50) - 1
 
 
-def load_model():
+def load_model(*, prompt=PROMPT, expected_input_tokens=3):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -23,9 +23,9 @@ def load_model():
     model = AutoModelForCausalLM.from_pretrained(
         MODEL.source, dtype=torch.float32, attn_implementation="eager", **options,
     ).eval()
-    tokens = tokenizer(PROMPT, return_tensors="pt", add_special_tokens=False).input_ids
-    if tokens.shape != (1, 3):
-        raise ValueError("expected three tokens from the pinned Qwen tokenizer")
+    tokens = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).input_ids
+    if tokens.shape != (1, expected_input_tokens):
+        raise ValueError(f"expected {expected_input_tokens} tokens from the pinned Qwen tokenizer")
     return model, tokens
 
 

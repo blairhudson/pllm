@@ -34,11 +34,11 @@ installed dependencies and cached checkpoint.
 
 | Example | What runs | Execution boundary |
 |---|---|---|
-| [GKM](gkm.py) | Two workers perform Q11/ring64 linear operations. The client verifies the full response before releasing tokens. The eight-token run uses `--output-tokens 8`. | Full PLLM request; workers receive shares; the client holds clear KV and nonlinear state. |
+| [GKM](gkm.py) | Two CPU workers perform Q11/ring64 linear operations. The client verifies the full response before releasing tokens. | Full PLLM request; the tabled configuration sends full shares and builds fresh verification material. The client holds clear KV and nonlinear state. |
 | [PUMA](puma.py) | Clipped softmax vs. ordinary softmax in matched prepared W8A8 requests. | Full PLLM request; the trusted client applies softmax, and prepared masking relies on non-collusion. |
 | [FuseFSS](fusefss.py) | Secret-shared floor rescale and sign on 32 gated MLP channels in layer zero. | Full prepared PLLM request; the rescale dealer and evaluators run inside the trusted client. |
 | [SIGMA](sigma.py) | Masked-wire Q12 gated SiLU in the two-worker decoder. | Full PLLM request; workers handle masked/shared data and the trusted client holds the remaining decoder state. |
-| [Maverick](maverick.py) | RAA coded delegation for the complete first-layer Q/K/V projection. | Local evaluator receives public weights and masked field elements; the SDK verifies each claim before use. This is an uncertified reference on one trusted host. |
+| [Maverick](maverick.py) | RAA coded delegation for the complete first-layer Q/K/V projection. | Local evaluator receives public weights and masked field elements. The SDK verifies each claim before use. This uncertified reference omits Maverick's two-level batch verifier. |
 | [BumbleBee](bumblebee.py) | BFV lookup and coefficient repacking for every embedding feature. | Full prepared PLLM request; the trusted client holds the public embedding table, selects the vocabulary block, and evaluates the encrypted lookup. |
 | [NEXUS](nexus.py) | Repeated-squaring CKKS softmax on the first head of layer zero. | The SDK max-shifts scores, floors at −16, and retains the decryption key. A local provider process evaluates the encrypted rows. |
 | [THOR](thor.py) | Square/normalize CKKS softmax on the first head of layer zero. | The SDK range-fits scores and retains the decryption key. A local provider process evaluates the encrypted rows. |
@@ -107,6 +107,32 @@ client-facing bytes. The prepared ledger and named-role CPU counters omit the
 local auxiliary evaluators. Simultaneous aggregate remote RSS and disk metrics
 are unavailable for the comparison.
 
+### Compare GKM transport choices
+
+Use the same four-input, two-output WAN workload to compare Paper 1's
+full-share PLLM configuration, seeded ring64 batches, and seeded exact-width
+batches. All three arms use CPU workers, build fresh verification material,
+verify the full response before release, and record full-state commitments.
+Seeded sharing adds a pseudorandom-generator assumption. Compare the two
+seeded arms to isolate packing: the full-share arm uses a different schedule.
+
+```sh
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  uv run --no-sync python -m examples.benchmarks.qwen_paper_sdk gkm-transport \
+  --wan --rtt-ms 30 --public-model-ready --processes 2 \
+  --output target/paper-sdk-wan/gkm-transport.json
+```
+
+### Exercise Maverick and FuseFSS on the same prompt
+
+The [Maverick Protocol 2 probe][maverick-probe] applies the two-level verifier
+to Q/K tiles inside Qwen generation. The [FuseFSS attention probe][fusefss-probe]
+keeps softmax and the weighted value sum on shares across two evaluator
+processes for one Qwen head. The [gated MLP probe][fusefss-gated] uses two
+evaluators through the full first-layer gated activation and down projection.
+These probes measure parts of the source protocols on one host, separately
+from the WAN table.
+
 ### Reproduce the separate Tied Vocabulary Offload study
 
 With the same environment, run the paired local-table and TVO arms:
@@ -126,3 +152,6 @@ The reader also accepts the retained `boundary-session-16x8.json` and
 [qwen]: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775
 [results]: ../../../docs/evidence/framework-study/README.md#all-ten-adaptations-on-qwen25-05b-instruct
 [fusefss-full]: ../../../docs/research/fusefss-sdk-reference.md
+[maverick-probe]: ../../../docs/evidence/framework-study/README.md#maverick-coded-projection-in-a-separate-process
+[fusefss-probe]: ../../../docs/evidence/framework-study/README.md#fusefss-shared-softmax-through-the-value-sum
+[fusefss-gated]: ../../../docs/evidence/framework-study/README.md#full-width-fusefss-gated-silu-through-public-down-projection

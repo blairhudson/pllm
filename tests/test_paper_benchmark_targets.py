@@ -148,6 +148,76 @@ def papers(sdk):
     return {name: importlib.import_module(f"examples.papers.{name}") for name in PAPERS}
 
 
+def test_paper_wan_gkm_transport_uses_admitted_compositions(monkeypatch, tmp_path):
+    from pllm import Experiment
+
+    monkeypatch.syspath_prepend(str(ROOT))
+    runner = importlib.import_module("examples.benchmarks.qwen_paper_sdk")
+    monkeypatch.setattr(runner, "resolve_huggingface_source",
+                        Mock(return_value=SimpleNamespace(path=tmp_path)))
+    capture = Mock()
+    monkeypatch.setattr(runner, "benchmark_suite", capture)
+    output = tmp_path / "gkm-transport.json"
+
+    with pytest.raises(ValueError, match="state audit requires one request"):
+        runner.experiment("gkm-transport", output, requests=2)
+    capture.assert_not_called()
+
+    runner.experiment("gkm-transport", output, wan=True, rtt_ms=30, public_model_ready=True)
+
+    (suite,), options = capture.call_args
+    assert options["output"] == output
+    assert [case.name for case in suite.cases] == ["gkm", "gkm-seeded", "gkm-packed"]
+    for case, sharing, execution in zip(
+        suite.cases,
+        ("full", "seeded", "seeded"),
+        (None, runner.BATCH_EXECUTION, runner.PACKED_BATCH_EXECUTION),
+        strict=True,
+    ):
+        target = case.target.to_spec()["parameters"]
+        experiment = Experiment.from_spec(target["model"]["experiment"])
+        linear = experiment.pipeline.components["linear"].params
+        assert linear["sharing"] == sharing
+        assert linear.get("execution") == execution
+        assert target["state_audit"] and target["public_model_ready"]
+        assert (target["expected_input_tokens"], target["expected_output_tokens"]) == (4, 2)
+        assert options["inputs"][case.name] == {
+            "prompt": {"kind": "token_ids", "ids": [785, 3974, 13876, 38835]},
+        }
+
+
+@pytest.mark.parametrize(
+    ("packed_digest", "comparison", "exit_code"),
+    [("same", "comparable", 0), ("different", "comparable", 1), ("same", "unranked", 1)],
+)
+def test_paper_wan_gkm_transport_requires_state_parity_and_comparable_traffic(
+    monkeypatch, tmp_path, packed_digest, comparison, exit_code,
+):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from examples.benchmarks import qwen_paper_sdk as runner
+
+    results = [
+        SimpleNamespace(to_dict=Mock(return_value={
+            "status": "completed",
+            "execution": {
+                "case": {"name": name},
+                "failure_code": None,
+                "comparison": {"output_digest": digest},
+            },
+        }))
+        for name, digest in (("gkm", "same"), ("gkm-seeded", "same"), ("gkm-packed", packed_digest))
+    ]
+    compare = Mock(return_value={"status": comparison, "process_pairs": 1, "reason": "fixture"})
+    monkeypatch.setattr(runner, "experiment", Mock(return_value=SimpleNamespace(results=results, compare=compare)))
+    monkeypatch.setattr(sys, "argv", ["qwen_paper_sdk", "gkm-transport", "--output", str(tmp_path / "run.json")])
+
+    assert runner.main() == exit_code
+    if packed_digest == "same":
+        compare.assert_called_once_with("gkm-seeded", "gkm-packed", "network.request_all_link_stream_bytes")
+    else:
+        compare.assert_not_called()
+
+
 @pytest.fixture
 def capture(monkeypatch, sdk, papers):
     def pipeline_capture(model, *, components, profile=None):

@@ -18,8 +18,10 @@ from pllm.preparation import PreparedInventory
 from pllm.profiles import MaskedLinearCpu
 from pllm.protocols import ClientBundleTransport
 from pllm.roles import PreparedBoundaryRoles, PrivateLookupAndFullHead
+from pllm.runtime.delegated_protocol import BATCH_EXECUTION, PACKED_BATCH_EXECUTION
 from pllm.runtime.hf_hub import resolve_huggingface_source
 
+from examples.papers.gkm import seeded
 from examples.papers.runnable import (
     bumblebee, cachemir, fusefss, gkm, maverick, nexus, puma, rosetta, sigma, thor,
 )
@@ -29,6 +31,11 @@ PREPARED_ADAPTATIONS = {
     module.__name__.rsplit(".", 1)[-1]: module.configuration
     for module in (bumblebee, cachemir, fusefss, maverick, nexus, rosetta, thor)
 }
+GKM_EXECUTIONS = {
+    "gkm-seeded": BATCH_EXECUTION,
+    "gkm-packed": PACKED_BATCH_EXECUTION,
+}
+DELEGATED_ARMS = {"gkm", "gkm-transport", "sigma", "sigma-radix"}
 
 
 def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=False,
@@ -37,7 +44,9 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
         raise ValueError("compact head and paged bundles are only available for the boundary comparison")
     if rtt_ms is not None and not wan:
         raise ValueError("simulated RTT requires WAN")
-    if public_model_ready and requests != 1 and arm in {"gkm", "sigma", "sigma-radix"}:
+    if arm == "gkm-transport" and requests != 1:
+        raise ValueError("GKM transport state audit requires one request per SDK process")
+    if public_model_ready and requests != 1 and arm in DELEGATED_ARMS:
         raise ValueError("public model staging for GKM or SIGMA requires one request per SDK process")
     delay = None if rtt_ms is None else LinkConditions(latency_ms=rtt_ms / 2)
     model_id = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -50,8 +59,18 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
     budget = ExecutionBudget(requests, 4, output_tokens)
     scenario = (Scenario.cold(max_output_tokens=output_tokens) if requests == 1
                 else Scenario.repeat(count=requests, max_output_tokens=output_tokens))
-    if arm == "gkm":
-        experiments = {"gkm": gkm.configuration()}
+    if arm in {"gkm", "gkm-transport"}:
+        baseline = gkm.configuration()
+        experiments = {"gkm": baseline}
+        if arm == "gkm-transport":
+            seeded_baseline = seeded(model=model, budget=budget)
+            experiments.update({
+                name: seeded_baseline.with_params(
+                    name=name,
+                    pipeline__components__linear__execution=execution,
+                )
+                for name, execution in GKM_EXECUTIONS.items()
+            })
         memory_bytes, timeout_seconds = 10 << 30, 300
     elif arm in {"sigma", "sigma-radix"}:
         baseline = sigma.configuration()
@@ -103,7 +122,7 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
     else:
         raise ValueError(f"unknown paper adaptation: {arm}")
 
-    if public_model_ready and arm not in {"gkm", "sigma", "sigma-radix"}:
+    if public_model_ready and arm not in DELEGATED_ARMS:
         for name, config in experiments.items():
             components = dict(config.pipeline.components)
             components["inventory"] = PreparedInventory("request-sized", refill="on-demand")
@@ -120,6 +139,7 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
                 scenario=scenario,
                 local_dispatch=True,
                 public_model_ready=public_model_ready,
+                state_audit=arm == "gkm-transport",
                 expected_input_tokens=4,
                 expected_output_tokens=output_tokens,
             ),
@@ -145,7 +165,9 @@ def experiment(arm, output, *, requests=1, output_tokens=2, processes=1, wan=Fal
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arm", choices=("gkm", "sigma", "sigma-radix", "puma", "boundary", *PREPARED_ADAPTATIONS))
+    parser.add_argument("arm", choices=(
+        "gkm", "gkm-transport", "sigma", "sigma-radix", "puma", "boundary", *PREPARED_ADAPTATIONS,
+    ))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--requests", type=int, default=1, help="requests in the same SDK session")
     parser.add_argument("--output-tokens", type=int, default=2)
@@ -169,19 +191,33 @@ def main():
         parser.error("--paged-bundles requires the boundary arm")
     if args.rtt_ms is not None and not args.wan:
         parser.error("--rtt-ms requires --wan")
-    if args.public_model_ready and args.requests != 1 and args.arm in {"gkm", "sigma", "sigma-radix"}:
+    if args.arm == "gkm-transport" and args.requests != 1:
+        parser.error("gkm-transport requires --requests 1 for its state audit")
+    if args.public_model_ready and args.requests != 1 and args.arm in DELEGATED_ARMS:
         parser.error("--public-model-ready with GKM or SIGMA requires one request per SDK process")
     report = experiment(args.arm, args.output, requests=args.requests,
                          output_tokens=args.output_tokens, processes=args.processes, wan=args.wan,
                          compact_head=args.compact_head, paged_bundles=args.paged_bundles,
-                          rtt_ms=args.rtt_ms, public_model_ready=args.public_model_ready)
+                         rtt_ms=args.rtt_ms, public_model_ready=args.public_model_ready)
     results = [result.to_dict() for result in report.results]
     for row in results:
         print(
             f"{row['execution']['case']['name']}: {row['status']} ({row['execution']['failure_code']})"
         )
     print(f"Report: {args.output}")
-    return int(any(row["status"] != "completed" for row in results))
+    if any(row["status"] != "completed" for row in results):
+        return 1
+    if args.arm == "gkm-transport":
+        commitments = {row["execution"]["comparison"]["output_digest"] for row in results}
+        if len(commitments) != 1 or None in commitments:
+            print("GKM transport arms disagree on audited state or output")
+            return 1
+        traffic = report.compare("gkm-seeded", "gkm-packed", "network.request_all_link_stream_bytes")
+        if traffic["status"] != "comparable":
+            print(f"GKM packing comparison unranked: {traffic['reason']}")
+            return 1
+        print(f"{traffic['process_pairs']} matched packing pair(s); all three arms agree on state and output")
+    return 0
 
 
 if __name__ == "__main__":

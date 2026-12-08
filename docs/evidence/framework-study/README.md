@@ -339,6 +339,26 @@ uv run python examples/benchmarks/qwen_bumblebee_linear.py \
   --shared-rope --output target/qwen-bumblebee-shared-rope.json
 ```
 
+### Seeded GKM on the matched WAN request
+
+The [three-arm SDK report](qwen-sdk-wan/gkm-transport.json) uses Paper 1's Qwen
+4+2 workload, staged public weights, and simulated 100 Mbps down / 40 Mbps up
+per party with 30 ms RTT. Two fresh processes per arm produced identical
+commitments for every selection's logits, active KV, history, position and
+token, released only after whole-response verification.
+
+| Transport | Request TCP stream traffic, median | Full request, median (range) |
+| --- | ---: | ---: |
+| Full shares, scalar schedule | 87.73 MB | 124.29 s (124.288–124.291) |
+| Seeded shares, ring64 batches | 79.78 MB | 93.45 s (90.54–96.36) |
+| Seeded shares, exact-width batches | 70.57 MB | 92.39 s (90.62–94.17) |
+
+The seeded arms are comparable under the benchmark contract; packing removes
+11.5% of stream bytes in both pairs. The full-share arm uses a different
+schedule and does not assume seeded sharing, so its results are descriptive.
+All arms charge fresh verification publication and run on CPU. See the
+[SDK command](../../../examples/papers/runnable/README.md#compare-gkm-transport-choices).
+
 ### Eight-token verified GKM request
 
 The [Qwen SDK run](qwen-sdk-gkm-eight.json) accepted all eight tokens from a
@@ -647,11 +667,18 @@ overlapped (6.36–6.76 s joined; 6.44–6.45 s split), so this run shows fewer
 rounds without a demonstrated wall-time gain. It covers one MLP layer in a
 same-host reference, with the rest of decoding in the trusted harness.
 
+The [Paper 1 prompt rerun](qwen-fusefss-gated-projection-4x2.json) uses `The quick
+brown fox` and two selections. In both pairs, joined rescale cuts peer
+exchanges from 1,490 to 1,420 while all-role frame bytes increase from 730.29 to
+732.43 MB, including dealer material and public setup. All 4,480 Q24
+values per run match the independent integer oracle; both tokens match FP32.
+Times include the local FP32 decoder and oracle checks.
+
 ```sh
 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   uv run --no-sync python -m examples.benchmarks.qwen_fusefss_gated_projection \
-  --probe "$build_dir/release/examples/fusefss_silu" \
-  --output target/qwen-fusefss-gated-projection.json --samples 2
+  --probe "$build_dir/release/examples/fusefss_silu" --paper-prompt \
+  --output target/qwen-fusefss-gated-projection-4x2.json --samples 2
 ```
 
 #### FuseFSS shared softmax through the value sum

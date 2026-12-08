@@ -12,15 +12,19 @@ from examples.benchmarks.qwen_fusefss_silu import MASK, PROMPT, Q12, generate, l
 from examples.papers.common import MODEL
 
 
+PAPER_PROMPT = "The quick brown fox"
+
+
 def signed(word):
     return (word ^ (1 << 49)) - (1 << 49)
 
 
-def benchmark(executable, samples):
+def benchmark(executable, samples, *, paper_prompt=False):
     import torch
     from torch.nn import functional as F
 
-    model, tokens = load_model()
+    prompt, prompt_tokens = (PAPER_PROMPT, 4) if paper_prompt else (PROMPT, 3)
+    model, tokens = load_model(prompt=prompt, expected_input_tokens=prompt_tokens)
     mlp = model.model.layers[0].mlp
     width, lanes = mlp.down_proj.weight.shape
     if (width, lanes) != (896, 4864) or mlp.down_proj.bias is not None:
@@ -98,7 +102,8 @@ def benchmark(executable, samples):
     return {
         "model": MODEL.source,
         "revision": MODEL.revision,
-        "prompt": PROMPT,
+        "prompt": prompt,
+        "prompt_tokens": prompt_tokens,
         "scope": (
             "Same-host reference covering the entire layer-zero gated MLP activation and down projection. "
             "Trusted harness computes gate/up projections, splits Q12 inputs and issues one-use material. "
@@ -126,10 +131,11 @@ def main():
     parser.add_argument("--probe", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--paper-prompt", action="store_true", help="use Paper 1's four-token prompt")
     args = parser.parse_args()
     if args.samples < 1 or args.output.exists() or not args.output.parent.is_dir():
         parser.error("provide positive --samples and a new output path in an existing directory")
-    report = benchmark(args.probe, args.samples)
+    report = benchmark(args.probe, args.samples, paper_prompt=args.paper_prompt)
     with args.output.open("x") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")

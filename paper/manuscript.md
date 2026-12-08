@@ -148,12 +148,15 @@ operation timed in PLLM; the results compare those adaptations.
 inference across two non-colluding servers; material published by the model
 owner lets the client verify their work [@gupta2026outsourcing]. Our GKM
 request delegates fixed-point linear operations, keeps nonlinear state on
-the client and gates release on whole-response verification. Maverick targets
+the client and gates release on whole-response verification. The main
+configuration sends full shares and builds verification material for each
+request. GKM's evaluated system compresses one share to a seed, reuses
+model-owner commitments and uses GPU workers. Maverick targets
 matrix–vector products with pseudorandom input masks and a batch verification
 protocol that requires no trusted setup [@merbaum2026maverick]. In our
 Maverick request a separate evaluator process on the benchmark host computes
 the first layer's query, key and value projections. The SDK checks each
-projection before use.
+projection before use. This path omits the paper's two-level batch check.
 
 **Computing on shares.** SIGMA uses function secret sharing (FSS): offline
 keys let two online parties evaluate nonlinear functions such as the SiLU activation on
@@ -278,6 +281,42 @@ precision shown among rows with comparable coverage.
 
 :::
 
+## 3.4 Closer matches to three source protocols
+
+**GKM seeded sharing.** On the same Qwen 4+2 WAN workload, with fresh CPU
+processes and an exact state audit in every arm, we compared the main
+full-share configuration, seeded ring64 batches and seeded exact-width
+batches. The two seeded arms expand a share locally from a fresh seed,
+as in the source protocol. Across two runs per arm, median request TCP stream
+traffic was 87.73, 79.78 and 70.57 MB, respectively; median full-request times
+were 124.29, 93.45 and 92.39 s. All six requests passed the final verifier and
+agreed on all logits, active KV, history and token choices. Compare the two
+seeded arms to isolate packing: it saved 11.5% of request traffic in both
+pairs, with one faster and one slower request. The full-share arm uses a
+different schedule and the seeded arms add a pseudorandom-generator
+assumption. All three still charge fresh verification publication and use CPU
+workers.
+
+**Maverick's batch verifier.** A same-host probe uses the two-level check
+on first-layer Q/K tiles during prefill and cached decode, with the same
+prompt and output length. All 640 live outputs match an integer oracle;
+modifying either an original or an auxiliary reply leaves the batch
+unreleased. The selected IDs match FP32. The verifier and evaluator share
+a trusted capsule and use uncertified codes. The probe checks each tile
+batch and does not verify the full decoder.
+
+**FuseFSS across two evaluator processes.** On the same workload, one probe
+keeps softmax and the weighted value sum shared for one attention head;
+all 320 context values match a fixed-point oracle. A second covers all
+4,864 channels of the first gated MLP through SiLU, multiplication,
+signed rescale and down projection. The fused rescale cut peer exchanges
+from 1,490 to 1,420 and increased framed traffic across roles from
+730.29 to 732.43 MB, including dealer material and public setup.
+All 4,480 projected values per run matched an independent integer oracle
+and both selected IDs matched FP32. The Maverick and FuseFSS probes cover
+parts of the decoder on one host; their measurements stay outside the
+WAN request table.
+
 # 4 Interpretation and research directions
 
 **Public provisioning changes which bytes matter.** Staging the public bundle
@@ -316,7 +355,8 @@ measurements from the SDK-process peak.
 **Code and reproduction.** The PLLM source code is available at
 <https://github.com/blairhudson/pllm>. In that repository,
 `examples/papers/runnable/README.md` gives the checkpoint revision, WAN-request
-commands and mapping from SDK report fields to both tables.
+commands, mapping from SDK report fields to both tables, and the
+experiments for Section 3.4.
 
 # Appendix A. FuseFSS in the SDK
 
