@@ -181,11 +181,11 @@ def test_completed_http_pair_is_counted_before_boundary_cancellation():
         if owner.calls == 2:
             raise ProtocolError("cancelled after completed pair", 499)
 
-    def post(*args, **kwargs):
-        owner.calls += 1
-        return b"d"
+    def post_group(*args, **kwargs):
+        owner.calls += 2
+        return b"d", b"d"
 
-    owner.check, owner.post = check, post
+    owner.check, owner._post_group = check, post_group
     with pytest.raises(ProtocolError, match="cancelled"):
         owner.exchange_batch((b"q", b"q"), descriptor)
     snapshot = owner.audit()

@@ -101,8 +101,8 @@ def batch_copy_prices(runtime):
     charged. C-order serialized I remains live in the runtime caller through the
     HTTP/accept call; reserve max(I) separately, without assuming a scalar-row
     serialization allowance can be subtracted. Both request frames survive
-    collection; neither survives into acceptance. Role-one collection also
-    retains role-zero's returned bytes. The binding's lookup Vec<usize> (<=8B)
+    collection; neither survives into acceptance. The two collectors can
+    overlap up through each final bytes copy. The binding's lookup Vec<usize> (<=8B)
     overlaps frame creation and is not a core/native R/S owner.
     """
     batch = batch_contract(runtime)
@@ -122,12 +122,11 @@ def batch_copy_prices(runtime):
         # socket write is issued. Eight chunks price these backend copies apart
         # from the collector's yielded chunk, native scratch and process slack.
         # TLS is unsupported: handshake/OpenSSL/BIO allocation is not proved.
-        backend = BATCH_HTTP_CLIENT_BACKEND_BYTES
+        backend = 2 * BATCH_HTTP_CLIENT_BACKEND_BYTES
         # Keep this descriptor's backend ownership in its phase maximum, not
         # accumulated once per descriptor across the request.
         descriptor_peak = max(q0 + q1 + tokens,
-                              q0 + q1 + 2 * d0 + BATCH_HTTP_CHUNK_BYTES,
-                              q0 + q1 + d0 + 2 * d1 + BATCH_HTTP_CHUNK_BYTES,
+                               q0 + q1 + 2 * (d0 + d1 + BATCH_HTTP_CHUNK_BYTES),
                               d0 + d1 + o) + backend
         client = max(client, descriptor_peak)
         for role, (q, d) in enumerate(zip((q0, q1), (d0, d1), strict=True)):

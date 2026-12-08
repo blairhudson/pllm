@@ -454,6 +454,9 @@ class _Peers:
             raise ProtocolError("GKM request cancelled or timed out", 499)
 
     def post(self, role, action, payload=b"", *, phase, limit, retire=False, expected=None):
+        return self._post_group(action, ((role, payload, limit, expected),), phase=phase, retire=retire)[0]
+
+    def _post_group(self, action, requests, *, phase, retire=False):
         if self.closed:
             raise ProtocolError("GKM worker channels are retired")
         if not retire:
@@ -466,29 +469,41 @@ class _Peers:
                     self.check()
                     await asyncio.sleep(0.01)
 
-            task = watcher = None
+            tasks = []
+            watcher = None
             try:
                 timeout = max(0.0, deadline - time.monotonic())
                 async with asyncio.timeout(timeout):
-                    task = asyncio.create_task(self._post(role, action, payload, phase=phase, limit=limit,
-                                                          timeout=timeout, **({"expected": expected} if expected is not None else {})))
+                    for role, payload, limit, expected in requests:
+                        kwargs = {"expected": expected} if expected is not None else {}
+                        tasks.append(asyncio.create_task(self._post(
+                            role, action, payload, phase=phase, limit=limit, timeout=timeout, **kwargs,
+                        )))
                     if retire:
-                        return await task
+                        return (await tasks[0],)
                     watcher = asyncio.create_task(cancellation())
-                    await asyncio.wait((task, watcher), return_when=asyncio.FIRST_COMPLETED)
-                    if watcher.done():
-                        await watcher
-                    value = await task
+                    pending = set(tasks)
+                    while pending:
+                        done, _ = await asyncio.wait(
+                            (*pending, watcher), return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if watcher in done:
+                            await watcher
+                        pending.difference_update(done)
+                        for task in tasks:
+                            if task in done:
+                                task.result()
                     self.check()
-                    return value
+                    return tuple(task.result() for task in tasks)
             except TimeoutError:
                 raise ProtocolError("GKM request cancelled or timed out", 499) from None
             finally:
-                pending = [item for item in (task, watcher) if item is not None]
-                for item in pending:
+                if watcher is not None:
+                    tasks.append(watcher)
+                for item in tasks:
                     item.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
         try:
             return self.io.run(owned(), timeout=deadline - time.monotonic())
@@ -657,8 +672,11 @@ class _Peers:
                 or any(type(frame) is not bytes or len(frame) != expected
                        for frame, expected in zip(frames, request_lengths, strict=True))):
             raise ProtocolError("GKM batch request length differs from trusted descriptor")
-        replies = tuple(self.post(role, "step", frame, phase="online", limit=expected, expected=expected)
-                        for role, (frame, expected) in enumerate(zip(frames, reply_lengths, strict=True)))
+        requests = tuple((role, frame, expected, expected)
+                         for role, (frame, expected) in enumerate(zip(frames, reply_lengths, strict=True)))
+        # Both role packets are fixed before dispatch. Drain both collectors
+        # before advancing the cursor or handing a reply pair to verification.
+        replies = self._post_group("step", requests, phase="online")
         self.batch_index += 1
         self.batch_exchanges += 1
         self.scalar_claims += descriptor["rows"]

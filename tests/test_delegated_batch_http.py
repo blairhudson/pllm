@@ -50,7 +50,7 @@ def test_copy_phases_do_not_reuse_native_retention_or_scratch():
     value = runtime()
     prices = protocol.batch_copy_prices(value)
     assert prices == {
-        "batch_python_client_peak_bytes": 7 + 9 + 11 + 2 * 13 + (64 << 10) + (512 << 10),
+        "batch_python_client_peak_bytes": 7 + 9 + 2 * (11 + 13 + (64 << 10)) + (1 << 20),
         "batch_python_worker_peak_bytes": {"worker_a": 22 + (1 << 20), "worker_b": 27 + (1 << 20)},
         "batch_runtime_backing_delta_bytes": 16,
         "batch_binding_token_peak_bytes": 0}
@@ -301,18 +301,29 @@ def peers_stub():
     return peers
 
 
-def test_exchange_uses_role_lengths_and_never_encodes_lists():
+def test_exchange_overlaps_bounded_role_calls_and_preserves_reply_order():
     peers = peers_stub()
+    peers.closed = False
+    peers.deadline = transport.time.monotonic() + 1
+    peers.io = SimpleNamespace(run=lambda coro, **kwargs: asyncio.run(coro))
     observed = []
+    completion = []
+    second_finished = asyncio.Event()
 
-    def post(role, action, payload, **kwargs):
+    async def post(role, action, payload, **kwargs):
         observed.append((role, action, payload, kwargs))
+        if role == 0:
+            await second_finished.wait()
+        else:
+            second_finished.set()
+        completion.append(role)
         peers.calls += 1
-        return b"d" * kwargs["expected"]
+        return bytes([role]) * kwargs["expected"]
 
-    peers.post = post
+    peers._post = post
     descriptor = peers.batch_descriptor("linear", 0)
-    assert peers.exchange_batch((b"q" * 7, b"q" * 9), descriptor) == (b"d" * 11, b"d" * 13)
+    assert peers.exchange_batch((b"q" * 7, b"q" * 9), descriptor) == (bytes(11), b"\1" * 13)
+    assert completion == [1, 0]
     assert [(row[0], len(row[2]), row[3]["limit"]) for row in observed] == [(0, 7, 11), (1, 9, 13)]
     assert all(row[1] == "step" and type(row[2]) is bytes for row in observed)
     audit = peers.audit()
@@ -323,12 +334,39 @@ def test_exchange_uses_role_lengths_and_never_encodes_lists():
 
 def test_wrong_batch_request_rejects_before_http():
     peers = peers_stub()
-    peers.post = lambda *a, **k: pytest.fail("wrong role length reached HTTP")
+    peers._post_group = lambda *a, **k: pytest.fail("wrong role length reached HTTP")
     with pytest.raises(ProtocolError):
         peers.exchange_batch((b"q" * 7, b"q" * 8), peers.batch_descriptor("linear", 0))
     with pytest.raises(ProtocolError):
         peers.batch_descriptor("lookup")
     assert peers.batch_index == peers.batch_exchanges == peers.scalar_claims == 0
+
+
+def test_batch_rejection_drains_other_collector_without_advancing():
+    peers = peers_stub()
+    peers.closed = False
+    peers.deadline = transport.time.monotonic() + 1
+    peers.io = SimpleNamespace(run=lambda coro, **kwargs: asyncio.run(coro))
+    collecting = asyncio.Event()
+    retired = []
+
+    async def post(role, *args, **kwargs):
+        if role == 0:
+            await collecting.wait()
+            raise peers._worker_rejection(role, 404)
+        try:
+            collecting.set()
+            await asyncio.Future()
+        finally:
+            retired.append(role)
+
+    peers._post = post
+    with pytest.raises(ProtocolError) as caught:
+        peers.exchange_batch((b"q" * 7, b"q" * 9), peers.batch_descriptor("linear", 0))
+    assert caught.value.request_failure_context["http_status"] == 404
+    assert retired == [1]
+    assert peers.batch_index == peers.batch_exchanges == peers.scalar_claims == 0
+    assert "inference_stage_calls" not in peers.audit()
 
 
 @pytest.mark.parametrize("status,declared,blocks,accepted", [
