@@ -259,6 +259,32 @@ def test_cached_sampler_values_are_same_window_and_need_no_abort_scan(monkeypatc
     assert sampler.failure_snapshot()["sampling_incomplete"] is True
 
 
+def test_native_rss_report_excludes_provider_retirement(monkeypatch):
+    values = {1: 100, 2: 50}
+
+    def process(pid):
+        if pid not in values:
+            raise benchmark_resources.psutil.NoSuchProcess(pid)
+        return NS(create_time=lambda: 0, memory_info=lambda: NS(rss=values[pid]))
+
+    monkeypatch.setattr(benchmark_resources.os, "getpid", lambda: 1)
+    monkeypatch.setattr(benchmark_resources.psutil, "Process", process)
+    runtime = NS(_topology=NS(_process_lock=threading.Lock(), _processes={"worker_a": NS(pid=2)}))
+    sampler = benchmark_resources.ProcessMemorySampler(runtime, interval=60)
+    sampler.start()
+    try:
+        values[2] = 75
+        sampler.finish_measurement()
+    finally:
+        del values[2]
+        report = sampler.stop()
+
+    assert report["complete"]
+    assert report["samples"] == 2
+    assert report["sampled_total_peak_rss_bytes"] == 175
+    assert sampler.failure_snapshot()["sampling_incomplete"]
+
+
 def minimal_runtime():
     return NS(_topology=None, _lock=threading.Lock(), _state={"phase": "starting"},
               _active_run=None, _has_started_run=False, _memory_guard=None)

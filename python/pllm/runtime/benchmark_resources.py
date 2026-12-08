@@ -1670,6 +1670,8 @@ class ProcessMemorySampler:
         self.max_sample_seconds = 0.0
         self.error = False
         self.identities = {}
+        self._sample_lock = threading.RLock()
+        self._measurement = None
         self._snapshot_lock = threading.Lock()
         self._latest = None
         self._latest_at = None
@@ -1677,6 +1679,10 @@ class ProcessMemorySampler:
         self.thread = threading.Thread(target=self._run, name="pllm-process-rss", daemon=True)
 
     def sample(self):
+        with self._sample_lock:
+            self._sample()
+
+    def _sample(self):
         start = time.monotonic()
         self.client_memory_scope.begin_sample()
         topology = self.runtime._topology
@@ -1760,6 +1766,15 @@ class ProcessMemorySampler:
         self.stop_event.set()
         self.thread.join(timeout=5)
         self.sample()
+        return self._measurement if self._measurement is not None else self._report()
+
+    def finish_measurement(self):
+        """Freeze the report before providers exit; keep sampling for cleanup diagnostics."""
+        with self._sample_lock:
+            self.sample()
+            self._measurement = self._report()
+
+    def _report(self):
         return {
             "schema": "pllm.native_process_memory.v1",
             "sampled_total_peak_rss_bytes": None if self.error or not self.samples else self.peak,

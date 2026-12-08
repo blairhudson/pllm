@@ -2305,6 +2305,8 @@ def _run_loopback_benchmark(
                 runs.append(run)
             cold_process_cpu = dashboard_app.state.dashboard_runtime.cold_process_cpu()
             client_body_placement = dashboard_app.state.dashboard_runtime.client_body_placement()
+            if memory_sampler is not None:
+                memory_sampler.finish_measurement()
     except BaseException as exc:
         # Register the semantic operation carrier before fallible normalization;
         # physical custody alone is never permission to import that failure.
