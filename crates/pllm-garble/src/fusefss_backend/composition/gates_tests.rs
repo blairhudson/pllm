@@ -377,7 +377,11 @@ fn protected(plan: &Plan<'_>, inputs: &[i64]) -> Vec<u64> {
                     .shares()
                     .iter()
                     .zip(ob.shares())
-                    .map(|(&x, &y)| x.wrapping_add(y) & MASK)
+                    .enumerate()
+                    .map(|(i, (&x, &y))| {
+                        let bits = plan.output_bits(i).unwrap();
+                        x.wrapping_add(y) & ((1 << bits) - 1)
+                    })
                     .collect();
             }
             _ => panic!("public schedules diverged"),
@@ -388,14 +392,21 @@ fn protected(plan: &Plan<'_>, inputs: &[i64]) -> Vec<u64> {
 #[test]
 fn protected_silu_negative_floor_and_original_phi() {
     let budget = full_budget();
-    for x in [-1, -65, 65] {
-        let (plan, layout) = silu(range(-65, 65), &budget).unwrap();
+    for (bounds, x) in [
+        (range(-65, 65), -1),
+        (range(-65, 65), -65),
+        (range(-65, 65), 65),
+        (range(-32768, 32767), -32768),
+        (range(-65536, 65535), -65536),
+        (range(-65472, 65535), -65472),
+    ] {
+        let (plan, layout) = silu(bounds, &budget).unwrap();
         let words = protected(&plan, &[x]);
         let (floor, index, output) = clear_silu(x);
         assert_eq!(&words[layout.final_outputs], &[output]);
         for (name, slots) in layout.intermediates {
             let expected = match name {
-                "floor" => (floor as u64) & ((1 << 50) - 1),
+                "floor" => (floor as u64) & ((1 << plan.output_bits(slots.start).unwrap()) - 1),
                 "index" => index as u64,
                 _ => unreachable!(),
             };
@@ -430,7 +441,8 @@ fn bounded_silu_cached_and_uncached_match_every_frozen_silu_fixture() {
         assert_eq!(a[0], case["expected"]["output"].as_u64().unwrap());
         for (name, slots) in &layout.intermediates {
             let expected = match *name {
-                "floor" => case["expected"]["floor"].as_i64().unwrap() as u64 & ((1 << 50) - 1),
+                "floor" => case["expected"]["floor"].as_i64().unwrap() as u64
+                    & ((1 << plain.output_bits(slots.start).unwrap()) - 1),
                 "index" => case["expected"]["index"].as_u64().unwrap(),
                 _ => unreachable!(),
             };
@@ -452,8 +464,8 @@ fn bounded_silu_expanded_and_virtual_lanes_keep_original_floor_clamp_and_phi() {
     let xs = [-(1 << 37), -65, 65, (1 << 37) - 1];
     // Independent fixed endpoint/floor controls. Test-build layout is final,
     // floor, index for each lane, NOT grouped output fields across lanes.
-    let expected = [0, (-(1i64 << 31)) as u64 & M, 1023,
-        M - 62, (-2i64) as u64 & M, 2,
+    let expected = [0, 1 << 31, 1023,
+        M - 62, u64::from(u32::MAX - 1), 2,
         34, 1, 1,
         (1 << 37) - 1, (1 << 31) - 1, 1023];
     for tensor in [false, true] {

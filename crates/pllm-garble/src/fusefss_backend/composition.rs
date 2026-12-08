@@ -837,12 +837,12 @@ impl<'a> Builder<'a> {
         Ok(output)
     }
     /// Caller-established semantic index [0,1023], NOT an unchecked public API.
-    /// Sharing modulo 1024 is exact because 1024 divides the A50 modulus.
+    /// Sharing modulo 1024 is exact in any input ring at least 10 bits wide.
     fn bounded_table_lookup(&mut self, value: Value, table_index: usize) -> Result<Value, Error> {
         self.room(1)?;
         let register = self.arithmetic(value)?;
         let table = self.tables.get(table_index).ok_or(Error::Domain)?;
-        if register.bits != 50 || table.bits() != 50 || table.output_bits() != 50
+        if register.bits < 10 || table.bits() != 50 || table.output_bits() != 50
             || table.entries() != 1024
         {
             return Err(Error::Domain);
@@ -1111,7 +1111,7 @@ impl<'a> Plan<'a> {
             return Err(Error::Domain);
         };
         let table = self.tables.get(table).ok_or(Error::Domain)?;
-        if self.register(index)?.bits != 50 || table.bits() != 50
+        if self.register(index)?.bits < 10 || table.bits() != 50
             || table.output_bits() != 50 || table.entries() != 1024
         {
             return Err(Error::Domain);

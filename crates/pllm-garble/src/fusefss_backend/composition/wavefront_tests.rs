@@ -36,8 +36,8 @@ fn bounded_silu_wavefront_cached_and_uncached_keep_frozen_endpoint_outputs() {
         max_entries: 1, max_retained_bytes: MAX_PLAN_BYTES,
     }, &budget).unwrap();
     let xs = [(-(1i64 << 37)) as u64 & MASK, (-65i64) as u64 & MASK, 65, (1 << 37) - 1];
-    let expected = [0, (-(1i64 << 31)) as u64 & MASK, 1023,
-        MASK - 62, (-2i64) as u64 & MASK, 2,
+    let expected = [0, 1 << 31, 1023,
+        MASK - 62, u64::from(u32::MAX - 1), 2,
         34, 1, 1, (1 << 37) - 1, (1 << 31) - 1, 1023];
     for cached in [false, true] {
         let range = gates::InputRange { min: -(1 << 37), max: (1 << 37) - 1 };

@@ -95,11 +95,11 @@ fn bounded_lookup_material_retains_original_table_after_plan_retirement() {
 }
 
 #[test]
-fn bounded_lookup_rejects_non_1024_a50_geometry_without_allocation() {
+fn bounded_lookup_rejects_invalid_table_or_index_geometry_without_allocation() {
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     for (input_bits, table_bits, output_bits, entries) in [
         (50, 50, 50, 1023), (50, 50, 50, 1025),
-        (50, 10, 50, 1024), (50, 50, 49, 1024), (49, 50, 50, 1024),
+        (50, 10, 50, 1024), (50, 50, 49, 1024), (9, 50, 50, 1024),
     ] {
         let mut b = Builder::new([13; 32], b"bounded-geometry", &[input_bits], &budget).unwrap();
         let row = vec![0; entries];

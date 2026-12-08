@@ -205,10 +205,13 @@ fn silu_inner<'a>(
     if lo < -(1i128 << 37) || hi >= 1i128 << 37 {
         return Err(Error::Domain);
     }
-    // abs(floor(X/64)) and both selector differences remain signed50, including
-    // X=-2^37, whose reduced-ring TR word denotes -2^31.
-    let abs = (lo.div_euclid(64)).abs().max((hi.div_euclid(64)).abs());
-    mul(abs, 2)?;
+    let floor_lo = lo.div_euclid(64);
+    let floor_hi = hi.div_euclid(64);
+    // A signed b-bit floor fits exactly when both floor_hi and !floor_lo
+    // fit in b-1 unsigned bits. Keep at least the table's 10 index bits.
+    let magnitude = floor_hi.max(!floor_lo) as u64;
+    let floor_bits = (65 - magnitude.leading_zeros()).max(10) as u8;
+    let clamp = floor_lo.abs().max(floor_hi.abs()) > 1023;
     sub(lo.min(0), 65_536)?;
     signed50(hi.max(0))?;
     let _scratch = budget.reserve(LOWERING_SCRATCH_BYTES)?;
@@ -240,31 +243,33 @@ fn silu_inner<'a>(
         None => b.table(50, source_tables::silu())?,
     };
     let original = b.input(0)?;
-    let x38 = b.narrow(original, 38)?;
-    let y32 = b.convert(
-        x38,
+    let input_bits = floor_bits + 6;
+    let narrowed = b.narrow(original, input_bits)?;
+    let y = b.convert(
+        narrowed,
         Operation::Tr {
             shift: 6,
-            range: SignedRange::full_ring(38)?,
+            range: SignedRange::full_ring(input_bits)?,
         },
-        32,
+        floor_bits,
     )?;
-    let y = b.convert(
-        y32,
-        Operation::SignExtend {
-            range: SignedRange::full_ring(32)?,
-        },
-        50,
-    )?;
-    let negative = b.lt_signed(y, 0)?;
-    let zero = b.constant(50, 0)?;
-    let negated = b.sub(zero, y)?;
-    let absolute = b.select(negative, negated, y)?;
-    let in_table = b.lt_unsigned(absolute, 1024)?;
-    let cap = b.constant(50, 1023)?;
-    let index = b.select(in_table, absolute, cap)?;
+    let negative = b.lt_signed_xor(y, 0)?;
+    let index_sign = b.b2a(negative, floor_bits)?;
+    let index_zero = b.constant(floor_bits, 0)?;
+    let negated = b.sub(index_zero, y)?;
+    // The absolute value of the signed minimum fits as an unsigned word.
+    let absolute = b.select(index_sign, negated, y)?;
+    let index = if clamp {
+        let in_table = b.lt_unsigned(absolute, 1024)?;
+        let cap = b.constant(floor_bits, 1023)?;
+        b.select(in_table, absolute, cap)?
+    } else {
+        absolute
+    };
     let correction = b.bounded_table_lookup(index, table)?;
-    let selected = b.select(negative, zero, original)?;
+    let output_sign = b.b2a(negative, 50)?;
+    let zero = b.constant(50, 0)?;
+    let selected = b.select(output_sign, zero, original)?;
     let result = b.sub(selected, correction)?;
     if let Some((_, split)) = gated {
         let up = b.input(1)?;

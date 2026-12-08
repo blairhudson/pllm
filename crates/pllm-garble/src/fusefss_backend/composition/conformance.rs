@@ -281,7 +281,11 @@ fn run_case(case: &J) -> (J, J) {
             let (values, resources) = run_plan(&plan, &[word], label, &budget);
             let output = values[layout.final_outputs.start];
             let result = if gate == "silu" {
-                json!({"floor":signed(field(&values,&layout,"floor")[0]),
+                let floor = layout.intermediates.iter().find(|(name, _)| *name == "floor")
+                    .unwrap().1.start;
+                let shift = 64 - plan.output_bits(floor).unwrap();
+                let floor = ((values[floor] << shift) as i64) >> shift;
+                json!({"floor":floor,
                     "index":field(&values,&layout,"index")[0],"output":output})
             } else {
                 json!(output)
