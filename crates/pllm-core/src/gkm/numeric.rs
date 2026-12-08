@@ -240,20 +240,23 @@ impl I16Matrix {
         output.fill(0);
         const TILE: usize = 64;
         let mut tile = [0i16; TILE];
-        for row in 0..self.rows {
-            for first in (0..self.columns).step_by(TILE) {
-                let count = TILE.min(self.columns - first);
-                tile[..count].copy_from_slice(
-                    &self.weights[row * self.columns + first..row * self.columns + first + count],
-                );
-                for (feature, &weight) in tile[..count].iter().enumerate() {
-                    let weight = i64::from(weight) as u64;
-                    for token in 0..batch {
-                        let index = token * self.rows + row;
-                        output[index] = output[index].wrapping_add(
-                            weight.wrapping_mul(shares[token * self.columns + first + feature]),
-                        );
-                    }
+        for (row, weights) in self.weights.chunks_exact(self.columns).enumerate() {
+            for (index, weights) in weights.chunks(TILE).enumerate() {
+                let first = index * TILE;
+                let end = first + weights.len();
+                let tile = &mut tile[..weights.len()];
+                tile.copy_from_slice(weights);
+                for (share, target) in shares
+                    .chunks_exact(self.columns)
+                    .zip(output.chunks_exact_mut(self.rows))
+                {
+                    // Traverse contiguous features with the sum held locally.
+                    target[row] = tile.iter().zip(&share[first..end]).fold(
+                        target[row],
+                        |sum, (&weight, &value)| {
+                            sum.wrapping_add((i64::from(weight) as u64).wrapping_mul(value))
+                        },
+                    );
                 }
             }
         }
