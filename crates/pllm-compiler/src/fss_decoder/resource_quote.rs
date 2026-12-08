@@ -4,7 +4,7 @@
 //! No second ledger or Plan builder; constructor admission is not full execution
 //! work/material admission and does not enlarge the native geometry envelope.
 //! Wavefront preadmission covers backing and retained Lookup chunk metadata;
-//! actual-span work remains later. The additive tariff can refuse former fits.
+//! virtual traversal work remains later. The additive tariff can refuse former fits.
 //! Logical accounting only, not physical-memory or full-capacity authority.
 use super::{AdmissionContext, AdmissionFailure, AdmissionGate, AdmissionStage, Capacity, Error, Limits, Resources};
 use pllm_garble::fusefss_backend::composition::{self, cache, wavefront};
@@ -62,7 +62,7 @@ impl<'a> Quote<'a> {
         // S is stored chunks, not tensor virtual lanes. This is a partial
         // cumulative tariff repair only, with the unfunded scope above, not
         // a CPU/time/physical bound or a conversion of NativeCost DCF-bit work.
-        // Primitive internals and predicate/GELU remain held; actual-span
+        // Primitive internals and predicate/GELU remain held; virtual traversal
         // residual is priced separately below.
         // Accepted totals increase: this delta is deliberately not ledger-neutral.
         Self::wave_lookup_metadata(resources, limits, plan.stored_lookup_chunks())?;
@@ -313,8 +313,8 @@ impl<'a> Quote<'a> {
             quote.resources.work = add(quote.resources.work, copies)?;
         }
         if let Some((wave, backing_work)) = wave {
-            // Only the residual is new: tensor virtual lookup/group/hash work
-            // uses actual spans, never span capacity. Backing copies were spent
+            // Only the residual is new: tensor virtual traversal/group/hash
+            // work charges logical instructions. Backing copies were spent
             // before construction under the twelve-known-entrypoint tariff.
             // The additive chunk tariff is separate: NEVER subtract it here.
             let residual = wave.construction_work.checked_sub(backing_work)

@@ -133,8 +133,8 @@ fn online_cost(plan: &Plan<'_>, pc: usize) -> Result<(usize, usize), Error> {
 
 impl<'p, 'a> Schedule<'p, 'a> {
     /// Borrow the original Plan's compact geometry without allocating or hashing.
-    /// Tensor virtual lookup/group/hash work depends on actual spans and is still
-    /// charged postconstruction; this prefix does not fund the whole constructor.
+    /// Tensor virtual traversal/group/hash work is charged separately; this
+    /// prefix does not fund the whole constructor.
     pub fn backing_resources(plan: &Plan<'_>) -> Result<BackingResources, Error> {
         if plan.lookup_chunks >= REFERENCE_MODE_TAG
             && plan.lookup_chunks - REFERENCE_MODE_TAG < MAX_WORK {
@@ -248,31 +248,30 @@ impl<'p, 'a> Schedule<'p, 'a> {
         };
         r.construction_work = backing.construction_work;
         if plan.is_tensor() {
-            // Price virtual address lookup, grouping and hashing separately from
-            // the compact template's depth construction and sort.
+            // Two forward passes over virtual steps: group boundaries, then
+            // resource counting and hashing. Span transitions are amortized
+            // over steps, with no per-step search or expanded backing.
             r.construction_work = add(
                 r.construction_work,
-                mul(
-                    mul(plan.resources.instructions, 64)?,
-                    (result.spans.len().max(1).ilog2() as usize) + 2,
-                )?,
+                mul(plan.resources.instructions, 2 * 64)?,
             )?;
         }
-        let mut offset = 0;
         let mut hash = Sha256::new()
             .chain_update(b"pllm.fss.public-wavefront.v1\0")
             .chain_update(plan.digest);
         if plan.is_tensor() {
             hash.update(b"compact-tensor-frontier.v1\0");
         }
-        while offset < plan.resources.instructions {
-            let end = result.group_end(offset)?;
-            hash.update(((end - offset) as u64).to_le_bytes());
+        let mut active_capacity = result.active_capacity;
+        let mut count = 0;
+        let mut steps = result.steps_from(0).peekable();
+        while steps.peek().is_some() {
+            let len = result.group_len(steps.clone())?;
+            hash.update((len as u64).to_le_bytes());
             let mut rounds = 0;
             let mut bytes = HEADER;
             let mut parties = 0;
-            for index in offset..end {
-                let s = result.step(index).ok_or(Error::Context)?;
+            for s in steps.by_ref().take(len) {
                 hash.update((s.pc as u64).to_le_bytes());
                 hash.update((s.rounds as u64).to_le_bytes());
                 rounds = rounds.max(s.rounds);
@@ -285,15 +284,19 @@ impl<'p, 'a> Schedule<'p, 'a> {
                 parties = add(parties, s.party_bytes)?;
             }
             if rounds != 0 {
-                result.active_capacity = result.active_capacity.max(end - offset);
+                active_capacity = active_capacity.max(len);
                 r.rounds = add(r.rounds, rounds)?;
                 r.frame_bytes_per_party = add(r.frame_bytes_per_party, mul(HEADER, rounds)?)?;
                 r.largest_frame_bytes = r.largest_frame_bytes.max(bytes);
                 r.retained_party_bytes = r.retained_party_bytes.max(parties);
             }
-            offset = end;
+            count = add(count, len)?;
         }
-        if r.primitive_frames != plan.resources.frames_per_party {
+        drop(steps);
+        result.active_capacity = active_capacity;
+        if count != plan.resources.instructions
+            || r.primitive_frames != plan.resources.frames_per_party
+        {
             return Err(Error::Context);
         }
         r.runtime_owner_bytes = add(
@@ -332,6 +335,10 @@ impl<'p, 'a> Schedule<'p, 'a> {
         let span = self
             .spans
             .get(self.spans.partition_point(|s| s.logical_end <= index))?;
+        self.tensor_step(index, span)
+    }
+
+    fn tensor_step(&self, index: usize, span: &Span) -> Option<Step> {
         let width = span.end - span.start;
         let offset = index.checked_sub(span.logical_end - width * self.plan.lanes)?;
         let mut step = *self.steps.get(span.start + offset % width)?;
@@ -339,17 +346,40 @@ impl<'p, 'a> Schedule<'p, 'a> {
         Some(step)
     }
 
+    fn steps_from(&self, start: usize) -> impl Iterator<Item = Step> + Clone + '_ {
+        let mut index = start;
+        let mut spans = self.spans[self.spans.partition_point(|s| s.logical_end <= start)..].iter();
+        let mut span = spans.next();
+        std::iter::from_fn(move || {
+            let step = if self.plan.is_tensor() {
+                let current = span?;
+                if index + 1 == current.logical_end {
+                    span = spans.next();
+                }
+                self.tensor_step(index, current)?
+            } else {
+                *self.steps.get(index)?
+            };
+            index += 1;
+            Some(step)
+        })
+    }
+
     fn group_end(&self, start: usize) -> Result<usize, Error> {
-        let first = self.step(start).ok_or(Error::Context)?;
+        add(start, self.group_len(self.steps_from(start))?)
+    }
+
+    fn group_len(&self, mut steps: impl Iterator<Item = Step>) -> Result<usize, Error> {
+        let first = steps.next().ok_or(Error::Context)?;
         let secret = first.rounds != 0;
-        let mut end = start;
+        let mut len = 0;
         let mut bytes = HEADER;
         let mut parties = 0;
-        while let Some(s) = self.step(end) {
+        for s in std::iter::once(first).chain(steps) {
             if s.depth != first.depth
                 || (s.rounds != 0) != secret
                 || (secret
-                    && end - start
+                    && len
                         == if self.plan.is_tensor() {
                             MAX_TENSOR_ACTIVE
                         } else {
@@ -365,12 +395,12 @@ impl<'p, 'a> Schedule<'p, 'a> {
             }
             bytes = next;
             parties = retained;
-            end += 1;
+            len += 1;
         }
-        if end == start {
+        if len == 0 {
             return Err(Error::Resource);
         }
-        Ok(end)
+        Ok(len)
     }
 
     pub fn resources(&self) -> Resources {
@@ -380,8 +410,7 @@ impl<'p, 'a> Schedule<'p, 'a> {
         self.digest
     }
     pub fn material_steps(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.plan.resources.instructions)
-            .filter_map(|index| self.step(index))
+        self.steps_from(0)
             .filter(|s| s.rounds != 0)
             .map(|s| s.pc)
     }

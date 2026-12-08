@@ -642,6 +642,9 @@ impl SiluAudit {
     }
 }
 
+// The fixture's proved input corridor uses seven one-use steps per lane.
+const SILU_FIXTURE_MATERIAL_STEPS: usize = 7;
+
 fn silu_transport_fixture(mode: crate::fss_decoder::OnlineSchedule) -> (Program, usize, usize) {
     use crate::fss_decoder::{program::Code, RotaryCoefficients};
     use pllm_garble::fusefss_backend::composition::{cache, gates};
@@ -716,7 +719,7 @@ fn silu_transport_fixture(mode: crate::fss_decoder::OnlineSchedule) -> (Program,
         assert_eq!((scalar.input_bits().len(), scalar.output_count()), (1, 1));
         assert!(scalar.repetition_bound() >= 4);
         assert!(scalar.tensor_repetition_bound() >= 4);
-        assert_eq!(scalar.material_steps().count(), 10);
+        assert_eq!(scalar.material_steps().count(), SILU_FIXTURE_MATERIAL_STEPS);
     }
     (program, activation, input)
 }
@@ -763,13 +766,17 @@ fn silu_transport_identity(a: MaterialRequest, b: MaterialRequest) -> bool {
 
 fn silu_transport_material_counts(mode: crate::fss_decoder::OnlineSchedule, dealer: &DealerEndpoint, roles: [&RoleEndpoint; 2]) {
     use std::collections::{BTreeMap, BTreeSet};
-    let invocations = if mode == crate::fss_decoder::OnlineSchedule::Serial { 12 } else { 3 };
-    let pcs = if invocations == 12 { 10 } else { 40 };
+    let steps_per_epoch = 4 * SILU_FIXTURE_MATERIAL_STEPS;
+    let (invocations, pcs) = if mode == crate::fss_decoder::OnlineSchedule::Serial {
+        (12, SILU_FIXTURE_MATERIAL_STEPS)
+    } else {
+        (3, steps_per_epoch)
+    };
     let deliveries = dealer.audit.as_ref().unwrap();
     let mut matched = BTreeSet::new();
     for (role, endpoint) in roles.into_iter().enumerate() {
         let audit = endpoint.audit.as_ref().unwrap();
-        assert_eq!(audit.requests.len(), 120);
+        assert_eq!(audit.requests.len(), 3 * steps_per_epoch);
         let mut unique = BTreeSet::new();
         let mut kernels = BTreeMap::new();
         for &(epoch, request) in &audit.requests {
@@ -789,9 +796,12 @@ fn silu_transport_material_counts(mode: crate::fss_decoder::OnlineSchedule, deal
             assert!(matched.insert(found[0].0));
         }
         assert_eq!(kernels.len(), invocations);
-        assert_eq!(audit.requests.iter().filter(|(epoch, _)| *epoch == 0).count(), 40);
-        assert_eq!(audit.requests.iter().filter(|(epoch, _)| *epoch == 1).count(), 40);
-        assert_eq!(audit.requests.iter().filter(|(epoch, _)| *epoch == 2).count(), 40);
+        for epoch in 0..3 {
+            assert_eq!(
+                audit.requests.iter().filter(|(actual, _)| *actual == epoch).count(),
+                steps_per_epoch,
+            );
+        }
         for requests in kernels.values() {
             assert_eq!(requests.len(), pcs);
             assert_eq!(requests.iter().map(|request| request.pc).collect::<BTreeSet<_>>().len(), pcs);
@@ -800,7 +810,7 @@ fn silu_transport_material_counts(mode: crate::fss_decoder::OnlineSchedule, deal
             }
         }
     }
-    assert_eq!(matched.len(), 240);
+    assert_eq!(matched.len(), 2 * 3 * steps_per_epoch);
 }
 
 fn silu_transport_open_signed(a: &[u64], b: &[u64]) -> Vec<i64> {

@@ -286,6 +286,11 @@ fn compact_tensor_keeps_one_template_with_exact_large_lane_outputs() {
     assert_eq!(wave.steps.len(), single_wave.steps.len());
     assert_eq!(wave.spans.len(), single_wave.spans.len());
     assert!(wave.step(template.resources().instructions).is_none());
+    for start in std::iter::once(0).chain(wave.spans.iter().map(|span| span.logical_end - 1)) {
+        assert!(wave.steps_from(start).eq(
+            (start..template.resources().instructions).map(|i| wave.step(i).unwrap())
+        ));
+    }
     drop(single_wave);
     drop(single);
     assert!(wave.resources().rounds <= 4 * Schedule::new(&expanded).unwrap().resources().rounds);
@@ -501,8 +506,7 @@ fn backing_census_is_allocation_free_and_preserves_native_tariffs() {
         let schedule = Schedule::new(&plan).unwrap();
         let r = schedule.resources();
         let residual = if tensor {
-            64 * plan.resources.instructions
-                * (schedule.spans.len().max(1).ilog2() as usize + 2)
+            2 * 64 * plan.resources.instructions
         } else { 0 };
         assert_eq!(r.construction_work, w0 + residual);
         assert_eq!(r.metadata_bytes, m);
