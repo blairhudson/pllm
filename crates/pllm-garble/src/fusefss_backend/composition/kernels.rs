@@ -1,12 +1,9 @@
 //! Bounded row/output kernels. Bounds are explicit public source contracts, not
 //! secret membership proofs unless the explicit checked-range kernel is used.
 //! No whole-matrix schedule or approximation lives here.
-use super::super::{
-    conversions::{Operation, SignedRange},
-    Budget, Error,
-};
+use super::super::{Budget, Error};
 pub use super::gates::InputRange;
-use super::{Builder, Plan, Value, MAX_INPUTS};
+use super::{Builder, Plan, SignedFloorMode, Value, MAX_INPUTS};
 use sha2::{Digest, Sha256};
 
 const HALF: i128 = 1i128 << 49;
@@ -117,14 +114,7 @@ fn builder(
     Builder::new(binding.source_digest, &contract, &widths[..inputs], budget)
 }
 fn ars12(b: &mut Builder<'_>, raw: Value) -> Result<Value, Error> {
-    b.convert(
-        raw,
-        Operation::Ars {
-            shift: 12,
-            range: SignedRange::full_ring(50)?,
-        },
-        50,
-    )
+    b.signed_floor(raw, 12, SignedFloorMode::Ars)
 }
 fn finish_dot(
     b: Builder<'_>,
@@ -669,6 +659,19 @@ pub fn floor(
     shift: u8,
     budget: &Budget,
 ) -> Result<(Plan<'_>, Metadata), Error> {
+    floor_with_mode(binding, range, shift, SignedFloorMode::Ars, budget)
+}
+
+/// Exact signed floor of an already accumulated ring50 share, before any bias.
+/// Both modes cover the full ring; `range` only declares the output bounds.
+/// Split lowering pays for a second material record and peer opening.
+pub fn floor_with_mode(
+    binding: Binding,
+    range: InputRange,
+    shift: u8,
+    mode: SignedFloorMode,
+    budget: &Budget,
+) -> Result<(Plan<'_>, Metadata), Error> {
     if shift >= 50 {
         return Err(Error::Domain);
     }
@@ -681,18 +684,7 @@ pub fn floor(
     let _scratch = budget.reserve(SCRATCH)?;
     let mut b = builder(binding, h, 1, budget)?;
     let x = b.input(0)?;
-    let y = if shift == 0 {
-        x
-    } else {
-        b.convert(
-            x,
-            Operation::Ars {
-                shift,
-                range: SignedRange::full_ring(50)?,
-            },
-            50,
-        )?
-    };
+    let y = b.signed_floor(x, shift, mode)?;
     Ok((b.finish(&[y])?, metadata(1, output_range)))
 }
 

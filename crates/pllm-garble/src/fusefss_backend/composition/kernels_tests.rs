@@ -10,6 +10,9 @@ mod energy;
 #[path = "kernels_range_tests.rs"]
 mod checked_ranges;
 
+#[path = "kernels_floor_tests.rs"]
+mod signed_floor;
+
 fn binding() -> Binding {
     Binding {
         source_digest: [13; 32],

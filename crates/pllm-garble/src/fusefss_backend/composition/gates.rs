@@ -5,7 +5,7 @@ use super::super::{
     conversions::{Operation, SignedRange},
     Budget, Error,
 };
-use super::{source_tables, Builder, Plan, Value};
+use super::{source_tables, Builder, Plan, SignedFloorMode, Value};
 use sha2::{Digest, Sha256};
 
 const PROFILE: &[u8] = b"fusefss.source-derived-ring50-q12.v1";
@@ -274,32 +274,12 @@ fn silu_inner<'a>(
     if let Some((_, split)) = gated {
         let up = b.input(1)?;
         let product = b.multiply(result, up)?;
-        let result = if split {
-            let truncated = b.convert(
-                product,
-                Operation::Tr {
-                    shift: 12,
-                    range: SignedRange::full_ring(50)?,
-                },
-                38,
-            )?;
-            b.convert(
-                truncated,
-                Operation::SignExtend {
-                    range: SignedRange::full_ring(38)?,
-                },
-                50,
-            )?
+        let mode = if split {
+            SignedFloorMode::TrThenSignExtend
         } else {
-            b.convert(
-                product,
-                Operation::Ars {
-                    shift: 12,
-                    range: SignedRange::full_ring(50)?,
-                },
-                50,
-            )?
+            SignedFloorMode::Ars
         };
+        let result = b.signed_floor(product, 12, mode)?;
         return finish(b, &[result], &[]);
     }
     finish(b, &[result], &[("floor", &[y]), ("index", &[index])])

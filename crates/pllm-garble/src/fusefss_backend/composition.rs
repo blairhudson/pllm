@@ -41,6 +41,15 @@ pub(crate) type Value = usize;
 #[derive(Clone, Copy)]
 pub(crate) struct XorValue(Value);
 
+/// Lowering choices for exact signed floor in the original arithmetic ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignedFloorMode {
+    /// One full-width ARS conversion.
+    Ars,
+    /// TR into the exact quotient ring followed by signed extension.
+    TrThenSignExtend,
+}
+
 #[derive(Clone, Copy)]
 enum ComparisonMode {
     LegacySameWidth,
@@ -579,6 +588,35 @@ impl<'a> Builder<'a> {
                 domain,
             },
         )
+    }
+    pub(crate) fn signed_floor(
+        &mut self,
+        value: Value,
+        shift: u8,
+        mode: SignedFloorMode,
+    ) -> Result<Value, Error> {
+        use conversions::{Operation, SignedRange};
+
+        let bits = self.arithmetic(value)?.bits;
+        if shift >= bits {
+            return Err(Error::Domain);
+        }
+        if shift == 0 {
+            return Ok(value);
+        }
+        let range = SignedRange::full_ring(bits)?;
+        match mode {
+            SignedFloorMode::Ars => self.convert(value, Operation::Ars { shift, range }, bits),
+            SignedFloorMode::TrThenSignExtend => {
+                // Signed and unsigned quotients differ by 0 or 2^(bits-shift).
+                // TR retains their common encoding, covering the entire quotient
+                // ring. Extend the sign with a second, independently issued gate.
+                let quotient_bits = bits - shift;
+                let quotient = self.convert(value, Operation::Tr { shift, range }, quotient_bits)?;
+                let range = SignedRange::full_ring(quotient_bits)?;
+                self.convert(quotient, Operation::SignExtend { range }, bits)
+            }
+        }
     }
     pub(crate) fn multiply(&mut self, left: Value, right: Value) -> Result<Value, Error> {
         self.room(1)?;
