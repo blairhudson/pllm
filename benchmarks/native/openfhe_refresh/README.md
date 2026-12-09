@@ -29,6 +29,7 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
 "$work/cargo/release/pllm-openfhe-refresh-probe" ingress
 "$work/cargo/release/pllm-openfhe-refresh-probe" profile
 /usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-plan
+/usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-public-setup
 ```
 
 - `ingress` runs a small, same-process HYBRID rotate/square control. The
@@ -46,8 +47,13 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
 - `refresh-plan` uses the public bootstrap planner with precompute disabled.
   It checks that no evaluation keys were generated, matches all 18 planned
   automorphism indices to the Rust rotation schedule, and reports a
-  coefficient floor for the keys, transforms, and NTT arrays. It does not
-  reserve memory or run refresh.
+  coefficient floor for the keys, transforms, and NTT arrays, plus the
+  retained transform slots and complex FFT cache for public setup.
+- `refresh-public-setup` builds the pinned public context and the actual
+  4096-slot bootstrap transform tables, with both evaluation-key registries
+  empty before and after precomputation. Run separately to measure setup RSS;
+  it uses about 2.30 GiB on the recorded Apple Silicon host. It does not
+  allocate keys, encrypt, or run refresh.
 - `residual-add-v1` is used by the shared SEAL/OpenFHE experiment. Both
   adapters encrypt an independently computed dense projection fixture and
   the original residual. They consume one projection level, downswitch the

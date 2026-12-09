@@ -138,16 +138,18 @@ CryptoContext<DCRTPoly> refresh_context() {
     params.SetNumLargeDigits(2);
     params.SetSecurityLevel(HEStd_128_classic);
     params.SetSecretKeyDist(UNIFORM_TERNARY);
-    return GenCryptoContext(params);
+    auto context = GenCryptoContext(params);
+    const auto crypto = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    require(context->GetRingDimension() == refresh_ring && crypto->GetNumPartQ() == 2 &&
+                crypto->GetElementParams()->GetParams().size() == 25 && crypto->GetParamsQP()->GetParams().size() == 34,
+            "unexpected refresh basis shape");
+    return context;
 }
 
 uint32_t inspect_refresh_profile(uint64_t* limbs) {
     const auto context = refresh_context();
     const auto crypto = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& qp = crypto->GetParamsQP();
-    require(context->GetRingDimension() == refresh_ring && crypto->GetNumPartQ() == 2 &&
-                crypto->GetElementParams()->GetParams().size() == 25 && qp->GetParams().size() == 34,
-            "unexpected refresh basis shape");
     size_t index = 0;
     for (const auto& limb : qp->GetParams()) {
         limbs[index++] = limb->GetModulus().ConvertToInt();
@@ -156,15 +158,30 @@ uint32_t inspect_refresh_profile(uint64_t* limbs) {
     return qp->GetModulus().GetMSB();
 }
 
-void inspect_refresh_plan(uint32_t* indices, std::size_t count) {
-    const auto context = refresh_context();
+void require_no_evaluation_keys() {
+    require(Context::GetAllEvalAutomorphismKeys().empty() && Context::GetAllEvalMultKeys().empty(),
+            "public setup unexpectedly populated evaluation-key registries");
+}
+
+CryptoContext<DCRTPoly> prepare_refresh_context() {
+    auto context = refresh_context();
     context->Enable(FHE);
     context->EvalBootstrapSetup(refresh_budget, {4, 4}, refresh_slots, 0, false);
+    require_no_evaluation_keys();
+    return context;
+}
+
+void inspect_refresh_plan(uint32_t* indices, std::size_t count) {
+    const auto context = prepare_refresh_context();
     const auto plan = context->GetScheme()->EvalBootstrapKeyMapIndices(context, refresh_slots);
     require(plan.size() == count, "unexpected refresh key map size");
-    require(Context::GetAllEvalAutomorphismKeys().empty() && Context::GetAllEvalMultKeys().empty(),
-            "public planning unexpectedly generated evaluation keys");
     std::copy(plan.begin(), plan.end(), indices);
+}
+
+void check_refresh_public_setup() {
+    const auto context = prepare_refresh_context();
+    context->EvalBootstrapPrecompute(refresh_slots);
+    require_no_evaluation_keys();
 }
 
 // This evaluator receives ciphertexts and a public context, with no decryption key.
@@ -262,6 +279,18 @@ extern "C" int pllm_openfhe_inspect_refresh_plan(uint32_t* indices, std::size_t 
     }
     try {
         inspect_refresh_plan(indices, count);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_check_refresh_public_setup() noexcept {
+    try {
+        check_refresh_public_setup();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

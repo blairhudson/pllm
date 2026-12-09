@@ -257,10 +257,22 @@ key, the key payload is 1292 MiB. The evaluator context also retains four
 ring-sized NTT arrays and two 16-word inverse arrays per limb (68.01 MiB).
 One map, transform tables and NTT arrays therefore have a 3592.01 MiB
 coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
-includes the NTT arrays but excludes keys, transform tables, encrypted
-operators and refresh. These numbers do not bound whole-process peak.
-Scratch and allocation overlap, separate-role custody, and reservation
-through retirement remain prerequisites for refresh.
+ includes the NTT arrays but excludes keys, transform tables, encrypted
+ operators and refresh. These numbers do not bound whole-process peak.
+
+ **Public setup measurement.** The `refresh-public-setup` command built the
+ actual CtS and StC tables for the same profile with both evaluation-key
+ registries empty. The public retained-array floor includes 23.25 MiB of
+ packed complex values in 186 transform plaintexts and 3.125 MiB in the
+ complex FFT cache, in addition to the table coefficients and NTT arrays:
+ 2326.38 MiB in total. With one full key map, the corresponding retained
+ floor is 3618.38 MiB. On the Apple Silicon host, two isolated probe processes
+ peaked at 2354.13 and 2353.19 MiB RSS and took 2.04 and 1.72 seconds
+ respectively (`/usr/bin/time -l`). System Swapouts did not increase in
+ either measurement. This observes table construction and retirement without
+ keys. Key generation and staging, evaluator import, live ciphertext and
+ algebra scratch, separate-role custody, and reservation through retirement
+ remain prerequisites for a refresh run.
 
 Complex-slot qualification remains separate. The pinned sparse
 [CtS-first path](

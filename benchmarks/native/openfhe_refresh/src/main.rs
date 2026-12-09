@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn pllm_openfhe_check_ingress(slots: *const f64, decoded: *mut f64, count: usize) -> i32;
     fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize) -> u32;
     fn pllm_openfhe_inspect_refresh_plan(indices: *mut u32, count: usize) -> i32;
+    fn pllm_openfhe_check_refresh_public_setup() -> i32;
     fn pllm_openfhe_check_residual(
         inputs: *const f64,
         input_words: usize,
@@ -116,6 +117,14 @@ fn inspect_refresh_plan() -> Result<(), &'static str> {
     let transform_payload = 31 * (24 + 23 + 22 + 8 + 7 + 6 + 6 * P_LIMBS) * limb_bytes;
     // Four full roots/preconditioner arrays and two log-sized inverse arrays.
     let ntt_payload = (Q_LIMBS + P_LIMBS) * (4 * limb_bytes + 2 * RING.ilog2() as usize * 8);
+    // Each sparse transform plaintext retains the concatenated complex slots.
+    let complex_bytes = 2 * size_of::<f64>();
+    let transform_slots_payload = 6 * 31 * (2 * RESIDUAL_SLOTS) * complex_bytes;
+    // The ring's complex FFT cache retains rotation indices, primitive root
+    // powers, and forward/inverse twiddles.
+    let half_ring = RING as usize / 2;
+    let fft_payload = half_ring * size_of::<u32>()
+        + (2 * RING as usize + 1 + 2 * (half_ring - 1)) * complex_bytes;
     println!(
         "refresh-plan: automorphisms={}, relinearization=1, key_payload_bytes={}, \
          total_key_payload_bytes={total_key_payload}",
@@ -127,7 +136,21 @@ fn inspect_refresh_plan() -> Result<(), &'static str> {
          floor_bytes={}",
         total_key_payload + transform_payload + ntt_payload
     );
+    println!(
+        "public_setup_payload: retained_transform_slots_bytes={transform_slots_payload}, \
+         fft_cache_bytes={fft_payload}, floor_bytes={}",
+        transform_payload + ntt_payload + transform_slots_payload + fft_payload
+    );
     println!("automorphism_indices={actual:?}");
+    Ok(())
+}
+
+fn check_refresh_public_setup() -> Result<(), &'static str> {
+    // The adapter builds only the pinned public context and bootstrap tables.
+    if unsafe { pllm_openfhe_check_refresh_public_setup() } != 0 {
+        return Err("OpenFHE public refresh setup failed");
+    }
+    println!("refresh-public-setup: transforms_precomputed=true, evaluation_keys=0");
     Ok(())
 }
 
@@ -178,10 +201,10 @@ fn main() -> ExitCode {
         [mode] if mode == "ingress" => check_ingress(),
         [mode] if mode == "profile" => inspect_profile(),
         [mode] if mode == "refresh-plan" => inspect_refresh_plan(),
+        [mode] if mode == "refresh-public-setup" => check_refresh_public_setup(),
         [mode] if mode == "residual-add-v1" => check_residual(),
-        _ => {
-            Err("usage: pllm-openfhe-refresh-probe <ingress|profile|refresh-plan|residual-add-v1>")
-        }
+        _ => Err("usage: pllm-openfhe-refresh-probe \
+             <ingress|profile|refresh-plan|refresh-public-setup|residual-add-v1>"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
