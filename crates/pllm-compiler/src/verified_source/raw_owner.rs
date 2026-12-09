@@ -45,6 +45,10 @@ impl From<crate::original_import::ImportError> for Error {
 #[path = "raw_fixture.rs"]
 mod raw_fixture;
 
+#[allow(dead_code)] // Private metadata qualification; no runtime route.
+#[path = "maverick_source_catalog.rs"]
+mod maverick_source_catalog;
+
 // Child of the raw custody owner, not a parallel source authority. Keeping this
 // private declaration here avoids touching the provider-owned source adapter.
 #[path = "../replicated_decoder/raw_clear_producer.rs"]
