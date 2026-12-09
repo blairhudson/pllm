@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import threading
+from unittest.mock import Mock
 
 import msgpack
 import numpy as np
@@ -11,6 +12,7 @@ from pllm.runtime.tiled_bfv import (
     TiledBFVClient,
     TiledBFVError,
     TiledBFVServer,
+    _pack,
     handoff_bfv_slots_to_shares,
     import_tenseal,
     mask_bfv_slots_to_shares,
@@ -163,6 +165,23 @@ def test_guarded_handoff_rotates_both_rows_then_masks_every_slot(monkeypatch):
     np.testing.assert_array_equal((decoded[destination] + provider) % MODULUS, values[source])
     client._decryptor.decrypt(ciphertext, plain)
     np.testing.assert_array_equal(client.encoder.decode_uint64(plain), values)
+
+
+def test_guarded_decoder_rejects_legacy_response_before_loading_ciphertext(dense_client, monkeypatch):
+    response = _pack(
+        "response",
+        input_width=dense_client.input_width,
+        output_width=dense_client.output_width,
+        streams=1,
+        output_tiles=dense_client.output_tiles,
+        ciphertexts=[b"unused"],
+    )
+    load_ciphertext = Mock()
+    monkeypatch.setattr("pllm.runtime.tiled_bfv._load_with_context", load_ciphertext)
+
+    with pytest.raises(TiledBFVError, match="invalid envelope kind, expected guarded-share-response"):
+        dense_client.decrypt_many([response], [1], guarded_handoff=True)
+    load_ciphertext.assert_not_called()
 
 
 def test_public_server_context_has_no_secret_key(

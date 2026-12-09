@@ -27,6 +27,7 @@ MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 HEADS = 14
 TIMEOUT = 90
+_ORACLE_SHARE_DTYPE = np.dtype("<u8")
 
 
 def _denominators(rows, cached_tokens, rng):
@@ -91,7 +92,7 @@ def _evaluate(connection, oracle, parameters, galois_payload, relin_payload, cou
             connection.send((_save_seal(selected), perf_counter() - started))
             # Separate terminal test-only link. The evaluator never sees the
             # key-owner share; neither share is included in the report.
-            oracle.send_bytes(mask.astype("<u4", copy=False).tobytes())
+            oracle.send_bytes(mask.astype(_ORACLE_SHARE_DTYPE, copy=False).tobytes())
 
 
 def _check_phase(seal, decryptor, encoder, context, connection, oracle, denominators, encrypt):
@@ -107,10 +108,14 @@ def _check_phase(seal, decryptor, encoder, context, connection, oracle, denomina
     output = seal.Plaintext()
     decryptor.decrypt(ciphertext, output)
     positions = [slot + 1 for slot in reciprocal_slots(len(denominators))]
-    client = np.asarray(encoder.decode_uint64(output), dtype=np.int64)[positions]
+    client = np.asarray(encoder.decode_uint64(output), dtype=np.uint64)[positions]
     if not oracle.poll(TIMEOUT):
         raise TimeoutError("BFV reciprocal oracle share did not arrive")
-    provider = np.frombuffer(oracle.recv_bytes(4 * len(denominators)), dtype="<u4")
+    expected_bytes = len(denominators) * _ORACLE_SHARE_DTYPE.itemsize
+    frame = oracle.recv_bytes(expected_bytes)
+    if len(frame) != expected_bytes:
+        raise ValueError("invalid BFV reciprocal oracle share frame length")
+    provider = np.frombuffer(frame, dtype=_ORACLE_SHARE_DTYPE)
     recovered = (client + provider) % MODULUS
     np.testing.assert_array_equal(recovered, [_exact_reciprocal_code(x) for x in denominators])
     return {

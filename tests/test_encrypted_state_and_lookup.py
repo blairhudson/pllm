@@ -1,5 +1,7 @@
 """Numerical regressions for the bounded encrypted operator experiments."""
 import json
+from multiprocessing import Pipe
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -52,6 +54,43 @@ def test_encrypted_denominator_selects_across_cell_boundaries():
     assert report["checked_zero_slots"] == report["degree"] - 23
     assert report["final_noise_budget_bits"] > 0
     assert report["max_abs_reciprocal_error"] < 0.031
+
+
+@pytest.mark.parametrize(
+    "frame, error",
+    [
+        pytest.param(b"\x01" + b"\0" * 3, ValueError, id="short-legacy-lane"),
+        pytest.param(b"\x01" + b"\0" * 7, ValueError, id="short-uint64-lane"),
+        pytest.param(b"\0" * 17, OSError, id="oversized"),
+        pytest.param(b"\x01" + b"\0" * 7 + b"\x02" + b"\0" * 7, None, id="exact"),
+    ],
+)
+def test_bfv_reciprocal_requires_exact_provider_share_frame(monkeypatch, frame, error):
+    from examples.benchmarks import qwen_bfv_reciprocal_shares as reciprocal
+
+    denominators = [1, 1]
+    slots = [slot + 1 for slot in reciprocal.reciprocal_slots(len(denominators))]
+    decoded = np.zeros(reciprocal.DEGREE, dtype=np.uint64)
+    decoded[slots] = [1023, 1022] if error is None else [1023, 1023]
+    seal, decryptor, encoder, connection = Mock(), Mock(), Mock(), Mock()
+    decryptor.invariant_noise_budget.return_value = 1
+    encoder.decode_uint64.return_value = decoded
+    connection.poll.return_value = True
+    connection.recv.return_value = (b"masked", 0.0)
+    monkeypatch.setattr(reciprocal, "_load_with_context", Mock())
+
+    oracle, sender = Pipe(duplex=False)
+    with oracle, sender:
+        sender.send_bytes(frame)
+        args = seal, decryptor, encoder, None, connection, oracle, denominators, lambda _: b"bit"
+        if error is None:
+            assert reciprocal._check_phase(*args)["oracle_share_bytes"] == 16
+        elif error is ValueError:
+            with pytest.raises(ValueError, match="invalid BFV reciprocal oracle share frame length"):
+                reciprocal._check_phase(*args)
+        else:
+            with pytest.raises(OSError, match="bad message length"):
+                reciprocal._check_phase(*args)
 
 
 def test_nexus_softmax_keeps_logit_spread_and_excludes_padding():
