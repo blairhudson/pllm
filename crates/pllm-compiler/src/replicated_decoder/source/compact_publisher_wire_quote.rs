@@ -767,6 +767,31 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
     assert_ne!(different_config.as_slice(), config.as_slice());
     assert_eq!(serde_json::from_slice::<Value>(&different_config).unwrap(),
         serde_json::from_slice::<Value>(config).unwrap());
+    // Observe production routing without replacing its importer or DTO guard.
+    let (result, production) = worker_intake_observation::observe(ManifestQuoteMode::Production, ||
+        SourceRequestImport::new_checked_public(&raw, &experiment, config));
+    assert!(matches!(result, Err(Error::Bounds)));
+    assert_eq!(production.json_imports, 3);
+    // Semantically equal JSON is still refused as a different source.
+    {
+        let _no_source_factory = PolicyFactoryTrap::arm();
+        assert!(matches!(
+            SourceRequestImport::new_checked_public(&raw, &experiment, &different_config),
+            Err(Error::Binding)
+        ));
+        assert!(matches!(
+            SourceRequestImport::new_checked_public(&raw[..raw.len() - 1], &experiment, config),
+            Err(Error::Binding)
+        ));
+        // Escaped duplicate names retain C9 last-value-wins semantics.
+        // The effective config still has to match trusted server bytes.
+        let mut duplicate = raw[..raw.len() - 1].to_vec();
+        duplicate.extend_from_slice(br#","confi\u0067":[0]}"#);
+        assert!(matches!(
+            SourceRequestImport::new_checked_public(&duplicate, &experiment, config),
+            Err(Error::Binding)
+        ));
+    }
     let metered = run_worker(ManifestQuoteMode::LocallyMetered, &raw, &different_config);
     assert!(metered.server_owners_match);
     assert_eq!(metered.used_before, standing);
@@ -920,6 +945,8 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
     assert!(dto.used_before_reserve + dto.payload_bytes + size_of::<OwnedExternalCharge>()
         > pllm_garble::shared_allocation::MAX_ALLOCATION_BYTES);
     assert_eq!(dto.ledger_after, dto.ledger_before, "DTO reservation refusal changed work ledger");
+    assert_eq!(production.dto_reservation,
+        Some((dto.payload_bytes, dto.used_before_reserve, Err(dto.native_error))));
     assert!(dto.used_after_refusal > source.used_after_source_retired);
     assert_eq!(source.used_after_source_retired, success_floor,
         "source retirement must leave only Manifest and standing worker owners");
@@ -1247,9 +1274,8 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
         retained_traversal_bound={witness_bound}, root_baseline={root_baseline}, {quote:?}",
         serde_raw.len());
 
-    // Private borrowed-input entry, not a worker-intake mode. Keep actual
-    // admitted server/config siblings; compare real policy remaining work
-    // without constructing or claiming payment on a new original ledger.
+    // Price the worker's borrowed-input entry with admitted server/config
+    // siblings. Compare policy remaining work without constructing a source.
     let import_sibling = |raw: &[u8]| {
         let original = crate::original_source::acquire_raw(&root, raw).unwrap();
         let working = root.charge_external(legacy_bootstrap).unwrap();
@@ -1276,13 +1302,14 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
     let factories = crate::plan_input::allocation_factories_for_test();
     let copies = crate::original_source::raw_copy_snapshot_for_test().0;
     let short = json::Limits { max_work: expected.work.total - 1, ..limits };
-    assert_eq!(json::construct_borrowed_manifest_c9_for_test(&root, &serde_raw, short).err(),
-        Some(json::BorrowedManifestC9Error::C9(json::Error::WorkLimit)));
+    assert_eq!(json::construct_locally_metered_borrowed(&root, &serde_raw, short).err(),
+        Some(json::MeteredBorrowedError::C9(json::Error::WorkLimit)));
     assert_eq!(crate::original_source::raw_copy_snapshot_for_test().0, copies + 1);
     assert_eq!(crate::plan_input::allocation_factories_for_test(), factories);
     assert_eq!(root.budget().used_bytes(), sibling_floor);
 
-    let prepaid = json::construct_borrowed_manifest_c9_for_test(&root, &serde_raw, limits).unwrap();
+    let exact = json::Limits { max_work: expected.work.total, ..limits };
+    let prepaid = json::construct_locally_metered_borrowed(&root, &serde_raw, exact).unwrap();
     let payload = prepaid.payload();
     assert!(std::ptr::eq(prepaid.budget(), root.budget()));
     assert!(std::ptr::eq(payload.budget(), root.budget()));
@@ -1297,7 +1324,7 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
     let (next_limits, next_storage) = policy(&prepaid);
     assert_eq!(next_storage, prior_storage);
     assert_eq!(prior_limits.max_work - next_limits.max_work, u64::try_from(added).unwrap());
-    eprintln!("Qwen 4+2 private borrowed C9: added={added}, total={}, sibling_floor={sibling_floor}",
+    eprintln!("Qwen 4+2 worker borrowed C9: added={added}, total={}, sibling_floor={sibling_floor}",
         expected.work.total);
     drop(prepaid);
     assert_eq!(root.budget().used_bytes(), sibling_floor);

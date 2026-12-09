@@ -25,7 +25,7 @@ fn bootstrap_peak(floor: usize, raw: &[u8]) -> usize {
 
 #[test]
 fn borrowed_manifest_c9_bounds_length_before_prepay() {
-    use BorrowedManifestC9Error as Stage;
+    use MeteredBorrowedError as Stage;
 
     let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
     let floor = root.budget().used_bytes();
@@ -41,7 +41,7 @@ fn borrowed_manifest_c9_bounds_length_before_prepay() {
         (padded.as_slice(), usize::MAX, Stage::Length),
     ] {
         let caps = Limits { max_source_bytes, max_work: 0, ..limits() };
-        assert_eq!(construct_borrowed_manifest_c9_for_test(&root, raw, caps).err(), Some(expected));
+        assert_eq!(construct_locally_metered_borrowed(&root, raw, caps).err(), Some(expected));
         assert_eq!(root.budget().used_bytes(), floor);
         assert_eq!(root.budget().admitted_peak_bytes(), initial_peak);
         assert_eq!(allocation_factories_for_test(), factories);
@@ -51,7 +51,7 @@ fn borrowed_manifest_c9_bounds_length_before_prepay() {
 
 #[test]
 fn borrowed_manifest_c9_prepay_exact_and_one_short() {
-    use BorrowedManifestC9Error as Stage;
+    use MeteredBorrowedError as Stage;
 
     let acquisition = acquisition_work(RAW);
     for (max_work, expected) in [
@@ -64,7 +64,7 @@ fn borrowed_manifest_c9_prepay_exact_and_one_short() {
         let factories = allocation_factories_for_test();
         let copy_before = raw_copy_snapshot_for_test();
         let caps = Limits { max_work, ..limits() };
-        assert_eq!(construct_borrowed_manifest_c9_for_test(&root, RAW, caps).err(), Some(expected));
+        assert_eq!(construct_locally_metered_borrowed(&root, RAW, caps).err(), Some(expected));
         // Exact A reaches C9 only after raw and bootstrap; no scanner setup
         // debit or replay/build factory fits. A−1 never raises the budget peak.
         let peak = if max_work == acquisition { bootstrap_peak(floor, RAW) } else { initial_peak };
@@ -82,7 +82,7 @@ fn borrowed_manifest_c9_prepay_exact_and_one_short() {
 
 #[test]
 fn borrowed_manifest_c9_raw_window_refusal_precedes_working_refusal() {
-    use BorrowedManifestC9Error as Stage;
+    use MeteredBorrowedError as Stage;
 
     let floor = OwnedBudget::resources().unwrap().initial_reserved_bytes;
     let raw_guard = floor + RAW.len() + size_of::<OwnedExternalCharge>();
@@ -102,7 +102,7 @@ fn borrowed_manifest_c9_raw_window_refusal_precedes_working_refusal() {
         let caps = Limits { max_work: acquisition_work(RAW), ..limits() };
         let factories = allocation_factories_for_test();
         let copy_before = raw_copy_snapshot_for_test();
-        assert_eq!(construct_borrowed_manifest_c9_for_test(&root, RAW, caps).err(), Some(expected));
+        assert_eq!(construct_locally_metered_borrowed(&root, RAW, caps).err(), Some(expected));
         assert_eq!(root.budget().admitted_peak_bytes(), peak);
         assert_eq!(root.budget().used_bytes(), floor);
         // The factory hook sees C9 only. The raw hook counts completed copies,
@@ -118,7 +118,7 @@ fn borrowed_manifest_c9_raw_window_refusal_precedes_working_refusal() {
 
 #[test]
 fn borrowed_manifest_c9_whole_exact_one_short_and_owner_parity() {
-    use BorrowedManifestC9Error as Stage;
+    use MeteredBorrowedError as Stage;
 
     let caps = limits();
     let baseline_root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
@@ -139,7 +139,7 @@ fn borrowed_manifest_c9_whole_exact_one_short_and_owner_parity() {
     let copy_before = raw_copy_snapshot_for_test().0;
     let short = Limits { max_work: resources.work.total - 1, ..caps };
     assert_eq!(
-        construct_borrowed_manifest_c9_for_test(&root, RAW, short).err(),
+        construct_locally_metered_borrowed(&root, RAW, short).err(),
         Some(Stage::C9(Error::WorkLimit)),
     );
     assert_eq!(allocation_factories_for_test(), factories);
@@ -148,7 +148,7 @@ fn borrowed_manifest_c9_whole_exact_one_short_and_owner_parity() {
     assert_eq!(raw_copy_snapshot_for_test().0, copy_before + 1);
 
     let exact = Limits { max_work: resources.work.total, ..caps };
-    let out = construct_borrowed_manifest_c9_for_test(&root, RAW, exact).unwrap();
+    let out = construct_locally_metered_borrowed(&root, RAW, exact).unwrap();
     let actual = out.payload();
     assert_eq!(allocation_factories_for_test() - factories, c9_factories);
     assert_eq!(actual.counts(), expected.counts());

@@ -33,7 +33,7 @@ pub(super) fn debit(raw: &[u8]) -> Result<u128, Error> {
     // Never spend a quote-time count as replay authority. Reclassify the exact
     // immutable replay span immediately before the real Builder meter/factory.
     if PAIRED.with(|state| state.get().is_some())
-        && super::super::bounded_integer_spelling_for_test(raw)
+        && super::super::bounded_integer_spelling(raw)
     {
         wide_add(super::super::wide_mul(raw.len() as u128, 6)?, 4)
     } else {
@@ -498,7 +498,7 @@ fn local_quote_matches_legacy_value_and_census_with_duplicate_cleanup() {
     assert_eq!(old.work.numeric - quoted.work.numeric, 2098);
     assert_eq!(quoted.work.census, old.work.census);
     // Root width 4, overwritten width 11, retained width 12, and empty width 0.
-    let expected = fresh_small_map_payload_for_test(old.required_working_payload + local_bootstrap_extra().unwrap(), 15).unwrap();
+    let expected = fresh_small_map_payload(old.required_working_payload + local_bootstrap_extra().unwrap(), 15).unwrap();
     assert_eq!(quoted.required_working_payload, expected);
     drop((legacy, local));
     assert_eq!(root.budget().used_bytes(), initial);

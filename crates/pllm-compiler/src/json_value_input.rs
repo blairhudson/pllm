@@ -229,16 +229,6 @@ impl ValueQuote {
     /// working charge; the raw owner remains live until those borrows retire.
     /// Errors are fixed Copy codes, never a formatted serde diagnostic.
     pub fn construct(self) -> Result<OwnedCharged<ImportedValue>, Error> {
-        self.construct_selected(
-            #[cfg(test)]
-            None,
-        )
-    }
-
-    fn construct_selected(
-        self,
-        #[cfg(test)] local: Option<super::ScanObservation>,
-    ) -> Result<OwnedCharged<ImportedValue>, Error> {
         // Live path retains its independent quote and construction checks.
         let mut meter = Meter {
             used: self.resources.work.quotation,
@@ -247,17 +237,14 @@ impl ValueQuote {
         meter.pay(self.resources.work.construction)?;
         meter.pay(self.resources.work.numeric)?;
         meter.pay(self.resources.work.census)?;
-        self.construct_paid(
-            #[cfg(test)]
-            local,
-        )
+        self.construct_paid(None)
     }
 
     // Only called after all future slices have been admitted, before resize or
-    // any factory. The inactive witness reaches this tail without a new meter.
+    // any factory. The selected path reaches this tail on its original meter.
     fn construct_paid(
         self,
-        #[cfg(test)] local: Option<super::ScanObservation>,
+        local: Option<super::ScanObservation>,
     ) -> Result<OwnedCharged<ImportedValue>, Error> {
         let Self {
             original,
@@ -283,9 +270,6 @@ impl ValueQuote {
                 counts,
                 work: resources.work,
             };
-            #[cfg(not(test))]
-            let value = run.run();
-            #[cfg(test)]
             let value = match local {
                 Some(facts) => run.run_local(facts),
                 None => run.run(),
@@ -486,8 +470,7 @@ fn observe_fresh_small_maps_for_test(
     Ok((counts, observation))
 }
 
-#[cfg(test)]
-fn fresh_small_map_payload_for_test(
+fn fresh_small_map_payload(
     legacy_payload: usize,
     saved_tree_nodes: usize,
 ) -> Result<usize, Error> {
@@ -518,7 +501,7 @@ pub(crate) fn compare_fresh_small_map_quote_for_test(
     let (counts, observation) = observe_fresh_small_maps_for_test(original, working, limits)?;
     let legacy_payload = payload(counts)?;
     let fresh_payload =
-        fresh_small_map_payload_for_test(legacy_payload, observation.saved_tree_nodes)?;
+        fresh_small_map_payload(legacy_payload, observation.saved_tree_nodes)?;
     let fresh_through_build_work = if fresh_payload > limits.max_payload_bytes {
         Err(Error::Capacity)
     } else {
@@ -665,14 +648,11 @@ fn quote_resources(
 // hand-off, plus per-number dispatch, tag fetch/check and tariff selection.
 // The ordinary build slice already includes ONE measured replay scan, including
 // its local object/number events. The numeric slice ONLY funds Number helpers.
-#[cfg(test)]
 const LOCAL_QUOTE_CONTROL: u128 = 8;
-#[cfg(test)]
 fn local_build_control(counts: SourceCounts) -> Result<u128, Error> {
     wide_add(24, super::wide_mul(4, counts.numbers as u128)?)
 }
 
-#[cfg(test)]
 fn local_bootstrap_extra() -> Result<usize, Error> {
     use super::ScanObservation;
     // Additional typed controls and endpoint overlap only: quote observation,
@@ -706,7 +686,6 @@ fn local_bootstrap_extra() -> Result<usize, Error> {
     endpoints.into_iter().try_fold(0, add)
 }
 
-#[cfg(test)]
 pub(crate) fn local_bootstrap_bytes() -> Result<usize, Error> {
     add(bootstrap_bytes()?, local_bootstrap_extra()?)
 }
@@ -726,14 +705,12 @@ pub(crate) fn construct_locally_metered_candidates_for_test(
     construct_local_with_meter(original, working, limits, &mut meter)
 }
 
-#[cfg(test)]
-const MANIFEST_C9_MAX_SOURCE_BYTES: usize = 1 << 20;
+const MAX_METERED_BORROWED_BYTES: usize = 1 << 20;
 
 /// Closed stages of the private borrowed-input attempt. Preserve the underlying
 /// error; no fallback to ordinary quote, a second acquisition, or a retry token.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BorrowedManifestC9Error {
+pub(crate) enum MeteredBorrowedError {
     Length,
     Prepay(Error),
     Raw(NativeError),
@@ -797,29 +774,27 @@ pub(crate) enum BorrowedManifestC9Error {
 // test-hook internals, root construction and caller input residence. The first
 // length check, fee calculation and first Meter::pay (including its refusal
 // adapter/return) are an unpaid bounded metadata gate, not retrospectively paid.
-#[cfg(test)]
-const MANIFEST_C9_ACQUIRE_FIXED: u128 =
+const BORROWED_ACQUIRE_FIXED: u128 =
     2 * 8 + 1 + 3 * 12 + 20 + 12 + (4 + 7 + 6 + 5 + 7 + 3)
     + (12 + 7 * 4 + 19 * 6) + 12 + 9;
 
-/// Private test seam, not Manifest validation, source authority or production
-/// routing. On success `work.quotation` and `work.total` include acquisition;
-/// existing construction, numeric and census slices stay disjoint.
-#[cfg(test)]
-pub(crate) fn construct_borrowed_manifest_c9_for_test(
+/// Import a bounded borrowed JSON document using local scan tariffs. The
+/// caller supplies document limits and enforces its schema and trust policy.
+/// On success `work.quotation` and `work.total` include acquisition.
+pub(crate) fn construct_locally_metered_borrowed(
     root: &pllm_garble::shared_allocation::OwnedBudget,
     raw: &[u8],
     limits: Limits,
-) -> Result<OwnedCharged<ImportedValue>, BorrowedManifestC9Error> {
-    use BorrowedManifestC9Error as Stage;
+) -> Result<OwnedCharged<ImportedValue>, MeteredBorrowedError> {
+    use MeteredBorrowedError as Stage;
 
     let n = raw.len();
-    if n == 0 || n > MANIFEST_C9_MAX_SOURCE_BYTES.min(limits.max_source_bytes) {
+    if n == 0 || n > MAX_METERED_BORROWED_BYTES.min(limits.max_source_bytes) {
         return Err(Stage::Length);
     }
     let mut meter = Meter { used: 0, limit: limits.max_work };
     let acquisition = super::wide_mul(2, n as u128)
-        .and_then(|copy| wide_add(MANIFEST_C9_ACQUIRE_FIXED, copy))
+        .and_then(|copy| wide_add(BORROWED_ACQUIRE_FIXED, copy))
         .map_err(Stage::Prepay)?;
     meter.pay(acquisition).map_err(Stage::Prepay)?;
 
@@ -829,9 +804,7 @@ pub(crate) fn construct_borrowed_manifest_c9_for_test(
     construct_local_with_meter(original, working, limits, &mut meter).map_err(Stage::C9)
 }
 
-// Caller may prepay borrowed acquisition or inject controlled prior work on
-// this same meter. Neither case establishes a production entry price.
-#[cfg(test)]
+// Carry prior acquisition work on the same local meter through admission.
 fn construct_local_with_meter(
     original: OwnedCharged<Vec<u8>>,
     working: OwnedExternalCharge,
@@ -862,7 +835,6 @@ pub(crate) fn quote_fresh_small_map_ordinary_numeric_for_test(
     numeric_work(counts, limits)
 }
 
-#[cfg(test)]
 fn local_quote_prefix(
     original: &OwnedCharged<Vec<u8>>,
     working: &OwnedExternalCharge,
@@ -883,7 +855,7 @@ fn local_quote_prefix(
         return Err(Error::DepthLimit);
     }
     let legacy_with_extra = add(payload(counts)?, local_bootstrap_extra()?)?;
-    let required = fresh_small_map_payload_for_test(legacy_with_extra, facts.saved_tree_nodes)?;
+    let required = fresh_small_map_payload(legacy_with_extra, facts.saved_tree_nodes)?;
     if required > limits.max_payload_bytes {
         return Err(Error::Capacity);
     }
@@ -906,7 +878,6 @@ impl Run<'_> {
         self.build_and_census(&spans)
     }
 
-    #[cfg(test)]
     fn run_local(self, quoted: super::ScanObservation) -> Result<Value, Error> {
         let mut facts = super::ScanObservation::local();
         let mut actual = SourceCounts::default();
@@ -1010,7 +981,7 @@ mod fresh_small_map_tests {
 
     pub(super) fn override_payload(legacy: usize) -> Result<usize, Error> {
         match SAVED_TREE_NODES.with(Cell::take) {
-            Some(saved) => fresh_small_map_payload_for_test(legacy, saved),
+            Some(saved) => fresh_small_map_payload(legacy, saved),
             None => Ok(legacy),
         }
     }
@@ -1983,7 +1954,6 @@ impl LexicalRun<'_> {
             strings: Vec::new(),
             spans: super::replay_policy::<LEXICAL_SLOTS, true>(
                 self.utf8, self.counts, self.limits.scanner(),
-                #[cfg(test)]
                 None,
             )?,
             budget: self.utf8.budget(),

@@ -388,23 +388,19 @@ impl ScanUnit for u32 {
     fn point(self) -> u32 { self }
 }
 
-// Caller-owned witness state. Never a Scanner, Span, or input-owner field.
-#[cfg(test)]
+// Caller-owned scan observations. Only the selected replay writes Number tags.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ScanObservation {
     saved_tree_nodes: usize,
     bounded_integer_numbers: usize,
-    // False is the old unmetered witness. True is selected explicitly only
-    // by the ordinary original-byte candidate, never by the legacy entry.
+    // False is the old unmetered test witness. True meters the selected
+    // original-byte import; ordinary parsing passes no observation.
     local: bool,
 }
 
-#[cfg(test)]
 const LOCAL_NUMBER_BOUNDED: usize = 1;
-#[cfg(test)]
 const LOCAL_NUMBER_FALLBACK: usize = 2;
 
-#[cfg(test)]
 impl ScanObservation {
     fn local() -> Self {
         Self { local: true, ..Self::default() }
@@ -560,7 +556,7 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
     }
     fn value(
         &mut self,
-        #[cfg(test)] observation: Option<&mut ScanObservation>,
+        observation: Option<&mut ScanObservation>,
     ) -> Result<(), Error> {
         if LEXICAL {
             if self.active > self.limits.depth().min(64) {
@@ -606,7 +602,6 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
             }
             return Ok(());
         }
-        #[cfg(test)]
         let mut decoded = 0;
         let kind = match byte {
             b'n' => {
@@ -634,12 +629,7 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
                 Kind::False
             }
             b'-' | b'0'..=b'9' => {
-                self.number(
-                    #[cfg(test)]
-                    observation,
-                    #[cfg(test)]
-                    &mut decoded,
-                )?;
+                self.number(observation, &mut decoded)?;
                 Kind::Number
             }
             _ => return Err(Error::Syntax),
@@ -648,7 +638,6 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
             kind,
             start,
             end: self.position,
-            #[cfg(test)]
             decoded,
             ..Span::EMPTY
         })?;
@@ -656,8 +645,8 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
     }
     fn number(
         &mut self,
-        #[cfg(test)] observation: Option<&mut ScanObservation>,
-        #[cfg(test)] tag: &mut usize,
+        observation: Option<&mut ScanObservation>,
+        tag: &mut usize,
     ) -> Result<(), Error> {
         let start = self.position;
         if self.peek()? == Some(b'-') {
@@ -704,32 +693,25 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
         // No Number/serde/helper construction in this allocation-free pass.
         self.stats.numbers = add(self.stats.numbers, 1)?;
         self.stats.number_bytes = add(self.stats.number_bytes, length)?;
-        #[cfg(test)]
         if let Some(observation) = observation {
             let raw = self.raw;
             let end = self.position;
             *tag = observation.number(self.meter, length,
-                || bounded_integer_spelling_for_test(&raw[start..end]))?;
+                || bounded_integer_spelling(&raw[start..end]))?;
         }
         Ok(())
     }
     #[inline(always)]
     fn run(self) -> Result<SourceCounts, Error> {
-        self.run_with_observation(
-            #[cfg(test)]
-            None,
-        )
+        self.run_with_observation(None)
     }
 
     fn run_with_observation(
         mut self,
-        #[cfg(test)] mut observation: Option<&mut ScanObservation>,
+        mut observation: Option<&mut ScanObservation>,
     ) -> Result<SourceCounts, Error> {
         let before = self.meter.used;
-        self.value(
-            #[cfg(test)]
-            observation.as_deref_mut(),
-        )?;
+        self.value(observation.as_deref_mut())?;
         while self.active != 0 {
             self.whitespace()?;
             let top = self.active - 1;
@@ -753,7 +735,6 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
                         self.stats.map_squares,
                         wide_mul(frame.children as u128, frame.children as u128)?,
                     )?;
-                    #[cfg(test)]
                     if let Some(observation) = observation.as_deref_mut() {
                         // Raw occurrences, including empty objects and subtrees
                         // that will be overwritten during construction.
@@ -782,10 +763,7 @@ impl<T: ScanUnit, const SLOTS: usize, const LEXICAL: bool> Scanner<'_, '_, '_, S
             }
             self.stack[top].state = 1;
             self.stack[top].children = add(frame.children, 1)?;
-            self.value(
-                #[cfg(test)]
-                observation.as_deref_mut(),
-            )?;
+            self.value(observation.as_deref_mut())?;
         }
         self.whitespace()?;
         if self.position != self.raw.len() {
@@ -960,8 +938,7 @@ fn numeric_work(stats: SourceCounts, limits: Limits) -> Result<u128, Error> {
     Ok(total)
 }
 
-#[cfg(test)]
-fn bounded_integer_spelling_for_test<T: ScanUnit>(raw: &[T]) -> bool {
+fn bounded_integer_spelling<T: ScanUnit>(raw: &[T]) -> bool {
     let negative = raw.first().map(|unit| unit.point()) == Some(u32::from(b'-'));
     let digits = &raw[usize::from(negative)..];
     if digits.is_empty() || digits.len() > 18 {
@@ -973,7 +950,6 @@ fn bounded_integer_spelling_for_test<T: ScanUnit>(raw: &[T]) -> bool {
     digits.iter().all(|digit| (u32::from(b'0')..=u32::from(b'9')).contains(&digit.point()))
 }
 
-#[cfg(test)]
 fn bounded_integer_numeric_work(
     stats: SourceCounts,
     bounded_integer_numbers: usize,
@@ -1092,16 +1068,16 @@ impl Builder<'_> {
         let raw = &self.raw[span.start..span.end];
         // Debit ONLY the disjoint prepaid numeric slice, before helper/factory.
         let mut meter = self.numeric.get();
-        #[cfg(not(test))]
-        meter.pay(number_work(raw.len(), 1)?)?;
-        #[cfg(test)]
         meter.pay(match span.decoded {
             // Only selected replay emits tags; they are not supplied by quote
             // counts, caller data, or the old TLS witness. This does not read
             // the spelling; the unchanged Number helper does so after debit.
             LOCAL_NUMBER_BOUNDED => wide_add(wide_mul(raw.len() as u128, 6)?, 4)?,
             LOCAL_NUMBER_FALLBACK => number_work(raw.len(), 1)?,
+            #[cfg(test)]
             0 => json::paired_numeric_debit_for_test(raw)?,
+            #[cfg(not(test))]
+            0 => number_work(raw.len(), 1)?,
             _ => return Err(Error::Schema),
         })?;
         self.numeric.set(meter);
@@ -1716,21 +1692,20 @@ fn scan_original_policy<const SLOTS: usize, const LEXICAL: bool>(
     };
     let counts = scan_original_body::<SLOTS, LEXICAL>(
         original, limits, bootstrap, charge, &mut meter,
-        #[cfg(test)]
-        observation,
+        #[cfg(test)] observation,
+        #[cfg(not(test))] None,
     )?;
     Ok((counts, meter))
 }
 
-// Same gates and scanner for the ordinary wrapper and the inactive continuous
-// meter witness. Borrow caller's meter; never reset or return a copied meter.
+// Same gates and scanner for both quotation paths. Borrow the caller's meter.
 fn scan_original_body<const SLOTS: usize, const LEXICAL: bool>(
     original: &OwnedCharged<Vec<u8>>,
     limits: Limits,
     bootstrap: usize,
     charge: &OwnedExternalCharge,
     meter: &mut Meter,
-    #[cfg(test)] observation: Option<&mut ScanObservation>,
+    observation: Option<&mut ScanObservation>,
 ) -> Result<SourceCounts, Error> {
     if charge.payload_bytes() < bootstrap {
         return Err(Error::Bootstrap);
@@ -1758,10 +1733,7 @@ fn scan_original_body<const SLOTS: usize, const LEXICAL: bool>(
         output: None,
         limits,
     }
-    .run_with_observation(
-        #[cfg(test)]
-        observation,
-    )?;
+    .run_with_observation(observation)?;
     Ok(counts)
 }
 
@@ -1825,17 +1797,14 @@ fn replay(
     counts: SourceCounts,
     limits: Limits,
 ) -> Result<Vec<Span>, Error> {
-    replay_policy::<DEPTH, false>(original, counts, limits,
-        #[cfg(test)]
-        None,
-    )
+    replay_policy::<DEPTH, false>(original, counts, limits, None)
 }
 
 fn replay_policy<const SLOTS: usize, const LEXICAL: bool>(
     original: &OwnedCharged<Vec<u8>>,
     counts: SourceCounts,
     limits: Limits,
-    #[cfg(test)] local: Option<(&mut ScanObservation, &mut SourceCounts)>,
+    local: Option<(&mut ScanObservation, &mut SourceCounts)>,
 ) -> Result<Vec<Span>, Error> {
     let mut buffer = exact::<Span>(counts.spans)?;
     for _ in 0..counts.spans {
@@ -1848,12 +1817,11 @@ fn replay_policy<const SLOTS: usize, const LEXICAL: bool>(
         // has its own prepaid construction credit, never lent to this walker.
         limit: counts.scan_work,
     };
-    #[cfg(test)]
     let (observation, actual_counts) = match local {
         Some((observation, actual_counts)) => (Some(observation), Some(actual_counts)),
         None => (None, None),
     };
-    let _actual = Scanner::<SLOTS, LEXICAL> {
+    let actual = Scanner::<SLOTS, LEXICAL> {
         raw: original.payload(),
         position: 0,
         stack: [Frame::EMPTY; SLOTS],
@@ -1863,13 +1831,9 @@ fn replay_policy<const SLOTS: usize, const LEXICAL: bool>(
         output: Some(&mut spans),
         limits,
     }
-    .run_with_observation(
-        #[cfg(test)]
-        observation,
-    )?;
-    #[cfg(test)]
+    .run_with_observation(observation)?;
     if let Some(actual_counts) = actual_counts {
-        *actual_counts = _actual;
+        *actual_counts = actual;
     }
     Ok(spans)
 }

@@ -1818,6 +1818,7 @@ pub(in crate::replicated_decoder) mod worker_intake_observation {
 
     #[derive(Clone, Copy)]
     pub(in crate::replicated_decoder) enum ManifestQuoteMode {
+        Production,
         Ordinary,
         FreshSmallMapOrdinaryNumeric,
         LocallyMetered,
@@ -1840,6 +1841,7 @@ pub(in crate::replicated_decoder) mod worker_intake_observation {
     pub(in crate::replicated_decoder) struct Trace {
         pub json_imports: usize,
         pub manifest: Option<ManifestCall>,
+        pub dto_reservation: Option<(usize, usize, Result<(), NativeError>)>,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2003,6 +2005,20 @@ pub(in crate::replicated_decoder) mod worker_intake_observation {
             }
         })
         .unwrap_or(ManifestQuoteMode::Ordinary)
+    }
+
+    pub(super) fn has_override() -> bool {
+        STATE.with(|slot| slot.get().is_some_and(|(_, mode)| {
+            !matches!(mode, ManifestQuoteMode::Production)
+        }))
+    }
+
+    pub(super) fn record_dto_reservation(
+        payload: usize, used_before: usize, result: Result<(), NativeError>,
+    ) {
+        let _ = update(|trace, _| {
+            trace.dto_reservation = Some((payload, used_before, result));
+        });
     }
 
     pub(super) fn quote_refused(error: json::Error) {
@@ -2998,7 +3014,23 @@ impl SourceRequestImport {
             &root, bootstrap, &controller, _server_controls.as_ref(),
             server_document.as_ref(), server.map(|(experiment, _)| experiment),
         );
-        let imported = import_json(&root, raw)?;
+        // Only the ordinary server-backed public Manifest selects local
+        // tariffs. Experiment and config use ordinary C9 admission.
+        let metered_manifest = server.is_some() && candidate_directory.is_none();
+        #[cfg(test)]
+        let metered_manifest = metered_manifest && !worker_intake_observation::has_override();
+        let imported = if metered_manifest {
+            use json::MeteredBorrowedError as Stage;
+            #[cfg(test)]
+            worker_intake_observation::enter_json();
+            json::construct_locally_metered_borrowed(&root, raw, json_limits()).map_err(|error| match error {
+                Stage::Length | Stage::Raw(_) | Stage::BootstrapLayout(_) | Stage::BootstrapCharge(_) =>
+                    Error::Bounds,
+                Stage::Prepay(_) | Stage::C9(_) => Error::Binding,
+            })?
+        } else {
+            import_json(&root, raw)?
+        };
         #[cfg(test)]
         manifest_boundary.import_succeeded();
         let counts = imported.payload().counts();
@@ -3214,7 +3246,14 @@ impl SourceRequestImport {
             quote.construct().map_err(|_| Error::Binding)?
         };
         let dto_bytes = manifest_dto_bytes(counts)?;
-        let dto_guard = root.charge_external(dto_bytes).map_err(prefix_bounds_error)?;
+        #[cfg(test)]
+        let used_before_dto = root.budget().used_bytes();
+        let dto_guard = root.charge_external(dto_bytes);
+        #[cfg(test)]
+        worker_intake_observation::record_dto_reservation(
+            dto_bytes, used_before_dto, dto_guard.as_ref().map(|_| ()).map_err(|err| *err),
+        );
+        let dto_guard = dto_guard.map_err(prefix_bounds_error)?;
         // Prepay the borrowed typed-DTO pass under the genuine source's same
         // cumulative ledger before serde allocates. No JSON reparse or Value
         // clone. Opaque serde/private allocator CPU remains unqualified.
