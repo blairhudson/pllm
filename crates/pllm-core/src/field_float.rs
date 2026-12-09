@@ -12,6 +12,7 @@ use crate::{
     fixed_point::div_round_ties_even_i128,
 };
 
+pub mod column_partials;
 pub mod window_linear;
 
 mod rsqrt;

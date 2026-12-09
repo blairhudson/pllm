@@ -1465,7 +1465,7 @@ fn independent_norm_prefix(full:bool)->u64 {
     } else {norm};
     u64::try_from(bytes).unwrap()
 }
-fn leave_reader_work(host: &RawHost, work: u64, short: bool) -> OriginalSourcePlan {
+pub(super) fn leave_reader_work(host: &RawHost, work: u64, short: bool) -> OriginalSourcePlan {
     let inspection=host.root.inspect_host().unwrap();
     let parts=inspection.parts();
     let custody=parts.final_custody;
@@ -1488,7 +1488,7 @@ fn leave_reader_work(host: &RawHost, work: u64, short: bool) -> OriginalSourcePl
 fn host_used_bytes(host:&RawHost)->usize {
     crate::original_import::test_support::used_bytes(&host.root)
 }
-fn pay_sibling(host:&RawHost,sibling:&OriginalSourcePlan,work:u64)->Result<(),original_source::Error> {
+pub(super) fn pay_sibling(host:&RawHost,sibling:&OriginalSourcePlan,work:u64)->Result<(),original_source::Error> {
     crate::original_import::test_support::pay_original_sibling(&host.root,sibling,work)
 }
 

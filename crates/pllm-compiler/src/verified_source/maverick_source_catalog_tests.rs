@@ -321,7 +321,7 @@ pub(super) fn oracle_q8(row: usize, column: usize) -> i64 {
     twice_q8 / 2 + i64::from(twice_q8 % 4 == 3)
 }
 
-fn oracle_bf16(dot: i64) -> u16 {
+pub(super) fn oracle_bf16(dot: i64) -> u16 {
     if dot == 0 {
         return 0;
     }

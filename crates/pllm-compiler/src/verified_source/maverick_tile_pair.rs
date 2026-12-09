@@ -105,15 +105,19 @@ impl TilePin {
 }
 
 pub(in super::super) struct PublishedTilePair<'p, 'r> {
-    client: Client,
-    server: Server,
-    binding: PairBinding,
+    protocol: PairProtocol,
     max_row_l1: u64,
-    #[cfg(test)]
-    fault: Option<ReplyFault>,
     projection: &'p Fp8Projection<'r>,
     // Covers all live capsule/scratch owners until after both roles retire.
     charge: OwnedExternalCharge,
+}
+
+struct PairProtocol {
+    client: Client,
+    server: Server,
+    binding: PairBinding,
+    #[cfg(test)]
+    fault: Option<ReplyFault>,
 }
 
 pub(in super::super) struct AcceptedTilePair<'a> {
@@ -133,7 +137,9 @@ const BRIDGE_BYTES: usize = 4 * (size_of::<[i64; WORDS]>() + size_of::<[u32; WOR
     + 8 * size_of::<PublishedTilePair<'static, 'static>>()
     + 16 * size_of::<[u32; REPETITIONS * SECONDARY_DIMENSION]>();
 
-fn capsule_work(plan: AllocationPlan) -> u64 {
+const CODE_PIN_WORK: u64 = 64 * (3 * LENGTH + SECONDARY_LENGTH) as u64;
+
+fn capsule_work(plan: AllocationPlan, attempts: u32) -> u64 {
     // Setup: pays both complete encode passes, word/byte validation,
     // hashes, copies and erasure. Each encoded word costs fewer than 32
     // scalar visits across the two passes; bytes cover all public words.
@@ -147,7 +153,7 @@ fn capsule_work(plan: AllocationPlan) -> u64 {
             + 32 * SECONDARY_LENGTH
             + 64 * (BATCH_SIZE * PRIVACY_WEIGHT + 2 * REPETITIONS * CHECK_WEIGHT));
     setup
-        + pair as u64 * u64::from(MAX_ATTEMPTS)
+        + pair as u64 * u64::from(attempts)
         + 2 * BRIDGE_BYTES as u64
         + (IMPORT_WORK + 6 * WORDS) as u64
 }
@@ -160,14 +166,11 @@ impl<'p, 'r> Fp8Tile<'p, 'r> {
         codes: PairCodes<'_>,
     ) -> Result<PublishedTilePair<'p, 'r>, PairError> {
         let projection = self.projection;
-        let (window, weights, scales) = self.numeric();
+        let (window, _, _) = self.numeric();
         let tile = projection.tile_pin(window.row_start, window.column_start);
         // Digest validates shapes before scanning and hashes only bounded
         // descriptor words. Refusal pays for this pass without buying a capsule.
-        projection
-            .0
-            .reader
-            .prepay_bootstrap(64 * (3 * LENGTH + SECONDARY_LENGTH) as u64)?;
+        projection.0.reader.prepay_bootstrap(CODE_PIN_WORK)?;
         if tile != expected || codes.pins()? != expected_codes {
             return Err(CapsuleError::Binding.into());
         }
@@ -179,31 +182,57 @@ impl<'p, 'r> Fp8Tile<'p, 'r> {
                 plan.planned_peak_bytes()
                     .checked_add(BRIDGE_BYTES)
                     .ok_or(Error::Bounds)?,
-                capsule_work(plan),
+                capsule_work(plan, MAX_ATTEMPTS),
             )?
         };
-        let [rows, columns] = projection.0.shape();
+        let mut row_sums = [0; DIMENSION];
+        let mut matrix = Zeroizing::new([0_u32; WORDS]);
+        self.import_field(&mut matrix, &mut row_sums)?;
+        Ok(PublishedTilePair {
+            protocol: PairProtocol::publish(plan, tile, expected_codes, codes, &matrix)?,
+            max_row_l1: row_sums.into_iter().max().unwrap_or(0),
+            projection,
+            charge,
+        })
+    }
+
+    fn import_field(
+        &self,
+        matrix: &mut [u32; WORDS],
+        row_sums: &mut [u64],
+    ) -> Result<(), PairError> {
+        let [rows, columns] = self.projection.0.shape();
+        let (window, weights, scales) = self.numeric();
         let mut q8 = Zeroizing::new([0_i64; WORDS]);
         Block128Geometry::new(rows, columns)
             .and_then(|geometry| {
                 geometry.import_q8_window(window, weights, scales, &mut *q8, IMPORT_WORK)
             })
             .map_err(|_| CapsuleError::Field)?;
-        let mut max_row_l1 = 0_u64;
-        for row in q8.chunks_exact(DIMENSION) {
-            let l1 = row
+        for (row, sum) in q8.chunks_exact(DIMENSION).zip(row_sums) {
+            *sum = row
                 .iter()
-                .try_fold(0_u64, |sum, word| sum.checked_add(word.unsigned_abs()))
+                .try_fold(*sum, |sum, word| sum.checked_add(word.unsigned_abs()))
                 .filter(|&l1| l1 <= CENTERED_LIMIT)
                 .ok_or(PairError::NoWrap)?;
-            max_row_l1 = max_row_l1.max(l1);
         }
-        let mut matrix = Zeroizing::new([0_u32; WORDS]);
         for (out, &word) in matrix.iter_mut().zip(q8.iter()) {
             *out = q8_to_field(word);
         }
+        Ok(())
+    }
+}
+
+impl PairProtocol {
+    fn publish(
+        plan: AllocationPlan,
+        tile: TilePin,
+        expected_codes: CodePins,
+        codes: PairCodes<'_>,
+        matrix: &[u32; WORDS],
+    ) -> Result<Self, PairError> {
         let intended = SetupInputs {
-            matrices: [&*matrix; BATCH_SIZE],
+            matrices: [matrix; BATCH_SIZE],
             privacy_codes: codes.privacy,
             primary_code: codes.primary,
             secondary_code: codes.secondary,
@@ -215,22 +244,19 @@ impl<'p, 'r> Fp8Tile<'p, 'r> {
             algebra: publication.view().binding,
         };
         let (client, server) = publication.split_with_context(tile.context(expected_codes))?;
-        Ok(PublishedTilePair {
+        Ok(Self {
             client,
             server,
             binding,
-            max_row_l1,
             #[cfg(test)]
             fault: None,
-            projection,
-            charge,
         })
     }
 }
 
 impl PublishedTilePair<'_, '_> {
     pub(in super::super) fn binding(&self) -> PairBinding {
-        self.binding
+        self.protocol.binding
     }
 
     /// Clear, local projection probe. The evaluator receives only protocol
@@ -261,7 +287,17 @@ impl PublishedTilePair<'_, '_> {
                 *out = q8_to_field(word);
             }
         }
-        let (batch, requests) = self.client.issue_batch([&field[0], &field[1]])?;
+        let accepted = self.protocol.verify([&field[0], &field[1]])?;
+        Ok(AcceptedTilePair {
+            accepted,
+            _charge: &self.charge,
+        })
+    }
+}
+
+impl PairProtocol {
+    fn verify(&mut self, field: [&[u32]; BATCH_SIZE]) -> Result<AcceptedBatch, CapsuleError> {
+        let (batch, requests) = self.client.issue_batch(field)?;
         let first = self.server.evaluate(requests[0].view())?;
         let last = self.server.evaluate(requests[1].view())?;
         let last = last.view();
@@ -294,11 +330,7 @@ impl PublishedTilePair<'_, '_> {
         } else {
             auxiliary
         };
-        let accepted = self.client.finish_batch(batch, auxiliary)?;
-        Ok(AcceptedTilePair {
-            accepted,
-            _charge: &self.charge,
-        })
+        self.client.finish_batch(batch, auxiliary)
     }
 }
 
@@ -319,3 +351,6 @@ fn perturb(output: &mut [u32], original: &[u32]) {
 #[cfg(all(test, unix))]
 #[path = "maverick_tile_pair_tests.rs"]
 mod tests;
+
+#[path = "maverick_projection.rs"]
+pub(in super::super) mod projection;

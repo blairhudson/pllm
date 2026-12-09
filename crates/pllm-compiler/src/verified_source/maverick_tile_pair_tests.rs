@@ -159,19 +159,19 @@ fn sealed_tile_pair_binds_source_and_codes_and_releases_only_after_protocol_2() 
         capsule.verify_pair([&oversized, &second]),
         Err(PairError::NoWrap)
     ));
-    assert_eq!(capsule.client.attempts_issued(), 0);
+    assert_eq!(capsule.protocol.client.attempts_issued(), 0);
 
     for fault in [ReplyFault::Original, ReplyFault::Auxiliary] {
-        capsule.fault = Some(fault);
+        capsule.protocol.fault = Some(fault);
         assert!(matches!(
             capsule.verify_pair(inputs),
             Err(PairError::Capsule(CapsuleError::Rejected))
         ));
-        assert!(!capsule.client.has_live_window());
+        assert!(!capsule.protocol.client.has_live_window());
         assert_eq!(charged_bytes() - baseline, covered);
     }
-    assert_eq!(capsule.client.attempts_issued(), 2);
-    capsule.fault = None;
+    assert_eq!(capsule.protocol.client.attempts_issued(), 2);
+    capsule.protocol.fault = None;
     {
         let accepted = capsule.verify_pair(inputs).unwrap();
         let outputs = accepted.accepted().outputs();
