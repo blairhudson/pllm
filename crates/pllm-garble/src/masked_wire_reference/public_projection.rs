@@ -359,6 +359,46 @@ impl ProjectionRow<'_, '_> {
         Ok(())
     }
 
+    /// Drive the next ordered tile on its already authenticated role and peer
+    /// links. The caller owns the one-use attempt and its buffer reservation.
+    pub fn evaluate_next_channel(
+        &mut self,
+        role: u8,
+        mut read: impl FnMut(&mut [u8]) -> Result<(), Error>,
+        mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<(), Error> {
+        let (context, width) = self.next_tile().ok_or(Error::Consumed)?;
+        let sizes = transport::material_packet_bytes(width, self.layout, self.material)?;
+        let material_bytes = *sizes.get(usize::from(role)).ok_or(Error::Context)?;
+        let input_bytes = transport::PACKET_HEADER + (2 * width * usize::from(N)).div_ceil(8);
+        let peer_bound = resources_with_layout(width, self.layout)?.peer_frame_bytes;
+        let mut receive = |size| -> Result<_, Error> {
+            let mut bytes = Zeroizing::new(vec![0; size]);
+            read(&mut bytes)?;
+            Ok(bytes)
+        };
+        let material = receive(material_bytes)?;
+        let mut party = transport::import_party_with_material(
+            &material, context, width, self.layout, role, self.material,
+        )?;
+        drop(material);
+        let correction = receive(frame_bytes(self.projection.outputs)?)?;
+        let input = receive(input_bytes)?;
+        let mut frame = Zeroizing::new(transport::start(&mut party, &input)?);
+        drop(input);
+        for _ in 0..self.layout.rounds() {
+            let incoming = exchange(&frame, peer_bound)?;
+            if !(super::HEADER..=peer_bound).contains(&incoming.len()) {
+                return Err(Error::Context);
+            }
+            match party.advance(&incoming)? {
+                Step::Send(next) => frame = Zeroizing::new(next),
+                Step::Done(output) => return self.evaluate_next(output, &correction),
+            }
+        }
+        Err(Error::Context)
+    }
+
     pub fn finish_release(self) -> Result<Release, Error> {
         self.finish(false)
     }

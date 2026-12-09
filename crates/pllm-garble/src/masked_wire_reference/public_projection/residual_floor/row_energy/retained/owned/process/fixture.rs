@@ -1,0 +1,397 @@
+//! Local issuer policy and process conformance for one generated Qwen row.
+use super::super::tests::{pin, position};
+use super::*;
+use std::{
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    os::fd::{AsFd, OwnedFd},
+    path::Path,
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+
+const MEMORY: usize = 64 << 20;
+const Q24: i64 = 1 << 24;
+const Q12: i64 = 1 << 12;
+const FLOOR_ENERGY: &str = "floor-energy";
+const INTERVAL: &str = "interval";
+const LATE: &str = "late-receipt";
+const WRONG_PIN: &str = "wrong-pin";
+const WRONG_ROLE: &str = "wrong-role";
+const SHORT: &str = "projection-preflight-short";
+const TERMINAL: u8 = 9;
+const GATE: [i64; 2] = [Q24, 0];
+const UP: [i64; 2] = [Q24, Q24 / 2];
+
+fn weights() -> [u64; WIDTH * 2] {
+    std::array::from_fn(|i| match i % 4 {
+        0 => Q12 as u64,
+        2 => (-Q12) as u64 & mask(N),
+        _ => 0,
+    })
+}
+
+fn residual() -> [i64; WIDTH] {
+    // Independent Decimal SiLU table: at gate=1 and up=1 the projected
+    // Q24 contribution is ±2995*4096. The second coefficient is zero.
+    std::array::from_fn(|i| {
+        let sign = if i % 2 == 0 { 1 } else { -1 };
+        [-4097, -1, 4095, 4096][i % 4] - sign * 2995 * Q12
+    })
+}
+
+fn schedule(projection: &TiledProjection<'_>, issuance: [u8; 32]) -> Schedule {
+    let position = position();
+    Schedule {
+        position,
+        pin: pin(projection, position),
+        issuance,
+        next: IntervalPosition {
+            issuance: Sha256::new()
+                .chain_update(b"generated-width-896-process/interval/v1")
+                .chain_update(issuance)
+                .finalize()
+                .into(),
+            exponent_wire: [22; 32],
+            multiplier_wire: [23; 32],
+        },
+    }
+}
+
+fn prepare<'b>(dealer: Dealer<'_, '_, 'b>, inputs: Inputs<'_>) -> Result<DealerReady<'b>, Error> {
+    // No asserted digest is used as source authority. The local trusted
+    // issuer compares the immutable inputs it will use with its own fixture.
+    if inputs.gate != GATE || inputs.up != UP || inputs.residual != residual() {
+        return Err(Error::Context);
+    }
+    dealer.prepare(inputs)
+}
+
+fn take<T>(attempt: &mut Option<T>) -> Result<T, Error> {
+    attempt.take().ok_or(Error::Consumed)
+}
+
+fn fresh() -> [u8; 32] {
+    let mut issuance = [0; 32];
+    getrandom::fill(&mut issuance).unwrap();
+    issuance
+}
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
+fn is_preflight_fault(case: &str) -> bool {
+    matches!(case, WRONG_PIN | WRONG_ROLE | SHORT)
+}
+
+#[test]
+#[ignore = "child entry point; run generated_width_896_cross_process"]
+fn generated_evaluator() {
+    let Ok(role) = std::env::var("PLLM_GENERATED_ROW_ROLE") else {
+        return;
+    };
+    let role: u8 = role.parse().unwrap();
+    let case = std::env::var("PLLM_GENERATED_ROW_CASE").unwrap();
+    let hex = std::env::var("PLLM_GENERATED_ROW_ISSUANCE").unwrap();
+    let issuance = std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
+    let weights = weights();
+    let projection = TiledProjection::new(2, WIDTH, &weights, 1, 1).unwrap();
+    let mut schedule = schedule(&projection, issuance);
+    let dealer = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
+    let peer = UnixStream::from(io::stderr().as_fd().try_clone_to_owned().unwrap());
+    let mut link = Link::new(dealer, role);
+    link.lose_receipt = case == LATE && role == 1;
+    let wrong_pin = case == WRONG_PIN && role == 1;
+    if wrong_pin {
+        schedule.pin.commitment[0] ^= 1;
+    }
+    let budget = arithmetic::Budget::new(if case == SHORT && role == 1 {
+        4096
+    } else {
+        MEMORY
+    })
+    .unwrap();
+    let deadline = deadline();
+    let admission = Evaluator::new(
+        schedule,
+        &projection,
+        if case == WRONG_ROLE && role == 1 {
+            0
+        } else {
+            role
+        },
+        link,
+        peer,
+        &budget,
+        deadline,
+    );
+    if is_preflight_fault(&case) && role == 1 {
+        assert!(matches!(
+            (case.as_str(), admission),
+            (SHORT, Err(Error::Resource)) | (WRONG_PIN | WRONG_ROLE, Err(Error::Context))
+        ));
+    } else {
+        let mut attempt = Some(admission.unwrap());
+        let staged = take(&mut attempt).unwrap().stage();
+        assert!(matches!(take(&mut attempt), Err(Error::Consumed)));
+        if is_preflight_fault(&case) {
+            assert!(matches!(staged, Err(Error::Context)));
+        } else {
+            let (mut row, mut peer, next) = staged.unwrap();
+            assert!(budget.used_bytes() > 0);
+            if case == FLOOR_ENERGY {
+                let mut marker = [0];
+                row.link.read_material(&mut marker, deadline).unwrap();
+                assert_eq!(marker, [TERMINAL]);
+                write_oracle(
+                    std::iter::once(&*row.input.word)
+                        .chain(row.input.floors.tiles.iter().flat_map(|tile| tile.values())),
+                );
+            } else {
+                let pending = row
+                    .read_interval(next)
+                    .unwrap()
+                    .evaluate(&mut peer, Peer::exchange)
+                    .unwrap()
+                    .stage()
+                    .unwrap();
+                assert!(budget.used_bytes() > 0);
+                if case == INTERVAL {
+                    let (values, width) = pending.terminal_oracle(TERMINAL).unwrap();
+                    assert_eq!(width, WIDTH);
+                    write_oracle(&values);
+                } else {
+                    assert_eq!(case, LATE);
+                    pending.wait_for_retirement().unwrap();
+                    assert!(
+                        !Path::new(&std::env::var_os("PLLM_GENERATED_ROW_ORACLE").unwrap())
+                            .exists()
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+fn write_oracle<'a>(words: impl IntoIterator<Item = &'a u64>) {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(std::env::var_os("PLLM_GENERATED_ROW_ORACLE").unwrap())
+        .unwrap();
+    for word in words {
+        file.write_all(&word.to_le_bytes()).unwrap();
+    }
+}
+
+struct Worker(Child);
+
+impl Worker {
+    fn spawn(
+        role: u8,
+        case: &str,
+        issuance: [u8; 32],
+        oracle: &Path,
+        dealer: UnixStream,
+        peer: UnixStream,
+    ) -> Self {
+        let hex = issuance
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let test = concat!(module_path!(), "::generated_evaluator")
+            .split_once("::")
+            .unwrap()
+            .1;
+        Self(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--ignored"])
+                .env("PLLM_GENERATED_ROW_ROLE", role.to_string())
+                .env("PLLM_GENERATED_ROW_CASE", case)
+                .env("PLLM_GENERATED_ROW_ISSUANCE", hex)
+                .env("PLLM_GENERATED_ROW_ORACLE", oracle)
+                .stdin(Stdio::from(OwnedFd::from(dealer)))
+                .stderr(Stdio::from(OwnedFd::from(peer)))
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn reap(&mut self, deadline: Instant, case: &str) {
+        while Instant::now() < deadline {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success(), "{case}: evaluator exited with {status}");
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{case}: evaluator did not retire");
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn read_oracles<const WORDS: usize>(paths: &[std::path::PathBuf; 2]) -> [u64; WORDS] {
+    let [left, right] = paths.each_ref().map(|path| fs::read(path).unwrap());
+    assert_eq!(left, right);
+    assert_eq!(left.len(), WORDS * size_of::<u64>());
+    std::array::from_fn(|i| u64::from_le_bytes(left[8 * i..][..8].try_into().unwrap()))
+}
+
+#[test]
+fn generated_width_896_cross_process() {
+    let weights = weights();
+    let projection = TiledProjection::new(2, WIDTH, &weights, 1, 1).unwrap();
+    let residual = residual();
+    for case in [FLOOR_ENERGY, INTERVAL, LATE, WRONG_PIN, WRONG_ROLE, SHORT] {
+        let budget = arithmetic::Budget::new(MEMORY).unwrap();
+        let issuance = fresh();
+        let schedule = schedule(&projection, issuance);
+        let (d0, e0) = UnixStream::pair().unwrap();
+        let (d1, e1) = UnixStream::pair().unwrap();
+        let (p0, p1) = UnixStream::pair().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = [0, 1].map(|role| dir.path().join(format!("oracle-{role}")));
+        let trace = Rc::new(Trace::default());
+        let links = [(d0, 0), (d1, 1)].map(|(socket, role)| Link {
+            trace: trace.clone(),
+            ..Link::new(socket, role)
+        });
+        let deadline = deadline();
+        let dealer = Dealer::new(schedule, &projection, links, &budget, deadline).unwrap();
+        let mut attempt = Some(dealer);
+        let ready = prepare(
+            take(&mut attempt).unwrap(),
+            Inputs {
+                gate: &GATE,
+                up: &UP,
+                residual: &residual,
+            },
+        )
+        .unwrap();
+        assert!(matches!(take(&mut attempt), Err(Error::Consumed)));
+        assert!(budget.used_bytes() > 0);
+        assert_eq!(trace.sent_material.get(), 0);
+        let mut workers = [
+            Worker::spawn(0, case, issuance, &paths[0], e0, p0),
+            Worker::spawn(1, case, issuance, &paths[1], e1, p1),
+        ];
+        let pair = ready.accept_row();
+        if is_preflight_fault(case) {
+            assert!(matches!(pair, Err(Error::Context)));
+            assert_eq!(trace.sent_material.get(), 0);
+        } else if case == FLOOR_ENERGY {
+            let mut pair = pair.unwrap();
+            assert!(budget.used_bytes() > 0);
+            for link in &mut pair.continuations {
+                link.send_material(&[TERMINAL], deadline).unwrap();
+            }
+            for worker in &mut workers {
+                worker.reap(deadline, case);
+            }
+            let words = read_oracles::<{ WIDTH + 1 }>(&paths);
+            for (i, (word, floor_mask)) in words[1..]
+                .iter()
+                .zip(
+                    pair.dealer
+                        .floors
+                        .tiles
+                        .iter()
+                        .flat_map(|tile| tile.values()),
+                )
+                .enumerate()
+            {
+                let actual = signed(word.wrapping_sub(*floor_mask) & (RING - 1), OUTPUT_BITS);
+                assert_eq!(actual, [-2, -1, 0, 1][i % 4]);
+            }
+            assert_eq!(
+                words[0].wrapping_sub(*pair.dealer.mask) & (RING - 1),
+                16_376
+            );
+        } else {
+            let mut interval = pair.unwrap().issue_interval(schedule.next).unwrap();
+            let accepted = interval.accept();
+            assert!(matches!(interval.accept(), Err(Error::Consumed)));
+            if case == INTERVAL {
+                let mut accepted = accepted.unwrap();
+                assert_eq!(trace.interval_receipts.get(), 2);
+                assert!(budget.used_bytes() > 0);
+                accepted.notify_terminal_oracle(TERMINAL).unwrap();
+                for worker in &mut workers {
+                    worker.reap(deadline, case);
+                }
+                let words = read_oracles::<2>(&paths);
+                let masks = accepted.oracle_masks();
+                let actual =
+                    std::array::from_fn(|i| words[i].wrapping_sub(masks[i]) & mask([13, 50][i]));
+                assert_eq!(actual, [13, 1 << 36]);
+                accepted.retire();
+            } else {
+                assert!(matches!(accepted, Err(Error::Context)));
+                assert_eq!(trace.interval_receipts.get(), 1);
+            }
+        }
+        assert_eq!(budget.used_bytes(), 0, "{case}: dealer retained a charge");
+        for worker in &mut workers {
+            worker.reap(deadline, case);
+        }
+        if !matches!(case, FLOOR_ENERGY | INTERVAL) {
+            assert!(
+                paths.iter().all(|path| !path.exists()),
+                "{case}: released output"
+            );
+        }
+    }
+}
+
+#[test]
+fn generated_width_896_rejects_foreign_inputs_without_material_io() {
+    let weights = weights();
+    let projection = TiledProjection::new(2, WIDTH, &weights, 1, 1).unwrap();
+    let residual = residual();
+    let mut reordered = residual;
+    reordered.swap(0, 1);
+    let budget = arithmetic::Budget::new(MEMORY).unwrap();
+    for inputs in [
+        Inputs {
+            gate: &[0, Q24],
+            up: &UP,
+            residual: &residual,
+        },
+        Inputs {
+            gate: &GATE,
+            up: &[Q24, 0],
+            residual: &residual,
+        },
+        Inputs {
+            gate: &GATE,
+            up: &UP,
+            residual: &reordered,
+        },
+    ] {
+        let (d0, mut e0) = UnixStream::pair().unwrap();
+        let (d1, mut e1) = UnixStream::pair().unwrap();
+        let links = [Link::new(d0, 0), Link::new(d1, 1)];
+        let schedule = schedule(&projection, fresh());
+        let dealer = Dealer::new(schedule, &projection, links, &budget, deadline()).unwrap();
+        let mut attempt = Some(dealer);
+        assert!(matches!(
+            prepare(take(&mut attempt).unwrap(), inputs),
+            Err(Error::Context)
+        ));
+        assert!(matches!(take(&mut attempt), Err(Error::Consumed)));
+        for endpoint in [&mut e0, &mut e1] {
+            assert_eq!(endpoint.read(&mut [0]).unwrap(), 0);
+        }
+        assert_eq!(budget.used_bytes(), 0);
+    }
+}

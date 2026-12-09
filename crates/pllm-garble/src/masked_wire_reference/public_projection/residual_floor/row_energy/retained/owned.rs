@@ -5,6 +5,8 @@ use std::{sync::mpsc, thread};
 
 #[cfg(unix)]
 mod interval;
+#[cfg(all(test, unix))]
+mod process;
 
 const LAYOUT: Layout = Layout::Unfused;
 const MATERIAL: MaterialEncoding = MaterialEncoding::Seeded;
@@ -102,12 +104,7 @@ impl<'p, 'a, 'b> LocalGeneratedRequest<'p, 'a, 'b> {
             .ok_or(Error::Context)?;
         let mut issuance = [0; 32];
         getrandom::fill(&mut issuance).map_err(|_| Error::Randomness)?;
-        let context = Context {
-            plan: edge_binding(position, pin.commitment, issuance),
-            session: position.session,
-            operation: position.operation,
-            first_tensor_index: position.first_tensor_index,
-        };
+        let context = producer_context(position, pin, issuance);
         let projection_binding = binding_with_material(context, projection.lanes, LAYOUT, MATERIAL);
         Ok(Self(Some(Attempt {
             projection,
@@ -134,6 +131,15 @@ impl<'p, 'a, 'b> LocalGeneratedRequest<'p, 'a, 'b> {
             .take()
             .ok_or(Error::Consumed)?
             .execute(gate, up, residual)
+    }
+}
+
+fn producer_context(position: Position, pin: GeneratedEnergyPin, issuance: [u8; 32]) -> Context {
+    Context {
+        plan: edge_binding(position, pin.commitment, issuance),
+        session: position.session,
+        operation: position.operation,
+        first_tensor_index: position.first_tensor_index,
     }
 }
 

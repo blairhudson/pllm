@@ -171,7 +171,7 @@ fn evaluate<'b>(
     })
 }
 
-fn row_frame_bytes() -> Result<usize, Error> {
+pub(super) fn row_frame_bytes() -> Result<usize, Error> {
     let lanes = WIDTH.min(MAX_LANES);
     let floor = arithmetic::resources(profile(lanes)).map_err(arithmetic_error)?;
     // The two incoming floor frames can coexist. Interval50 accounts for its
@@ -184,14 +184,14 @@ fn socket_pair() -> Result<[UnixStream; 2], Error> {
     Ok([a, b])
 }
 
-fn timeout(deadline: Instant) -> Result<std::time::Duration, Error> {
+pub(super) fn timeout(deadline: Instant) -> Result<std::time::Duration, Error> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
         .ok_or(Error::Context)
 }
 
-fn read(stream: &mut UnixStream, bytes: &mut [u8], deadline: Instant) -> Result<(), Error> {
+pub(super) fn read(stream: &mut UnixStream, bytes: &mut [u8], deadline: Instant) -> Result<(), Error> {
     // Reapply the absolute deadline on short reads as well.
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -207,7 +207,7 @@ fn read(stream: &mut UnixStream, bytes: &mut [u8], deadline: Instant) -> Result<
     Ok(())
 }
 
-fn write(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
+pub(super) fn write(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
     let mut rest = bytes;
     while !rest.is_empty() {
         stream

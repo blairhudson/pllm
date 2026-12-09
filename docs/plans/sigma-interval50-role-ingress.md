@@ -187,9 +187,33 @@ budgets return to zero.
 With Rust 1.85.1, the `masked_wire_reference::public_projection` test filter
 passed 36 tests with one child entry point ignored, including the unchanged
 legacy cross-process tests. `cargo check -p pllm-garble` also passed.
-The cross-process fixture constructs legacy `ProjectionRow`s independently.
-Generated cross-process qualification still needs each original backing
-produced in its owning process under the same authenticated source, site,
-request and issuance, then moved in-process into that role's managed slot.
-The local socket pairs exercise the managed exchange without supplying that
-process admission or producer placement.
+
+### Generated cross-process conformance
+
+`generated_width_896_cross_process` starts two same-host evaluator processes
+with inherited fixed-role dealer and peer sockets. The trusted local fixture
+checks the actual gate, up, and residual slices before issuing Seeded
+projection material. Each evaluator admits its local projection, position,
+guard profile (15,032), issuance, and scheduled successor before the dealer
+sends material. Each role imports its own packet, advances the native
+projection, applies the ordered correction, and moves the resulting protected
+backing locally into the existing managed row and Interval50 stages.
+
+The independent Decimal LUT and integer oracle gives floors
+`[-2, -1, 0, 1]` repeated 224 times, guarded energy 16,376, and Interval50
+`[13, 68,719,476,736]`. The floor and energy checks use a separate terminal
+attempt. In the successor attempt only the terminal Interval50 oracle compares
+masked outputs, after the dealer has accepted both staged receipts. Wrong pin,
+wrong role, insufficient evaluator budget, and changed gate/up/residual slices
+are refused before material I/O. Dropping the second receipt after the first
+has staged withholds the pair and both terminal outputs. Tests check spent
+attempts, live logical reservations until retirement, zero remaining
+reservations, and both child exit statuses.
+
+Rust 1.85.1, `--locked --offline -j1`: the
+`masked_wire_reference::public_projection` filter passed 38 tests (two ignored
+child entry points). A release build of `masked_projection_probe` also passed
+the existing `--row-energy-fixture` diagnostic: four exact energies, 3,584
+exact floors, two bound refusals and both late-frame refusals. This covers one
+generated fixture under a trusted local issuer. Socket deadlines and supervised
+exits are test checkpoints; synchronous preparation has no hard timing claim.

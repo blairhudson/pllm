@@ -146,42 +146,30 @@ fn worker(role: u8) -> Result<WorkerOutcome> {
     for row in 0..rows {
         let mut projected =
             native(projection.row(session, (row * lanes) as u64, LAYOUT, MATERIAL))?;
-        while let Some((context, width)) = projected.next_tile() {
-            let material_bytes = native(transport::material_packet_bytes(width, LAYOUT, MATERIAL))?;
-            let peer_bound = native(mw::resources_with_layout(width, LAYOUT))?.peer_frame_bytes;
-            let input_len = transport::PACKET_HEADER
-                + (2 * width * usize::from(pllm_core::residual_silu_reference::RING_BITS))
-                    .div_ceil(8);
-            let material = receive(&mut client, material_bytes[usize::from(role)])?;
-            let mut party = native(transport::import_party_with_material(
-                &material, context, width, LAYOUT, role, MATERIAL,
+        while projected.next_tile().is_some() {
+            native(projected.evaluate_next_channel(
+                role,
+                |bytes| client.read_exact(bytes).map_err(|_| mw::Error::Context),
+                |frame, peer_bound| {
+                    let mut exchange = || {
+                        // Opposite send order also works above socket capacity.
+                        if role == 0 {
+                            send_peer(&mut peer, frame)?;
+                        }
+                        let size = number(&mut peer)?;
+                        if !(mw::HEADER..=peer_bound).contains(&size) {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "projection peer length"));
+                        }
+                        let incoming = receive(&mut peer, size)?;
+                        if role == 1 {
+                            send_peer(&mut peer, frame)?;
+                        }
+                        sent_peer_bytes += 4 + frame.len();
+                        Ok(incoming)
+                    };
+                    exchange().map_err(|_| mw::Error::Context)
+                },
             ))?;
-            drop(material);
-            let correction = receive(&mut client, projection_bytes)?;
-            let input = receive(&mut client, input_len)?;
-            let mut frame = native(transport::start(&mut party, &input))?;
-            loop {
-                // Opposite send order also works when frames exceed socket capacity.
-                if role == 0 {
-                    send_peer(&mut peer, &frame)?;
-                }
-                let size = number(&mut peer)?;
-                if !(mw::HEADER..=peer_bound).contains(&size) {
-                    return Err("invalid masked-wire peer frame length".into());
-                }
-                let incoming = receive(&mut peer, size)?;
-                if role == 1 {
-                    send_peer(&mut peer, &frame)?;
-                }
-                sent_peer_bytes += 4 + frame.len();
-                match native(party.advance(&incoming))? {
-                    mw::Step::Send(next) => frame = next,
-                    mw::Step::Done(output) => {
-                        native(projected.evaluate_next(output, &correction))?;
-                        break;
-                    }
-                }
-            }
         }
         let output = if residual_mode >= 2 {
             let addend = receive(&mut client, projection_bytes)?;
