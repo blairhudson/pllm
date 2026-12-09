@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import hashlib
 import hmac
 import json
@@ -22,7 +22,6 @@ import secrets
 import threading
 import tempfile
 import time
-from types import SimpleNamespace
 
 import httpx
 from starlette.applications import Starlette
@@ -32,7 +31,7 @@ from starlette.routing import Route
 from pllm import _native
 from pllm.configuration import Experiment
 from pllm.deployment.network import NetworkError
-from pllm.deployment.resources import reserve_incremental_memory, reserve_incremental_disk
+from pllm.deployment.resources import _MemoryReservation, reserve_incremental_memory, reserve_incremental_disk
 from .delegated_transport import _connections
 from .delegated_worker import _Reservation, _PayloadResponse, _body
 from .replicated_worker import native_call
@@ -125,8 +124,60 @@ async def _sample_progress(attempt):
         pass  # Diagnostics do not replace real errors or invent a deadline.
 
 
-class _TapeRetirementFailed(RuntimeError):
-    """The unresolved tape and its charges are retained in the memory ledger."""
+class _RetirementFailed(RuntimeError):
+    """Attempt cleanup did not establish settlement."""
+
+
+class _AttemptCustody:
+    """Prearm the original memory token before importing any attempt resources.
+
+    A failed drain is evidence of uncertainty, never permission to retry a
+    physical close. Only the existing final reply/root release can authorize
+    the memory backend, and only after successful serial attempt cleanup.
+    """
+
+    def __init__(self, manager):
+        self.manager = manager
+        self.owners = (self,)
+        self.disk_reservations = []
+        self.tape = None
+        self.clean = True  # No attempt yet; safe to release an unused root.
+        self.releasing = None
+
+    def __enter__(self):
+        self.manager.__enter__()
+        try:
+            self.manager.retain_failed(self.owners)
+            if not self.manager.pending_retirement:
+                raise _RetirementFailed("FuseFSS attempt custody was not published")
+        except BaseException:
+            # No attempt owners exist yet. A publication that committed before
+            # raising still needs the retained exit path. Keep the primary.
+            try:
+                if self.manager.pending_retirement and self.manager._failed is self.owners:
+                    self.__exit__()
+                else:
+                    self.manager.close()
+            except BaseException:
+                pass
+            raise
+
+    def __exit__(self, *_):
+        if self.clean:
+            self.clean = False
+            self.releasing = threading.get_ident()
+            try:
+                self.manager.drain_failed()
+            finally:
+                self.releasing = None
+            self.owners = ()
+            self.tape = None
+
+    def close(self):
+        # Called by drain_failed, including administrative calls. Never run
+        # tape.close here: a refused submission or lost result is sticky.
+        if self.releasing != threading.get_ident():
+            raise _RetirementFailed("FuseFSS retirement failed")
 
 
 class _Attempt:
@@ -134,12 +185,15 @@ class _Attempt:
 
     def __init__(self, reservation, ttl):
         self.reservation = reservation
+        manager = getattr(reservation, "_manager", None)
+        self.custody = manager if isinstance(manager, _AttemptCustody) else None
         self.expires = time.monotonic() + ttl
         self.loop = asyncio.get_running_loop()
         self.request_id = self.epochs = self.contract = None
         self.loaded = self.native = self.tape = self.admission = None
         self.transport_resources = None
-        self.disk_reservations = []  # at most source, tape and native guard owners
+        # At most source, tape and native guard owners.
+        self.disk_reservations = [] if self.custody is None else self.custody.disk_reservations
         self.source_disk_lease = None
         self.input = self.output = None
         self.phase = "admitting"
@@ -269,8 +323,8 @@ class _Attempt:
             await asyncio.gather(self.timer, return_exceptions=True)
         if self.native is not None:
             await drain(self.native.close)
-        if self.tape is not None and await drain(self.tape.close):
-            self.tape = None
+        if self.tape is not None:
+            await drain(self.tape.close)
         if self.loaded is not None:
             def close_source():
                 if self.source_disk_lease is not None:
@@ -293,27 +347,23 @@ class _Attempt:
         if not errors:
             self.source_disk_lease = None
         self.phase = "closed"
-        reservation, self.reservation = self.reservation, None
+        if self.custody is not None:
+            self.custody.tape = self.tape
         # A failed native cleanup must not silently refund potentially live owners.
         if errors:
-            self.reservation = reservation
             self.progress_sample(_FAIL)
             self.progress = None
-            if self.tape is not None:
-                # Root the unresolved Python tape and original disk managers in
-                # the existing memory ledger, even if the app is dropped. Its
-                # sticky close can never authorize drain_failed to refund.
-                # Native failures have their own, unchanged ownership boundary.
-                reservation._manager.retain_failed((SimpleNamespace(
-                    close=self.tape.close, disk_reservations=self.disk_reservations),))
-                raise _TapeRetirementFailed("FuseFSS retirement failed") from None
-            raise RuntimeError("FuseFSS retirement failed") from None
+            raise _RetirementFailed("FuseFSS retirement failed")
+        self.tape = None
+        if self.custody is not None:
+            self.custody.clean = True
         try:
-            reservation.close()
+            self.reservation.close()
         except BaseException:
             self.progress_sample(_FAIL)
             self.progress = None
             raise
+        self.reservation = None
         self.progress_sample(_END)
         self.progress = None
 
@@ -819,6 +869,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         nonlocal active
         started = time.monotonic()
         attempt = _Attempt(reservation, ttl)
+        if attempt.custody is not None:
+            attempt.custody.clean = False
         active = attempt
         request.state.attempt = attempt
         attempt.handlers.add(asyncio.current_task())
@@ -1126,7 +1178,10 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                         return Response(status_code=409)
                     await admission_lock.acquire()
                     admission_owned = True
-                    reservation = _Reservation(reserve_incremental_memory(role_memory))
+                    manager = reserve_incremental_memory(role_memory)
+                    if role in p.HOLDERS and isinstance(manager, _MemoryReservation):
+                        manager = _AttemptCustody(manager)
+                    reservation = _Reservation(manager)
                 elif function in (manifest, metrics):
                     if active is not None and not active.retiring:
                         reservation = active.reservation
@@ -1154,7 +1209,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     attempt.signal()
                 p.clear_failure_frames(error)
                 if response is not None and hasattr(response, "close"):
-                    response.close()
+                    with suppress(BaseException):  # Preserve the operation failure.
+                        response.close()
                 if not isinstance(error, Exception):
                     raise
                 if function is metrics:
@@ -1181,7 +1237,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     if attempt is not None and attempt.retiring and attempt.close_task is None:
                         try:
                             await retire(attempt)
-                        except _TapeRetirementFailed:
+                        except _RetirementFailed:
                             if not operation_failed:
                                 if response is not None and hasattr(response, "close"):
                                     response.close()
@@ -1189,10 +1245,15 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     elif function is admit and attempt is None and reservation is not None:
                         reservation.close()
                 finally:
-                    if lease is not None:
-                        lease.close()
-                    if temporary is not None:
-                        temporary.close()
+                    try:
+                        if lease is not None:
+                            lease.close()
+                        if temporary is not None:
+                            temporary.close()
+                    except BaseException as error:
+                        if not operation_failed:
+                            raise
+                        p.clear_failure_frames(error)
         return endpoint
 
     @asynccontextmanager

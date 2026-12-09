@@ -562,9 +562,13 @@ async def test_tape_creation_failure_closes_already_admitted_native_owner(cluste
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retirement", ["normal", "cancel", "append", "constructor"])
-async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch, retirement):
-    role, request = "worker_a", "1" * 64
+@pytest.mark.parametrize("role", p.HOLDERS)
+@pytest.mark.parametrize("retirement", [
+    "normal", "cancel", "append", "constructor", "before_close", "after_close",
+    "disk_exit", "memory_exit", "append_memory_exit",
+])
+async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch, role, retirement):
+    request = "1" * 64
     double.making_role = role
     memory, disk = resources._ClientCapacity(), resources._DiskCapacity()
     monkeypatch.setattr(resources, "_capacity", memory)
@@ -575,6 +579,8 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
     app = worker.create_fss_worker_app(configuration(), role, client_key(role),
         peer_connections=connections(role), peer_credentials=credentials(role))
     normal = retirement == "normal"
+    memory_exit = retirement in {"memory_exit", "append_memory_exit"}
+    file_refuses = retirement in {"cancel", "append", "constructor"}
     real_file = fss_tape.tempfile.TemporaryFile
     handles, proxies, close_calls = [], [], []
     original_disk = {}
@@ -591,14 +597,29 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
 
         def close(self):
             close_calls.append(True)
-            if not normal:
+            if file_refuses:
                 raise OSError("injected close refusal")
             self.handle.close()
 
     def fail_operation(*_, **__):
         raise fss_tape.MaterialTapeError("injected tape operation failure")
 
-    shutdown = nullcontext() if normal else pytest.raises(worker._TapeRetirementFailed)
+    native_call = worker.native_call
+
+    async def fail_cleanup_call(function, *args, **kwargs):
+        is_tape_close = (isinstance(getattr(function, "__self__", None), fss_tape.MaterialTape)
+                         and function.__name__ == "close")
+        if is_tape_close and retirement == "before_close":
+            raise OSError("injected submission refusal")
+        if function.__name__ == "__exit__" and retirement == "disk_exit":
+            raise OSError("injected disk reservation exit refusal")
+        result = await native_call(function, *args, **kwargs)
+        if is_tape_close and retirement == "after_close":
+            raise OSError("injected result loss")
+        return result
+
+    monkeypatch.setattr(worker, "native_call", fail_cleanup_call)
+    shutdown = nullcontext() if normal or memory_exit else pytest.raises(worker._RetirementFailed)
     try:
         with shutdown:
             async with app.router.lifespan_context(app), HTTPClient(
@@ -606,11 +627,28 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                     headers={"authorization": f"Bearer {client_key(role)}"}) as client:
                 manifest = p.unpack((await client.get("/v1/fss/manifest")).content)
                 epoch = manifest["epoch"]
-                epochs = {role: epoch, "worker_b": "2" * 64, "dealer": "3" * 64}
+                epochs = {"worker_a": "1" * 64, "worker_b": "2" * 64, "dealer": "3" * 64, role: epoch}
                 admission = {"request": request, "epoch": epoch, "epochs": epochs,
                              "rows": 3, "outputs": 3, "contract": contract()}
                 assert (await client.post("/v1/fss/admit", content=p.pack(admission))).status_code == 200
                 original = dict(memory._owners)
+                retained = next(iter(original)).retained
+                assert retained.pending_retirement
+                custody = retained._failed[0]
+                with pytest.raises(worker._RetirementFailed):
+                    retained.drain_failed()  # Live attempt cannot authorize release.
+                backend_exits = []
+                if memory_exit:
+                    manager = retained._manager
+
+                    class ExitFails:
+                        def __exit__(self, *exc):
+                            backend_exits.append(True)
+                            manager.__exit__(*exc)
+                            raise OSError("injected reservation exit failure")
+
+                    monkeypatch.setattr(retained, "_manager", ExitFails())
+
                 path = f"/v1/fss/{request}"
                 with monkeypatch.context() as patch:
                     patch.setattr(fss_tape.tempfile, "TemporaryFile", TapeFile)
@@ -623,10 +661,13 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                     assert bound.status_code == 400 and not bound.content
                 else:
                     assert bound.status_code == 200
-                    if retirement == "cancel":
-                        with pytest.raises(worker._TapeRetirementFailed):
+                    if retirement in {"cancel", "before_close", "after_close", "disk_exit"}:
+                        with pytest.raises(worker._RetirementFailed):
                             await client.post(f"{path}/cancel")
-                    elif retirement == "append":
+                    elif retirement == "memory_exit":
+                        with pytest.raises(OSError, match="injected reservation exit failure"):
+                            await client.post(f"{path}/cancel")
+                    elif retirement in {"append", "append_memory_exit"}:
                         monkeypatch.setattr(fss_tape.MaterialTape, "_append_locked", fail_operation)
                         material = {"sender": "dealer", "sender_epoch": epochs["dealer"],
                                     "recipient_epoch": epoch, "sequence": 0,
@@ -638,35 +679,71 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                         retired = await client.post(f"{path}/cancel")
                         assert p.unpack(retired.content) == {"retired": True}
 
-                assert original_disk and disk._owners == ({} if normal else original_disk)
+                expected_disk = {} if normal or memory_exit else original_disk
+                assert original_disk and disk._owners == expected_disk
                 assert all(n.closed for n in (*double.natives, *double.loaded))
                 if normal:
                     assert not memory._owners and not disk._owners and handles[0].closed
                     assert (await client.post(f"{path}/cancel")).status_code == 200
                 else:
                     assert memory._owners == original
-                    assert disk._owners and all(not row["closed"] for row in double.storage_reservations)
-                    assert not handles[0].closed
-                    assert (await client.post(f"{path}/cancel")).status_code == 400
-                    assert (await client.post("/v1/fss/admit", content=p.pack(admission))).status_code == 409
-                    retained = next(iter(original)).retained
+                    assert handles[0].closed == (memory_exit or retirement in {"after_close", "disk_exit"})
+                    if not memory_exit:
+                        assert all(not row["closed"] for row in double.storage_reservations)
+                        for _ in range(2):
+                            assert (await client.post(f"{path}/cancel")).status_code == 400
+                        assert (await client.post("/v1/fss/admit", content=p.pack(admission))).status_code == 409
                     assert retained.pending_retirement
 
-        assert close_calls == [True]
+        expected_closes = [] if retirement == "before_close" else [True]
+        assert close_calls == expected_closes
         if not normal:
             # The failed shutdown cannot refund either charge. Verify custody
             # through the process ledger, independent of the app's active slot.
             del app, client, shutdown
             gc.collect()
-            assert retained._failed[0].close.__self__._file is proxies[0]()
-            assert proxies[0]() is not None and memory._owners == original
-            with pytest.raises(fss_tape.MaterialTapeError, match="file close is unconfirmed"):
-                retained.drain_failed()
-            assert close_calls == [True]
-            assert disk._owners == original_disk and memory._owners == original
+            assert next(iter(memory._owners)).retained is retained
+            assert retained._failed == (custody,) and custody.tape is not None
+            if not handles[0].closed:
+                assert custody.tape._file is proxies[0]() and proxies[0]() is not None
+            for _ in range(2):
+                with pytest.raises((worker._RetirementFailed, resources.NetworkError)):
+                    retained.drain_failed()
+            assert close_calls == expected_closes
+            assert disk._owners == expected_disk and memory._owners == original
+            assert backend_exits == ([True] if memory_exit else [])
     finally:
         for handle in handles:
             handle.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", p.HOLDERS)
+@pytest.mark.parametrize("published", [False, True])
+async def test_holder_refuses_work_if_custody_publication_raises(double, monkeypatch, role, published):
+    double.making_role = role
+    memory = resources._ClientCapacity()
+    monkeypatch.setattr(resources, "_capacity", memory)
+    monkeypatch.setattr(memory, "observe", lambda: SimpleNamespace(headroom_bytes=4 * p.ROLE_MEMORY))
+    monkeypatch.setattr(worker, "reserve_incremental_memory", resources.reserve_incremental_memory)
+    publish = resources._MemoryReservation.retain_failed
+    primary = asyncio.CancelledError("injected publication refusal")
+
+    def refuse(manager, owners):
+        if published:
+            publish(manager, owners)
+        raise primary
+
+    monkeypatch.setattr(resources._MemoryReservation, "retain_failed", refuse)
+    app = worker.create_fss_worker_app(configuration(), role, client_key(role),
+        peer_connections=connections(role), peer_credentials=credentials(role))
+    async with app.router.lifespan_context(app), HTTPClient(
+            transport=httpx.ASGITransport(app), base_url=ORIGINS[role],
+            headers={"authorization": f"Bearer {client_key(role)}"}) as client:
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await client.post("/v1/fss/admit", content=b"")
+        assert caught.value is primary
+        assert not memory._owners and not double.loaded and not double.natives
 
 
 @pytest.mark.asyncio
