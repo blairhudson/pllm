@@ -1,0 +1,247 @@
+"""Generated source bytes only; independent integer and real-valued RMSNorm checks."""
+
+from dataclasses import replace
+from decimal import Decimal, localcontext
+from fractions import Fraction
+import hashlib
+import json
+import math
+import struct
+
+import numpy as np
+import pytest
+from safetensors.numpy import save_file
+
+from pllm.runtime import checkpoint_shards, source_io
+from pllm.runtime.delegated_source import _MetadataTensorStore
+from pllm.runtime.rms_norm_source_reference import (
+    NormEpsilonError, NormSourceError, NormSourcePin, admit_rms_norm_source,
+)
+from pllm.runtime.safetensors_store import SafeTensorStore
+from pllm.sources import _tiny_model_config
+
+
+WIDTH = 896
+Q = 4096
+WEIGHT = "model.layers.1.input_layernorm.weight"
+SITE = "layer.1.input_norm"
+CUSTODY = "public:dealer,evaluator-0,evaluator-1"
+
+
+def _pin(config, raw, *, dtype="BF16", weight=WEIGHT, site=SITE):
+    source, revision = "fixture/generated-qwen2-norm", "a" * 40
+    config_hash, tensor_hash = [hashlib.sha256(data).hexdigest() for data in (config, raw)]
+    manifest = (
+        f'["{source}","{revision}","{site}","{weight}",[896],"{dtype}",'
+        f'"{config_hash}","{tensor_hash}","{CUSTODY}",'
+        '"signed-i16-le-floor-q12","nearest-ties-even-sum-q24"]'
+    )
+    commitment = hashlib.sha256(b"pllm.rms-norm-source-reference.v1\0" + manifest.encode()).hexdigest()
+    return NormSourcePin(source, revision, site, weight, dtype, CUSTODY,
+                         config_hash, tensor_hash, commitment)
+
+
+def _fixture(tmp_path, *, dtype="BF16", epsilon=b"1.000000e-6", values=None,
+             actual_key=WEIGHT):
+    config = _tiny_model_config()
+    config.update(hidden_size=WIDTH, num_hidden_layers=2, num_attention_heads=14,
+                  num_key_value_heads=2, head_dim=64, intermediate_size=4864,
+                  rms_norm_eps="epsilon-token")
+    config = json.dumps(config).encode().replace(b'"epsilon-token"', epsilon)
+    if values is None:
+        values = np.resize([1, -1 / 8192, 1 / 8192, -8, 0.0, -0.0, 1.125], WIDTH)
+    tensor = np.asarray(values, dtype={"BF16": "bfloat16", "F32": "<f4", "F16": "<f2"}[dtype])
+    raw = tensor.tobytes()
+    (tmp_path / "config.json").write_bytes(config)
+    save_file({actual_key: tensor}, tmp_path / "model.safetensors")
+    return config, raw
+
+
+@pytest.mark.parametrize("dtype", ["BF16", "F16", "F32"])
+def test_generated_import_binds_original_bytes_and_floor_order(tmp_path, dtype):
+    config, raw = _fixture(tmp_path, dtype=dtype)
+    pin = _pin(config, raw, dtype=dtype)
+    profile = admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin)
+    assert profile.pin.source == "fixture/generated-qwen2-norm"
+    # Independent nearest rounding proof from the decimal source token.
+    numerator, denominator = WIDTH * 16777216, 1000000
+    expected, remainder = divmod(numerator, denominator)
+    assert 2 * remainder < denominator
+    assert profile.exact_epsilon_energy == Fraction(numerator, denominator)
+    assert profile.rounded_epsilon_energy == expected == 15032
+    expected_codes = (4096, -1, 0, -32768, 0, 0, 4608)
+    assert profile.gamma_q12_le == b"".join(
+        struct.pack("<h", expected_codes[index % len(expected_codes)]) for index in range(WIDTH)
+    )
+
+
+def test_admitted_store_preserves_raw_bytes_and_read_custody(tmp_path):
+    config, raw = _fixture(tmp_path)
+    filename = "model.safetensors"
+    path = tmp_path / filename
+    identity = source_io._checkpoint_identity(path)
+    specs = checkpoint_shards.parse_shards(
+        [(filename, identity)],
+        file_size=lambda entry: entry[9],
+        read_range=lambda name, entry, offset, size: source_io._read_range(
+            tmp_path / name, entry, offset, size
+        ),
+        read_index=None,
+        parse_json=lambda data, *_: json.loads(data),
+        validate_shape=lambda key, shape: key == WEIGHT and shape == [WIDTH],
+        tensor_count=1,
+        max_rank=1,
+        header_limit=1024,
+        metadata_limit=1024,
+        fail=ValueError,
+    )
+    pin = _pin(config, raw)
+    store = checkpoint_shards._AdmittedTensorStore(tmp_path, {filename: identity}, specs)
+    expected = admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin)
+    assert admit_rms_norm_source(config, store, pin) == expected
+    with pytest.raises(NormSourceError, match="cannot import") as metadata_only:
+        admit_rms_norm_source(config, _MetadataTensorStore(specs), pin)
+    assert "metadata-only" in str(metadata_only.value.__cause__)
+    # Rewrite the same bytes: byte equality cannot bypass the admitted identity.
+    snapshot = path.read_bytes()
+    other = tmp_path / "replacement.safetensors"
+    other.write_bytes(snapshot)
+    other.replace(path)
+    with pytest.raises(NormSourceError, match="cannot import") as replaced:
+        admit_rms_norm_source(config, store, pin)
+    assert "changed before reading" in str(replaced.value.__cause__)
+
+
+@pytest.mark.parametrize("mutation", ["config", "revision", "site", "custody", "dtype",
+                                      "shape", "key", "bytes", "signed_zero", "operator"])
+def test_refuses_changed_source_and_semantic_contracts(tmp_path, mutation):
+    config, raw = _fixture(tmp_path)
+    pin = _pin(config, raw)
+    if mutation == "config":
+        config += b" "
+    elif mutation == "revision":
+        pin = replace(pin, revision="b" * 40)
+    elif mutation == "site":
+        pin = _pin(config, raw, site="layer.0.input_norm")
+    elif mutation == "custody":
+        pin = replace(pin, custody="private")
+    elif mutation == "dtype":
+        pin = _pin(config, raw, dtype="F16")
+    elif mutation == "shape":
+        _fixture(tmp_path, values=np.ones((1, WIDTH)))
+    elif mutation == "key":
+        _fixture(tmp_path, actual_key="wrapped." + WEIGHT)
+    elif mutation in {"bytes", "signed_zero"}:
+        changed = np.frombuffer(raw, dtype="bfloat16").copy()
+        if mutation == "bytes":
+            changed[[0, 1]] = changed[[1, 0]]
+        else:
+            changed[5] = 0.0
+        _fixture(tmp_path, values=changed)
+    else:
+        # A different operator at the pinned site is not a gamma consumer.
+        pin = _pin(config, raw, site="layer.0.mlp_residual")
+    with pytest.raises(NormSourceError):
+        admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin)
+
+
+@pytest.mark.parametrize("epsilon", [b"null", b"0", b"-1e-6", b'"1/1000000"',
+                                     b'"1e999999999999999999999"', b"1e-20", b"1e5"])
+def test_explicit_refusal_for_unsupported_epsilon(tmp_path, epsilon):
+    config, raw = _fixture(tmp_path, epsilon=epsilon)
+    with pytest.raises(NormEpsilonError):
+        admit_rms_norm_source(config, SafeTensorStore(tmp_path), _pin(config, raw))
+
+
+def test_semantic_default_does_not_supply_missing_checkpoint_epsilon(tmp_path):
+    config, raw = _fixture(tmp_path)
+    config = config.replace(b', "rms_norm_eps": 1.000000e-6', b"")
+    with pytest.raises(NormEpsilonError, match="explicit"):
+        admit_rms_norm_source(config, SafeTensorStore(tmp_path), _pin(config, raw))
+
+
+@pytest.mark.parametrize(("epsilon", "rounded"), [
+    (b"0.00000000023283064365386962890625", 4),
+    (b"0.00000000069849193096160888671875", 10),
+])
+def test_exact_energy_half_ties_round_to_even(tmp_path, epsilon, rounded):
+    # 2**-32 and 3*2**-32 give 3.5 and 10.5 Q24 sum codes exactly.
+    config, raw = _fixture(tmp_path, epsilon=b'"' + epsilon + b'"')
+    profile = admit_rms_norm_source(config, SafeTensorStore(tmp_path), _pin(config, raw))
+    assert abs(profile.exact_epsilon_energy - rounded) == Fraction(1, 2)
+    assert profile.rounded_epsilon_energy == rounded
+
+
+@pytest.mark.parametrize("value", [8, -8.0625, np.inf, -np.inf, np.nan])
+def test_refuses_nonfinite_or_out_of_range_gamma(tmp_path, value):
+    config, raw = _fixture(tmp_path, values=np.full(WIDTH, value))
+    with pytest.raises(NormSourceError, match="signed i16"):
+        admit_rms_norm_source(config, SafeTensorStore(tmp_path), _pin(config, raw))
+
+
+def test_existing_table_scale_and_candidate_guard_range_proof():
+    # Independent expression of all table cells from exact squared inequalities.
+    # Here e=0..63; each m=128..255 describes an energy bucket, not sampled rows.
+    numerator = WIDTH << 55
+    table = []
+    guard = 15032
+    bound = 1 << 19
+    last_energy = guard + WIDTH * bound**2
+    assert last_energy < 1 << 50
+    # Ideal Q12 inverse remains >31 throughout candidate energy range.
+    assert 31**2 * last_energy < WIDTH * Q**4
+    covered = max_inverse = 0
+    for mantissa in range(128, 256):
+        for exponent in range(64):
+            divisor = mantissa * (1 << exponent)
+            inverse = math.isqrt(numerator // divisor)
+            table.append(struct.pack("<Q", inverse))
+            assert inverse**2 * divisor <= numerator < (inverse + 1)**2 * divisor
+            low = max(guard, (divisor + 127) // 128)
+            high = min(last_energy, (divisor + (1 << exponent) - 1) // 128)
+            if low <= high:
+                assert low.bit_length() == high.bit_length() == exponent + 1
+                covered += high - low + 1
+                max_inverse = max(max_inverse, inverse)
+                assert divisor <= 128 * low <= 128 * high
+                assert 128 * high * 128 < divisor * 129
+    assert covered == last_energy - guard + 1
+    assert hashlib.sha256(b"".join(table)).hexdigest() == (
+        "e66cfc18d493e20ce93ded5b2cf1972e03f631d276803288b03a4654cdcf4a06"
+    )
+    assert max_inverse == 4103703
+    # Conservative absolute bounds, independent of row samples and gamma values.
+    first_product = bound * max_inverse
+    normalized = (first_product + Q - 1) // Q
+    assert first_product < 1 << 48
+    assert normalized * 32768 == 17212177907712 < 1 << 48
+    # Round Q*sqrt(width) up before evaluating the analytic error enclosure.
+    scaled_sqrt_upper = 122607
+    assert WIDTH * Q**2 < scaled_sqrt_upper**2
+    mantissa_error = max(Fraction(bound, Q), Fraction(scaled_sqrt_upper, 256))
+    guard_error = Fraction(scaled_sqrt_upper, 4 * (guard - 1))
+    assert 8 * (mantissa_error + 1 + guard_error) + 1 < 3857
+
+
+@pytest.mark.parametrize(("first", "rest"), [(0, 0), (1, 0), (-123, 0),
+                                            (123, 0), (-4096, 2048), (1 << 19, -(1 << 19))])
+def test_candidate_table_against_independent_exact_epsilon_rmsnorm(first, rest):
+    x = (first,) + (rest,) * (WIDTH - 1)
+    energy = sum(v * v for v in x) + 15032
+    unit = 1 << (energy.bit_length() - 1)
+    divisor = 128 * energy // unit * unit
+    inverse = math.isqrt((WIDTH << 55) // divisor)
+    signed_gamma = -32768
+    q12 = (first * inverse // Q) * signed_gamma // Q
+    # Independent real-valued Q12 output for quantized inputs and gamma,
+    # before either floor and using the exact unrounded source epsilon.
+    with localcontext() as ctx:
+        ctx.prec = 70
+        mean_square = sum((Decimal(v) / Q)**2 for v in x) / WIDTH
+        exact = Decimal(first * signed_gamma) / Q / (mean_square + Decimal("1e-6")).sqrt()
+        assert abs(q12 - exact) < 3857
+        if first == rest == 0:
+            assert q12 == exact == 0
+        if first == 1 and rest == 0:
+            paper_q12 = math.isqrt((WIDTH << 55) // 256) // Q * signed_gamma // Q
+            assert abs(paper_q12 - exact) > 3857

@@ -3,18 +3,11 @@
 import math
 from pathlib import Path
 
-import ml_dtypes
 import numpy as np
 
 from . import source_io
-from .safetensors_store import SafeTensorStore, TensorLocation
-
-
-FLOAT_DTYPES = {
-    "F32": np.dtype("<f4"),
-    "F16": np.dtype("<f2"),
-    "BF16": np.dtype(ml_dtypes.bfloat16).newbyteorder("<"),
-}
+from .safetensors_store import FLOAT_DTYPES as FLOAT_DTYPES
+from .safetensors_store import SafeTensorStore, TensorLocation, TensorStoreError
 
 
 def parse_shards(
@@ -134,6 +127,13 @@ class _AdmittedTensorStore(SafeTensorStore):
         raw = source_io._read_range(self.root / filename, self._identities[filename], offset, size)
         value = np.frombuffer(raw, dtype=FLOAT_DTYPES[source_dtype]).reshape(shape)
         return self._convert(value, dtype)
+
+    def read_float_vector_bytes(self, key, *, width, dtype):
+        spec = self._specs.get(key)
+        if spec is None or spec[1:3] != ((width,), dtype) or dtype not in FLOAT_DTYPES:
+            raise TensorStoreError("float vector metadata differs from its pin")
+        filename, _, _, offset, size = spec
+        return source_io._read_range(self.root / filename, self._identities[filename], offset, size)
 
 
 def _source_float_frame(path, identity, offset, count, dtype):

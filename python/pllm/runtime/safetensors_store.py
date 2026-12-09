@@ -5,8 +5,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
+import ml_dtypes
 import numpy as np
-import ml_dtypes  # noqa: F401 - registers NumPy bfloat16 for Safetensors
+
+
+FLOAT_DTYPES = {
+    "F32": np.dtype("<f4"),
+    "F16": np.dtype("<f2"),
+    "BF16": np.dtype(ml_dtypes.bfloat16).newbyteorder("<"),
+}
 
 
 class TensorStoreError(ValueError):
@@ -157,6 +164,22 @@ class SafeTensorStore:
 
     def tensor_dtype(self, key_or_suffix: str) -> str:
         return self._tensor_metadata(key_or_suffix)[1]
+
+    def read_float_vector_bytes(self, key: str, *, width: int, dtype: str) -> bytes:
+        """Read an exact-key float vector without widening or using the value cache."""
+        from safetensors import safe_open
+
+        if key not in self._locations or dtype not in FLOAT_DTYPES or width < 1:
+            raise TensorStoreError("unsupported exact-key float vector")
+        encoding = FLOAT_DTYPES[dtype]
+        with safe_open(self._locations[key].path, framework="np") as handle:
+            tensor = handle.get_slice(key)
+            if tensor.get_dtype() != dtype or tensor.get_shape() != [width]:
+                raise TensorStoreError("float vector metadata differs from its pin")
+            value = handle.get_tensor(key)
+            if value.dtype.newbyteorder("<") != encoding or value.shape != (width,):
+                raise TensorStoreError("importer did not preserve the float vector encoding")
+            return value.astype(encoding, copy=False).tobytes()
 
     @staticmethod
     def _convert(value: object, dtype: np.dtype | type | None) -> np.ndarray:

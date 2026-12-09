@@ -81,7 +81,7 @@ class _MetadataTensorStore(SafeTensorStore):
         raise DelegatedSourceError("GKM metadata-only tensor store cannot read paths or values")
 
     _discover = _load_quantization_config = _unavailable
-    get = get_slice = iter_slices = source_signature = _unavailable
+    get = get_slice = iter_slices = source_signature = read_float_vector_bytes = _unavailable
 
 
 def _tensor_geometry(contract):
