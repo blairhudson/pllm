@@ -172,6 +172,83 @@ One polynomial per prime costs `8192 × 8 B = 64 KiB`; **819.75 MiB is a coeffic
 
 **Smaller key-map candidate.** Explicit baby/giant dimensions `(4,4)` keep the same ring and depth. The [collapsed FFT parameter rule](https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-utils.cpp#L707-L740) and [giant-step evaluation](https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2623-L2652) trade one for seven serial giant-step rotations per stage. The rotation union needs 12 transform strides, four folds and one correction; graph strides are covered. Conjugation and relinearization bring it to 19 keys, or 1824 MiB per map. Two maps plus tables have a 5694 MiB coefficient floor. This is a candidate for tighter resource pricing, without a bound on total lifetime, measured accuracy, or security qualification.
 
+#### Smaller OpenFHE candidate: two HYBRID digits and staged key transfer
+
+For the **real-valued generated Qwen residual** in
+[`qwen_ckks_projected_attention.py`](../../examples/benchmarks/qwen_ckks_projected_attention.py),
+keep the 4096-slot layout, `N=65536`, depth 24, `FIXEDMANUAL`, budgets `(3,3)`,
+dimensions `(4,4)` and the pinned default partial-sum radix `4`. Change only
+the HYBRID digit count to two. [The parameter generator's estimate](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/schemerns/rns-cryptoparameters.cpp#L433-L505)
+partitions the 25 Q towers as `13+12`. The largest digit estimates
+`48 + 12×40 + 1 = 529` bits, so nine 60-bit P towers leave 11 bits against
+the four-bit sizing margin. The nominal generator check is `1009 + 540 =
+1549 ≤ 1747` for the pinned 128-bit classical ternary table. One digit
+would give `1009 + 17×60 = 2029` and fail at this ring. This is a
+source-level parameter check; the actual ordered primes and roots must
+still be pinned and verified.
+
+| HYBRID digits | P towers | 19 evaluation keys (MiB) | Evaluator transform tables (MiB) | One map + tables (MiB) | Two maps + tables (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 7 | 1824 | 2046 | 3870 | 5694 |
+| 2 | 9 | 1292 | 2232 | 3524 | 4816 |
+
+Each key has `2 × digits × (25+P)` polynomials at 0.5 MiB per polynomial.
+The tables hold `31 × (24+23+22 + 8+7+6 + 6×P)` polynomials.
+These are coefficient payloads. The two-digit profile saves 346 MiB
+of retained evaluator coefficients against the matched three-digit profile;
+changing digits also changes key-switch noise and work.
+
+**Key-transfer design.** Client setup can call
+[`EvalBootstrapSetup(..., precompute=false)`](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L213-L245)
+to populate the rotation plan without constructing transform plaintexts.
+Make the setup process part of the client trust boundary, stage only the
+evaluation keys, and let the launcher confirm its exit before creating the
+evaluator. Keep the client decryption key client-side and include the
+remaining client process and staging buffers in the reservation. Stage one
+key at a time; 1292 MiB is the cumulative coefficient payload of all staged
+keys, 68 MiB per key. Import into one preconfigured evaluator context.
+[Key-map insertion](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/cryptocontext.cpp#L354-L382)
+holds shared pointers to the key objects; inserting a reference does not
+duplicate the coefficient payload. Complete import before evaluator
+`EvalBootstrapPrecompute` and keep the map for the encrypted evaluation.
+
+The stock [subset deserializer](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/include/cryptocontext.h#L946-L975)
+loads the entire supplied archive before selecting indices, and its
+[coefficient-vector decoder](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/core/include/math/hal/intnat/mubintvecnat.h#L834-L845)
+resizes from an archive field. A key-count or byte-length limit outside
+that decoder does not bound its allocations. A candidate PLLM ingress
+would bind authenticated key roles/indices and exact ordered Q/P to the
+request, read fixed-size evaluation-form coefficients into locally shaped
+polynomials, and move the A/B vectors into [`EvalKeyRelinImpl`](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/include/key/evalkeyrelin.h#L124-L171).
+The wrapper must reject duplicates, omissions, and noncanonical coefficients,
+and retire a partially imported evaluator without returning a result.
+
+**Qualification order.** This is the first candidate for a whole-lifetime
+quote: count setup, context/NTT caches, packed inputs and padding,
+key-switch/rotation scratch, and bootstrap polynomial temporaries under a
+fixed single-thread build, then check full reservation through child exit.
+If admitted, require a strictly increased usable tower budget. Square and
+rescale while preserving one further usable multiplication level, a
+continuation the depleted two-tower input cannot support. Check all
+prefill/decode slots against the independent residual-squared oracle with
+only terminal client decryption. No backend was built and no refresh ran.
+
+Complex-slot qualification remains separate. The pinned sparse
+[CtS-first path](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L1004-L1075)
+uses a single conjugate sum/polynomial path. The [StC-first complex path](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L1360-L1420)
+explicitly carries two components, and [admission requires five entry towers](
+https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L1247-L1259)
+at `(3,3)` and noise-scale degree one. The two-tower real fixture and its
+memory quote cannot qualify that path or ROSETTA's scheme conversion.
+
 ## 2. Requirements used for qualification
 
 The contracts' §§3, 8.2 and G1 require explicit scheme/key/layout/scale/level identity, ciphertext-only server evaluation, client-held secret keys, and a complete parameter/evaluation-key graph. A library name or a successful plaintext approximation cannot satisfy those gates.
