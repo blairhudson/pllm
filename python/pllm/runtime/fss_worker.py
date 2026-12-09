@@ -153,7 +153,7 @@ class _Attempt:
         self.mail_available = asyncio.Event()
         self.mail_empty = asyncio.Event()
         self.mail_empty.set()
-        self.rpc_lock = asyncio.Lock()
+        self.rpc_locks = {role: asyncio.Lock() for role in p.ROLES}
         self.sent = {r: 0 for r in p.ROLES}
         self.material_count = self.peer_received = self.peer_sent = 0
         self.peer_bytes = p.peer_bytes()
@@ -461,7 +461,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         return meta
 
     async def rpc(attempt, peer, action, value, phase):
-        async with attempt.rpc_lock:  # exactly one outgoing request, no retry/pool queue
+        # Material callbacks stay serial. Only the final seal barrier fans out
+        # to both holders, with one request per connection and no retries.
+        async with attempt.rpc_locks[peer]:
             if attempt.cancelled():
                 raise ValueError("FuseFSS peer attempt retired")
             origin, key = outgoing[peer]
@@ -575,11 +577,29 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         if attempt.finished_callback:
             raise ValueError("FuseFSS repeated native finish")
         if role == "dealer":
-            for peer in p.HOLDERS:
-                if attempt.sent[peer] != attempt.admission["primitive_requests_per_party"]:
-                    raise ValueError("FuseFSS incomplete dealer material")
+            if any(attempt.sent[peer] != attempt.admission["primitive_requests_per_party"]
+                   for peer in p.HOLDERS):
+                raise ValueError("FuseFSS incomplete dealer material")
+
+            async def seal(peer):
                 await rpc(attempt, peer, "seal", {"sender": role, "sender_epoch": epoch,
                     "recipient_epoch": attempt.epochs[peer], "sequence": attempt.sent[peer]}, "setup")
+
+            if delivery == "batch-v1":
+                require_batch(attempt)
+                # The client still waits at the prepare/finish barrier. The
+                # single callback owns two small seal envelopes and bounded ACK
+                # readers, with no batch payload live. Join before releasing it.
+                async with asyncio.TaskGroup() as seals:
+                    pending = [seals.create_task(seal(peer)) for peer in p.HOLDERS]
+                if any(task.cancelled() for task in pending):
+                    raise ValueError("FuseFSS material seal retired")
+            else:
+                for peer in p.HOLDERS:
+                    await seal(peer)
+            if attempt.cancelled():
+                raise ValueError("FuseFSS material seal retired")
+            for peer in p.HOLDERS:
                 attempt.sent[peer] += 1
         else:
             if (attempt.mailbox is not None or attempt.peer_sent != attempt.admission["frames_per_party"]
@@ -673,6 +693,11 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             started = time.perf_counter_ns()
             try:
                 return bridge(self.attempt, finish_callback)
+            except BaseException as error:
+                self.attempt.retiring = True
+                self.attempt.signal()
+                p.clear_failure_frames(error)
+                raise
             finally:
                 self.attempt.seal_callback_ns += time.perf_counter_ns() - started
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from .delegated_protocol import clear_failure_frames, digest, pack, unpack
-from .protocol import FRAME_HEADER, encode_length_prefixed, iter_length_prefixed
+from .protocol import FRAME_HEADER, iter_length_prefixed
 
 HOLDERS = ("worker_a", "worker_b")
 ROLES = (*HOLDERS, "dealer")
@@ -83,10 +83,20 @@ def material_batch_size(records):
 
 def encode_material_batch(records):
     """Original immutable records; no queuing/coalescing of singleton delivery."""
-    material_batch_size(records)
-    return encode_length_prefixed(
-        (FRAME_HEADER.pack(len(meta)) + meta + packet for meta, packet in records),
-        max_count=MATERIAL_BATCH_RECORDS, max_total_bytes=MATERIAL_BATCH_RECORD_BYTES)
+    size = material_batch_size(records)
+    raw = bytearray(size)
+    header = FRAME_HEADER.size
+    offset = 0
+    with memoryview(raw) as body:
+        for meta, packet in records:
+            FRAME_HEADER.pack_into(body, offset, header + len(meta) + len(packet))
+            FRAME_HEADER.pack_into(body, offset + header, len(meta))
+            start = offset + 2 * header
+            end = start + len(meta)
+            body[start:end] = meta
+            offset = end + len(packet)
+            body[end:offset] = packet
+    return bytes(raw)
 
 
 def decode_material_batch(raw, count):

@@ -140,6 +140,86 @@ async def test_bounded_batches_complete_real_tapes_without_online_dealer_and_cou
 
 
 @pytest.mark.asyncio
+async def test_both_holder_seals_share_one_ack_wave(cluster, monkeypatch):
+    await cluster.ready()
+    route = base.Routing.handle_async_request
+    both_waiting, release_a, release_b, b_returned = (asyncio.Event() for _ in range(4))
+    waiting = set()
+
+    async def delay_ack(self, request):
+        response = await route(self, request)
+        if request.url.path.endswith("/seal"):
+            assert response.status_code == 200
+            port = request.url.port
+            assert port not in waiting
+            waiting.add(port)
+            if len(waiting) == 2:
+                both_waiting.set()
+            if port == 7300:
+                await release_a.wait()
+            else:
+                await release_b.wait()
+                b_returned.set()
+        return response
+
+    monkeypatch.setattr(base.Routing, "handle_async_request", delay_ack)
+    preparing = asyncio.create_task(cluster.prepare())
+    try:
+        # A serial sender cannot place both requests behind the same ACK gate.
+        await asyncio.wait_for(both_waiting.wait(), 2)
+        assert waiting == {7300, 7301}
+        assert cluster.double.sealed_roles == set(p.HOLDERS)
+        release_b.set()
+        await asyncio.wait_for(b_returned.wait(), 2)
+        assert not preparing.done()
+    finally:
+        release_a.set()
+        release_b.set()
+        await preparing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["malformed", "cancelled_read"])
+async def test_failed_seal_ack_burns_attempt_without_input_release(cluster, client_route, monkeypatch, failure):
+    route = base.Routing.handle_async_request
+    a_waiting, a_drained = asyncio.Event(), asyncio.Event()
+    seals = []
+
+    async def fail_ack(self, request):
+        response = await route(self, request)
+        if request.url.path.endswith("/seal"):
+            assert response.status_code == 200
+            port = request.url.port
+            seals.append(port)
+            if port == 7300 and failure == "malformed":
+                a_waiting.set()
+                try:
+                    await asyncio.Future()
+                finally:
+                    a_drained.set()
+            elif port == 7301:
+                if failure == "cancelled_read":
+                    raise asyncio.CancelledError
+                await a_waiting.wait()
+                return httpx.Response(200, content=p.pack({"accepted": False}))
+        return response
+
+    monkeypatch.setattr(base.Routing, "handle_async_request", fail_ack)
+    with pytest.raises(transport.ProtocolError):
+        await asyncio.wait_for(asyncio.to_thread(transport.execute_request,
+            base.configuration(cluster.double.capacity), client_route.source, [1, 2, 3], 3,
+            {role: (base.ORIGINS[role], base.client_key(role)) for role in p.ROLES},
+            60, client_route.attempt), 8)
+    assert sorted(seals) == [7300, 7301]
+    if failure == "malformed":
+        assert a_drained.is_set()
+    assert not any(event[1] == "input" for event in client_route.requests)
+    assert all(native.closed for native in cluster.double.natives)
+    assert all(loaded.closed for loaded in cluster.double.loaded)
+    assert all(row["closed"] for row in cluster.double.reservations + cluster.double.storage_reservations)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("changes", [{"material_delivery": "single"}, {"records_bound": None},
     {"records_bound": True}, {"records_bound": 65}, {"body_bytes_bound": None},
     {"body_bytes_bound": (1 << 20) + 1}, {"envelope_bytes_bound": 0},
