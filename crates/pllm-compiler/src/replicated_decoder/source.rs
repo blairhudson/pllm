@@ -27,11 +27,11 @@ mod q18_numeric_differential_tests;
 #[cfg(test)]
 #[path = "source/manifest_backing_tests.rs"]
 pub(in crate::replicated_decoder) mod manifest_backing_tests;
-#[cfg(test)]
-#[path = "source/manifest_borrowed_decode_tests.rs"]
-mod manifest_borrowed_decode_tests;
-#[cfg(test)]
-pub(in crate::replicated_decoder) use manifest_borrowed_decode_tests::borrowed_manifest_value;
+#[path = "source/manifest_borrowed_decode.rs"]
+mod manifest_borrowed_decode;
+pub(in crate::replicated_decoder) use manifest_borrowed_decode::borrowed_manifest_value;
+#[path = "source/manifest_dto.rs"]
+pub(super) mod manifest_dto;
 // Narrow private ingress join. No public route, owner constructor or storage
 // change; ingress may only invoke the concrete compact factories below.
 pub(in crate::replicated_decoder) use compact_publisher::{Collection as BoundedCollection,

@@ -1,5 +1,5 @@
-//! Dormant, worker-private borrowed-Value adapter; actual Manifest derive owns
-//! schema decisions. No production Import route, admission, quote or work claim.
+//! Worker-private borrowed-Value adapter; the Manifest derive owns schema
+//! decisions. Decode uses only fixed errors and does not own diagnostics.
 //!
 //! Audit: serde_json 1.0.151 value/de.rs (borrowed Value/Map, SeqRef,
 //! MapRef, EnumRef and VariantRef), with ordinary non-arbitrary-precision
@@ -13,14 +13,16 @@
 //! No parser, Number deserializer, Value deserializer, or JSON error is used by
 //! adapter. In particular retained f64 never recovers an original u128 token.
 
-use super::Manifest;
 use crate::plan_input::Error;
 use serde::de::{
-    self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
+    DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
     value::{BorrowedStrDeserializer, StrDeserializer},
 };
 use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
+
+#[cfg(test)]
+use {super::Manifest, serde::de, serde_json::json};
 
 #[derive(Clone, Copy)]
 struct Borrowed<'de>(&'de Value);
@@ -31,14 +33,16 @@ pub(in crate::replicated_decoder) fn borrowed_manifest_value<'de>(
     Borrowed(value)
 }
 
+#[cfg(test)]
 fn decode(value: &Value) -> Result<Manifest, Error> {
     Manifest::deserialize(borrowed_manifest_value(value))
 }
 
-// This entire module is cfg(test). Observation is opt-in, thread-local and
+// Observation is test-only, opt-in, thread-local and
 // bounded; addresses identify fixture nodes without walking or copying input.
 // No allocator, insertion, admission, issuer or production route is hooked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 enum ConstructionEvent {
     TensorKeyRequest,
     TensorKeyHanded(usize),
@@ -50,6 +54,7 @@ enum ConstructionEvent {
     PublicQ18FirstRefused,
 }
 
+#[cfg(test)]
 struct ConstructionTrace {
     tensor_map: usize,
     tensors: [usize; 3],
@@ -59,6 +64,7 @@ struct ConstructionTrace {
     len: usize,
 }
 
+#[cfg(test)]
 impl ConstructionTrace {
     fn push(&mut self, event: ConstructionEvent) {
         assert!(self.len < self.events.len(), "construction trace overflow");
@@ -67,11 +73,13 @@ impl ConstructionTrace {
     }
 }
 
+#[cfg(test)]
 thread_local! {
     static CONSTRUCTION_TRACE: std::cell::RefCell<Option<ConstructionTrace>> =
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
 fn observe(f: impl FnOnce(&mut ConstructionTrace)) {
     CONSTRUCTION_TRACE.with(|slot| {
         if let Some(trace) = slot.borrow_mut().as_mut() {
@@ -80,13 +88,16 @@ fn observe(f: impl FnOnce(&mut ConstructionTrace)) {
     });
 }
 
+#[cfg(test)]
 fn address<T>(value: &T) -> usize {
     value as *const T as usize
 }
 
 // Clear even if a regression panics; parallel tests use separate thread locals.
+#[cfg(test)]
 struct ConstructionTraceGuard;
 
+#[cfg(test)]
 impl Drop for ConstructionTraceGuard {
     fn drop(&mut self) {
         CONSTRUCTION_TRACE.with(|slot| *slot.borrow_mut() = None);
@@ -102,7 +113,9 @@ impl<'de> SeqAccess<'de> for Sequence<'de> {
         &mut self, seed: T,
     ) -> Result<Option<T::Value>, Error> {
         self.0.next().map(|value| {
+            #[cfg(test)]
             let mut tracked = false;
+            #[cfg(test)]
             observe(|trace| {
                 tracked = address(value) == trace.first;
                 if tracked {
@@ -110,6 +123,7 @@ impl<'de> SeqAccess<'de> for Sequence<'de> {
                 }
             });
             let result = seed.deserialize(Borrowed(value));
+            #[cfg(test)]
             observe(|trace| {
                 if tracked && result.is_err() {
                     trace.push(ConstructionEvent::PublicQ18FirstRefused);
@@ -120,6 +134,7 @@ impl<'de> SeqAccess<'de> for Sequence<'de> {
     }
 
     fn size_hint(&self) -> Option<usize> {
+        #[cfg(test)]
         observe(|trace| {
             if self.0.as_slice().first().map(address) == Some(trace.first) {
                 trace.push(ConstructionEvent::PublicQ18SizeHint(self.0.len()));
@@ -130,6 +145,7 @@ impl<'de> SeqAccess<'de> for Sequence<'de> {
 }
 
 struct Fields<'de> {
+    #[cfg(test)]
     owner: usize,
     iter: <&'de Map<String, Value> as IntoIterator>::IntoIter,
     pending: Option<&'de Value>,
@@ -141,6 +157,7 @@ impl<'de> MapAccess<'de> for Fields<'de> {
     fn next_key_seed<T: DeserializeSeed<'de>>(
         &mut self, seed: T,
     ) -> Result<Option<T::Value>, Error> {
+        #[cfg(test)]
         observe(|trace| {
             if self.owner == trace.tensor_map {
                 trace.push(ConstructionEvent::TensorKeyRequest);
@@ -150,6 +167,7 @@ impl<'de> MapAccess<'de> for Fields<'de> {
             Some((key, value)) => {
                 self.pending = Some(value);
                 let result = seed.deserialize(BorrowedStrDeserializer::<Error>::new(key));
+                #[cfg(test)]
                 observe(|trace| {
                     if self.owner == trace.tensor_map && result.is_ok() {
                         let index = trace.tensors.iter().position(|node| *node == address(value))
@@ -165,7 +183,9 @@ impl<'de> MapAccess<'de> for Fields<'de> {
 
     fn next_value_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<T::Value, Error> {
         let value = self.pending.take().ok_or(Error::Schema)?;
+        #[cfg(test)]
         let mut tracked = None;
+        #[cfg(test)]
         observe(|trace| {
             if self.owner == trace.tensor_map {
                 tracked = Some(trace.tensors.iter().position(|node| *node == address(value))
@@ -173,6 +193,7 @@ impl<'de> MapAccess<'de> for Fields<'de> {
             }
         });
         let result = seed.deserialize(Borrowed(value));
+        #[cfg(test)]
         observe(|trace| {
             if let Some(index) = tracked {
                 trace.push(if result.is_ok() {
@@ -203,7 +224,12 @@ fn sequence<'de, V: Visitor<'de>>(values: &'de [Value], visitor: V) -> Result<V:
 fn fields<'de, V: Visitor<'de>>(
     values: &'de Map<String, Value>, visitor: V,
 ) -> Result<V::Value, Error> {
-    let mut access = Fields { owner: address(values), iter: values.into_iter(), pending: None };
+    let mut access = Fields {
+        #[cfg(test)]
+        owner: address(values),
+        iter: values.into_iter(),
+        pending: None,
+    };
     let result = visitor.visit_map(&mut access)?;
     // Match pinned MapRef: remaining iterator, not pending value, is checked.
     if access.iter.next().is_some() {
@@ -215,6 +241,21 @@ fn fields<'de, V: Visitor<'de>>(
 struct UnitEnum<'de> {
     name: &'de str,
     payload: Option<&'de Value>,
+}
+
+// Logical slots per nested adapter dispatch. Includes the pending result,
+// iterator state and closed error argument, rather than pricing heap diagnostics.
+// This is not a native stack or allocator-overhead estimate.
+pub(super) const fn control_bytes_per_level() -> usize {
+    std::mem::size_of::<(
+        Borrowed<'static>,
+        Fields<'static>,
+        Sequence<'static>,
+        UnitEnum<'static>,
+        Option<&'static Value>,
+        Error,
+        std::fmt::Arguments<'static>,
+    )>()
 }
 
 impl<'de> EnumAccess<'de> for UnitEnum<'de> {
@@ -325,6 +366,7 @@ impl<'de> Deserializer<'de> for Borrowed<'de> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        #[cfg(test)]
         observe(|trace| {
             if address(self.0) == trace.public_q18 {
                 trace.push(ConstructionEvent::PublicQ18DeserializeSeq);
@@ -419,6 +461,7 @@ impl<'de> Deserializer<'de> for Borrowed<'de> {
     }
 }
 
+#[cfg(test)]
 fn fixture() -> Value {
     let digest = serde_json::to_value([7u8; 32]).unwrap();
     json!({
@@ -449,6 +492,7 @@ fn fixture() -> Value {
     })
 }
 
+#[cfg(test)]
 fn parity(value: &Value, accepted: bool) {
     let oracle = Manifest::deserialize(value);
     let actual = decode(value);
@@ -460,6 +504,7 @@ fn parity(value: &Value, accepted: bool) {
 }
 
 // Field order is used only to construct positional test inputs, never to decode.
+#[cfg(test)]
 fn positional(value: &Value, names: &[&str]) -> Value {
     Value::Array(names.iter().map(|name| value[*name].clone()).collect())
 }
@@ -624,16 +669,20 @@ fn borrowed_manifest_number_storage_limits_no_u128_wire_recovery() {
     }
 }
 
+#[cfg(test)]
 struct PanicDisplay;
 
+#[cfg(test)]
 impl std::fmt::Display for PanicDisplay {
     fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         panic!("untrusted Display must not run");
     }
 }
 
+#[cfg(test)]
 struct CustomProbe;
 
+#[cfg(test)]
 impl<'de> Visitor<'de> for CustomProbe {
     type Value = ();
     fn expecting(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -644,6 +693,7 @@ impl<'de> Visitor<'de> for CustomProbe {
     }
 }
 
+#[cfg(test)]
 impl<'de> DeserializeSeed<'de> for CustomProbe {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -674,8 +724,10 @@ fn fixed_error_custom_never_formats_first_or_recursive_visitors() {
     assert!(matches!(enum_access.variant_seed(CustomProbe), Err(Error::Schema)));
 }
 
+#[cfg(test)]
 struct StopEarly;
 
+#[cfg(test)]
 impl<'de> Visitor<'de> for StopEarly {
     type Value = ();
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

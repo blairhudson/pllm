@@ -767,11 +767,19 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
     assert_ne!(different_config.as_slice(), config.as_slice());
     assert_eq!(serde_json::from_slice::<Value>(&different_config).unwrap(),
         serde_json::from_slice::<Value>(config).unwrap());
-    // Observe production routing without replacing its importer or DTO guard.
+    // Observe the unmodified worker path. Its next gate checks source identity
+    // and must still reject the synthetic fixture's zero commitments.
     let (result, production) = worker_intake_observation::observe(ManifestQuoteMode::Production, ||
         SourceRequestImport::new_checked_public(&raw, &experiment, config));
-    assert!(matches!(result, Err(Error::Bounds)));
+    assert!(matches!(result, Err(Error::Binding)), "{production:?}");
+    assert_eq!(production.pending_source_check, Some(false), "{production:?}");
     assert_eq!(production.json_imports, 3);
+    let (payload, before_dto, reserved) = production.dto_reservation.expect("DTO reservation");
+    assert_eq!(reserved, Ok(()));
+    let (owned, live_after_dto, tensors, norms) = production.dto_built.expect("typed DTO build");
+    assert_eq!((tensors, norms), (m.tensors.len(), m.norms.len()));
+    assert_eq!(owned, payload + size_of::<OwnedCharged<Manifest>>());
+    assert!(before_dto + owned <= pllm_garble::shared_allocation::MAX_ALLOCATION_BYTES);
     // Semantically equal JSON is still refused as a different source.
     {
         let _no_source_factory = PolicyFactoryTrap::arm();
@@ -945,8 +953,9 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
     assert!(dto.used_before_reserve + dto.payload_bytes + size_of::<OwnedExternalCharge>()
         > pllm_garble::shared_allocation::MAX_ALLOCATION_BYTES);
     assert_eq!(dto.ledger_after, dto.ledger_before, "DTO reservation refusal changed work ledger");
-    assert_eq!(production.dto_reservation,
-        Some((dto.payload_bytes, dto.used_before_reserve, Err(dto.native_error))));
+    assert!(payload < dto.payload_bytes);
+    assert_eq!(live_after_dto, source.used_after_construct + owned);
+    assert!(before_dto > source.used_after_construct, "quote/decode controls must be charged");
     assert!(dto.used_after_refusal > source.used_after_source_retired);
     assert_eq!(source.used_after_source_retired, success_floor,
         "source retirement must leave only Manifest and standing worker owners");
@@ -956,7 +965,9 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
         OwnedBudget::resources().unwrap().initial_reserved_bytes + constructed.bootstrap_bytes);
     assert!(matching.source_construct.is_none() && resized.source_construct.is_none(),
         "quote-only/resize-only arms must not construct");
-    eprintln!("Qwen 4+2 source construct succeeded; same-root Manifest DTO reservation refused: {constructed:?}");
+    eprintln!("Qwen 4+2 same-root Manifest DTO: legacy payload {} refused; bounded owner {owned} built; quote/decode controls {}; live after DTO {live_after_dto}",
+        dto.payload_bytes, before_dto - source.used_after_construct);
+    eprintln!("Qwen 4+2 next gate: pending source binding refused the fixture's zero identity commitments");
 
     // Independent runs at the same post-source/pre-DTO stop and original cap.
     let run_post_source_stop = |mode| {
@@ -1131,7 +1142,7 @@ fn wire_quote_pinned_qwen_4_plus_2_worker_intake_caps() {
     let norm_nodes = source_registry::tree_entry_bytes::<(String, BlockNorms)>().unwrap();
     let shape_slots: usize = m.tensors.values().map(|record| record.shape.len()).sum();
     let name_bytes: usize = m.tensors.keys().chain(m.norms.keys()).map(String::len).sum();
-    let block_bytes = source_norms::block_element_bytes_for_test();
+    let block_bytes = source_norms::block_element_bytes();
     let fields = m.schema.len() + config.len() + name_bytes + shape_slots * size_of::<usize>()
         + gamma_lanes * size_of::<i64>() + blocks * block_bytes;
     assert_eq!((typed.tensor_entries, typed.norm_entries), (290, 96));

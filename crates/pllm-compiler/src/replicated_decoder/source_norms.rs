@@ -496,8 +496,7 @@ impl BlockNorms {
     }
 }
 
-#[cfg(test)]
-pub(super) const fn block_element_bytes_for_test() -> usize {
+pub(super) const fn block_element_bytes() -> usize {
     std::mem::size_of::<Block>()
 }
 

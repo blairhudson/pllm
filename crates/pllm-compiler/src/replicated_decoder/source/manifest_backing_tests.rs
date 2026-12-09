@@ -2,7 +2,7 @@
 //! Not a quote for the input tree, serde work/scratch, growth overlap, allocator
 //! overhead, or failure cleanup. No admission or allocation claim runs here.
 
-use super::super::source_norms::block_element_bytes_for_test;
+use super::super::source_norms::block_element_bytes;
 use super::super::source_registry::{add_bytes, tree_entry_bytes};
 use super::{BlockNorms, Error, Manifest, SourceTensor};
 use serde::Deserialize;
@@ -99,7 +99,7 @@ pub(in crate::replicated_decoder) fn census(value: &Value) -> Result<ManifestBac
         for (key, record) in norms {
             let blocks = array_len(field(record, "blocks", 3)?)?;
             field_bytes = add_bytes(field_bytes, key.len())?;
-            field_bytes = add_bytes(field_bytes, vector_bytes(blocks, block_element_bytes_for_test())?)?;
+            field_bytes = add_bytes(field_bytes, vector_bytes(blocks, block_element_bytes())?)?;
         }
     }
 
@@ -193,7 +193,7 @@ fn common_prefix_deltas_distinguish_fields_from_nodes() {
     assert_eq!(next.field_bytes - previous.field_bytes, size_of::<usize>());
     value["norms"]["weight"]["blocks"].as_array_mut().unwrap().push(json!([6, 2, 12]));
     previous = check_against_serde(&value);
-    assert_eq!(previous.field_bytes - next.field_bytes, block_element_bytes_for_test());
+    assert_eq!(previous.field_bytes - next.field_bytes, block_element_bytes());
 
     // Suffix entries extend the same maps; empty vectors isolate key + node.
     value["tensors"]["weight.suffix"] = json!({"shape": [], "lower": 0, "upper": 0, "digest": digest()});
@@ -276,4 +276,8 @@ fn gamma_uses_capacity_when_serde_clamps_initial_reservation() {
     value["tensors"]["γ.norm"]["public_q18"].as_array_mut().unwrap().push(Value::from(1));
     let after = check_against_serde(&value);
     assert_eq!(after.field_bytes - before.field_bytes, at * size_of::<i64>());
+    let closed = Manifest::deserialize(super::borrowed_manifest_value(&value)).unwrap();
+    let gamma = closed.tensors["γ.norm"].public_q18.as_ref().unwrap();
+    assert_eq!((gamma.len(), gamma.capacity()), (at + 1, 2 * at));
+    assert!(at + gamma.capacity() < 3 * gamma.len());
 }

@@ -1720,6 +1720,131 @@ fn manifest_dto_bytes(counts: crate::plan_input::SourceCounts) -> Result<usize, 
         .ok_or(Error::Bounds)
 }
 
+fn build_wire_manifest(
+    root: &OwnedBudget,
+    imported: &json::ImportedValue,
+    bounded_public: bool,
+    prepay: impl FnOnce(&OwnedExternalCharge) -> Result<(), Error>,
+) -> Result<OwnedCharged<Manifest>, Error> {
+    use super::source::manifest_dto;
+
+    let (_controls, dto_bytes) = if bounded_public {
+        if !std::ptr::eq(imported.budget(), root.budget()) {
+            return Err(Error::Binding);
+        }
+        let controls = root.charge_external(manifest_dto::controls(imported)?)
+            .map_err(prefix_bounds_error)?;
+        (Some(controls), manifest_dto::backing(imported)?)
+    } else {
+        (None, manifest_dto_bytes(imported.counts())?)
+    };
+    #[cfg(test)]
+    let used_before_dto = root.budget().used_bytes();
+    let dto_guard = root.charge_external(dto_bytes);
+    #[cfg(test)]
+    worker_intake_observation::record_dto_reservation(
+        dto_bytes, used_before_dto, dto_guard.as_ref().map(|_| ()).map_err(|err| *err),
+    );
+    let dto_guard = dto_guard.map_err(prefix_bounds_error)?;
+    if bounded_public {
+        // Check the entire owner fits before the work debit. try_build claims
+        // the inline increment before invoking serde on the same root.
+        root.budget().admit_peak(add(root.budget().used_bytes(), manifest_dto::INLINE_BYTES)?)
+            .map_err(prefix_bounds_error)?;
+    }
+    prepay(&dto_guard)?;
+    dto_guard.try_build(|budget| {
+        budget.admit_peak(budget.used_bytes())?;
+        if bounded_public {
+            Manifest::deserialize(super::source::borrowed_manifest_value(imported.value()))
+                .map_err(|_| NativeError::Resource)
+        } else {
+            Manifest::deserialize(imported.value()).map_err(|_| NativeError::Resource)
+        }
+    }).map_err(|_| Error::Binding)
+}
+
+#[test]
+fn bounded_public_manifest_dto_exact_fit_and_late_refusal() {
+    use super::source::manifest_dto;
+    use pllm_garble::shared_allocation::ExternalCharge;
+    use serde_json::json;
+    use std::cell::Cell;
+
+    let object = json!({
+        "schema": "pllm.replicated-decoder.manifest.v1",
+        "weights": "public",
+        "config": [123, 125],
+        "rows": 4, "outputs": 2,
+        "source": vec![1; 32], "composition": vec![2; 32],
+        "session": vec![3; 32], "program": vec![4; 32],
+        "tensors": {"γ": {
+            "shape": [3], "lower": -2, "upper": 3, "public_q18": [1, -2, 3],
+            "digest": vec![5; 32]
+        }},
+        "norms": {"weight": {
+            "rows": 1, "columns": 1, "block_rows": 1,
+            "blocks": [{"maximum_row_l1": 1, "maximum_column_l1": 1, "frobenius_squared": 1}]
+        }}
+    });
+    let positional = json!([
+        object["schema"], object["weights"], json!({
+            "range_policy": "checked", "max_abs_activation": 128,
+            "lookup": "trie", "peer_transport": "streams"
+        }), object["config"], object["rows"], object["outputs"], object["source"],
+        object["composition"], object["session"], object["tensors"], object["norms"],
+        object["program"],
+    ]);
+    // Sorted after tensors and norms: both maps can own backing when the
+    // unknown key triggers a closed error and drops the DTO.
+    let mut late_refusal = object.clone();
+    late_refusal["zzz_late_unknown"] = json!("untrusted".repeat(512));
+    for (value, valid) in [(object, true), (positional, true), (late_refusal, false)] {
+        let raw = serde_json::to_vec(&value).unwrap();
+        let root = OwnedBudget::new(MAX_ALLOCATION_BYTES).unwrap();
+        let owner = json::construct_locally_metered_borrowed(&root, &raw, json_limits()).unwrap();
+        let imported = owner.payload();
+        let budget = root.budget();
+        let floor = budget.used_bytes();
+        let legacy = build_wire_manifest(&root, imported, false, |_| Ok(()));
+        assert_eq!(legacy.is_ok(), valid);
+        let expected = legacy.ok().map(|dto| serde_json::to_vec(dto.payload()).unwrap());
+        assert_eq!(budget.used_bytes(), floor);
+
+        let controls = manifest_dto::controls(imported).unwrap() + size_of::<OwnedExternalCharge>();
+        let dto = manifest_dto::backing(imported).unwrap() + size_of::<OwnedCharged<Manifest>>();
+        let total = controls + dto;
+        for short in [1, 0] {
+            let pressure = budget.charge_external(
+                MAX_ALLOCATION_BYTES - floor - total - size_of::<ExternalCharge<'_>>() + short,
+            ).unwrap();
+            let before = budget.used_bytes();
+            let debit = Cell::new(false);
+            let result = build_wire_manifest(&root, imported, true, |guard| {
+                assert!(guard.is_for(budget));
+                assert_eq!(budget.used_bytes(), MAX_ALLOCATION_BYTES - manifest_dto::INLINE_BYTES);
+                debit.set(true);
+                Ok(())
+            });
+            assert_eq!(debit.get(), short == 0);
+            match (short, result) {
+                (1, Err(Error::Bounds)) => {}
+                (0, Err(Error::Binding)) if !valid => {}
+                (0, Ok(built)) if valid => {
+                    assert_eq!(built.charged_bytes(), dto);
+                    assert!(std::ptr::eq(built.budget(), budget));
+                    assert_eq!(budget.used_bytes(), before + dto);
+                    assert_eq!(serde_json::to_vec(built.payload()).unwrap(), *expected.as_ref().unwrap());
+                }
+                (_, result) => panic!("unexpected admission status: {:?}", result.err()),
+            }
+            assert_eq!(budget.used_bytes(), before);
+            drop(pressure);
+            assert_eq!(budget.used_bytes(), floor);
+        }
+    }
+}
+
 fn source_limits() -> original_source::Limits {
     original_source::Limits {
         expansion: DecoderExpansionBudget {
@@ -1842,6 +1967,8 @@ pub(in crate::replicated_decoder) mod worker_intake_observation {
         pub json_imports: usize,
         pub manifest: Option<ManifestCall>,
         pub dto_reservation: Option<(usize, usize, Result<(), NativeError>)>,
+        pub dto_built: Option<(usize, usize, usize, usize)>,
+        pub pending_source_check: Option<bool>,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2018,6 +2145,26 @@ pub(in crate::replicated_decoder) mod worker_intake_observation {
     ) {
         let _ = update(|trace, _| {
             trace.dto_reservation = Some((payload, used_before, result));
+        });
+    }
+
+    pub(super) fn record_dto_built(manifest: &OwnedCharged<Manifest>, budget: &Budget) {
+        let _ = update(|trace, mode| {
+            if matches!(mode, ManifestQuoteMode::Production) {
+                assert!(std::ptr::eq(manifest.budget(), budget));
+                let value = manifest.payload();
+                trace.dto_built = Some((
+                    manifest.charged_bytes(), budget.used_bytes(), value.tensors.len(), value.norms.len(),
+                ));
+            }
+        });
+    }
+
+    pub(super) fn record_pending_source_check(accepted: bool) {
+        let _ = update(|trace, mode| {
+            if matches!(mode, ManifestQuoteMode::Production) {
+                trace.pending_source_check = Some(accepted);
+            }
         });
     }
 
@@ -2276,7 +2423,7 @@ pub(in crate::replicated_decoder) mod worker_intake_observation {
         // distinct source span; decoded text covers owned strings. Only the
         // selected retained map entries need typed node allowances.
         let width = size_of::<u8>().max(size_of::<usize>()).max(size_of::<i64>())
-            .max(source_norms::block_element_bytes_for_test());
+            .max(source_norms::block_element_bytes());
         let tensor_nodes = tensors.checked_mul(source_registry::tree_entry_bytes::<(String, SourceTensor)>()?)
             .ok_or(Error::Bounds)?;
         let norm_nodes = norms.checked_mul(source_registry::tree_entry_bytes::<(String, BlockNorms)>()?)
@@ -3245,40 +3392,18 @@ impl SourceRequestImport {
             #[cfg(test)] test_policy_factory_trap();
             quote.construct().map_err(|_| Error::Binding)?
         };
-        let dto_bytes = manifest_dto_bytes(counts)?;
+        // Preserve the same cumulative work debit before either decoder runs.
+        // Both decode the admitted value directly without reparsing or cloning.
+        let manifest = build_wire_manifest(&root, imported.payload(), metered_manifest, |guard| {
+            let dto_work = counts.spans
+                .checked_mul(add(counts.decoded_string_bytes, counts.spans)?)
+                .ok_or(Error::Bounds)?;
+            original.prepay_compiler_metadata(
+                guard, u64::try_from(dto_work).map_err(|_| Error::Bounds)?,
+            ).map_err(|_| Error::Bounds)
+        })?;
         #[cfg(test)]
-        let used_before_dto = root.budget().used_bytes();
-        let dto_guard = root.charge_external(dto_bytes);
-        #[cfg(test)]
-        worker_intake_observation::record_dto_reservation(
-            dto_bytes, used_before_dto, dto_guard.as_ref().map(|_| ()).map_err(|err| *err),
-        );
-        let dto_guard = dto_guard.map_err(prefix_bounds_error)?;
-        // Prepay the borrowed typed-DTO pass under the genuine source's same
-        // cumulative ledger before serde allocates. No JSON reparse or Value
-        // clone. Opaque serde/private allocator CPU remains unqualified.
-        let dto_work = counts
-            .spans
-            .checked_mul(
-                counts
-                    .decoded_string_bytes
-                    .checked_add(counts.spans)
-                    .ok_or(Error::Bounds)?,
-            )
-            .ok_or(Error::Bounds)?;
-        original
-            .prepay_compiler_metadata(
-                &dto_guard,
-                u64::try_from(dto_work).map_err(|_| Error::Bounds)?,
-            )
-            .map_err(|_| Error::Bounds)?;
-        let manifest = dto_guard
-            .try_build(|_| {
-                root.budget().admit_peak(root.budget().used_bytes())?;
-                Manifest::deserialize(imported.payload().value())
-                    .map_err(|_| pllm_garble::shared_allocation::Error::Resource)
-            })
-            .map_err(|_| Error::Binding)?;
+        worker_intake_observation::record_dto_built(&manifest, root.budget());
         let directory = match (candidate_directory, storage) {
             (Some(prepared), crate::replicated_decoder::sdk::SourceStorage::Compact) => {
                 let directory = if prepared {
@@ -3680,7 +3805,10 @@ fn pending_transition_mode(
     {
         return Err(Error::Binding);
     }
-    check_source(slot_ref(&ingress.original), slot_ref(&manifest).payload())?;
+    let bound_source = check_source(slot_ref(&ingress.original), slot_ref(&manifest).payload());
+    #[cfg(test)]
+    worker_intake_observation::record_pending_source_check(bound_source.is_ok());
+    bound_source?;
     let new_directory = match (ingress.storage, slot_ref(&ingress.directory).as_ref()) {
         (crate::replicated_decoder::sdk::SourceStorage::Compact, Some(owner)) => {
             owner.check_budget(ingress.root.budget())?;
