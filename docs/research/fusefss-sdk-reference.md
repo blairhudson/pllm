@@ -286,12 +286,12 @@ original release observation before constructing an ACK under a separate 64 KiB
 control reservation (1 KiB request and response bounds). This avoids keeping
 the original holder reservation alive while waiting for it to release. In the
 process test, holder A's genuine material reply was still borrowed after source
-and tape close and disk-lease release. Its 279,449,600-byte role charge remained
+and tape close. Its original 279,449,600-byte role and disk charges remained
 until the reply retired; both proofs were emitted with zero original memory and
 disk charge. Dropping B's genuine proof or replacing it with A's same-attempt
-proof withheld the dealer's original 279,449,600-byte charge and source disk
-lease, even though both holders had retired. Exact proofs released both dealer
-charges after its cancel reply drained.
+proof withheld the dealer's original role charge and source disk lease, even
+though both holders had retired. Exact proofs settled both dealer charges before
+the separate cancel control sent its reply.
 
 The native role takes its program and request into `run`, unregisters and joins
 the cancellation callback on exit, and drops that owner before Python retires
@@ -305,9 +305,23 @@ This option is off in normal serving. It covers an abandoned prepare while
 holder attempts are still observable and the original deadline remains;
 already-forgotten attempts, expiry and lost ACKs cannot authorize release.
 There is no retry or tombstone protocol. Normal dealer finish still hands off
-before input and does not wait for holder retirement. Clean finish, holder
-online/replay retirement, all failure outcomes, and the concurrent owner peak
-remain unqualified. The pinned serial 4+2 quote leaves 2,353,436 bytes under
+before input and does not wait for holder retirement.
+
+**Generated 4+2 online cancellation.** After normal dealer finish drained,
+both native holders imported material and reached their first peer exchange.
+Each receiver held its genuine sequence-zero ACK while the client cancelled both
+holders. In each live holder, the test identified the single new unlinked file
+against the pre-run descriptor baseline and checked its exact admitted replay
+extent. Immediately after native join it scanned the live descriptor table for
+the same device/inode, including duplicates, and found none. Those identities
+stay in their holder processes. Neither native run returned a result and neither
+holder released a finish frame. Tape and source closed after join while the
+original memory and disk charges remained live; both charges settled only when
+the held ACK drained. Cancel then acknowledged retirement and late start/finish
+calls were rejected.
+
+Successful holder finish, broader failure outcomes, and the concurrent owner
+peak remain unqualified. The pinned serial 4+2 quote leaves 2,353,436 bytes under
 the 64 MiB transport cap; that is not concurrent credit. The recorded topology
 also remains 17,067,109,776 bytes short of its disk requirement. No trained run
 or overlapping material delivery was enabled.

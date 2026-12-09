@@ -1,11 +1,13 @@
-"""Generated Qwen-shaped serial material abort over real process/socket boundaries."""
+"""Generated Qwen-shaped serial retirement over real process/socket boundaries."""
 
 import asyncio
 from contextlib import ExitStack, asynccontextmanager
+import errno
 import multiprocessing
 import os
 import secrets
 import socket
+import stat
 import threading
 import time
 from unittest.mock import patch
@@ -21,12 +23,56 @@ from pllm.deployment import resources
 from pllm.runtime import fss_protocol as p, fss_source, fss_worker as worker
 
 
+def _open_regular_files():
+    directory = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    files = []
+    for entry in os.listdir(directory):
+        try:
+            info = os.fstat(int(entry))
+        except OSError as error:
+            if error.errno != errno.EBADF:
+                raise
+            continue  # Includes the directory FD itself, already closed by listdir.
+        if stat.S_ISREG(info.st_mode):
+            files.append(info)
+    return files
+
+
+class _ReplayFileObservation:
+    """Identify the new unlinked file by its admitted extent, then track its inode."""
+
+    def __init__(self, extent):
+        if extent <= 0:
+            raise AssertionError("holder did not admit a file-backed replay guard")
+        self.extent = extent
+        self.baseline = {self._identity(info) for info in _open_regular_files()}
+        self.identity = None
+
+    @staticmethod
+    def _identity(info):
+        return info.st_dev, info.st_ino
+
+    def observe_live(self):
+        candidates = [info for info in _open_regular_files()
+                      if info.st_nlink == 0 and self._identity(info) not in self.baseline]
+        if len(candidates) != 1 or candidates[0].st_size != self.extent:
+            raise AssertionError("expected one new unlinked descriptor with the admitted replay extent")
+        self.identity = self._identity(candidates[0])
+
+    def closed(self):
+        # Scan every descriptor by identity, regardless of number or current size.
+        return self.identity is not None and all(
+            self._identity(info) != self.identity for info in _open_regular_files())
+
+
 def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode, shared):
     events, release, stop, proof_a = shared
     original_init = worker._Attempt.__init__
     original_close = worker._Attempt._close
     original_tape_close = worker.MaterialTape.close
     original_source_close = fss_source.LoadedFssSource.close
+    original_call_native = worker._Attempt.call_native
+    original_progress_enter = worker._Attempt.progress_enter
     clear_frames = p.clear_failure_frames
     native_callback_errors = []
     translated = False
@@ -34,8 +80,10 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
     late = False
     expires = request_id = None
     memory = None
-    material_started = material_released = False
+    reply_held = reply_drained = False
     tape_closed = source_closed = False
+    online = mode == "online_replay"
+    replay = None
 
     def init(attempt, *args, **kwargs):
         nonlocal memory
@@ -88,7 +136,36 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
         with resources._capacity.lock, resources._disk_capacity.lock:
             return (resources._capacity._owners.get(memory._token, 0),
                     sum(lease._bound for lease in resources._disk_capacity._owners.values()),
-                    tape_closed, source_closed, material_released)
+                    tape_closed, source_closed, reply_drained)
+
+    async def call_native(attempt, function, *args, **kwargs):
+        nonlocal replay
+        if function.__name__ != "measured_run":
+            return await original_call_native(attempt, function, *args, **kwargs)
+        replay = _ReplayFileObservation(attempt.transport_resources.guard_disk_bytes)
+        returned = False
+
+        def observe_run():
+            nonlocal returned
+            result = function()
+            returned = True
+            return result
+
+        try:
+            return await original_call_native(attempt, observe_run, *args, **kwargs)
+        finally:
+            # native_call has joined even if the awaiting job was cancelled.
+            events.put((role, "native_join", (replay.closed(), returned,
+                                              attempt.output is None, snapshot())))
+
+    def progress_enter(attempt, stage, meta=None):
+        original_progress_enter(attempt, stage, meta)
+        if stage == "outbound_ack" and replay is not None and replay.identity is None:
+            # Native has read/imported the material and reached its first exchange.
+            assert attempt.peer_sent == 0 and meta["frame"] == 0
+            assert attempt.progress is not None and attempt.progress.returned > 0
+            replay.observe_live()
+            events.put((role, "replay_live", snapshot()))
 
     async def close(attempt):
         nonlocal expires, request_id
@@ -125,7 +202,7 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
         tape_directory=directory, _confirm_abort_retirement=True)
 
     async def instrument(scope, receive, send):
-        nonlocal material_started, material_released
+        nonlocal reply_held, reply_drained
         if scope["type"] != "http":
             return await app(scope, receive, send)
         action = scope["path"].rsplit("/", 1)[-1]
@@ -133,7 +210,7 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
         held = False
 
         async def observe(message):
-            nonlocal material_started, held, status
+            nonlocal reply_held, held, status
             if message["type"] == "http.response.start":
                 status = message["status"]
                 if (role == "worker_a" and action == "material-batch" and status == 200
@@ -143,10 +220,19 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
                 if role == "worker_b" and action == "retire-material" and mode == "drop" and status == 200:
                     message = {**message, "status": 503, "headers": [(b"content-length", b"0")]}
             elif message["type"] == "http.response.body" and status == 200:
-                if role == "worker_a" and action == "material-batch" and not material_started:
-                    held = material_started = True
+                if online and action == "peer":
+                    assert p.unpack(message["body"]) == {"accepted": True, "sequence": 0}
+                    assert not reply_held
+                    held = reply_held = True
+                    events.put((role, "online_send", snapshot()))
+                    assert await asyncio.to_thread(release.wait, 25)
+                if not online and role == "worker_a" and action == "material-batch" and not reply_held:
+                    held = reply_held = True
                     events.put((role, "material_send", snapshot()))
                     assert await asyncio.to_thread(release.wait, 25)
+                if online and action == "finish":
+                    assert role == "dealer", "holder released a finish reply"
+                    events.put((role, "dealer_finish_send", snapshot()))
                 if action == "retire-material":
                     events.put((role, "proof", snapshot()))
                     if role == "worker_a":
@@ -160,7 +246,7 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
                         message = {**message, "body": b""}
                 if role == "dealer" and action == "metrics":
                     events.put((role, "metrics", snapshot()))
-                if role == "dealer" and action == "cancel":
+                if (role == "dealer" or online) and action == "cancel":
                     events.put((role, "cancel_reply", snapshot()))
             await send(message)
 
@@ -168,7 +254,9 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
             await app(scope, receive, observe)
         finally:
             if held:
-                material_released = True
+                reply_drained = True
+                if online:
+                    events.put((role, "online_drained", snapshot()))
 
     async def run():
         server = uvicorn.Server(uvicorn.Config(instrument, lifespan="on", log_level="error",
@@ -190,6 +278,9 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
         stack.enter_context(patch.object(worker._Attempt, "_close", close))
         stack.enter_context(patch.object(worker.MaterialTape, "close", close_tape))
         stack.enter_context(patch.object(fss_source.LoadedFssSource, "close", close_source))
+        if online and role in p.HOLDERS:
+            stack.enter_context(patch.object(worker._Attempt, "call_native", call_native))
+            stack.enter_context(patch.object(worker._Attempt, "progress_enter", progress_enter))
         if role == "dealer" and mode.startswith("callback_"):
             stack.enter_context(patch.object(p, "clear_failure_frames", clear))
         if role == "dealer" and mode == "late":
@@ -198,12 +289,68 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
         asyncio.run(run())
 
 
+async def _exercise_online_replay(request, native, event, rpc, checked, release):
+    async def lifecycle(role):
+        metrics = (await rpc(role, "metrics", method="GET")).raise_for_status().json()
+        return metrics["active_sessions"], metrics["retired_sessions"]
+
+    charge = p.ROLE_MEMORY + p.MATERIAL_BATCH_PYTHON_BYTES
+    assert await checked("dealer", f"{request}/prepare") == {"prepared": True}
+    dealer = await checked("dealer", f"{request}/finish")
+    assert dealer["frame"] == b"" and dealer["storage"] == {}
+    memory, disk, tape, loaded, released = await event("dealer", "dealer_finish_send")
+    assert memory == charge and disk > 0 and not tape and loaded and not released
+    assert await lifecycle("dealer") == (0, 1)
+    assert await event("dealer", "metrics") == (0, 0, False, True, False)
+
+    for index, role in enumerate(p.HOLDERS):
+        assert await checked(role, f"{request}/input", raw=native.take_input(index)) == {"accepted": True}
+    for role in p.HOLDERS:
+        assert await checked(role, f"{request}/start") == {"started": True}
+
+    disks = {}
+    for role in p.HOLDERS:
+        memory, disk, tape, loaded, released = await event(role, "replay_live")
+        assert memory == charge and disk > 0 and not any((tape, loaded, released))
+        assert await event(role, "online_send") == (charge, disk, False, False, False)
+        disks[role] = disk
+
+    # Each genuine sequence-zero ACK still owns a reply lease in the receiver.
+    # Neither runner can advance while those replies are held.
+    cancels = {role: asyncio.create_task(rpc(role, f"{request}/cancel")) for role in p.HOLDERS}
+    try:
+        for role, disk in disks.items():
+            assert await event(role, "native_join") == (
+                True, False, True, (charge, disk, False, False, False))
+            assert await event(role, "closed") == (charge, disk, True, True, False)
+            assert await lifecycle(role) == (1, 0)
+            assert not cancels[role].done()
+            response = await rpc(role, f"{request}/finish")
+            assert response.status_code == 409 and response.content == b""
+        release.set()
+        for role in p.HOLDERS:
+            assert await event(role, "online_drained") == (0, 0, True, True, True)
+            response = await cancels[role]
+            assert p.unpack(response.raise_for_status().content) == {"retired": True}
+            assert await event(role, "cancel_reply") == (0, 0, True, True, True)
+            assert await lifecycle(role) == (0, 1)
+            for action in ("start", "finish"):
+                response = await rpc(role, f"{request}/{action}")
+                assert response.status_code == 409 and response.content == b""
+    finally:
+        release.set()
+        for cancel in cancels.values():
+            if not cancel.done():
+                cancel.cancel()
+        await asyncio.gather(*cancels.values(), return_exceptions=True)
+
+
 @pytest.mark.integration
 @pytest.mark.rust
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["exact", "substitute", "drop", "late", "backend_exit",
-                                  "callback_clear", "callback_refuse"])
-async def test_dealer_requires_both_remote_holder_retirements(tmp_path, mode):
+                                  "callback_clear", "callback_refuse", "online_replay"])
+async def test_serial_fusefss_retirement_over_process_boundaries(tmp_path, mode):
     experiment = _experiment(tmp_path, requests=1, dense=True, input_rows=4).with_params(
         pipeline__components__linear__capacity="decoder",
         pipeline__components__linear__numeric_profile="fusefss.dense-rope-checked-ranges-ring50-q12.v1",
@@ -246,10 +393,10 @@ async def test_dealer_requires_both_remote_holder_retirements(tmp_path, mode):
 
         client = httpx.AsyncClient(trust_env=False, timeout=40)
 
-        async def rpc(role, path, value=None, *, key=None, method="POST"):
+        async def rpc(role, path, value=None, *, key=None, method="POST", raw=b""):
             return await client.request(method, f"{origins[role]}/v1/fss/{path}",
                 headers={"authorization": f"Bearer {key or memberships[role]}"},
-                content=b"" if value is None else p.pack(value, limit=p.ADMISSION_LIMIT))
+                content=raw if value is None else p.pack(value, limit=p.ADMISSION_LIMIT))
 
         async def checked(role, path, value=None, **options):
             response = await rpc(role, path, value, **options)
@@ -273,6 +420,10 @@ async def test_dealer_requires_both_remote_holder_retirements(tmp_path, mode):
         assert (await rpc(holder, retirement, identity)).status_code == 401
         assert (await rpc(holder, retirement, {**identity, "holder_epoch": epochs["worker_b"]},
                           key=directed["dealer", holder])).status_code == 409
+
+        if mode == "online_replay":
+            await _exercise_online_replay(request, native, event, rpc, checked, release)
+            return
 
         prepare = asyncio.create_task(rpc("dealer", f"{request}/prepare"))
         original_charge = p.ROLE_MEMORY + p.MATERIAL_BATCH_PYTHON_BYTES
