@@ -1,16 +1,18 @@
 """Generated residual block framing, packing and terminal addition."""
 
+import io
 import json
 import struct
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
+from weakref import ref
 
 import numpy as np
 import pytest
 
 from pllm.runtime import ckks_diagonal_chain as chain, ckks_provider as provider, ckks_reference as ckks
-from pllm.runtime.framing import Frame
+from pllm.runtime.framing import Frame, decode_frame, encode_frame
 
 
 @pytest.mark.parametrize("ordinal", [0, 1])
@@ -99,6 +101,116 @@ def test_residual_add_refuses_wrong_projection_depth_before_import():
     arithmetic.add_downswitched.assert_not_called()
 
 
+@pytest.mark.he
+def test_invalid_serialized_residual_retires_after_projection(monkeypatch, tmp_path):
+    seal = pytest.importorskip("_sealapi_cpp")
+    from pllm import _native
+
+    # A small real SEAL context suffices to test the provider's ordering and
+    # teardown; the six-arm oracle exercises the full projection schedule.
+    client, setup, _ = ckks.setup_client(
+        seal, _native, tmp_path, depth=1, rotation_steps=(), relinearization=True,
+        live_ciphertexts=8, queries=2, binding=b"b" * 32,
+    )
+    decryptor = Mock(wraps=client.decryptor)
+    client.decryptor = decryptor
+    capacity = client.parameters["ciphertext_frame_bytes"]
+    query = client.request([0.25])
+    operand = client.encrypt_frame([0.5])
+    anchor = client.encrypt_frame([0.25])
+    main = query + operand * 2 + anchor
+    # Valid outer length and padding; native header cannot be deserialized.
+    invalid = struct.pack("<Q", 16) + bytes(capacity - 8)
+    full = chain.with_residual(client.session, client.binding, 0, main, invalid)
+    next_query = ckks._header(client.session, client.binding, 1, 0) + query[ckks.HEADER_BYTES:]
+    continuation = chain.with_residual(
+        client.session, client.binding, 1, next_query + operand * 2, operand,
+    )
+    next_frame = encode_frame({"operation": "evaluate"}, continuation)
+    incoming = io.BytesIO(b"".join([
+        encode_frame({
+            "operator": provider.RESIDUAL_RESIDENT_ATTENTION, "width": chain.POSITIONS,
+            "queries": 2, "session": client.session, "binding": client.binding,
+        }),
+        *(encode_frame({"key": name}, frame) for name, frame in setup.items()),
+        encode_frame({"operation": "evaluate"}, full),
+        next_frame,
+    ]))
+    channel = MagicMock()
+    channel.__enter__.return_value = channel
+    channel.recv = incoming.read
+    replies = []
+    resources = []
+    events = []
+    failures = []
+    load_input, retire = ckks.Provider.load_input, ckks.Provider.retire
+    negate = ckks.Arithmetic.negate
+
+    def track_negated_anchor(arithmetic, ciphertext):
+        anchor = negate(arithmetic, ciphertext)
+        resources.append(ref(anchor))
+        return anchor
+
+    def project(arithmetic, query, key, value, *, ordinal, nexus, projected):
+        assert ordinal == 0 and projected and not nexus
+        result = ckks.packed_diagonal_linear(arithmetic, value, ((0, 0.5),))
+        assert arithmetic.level(result) == 0
+        resources.extend((ref(key), ref(result)))
+        events.append("projection")
+        return result
+
+    def load(receiver, frame):
+        if frame == invalid:
+            try:
+                return load_input(receiver, frame)
+            except RuntimeError as error:
+                assert str(error) == "I/O error: input stream ended unexpectedly"
+                events.append("late load refused")
+                raise
+        ciphertext = load_input(receiver, frame)
+        resources.append(ref(ciphertext))
+        return ciphertext
+
+    def retire_and_check(receiver):
+        failures.append(str(sys.exception()))
+        retire(receiver)
+        assert not receiver.alive and receiver.remaining == receiver.reply_bytes == 0
+        assert receiver.next_ordinal == 1
+        assert receiver.arithmetic.counts["modulus_switches"] == 0
+        assert not (receiver.directory / "request").exists()
+        unreachable = Mock()
+        for request in (query, next_query):
+            with pytest.raises(ValueError, match="session is retired"):
+                receiver.evaluate(request, unreachable)
+        unreachable.assert_not_called()
+        resources.append(ref(receiver.arithmetic))
+        events.append("retired")
+
+    def send(data):
+        frame = decode_frame(data)
+        if frame.header == {"status": "failed"}:
+            assert all(resource() is None for resource in resources)
+            events.append("released")
+        replies.append(frame)
+
+    channel.sendall.side_effect = send
+    monkeypatch.setattr(provider, "socket", SimpleNamespace(socket=lambda **_: channel))
+    monkeypatch.setattr(ckks, "_parameters", lambda *_, **__: {"parameters": client.parameters})
+    monkeypatch.setattr(ckks.Provider, "load_input", load)
+    monkeypatch.setattr(ckks.Provider, "retire", retire_and_check)
+    monkeypatch.setattr(ckks.Arithmetic, "negate", track_negated_anchor)
+    monkeypatch.setattr(chain, "evaluate", project)
+    try:
+        assert provider._main(-1) == 1
+        assert events == ["projection", "late load refused", "retired", "released"], failures
+        assert replies == [Frame({"status": "ready"}), Frame({"status": "failed"})]
+        channel.__exit__.assert_called_once_with(None, None, None)
+        assert incoming.read() == next_frame
+        decryptor.decrypt.assert_not_called()
+    finally:
+        client.retire()
+
+
 def test_residual_capacity_is_charged_before_key_generation():
     budget = 2 << 30
     p = {"degree": 32768, "ciphertext_frame_bytes": 7868416, "allocation_bytes_estimate": budget}
@@ -108,7 +220,10 @@ def test_residual_capacity_is_charged_before_key_generation():
     with pytest.raises(ValueError, match="exceeds the admitted attention allocation estimate"):
         ckks._parameters(native, **options)
 
-    p["allocation_bytes_estimate"] -= 40_399_056
+    p["allocation_bytes_estimate"] -= 55_079_119
+    with pytest.raises(ValueError, match="exceeds the admitted attention allocation estimate"):
+        ckks._parameters(native, **options)
+    p["allocation_bytes_estimate"] -= 1
     assert ckks._parameters(native, **options)["parameters"]["allocation_bytes_estimate"] == budget
     options["attention_residual"] = False
     assert ckks._parameters(native, **options)["parameters"] == p

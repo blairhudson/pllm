@@ -295,10 +295,14 @@ def _main(fd):
         try:
             _serve(channel, Path(directory))
         except Exception:
-            with suppress(OSError):
-                channel.sendall(encode_frame({"status": "failed"}))
-            return 1
-    return 0
+            # Release the failed evaluator's traceback (and its request and
+            # resident ciphertexts) before making the refusal visible.
+            pass
+        else:
+            return 0
+        with suppress(OSError):
+            channel.sendall(encode_frame({"status": "failed"}))
+        return 1
 
 
 if __name__ == "__main__":

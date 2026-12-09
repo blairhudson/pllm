@@ -52,7 +52,11 @@ def with_residual(session, binding, ordinal, request, ciphertext):
 
 
 def checked_residual(session, binding, ordinal, request, frame, capacity):
-    """Return a serialized view; binding and public padding precede any import."""
+    """Check unkeyed request association and public padding before import.
+
+    The digest detects mismatched frames. Anyone able to rewrite the request
+    can recompute it; it does not authenticate the sender or ciphertext origin.
+    """
     if len(frame) != RESIDUAL_HEADER_BYTES + capacity:
         raise ValueError("invalid CKKS residual frame length")
     ciphertext = memoryview(frame)[RESIDUAL_HEADER_BYTES:]
@@ -65,14 +69,20 @@ def checked_residual(session, binding, ordinal, request, frame, capacity):
 def residual_cost(parameters):
     """Conservative incremental capacity charge, not a measured RSS bound."""
     input_bytes = parameters["ciphertext_frame_bytes"]
-    output_bytes = 2 * parameters["degree"] * 8 + 4096
+    limb_bytes = 2 * parameters["degree"] * 8
+    output_bytes = limb_bytes + 4096
+    # TenSEAL 0.3.17 calls SEAL 4.3.3's ciphertext mod_switch_to directly:
+    # it copies the full source to destination, then drops limbs in place.
+    # The first drop allocates the largest scratch (one fewer limb); shrinking
+    # changes the destination's logical size without releasing its capacity.
+    switch_scratch_bytes = OUTPUT_DEPTH * limb_bytes
     request_bytes = RESIDUAL_HEADER_BYTES + input_bytes
     return {
         "request_bytes": request_bytes,
         # Overlap of sender packing/framing and receiver chunking/join.
         "serialized_overlap_bytes": 4 * request_bytes,
-        # One imported addend, plus the aligned addend and addition output.
-        "live_ciphertext_capacity_bytes": input_bytes + 2 * output_bytes,
+        # Source, full destination, largest scratch, and level-zero add output.
+        "live_ciphertext_capacity_bytes": 2 * input_bytes + switch_scratch_bytes + output_bytes,
     }
 
 
