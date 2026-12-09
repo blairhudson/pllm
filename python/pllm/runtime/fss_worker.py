@@ -150,8 +150,9 @@ class _AttemptCustody:
     the memory backend, and only after successful serial attempt cleanup.
     """
 
-    def __init__(self, manager):
+    def __init__(self, manager, *, settle_disk=False):
         self.manager = manager
+        self.settle_disk = settle_disk
         self.owners = (self,)
         self.disk_reservations = []
         self.tape = None
@@ -184,6 +185,12 @@ class _AttemptCustody:
                 self.manager.drain_failed()
             finally:
                 self.releasing = None
+            # The original backend and every handler/reply lease have settled.
+            # A refused memory exit must leave the disk contexts in custody.
+            if self.settle_disk:
+                while self.disk_reservations:
+                    self.disk_reservations[-1].__exit__(None, None, None)
+                    self.disk_reservations.pop()
             self.owners = ()
             self.tape = None
 
@@ -391,10 +398,11 @@ class _Attempt:
         # Source files, native exact-nonce index and tape may overlap. Shared
         # process-local leases outlive every owner/callback, including failure.
         # A failed owner cleanup must not refund potentially live disk either.
-        while not errors and self.disk_reservations:
-            await drain(self.disk_reservations[-1].__exit__, None, None, None)
-            if not errors:
-                self.disk_reservations.pop()
+        if self.custody is None or not self.custody.settle_disk:
+            while not errors and self.disk_reservations:
+                await drain(self.disk_reservations[-1].__exit__, None, None, None)
+                if not errors:
+                    self.disk_reservations.pop()
         self.clients.clear()
         self.mailbox = self.input = self.output = self.contract = None
         self.native = self.loaded = self.job = self.timer = None
@@ -421,8 +429,9 @@ class _Attempt:
             self.progress = None
             raise
         self.reservation = None
-        self.progress_sample(_END)
-        self.progress = None
+        if self.custody is None or not self.custody.settle_disk:
+            self.progress_sample(_END)
+            self.progress = None
 
 
 def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
@@ -471,7 +480,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
     epoch = secrets.token_hex(32)
     active = None
     closing = False
-    seen, seen_frames = set(), set()
+    seen, seen_frames = {}, set()
     # These are epoch-local *session* ledgers, not primitive/frame ledgers:
     # at most min(64, budget.requests) IDs and one bind hash per burned ID.
     # Per-attempt replay/order uses exact sequences and native-bound metadata,
@@ -495,9 +504,23 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         try:
             await attempt.close()
         finally:
-            if active is attempt and attempt.reservation is None:
+            if not _confirm_abort_retirement and active is attempt and attempt.reservation is None:
                 active = None
                 retired_sessions += 1
+
+    def track_settlement(attempt):
+        def settled(outcome):
+            nonlocal active, retired_sessions
+            released = outcome.result()
+            attempt.progress_sample(_END if released else _FAIL)
+            attempt.progress = None
+            if active is attempt and released:
+                if attempt.request_id is not None:
+                    seen[attempt.request_id] = True
+                active = None
+                retired_sessions += 1
+
+        attempt.release_observation._outcome.add_done_callback(settled)
 
     def schedule_retire(attempt):
         attempt.retiring = True
@@ -635,7 +658,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 raw = value = result = None
 
     async def confirm_abort(attempt):
-        # No native callback or payload survives into this control phase.
+        # Native execution and callback tasks have joined before this phase.
         # Each holder independently retires; a failed first proof does not
         # prevent requesting the second within the same original deadline.
         proved = True
@@ -652,8 +675,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                             f"{origin}/v1/fss/{attempt.request_id}/retire-material", key,
                             p.pack(identity, limit=_RETIREMENT_LIMIT), attempt.peer_bytes[holder],
                             "setup", _RETIREMENT_LIMIT)
-                    if (time.monotonic() >= attempt.expires
-                            or not hmac.compare_digest(result, p.pack(_retirement_ack(key, identity)))):
+                    if (not hmac.compare_digest(result, p.pack(_retirement_ack(key, identity)))
+                            or time.monotonic() >= attempt.expires):
                         raise ValueError("FuseFSS retirement ACK differs")
             except Exception as error:
                 attempt.clear_failure(error)
@@ -775,8 +798,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 raise
             attempt.native_frame_cleanup_failed.set()
 
-    def holder_callback(function):
-        if role not in p.HOLDERS:
+    def native_callback(function):
+        if role not in p.HOLDERS and not _confirm_abort_retirement:
             return function
 
         @wraps(function)
@@ -794,6 +817,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         def __init__(self, attempt):
             self.attempt = attempt
 
+        @native_callback
         def deliver(self, meta, packet):
             started = time.perf_counter_ns()
             try:
@@ -801,7 +825,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             finally:
                 self.attempt.delivery_callback_ns += time.perf_counter_ns() - started
 
-        @holder_callback
+        @native_callback
         def deliver_batch(self, role, records):
             started = time.perf_counter_ns()
             try:
@@ -815,7 +839,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             finally:
                 self.attempt.delivery_callback_ns += time.perf_counter_ns() - started
 
-        @holder_callback
+        @native_callback
         def material(self, meta):
             attempt = self.attempt
             if role not in p.HOLDERS or attempt.cancelled() or attempt.phase != "running":
@@ -828,7 +852,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             attempt.progress_enter("native")
             return packet
 
-        @holder_callback
+        @native_callback
         def material_window(self, metadata):
             attempt = self.attempt
             try:
@@ -862,14 +886,14 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     p.clear_failure_frames(error)
                 raise
 
-        @holder_callback
+        @native_callback
         def exchange(self, meta, frame):
             self.attempt.progress_enter("callback")
             result = bridge(self.attempt, exchange, meta, frame)
             self.attempt.progress_enter("native")
             return result
 
-        @holder_callback
+        @native_callback
         def finish(self):
             if self.attempt.cancelled() or self.attempt.phase != ("preparing" if role == "dealer" else "running"):
                 raise ValueError("FuseFSS callback retired")
@@ -886,7 +910,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             except BaseException as error:
                 self.attempt.retiring = True
                 self.attempt.signal()
-                p.clear_failure_frames(error)
+                if self.attempt.release_observation is None:
+                    p.clear_failure_frames(error)
                 raise
             finally:
                 self.attempt.seal_callback_ns += time.perf_counter_ns() - started
@@ -1002,6 +1027,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         if attempt.custody is not None:
             attempt.custody.clean = False
         active = attempt
+        if _confirm_abort_retirement:
+            track_settlement(attempt)
         request.state.attempt = attempt
         attempt.handlers.add(asyncio.current_task())
         value = p.unpack(await _body(request, p.ADMISSION_LIMIT), limit=p.ADMISSION_LIMIT)
@@ -1013,7 +1040,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         request_id = _hex(value["request"])
         if request_id in seen or request_id == "0"*64:
             raise ValueError("FuseFSS session replay")
-        seen.add(request_id)  # before source/native work, including failed admission
+        seen[request_id] = False  # Burn before source/native work, including failed admission.
         attempt.request_id = request_id
         if capacity == "decoder":
             remaining = value["remaining_seconds"]
@@ -1267,6 +1294,40 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         finally:
             attempt.peer_busy = False
 
+    async def cancel_observed(request):
+        request_id = request.path_params["request_id"]
+        if request_id not in seen:
+            return Response(status_code=409)
+        task = asyncio.current_task()
+        handlers.add(task)
+        control = None
+        try:
+            # Cancel must never hold an original handler/reply lease while
+            # waiting for that very reservation to settle.
+            control = _Reservation(reserve_incremental_memory(_RETIREMENT_CONTROL_MEMORY))
+            try:
+                async with asyncio.timeout(ttl):
+                    await _body(request, 0)
+            except Exception:
+                return Response(status_code=400)
+            candidate = active
+            if candidate is not None and candidate.request_id == request_id:
+                try:
+                    await retire(candidate)
+                    async with asyncio.timeout(max(0, candidate.expires - time.monotonic())):
+                        if not await candidate.release_observation.wait():
+                            return Response(status_code=500)
+                except Exception as error:
+                    candidate.clear_failure(error)
+                    return Response(status_code=500)
+            elif not seen[request_id]:
+                return Response(status_code=409)
+            return reply({"retired": True}, control)
+        finally:
+            handlers.discard(task)
+            if control is not None:
+                control.close()
+
     def wrapped(function):
         async def endpoint(request):
             nonlocal active
@@ -1279,6 +1340,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 return Response(status_code=401)
             if len(handlers) >= 8:
                 return Response(status_code=429)
+            if _confirm_abort_retirement and function is operation and action == "cancel":
+                return await cancel_observed(request)
             attempt = None
             temporary = lease = reservation = None
             task = asyncio.current_task()
@@ -1319,7 +1382,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     manager = reserve_incremental_memory(role_memory)
                     observed = role in p.HOLDERS or _confirm_abort_retirement
                     if observed and isinstance(manager, _MemoryReservation):
-                        manager = _AttemptCustody(manager)
+                        manager = _AttemptCustody(manager, settle_disk=_confirm_abort_retirement)
+                    elif _confirm_abort_retirement:
+                        raise _RetirementFailed("FuseFSS abort retirement requires attempt custody")
                     reservation = _Reservation(manager, observe_release=observed)
                 elif function in (manifest, metrics):
                     if active is not None and not active.retiring:

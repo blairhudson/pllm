@@ -1,11 +1,13 @@
 """Generated Qwen-shaped serial material abort over real process/socket boundaries."""
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 import multiprocessing
 import os
 import secrets
 import socket
+import threading
+import time
 from unittest.mock import patch
 
 import httpx
@@ -25,6 +27,12 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
     original_close = worker._Attempt._close
     original_tape_close = worker.MaterialTape.close
     original_source_close = fss_source.LoadedFssSource.close
+    clear_frames = p.clear_failure_frames
+    native_callback_errors = []
+    translated = False
+    loop_thread = threading.get_ident()
+    late = False
+    expires = request_id = None
     memory = None
     material_started = material_released = False
     tape_closed = source_closed = False
@@ -34,6 +42,48 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
         original_init(attempt, *args, **kwargs)
         memory = attempt.custody.manager
 
+    class FailingExit:
+        def __init__(self, backend):
+            self.backend = backend
+
+        def __exit__(self, *exc):
+            events.put((role, "backend_exit", snapshot()))
+            self.backend.__exit__(*exc)
+            raise OSError("injected final memory reservation exit failure")
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            now = time.monotonic()
+            return max(now, expires + 0.001) if late else now
+
+    class LateProofClient(httpx.AsyncClient):
+        @asynccontextmanager
+        async def stream(self, method, url, **kwargs):
+            nonlocal late
+            async with super().stream(method, url, **kwargs) as response:
+                yield response
+            if url == f"{outgoing['worker_b'][0]}/v1/fss/{request_id}/retire-material":
+                assert response.status_code == 200
+                # Cross only the dealer's original deadline at the point where
+                # the genuine response body finishes arriving.
+                late = True
+                events.put((role, "late_proof", snapshot()))
+
+    def clear(error):
+        nonlocal translated
+        if threading.get_ident() != loop_thread and str(error) == "FuseFSS peer ACK differs":
+            native_callback_errors.append(error)
+            if mode == "callback_refuse":
+                raise RuntimeError("injected dealer callback frame cleanup refusal")
+        if str(error) == "FuseFSS role request rejected":
+            assert all(error is not original for original in native_callback_errors)
+            assert error.__cause__ is None and error.__context__ is None
+            translated = True
+        clear_frames(error)
+
     def snapshot():
         with resources._capacity.lock, resources._disk_capacity.lock:
             return (resources._capacity._owners.get(memory._token, 0),
@@ -41,10 +91,22 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
                     tape_closed, source_closed, material_released)
 
     async def close(attempt):
+        nonlocal expires, request_id
+        expires, request_id = attempt.expires, attempt.request_id
+        if role == "dealer" and mode == "backend_exit":
+            memory._manager = FailingExit(memory._manager)
         try:
             await original_close(attempt)
         finally:
             events.put((role, "closed", snapshot()))
+            if role == "dealer" and mode.startswith("callback_"):
+                error, = native_callback_errors
+                trace = error.__traceback__
+                while trace is not None and trace.tb_frame.f_code.co_name != "deliver_batch":
+                    trace = trace.tb_next
+                assert trace is not None
+                events.put((role, "callback_frames",
+                            (translated, bool(trace.tb_frame.f_locals.get("records")))))
 
     def close_tape(tape):
         nonlocal tape_closed
@@ -74,6 +136,10 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
             nonlocal material_started, held, status
             if message["type"] == "http.response.start":
                 status = message["status"]
+                if (role == "worker_a" and action == "material-batch" and status == 200
+                        and mode.startswith("callback_")):
+                    # Reject an actual native batch delivery after the holder append.
+                    message = {**message, "status": 503}
                 if role == "worker_b" and action == "retire-material" and mode == "drop" and status == 200:
                     message = {**message, "status": 503, "headers": [(b"content-length", b"0")]}
             elif message["type"] == "http.response.body" and status == 200:
@@ -94,6 +160,8 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
                         message = {**message, "body": b""}
                 if role == "dealer" and action == "metrics":
                     events.put((role, "metrics", snapshot()))
+                if role == "dealer" and action == "cancel":
+                    events.put((role, "cancel_reply", snapshot()))
             await send(message)
 
         try:
@@ -117,17 +185,24 @@ def _serve(role, spec, pins, sock, api_key, outgoing, incoming, directory, mode,
         finally:
             signal.cancel()
 
-    with (patch.object(worker._Attempt, "__init__", init),
-          patch.object(worker._Attempt, "_close", close),
-          patch.object(worker.MaterialTape, "close", close_tape),
-          patch.object(fss_source.LoadedFssSource, "close", close_source)):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(worker._Attempt, "__init__", init))
+        stack.enter_context(patch.object(worker._Attempt, "_close", close))
+        stack.enter_context(patch.object(worker.MaterialTape, "close", close_tape))
+        stack.enter_context(patch.object(fss_source.LoadedFssSource, "close", close_source))
+        if role == "dealer" and mode.startswith("callback_"):
+            stack.enter_context(patch.object(p, "clear_failure_frames", clear))
+        if role == "dealer" and mode == "late":
+            stack.enter_context(patch.object(worker, "time", Clock()))
+            stack.enter_context(patch.object(worker.httpx, "AsyncClient", LateProofClient))
         asyncio.run(run())
 
 
 @pytest.mark.integration
 @pytest.mark.rust
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["exact", "substitute", "drop"])
+@pytest.mark.parametrize("mode", ["exact", "substitute", "drop", "late", "backend_exit",
+                                  "callback_clear", "callback_refuse"])
 async def test_dealer_requires_both_remote_holder_retirements(tmp_path, mode):
     experiment = _experiment(tmp_path, requests=1, dense=True, input_rows=4).with_params(
         pipeline__components__linear__capacity="decoder",
@@ -203,30 +278,44 @@ async def test_dealer_requires_both_remote_holder_retirements(tmp_path, mode):
         original_charge = p.ROLE_MEMORY + p.MATERIAL_BATCH_PYTHON_BYTES
         memory, disk, tape, loaded, released = await event(holder, "material_send")
         assert memory == original_charge and disk > 0 and not any((tape, loaded, released))
-        cancel = asyncio.create_task(rpc("dealer", f"{request}/cancel"))
-        # The real append reply is still borrowed even after holder close joined
-        # tape, source and disk cleanup. Dealer cannot complete cancellation yet.
-        assert await event(holder, "closed") == (original_charge, 0, True, True, False)
-        assert not cancel.done()
+        if not mode.startswith("callback_"):
+            cancel = asyncio.create_task(rpc("dealer", f"{request}/cancel"))
+            # Physical owners close before the append reply releases its body.
+            # Both original charges must survive that gap.
+            assert await event(holder, "closed") == (original_charge, disk, True, True, False)
+            metrics = (await rpc(holder, "metrics", method="GET")).raise_for_status().json()
+            assert (metrics["active_sessions"], metrics["retired_sessions"]) == (1, 0)
+            assert not cancel.done()
         release.set()
         assert await event("worker_a", "proof") == (0, 0, True, True, True)
         assert await event("worker_b", "proof") == (0, 0, True, True, False)
-        response = await cancel
+        if mode == "late":
+            memory, disk, *_ = await event("dealer", "late_proof")
+            assert memory == original_charge and disk > 0
+        if mode.startswith("callback_"):
+            assert await event("dealer", "callback_frames") == (True, mode == "callback_refuse")
         assert (await prepare).status_code != 200
+        response = await (cancel if cancel is not None else rpc("dealer", f"{request}/cancel"))
         assert (await rpc(holder, retirement, identity, key=directed["dealer", holder])).status_code == 409
-        if mode == "exact":
+        settled = mode in {"exact", "callback_clear"}
+        if settled:
             assert p.unpack(response.raise_for_status().content) == {"retired": True}
-            assert await event("dealer", "closed") == (original_charge, 0, False, True, False)
+            assert await event("dealer", "cancel_reply") == (0, 0, False, True, False)
         else:
             assert response.status_code == 500
             memory, disk, tape, loaded, released = await event("dealer", "closed")
             assert memory == original_charge and disk > 0 and loaded
-        # The dealer's own cancel reply uses the original root. Observe after
-        # its send is fully retired, not just after the local close task exits.
+            if mode == "backend_exit":
+                assert await event("dealer", "backend_exit") == (original_charge, disk, False, True, False)
+        duplicate = await rpc("dealer", f"{request}/cancel")
+        assert (duplicate.status_code == 200) is settled
+        if settled:
+            assert p.unpack(duplicate.content) == {"retired": True}
         metrics = (await rpc("dealer", "metrics", method="GET")).raise_for_status().json()
-        assert metrics["retired_sessions"] == (mode == "exact")
+        assert metrics["retired_sessions"] == settled
+        assert metrics["active_sessions"] == (not settled)
         dealer = await event("dealer", "metrics")
-        assert dealer == ((0, 0, False, True, False) if mode == "exact"
+        assert dealer == ((0, 0, False, True, False) if settled
                           else (original_charge, disk, False, True, False))
     finally:
         release.set()
