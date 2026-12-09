@@ -541,6 +541,64 @@ async def test_peer_credentials_stale_sessions_and_burned_owner(tmp_path, monkey
 
 
 @pytest.mark.asyncio
+async def test_native_base_exception_while_joining_preserves_original_cancellation(monkeypatch):
+    import sys
+    import threading
+
+    class NativeUnwind(BaseException):
+        pass
+
+    entered, release = threading.Event(), threading.Event()
+    draining = asyncio.Event()
+    joined, cleared, discarded, cancellations = [], [], [], []
+    primary = NativeUnwind("private native failure")
+    payload = b"retained by native"
+    clear = worker.clear_failure_frames
+
+    def operation(frame):
+        entered.set()
+        assert release.wait(5)
+        assert frame is payload
+        raise primary
+
+    def clear_frames(error):
+        assert joined[0].done() and joined[0].exception() is primary
+        cleared.append(error)
+        clear(error)
+
+    def cancel():
+        cancellations.append(sys.exception())
+        # The helper next enters its second shield with native still gated.
+        draining.set()
+
+    shield = asyncio.shield
+
+    def capture_native(task):
+        if asyncio.current_task() is caller and not joined:
+            joined.append(task)
+        return shield(task)
+
+    monkeypatch.setattr(worker, "clear_failure_frames", clear_frames)
+    monkeypatch.setattr(asyncio, "shield", capture_native)
+    caller = asyncio.create_task(worker.native_call(operation, payload, _cancel=cancel, _discard=discarded.append))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        caller.cancel("original cancellation")
+        await asyncio.wait_for(draining.wait(), 2)
+        assert not caller.done() and not joined[0].done() and not cleared
+        release.set()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await caller
+        assert len(cancellations) == 1 and cancellations[0] is caught.value
+        assert caught.value.args == ("original cancellation",)
+        assert caught.value.__notes__ == ["cancelled native cleanup: NativeUnwind"]
+        assert cleared == [primary] and not discarded
+    finally:
+        release.set()
+        await asyncio.gather(caller, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_cancelled_native_operation_drains_before_owner_refund():
     import threading
 

@@ -984,7 +984,9 @@ async def empty_request():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", p.HOLDERS)
-@pytest.mark.parametrize("failure", ["clean", "refused", "cancelled_native", "shutdown_native", "translated_callback"])
+@pytest.mark.parametrize("failure", [
+    "clean", "refused", "cancelled_native", "cancelled_base_exception", "shutdown_native", "translated_callback",
+])
 async def test_detached_holder_run_frame_custody(cluster, monkeypatch, role, failure):
     memory = resources._ClientCapacity()
     monkeypatch.setattr(resources, "_capacity", memory)
@@ -1006,10 +1008,14 @@ async def test_detached_holder_run_frame_custody(cluster, monkeypatch, role, fai
     jobs = []
     entered = asyncio.Event()
     retiring = asyncio.Event()
+    draining = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
     loop_thread = threading.get_ident()
-    primary = OSError("injected native run failure")
+    class NativeUnwind(BaseException):
+        pass
+
+    primary = (NativeUnwind if failure == "cancelled_base_exception" else OSError)("injected native run failure")
     callback_failures, cleared = [], []
     clear_frames = p.clear_failure_frames
 
@@ -1051,7 +1057,39 @@ async def test_detached_holder_run_frame_custody(cluster, monkeypatch, role, fai
         assert (await cluster.post(role, "start")).status_code == 200
         await asyncio.wait_for(entered.wait(), 2)
         job, = jobs
-        if failure in {"cancelled_native", "shutdown_native"}:
+        if failure == "cancelled_base_exception":
+            import sys
+
+            cancellations, native_tasks = [], []
+            # The cancel hook is captured when run starts. Intercept the
+            # second shield to release native only after the join is armed.
+            shield = asyncio.shield
+
+            def observe_join(task):
+                future = shield(task)
+                if asyncio.current_task() is job:
+                    native_tasks.append(task)
+                    cancellations.append(sys.exception())
+                    assert isinstance(cancellations[-1], asyncio.CancelledError)
+                    assert not task.done()
+                    draining.set()
+                return future
+
+            monkeypatch.setattr(asyncio, "shield", observe_join)
+            job.cancel("original holder cancellation")
+            await asyncio.wait_for(draining.wait(), 2)
+            assert not job.done() and not cleared and memory._owners[token] == amount
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await job
+            original, = cancellations
+            native_task, = native_tasks
+            assert original is caught.value and original.args == ("original holder cancellation",)
+            assert native_task.done() and native_task.exception() is primary
+            assert caught.value.__notes__ == ["cancelled native cleanup: NativeUnwind"]
+            assert cleared == [primary]
+            assert (await cluster.post(role, "cancel")).status_code == 200
+        elif failure in {"cancelled_native", "shutdown_native"}:
             if failure == "cancelled_native":
                 # Cancel the attempt-owned run while native still owns bytes;
                 # the ordinary cancel endpoint owns the retirement join.

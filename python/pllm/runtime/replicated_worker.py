@@ -90,7 +90,9 @@ async def native_call(function, *args, _cancel=None, _discard=None, _clear_failu
                 await asyncio.shield(task)
             except asyncio.CancelledError:
                 continue
-            except Exception:
+            except BaseException:
+                # Read the native failure below so cleanup runs without
+                # replacing the cancellation that started this join.
                 break
         try:
             result = task.result()

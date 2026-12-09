@@ -53,6 +53,13 @@ async def receive_mode(double, monkeypatch):
     def contract(*args, **kwargs):
         return p.canonical(p.metadata(original_contract(*args, **kwargs)) | {"online_schedule": "tensor-v1"})
     monkeypatch.setattr(helpers, "contract", contract)
+    original_frozen_init = helpers.Frozen.__init__
+
+    def frozen_init(self, *args, **kwargs):
+        original_frozen_init(self, *args, **kwargs)
+        self.contract["online_schedule"] = p.metadata(contract())["online_schedule"]
+
+    monkeypatch.setattr(helpers.Frozen, "__init__", frozen_init)
     monkeypatch.setattr(helpers, "configuration", lambda *args, **kwargs:
         original_configuration(*args, **kwargs).with_params(pipeline__linear__online_schedule="tensor-v1"))
     double.kernels = 1
