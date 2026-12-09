@@ -200,6 +200,30 @@ def _new_context(seal: Any, plain_modulus: int):
     return parameters, context
 
 
+def mask_bfv_slots_to_shares(seal, context, evaluator, encoder, ciphertext, live_slots):
+    """Subtract a fresh full-slot mask in place; return its selected slots in layout order.
+
+    BFV BatchEncoder slots only. The caller retains the returned share separately
+    from the ciphertext sent to the key owner. This does not flood ciphertext
+    noise or establish circuit privacy. The supplied SEAL objects must share
+    the evaluation context.
+    """
+    slot_count = encoder.slot_count()
+    positions = list(live_slots)
+    if (not positions or any(type(slot) is not int or not 0 <= slot < slot_count for slot in positions)
+            or len(set(positions)) != len(positions)):
+        raise TiledBFVError("live BFV slots must be distinct in-range indices")
+    data = context.get_context_data(ciphertext.parms_id())
+    if data is None:
+        raise TiledBFVError("ciphertext parameters do not belong to the BFV context")
+    modulus = data.parms().plain_modulus().value()
+    mask = uniform_residues(modulus, (slot_count,))
+    plaintext = seal.Plaintext()
+    encoder.encode(mask.tolist(), plaintext)
+    evaluator.sub_plain_inplace(ciphertext, plaintext)
+    return mask[positions]
+
+
 class TiledBFVClient:
     """Client-owned symmetric BFV encryption and decryption state."""
 
@@ -555,14 +579,12 @@ class TiledBFVServer:
         return self._pack_responses(requests, outputs)
 
     def _subtract_share(self, ciphertext, share):
-        # The recipient decrypts every slot, including padding and intermediate
-        # diagonal terms outside the output slices. Mask all of them.
-        slots = uniform_residues(self.plain_modulus, (self.slot_count,)).astype(np.int64)
-        for row, base in zip(share, self._bases[:len(share)], strict=True):
-            row[:] = slots[base:base + len(row)]
-        plaintext = self.seal.Plaintext()
-        self.encoder.encode(slots.tolist(), plaintext)
-        self.evaluator.sub_plain_inplace(ciphertext, plaintext)
+        positions = (
+            base + column for base in self._bases[:len(share)] for column in range(share.shape[1])
+        )
+        share[:] = mask_bfv_slots_to_shares(
+            self.seal, self.context, self.evaluator, self.encoder, ciphertext, positions,
+        ).reshape(share.shape)
 
     def _evaluate_output(
         self,

@@ -12,6 +12,7 @@ from pllm.runtime.tiled_bfv import (
     TiledBFVError,
     TiledBFVServer,
     import_tenseal,
+    mask_bfv_slots_to_shares,
 )
 
 
@@ -82,6 +83,42 @@ def test_ciphertext_conversion_keeps_separate_fresh_output_shares(dense_client):
     fresh_client_share = dense_client.decrypt_many(fresh_responses, group_sizes)
     np.testing.assert_array_equal((fresh_client_share + fresh_provider_share) % MODULUS, expected)
     assert not np.array_equal(fresh_provider_share, provider_share)
+
+
+def test_sparse_slot_share_masks_full_ciphertext_in_layout_order(dense_client, monkeypatch):
+    client = dense_client
+    seal, slot_count = client.seal, client.slot_count
+    plain, ciphertext = seal.Plaintext(), seal.Ciphertext()
+    original = np.arange(slot_count, dtype=np.int64)
+    mask = ((23 * original + 1) % MODULUS).astype(np.uint32)
+    client.encoder.encode(original.tolist(), plain)
+    client._encryptor.encrypt_symmetric(plain, ciphertext)
+    evaluator = seal.Evaluator(client.context)
+    calls = []
+
+    def sample(modulus, shape):
+        calls.append((modulus, shape))
+        return mask
+
+    monkeypatch.setattr("pllm.runtime.tiled_bfv.uniform_residues", sample)
+    for invalid in ([], [0, 0], [slot_count], [-1], [True]):
+        with pytest.raises(TiledBFVError, match="distinct in-range"):
+            mask_bfv_slots_to_shares(seal, client.context, evaluator, client.encoder, ciphertext, invalid)
+    with pytest.raises(TiledBFVError, match="parameters"):
+        mask_bfv_slots_to_shares(
+            seal, client.context, evaluator, client.encoder, seal.Ciphertext(), [0],
+        )
+    assert calls == []
+
+    # Nonmonotonic selection spanning both BFV rows, with nonzero unreleased slots.
+    live = [slot_count - 1, 0, client.row_size]
+    provider = mask_bfv_slots_to_shares(seal, client.context, evaluator, client.encoder, ciphertext, live)
+    assert calls == [(MODULUS, (slot_count,))]
+    client._decryptor.decrypt(ciphertext, plain)
+    actual = np.asarray(client.encoder.decode_uint64(plain), dtype=np.int64)
+    np.testing.assert_array_equal(actual, (original - mask) % MODULUS)
+    np.testing.assert_array_equal(provider, mask[live])
+    np.testing.assert_array_equal((actual[live] + provider) % MODULUS, original[live])
 
 
 def test_public_server_context_has_no_secret_key(
