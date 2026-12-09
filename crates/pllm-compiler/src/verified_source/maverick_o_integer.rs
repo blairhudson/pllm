@@ -5,7 +5,7 @@ use pllm_core::field_float::{
     column_partials::IntegerColumnPartials, integer_interval::IntegerInterval,
     Error as NumericError,
 };
-use pllm_core::maverick_batch::Mode;
+use pllm_core::maverick_batch::{Header, Mode};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const COLUMNS: usize = SIDE / DIMENSION;
@@ -52,29 +52,28 @@ struct PairKey {
     attempt: u32,
 }
 
-// One scope per live publication. The proof borrows it, so even a second
-// publication with identical bytes cannot supply this scope's accepted pairs.
-struct TileScope<'c, 'p, 'r> {
+struct PublishedO<'c, 'p, 'r> {
     certificate: &'c Certificate<'p, 'r>,
     index: usize,
-    published: bool,
-}
-
-struct PublishedO<'s, 'c, 'p, 'r> {
-    scope: &'s TileScope<'c, 'p, 'r>,
     protocol: PairProtocol,
 }
 
 struct AcceptedO<'s, 'c, 'p, 'r> {
-    scope: &'s TileScope<'c, 'p, 'r>,
+    certificate: &'c Certificate<'p, 'r>,
     key: PairKey,
-    binding: PairBinding,
     pair: AcceptedTilePair<'s>,
+}
+
+struct TilePublication {
+    algebra: [u8; 32],
+    session: [u8; 32],
 }
 
 struct Barrier<'c, 'p, 'r> {
     certificate: &'c Certificate<'p, 'r>,
     reducer: Option<Reducer>,
+    next_ordinal: usize,
+    publication: Option<TilePublication>,
 }
 
 pub(super) struct IntegerOutput<'p, 'r> {
@@ -160,8 +159,7 @@ impl<'p, 'r, 'i> IntegerOutputRequest<'p, 'r, 'i> {
         };
         for index in 0..certificate.tiles.len() {
             check_cancelled(cancelled)?;
-            let mut scope = certificate.tile_scope(index);
-            let mut published = scope.publish(plan, codes)?;
+            let mut published = barrier.publish_next(plan, codes)?;
             let first = index * PAIRS_PER_TILE;
             for ordinal in first..first + PAIRS_PER_TILE {
                 #[cfg(test)]
@@ -175,7 +173,7 @@ impl<'p, 'r, 'i> IntegerOutputRequest<'p, 'r, 'i> {
                 check_cancelled(cancelled)?;
                 horizon.burn(ordinal)?;
                 let accepted = published.verify(ordinal, &charge)?;
-                barrier.append(published.scope, ordinal, accepted)?;
+                barrier.append(ordinal, accepted)?;
             }
         }
         check_cancelled(cancelled)?;
@@ -243,6 +241,7 @@ fn output_quote(
     // source windows retain their separate reader charges.
     let (bytes, work) = quote::<SIDE, SIDE>(plan, grid)?;
     let tiles = grid.tile_count() as usize;
+    // The fixed control allowance includes the barrier's one live tile pin.
     let scratch = (tiles + 8) * size_of::<CertifiedTile>()
         + 8 * (size_of::<Reducer>()
             + size_of::<FieldInputs>()
@@ -330,51 +329,43 @@ impl<'p, 'r> Certificate<'p, 'r> {
             attempt: (ordinal % PAIRS_PER_TILE) as u32,
         })
     }
-
-    fn tile_scope(&self, index: usize) -> TileScope<'_, 'p, 'r> {
-        TileScope {
-            certificate: self,
-            index,
-            published: false,
-        }
-    }
 }
 
-impl<'c, 'p, 'r> TileScope<'c, 'p, 'r> {
+impl<'c, 'p, 'r> PublishedO<'c, 'p, 'r> {
     fn publish(
-        &mut self,
+        certificate: &'c Certificate<'p, 'r>,
+        index: usize,
         plan: AllocationPlan,
         codes: PinnedCodes<'_>,
-    ) -> Result<PublishedO<'_, 'c, 'p, 'r>, PairError> {
-        if std::mem::replace(&mut self.published, true) {
+    ) -> Result<Self, PairError> {
+        let tile = certificate.tiles.get(index).ok_or(CapsuleError::Binding)?;
+        let key = certificate.key(index * PAIRS_PER_TILE)?;
+        if tile.pin != key.tile || codes.pins != certificate.codes {
             return Err(CapsuleError::Binding.into());
         }
-        let cert = self.certificate;
-        let first = self.index * PAIRS_PER_TILE;
-        let key = cert.key(first)?;
-        let tile = &cert.tiles[self.index];
-        if tile.pin != key.tile || codes.pins != cert.codes {
-            return Err(CapsuleError::Binding.into());
-        }
-        let protocol =
-            PairProtocol::publish(plan, tile.pin, cert.codes, codes.descriptions, &tile.matrix)?;
-        Ok(PublishedO {
-            scope: self,
+        let protocol = PairProtocol::publish(
+            plan,
+            tile.pin,
+            certificate.codes,
+            codes.descriptions,
+            &tile.matrix,
+        )?;
+        Ok(Self {
+            certificate,
+            index,
             protocol,
         })
     }
-}
 
-impl<'s, 'c, 'p, 'r> PublishedO<'s, 'c, 'p, 'r> {
-    fn verify(
+    fn verify<'s>(
         &mut self,
         ordinal: usize,
         charge: &'s OwnedExternalCharge,
     ) -> Result<AcceptedO<'s, 'c, 'p, 'r>, PairError> {
-        let cert = self.scope.certificate;
+        let cert = self.certificate;
         let key = cert.key(ordinal)?;
         let binding = self.protocol.binding;
-        if self.scope.index != ordinal / PAIRS_PER_TILE
+        if self.index != ordinal / PAIRS_PER_TILE
             || binding.tile != key.tile
             || binding.codes != cert.codes
             || self.protocol.client.attempts_issued() != key.attempt
@@ -387,9 +378,8 @@ impl<'s, 'c, 'p, 'r> PublishedO<'s, 'c, 'p, 'r> {
             .map(|pos| &cert.inputs[pos as usize][column..][..DIMENSION]);
         let accepted = self.protocol.verify(input)?;
         Ok(AcceptedO {
-            scope: self.scope,
+            certificate: cert,
             key,
-            binding,
             pair: AcceptedTilePair {
                 accepted,
                 _charge: charge,
@@ -403,22 +393,45 @@ impl<'c, 'p, 'r> Barrier<'c, 'p, 'r> {
         Ok(Self {
             certificate,
             reducer: Some(Reducer::new(DIMENSION, COLUMNS, BATCH_SIZE).map_err(|_| Error::Shape)?),
+            next_ordinal: 0,
+            publication: None,
         })
+    }
+
+    fn publish_next(
+        &mut self,
+        plan: AllocationPlan,
+        codes: PinnedCodes<'_>,
+    ) -> Result<PublishedO<'c, 'p, 'r>, PairError> {
+        if self.reducer.is_none() || self.publication.is_some() {
+            self.reducer = None;
+            return Err(CapsuleError::Binding.into());
+        }
+        let index = self.next_ordinal / PAIRS_PER_TILE;
+        let published =
+            PublishedO::publish(self.certificate, index, plan, codes).inspect_err(|_| {
+                self.reducer = None;
+            })?;
+        // Algebra can repeat across byte-identical publications. The fresh
+        // split session stays fixed across this publication's four attempts.
+        self.publication = Some(TilePublication {
+            algebra: published.protocol.binding.algebra,
+            session: published.protocol.client.session_id(),
+        });
+        Ok(published)
     }
 
     fn append(
         &mut self,
-        scope: &TileScope<'_, '_, '_>,
         ordinal: usize,
         accepted: AcceptedO<'_, '_, '_, '_>,
     ) -> Result<(), PairError> {
         let mut reducer = self.reducer.take().ok_or(CapsuleError::Binding)?;
+        let publication = self.publication.as_ref().ok_or(CapsuleError::Binding)?;
         let expected = self.certificate.key(ordinal)?;
-        if !std::ptr::eq(scope.certificate, self.certificate)
-            || !std::ptr::eq(scope, accepted.scope)
+        if ordinal != self.next_ordinal
+            || !std::ptr::eq(accepted.certificate, self.certificate)
             || accepted.key != expected
-            || accepted.binding.tile != expected.tile
-            || accepted.binding.codes != self.certificate.codes
         {
             return Err(CapsuleError::Binding.into());
         }
@@ -426,14 +439,14 @@ impl<'c, 'p, 'r> Barrier<'c, 'p, 'r> {
         let outputs = accepted.pair.accepted().outputs();
         let mut lifted = Zeroizing::new([[0; DIMENSION]; BATCH_SIZE]);
         for (slot, output) in outputs.iter().enumerate() {
-            let header = output.header();
-            if header.publication != accepted.binding.algebra
-                || header.attempt != expected.attempt
-                || header.mode != Mode::Batch
-                || header.slot as usize != slot
-                || header.session != outputs[0].header().session
-                || output.values().len() != DIMENSION
-            {
+            let expected_header = Header {
+                publication: publication.algebra,
+                session: publication.session,
+                attempt: expected.attempt,
+                mode: Mode::Batch,
+                slot: slot as u8,
+            };
+            if output.header() != expected_header || output.values().len() != DIMENSION {
                 return Err(CapsuleError::Binding.into());
             }
             let bounds = &tile.bounds[expected.positions[slot] as usize];
@@ -446,6 +459,10 @@ impl<'c, 'p, 'r> Barrier<'c, 'p, 'r> {
         reducer
             .append(ordinal, &[&lifted[0], &lifted[1]])
             .map_err(|_| CapsuleError::Binding)?;
+        self.next_ordinal += 1;
+        if self.next_ordinal % PAIRS_PER_TILE == 0 {
+            self.publication = None;
+        }
         self.reducer = Some(reducer);
         Ok(())
     }

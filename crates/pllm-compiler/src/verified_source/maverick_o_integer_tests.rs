@@ -123,34 +123,112 @@ fn accepted_o_rejects_substitution_order_and_incomplete_coverage() {
         .sum();
     let rejected = |result| matches!(result, Err(PairError::Capsule(CapsuleError::Binding)));
 
-    let mut scope = cert.tile_scope(0);
-    let mut foreign_scope = other_cert.tile_scope(0);
-    let mut foreign = foreign_scope.publish(plan, codes).unwrap();
-    let foreign_pair = foreign.verify(0, &other.charge).unwrap();
     let mut barrier = Barrier::new(&cert).unwrap();
-    assert!(rejected(barrier.append(foreign.scope, 0, foreign_pair)));
+    drop(barrier.publish_next(plan, codes).unwrap());
+    let mut foreign = PublishedO::publish(&other_cert, 0, plan, codes).unwrap();
+    let foreign_pair = foreign.verify(0, &other.charge).unwrap();
+    assert!(rejected(barrier.append(0, foreign_pair)));
     assert!(barrier.finish().is_err());
     drop(foreign);
 
-    let mut published = scope.publish(plan, codes).unwrap();
+    let mut incomplete = Barrier::new(&cert).unwrap();
+    let mut published = incomplete.publish_next(plan, codes).unwrap();
     let first = published.verify(0, &charge).unwrap();
     let field = first.pair.accepted().outputs()[0].values()[0];
     assert_eq!(lift(field, cert.tiles[0].bounds[0][0]).unwrap(), expected);
-    let mut incomplete = Barrier::new(&cert).unwrap();
-    incomplete.append(published.scope, 0, first).unwrap();
+    incomplete.append(0, first).unwrap();
     assert!(incomplete.finish().is_err());
-
-    let second = published.verify(1, &charge).unwrap();
-    let mut unordered = Barrier::new(&cert).unwrap();
-    assert!(rejected(unordered.append(published.scope, 1, second)));
-    assert!(unordered.finish().is_err());
-
-    let mut third = published.verify(2, &charge).unwrap();
-    third.key.positions.swap(0, 1);
-    let mut substituted = Barrier::new(&cert).unwrap();
-    assert!(rejected(substituted.append(published.scope, 2, third)));
-    assert!(substituted.finish().is_err());
     drop(published);
+
+    let mut unordered = Barrier::new(&cert).unwrap();
+    let mut published = unordered.publish_next(plan, codes).unwrap();
+    drop(published.verify(0, &charge).unwrap());
+    let second = published.verify(1, &charge).unwrap();
+    assert!(rejected(unordered.append(1, second)));
+    assert!(unordered.finish().is_err());
+    drop(published);
+
+    // The barrier itself will not rearm the first tile, even if its issued
+    // protocol owner has already been dropped.
+    let mut duplicate = Barrier::new(&cert).unwrap();
+    drop(duplicate.publish_next(plan, codes).unwrap());
+    assert!(matches!(
+        duplicate.publish_next(plan, codes),
+        Err(PairError::Capsule(CapsuleError::Binding))
+    ));
+    assert!(duplicate.reducer.is_none());
+    assert!(duplicate.finish().is_err());
+
+    // Same certificate, tile, codes, algebra, attempt, mode, and slots.
+    // Only the split session differs, and ordinal 1 is the next valid append.
+    let mut barrier = Barrier::new(&cert).unwrap();
+    let mut published = barrier.publish_next(plan, codes).unwrap();
+    let first = published.verify(0, &charge).unwrap();
+    let intended_session = first.pair.accepted().outputs()[0].header().session;
+    barrier.append(0, first).unwrap();
+    drop(published);
+    let mut replacement = PublishedO::publish(&cert, 0, plan, codes).unwrap();
+    drop(replacement.verify(0, &charge).unwrap());
+    let second = replacement.verify(1, &charge).unwrap();
+    assert_eq!(barrier.next_ordinal, 1);
+    assert!(std::ptr::eq(second.certificate, &cert));
+    assert!(second.key == cert.key(1).unwrap());
+    let publication = barrier.publication.as_ref().unwrap();
+    assert_eq!(publication.session, intended_session);
+    assert_eq!(replacement.protocol.binding.tile, second.key.tile);
+    assert_eq!(replacement.protocol.binding.codes, cert.codes);
+    let replacement_session = replacement.protocol.client.session_id();
+    assert_ne!(replacement_session, intended_session);
+    for (slot, output) in second.pair.accepted().outputs().iter().enumerate() {
+        assert_eq!(
+            output.header(),
+            Header {
+                publication: publication.algebra,
+                session: replacement_session,
+                attempt: 1,
+                mode: Mode::Batch,
+                slot: slot as u8,
+            }
+        );
+    }
+    assert!(rejected(barrier.append(1, second)));
+    assert!(barrier.reducer.is_none());
+    assert!(barrier.finish().is_err());
+    drop(replacement);
+
+    // Reach the actual next ordinal with the intended publication and session
+    // before substituting just the slot-to-position assignment.
+    let mut barrier = Barrier::new(&cert).unwrap();
+    let mut published = barrier.publish_next(plan, codes).unwrap();
+    for ordinal in 0..2 {
+        barrier
+            .append(ordinal, published.verify(ordinal, &charge).unwrap())
+            .unwrap();
+    }
+    let mut third = published.verify(2, &charge).unwrap();
+    assert_eq!(barrier.next_ordinal, 2);
+    let expected = cert.key(2).unwrap();
+    assert!(third.key == expected);
+    let publication = barrier.publication.as_ref().unwrap();
+    for (slot, output) in third.pair.accepted().outputs().iter().enumerate() {
+        assert_eq!(
+            output.header(),
+            Header {
+                publication: publication.algebra,
+                session: publication.session,
+                attempt: expected.attempt,
+                mode: Mode::Batch,
+                slot: slot as u8,
+            }
+        );
+    }
+    third.key.positions.swap(0, 1);
+    assert_ne!(third.key.positions, expected.positions);
+    assert!(rejected(barrier.append(2, third)));
+    assert!(barrier.reducer.is_none());
+    assert!(barrier.finish().is_err());
+    drop(published);
+
     drop((cert, other_cert, context, other_context));
     drop((charge, other.charge));
     assert_eq!(used(&host.0), baseline);

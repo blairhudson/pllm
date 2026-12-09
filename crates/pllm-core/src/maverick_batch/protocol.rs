@@ -315,6 +315,12 @@ impl Client {
     pub fn memory_stats(&self) -> MemoryStats {
         self.material.memory.stats()
     }
+
+    /// Identifies this split session across all of its attempts.
+    pub fn session_id(&self) -> [u8; 32] {
+        self.session
+    }
+
     pub fn attempts_issued(&self) -> u32 {
         self.control.issued.load(Ordering::Acquire)
     }
