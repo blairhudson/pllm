@@ -1,6 +1,9 @@
 use super::*;
 use std::{sync::mpsc, thread, time::Duration};
 
+#[cfg(unix)]
+mod process;
+
 const WIDTH: usize = 896;
 const POSITION: Position = Position {
     plan: [1; 32],
@@ -255,6 +258,40 @@ fn retained_admission_burns_wrong_role_row_and_resource_failures_before_read() {
         Err(Error::Resource)
     ));
     assert_eq!(tiny.used_bytes(), 0);
+}
+
+#[test]
+fn managed_admission_burns_malformed_addend_across_readers() {
+    let source = TiledProjection::new(1, WIDTH, &[0; WIDTH], 1, 1).unwrap();
+    let budget = arithmetic::Budget::new(64 << 20).unwrap();
+    let [_, row, retry] = rows(&source, POSITION);
+    let mut admission =
+        Admission::new_channel(POSITION, &source, Principal::Evaluator(0), [6; 32], &budget);
+    let mut reads = 0;
+    assert!(matches!(
+        admission.evaluate_channel(
+            row,
+            0,
+            |bytes| {
+                assert_eq!(bytes.len(), frame_bytes(WIDTH).unwrap());
+                reads += 1;
+                Ok(())
+            },
+            |_, _| panic!("malformed addend reached peer")
+        ),
+        Err(Error::Context)
+    ));
+    assert_eq!(reads, 1);
+    assert!(matches!(
+        admission.evaluate_channel(
+            retry,
+            0,
+            |_| panic!("replacement reader restarted admission"),
+            |_, _| unreachable!()
+        ),
+        Err(Error::Consumed)
+    ));
+    assert_eq!(budget.used_bytes(), 0);
 }
 
 #[test]

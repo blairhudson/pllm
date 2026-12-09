@@ -2,6 +2,9 @@
 //! an authenticated channel. There is no scalar import or dealer opening.
 use super::*;
 
+mod control;
+pub use control::{AwaitingPermit, ControlFrame, CONTROL_BYTES};
+
 #[derive(Clone, Copy)]
 pub struct Position {
     pub plan: [u8; 32],
@@ -26,11 +29,15 @@ pub struct Admission<'b> {
     position: Option<Position>,
     source: [u8; 32],
     principal: Principal,
+    issuance: Option<[u8; 32]>,
     budget: &'b arithmetic::Budget,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Binding([u8; 32]);
+struct Binding {
+    digest: [u8; 32],
+    managed: bool,
+}
 
 impl<'b> Admission<'b> {
     pub fn new(
@@ -43,7 +50,25 @@ impl<'b> Admission<'b> {
             position: Some(position),
             source: source.digest,
             principal,
+            issuance: None,
             budget,
+        }
+    }
+
+    /// Reserve the sole managed attempt in the authenticated request owner.
+    /// The owner supplies the expected position, principal and fresh issuance
+    /// from local admission, and must retain this slot across transport changes.
+    /// Never create one from an incoming frame or on reconnect.
+    pub fn new_channel(
+        position: Position,
+        source: &TiledProjection<'_>,
+        principal: Principal,
+        issuance: [u8; 32],
+        budget: &'b arithmetic::Budget,
+    ) -> Self {
+        Self {
+            issuance: Some(issuance),
+            ..Self::new(position, source, principal, budget)
         }
     }
 
@@ -79,7 +104,14 @@ impl<'b> Admission<'b> {
             .map_err(arithmetic_error)?;
         let mut floors = Floors::reserve::<DealerInput<'_>>(count, self.budget)?;
         let (mut wire, residual, addend) = row.prepare_floor_input(residual_q24)?;
-        let binding = bind(position, self.source, &mut wire, width, limit);
+        let binding = bind(
+            position,
+            self.source,
+            self.issuance,
+            &mut wire,
+            width,
+            limit,
+        );
         let (tiles, mask) = issue_tiles(&wire, &residual.masks, self.budget, |floor| {
             floors.tiles.push(floor);
         })?;
@@ -105,12 +137,47 @@ impl<'b> Admission<'b> {
         role: u8,
         addend: &[u8],
         read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
-        mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+        exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
     ) -> Result<(Completed<'b>, Ready<'b>), Error> {
         let position = self.claim(&row, Principal::Evaluator(role))?;
-        if role > 1 {
+        if role > 1 || self.issuance.is_some() {
             return Err(Error::Context);
         }
+        self.evaluate_claimed(position, row, role, addend, read, exchange)
+    }
+
+    /// Claim before reading even the first addend byte. `read` is the already
+    /// authenticated dealer channel, `exchange` the separate evaluator link.
+    pub fn evaluate_channel(
+        &mut self,
+        row: ProjectionRow<'_, '_>,
+        role: u8,
+        mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+        exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<(Completed<'b>, Ready<'b>), Error> {
+        let position = self.claim(&row, Principal::Evaluator(role))?;
+        if role > 1 || self.issuance.is_none() {
+            return Err(Error::Context);
+        }
+        let bytes = frame_bytes(row.projection.outputs)?;
+        let _lease = self.budget.reserve(bytes).map_err(arithmetic_error)?;
+        let mut addend = Zeroizing::new(
+            crate::shared_allocation::allocate(bytes, self.budget).map_err(arithmetic_error)?,
+        );
+        addend.resize(bytes, 0);
+        read(&mut addend).map_err(arithmetic_error)?;
+        self.evaluate_claimed(position, row, role, &addend, read, exchange)
+    }
+
+    fn evaluate_claimed(
+        &self,
+        position: Position,
+        row: ProjectionRow<'_, '_>,
+        role: u8,
+        addend: &[u8],
+        read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+        mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<(Completed<'b>, Ready<'b>), Error> {
         let width = row.projection.outputs;
         let limit = energy_limit(width)?;
         let mut floors =
@@ -120,7 +187,14 @@ impl<'b> Admission<'b> {
             .reserve(size_of::<Ready<'_>>())
             .map_err(arithmetic_error)?;
         let (mut wire, residual) = row.channel_floor_input(addend)?;
-        let binding = bind(position, self.source, &mut wire, width, limit);
+        let binding = bind(
+            position,
+            self.source,
+            self.issuance,
+            &mut wire,
+            width,
+            limit,
+        );
         let word = evaluate_tiles(
             &wire,
             &residual.masks,
@@ -154,11 +228,12 @@ impl<'b> Admission<'b> {
 fn bind(
     position: Position,
     source: [u8; 32],
+    issuance: Option<[u8; 32]>,
     wire: &mut Wire,
     width: usize,
     limit: u64,
 ) -> Binding {
-    wire.binding = Sha256::new()
+    let mut hash = Sha256::new()
         .chain_update(b"pllm.masked-wire.retained-unsigned-row-energy.v1\0")
         .chain_update(source)
         .chain_update(position.plan)
@@ -174,16 +249,22 @@ fn bind(
         .chain_update((width as u64).to_le_bytes())
         .chain_update(BOUND.to_le_bytes())
         .chain_update(GUARD.to_le_bytes())
-        .chain_update(limit.to_le_bytes())
-        .finalize()
-        .into();
-    Binding(wire.binding)
+        .chain_update(limit.to_le_bytes());
+    if let Some(issuance) = issuance {
+        hash.update(b"pllm.masked-wire.managed-issuance.v1\0");
+        hash.update(issuance);
+    }
+    wire.binding = hash.finalize().into();
+    Binding {
+        digest: wire.binding,
+        managed: issuance.is_some(),
+    }
 }
 
 fn completion(binding: Binding, role: u8, word: &u64) -> [u8; 32] {
     Sha256::new()
         .chain_update(b"pllm.masked-wire.retained-row-ready.v1\0")
-        .chain_update(binding.0)
+        .chain_update(binding.digest)
         .chain_update([role])
         .chain_update(word.to_le_bytes())
         .finalize()
@@ -233,7 +314,7 @@ impl<'b> Prepared<'b> {
 }
 
 /// Role-local completion receipt for the dealer gate. Contains no masked word
-/// or commitment to that word. Native-only; the wire ingress is a separate step.
+/// or commitment to that word.
 pub struct Ready<'b> {
     binding: Binding,
     role: u8,
@@ -249,7 +330,10 @@ pub struct Permit<'b>(Ready<'b>);
 
 impl<'b> Completed<'b> {
     pub fn into_input(self, permit: Permit<'_>) -> Result<EvaluatorInput<'b>, Error> {
-        if self.0.binding != permit.0.binding || self.0.role != permit.0.role {
+        if self.0.binding.managed
+            || self.0.binding != permit.0.binding
+            || self.0.role != permit.0.role
+        {
             return Err(Error::Context);
         }
         Ok(self.0)
@@ -266,7 +350,8 @@ impl<'b> DealerPending<'b> {
         let [Some(left), Some(right)] = receipts else {
             return Err(Error::Context);
         };
-        if left.role != 0
+        if self.0.binding.managed
+            || left.role != 0
             || right.role != 1
             || left.binding != self.0.binding
             || right.binding != self.0.binding
