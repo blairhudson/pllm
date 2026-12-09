@@ -615,11 +615,14 @@ impl NativeRoleRequest {
                 })
             })
             .map_err(|_| invalid())?;
-        Ok(Self {
+        let result = Self {
             owner: Mutex::new(Some(owner)),
             control: Arc::new(Control::default()),
             pid: std::process::id(),
-        })
+        };
+        #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+        constructor_custody_tests::before_return(py, &result)?;
+        Ok(result)
     }
 
     /// Read before run; public admission is native-derived, never caller supplied.
@@ -831,6 +834,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeRoleRequest>()?;
     module.add_function(wrap_pyfunction!(fss_transport_admission, module)?)
 }
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "fss_role_constructor_custody_tests.rs"]
+mod constructor_custody_tests;
 
 #[cfg(test)]
 mod pricing_diagnostic_tests {
