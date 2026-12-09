@@ -367,7 +367,16 @@ impl ProjectionRow<'_, '_> {
     }
 
     fn masked_residual(self, addend: &[u8]) -> Result<Release, Error> {
+        self.masked_residual_with_binding(addend, |_| {})
+    }
+
+    fn masked_residual_with_binding(
+        self,
+        addend: &[u8],
+        bind: impl FnOnce(&mut Release),
+    ) -> Result<Release, Error> {
         let mut result = self.finish(true)?;
+        bind(&mut result);
         let words = read_words(
             addend,
             RESIDUAL_INPUT,
@@ -385,8 +394,17 @@ impl ProjectionRow<'_, '_> {
     /// Consume the projection release and issue a fresh mask for the sum.
     /// Send the addend frame to both evaluators; retain only the sum release.
     pub fn prepare_residual(self, residual_q24: &[i64]) -> Result<(Release, Vec<u8>), Error> {
+        self.prepare_residual_with_binding(residual_q24, |_| {})
+    }
+
+    fn prepare_residual_with_binding(
+        self,
+        residual_q24: &[i64],
+        bind: impl FnOnce(&mut Release),
+    ) -> Result<(Release, Vec<u8>), Error> {
         self.projection.validate_residual(residual_q24)?;
         let mut release = self.finish(false)?;
+        bind(&mut release);
         let mut addend = Zeroizing::new(Vec::with_capacity(residual_q24.len()));
         for (&residual, projected_mask) in residual_q24.iter().zip(release.masks.iter_mut()) {
             let sum_mask = random(N)?;

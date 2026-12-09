@@ -57,6 +57,7 @@ fn evaluate_pair<'b>(
     prepared: &Prepared<'_>,
     budgets: [&'b arithmetic::Budget; 2],
     fault: Fault,
+    pin: Option<GeneratedEnergyPin>,
 ) -> [Result<(Completed<'b>, Ready<'b>), Error>; 2] {
     let (a_send, b_receive) = mpsc::sync_channel(0);
     let (b_send, a_receive) = mpsc::sync_channel(0);
@@ -68,8 +69,14 @@ fn evaluate_pair<'b>(
             .enumerate()
             .map(|(role, ((row, budget), (send, receive)))| {
                 scope.spawn(move || {
-                    let mut admission =
-                        Admission::new(POSITION, source, Principal::Evaluator(role as u8), budget);
+                    let principal = Principal::Evaluator(role as u8);
+                    let mut admission = match pin {
+                        Some(pin) => {
+                            Admission::new_generated(POSITION, source, pin, principal, budget)
+                                .unwrap()
+                        }
+                        None => Admission::new(POSITION, source, principal, budget),
+                    };
                     let mut packets = prepared.tiles().iter().flat_map(|tile| {
                         [tile.floor[role].as_bytes(), tile.product[role].as_bytes()]
                     });
@@ -177,6 +184,7 @@ fn retained_width_896_floors_and_energy_have_exact_parity_at_test_boundary() {
         &prepared,
         [&budgets[1], &budgets[2]],
         Fault::None,
+        None,
     );
     let [(left, l), (right, r)] = [left.unwrap(), right.unwrap()];
     let pending = prepared.retire_packets();
@@ -185,7 +193,7 @@ fn retained_width_896_floors_and_energy_have_exact_parity_at_test_boundary() {
     assert!(budgets.iter().all(|budget| budget.used_bytes() > 0));
     let expected_floors: Vec<_> = residual.iter().map(|x| x.div_euclid(1 << SHIFT)).collect();
     let expected_energy = GUARD + expected_floors.iter().map(|x| (x * x) as u64).sum::<u64>();
-    assert!(expected_energy <= energy_limit(WIDTH).unwrap());
+    assert!(expected_energy <= energy_limit(WIDTH, GUARD).unwrap());
     for input in &inputs {
         assert_eq!(
             input.word.wrapping_sub(*dealer.mask) & (RING - 1),
@@ -208,6 +216,173 @@ fn retained_width_896_floors_and_energy_have_exact_parity_at_test_boundary() {
     }
     drop((dealer, inputs));
     assert!(budgets.iter().all(|budget| budget.used_bytes() == 0));
+}
+
+fn generated_pin(source: [u8; 32], projection: &TiledProjection<'_>) -> GeneratedEnergyPin {
+    GeneratedEnergyPin {
+        source,
+        norm_site: POSITION.operation,
+        guard: GENERATED_ENERGY_GUARD,
+        commitment: GeneratedEnergyPin::commitment(source, POSITION.operation, projection).unwrap(),
+    }
+}
+
+#[test]
+fn generated_guard_has_exact_zero_near_epsilon_and_mixed_energy_in_both_roles() {
+    let source = TiledProjection::new(1, WIDTH, &[0; WIDTH], 1, 1).unwrap();
+    let pin = generated_pin([9; 32], &source);
+    let budgets = [(); 3].map(|_| arithmetic::Budget::new(64 << 20).unwrap());
+    let mut near_epsilon = [0; WIDTH];
+    near_epsilon[0] = 123 << SHIFT;
+    let mut mixed = [0; WIDTH];
+    mixed[0] = -4097; // Floors to -2.
+    mixed[WIDTH / 2] = 3 << SHIFT;
+    mixed[WIDTH - 1] = -((BOUND << SHIFT) as i64);
+    // Independently round the exact decimal conversion and add signed squares.
+    let guard = ((896u64 << 24) + 500_000) / 1_000_000;
+    assert_eq!(guard, 15_032);
+    for (residual, energy) in [
+        ([0; WIDTH], guard),
+        (near_epsilon, guard + 123 * 123),
+        (mixed, guard + 4 + 9 + (1 << 38)),
+    ] {
+        let [dealer, left, right] = rows(&source, POSITION);
+        let mut admission =
+            Admission::new_generated(POSITION, &source, pin, Principal::Dealer, &budgets[0])
+                .unwrap();
+        let prepared = admission.prepare(dealer, &residual).unwrap();
+        let [left, right] = evaluate_pair(
+            &source,
+            [left, right],
+            &prepared,
+            [&budgets[1], &budgets[2]],
+            Fault::None,
+            Some(pin),
+        );
+        let (left, l) = left.unwrap();
+        let (right, r) = right.unwrap();
+        let (dealer, [l, r]) = prepared
+            .retire_packets()
+            .into_input([Some(l), Some(r)])
+            .unwrap();
+        for input in [left.into_input(l).unwrap(), right.into_input(r).unwrap()] {
+            assert_eq!(input.word.wrapping_sub(*dealer.mask) & (RING - 1), energy);
+        }
+        drop(dealer);
+        assert!(budgets.iter().all(|budget| budget.used_bytes() == 0));
+    }
+}
+
+#[test]
+fn generated_guard_refuses_wrong_pin_width_and_range_before_material() {
+    let source = TiledProjection::new(1, WIDTH, &[0; WIDTH], 1, 1).unwrap();
+    let other_projection = TiledProjection::new(1, WIDTH, &[1; WIDTH], 1, 1).unwrap();
+    let wrong_width = TiledProjection::new(1, 1, &[0], 1, 1).unwrap();
+    let pin = generated_pin([9; 32], &source);
+    let budget = arithmetic::Budget::new(64 << 20).unwrap();
+    for principal in [
+        Principal::Dealer,
+        Principal::Evaluator(0),
+        Principal::Evaluator(1),
+    ] {
+        for (source, pin, expected) in [
+            (
+                &source,
+                GeneratedEnergyPin {
+                    guard: GUARD,
+                    ..pin
+                },
+                Error::Context,
+            ),
+            (
+                &source,
+                GeneratedEnergyPin {
+                    guard: u64::MAX,
+                    ..pin
+                },
+                Error::Context,
+            ),
+            (
+                &source,
+                GeneratedEnergyPin {
+                    source: [8; 32],
+                    ..pin
+                },
+                Error::Context,
+            ),
+            (
+                &source,
+                GeneratedEnergyPin {
+                    norm_site: [8; 32],
+                    ..pin
+                },
+                Error::Context,
+            ),
+            (&other_projection, pin, Error::Context),
+            (&wrong_width, pin, Error::Domain),
+        ] {
+            assert!(matches!(
+                Admission::new_generated(POSITION, source, pin, principal, &budget),
+                Err(error) if error == expected
+            ));
+        }
+    }
+
+    let [dealer, _, _] = rows(&source, POSITION);
+    let mut admission =
+        Admission::new_generated(POSITION, &source, pin, Principal::Dealer, &budget).unwrap();
+    let mut residual = [0; WIDTH];
+    residual[WIDTH - 1] = ((BOUND + 1) << SHIFT) as i64;
+    let position = admission.claim(&dealer, Principal::Dealer).unwrap();
+    assert!(matches!(
+        admission.prepare_claimed(position, dealer, &residual, |_| panic!(
+            "range reached producer"
+        )),
+        Err(Error::Domain)
+    ));
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+#[test]
+fn retained_addend_rejects_profile_substitution_before_tile_reads() {
+    let source = TiledProjection::new(1, WIDTH, &[0; WIDTH], 1, 1).unwrap();
+    let pin = generated_pin([9; 32], &source);
+    let other = generated_pin([8; 32], &source);
+    let budget = arithmetic::Budget::new(64 << 20).unwrap();
+    for issued in [None, Some(pin)] {
+        let [dealer, left, right] = rows(&source, POSITION);
+        let mut admission = match issued {
+            Some(pin) => {
+                Admission::new_generated(POSITION, &source, pin, Principal::Dealer, &budget)
+                    .unwrap()
+            }
+            None => Admission::new(POSITION, &source, Principal::Dealer, &budget),
+        };
+        let prepared = admission.prepare(dealer, &[0; WIDTH]).unwrap();
+        let baseline = budget.used_bytes();
+        for (role, row) in [(0, left), (1, right)] {
+            let principal = Principal::Evaluator(role);
+            let mut evaluator = match (issued, role) {
+                (Some(_), 0) => Admission::new(POSITION, &source, principal, &budget),
+                _ => {
+                    Admission::new_generated(POSITION, &source, other, principal, &budget).unwrap()
+                }
+            };
+            assert!(matches!(
+                evaluator.evaluate(
+                    row,
+                    role,
+                    prepared.addend(),
+                    |_| panic!("read wrong profile"),
+                    |_, _| unreachable!()
+                ),
+                Err(Error::Context)
+            ));
+            assert_eq!(budget.used_bytes(), baseline);
+        }
+        drop(prepared);
+        assert_eq!(budget.used_bytes(), 0);
+    }
 }
 
 #[test]
@@ -307,6 +482,7 @@ fn retained_late_cancellation_blocks_dealer_release_and_retires_all_budgets() {
         &prepared,
         [&budgets[1], &budgets[2]],
         Fault::CancelFinalSquare,
+        None,
     );
     assert!(result
         .into_iter()
@@ -329,6 +505,7 @@ fn retained_one_sided_ready_cannot_authorize_either_successor() {
         &prepared,
         [&budgets[1], &budgets[2]],
         Fault::CorruptFinalReady,
+        None,
     );
     // Role 0 sees a valid peer acknowledgement; role 1 sees a corrupted one.
     // A local Completed and Ready are insufficient to authorize role 0.

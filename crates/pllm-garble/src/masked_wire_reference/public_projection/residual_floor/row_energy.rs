@@ -1,4 +1,4 @@
-//! Synthetic reference: uncentered, unsigned Q24 row energy plus one integer code.
+//! Reference uncentered, unsigned Q24 row energy.
 use super::*;
 use crate::{
     masked_wire_reference::elementwise_product as product, material_wire::MaterialPacket,
@@ -31,8 +31,12 @@ impl TiledProjection<'_> {
     /// Negative floor is asymmetric: lower Q24 endpoint is inclusive, upper
     /// endpoint is the last code whose floor is still at most BOUND.
     pub fn validate_row_energy(&self, residual_q24: &[i64]) -> Result<(), Error> {
+        self.validate_energy_inputs(residual_q24, GUARD).map(|_| ())
+    }
+
+    fn validate_energy_inputs(&self, residual_q24: &[i64], guard: u64) -> Result<u64, Error> {
         self.validate_residual_floor(residual_q24)?;
-        energy_limit(self.outputs)?;
+        let limit = energy_limit(self.outputs, guard)?;
         let projection_bound = (SIGNED_MAX - self.residual_limit) as i64;
         let low = -((BOUND << SHIFT) as i64);
         let high = (((BOUND + 1) << SHIFT) - 1) as i64;
@@ -42,15 +46,18 @@ impl TiledProjection<'_> {
         {
             return Err(Error::Domain);
         }
-        Ok(())
+        Ok(limit)
     }
 }
 
-fn energy_limit(width: usize) -> Result<u64, Error> {
+fn energy_limit(width: usize, guard: u64) -> Result<u64, Error> {
     frame_bytes(width)?;
+    if guard == 0 {
+        return Err(Error::Domain);
+    }
     (width as u64)
         .checked_mul(BOUND * BOUND)
-        .and_then(|energy| energy.checked_add(GUARD))
+        .and_then(|energy| energy.checked_add(guard))
         .filter(|&energy| energy < RING)
         .ok_or(Error::Domain)
 }
@@ -127,12 +134,13 @@ impl ProjectionRow<'_, '_> {
         residual_q24: &[i64],
         budget: &'b arithmetic::Budget,
     ) -> Result<Material<'b>, Error> {
-        self.projection.validate_row_energy(residual_q24)?;
-        let limit = energy_limit(self.projection.outputs)?;
+        let limit = self
+            .projection
+            .validate_energy_inputs(residual_q24, GUARD)?;
         let lease = budget
             .reserve(size_of::<EnergyRelease<'_>>())
             .map_err(arithmetic_error)?;
-        let (wire, release, addend) = self.prepare_floor_input(residual_q24)?;
+        let (wire, release, addend) = self.prepare_floor_input(residual_q24, |_| {})?;
         let (tiles, mask) = issue_tiles(&wire, &release.masks, budget, |_| {})?;
         Ok(Material {
             addend,
@@ -157,9 +165,17 @@ impl ProjectionRow<'_, '_> {
         read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
         exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        energy_limit(self.projection.outputs)?;
-        let (wire, residual) = self.channel_floor_input(addend)?;
-        let energy = evaluate_tiles(&wire, &residual.masks, role, budget, read, exchange, |_| {})?;
+        energy_limit(self.projection.outputs, GUARD)?;
+        let (wire, residual) = self.channel_floor_input(addend, |_| {})?;
+        let energy = evaluate_tiles(
+            &wire,
+            &residual.masks,
+            role,
+            GUARD,
+            budget,
+            (read, exchange),
+            |_| {},
+        )?;
         Ok(Zeroizing::new(frame(
             ENERGY_OUTPUT,
             &wire.binding,
@@ -202,12 +218,15 @@ fn evaluate_tiles<'b>(
     wire: &Wire,
     inputs: &[u64],
     role: u8,
+    guard: u64,
     budget: &'b arithmetic::Budget,
-    mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
-    mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+    (mut read, mut exchange): (
+        impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+        impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ),
     mut retain: impl FnMut(arithmetic::MaskedOutput<'b>),
 ) -> Result<Zeroizing<u64>, Error> {
-    let mut energy = Zeroizing::new(GUARD);
+    let mut energy = Zeroizing::new(guard);
     for (index, input) in inputs.chunks(MAX_LANES).enumerate() {
         let context = wire.context(index)?;
         let floor = evaluate_floor_tile(
@@ -343,8 +362,13 @@ mod tests {
             projection.validate_row_energy(&[high + 1]),
             Err(Error::Domain)
         );
-        assert!(energy_limit(4095).is_ok());
-        assert_eq!(energy_limit(4096), Err(Error::Domain));
+        assert!(energy_limit(4095, GUARD).is_ok());
+        assert_eq!(energy_limit(4096, GUARD), Err(Error::Domain));
+        let headroom = RING - 896 * BOUND * BOUND;
+        assert_eq!(energy_limit(896, headroom - 1), Ok(RING - 1));
+        assert_eq!(energy_limit(896, headroom), Err(Error::Domain));
+        assert_eq!(energy_limit(896, u64::MAX), Err(Error::Domain));
+        assert_eq!(energy_limit(896, 0), Err(Error::Domain));
         let nonzero = TiledProjection::new(1, 1, &[1], 1, 1).unwrap();
         assert_eq!(nonzero.validate_row_energy(&[low]), Err(Error::Domain));
         assert_eq!(nonzero.validate_row_energy(&[high]), Err(Error::Domain));

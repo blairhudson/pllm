@@ -27,9 +27,11 @@ pretended or inferred. For explicit epsilon `1e-6`, the exact conversion is
 `896 * 2^24 * epsilon = 234881024/15625 = 15032.385536` sum-energy codes.
 Nearest, ties-to-even gives `15032`. Missing, unrepresentable or nonpositive
 rounded epsilon refuses; the semantic epsilon must also match the exact
-parsed source decimal. The existing retained native energy producer has
-`GUARD = 1`, a separate paper-derived integer code; zero output at a zero row
-does not establish epsilon parity.
+parsed source decimal. Legacy native admission keeps `GUARD = 1`, a separate
+paper-derived integer code. The generated-only native retained producer has a
+distinct local pin for `15032`, bound to the generated source ID, norm site and
+public projection. It does not import the Python source reference or select a
+profile from transport bytes.
 
 ## Conditional numeric result
 
@@ -67,12 +69,13 @@ does not compare against original floating activations or checkpoint outputs.
 
 ## Blocker
 
-`c394d5e6` binds the generated-only `PublicGamma` contract and a synthetic
-one-code producer. There is no runtime handoff for the source pin, rounded
-checkpoint epsilon or a proof that the protected predecessor at this Qwen site
-fits the signed Q12 input envelope. Native range/position commitments would
-need to carry the actual guard and source-bound gamma without inheriting the
-generated identity. An independent checkpoint-faithful oracle must account for
+`c394d5e6` binds the generated-only `PublicGamma` contract. Managed
+fixed-link routing still uses the legacy one-code producer. There is no
+authenticated runtime handoff for the source pin, rounded checkpoint epsilon
+or a proof that the protected predecessor at this Qwen site fits the signed
+Q12 input envelope. The managed schedule would need to carry the actual guard
+and source-bound gamma without inheriting the generated identity. An
+independent checkpoint-faithful oracle must account for
 the model's cast and gamma multiplication order; the separate
 `benchmarks/research/decoder_numeric_reference.py` BF16 oracle illustrates why
 the cast before gamma is observable. The ideal fixed-point oracle here cannot

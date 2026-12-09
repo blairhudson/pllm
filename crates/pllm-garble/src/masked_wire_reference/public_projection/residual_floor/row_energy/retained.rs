@@ -4,6 +4,9 @@ use super::*;
 
 pub(in crate::masked_wire_reference) const WIDTH: usize = 896;
 
+/// Nearest, ties-to-even integer to `896 * 2^24 * 10^-6`.
+pub const GENERATED_ENERGY_GUARD: u64 = 15_032;
+
 mod control;
 pub use control::{
     AcceptedGamma, AcceptedIndex, AcceptedInterval, AcceptedInverse, AcceptedNormalization,
@@ -33,6 +36,73 @@ pub struct Position {
 pub enum Principal {
     Dealer,
     Evaluator(u8),
+}
+
+/// Trusted local generated-source metadata. This pin conveys no authority to
+/// import a checkpoint or to select a profile from an incoming record.
+#[derive(Clone, Copy)]
+pub struct GeneratedEnergyPin {
+    pub source: [u8; 32],
+    pub norm_site: [u8; 32],
+    pub guard: u64,
+    pub commitment: [u8; 32],
+}
+
+impl GeneratedEnergyPin {
+    pub fn commitment(
+        source: [u8; 32],
+        norm_site: [u8; 32],
+        projection: &TiledProjection<'_>,
+    ) -> Result<[u8; 32], Error> {
+        if source == [0; 32] || norm_site == [0; 32] {
+            return Err(Error::Context);
+        }
+        if projection.outputs != WIDTH {
+            return Err(Error::Domain);
+        }
+        let limit = energy_limit(WIDTH, GENERATED_ENERGY_GUARD)?;
+        Ok(Sha256::new()
+            .chain_update(b"pllm.sigma.generated-rmsnorm-energy.v1\0")
+            .chain_update(b"epsilon=1e-6|nearest-ties-even-sum-q24\0")
+            .chain_update(source)
+            .chain_update(norm_site)
+            .chain_update(projection.digest)
+            .chain_update([OUTPUT_BITS, SHIFT, 24])
+            .chain_update((WIDTH as u64).to_le_bytes())
+            .chain_update(BOUND.to_le_bytes())
+            .chain_update(GENERATED_ENERGY_GUARD.to_le_bytes())
+            .chain_update(limit.to_le_bytes())
+            .finalize()
+            .into())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EnergyProfile {
+    Legacy,
+    Generated([u8; 32]),
+}
+
+impl EnergyProfile {
+    fn guard(self) -> u64 {
+        match self {
+            Self::Legacy => GUARD,
+            Self::Generated(_) => GENERATED_ENERGY_GUARD,
+        }
+    }
+
+    fn bind_addend(self, release: &mut Release) {
+        // The first retained frame must refuse a different profile before
+        // reading floor or square material. Legacy residual bytes stay exact.
+        if let Self::Generated(commitment) = self {
+            release.binding = Sha256::new()
+                .chain_update(b"pllm.sigma.generated-rmsnorm-addend.v1\0")
+                .chain_update(release.binding)
+                .chain_update(commitment)
+                .finalize()
+                .into();
+        }
+    }
 }
 
 /// A loan of the original sealed index, created only by its retaining owner.
@@ -75,6 +145,7 @@ impl<'a> InverseIndexLoan<'a> {
 pub struct Admission<'b> {
     position: Option<Position>,
     source: [u8; 32],
+    profile: EnergyProfile,
     principal: Principal,
     issuance: Option<[u8; 32]>,
     budget: &'b arithmetic::Budget,
@@ -96,10 +167,34 @@ impl<'b> Admission<'b> {
         Self {
             position: Some(position),
             source: source.digest,
+            profile: EnergyProfile::Legacy,
             principal,
             issuance: None,
             budget,
         }
+    }
+
+    /// Admit the generated-only native producer at a locally pinned site.
+    /// Managed request transport continues to use its legacy admission.
+    pub fn new_generated(
+        position: Position,
+        projection: &TiledProjection<'_>,
+        pin: GeneratedEnergyPin,
+        principal: Principal,
+        budget: &'b arithmetic::Budget,
+    ) -> Result<Self, Error> {
+        if pin.norm_site != position.operation
+            || pin.guard != GENERATED_ENERGY_GUARD
+            || matches!(principal, Principal::Evaluator(2..))
+            || GeneratedEnergyPin::commitment(pin.source, pin.norm_site, projection)?
+                != pin.commitment
+        {
+            return Err(Error::Context);
+        }
+        Ok(Self {
+            profile: EnergyProfile::Generated(pin.commitment),
+            ..Self::new(position, projection, principal, budget)
+        })
     }
 
     /// Reserve the sole managed attempt in the authenticated request owner.
@@ -151,9 +246,10 @@ impl<'b> Admission<'b> {
         residual_q24: &[i64],
         project: impl FnOnce(&mut ProjectionRow<'_, '_>) -> Result<(), Error>,
     ) -> Result<Prepared<'b>, Error> {
-        row.projection.validate_row_energy(residual_q24)?;
+        let limit = row
+            .projection
+            .validate_energy_inputs(residual_q24, self.profile.guard())?;
         let width = row.projection.outputs;
-        let limit = energy_limit(width)?;
         let count = width.div_ceil(MAX_LANES);
         let staging = self
             .budget
@@ -161,13 +257,15 @@ impl<'b> Admission<'b> {
             .map_err(arithmetic_error)?;
         let mut floors = Floors::reserve::<DealerInput<'_>>(count, self.budget)?;
         project(&mut row)?;
-        let (mut wire, residual, addend) = row.prepare_floor_input(residual_q24)?;
+        let (mut wire, residual, addend) =
+            row.prepare_floor_input(residual_q24, |release| self.profile.bind_addend(release))?;
         let binding = bind(
             position,
             self.source,
             self.issuance,
             &mut wire,
             width,
+            self.profile,
             limit,
         );
         let (tiles, mask) = issue_tiles(&wire, &residual.masks, self.budget, |floor| {
@@ -243,7 +341,7 @@ impl<'b> Admission<'b> {
     }
 
     fn reserve_evaluator(&self, width: usize) -> Result<EvaluatorStorage<'b>, Error> {
-        energy_limit(width)?;
+        energy_limit(width, self.profile.guard())?;
         let floors = Floors::reserve::<EvaluatorInput<'_>>(width.div_ceil(MAX_LANES), self.budget)?;
         let ready = self
             .budget
@@ -265,24 +363,27 @@ impl<'b> Admission<'b> {
         ),
     ) -> Result<(Completed<'b>, Ready<'b>), Error> {
         let width = row.projection.outputs;
-        let limit = energy_limit(width)?;
+        let guard = self.profile.guard();
+        let limit = energy_limit(width, guard)?;
         let EvaluatorStorage { mut floors, ready } = storage;
-        let (mut wire, residual) = row.channel_floor_input(addend)?;
+        let (mut wire, residual) =
+            row.channel_floor_input(addend, |release| self.profile.bind_addend(release))?;
         let binding = bind(
             position,
             self.source,
             self.issuance,
             &mut wire,
             width,
+            self.profile,
             limit,
         );
         let word = evaluate_tiles(
             &wire,
             &residual.masks,
             role,
+            guard,
             self.budget,
-            read,
-            &mut exchange,
+            (read, &mut exchange),
             |floor| floors.tiles.push(floor),
         )?;
         let _incoming_lease = self.budget.reserve(32).map_err(arithmetic_error)?;
@@ -312,6 +413,7 @@ fn bind(
     issuance: Option<[u8; 32]>,
     wire: &mut Wire,
     width: usize,
+    profile: EnergyProfile,
     limit: u64,
 ) -> Binding {
     let mut hash = Sha256::new()
@@ -329,8 +431,11 @@ fn bind(
         .chain_update([OUTPUT_BITS, SHIFT, 24])
         .chain_update((width as u64).to_le_bytes())
         .chain_update(BOUND.to_le_bytes())
-        .chain_update(GUARD.to_le_bytes())
+        .chain_update(profile.guard().to_le_bytes())
         .chain_update(limit.to_le_bytes());
+    if let EnergyProfile::Generated(commitment) = profile {
+        hash.update(commitment);
+    }
     if let Some(issuance) = issuance {
         hash.update(b"pllm.masked-wire.managed-issuance.v1\0");
         hash.update(issuance);

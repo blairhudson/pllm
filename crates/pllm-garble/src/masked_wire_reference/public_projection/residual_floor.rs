@@ -92,19 +92,24 @@ impl ProjectionRow<'_, '_> {
     fn prepare_floor_input(
         self,
         residual_q24: &[i64],
+        bind: impl FnOnce(&mut Release),
     ) -> Result<(Wire, Release, Vec<u8>), Error> {
         self.projection.validate_residual_floor(residual_q24)?;
         let first = self.first;
         let session = self.session;
-        let (release, addend) = self.prepare_residual(residual_q24)?;
+        let (release, addend) = self.prepare_residual_with_binding(residual_q24, bind)?;
         let wire = Wire { binding: release.binding, nonce: release.nonce, session, first };
         Ok((wire, release, addend))
     }
 
-    fn channel_floor_input(self, addend: &[u8]) -> Result<(Wire, Release), Error> {
+    fn channel_floor_input(
+        self,
+        addend: &[u8],
+        bind: impl FnOnce(&mut Release),
+    ) -> Result<(Wire, Release), Error> {
         let session = self.session;
         let first = self.first;
-        let residual = self.masked_residual(addend)?;
+        let residual = self.masked_residual_with_binding(addend, bind)?;
         let wire = Wire { binding: residual.binding, nonce: residual.nonce, session, first };
         Ok((wire, residual))
     }
@@ -158,7 +163,7 @@ impl ProjectionRow<'_, '_> {
         residual_q24: &[i64],
         budget: &'b arithmetic::Budget,
     ) -> Result<Material<'b>, Error> {
-        let (wire, release, addend) = self.prepare_floor_input(residual_q24)?;
+        let (wire, release, addend) = self.prepare_floor_input(residual_q24, |_| {})?;
         let mut output_masks = Vec::with_capacity(release.masks.len().div_ceil(MAX_LANES));
         let mut evaluators = [0, 1].map(|_| Evaluator {
             binding: release.binding,
@@ -188,7 +193,7 @@ impl ProjectionRow<'_, '_> {
         residual_q24: &[i64],
         budget: &'b arithmetic::Budget,
     ) -> Result<ChannelMaterial<'b>, Error> {
-        let (wire, release, addend) = self.prepare_floor_input(residual_q24)?;
+        let (wire, release, addend) = self.prepare_floor_input(residual_q24, |_| {})?;
         let mut masks = Vec::with_capacity(release.masks.len().div_ceil(MAX_LANES));
         let mut packets = [Vec::with_capacity(masks.capacity()), Vec::with_capacity(masks.capacity())];
         for (index, input) in release.masks.chunks(MAX_LANES).enumerate() {
@@ -213,7 +218,7 @@ impl ProjectionRow<'_, '_> {
         mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
         mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let (wire, residual) = self.channel_floor_input(addend)?;
+        let (wire, residual) = self.channel_floor_input(addend, |_| {})?;
         let mut values = Zeroizing::new(Vec::with_capacity(residual.masks.len()));
         for (index, input) in residual.masks.chunks(MAX_LANES).enumerate() {
             let output = evaluate_floor_tile(
