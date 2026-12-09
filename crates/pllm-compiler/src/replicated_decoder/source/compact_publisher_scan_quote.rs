@@ -159,6 +159,10 @@ macro_rules! pool {
 mod header_predicate_quote;
 
 #[cfg(test)]
+#[path = "compact_publisher_frame_census.rs"]
+pub(in crate::replicated_decoder::source) mod frame_census;
+
+#[cfg(test)]
 mod proven_full_frame_lane_quote {
     //! Partial K/V/P inventory, from an already yielded `(i, (raw, out))` to
     //! the end of `proven_word_effects!`, or the encoder's `return Err(i)`.

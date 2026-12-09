@@ -1501,6 +1501,10 @@ fn pinned_qwen_metadata_inventory_and_legacy_negative_screen() {
     let source_work_cap = crate::replicated_decoder::source_policy::SOURCE_WORK;
     assert!(append_without_width > source_work_cap);
     assert!(feed_without_width > source_work_cap);
+    eprintln!("Qwen 4+2 legacy full-frame debit operand without width={append_without_width}");
+    super::super::compact_publisher_scan::quote::frame_census::report_frame(
+        "Qwen 4+2 full embedding frame", &shapes["model.embed_tokens.weight"], false, None, 0,
+    ).unwrap();
     // Checked outlier witnesses, scalar only: neither overflow can wrap cheap.
     assert_eq!(square_work(u64::MAX), None);
     assert_eq!(square_work(1 << 32), None);
