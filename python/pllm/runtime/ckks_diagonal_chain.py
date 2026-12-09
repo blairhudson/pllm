@@ -77,7 +77,7 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False):
     inverse = reciprocal(a, denominator, iterations)
     # Only diagonal-zero slots survive both reductions without crossing a
     # feature boundary. Clear the other lanes before returning the ciphertext.
-    weighted = sum_rotated(a, a.multiply(weights, value), repeat(ROTATIONS[0], POSITIONS - 1))
+    weighted = a.sum_products(((weights, value),), rotations=repeat(ROTATIONS[0], POSITIONS - 1))
     output_mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
     return a.multiply_plain(a.multiply(weighted, inverse), _repeat(a, output_mask.astype(float)))
 

@@ -153,11 +153,11 @@ class InterleavedGQACache(_InterleavedKV):
             return sum_rotated(a, a.multiply(x, cache[index]), self.SCORE_REDUCTION, doubling=True)
 
         first = index * self.FEATURES
-        products = (
-            a.multiply(self._rotate(x, self.KEY_TILE * feature), cache[first + feature])
+        pairs = (
+            (self._rotate(x, self.KEY_TILE * feature), cache[first + feature])
             for feature in range(self.FEATURES)
         )
-        return sum_rotated(a, reduce(a.add, products), (self.LANES,))
+        return a.sum_products(pairs, rotations=(self.LANES,))
 
     @classmethod
     def read_count(cls, family, active):

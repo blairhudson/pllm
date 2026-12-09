@@ -110,16 +110,46 @@ class Arithmetic:
         self.counts["plaintext_multiplications"] += 1
         return self._rescale(result)
 
-    def multiply(self, x, y):
+    def _product(self, x, y):
         x, y = self._align(x, y)
         if self.relin is None or self.level(x) < 1:
             raise ValueError("CKKS product requires relinearization keys and a rescale level")
-        product, result = self.seal.Ciphertext(), self.seal.Ciphertext()
+        product = self.seal.Ciphertext()
         self.evaluator.multiply(x, y, product)
-        self.evaluator.relinearize(product, self.relin, result)
         self.counts["ciphertext_multiplications"] += 1
+        return product
+
+    def _relinearize(self, product):
+        result = self.seal.Ciphertext()
+        self.evaluator.relinearize(product, self.relin, result)
         self.counts["relinearizations"] += 1
-        return self._rescale(result)
+        return result
+
+    def multiply(self, x, y):
+        return self._rescale(self._relinearize(self._product(x, y)))
+
+    def sum_products(self, pairs, *, rotations=()):
+        """Accumulate aligned CKKS products before one relinearization and rescale.
+
+        Each pair may align to its lower input level; all resulting products
+        must share the same parameter ID and scale. Optional prefix rotations
+        are applied after relinearization and before rescaling. The caller
+        supplies the public layout and owns the resulting valid lanes.
+        """
+        result = None
+        for x, y in pairs:
+            product = self._product(x, y)
+            if result is None:
+                result = product
+                continue
+            if product.parms_id() != result.parms_id() or product.scale != result.scale:
+                raise ValueError("CKKS product sum requires a common level and scale")
+            self.evaluator.add_inplace(result, product)
+            self.counts["ciphertext_additions"] += 1
+        if result is None:
+            raise ValueError("CKKS product sum requires at least one pair")
+        reduced = sum_rotated(self, self._relinearize(result), rotations)
+        return self._rescale(reduced)
 
     def rotate(self, x, steps):
         if self.galois is None:

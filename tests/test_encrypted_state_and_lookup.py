@@ -98,7 +98,7 @@ def test_ckks_diagonal_attention_matches_dense_at_full_and_partial_prefixes(tmp_
 
 
 @pytest.mark.parametrize("recipe", ["thor", "nexus", "resident"])
-def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, recipe):
+def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, recipe, monkeypatch):
     seal = pytest.importorskip("_sealapi_cpp")
     from pllm.runtime import ckks_provider
     from pllm.runtime.ckks_diagonal_attention import FEATURES, POSITIONS
@@ -107,8 +107,10 @@ def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, r
         EXP_COEFFICIENTS,
         NEXUS_RECIPROCAL_ITERATIONS,
         NEXUS_ROW_SCALE,
+        OUTPUT_DEPTH,
         RECIPROCAL_ITERATIONS,
         ROW_SCALE,
+        ROWS,
         SHAPES,
         EncryptedDiagonalAttention,
     )
@@ -124,6 +126,16 @@ def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, r
         seal, _native, tmp_path, operator=operator,
         width=POSITIONS, queries=len(SHAPES), binding=b"\0" * 32,
     )
+    decoded = []
+    receive = client.receive
+
+    def capture_reply(frame, depth):
+        assert depth == OUTPUT_DEPTH
+        slots = receive(frame, depth)
+        decoded.append(np.asarray(slots).reshape(-1, FEATURES, POSITIONS, ROWS))
+        return slots
+
+    monkeypatch.setattr(client, "receive", capture_reply)
     rng = np.random.default_rng(1)
     key, value = rng.uniform(-0.45, 0.45, (2, 5, FEATURES))
     if resident:
@@ -160,10 +172,19 @@ def test_ckks_diagonal_chain_preserves_causal_context_through_decode(tmp_path, r
                 # ciphertext noise before the contraction into these values.
                 expected, atol=1e-4 if nexus else CONTEXT_CKKS_ATOL, rtol=0,
             )
+            assert len(decoded) == client.next_ordinal
+            # Circular reduction crosses diagonal/feature boundaries. Only
+            # diagonal zero and live query rows may survive the evaluator mask.
+            packed = np.zeros((FEATURES, POSITIONS, ROWS))
+            packed[:, 0, :rows] = expected.T
+            np.testing.assert_allclose(decoded[-1], np.broadcast_to(packed, decoded[-1].shape), atol=0.003, rtol=0)
+            np.testing.assert_allclose(decoded[-1][:, :, 1:, :], 0, atol=1e-6, rtol=0)
+            np.testing.assert_allclose(decoded[-1][:, :, 0, rows:], 0, atol=1e-6, rtol=0)
             if resident:
                 entry_level = client.context.first_context_data().chain_index()
                 assert attention.cache_remaining_levels == [entry_level, entry_level]
         assert client.next_ordinal == len(SHAPES)
+        assert not client.alive and client.decryptor is None
         assert attention.operation_counts["rotations"] == 56
         if resident:
             # 40 per attention, two anchor shifts, two cache additions.

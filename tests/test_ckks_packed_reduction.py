@@ -1,5 +1,6 @@
 """Packed reduction regressions using generated attention rows."""
 
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -21,6 +22,14 @@ class SlotOracle:
     add = add_plain = staticmethod(np.add)
     multiply = multiply_plain = staticmethod(np.multiply)
     negate = staticmethod(np.negative)
+
+    def sum_products(self, pairs, *, rotations=()):
+        products = sum(x * y for x, y in pairs)
+        result = products.copy()
+        for step in rotations:
+            products = self.rotate(products, step)
+            result += products
+        return result
 
     def rotate(self, slots, step):
         self.rotations.append(step)
@@ -88,50 +97,91 @@ def test_diagonal_context_uses_only_its_declared_rotations(ordinal, nexus, monke
     assert arithmetic.rotations == [first_feature] * 7 + [second_feature] * 7 + [row] * (2 * (POSITIONS - 1))
 
 
-def test_cachemir_gqa_reduction_at_key_packing_boundary(tmp_path):
+def test_encrypted_product_sum_aligns_inputs_and_checks_accumulator_level(tmp_path):
+    seal = pytest.importorskip("_sealapi_cpp")
+    from pllm import _native
+
+    client, provider, _ = ckks.setup(
+        seal, _native, tmp_path, depth=2, rotation_steps=(1, 2),
+        relinearization=True, live_ciphertexts=8, queries=1, binding=b"\0" * 32,
+    )
+    try:
+        arithmetic = provider.arithmetic
+        repeats = client.encoder.slot_count() // 8
+        row = np.arange(8) / 8
+        other = (1 + row[::-1]) / 3
+        operand = provider.load_input(client.encrypt_frame(other.tolist() * repeats))
+        request = client.request(row.tolist() * repeats)
+
+        def evaluate(a, query):
+            lower = a.multiply_plain(operand, 0.5)
+            with pytest.raises(ValueError, match="common level and scale"):
+                a.sum_products(((query, operand), (query, lower)))
+            with pytest.raises(ValueError, match="at least one pair"):
+                a.sum_products(())
+            result = a.sum_products(((query, lower), (operand, lower)), rotations=(1, 2))
+            assert a.level(result) == 0 and result.scale == float(2**40) and result.size() == 2
+            assert a.level(query) == a.level(operand) == 2
+            assert a.level(lower) == 1
+            return result
+
+        reply = provider.evaluate(request, evaluate)
+        products = row * other / 2 + other**2 / 2
+        expected = sum(np.roll(products, -shift) for shift in (0, 1, 3))
+        np.testing.assert_allclose(client.receive(reply, 2), np.tile(expected, repeats), atol=1e-5, rtol=0)
+        assert arithmetic.counts["rotations"] == 2
+        assert arithmetic.counts["relinearizations"] == 1
+        assert arithmetic.counts["rescales"] == 2  # Plaintext setup plus the whole sum.
+    finally:
+        client.retire()
+        provider.retire()
+
+
+def test_cachemir_gqa_reduction_across_key_and_value_packing_boundaries(tmp_path):
     seal = pytest.importorskip("_sealapi_cpp")
     from pllm import _native
 
     c = InterleavedGQACache
-    # Use the benchmark's actual shallow CKKS parameters with only three
-    # generated cache rows. Exercise resident operands through framed reads.
-    client, provider, _ = ckks.setup(
-        seal, _native, tmp_path, binding=b"\0" * 32, relinearization=True, queries=c.QUERY_COUNT,
-        **ckks_provider._options(ckks_provider.GQA_CACHE, c.SLOTS, c.QUERY_COUNT),
+    client, provider = ckks_provider.open_session(
+        seal, _native, tmp_path, operator=ckks_provider.GQA_CACHE,
+        width=c.SLOTS, queries=c.QUERY_COUNT, binding=b"\0" * 32,
     )
     try:
-        cache = c(provider.arithmetic, _native)
-        packer = ClientInterleavedGQA(client, None)
+        assert provider.process.pid != os.getpid()
+        cache = ClientInterleavedGQA(client, provider)
         rng = np.random.default_rng(2)
-        keys, values = rng.uniform(-0.2, 0.2, (2, 3, c.HEAD_WIDTH))
-        for key, value in zip(keys, values, strict=True):
-            packed = [packer._pack(np.broadcast_to(row, (c.HEADS, c.HEAD_WIDTH))) for row in (key, value)]
-            encrypted_key, encrypted_value = [provider.load_input(client.encrypt_frame(slots)) for slots in packed]
-            cache.append(encrypted_key, encrypted_value)
-        assert cache.ciphertext_counts == {"key": 2, "value": 4}
+        keys, values = rng.uniform(-0.2, 0.2, (2, c.TOKENS, c.HEAD_WIDTH))
+        boundaries = {
+            2: {"key": 1, "value": 4},
+            3: {"key": 2, "value": 4},
+            8: {"key": 4, "value": 4},
+            9: {"key": 5, "value": 8},
+        }
+        for active, (key, value) in enumerate(zip(keys, values, strict=True), 1):
+            query = rng.uniform(-0.2, 0.2, (c.HEADS, c.HEAD_WIDTH))
+            result, scores = cache.attention_row(query, key, value)
+            if active in boundaries:
+                assert cache.ciphertext_counts == boundaries[active]
+            dense = keys[:active] @ query.T / np.sqrt(c.HEAD_WIDTH)
+            np.testing.assert_allclose(scores, np.broadcast_to(dense, scores.shape), atol=0.003, rtol=0)
 
-        def read(family, index, slots):
-            request = client.request(slots)
-            reply = provider.evaluate(request, lambda _, x: cache.read(family, index, x))
-            return np.asarray(client.receive(reply, c.DEPTH)).reshape(packer.repeats, c.SLOTS, c.HEADS, c.CHUNKS)
+            # Isolate the V contraction, then check the complete causal row
+            # against an independent softmax of the dense dot products.
+            for logits, atol in ((scores[0], 1e-5), (dense, 1e-4)):
+                weights = np.exp(logits - logits.max(axis=0))
+                weights /= weights.sum(axis=0)
+                expected = weights.T @ values[:active]
+                np.testing.assert_allclose(result, np.broadcast_to(expected, result.shape), atol=atol, rtol=0)
 
-        heads = c.HEADS
-        queries = rng.uniform(-0.2, 0.2, (heads, c.HEAD_WIDTH)) / np.sqrt(c.HEAD_WIDTH)
-        packed_q = packer._pack(queries, replicate_tokens=True)
-        rotations = provider.arithmetic.counts["rotations"]
-        scores = np.concatenate([read("key", i, packed_q)[:, :c.KEY_TILE, :, 0] for i in range(2)], axis=1)
-        assert provider.arithmetic.counts["rotations"] - rotations == 2 * len(c.SCORE_REDUCTION)
-        expected = np.tile((keys @ queries.T)[None, :, :], (packer.repeats, 1, 1))
-        np.testing.assert_allclose(scores[:, :3], expected, atol=0.003, rtol=0)
-
-        weights = np.exp(scores[0, :3] - scores[0, :3].max(axis=0))
-        weights /= weights.sum(axis=0)
-        plane = np.zeros((c.SLOTS, c.HEADS, c.CHUNKS))
-        plane[:len(weights)] = weights[:, :, None]
-        result = read("value", 0, packer._slots(plane))[:, ::c.KEY_TILE]
-        result = result.transpose(0, 2, 3, 1).reshape(packer.repeats, heads, c.HEAD_WIDTH)
-        expected = np.tile((weights.T @ values)[None, :, :], (packer.repeats, 1, 1))
-        np.testing.assert_allclose(result, expected, atol=1e-5, rtol=0)
+        counts = cache.operation_counts
+        # 25 key reads use one product each, 10 value reads use four
+        # products each. Both paths relinearize/rescale once per read.
+        assert counts["ciphertext_multiplications"] == 65
+        assert counts["relinearizations"] == c.QUERY_COUNT
+        assert counts["rescales"] == c.QUERY_COUNT + counts["plaintext_multiplications"]
+        assert client.next_ordinal == c.QUERY_COUNT
+        assert not client.alive and client.decryptor is None
     finally:
         client.retire()
-        provider.retire()
+        provider.close()
+    assert provider.process.returncode == 0
