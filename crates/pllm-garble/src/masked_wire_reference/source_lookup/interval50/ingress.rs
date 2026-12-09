@@ -212,6 +212,10 @@ impl DealerMaterial<'_> {
     pub(in crate::masked_wire_reference) fn multiplier_mask(&self) -> &[u64] {
         &self.masks[1].values
     }
+
+    pub(in crate::masked_wire_reference) fn into_exponent_mask(self) -> Zeroizing<u64> {
+        Zeroizing::new(self.masks[0].values[0])
+    }
 }
 
 impl PendingValues<'_> {
@@ -228,6 +232,10 @@ impl PendingValues<'_> {
     ) -> Result<(Zeroizing<u64>, &[u64]), Error> {
         let energy = self.energy.take().ok_or(Error::Consumed)?;
         Ok((energy, self.bodies[1].values()))
+    }
+
+    pub(in crate::masked_wire_reference) fn into_exponent_word(self) -> Zeroizing<u64> {
+        Zeroizing::new(self.bodies[0].values()[0])
     }
 }
 

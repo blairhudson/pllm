@@ -3,6 +3,9 @@
 use super::*;
 use arithmetic::{material, Context, Gate, Spec, Step};
 
+mod index;
+pub use index::{AcceptedIndex, IndexDealer, IndexPosition, IndexResources};
+
 const SPEC: Spec = Spec {
     bits: 50,
     lanes: 1,
@@ -113,10 +116,11 @@ impl TruncationResources {
 }
 
 struct TruncationCustody<'b, Link> {
-    #[allow(dead_code)] // Quotient mask stays with its dealer owner.
     mask: arithmetic::OutputMasks<'b>,
     interval: AcceptedInterval<'b, Link>,
     binding: [u8; 32],
+    product: ProductPosition,
+    position: TruncationPosition,
     _lease: Lease<'b>,
 }
 
@@ -174,20 +178,26 @@ impl<'b, Link: ControlLink> AcceptedProduct<'b, Link> {
             link.send_material(packet.as_bytes(), row.deadline)?;
         }
         live(row.deadline)?;
-        let ProductCustody { interval, .. } = self.0;
+        let ProductCustody {
+            interval, position, ..
+        } = self.0;
         Ok(TruncationDealer(Some(TruncationCustody {
             mask,
             interval,
             binding: context.operation,
+            product: position,
+            position: next,
             _lease: reservation,
         })))
     }
 }
 
 pub(in super::super::super) struct PendingTruncation<'b, Link> {
-    #[allow(dead_code)] // Masked quotient stays private until retirement.
     output: arithmetic::MaskedOutput<'b>,
     interval: PendingInterval<'b, Link>,
+    binding: [u8; 32],
+    product: ProductPosition,
+    position: TruncationPosition,
     _lease: Lease<'b>,
 }
 
@@ -228,7 +238,9 @@ impl<'b, Link: ControlLink> PendingProduct<'b, Link> {
         })
         .map_err(arithmetic_error)?;
         live(deadline)?;
-        let carry = party.begin(self.output.values()).map_err(arithmetic_error)?;
+        let carry = party
+            .begin(self.output.values())
+            .map_err(arithmetic_error)?;
         let mut incoming = Zeroizing::new([0; arithmetic::SCALAR_FRAME_BYTES]);
         exchange(peer, &[carry.as_bytes()], &mut incoming[..], deadline)?;
         live(deadline)?;
@@ -261,10 +273,15 @@ impl<'b, Link: ControlLink> PendingProduct<'b, Link> {
             return Err(Error::Context);
         }
         TRUNCATION.stage(&mut row.link, context.operation, role, deadline)?;
-        let Self { interval, .. } = self;
+        let Self {
+            interval, position, ..
+        } = self;
         Ok(PendingTruncation {
             output,
             interval,
+            binding: context.operation,
+            product: position,
+            position: next,
             _lease: reservation,
         })
     }
@@ -288,19 +305,48 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
         interval: IntervalPosition,
         product: ProductPosition,
         truncation: TruncationPosition,
-        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+        exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.stage_completed_product(
+        self.stage_completed_truncation(
             row,
             &mut peer,
             project,
             exchange_row,
             interval,
             product,
+            truncation,
+            exchange,
+        )?
+        .wait_for_retirement()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_completed_truncation<Peer>(
+        &mut self,
+        row: ProjectionRow<'_, '_>,
+        peer: &mut Peer,
+        project: impl FnOnce(
+            &mut ProjectionRow<'_, '_>,
+            &mut Link,
+            &mut Peer,
+            Instant,
+        ) -> Result<(), Error>,
+        exchange_row: impl FnMut(&mut Peer, &[u8], usize, Instant) -> Result<Zeroizing<Vec<u8>>, Error>,
+        interval: IntervalPosition,
+        product: ProductPosition,
+        truncation: TruncationPosition,
+        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+    ) -> Result<PendingTruncation<'b, Link>, Error> {
+        self.stage_completed_product(
+            row,
+            peer,
+            project,
+            exchange_row,
+            interval,
+            product,
             &mut exchange,
         )?
-        .stage_truncation(truncation, &mut peer, exchange)?
-        .wait_for_retirement()
+        .stage_truncation(truncation, peer, exchange)
     }
 }
 

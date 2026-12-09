@@ -46,6 +46,9 @@ const TRUNCATION_PAIRED: &str = "interval-product-truncation-paired";
 const TRUNCATION_DEALER_SHORT: &str = "interval-product-truncation-dealer-short";
 const TRUNCATION_EVALUATOR_SHORT: &str = "interval-product-truncation-evaluator-short";
 const TRUNCATION_RECEIPT_LOSS: &str = "interval-product-truncation-receipt-loss";
+const INDEX_PAIRED: &str = "interval-product-truncation-index-paired";
+const INDEX_FOREIGN: &str = "interval-product-truncation-index-foreign";
+const INDEX_RECEIPT_LOSS: &str = "interval-product-truncation-index-receipt-loss";
 const TERMINAL_ORACLE: u8 = 1;
 
 fn interval_case(case: &str) -> bool {
@@ -70,6 +73,17 @@ fn product_case(case: &str) -> bool {
 
 fn truncation_case(case: &str) -> bool {
     case.starts_with("interval-product-truncation-")
+}
+
+fn index_case(case: &str) -> bool {
+    case.starts_with("interval-product-truncation-index-")
+}
+
+fn index_position(issuance: [u8; 32]) -> IndexPosition {
+    IndexPosition {
+        issuance: Sha256::digest(truncation_position(issuance).issuance).into(),
+        output_wire: [14; 32],
+    }
 }
 
 fn truncation_position(issuance: [u8; 32]) -> TruncationPosition {
@@ -139,6 +153,10 @@ struct Trace {
     truncation_permits: Cell<usize>,
     truncation_receipts: Cell<usize>,
     truncation_receipt_lost: Cell<bool>,
+    index_starts: Cell<usize>,
+    index_permits: Cell<usize>,
+    index_receipts: Cell<usize>,
+    index_receipt_lost: Cell<bool>,
 }
 
 struct Link {
@@ -201,6 +219,14 @@ impl ControlLink for Link {
                         .truncation_receipts
                         .set(trace.truncation_receipts.get() + 1);
                 }
+                b"PLLMXS01" => {
+                    if self.case == INDEX_RECEIPT_LOSS && self.role == 1 {
+                        assert_eq!(trace.index_receipts.get(), 1);
+                        trace.index_receipt_lost.set(true);
+                        return Err(Error::Context);
+                    }
+                    trace.index_receipts.set(trace.index_receipts.get() + 1);
+                }
                 _ => {}
             }
         }
@@ -229,7 +255,14 @@ impl ControlLink for Link {
                 return Err(Error::Context);
             }
             self.send_material(&record[..=CONTROL_BYTES], deadline)?;
-            let staged_phase = if &frame[..8] == b"PLLMTP01" {
+            let staged_phase = if &frame[..8] == b"PLLMXB01" {
+                assert_eq!(trace.truncation_receipts.get(), 2);
+                trace.index_starts.set(trace.index_starts.get() + 1);
+                return Ok(());
+            } else if &frame[..8] == b"PLLMXP01" {
+                trace.index_permits.set(trace.index_permits.get() + 1);
+                b"PLLMXS01"
+            } else if &frame[..8] == b"PLLMTP01" {
                 trace
                     .truncation_permits
                     .set(trace.truncation_permits.get() + 1);
@@ -600,6 +633,7 @@ fn evaluator() {
                             exchange_interval(peer, role, outgoing, incoming, deadline)
                         },
                     );
+                    drop(fill);
                     match case.as_str() {
                         TRUNCATION_PAIRED => {
                             assert_eq!(rounds, 3);
@@ -612,6 +646,47 @@ fn evaluator() {
                             assert_eq!(rounds, 3);
                             staged.unwrap().wait_for_retirement().unwrap();
                         }
+                        _ if index_case(&case) => {
+                            assert_eq!(rounds, 3);
+                            let pending = staged.unwrap();
+                            let quote = IndexResources::for_link::<Link>().unwrap();
+                            let fill = budget
+                                .reserve(
+                                    (64 << 20) - budget.used_bytes() - quote.evaluator_per_role,
+                                )
+                                .unwrap();
+                            let mut position = index_position(issuance);
+                            if case == INDEX_FOREIGN && role == 1 {
+                                position.issuance[0] ^= 1;
+                            }
+                            let mut index_rounds = 0;
+                            let staged = pending.stage_index(
+                                position,
+                                &mut peer,
+                                |peer, outgoing, incoming, deadline| {
+                                    index_rounds += 1;
+                                    assert_eq!(outgoing.len(), 1);
+                                    assert_eq!(outgoing[0].len(), 32);
+                                    exchange_interval(peer, role, outgoing, incoming, deadline)
+                                },
+                            );
+                            assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
+                            if case == INDEX_FOREIGN {
+                                assert!(matches!(staged, Err(Error::Context)));
+                                assert_eq!(index_rounds, usize::from(role == 0));
+                            } else {
+                                assert_eq!(index_rounds, 1);
+                                let pending = staged.unwrap();
+                                if case == INDEX_PAIRED {
+                                    write_words([pending
+                                        .terminal_oracle(TERMINAL_ORACLE)
+                                        .unwrap()]);
+                                } else {
+                                    pending.wait_for_retirement().unwrap();
+                                }
+                            }
+                            drop(fill);
+                        }
                         _ if short => {
                             assert!(matches!(staged, Err(Error::Resource)));
                             assert_eq!(rounds, 0);
@@ -622,7 +697,6 @@ fn evaluator() {
                             assert_eq!(rounds, usize::from(case == TRUNCATION_EVALUATOR_SHORT));
                         }
                     }
-                    drop(fill);
                 }
                 _ => unreachable!(),
             }
@@ -748,6 +822,10 @@ fn evaluator() {
 }
 
 fn write_pair(words: [u64; 2]) {
+    write_words(words);
+}
+
+fn write_words<const N: usize>(words: [u64; N]) {
     let bytes = Zeroizing::new(words.map(u64::to_le_bytes).concat());
     let mut file = OpenOptions::new()
         .write(true)
@@ -842,6 +920,11 @@ fn retained_width_896_interval_coordinate_truncation() {
     ]);
 }
 
+#[test]
+fn retained_width_896_inverse_table_index() {
+    run_process_cases(&[INDEX_PAIRED, INDEX_FOREIGN, INDEX_RECEIPT_LOSS]);
+}
+
 fn run_process_cases(cases: &[&str]) {
     let executable = std::env::current_exe().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
@@ -853,7 +936,14 @@ fn run_process_cases(cases: &[&str]) {
     let residual = (0..WIDTH)
         .map(|index| [low, high, -4097, -1][index % 4])
         .collect::<Vec<_>>();
+    let mut unit_residual = vec![1i64 << SHIFT; WIDTH];
+    unit_residual[0] = 0; // One guard plus 895 squared unit floors.
     for &case in cases {
+        let residual = if index_case(case) {
+            unit_residual.as_slice()
+        } else {
+            residual.as_slice()
+        };
         let deadline = Instant::now() + Duration::from_secs(90);
         let oracle = tempfile::tempdir().unwrap();
         let paths = [0, 1].map(|role| oracle.path().join(role.to_string()));
@@ -887,9 +977,9 @@ fn run_process_cases(cases: &[&str]) {
         });
         let mut request =
             ManagedRequest::new(POSITION, &source, issuance, &budget, links, deadline).unwrap();
-        let accepted = request.finish(row(&source), &residual, issue_projection);
+        let accepted = request.finish(row(&source), residual, issue_projection);
         assert!(matches!(
-            request.finish(row(&source), &residual, |_, _, _| panic!(
+            request.finish(row(&source), residual, |_, _, _| panic!(
                 "replayed producer I/O"
             )),
             Err(Error::Consumed)
@@ -900,6 +990,8 @@ fn run_process_cases(cases: &[&str]) {
         let mut product_oracle = None;
         let mut truncation_acceptance = None;
         let mut truncation_oracle = None;
+        let mut index_acceptance = None;
+        let mut index_oracle = None;
         let (accepted, interval) = if interval_case(case) {
             let quote = IntervalResources::for_link::<Link>().unwrap();
             assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
@@ -966,12 +1058,36 @@ fn run_process_cases(cases: &[&str]) {
                                 assert_eq!(gpu127::measured_aes_blocks(), before);
                             }
                             assert!(paths.iter().all(|path| !path.exists()));
-                            if let Ok(accepted) = &mut result {
-                                assert_eq!(case, TRUNCATION_PAIRED);
-                                truncation_oracle =
-                                    Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                            if index_case(case) {
+                                let accepted = result.ok().unwrap();
+                                drop(fill);
+                                let quote = IndexResources::for_link::<Link>().unwrap();
+                                assert_eq!(
+                                    quote.combined,
+                                    quote.dealer + 2 * quote.evaluator_per_role
+                                );
+                                fill = budget
+                                    .reserve((64 << 20) - budget.used_bytes() - quote.dealer)
+                                    .unwrap();
+                                let mut dealer =
+                                    accepted.issue_index(index_position(issuance)).ok().unwrap();
+                                let mut result = dealer.accept();
+                                assert!(matches!(dealer.accept(), Err(Error::Consumed)));
+                                assert!(paths.iter().all(|path| !path.exists()));
+                                if let Ok(accepted) = &mut result {
+                                    assert_eq!(case, INDEX_PAIRED);
+                                    index_oracle =
+                                        Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                                }
+                                index_acceptance = Some(result);
+                            } else {
+                                if let Ok(accepted) = &mut result {
+                                    assert_eq!(case, TRUNCATION_PAIRED);
+                                    truncation_oracle =
+                                        Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                                }
+                                truncation_acceptance = Some(result);
                             }
-                            truncation_acceptance = Some(result);
                         } else {
                             if let Ok(accepted) = &mut result {
                                 assert_eq!(case, PRODUCT_PAIRED);
@@ -1029,14 +1145,34 @@ fn run_process_cases(cases: &[&str]) {
                 match case {
                     PRODUCT_PAIRED => {
                         assert_eq!(trace.product_receipts.get(), 2);
-                        check_coordinate_oracle(product_oracle.unwrap(), paths, &residual, 0);
+                        check_coordinate_oracle(product_oracle.unwrap(), paths, residual, 0);
                         product_acceptance.unwrap().unwrap().retire();
                     }
                     TRUNCATION_PAIRED => {
                         assert_eq!(trace.truncation_packets.get(), 2);
                         assert_eq!(trace.truncation_receipts.get(), 2);
-                        check_coordinate_oracle(truncation_oracle.unwrap(), paths, &residual, 42);
+                        check_coordinate_oracle(truncation_oracle.unwrap(), paths, residual, 42);
                         truncation_acceptance.unwrap().unwrap().retire();
+                    }
+                    INDEX_PAIRED | INDEX_FOREIGN | INDEX_RECEIPT_LOSS => {
+                        assert_eq!(trace.index_starts.get(), 2);
+                        assert_eq!(
+                            trace.index_permits.get(),
+                            if case == INDEX_FOREIGN { 0 } else { 2 }
+                        );
+                        if case == INDEX_PAIRED {
+                            assert_eq!(trace.index_receipts.get(), 2);
+                            check_index_oracle(index_oracle.unwrap(), paths, residual);
+                            index_acceptance.unwrap().unwrap().retire();
+                        } else {
+                            assert!(matches!(index_acceptance, Some(Err(Error::Context))));
+                            assert_eq!(
+                                trace.index_receipts.get(),
+                                usize::from(case == INDEX_RECEIPT_LOSS)
+                            );
+                            assert_eq!(trace.index_receipt_lost.get(), case == INDEX_RECEIPT_LOSS);
+                            assert!(paths.iter().all(|path| !path.exists()));
+                        }
                     }
                     TRUNCATION_DEALER_SHORT
                     | TRUNCATION_EVALUATOR_SHORT
@@ -1083,7 +1219,7 @@ fn run_process_cases(cases: &[&str]) {
             } else if case == INTERVAL_PAIRED {
                 let accepted = interval_acceptance.unwrap().unwrap();
                 assert_eq!(trace.interval_receipts.get(), 2);
-                check_interval_oracle(accepted.oracle_masks(), paths, &residual);
+                check_interval_oracle(accepted.oracle_masks(), paths, residual);
                 accepted.retire();
             } else {
                 if interval_acceptance_case(case) {
@@ -1116,7 +1252,7 @@ fn run_process_cases(cases: &[&str]) {
             drop(fill);
         } else if case == SUCCESS {
             assert_eq!(trace.permit_writes.get(), 2);
-            check_terminal_oracle(accepted.unwrap().ok().unwrap().dealer, paths, &residual);
+            check_terminal_oracle(accepted.unwrap().ok().unwrap().dealer, paths, residual);
         } else {
             assert!(matches!(accepted, Some(Err(Error::Context))), "{case}");
             let late_write = case == SECOND_PERMIT;
@@ -1130,6 +1266,23 @@ fn run_process_cases(cases: &[&str]) {
         }
         assert_eq!(budget.used_bytes(), 0, "{case}: dealer reservations");
     }
+}
+
+fn check_index_oracle(mask: u64, paths: [std::path::PathBuf; 2], residual: &[i64]) {
+    let energy = 1 + residual
+        .iter()
+        .map(|x| x.div_euclid(4096).pow(2) as u64)
+        .sum::<u64>();
+    assert_eq!(energy, 896);
+    let exponent = energy.ilog2();
+    let mantissa = 128 * energy / (1 << exponent) - 128;
+    let expected = 64 * mantissa + u64::from(exponent);
+    assert_eq!(expected, 6153);
+    let [left, right] = paths.map(|path| Zeroizing::new(fs::read(path).unwrap()));
+    assert_eq!(*left, *right);
+    let word = u64::from_le_bytes(left.as_slice().try_into().unwrap());
+    assert!(word < 8192 && mask < 8192);
+    assert_eq!((word + 8192 - mask) % 8192, expected);
 }
 
 fn check_coordinate_oracle(

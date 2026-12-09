@@ -4,10 +4,11 @@ use super::*;
 
 mod control;
 pub use control::{
-    AcceptedInterval, AcceptedPair, AcceptedProduct, AcceptedTruncation, ControlFrame, ControlLink,
-    EvaluatorRequest, IntervalDealer, IntervalEvaluator, IntervalPosition, IntervalResources,
-    ManagedRequest, ProductDealer, ProductPosition, ProductResources, TruncationDealer,
-    TruncationPosition, TruncationResources, CONTROL_BYTES,
+    AcceptedIndex, AcceptedInterval, AcceptedPair, AcceptedProduct, AcceptedTruncation,
+    ControlFrame, ControlLink, EvaluatorRequest, IndexDealer, IndexPosition, IndexResources,
+    IntervalDealer, IntervalEvaluator, IntervalPosition, IntervalResources, ManagedRequest,
+    ProductDealer, ProductPosition, ProductResources, TruncationDealer, TruncationPosition,
+    TruncationResources, CONTROL_BYTES,
 };
 pub(in crate::masked_wire_reference) use control::{
     IntervalMaskLoan, IntervalReadLoan, IntervalValueLoan,

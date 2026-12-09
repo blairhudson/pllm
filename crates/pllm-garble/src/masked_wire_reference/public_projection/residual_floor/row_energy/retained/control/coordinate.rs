@@ -4,7 +4,10 @@ use super::*;
 use crate::masked_wire_reference::elementwise_product as product;
 
 mod truncation;
-pub use truncation::{AcceptedTruncation, TruncationDealer, TruncationPosition, TruncationResources};
+pub use truncation::{
+    AcceptedIndex, AcceptedTruncation, IndexDealer, IndexPosition, IndexResources,
+    TruncationDealer, TruncationPosition, TruncationResources,
+};
 
 const WIDTH: usize = 896;
 const PRODUCT: Staging = Staging {
