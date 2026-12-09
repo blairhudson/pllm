@@ -1126,6 +1126,85 @@ fn file_guard_io_errors_and_truncation_permanently_poison_and_close() {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn file_guard_backing_retires_after_failed_import_and_join() {
+    use std::{
+        os::{fd::AsRawFd, unix::fs::MetadataExt},
+        sync::mpsc::sync_channel,
+        thread,
+        time::Duration,
+    };
+
+    fn descriptor_matches(fd: i32, identity: (u64, u64)) -> bool {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // Probe without borrowing ownership, reopening, or duplicating the file.
+        if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        let stat = unsafe { stat.assume_init() };
+        (stat.st_dev as u64, stat.st_ino as u64) == identity
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+    let dealer = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let worker = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
+    let resources = ImportGuard::indexed_file_resources(4).unwrap();
+    let spec = spec(c::Operation::ZeroExtend, 5, 9);
+    let ctx = context();
+    let [left, right] = c::issue(spec, ctx, &dealer).unwrap();
+    drop(right);
+    let packet = left.export_material().unwrap();
+
+    thread::scope(|scope| {
+        let (observed, observation) = sync_channel(1);
+        let (release, resume) = sync_channel(1);
+        let worker = &worker;
+        let run = scope.spawn(move || {
+            let mut guard = ImportGuard::new_indexed_file(4, resources.disk_bytes, worker).unwrap();
+            // Observe the actual file owned by this guard before importing.
+            let file = guard.file.as_ref().unwrap().file.as_ref().unwrap();
+            let stat = file.metadata().unwrap();
+            assert_eq!(stat.nlink(), 0);
+            assert_eq!(stat.len(), resources.disk_bytes);
+            observed
+                .send((file.as_raw_fd(), (stat.dev(), stat.ino())))
+                .unwrap();
+            resume.recv_timeout(WAIT).unwrap();
+
+            let mut wrong = ctx;
+            wrong.operation[0] ^= 1;
+            let nonce = packet.nonce();
+            let Err(error) =
+                c::Party::import_material(spec, wrong, 0, nonce, packet, &mut guard, worker)
+            else {
+                panic!("wrong-context import published material");
+            };
+            assert_eq!(guard.claim(0, nonce), Err(Error::Consumed));
+            assert_eq!(worker.used_bytes(), resources.resident_bytes);
+            error
+        });
+        let (fd, identity) = observation.recv_timeout(WAIT).unwrap();
+        assert!(descriptor_matches(fd, identity));
+        assert_eq!(worker.used_bytes(), resources.resident_bytes);
+        release.send(()).unwrap();
+        assert_eq!(run.join().unwrap(), Error::Context);
+        assert!(!descriptor_matches(fd, identity));
+        #[cfg(target_os = "macos")]
+        let table = "/dev/fd";
+        #[cfg(target_os = "linux")]
+        let table = "/proc/self/fd";
+        // Also reject a retained duplicate of the same anonymous backing.
+        for entry in std::fs::read_dir(table).unwrap() {
+            if let Ok(fd) = entry.unwrap().file_name().to_string_lossy().parse() {
+                assert!(!descriptor_matches(fd, identity));
+            }
+        }
+    });
+    assert_eq!(worker.used_bytes(), 0);
+    assert_eq!(dealer.used_bytes(), 0);
+}
+
 #[test]
 fn file_guard_two_live_owners_are_private_and_independent() {
     use std::io::{Seek, SeekFrom};
