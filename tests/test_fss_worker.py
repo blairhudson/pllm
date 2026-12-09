@@ -14,6 +14,7 @@ import weakref
 import httpx
 import pytest
 import pytest_asyncio
+from starlette.requests import Request
 
 from pllm import Deployment, ExecutionBudget, Model
 from pllm.configuration import Experiment
@@ -565,7 +566,7 @@ async def test_tape_creation_failure_closes_already_admitted_native_owner(cluste
 @pytest.mark.parametrize("role", p.HOLDERS)
 @pytest.mark.parametrize("retirement", [
     "normal", "cancel", "append", "constructor", "before_close", "after_close",
-    "disk_exit", "memory_exit", "append_memory_exit",
+    "disk_exit", "memory_exit", "append_memory_exit", "send_and_memory_exit",
 ])
 async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch, role, retirement):
     request = "1" * 64
@@ -579,7 +580,7 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
     app = worker.create_fss_worker_app(configuration(), role, client_key(role),
         peer_connections=connections(role), peer_credentials=credentials(role))
     normal = retirement == "normal"
-    memory_exit = retirement in {"memory_exit", "append_memory_exit"}
+    memory_exit = retirement in {"memory_exit", "append_memory_exit", "send_and_memory_exit"}
     file_refuses = retirement in {"cancel", "append", "constructor"}
     real_file = fss_tape.tempfile.TemporaryFile
     handles, proxies, close_calls = [], [], []
@@ -631,6 +632,7 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                 admission = {"request": request, "epoch": epoch, "epochs": epochs,
                              "rows": 3, "outputs": 3, "contract": contract()}
                 assert (await client.post("/v1/fss/admit", content=p.pack(admission))).status_code == 200
+                observe_retirement = app.state.retirement_observer(request)
                 original = dict(memory._owners)
                 retained = next(iter(original)).retained
                 assert retained.pending_retirement
@@ -667,6 +669,16 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                     elif retirement == "memory_exit":
                         with pytest.raises(OSError, match="injected reservation exit failure"):
                             await client.post(f"{path}/cancel")
+                    elif retirement == "send_and_memory_exit":
+                        primary = OSError("injected send failure")
+
+                        async def fail_send(message):
+                            if message["type"] == "http.response.body":
+                                raise primary
+
+                        with pytest.raises(OSError) as caught:
+                            await app(post_scope(role, request, "cancel"), empty_request, fail_send)
+                        assert caught.value is primary
                     elif retirement in {"append", "append_memory_exit"}:
                         monkeypatch.setattr(fss_tape.MaterialTape, "_append_locked", fail_operation)
                         material = {"sender": "dealer", "sender_epoch": epochs["dealer"],
@@ -682,6 +694,7 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                 expected_disk = {} if normal or memory_exit else original_disk
                 assert original_disk and disk._owners == expected_disk
                 assert all(n.closed for n in (*double.natives, *double.loaded))
+                assert await asyncio.wait_for(observe_retirement(), 1) is normal
                 if normal:
                     assert not memory._owners and not disk._owners and handles[0].closed
                     assert (await client.post(f"{path}/cancel")).status_code == 200
@@ -896,22 +909,30 @@ async def test_single_active_and_bounded_body_before_import(cluster):
     assert (await cluster.metrics('worker_a'))['active_sessions']==0
 
 
+def post_scope(role, request, action):
+    return {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+            "scheme": "http", "path": f"/v1/fss/{request}/{action}", "raw_path": b"/",
+            "query_string": b"", "root_path": "", "server": ("127.0.0.1", 7300 + p.ROLES.index(role)),
+            "client": ("127.0.0.1", 1),
+            "headers": [(b"authorization", f"Bearer {client_key(role)}".encode()), (b"content-length", b"0")]}
+
+
+async def empty_request():
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
 @pytest.mark.asyncio
 async def test_finish_response_retains_reservation_through_blocked_send(cluster):
     await cluster.ready(); await cluster.prepare()
     held=[r for r in cluster.double.reservations if not r['closed']]
     sending, release=asyncio.Event(),asyncio.Event()
     messages=[]
-    scope={'type':'http','asgi':{'version':'3.0'},'http_version':'1.1','method':'POST',
-        'scheme':'http','path':f'/v1/fss/{cluster.request_id}/finish','raw_path':b'/',
-        'query_string':b'','root_path':'','server':('127.0.0.1',7302),'client':('127.0.0.1',1),
-        'headers':[(b'authorization',f'Bearer {client_key("dealer")}'.encode()),(b'content-length',b'0')]}
-    async def receive(): return {'type':'http.request','body':b'','more_body':False}
     async def send(message):
         messages.append(message)
         if message['type']=='http.response.body':
             sending.set(); await release.wait()
-    task=asyncio.create_task(cluster.apps['dealer'](scope,receive,send))
+    task=asyncio.create_task(cluster.apps["dealer"](
+        post_scope("dealer", cluster.request_id, "finish"), empty_request, send))
     try:
         await asyncio.wait_for(sending.wait(),2)
         assert all(not r['closed'] for r in held)
@@ -920,6 +941,141 @@ async def test_finish_response_retains_reservation_through_blocked_send(cluster)
         release.set(); await asyncio.wait_for(task,2)
     assert sum(r['closed'] for r in held)==1
     assert next(m for m in messages if m['type']=='http.response.start')['status']==200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", p.HOLDERS)
+@pytest.mark.parametrize("outcome", ["sent", "send_error", "disconnect"])
+async def test_holder_retirement_observer_joins_final_finish_send(cluster, role, outcome):
+    await cluster.ready()
+    await cluster.prepare()
+    await cluster.inputs()
+    for holder in p.HOLDERS:
+        assert (await cluster.post(holder, "start")).status_code == 200
+    app = cluster.apps[role]
+    request = cluster.request_id
+    observe = app.state.retirement_observer(request)
+    assert app.state.retirement_observer("wrong request") is None
+    assert cluster.apps["dealer"].state.retirement_observer(request) is None
+    held = [row for row in cluster.double.reservations if not row["closed"]]
+    sending, release = asyncio.Event(), asyncio.Event()
+    sent = []
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            # Reentrant duplicate cancel must never wait for this write.
+            retired = await cluster.post(role, "cancel")
+            assert p.unpack(retired.content) == {"retired": True}
+            sending.set()
+            await release.wait()
+            if outcome == "send_error":
+                raise OSError("injected send failure")
+            sent.append(p.unpack(message["body"]))
+
+    task = asyncio.create_task(app(post_scope(role, request, "finish"), empty_request, send))
+    first, second, third = (asyncio.create_task(observe()) for _ in range(3))
+    try:
+        await asyncio.wait_for(sending.wait(), 2)
+        assert next(n for n in cluster.double.loaded if n.role == role).closed
+        assert next(n for n in cluster.double.natives if p.ROLES[n.role] == role).closed
+        assert all(not row["closed"] for row in held)
+        assert not any(waiter.done() for waiter in (first, second, third))
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not second.done() and not third.done()
+        if outcome == "disconnect":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif outcome == "send_error":
+            release.set()
+            with pytest.raises(OSError, match="injected send failure"):
+                await asyncio.wait_for(task, 2)
+        else:
+            release.set()
+            await asyncio.wait_for(task, 2)
+            assert sent[0]["frame"] == f"final-{p.HOLDERS.index(role)}".encode()
+        assert await asyncio.wait_for(second, 2) is True
+        assert await asyncio.wait_for(third, 2) is True
+        assert await observe() is True
+        assert sum(row["closed"] for row in held) == 1
+    finally:
+        release.set()
+        for pending in (task, first, second, third):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(task, first, second, third, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", p.HOLDERS)
+@pytest.mark.parametrize("release", ["close", "drop", "unreturned", "duplicate_send"])
+async def test_holder_retirement_observer_unsent_reply(cluster, monkeypatch, role, release):
+    await cluster.ready()
+    app = cluster.apps[role]
+    request = cluster.request_id
+    observe = app.state.retirement_observer(request)
+    route = next(route for route in app.routes if route.path.endswith("/{action}"))
+    scope = post_scope(role, request, "cancel")
+    scope["path_params"] = {"request_id": request, "action": "cancel"}
+    if release == "unreturned":
+        retained = []
+        response_type = worker._PayloadResponse
+        close_attempt = worker._Attempt.close
+        primary = asyncio.CancelledError("cancelled after retirement")
+
+        class CapturedResponse(response_type):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                retained.append(self)
+
+        async def interrupt(attempt):
+            await close_attempt(attempt)
+            raise primary
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_PayloadResponse", CapturedResponse)
+            patch.setattr(worker._Attempt, "close", interrupt)
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await route.endpoint(Request(scope, empty_request))
+            assert caught.value is primary
+        assert retained[0].body == b"" and retained[0]._lease is None
+    else:
+        response = await route.endpoint(Request(scope, empty_request))
+        assert response.body
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(observe(), .01)
+        if release == "close":
+            response.close()
+            response.close()
+        elif release == "duplicate_send":
+            sending, resume = asyncio.Event(), asyncio.Event()
+
+            async def send(message):
+                if message["type"] == "http.response.body":
+                    sending.set()
+                    await resume.wait()
+
+            task = asyncio.create_task(response(scope, empty_request, send))
+            try:
+                await asyncio.wait_for(sending.wait(), 2)
+                assert response.body
+                response.close()
+                assert response.body
+                with pytest.raises(RuntimeError, match="already sending"):
+                    await response(scope, empty_request, send)
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(observe(), .01)
+            finally:
+                resume.set()
+                await asyncio.wait_for(task, 2)
+        else:
+            ref = weakref.ref(response)
+            del response
+            gc.collect()
+            assert ref() is None
+    assert await asyncio.wait_for(observe(), 2) is True
 
 
 @pytest.mark.parametrize('change',['duplicate_key','dns','remote_http','extra_incoming','extra_outgoing'])

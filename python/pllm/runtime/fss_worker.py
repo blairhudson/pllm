@@ -185,6 +185,7 @@ class _Attempt:
 
     def __init__(self, reservation, ttl):
         self.reservation = reservation
+        self.release_observation = getattr(reservation, "release_observation", None)
         manager = getattr(reservation, "_manager", None)
         self.custody = manager if isinstance(manager, _AttemptCustody) else None
         self.expires = time.monotonic() + ttl
@@ -273,12 +274,17 @@ class _Attempt:
             self.signal()
             self.close_task = asyncio.create_task(self._close())
         interrupted = False
-        while not self.close_task.done():
-            try:
-                await asyncio.shield(self.close_task)
-            except asyncio.CancelledError:
-                interrupted = True
-        self.close_task.result()
+        try:
+            while not self.close_task.done():
+                try:
+                    await asyncio.shield(self.close_task)
+                except asyncio.CancelledError:
+                    interrupted = True
+            self.close_task.result()
+        except BaseException:
+            if self.release_observation is not None:
+                self.release_observation._finish(False)
+            raise
         if interrupted:
             raise asyncio.CancelledError
 
@@ -358,6 +364,8 @@ class _Attempt:
         if self.custody is not None:
             self.custody.clean = True
         try:
+            # Seal the root only after serial cleanup. Its release observation
+            # therefore includes that cleanup and the independent reply drain.
             self.reservation.close()
         except BaseException:
             self.progress_sample(_FAIL)
@@ -1181,7 +1189,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     manager = reserve_incremental_memory(role_memory)
                     if role in p.HOLDERS and isinstance(manager, _MemoryReservation):
                         manager = _AttemptCustody(manager)
-                    reservation = _Reservation(manager)
+                    reservation = _Reservation(manager, observe_release=role in p.HOLDERS)
                 elif function in (manifest, metrics):
                     if active is not None and not active.retiring:
                         reservation = active.reservation
@@ -1234,26 +1242,30 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 # Remove this handler before retirement joins handlers/native.
                 # Keep its lease until retirement has cleared captured payloads.
                 try:
-                    if attempt is not None and attempt.retiring and attempt.close_task is None:
-                        try:
-                            await retire(attempt)
-                        except _RetirementFailed:
-                            if not operation_failed:
-                                if response is not None and hasattr(response, "close"):
-                                    response.close()
-                                raise
-                    elif function is admit and attempt is None and reservation is not None:
-                        reservation.close()
-                finally:
                     try:
-                        if lease is not None:
-                            lease.close()
-                        if temporary is not None:
-                            temporary.close()
+                        if attempt is not None and attempt.retiring and attempt.close_task is None:
+                            await retire(attempt)
+                        elif function is admit and attempt is None and reservation is not None:
+                            reservation.close()
                     except BaseException as error:
-                        if not operation_failed:
+                        if not (operation_failed and isinstance(error, _RetirementFailed)):
+                            operation_failed = True
                             raise
-                        p.clear_failure_frames(error)
+                    finally:
+                        try:
+                            if lease is not None:
+                                lease.close()
+                            if temporary is not None:
+                                temporary.close()
+                        except BaseException as error:
+                            if not operation_failed:
+                                raise
+                            p.clear_failure_frames(error)
+                except BaseException:
+                    if isinstance(response, _PayloadResponse):
+                        with suppress(BaseException):
+                            response.close()
+                    raise
         return endpoint
 
     @asynccontextmanager
@@ -1276,13 +1288,26 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
     async def healthz(request):
         return JSONResponse({"status": "healthy", "role": role})
 
-    return Starlette(routes=[
+    def retirement_observer(request_id):
+        """Capture a local wait callable while the exact holder attempt is active.
+
+        True proves local settlement; False means failed/unknown. Neither says
+        whether a reply reached a peer. A caller timeout leaves observation intact.
+        """
+        if (active is not None and active.request_id is not None
+                and active.request_id == request_id and active.release_observation is not None):
+            return active.release_observation.wait
+        return None
+
+    app = Starlette(routes=[
         Route("/healthz", healthz),
         Route("/v1/fss/manifest", wrapped(manifest), methods=["GET"]),
         Route("/v1/fss/metrics", wrapped(metrics), methods=["GET"]),
         Route("/v1/fss/admit", wrapped(admit), methods=["POST"]),
         Route("/v1/fss/{request_id}/{action}", wrapped(operation), methods=["POST"]),
     ], lifespan=lifespan)
+    app.state.retirement_observer = retirement_observer
+    return app
 
 
 def main():

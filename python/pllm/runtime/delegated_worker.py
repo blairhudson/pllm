@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 import hashlib
 import json
 import os
@@ -59,13 +59,41 @@ async def _body(request, limit, *, exact=None):
         raw = block = None
 
 
+class _ReleaseObservation:
+    """One loop-owned outcome: True means released, False means failed/unknown."""
+
+    def __init__(self):
+        self._loop = asyncio.get_running_loop()
+        self._outcome = self._loop.create_future()
+
+    async def wait(self):
+        # Cancellation affects only this waiter, not the shared outcome.
+        return await asyncio.shield(self._outcome)
+
+    def _publish(self, released):
+        if not self._outcome.done():
+            self._outcome.set_result(released)
+
+    def _finish(self, released):
+        try:
+            on_loop = asyncio.get_running_loop() is self._loop
+        except RuntimeError:
+            on_loop = False
+        if on_loop:
+            self._publish(released)
+        else:
+            with suppress(RuntimeError):  # No waiter can resume on a closed loop.
+                self._loop.call_soon_threadsafe(self._publish, released)
+
+
 class _Reservation:
     """One host charge shared by the native root and its outstanding replies."""
 
-    def __init__(self, manager):
+    def __init__(self, manager, *, observe_release=False):
         self._closed = True
         self._manager = None
         self._references = 0
+        self.release_observation = _ReleaseObservation() if observe_release else None
         manager.__enter__()
         self._manager = manager
         self._references = 1
@@ -79,8 +107,19 @@ class _Reservation:
     def _release(self):
         self._references -= 1
         if self._references == 0:
-            manager, self._manager = self._manager, None
-            manager.__exit__(None, None, None)
+            observation = self.release_observation
+            manager = self._manager
+            if observation is None:
+                self._manager = None  # Preserve unobserved callers' exit contract.
+            try:
+                manager.__exit__(None, None, None)
+            except BaseException:
+                if observation is not None:
+                    observation._finish(False)
+                raise
+            self._manager = None
+            if observation is not None:
+                observation._finish(True)
 
     def close(self):
         if not self._closed:
@@ -167,16 +206,24 @@ class _PayloadResponse(Response):
         if self._lease is None or self._sending:
             raise RuntimeError("GKM reply is retired or already sending")
         self._sending = True
+        observed = self._lease._reservation.release_observation is not None
+        send_failed = False
         try:
             await super().__call__(scope, receive, send)
         except BaseException as error:
+            send_failed = True
             # Failed send frames can retain the message and its original body.
             # They must drain before close releases the last reservation claim.
             self._clear_failure(error)
             raise
         finally:
             self._sending = False
-            self.close()
+            try:
+                self.close()
+            except BaseException:
+                # The observed release already records cleanup failure.
+                if not (send_failed and observed):
+                    raise
 
     def __del__(self):
         self.close()
