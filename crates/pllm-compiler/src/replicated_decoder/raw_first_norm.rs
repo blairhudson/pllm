@@ -33,6 +33,51 @@ impl RawFirstNormActivation {
     pub(in crate::replicated_decoder) fn check_source(&self, host: &RawHost) -> Result<(),Error> {
         self.norm.gamma.reservation.producer.check_source(host)
     }
+
+    pub(in crate::replicated_decoder) fn reader(&self) -> &RawReader {
+        &self.norm.gamma.reservation.producer.source.input.reader
+    }
+
+    /// Borrow a sealed local operand only for an original linear operation
+    /// which consumes this exact RMSNorm result in the same graph and source.
+    pub(in crate::replicated_decoder) fn words_for_linear(
+        &self,
+        target: &RawTensor<'_>,
+    ) -> Result<&[u16], Error> {
+        let c = &self.norm.capability;
+        if !std::ptr::eq(self.reader(), target.reader)
+            || !matches!(
+                (c.graph, target.graph),
+                (RawGraph::Prefill, RawGraph::Prefill) | (RawGraph::Decode, RawGraph::Decode)
+            )
+        {
+            return Err(Error::Binding);
+        }
+        // Cover the borrowed metadata lookup before visiting either operation.
+        // Gamma and output remain covered by the original reservation.
+        const BIND_BYTES: usize = layout_sum([
+            size_of::<LegacyReaderInspection<'static>>(),
+            size_of::<RawRegistration<'static>>(),
+            size_of::<OwnedExternalCharge>(),
+            layout_mul(16, size_of::<usize>()),
+        ]);
+        let inspection = self.reader().inspect_idle()?;
+        let parts = inspection.parts();
+        let _charge = admit_reader(&parts, BIND_BYTES, layout_work(2 * BIND_BYTES + 2 * NAME + 256))?;
+        let ops = graph_operations(&parts, c.graph);
+        let norm = ops.get(c.norm_operation).ok_or(Error::Binding)?;
+        let linear = ops.get(target.operation).ok_or(Error::Binding)?;
+        if norm.id.len() > NAME
+            || linear.inputs.len() != 1
+            || linear.inputs[0].len() > NAME
+            || linear.operator != pllm_models::ModelOperator::Linear
+            || linear.inputs[0] != norm.id
+            || target.shape()[1] != c.shape[2]
+        {
+            return Err(Error::Binding);
+        }
+        Ok(&self.words)
+    }
 }
 
 // Length-only bootstrap; no graph traversal, gamma read or destination allocation.
@@ -161,6 +206,16 @@ fn execute(norm: AdmittedRawNormSpec) -> Result<RawFirstNormActivation,Error> {
         Some(3)=>norm.capability.epsilon_bits+=1,
         Some(4)=>norm.capability.shape[2]+=1,
         Some(5)=>norm.capability.norm_operation=usize::MAX,
+        Some(6) => {
+            let reader = &norm.gamma.reservation.producer.source.input.reader;
+            let inspection = reader.inspect_idle().unwrap();
+            let tensors = &inspection.parts().physical.inventory.tensors;
+            let gamma = &tensors[norm.capability.gamma_tensor];
+            norm.capability.gamma_tensor = tensors.iter().position(|other| {
+                other.name != gamma.name && other.rank == gamma.rank
+                    && other.shape == gamma.shape && other.dtype == gamma.dtype
+            }).unwrap();
+        }
         _=>{}
     });
     validate(&norm)?; // entirely covered by the combined semantic/admission quote

@@ -97,7 +97,7 @@ fn original_lookup_norm_exact_bytes_short_before_gamma_or_output() {
 
 #[test]
 fn original_lookup_norm_profile_plan_gamma_epsilon_width_mismatch() {
-    for fault in 0..6 {
+    for fault in 0..7 {
         let host=Fixture::new().collect(17).unwrap(); host.finish().unwrap();
         let lookup=genuine_norm_input(&host,RawGraph::Prefill);
         let before=norm::OUTPUT_FACTORIES.with(|n|n.get());

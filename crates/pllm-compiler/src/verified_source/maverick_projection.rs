@@ -1,7 +1,7 @@
 //! In-process serial atomic release for one sealed D32 projection.
 //! Earlier pairs verify before later transcripts exist; there is no global
 //! fixation barrier and no composed soundness or privacy claim.
-use super::super::CapsuleGrid;
+use super::super::{CapsuleGrid, RawFirstNormActivation};
 use super::*;
 use pllm_core::field_float::column_partials::ColumnPartials;
 
@@ -99,8 +99,44 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
         codes: PairCodes<'i>,
         inputs: &Inputs,
     ) -> Result<Self, PairError> {
+        Self::admit_words(
+            source,
+            expected_origin,
+            code_pins,
+            codes,
+            inputs.as_flattened(),
+        )
+    }
+
+    pub(in super::super::super) fn admit_from_first_norm(
+        source: &'p Fp8Projection<'r>,
+        expected_origin: TilePin,
+        code_pins: CodePins,
+        codes: PairCodes<'i>,
+        norm: &RawFirstNormActivation,
+    ) -> Result<Self, PairError> {
+        if norm.shape() != [1, POSITIONS, SIDE] {
+            return Err(Error::Shape.into());
+        }
+        Self::admit_words(
+            source,
+            expected_origin,
+            code_pins,
+            codes,
+            norm.words_for_linear(&source.0)?,
+        )
+    }
+
+    fn admit_words(
+        source: &'p Fp8Projection<'r>,
+        expected_origin: TilePin,
+        code_pins: CodePins,
+        codes: PairCodes<'i>,
+        inputs: &[u16],
+    ) -> Result<Self, PairError> {
         let grid = CapsuleGrid::new(&source.1).map_err(|_| Error::Shape)?;
-        if source.0.shape() != [SIDE, SIDE]
+        if inputs.len() != POSITIONS * SIDE
+            || source.0.shape() != [SIDE, SIDE]
             || grid.tile_count() != TILES as u64
             || grid.batch_count() != ATTEMPTS as u64
             || grid.claim_count().map_err(|_| Error::Bounds)? != (ATTEMPTS * BATCH_SIZE) as u64
@@ -141,7 +177,7 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
         let max_row_l1 = row_l1.into_iter().max().unwrap_or(0);
         let mut q8 = Zeroizing::new([0; SIDE]);
         let mut input = Zeroizing::new([[0; SIDE]; POSITIONS]);
-        for (original, field) in inputs.iter().zip(input.iter_mut()) {
+        for (original, field) in inputs.chunks_exact(SIDE).zip(input.iter_mut()) {
             import_bf16_q8_into(original, &mut *q8, 2 * SIDE).map_err(|_| CapsuleError::Field)?;
             let max_input = q8.iter().map(|word| word.unsigned_abs()).max().unwrap_or(0);
             if max_row_l1

@@ -1,8 +1,9 @@
+use super::super::super::super::{raw_clear_producer, PrivateSourceInstance, RawGraph, RawHost};
 use super::super::super::super::{
     tests::{leave_reader_work, pay_sibling},
     RAW_WINDOW_WORK, READ_BOOTSTRAP_WORK,
 };
-use super::super::super::tests::{d32_fixture, oracle_bf16, oracle_q8, seal_fixture};
+use super::super::super::tests::{d32_fixture, oracle_bf16, oracle_q8, seal_fixture, Host};
 use super::super::super::TILE_WORK;
 use super::super::super::{join_layer, MAX_PROGRAM_BYTES};
 use super::*;
@@ -172,4 +173,226 @@ fn root_horizon_cannot_reissue_ordinals_or_extend_past_sixty_four() {
     assert_eq!(horizon.next, 64);
     assert_eq!(horizon.burn(64), Err(CapsuleError::Attempts));
     assert_eq!(horizon.burn(0), Err(CapsuleError::Attempts));
+}
+
+fn seal_norm_fixture() -> (Host, Vec<usize>) {
+    let (mut fixture, config) = d32_fixture();
+    let shard_len = fixture.files[2].1.len();
+    let seed = fixture.seed.as_mut().unwrap();
+    seed.admit_collection(
+        0,
+        seed.collection_charge.payload_bytes(),
+        (shard_len + 128) as u64,
+    )
+    .unwrap();
+    let embedding = fixture
+        .tensors
+        .iter()
+        .find(|tensor| tensor.name == "model.embed_tokens.weight")
+        .unwrap();
+    let shard = &mut fixture.files[2].1;
+    let data = 8 + u64::from_le_bytes(shard[..8].try_into().unwrap()) as usize;
+    // The generated rows repeat after three phases. Distinguish the later
+    // rows before sealing by changing one sign; keep the reviewed token 0.
+    for row in 3..12 {
+        shard[data + embedding.begin as usize + 2 * (row * SIDE + row) + 1] ^= 0x80;
+    }
+    fixture.hashes[2] = Sha256::digest(shard).into();
+    seal_fixture(fixture, &config)
+}
+
+#[test]
+fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
+    let (host, ordinals) = seal_norm_fixture();
+    let used = |host: &RawHost| {
+        host.root
+            .inspect_host()
+            .unwrap()
+            .parts()
+            .final_custody
+            .root
+            .budget()
+            .used_bytes()
+    };
+    let reader = host.0.claim_reader().unwrap();
+    // Claim controls remain rooted until host retirement.
+    let initial = used(&host.0);
+    let input = reader
+        .admit_tokens(RawGraph::Prefill, &[0, 1, 2, 3, 4, 5, 6, 7])
+        .unwrap();
+    let lookup = PrivateSourceInstance::new(input).token_lookup().unwrap();
+    let before = used(&host.0);
+    let norm_counts = || {
+        (
+            raw_clear_producer::NORM_READS.with(|n| n.get()),
+            raw_clear_producer::NORM_FACTORIES.with(|n| n.get()),
+        )
+    };
+    let (reads, factories) = norm_counts();
+    let norm = lookup.first_bf16_norm().unwrap();
+    assert_eq!(norm.shape(), [1, POSITIONS, SIDE]);
+    assert_eq!(norm.words().len(), POSITIONS * SIDE);
+    assert_eq!(norm_counts(), (reads + 2, factories + 1)); // one header and one gamma window
+    assert!(used(&host.0) - before >= (SIDE + POSITIONS * SIDE) * size_of::<u16>());
+    norm.check_source(&host.0).unwrap();
+    let promote = |word: u16| f32::from_bits(u32::from(word) << 16);
+    let gamma = std::array::from_fn::<_, SIDE, _>(|col| {
+        [0x3f80, 0x4000, 0x4080, 0x4100, 0x3f00, 0x3e80][col % 6]
+    });
+    assert!(norm.original_gamma_matches_for_tests(&host.0, &gamma));
+    let cast = |x: f32| {
+        let bits = x.to_bits();
+        let hi = bits >> 16;
+        let tail = bits & 0xffff;
+        (hi + u32::from(tail > 0x8000 || (tail == 0x8000 && hi % 2 == 1))) as u16
+    };
+    let mut phase_q8 = [[0i64; SIDE]; 3];
+    for (row, actual) in norm.words().chunks_exact(SIDE).enumerate() {
+        let input = std::array::from_fn::<_, SIDE, _>(|col| {
+            let word = gamma[(row * SIDE + col) % 6];
+            promote(word ^ (u16::from(row >= 3 && col == row) << 15))
+        });
+        let sum = input.iter().fold(0f32, |sum, &x| sum + x * x);
+        let adjusted = sum / SIDE as f32 + 1e-6f32;
+        let inv = (1.0 / f64::from(adjusted).sqrt()) as f32;
+        // Certify the proposed single RN32 rounding with exact dyadics:
+        // adjusted * each squared midpoint straddles 1. Midpoints here
+        // have a 25-bit significand; the product fits in 74 bits.
+        let sig = |x: f32| u128::from((x.to_bits() & 0x7fffff) | 0x800000);
+        let exp = |x: f32| ((x.to_bits() >> 23) & 255) as i32 - 150;
+        for neighbor in [inv.to_bits() - 1, inv.to_bits() + 1] {
+            let neighbor = f32::from_bits(neighbor);
+            assert_eq!(exp(neighbor), exp(inv));
+            let midpoint = sig(inv) + sig(neighbor);
+            let product = sig(adjusted) * midpoint * midpoint;
+            let one = 1u128 << -(exp(adjusted) + 2 * (exp(inv) - 1));
+            assert_eq!(product.cmp(&one), neighbor.partial_cmp(&inv).unwrap());
+        }
+        for col in 0..SIDE {
+            let expected = cast(promote(cast(input[col] * inv)) * promote(gamma[col]));
+            assert_eq!(actual[col], expected, "row {row}, column {col}");
+            if row < 3 {
+                phase_q8[row][col] = (promote(expected) * 256.0).round_ties_even() as i64;
+            }
+        }
+        for prior in norm.words()[..row * SIDE].chunks_exact(SIDE) {
+            assert_ne!(prior, actual);
+        }
+    }
+    let witness = &phase_q8[0];
+    let max_input = witness
+        .iter()
+        .map(|&word| word.unsigned_abs())
+        .max()
+        .unwrap();
+    let row_max = |factor: &dyn Fn(usize) -> u64| {
+        (0..SIDE)
+            .map(|row| {
+                (0..SIDE)
+                    .map(|col| oracle_q8(row, col).unsigned_abs() * factor(col))
+                    .sum::<u64>()
+            })
+            .max()
+            .unwrap()
+    };
+    let max_l1 = row_max(&|_| 1);
+    let exact = row_max(&|col| witness[col].unsigned_abs());
+    assert_eq!((max_input, max_l1, exact), (4320, 283080, 324534030));
+    assert_eq!(max_input * max_l1, 1222905600);
+    assert_eq!(CENTERED_LIMIT, 1006632960);
+
+    let catalog = join_layer(norm.reader(), [2; 32], 0, &ordinals[..7]).unwrap();
+    let (foreign, foreign_ordinals) = seal_norm_fixture();
+    let accepted_tokens = [1, 2, 4, 5, 7, 8, 10, 11];
+    let accepted_input = foreign
+        .0
+        .claim_reader()
+        .unwrap()
+        .admit_tokens(RawGraph::Prefill, &accepted_tokens)
+        .unwrap();
+    let accepted_norm = PrivateSourceInstance::new(accepted_input)
+        .token_lookup()
+        .unwrap()
+        .first_bf16_norm()
+        .unwrap();
+    let foreign_catalog =
+        join_layer(accepted_norm.reader(), [2; 32], 0, &foreign_ordinals[..7]).unwrap();
+    let foreign_q = foreign_catalog.fp8_projection(foreign_ordinals[0]).unwrap();
+    assert!(matches!(
+        norm.words_for_linear(&foreign_q.0),
+        Err(Error::Binding)
+    ));
+    let out = catalog.fp8_projection(ordinals[3]).unwrap();
+    assert!(matches!(norm.words_for_linear(&out.0), Err(Error::Binding)));
+
+    let q = catalog.fp8_projection(ordinals[0]).unwrap();
+    let indices = std::array::from_fn::<_, SECONDARY_LENGTH, _>(|i| i as u32);
+    let ones = [1; SECONDARY_LENGTH];
+    let code = |dimension| {
+        let len = dimension * pllm_core::maverick_batch::REPEAT;
+        CodeDescription {
+            field: FIELD,
+            dimension,
+            first_permutation: &indices[..len],
+            second_permutation: &indices[..len],
+            first_scale: &ones[..len],
+            second_scale: &ones[..len],
+        }
+    };
+    let codes = PairCodes {
+        privacy: [code(DIMENSION); 2],
+        primary: code(DIMENSION),
+        secondary: code(SECONDARY_DIMENSION),
+    };
+    let baseline = used(&host.0);
+    assert!(matches!(
+        ProjectionRequest::admit_from_first_norm(
+            &q,
+            q.tile_pin(0, 0),
+            codes.pins().unwrap(),
+            codes,
+            &norm
+        ),
+        Err(PairError::NoWrap)
+    )); // No request can reach PairProtocol::publish, which exists only in run.
+    assert_eq!(used(&host.0), baseline);
+
+    // These eight distinct source rows avoid phase 0; use the same gate, Q
+    // coefficients and sealed gamma as the refused request.
+    let accepted = ProjectionRequest::admit_from_first_norm(
+        &foreign_q,
+        foreign_q.tile_pin(0, 0),
+        codes.pins().unwrap(),
+        codes,
+        &accepted_norm,
+    )
+    .unwrap()
+    .run()
+    .unwrap();
+    for (pos, token) in accepted_tokens.into_iter().enumerate() {
+        let token = token as usize;
+        let input = phase_q8[token % 3];
+        assert!(
+            input.iter().map(|word| word.unsigned_abs()).max().unwrap() * max_l1 <= CENTERED_LIMIT
+        );
+        for row in 0..SIDE {
+            let exact = (0..SIDE)
+                .map(|col| {
+                    let sign = if token >= 3 && col == token { -1 } else { 1 };
+                    oracle_q8(row, col) * input[col] * sign
+                })
+                .sum();
+            assert_eq!(
+                accepted.values()[pos][row],
+                oracle_bf16(exact),
+                "token {token}, Q row {row}"
+            );
+        }
+    }
+
+    drop(q);
+    drop(out);
+    drop(catalog);
+    drop(norm);
+    assert_eq!(used(&host.0), initial);
 }

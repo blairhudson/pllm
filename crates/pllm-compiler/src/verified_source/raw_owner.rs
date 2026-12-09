@@ -56,6 +56,7 @@ mod raw_clear_producer;
 pub(in crate::replicated_decoder) use raw_clear_producer::{
     AdmittedRawInput, PrivateSourceInstance, RawLookupActivation,
 };
+use raw_clear_producer::RawFirstNormActivation;
 
 // Sole canonical future energy output. Representation only: no issuer or
 // numeric constructor exists in this preparation-only cut.
