@@ -177,8 +177,10 @@ macro_rules! scan_encoded {
     ($scratch:ident) => { $scratch.borrow_frame() };
 }
 
-// One literal operational body; callable/error sites and dormant digest placement vary. No helper frame
-// between the caller and either specialization's numeric/ownership statements.
+// One operational body. Legacy collection batches digest updates over the
+// already encoded frame. A mid-frame failure can leave a different private hash
+// prefix, but the scanner is burned and cannot expose it through finish.
+// Typed and bounded specializations retain their per-word updates and tariffs.
 macro_rules! emit_scan {
     ($new:ident, $append:ident, $finish:ident, $error:ty, $encode:ident,
      $norm_error:ident, $write_error:ident, $norm_append:ident,
@@ -312,7 +314,7 @@ emit_scan!(new, append, finish, String, encode_q18, compact_norm_error, compact_
     "invalid compact source scan shape".into(), "retired compact source scan".into(),
     "invalid ordered replicated source frame".into(), "public row bound overflow",
     "public row square bound overflow", "public row energy overflow",
-    "incomplete compact source scan".into());
+    "incomplete compact source scan".into(), frame_digest = true);
 emit_scan!(new_typed, append_typed, finish_typed, Error, encode_q18_typed,
     compact_norm_error_typed, compact_write_error_typed, append,
     Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds,
@@ -331,18 +333,6 @@ emit_scan!(new_bounded_typed, append_bounded_typed, finish_bounded_typed, Error,
     compact_norm_error_typed, compact_write_error_typed, append_exact,
     Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds,
     Error::Bounds, Error::Bounds, Error::Bounds);
-
-// Scanner-only experiment. Existing calls retain per-word hashing and quotes.
-// No mode field or copied encoder/statistics body: literal specialization only.
-// A failed mid-frame scan has a different PRIVATE hash prefix, but is burned:
-// finish cannot expose a digest. Borrowed gamma/norm/writer failure ownership
-// remains unchanged; the collector must still destroy provisional owners.
-// This leaf grants no publication authority or accounting/fit claim.
-#[cfg(test)]
-emit_scan!(new_frame_digest_typed, append_frame_digest_typed, finish_frame_digest_typed,
-    Error, encode_q18_typed, compact_norm_error_typed, compact_write_error_typed, append,
-    Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds,
-    Error::Bounds, Error::Bounds, Error::Bounds, frame_digest = true);
 
 #[cfg(test)]
 #[path = "compact_publisher_scan_frame_digest_tests.rs"]

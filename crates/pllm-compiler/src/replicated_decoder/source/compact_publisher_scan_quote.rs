@@ -122,7 +122,7 @@ fn times(a: usize, b: usize) -> Q<usize> { a.checked_mul(b).ok_or(QuoteError::Bo
 // mutable SHA receiver conservatively has both a full read and full write;
 // this is not a claim about SHA internals. Reserve one complete Scan lifetime
 // (2*sizeof(Scan)) per frame, independently of these field occurrences.
-fn append_state_potential(n: usize, closed: usize, matrix: bool) -> Q<u64> {
+fn append_state_potential(n: usize, closed: usize, matrix: bool, hash_calls: usize) -> Q<u64> {
     let plus = |a: u128, b: u128| a.checked_add(b).ok_or(QuoteError::Bounds);
     let product = |a: u128, b: u128| a.checked_mul(b).ok_or(QuoteError::Bounds);
     let width = |n: usize| n as u128;
@@ -132,10 +132,9 @@ fn append_state_potential(n: usize, closed: usize, matrix: bool) -> Q<u64> {
     // Tail: offset read/write and retired write. Never charge whole Scan here.
     let fixed = plus(product(3, width(size_of::<bool>()))?,
         product(5, width(size_of::<usize>()))?)?;
-    // Hash read/write; lower and upper each read/replace; columns selector is
-    // exactly Option<usize>, not usize or the whole matrix state.
-    let mut word = plus(product(2, width(size_of::<Sha256>()))?,
-        plus(product(4, width(size_of::<i64>()))?, width(size_of::<Option<usize>>()))?)?;
+    let hash = product(width(hash_calls), width(2 * size_of::<Sha256>()))?;
+    // Lower and upper each read/replace; columns selector is Option<usize>.
+    let mut word = plus(product(4, width(size_of::<i64>()))?, width(size_of::<Option<usize>>()))?;
     if matrix {
         word = plus(word, plus(product(2, width(size_of::<u64>()))?,
             product(2, width(size_of::<u128>()))?)?)?;
@@ -145,7 +144,7 @@ fn append_state_potential(n: usize, closed: usize, matrix: bool) -> Q<u64> {
     // Thus 5 u64 + 6 u128, not five equal-sized whole-state transitions.
     let closure = plus(product(5, width(size_of::<u64>()))?,
         product(6, width(size_of::<u128>()))?)?;
-    let occurrences = plus(fixed, plus(product(width(n), word)?,
+    let occurrences = plus(plus(fixed, hash)?, plus(product(width(n), word)?,
         product(width(closed), closure)?)?)?;
     let potential = product(2, plus(width(size_of::<Scan>()), occurrences)?)?;
     u64::try_from(potential).map_err(|_| QuoteError::Bounds)
@@ -546,7 +545,8 @@ fn fixed_error_len() -> usize { 0 }
 macro_rules! emit_scan_quotes {
     ($new:ident, $append:ident, $finish:ident, $result:ident, $flow:ident, $residual:ty,
      $literal_result:ident, $literal_flow:ident, $literal_residual:ty, $literal:ty,
-     $mapper:ident, $terminal:ident, $local_len:ident, $writer_len:ident, $norm_len:ident) => {
+     $mapper:ident, $terminal:ident, $local_len:ident, $writer_len:ident, $norm_len:ident,
+     frame_digest = $frame_digest:literal) => {
 pub(super) fn $new(g: &ScanGeometry) -> Q<LocalQuote> {
     validate(g)?;
     let mut rows = Rows::default();
@@ -601,7 +601,20 @@ pub(super) fn $append(g: &ScanGeometry, f: FrameFacts) -> Q<LocalQuote> {
         f32, f32, bool, i64), 8, n)?;
     rows.payload(times(4, n)?)?; // original F32 read; no original reread
     rows.payload(times(16, n)?)?; // word copy read + encoded write
-    rows.call(pool!(&mut Sha256, [u8; 8], (), ()), n)?;
+     let hash_calls = if $frame_digest {
+         // Price the additional length lookup, range/view construction and
+         // indexing separately from the writer's existing slice expression.
+         rows.call(pool!(&[u8], usize, usize), 1)?;
+         rows.call(pool!(&Zeroizing<[u8; ENCODED_BYTES]>, &[u8; ENCODED_BYTES],
+             &[u8; ENCODED_BYTES]), 1)?;
+         rows.ctl(pool!(usize, usize, usize, std::ops::RangeTo<usize>, &[u8]), 4, 1)?;
+         rows.call(pool!(&[u8], std::ops::RangeTo<usize>, &[u8], &[u8]), 1)?;
+         rows.call(pool!(&mut Sha256, &[u8], (), ()), 1)?;
+         1
+     } else {
+         rows.call(pool!(&mut Sha256, [u8; 8], (), ()), n)?;
+         n
+     };
     rows.payload(times(8, n)?)?; // SHA exposed input read
     if g.gamma {
         rows.ctl(pool!(Option<&mut &mut [i64]>, &mut &mut [i64], usize, i64), 1, n)?;
@@ -620,12 +633,12 @@ pub(super) fn $append(g: &ScanGeometry, f: FrameFacts) -> Q<LocalQuote> {
         rows.ctl(pool!(u64, u128, u128, Option<u128>, $literal_result<u128>, $literal_flow<u128>,
             $literal_residual, $literal), 5, d)?;
     }
-    // Preserve established event visits; only referent byte tariff changes.
+     // Bounds and column selector visit per word; SHA receiver visits per call.
     // One complete Scan lifetime still contributes to both potential and peak.
-    let state_events = bytes([5, times(4, n)?,
+     let state_events = bytes([5, times(3, n)?, hash_calls,
         if g.matrix.is_some() { times(2, n)? } else { 0 }, times(5, d)?])?;
     rows.work = rows.work.add(Work { k: 0, v: num(state_events)?,
-        p: append_state_potential(n, d, g.matrix.is_some())? })?;
+         p: append_state_potential(n, d, g.matrix.is_some(), hash_calls)? })?;
     rows.peak = bytes([rows.peak, size_of::<Scan>()])?;
     rows.$mapper::<PublicWriteError>($writer_len(), 1)?;
     rows.$terminal()?;
@@ -660,10 +673,10 @@ pub(super) fn $finish(g: &ScanGeometry) -> Q<LocalQuote> {
     };
 }
 emit_scan_quotes!(quote_new, quote_append, quote_finish, RS, FS, ZS, RL, FL, ZL,
-    &'static str, mapper, terminal, local_error_len, writer_error_len, norm_error_len);
+     &'static str, mapper, terminal, local_error_len, writer_error_len, norm_error_len, frame_digest = true);
 emit_scan_quotes!(quote_new_typed, quote_append_typed, quote_finish_typed, RE, FE, ZE,
     RE, FE, ZE, Error, mapper_typed, terminal_typed,
-    fixed_error_len, fixed_error_len, fixed_error_len);
+     fixed_error_len, fixed_error_len, fixed_error_len, frame_digest = false);
 
 pub(super) fn close_append(q: LocalQuote) -> Q<ClosedQuote> {
     let facts = q.append.ok_or(QuoteError::Bounds)?;
@@ -1187,7 +1200,15 @@ mod tests {
             ControlFlow<Result<Infallible, $inner>, [u8; 4]>, Result<Infallible, $inner>,
             f32, f32, bool, i64), 8, n);
         t.p += (4 + 16 + 8) * n as u128;
-        t.boundary(sizes!(&mut Sha256, [u8; 8], (), ()), n);
+        if $typed {
+            t.boundary(sizes!(&mut Sha256, [u8; 8], (), ()), n);
+        } else {
+            t.boundary(sizes!(&[u8], usize, usize), 1);
+            t.boundary(sizes!(&Zeroizing<[u8; 32768]>, &[u8; 32768], &[u8; 32768]), 1);
+            t.controls(sizes!(usize, usize, usize, std::ops::RangeTo<usize>, &[u8]), 4, 1);
+            t.boundary(sizes!(&[u8], std::ops::RangeTo<usize>, &[u8], &[u8]), 1);
+            t.boundary(sizes!(&mut Sha256, &[u8], (), ()), 1);
+        }
         if g.gamma {
             t.controls(sizes!(Option<&mut &mut [i64]>, &mut &mut [i64], usize, i64), 1, n);
             t.p += 8 * n as u128;
@@ -1208,7 +1229,7 @@ mod tests {
             t.controls(sizes!(u64, u128, u128, Option<u128>, Result<u128, $inner>,
                 ControlFlow<Result<Infallible, $inner>, u128>, Result<Infallible, $inner>, $inner), 5, closed);
         }
-        independent_state_fields(&mut t, g, offset, n);
+        independent_state_fields(&mut t, g, offset, n, !$typed);
         if $typed {
             independent_fixed_bridge(&mut t, compact_write_error_typed, 1);
             t.controls(sizes!(Error, Error), 2, 1);
@@ -1224,15 +1245,20 @@ mod tests {
     independent_append_definition!(independent_append_typed, Error, Error, true);
 
     // Statement-by-statement oracle, not production's aggregate coefficients.
-    fn independent_state_fields(t: &mut Inventory, g: ScanGeometry, offset: usize, n: usize) {
+    fn independent_state_fields(t: &mut Inventory, g: ScanGeometry, offset: usize, n: usize,
+        frame_digest: bool)
+    {
         let mut accessed = vec![size_of::<bool>(), size_of::<bool>(),
             size_of::<usize>(), size_of::<usize>(), size_of::<usize>()];
         let mut visits = 3;
         for index in offset..offset + n {
-            accessed.extend([size_of::<Sha256>(), size_of::<Sha256>()]);
+            if !frame_digest {
+                accessed.extend([size_of::<Sha256>(), size_of::<Sha256>()]);
+                visits += 1;
+            }
             accessed.extend([size_of::<i64>(); 4]);
             accessed.push(size_of::<Option<usize>>());
-            visits += 4;
+            visits += 3;
             if let Some((_, columns)) = g.matrix {
                 accessed.extend([size_of::<u64>(); 2]);
                 accessed.extend([size_of::<u128>(); 2]);
@@ -1245,6 +1271,10 @@ mod tests {
                     visits += 5;
                 }
             }
+        }
+        if frame_digest {
+            accessed.extend([size_of::<Sha256>(), size_of::<Sha256>()]);
+            visits += 1;
         }
         accessed.extend([size_of::<usize>(), size_of::<usize>(), size_of::<bool>()]);
         visits += 2;
@@ -1261,9 +1291,9 @@ mod tests {
         // One/two words inside a wide row, closure, and a frame splitting rows.
         for (offset, n) in [(0, 1), (0, 2), (15, 1), (14, 4)] {
             let mut state = Inventory::default();
-            independent_state_fields(&mut state, g, offset, n);
+            independent_state_fields(&mut state, g, offset, n, false);
             let closed = (offset..offset + n).filter(|i| (i + 1) % 16 == 0).count();
-            assert_eq!(u128::from(append_state_potential(n, closed, true).unwrap()), state.p);
+            assert_eq!(u128::from(append_state_potential(n, closed, true, n).unwrap()), state.p);
             let legacy = 2 * size_of::<Scan>() as u128 * (state.v + 1);
             assert!(state.p < legacy, "strict referent savings at {offset}/{n}");
             independent_append(g, offset, n).assert_quote(quote_append(&g, frame(offset, n)).unwrap());
@@ -1272,10 +1302,10 @@ mod tests {
         for matrix in [None, Some((1, 1))] {
             let singleton = ScanGeometry { elements: 1, matrix, gamma: false, norm: None };
             let mut state = Inventory::default();
-            independent_state_fields(&mut state, singleton, 0, 1);
+            independent_state_fields(&mut state, singleton, 0, 1, false);
             assert!(state.p <= 2 * size_of::<Scan>() as u128 * (state.v + 1));
             assert_eq!(u128::from(append_state_potential(1, usize::from(matrix.is_some()),
-                matrix.is_some()).unwrap()), state.p);
+                matrix.is_some(), 1).unwrap()), state.p);
         }
         // Independent wide oracle: maximum usize counts fit the u64 tariff on
         // 32-bit targets, but must refuse narrowing on 64-bit targets. Sum field
@@ -1288,9 +1318,9 @@ mod tests {
         let expected = 2 * (size_of::<Scan>() as u128 + fixed
             + usize::MAX as u128 * (word + closure));
         match u64::try_from(expected) {
-            Ok(exact) => assert_eq!(append_state_potential(usize::MAX, usize::MAX, true),
+            Ok(exact) => assert_eq!(append_state_potential(usize::MAX, usize::MAX, true, usize::MAX),
                 Ok(exact)),
-            Err(_) => assert_eq!(append_state_potential(usize::MAX, usize::MAX, true),
+            Err(_) => assert_eq!(append_state_potential(usize::MAX, usize::MAX, true, usize::MAX),
                 Err(QuoteError::Bounds)),
         }
     }

@@ -15,7 +15,7 @@ fn frame_digest_shared_scan_single_full_and_split_tail_differential() {
         // Two columns makes the split fixture cross both row and norm-block boundaries.
         let columns = if elements == 4102 { 2 } else { 1 };
         let mut ordinary = Scan::new_typed(elements, Some(columns)).unwrap();
-        let mut candidate = Scan::new_frame_digest_typed(elements, Some(columns)).unwrap();
+        let mut candidate = Scan::new(elements, Some(columns)).unwrap();
         let mut ow = PublicFileWriter::new_computed((elements * 8) as u64).unwrap();
         let mut cw = PublicFileWriter::new_computed((elements * 8) as u64).unwrap();
         let mut on = source_norms::BlockScan::new(elements / columns, columns, 2).unwrap();
@@ -26,14 +26,14 @@ fn frame_digest_shared_scan_single_full_and_split_tail_differential() {
         for count in counts {
             let frame = &bytes[offset * 4..(offset + count) * 4];
             ordinary.append_typed(offset, frame, &mut ow, Some(&mut og), Some(&mut on)).unwrap();
-            candidate.append_frame_digest_typed(offset, frame, &mut cw, Some(&mut cg), Some(&mut cn)).unwrap();
+            candidate.append(offset, frame, &mut cw, Some(&mut cg), Some(&mut cn)).unwrap();
             offset += count;
             let expected: [u8; 32] = Sha256::digest(&encoded[..offset * 8]).into();
             let actual: [u8; 32] = candidate.hash.clone().finalize().into();
             assert_eq!(actual, expected); // excludes unused zero tail of frame buffer
         }
         let ordinary = ordinary.finish_typed().unwrap();
-        let candidate = candidate.finish_frame_digest_typed().unwrap();
+        let candidate = candidate.finish().unwrap();
         assert_eq!(summary_fields(&ordinary), summary_fields(&candidate));
         assert_eq!(og, values);
         assert_eq!(cg, values);
@@ -73,7 +73,7 @@ fn frame_digest_is_encoded_not_raw_signed_zero_and_q18_collision() {
                 let mut gamma = [i64::MIN];
                 let mut norms = source_norms::BlockScan::new(1, 1, 1).unwrap();
                 if candidate {
-                    scan.append_frame_digest_typed(0, &raw, &mut writer, Some(&mut gamma), Some(&mut norms)).unwrap();
+                    scan.append(0, &raw, &mut writer, Some(&mut gamma), Some(&mut norms)).unwrap();
                 } else {
                     scan.append_typed(0, &raw, &mut writer, Some(&mut gamma), Some(&mut norms)).unwrap();
                 }
@@ -100,7 +100,7 @@ fn frame_digest_failure_after_nonempty_prefix_is_terminal_without_output() {
     // accepts one prior frame, then fails after a nonempty second-frame prefix.
     for fault in 0..5 {
         let mut ordinary = Scan::new_typed(4, Some(1)).unwrap();
-        let mut candidate = Scan::new_frame_digest_typed(4, Some(1)).unwrap();
+        let mut candidate = Scan::new(4, Some(1)).unwrap();
         let capacity = if fault == 3 { 8 } else { 32 };
         let mut ow = PublicFileWriter::new_computed(capacity).unwrap();
         let mut cw = PublicFileWriter::new_computed(capacity).unwrap();
@@ -109,7 +109,7 @@ fn frame_digest_failure_after_nonempty_prefix_is_terminal_without_output() {
         let mut on = source_norms::BlockScan::new(rows, 1, 1).unwrap();
         let mut cn = source_norms::BlockScan::new(rows, 1, 1).unwrap();
         ordinary.append_typed(0, &1f32.to_le_bytes(), &mut ow, Some(&mut og), Some(&mut on)).unwrap();
-        candidate.append_frame_digest_typed(0, &1f32.to_le_bytes(), &mut cw, Some(&mut cg), Some(&mut cn)).unwrap();
+        candidate.append(0, &1f32.to_le_bytes(), &mut cw, Some(&mut cg), Some(&mut cn)).unwrap();
         let prior: [u8; 32] = Sha256::digest(ONE.to_le_bytes()).into();
         assert_eq!(<[u8; 32]>::from(ordinary.hash.clone().finalize()), prior);
         assert_eq!(<[u8; 32]>::from(candidate.hash.clone().finalize()), prior);
@@ -120,7 +120,7 @@ fn frame_digest_failure_after_nonempty_prefix_is_terminal_without_output() {
         let bytes: Vec<u8> = [2f32, match fault { 0 => f32::NAN, 4 => f32::MAX, _ => 3f32 }]
             .iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(ordinary.append_typed(1, &bytes, &mut ow, Some(&mut og), Some(&mut on)), Err(Error::Bounds));
-        assert_eq!(candidate.append_frame_digest_typed(1, &bytes, &mut cw, Some(&mut cg), Some(&mut cn)), Err(Error::Bounds));
+        assert!(candidate.append(1, &bytes, &mut cw, Some(&mut cg), Some(&mut cn)).is_err());
         assert_eq!(og, cg);
         assert_eq!(cg[0..2], [ONE, 2 * ONE]);
         assert_eq!((ordinary.offset, ordinary.retired, ordinary.lower, ordinary.upper,
@@ -157,11 +157,11 @@ fn frame_digest_failure_after_nonempty_prefix_is_terminal_without_output() {
             let mut writer = PublicFileWriter::new_computed(24).unwrap();
             let mut gamma = [i64::MIN; 4];
             let result = if frame_digest {
-                scan.append_frame_digest_typed(1, &retry, &mut writer, Some(&mut gamma), None)
+                scan.append(1, &retry, &mut writer, Some(&mut gamma), None).is_err()
             } else {
-                scan.append_typed(1, &retry, &mut writer, Some(&mut gamma), None)
+                scan.append_typed(1, &retry, &mut writer, Some(&mut gamma), None) == Err(Error::Bounds)
             };
-            assert_eq!(result, Err(Error::Bounds));
+            assert!(result);
             assert_eq!(gamma, [i64::MIN; 4]);
             assert_eq!(scan.offset, 1);
             assert!(scan.retired);
@@ -174,7 +174,7 @@ fn frame_digest_failure_after_nonempty_prefix_is_terminal_without_output() {
             assert_eq!(actual, sentinel);
             assert_eq!(snapshot.digest(), <[u8; 32]>::from(Sha256::digest(sentinel)));
         }
-        assert!(matches!(candidate.finish_frame_digest_typed(), Err(Error::Bounds)));
+        assert!(candidate.finish().is_err());
         assert!(matches!(ordinary.finish_typed(), Err(Error::Bounds)));
         // Do not finish/publish either provisional writer. Collector cleanup
         // remains mandatory, including successfully written earlier frames.
@@ -183,7 +183,7 @@ fn frame_digest_failure_after_nonempty_prefix_is_terminal_without_output() {
 }
 
 #[test]
-fn frame_digest_remains_test_only_shared_literal_specialization() {
+fn legacy_frame_digest_uses_shared_literal_specialization() {
     let source = include_str!("compact_publisher_scan.rs");
     let body = source.split("macro_rules! emit_scan {").nth(1).unwrap()
         .split("\n    };\n}").next().unwrap();
@@ -208,9 +208,8 @@ fn frame_digest_remains_test_only_shared_literal_specialization() {
     let write = body.find("writer.write_typed(").unwrap();
     assert!(loop_start < frame_guard && frame_guard < frame_hash && frame_hash < write);
     assert_eq!(body.matches("self.hash.update(&encoded[..bytes.len() * 2]);").count(), 1);
-    // Census every shared-macro invocation, not merely one matching substring.
-    // Whitespace-independent exact arguments pin the sole enabled copy, while
-    // its immediately preceding attribute must remain the test-only boundary.
+    // Pin the enabled specialization; typed and bounded append keep their
+    // existing digest placement and corresponding quotes.
     let enabled: Vec<_> = source.match_indices("emit_scan!(").filter_map(|(start, _)| {
         let invocation = source[start..].split_once(");").unwrap().0;
         let compact = invocation.split_whitespace().collect::<String>();
@@ -219,14 +218,15 @@ fn frame_digest_remains_test_only_shared_literal_specialization() {
     assert_eq!(enabled.len(), 1);
     let (start, invocation) = &enabled[0];
     let expected = stringify! {
-        emit_scan!(new_frame_digest_typed, append_frame_digest_typed, finish_frame_digest_typed,
-            Error, encode_q18_typed, compact_norm_error_typed, compact_write_error_typed, append,
-            Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds,
-            Error::Bounds, Error::Bounds, Error::Bounds, frame_digest = true);
+        emit_scan!(new, append, finish, String, encode_q18, compact_norm_error, compact_write_error, append,
+            "invalid compact source scan shape".into(), "retired compact source scan".into(),
+            "invalid ordered replicated source frame".into(), "public row bound overflow",
+            "public row square bound overflow", "public row energy overflow",
+            "incomplete compact source scan".into(), frame_digest = true);
     }.split_whitespace().collect::<String>();
     let expected = expected.strip_suffix(");").unwrap();
     assert_eq!(invocation, expected);
-    assert!(source[..*start].split_whitespace().collect::<String>().ends_with("#[cfg(test)]"));
+    assert!(!source[..*start].split_whitespace().collect::<String>().ends_with("#[cfg(test)]"));
     assert!(source.split_whitespace().collect::<String>().contains(
         "#[cfg(test)]#[path=\"compact_publisher_scan_frame_digest_tests.rs\"]modframe_digest_tests;"));
 }

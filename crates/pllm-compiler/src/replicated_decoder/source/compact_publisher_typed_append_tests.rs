@@ -623,7 +623,7 @@ fn typed_actual_method_and_lifecycle_bridge_items_have_fixed_error_signatures() 
 }
 
 #[test]
-fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extraction_definitions() {
+fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_definitions() {
     let source = include_str!("../source.rs");
     let scan = include_str!("compact_publisher_scan.rs");
     let compact = include_str!("compact_publisher.rs");
@@ -638,7 +638,7 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
             compact_norm_error, compact_write_error, append, "invalid compact source scan shape".into(),
             "retired compact source scan".into(), "invalid ordered replicated source frame".into(),
             "public row bound overflow", "public row square bound overflow", "public row energy overflow",
-            "incomplete compact source scan".into()); }),
+            "incomplete compact source scan".into(), frame_digest = true); }),
         (compact, stringify! { emit_append_apply!(append_apply, new, append, finish,
             [.map_err(allocation)], new_computed_in, allocation, finish, allocation, [], legacy_append_raw); }),
         (compact, stringify! { emit_append_apply!(append_apply_typed, new_typed, append_typed,
@@ -695,8 +695,8 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
     }));
     // Only these two exact live digest nodes and the pinned scratch selector
     // seam below differ from the frozen scanner.
-    // Legacy invocation above has no frame_digest: retain the LE word update,
-    // omit the frame-tail update. Pin both nodes once and in loop/writer order.
+    // Legacy now batches the same LE bytes before writing. Pin both nodes
+    // once and in loop/writer order; typed paths retain per-word hashing.
     let word_hash = "if !(false $(|| $frame_digest)?) {
                 self.hash.update(word);
             }";
@@ -708,10 +708,9 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
     let production = scan.split("\n#[cfg(test)]\nmod bounded_scan_tests").next().unwrap();
     let production = lexical(production);
     assert_eq!(production.matches("encode_and_append_norm!(").count(), 1);
-    assert_eq!(production.matches("emit_scan!(").count(), 4);
+    assert_eq!(production.matches("emit_scan!(").count(), 3);
     // Check actual invocations, not the macro matcher (which names scratch).
-    // Even the dormant frame-digest specialization in this region must retain
-    // the original stack owner; no production specialization may select reuse.
+    // All production specializations retain the original stack owner.
     for (start, _) in production.match_indices("emit_scan!(") {
         let invocation = production[start..].split_once(");").unwrap().0;
         assert!(!invocation.contains("scratch="));
@@ -725,10 +724,6 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
             Error, encode_q18_typed, compact_norm_error_typed, compact_write_error_typed,
             append_exact, Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds,
             Error::Bounds, Error::Bounds, Error::Bounds); },
-        stringify! { emit_scan!(new_frame_digest_typed, append_frame_digest_typed,
-            finish_frame_digest_typed, Error, encode_q18_typed, compact_norm_error_typed,
-            compact_write_error_typed, append, Error::Bounds, Error::Bounds, Error::Bounds,
-            Error::Bounds, Error::Bounds, Error::Bounds, Error::Bounds, frame_digest = true); },
     ] {
         assert_eq!(production.matches(&lexical(invocation)).count(), 1);
     }
@@ -773,10 +768,10 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
         ("$value", "value"), ("$raw", "raw"), ("$encode", "encode_q18"), ("$scan", "scan"),
         ("$norms", "norms.as_mut()"), ("$offset", "offset"), ("$i", "i"),
         ("$norm_append", "append"), ("$norm_error", "compact_norm_error")]);
-    // Only the exact legacy specialization is compared to the independent body.
+    // Compare the actual legacy specialization to the independent body.
     let expanded_scan = scan.replacen(scan_body, &expanded_scan, 1);
     let scanner = emitter(&expanded_scan, "emit_scan", &[
-        (&lexical(word_hash), "self.hash.update(word);"), (&lexical(frame_hash), ""),
+        (&lexical(word_hash), ""), (&lexical(frame_hash), "self.hash.update(&encoded[..bytes.len() * 2]);"),
         (&lexical(scratch_argument), ""),
         (&lexical(scratch_allocation), "Zeroizing::new([0u8; ENCODED_BYTES])"),
         ("$new", "new"), ("$append", "append"), ("$finish", "finish"),
@@ -819,7 +814,6 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
                 if let Some(g) = gamma.as_mut() { g[offset + i] = value; }
                 let word = value.to_le_bytes();
                 encoded[i * 8..i * 8 + 8].copy_from_slice(&word);
-                self.hash.update(word);
                 self.lower = self.lower.min(value);
                 self.upper = self.upper.max(value);
                 if let Some(columns) = self.columns {
@@ -836,6 +830,7 @@ fn legacy_encoder_scanner_apply_and_entry_tokens_match_independent_pre_extractio
                     }
                 }
             }
+            self.hash.update(&encoded[..bytes.len() * 2]);
             writer.write_typed(&encoded[..bytes.len() * 2]).map_err(compact_write_error)?;
             self.offset += bytes.len() / 4;
             self.retired = false;
