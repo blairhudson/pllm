@@ -1,5 +1,6 @@
 //! Managed retained row release on fixed, authenticated role links.
 use super::*;
+use crate::masked_wire_reference::source_lookup::interval50::ingress;
 use std::time::{Duration, Instant};
 
 const READY: &[u8; 8] = b"PLLMMR01";
@@ -119,6 +120,7 @@ impl<'b, Link: ControlLink> ManagedRequest<'b, Link> {
         let deadline = *deadline;
         live(deadline)?;
         let position = admission.claim(&row, Principal::Dealer)?;
+        let issuance = admission.issuance.ok_or(Error::Context)?;
         let [left, right] = &mut *links;
         let prepared = admission.prepare_claimed(position, row, residual, |row| {
             project(row, [left, right], deadline)
@@ -154,6 +156,9 @@ impl<'b, Link: ControlLink> ManagedRequest<'b, Link> {
         Ok(AcceptedPair {
             dealer: pending.0,
             continuations: links,
+            position,
+            issuance,
+            deadline,
             _lease,
         })
     }
@@ -161,11 +166,159 @@ impl<'b, Link: ControlLink> ManagedRequest<'b, Link> {
 
 /// One accepted pair of opaque continuation endpoints, with dealer material
 /// still in its original owner. No API splits this into individual releases.
-#[allow(dead_code)] // Consumed by a separate native successor in a later slice.
 pub struct AcceptedPair<'b, Link> {
     pub(super) dealer: DealerInput<'b>,
     pub(super) continuations: [Link; 2],
+    position: Position,
+    issuance: [u8; 32],
+    deadline: Instant,
     _lease: Lease<'b>,
+}
+
+/// Fixed successor from authenticated schedule state. The same fresh issuance
+/// and ordered wires must be pinned independently at all three principals.
+#[derive(Clone, Copy)]
+pub struct IntervalPosition {
+    pub issuance: [u8; 32],
+    pub exponent_wire: [u8; 32],
+    pub multiplier_wire: [u8; 32],
+}
+
+/// Additional logical capacity while all retained predecessor owners are live.
+/// Excludes any external transport copies made by a link adapter.
+pub struct IntervalResources {
+    pub dealer: usize,
+    pub evaluator_per_role: usize,
+    pub combined: usize,
+    pub packet_per_role: usize,
+}
+
+impl IntervalResources {
+    pub fn for_link<Link: ControlLink>() -> Result<Self, Error> {
+        let native = ingress::quote().map_err(arithmetic_error)?;
+        let dealer_owner = size_of::<IntervalDealer<'_, Link>>();
+        let evaluator_owner = size_of::<IntervalEvaluator<'_, Link>>();
+        let dealer = native
+            .dealer
+            .checked_add(dealer_owner)
+            .ok_or(Error::Resource)?;
+        let evaluator_per_role = native
+            .evaluator
+            .checked_add(evaluator_owner)
+            .ok_or(Error::Resource)?;
+        let combined = evaluator_owner
+            .checked_mul(2)
+            .and_then(|eval| eval.checked_add(dealer_owner))
+            .and_then(|owners| owners.checked_add(native.combined))
+            .filter(|&bytes| bytes <= crate::shared_allocation::MAX_ALLOCATION_BYTES)
+            .ok_or(Error::Resource)?;
+        Ok(Self {
+            dealer,
+            evaluator_per_role,
+            combined,
+            packet_per_role: ingress::PACKET_BYTES,
+        })
+    }
+}
+
+pub(in crate::masked_wire_reference) struct IntervalMaskLoan<'a> {
+    input: &'a DealerInput<'a>,
+    admission: IntervalReadLoan<'a>,
+}
+
+impl IntervalMaskLoan<'_> {
+    pub(in crate::masked_wire_reference) fn mask(&self) -> u64 {
+        *self.input.mask
+    }
+
+    pub(in crate::masked_wire_reference) fn admission(&self) -> &IntervalReadLoan<'_> {
+        &self.admission
+    }
+}
+
+// Only the accepted/staged control owners mint these local loans. They cannot
+// be decoded from a frame; the evaluator loan carries no mask or scalar.
+pub(in crate::masked_wire_reference) struct IntervalReadLoan<'a> {
+    predecessor: [u8; 32],
+    budget: &'a arithmetic::Budget,
+    principal: Principal,
+}
+
+impl IntervalReadLoan<'_> {
+    pub(in crate::masked_wire_reference) fn admits(
+        &self,
+        predecessor: [u8; 32],
+        budget: &arithmetic::Budget,
+        principal: Principal,
+    ) -> bool {
+        self.predecessor == predecessor
+            && std::ptr::eq(self.budget, budget)
+            && self.principal == principal
+    }
+
+    pub(in crate::masked_wire_reference) fn role(&self) -> Option<u8> {
+        match self.principal {
+            Principal::Evaluator(role) => Some(role),
+            Principal::Dealer => None,
+        }
+    }
+}
+
+/// Dealer custody after issuing both role packets. No mask, packet, or endpoint
+/// accessor; dropping the owner retires both endpoints together.
+#[allow(dead_code)]
+pub struct IntervalDealer<'b, Link> {
+    _material: ingress::DealerMaterial<'b>,
+    _row: AcceptedPair<'b, Link>,
+    _lease: Lease<'b>,
+}
+
+impl<'b, Link: ControlLink> AcceptedPair<'b, Link> {
+    /// Consume an accepted retained position before any Interval50 allocation
+    /// or I/O. Both packets are complete before either is sent; a failed send
+    /// closes both links. Only fresh role-local material crosses those links.
+    pub fn issue_interval(
+        mut self,
+        next: IntervalPosition,
+    ) -> Result<IntervalDealer<'b, Link>, Error> {
+        live(self.deadline)?;
+        let binding = ingress::Binding::new(
+            self.position,
+            self.dealer.binding.digest,
+            self.issuance,
+            next,
+        )
+        .map_err(arithmetic_error)?;
+        let quote = IntervalResources::for_link::<Link>()?;
+        let mut reservation = self
+            ._lease
+            .budget
+            .reserve(quote.dealer)
+            .map_err(arithmetic_error)?;
+        let owner = reservation
+            .split(size_of::<IntervalDealer<'_, Link>>())
+            .map_err(arithmetic_error)?;
+        let loan = IntervalMaskLoan {
+            input: &self.dealer,
+            admission: IntervalReadLoan {
+                predecessor: self.dealer.binding.digest,
+                budget: self._lease.budget,
+                principal: Principal::Dealer,
+            },
+        };
+        let (material, packets) =
+            ingress::issue(loan, binding, reservation).map_err(arithmetic_error)?;
+        for (link, packet) in self.continuations.iter_mut().zip(packets) {
+            live(self.deadline)?;
+            link.send_material(packet.as_bytes(), self.deadline)?;
+        }
+        live(self.deadline)?;
+        Ok(IntervalDealer {
+            _material: material,
+            _row: self,
+            _lease: owner,
+        })
+    }
 }
 
 /// The evaluator-side slot for the same authorized position and issuance.
@@ -211,6 +364,26 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
         staged.link.wait_for_retirement(staged.deadline)
     }
 
+    /// Consume the same local request slot as `run`. Read one fresh role
+    /// packet only after privately staging predecessor custody. No evaluation
+    /// or release occurs here.
+    pub fn stage_interval<Peer>(
+        &mut self,
+        row: ProjectionRow<'_, '_>,
+        peer: &mut Peer,
+        project: impl FnOnce(
+            &mut ProjectionRow<'_, '_>,
+            &mut Link,
+            &mut Peer,
+            Instant,
+        ) -> Result<(), Error>,
+        exchange: impl FnMut(&mut Peer, &[u8], usize, Instant) -> Result<Zeroizing<Vec<u8>>, Error>,
+        expected: IntervalPosition,
+    ) -> Result<IntervalEvaluator<'b, Link>, Error> {
+        self.stage(row, peer, project, exchange)?
+            .read_interval(expected)
+    }
+
     /// A permit authorizes private staging only. The evaluator-only peer
     /// exchange never passes through the dealer link.
     pub(super) fn stage<Peer>(
@@ -238,6 +411,7 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
             return Err(Error::Context);
         };
         let position = admission.claim(&row, Principal::Evaluator(role))?;
+        let issuance = admission.issuance.ok_or(Error::Context)?;
         let storage = admission.reserve_evaluator(row.projection.outputs)?;
         project(&mut row, link, peer, deadline)?;
         let (completed, ready) = admission.evaluate_channel_claimed(
@@ -265,6 +439,8 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
         let mut staged = PrivateStage {
             input: completed.0,
             link,
+            position,
+            issuance,
             deadline,
             _lease,
         };
@@ -283,8 +459,61 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
 pub(super) struct PrivateStage<'b, Link> {
     pub(super) input: EvaluatorInput<'b>,
     pub(super) link: Link,
+    position: Position,
+    issuance: [u8; 32],
     deadline: Instant,
     _lease: Lease<'b>,
+}
+
+/// Fresh evaluator custody of one role's material and its original floor tiles
+/// and masked scalar. Both outputs still require a paired evaluation protocol.
+#[allow(dead_code)]
+pub struct IntervalEvaluator<'b, Link> {
+    _material: ingress::EvaluatorMaterial<'b>,
+    _row: PrivateStage<'b, Link>,
+    _lease: Lease<'b>,
+}
+
+impl<'b, Link: ControlLink> PrivateStage<'b, Link> {
+    pub(super) fn read_interval(
+        mut self,
+        expected: IntervalPosition,
+    ) -> Result<IntervalEvaluator<'b, Link>, Error> {
+        live(self.deadline)?;
+        let binding = ingress::Binding::new(
+            self.position,
+            self.input.binding.digest,
+            self.issuance,
+            expected,
+        )
+        .map_err(arithmetic_error)?;
+        let quote = IntervalResources::for_link::<Link>()?;
+        let mut reservation = self
+            ._lease
+            .budget
+            .reserve(quote.evaluator_per_role)
+            .map_err(arithmetic_error)?;
+        let owner = reservation
+            .split(size_of::<IntervalEvaluator<'_, Link>>())
+            .map_err(arithmetic_error)?;
+        let admission = IntervalReadLoan {
+            predecessor: self.input.binding.digest,
+            budget: self._lease.budget,
+            principal: Principal::Evaluator(self.input.role),
+        };
+        let material = ingress::read(admission, binding, reservation, |bytes| {
+            self.link
+                .read_material(bytes, self.deadline)
+                .map_err(|_| arithmetic::Error::Context)
+        })
+        .map_err(arithmetic_error)?;
+        live(self.deadline)?;
+        Ok(IntervalEvaluator {
+            _material: material,
+            _row: self,
+            _lease: owner,
+        })
+    }
 }
 
 #[cfg(test)]

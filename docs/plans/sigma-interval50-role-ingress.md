@@ -1,5 +1,25 @@
 # Paired Interval50: role-local ingress seam
 
+## Implemented ingress boundary
+
+`retained::AcceptedPair::issue_interval` consumes the managed dealer position
+after both staged receipts. `EvaluatorRequest::stage_interval` imports one
+fresh evaluator bundle using its own staged predecessor and independently
+pinned `IntervalPosition`. The predecessor commitment includes the admitted
+unsigned Q24 geometry and request identity; the successor binds a fresh
+issuance and ordered exponent/multiplier wires. Ingress reserves each owner's
+incremental capacity before any successor material factory or read. The
+retained dealer masks and evaluator floor tiles stay in their original owners.
+
+The fixed 1040-byte record is an existing `material_wire` envelope around the
+744-byte GPU50 key and two 88-byte correction/Select records, exponent first.
+Each child is two correction words, the Select nonce and five Select words.
+Packet import ends at opaque fresh custody; neither evaluator begins the scan
+or publishes a result. A managed two-process evaluation/acknowledgement step
+must still connect the private masked words to the native paired scan, hold
+both outputs until bilateral acceptance and arrange common retirement. The
+width-896 inverse-table continuation remains separate.
+
 The first transport boundary ends at the two **masked** Interval50 outputs:
 exponent in ring13 and normalization multiplier `u` in ring50. It does not
 evaluate the width-dependent inverse table, apply RMSNorm, or extend the D43
@@ -37,7 +57,7 @@ approval.
   `CorrectionFor` and reconstructed `selection::PartyFor` have no fresh
   material codec. Exporting the GPU key alone cannot execute the pair.
 
-## Missing wire contract
+## Wire contract through paired completion
 
 1. **Bind before issuance.** A consuming handoff from the original row-energy
    mask owner authorizes one Interval50 position. A separate consuming handoff

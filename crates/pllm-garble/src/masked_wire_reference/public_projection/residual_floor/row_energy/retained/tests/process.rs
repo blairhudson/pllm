@@ -23,7 +23,26 @@ const LATE: &str = "late-disconnect";
 const REPEAT: &str = "repeated-ready";
 const FOREIGN: &str = "foreign-ready";
 const SECOND_PERMIT: &str = "second-permit-write";
+const INTERVAL: &str = "interval-ingress";
+const INTERVAL_DEALER_SHORT: &str = "interval-dealer-one-byte-short";
+const INTERVAL_EVALUATOR_SHORT: &str = "interval-evaluator-one-byte-short";
+const INTERVAL_WRONG_ROLE: &str = "interval-wrong-role";
+const INTERVAL_WRONG_REQUEST: &str = "interval-wrong-request";
+const INTERVAL_TRUNCATED: &str = "interval-truncated";
+const INTERVAL_BAD_MULTIPLIER: &str = "interval-bad-multiplier";
 const TERMINAL_ORACLE: u8 = 1;
+
+fn interval_case(case: &str) -> bool {
+    case.starts_with("interval-")
+}
+
+fn interval_position(issuance: [u8; 32]) -> IntervalPosition {
+    IntervalPosition {
+        issuance: Sha256::digest(issuance).into(),
+        exponent_wire: [13; 32],
+        multiplier_wire: [50; 32],
+    }
+}
 
 fn row<'p>(source: &'p TiledProjection<'_>) -> ProjectionRow<'p, 'p> {
     source
@@ -57,6 +76,7 @@ struct Trace {
     permit_writes: Cell<usize>,
     left_staged: Cell<bool>,
     second_write_failed: Cell<bool>,
+    interval_packets: Cell<usize>,
 }
 
 struct Link {
@@ -134,12 +154,48 @@ impl ControlLink for Link {
     }
 
     fn read_material(&mut self, bytes: &mut [u8], deadline: Instant) -> Result<(), Error> {
+        assert!(
+            !(self.case == INTERVAL_EVALUATOR_SHORT && self.role == 1 && bytes.len() == 1040),
+            "under-capacity import read material"
+        );
         bound(&self.socket, deadline)?;
         self.socket.read_exact(bytes).map_err(|_| Error::Context)
     }
 
     fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
         bound(&self.socket, deadline)?;
+        if let Some(trace) = &self.dealer_trace {
+            if bytes.starts_with(b"PLLMIV01") {
+                trace.interval_packets.set(trace.interval_packets.get() + 1);
+                if self.case == INTERVAL_TRUNCATED && self.role == 1 {
+                    self.socket
+                        .write_all(&bytes[..bytes.len() - 1])
+                        .map_err(|_| Error::Context)?;
+                    return self
+                        .socket
+                        .shutdown(Shutdown::Write)
+                        .map_err(|_| Error::Context);
+                }
+                if self.role == 1
+                    && matches!(
+                        self.case.as_str(),
+                        INTERVAL_WRONG_ROLE | INTERVAL_WRONG_REQUEST | INTERVAL_BAD_MULTIPLIER
+                    )
+                {
+                    let mut foreign = Zeroizing::new(bytes.to_vec());
+                    let checksum = foreign.len() - 32;
+                    match self.case.as_str() {
+                        INTERVAL_WRONG_ROLE => foreign[9] ^= 1,
+                        INTERVAL_WRONG_REQUEST => foreign[16] ^= 1,
+                        INTERVAL_BAD_MULTIPLIER => foreign[checksum - 1] |= 0x80,
+                        _ => unreachable!(),
+                    }
+                    let digest = Sha256::digest(&foreign[..checksum]);
+                    foreign[checksum..].copy_from_slice(&digest);
+                    return self.socket.write_all(&foreign).map_err(|_| Error::Context);
+                }
+            }
+        }
         self.socket.write_all(bytes).map_err(|_| Error::Context)
     }
 
@@ -294,7 +350,37 @@ fn evaluator() {
         ),
         Err(Error::Consumed)
     ));
-    if case == SUCCESS || (case == SECOND_PERMIT && role == 0) {
+    if interval_case(&case) {
+        let staged = result.unwrap();
+        let quote = IntervalResources::for_link::<Link>().unwrap();
+        assert_eq!(quote.packet_per_role, 1040);
+        let short = case == INTERVAL_EVALUATOR_SHORT && role == 1;
+        let live_before = budget.used_bytes();
+        let fill = budget
+            .reserve((64 << 20) - live_before - quote.evaluator_per_role + usize::from(short))
+            .unwrap();
+        let imported = staged.read_interval(interval_position(issuance));
+        if short {
+            assert!(matches!(imported, Err(Error::Resource)));
+        } else if case == INTERVAL_DEALER_SHORT
+            || (role == 1
+                && matches!(
+                    case.as_str(),
+                    INTERVAL_WRONG_ROLE
+                        | INTERVAL_WRONG_REQUEST
+                        | INTERVAL_TRUNCATED
+                        | INTERVAL_BAD_MULTIPLIER
+                ))
+        {
+            assert!(matches!(imported, Err(Error::Context)));
+        } else {
+            let imported = imported.unwrap();
+            assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
+            assert!(budget.used_bytes() > live_before);
+            drop(imported);
+        }
+        drop(fill);
+    } else if case == SUCCESS || (case == SECOND_PERMIT && role == 0) {
         let mut staged = result.unwrap();
         assert!(budget.used_bytes() > 0);
         if case == SUCCESS {
@@ -349,6 +435,23 @@ impl Drop for Worker {
 
 #[test]
 fn retained_width_896_cross_process() {
+    run_process_cases(&[SUCCESS, LATE, REPEAT, FOREIGN, SECOND_PERMIT]);
+}
+
+#[test]
+fn retained_width_896_interval_ingress() {
+    run_process_cases(&[
+        INTERVAL,
+        INTERVAL_DEALER_SHORT,
+        INTERVAL_EVALUATOR_SHORT,
+        INTERVAL_WRONG_ROLE,
+        INTERVAL_WRONG_REQUEST,
+        INTERVAL_TRUNCATED,
+        INTERVAL_BAD_MULTIPLIER,
+    ]);
+}
+
+fn run_process_cases(cases: &[&str]) {
     let executable = std::env::current_exe().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
     let child_name = format!("{module}::evaluator");
@@ -359,7 +462,7 @@ fn retained_width_896_cross_process() {
     let residual = (0..WIDTH)
         .map(|index| [low, high, -4097, -1][index % 4])
         .collect::<Vec<_>>();
-    for case in [SUCCESS, LATE, REPEAT, FOREIGN, SECOND_PERMIT] {
+    for &case in cases {
         let deadline = Instant::now() + Duration::from_secs(90);
         let oracle = tempfile::tempdir().unwrap();
         let paths = [0, 1].map(|role| oracle.path().join(role.to_string()));
@@ -393,31 +496,68 @@ fn retained_width_896_cross_process() {
         });
         let mut request =
             ManagedRequest::new(POSITION, &source, issuance, &budget, links, deadline).unwrap();
-        let mut accepted = request.finish(row(&source), &residual, issue_projection);
+        let accepted = request.finish(row(&source), &residual, issue_projection);
         assert!(matches!(
             request.finish(row(&source), &residual, |_, _, _| panic!(
                 "replayed producer I/O"
             )),
             Err(Error::Consumed)
         ));
-        if let Ok(pair) = &mut accepted {
-            assert_eq!(case, SUCCESS);
-            assert!(paths.iter().all(|path| !path.exists()));
-            // Test-only terminal consumer. Neither evaluator receives this
-            // signal until the request gate has accepted both receipts.
-            for link in &mut pair.continuations {
-                link.send_material(&[TERMINAL_ORACLE], deadline).unwrap();
-                link.socket.shutdown(Shutdown::Write).unwrap();
+        // Keep the dealer links open through the child imports; no evaluator
+        // result or scalar is sent back or saved by the interval cases.
+        let (accepted, interval) = if interval_case(case) {
+            let quote = IntervalResources::for_link::<Link>().unwrap();
+            assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
+            let pair = accepted.ok().unwrap();
+            let short = case == INTERVAL_DEALER_SHORT;
+            let fill = budget
+                .reserve((64 << 20) - budget.used_bytes() - quote.dealer + usize::from(short))
+                .unwrap();
+            let interval = pair.issue_interval(interval_position(issuance));
+            (None, Some((interval, fill)))
+        } else {
+            let mut accepted = accepted;
+            if let Ok(pair) = &mut accepted {
+                assert_eq!(case, SUCCESS);
+                assert!(paths.iter().all(|path| !path.exists()));
+                // Test-only terminal consumer. Neither evaluator receives this
+                // signal until the request gate has accepted both receipts.
+                for link in &mut pair.continuations {
+                    link.send_material(&[TERMINAL_ORACLE], deadline).unwrap();
+                    link.socket.shutdown(Shutdown::Write).unwrap();
+                }
             }
-        }
+            (Some(accepted), None)
+        };
         for worker in [&mut left_worker, &mut right_worker] {
             worker.join(deadline, case);
         }
-        if case == SUCCESS {
+        if let Some((interval, fill)) = interval {
+            if case == INTERVAL_DEALER_SHORT {
+                assert!(matches!(interval, Err(Error::Resource)));
+                assert_eq!(trace.interval_packets.get(), 0);
+            } else {
+                // Evaluator short can close its link before the second write.
+                if case != INTERVAL_EVALUATOR_SHORT {
+                    assert!(interval.is_ok());
+                    assert_eq!(trace.interval_packets.get(), 2);
+                } else {
+                    assert!(matches!(interval, Ok(_) | Err(Error::Context)));
+                    assert!((1..=2).contains(&trace.interval_packets.get()));
+                }
+                assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
+            }
+            drop(interval);
+            drop(fill);
+            assert!(
+                paths.iter().all(|path| !path.exists()),
+                "{case}: scalar export"
+            );
+        } else if case == SUCCESS {
             assert_eq!(trace.permit_writes.get(), 2);
-            check_terminal_oracle(accepted.unwrap().dealer, paths, &residual);
+            check_terminal_oracle(accepted.unwrap().ok().unwrap().dealer, paths, &residual);
         } else {
-            assert!(matches!(accepted, Err(Error::Context)), "{case}");
+            assert!(matches!(accepted, Some(Err(Error::Context))), "{case}");
             let late_write = case == SECOND_PERMIT;
             assert_eq!(trace.permit_writes.get(), usize::from(late_write), "{case}");
             assert_eq!(trace.left_staged.get(), late_write, "{case}");

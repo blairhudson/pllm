@@ -228,6 +228,7 @@ pub struct PartyFor<C: AllocationContext> {
     boundary: Boundary,
     spec: Spec,
     binding: [u8; 32],
+    nonce: [u8; 32],
     state: Option<Execution>,
     // Fields drop in declaration order: erase/deallocate before refund.
     lease: LeaseFor<C>,
@@ -441,6 +442,7 @@ pub(super) fn issue_reserved_with<C: AllocationContext>(
                 boundary,
                 spec,
                 binding,
+                nonce,
                 state: Some(left),
                 lease: a,
             },
@@ -449,6 +451,7 @@ pub(super) fn issue_reserved_with<C: AllocationContext>(
                 boundary,
                 spec,
                 binding,
+                nonce,
                 state: Some(right),
                 lease: b,
             },
@@ -492,6 +495,57 @@ fn evaluate(id: u8, bits: u8, bhat: u64, xhat: u64, words: &[u64; 5]) -> u64 {
 }
 
 impl<C: AllocationContext> PartyFor<C> {
+    pub(super) const FRESH_LANE_BYTES: usize = 32 + 5 * 8;
+
+    pub(super) fn write_fresh_lane(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        let state = self.state.as_ref().ok_or(Error::Consumed)?;
+        if self.boundary != Boundary::Reconstructed || self.spec.lanes != 1 || state.begun {
+            return Err(Error::Context);
+        }
+        out.extend_from_slice(&self.nonce);
+        for word in &state.material[0] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_fresh_lane(
+        spec: Spec,
+        context: Context,
+        role: u8,
+        bytes: &[u8],
+        lease: LeaseFor<C>,
+    ) -> Result<Self, Error> {
+        let boundary = Boundary::Reconstructed;
+        let quote = resources_for_context::<C>(spec, boundary)?;
+        context.validate(spec.lanes)?;
+        if role > 1 || spec.lanes != 1 || bytes.len() != Self::FRESH_LANE_BYTES {
+            return Err(Error::Context);
+        }
+        if lease.bytes != quote.party_reservation_bytes {
+            return Err(Error::Resource);
+        }
+        let nonce = bytes[..32].try_into().unwrap();
+        let words = crate::material_wire::decode_fixed_words::<5>(&bytes[32..], spec.bits)?;
+        let budget = lease.budget.budget();
+        let mut material = Zeroizing::new(allocate(1, budget)?);
+        material.push(*words);
+        Ok(Self {
+            id: role,
+            boundary,
+            spec,
+            binding: binding(spec, context, nonce),
+            nonce,
+            state: Some(Execution {
+                material,
+                local: zeros(1, budget)?,
+                input_digest: [0; 32],
+                begun: false,
+            }),
+            lease,
+        })
+    }
+
     /// Private invocation identity for owning-region deferred-output checks.
     pub(super) fn internal_binding(&self) -> [u8; 32] {
         self.binding

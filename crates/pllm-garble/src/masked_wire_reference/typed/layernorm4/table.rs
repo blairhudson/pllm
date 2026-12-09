@@ -175,7 +175,7 @@ pub(super) fn reservation_bytes<C: AllocationContext>() -> Result<usize, Error> 
 
 #[derive(Clone, Copy)]
 #[allow(dead_code)] // Actual future interval metadata, not an active scanner or signed certificate.
-pub(super) struct IntervalEntry {
+pub(in crate::masked_wire_reference) struct IntervalEntry {
     pub start: u64,
     pub end: u64,
     pub exponent: u64,
@@ -183,7 +183,7 @@ pub(super) struct IntervalEntry {
 }
 
 #[cfg_attr(not(test), allow(dead_code))] // Fixed interval inventory; paired scanner not yet issued.
-pub(super) fn intervals() -> [IntervalEntry; 51] {
+pub(in crate::masked_wire_reference) fn intervals() -> [IntervalEntry; 51] {
     std::array::from_fn(|i| {
         if i == 0 {
             IntervalEntry {

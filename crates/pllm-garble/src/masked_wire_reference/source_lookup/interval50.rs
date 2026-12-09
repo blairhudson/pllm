@@ -10,6 +10,8 @@ use std::alloc::Layout;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
+pub(in crate::masked_wire_reference) mod ingress;
+
 fn spec(bits: u8) -> Spec {
     Spec {
         index_bits: 50,
@@ -204,6 +206,7 @@ struct IssueControls<'a, C: AllocationContext> {
     tickets: [IntervalKeyLane; 2],
     seals: [IntervalIssueSeal; 2],
     finished: [correction::CorrectionResult<C>; 2],
+    material: Result<Issued<C>, Error>,
     result: Result<(MasksFor<C>, [PartyFor<C>; 2]), Error>,
     split_results: [Result<LeaseFor<C>, Error>; 8],
     query: Resources,
@@ -315,14 +318,7 @@ pub(in crate::masked_wire_reference) fn issue_reserved_with<C: AllocationContext
     context[0].validate(1)?;
     context[1].validate(1)?;
     let entries = loan.interval_entries();
-    let mut hash = Sha256::new();
-    hash.update(b"pllm.sigma.interval51.gpu127.r50.e13-u50.v1");
-    for entry in &entries {
-        for word in entry {
-            hash.update(word.to_le_bytes());
-        }
-    }
-    let payload_hash: [u8; 32] = hash.finalize().into();
+    let payload_hash = payload_identity(&entries);
     let declaration_lease = reservation.split(declaration_bytes::<C>()?)?;
     reservation.budget.budget().allocation()?;
     let source = Arc::new(DeclarationFor {
@@ -336,46 +332,17 @@ pub(in crate::masked_wire_reference) fn issue_reserved_with<C: AllocationContext
     let right = reservation.split(scanner_party)?;
     let ca = reservation.split(q.child[0].combined)?;
     let cb = reservation.split(q.child[1].combined)?;
-    // Split entire child aggregates directly. No guard extraction, merge,
-    // refund or reserve-again is necessary to obtain their ORIGINAL leases.
-    let mut a =
-        correction::prepare_validated(correction::ValidatedDescriptor::interval50(13)?, ca)?;
-    let mut b =
-        correction::prepare_validated(correction::ValidatedDescriptor::interval50(50)?, cb)?;
-    // ALL resources/splits are prepaid before the first entropy byte. Exactly
-    // nonce -> ONE GPU pair -> exp four draws -> u four draws -> both Selects.
-    let mut nonce = Zeroizing::new([0; 32]);
-    fill(&mut nonce[..])?;
-    let [k0, k1] = GpuKey::issue_with(
-        Profile::new(50).map_err(gpu_error)?,
-        0u64.wrapping_sub(loan.mask()) & mask(50),
-        |bytes| fill(bytes).map_err(|_| gpu127::Error::Randomness),
-    )
-    .map_err(gpu_error)?;
-    let bindings = std::array::from_fn(|i| {
-        invocation_binding(
-            spec(if i == 0 { 13 } else { 50 }),
-            context[i],
-            payload_hash,
-            *nonce,
-        )
-    });
-    a.push_interval_keypair(IntervalKeyLane { output_bits: 13 }, &mut fill)?;
-    b.push_interval_keypair(IntervalKeyLane { output_bits: 50 }, &mut fill)?;
-    let (ma, [a0, a1]) = a.finish_interval(
-        IntervalIssueSeal {
-            spec: spec(13),
-            binding: bindings[0],
-            select: select_context(context[0], bindings[0]),
-        },
-        &mut fill,
-    )?;
-    let (mb, [b0, b1]) = b.finish_interval(
-        IntervalIssueSeal {
-            spec: spec(50),
-            binding: bindings[1],
-            select: select_context(context[1], bindings[1]),
-        },
+    let Issued {
+        keys: [k0, k1],
+        masks,
+        parties: [[a0, b0], [a1, b1]],
+        bindings,
+    } = issue_material(
+        loan.mask(),
+        context,
+        payload_hash,
+        [ca, cb],
+        None,
         &mut fill,
     )?;
     let make = |role, key, children, mut lease: LeaseFor<C>| -> Result<PartyFor<C>, Error> {
@@ -401,12 +368,79 @@ pub(in crate::masked_wire_reference) fn issue_reserved_with<C: AllocationContext
     let p1 = make(1, k1, [a1, b1], right)?;
     Ok((
         MasksFor {
-            children: [ma, mb],
+            children: masks,
             source,
             lease: reservation,
         },
         [p0, p1],
     ))
+}
+
+fn payload_identity(entries: &[[u64; 4]; 51]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"pllm.sigma.interval51.gpu127.r50.e13-u50.v1");
+    for entry in entries {
+        for word in entry {
+            hash.update(word.to_le_bytes());
+        }
+    }
+    hash.finalize().into()
+}
+
+fn seals(contexts: [Context; 2], table: [u8; 32], nonce: [u8; 32]) -> [IntervalIssueSeal; 2] {
+    std::array::from_fn(|index| {
+        let spec = spec([13, 50][index]);
+        let context = contexts[index];
+        let binding = invocation_binding(spec, context, table, nonce);
+        IntervalIssueSeal {
+            spec,
+            binding,
+            select: select_context(context, binding),
+        }
+    })
+}
+
+struct Issued<C: AllocationContext> {
+    keys: [GpuKey; 2],
+    masks: [correction::CorrectionMasksFor<C>; 2],
+    parties: [[correction::CorrectionFor<C>; 2]; 2],
+    bindings: [[u8; 32]; 2],
+}
+
+fn issue_material<C: AllocationContext>(
+    input_mask: u64,
+    contexts: [Context; 2],
+    table: [u8; 32],
+    [ca, cb]: [LeaseFor<C>; 2],
+    admitted_nonce: Option<[u8; 32]>,
+    fill: &mut impl FnMut(&mut [u8]) -> Result<(), Error>,
+) -> Result<Issued<C>, Error> {
+    let mut a =
+        correction::prepare_validated(correction::ValidatedDescriptor::interval50(13)?, ca)?;
+    let mut b =
+        correction::prepare_validated(correction::ValidatedDescriptor::interval50(50)?, cb)?;
+    let mut nonce = Zeroizing::new(admitted_nonce.unwrap_or([0; 32]));
+    if admitted_nonce.is_none() {
+        fill(&mut nonce[..])?;
+    }
+    let keys = GpuKey::issue_with(
+        Profile::new(50).map_err(gpu_error)?,
+        0u64.wrapping_sub(input_mask) & mask(50),
+        |bytes| fill(bytes).map_err(|_| gpu127::Error::Randomness),
+    )
+    .map_err(gpu_error)?;
+    let [sa, sb] = seals(contexts, table, *nonce);
+    let bindings = [sa.binding, sb.binding];
+    a.push_interval_keypair(IntervalKeyLane { output_bits: 13 }, fill)?;
+    b.push_interval_keypair(IntervalKeyLane { output_bits: 50 }, fill)?;
+    let (ma, [a0, a1]) = a.finish_interval(sa, &mut *fill)?;
+    let (mb, [b0, b1]) = b.finish_interval(sb, fill)?;
+    Ok(Issued {
+        keys,
+        masks: [ma, mb],
+        parties: [[a0, b0], [a1, b1]],
+        bindings,
+    })
 }
 
 struct AbortOnDrop<'a, C: AllocationContext> {

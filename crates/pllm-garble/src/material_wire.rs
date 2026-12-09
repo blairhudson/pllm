@@ -184,6 +184,25 @@ pub(crate) fn packet<'b>(
         .filter(|n| *n <= MAX_ALLOCATION_BYTES)
         .ok_or(Error::Resource)?;
     let lease = budget.reserve(len)?;
+    packet_reserved(magic, kind, role, binding, nonce, body, lease, write)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn packet_reserved<'b>(
+    magic: &[u8; 8],
+    kind: u8,
+    role: u8,
+    binding: [u8; 32],
+    nonce: [u8; 32],
+    body: usize,
+    lease: Lease<'b>,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), Error>,
+) -> Result<MaterialPacket<'b>, Error> {
+    let len = body
+        .checked_add(ENVELOPE_BYTES)
+        .filter(|n| *n <= MAX_ALLOCATION_BYTES && *n == lease.bytes)
+        .ok_or(Error::Resource)?;
+    let budget = lease.budget;
     let mut bytes = Zeroizing::new(allocate(len, budget)?);
     bytes.extend_from_slice(magic);
     bytes.extend_from_slice(&[kind, role, 0, 0, 0, 0, 0, 0]);
