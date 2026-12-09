@@ -10,12 +10,16 @@ use std::{
     time::Duration,
 };
 
+mod rmsnorm;
+
 const MEMORY: usize = 64 << 20;
 const Q24: i64 = 1 << 24;
 const Q12: i64 = 1 << 12;
 const FLOOR_ENERGY: &str = "floor-energy";
 const INTERVAL: &str = "interval";
 const LATE: &str = "late-receipt";
+const RMSNORM: &str = "rmsnorm";
+const GAMMA_LATE: &str = "gamma-late-receipt";
 const WRONG_PIN: &str = "wrong-pin";
 const WRONG_ROLE: &str = "wrong-role";
 const SHORT: &str = "projection-preflight-short";
@@ -101,7 +105,11 @@ fn generated_evaluator() {
     let dealer = UnixStream::from(io::stdin().as_fd().try_clone_to_owned().unwrap());
     let peer = UnixStream::from(io::stderr().as_fd().try_clone_to_owned().unwrap());
     let mut link = Link::new(dealer, role);
-    link.lose_receipt = case == LATE && role == 1;
+    link.lose_receipt = match (role, case.as_str()) {
+        (1, LATE) => Some(b"PLLMIS01"),
+        (1, GAMMA_LATE) => Some(b"PLLMGS01"),
+        _ => None,
+    };
     let wrong_pin = case == WRONG_PIN && role == 1;
     if wrong_pin {
         schedule.pin.commitment[0] ^= 1;
@@ -148,6 +156,8 @@ fn generated_evaluator() {
                     std::iter::once(&*row.input.word)
                         .chain(row.input.floors.tiles.iter().flat_map(|tile| tile.values())),
                 );
+            } else if matches!(case.as_str(), RMSNORM | GAMMA_LATE) {
+                rmsnorm::evaluate(row, &mut peer, schedule, &budget, &case).unwrap();
             } else {
                 let pending = row
                     .read_interval(next)
@@ -207,7 +217,7 @@ impl Worker {
             .1;
         Self(
             Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--ignored"])
+                .args(["--exact", test, "--ignored", "--nocapture"])
                 .env("PLLM_GENERATED_ROW_ROLE", role.to_string())
                 .env("PLLM_GENERATED_ROW_CASE", case)
                 .env("PLLM_GENERATED_ROW_ISSUANCE", hex)
@@ -252,7 +262,16 @@ fn generated_width_896_cross_process() {
     let weights = weights();
     let projection = TiledProjection::new(2, WIDTH, &weights, 1, 1).unwrap();
     let residual = residual();
-    for case in [FLOOR_ENERGY, INTERVAL, LATE, WRONG_PIN, WRONG_ROLE, SHORT] {
+    for case in [
+        FLOOR_ENERGY,
+        INTERVAL,
+        LATE,
+        RMSNORM,
+        GAMMA_LATE,
+        WRONG_PIN,
+        WRONG_ROLE,
+        SHORT,
+    ] {
         let budget = arithmetic::Budget::new(MEMORY).unwrap();
         let issuance = fresh();
         let schedule = schedule(&projection, issuance);
@@ -317,6 +336,24 @@ fn generated_width_896_cross_process() {
                 words[0].wrapping_sub(*pair.dealer.mask) & (RING - 1),
                 16_376
             );
+        } else if matches!(case, RMSNORM | GAMMA_LATE) {
+            let result = rmsnorm::issue(pair.unwrap(), schedule, &budget);
+            assert!(paths.iter().all(|path| !path.exists()));
+            assert_eq!(trace.interval_receipts.get(), 2);
+            if case == RMSNORM {
+                let mut accepted = result.unwrap();
+                assert_eq!(trace.gamma_receipts.get(), 0b11);
+                assert!(budget.used_bytes() > 0);
+                let masks = accepted.terminal_oracle(TERMINAL).unwrap();
+                for worker in &mut workers {
+                    worker.reap(deadline, case);
+                }
+                rmsnorm::compare(read_oracles::<WIDTH>(&paths), &masks);
+                accepted.retire();
+            } else {
+                assert!(matches!(result, Err(Error::Context)));
+                assert_eq!(trace.gamma_receipts.get(), 0b01);
+            }
         } else {
             let mut interval = pair.unwrap().issue_interval(schedule.next).unwrap();
             let accepted = interval.accept();
@@ -344,7 +381,7 @@ fn generated_width_896_cross_process() {
         for worker in &mut workers {
             worker.reap(deadline, case);
         }
-        if !matches!(case, FLOOR_ENERGY | INTERVAL) {
+        if !matches!(case, FLOOR_ENERGY | INTERVAL | RMSNORM) {
             assert!(
                 paths.iter().all(|path| !path.exists()),
                 "{case}: released output"

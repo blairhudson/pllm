@@ -353,13 +353,14 @@ struct Link {
     socket: UnixStream,
     role: u8,
     trace: Rc<Trace>,
-    lose_receipt: bool,
+    lose_receipt: Option<&'static [u8; 8]>,
 }
 
 #[derive(Default)]
 struct Trace {
     sent_material: Cell<usize>,
     interval_receipts: Cell<usize>,
+    gamma_receipts: Cell<u8>,
 }
 
 impl Link {
@@ -368,7 +369,7 @@ impl Link {
             socket,
             role,
             trace: Rc::default(),
-            lose_receipt: false,
+            lose_receipt: None,
         }
     }
 }
@@ -381,11 +382,19 @@ impl ControlLink for Link {
                 .interval_receipts
                 .set(self.trace.interval_receipts.get() + 1);
         }
+        if frame.starts_with(b"PLLMGS01") {
+            let received = self.trace.gamma_receipts.get();
+            assert_eq!(received, (1 << self.role) - 1);
+            self.trace.gamma_receipts.set(received | (1 << self.role));
+        }
         Ok(())
     }
 
     fn send_control(&mut self, frame: &ControlFrame, deadline: Instant) -> Result<(), Error> {
-        if self.lose_receipt && frame.starts_with(b"PLLMIS01") {
+        if self
+            .lose_receipt
+            .is_some_and(|kind| frame.starts_with(kind))
+        {
             self.socket
                 .shutdown(Shutdown::Write)
                 .map_err(|_| Error::Context)?;
