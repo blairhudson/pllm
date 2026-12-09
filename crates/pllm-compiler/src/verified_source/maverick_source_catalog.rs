@@ -2,8 +2,9 @@
 //! catalog. The resulting inventory describes windows; it admits no execution.
 use super::*;
 use pllm_core::maverick_batch::window_plan::{
-    Inventory, OriginalMatrix, Refused, Summary, Use, MAX_RECORDS,
+    CapsuleGrid, CapsuleTile, Inventory, OriginalMatrix, Refused, Summary, Use, MAX_RECORDS,
 };
+use pllm_core::maverick_batch::BATCH_SIZE;
 use pllm_models::ModelOperator;
 
 #[derive(Debug)]
@@ -19,10 +20,16 @@ impl From<Error> for JoinError {
 }
 
 pub(super) struct Catalog<'r> {
-    matrices: Vec<OriginalMatrix>,
+    originals: Originals<'r>,
     summary: Summary,
+}
+
+struct Originals<'r> {
+    matrices: Vec<OriginalMatrix>,
+    plan: [u8; 32],
+    has_bf16: bool,
     // Result storage retires first. No source/tensor authority is exported.
-    _reader: &'r RawReader,
+    reader: &'r RawReader,
     _charge: OwnedExternalCharge,
 }
 
@@ -32,10 +39,77 @@ impl Catalog<'_> {
     }
 }
 
-impl Drop for Catalog<'_> {
+impl Drop for Originals<'_> {
     fn drop(&mut self) {
         // Keep the reader borrow live until metadata retirement, as RawTensor does.
     }
+}
+
+/// Dtype check only. Even matching weights still need source pin, exact
+/// numeric/range premises, and materialization admission before execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BodyDtype {
+    IneligibleBf16,
+    BlockScaledE4m3Fn,
+}
+
+pub(super) struct LayerCatalog<'r> {
+    originals: Originals<'r>,
+    tiles: u64,
+    batches: u64,
+}
+
+pub(super) struct LayerBatch<'a> {
+    pub(super) original: &'a OriginalMatrix,
+    pub(super) tile: CapsuleTile,
+    pub(super) positions: [u64; BATCH_SIZE],
+}
+
+impl LayerCatalog<'_> {
+    pub(super) fn tile_count(&self) -> u64 {
+        self.tiles
+    }
+
+    pub(super) fn batch_count(&self) -> u64 {
+        self.batches
+    }
+
+    pub(super) fn body_dtype(&self) -> BodyDtype {
+        if self.originals.has_bf16 {
+            BodyDtype::IneligibleBf16
+        } else {
+            BodyDtype::BlockScaledE4m3Fn
+        }
+    }
+
+    pub(super) fn batch(&self, mut ordinal: u64) -> Result<LayerBatch<'_>, JoinError> {
+        // Each lookup pays for a bounded scan; keeping a catalog must not give
+        // unlimited free derivation or detach batches from the reader charge.
+        let work = 128 + self.originals.matrices.len() as u64 * 512;
+        self.originals.reader.prepay_bootstrap(work)?;
+        if ordinal >= self.batches {
+            return Err(JoinError::Planner(Refused::Order));
+        }
+        for original in &self.originals.matrices {
+            let grid = CapsuleGrid::new(original).map_err(JoinError::Planner)?;
+            if ordinal < grid.batch_count() {
+                let (tile, positions) = grid.batch(ordinal).map_err(JoinError::Planner)?;
+                return Ok(LayerBatch {
+                    original,
+                    tile,
+                    positions,
+                });
+            }
+            ordinal -= grid.batch_count();
+        }
+        Err(JoinError::Planner(Refused::Order))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scope {
+    Prefill,
+    Layer(u64),
 }
 
 // Distinct from the weight query's entry price. Covers scalar quotation,
@@ -45,6 +119,12 @@ const CONTROL_BYTES: usize = layout_sum([
     layout_mul(4, size_of::<RawRegistration<'static>>()),
     layout_mul(4, size_of::<Catalog<'static>>()),
     layout_mul(4, size_of::<Result<Catalog<'static>, JoinError>>()),
+    layout_mul(4, size_of::<Originals<'static>>()),
+    layout_mul(4, size_of::<Result<Originals<'static>, JoinError>>()),
+    layout_mul(4, size_of::<LayerCatalog<'static>>()),
+    layout_mul(4, size_of::<Result<LayerCatalog<'static>, JoinError>>()),
+    layout_mul(4, size_of::<CapsuleGrid>()),
+    layout_mul(4, size_of::<Result<LayerBatch<'static>, JoinError>>()),
     layout_mul(4, size_of::<Inventory<'static>>()),
     layout_mul(4, size_of::<Result<Inventory<'static>, Refused>>()),
     layout_mul(4, size_of::<Sha256>()),
@@ -83,6 +163,48 @@ pub(super) fn join<'r>(
     approved_lock: [u8; 32],
     ordinals: &[usize],
 ) -> Result<Catalog<'r>, JoinError> {
+    let originals = collect(reader, approved_lock, ordinals, Scope::Prefill)?;
+    let summary = Inventory::new(
+        originals.plan,
+        &originals.matrices,
+        originals.matrices.len() as u64,
+    )
+    .map_err(JoinError::Planner)?
+    .summary();
+    Ok(Catalog { originals, summary })
+}
+
+/// Describes every original body projection of one sealed semantic layer.
+/// `ordinals` must match the original graph's complete projection order.
+pub(super) fn join_layer<'r>(
+    reader: &'r RawReader,
+    approved_lock: [u8; 32],
+    layer: u64,
+    ordinals: &[usize],
+) -> Result<LayerCatalog<'r>, JoinError> {
+    let originals = collect(reader, approved_lock, ordinals, Scope::Layer(layer))?;
+    let mut tiles = 0u64;
+    let mut batches = 0u64;
+    for original in &originals.matrices {
+        let grid = CapsuleGrid::new(original).map_err(JoinError::Planner)?;
+        tiles = tiles.checked_add(grid.tile_count()).ok_or(Error::Bounds)?;
+        batches = batches
+            .checked_add(grid.batch_count())
+            .ok_or(Error::Bounds)?;
+    }
+    Ok(LayerCatalog {
+        originals,
+        tiles,
+        batches,
+    })
+}
+
+fn collect<'r>(
+    reader: &'r RawReader,
+    approved_lock: [u8; 32],
+    ordinals: &[usize],
+    scope: Scope,
+) -> Result<Originals<'r>, JoinError> {
     reader.prepay_bootstrap(ENTRY_WORK)?;
     let (charge, operations, plan) = {
         let guard = reader.inspect_idle()?;
@@ -117,8 +239,9 @@ pub(super) fn join<'r>(
     }
     let mut matrices = exact_vec(operations.min(MAX_RECORDS))?;
     let mut head_seen = false;
+    let mut has_bf16 = false;
     for ordinal in 0..operations {
-        let Some(usage) = usage(reader, ordinal)? else {
+        let Some(usage) = usage(reader, ordinal, scope)? else {
             continue;
         };
         if head_seen || ordinals.get(matrices.len()) != Some(&ordinal) {
@@ -126,28 +249,35 @@ pub(super) fn join<'r>(
         }
         head_seen = usage == Use::FinalPosition;
         let tensor = reader.weight(RawGraph::Prefill, ordinal)?;
-        matrices.push(bind_tensor(reader, &tensor, plan, usage)?);
+        let (matrix, dtype) = bind_tensor(reader, &tensor, plan, usage)?;
+        has_bf16 |= dtype == raw::RawScalarType::Bf16Le && usage == Use::EightPositions;
+        matrices.push(matrix);
     }
-    if !head_seen || ordinals.len() != matrices.len() {
+    if matrices.is_empty()
+        || head_seen != matches!(scope, Scope::Prefill)
+        || ordinals.len() != matrices.len()
+    {
         return Err(Error::Binding.into());
     }
-    let count = u64::try_from(matrices.len()).map_err(|_| Error::Bounds)?;
-    let summary = Inventory::new(plan, &matrices, count)
-        .map_err(JoinError::Planner)?
-        .summary();
-    Ok(Catalog {
+    Ok(Originals {
         matrices,
-        summary,
-        _reader: reader,
+        plan,
+        has_bf16,
+        reader,
         _charge: charge,
     })
 }
 
-fn usage(reader: &RawReader, ordinal: usize) -> Result<Option<Use>, Error> {
+fn usage(reader: &RawReader, ordinal: usize, scope: Scope) -> Result<Option<Use>, Error> {
     let guard = reader.inspect_idle()?;
     let parts = guard.parts();
     let operations = &parts.final_custody.original.plan().prefill.operations;
     let op = operations.get(ordinal).ok_or(Error::Binding)?;
+    if let Scope::Layer(layer) = scope {
+        if op.layer != Some(layer) {
+            return Ok(None);
+        }
+    }
     Ok(match (op.operator, op.output_shape.as_slice()) {
         (ModelOperator::Linear, [1, 8, _])
             if op
@@ -188,7 +318,7 @@ fn bind_tensor(
     tensor: &RawTensor<'_>,
     plan: [u8; 32],
     usage: Use,
-) -> Result<OriginalMatrix, Error> {
+) -> Result<(OriginalMatrix, raw::RawScalarType), Error> {
     if !std::ptr::eq(reader, tensor.reader) || !matches!(tensor.graph, RawGraph::Prefill) {
         return Err(Error::Binding);
     }
@@ -230,13 +360,16 @@ fn bind_tensor(
         check_scale(expected, scale)?;
         hash_extent(&parts, index, &mut source)?;
     }
-    Ok(OriginalMatrix {
-        operation: operation_digest(plan, tensor.operation),
-        source: source.finalize().into(),
-        rows,
-        columns,
-        usage,
-    })
+    Ok((
+        OriginalMatrix {
+            operation: operation_digest(plan, tensor.operation),
+            source: source.finalize().into(),
+            rows,
+            columns,
+            usage,
+        },
+        expected.dtype,
+    ))
 }
 
 fn check_scale(weight: &ExpectedTensor, scale: &ExpectedTensor) -> Result<(), Error> {

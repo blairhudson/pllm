@@ -78,9 +78,16 @@ fn sealed_catalog_refuses_a_biased_original() {
     config["vocab_size"] = 256.into();
     let (host, ordinals) = seal(&serde_json::to_vec(&config).unwrap());
     let reader = host.0.claim_reader().unwrap();
-    assert!(matches!(usage(&reader, ordinals[0]), Err(Error::Binding)));
+    assert!(matches!(
+        usage(&reader, ordinals[0], Scope::Prefill),
+        Err(Error::Binding)
+    ));
     assert!(matches!(
         join(&reader, [2; 32], &ordinals),
+        Err(JoinError::Source(Error::Binding))
+    ));
+    assert!(matches!(
+        join_layer(&reader, [2; 32], 0, &ordinals[..ordinals.len() - 1]),
         Err(JoinError::Source(Error::Binding))
     ));
 }
@@ -127,10 +134,10 @@ fn sealed_catalog_refuses_omission_reorder_and_wrong_pin_then_binds_all_original
     let catalog = join(&reader, [2; 32], &ordinals).unwrap();
     assert_eq!(catalog.summary().originals, 8);
     assert_eq!(catalog.summary().unpartitioned_claims, 57);
-    assert!(catalog.matrices[..7]
+    assert!(catalog.originals.matrices[..7]
         .iter()
         .all(|matrix| matrix.usage == Use::EightPositions));
-    assert_eq!(catalog.matrices[7].usage, Use::FinalPosition);
+    assert_eq!(catalog.originals.matrices[7].usage, Use::FinalPosition);
 }
 
 #[test]
@@ -142,7 +149,7 @@ fn sealed_generated_layer_catalog_has_no_native_publication_geometry() {
     let (host, ordinals) = sealed();
     let reader = host.0.claim_reader().unwrap();
     let catalog = join(&reader, [2; 32], &ordinals).unwrap();
-    let (head, layer) = catalog.matrices.split_last().unwrap();
+    let (head, layer) = catalog.originals.matrices.split_last().unwrap();
     assert_eq!(head.usage, Use::FinalPosition);
     assert_eq!(layer.len(), 7);
     for (original, shape) in layer.iter().zip([
@@ -167,6 +174,139 @@ fn sealed_generated_layer_catalog_has_no_native_publication_geometry() {
             Some(CapsuleError::Shape)
         );
     }
+}
+
+#[test]
+fn sealed_layer_geometry_covers_all_originals_tiles_and_pairs_in_order() {
+    let (host, ordinals) = sealed();
+    let reader = host.0.claim_reader().unwrap();
+    let prefill = join(&reader, [2; 32], &ordinals).unwrap();
+    let layer = join_layer(&reader, [2; 32], 0, &ordinals[..7]).unwrap();
+    assert_eq!(layer.body_dtype(), BodyDtype::IneligibleBf16);
+    assert_eq!((layer.tile_count(), layer.batch_count()), (72, 288));
+    let mut ordinal = 0;
+    for (index, (rows, columns)) in [
+        (256, 256),
+        (128, 256),
+        (128, 256),
+        (256, 256),
+        (128, 256),
+        (128, 256),
+        (256, 128),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = &prefill.originals.matrices[index];
+        for row in (0..rows).step_by(64) {
+            for column in (0..columns).step_by(64) {
+                for positions in [[0, 1], [2, 3], [4, 5], [6, 7]] {
+                    let batch = layer.batch(ordinal).unwrap();
+                    assert_eq!(batch.original.operation, expected.operation);
+                    assert_eq!(batch.original.source, expected.source);
+                    assert_eq!(
+                        batch.tile,
+                        CapsuleTile {
+                            row,
+                            column,
+                            rows: 64,
+                            columns: 64
+                        }
+                    );
+                    assert_eq!(batch.positions, positions);
+                    ordinal += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(ordinal, 288);
+    assert!(matches!(
+        layer.batch(ordinal),
+        Err(JoinError::Planner(Refused::Order))
+    ));
+}
+
+#[test]
+fn layer_proposal_must_cover_its_body_and_cannot_substitute_the_tied_head() {
+    let (host, ordinals) = sealed();
+    let reader = host.0.claim_reader().unwrap();
+    let charged_bytes = || {
+        host.0
+            .root
+            .inspect_host()
+            .unwrap()
+            .parts()
+            .final_custody
+            .root
+            .budget()
+            .used_bytes()
+    };
+    let before = charged_bytes();
+    let projection = &ordinals[..7];
+    let mut reordered = projection.to_vec();
+    reordered.swap(0, 1);
+    let mut substituted = projection.to_vec();
+    substituted[0] = ordinals[7];
+    for (layer, pin, proposal) in [
+        (0, [2; 32], &projection[..6]),
+        (0, [2; 32], reordered.as_slice()),
+        (0, [2; 32], substituted.as_slice()),
+        (0, [2; 32], ordinals.as_slice()),
+        (1, [2; 32], projection),
+        (9, [2; 32], &[]),
+        (0, [3; 32], projection),
+    ] {
+        assert!(matches!(
+            join_layer(&reader, pin, layer, proposal),
+            Err(JoinError::Source(Error::Binding))
+        ));
+        assert_eq!(charged_bytes(), before);
+    }
+    let operations = reader
+        .inspect_idle()
+        .unwrap()
+        .parts()
+        .final_custody
+        .original
+        .plan()
+        .prefill
+        .operations
+        .len();
+    let layer = join_layer(&reader, [2; 32], 0, projection).unwrap();
+    assert_eq!(
+        charged_bytes() - before,
+        demand(operations).unwrap().0 + size_of::<OwnedExternalCharge>()
+    );
+    drop(layer);
+    assert_eq!(charged_bytes(), before);
+}
+
+#[test]
+fn capsule_grid_rejects_edges_head_and_overflow_without_padding() {
+    let mut original = OriginalMatrix {
+        operation: [1; 32],
+        source: [2; 32],
+        rows: 64,
+        columns: 192,
+        usage: Use::EightPositions,
+    };
+    let grid = CapsuleGrid::new(&original).unwrap();
+    assert_eq!((grid.tile_count(), grid.batch_count()), (3, 12));
+    let (tile, positions) = grid.batch(11).unwrap();
+    assert_eq!((tile.row, tile.column, positions), (0, 128, [6, 7]));
+    assert_eq!(grid.batch(12), Err(Refused::Order));
+    for (rows, columns) in [(0, 64), (64, 0), (63, 64), (64, 65), (128, 129)] {
+        original.rows = rows;
+        original.columns = columns;
+        assert_eq!(CapsuleGrid::new(&original).err(), Some(Refused::Geometry));
+    }
+    original.rows = u64::MAX - 63;
+    original.columns = original.rows;
+    assert_eq!(CapsuleGrid::new(&original).err(), Some(Refused::Overflow));
+    original.rows = 128;
+    original.columns = 64;
+    original.usage = Use::FinalPosition;
+    assert_eq!(CapsuleGrid::new(&original).err(), Some(Refused::Geometry));
 }
 
 #[test]

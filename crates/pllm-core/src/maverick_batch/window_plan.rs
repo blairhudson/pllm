@@ -7,7 +7,7 @@
 //! The 256/128/B=2 proposal is NOT a supported `AllocationPlan::for_shape`.
 //! Metadata reservations never authorize preprocessing or a protocol bridge.
 
-use super::{ALLOCATION_CEILING, BATCH_SIZE, CHECK_WEIGHT, REPEAT, REPETITIONS};
+use super::{ALLOCATION_CEILING, BATCH_SIZE, CHECK_WEIGHT, DIMENSION, REPEAT, REPETITIONS};
 
 pub const MAX_RECORDS: usize = 4096;
 const ROW: u64 = 256;
@@ -53,6 +53,74 @@ pub struct OriginalMatrix {
     pub rows: u64,
     pub columns: u64,
     pub usage: Use,
+}
+
+/// Geometry of 64-square capsule tiles for one eight-position body projection.
+/// Separate from the proposed 256/128 M-X-I inventory: this binds neither
+/// source bytes nor execution material.
+#[derive(Debug, Clone, Copy)]
+pub struct CapsuleGrid {
+    column_tiles: u64,
+    tiles: u64,
+    batches: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapsuleTile {
+    pub row: u64,
+    pub column: u64,
+    pub rows: u64,
+    pub columns: u64,
+}
+
+impl CapsuleGrid {
+    const SIDE: u64 = DIMENSION as u64;
+    const PAIRS: u64 = 8 / BATCH_SIZE as u64;
+
+    pub fn new(matrix: &OriginalMatrix) -> Result<Self> {
+        if matrix.usage != Use::EightPositions
+            || matrix.rows == 0
+            || matrix.columns == 0
+            || matrix.rows % Self::SIDE != 0
+            || matrix.columns % Self::SIDE != 0
+        {
+            return Err(Refused::Geometry);
+        }
+        let column_tiles = matrix.columns / Self::SIDE;
+        let tiles = mul(matrix.rows / Self::SIDE, column_tiles)?;
+        Ok(Self {
+            column_tiles,
+            tiles,
+            batches: mul(tiles, Self::PAIRS)?,
+        })
+    }
+
+    pub fn tile_count(self) -> u64 {
+        self.tiles
+    }
+
+    pub fn batch_count(self) -> u64 {
+        self.batches
+    }
+
+    /// Output rows, input columns, then adjacent position pairs. Extents are
+    /// half-open and full-size; no padding, dropped remainder, or transpose.
+    pub fn batch(self, ordinal: u64) -> Result<(CapsuleTile, [u64; BATCH_SIZE])> {
+        if ordinal >= self.batches {
+            return Err(Refused::Order);
+        }
+        let tile = ordinal / Self::PAIRS;
+        let first = (ordinal % Self::PAIRS) * BATCH_SIZE as u64;
+        Ok((
+            CapsuleTile {
+                row: (tile / self.column_tiles) * Self::SIDE,
+                column: (tile % self.column_tiles) * Self::SIDE,
+                rows: Self::SIDE,
+                columns: Self::SIDE,
+            },
+            std::array::from_fn(|slot| first + slot as u64),
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
