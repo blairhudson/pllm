@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 import json
+import math
 import multiprocessing
 import time
 from pathlib import Path
@@ -10,39 +11,61 @@ from unittest.mock import patch
 
 import numpy as np
 
+from pllm.runtime.framing import PREFIX, decode_frame, encode_frame
 from pllm.runtime.quantization import (
     dequantize_matmul,
     quantize_activation_per_row,
     quantize_weight_per_row,
     signed_dot_bound,
 )
+from pllm.runtime.rotary_coefficients import default_rotary_coefficients
+from pllm.runtime.semantic_tensors import attention_layout
 from pllm.runtime.tiled_bfv import TiledBFVClient, TiledBFVError, TiledBFVServer
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 MODULUS = 1_073_692_673
 TIMEOUT = 90
-QWEN_Q_WIDTH = 896
-GENERATED_PHASES = {"prefill": 4, "decode": 1}
+QWEN_HIDDEN_WIDTH = 896
+QWEN_KV_HEADS = 2
+QWEN_HEAD_DIM = 64
+QWEN_K_WIDTH = QWEN_KV_HEADS * QWEN_HEAD_DIM
+QWEN_THETA = 1_000_000.0
+GENERATED_PHASES = {"prefill": (0, 1, 2, 3), "decode": (4,)}
+SHARE_DTYPE = np.dtype("<u4")
+SHARE_HEADER_LIMIT = 256
 
 
 def _rotate_codes(residues, diagonal, cross, other):
     return (residues * diagonal + residues[:, other] * cross) % MODULUS
 
 
-def _evaluate(connection, oracle, public_context, weights, rotations, guarded_handoff=False):
+def _evaluate(connection, oracle, public_context, weights, rotations, *, guarded_handoff=False):
     with connection, oracle:
         server = TiledBFVServer(public_context, weights)
         connection.send({"ready": True, "secret_key": server.has_secret_key})
-        for rotation in rotations:
+        for index, rotation in enumerate(rotations):
             payloads = connection.recv()
+            if guarded_handoff:
+                header = _generated_header(tuple(GENERATED_PHASES)[index])
+                request_header, payloads = payloads
+                if request_header != header:
+                    raise ValueError("BFV request does not match the K layout and position schedule")
+                if rotation is None:
+                    raise ValueError("guarded K handoff requires a share-local RoPE plan")
             started = time.perf_counter()
             responses, share = server.evaluate_to_shares(payloads, guarded_handoff=guarded_handoff)
+            if guarded_handoff:
+                _require_generated_share(share, header)
             if rotation is not None:
                 share = _rotate_codes(share.astype(np.int64), *rotation)
-            connection.send((responses, time.perf_counter() - started))
+            seconds = time.perf_counter() - started
+            frame = share.astype(SHARE_DTYPE, copy=False).tobytes()
+            if guarded_handoff:
+                frame = encode_frame(header, frame)
+            connection.send((responses, seconds))
             # Only the terminal clear-share oracle link is opened by the harness.
-            oracle.send_bytes(share.astype("<u4", copy=False).tobytes())
+            oracle.send_bytes(frame)
 
 
 def _receive(connection):
@@ -61,22 +84,17 @@ def _generate(model, tokens):
     return [feedback.item(), decode.logits.argmax(dim=-1).item()]
 
 
-def _rope_plan(model, tokens, weights, head_dim):
-    import torch
-
-    positions = torch.arange(tokens.shape[1] + 1).unsqueeze(0)
-    cosine, sine = model.model.rotary_emb(torch.empty((), dtype=torch.float32), positions)
-    heads, remainder = divmod(weights.out_features, head_dim)
+def _fixed_point_rotation(weight_codes, scales, cosine, sine, head_dim):
+    width = weight_codes.shape[0]
+    heads, remainder = divmod(width, head_dim)
     if remainder or head_dim % 2:
         raise ValueError("RoPE requires complete pairs within each head")
-    other = np.roll(np.arange(weights.out_features).reshape(heads, head_dim), head_dim // 2, axis=1).ravel()
+    other = np.roll(np.arange(width).reshape(heads, head_dim), head_dim // 2, axis=1).ravel()
     sign = np.tile(np.repeat([-1, 1], head_dim // 2), heads)
-    cosine = np.tile(cosine[0].numpy(), (1, heads))
-    sine = np.tile(sine[0].numpy(), (1, heads)) * sign
+    sine = sine * sign
     # Absorb both per-output weight scales into a common scale for each pair.
-    scales = weights.scales
     paired_scale = np.maximum(scales, scales[other])
-    projection_bound = 127 * np.abs(weights.values.astype(np.int64)).sum(axis=1)
+    projection_bound = 127 * np.abs(weight_codes.astype(np.int64)).sum(axis=1)
     for bits in (8, 7, 6, 5, 4):
         unit = 1 << bits
         diagonal = np.rint(cosine * scales / paired_scale * unit).astype(np.int64)
@@ -86,9 +104,23 @@ def _rope_plan(model, tokens, weights, head_dim):
             break
     else:
         raise ValueError("RoPE public coefficient bound exceeds the signed BFV range")
+    return (diagonal, cross, other), paired_scale / unit, sine, bits, int(bound)
+
+
+def _rope_plan(model, tokens, weights, head_dim):
+    import torch
+
+    positions = torch.arange(tokens.shape[1] + 1).unsqueeze(0)
+    cosine, sine = model.model.rotary_emb(torch.empty((), dtype=torch.float32), positions)
+    heads = weights.out_features // head_dim
+    cosine = np.tile(cosine[0].numpy(), (1, heads))
+    sine = np.tile(sine[0].numpy(), (1, heads))
+    (diagonal, cross, other), output_scales, sine, bits, bound = _fixed_point_rotation(
+        weights.values, weights.scales, cosine, sine, head_dim,
+    )
     split = tokens.shape[1]
     rotations = [(diagonal[part], cross[part], other) for part in (slice(None, split), slice(split, None))]
-    return rotations, paired_scale / unit, cosine, sine, bits, int(bound)
+    return rotations, output_scales, cosine, sine, bits, bound
 
 
 def _projection(model, tokens, projection, *, shared_rope):
@@ -263,12 +295,110 @@ def benchmark(*, shared_rope=False):
     }
 
 
+def _generated_header(phase):
+    positions = GENERATED_PHASES[phase]
+    return {
+        "phase": phase, "positions": list(positions),
+        "layout": "batch_heads_sequence_feature",
+        "shape": [1, QWEN_KV_HEADS, len(positions), QWEN_HEAD_DIM],
+        "wire_layout": "batch_sequence_hidden",
+    }
+
+
+def _generated_rotation(weights, scales, positions):
+    cosine, sine = default_rotary_coefficients(np.asarray(positions), QWEN_HEAD_DIM, QWEN_THETA)
+    head_shape = (1, QWEN_KV_HEADS, len(positions), QWEN_HEAD_DIM)
+    cosine, sine = (
+        attention_layout(
+            np.broadcast_to(table, head_shape),
+            input_layout="batch_heads_sequence_feature", output_layout="batch_sequence_hidden",
+            output_shape=(len(positions), QWEN_K_WIDTH),
+        )
+        for table in (cosine, sine)
+    )
+    rotation, output_scales, _, bits, bound = _fixed_point_rotation(
+        weights, scales, cosine, sine, QWEN_HEAD_DIM,
+    )
+    return rotation, output_scales, bits, bound
+
+
+def _require_generated_share(share, header):
+    _, heads, rows, dim = header["shape"]
+    if (not isinstance(share, np.ndarray) or share.shape != (rows, heads * dim) or share.dtype.kind not in "iu"
+            or np.any(share < 0) or np.any(share >= MODULUS)):
+        raise ValueError("invalid or incomplete rotated BFV share")
+
+
+def _terminal_key_codes(client_share, provider_frame, phase):
+    header = _generated_header(phase)
+    _require_generated_share(client_share, header)
+    expected_bytes = client_share.size * SHARE_DTYPE.itemsize
+    frame = decode_frame(provider_frame, max_header=SHARE_HEADER_LIMIT, max_payload=expected_bytes)
+    if frame.header != header or len(frame.payload) != expected_bytes:
+        raise ValueError("BFV oracle share does not match K layout, position schedule or length")
+    provider = np.frombuffer(frame.payload, dtype=SHARE_DTYPE).reshape(client_share.shape)
+    _require_generated_share(provider, header)
+    recovered = (client_share.astype(np.int64) + provider) % MODULUS
+    recovered[recovered > MODULUS // 2] -= MODULUS
+    return recovered
+
+
+def _check_generated_codes(recovered, activation, weights, activation_scales, weight_scales,
+                           output_scales, positions, bits, bound):
+    """Scalar oracle: no share arithmetic, runtime coefficient table or gather indices."""
+    unit = 1 << bits
+    inputs = activation.tolist()
+    matrix = weights.tolist()
+    dot_bounds = [127 * sum(map(abs, row)) for row in matrix]
+    expected = np.empty_like(recovered)
+    expected_scaled = np.empty(recovered.shape, dtype=np.float64)
+    scaled = dequantize_matmul(recovered, activation_scales, output_scales)
+    oracle_bound = 0
+    max_error = 0.0
+    half = QWEN_HEAD_DIM // 2
+    for row, (values, position) in enumerate(zip(inputs, positions, strict=True)):
+        dots = [sum(x * w for x, w in zip(values, channel, strict=True)) for channel in matrix]
+        for head in range(QWEN_KV_HEADS):
+            for lane in range(half):
+                first = head * QWEN_HEAD_DIM + lane
+                second = first + half
+                angle = position / QWEN_THETA ** (lane / half)
+                cosine, sine = math.cos(angle), math.sin(angle)
+                pair_scale = max(weight_scales[first], weight_scales[second])
+                for out, other, signed_sine in ((first, second, -sine), (second, first, sine)):
+                    diagonal = round(cosine * weight_scales[out] / pair_scale * unit)
+                    cross = round(signed_sine * weight_scales[other] / pair_scale * unit)
+                    expected[row, out] = diagonal * dots[out] + cross * dots[other]
+                    oracle_bound = max(oracle_bound, abs(diagonal) * dot_bounds[out]
+                                       + abs(cross) * dot_bounds[other])
+                    if output_scales[out] != pair_scale / unit:
+                        raise ValueError("BFV RoPE output scale does not match the paired weight scale")
+                    expected_scaled[row, out] = expected[row, out] * activation_scales[row] * pair_scale / unit
+                    ideal = activation_scales[row] * (
+                        cosine * dots[out] * weight_scales[out]
+                        + signed_sine * dots[other] * weight_scales[other]
+                    )
+                    max_error = max(max_error, abs(scaled[row, out] - ideal))
+    if bound != oracle_bound or 2 * oracle_bound >= MODULUS:
+        raise ValueError("BFV RoPE signed range does not match the no-wrap bound")
+    np.testing.assert_array_equal(recovered, expected)
+    # The generated scales are dyadic; these codes represent exactly in float32.
+    np.testing.assert_array_equal(scaled, expected_scaled)
+    return max_error
+
+
 def generated_handoff():
-    """Run the existing projection evaluator on generated W8A8 integers."""
+    """Run the guarded W8A8 K projection and share-local split-half RoPE."""
     rng = np.random.default_rng(712)
-    width = QWEN_Q_WIDTH
-    weights = rng.integers(-7, 8, size=(width, width), dtype=np.int8)
-    client = TiledBFVClient(width, width, plain_modulus=MODULUS, guarded_handoff=True)
+    weights = rng.integers(-7, 8, size=(QWEN_K_WIDTH, QWEN_HIDDEN_WIDTH), dtype=np.int8)
+    # Unequal dyadic scales exercise scale alignment within each rotary pair.
+    weight_scales = np.exp2(-(4 + np.arange(QWEN_K_WIDTH) % 3)).astype(np.float32)
+    phases = tuple(GENERATED_PHASES)
+    headers = [_generated_header(phase) for phase in phases]
+    plans = [_generated_rotation(weights, weight_scales, GENERATED_PHASES[phase]) for phase in phases]
+    if 2 * signed_dot_bound(QWEN_HIDDEN_WIDTH, 8, 8) >= MODULUS:
+        raise ValueError("BFV modulus does not cover the signed projection range")
+    client = TiledBFVClient(QWEN_HIDDEN_WIDTH, QWEN_K_WIDTH, plain_modulus=MODULUS, guarded_handoff=True)
     spawn = multiprocessing.get_context("spawn")
     with ExitStack() as stack:
         connection, child, oracle, sender = (
@@ -276,7 +406,8 @@ def generated_handoff():
         )
         process = spawn.Process(
             target=_evaluate,
-            args=(child, sender, client.public_context, weights, [None] * len(GENERATED_PHASES), True),
+            args=(child, sender, client.public_context, weights, [plan[0] for plan in plans]),
+            kwargs={"guarded_handoff": True},
         )
         process.start()
         child.close()
@@ -285,10 +416,15 @@ def generated_handoff():
             if _receive(connection) != {"ready": True, "secret_key": False}:
                 raise ValueError("invalid BFV evaluator setup")
             results = {}
-            for phase, rows in GENERATED_PHASES.items():
-                activation = rng.integers(-127, 128, size=(rows, width), dtype=np.int8)
+            for phase, header, (rotation, output_scales, bits, bound) in zip(
+                phases, headers, plans, strict=True,
+            ):
+                positions = GENERATED_PHASES[phase]
+                rows = len(positions)
+                activation = rng.integers(-127, 128, size=(rows, QWEN_HIDDEN_WIDTH), dtype=np.int8)
+                activation_scales = np.exp2(-(5 + np.asarray(positions) % 3))
                 payloads = client.encrypt_many(activation)
-                connection.send(payloads)
+                connection.send((header, payloads))
                 responses, seconds = _receive(connection)
                 groups = client.group_sizes(rows)
                 # A legacy decoder must refuse the guarded layout before decryption.
@@ -300,20 +436,27 @@ def generated_handoff():
                 else:
                     raise RuntimeError("legacy decoder accepted a guarded BFV handoff")
                 client_share = client.decrypt_many(responses, groups, guarded_handoff=True)
+                _require_generated_share(client_share, header)
+                client_share = _rotate_codes(client_share, *rotation)
                 if not oracle.poll(TIMEOUT):
-                    raise TimeoutError("BFV projection oracle share did not arrive")
-                provider = np.frombuffer(oracle.recv_bytes(4 * rows * width), dtype="<u4").reshape(rows, width)
-                expected = activation.astype(np.int64) @ weights.astype(np.int64).T
-                recovered = (client_share + provider) % MODULUS
-                recovered[recovered > MODULUS // 2] -= MODULUS
-                np.testing.assert_array_equal(recovered, expected)
+                    raise TimeoutError("rotated BFV oracle share did not arrive")
+                max_frame_bytes = PREFIX.size + SHARE_HEADER_LIMIT + client_share.size * SHARE_DTYPE.itemsize
+                frame = oracle.recv_bytes(max_frame_bytes)
+                recovered = _terminal_key_codes(client_share, frame, phase)
+                error = _check_generated_codes(recovered, activation, weights, activation_scales, weight_scales,
+                                               output_scales, positions, bits, bound)
                 results[phase] = {
                     "rows": rows,
-                    "exact_outputs": int(expected.size),
+                    "positions": list(positions),
+                    "exact_outputs": int(recovered.size),
+                    "rotation_fraction_bits": bits,
+                    "public_signed_bound": bound,
+                    "max_abs_signed_code": int(np.abs(recovered).max()),
+                    "max_abs_error_vs_w8a8_exact_rope": error,
                     "handoff_row_rotations": len(groups) * client.output_tiles,
                     "encrypted_input_bytes": sum(map(len, payloads)),
                     "encrypted_client_share_bytes": sum(map(len, responses)),
-                    "oracle_share_bytes": provider.nbytes,
+                    "oracle_share_bytes": len(frame),
                     "legacy_layout_refused": True,
                     "evaluation_handoff_and_codec_seconds": seconds,
                 }
@@ -326,13 +469,19 @@ def generated_handoff():
                 process.join()
             process.close()
     return {
-        "scope": "Local generated Qwen layer-0 Q projection; tiled BFV, one guarded slot shift and "
-                 "full-slot masking per output ciphertext; only the terminal oracle combines shares. "
-                 "No coefficient repacking or circuit-privacy qualification.",
+        "scope": "Local generated Qwen layer-0 K shared encrypted projection handoff: tiled BFV, "
+                 "one guarded slot shift and full-slot masking per output ciphertext, then position-aware "
+                 "RoPE on each share. Only the terminal oracle combines rotated shares. "
+                 "No coefficient-to-slot conversion, distributed OT or circuit-privacy qualification.",
         "model": MODEL,
         "shape_revision": REVISION,
-        "input_width": width,
-        "output_width": width,
+        "projection": "layer 0 K",
+        "input_width": QWEN_HIDDEN_WIDTH,
+        "output_width": QWEN_K_WIDTH,
+        "kv_heads": QWEN_KV_HEADS,
+        "head_dim": QWEN_HEAD_DIM,
+        "rope_theta": QWEN_THETA,
+        "evaluator_has_secret_key": False,
         "bfv_degree": client.slot_count,
         "plaintext_modulus": MODULUS,
         "public_setup_bytes": len(client.public_context),
@@ -345,7 +494,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--shared-rope", action="store_true", help="Carry projection shares into query RoPE.")
-    mode.add_argument("--generated-handoff", action="store_true", help="Run a generated BFV slot handoff.")
+    mode.add_argument("--generated-handoff", action="store_true", help="Run the generated BFV K handoff into RoPE.")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
