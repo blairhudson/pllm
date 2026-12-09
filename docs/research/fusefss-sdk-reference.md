@@ -253,6 +253,22 @@ a 32 GiB per-holder framed-tape ceiling and separately priced replay files.
 Source, program, table/cache, callback and export owners retain separate bounds.
 Shared immutable public tables do not permit mask/key reuse.
 
+**Serial holder retirement.** An in-process observer captured while a holder
+attempt is active confirms
+retirement after serial cleanup, final reply release, and successful exit from
+the original reservation. Failed tape close, native cleanup, or traceback
+cleanup can leave custody unconfirmed and the original charge retained. The
+existing cancel response does not carry this observation.
+
+Tiny file-backed Qwen2 tests exercised both real holders. Refusal just before
+constructor publication released the program, source backing, and control.
+Cancellation during a real material callback returned no output; source files
+and callbacks were released after join, and control after wrapper drop. A
+separate private replay-ledger test observed the exact backing descriptor
+close after a wrong-context import burned its nonce. That descriptor was not
+observed directly in the PyO3 run. These local tests do not qualify remote
+retirement or overlapping material delivery.
+
 Decoder tapes use a distinct v2 encryption domain: the complete original metadata
 remains AES-GCM additional authenticated data, supplied again by the native-bound
 reader. Disk retains the 24-byte header, ciphertext and 16-byte tag per record.
