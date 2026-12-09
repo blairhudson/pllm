@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 use std::mem::size_of;
 use zeroize::Zeroizing;
 
+pub(super) mod channel;
+
 pub(super) const DOMAIN: &[u8] = b"pllm.sigma.elementwise-product.v1";
 const INPUT_DOMAIN: &[u8] = b"pllm.sigma.elementwise-product.common-inputs.v1";
 const MAGIC: &[u8; 8] = b"PLLMSP01";
@@ -246,7 +248,18 @@ pub(super) fn issue_reserved<C: AllocationContext>(
     context: Context,
     first: &[u64],
     second: &[u64],
+    lease: LeaseFor<C>,
+    fill: impl FnMut(&mut [u8]) -> Result<(), Error>,
+) -> Result<(MasksFor<C>, [PartyFor<C>; 2]), Error> {
+    issue_with_nonce(context, first, second, lease, None, fill)
+}
+
+fn issue_with_nonce<C: AllocationContext>(
+    context: Context,
+    first: &[u64],
+    second: &[u64],
     mut lease: LeaseFor<C>,
+    nonce: Option<[u8; 32]>,
     mut fill: impl FnMut(&mut [u8]) -> Result<(), Error>,
 ) -> Result<(MasksFor<C>, [PartyFor<C>; 2]), Error> {
     let cost = resources_for::<C>(first.len())?;
@@ -273,9 +286,13 @@ pub(super) fn issue_reserved<C: AllocationContext>(
         common: [0; 32],
         begun: false,
     };
-    let mut nonce = Zeroizing::new([0; 32]);
-    fill(&mut *nonce)?;
-    let binding = binding(context, cost.lanes, &nonce);
+    let binding = if let Some(nonce) = nonce {
+        binding(context, cost.lanes, &nonce)
+    } else {
+        let mut nonce = Zeroizing::new([0; 32]);
+        fill(&mut *nonce)?;
+        binding(context, cost.lanes, &nonce)
+    };
     for lane in 0..cost.lanes {
         // Four independent draws: rP, A0, B0, C0; never reuse a split for another
         // coefficient/lane/invocation. Reduction is uniform in the power-of-two ring.

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from random import Random
 import subprocess
 from time import perf_counter
 from unittest.mock import patch
@@ -133,6 +134,102 @@ def benchmark_residual_floor_fixture(executable, *, isolated):
 
 def benchmark_local_residual_floor(executable):
     return benchmark_residual_floor_fixture(executable, isolated=False)
+
+
+def benchmark_row_energy(executable):
+    """Check an unwrapped Q24 sum of squared signed floors on generated Qwen rows."""
+    rows, width, bound = 4, 896, 1 << 19
+    rng = Random(0)
+    gate = [[rng.randrange(-4 * Q12, 4 * Q12) * Q12 for _ in range(TILE_LANES)]
+            for _ in range(rows)]
+    up = [[rng.randrange(-2 * Q12, 2 * Q12) * Q12 for _ in range(TILE_LANES)]
+          for _ in range(rows)]
+    # Keep the public worst-case projection inside the declared energy envelope.
+    weights = [[rng.randrange(-32, 32) for _ in range(TILE_LANES)] for _ in range(width)]
+    projected = projected_oracle(gate, up, weights)
+    edges = [-Q12 - 1, -Q12, -Q12 + 1, -1, 0, 1, Q12 - 1, Q12, Q12 + 1]
+    sums = [
+        [edges[i % len(edges)] for i in range(width - 1)] + [-Q12 - 1],
+        [0] * width,
+        [rng.randrange(-(1 << 29), 1 << 29) for _ in range(width)],
+        [rng.randrange(-(1 << 29), 1 << 29) for _ in range(width)],
+    ]
+    residual = [
+        [total - product for total, product in zip(sums_row, p_row, strict=True)]
+        for sums_row, p_row in zip(sums, projected, strict=True)
+    ]
+
+    def invoke(gate, up, weights, residual, *, mode="--masked-row-energy"):
+        return subprocess.run(
+            [executable.resolve(), mode],
+            input=json.dumps([gate, up, [x for row in weights for x in row], width, residual]),
+            text=True, capture_output=True, timeout=30,
+        )
+
+    def checked(result, expected):
+        if result.returncode:
+            raise RuntimeError(f"row energy probe failed: {result.stderr.strip()}")
+        report = json.loads(result.stdout)
+        validate_evaluator_pids(report)
+        if (
+            report["debug_assertions"] or report["output_ring_bits"] != 50
+            or report["execution"] != "separate_process_reference"
+            or {"outputs_q12", "outputs_q24"} & report.keys()
+            or report.pop("row_energies_q24") != expected
+        ):
+            raise RuntimeError("masked row energies differ from the unwrapped integer oracle")
+        return report
+
+    expected = [
+        1 + sum(((x + r) // Q12) ** 2 for x, r in zip(p_row, r_row, strict=True))
+        for p_row, r_row in zip(projected, residual, strict=True)
+    ]
+    if expected[1] != 1 or not all(1 <= x < 1 << 50 for x in expected):
+        raise RuntimeError("invalid energy oracle fixture")
+    report = checked(invoke(gate, up, weights, residual), expected)
+    tiles = [min(TILE_LANES, width - i) for i in range(0, width, TILE_LANES)]
+    # Independent wire audit: shared material envelope = 88 + SHA-256;
+    # 3 coefficient words; product frame = 76-byte header + one word per
+    # lane + transport length prefix. Both directions send one packet/frame.
+    dealer_bytes = rows * sum(2 * (120 + 24 * n) for n in tiles)
+    peer_bytes = rows * sum(2 * (76 + 8 * n + 4) for n in tiles)
+    if (
+        report["bytes"]["dealer_row_energy_material"] != dealer_bytes
+        or report["row_energy"] != {
+            "dealer_packets": 2 * rows * len(tiles), "peer_frames": 2 * rows * len(tiles),
+            "peer_bytes_with_lengths": peer_bytes, "publish_ack_bytes": 2 * rows,
+            "squared_lanes": rows * width, "role_product_evaluations": 2 * rows * width,
+        }
+    ):
+        raise RuntimeError("observed row energy packet/ACK/work differs from the wire audit")
+
+    endpoint_gate, endpoint_up, endpoint_weights = [[0]], [[0]], [[0] for _ in range(width)]
+    endpoints = [[-bound * Q12 if i % 2 == 0 else (bound + 1) * Q12 - 1 for i in range(width)]]
+    checked(invoke(endpoint_gate, endpoint_up, endpoint_weights, endpoints), [1 + width * bound**2])
+    for outside in (-bound * Q12 - 1, (bound + 1) * Q12):
+        rejected = invoke(endpoint_gate, endpoint_up, endpoint_weights, [[outside, *endpoints[0][1:]]])
+        if not rejected.returncode or rejected.stdout or "masked projection: Domain" not in rejected.stderr:
+            raise RuntimeError("row energy accepted a bound+1 floor")
+
+    rejected = invoke(gate[:1], up[:1], weights, residual[:1], mode="--reject-late-energy-frame")
+    if rejected.returncode:
+        raise RuntimeError(f"late energy rejection check failed: {rejected.stderr.strip()}")
+    fault = json.loads(rejected.stdout)
+    validate_evaluator_pids(fault)
+    exchanges = 3 * len(tiles)
+    if (
+        not fault["late_peer_frame_rejected"] or fault["result_bytes"] != 0
+        or fault["dealer_budget_bytes_after_rejection"] != 0
+        or f"row energy role 1 exchange {exchanges}/{exchanges}: Context; material retired" not in rejected.stderr
+        or {"row_energies_q24", "outputs_q12", "outputs_q24"} & fault.keys()
+    ):
+        raise RuntimeError("late product frame rejection leaked result or material")
+    return {
+        "scope": "Checkpoint-free generated Qwen-shaped rows; separate same-host evaluators, trusted dealer.",
+        "rows": rows, "width": width, "tile_lanes": tiles, "exact_q24_energies": len(expected),
+        "bound_endpoint_lanes": width, "rejected_bound_plus_one_cases": 2,
+        "rejected_late_peer_frame": fault, **report,
+    }
 
 
 def validate_evaluator_pids(report):
@@ -297,6 +394,8 @@ def main():
     boundary.add_argument("--masked-residual-floor", action="store_true")
     boundary.add_argument("--residual-floor-fixture", action="store_true",
                           help="check signed floors and late rejection across two children without a checkpoint")
+    boundary.add_argument("--row-energy-fixture", action="store_true",
+                          help="check uncentered Q24 energy on generated Qwen-shaped rows")
     boundary.add_argument(
         "--local-residual-floor",
         action="store_true",
@@ -305,10 +404,13 @@ def main():
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    if args.local_residual_floor or args.residual_floor_fixture:
+    if args.local_residual_floor or args.residual_floor_fixture or args.row_energy_fixture:
         if args.channels is not None:
             parser.error("--channels is only for the Qwen run")
-        report = benchmark_residual_floor_fixture(args.probe, isolated=args.residual_floor_fixture)
+        if args.row_energy_fixture:
+            report = benchmark_row_energy(args.probe)
+        else:
+            report = benchmark_residual_floor_fixture(args.probe, isolated=args.residual_floor_fixture)
     else:
         channels = 4864 if args.channels is None else args.channels
         report = benchmark(args.probe, channels, masked_residual=args.masked_residual,

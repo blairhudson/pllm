@@ -2,7 +2,7 @@
 use pllm_garble::masked_wire_reference::{
     self as mw,
     arithmetic,
-    public_projection::{frame_bytes, residual_floor, TiledProjection},
+    public_projection::{frame_bytes, residual_floor::{self, row_energy}, TiledProjection},
     transport, Layout, MaterialEncoding,
 };
 use serde_json::{json, Value};
@@ -24,6 +24,8 @@ mod local_floor;
 const LAYOUT: Layout = Layout::Unfused;
 const MATERIAL: MaterialEncoding = MaterialEncoding::Seeded;
 const MAX_ROWS: usize = 8;
+const ENERGY: usize = 4;
+const REJECT_ENERGY: usize = 5;
 const GATE_BOUND: u64 = 6;
 const UP_BOUND: u64 = 4;
 const MASK: u64 = (1 << pllm_core::residual_silu_reference::RING_BITS) - 1;
@@ -106,7 +108,9 @@ fn worker(role: u8) -> Result<()> {
     let lanes = number(&mut client)?;
     let outputs = number(&mut client)?;
     let residual_mode = number(&mut client)?;
-    if !(1..=MAX_ROWS).contains(&rows) || residual_mode > 3 || (residual_mode == 3 && rows != 1) {
+    let energy_mode = residual_mode >= ENERGY;
+    let reject = matches!(residual_mode, 3 | REJECT_ENERGY);
+    if !(1..=MAX_ROWS).contains(&rows) || residual_mode > REJECT_ENERGY || (reject && rows != 1) {
         return Err("invalid masked projection shape".into());
     }
     let count = native(TiledProjection::coefficient_count(lanes, outputs))?;
@@ -126,6 +130,9 @@ fn worker(role: u8) -> Result<()> {
     ))?;
     let budget = floor_budget()?;
     let mut sent_peer_bytes = 0;
+    let mut sent_product_bytes = 0;
+    let mut sent_product_frames = 0;
+    let mut sent_acks = 0;
     for row in 0..rows {
         let mut projected =
             native(projection.row(session, (row * lanes) as u64, LAYOUT, MATERIAL))?;
@@ -168,32 +175,42 @@ fn worker(role: u8) -> Result<()> {
         }
         let output = if residual_mode >= 2 {
             let addend = receive(&mut client, projection_bytes)?;
-            let (exchanges, _) = native(residual_floor::channel_peer_cost(outputs))?;
+            let (mut exchanges, _) = native(residual_floor::channel_peer_cost(outputs))?;
+            if energy_mode {
+                exchanges += outputs.div_ceil(mw::MAX_LANES);
+            }
             let mut round = 0;
-            let result = projected.evaluate_channel_floor(
-                role, &addend, &budget,
-                |bytes| client.read_exact(bytes).map_err(|_| arithmetic::Error::Context),
-                |frame, exact_len| {
-                    round += 1;
-                    let incoming = if residual_mode == 3 && role == 0 && round == exchanges {
-                        let mut bad = Zeroizing::new(frame.to_vec());
-                        // Corrupt the binding on the final output-share frame,
-                        // after both children have already exchanged the carry.
-                        bad[8] ^= 1;
-                        exchange_floor(&mut peer, role, &bad, exact_len)
-                    } else {
-                        exchange_floor(&mut peer, role, frame, exact_len)
-                    };
-                    sent_peer_bytes += 4 + frame.len();
-                    incoming.map_err(|_| mw::Error::Context)
-                },
-            );
+            let read = |bytes: &mut [u8]| client.read_exact(bytes).map_err(|_| arithmetic::Error::Context);
+            let exchange = |frame: &[u8], exact_len| {
+                round += 1;
+                let incoming = if reject && role == 0 && round == exchanges {
+                    let mut bad = Zeroizing::new(frame.to_vec());
+                    // Corrupt binding on the final share frame.
+                    bad[8] ^= 1;
+                    exchange_floor(&mut peer, role, &bad, exact_len)
+                } else {
+                    exchange_floor(&mut peer, role, frame, exact_len)
+                };
+                sent_peer_bytes += 4 + frame.len();
+                if energy_mode && round % 3 == 0 {
+                    sent_product_bytes += 4 + frame.len();
+                    sent_product_frames += 1;
+                }
+                incoming.map_err(|_| mw::Error::Context)
+            };
+            let result = if energy_mode {
+                projected.evaluate_channel_energy(role, &addend, &budget, read, exchange)
+            } else {
+                projected.evaluate_channel_floor(role, &addend, &budget, read, exchange)
+            };
             if budget.used_bytes() != 0 {
                 return Err("residual floor evaluator left material live".into());
             }
-            let output = result.map_err(|e| format!("residual floor role {role} exchange {round}/{exchanges}: {e:?}; material retired"))?;
+            let stage = if energy_mode { "row energy" } else { "residual floor" };
+            let output = result.map_err(|e| format!("{stage} role {role} exchange {round}/{exchanges}: {e:?}; material retired"))?;
             acknowledge_floor(&mut peer, role)?;
             sent_peer_bytes += 1;
+            sent_acks += 1;
             output
         } else if residual_mode == 1 {
             let addend = receive(&mut client, projection_bytes)?;
@@ -204,6 +221,11 @@ fn worker(role: u8) -> Result<()> {
         client.write_all(&output)?;
     }
     client.write_all(&(sent_peer_bytes as u64).to_le_bytes())?;
+    if energy_mode {
+        for count in [sent_product_bytes, sent_product_frames, sent_acks] {
+            client.write_all(&(count as u64).to_le_bytes())?;
+        }
+    }
     Ok(())
 }
 
@@ -273,14 +295,22 @@ fn run(
         Boundary::Residual => 1,
         Boundary::ChannelResidualFloor => 2,
         Boundary::RejectFloor => 3,
+        Boundary::ChannelEnergy => ENERGY,
+        Boundary::RejectEnergy => REJECT_ENERGY,
         Boundary::LocalResidualFloor => return Err("invalid process boundary".into()),
     };
-    if mode == 3 && rows != 1 {
+    let energy_mode = mode >= ENERGY;
+    let reject = matches!(mode, 3 | REJECT_ENERGY);
+    if reject && rows != 1 {
         return Err("late frame check requires exactly one row".into());
     }
     if mode >= 2 {
         for row in residual.as_ref().ok_or("missing residual rows")? {
-            native(projection.validate_residual_floor(row))?;
+            if energy_mode {
+                native(projection.validate_row_energy(row))?;
+            } else {
+                native(projection.validate_residual_floor(row))?;
+            }
         }
     }
     let started = Instant::now();
@@ -309,10 +339,15 @@ fn run(
     let mut residual_bytes = 0;
     let mut floor_material_bytes = 0;
     let mut floor_peer_bytes = 0;
+    let mut product_material_bytes = 0;
+    let mut product_material_packets = 0;
+    let mut expected_product_bytes = 0;
     let budget = floor_budget()?;
     let mut dealer_seconds = 0.0;
     let mut released = Vec::with_capacity(rows);
+    let mut energies = Vec::with_capacity(rows);
     let projection_bytes = native(frame_bytes(outputs))?;
+    let output_bytes = if energy_mode { native(frame_bytes(1))? } else { projection_bytes };
     let mut peer_rounds = 0;
     let mut expected_bytes = 0;
     for (row, (gate, up)) in gate.into_iter().zip(up).enumerate() {
@@ -346,6 +381,47 @@ fn run(
         if mode >= 2 {
             let issue = Instant::now();
             let residual = residual.as_ref().ok_or("missing residual rows")?;
+            let (rounds, bytes) = native(residual_floor::channel_peer_cost(outputs))?;
+            peer_rounds += rounds + 1;
+            floor_peer_bytes += 2 * (bytes + 4 * rounds);
+            if energy_mode {
+                let row_energy::Material { addend, tiles, release } =
+                    native(released_row.prepare_channel_energy(&residual[row], &budget))?;
+                dealer_seconds += issue.elapsed().as_secs_f64();
+                for worker in &mut workers {
+                    worker.write_all(&addend)?;
+                    residual_bytes += addend.len();
+                }
+                for (tile, start) in tiles.into_iter().zip((0..outputs).step_by(mw::MAX_LANES)) {
+                    let cost = native(row_energy::tile_cost((outputs - start).min(mw::MAX_LANES)))?;
+                    for (worker, packet) in workers.iter_mut().zip(tile.floor) {
+                        worker.write_all(packet.as_bytes())?;
+                        floor_material_bytes += packet.as_bytes().len();
+                    }
+                    for (worker, packet) in workers.iter_mut().zip(tile.product) {
+                        if packet.as_bytes().len() != cost.material_bytes {
+                            return Err("row energy dealer packet accounting differs".into());
+                        }
+                        worker.write_all(packet.as_bytes())?;
+                        product_material_bytes += packet.as_bytes().len();
+                        product_material_packets += 1;
+                    }
+                    peer_rounds += 1;
+                    expected_product_bytes += 2 * (cost.peer_bytes + 4);
+                }
+                if reject {
+                    drop(release);
+                    return check_late_rejection(&mut workers, &mut processes, pids, &budget);
+                }
+                let [left, right] = &mut workers;
+                let left = receive(left, output_bytes)?;
+                let right = receive(right, output_bytes)?;
+                energies.push(native(release.decode(&left, &right))?);
+                if budget.used_bytes() != 0 {
+                    return Err("row energy dealer left material live".into());
+                }
+                continue;
+            }
             let residual_floor::ChannelMaterial { addend, packets: [left, right], release } =
                 native(released_row.prepare_channel_floor(&residual[row], &budget))?;
             dealer_seconds += issue.elapsed().as_secs_f64();
@@ -361,23 +437,9 @@ fn run(
                     floor_material_bytes += packet.as_bytes().len();
                 }
             }
-            if mode == 3 {
+            if reject {
                 drop(release);
-                if budget.used_bytes() != 0 {
-                    return Err("rejected floor left dealer material live".into());
-                }
-                for (worker, process) in workers.iter_mut().zip(&mut processes) {
-                    if worker.read(&mut [0])? != 0 || process.0.wait()?.success() {
-                        return Err("late rejected frame released a result or succeeded".into());
-                    }
-                }
-                return Ok(json!({
-                    "late_peer_frame_rejected": true,
-                    "evaluator_pids": pids,
-                    "dealer_pid": std::process::id(),
-                    "result_bytes": 0,
-                    "dealer_budget_bytes_after_rejection": budget.used_bytes(),
-                }));
+                return check_late_rejection(&mut workers, &mut processes, pids, &budget);
             }
             let [left, right] = &mut workers;
             let left = receive(left, projection_bytes)?;
@@ -386,9 +448,7 @@ fn run(
             if budget.used_bytes() != 0 {
                 return Err("residual floor dealer left material live".into());
             }
-            let (rounds, bytes) = native(residual_floor::channel_peer_cost(outputs))?;
-            peer_rounds += rounds + 1;
-            floor_peer_bytes += 2 * (bytes + 4 * rounds + 1); // includes bilateral barrier
+            floor_peer_bytes += 2; // Preserve legacy accounting, including bilateral barrier.
             continue;
         }
         let release = if let Some(residual) = &residual {
@@ -409,15 +469,24 @@ fn run(
         released.push(native(release.decode(&left, &right))?);
     }
     let mut peer_bytes = 0;
+    let mut product_peer_bytes = 0;
+    let mut product_peer_frames = 0;
+    let mut ack_bytes = 0;
     for (stream, process) in workers.iter_mut().zip(&mut processes) {
-        let mut bytes = [0; 8];
-        stream.read_exact(&mut bytes)?;
-        peer_bytes += u64::from_le_bytes(bytes);
+        peer_bytes += telemetry(stream)?;
+        if energy_mode {
+            product_peer_bytes += telemetry(stream)?;
+            product_peer_frames += telemetry(stream)?;
+            ack_bytes += telemetry(stream)?;
+        }
         if !process.0.wait()?.success() {
             return Err("masked projection evaluator failed".into());
         }
     }
-    if peer_bytes != (expected_bytes + floor_peer_bytes) as u64 {
+    if peer_bytes != (expected_bytes + floor_peer_bytes) as u64 + product_peer_bytes + ack_bytes
+        || (energy_mode && (product_peer_bytes != expected_product_bytes as u64
+            || product_peer_frames != product_material_packets as u64 || ack_bytes != 2 * rows as u64))
+    {
         return Err("masked-wire peer frame accounting differs".into());
     }
     let mut report = json!({
@@ -436,14 +505,28 @@ fn run(
             "dealer_residual_floor_material": floor_material_bytes,
             "masked_client_inputs": masked_input_bytes,
             "masked_residual_addends": residual_bytes,
-            "projected_client_outputs": 2 * rows * projection_bytes,
+            "projected_client_outputs": 2 * rows * output_bytes,
             "peer_frames_with_lengths": peer_bytes,
-            "telemetry": 16,
+            "telemetry": if energy_mode { 64 } else { 16 },
         },
         "debug_assertions": cfg!(debug_assertions),
         "masked_residual_add": residual.is_some(),
     });
-    if mode == 2 {
+    if energy_mode {
+        report["bytes"]["dealer_row_energy_material"] = json!(product_material_bytes);
+        report["row_energies_q24"] = json!(energies);
+        report["output_ring_bits"] = json!(residual_floor::OUTPUT_BITS);
+        report["residual_floor_peer_bytes"] = json!(floor_peer_bytes);
+        report["row_energy"] = json!({
+            "dealer_packets": product_material_packets,
+            "peer_frames": product_peer_frames,
+            "peer_bytes_with_lengths": product_peer_bytes,
+            "publish_ack_bytes": ack_bytes,
+            "squared_lanes": rows * outputs,
+            "role_product_evaluations": 2 * rows * outputs,
+        });
+        report["execution"] = json!("separate_process_reference");
+    } else if mode == 2 {
         report["outputs_q12"] = json!(released);
         report["output_ring_bits"] = json!(residual_floor::OUTPUT_BITS);
         report["residual_floor_peer_bytes"] = json!(floor_peer_bytes);
@@ -454,6 +537,35 @@ fn run(
     Ok(report)
 }
 
+fn telemetry(stream: &mut UnixStream) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    stream.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn check_late_rejection(
+    workers: &mut [UnixStream; 2],
+    processes: &mut [Worker; 2],
+    pids: [u32; 2],
+    budget: &arithmetic::Budget,
+) -> Result<Value> {
+    if budget.used_bytes() != 0 {
+        return Err("late rejection left dealer material live".into());
+    }
+    for (worker, process) in workers.iter_mut().zip(processes) {
+        if worker.read(&mut [0])? != 0 || process.0.wait()?.success() {
+            return Err("late rejected frame released a result or succeeded".into());
+        }
+    }
+    Ok(json!({
+        "late_peer_frame_rejected": true,
+        "evaluator_pids": pids,
+        "dealer_pid": std::process::id(),
+        "result_bytes": 0,
+        "dealer_budget_bytes_after_rejection": budget.used_bytes(),
+    }))
+}
+
 #[derive(PartialEq, Eq)]
 enum Boundary {
     Projection,
@@ -461,6 +573,8 @@ enum Boundary {
     LocalResidualFloor,
     ChannelResidualFloor,
     RejectFloor,
+    ChannelEnergy,
+    RejectEnergy,
 }
 
 fn client(boundary: Boundary) -> Result<()> {
@@ -502,6 +616,8 @@ fn main() -> Result<()> {
         Some("--local-residual-floor") => client(Boundary::LocalResidualFloor),
         Some("--masked-residual-floor") => client(Boundary::ChannelResidualFloor),
         Some("--reject-late-floor-frame") => client(Boundary::RejectFloor),
+        Some("--masked-row-energy") => client(Boundary::ChannelEnergy),
+        Some("--reject-late-energy-frame") => client(Boundary::RejectEnergy),
         None => client(Boundary::Projection),
         Some(_) => Err("unexpected masked projection argument".into()),
     }

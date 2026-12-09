@@ -2,6 +2,8 @@
 use super::*;
 use crate::masked_wire_reference::arithmetic;
 
+pub mod row_energy;
+
 const SHIFT: u8 = 12;
 pub const OUTPUT_BITS: u8 = 50;
 const QUARTER_RING: u64 = 1 << (N - 2);
@@ -98,6 +100,14 @@ impl ProjectionRow<'_, '_> {
         let wire = Wire { binding: release.binding, nonce: release.nonce, session, first };
         Ok((wire, release, addend))
     }
+
+    fn channel_floor_input(self, addend: &[u8]) -> Result<(Wire, Release), Error> {
+        let session = self.session;
+        let first = self.first;
+        let residual = self.masked_residual(addend)?;
+        let wire = Wire { binding: residual.binding, nonce: residual.nonce, session, first };
+        Ok((wire, residual))
+    }
 }
 
 impl TiledProjection<'_> {
@@ -114,6 +124,30 @@ impl TiledProjection<'_> {
         }
         Ok(())
     }
+}
+
+fn evaluate_floor_tile<'b>(
+    spec: arithmetic::Spec,
+    context: arithmetic::Context,
+    role: u8,
+    input: &[u64],
+    budget: &'b arithmetic::Budget,
+    read: impl FnOnce(&mut [u8]) -> Result<(), arithmetic::Error>,
+    exchange: &mut impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+) -> Result<arithmetic::MaskedOutput<'b>, Error> {
+    let peer_bytes = arithmetic::resources(spec).map_err(arithmetic_error)?.frame_bytes;
+    let mut party = arithmetic::material::receive_for_channel(spec, context, role, budget, read)
+        .map_err(arithmetic_error)?;
+    let carry = party.begin(input).map_err(arithmetic_error)?;
+    let incoming = exchange(carry.as_bytes(), peer_bytes)?;
+    let arithmetic::Step::Frame(share) = party.advance(&incoming).map_err(arithmetic_error)? else {
+        return Err(Error::Context);
+    };
+    let incoming = exchange(share.as_bytes(), peer_bytes)?;
+    let arithmetic::Step::Output(output) = party.advance(&incoming).map_err(arithmetic_error)? else {
+        return Err(Error::Context);
+    };
+    Ok(output)
 }
 
 impl ProjectionRow<'_, '_> {
@@ -179,26 +213,12 @@ impl ProjectionRow<'_, '_> {
         mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
         mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let session = self.session;
-        let first = self.first;
-        let residual = self.masked_residual(addend)?;
-        let wire = Wire { binding: residual.binding, nonce: residual.nonce, session, first };
+        let (wire, residual) = self.channel_floor_input(addend)?;
         let mut values = Zeroizing::new(Vec::with_capacity(residual.masks.len()));
         for (index, input) in residual.masks.chunks(MAX_LANES).enumerate() {
-            let profile = profile(input.len());
-            let peer_bytes = arithmetic::resources(profile).map_err(arithmetic_error)?.frame_bytes;
-            let mut party = arithmetic::material::receive_for_channel(
-                profile, wire.context(index)?, role, budget, &mut read,
-            ).map_err(arithmetic_error)?;
-            let carry = party.begin(input).map_err(arithmetic_error)?;
-            let incoming = exchange(carry.as_bytes(), peer_bytes)?;
-            let arithmetic::Step::Frame(share) = party.advance(&incoming).map_err(arithmetic_error)? else {
-                return Err(Error::Context);
-            };
-            let incoming = exchange(share.as_bytes(), peer_bytes)?;
-            let arithmetic::Step::Output(output) = party.advance(&incoming).map_err(arithmetic_error)? else {
-                return Err(Error::Context);
-            };
+            let output = evaluate_floor_tile(
+                profile(input.len()), wire.context(index)?, role, input, budget, &mut read, &mut exchange,
+            )?;
             values.extend_from_slice(output.values());
         }
         Ok(Zeroizing::new(frame(FLOOR_OUTPUT, &wire.binding, &wire.nonce, &values)))
