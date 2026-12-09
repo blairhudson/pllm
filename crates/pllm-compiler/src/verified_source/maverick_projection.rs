@@ -23,6 +23,21 @@ struct PreparedTile {
     matrix: Matrix,
 }
 
+fn check_input_no_wrap(input: &[i64], max_row_l1: u64) -> Result<(), PairError> {
+    let max_input = input
+        .iter()
+        .map(|word| word.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    if max_row_l1
+        .checked_mul(max_input)
+        .is_none_or(|bound| bound > CENTERED_LIMIT)
+    {
+        return Err(PairError::NoWrap);
+    }
+    Ok(())
+}
+
 fn bound_grid<const ROWS: usize, const COLUMNS: usize>(
     shape: [usize; 2],
     original: &OriginalMatrix,
@@ -260,13 +275,7 @@ impl<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize>
         for (original, field) in inputs.chunks_exact(COLUMNS).zip(input.iter_mut()) {
             import_bf16_q8_into(original, &mut *q8, 2 * COLUMNS)
                 .map_err(|_| CapsuleError::Field)?;
-            let max_input = q8.iter().map(|word| word.unsigned_abs()).max().unwrap_or(0);
-            if max_row_l1
-                .checked_mul(max_input)
-                .is_none_or(|bound| bound > CENTERED_LIMIT)
-            {
-                return Err(PairError::NoWrap);
-            }
+            check_input_no_wrap(q8.as_slice(), max_row_l1)?;
             for (out, &word) in field.iter_mut().zip(q8.iter()) {
                 *out = q8_to_field(word);
             }

@@ -5,6 +5,7 @@ use super::super::tests::{
     seal_distinct_norm_fixture, used, ACCEPTED_TOKENS,
 };
 use super::*;
+use pllm_core::field_float::{context_row_bf16_into, context_row_bf16_work};
 
 #[test]
 fn sealed_qkv_prefix_matches_independent_words_and_rejects_final_pair_faults() {
@@ -13,6 +14,7 @@ fn sealed_qkv_prefix_matches_independent_words_and_rejects_final_pair_faults() {
     let reader = norm.reader();
     let catalog = join_layer(reader, [2; 32], 0, &ordinals[..7]).unwrap();
     let sources = [0, 1, 2].map(|i| catalog.fp8_projection(ordinals[i]).unwrap());
+    let o = catalog.fp8_projection(ordinals[3]).unwrap();
     let [q, k, v] = sources.each_ref();
     let origins = sources.each_ref().map(|source| source.tile_pin(0, 0));
     let indices = std::array::from_fn(|i| i as u32);
@@ -116,7 +118,10 @@ fn sealed_qkv_prefix_matches_independent_words_and_rejects_final_pair_faults() {
         );
         assert_eq!(output.value()[0][position], value, "value token {token}");
     }
-    drop(output);
+    assert!(matches!(
+        check_singleton_o(output, &o),
+        Err(PairError::NoWrap)
+    ));
     assert_eq!(used(&host.0), baseline);
 
     // Scalar binding regressions against copies of the actual sealed graph.
@@ -151,4 +156,136 @@ fn sealed_qkv_prefix_matches_independent_words_and_rejects_final_pair_faults() {
         bind_heads(&substituted, [&q.0, &k.0, &v.0]),
         Err(Error::Binding)
     ));
+
+    let rope_index = ops
+        .iter()
+        .position(|op| {
+            op.operator == ModelOperator::RotaryEmbedding && op.inputs.first() == Some(&bound[1].id)
+        })
+        .unwrap();
+    for (key, wrong) in [
+        ("pairing", serde_json::json!("interleaved")),
+        ("theta", serde_json::json!(1_000_000)),
+    ] {
+        let mut substituted = ops.clone();
+        substituted[rope_index].attributes[key] = wrong;
+        assert!(matches!(
+            bind_heads(&substituted, [&q.0, &k.0, &v.0]),
+            Err(Error::Binding)
+        ));
+    }
+    let mut substituted = ops.clone();
+    substituted[rope_index].inputs[1] = "input.tokens".to_owned();
+    assert!(matches!(
+        bind_heads(&substituted, [&q.0, &k.0, &v.0]),
+        Err(Error::Binding)
+    ));
+}
+
+/// Origin-only diagnostic. A singleton causal row has BF16 probability one
+/// for any finite score. This does not execute rotary, scores or softmax.
+fn check_singleton_o(output: QkvOutput<'_, '_>, o: &Fp8Projection<'_>) -> Result<(), PairError> {
+    let [q, k, v] = output._source;
+    assert!(std::ptr::eq(o.0.reader, v.0.reader));
+    let reader = o.0.reader;
+    let charge = {
+        let inspection = reader.inspect_idle()?;
+        let parts = inspection.parts();
+        let graph = &parts.final_custody.original.plan().prefill;
+        let work = context_row_bf16_work(1, WIDTH).unwrap();
+        let bytes = 4 * (size_of::<Matrix>() + SIDE * (2 + 8 + 8));
+        let charge = admit_reader(&parts, bytes, (work * Q_HEADS + 2 * bytes) as u64)?;
+        let ops = &graph.operations;
+        let follow = |op: &ModelOperation, operator| {
+            unique(ops, |next| {
+                next.layer == op.layer
+                    && next.operator == operator
+                    && next.inputs.first() == Some(&op.id)
+            })
+            .unwrap()
+        };
+        let [q_norm, k_norm] = bind_heads(ops, [&q.0, &k.0, &v.0])?;
+        let q_rope = follow(q_norm, ModelOperator::RotaryEmbedding);
+        let k_rope = follow(k_norm, ModelOperator::RotaryEmbedding);
+        let v_heads = follow(&ops[v.0.operation], ModelOperator::Reshape);
+        let visible = |op| {
+            let append = follow(op, ModelOperator::KvCacheAppend);
+            assert_eq!(append.attributes["mode"], "initialize");
+            assert_eq!(
+                append.inputs[1..],
+                [
+                    "input.positions",
+                    "input.attention_mask",
+                    "input.sequence_lengths"
+                ]
+            );
+            let view = follow(append, ModelOperator::CacheSuffix);
+            assert_eq!(view.attributes["semantics"], "visible_valid_prefix");
+            view
+        };
+        let scores = follow(q_rope, ModelOperator::AttentionScores);
+        assert_eq!(scores.inputs[1], visible(k_rope).id);
+        assert_eq!(scores.attributes["group_size"], Q_HEADS);
+        let scale = follow(scores, ModelOperator::AttentionScale);
+        assert_eq!(scale.attributes["head_dim"], WIDTH);
+        let mask = follow(scale, ModelOperator::CausalMask);
+        assert_eq!(mask.inputs[1], "input.positions");
+        let probabilities = follow(mask, ModelOperator::Softmax);
+        assert_eq!(probabilities.attributes["axis"], -1);
+        let context = follow(probabilities, ModelOperator::AttentionValues);
+        assert_eq!(context.inputs[1], visible(v_heads).id);
+        assert_eq!(context.attributes["group_size"], Q_HEADS);
+        let hidden = follow(context, ModelOperator::Reshape);
+        assert_eq!(hidden.attributes["layout"], "batch_sequence_hidden");
+        assert_eq!(ops[o.0.operation].inputs.as_slice(), [hidden.id.as_str()]);
+        charge
+    };
+    let mut context = Zeroizing::new([0; SIDE]);
+    let value = &output.value()[0][0];
+    for head in context.chunks_exact_mut(WIDTH) {
+        context_row_bf16_into(
+            &[0x3f80],
+            value,
+            head,
+            context_row_bf16_work(1, WIDTH).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(head, value);
+    }
+    let mut input = Zeroizing::new([0; SIDE]);
+    import_bf16_q8_into(context.as_slice(), &mut *input, 2 * SIDE).unwrap();
+
+    // Independent absolute-term oracle from the fixture coefficients and
+    // dense V projection, with no reuse of the imported O matrix or Q8 words.
+    let first = fixture_norm_words(ACCEPTED_TOKENS[0] as usize).map(q8_word);
+    let expected = std::array::from_fn::<_, WIDTH, _>(|row| {
+        q8_word(oracle_bf16(
+            -(0..SIDE)
+                .map(|col| oracle_q8(row, col) * first[col])
+                .sum::<i64>(),
+        ))
+    });
+    let exact_abs = (0..SIDE)
+        .map(|row| {
+            (0..SIDE)
+                .map(|col| (oracle_q8(row, col) * expected[col % WIDTH]).unsigned_abs())
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap();
+    assert_eq!(CENTERED_LIMIT, 1_006_632_960);
+    assert_eq!(exact_abs, 2_617_797_760);
+    assert!(exact_abs > CENTERED_LIMIT);
+
+    let mut row_l1 = Zeroizing::new([0; SIDE]);
+    for row in (0..SIDE).step_by(DIMENSION) {
+        for col in (0..SIDE).step_by(DIMENSION) {
+            let tile = o.tile(row, col)?;
+            let mut matrix = Zeroizing::new([0; WORDS]);
+            tile.import_field(&mut matrix, &mut row_l1[row..][..DIMENSION])?;
+        }
+    }
+    let result = check_input_no_wrap(input.as_slice(), *row_l1.iter().max().unwrap());
+    drop((row_l1, input, context, output, charge));
+    result
 }

@@ -254,6 +254,21 @@ fn bind_heads<'a>(
     let (q, q_role) = normalized(heads(sources[0], Q_HEADS as u64)?)?;
     let (k, k_role) = normalized(heads(sources[1], 1)?)?;
     let v = heads(sources[2], 1)?;
+    // Bind the shared semantic rotary descriptor. This does not authorize
+    // interpreting its coefficient profile as D32 BF16 arithmetic.
+    if q_role.attributes != k_role.attributes {
+        return Err(Error::Binding);
+    }
+    for (norm, rope) in [(q, q_role), (k, k_role)] {
+        if rope.output_shape != norm.output_shape
+            || rope.inputs[1] != "input.positions"
+            || rope.attributes["pairing"].as_str() != Some("split_half")
+            || rope.attributes["position_policy"].as_str() != Some("sequential_absolute")
+            || rope.attributes["rotary_dimensions"].as_u64() != Some(WIDTH as u64)
+        {
+            return Err(Error::Binding);
+        }
+    }
     consumer(q_role, ModelOperator::AttentionScores, 2, None)?;
     consumer(
         k_role,
