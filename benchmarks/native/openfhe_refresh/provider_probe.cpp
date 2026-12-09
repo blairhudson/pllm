@@ -18,6 +18,9 @@ using Context = CryptoContextImpl<DCRTPoly>;
 static_assert(NATIVEINT == 64);
 static_assert(PARTIAL_SUM_RADIX == 4);
 constexpr std::size_t residual_slots = 4096;
+constexpr uint32_t refresh_ring = 65536;
+constexpr uint32_t refresh_slots = 4096;
+const std::vector<uint32_t> refresh_budget = {3, 3};
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -119,15 +122,13 @@ void check_ingress(const double* slots, double* decoded) {
     Context::ClearEvalAutomorphismKeys(tag);
 }
 
-uint32_t inspect_refresh_profile(uint64_t* limbs) {
-    constexpr uint32_t ring = 65536;
-    const std::vector<uint32_t> budget = {3, 3};
-    const auto bootstrap_depth = FHECKKSRNS::GetBootstrapDepth(budget, UNIFORM_TERNARY);
+CryptoContext<DCRTPoly> refresh_context() {
+    const auto bootstrap_depth = FHECKKSRNS::GetBootstrapDepth(refresh_budget, UNIFORM_TERNARY);
     require(bootstrap_depth == 20, "unexpected bootstrap depth");
 
     CCParams<CryptoContextCKKSRNS> params;
-    params.SetRingDim(ring);
-    params.SetBatchSize(4096);
+    params.SetRingDim(refresh_ring);
+    params.SetBatchSize(refresh_slots);
     params.SetMultiplicativeDepth(bootstrap_depth + 4);
     params.SetFirstModSize(48);
     params.SetScalingModSize(40);
@@ -136,10 +137,14 @@ uint32_t inspect_refresh_profile(uint64_t* limbs) {
     params.SetNumLargeDigits(2);
     params.SetSecurityLevel(HEStd_128_classic);
     params.SetSecretKeyDist(UNIFORM_TERNARY);
-    auto context = GenCryptoContext(params);
+    return GenCryptoContext(params);
+}
+
+uint32_t inspect_refresh_profile(uint64_t* limbs) {
+    const auto context = refresh_context();
     const auto crypto = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& qp = crypto->GetParamsQP();
-    require(context->GetRingDimension() == ring && crypto->GetNumPartQ() == 2 &&
+    require(context->GetRingDimension() == refresh_ring && crypto->GetNumPartQ() == 2 &&
                 crypto->GetElementParams()->GetParams().size() == 25 && qp->GetParams().size() == 34,
             "unexpected refresh basis shape");
     size_t index = 0;
@@ -148,6 +153,17 @@ uint32_t inspect_refresh_profile(uint64_t* limbs) {
         limbs[index++] = limb->GetRootOfUnity().ConvertToInt();
     }
     return qp->GetModulus().GetMSB();
+}
+
+void inspect_refresh_plan(uint32_t* indices, std::size_t count) {
+    const auto context = refresh_context();
+    context->Enable(FHE);
+    context->EvalBootstrapSetup(refresh_budget, {4, 4}, refresh_slots, 0, false);
+    const auto plan = context->GetScheme()->EvalBootstrapKeyMapIndices(context, refresh_slots);
+    require(plan.size() == count, "unexpected refresh key map size");
+    require(Context::GetAllEvalAutomorphismKeys().empty() && Context::GetAllEvalMultKeys().empty(),
+            "public planning unexpectedly generated evaluation keys");
+    std::copy(plan.begin(), plan.end(), indices);
 }
 
 // This evaluator receives ciphertexts and a public context, with no decryption key.
@@ -232,6 +248,21 @@ extern "C" uint32_t pllm_openfhe_inspect_refresh_profile(uint64_t* limbs, std::s
         return 0;
     } catch (...) {
         return 0;
+    }
+}
+
+extern "C" int pllm_openfhe_inspect_refresh_plan(uint32_t* indices, std::size_t count) noexcept {
+    if (indices == nullptr || count != 18) {
+        return 1;
+    }
+    try {
+        inspect_refresh_plan(indices, count);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
     }
 }
 

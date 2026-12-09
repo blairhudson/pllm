@@ -249,9 +249,18 @@ public context probe returned 25 Q and nine P limbs with a 1549-bit actual
 QP product under the 1747-bit table limit. Its ordered-basis CSV (header
 included) has SHA-256
 `001b481d938c23c6c3669ca7a603acb90ff9193f4fd4c5bd31513cb32bbe9e97`.
-Public context generation peaked at 75.7 MiB RSS. The measurement excludes
-keys, transform tables, encrypted operators, and refresh. The whole-lifetime
-reservation and separate-role custody checks remain prerequisites for refresh.
+Public context generation peaked at 75.7 MiB RSS. The `refresh-plan` mode
+also ran the pinned bootstrap planner with `precompute=false`: all 18
+automorphism indices matched the independent rotation schedule, and both
+evaluation-key registries stayed empty. Including one relinearization
+key, the key payload is 1292 MiB. The evaluator context also retains four
+ring-sized NTT arrays and two 16-word inverse arrays per limb (68.01 MiB).
+One map, transform tables and NTT arrays therefore have a 3592.01 MiB
+coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
+includes the NTT arrays but excludes keys, transform tables, encrypted
+operators and refresh. These numbers do not bound whole-process peak.
+Scratch and allocation overlap, separate-role custody, and reservation
+through retirement remain prerequisites for refresh.
 
 Complex-slot qualification remains separate. The pinned sparse
 [CtS-first path](

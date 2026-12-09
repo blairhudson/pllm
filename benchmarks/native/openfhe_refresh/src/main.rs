@@ -11,10 +11,12 @@ const P_LIMBS: usize = 9;
 const RING: u64 = 65536;
 const SLOT_TOLERANCE: f64 = 1e-5;
 const RESIDUAL_SLOTS: usize = 4096;
+const REFRESH_AUTOMORPHISMS: usize = 18;
 
 unsafe extern "C" {
     fn pllm_openfhe_check_ingress(slots: *const f64, decoded: *mut f64, count: usize) -> i32;
     fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize) -> u32;
+    fn pllm_openfhe_inspect_refresh_plan(indices: *mut u32, count: usize) -> i32;
     fn pllm_openfhe_check_residual(
         projection: *const f64,
         residual: *const f64,
@@ -82,6 +84,52 @@ fn inspect_profile() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn inspect_refresh_plan() -> Result<(), &'static str> {
+    let mut actual = [0; REFRESH_AUTOMORPHISMS];
+    // The probe writes exactly the expected number of indices, or returns failure.
+    let status = unsafe { pllm_openfhe_inspect_refresh_plan(actual.as_mut_ptr(), actual.len()) };
+    if status != 0 {
+        return Err("could not read the OpenFHE public refresh key plan");
+    }
+
+    let cyclotomic_order = 2 * RING as u32;
+    let transform = [1, 16, 256]
+        .into_iter()
+        .flat_map(|stride| (1..=4).map(move |j| j * stride));
+    let folds_and_correction = [4096, 8192, 12288, 16384, 4097];
+    let expected: BTreeSet<_> = transform
+        .chain(folds_and_correction)
+        .map(|step| (0..step).fold(1, |index, _| 5 * index % cyclotomic_order))
+        .chain([cyclotomic_order - 1])
+        .collect();
+    if !actual.into_iter().eq(expected) {
+        return Err("OpenFHE refresh key indices differ from the independent rotation schedule");
+    }
+
+    // Each HYBRID key has A/B, two digits, and one polynomial per QP limb.
+    let limb_bytes = RING as usize * size_of::<u64>();
+    let payload_per_key = 2 * 2 * (Q_LIMBS + P_LIMBS) * limb_bytes;
+    let total_key_payload = (actual.len() + 1) * payload_per_key;
+    // Three collapsed four-layer transforms in each direction. Each stage
+    // holds 31 diagonals on the stage's Q prefix and the full P basis.
+    let transform_payload = 31 * (24 + 23 + 22 + 8 + 7 + 6 + 6 * P_LIMBS) * limb_bytes;
+    // Four full roots/preconditioner arrays and two log-sized inverse arrays.
+    let ntt_payload = (Q_LIMBS + P_LIMBS) * (4 * limb_bytes + 2 * RING.ilog2() as usize * 8);
+    println!(
+        "refresh-plan: automorphisms={}, relinearization=1, key_payload_bytes={}, \
+         total_key_payload_bytes={total_key_payload}",
+        actual.len(),
+        payload_per_key,
+    );
+    println!(
+        "evaluator_coefficients: transform_bytes={transform_payload}, ntt_bytes={ntt_payload}, \
+         floor_bytes={}",
+        total_key_payload + transform_payload + ntt_payload
+    );
+    println!("automorphism_indices={actual:?}");
+    Ok(())
+}
+
 fn check_residual() -> Result<(), &'static str> {
     // This harness protocol accepts only two full, generated real-slot vectors.
     let mut bytes = vec![0_u8; 2 * RESIDUAL_SLOTS * size_of::<f64>()];
@@ -128,8 +176,11 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [mode] if mode == "ingress" => check_ingress(),
         [mode] if mode == "profile" => inspect_profile(),
+        [mode] if mode == "refresh-plan" => inspect_refresh_plan(),
         [mode] if mode == "residual-add-v1" => check_residual(),
-        _ => Err("usage: pllm-openfhe-refresh-probe <ingress|profile|residual-add-v1>"),
+        _ => {
+            Err("usage: pllm-openfhe-refresh-probe <ingress|profile|refresh-plan|residual-add-v1>")
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
