@@ -593,6 +593,37 @@ def test_binary_framing_limits_preserve_original_bytes_and_do_not_relax_msgpack_
         with pytest.raises((ValueError, ProtocolError)): p.decode_material_batch(bad, 64)
 
 
+@pytest.mark.parametrize("bad_suffix", [False, True])
+def test_batch_decoder_borrows_frames_and_releases_views_on_all_outcomes(monkeypatch, bad_suffix):
+    records = ((b"first", b"a" * (512 << 10)), (b"second", b"b"))
+    raw = p.encode_material_batch(records)
+    if bad_suffix:
+        # Keep both outer frames valid, corrupt only the second metadata length.
+        second_metadata = len(raw) - len(b"secondb") - p.FRAME_HEADER.size
+        raw = raw[:second_metadata] + b"\xff" * p.FRAME_HEADER.size + raw[second_metadata + p.FRAME_HEADER.size:]
+    frames = []
+
+    def track_views(body, **limits):
+        assert body.obj is raw and body.readonly
+        for frame in iter_length_prefixed(body, **limits):
+            assert frame.obj is raw and frame.readonly
+            frames.append(frame)
+            yield frame
+
+    monkeypatch.setattr(p, "iter_length_prefixed", track_views)
+    if bad_suffix:
+        with pytest.raises(ValueError, match="record differs"):
+            p.decode_material_batch(raw, 2)
+    else:
+        decoded = p.decode_material_batch(raw, 2)
+        assert decoded == records
+        assert all(type(value) is bytes for record in decoded for value in record)
+    assert len(frames) == 2
+    for frame in frames:
+        with pytest.raises(ValueError, match="released memoryview"):
+            len(frame)
+
+
 def test_native_batch_price_is_shared_without_changing_tape_formats_or_capsule_default():
     for capacity in ("capsule", "decoder"):
         common = {"capacity": capacity, "primitive_requests_per_party": 2, "largest_packet_bytes": 64,

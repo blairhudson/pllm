@@ -1010,7 +1010,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                             or type(value["records"]) is not bytes
                             or body_bytes - len(value["records"]) > p.MATERIAL_BATCH_ENVELOPE_BYTES):
                         raise ValueError("FuseFSS material batch envelope differs")
-                    records = p.decode_material_batch(value["records"], count)
+                    # The decoded records own their bytes; the packed blob
+                    # need not survive metadata validation or the append job.
+                    records = p.decode_material_batch(value.pop("records"), count)
                     for metadata, packet in records:
                         meta = callback_meta(attempt, metadata, "material", p.HOLDERS.index(role))
                         if len(packet) > meta["packet_bytes_bound"]:

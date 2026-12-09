@@ -105,13 +105,19 @@ def decode_material_batch(raw, count):
             or not 1 <= count <= MATERIAL_BATCH_RECORDS):
         raise ValueError("FuseFSS material batch count differs")
     records = []
-    for frame in iter_length_prefixed(raw, max_count=count, max_total_bytes=MATERIAL_BATCH_RECORD_BYTES):
-        if len(frame) < 6:
-            raise ValueError("FuseFSS material batch record truncated")
-        size, = FRAME_HEADER.unpack_from(frame)
-        if not 0 < size <= METADATA_LIMIT or not 0 < len(frame) - 4 - size <= PACKET_LIMIT:
-            raise ValueError("FuseFSS material batch record differs")
-        records.append((frame[4:4 + size], frame[4 + size:]))
+    header = FRAME_HEADER.size
+    # Slice views through the shared length-prefix validator. Copy only the
+    # two immutable values consumed by metadata validation and AES-GCM.
+    with memoryview(raw) as body:
+        for frame in iter_length_prefixed(body, max_count=count, max_total_bytes=MATERIAL_BATCH_RECORD_BYTES):
+            with frame:
+                if len(frame) < header + 2:
+                    raise ValueError("FuseFSS material batch record truncated")
+                size, = FRAME_HEADER.unpack_from(frame)
+                end = header + size
+                if not 0 < size <= METADATA_LIMIT or not 0 < len(frame) - end <= PACKET_LIMIT:
+                    raise ValueError("FuseFSS material batch record differs")
+                records.append((bytes(frame[header:end]), bytes(frame[end:])))
     if len(records) != count:
         raise ValueError("FuseFSS material batch count differs")
     return tuple(records)
