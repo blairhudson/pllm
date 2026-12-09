@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 from random import Random
+from runpy import run_path
 import subprocess
 from time import perf_counter
 from unittest.mock import patch
@@ -144,8 +145,77 @@ def benchmark_local_residual_floor(executable):
     return benchmark_residual_floor_fixture(executable, isolated=False)
 
 
+def check_row_energy_recsqrt(energies, width, bound):
+    """Pin the clear oracle handoff; never feed a reconstructed energy into a protected gate."""
+    reference = (
+        Path(__file__).resolve().parents[2]
+        / "crates/pllm-garble/tests/fixtures/fusefss/gate-set/reference.py"
+    )
+    contracts = run_path(str(reference))
+    norm_index = contracts["norm_index"]
+    rsqrt_entry = contracts["rsqrt_entry"]
+
+    def trace(energy, public_width):
+        coordinate = norm_index(energy)
+        index = coordinate["index"]
+        return (energy, coordinate["exponent"], coordinate["mantissa"], index,
+                rsqrt_entry(index, public_width))
+
+    def checked(energy, expected):
+        actual = trace(energy, width)
+        if actual != expected:
+            raise RuntimeError(f"row energy/RecSqrt handoff differs: {actual}, expected {expected}")
+        fields = ("energy_q24", "exponent", "mantissa", "index", "recsqrt_q12")
+        return dict(zip(fields, actual, strict=True))
+
+    # Literal (energy, exponent, mantissa, index, multiplier) lock for the
+    # existing generated rows. Width 896 enters the table exactly.
+    expected_rows = (
+        (903, 9, 97, 6217, 16739891),
+        (1, 0, 0, 0, 502196753),
+        (5226826923788, 42, 24, 1578, 219),
+        (5191590231734, 42, 23, 1514, 220),
+    )
+    cases = (
+        # Exact power of two, half-bin tie (round down), next mantissa bin.
+        (255, 7, 127, 8135, 31448780),
+        (256, 8, 0, 8, 31387297),
+        (257, 8, 0, 8, 31387297),
+        (258, 8, 1, 72, 31265404),
+        # At S == width the exact multiplier is 2^24, with no width shift.
+        (896, 9, 96, 6153, 16777216),
+        # Full unsigned coordinate domain; these three exceed the fixture's energy cap.
+        ((1 << 49) - 1, 48, 127, 8176, 21),
+        (1 << 49, 49, 0, 49, 21),
+        ((1 << 50) - 1, 49, 127, 8177, 14),
+    )
+    rows = [checked(s, expected) for s, expected in zip(energies, expected_rows, strict=True)]
+    boundary = [checked(expected[0], expected) for expected in cases]
+    # All 896 lanes at the admitted magnitude, with the same one-code guard.
+    boundary.append(checked(1 + width * bound**2, (246290604621825, 47, 96, 6191, 32)))
+    rejected = (
+        (-1, width), (0, width), (1 << 50, width), ((1 << 50) + 1, width),
+        (1, 0), (1, 4097),
+    )
+    for energy, public_width in rejected:
+        try:
+            trace(energy, public_width)
+        except ValueError:
+            continue
+        raise RuntimeError(f"accepted invalid unsigned energy/width: {energy}, {public_width}")
+    return {
+        "scope": "Clear integer oracle only on generated Qwen-shaped rows and scalar controls.",
+        "width": width,
+        "energy": {"ring_bits": 50, "fractional_bits": 24, "unsigned": True, "guard_code": 1},
+        "recsqrt": {"index_bits": 13, "ring_bits": 50, "fractional_bits": 12},
+        "rows": rows,
+        "boundary_controls": boundary,
+        "rejected_energy_width_cases": len(rejected),
+    }
+
+
 def benchmark_row_energy(executable):
-    """Check floors and unwrapped Q24 energies, including both late faults, on the same rows."""
+    """Use identical generated rows for the clear oracle or the native energy diagnostic."""
     rows, width, bound = 4, 896, 1 << 19
     rng = Random(0)
     gate = [[rng.randrange(-4 * Q12, 4 * Q12) * Q12 for _ in range(TILE_LANES)]
@@ -191,6 +261,8 @@ def benchmark_row_energy(executable):
     expected = [1 + sum(x * x for x in row) for row in floors]
     if expected[1] != 1 or not all(1 <= x < 1 << 50 for x in expected):
         raise RuntimeError("invalid energy oracle fixture")
+    if executable is None:
+        return check_row_energy_recsqrt(expected, width, bound)
     report = checked(invoke(gate, up, weights, residual), expected)
     tiles = [min(TILE_LANES, width - i) for i in range(0, width, TILE_LANES)]
     # Independent wire audit: shared material envelope = 88 + SHA-256;
@@ -398,7 +470,7 @@ def benchmark(executable, selected_channels, *, masked_residual=False, residual_
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", type=Path, required=True)
+    parser.add_argument("--probe", type=Path, help="required except with --row-energy-oracle")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--channels", type=int)
     boundary = parser.add_mutually_exclusive_group()
@@ -408,18 +480,25 @@ def main():
                           help="check signed floors and late rejection across two children without a checkpoint")
     boundary.add_argument("--row-energy-fixture", action="store_true",
                           help="check floors, Q24 energy and both late faults on generated Qwen-shaped rows")
+    boundary.add_argument("--row-energy-oracle", action="store_true",
+                          help="check the unsigned energy/RecSqrt handoff without a native probe")
     boundary.add_argument(
         "--local-residual-floor",
         action="store_true",
         help="run the bounded synthetic Q24→Q12 ring-50 reference, without a checkpoint",
     )
     args = parser.parse_args()
+    if not args.row_energy_oracle and args.probe is None:
+        parser.error("--probe is required except with --row-energy-oracle")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    if args.local_residual_floor or args.residual_floor_fixture or args.row_energy_fixture:
+    if (args.local_residual_floor or args.residual_floor_fixture
+            or args.row_energy_fixture or args.row_energy_oracle):
         if args.channels is not None:
             parser.error("--channels is only for the Qwen run")
-        if args.row_energy_fixture:
+        if args.row_energy_oracle:
+            report = benchmark_row_energy(None)
+        elif args.row_energy_fixture:
             report = benchmark_row_energy(args.probe)
         else:
             report = benchmark_residual_floor_fixture(args.probe, isolated=args.residual_floor_fixture)
