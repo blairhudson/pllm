@@ -47,6 +47,8 @@ from . import fss_protocol as p
 
 
 _NATIVE_COUNT_MAX = (1 << 64) - 1  # native usize counts / u64 callback encodings
+_RETIREMENT_LIMIT = 1024
+_RETIREMENT_CONTROL_MEMORY = 64 << 10
 _METRICS_MEMORY_ERRORS = frozenset({
     "CLIENT_MEMORY_OBSERVATION_UNAVAILABLE", "CLIENT_MEMORY_PRESSURE",
     "CLIENT_MEMORY_CAPACITY_CHANGED",
@@ -68,6 +70,17 @@ def _integer(value, maximum, *, minimum=0):
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError("FuseFSS integer exceeds admission")
     return value
+
+
+def _retirement_identity(request, holder, epochs, challenge):
+    return {"request": request, "sender": "dealer", "holder": holder,
+            "dealer_epoch": epochs["dealer"], "holder_epoch": epochs[holder],
+            "challenge": challenge}
+
+
+def _retirement_ack(key, identity):
+    return {"proof": hmac.digest(key.encode("ascii"), b"pllm.fss.abort-retirement.v1\0"
+                                + p.pack(identity, limit=_RETIREMENT_LIMIT), "sha256")}
 
 
 def _channels(role, api_key, connections, credentials):
@@ -222,6 +235,8 @@ class _Attempt:
         self.native_run_ns = None
         self.delivery_callback_ns = self.seal_callback_ns = 0
         self.progress = None  # Allocated only on holder run, inside role lease.
+        self.confirm_abort = None
+        self.retirement_claimed = False
 
     def progress_enter(self, stage, meta=None):
         try:
@@ -363,6 +378,16 @@ class _Attempt:
                     self.source_disk_lease.clear_backing()
                 self.loaded.close()
             await drain(close_source)
+        if self.confirm_abort is not None:
+            # After joining material delivery, before refunding the dealer's
+            # original roots. A missing ACK leaves those tokens in custody.
+            try:
+                await self.confirm_abort(self)
+            except BaseException as error:
+                self.clear_failure(error)
+                errors.append(True)
+            finally:
+                self.confirm_abort = None
         # Source files, native exact-nonce index and tape may overlap. Shared
         # process-local leases outlive every owner/callback, including failure.
         # A failed owner cleanup must not refund potentially live disk either.
@@ -402,7 +427,7 @@ class _Attempt:
 
 def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                            peer_credentials, source_pins=None, ttl=300,
-                           tape_directory=None, source_status=None):
+                           tape_directory=None, source_status=None, _confirm_abort_retirement=False):
     """One independent dealer or holder; no reusable requests/reconnects/retries.
 
     Source disk is reserved from the locally recomputed native source contract
@@ -432,6 +457,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
     _check_contract_policy(source.contract, policy)
     if capacity != configured_capacity or delivery != configured_delivery:
         raise ValueError("FuseFSS native source policy differs from configuration")
+    if _confirm_abort_retirement and delivery != "batch-v1":
+        raise ValueError("FuseFSS abort retirement control requires batch-v1")
     # One shared/refcounted owner covers admission, native callbacks, incoming
     # bodies and exported ACKs. Batch Python overlap is additional to both the
     # legacy role owner and native's separately checked queue reservation.
@@ -559,6 +586,30 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             _integer(meta["frame_bytes"], attempt.admission["peer_frame_bytes_bound"])
         return meta
 
+    def peer_client(attempt):
+        return httpx.AsyncClient(trust_env=False, follow_redirects=False,
+            limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
+            timeout=httpx.Timeout(max(.001, attempt.expires-time.monotonic()), connect=10, pool=10))
+
+    async def peer_reply(client, url, key, raw, counts, phase, limit):
+        counts[f"{phase}_upload_bytes"] += len(raw)
+        result_bytes = bytearray()
+        async with client.stream("POST", url, content=raw, headers={"authorization": f"Bearer {key}",
+                "content-type": "application/octet-stream"}) as result:
+            lengths = result.headers.get_list("content-length")
+            if (len(lengths) != 1 or not lengths[0].isascii()
+                    or not lengths[0].isdigit() or len(lengths[0]) > 5 or not 0 < int(lengths[0]) <= limit
+                    or result.headers.get("content-encoding", "identity") != "identity"):
+                raise ValueError("FuseFSS peer ACK declaration differs")
+            async for block in result.aiter_raw(chunk_size=limit):
+                counts[f"{phase}_download_bytes"] += len(block)
+                if len(result_bytes)+len(block) > int(lengths[0]):
+                    raise ValueError("FuseFSS peer ACK exceeds bound")
+                result_bytes.extend(block)
+            if result.status_code != 200 or len(result_bytes) != int(lengths[0]):
+                raise ValueError("FuseFSS peer ACK differs")
+        return bytes(result_bytes)
+
     async def rpc(attempt, peer, action, value, phase):
         # Material callbacks stay serial. Only the final seal barrier fans out
         # to both holders, with one request per connection and no retries.
@@ -567,37 +618,48 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 raise ValueError("FuseFSS peer attempt retired")
             origin, key = outgoing[peer]
             if peer not in attempt.clients:
-                attempt.clients[peer] = httpx.AsyncClient(trust_env=False, follow_redirects=False,
-                    limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
-                    timeout=httpx.Timeout(max(.001, attempt.expires-time.monotonic()), connect=10, pool=10))
+                attempt.clients[peer] = peer_client(attempt)
             raw = (p.pack_material_batch(value) if action == "material-batch"
                    else p.pack(value, limit=p.FRAME_LIMIT))
-            counts = attempt.peer_bytes[peer]
-            counts[f"{phase}_upload_bytes"] += len(raw)
-            result_bytes = bytearray()
-            block = None
+            result = None
             try:
-                async with attempt.clients[peer].stream("POST", f"{origin}/v1/fss/{attempt.request_id}/{action}",
-                    content=raw, headers={"authorization": f"Bearer {key}",
-                                          "content-type": "application/octet-stream"}) as result:
-                    lengths = result.headers.get_list("content-length")
-                    if (len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdigit()
-                            or len(lengths[0]) > 5 or not 0 < int(lengths[0]) <= p.CONTROL_LIMIT
-                            or result.headers.get("content-encoding", "identity") != "identity"):
-                        raise ValueError("FuseFSS peer ACK declaration differs")
-                    async for block in result.aiter_raw(chunk_size=p.CONTROL_LIMIT):
-                        counts[f"{phase}_download_bytes"] += len(block)
-                        if len(result_bytes)+len(block) > int(lengths[0]):
-                            raise ValueError("FuseFSS peer ACK exceeds bound")
-                        result_bytes.extend(block)
-                    expected = {"accepted": True, "sequence": value["sequence"]}
-                    if action == "material-batch":
-                        expected["count"] = value["count"]
-                    if (result.status_code != 200 or len(result_bytes) != int(lengths[0])
-                            or p.pack(p.unpack(bytes(result_bytes), limit=p.CONTROL_LIMIT)) != p.pack(expected)):
-                        raise ValueError("FuseFSS peer ACK differs")
+                result = await peer_reply(attempt.clients[peer],
+                    f"{origin}/v1/fss/{attempt.request_id}/{action}", key, raw,
+                    attempt.peer_bytes[peer], phase, p.CONTROL_LIMIT)
+                expected = {"accepted": True, "sequence": value["sequence"]}
+                if action == "material-batch":
+                    expected["count"] = value["count"]
+                if p.pack(p.unpack(result, limit=p.CONTROL_LIMIT)) != p.pack(expected):
+                    raise ValueError("FuseFSS peer ACK differs")
             finally:
-                raw = value = result_bytes = block = None
+                raw = value = result = None
+
+    async def confirm_abort(attempt):
+        # No native callback or payload survives into this control phase.
+        # Each holder independently retires; a failed first proof does not
+        # prevent requesting the second within the same original deadline.
+        proved = True
+        for holder in p.HOLDERS:
+            remaining = attempt.expires - time.monotonic()
+            if remaining <= 0:
+                raise _RetirementFailed("FuseFSS remote retirement deadline spent")
+            origin, key = outgoing[holder]
+            identity = _retirement_identity(attempt.request_id, holder, attempt.epochs, secrets.token_hex(32))
+            try:
+                async with asyncio.timeout(remaining):
+                    async with peer_client(attempt) as client:
+                        result = await peer_reply(client,
+                            f"{origin}/v1/fss/{attempt.request_id}/retire-material", key,
+                            p.pack(identity, limit=_RETIREMENT_LIMIT), attempt.peer_bytes[holder],
+                            "setup", _RETIREMENT_LIMIT)
+                    if (time.monotonic() >= attempt.expires
+                            or not hmac.compare_digest(result, p.pack(_retirement_ack(key, identity)))):
+                        raise ValueError("FuseFSS retirement ACK differs")
+            except Exception as error:
+                attempt.clear_failure(error)
+                proved = False
+        if not proved:
+            raise _RetirementFailed("FuseFSS remote retirement unconfirmed")
 
     async def deliver(attempt, raw, packet):
         if role != "dealer" or attempt.phase != "preparing":
@@ -1083,6 +1145,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             if action == "prepare":
                 if role != "dealer" or attempt.phase != "bound":
                     raise ValueError("FuseFSS prepare is dealer-only and one-use")
+                if _confirm_abort_retirement:
+                    attempt.confirm_abort = confirm_abort
                 attempt.phase = "preparing"
                 attempt.job = asyncio.create_task(run(attempt, None))
                 await asyncio.shield(attempt.job)
@@ -1103,6 +1167,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 storage = {} if attempt.tape is None else attempt.tape.receipt()
                 response = reply({"frame": attempt.output, "peer_bytes": attempt.peer_bytes,
                                   "storage": storage}, reservation)
+                # Normal offline handoff precedes holder input; holders must
+                # stay live. This candidate applies only to abandoned prepare.
+                attempt.confirm_abort = None
                 attempt.retiring = True
                 return response
             raise ValueError("FuseFSS action differs")
@@ -1250,9 +1317,10 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     await admission_lock.acquire()
                     admission_owned = True
                     manager = reserve_incremental_memory(role_memory)
-                    if role in p.HOLDERS and isinstance(manager, _MemoryReservation):
+                    observed = role in p.HOLDERS or _confirm_abort_retirement
+                    if observed and isinstance(manager, _MemoryReservation):
                         manager = _AttemptCustody(manager)
-                    reservation = _Reservation(manager, observe_release=role in p.HOLDERS)
+                    reservation = _Reservation(manager, observe_release=observed)
                 elif function in (manifest, metrics):
                     if active is not None and not active.retiring:
                         reservation = active.reservation
@@ -1340,6 +1408,47 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     raise
         return endpoint
 
+    async def retire_material(request):
+        # This control never borrows the original attempt lease: its response
+        # must be created only after that lease can no longer be acquired.
+        key = incoming["dealer"]
+        if not authorized(request, key):
+            return Response(status_code=401)
+        if closing or len(handlers) >= 8:
+            return Response(status_code=503)
+        candidate = active
+        request_id = request.path_params["request_id"]
+        if (candidate is None or candidate.request_id != request_id or candidate.epochs is None
+                or candidate.phase not in {"bound", "sealed"}
+                or candidate.retirement_claimed or time.monotonic() >= candidate.expires):
+            return Response(status_code=409)
+        expires = candidate.expires
+        task = asyncio.current_task()
+        handlers.add(task)
+        control = None
+        try:
+            control = _Reservation(reserve_incremental_memory(_RETIREMENT_CONTROL_MEMORY))
+            async with asyncio.timeout(max(0, expires - time.monotonic())):
+                value = p.unpack(await _body(request, _RETIREMENT_LIMIT), limit=_RETIREMENT_LIMIT)
+                identity = _retirement_identity(request_id, role, candidate.epochs, _hex(value["challenge"]))
+                if (active is not candidate or candidate.phase not in {"bound", "sealed"}
+                        or candidate.retirement_claimed or value != identity):
+                    return Response(status_code=409)
+                candidate.retirement_claimed = True
+                observation = candidate.release_observation
+                if candidate.close_task is None:
+                    schedule_retire(candidate)
+                candidate = None
+                if not await observation.wait() or time.monotonic() >= expires:
+                    return Response(status_code=409)
+                return reply(_retirement_ack(key, identity), control, limit=_RETIREMENT_LIMIT)
+        except Exception:
+            return Response(status_code=400)
+        finally:
+            handlers.discard(task)
+            if control is not None:
+                control.close()
+
     @asynccontextmanager
     async def lifespan(app):
         nonlocal closing
@@ -1370,18 +1479,21 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         """
         candidate = active
         observation = candidate.release_observation if candidate is not None else None
-        if (observation is not None and observation._on_loop()
+        if (role in p.HOLDERS and observation is not None and observation._on_loop()
                 and candidate.request_id is not None and candidate.request_id == request_id):
             return observation.wait
         return None
 
-    app = Starlette(routes=[
+    routes = [
         Route("/healthz", healthz),
         Route("/v1/fss/manifest", wrapped(manifest), methods=["GET"]),
         Route("/v1/fss/metrics", wrapped(metrics), methods=["GET"]),
         Route("/v1/fss/admit", wrapped(admit), methods=["POST"]),
-        Route("/v1/fss/{request_id}/{action}", wrapped(operation), methods=["POST"]),
-    ], lifespan=lifespan)
+    ]
+    if _confirm_abort_retirement and role in p.HOLDERS:
+        routes.append(Route("/v1/fss/{request_id}/retire-material", retire_material, methods=["POST"]))
+    routes.append(Route("/v1/fss/{request_id}/{action}", wrapped(operation), methods=["POST"]))
+    app = Starlette(routes=routes, lifespan=lifespan)
     app.state.retirement_observer = retirement_observer
     return app
 

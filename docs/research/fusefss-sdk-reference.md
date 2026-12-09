@@ -269,6 +269,53 @@ close after a wrong-context import burned its nonce. That descriptor was not
 observed directly in the PyO3 run. These local tests do not qualify remote
 retirement or overlapping material delivery.
 
+**Separate-process abort acknowledgement (experimental).** A private app
+option exercises the existing generated Qwen2-shaped decoder at 4 input rows
+and 2 selections over loopback HTTP, with the ordinary `batch-v1` serial dealer
+and two real holder processes. The abort control authenticates the dealer with
+the existing directed bearer, and each holder authenticates its reply with that
+direction's key over the exact request, dealer and holder epochs, recipient role,
+and a fresh dealer challenge. Material and seal acknowledgements still mean
+acceptance of the named sequence (and count for a batch); online peer frames
+still bind the run context, sender, epochs and exact sequence. Remote origins
+retain the existing HTTPS requirement.
+
+Joined dealer cancellation first drains the in-flight callbacks and native job.
+The holder control claims the currently active attempt once and waits for its
+original release observation before constructing an ACK under a separate 64 KiB
+control reservation (1 KiB request and response bounds). This avoids keeping
+the original holder reservation alive while waiting for it to release. In the
+process test, holder A's genuine material reply was still borrowed after source
+and tape close and disk-lease release. Its 279,449,600-byte role charge remained
+until the reply retired; both proofs were emitted with zero original memory and
+disk charge. Dropping B's genuine proof or replacing it with A's same-attempt
+proof withheld the dealer's original 279,449,600-byte charge and source disk
+lease, even though both holders had retired. Exact proofs released both dealer
+charges after its cancel reply drained.
+
+The native role takes its program and request into `run`, unregisters and joins
+the cancellation callback on exit, and drops that owner before Python retires
+the loaded program. The tape explicitly drops its AEAD and checks file close.
+The native replay guard lives inside holder execution and owns its private
+ledger file; this offline abort did not start a holder run or open that file.
+The proof is an observation by the participating holder, not an attestation or
+a claim of physical erasure.
+
+This option is off in normal serving. It covers an abandoned prepare while
+holder attempts are still observable and the original deadline remains;
+already-forgotten attempts, expiry and lost ACKs cannot authorize release.
+There is no retry or tombstone protocol. Normal dealer finish still hands off
+before input and does not wait for holder retirement. Clean finish, holder
+online/replay retirement, all failure outcomes, and the concurrent owner peak
+remain unqualified. The pinned serial 4+2 quote leaves 2,353,436 bytes under
+the 64 MiB transport cap; that is not concurrent credit. The recorded topology
+also remains 17,067,109,776 bytes short of its disk requirement. No trained run
+or overlapping material delivery was enabled.
+
+```sh
+PYTHONPATH=python .venv/bin/python -m pytest -q tests/test_fss_abort_retirement_process.py
+```
+
 Decoder tapes use a distinct v2 encryption domain: the complete original metadata
 remains AES-GCM additional authenticated data, supplied again by the native-bound
 reader. Disk retains the 24-byte header, ciphertext and 16-byte tag per record.
