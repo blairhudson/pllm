@@ -1,4 +1,4 @@
-"""Evaluate masked Qwen projection or the local synthetic residual-floor handoff."""
+"""Evaluate masked Qwen projection and residual floor, with checkpoint-free diagnostics."""
 
 import argparse
 import json
@@ -30,8 +30,8 @@ def projected_oracle(gate, up, weights):
     return projected
 
 
-def benchmark_local_residual_floor(executable):
-    """Exercise the native handoff on signed Q24 rows without loading a checkpoint."""
+def benchmark_residual_floor_fixture(executable, *, isolated):
+    """Check native signed floors, including the tail, without loading a checkpoint."""
     width = TILE_LANES + 1
     weights = [[4096, -2048, 3] if i % 2 == 0 else [-4096, 2048, -3] for i in range(width)]
     gate = [[Q24, -Q24 - 1, Q24 // 2], [0, 0, 0]]
@@ -54,12 +54,12 @@ def benchmark_local_residual_floor(executable):
         [(product + addend) // Q12 for product, addend in zip(p_row, r_row, strict=True)]
         for p_row, r_row in zip(projected, residual, strict=True)
     ]
-    command = [executable.resolve(), "--local-residual-floor"]
+    boundary = "--masked-residual-floor" if isolated else "--local-residual-floor"
     tiled_weights = [x for row in weights for x in row]
 
-    def invoke(gate_rows, up_rows, residual_rows):
+    def invoke(gate_rows, up_rows, residual_rows, mode=boundary):
         return subprocess.run(
-            command,
+            [executable.resolve(), mode],
             input=json.dumps([gate_rows, up_rows, tiled_weights, width, residual_rows]),
             text=True,
             stdout=subprocess.PIPE,
@@ -69,13 +69,12 @@ def benchmark_local_residual_floor(executable):
 
     result = invoke(gate, up, residual)
     if result.returncode:
-        raise RuntimeError(f"local residual floor probe failed: {result.stderr.strip()}")
+        raise RuntimeError(f"residual floor probe failed: {result.stderr.strip()}")
     report = json.loads(result.stdout)
     if (
         report["debug_assertions"]
-        or report["execution"] != "in_process_reference"
-        or report["evaluator_processes"] != 0
-        or report["evaluator_roles"] != 2
+        or report["execution"] != ("separate_process_reference" if isolated else "in_process_reference")
+        or report["evaluator_processes"] != (2 if isolated else 0)
         or report["output_ring_bits"] != 50
         or report["max_tile_lanes"] != TILE_LANES
         or (report["gate_bound"], report["up_bound"]) != (6, 4)
@@ -84,6 +83,27 @@ def benchmark_local_residual_floor(executable):
         raise RuntimeError("unexpected native residual floor profile")
     if report.pop("outputs_q12") != expected:
         raise RuntimeError("masked Q12 residual floor differs from the integer oracle")
+    if isolated:
+        validate_evaluator_pids(report)
+        counts = report["bytes"]
+        if not (0 < report["residual_floor_peer_bytes"] < counts["peer_frames_with_lengths"]
+                and counts["dealer_residual_floor_material"] > 0):
+            raise RuntimeError("incomplete residual floor byte accounting")
+        rejected = invoke(gate[:1], up[:1], residual[:1], "--reject-late-floor-frame")
+        if rejected.returncode:
+            raise RuntimeError(f"late residual floor rejection check failed: {rejected.stderr.strip()}")
+        diagnostic = json.loads(rejected.stdout)
+        validate_evaluator_pids(diagnostic)
+        if (
+            not diagnostic["late_peer_frame_rejected"]
+            or diagnostic["result_bytes"] != 0
+            or diagnostic["dealer_budget_bytes_after_rejection"] != 0
+            or "residual floor role 1 exchange 4/4: Context; material retired" not in rejected.stderr
+            or "outputs_q12" in diagnostic
+            or "outputs_q24" in diagnostic
+        ):
+            raise RuntimeError("late peer rejection did not retire material without releasing a result")
+        report["rejected_late_peer_frame"] = diagnostic
 
     # Violate the advertised combined bound by one on either side. The
     # actual sum is still inside the quarter ring; admission must use the
@@ -94,10 +114,12 @@ def benchmark_local_residual_floor(executable):
             raise RuntimeError("residual floor probe accepted an out-of-envelope residual")
     return {
         "scope": (
-            "Synthetic in-process reference with two role-local evaluators and a trusted dealer/client. "
+            ("Synthetic same-host reference with two evaluator children. " if isolated else
+             "Synthetic in-process reference with two role-local evaluators. ")
+            + "Trusted dealer/client. "
             "Masked gated SiLU, public projection, residual addition and wide GapARS execute natively. "
-            "Only the signed Q12 result is released for validation. No checkpoint, process transport, "
-            "WAN measurement or normalization."
+            "Only the signed Q12 result is released for validation. No checkpoint, WAN measurement "
+            "or normalization."
         ),
         "rows": len(gate),
         "input_width": len(gate[0]),
@@ -108,7 +130,18 @@ def benchmark_local_residual_floor(executable):
     }
 
 
-def benchmark(executable, selected_channels, *, masked_residual=False):
+def benchmark_local_residual_floor(executable):
+    return benchmark_residual_floor_fixture(executable, isolated=False)
+
+
+def validate_evaluator_pids(report):
+    pids = report["evaluator_pids"]
+    if (len(pids) != 2 or len(set(pids)) != 2
+            or any(pid <= 0 or pid in (os.getpid(), report["dealer_pid"]) for pid in pids)):
+        raise RuntimeError("expected two distinct evaluator child PIDs")
+
+
+def benchmark(executable, selected_channels, *, masked_residual=False, residual_floor=False):
     import torch
     from torch.nn import functional as F
 
@@ -123,6 +156,7 @@ def benchmark(executable, selected_channels, *, masked_residual=False):
         raise ValueError("unexpected Qwen layer-zero down projection")
     if not 1 <= selected_channels <= channels:
         raise ValueError("selected channels exceed Qwen MLP width")
+    masked_residual = masked_residual or residual_floor
     if masked_residual and selected_channels != channels:
         raise ValueError("masked residual requires all MLP channels")
     selected_weights = mlp.down_proj.weight[:, :selected_channels]
@@ -150,7 +184,7 @@ def benchmark(executable, selected_channels, *, masked_residual=False):
                 raise ValueError("residual exceeds the signed Q24 ring")
             residual_q24 = scaled.to(torch.int64).tolist()
             inputs.append(residual_q24)
-            command.append("--masked-residual")
+            command.append("--masked-residual-floor" if residual_floor else "--masked-residual")
         before = os.times()
         result = subprocess.run(
             command,
@@ -166,23 +200,30 @@ def benchmark(executable, selected_channels, *, masked_residual=False):
             raise RuntimeError("expected release probe with two evaluators and matching tile width")
         if report.get("masked_residual_add", False) != masked_residual:
             raise RuntimeError("unexpected release boundary")
-        values = report.pop("outputs_q24")
+        if residual_floor:
+            validate_evaluator_pids(report)
+            if "outputs_q24" in report or report["output_ring_bits"] != 50:
+                raise RuntimeError("expected only the masked signed Q12 release")
+        fraction = 12 if residual_floor else 24
+        values = report.pop(f"outputs_q{fraction}")
         expected = projected_oracle(gate_q24, up_q24, weights)
         if residual is not None:
             expected = [
                 [x + y for x, y in zip(row, addend, strict=True)]
                 for row, addend in zip(expected, residual_q24, strict=True)
             ]
+        if residual_floor:
+            expected = [[value // Q12 for value in row] for row in expected]
         if values != expected:
-            raise RuntimeError(f"{phase}: result differs from the Q24 integer oracle")
-        projected = gate.new_tensor(values).unsqueeze(0) / Q24
+            raise RuntimeError(f"{phase}: result differs from the signed Q{fraction} integer oracle")
+        projected = gate.new_tensor(values).unsqueeze(0) / (1 << fraction)
         # FP32 tile is only for measuring error; the protected result drives the decoder.
         control_tile = F.linear(F.silu(gate_tile) * up_tile, selected_weights)
         if residual is not None:
             control_tile = control_tile + residual[0]
         metric = "max_abs_error_vs_fp32_residual_sum" if masked_residual else "max_abs_error_vs_fp32_projection"
         report[metric] = float((projected[0] - control_tile).abs().max())
-        report["exact_q24_outputs"] = gate_tile.shape[0] * width
+        report[f"exact_q{fraction}_outputs"] = gate_tile.shape[0] * width
         report["all_link_bytes"] = sum(report["bytes"].values())
         report["seconds"]["child_cpu"] = (
             after.children_user - before.children_user + after.children_system - before.children_system
@@ -217,7 +258,8 @@ def benchmark(executable, selected_channels, *, masked_residual=False):
             "Q12 gated SiLU and its public-weight Q24 down projection to all 896 outputs. The gated "
             "wire remains masked between the two operations; each evaluator accumulates masked Q24 "
             "tile projections. "
-            + ("The evaluators add a re-masked private residual and return only the masked sum. "
+            + ("The evaluators add a re-masked private residual and return only masked Q12 after signed floor. "
+               if residual_floor else "The evaluators add a re-masked private residual and return only the masked sum. "
                if masked_residual else "The evaluators return the masked projection. ")
             + "The trusted decoder uses the released row for prefill and actual token-feedback decode. "
             "Any unselected channels use FP32; "
@@ -228,7 +270,9 @@ def benchmark(executable, selected_channels, *, masked_residual=False):
             "protected": [
                 "one party's one-use material", "masked gate/up inputs", "masked projection correction",
                 "masked peer frames",
-            ] + (["re-masked residual addend", "masked residual sum"] if masked_residual else ["masked projected output"]),
+            ] + (["re-masked residual addend", "masked Q12 output"] if residual_floor
+                 else ["re-masked residual addend", "masked residual sum"] if masked_residual
+                 else ["masked projected output"]),
             "plaintext_prompt_or_token_ids_sent": False,
             "clear_gated_wire_sent": False,
         },
@@ -249,6 +293,9 @@ def main():
     parser.add_argument("--channels", type=int)
     boundary = parser.add_mutually_exclusive_group()
     boundary.add_argument("--masked-residual", action="store_true")
+    boundary.add_argument("--masked-residual-floor", action="store_true")
+    boundary.add_argument("--residual-floor-fixture", action="store_true",
+                          help="check signed floors and late rejection across two children without a checkpoint")
     boundary.add_argument(
         "--local-residual-floor",
         action="store_true",
@@ -257,13 +304,14 @@ def main():
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    if args.local_residual_floor:
+    if args.local_residual_floor or args.residual_floor_fixture:
         if args.channels is not None:
             parser.error("--channels is only for the Qwen run")
-        report = benchmark_local_residual_floor(args.probe)
+        report = benchmark_residual_floor_fixture(args.probe, isolated=args.residual_floor_fixture)
     else:
         channels = 4864 if args.channels is None else args.channels
-        report = benchmark(args.probe, channels, masked_residual=args.masked_residual)
+        report = benchmark(args.probe, channels, masked_residual=args.masked_residual,
+                           residual_floor=args.masked_residual_floor)
     with args.output.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")

@@ -62,6 +62,81 @@ fn context(tag: u8) -> Context {
         input_wire: [3; 32], output_wire: [4; 32], first_tensor_index: 9 }
 }
 fn spec() -> Spec { Spec { bits: 8, lanes: 2, gate: Gate::Tr { shift: 3 } } }
+
+#[test]
+fn channel_material_checks_independent_role_wire_session_and_profile() {
+    let sender = Budget::new(64 << 20).unwrap();
+    let receiver = Budget::new(64 << 20).unwrap();
+    let spec = Spec { bits: 40, lanes: 2, gate: Gate::GapArsWide { shift: 12, output_bits: 50 } };
+    let context = context(7);
+    let (masks, [left, right]) = issue_for_channel(spec, context, &[5; 2], &sender).unwrap();
+    let copy = |dst: &mut [u8]| {
+        dst.copy_from_slice(left.as_bytes());
+        Ok(())
+    };
+    let changed_profile = Spec { gate: Gate::GapArsWide { shift: 12, output_bits: 49 }, ..spec };
+    for (destination, profile, role) in [
+        (context, spec, 1),
+        (Context { session: [8; 32], ..context }, spec, 0),
+        (Context { input_wire: [8; 32], ..context }, spec, 0),
+        (Context { output_wire: [8; 32], ..context }, spec, 0),
+        (Context { first_tensor_index: 10, ..context }, spec, 0),
+        (context, changed_profile, 0),
+    ] {
+        assert!(matches!(
+            receive_for_channel(profile, destination, role, &receiver, copy),
+            Err(Error::Context)
+        ));
+        assert_eq!(receiver.used_bytes(), 0);
+    }
+    let short = Budget::new(1).unwrap();
+    assert!(matches!(
+        receive_for_channel(spec, context, 0, &short, |_| panic!("read before admission")),
+        Err(Error::Resource)
+    ));
+    assert_eq!(short.used_bytes(), 0);
+    assert!(matches!(
+        receive_for_channel(spec, context, 0, &receiver, |dst| {
+            assert!(receiver.used_bytes() >= resources(spec).unwrap().combined_reservation_bytes);
+            dst[0] = 0xff;
+            Err(Error::Context) // Interrupted transport read.
+        }),
+        Err(Error::Context)
+    ));
+    assert_eq!(receiver.used_bytes(), 0);
+    drop((masks, left, right));
+    assert_eq!(sender.used_bytes(), 0);
+}
+
+#[test]
+fn channel_parties_burn_after_late_rejection_or_cancellation() {
+    let sender = Budget::new(64 << 20).unwrap();
+    let receiver = Budget::new(64 << 20).unwrap();
+    let spec = Spec { bits: 40, lanes: 2, gate: Gate::GapArsWide { shift: 12, output_bits: 50 } };
+    let context = context(8);
+    let (_, packets) = issue_for_channel(spec, context, &[5; 2], &sender).unwrap();
+    let mut roles = (0..2).zip(packets).map(|(role, packet)| {
+        receive_for_channel(spec, context, role, &receiver, |dst| {
+            dst.copy_from_slice(packet.as_bytes());
+            Ok(())
+        }).unwrap()
+    });
+    let (mut left, mut right) = (roles.next().unwrap(), roles.next().unwrap());
+    let (carry_a, carry_b) = (left.begin(&[4; 2]).unwrap(), right.begin(&[4; 2]).unwrap());
+    let Step::Frame(share_a) = left.advance(carry_b.as_bytes()).unwrap() else { panic!("carry") };
+    let Step::Frame(share_b) = right.advance(carry_a.as_bytes()).unwrap() else { panic!("carry") };
+    let mut corrupt = Zeroizing::new(share_a.as_bytes().to_vec());
+    corrupt[8] ^= 1;
+    assert!(matches!(right.advance(&corrupt), Err(Error::Context)));
+    assert!(matches!(right.advance(share_a.as_bytes()), Err(Error::Consumed)));
+    assert!(matches!(right.begin(&[4; 2]), Err(Error::Consumed)));
+    left.cancel();
+    assert!(matches!(left.advance(share_b.as_bytes()), Err(Error::Consumed)));
+    drop((left, right, carry_a, carry_b, share_a, share_b));
+    assert_eq!(sender.used_bytes(), 0);
+    assert_eq!(receiver.used_bytes(), 0);
+}
+
 fn issue_pair<'b>(spec: Spec, tag: u8, budget: &'b Budget) -> (OutputMasks<'b>, [Party<'b>; 2]) {
     let masks = vec![5; spec.lanes];
     let mut byte = tag;

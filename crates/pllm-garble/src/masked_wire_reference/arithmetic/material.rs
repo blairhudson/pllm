@@ -1,5 +1,5 @@
-//! Single-use, process-local arithmetic material transfer. No remote
-//! authentication, source authority, routing or compiler permission is conferred.
+//! Single-use arithmetic material transfer. Remote admission is restricted to
+//! composition owners with a trusted role channel and a fresh wire identity.
 //! Output masks stay with their original dealer/composition owner.
 //!
 //! Logical slots below are not physical stack, allocator/RSS, CPU or SourceWork
@@ -57,6 +57,7 @@ pub fn resources(spec: Spec) -> Result<Resources, Error> {
         size_of::<MaterialPacket<'static>>(),
         size_of::<Result<MaterialPacket<'static>, Error>>(),
         size_of::<Zeroizing<[u64; 3]>>(), size_of::<Execution>(),
+        size_of::<Result<Execution, Error>>(),
         size_of::<Result<Vec<Lane>, Error>>(), size_of::<Vec<Lane>>(),
         size_of::<Result<Zeroizing<Vec<u64>>, Error>>(),
         size_of::<Zeroizing<Vec<u64>>>(), size_of::<Result<Vec<u64>, Error>>(),
@@ -289,32 +290,107 @@ impl<'b> ImportPermit<'b> {
         if digest != permit.packet_digest { return Err(Error::Context); }
         let body = material_wire::open(&packet.packet, MAGIC, KIND, permit.role,
             permit.descriptor, permit.binding, cost.body_bytes)?;
-        validate_body(permit.spec, permit.role, body)?;
-        let spec = permit.spec;
-        let budget = permit.original.budget;
-        stage.execution = Some(Execution {
-            lanes: allocate(spec.lanes, budget)?,
-            input: zeros(spec.lanes, budget)?, local: zeros(spec.lanes, budget)?,
-            input_digest: [0; 32], phase: Phase::Fresh,
-        });
-        let execution = stage.execution.as_mut().ok_or(Error::Consumed)?;
-        let profile = spec.geometry()?.0;
-        let key_bytes = cost.key_codec_bytes;
-        for lane in body.chunks_exact(key_bytes + 24) {
-            let key = GpuKey::decode(profile, permit.role, &lane[..key_bytes]).map_err(primitive)?;
-            let mut constants = Zeroizing::new([0; 3]);
-            for (value, bytes) in constants.iter_mut().zip(lane[key_bytes..].chunks_exact(8)) {
-                *value = u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Domain)?);
-            }
-            execution.lanes.push(Lane { key, constants });
-        }
+        stage.execution = Some(decode_body(permit.spec, permit.role, body, permit.original.budget)?);
         drop(stage.packet.take());
         let permit = stage.permit.take().ok_or(Error::Consumed)?;
         // Original lease moves unchanged; workspace releases only after packet
         // backing and every temporary decoded secret have retired.
-        Ok(PartyFor { id: permit.role, spec, binding: permit.binding,
+        Ok(PartyFor { id: permit.role, spec: permit.spec, binding: permit.binding,
             state: stage.execution.take(), lease: permit.original })
     }
+}
+
+fn decode_body(spec: Spec, role: u8, body: &[u8], budget: &Budget) -> Result<Execution, Error> {
+    validate_body(spec, role, body)?;
+    let mut execution = Execution {
+        lanes: allocate(spec.lanes, budget)?,
+        input: zeros(spec.lanes, budget)?,
+        local: zeros(spec.lanes, budget)?,
+        input_digest: [0; 32],
+        phase: Phase::Fresh,
+    };
+    let profile = spec.geometry()?.0;
+    let key_bytes = profile.resources().codec_bytes;
+    for lane in body.chunks_exact(key_bytes + 24) {
+        let key = GpuKey::decode(profile, role, &lane[..key_bytes]).map_err(primitive)?;
+        let mut constants = Zeroizing::new([0; 3]);
+        for (value, bytes) in constants.iter_mut().zip(lane[key_bytes..].chunks_exact(8)) {
+            *value = u64::from_le_bytes(bytes.try_into().map_err(|_| Error::Domain)?);
+        }
+        execution.lanes.push(Lane { key, constants });
+    }
+    Ok(execution)
+}
+
+// The composition supplies a fresh, receiver-derived context for every tile.
+// Domain-separate these bindings from the RNG-issued local permits.
+fn channel_nonce(operation: [u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(b"pllm.masked-wire.arithmetic-role-channel.v1\0")
+        .chain_update(operation)
+        .finalize()
+        .into()
+}
+
+pub(in super::super) fn issue_for_channel<'b>(
+    spec: Spec,
+    context: Context,
+    input_masks: &[u64],
+    budget: &'b Budget,
+) -> Result<(OutputMasks<'b>, [Packet<'b>; 2]), Error> {
+    let reservation = budget.reserve(super::resources(spec)?.combined_reservation_bytes)?;
+    let nonce = channel_nonce(context.operation);
+    let (masks, [left, right]) = issue_reserved_with_nonce(
+        spec, context, input_masks, reservation, Some(nonce),
+        |bytes| getrandom::fill(bytes).map_err(|_| Error::Randomness),
+    )?;
+    let encode = |party: Party<'b>| -> Result<Packet<'b>, Error> {
+        let (_, packet) = party.export_material()?.into_parts();
+        Ok(packet)
+    };
+    Ok((masks, [encode(left)?, encode(right)?]))
+}
+
+/// Read exactly one tile into bounded storage. The caller consumes its
+/// role-local row/position even on read or validation failure; these bytes
+/// alone confer no right to admit a packet. No local ImportPermit crosses the
+/// channel. Envelope checksum is corruption detection, not authentication.
+pub(in super::super) fn receive_for_channel<'b>(
+    spec: Spec,
+    context: Context,
+    role: u8,
+    budget: &'b Budget,
+    read: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+) -> Result<Party<'b>, Error> {
+    context.validate(spec.lanes)?;
+    if role > 1 {
+        return Err(Error::Context);
+    }
+    let cost = resources(spec)?;
+    let binding = super::binding(spec, context, channel_nonce(context.operation));
+    let descriptor = descriptor(spec, role, binding)?;
+    // Hold the packet-copy slot for the entire read. Its lease is replaced
+    // by MaterialPacket's own reservation before decoding.
+    let mut admission = budget.reserve(sum(&[
+        cost.combined_reservation_bytes,
+        cost.packet_bytes,
+        size_of::<Zeroizing<Vec<u8>>>(),
+        ALLOCATOR,
+    ])?)?;
+    let original = admission.split(cost.original_reservation_bytes)?;
+    let packet_slot = admission.split(cost.packet_bytes)?;
+    let mut bytes = Zeroizing::new(allocate(cost.packet_bytes, budget)?);
+    if bytes.capacity() != cost.packet_bytes {
+        return Err(Error::Resource);
+    }
+    bytes.resize(cost.packet_bytes, 0);
+    read(&mut bytes)?;
+    drop(packet_slot);
+    let packet = MaterialPacket::from_bytes(&bytes, budget)?;
+    drop(bytes);
+    let body = material_wire::open(&packet, MAGIC, KIND, role, descriptor, binding, cost.body_bytes)?;
+    let execution = decode_body(spec, role, body, budget)?;
+    Ok(PartyFor { id: role, spec, binding, state: Some(execution), lease: original })
 }
 
 #[cfg(test)]

@@ -1,7 +1,8 @@
-//! Masked gated SiLU → public-weight projection → residual; GapARS is local-only.
+//! Masked gated SiLU → public-weight projection → residual → signed floor.
 use pllm_garble::masked_wire_reference::{
     self as mw,
-    public_projection::{frame_bytes, TiledProjection},
+    arithmetic,
+    public_projection::{frame_bytes, residual_floor, TiledProjection},
     transport, Layout, MaterialEncoding,
 };
 use serde_json::{json, Value};
@@ -57,6 +58,47 @@ fn send_peer(peer: &mut UnixStream, frame: &[u8]) -> io::Result<()> {
     peer.write_all(frame)
 }
 
+fn exchange_floor(
+    peer: &mut UnixStream,
+    role: u8,
+    frame: &[u8],
+    exact_len: usize,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    if role == 0 {
+        send_peer(peer, frame)?;
+    }
+    if number(peer)? != exact_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "residual floor peer length"));
+    }
+    let incoming = receive(peer, exact_len)?;
+    if role == 1 {
+        send_peer(peer, frame)?;
+    }
+    Ok(incoming)
+}
+
+fn acknowledge_floor(peer: &mut UnixStream, role: u8) -> Result<()> {
+    // Role 0 cannot publish if role 1 rejects its last share (or vice versa).
+    let ready = [1];
+    if role == 0 {
+        peer.write_all(&ready)?;
+    }
+    let mut incoming = [0];
+    peer.read_exact(&mut incoming)?;
+    if incoming != ready {
+        return Err("residual floor peer did not finish".into());
+    }
+    if role == 1 {
+        peer.write_all(&ready)?;
+    }
+    Ok(())
+}
+
+fn floor_budget() -> Result<arithmetic::Budget> {
+    Ok(arithmetic::Budget::new(pllm_types::resource_limits::MAX_ALLOCATION_BYTES)
+        .map_err(|e| format!("residual floor budget: {e:?}"))?)
+}
+
 fn worker(role: u8) -> Result<()> {
     let mut client = timed(UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?))?;
     let mut peer = timed(UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?))?;
@@ -64,7 +106,7 @@ fn worker(role: u8) -> Result<()> {
     let lanes = number(&mut client)?;
     let outputs = number(&mut client)?;
     let residual_mode = number(&mut client)?;
-    if !(1..=MAX_ROWS).contains(&rows) || residual_mode > 1 {
+    if !(1..=MAX_ROWS).contains(&rows) || residual_mode > 3 || (residual_mode == 3 && rows != 1) {
         return Err("invalid masked projection shape".into());
     }
     let count = native(TiledProjection::coefficient_count(lanes, outputs))?;
@@ -82,6 +124,7 @@ fn worker(role: u8) -> Result<()> {
         GATE_BOUND,
         UP_BOUND,
     ))?;
+    let budget = floor_budget()?;
     let mut sent_peer_bytes = 0;
     for row in 0..rows {
         let mut projected =
@@ -123,11 +166,40 @@ fn worker(role: u8) -> Result<()> {
                 }
             }
         }
-        let output = if residual_mode == 1 {
+        let output = if residual_mode >= 2 {
             let addend = receive(&mut client, projection_bytes)?;
-            native(projected.finish_masked_with_residual(&addend))?
+            let (exchanges, _) = native(residual_floor::channel_peer_cost(outputs))?;
+            let mut round = 0;
+            let result = projected.evaluate_channel_floor(
+                role, &addend, &budget,
+                |bytes| client.read_exact(bytes).map_err(|_| arithmetic::Error::Context),
+                |frame, exact_len| {
+                    round += 1;
+                    let incoming = if residual_mode == 3 && role == 0 && round == exchanges {
+                        let mut bad = Zeroizing::new(frame.to_vec());
+                        // Corrupt the binding on the final output-share frame,
+                        // after both children have already exchanged the carry.
+                        bad[8] ^= 1;
+                        exchange_floor(&mut peer, role, &bad, exact_len)
+                    } else {
+                        exchange_floor(&mut peer, role, frame, exact_len)
+                    };
+                    sent_peer_bytes += 4 + frame.len();
+                    incoming.map_err(|_| mw::Error::Context)
+                },
+            );
+            if budget.used_bytes() != 0 {
+                return Err("residual floor evaluator left material live".into());
+            }
+            let output = result.map_err(|e| format!("residual floor role {role} exchange {round}/{exchanges}: {e:?}; material retired"))?;
+            acknowledge_floor(&mut peer, role)?;
+            sent_peer_bytes += 1;
+            output
+        } else if residual_mode == 1 {
+            let addend = receive(&mut client, projection_bytes)?;
+            Zeroizing::new(native(projected.finish_masked_with_residual(&addend))?)
         } else {
-            native(projected.finish_masked())?
+            Zeroizing::new(native(projected.finish_masked())?)
         };
         client.write_all(&output)?;
     }
@@ -191,10 +263,26 @@ fn run(
     weights: Vec<u64>,
     outputs: usize,
     residual: Option<Rows>,
+    boundary: Boundary,
 ) -> Result<Value> {
     let projection = admit(&gate, &up, &weights, outputs, residual.as_ref())?;
     let rows = gate.len();
     let lanes = gate[0].len();
+    let mode = match boundary {
+        Boundary::Projection => 0,
+        Boundary::Residual => 1,
+        Boundary::ChannelResidualFloor => 2,
+        Boundary::RejectFloor => 3,
+        Boundary::LocalResidualFloor => return Err("invalid process boundary".into()),
+    };
+    if mode == 3 && rows != 1 {
+        return Err("late frame check requires exactly one row".into());
+    }
+    if mode >= 2 {
+        for row in residual.as_ref().ok_or("missing residual rows")? {
+            native(projection.validate_residual_floor(row))?;
+        }
+    }
     let started = Instant::now();
     let (a, child_a) = UnixStream::pair()?;
     let (b, child_b) = UnixStream::pair()?;
@@ -203,12 +291,13 @@ fn run(
         Worker::spawn(0, child_a, peer_a)?,
         Worker::spawn(1, child_b, peer_b)?,
     ];
+    let pids = processes.each_ref().map(|worker| worker.0.id());
     let mut workers = [timed(a)?, timed(b)?];
     let mut session = [0; 32];
     getrandom::fill(&mut session).map_err(|e| e.to_string())?;
     let coefficients: Vec<_> = weights.iter().flat_map(|word| word.to_le_bytes()).collect();
     for worker in &mut workers {
-        for dimension in [rows, lanes, outputs, usize::from(residual.is_some())] {
+        for dimension in [rows, lanes, outputs, mode] {
             worker.write_all(&(dimension as u32).to_le_bytes())?;
         }
         worker.write_all(&session)?;
@@ -218,6 +307,9 @@ fn run(
     let mut correction_bytes = 0;
     let mut masked_input_bytes = 0;
     let mut residual_bytes = 0;
+    let mut floor_material_bytes = 0;
+    let mut floor_peer_bytes = 0;
+    let budget = floor_budget()?;
     let mut dealer_seconds = 0.0;
     let mut released = Vec::with_capacity(rows);
     let projection_bytes = native(frame_bytes(outputs))?;
@@ -251,6 +343,54 @@ fn run(
                 + 8 * LAYOUT.rounds();
             first = end;
         }
+        if mode >= 2 {
+            let issue = Instant::now();
+            let residual = residual.as_ref().ok_or("missing residual rows")?;
+            let residual_floor::ChannelMaterial { addend, packets: [left, right], release } =
+                native(released_row.prepare_channel_floor(&residual[row], &budget))?;
+            dealer_seconds += issue.elapsed().as_secs_f64();
+            for worker in &mut workers {
+                worker.write_all(&addend)?;
+                residual_bytes += addend.len();
+            }
+            // Interleave packet writes by tile so neither child's dealer
+            // socket can fill while that child waits for its peer.
+            for (left, right) in left.into_iter().zip(right) {
+                for (worker, packet) in workers.iter_mut().zip([left, right]) {
+                    worker.write_all(packet.as_bytes())?;
+                    floor_material_bytes += packet.as_bytes().len();
+                }
+            }
+            if mode == 3 {
+                drop(release);
+                if budget.used_bytes() != 0 {
+                    return Err("rejected floor left dealer material live".into());
+                }
+                for (worker, process) in workers.iter_mut().zip(&mut processes) {
+                    if worker.read(&mut [0])? != 0 || process.0.wait()?.success() {
+                        return Err("late rejected frame released a result or succeeded".into());
+                    }
+                }
+                return Ok(json!({
+                    "late_peer_frame_rejected": true,
+                    "evaluator_pids": pids,
+                    "dealer_pid": std::process::id(),
+                    "result_bytes": 0,
+                    "dealer_budget_bytes_after_rejection": budget.used_bytes(),
+                }));
+            }
+            let [left, right] = &mut workers;
+            let left = receive(left, projection_bytes)?;
+            let right = receive(right, projection_bytes)?;
+            released.push(native(release.decode(&left, &right))?);
+            if budget.used_bytes() != 0 {
+                return Err("residual floor dealer left material live".into());
+            }
+            let (rounds, bytes) = native(residual_floor::channel_peer_cost(outputs))?;
+            peer_rounds += rounds + 1;
+            floor_peer_bytes += 2 * (bytes + 4 * rounds + 1); // includes bilateral barrier
+            continue;
+        }
         let release = if let Some(residual) = &residual {
             let issue = Instant::now();
             let (release, addend) = native(released_row.prepare_residual(&residual[row]))?;
@@ -277,12 +417,13 @@ fn run(
             return Err("masked projection evaluator failed".into());
         }
     }
-    if peer_bytes != expected_bytes as u64 {
+    if peer_bytes != (expected_bytes + floor_peer_bytes) as u64 {
         return Err("masked-wire peer frame accounting differs".into());
     }
-    Ok(json!({
-        "outputs_q24": released,
+    let mut report = json!({
         "evaluator_processes": processes.len(),
+        "evaluator_pids": pids,
+        "dealer_pid": std::process::id(),
         "max_tile_lanes": mw::MAX_LANES,
         "gate_bound": GATE_BOUND,
         "up_bound": UP_BOUND,
@@ -292,6 +433,7 @@ fn run(
             "setup_geometry_session_and_public_weights": 2 * (48 + coefficients.len()),
             "dealer_material": material_bytes,
             "dealer_projection_correction": correction_bytes,
+            "dealer_residual_floor_material": floor_material_bytes,
             "masked_client_inputs": masked_input_bytes,
             "masked_residual_addends": residual_bytes,
             "projected_client_outputs": 2 * rows * projection_bytes,
@@ -300,7 +442,16 @@ fn run(
         },
         "debug_assertions": cfg!(debug_assertions),
         "masked_residual_add": residual.is_some(),
-    }))
+    });
+    if mode == 2 {
+        report["outputs_q12"] = json!(released);
+        report["output_ring_bits"] = json!(residual_floor::OUTPUT_BITS);
+        report["residual_floor_peer_bytes"] = json!(floor_peer_bytes);
+        report["execution"] = json!("separate_process_reference");
+    } else {
+        report["outputs_q24"] = json!(released);
+    }
+    Ok(report)
 }
 
 #[derive(PartialEq, Eq)]
@@ -308,6 +459,8 @@ enum Boundary {
     Projection,
     Residual,
     LocalResidualFloor,
+    ChannelResidualFloor,
+    RejectFloor,
 }
 
 fn client(boundary: Boundary) -> Result<()> {
@@ -330,12 +483,12 @@ fn client(boundary: Boundary) -> Result<()> {
             Ok(value as u64 & MASK)
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let report = match (boundary, residual) {
-        (Boundary::LocalResidualFloor, Some(residual)) => {
+    let report = match boundary {
+        Boundary::LocalResidualFloor => {
+            let residual = residual.ok_or("missing residual rows")?;
             local_floor::run(&gate, &up, &weights, outputs, &residual)?
         }
-        (Boundary::LocalResidualFloor, None) => return Err("missing residual rows".into()),
-        (_, residual) => run(gate, up, weights, outputs, residual)?,
+        _ => run(gate, up, weights, outputs, residual, boundary)?,
     };
     println!("{report}");
     Ok(())
@@ -347,6 +500,8 @@ fn main() -> Result<()> {
         Some("1") => worker(1),
         Some("--masked-residual") => client(Boundary::Residual),
         Some("--local-residual-floor") => client(Boundary::LocalResidualFloor),
+        Some("--masked-residual-floor") => client(Boundary::ChannelResidualFloor),
+        Some("--reject-late-floor-frame") => client(Boundary::RejectFloor),
         None => client(Boundary::Projection),
         Some(_) => Err("unexpected masked projection argument".into()),
     }

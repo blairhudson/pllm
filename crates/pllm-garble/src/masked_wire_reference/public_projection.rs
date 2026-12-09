@@ -495,6 +495,17 @@ fn read_words<'a>(
     nonce: &[u8; 32],
     outputs: usize,
 ) -> Result<impl Iterator<Item = u64> + 'a, Error> {
+    read_ring_words(bytes, magic, binding, nonce, outputs, N)
+}
+
+fn read_ring_words<'a>(
+    bytes: &'a [u8],
+    magic: &[u8; 8],
+    binding: &[u8; 32],
+    nonce: &[u8; 32],
+    outputs: usize,
+    bits: u8,
+) -> Result<impl Iterator<Item = u64> + 'a, Error> {
     if bytes.len() != frame_bytes(outputs)?
         || &bytes[..8] != magic
         || bytes[8..40] != *binding
@@ -505,7 +516,7 @@ fn read_words<'a>(
     let words = bytes[HEADER..]
         .chunks_exact(8)
         .map(|word| u64::from_le_bytes(word.try_into().expect("eight-byte word")));
-    if words.clone().any(|word| word > mask(N)) {
+    if words.clone().any(|word| word > mask(bits)) {
         return Err(Error::Domain);
     }
     Ok(words)

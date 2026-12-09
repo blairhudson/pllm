@@ -348,7 +348,18 @@ pub(crate) fn issue_reserved_with<C: AllocationContext>(
     spec: Spec,
     context: Context,
     input_masks: &[u64],
+    reservation: LeaseFor<C>,
+    fill: impl FnMut(&mut [u8]) -> Result<(), Error>,
+) -> Result<(OutputMasksFor<C>, [PartyFor<C>; 2]), Error> {
+    issue_reserved_with_nonce(spec, context, input_masks, reservation, None, fill)
+}
+
+fn issue_reserved_with_nonce<C: AllocationContext>(
+    spec: Spec,
+    context: Context,
+    input_masks: &[u64],
     mut reservation: LeaseFor<C>,
+    nonce: Option<[u8; 32]>,
     mut fill: impl FnMut(&mut [u8]) -> Result<(), Error>,
 ) -> Result<(OutputMasksFor<C>, [PartyFor<C>; 2]), Error> {
     let cost = resources_for_context::<C>(spec)?;
@@ -378,8 +389,14 @@ pub(crate) fn issue_reserved_with<C: AllocationContext>(
     };
     let mut left = new_execution()?;
     let mut right = new_execution()?;
-    let mut nonce = [0; 32];
-    fill(&mut nonce)?;
+    let nonce = match nonce {
+        Some(nonce) => nonce,
+        None => {
+            let mut nonce = [0; 32];
+            fill(&mut nonce)?;
+            nonce
+        }
+    };
     let binding = binding(spec, context, nonce);
     let (profile, output_bits, _) = spec.geometry()?;
     for (index, &rin) in input_masks.iter().enumerate() {

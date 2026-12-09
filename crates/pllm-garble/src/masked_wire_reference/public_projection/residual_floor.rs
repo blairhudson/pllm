@@ -1,11 +1,60 @@
 //! Native reference handoff from a masked Q24 residual sum to masked Q12.
-//! Existing arithmetic owners retain their local-only material transport.
 use super::*;
 use crate::masked_wire_reference::arithmetic;
 
 const SHIFT: u8 = 12;
 pub const OUTPUT_BITS: u8 = 50;
 const QUARTER_RING: u64 = 1 << (N - 2);
+const FLOOR_OUTPUT: &[u8; 8] = b"PLLMPJ05";
+
+/// Per-role GapARS frame count and bytes, excluding transport framing.
+pub fn channel_peer_cost(outputs: usize) -> Result<(usize, usize), Error> {
+    frame_bytes(outputs)?;
+    (0..outputs).step_by(MAX_LANES).try_fold((0, 0), |(rounds, bytes), first| {
+        let cost = arithmetic::resources(profile((outputs - first).min(MAX_LANES)))
+            .map_err(arithmetic_error)?;
+        Ok((rounds + cost.frames_per_party, bytes + cost.frames_per_party * cost.frame_bytes))
+    })
+}
+
+/// Signed Q24 to Q12 floor on a quarter-ring-bounded 40-bit sum.
+/// The masked output uses a fresh 50-bit ring mask.
+pub fn profile(lanes: usize) -> arithmetic::Spec {
+    arithmetic::Spec {
+        bits: N,
+        lanes,
+        gate: arithmetic::Gate::GapArsWide {
+            shift: SHIFT,
+            output_bits: OUTPUT_BITS,
+        },
+    }
+}
+
+struct Wire {
+    binding: [u8; 32],
+    nonce: [u8; 32],
+    session: [u8; 32],
+    first: u64,
+}
+
+impl Wire {
+    fn context(&self, tile: usize) -> Result<arithmetic::Context, Error> {
+        let output_wire = Sha256::new()
+            .chain_update(b"pllm.masked-wire.residual.q12.v1\0")
+            .chain_update(self.nonce)
+            .finalize()
+            .into();
+        Ok(arithmetic::Context {
+            plan: self.binding,
+            session: self.session,
+            operation: self.nonce,
+            input_wire: self.nonce,
+            output_wire,
+            first_tensor_index: self.first.checked_add((tile * MAX_LANES) as u64)
+                .ok_or(Error::Context)?,
+        })
+    }
+}
 
 fn arithmetic_error(error: arithmetic::Error) -> Error {
     match error {
@@ -38,6 +87,36 @@ pub struct Material<'b> {
 }
 
 impl ProjectionRow<'_, '_> {
+    fn prepare_floor_input(
+        self,
+        residual_q24: &[i64],
+    ) -> Result<(Wire, Release, Vec<u8>), Error> {
+        self.projection.validate_residual_floor(residual_q24)?;
+        let first = self.first;
+        let session = self.session;
+        let (release, addend) = self.prepare_residual(residual_q24)?;
+        let wire = Wire { binding: release.binding, nonce: release.nonce, session, first };
+        Ok((wire, release, addend))
+    }
+}
+
+impl TiledProjection<'_> {
+    pub fn validate_residual_floor(&self, residual_q24: &[i64]) -> Result<(), Error> {
+        let projection_bound = SIGNED_MAX - self.residual_limit;
+        let residual_limit = (QUARTER_RING - 1)
+            .checked_sub(projection_bound)
+            .ok_or(Error::Domain)?;
+        if residual_q24.len() != self.outputs || residual_q24
+            .iter()
+            .any(|x| x.unsigned_abs() > residual_limit)
+        {
+            return Err(Error::Domain);
+        }
+        Ok(())
+    }
+}
+
+impl ProjectionRow<'_, '_> {
     /// Replace the Q24 release with GapARS material. Validate the worst-case
     /// projection plus private addend before creating any rescale material.
     pub fn prepare_residual_floor<'b>(
@@ -45,51 +124,17 @@ impl ProjectionRow<'_, '_> {
         residual_q24: &[i64],
         budget: &'b arithmetic::Budget,
     ) -> Result<Material<'b>, Error> {
-        let projection_bound = SIGNED_MAX - self.projection.residual_limit;
-        let residual_limit = (QUARTER_RING - 1)
-            .checked_sub(projection_bound)
-            .ok_or(Error::Domain)?;
-        if residual_q24
-            .iter()
-            .any(|x| x.unsigned_abs() > residual_limit)
-        {
-            return Err(Error::Domain);
-        }
-        let first = self.first;
-        let session = self.session;
-        let (release, addend) = self.prepare_residual(residual_q24)?;
+        let (wire, release, addend) = self.prepare_floor_input(residual_q24)?;
         let mut output_masks = Vec::with_capacity(release.masks.len().div_ceil(MAX_LANES));
         let mut evaluators = [0, 1].map(|_| Evaluator {
             binding: release.binding,
             nonce: release.nonce,
             tiles: Vec::with_capacity(output_masks.capacity()),
         });
-        let output_wire = Sha256::new()
-            .chain_update(b"pllm.masked-wire.residual.q12.v1\0")
-            .chain_update(release.nonce)
-            .finalize()
-            .into();
         for (tile, masks) in release.masks.chunks(MAX_LANES).enumerate() {
-            let spec = arithmetic::Spec {
-                bits: N,
-                lanes: masks.len(),
-                gate: arithmetic::Gate::GapArsWide {
-                    shift: SHIFT,
-                    output_bits: OUTPUT_BITS,
-                },
-            };
-            let context = arithmetic::Context {
-                plan: release.binding,
-                session,
-                operation: release.nonce,
-                input_wire: release.nonce,
-                output_wire,
-                first_tensor_index: first
-                    .checked_add((tile * MAX_LANES) as u64)
-                    .ok_or(Error::Context)?,
-            };
             let (masks, parties) =
-                arithmetic::issue(spec, context, masks, budget).map_err(arithmetic_error)?;
+                arithmetic::issue(profile(masks.len()), wire.context(tile)?, masks, budget)
+                    .map_err(arithmetic_error)?;
             output_masks.push(masks);
             for (evaluator, party) in evaluators.iter_mut().zip(parties) {
                 evaluator.tiles.push(party);
@@ -100,6 +145,91 @@ impl ProjectionRow<'_, '_> {
             evaluators,
             addend,
         })
+    }
+
+    /// Issue only role-local packets for a dedicated trusted dealer channel.
+    /// The one-use projection row supplies the fresh arithmetic wire identity.
+    pub fn prepare_channel_floor<'b>(
+        self,
+        residual_q24: &[i64],
+        budget: &'b arithmetic::Budget,
+    ) -> Result<ChannelMaterial<'b>, Error> {
+        let (wire, release, addend) = self.prepare_floor_input(residual_q24)?;
+        let mut masks = Vec::with_capacity(release.masks.len().div_ceil(MAX_LANES));
+        let mut packets = [Vec::with_capacity(masks.capacity()), Vec::with_capacity(masks.capacity())];
+        for (index, input) in release.masks.chunks(MAX_LANES).enumerate() {
+            let (output, roles) = arithmetic::material::issue_for_channel(
+                profile(input.len()), wire.context(index)?, input, budget,
+            ).map_err(arithmetic_error)?;
+            masks.push(output);
+            for (packets, packet) in packets.iter_mut().zip(roles) {
+                packets.push(packet);
+            }
+        }
+        Ok(ChannelMaterial { addend, packets, release: ChannelRelease { wire, masks } })
+    }
+
+    /// Consume the exact receiver row. The arithmetic input stays inside this
+    /// owner; only peer frames and a bound masked Q12 row leave it.
+    pub fn evaluate_channel_floor<'b>(
+        self,
+        role: u8,
+        addend: &[u8],
+        budget: &'b arithmetic::Budget,
+        mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+        mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<Zeroizing<Vec<u8>>, Error> {
+        let session = self.session;
+        let first = self.first;
+        let residual = self.masked_residual(addend)?;
+        let wire = Wire { binding: residual.binding, nonce: residual.nonce, session, first };
+        let mut values = Zeroizing::new(Vec::with_capacity(residual.masks.len()));
+        for (index, input) in residual.masks.chunks(MAX_LANES).enumerate() {
+            let profile = profile(input.len());
+            let peer_bytes = arithmetic::resources(profile).map_err(arithmetic_error)?.frame_bytes;
+            let mut party = arithmetic::material::receive_for_channel(
+                profile, wire.context(index)?, role, budget, &mut read,
+            ).map_err(arithmetic_error)?;
+            let carry = party.begin(input).map_err(arithmetic_error)?;
+            let incoming = exchange(carry.as_bytes(), peer_bytes)?;
+            let arithmetic::Step::Frame(share) = party.advance(&incoming).map_err(arithmetic_error)? else {
+                return Err(Error::Context);
+            };
+            let incoming = exchange(share.as_bytes(), peer_bytes)?;
+            let arithmetic::Step::Output(output) = party.advance(&incoming).map_err(arithmetic_error)? else {
+                return Err(Error::Context);
+            };
+            values.extend_from_slice(output.values());
+        }
+        Ok(Zeroizing::new(frame(FLOOR_OUTPUT, &wire.binding, &wire.nonce, &values)))
+    }
+}
+
+pub struct ChannelMaterial<'b> {
+    pub addend: Vec<u8>,
+    pub packets: [Vec<arithmetic::material::Packet<'b>>; 2],
+    pub release: ChannelRelease<'b>,
+}
+
+/// Dealer-only, single-use authority to publish the agreed signed Q12 result.
+pub struct ChannelRelease<'b> {
+    wire: Wire,
+    masks: Vec<arithmetic::OutputMasks<'b>>,
+}
+
+impl ChannelRelease<'_> {
+    pub fn decode(self, left: &[u8], right: &[u8]) -> Result<Vec<i64>, Error> {
+        if left != right {
+            return Err(Error::Context);
+        }
+        let words = read_ring_words(
+            left, FLOOR_OUTPUT, &self.wire.binding, &self.wire.nonce,
+            self.masks.iter().map(|tile| tile.values().len()).sum(),
+            OUTPUT_BITS,
+        )?;
+        Ok(words.zip(self.masks.iter().flat_map(|tile| tile.values()))
+            .map(|(word, &r)| signed(word.wrapping_sub(r) & mask(OUTPUT_BITS), OUTPUT_BITS))
+            .collect())
     }
 }
 
