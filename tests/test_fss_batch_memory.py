@@ -55,6 +55,69 @@ def test_metadata_batch_price_reserves_python_overlap_without_claiming_native_qu
     assert not any(key.startswith("material_batch") for key in before["fss_admission"])
 
 
+@pytest.fixture
+def material_pair_quote(contract):
+    raw = json.dumps(contract | {"material_delivery": "batch-v1"}).encode()
+    # Historical pinned combined/native quote; use a tape price whose admitted
+    # singleton packet bound exceeds either batch body, exercising the clamp.
+    quote = batch_quote("capsule")
+    quote.update(combined_reservation_bytes=64_755_428, primitive_requests_per_party=64,
+                 largest_packet_bytes=2 << 20, cumulative_packet_bytes_per_party_bound=128 << 20,
+                 callback_metadata_bytes_bound=4096)
+    quote["delivery_batch"]["native_reservation_bytes"] = 2_123_888
+    return quote, raw
+
+
+def test_two_maximum_material_batches_exceed_pinned_combined_cap(material_pair_quote):
+    quote, raw = material_pair_quote
+    resources = price_transport(quote, raw)
+    pair = resources.material_pair_peak(1 << 20, 1 << 20, records=64)
+    assert pair.base_bytes == 53_741_284  # Includes both native queues once.
+    assert pair.serial_python_bytes == 11_014_144
+    assert pair.dealer_bridge_bytes == (8_060_928, 8_060_928)
+    assert pair.holder_delivery_bytes == (10_231_848, 10_231_848)
+    assert pair.combined_bytes == 90_326_836
+    assert not pair.fits
+
+
+@pytest.mark.parametrize("difference", [0, 1])
+def test_material_pair_cap_exact_fit_and_one_over(material_pair_quote, difference):
+    quote, raw = material_pair_quote
+    quote["combined_reservation_bytes"] += 12 + difference
+    resources = price_transport(quote, raw)
+    pair = resources.material_pair_peak(323_014, 323_014, records=64)
+    assert pair.combined_bytes == (64 << 20) + difference
+    assert pair.fits is (difference == 0)
+    # Larger right body changes only the right owners, and fails admission.
+    asymmetric = resources.material_pair_peak(323_014, 323_015, records=64)
+    assert asymmetric.dealer_bridge_bytes == (pair.dealer_bridge_bytes[0], pair.dealer_bridge_bytes[1] + 7)
+    assert asymmetric.holder_delivery_bytes == (pair.holder_delivery_bytes[0], pair.holder_delivery_bytes[1] + 9)
+    assert not asymmetric.fits
+
+
+def test_material_pair_quote_retains_serial_reservation_floor(material_pair_quote):
+    quote, raw = material_pair_quote
+    pair = price_transport(quote, raw).material_pair_peak(2048, 4096, records=1)
+    assert pair.fits
+    assert pair.combined_bytes == quote["combined_reservation_bytes"]
+
+
+@pytest.mark.parametrize(("body", "records"), [(True, 1), (1033, 1), ((1 << 20) + 1, 1),
+                                                (2048, True), (2048, 0), (2048, 65)])
+def test_material_pair_rejects_invalid_bounds(material_pair_quote, body, records):
+    quote, raw = material_pair_quote
+    with pytest.raises(ValueError, match=r"material pair (body|count) exceeds bound"):
+        price_transport(quote, raw).material_pair_peak(body, 2048, records=records)
+
+
+def test_price_cannot_subtract_python_credit_from_an_underquoted_serial_base(material_pair_quote):
+    quote, raw = material_pair_quote
+    quote["combined_reservation_bytes"] = (
+        quote["delivery_batch"]["native_reservation_bytes"] + p.MATERIAL_BATCH_PYTHON_BYTES - 1)
+    with pytest.raises(ValueError, match="native material batch reservation differs"):
+        price_transport(quote, raw)
+
+
 @pytest.mark.parametrize("capacity", ["capsule", "decoder"])
 def test_imported_batch_price_separates_python_and_native_owners_and_keeps_disk(experiment, contract, capacity):
     single = experiment.pipeline.with_params(linear__capacity=capacity)

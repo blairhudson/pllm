@@ -26,6 +26,7 @@ from .prompt_input import _OwnedIds
 
 DECODER_TIMEOUT_LIMIT = 24 * 60 * 60
 MAX_GUARD_DISK_BYTES = 32 << 30
+TRANSPORT_RESERVATION_LIMIT = 64 << 20
 
 
 def _contract(contract):
@@ -65,6 +66,25 @@ def client_memory_bytes(capacity):
     return CLIENT_MEMORY + (4 * _DECODER_TOKENIZER_BYTES if capacity == "decoder" else 0)
 
 
+@dataclass(frozen=True, slots=True)
+class MaterialPairPeak:
+    """Logical owner price for a single joined delivery to two holders."""
+
+    base_bytes: int  # Includes both native queues and descriptor tables once.
+    serial_python_bytes: int
+    dealer_bridge_bytes: tuple[int, int]
+    holder_delivery_bytes: tuple[int, int]
+
+    @property
+    def combined_bytes(self):
+        concurrent = sum(self.dealer_bridge_bytes) + sum(self.holder_delivery_bytes)
+        return self.base_bytes + max(self.serial_python_bytes, concurrent)
+
+    @property
+    def fits(self):
+        return self.combined_bytes <= TRANSPORT_RESERVATION_LIMIT
+
+
 @dataclass(frozen=True)
 class TransportResources:
     """Pure price for a caller-owned reservation, never an admission certificate.
@@ -92,6 +112,48 @@ class TransportResources:
     @property
     def required_disk_free_bytes_per_holder(self):
         return self.transport_disk_bytes_per_holder + DISK_HEADROOM_BYTES
+
+    def material_pair_peak(self, worker_a_body, worker_b_body, *, records):
+        """Price one ready batch per holder before allocating either bridge.
+
+        Body bounds include framing and the full HTTP envelope. A caller would
+        have to bind these byte/count limits before copying in PyO3 and before
+        either holder collects or decodes, and enforce bounded schema parsing
+        on bodies and ACKs (including malformed input). Keep the owner charge
+        through child/append drain and exception-frame retirement. The dealer
+        and both holders still need process reservations; use the individual
+        prices to bound their simultaneously resident delivery owners.
+        """
+        if self.material_delivery != "batch-v1":
+            raise ValueError("FuseFSS material pair requires batch pricing")
+        if type(records) is not int or not 1 <= records <= min(p.MATERIAL_BATCH_RECORDS, self.tape.records):
+            raise ValueError("FuseFSS material pair count exceeds bound")
+        bodies = (worker_a_body, worker_b_body)
+        # Eight framing bytes and at least one metadata and packet byte each.
+        minimum = p.MATERIAL_BATCH_ENVELOPE_BYTES + 10 * records
+        if any(type(body) is not int or not minimum <= body <= p.MATERIAL_BATCH_BYTES for body in bodies):
+            raise ValueError("FuseFSS material pair body exceeds bound")
+
+        # Per-peer fixed staging: MessagePack buffer, ACK writer or bounded
+        # reader/decode, and callback/task/exception frames. Record descriptors
+        # and metadata object staging keep the serial per-endpoint allowance.
+        staging = (256 << 10) + 8 * CONTROL_LIMIT + (64 << 10) + records * p.METADATA_LIMIT
+        # Dealer: PyO3 originals, encoder bytearray and bytes, packer staging
+        # and packed result, HTTP content and send staging. Keep both full
+        # budgets even if encoding one at a time; the first body can be live.
+        dealer = tuple(7 * body + staging for body in bodies)
+        # Holder: HTTP chunk/staging, collector and conversion, unpack staging
+        # and packed records, framed slices and decoded tuples. Add append
+        # ciphertext, AAD/header/descriptor staging and an AEAD input copy.
+        # Only one tape append per holder is active, but both holders may append.
+        tape = self.tape
+        append_fixed = tape.append_buffer_bytes - tape.max_ciphertext_bytes
+        holder = tuple(8 * body + staging + append_fixed +
+                       min(tape.max_ciphertext_bytes, body + tape.framing_bytes_per_record)
+                       for body in bodies)
+        return MaterialPairPeak(
+            self.combined_reservation_bytes - self.python_batch_reservation_bytes,
+            self.python_batch_reservation_bytes, dealer, holder)
 
 
 def _tape_metadata_storage(capacity):
@@ -123,7 +185,7 @@ def price_transport(admission, contract: bytes) -> TransportResources:
     delivery = transport_material_delivery(contract)
     if p.material_delivery(admission.get("material_delivery", "single")) != delivery:
         raise ValueError("FuseFSS native material delivery differs")
-    combined = integer("combined_reservation_bytes", 64 << 20)
+    combined = integer("combined_reservation_bytes", TRANSPORT_RESERVATION_LIMIT)
     native_batch = python_batch = 0
     if delivery == "batch-v1":
         batch = admission.get("delivery_batch")
@@ -139,9 +201,10 @@ def price_transport(admission, contract: bytes) -> TransportResources:
             if type(batch[name]) is not int or batch[name] != expected:
                 raise ValueError("FuseFSS native material batch bound differs")
         native_batch = batch["native_reservation_bytes"]
-        if type(native_batch) is not int or not 2 * p.MATERIAL_BATCH_BYTES <= native_batch <= combined:
-            raise ValueError("FuseFSS native material batch reservation differs")
         python_batch = p.MATERIAL_BATCH_PYTHON_BYTES
+        if (type(native_batch) is not int
+                or not 2 * p.MATERIAL_BATCH_BYTES <= native_batch <= combined - python_batch):
+            raise ValueError("FuseFSS native material batch reservation differs")
     elif "delivery_batch" in admission:
         raise ValueError("FuseFSS unexpected material batch pricing")
     # Online receive bytes are independent of OFFLINE delivery. Native capacity
