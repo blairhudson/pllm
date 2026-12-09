@@ -471,10 +471,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 attempt.clients[peer] = httpx.AsyncClient(trust_env=False, follow_redirects=False,
                     limits=httpx.Limits(max_connections=1, max_keepalive_connections=1),
                     timeout=httpx.Timeout(max(.001, attempt.expires-time.monotonic()), connect=10, pool=10))
-            limit = p.MATERIAL_BATCH_BYTES if action == "material-batch" else p.FRAME_LIMIT
-            raw = p.pack(value, limit=limit)
-            if action == "material-batch" and len(raw) - len(value["records"]) > p.MATERIAL_BATCH_ENVELOPE_BYTES:
-                raise ValueError("FuseFSS material batch envelope exceeds bound")
+            raw = (p.pack_material_batch(value) if action == "material-batch"
+                   else p.pack(value, limit=p.FRAME_LIMIT))
             counts = attempt.peer_bytes[peer]
             counts[f"{phase}_upload_bytes"] += len(raw)
             result_bytes = bytearray()
@@ -539,10 +537,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             meta = callback_meta(attempt, raw, "material", recipient)
             if len(packet) > meta["packet_bytes_bound"]:
                 raise ValueError("FuseFSS material size differs")
-        encoded = p.encode_material_batch(records)
         await rpc(attempt, peer, "material-batch", {"sender": role, "sender_epoch": epoch,
             "recipient_epoch": attempt.epochs[peer], "sequence": sequence, "count": count,
-            "records": encoded}, "setup")
+            "records": records}, "setup")
         if attempt.cancelled():
             raise ValueError("FuseFSS material batch retired")
         attempt.sent[peer] += count

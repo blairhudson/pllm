@@ -284,7 +284,7 @@ async def test_bad_native_batch_retires_dealer_before_rpc_or_encode(cluster, mon
             records = [(p.canonical(meta), b"p" * p.MATERIAL_BATCH_BYTES)]
         callbacks.deliver_batch(role, records if damage == "list" else tuple(records))
     native.run = run
-    monkeypatch.setattr(p, "encode_material_batch", lambda *_: pytest.fail("invalid native tuple reached encoding"))
+    monkeypatch.setattr(p, "pack_material_batch", lambda *_: pytest.fail("invalid native tuple reached encoding"))
     assert (await cluster.post("dealer", "prepare")).status_code == 400
     assert native.closed and not cluster.double.rpc_log and not cluster.double.append_threads
 
@@ -304,7 +304,7 @@ async def test_genuine_oversized_material_uses_original_singleton_without_python
             callbacks.deliver(p.canonical(meta), payload)
         callbacks.finish()
     native.run = run
-    monkeypatch.setattr(p, "encode_material_batch", lambda *_: pytest.fail("singleton was invisibly batched"))
+    monkeypatch.setattr(p, "pack_material_batch", lambda *_: pytest.fail("singleton was invisibly batched"))
     await cluster.prepare()
     assert cluster.double.sealed_roles == set(p.HOLDERS)
     assert not cluster.double.batch_jobs and len(cluster.double.append_threads) == 2
@@ -591,6 +591,55 @@ def test_binary_framing_limits_preserve_original_bytes_and_do_not_relax_msgpack_
         with pytest.raises(ValueError): p.encode_material_batch(bad)
     for bad in (raw[:-1], raw + b"x", b"\xff" * 4, raw[:4] + b"\xff" * 4 + raw[8:]):
         with pytest.raises((ValueError, ProtocolError)): p.decode_material_batch(bad, 64)
+
+
+@pytest.mark.parametrize("size", [10, 255, 256, 65535, 65536, p.MATERIAL_BATCH_RECORD_BYTES])
+def test_dealer_batch_packs_same_http_bytes_without_immutable_staging(monkeypatch, size):
+    records = ((b"m", b"p" * (size - 9)),)
+    value = {"sender": "dealer", "sender_epoch": "a" * 64, "recipient_epoch": "b" * 64,
+             "sequence": 129, "count": len(records), "records": records}
+    framed = p.encode_material_batch(records)
+    pack = p.pack
+    if size == p.MATERIAL_BATCH_RECORD_BYTES:
+        # Pad the envelope to exercise both exact caps at once.
+        unpadded = pack({**value, "records": framed}, limit=p.MATERIAL_BATCH_BYTES)
+        remaining = p.MATERIAL_BATCH_BYTES - len(unpadded)
+        value["sender_epoch"] += "a" * (remaining - 1)  # STR8 -> STR16 adds one byte.
+    expected = pack({**value, "records": framed}, limit=p.MATERIAL_BATCH_BYTES)
+
+    def capture(packed, *, limit):
+        assert type(packed["records"]) is bytearray and packed["records"] == framed
+        return pack(packed, limit=limit)
+
+    monkeypatch.setattr(p, "pack", capture)
+    assert type(actual := p.pack_material_batch(value)) is bytes
+    assert actual == expected and value["records"] is records
+    assert p.decode_material_batch(p.unpack(actual, limit=p.MATERIAL_BATCH_BYTES)["records"], 1) == records
+    if size == p.MATERIAL_BATCH_RECORD_BYTES:
+        assert len(actual) == p.MATERIAL_BATCH_BYTES
+        too_many_record_bytes = ((b"m", records[0][1] + b"p"),)
+        with pytest.raises(ValueError, match="material batch bytes exceed"):
+            p.pack_material_batch({**value, "records": too_many_record_bytes})
+        with pytest.raises(ValueError, match="outer frame exceeds admission bound"):
+            p.pack_material_batch({**value, "sender_epoch": value["sender_epoch"] + "a"})
+    if size == 10:
+        with pytest.raises(ValueError, match="material batch envelope exceeds"):
+            p.pack_material_batch({**value, "sender_epoch": "a" * p.MATERIAL_BATCH_ENVELOPE_BYTES})
+
+
+@pytest.mark.asyncio
+async def test_dealer_batch_packing_failure_retires_without_send(cluster, monkeypatch):
+    await cluster.ready()
+    native = dealer(cluster)
+
+    def fail(*args, **kwargs):
+        raise ValueError("injected dealer batch pack failure")
+
+    monkeypatch.setattr(p, "pack_material_batch", fail)
+    assert (await cluster.post("dealer", "prepare")).status_code == 400
+    assert native.closed and native.callbacks.attempt.retiring
+    assert native.callbacks.attempt.sent == dict.fromkeys(p.ROLES, 0)
+    assert not cluster.double.rpc_log and not cluster.double.append_threads
 
 
 @pytest.mark.parametrize("bad_suffix", [False, True])

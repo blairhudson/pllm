@@ -83,6 +83,10 @@ def material_batch_size(records):
 
 def encode_material_batch(records):
     """Original immutable records; no queuing/coalescing of singleton delivery."""
+    return bytes(_material_batch_buffer(records))
+
+
+def _material_batch_buffer(records):
     size = material_batch_size(records)
     raw = bytearray(size)
     header = FRAME_HEADER.size
@@ -96,7 +100,18 @@ def encode_material_batch(records):
             body[start:end] = meta
             offset = end + len(packet)
             body[end:offset] = packet
-    return bytes(raw)
+    return raw
+
+
+def pack_material_batch(value):
+    """Pack validated records as a MessagePack BIN without an immutable staging copy."""
+    records = _material_batch_buffer(value["records"])
+    # The shared packer encodes bytearray and bytes with the same BIN header.
+    # Only the resulting immutable HTTP body leaves this function.
+    raw = pack({**value, "records": records}, limit=MATERIAL_BATCH_BYTES)
+    if len(raw) - len(records) > MATERIAL_BATCH_ENVELOPE_BYTES:
+        raise ValueError("FuseFSS material batch envelope exceeds bound")
+    return raw
 
 
 def decode_material_batch(raw, count):
