@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import asynccontextmanager, suppress
+from functools import wraps
 import hashlib
 import hmac
 import json
@@ -199,6 +200,7 @@ class _Attempt:
         self.input = self.output = None
         self.phase = "admitting"
         self.stop = threading.Event()
+        self.native_frame_cleanup_failed = threading.Event()
         self.callback_lock = threading.Lock()
         self.callback_pending = False
         self.callback_futures = set()
@@ -263,6 +265,21 @@ class _Attempt:
         self.loop.call_soon_threadsafe(self.mail_available.set)
         self.loop.call_soon_threadsafe(self.mail_empty.set)
 
+    def clear_failure(self, error):
+        if self.release_observation is None:
+            p.clear_failure_frames(error)
+        elif self.reservation is not None:
+            self.reservation.clear_failure(error, p.clear_failure_frames)
+        else:
+            # A retirement task can report interruption after settlement.
+            with suppress(BaseException):
+                p.clear_failure_frames(error)
+
+    async def call_native(self, function, *args, **kwargs):
+        if self.release_observation is not None:
+            kwargs["_clear_failure"] = self.clear_failure
+        return await native_call(function, *args, **kwargs)
+
     async def close(self):
         if self.close_task is None:
             if self.phase == "complete":
@@ -293,12 +310,19 @@ class _Attempt:
         errors = []
         async def drain(function, *args):
             try:
-                await native_call(function, *args)
+                await self.call_native(function, *args)
             except BaseException as error:
-                p.clear_failure_frames(error)
+                self.clear_failure(error)
                 errors.append(True)
                 return False
             return True
+
+        async def join(*tasks):
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            if self.release_observation is not None:
+                for result in results:
+                    if isinstance(result, BaseException) and result.__traceback__ is not None:
+                        self.clear_failure(result)
 
         if self.timer is not None:
             self.timer.cancel()
@@ -309,24 +333,24 @@ class _Attempt:
         results = await asyncio.gather(*(c.aclose() for c in self.clients.values()), return_exceptions=True)
         for error in results:
             if isinstance(error, BaseException):
-                p.clear_failure_frames(error)
+                self.clear_failure(error)
                 errors.append(True)
         results = None
         if self.native is not None:
             await drain(self.native.cancel)
         if self.job is not None:
             self.job.cancel()
-            await asyncio.gather(self.job, return_exceptions=True)
-        await asyncio.gather(*tasks, return_exceptions=True)
+            await join(self.job)
+        await join(*tasks)
         # Flush thread-safe callback scheduling, including cancelled-before-start.
         await asyncio.sleep(0)
         while self.callback_tasks:
             pending = tuple(self.callback_tasks)
             for task in pending:
                 task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            await join(*pending)
         if self.timer is not None:
-            await asyncio.gather(self.timer, return_exceptions=True)
+            await join(self.timer)
         if self.native is not None:
             await drain(self.native.close)
         if self.tape is not None:
@@ -455,8 +479,10 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         retirements.add(task)
         def done(task):
             retirements.discard(task)
-            if not task.cancelled() and task.exception() is not None:
-                p.clear_failure_frames(task.exception())
+            if not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    attempt.clear_failure(error)
         task.add_done_callback(done)
 
     async def callback_job(attempt, function, args):
@@ -468,7 +494,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             async with asyncio.timeout(max(0, attempt.expires - time.monotonic())):
                 return await function(attempt, *args)
         except BaseException as error:
-            p.clear_failure_frames(error)
+            attempt.clear_failure(error)
             raise
         finally:
             args = function = None
@@ -677,6 +703,31 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 raise ValueError("FuseFSS unconsumed peer frames")
         attempt.finished_callback = True
 
+    def clear_native_callback_failure(attempt, error):
+        # PyO3 can translate a callback exception before run sees it. Record
+        # only a bit here; the event-loop owner fences release after native join.
+        try:
+            p.clear_failure_frames(error)
+        except BaseException:
+            if attempt.release_observation is None:
+                raise
+            attempt.native_frame_cleanup_failed.set()
+
+    def holder_callback(function):
+        if role not in p.HOLDERS:
+            return function
+
+        @wraps(function)
+        def callback(self, *args):
+            try:
+                return function(self, *args)
+            except BaseException as error:
+                clear_native_callback_failure(self.attempt, error)
+                raise
+            finally:
+                args = None
+        return callback
+
     class Callbacks:
         def __init__(self, attempt):
             self.attempt = attempt
@@ -688,6 +739,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             finally:
                 self.attempt.delivery_callback_ns += time.perf_counter_ns() - started
 
+        @holder_callback
         def deliver_batch(self, role, records):
             started = time.perf_counter_ns()
             try:
@@ -695,11 +747,13 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             except BaseException as error:
                 self.attempt.retiring = True
                 self.attempt.signal()
-                p.clear_failure_frames(error)
+                if self.attempt.release_observation is None:
+                    p.clear_failure_frames(error)
                 raise
             finally:
                 self.attempt.delivery_callback_ns += time.perf_counter_ns() - started
 
+        @holder_callback
         def material(self, meta):
             attempt = self.attempt
             if role not in p.HOLDERS or attempt.cancelled() or attempt.phase != "running":
@@ -712,6 +766,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             attempt.progress_enter("native")
             return packet
 
+        @holder_callback
         def material_window(self, metadata):
             attempt = self.attempt
             try:
@@ -741,15 +796,18 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             except BaseException as error:
                 attempt.retiring = True
                 attempt.signal()
-                p.clear_failure_frames(error)
+                if attempt.release_observation is None:
+                    p.clear_failure_frames(error)
                 raise
 
+        @holder_callback
         def exchange(self, meta, frame):
             self.attempt.progress_enter("callback")
             result = bridge(self.attempt, exchange, meta, frame)
             self.attempt.progress_enter("native")
             return result
 
+        @holder_callback
         def finish(self):
             if self.attempt.cancelled() or self.attempt.phase != ("preparing" if role == "dealer" else "running"):
                 raise ValueError("FuseFSS callback retired")
@@ -791,7 +849,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             finally:
                 attempt.native_run_ns = time.perf_counter_ns() - started
         try:
-            result = await native_call(measured_run, _cancel=attempt.signal)
+            result = await attempt.call_native(measured_run, _cancel=attempt.signal)
             if attempt.cancelled() or not attempt.finished_callback:
                 raise ValueError("FuseFSS native run incomplete")
             if role == "dealer":
@@ -807,7 +865,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         except BaseException as error:
             attempt.progress_sample(_FAIL)  # Freeze original wait before cleanup.
             result = input_frame = None
-            p.clear_failure_frames(error)
+            attempt.clear_failure(error)
             attempt.retiring = True
             attempt.signal()
             # prepare/finish await this job. Let their wrapper report the bounded
@@ -817,6 +875,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 schedule_retire(attempt)
             raise
         finally:
+            if attempt.native_frame_cleanup_failed.is_set():
+                attempt.reservation.fail_release()
             # native_call drains cancellation before this point. Publish once on
             # the event-loop thread, retaining aggregate failed-call work after
             # the attempt/source/tape retire, without keeping request identifiers.
@@ -941,7 +1001,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         # maximum. Its authenticated, possibly shorter budget must also cover
         # import; the idle expiry timer is installed only after this job drains.
         async with asyncio.timeout(max(0, attempt.expires-time.monotonic())):
-            attempt.job = asyncio.create_task(native_call(load, _cancel=attempt.signal))
+            attempt.job = asyncio.create_task(attempt.call_native(load, _cancel=attempt.signal))
             await asyncio.shield(attempt.job)
         attempt.job = None
         if attempt.cancelled():
@@ -1003,7 +1063,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                              metadata_storage=price.metadata_storage,
                              directory=tape_directory,
                              _retain_failed=lambda tape: setattr(attempt, "tape", tape))
-                attempt.job = asyncio.create_task(native_call(bind, _cancel=attempt.signal))
+                attempt.job = asyncio.create_task(attempt.call_native(bind, _cancel=attempt.signal))
                 await asyncio.shield(attempt.job)
                 attempt.job = None
                 if attempt.cancelled():
@@ -1092,7 +1152,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                             raise ValueError("FuseFSS material packet differs")
                     # No executor job per record, and no partial-batch ACK. A
                     # cancelled/failing append drains before the attempt retires.
-                    await native_call(attempt.tape.append_batch, records, attempt.cancelled, _cancel=attempt.signal)
+                    await attempt.call_native(attempt.tape.append_batch, records, attempt.cancelled,
+                                              _cancel=attempt.signal)
                     if attempt.cancelled():
                         raise ValueError("FuseFSS material batch retired")
                     attempt.material_count += count
@@ -1102,12 +1163,13 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                             or type(value["packet"]) is not bytes
                             or not 0 < len(value["packet"]) <= meta["packet_bytes_bound"]):
                         raise ValueError("FuseFSS material packet differs")
-                    await native_call(attempt.tape.append, value["metadata"], value["packet"], _cancel=attempt.signal)
+                    await attempt.call_native(attempt.tape.append, value["metadata"], value["packet"],
+                                              _cancel=attempt.signal)
                     attempt.material_count += 1
                 else:
                     if attempt.material_count != attempt.admission["primitive_requests_per_party"]:
                         raise ValueError("FuseFSS seal before complete material")
-                    await native_call(attempt.tape.seal, _cancel=attempt.signal)
+                    await attempt.call_native(attempt.tape.seal, _cancel=attempt.signal)
                     attempt.phase = "sealed"
             else:
                 if (sender not in p.HOLDERS or sender == role or role not in p.HOLDERS
@@ -1289,6 +1351,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 if active is not None:
                     await retire(active)
             finally:
+                # Observed payload failures are fenced inside each endpoint or
+                # the attempt join; the app-level sets don't own their payloads.
                 tasks = tuple(handlers)
                 for task in tasks:
                     task.cancel()

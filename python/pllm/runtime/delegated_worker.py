@@ -117,12 +117,15 @@ class _Reservation:
         try:
             clear_frames(error)
         except BaseException:
-            self._failure_uncertain = True
-            self.release_observation._finish(False)
+            self.fail_release()
             return False
         finally:
             self._clearing_failures -= 1
         return True
+
+    def fail_release(self):
+        self._failure_uncertain = True
+        self.release_observation._finish(False)
 
     def _release(self):
         self._references -= 1

@@ -69,8 +69,10 @@ def _validate_admission_manifest(manifest, request_id, source, experiment):
         manifest = public = None
 
 
-async def native_call(function, *args, _cancel=None, _discard=None):
+async def native_call(function, *args, _cancel=None, _discard=None, _clear_failure=None):
     """Drain a cancelled native call before its caller can release admission."""
+    if _clear_failure is None:
+        _clear_failure = clear_failure_frames
     task = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
         return await asyncio.shield(task)
@@ -81,7 +83,7 @@ async def native_call(function, *args, _cancel=None, _discard=None):
             except BaseException as error:
                 # Signalling is best effort; even a broken hook must not bypass
                 # the native join or disposal of a returned constructor owner.
-                clear_failure_frames(error)
+                _clear_failure(error)
                 cancelled.add_note(f"cancelled native cleanup: {type(error).__name__}")
         while not task.done():
             try:
@@ -95,7 +97,7 @@ async def native_call(function, *args, _cancel=None, _discard=None):
             if _discard is not None:
                 _discard(result)
         except BaseException as error:
-            clear_failure_frames(error)
+            _clear_failure(error)
             cancelled.add_note(f"cancelled native cleanup: {type(error).__name__}")
         raise
     finally:

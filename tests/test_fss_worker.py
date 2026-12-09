@@ -983,6 +983,130 @@ async def empty_request():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", p.HOLDERS)
+@pytest.mark.parametrize("failure", ["clean", "refused", "cancelled_native", "shutdown_native", "translated_callback"])
+async def test_detached_holder_run_frame_custody(cluster, monkeypatch, role, failure):
+    memory = resources._ClientCapacity()
+    monkeypatch.setattr(resources, "_capacity", memory)
+    monkeypatch.setattr(memory, "observe", lambda: SimpleNamespace(headroom_bytes=8 * p.ROLE_MEMORY))
+    monkeypatch.setattr(worker, "reserve_incremental_memory", resources.reserve_incremental_memory)
+    monkeypatch.setattr(cluster.double, "memory_held", lambda: bool(memory._owners))
+    assert (await cluster.admit(roles=(role,)))[role].status_code == 200
+    token, = memory._owners
+    amount = memory._owners[token]
+    retained = token.retained
+    observe = cluster.apps[role].state.retirement_observer(cluster.request_id)
+    assert all(r.status_code == 200 for r in (
+        await cluster.admit(roles=tuple(other for other in p.ROLES if other != role))).values())
+    await cluster.bind()
+    await cluster.prepare()
+    await cluster.inputs()
+
+    native = next(n for n in cluster.double.natives if p.ROLES[n.role] == role)
+    jobs = []
+    entered = asyncio.Event()
+    retiring = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    primary = OSError("injected native run failure")
+    callback_failures, cleared = [], []
+    clear_frames = p.clear_failure_frames
+
+    def fail_run(frame, callbacks):
+        jobs.append(callbacks.attempt.job)
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        if failure == "translated_callback":
+            try:
+                callbacks.exchange(None, frame)
+            except ValueError as error:
+                assert callback_failures == [error]
+            # Like PyO3, surface a distinct error without the callback context.
+            raise ValueError("translated native error")
+        raise primary
+
+    def clear(error):
+        if (failure == "translated_callback" and threading.get_ident() != loop_thread
+                and str(error) == "FuseFSS callback metadata exceeds admission"):
+            callback_failures.append(error)
+            raise RuntimeError("injected callback clear refusal")
+        if error is primary:
+            cleared.append(error)
+            if failure != "clean":
+                raise RuntimeError("injected native clear refusal")
+        clear_frames(error)
+
+    monkeypatch.setattr(native, "run", fail_run)
+    monkeypatch.setattr(p, "clear_failure_frames", clear)
+    cancel = native.cancel
+
+    def release_on_cancel():
+        cancel()
+        release.set()
+        loop.call_soon_threadsafe(retiring.set)
+
+    monkeypatch.setattr(native, "cancel", release_on_cancel)
+    try:
+        assert (await cluster.post(role, "start")).status_code == 200
+        await asyncio.wait_for(entered.wait(), 2)
+        job, = jobs
+        if failure in {"cancelled_native", "shutdown_native"}:
+            if failure == "cancelled_native":
+                # Cancel the attempt-owned run while native still owns bytes;
+                # the ordinary cancel endpoint owns the retirement join.
+                job.cancel()
+                assert (await cluster.post(role, "cancel")).status_code == 200
+            else:
+                app = cluster.apps[role]
+                async with app.router.lifespan_context(app):
+                    pass
+            with pytest.raises(asyncio.CancelledError):
+                await job
+        else:
+            release.set()
+            error_type = ValueError if failure == "translated_callback" else OSError
+            with pytest.raises(error_type) as caught:
+                await asyncio.wait_for(asyncio.shield(job), 2)
+            if failure != "translated_callback":
+                assert caught.value is primary
+            else:
+                assert str(caught.value) == "translated native error"
+            await asyncio.wait_for(retiring.wait(), 2)
+            assert (await cluster.post(role, "cancel")).status_code == 200
+        assert await asyncio.wait_for(observe(), 2) is (failure == "clean")
+        assert native.closed
+        if failure != "translated_callback":
+            assert cleared and all(error is primary for error in cleared)
+            held = primary
+            code = fail_run.__code__
+        else:
+            held, = callback_failures
+            code = next(tb.tb_frame.f_code for tb in traceback_chain(held)
+                        if tb.tb_frame.f_code.co_name == "exchange" and "self" in tb.tb_frame.f_locals)
+        frame, = (tb.tb_frame for tb in traceback_chain(held) if tb.tb_frame.f_code is code)
+        if failure == "clean":
+            assert "frame" not in frame.f_locals and token not in memory._owners
+        else:
+            assert frame.f_locals["frame"] == f"input-{native.role}".encode()
+            assert memory._owners[token] == amount and token.retained is retained
+            assert retained.pending_retirement
+            for _ in range(2):
+                with pytest.raises(worker._RetirementFailed):
+                    retained.drain_failed()
+                assert memory._owners[token] == amount
+    finally:
+        release.set()
+
+
+def traceback_chain(error):
+    trace = error.__traceback__
+    while trace is not None:
+        yield trace
+        trace = trace.tb_next
+
+
+@pytest.mark.asyncio
 async def test_finish_response_retains_reservation_through_blocked_send(cluster):
     await cluster.ready(); await cluster.prepare()
     held=[r for r in cluster.double.reservations if not r['closed']]
