@@ -1,4 +1,4 @@
-"""Reproduce the sealed Maverick rotary and causal score fixture bits.
+"""Reproduce the sealed Maverick rotary, causal score and context fixture bits.
 
 Run with ``python -m benchmarks.research.maverick_rotary_fixture_oracle``.
 This uses exact rational arithmetic and certified scalar rounding from the
@@ -86,6 +86,22 @@ def fixture_scores(query, key):
     return alpha, scores
 
 
+def fixture_attention(scores, value):
+    """Contract each visible softmax row against the original verified V geometry."""
+    probabilities, context = [], []
+    start = 0
+    for _head in range(2):  # Both query heads share the fixture's only KV head.
+        for visible in range(1, len(TOKENS) + 1):
+            end = start + visible
+            row = decoder.softmax(scores[start:end])
+            probabilities.extend(row)
+            for coordinate in range(WIDTH):
+                column = value[coordinate : visible * WIDTH : WIDTH]
+                context.append(decoder._r16(decoder.dot32(row, column)))
+            start = end
+    return probabilities, context
+
+
 def main():
     table = decoder.rotary_coefficients(SimpleNamespace(width=WIDTH, theta=THETA))
     print("table:", digest(coefficient_words(table)))
@@ -97,6 +113,11 @@ def main():
     print(f"scores: {digest(scores)} ({len(scores)} words, {len(scores) * WIDTH} ordered products)")
     for start in range(0, len(scores), 8):
         print("    " + ", ".join(f"0x{word:04x}" for word in scores[start : start + 8]) + ",")
+    probabilities, context = fixture_attention(scores, value)
+    print(f"probabilities: {digest(probabilities)} ({len(probabilities)} words)")
+    for start in range(0, len(probabilities), 8):
+        print("    " + ", ".join(f"0x{word:04x}" for word in probabilities[start : start + 8]) + ",")
+    print(f"context: {digest(context)} ({len(context)} words)")
     print("[")
     for pair in table:
         print("    [")

@@ -214,6 +214,7 @@ fn unique<'a>(
 struct HeadEdges<'a> {
     norms: [&'a ModelOperation; 2],
     rotary: [&'a ModelOperation; 2],
+    value: &'a ModelOperation,
 }
 
 fn operation_indices(
@@ -300,6 +301,7 @@ fn bind_heads<'a>(
     Ok(HeadEdges {
         norms: [q, k],
         rotary: [q_role, k_role],
+        value: v,
     })
 }
 

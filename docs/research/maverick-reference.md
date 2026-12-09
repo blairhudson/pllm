@@ -194,13 +194,20 @@ independent `dot32` oracle with `RN32(1/sqrt(128)) = 0x3db504f3`. Future keys
 are excluded; scores and K remain private to the fixture. Late verified
 reply or score failures release no score output.
 
-Correctly rounded D32 softmax remains open. At position zero, causal
-attention has one key, so each head's context is exactly the first V row.
-For that context the independent O-projection absolute-product
-bound is 2,617,797,760, above the unchanged 1,006,632,960 no-wrap ceiling.
-The diagnostic refuses before any O issuance and releases no context, KV,
-or residual. Trained Qwen, all-position attention, and complete-layer
-execution remain unqualified.
+The generated fixture continues through exact D32 softmax and weighted values.
+It binds the original softmax axis, weighted-value edges and GQA, and the V
+reshape, initialize, state output and visible-prefix edges. The score transition
+moves the same verified V backing into the context computation. Scratch and
+full lifecycle work are admitted before any Q/K/V pair is issued. All 72 visible
+probability words and the digest of all 2,048 BF16 context words match the
+independent oracle. Late softmax, context and final Q/K/V reply faults withhold
+context and retire private state. No attention state is exported.
+
+The separate singleton O diagnostic still refuses before issuance: at position
+zero each head's context equals the first V row, and the independent
+absolute-product bound of 2,617,797,760 exceeds the unchanged 1,006,632,960
+no-wrap ceiling. The diagnostic releases no context, KV or residual. Trained
+Qwen and complete-layer execution remain unqualified.
 
 Focused regressions live in `crates/pllm-compiler/src/verified_source/`:
 `maverick_projection_tests.rs`, `maverick_qkv_tests.rs`, `maverick_rotary_tests.rs`,
