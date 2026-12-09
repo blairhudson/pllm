@@ -47,6 +47,17 @@ class DelegatedClient(ProtectedClient):
     role_names = _ROLES
     counter_fields = _COUNTER_FIELDS
 
+    def __init__(self, experiment, role_connections, timeout=60.0, source=None, *, approved=None):
+        if approved is not None:
+            from .delegated_publication import _ApprovedPublication, _check_candidate, _require_scalar_full
+
+            if type(approved) is not _ApprovedPublication:
+                raise TypeError("GKM client requires an immutable publication input")
+            _require_scalar_full(experiment)
+            _check_candidate(approved.candidate, self._request_capacity(experiment))
+        super().__init__(experiment, role_connections, timeout=timeout, source=source)
+        self._approved_publication = approved
+
     @staticmethod
     def _request_capacity(experiment):
         return experiment.pipeline.components["linear"].params.get("capacity", "capsule")
@@ -126,6 +137,12 @@ class DelegatedClient(ProtectedClient):
             raise ProtocolError("GKM accepted result exceeds its bounded owner")
 
     def _execute(self, source, ids, count, attempt):
+        if self._approved_publication is not None:
+            from .delegated_transport import execute_request
+
+            return execute_request(self._declaration, source, ids, count,
+                                   self.role_connections, self.timeout, attempt,
+                                   approved=self._approved_publication)
         return _execute_request(self._declaration, source, ids, count,
                                 self.role_connections, self.timeout, attempt)
 

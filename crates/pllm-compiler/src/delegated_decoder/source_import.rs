@@ -5,9 +5,10 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pllm_core::gkm::{self, FloatTable, I16Matrix, Worker};
+use pllm_core::gkm::{self, FloatTable, I16Matrix, WireBytes, Worker};
 use sha2::{Digest as _, Sha256};
 
+use super::transport::{self, PUBLICATION_IDENTITY_BYTES};
 use super::{
     reject, BoundSource, GkmRuntimeContract, GkmTransportClient, GkmTransportWorker, INPUT_BOUND,
 };
@@ -267,6 +268,39 @@ impl GkmTransportImport {
     ) -> Result<GkmTransportWorker, String> {
         self.with_source(|contract, source| {
             GkmTransportWorker::from_source(contract, source, publication, pin, role, start)
+        })
+    }
+
+    /// Export the experimental scalar/full publication without issuing a request window.
+    pub fn export_publication(
+        self,
+    ) -> Result<(WireBytes, [u8; PUBLICATION_IDENTITY_BYTES]), String> {
+        self.with_source(|contract, source| transport::export_publication(&contract, &source))
+    }
+
+    /// Open a fresh scalar/full client window using independently provisioned identity bytes.
+    pub fn approved_client(
+        self,
+        candidate: &[u8],
+        identity: &[u8],
+    ) -> Result<GkmTransportClient, String> {
+        self.with_source(|contract, source| {
+            GkmTransportClient::from_approved_source(contract, source, candidate, identity)
+        })
+    }
+
+    /// Verify local approval before processing the request's worker start.
+    pub fn approved_worker(
+        self,
+        candidate: &[u8],
+        identity: &[u8],
+        role: Worker,
+        start: &[u8],
+    ) -> Result<GkmTransportWorker, String> {
+        self.with_source(|contract, source| {
+            GkmTransportWorker::from_approved_source(
+                contract, source, candidate, identity, role, start,
+            )
         })
     }
 

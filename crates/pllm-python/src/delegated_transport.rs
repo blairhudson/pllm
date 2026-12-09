@@ -30,6 +30,21 @@ fn arguments<'py, const N: usize>(
     crate::owned_arguments::arguments(args, kwargs, names, "GKM")
 }
 
+fn publication_inputs<'a>(
+    candidate: &'a Bound<'_, PyAny>,
+    identity: &'a Bound<'_, PyAny>,
+) -> PyResult<(&'a [u8], &'a [u8])> {
+    let candidate = candidate
+        .cast::<PyBytes>()
+        .map_err(|_| invalid("GKM candidate publication must be bytes"))?
+        .as_bytes();
+    let identity = identity
+        .cast::<PyBytes>()
+        .map_err(|_| invalid("GKM local publication approval must be bytes"))?
+        .as_bytes();
+    Ok((candidate, identity))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn contract(
     py: Python<'_>,
@@ -216,6 +231,73 @@ impl PyImport {
             .as_bytes();
         let worker = py
             .detach(|| inner.worker(publication, pin, role, start))
+            .map_err(crate::invalid)?;
+        Ok(PyWorker {
+            inner: Some(worker),
+        })
+    }
+
+    #[pyo3(signature = (*args, **kwargs))]
+    fn export_publication<'py>(
+        &mut self,
+        py: Python<'py>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let inner = self.inner.take().ok_or_else(retired)?;
+        arguments(args, kwargs, [])?;
+        let (candidate, identity) = py
+            .detach(|| inner.export_publication())
+            .map_err(crate::invalid)?;
+        Ok((
+            PyBytes::new(py, candidate.as_bytes()),
+            PyBytes::new(py, &identity),
+        ))
+    }
+
+    #[pyo3(signature = (*args, **kwargs))]
+    fn approved_client<'py>(
+        &mut self,
+        py: Python<'py>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<PyClient> {
+        let inner = self.inner.take().ok_or_else(retired)?;
+        let [candidate, identity] = arguments(args, kwargs, ["candidate", "identity"])?;
+        let (candidate, identity) = publication_inputs(&candidate, &identity)?;
+        let client = py
+            .detach(|| inner.approved_client(candidate, identity))
+            .map_err(crate::invalid)?;
+        Ok(PyClient {
+            inner: Some(client),
+        })
+    }
+
+    #[pyo3(signature = (*args, **kwargs))]
+    fn approved_worker<'py>(
+        &mut self,
+        py: Python<'py>,
+        args: &Bound<'py, PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<PyWorker> {
+        let inner = self.inner.take().ok_or_else(retired)?;
+        let [candidate, identity, role, start] =
+            arguments(args, kwargs, ["candidate", "identity", "role", "start"])?;
+        let (candidate, identity) = publication_inputs(&candidate, &identity)?;
+        if role.is_instance_of::<PyBool>() || !role.is_instance_of::<PyInt>() {
+            return Err(invalid("GKM worker role must be an integer"));
+        }
+        let role = match role.extract::<usize>()? {
+            0 => Worker::Zero,
+            1 => Worker::One,
+            _ => return Err(invalid("invalid GKM worker role")),
+        };
+        let start = start
+            .cast::<PyBytes>()
+            .map_err(|_| invalid("GKM start must be bytes"))?
+            .as_bytes();
+        let worker = py
+            .detach(|| inner.approved_worker(candidate, identity, role, start))
             .map_err(crate::invalid)?;
         Ok(PyWorker {
             inner: Some(worker),

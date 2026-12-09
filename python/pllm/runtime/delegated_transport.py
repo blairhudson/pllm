@@ -28,7 +28,7 @@ from pllm.deployment.resources import reserve_incremental_memory
 from .client import ProtocolError
 from ._component_binding import CLIENT_BRIDGE_ESTIMATE_BYTES, has_decoder_bridge
 from .delegated_decoder import _execute_verified_window, _validate_decode_tokens, result_payload_limit
-from .delegated_protocol import clear_failure_frames, digest, limits, pack, read_json, unpack
+from .delegated_protocol import ADMIT_APPROVED, ADMIT_LEGACY, clear_failure_frames, digest, limits, pack, read_json, unpack
 from .delegated_protocol import (BATCH_EXECUTIONS, BATCH_HTTP_CHUNK_BYTES,
                                  batch_contract, batch_memory_bytes, batch_wire_lengths,
                                  batch_input_bytes, batch_output_bytes)
@@ -628,12 +628,16 @@ class _Peers:
                 raise ProtocolError("GKM worker manifest differs from the admitted source")
             epoch = digest(manifest["epoch"])
             metadata = {
-                "schema": "pllm.gkm.admit.v1", "request": self.request_id, "epoch": epoch,
+                "schema": ADMIT_APPROVED if pin is None else ADMIT_LEGACY,
+                "request": self.request_id, "epoch": epoch,
                 "configuration": experiment.configuration_digest(),
                 "source_lock": source.source_lock_digest, "tokenizer": source.tokenizer_digest,
                 "input_rows": rows, "output_tokens": outputs,
-                "publication": publication, "pin": pin, "start": starts[index],
+                "publication": publication,
             }
+            if pin is not None:
+                metadata["pin"] = pin
+            metadata["start"] = starts[index]
             # Burn this ID even if acknowledgement is lost or malformed.
             self.live[index] = True
             acknowledgement = unpack(self.post(
@@ -912,7 +916,7 @@ class _NativeAbortOwner:
 
 
 def execute_request(experiment, source, token_ids, output_tokens, connections, timeout, cancelled,
-                    *, decode_tokens=None):
+                    *, decode_tokens=None, approved=None):
     """Return accepted state only after cleanup; retain failed assigned owners.
 
     Opaque native constructor resources never returned remain outside custody.
@@ -930,6 +934,13 @@ def execute_request(experiment, source, token_ids, output_tokens, connections, t
         raise ValueError("GKM request exceeds the bounded transport contract")
     _validate_decode_tokens(decode_tokens, output_tokens - 1, source.contract["vocabulary"])
     connections = dict(zip(_ROLES, _connections(connections), strict=True))
+    if approved is not None:
+        from .delegated_publication import _check_candidate, _require_scalar_full
+
+        _require_scalar_full(experiment)
+        _check_candidate(approved.candidate, capacity)
+        if approved.approval is None:
+            raise ValueError("GKM missing local publication approval")
     # Full-budget source admission is already sealed. Actual native binding must
     # also precede value loading, even for a smaller request.
     contract_bytes = source.runtime_contract(experiment, len(token_ids), output_tokens)
@@ -973,7 +984,8 @@ def execute_request(experiment, source, token_ids, output_tokens, connections, t
                 # owner before its first fallible post-constructor validation.
                 native_owner = _NativeAbortOwner()
                 native_owner.native = source.load_transport(
-                    experiment, len(token_ids), output_tokens, cancelled=cancelled)
+                    experiment, len(token_ids), output_tokens, cancelled=cancelled,
+                    **({"approved": approved} if approved is not None else {}))
                 native = native_owner.native
                 if native.contract() != contract_bytes:
                     raise ProtocolError("GKM client native admission differs from the source contract")
@@ -981,7 +993,9 @@ def execute_request(experiment, source, token_ids, output_tokens, connections, t
                 peers = _Peers()
                 peers.start(connections, timeout, cancelled, capacity=capacity,
                                **({"batch": batch} if batch is not None else {}))
-                peers.admit(contract_bytes, native.publication(), native.publication_digest(),
+                peers.admit(contract_bytes,
+                            native.publication() if approved is None else approved.candidate,
+                            native.publication_digest() if approved is None else None,
                             native.starts(), experiment, source, native.request_id(), len(token_ids), output_tokens)
                 exchange = _NativeExchange(native, peers, len(decoder["matrices"]) - 1)
                 # Capture decoder-finally retirement failure without replacing

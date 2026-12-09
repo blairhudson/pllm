@@ -70,6 +70,122 @@ fn publish_source(
     .map_err(|error| error.to_string())
 }
 
+pub(super) const PUBLICATION_IDENTITY_BYTES: usize = 5 * 32;
+
+#[derive(Clone, Copy)]
+struct PublicationIdentity {
+    source: [u8; 32],
+    semantic_plan: [u8; 32],
+    lowered_plan: [u8; 32],
+    runtime_context: [u8; 32],
+    pin: [u8; 32],
+}
+
+impl PublicationIdentity {
+    fn new(
+        contract: &GkmRuntimeContract,
+        source: &BoundSource,
+        pin: [u8; 32],
+    ) -> Result<Self, String> {
+        let decoder = contract.decoder();
+        Ok(Self {
+            source: source.digest,
+            semantic_plan: crate::original_import::semantic_identity(&decoder.plan)
+                .map_err(|_| reject("approved publication semantic identity unavailable"))?,
+            lowered_plan: decoder.digest().as_sha256(),
+            // Includes the configuration, composition, source lock and tokenizer.
+            runtime_context: request_context(contract, source.digest),
+            pin,
+        })
+    }
+
+    fn from_bytes(identity: &[u8]) -> Result<Self, String> {
+        if identity.len() != PUBLICATION_IDENTITY_BYTES {
+            return Err(reject("invalid local publication approval"));
+        }
+        let mut chunks = identity.chunks_exact(32);
+        let [source, semantic_plan, lowered_plan, runtime_context, pin] =
+            std::array::from_fn(|_| chunks.next().unwrap().try_into().unwrap());
+        Ok(Self {
+            source,
+            semantic_plan,
+            lowered_plan,
+            runtime_context,
+            pin,
+        })
+    }
+
+    fn to_bytes(self) -> [u8; PUBLICATION_IDENTITY_BYTES] {
+        let fields = [
+            self.source,
+            self.semantic_plan,
+            self.lowered_plan,
+            self.runtime_context,
+            self.pin,
+        ];
+        let mut bytes = [0; PUBLICATION_IDENTITY_BYTES];
+        bytes.copy_from_slice(fields.as_flattened());
+        bytes
+    }
+}
+
+fn require_scalar_full(contract: &GkmRuntimeContract) -> Result<(), String> {
+    if contract.sharing_profile() != gkm::SharingProfile::FullShares
+        || contract.execution().is_some()
+    {
+        return Err(reject("approval requires scalar full shares"));
+    }
+    Ok(())
+}
+
+pub(super) fn export_publication(
+    contract: &GkmRuntimeContract,
+    source: &BoundSource,
+) -> Result<(WireBytes, [u8; PUBLICATION_IDENTITY_BYTES]), String> {
+    require_scalar_full(contract)?;
+    let publication = publish_source(contract, source)?;
+    let identity = PublicationIdentity::new(contract, source, publication.digest())?;
+    let bytes = publication
+        .export_wire()
+        .map_err(|error| error.to_string())?;
+    Ok((bytes, identity.to_bytes()))
+}
+
+fn import_approved_publication(
+    contract: &GkmRuntimeContract,
+    source: &BoundSource,
+    candidate: &[u8],
+    identity: &[u8],
+) -> Result<(Publication, [u8; 32]), String> {
+    require_scalar_full(contract)?;
+    let approved = PublicationIdentity::from_bytes(identity)?;
+    let actual = PublicationIdentity::new(contract, source, approved.pin)?;
+    if approved.semantic_plan != actual.semantic_plan
+        || approved.lowered_plan != actual.lowered_plan
+    {
+        return Err(reject("approved publication plan mismatch"));
+    }
+    if approved.source != actual.source {
+        return Err(reject("approved publication source mismatch"));
+    }
+    if approved.runtime_context != actual.runtime_context {
+        return Err(reject("approved publication runtime mismatch"));
+    }
+
+    // The import checks the publication's header and content against the
+    // locally provisioned pin before allocating its owner.
+    let publication = Publication::import_wire_streamed_single_window(
+        candidate,
+        approved.pin,
+        contract.decoder().capacity(),
+    )
+    .map_err(|error| error.to_string())?;
+    if publication.context() != actual.source {
+        return Err(reject("approved publication source mismatch"));
+    }
+    Ok((publication, approved.pin))
+}
+
 enum ClientWindow {
     Scalar(ClientWireWindow),
     Batch(gkm::ClientBatchWireWindow),
@@ -187,6 +303,17 @@ impl GkmTransportClient {
             let publication = publish_source(contract, source)?;
             let pin = publication.digest();
             Ok((publication, pin))
+        })
+    }
+
+    pub(super) fn from_approved_source(
+        contract: GkmRuntimeContract,
+        bound: BoundSource,
+        candidate: &[u8],
+        identity: &[u8],
+    ) -> Result<Self, String> {
+        Self::from_source_with_publication(contract, bound, |contract, source| {
+            import_approved_publication(contract, source, candidate, identity)
         })
     }
 
@@ -618,6 +745,19 @@ impl GkmTransportWorker {
             contract.decoder().capacity(),
         )
         .map_err(|error| error.to_string())?;
+        Self::from_publication(contract, bound, publication, pin, role, start)
+    }
+
+    pub(super) fn from_approved_source(
+        contract: GkmRuntimeContract,
+        bound: BoundSource,
+        candidate: &[u8],
+        identity: &[u8],
+        role: Worker,
+        start: &[u8],
+    ) -> Result<Self, String> {
+        let (publication, pin) =
+            import_approved_publication(&contract, &bound, candidate, identity)?;
         Self::from_publication(contract, bound, publication, pin, role, start)
     }
 

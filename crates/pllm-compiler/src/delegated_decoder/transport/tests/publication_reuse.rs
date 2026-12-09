@@ -9,143 +9,21 @@ use pllm_garble::shared_allocation::Budget;
 
 const TOKEN: usize = 3;
 
-#[derive(Clone)]
-struct PublicationIdentity {
-    source: [u8; 32],
-    semantic_plan: [u8; 32],
-    lowered_plan: Digest,
-    runtime_context: [u8; 32],
-    pin: [u8; 32],
-}
-
-impl PublicationIdentity {
-    fn new(
-        contract: &GkmRuntimeContract,
-        source: &BoundSource,
-        pin: [u8; 32],
-    ) -> Result<Self, String> {
-        let decoder = contract.decoder();
-        Ok(Self {
-            source: source.digest,
-            semantic_plan: crate::original_import::semantic_identity(&decoder.plan)
-                .map_err(|_| reject("approved publication semantic identity unavailable"))?,
-            lowered_plan: decoder.digest(),
-            // Includes the SDK source lock, tokenizer, and execution contract.
-            runtime_context: request_context(contract, source.digest),
-            pin,
-        })
-    }
-}
-
-// Provisioned by the fixture operator from the trusted offline export.
-struct OperatorApproval(PublicationIdentity);
-
-#[derive(Clone, Copy)]
-struct Candidate<'a> {
-    bytes: &'a [u8],
-    claimed_pin: [u8; 32],
-}
-
-fn require_scalar_full(contract: &GkmRuntimeContract) -> Result<(), String> {
-    if contract.sharing_profile() != gkm::SharingProfile::FullShares
-        || contract.execution().is_some()
-    {
-        return Err(reject("approval requires scalar full shares"));
-    }
-    Ok(())
-}
-
-fn import_approved(
-    approval: Option<&OperatorApproval>,
-    source: &BoundSource,
-    contract: &GkmRuntimeContract,
-    candidate: Candidate<'_>,
-) -> Result<(Publication, [u8; 32]), String> {
-    let OperatorApproval(approved) = approval.ok_or_else(|| reject("missing operator approval"))?;
-    require_scalar_full(contract)?;
-    let actual = PublicationIdentity::new(contract, source, candidate.claimed_pin)?;
-    if approved.semantic_plan != actual.semantic_plan
-        || approved.lowered_plan != actual.lowered_plan
-    {
-        return Err(reject("approved publication plan mismatch"));
-    }
-    if approved.source != actual.source {
-        return Err(reject("approved publication source mismatch"));
-    }
-    if approved.runtime_context != actual.runtime_context {
-        return Err(reject("approved publication runtime mismatch"));
-    }
-    if actual.pin != approved.pin {
-        return Err(gkm::Error::Binding.to_string());
-    }
-    let publication = Publication::import_wire_streamed_single_window(
-        candidate.bytes,
-        approved.pin,
-        contract.decoder().capacity(),
-    )
-    .map_err(|error| error.to_string())?;
-    if publication.context() != actual.source {
-        return Err(reject("approved publication source mismatch"));
-    }
-    Ok((publication, approved.pin))
-}
-
-impl GkmTransportImport {
-    fn export_offline(self) -> Result<(WireBytes, PublicationIdentity), String> {
-        self.with_source(|contract, source| {
-            require_scalar_full(&contract)?;
-            let publication = publish_source(&contract, &source)?;
-            let identity = PublicationIdentity::new(&contract, &source, publication.digest())?;
-            let bytes = publication
-                .export_wire()
-                .map_err(|error| error.to_string())?;
-            Ok((bytes, identity))
-        })
-    }
-
-    fn approved_client(
-        self,
-        approval: Option<&OperatorApproval>,
-        candidate: Candidate<'_>,
-    ) -> Result<GkmTransportClient, String> {
-        self.with_source(|contract, source| {
-            GkmTransportClient::from_source_with_publication(
-                contract,
-                source,
-                |contract, source| import_approved(approval, source, contract, candidate),
-            )
-        })
-    }
-
-    fn approved_worker(
-        self,
-        approval: Option<&OperatorApproval>,
-        candidate: Candidate<'_>,
-        role: Worker,
-        start: &[u8],
-    ) -> Result<GkmTransportWorker, String> {
-        self.with_source(|contract, source| {
-            let (publication, pin) = import_approved(approval, &source, &contract, candidate)?;
-            GkmTransportWorker::from_publication(contract, source, publication, pin, role, start)
-        })
-    }
-}
-
 fn assert_refused(
     import: impl Fn() -> GkmTransportImport,
-    approval: Option<&OperatorApproval>,
-    candidate: Candidate<'_>,
+    identity: &[u8],
+    candidate: &[u8],
     error: String,
 ) {
     assert_eq!(
-        import().approved_client(approval, candidate).err(),
+        import().approved_client(candidate, identity).err(),
         Some(error.clone())
     );
     for role in [Worker::Zero, Worker::One] {
         // The approval error must win even over an invalid start.
         assert_eq!(
             import()
-                .approved_worker(approval, candidate, role, &[])
+                .approved_worker(candidate, identity, role, &[])
                 .err()
                 .as_ref(),
             Some(&error)
@@ -164,11 +42,12 @@ struct Attempt {
 
 fn run_attempt(
     import: impl Fn() -> GkmTransportImport,
-    approval: &OperatorApproval,
-    candidate: Candidate<'_>,
+    identity: &[u8; PUBLICATION_IDENTITY_BYTES],
+    candidate: &[u8],
     corrupt_final_claim: bool,
 ) -> Result<Attempt, String> {
-    let mut client = import().approved_client(Some(approval), candidate)?;
+    let approved = PublicationIdentity::from_bytes(identity)?;
+    let mut client = import().approved_client(candidate, identity)?;
     let request_id = client.request_id();
     let calls = client.calls.clone();
     let starts = client.starts()?;
@@ -176,7 +55,7 @@ fn run_attempt(
     assert!(matches!(
         gkm::Client::new(
             Arc::clone(client.publication.as_ref().unwrap()),
-            approval.0.pin
+            approved.pin
         ),
         Err(gkm::Error::Limit)
     ));
@@ -184,8 +63,7 @@ fn run_attempt(
         .into_iter()
         .zip(&starts)
         .map(|(role, start)| {
-            let worker =
-                import().approved_worker(Some(approval), candidate, role, start.as_bytes())?;
+            let worker = import().approved_worker(candidate, identity, role, start.as_bytes())?;
             assert_eq!(worker.request_id()?, request_id);
             Ok(worker)
         })
@@ -237,7 +115,7 @@ fn run_attempt(
         assert_eq!(receipt["request"], json!(Digest::from_sha256(request_id)));
         assert_eq!(
             receipt["context"],
-            json!(Digest::from_sha256(approval.0.runtime_context))
+            json!(Digest::from_sha256(approved.runtime_context))
         );
         assert_eq!(worker.finish().unwrap_err(), reject("retired"));
         assert!(worker.request_id().is_err());
@@ -249,15 +127,15 @@ fn run_attempt(
     assert_eq!(accepted["schema_version"], "pllm.gkm.sdk-acceptance.v1");
     assert_eq!(
         accepted["publication"],
-        json!(Digest::from_sha256(approval.0.pin))
+        json!(Digest::from_sha256(approved.pin))
     );
     assert_eq!(
         accepted["source"],
-        json!(Digest::from_sha256(approval.0.source))
+        json!(Digest::from_sha256(approved.source))
     );
     assert_eq!(
         accepted["context"],
-        json!(Digest::from_sha256(approval.0.runtime_context))
+        json!(Digest::from_sha256(approved.runtime_context))
     );
     assert_eq!(accepted["steps"], calls.len());
     assert_eq!(accepted["request"], json!(Digest::from_sha256(request_id)));
@@ -278,15 +156,19 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
     let decoder = contract.decoder();
     let tensors = mode_tensors(&contract);
     let import = || import_tensors(contract_mode(false, false, false, 2, 2), &tensors);
-    let (bytes, offline_identity) = import().export_offline().unwrap();
+    let (bytes, identity) = import().export_publication().unwrap();
     // The operator installs this record before any caller can submit a candidate.
-    let approval = OperatorApproval(offline_identity);
-    let pin = approval.0.pin;
-    let candidate = Candidate {
-        bytes: bytes.as_bytes(),
-        claimed_pin: pin,
-    };
-    assert_refused(import, None, candidate, reject("missing operator approval"));
+    let approved = PublicationIdentity::from_bytes(&identity).unwrap();
+    let pin = approved.pin;
+    let candidate = bytes.as_bytes();
+    for invalid in [&[][..], &identity[..identity.len() - 1]] {
+        assert_refused(
+            import,
+            invalid,
+            candidate,
+            reject("invalid local publication approval"),
+        );
+    }
 
     let mut changed_tensors = mode_tensors(&contract);
     changed_tensors.get_mut(&decoder.table).unwrap()[..4].copy_from_slice(&0.25f32.to_le_bytes());
@@ -294,28 +176,28 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
         || import_tensors(contract_mode(false, false, false, 2, 2), &changed_tensors);
     assert_refused(
         changed_source,
-        Some(&approval),
+        &identity,
         candidate,
         reject("approved publication source mismatch"),
     );
-    let (wrong_source_bytes, wrong_source_identity) = changed_source().export_offline().unwrap();
-    let inconsistent_approval = OperatorApproval(PublicationIdentity {
-        pin: wrong_source_identity.pin,
-        ..approval.0.clone()
-    });
+    let (wrong_source_bytes, wrong_source_identity) =
+        changed_source().export_publication().unwrap();
+    let inconsistent_approval = PublicationIdentity {
+        pin: PublicationIdentity::from_bytes(&wrong_source_identity)
+            .unwrap()
+            .pin,
+        ..approved
+    };
     assert_refused(
         import,
-        Some(&inconsistent_approval),
-        Candidate {
-            bytes: wrong_source_bytes.as_bytes(),
-            claimed_pin: wrong_source_identity.pin,
-        },
+        &inconsistent_approval.to_bytes(),
+        wrong_source_bytes.as_bytes(),
         reject("approved publication source mismatch"),
     );
     drop(wrong_source_bytes);
     assert_refused(
         || import_tensors(contract_mode(false, false, false, 1, 2), &tensors),
-        Some(&approval),
+        &identity,
         candidate,
         reject("approved publication plan mismatch"),
     );
@@ -326,70 +208,71 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
                 &tensors,
             )
         },
-        Some(&approval),
+        &identity,
         candidate,
         reject("approved publication runtime mismatch"),
     );
     for (seeded, batch) in [(true, false), (false, true)] {
         let unsupported = || mode_importer(seeded, false, batch, 2, 2);
         let error = reject("approval requires scalar full shares");
-        assert_eq!(unsupported().export_offline().err().as_ref(), Some(&error));
-        assert_refused(unsupported, Some(&approval), candidate, error);
+        assert_eq!(
+            unsupported().export_publication().err().as_ref(),
+            Some(&error)
+        );
+        assert_refused(unsupported, &identity, candidate, error);
     }
     for altered in [
         PublicationIdentity {
             semantic_plan: [0; 32],
-            ..approval.0.clone()
+            ..approved
         },
         PublicationIdentity {
-            lowered_plan: Digest::from_sha256([0; 32]),
-            ..approval.0.clone()
+            lowered_plan: [0; 32],
+            ..approved
         },
     ] {
         assert_refused(
             import,
-            Some(&OperatorApproval(altered)),
+            &altered.to_bytes(),
             candidate,
             reject("approved publication plan mismatch"),
         );
     }
-    let altered_pin = OperatorApproval(PublicationIdentity {
+    let altered_pin = PublicationIdentity {
         pin: [0; 32],
-        ..approval.0.clone()
-    });
+        ..approved
+    };
     assert_refused(
         import,
-        Some(&altered_pin),
+        &altered_pin.to_bytes(),
         candidate,
         gkm::Error::Binding.to_string(),
     );
 
     // A second publication for the same source is valid under its own pin;
     // both its bytes and embedded pin are foreign to the operator approval.
-    let (foreign_bytes, foreign_identity) = import().export_offline().unwrap();
-    assert_ne!(foreign_identity.pin, pin);
+    let (foreign_bytes, foreign_identity) = import().export_publication().unwrap();
+    let foreign_pin = PublicationIdentity::from_bytes(&foreign_identity)
+        .unwrap()
+        .pin;
+    assert_ne!(foreign_pin, pin);
     assert!(Publication::import_wire_streamed_single_window(
         foreign_bytes.as_bytes(),
-        foreign_identity.pin,
+        foreign_pin,
         decoder.capacity()
     )
     .is_ok());
-    for claimed_pin in [foreign_identity.pin, pin] {
-        assert_refused(
-            import,
-            Some(&approval),
-            Candidate {
-                bytes: foreign_bytes.as_bytes(),
-                claimed_pin,
-            },
-            gkm::Error::Binding.to_string(),
-        );
-    }
+    assert_refused(
+        import,
+        &identity,
+        foreign_bytes.as_bytes(),
+        gkm::Error::Binding.to_string(),
+    );
     drop(foreign_bytes);
 
     let calls = plan(&contract).unwrap();
-    let first = run_attempt(import, &approval, candidate, false).unwrap();
-    let second = run_attempt(import, &approval, candidate, false).unwrap();
+    let first = run_attempt(import, &identity, candidate, false).unwrap();
+    let second = run_attempt(import, &identity, candidate, false).unwrap();
     assert_ne!(first.request_id, second.request_id);
     assert_eq!(first.accepted_values, second.accepted_values);
     assert_eq!(first.start_bytes, second.start_bytes);
@@ -436,15 +319,12 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
 
     // An approved publication does not authorize a foreign context or schedule.
     for (context, schedule) in [
-        (approval.0.runtime_context, &calls[..calls.len() - 1]),
+        (approved.runtime_context, &calls[..calls.len() - 1]),
         ([0; 32], calls.as_slice()),
     ] {
-        let publication = Publication::import_wire_streamed_single_window(
-            candidate.bytes,
-            pin,
-            decoder.capacity(),
-        )
-        .unwrap();
+        let publication =
+            Publication::import_wire_streamed_single_window(candidate, pin, decoder.capacity())
+                .unwrap();
         let verifier = gkm::Client::new(Arc::new(publication), pin).unwrap();
         let mut window = verifier.begin_wire(context, schedule).unwrap();
         let starts = window.start_frames().unwrap();
@@ -455,7 +335,7 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
         for (role, start) in [Worker::Zero, Worker::One].into_iter().zip(&starts) {
             assert_eq!(
                 import()
-                    .approved_worker(Some(&approval), candidate, role, start.as_bytes())
+                    .approved_worker(candidate, &identity, role, start.as_bytes())
                     .err(),
                 Some(gkm::Error::Binding.to_string())
             );
@@ -464,11 +344,8 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
 
     assert_refused(
         import,
-        Some(&approval),
-        Candidate {
-            bytes: &candidate.bytes[..bytes.len() - 1],
-            claimed_pin: pin,
-        },
+        &identity,
+        &candidate[..bytes.len() - 1],
         gkm::Error::Binding.to_string(),
     );
     {
@@ -481,26 +358,16 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
         *substituted.last_mut().unwrap() ^= 1; // Keep the expected pin in the header.
         assert_refused(
             import,
-            Some(&approval),
-            Candidate {
-                bytes: &substituted,
-                claimed_pin: pin,
-            },
+            &identity,
+            &substituted,
             gkm::Error::Binding.to_string(),
         );
     }
 
-    let mut replay = import()
-        .approved_client(Some(&approval), candidate)
-        .unwrap();
+    let mut replay = import().approved_client(candidate, &identity).unwrap();
     let starts = replay.starts().unwrap();
     let mut one_worker = import()
-        .approved_worker(
-            Some(&approval),
-            candidate,
-            Worker::One,
-            starts[1].as_bytes(),
-        )
+        .approved_worker(candidate, &identity, Worker::One, starts[1].as_bytes())
         .unwrap();
     let request = replay.lookup(TOKEN).unwrap();
     let fresh = one_worker.execute(request[1].as_bytes()).unwrap();
@@ -514,7 +381,7 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
     one_worker.abort();
 
     assert_eq!(
-        run_attempt(import, &approval, candidate, true).err(),
+        run_attempt(import, &identity, candidate, true).err(),
         Some(gkm::Error::Verification.to_string())
     );
 

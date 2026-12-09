@@ -408,7 +408,38 @@ class AdmittedSource:
             store.clear_cache()
 
     def load_transport(self, experiment: Experiment, rows: int, outputs: int, *,
-                       worker=None, cancelled=None):
+                       worker=None, cancelled=None, approved=None):
+        if approved is not None:
+            from .delegated_publication import _check_candidate, _require_scalar_full
+
+            _require_scalar_full(experiment)
+            _check_candidate(approved.candidate, self.capacity)
+            if approved.approval is None:
+                raise DelegatedSourceError("GKM missing local publication approval")
+
+        def finish(importer):
+            if approved is None:
+                return importer.client() if worker is None else importer.worker(*worker)
+            args = (approved.candidate, approved.approval.identity)
+            if worker is None:
+                return importer.approved_client(*args)
+            return importer.approved_worker(*args, *worker)
+
+        return self._stream_transport(experiment, rows, outputs, finish, cancelled=cancelled)
+
+    def _export_publication(self, experiment: Experiment, rows: int, outputs: int):
+        """Create candidate bytes and their local identity before any window."""
+        from .delegated_publication import _ApprovedPublication, _PublicationApproval, _require_scalar_full
+        from .delegated_transport import request_memory_bytes
+        from pllm.deployment.resources import reserve_incremental_memory
+
+        _require_scalar_full(experiment)
+        with reserve_incremental_memory(request_memory_bytes(self)):
+            candidate, identity = self._stream_transport(
+                experiment, rows, outputs, lambda importer: importer.export_publication())
+            return _ApprovedPublication(candidate, _PublicationApproval(identity))
+
+    def _stream_transport(self, experiment, rows, outputs, finish, *, cancelled=None):
         """Stream public values into one native SDK owner under caller admission.
 
         The native importer bounds each original float32 frame to 64 KiB. No
@@ -455,7 +486,7 @@ class AdmittedSource:
                 raise DelegatedSourceError("GKM source lock changed while loading values")
             if cancelled is not None and cancelled():
                 raise DelegatedSourceError("GKM source import cancelled")
-            native = importer.client() if worker is None else importer.worker(*worker)
+            native = finish(importer)
             return native
         except BaseException:
             if native is not None:

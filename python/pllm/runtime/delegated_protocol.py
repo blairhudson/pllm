@@ -10,6 +10,8 @@ ROLES = ("worker_a", "worker_b")
 FRAME_BYTES = 8192
 PUBLICATION_BYTES = 512 << 10
 ADMISSION_BYTES = PUBLICATION_BYTES + (32 << 10)
+ADMIT_LEGACY = "pllm.gkm.admit.v1"
+ADMIT_APPROVED = "pllm.gkm.admit.v2"
 DECODER_FRAME_BYTES = 4 << 20
 DECODER_PUBLICATION_BYTES = 32 << 20
 DECODER_ADMISSION_BYTES = DECODER_PUBLICATION_BYTES + DECODER_FRAME_BYTES + (32 << 10)
@@ -238,7 +240,7 @@ def digest(value):
 def unpack_admission(raw, capacity="capsule"):
     """Scan the complete shallow envelope before allocating decoded values.
 
-    Only eleven bounded keys/spans are visited. Opaque native BIN payloads are
+    At most eleven bounded keys/spans are visited. Opaque native BIN payloads are
     skipped by offset, never copied or inspected here. Legal nonminimal headers
     remain accepted; this is admission, not a canonical wire encoding.
     """
@@ -272,7 +274,10 @@ def unpack_admission(raw, capacity="capsule"):
     else:
         raise ValueError("GKM admission requires root map")
     fields = (b"schema", b"request", b"epoch", b"configuration", b"source_lock",
-              b"tokenizer", b"input_rows", b"output_tokens", b"publication", b"start", b"pin")
+              b"tokenizer", b"input_rows", b"output_tokens", b"publication", b"start")
+    schema = ADMIT_APPROVED if count == len(fields) else ADMIT_LEGACY
+    if schema == ADMIT_LEGACY:
+        fields += (b"pin",)
     if count != len(fields):
         raise ValueError("GKM invalid admission fields")
     seen = 0
@@ -295,7 +300,7 @@ def unpack_admission(raw, capacity="capsule"):
         # Classify before reading any container/ext length or children.
         if index <= 5:
             size = string_length(code)
-            expected = len(b"pllm.gkm.admit.v1") if index == 0 else 64
+            expected = len(schema) if index == 0 else 64
             if size != expected:
                 raise ValueError("GKM invalid admission identity length")
         elif index <= 7:
@@ -315,7 +320,7 @@ def unpack_admission(raw, capacity="capsule"):
                 raise ValueError("GKM invalid admission binary length")
         if size > len(raw) - offset:
             raise ValueError("GKM truncated admission value")
-        if index == 0 and raw[offset:offset + size] != b"pllm.gkm.admit.v1":
+        if index == 0 and raw[offset:offset + size] != schema.encode("ascii"):
             raise ValueError("GKM invalid admission schema")
         offset += size
     if offset != len(raw):

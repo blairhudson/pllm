@@ -20,12 +20,16 @@ from pllm import _native
 from pllm.configuration import Experiment
 from pllm.deployment.resources import reserve_incremental_memory
 
-from .delegated_protocol import ROLES, digest, limits, pack, unpack, unpack_admission
+from .delegated_protocol import ADMIT_APPROVED, ADMIT_LEGACY, ROLES, digest, limits, pack, unpack, unpack_admission
 from .delegated_protocol import (BATCH_EXECUTIONS, BATCH_HTTP_BACKEND, BATCH_HTTP_CHUNK_BYTES,
                                  BATCH_HTTP_SERVER_BODY_BYTES, batch_contract, batch_wire_lengths)
 from .delegated_protocol import clear_failure_frames as _clear_failure_frames
+from .delegated_publication import _ApprovedPublication, _PublicationApproval, _require_scalar_full
 from .delegated_source import admit_source
 from .delegated_transport import request_memory_bytes
+
+
+_LEGACY_PUBLICATION = object()
 
 
 async def _body(request, limit, *, exact=None):
@@ -439,14 +443,19 @@ class _WorkerRetirement:
 
 
 class _Owner:
-    def __init__(self, experiment, role, api_key, *, ttl=300.0):
+    def __init__(self, experiment, role, api_key, *, ttl=300.0, approval=_LEGACY_PUBLICATION):
         if (role not in ROLES or type(api_key) is not str or not 16 <= len(api_key) <= 256
                 or not api_key.isascii() or not 0 < ttl <= 600):
             raise ValueError("GKM invalid role, credential or lifetime")
         profile = experiment.resolve()
         if profile.client_runtime != "compiled_gkm_v1":
             raise ValueError("GKM worker requires its exact Experiment")
+        if approval is not _LEGACY_PUBLICATION:
+            _require_scalar_full(experiment)
+            if approval is not None and type(approval) is not _PublicationApproval:
+                raise TypeError("GKM worker approval must be an immutable local record")
         self.experiment, self.role, self.key, self.ttl = experiment, role, api_key, ttl
+        self.approval = approval
         self.source = admit_source(experiment)
         self.frame_limit, self.admission_limit = limits(
             experiment.pipeline.components["linear"].params.get("capacity", "capsule"))
@@ -563,8 +572,9 @@ class _Owner:
                 "tokenizer": self.source.tokenizer_digest, "frame_limit": self.frame_limit}
 
 
-def create_delegated_worker_app(experiment: Experiment, role: str, api_key: str, *, ttl=300.0):
-    owner = _Owner(experiment, role, api_key, ttl=ttl)
+def create_delegated_worker_app(experiment: Experiment, role: str, api_key: str, *, ttl=300.0,
+                                approval=_LEGACY_PUBLICATION):
+    owner = _Owner(experiment, role, api_key, ttl=ttl, approval=approval)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -663,7 +673,7 @@ def create_delegated_worker_app(experiment: Experiment, role: str, api_key: str,
             if owner.batch_selected and request.scope.get("pllm.batch_http_backend") != BATCH_HTTP_BACKEND:
                 return Response(status_code=503)
             body_reservation = None
-            raw = value = None
+            raw = value = approved = None
             failed = False
             try:
                 if getattr(owner.source, "capacity", "capsule") == "decoder":
@@ -672,20 +682,32 @@ def create_delegated_worker_app(experiment: Experiment, role: str, api_key: str,
                     body_reservation = reservation
                 raw = await asyncio.wait_for(_body(request, owner.admission_limit), timeout=owner.ttl)
                 value = unpack_admission(raw, getattr(owner.source, "capacity", "capsule"))
-                if set(value) != {"schema", "request", "epoch", "configuration", "source_lock",
-                                  "tokenizer", "input_rows", "output_tokens", "publication", "pin", "start"}:
+                is_approved = value.get("schema") == ADMIT_APPROVED
+                fields = {"schema", "request", "epoch", "configuration", "source_lock",
+                          "tokenizer", "input_rows", "output_tokens", "publication", "start"}
+                binary = ("publication", "start")
+                if not is_approved:
+                    fields.add("pin")
+                    binary += ("pin",)
+                if set(value) != fields:
                     raise ValueError("GKM invalid admission fields")
                 rid = digest(value["request"])
                 if rid in owner.seen or len(owner.seen) >= experiment.budget.requests:
                     raise ValueError("GKM request replay or exhausted attempt budget")
                 owner.seen.add(rid)
-                if (value["schema"] != "pllm.gkm.admit.v1" or value["epoch"] != owner.epoch
+                if (value["schema"] not in (ADMIT_LEGACY, ADMIT_APPROVED) or value["epoch"] != owner.epoch
                         or value["configuration"] != experiment.configuration_digest()
                         or value["source_lock"] != owner.source.source_lock_digest
                         or value["tokenizer"] != owner.source.tokenizer_digest
                         or type(value["input_rows"]) is not int or type(value["output_tokens"]) is not int
-                        or any(type(value[name]) is not bytes for name in ("publication", "pin", "start"))):
+                        or any(type(value[name]) is not bytes for name in binary)):
                     raise ValueError("GKM admission identity differs")
+                if is_approved:
+                    if owner.approval is _LEGACY_PUBLICATION or owner.approval is None:
+                        raise ValueError("GKM missing local publication approval")
+                    approved = _ApprovedPublication(value["publication"], owner.approval)
+                elif owner.approval is not _LEGACY_PUBLICATION:
+                    raise ValueError("GKM approved worker requires candidate-only admission")
                 rows, outputs = value["input_rows"], value["output_tokens"]
                 # Complete Experiment envelope and actual query must admit BEFORE
                 # loading source values or allocating any publication/session.
@@ -701,9 +723,13 @@ def create_delegated_worker_app(experiment: Experiment, role: str, api_key: str,
                 root = _Reservation(retirement)
                 retirement.root = owner.reservation = root
                 retirement.validate()  # Exact token/custody BEFORE native import.
-                retirement.native = owner.source.load_transport(experiment, rows, outputs, worker=(
-                    value["publication"], value["pin"], ROLES.index(role), value["start"],
-                ))
+                role_start = (ROLES.index(role), value["start"])
+                if approved is None:
+                    retirement.native = owner.source.load_transport(
+                        experiment, rows, outputs, worker=(value["publication"], value["pin"], *role_start))
+                else:
+                    retirement.native = owner.source.load_transport(
+                        experiment, rows, outputs, worker=role_start, approved=approved)
                 native = retirement.native
                 owner.active, owner.request = native, rid
                 owner.batch, owner.batch_index = batch, 0
@@ -732,7 +758,7 @@ def create_delegated_worker_app(experiment: Experiment, role: str, api_key: str,
             finally:
                 # Retire both received and decoded publication copies before
                 # releasing their temporary reservation, including failed imports.
-                raw = value = None
+                raw = value = approved = role_start = None
                 if body_reservation is not None:
                     try:
                         body_reservation.__exit__(None, None, None)

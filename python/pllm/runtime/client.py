@@ -7112,6 +7112,7 @@ class OpenAI:
         performance_prior: Any | None = None,
         max_client_memory: str | None = None,
         _automatic: bool = True,
+        _gkm_publication: Any | None = None,
     ) -> None:
         from pllm.configuration import Experiment, ExperimentProfile
         from pllm.settings import ClientSettings
@@ -7122,6 +7123,11 @@ class OpenAI:
             require_decoder_experiment(experiment)
         elif isinstance(experiment, ExperimentProfile):
             require_decoder_profile(experiment)
+
+        if _gkm_publication is not None and (
+            not isinstance(experiment, Experiment) or role_connections is None or execution is not None
+        ):
+            raise ValueError("GKM publication requires an explicit Experiment and worker connections")
 
         if execution is not None:
             from pllm.deployment.execution import ExecutionLease
@@ -7233,6 +7239,10 @@ class OpenAI:
 
         profile = experiment.resolve() if isinstance(experiment, Experiment) else experiment
         buffered_client = _protected_client_type(profile)
+        if _gkm_publication is not None and (
+            profile is None or profile.client_runtime != "compiled_gkm_v1"
+        ):
+            raise ValueError("GKM publication requires the GKM runtime")
         if buffered_client is not None:
 
             if not isinstance(experiment, Experiment):
@@ -7259,6 +7269,7 @@ class OpenAI:
                     role_connections = self._owned_topology.worker_connections()
                 self._core = buffered_client(
                     experiment, role_connections, timeout=300.0 if timeout is None else timeout,
+                    **({"approved": _gkm_publication} if _gkm_publication is not None else {}),
                 )
             except BaseException:
                 if self._owned_topology is not None:

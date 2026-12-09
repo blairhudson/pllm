@@ -117,3 +117,26 @@ def test_binary_header_bound_before_payload_or_decode(monkeypatch, capacity, pub
     monkeypatch.setattr(protocol.msgpack, "unpackb", lambda *a, **k: pytest.fail("decoded oversized span"))
     with pytest.raises(ValueError):
         protocol.unpack_admission(raw, capacity)
+
+
+def test_candidate_only_admission_round_trips_without_a_pin():
+    value = metadata()
+    value["schema"] = protocol.ADMIT_APPROVED
+    del value["pin"]
+    assert protocol.unpack_admission(protocol.pack(value)) == value
+
+
+@pytest.mark.parametrize("field,value", [
+    ("schema", protocol.ADMIT_LEGACY), ("pin", b"p" * 32), ("approval", b"a" * 160),
+    ("publication", b""), ("publication", b"x" * (protocol.PUBLICATION_BYTES + 1)),
+    ("start", b"x" * (protocol.FRAME_BYTES + 1)), ("request", "a" * 63),
+])
+def test_candidate_only_admission_bounds_and_schema_before_copy(monkeypatch, field, value):
+    request = metadata()
+    del request["pin"]
+    request["schema"] = protocol.ADMIT_APPROVED
+    request[field] = value
+    raw = protocol.pack(request)
+    monkeypatch.setattr(protocol.msgpack, "unpackb", lambda *a, **k: pytest.fail("decoded invalid admission"))
+    with pytest.raises(ValueError):
+        protocol.unpack_admission(raw)
