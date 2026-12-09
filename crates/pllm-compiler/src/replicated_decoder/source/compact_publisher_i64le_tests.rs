@@ -1,6 +1,7 @@
 //! Source/test-only vertical slice. No PagedMatrix or graph/share eligibility.
 use super::*;
 use crate::replicated_decoder::program::source_entry::take_i64le_refusal;
+use crate::replicated_decoder::public_source::replay_frame_digest_quote;
 use pllm_core::public_file::PublicFileFinishError;
 use sha2::{Digest, Sha256};
 
@@ -369,7 +370,7 @@ fn run_selected(mode: Mode, borrowed: bool) {
         }
         let _scope = ByteScope::arm(mode, borrowed);
         collected_header_probe::advance(Step::ConstructPublisher, Step::SealPhase);
-        let result = publisher.seal(&[0, 1, 1, 2]);
+        let (result, digests) = replay_frame_digest_quote::capture(|| publisher.seal(&[0, 1, 1, 2]));
         assert_eq!(result, Err(if mode == Mode::Publish { Error::Retired } else { Error::Binding }.to_string()));
         WITNESS.with(|slot| {
             let slot = slot.borrow();
@@ -390,6 +391,24 @@ fn run_selected(mode: Mode, borrowed: bool) {
                 InstalledRowPath::BorrowedPlainFallback
             } else { InstalledRowPath::FixedProven }; 2]);
             let second = w.second.as_ref().expect("real second raw frame");
+            let q_digests: Vec<_> = digests.iter()
+                .filter(|event| event.cursor == second.child.cursor).collect();
+            assert_eq!(q_digests.len(), 2, "full and tail hash even on later refusal");
+            let mut expected = Sha256::new();
+            for (event, (offset, words)) in q_digests.into_iter().zip([(0, CHUNK), (CHUNK, 260)]) {
+                for index in offset..offset + words {
+                    let word = if mode == Mode::Commitment && index == 0 {
+                        (-1i64).to_le_bytes()
+                    } else {
+                        QFixture::NonzeroCarry.word(index)
+                    };
+                    expected.update(word);
+                }
+                assert_eq!(event.offset, offset);
+                assert_eq!(event.quote.input_bytes, (words * 8) as u64);
+                assert_eq!(event.quote.work.helper_calls, 1);
+                assert_eq!(event.prefix_digest, <[u8; 32]>::from(expected.clone().finalize()));
+            }
             let trace = take_collected_replay_retirement().expect("guard retirement");
             assert_eq!(trace.retirements, 1);
             let entering = trace.before_child.unwrap();

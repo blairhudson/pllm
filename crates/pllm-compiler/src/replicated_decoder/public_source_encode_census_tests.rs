@@ -340,6 +340,8 @@ fn narrow_source_pins_keep_installed_kernel_order_and_ordinary_norm_scope() {
         " vec_zero::<u8>($bytes.len() * 2).map_err(|e| e.to_string())?;\n",
         "        append_frame_words!($($arithmetic)+; $pending, tensor, encoded, $offset, $bytes);\n",
         "        $pending.hash.update(&encoded);\n",
+        "        #[cfg(test)]\n",
+        "        replay_frame_digest_quote::observe($pending.cursor, $offset, encoded.len(), &$pending.hash);\n",
         "        write_frame_writer!($($writer $(, $debit)?)?; $pending, tensor, count, encoded);\n"),
         "encode/hash region changed: allocation, loop, one full hash, writer, offset must stay ordered");
     assert_eq!(frame.matches("$pending.hash.update(").count(), 1, "hash must be once per frame");

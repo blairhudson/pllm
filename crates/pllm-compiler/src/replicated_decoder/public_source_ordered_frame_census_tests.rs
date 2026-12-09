@@ -284,7 +284,7 @@ fn ordered_frame_prefix_literal_successor_and_dispatch_correspondence() {
 }
 
 // Ordinary real importer fixture, inline zeros: no filesystem/model I/O.
-fn fixture() -> (PublicSourceImport, Manifest) {
+pub(super) fn fixture() -> (PublicSourceImport, Manifest) {
     let config = br#"{"model_type":"llama","hidden_size":4,"intermediate_size":4,
         "num_hidden_layers":1,"num_attention_heads":1,"num_key_value_heads":1,
         "vocab_size":3,"max_position_embeddings":64,"rope_theta":10000,

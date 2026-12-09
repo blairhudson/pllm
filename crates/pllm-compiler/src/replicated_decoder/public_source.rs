@@ -883,6 +883,8 @@ macro_rules! append_frame {
         let mut encoded = vec_zero::<u8>($bytes.len() * 2).map_err(|e| e.to_string())?;
         append_frame_words!($($arithmetic)+; $pending, tensor, encoded, $offset, $bytes);
         $pending.hash.update(&encoded);
+        #[cfg(test)]
+        replay_frame_digest_quote::observe($pending.cursor, $offset, encoded.len(), &$pending.hash);
         write_frame_writer!($($writer $(, $debit)?)?; $pending, tensor, count, encoded);
         $pending.offset += $bytes.len() / 4;
         if $pending.offset == count {
@@ -924,6 +926,10 @@ macro_rules! append_frame {
 #[cfg(test)]
 #[path = "public_source_encode_census_tests.rs"]
 mod encode_census_tests;
+
+#[cfg(test)]
+#[path = "public_source_replay_frame_digest_quote.rs"]
+pub(super) mod replay_frame_digest_quote;
 
 // Lexical macro scope: mount after the complete append-frame macro family.
 #[cfg(test)]
@@ -1602,7 +1608,13 @@ pub(super) fn ordinary_append_source(source: &str) -> String {
     assert_eq!(source.matches(observation).count(), 1);
     assert_eq!(source.matches(&format!("            writer.write(&$encoded)?;\n{observation}")).count(), 1,
         "observation must follow successful ordinary write");
-    let source = source.replace(observation, "");
+    let digest_observation = concat!(
+        "        #[cfg(test)]\n",
+        "        replay_frame_digest_quote::observe($pending.cursor, $offset, encoded.len(), &$pending.hash);\n",
+    );
+    assert_eq!(source.matches(digest_observation).count(), 1);
+    assert_eq!(source.matches(&format!("        $pending.hash.update(&encoded);\n{digest_observation}        write_frame_writer!")).count(), 1);
+    let source = source.replace(observation, "").replace(digest_observation, "");
     let source = source.as_str();
     let (definition, append) = source.split_once("    pub fn append(").unwrap();
     let arm = |name: &str, pattern: &str| {
