@@ -197,7 +197,9 @@ impl IntervalResources {
     pub fn for_link<Link: ControlLink>() -> Result<Self, Error> {
         let native = ingress::quote().map_err(arithmetic_error)?;
         let dealer_owner = size_of::<IntervalDealer<'_, Link>>();
-        let evaluator_owner = size_of::<IntervalEvaluator<'_, Link>>();
+        let evaluator_owner = size_of::<IntervalEvaluator<'_, Link>>()
+            .checked_add(size_of::<PendingInterval<'_, Link>>())
+            .ok_or(Error::Resource)?;
         let dealer = native
             .dealer
             .checked_add(dealer_owner)
@@ -242,6 +244,7 @@ pub(in crate::masked_wire_reference) struct IntervalReadLoan<'a> {
     predecessor: [u8; 32],
     budget: &'a arithmetic::Budget,
     principal: Principal,
+    input_owner: Option<usize>,
 }
 
 impl IntervalReadLoan<'_> {
@@ -261,6 +264,40 @@ impl IntervalReadLoan<'_> {
             Principal::Evaluator(role) => Some(role),
             Principal::Dealer => None,
         }
+    }
+
+    pub(in crate::masked_wire_reference) fn input_owner(&self) -> Option<usize> {
+        self.input_owner
+    }
+}
+
+fn input_owner(input: &EvaluatorInput<'_>) -> usize {
+    // Import and evaluation hold the original nonempty floor allocation live.
+    // Its address is a local identity only, never dereferenced or serialized.
+    input.floors.tiles.as_ptr().addr()
+}
+
+pub(in crate::masked_wire_reference) struct IntervalValueLoan<'a, 'b>(&'a mut EvaluatorInput<'b>);
+
+impl IntervalValueLoan<'_, '_> {
+    pub(in crate::masked_wire_reference) fn take_masked(
+        self,
+        predecessor: [u8; 32],
+        budget: &arithmetic::Budget,
+        role: u8,
+        owner: usize,
+    ) -> Result<Zeroizing<u64>, arithmetic::Error> {
+        let input = self.0;
+        if !input.binding.managed
+            || input.binding.digest != predecessor
+            || input.role != role
+            || !std::ptr::eq(input.floors._lease.budget, budget)
+            || input.floors.tiles.is_empty()
+            || input_owner(input) != owner
+        {
+            return Err(arithmetic::Error::Context);
+        }
+        Ok(std::mem::replace(&mut input.word, Zeroizing::new(0)))
     }
 }
 
@@ -304,6 +341,7 @@ impl<'b, Link: ControlLink> AcceptedPair<'b, Link> {
                 predecessor: self.dealer.binding.digest,
                 budget: self._lease.budget,
                 principal: Principal::Dealer,
+                input_owner: None,
             },
         };
         let (material, packets) =
@@ -382,6 +420,28 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
     ) -> Result<IntervalEvaluator<'b, Link>, Error> {
         self.stage(row, peer, project, exchange)?
             .read_interval(expected)
+    }
+
+    /// Drive Interval50 over the same authenticated peer endpoint that stages
+    /// row energy. `peer` must own that endpoint. The trusted adapter exchanges
+    /// exact records under the original deadline without retaining frame copies
+    /// or replacing the endpoint. Failure drops the local peer and dealer links.
+    pub fn run_interval<Peer>(
+        &mut self,
+        row: ProjectionRow<'_, '_>,
+        mut peer: Peer,
+        project: impl FnOnce(
+            &mut ProjectionRow<'_, '_>,
+            &mut Link,
+            &mut Peer,
+            Instant,
+        ) -> Result<(), Error>,
+        exchange_row: impl FnMut(&mut Peer, &[u8], usize, Instant) -> Result<Zeroizing<Vec<u8>>, Error>,
+        expected: IntervalPosition,
+        exchange_interval: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+    ) -> Result<PendingInterval<'b, Link>, Error> {
+        self.stage_interval(row, &mut peer, project, exchange_row, expected)?
+            .evaluate(peer, exchange_interval)
     }
 
     /// A permit authorizes private staging only. The evaluator-only peer
@@ -467,11 +527,91 @@ pub(super) struct PrivateStage<'b, Link> {
 
 /// Fresh evaluator custody of one role's material and its original floor tiles
 /// and masked scalar. Both outputs still require a paired evaluation protocol.
-#[allow(dead_code)]
 pub struct IntervalEvaluator<'b, Link> {
-    _material: ingress::EvaluatorMaterial<'b>,
-    _row: PrivateStage<'b, Link>,
+    material: ingress::EvaluatorMaterial<'b>,
+    row: PrivateStage<'b, Link>,
+    lease: Lease<'b>,
+}
+
+/// Paired masked outputs and independently retained original floors. No
+/// release or output accessor exists at the current boundary.
+#[allow(dead_code)]
+pub struct PendingInterval<'b, Link> {
+    values: ingress::PendingValues<'b>,
+    row: PrivateStage<'b, Link>,
     _lease: Lease<'b>,
+}
+
+impl<'b, Link: ControlLink> IntervalEvaluator<'b, Link> {
+    pub(super) fn evaluate<Peer>(
+        self,
+        mut peer: Peer,
+        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+    ) -> Result<PendingInterval<'b, Link>, Error> {
+        let Self {
+            material,
+            mut row,
+            mut lease,
+        } = self;
+        let deadline = row.deadline;
+        live(deadline)?;
+        let pending_lease = lease
+            .split(size_of::<PendingInterval<'_, Link>>())
+            .map_err(arithmetic_error)?;
+        let values = material
+            .evaluate(IntervalValueLoan(&mut row.input), |outgoing, incoming| {
+                live(deadline).map_err(|_| arithmetic::Error::Context)?;
+                exchange(&mut peer, outgoing, incoming, deadline)
+                    .map_err(|_| arithmetic::Error::Context)
+            })
+            .map_err(arithmetic_error)?;
+        live(deadline)?;
+        Ok(PendingInterval {
+            values,
+            row,
+            _lease: pending_lease,
+        })
+    }
+}
+
+#[cfg(test)]
+impl<'b, Link: ControlLink> IntervalEvaluator<'b, Link> {
+    pub(super) fn evaluate_wrong_input_owner<Peer>(
+        mut self,
+        peer: Peer,
+    ) -> Result<PendingInterval<'b, Link>, Error> {
+        // Replace the owner with an equal-content allocation on the same
+        // budget, keeping the original backing alive to rule out address reuse.
+        let floors = &mut self.row.input.floors.tiles;
+        let mut original = std::mem::take(floors);
+        floors.extend(original.drain(..));
+        let result = self.evaluate(peer, |_, _, _, _| panic!("foreign owner reached peer I/O"));
+        drop(original);
+        result
+    }
+}
+
+#[cfg(test)]
+impl<Link> PendingInterval<'_, Link> {
+    pub(super) fn oracle(&self) -> ([u64; 2], usize) {
+        (
+            self.values.oracle_words(),
+            self.row
+                .input
+                .floors
+                .tiles
+                .iter()
+                .map(|tile| tile.values().len())
+                .sum(),
+        )
+    }
+}
+
+#[cfg(test)]
+impl<Link> IntervalDealer<'_, Link> {
+    pub(super) fn oracle_masks(&self) -> [u64; 2] {
+        self._material.oracle_masks()
+    }
 }
 
 impl<'b, Link: ControlLink> PrivateStage<'b, Link> {
@@ -494,12 +634,15 @@ impl<'b, Link: ControlLink> PrivateStage<'b, Link> {
             .reserve(quote.evaluator_per_role)
             .map_err(arithmetic_error)?;
         let owner = reservation
-            .split(size_of::<IntervalEvaluator<'_, Link>>())
+            .split(
+                size_of::<IntervalEvaluator<'_, Link>>() + size_of::<PendingInterval<'_, Link>>(),
+            )
             .map_err(arithmetic_error)?;
         let admission = IntervalReadLoan {
             predecessor: self.input.binding.digest,
             budget: self._lease.budget,
             principal: Principal::Evaluator(self.input.role),
+            input_owner: Some(input_owner(&self.input)),
         };
         let material = ingress::read(admission, binding, reservation, |bytes| {
             self.link
@@ -509,9 +652,9 @@ impl<'b, Link: ControlLink> PrivateStage<'b, Link> {
         .map_err(arithmetic_error)?;
         live(self.deadline)?;
         Ok(IntervalEvaluator {
-            _material: material,
-            _row: self,
-            _lease: owner,
+            material,
+            row: self,
+            lease: owner,
         })
     }
 }

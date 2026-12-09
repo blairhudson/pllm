@@ -1,6 +1,7 @@
 //! Generated Qwen-width row, with two independently held evaluator sockets.
 //! Test-only terminal files are separate from both protocol links.
 use super::*;
+use crate::compact_dpf::gpu127;
 use std::{
     cell::Cell,
     fs::{self, OpenOptions},
@@ -30,6 +31,9 @@ const INTERVAL_WRONG_ROLE: &str = "interval-wrong-role";
 const INTERVAL_WRONG_REQUEST: &str = "interval-wrong-request";
 const INTERVAL_TRUNCATED: &str = "interval-truncated";
 const INTERVAL_BAD_MULTIPLIER: &str = "interval-bad-multiplier";
+const INTERVAL_PAIRED: &str = "interval-paired";
+const INTERVAL_WRONG_OWNER: &str = "interval-wrong-owner";
+const INTERVAL_SECOND_CHILD: &str = "interval-second-child";
 const TERMINAL_ORACLE: u8 = 1;
 
 fn interval_case(case: &str) -> bool {
@@ -235,6 +239,30 @@ fn exchange(
     Ok(incoming)
 }
 
+fn exchange_interval(
+    peer: &mut UnixStream,
+    role: u8,
+    outgoing: &[&[u8]],
+    incoming: &mut [u8],
+    deadline: Instant,
+) -> Result<(), Error> {
+    bound(peer, deadline)?;
+    let send = |peer: &mut UnixStream| -> Result<(), Error> {
+        for part in outgoing {
+            peer.write_all(part).map_err(|_| Error::Context)?;
+        }
+        Ok(())
+    };
+    if role == 0 {
+        send(peer)?;
+    }
+    peer.read_exact(incoming).map_err(|_| Error::Context)?;
+    if role == 1 {
+        send(peer)?;
+    }
+    Ok(())
+}
+
 fn issue_projection(
     row: &mut ProjectionRow<'_, '_>,
     links: [&mut Link; 2],
@@ -318,16 +346,95 @@ fn evaluator() {
         deadline,
     )
     .unwrap();
+    let project = |row: &mut ProjectionRow<'_, '_>,
+                   dealer: &mut Link,
+                   peer: &mut UnixStream,
+                   deadline: Instant| {
+        bound(&dealer.socket, deadline)?;
+        bound(peer, deadline)?;
+        evaluate_projection(row, role, &mut dealer.socket, peer);
+        Ok(())
+    };
     let mut rounds = 0;
+    if matches!(case.as_str(), INTERVAL_PAIRED | INTERVAL_SECOND_CHILD) {
+        let mut interval_round = 0;
+        let before_scan = Cell::new(0);
+        let pending = request.run_interval(
+            row(&source),
+            peer,
+            project,
+            |peer, outgoing, expected, deadline| {
+                bound(peer, deadline)?;
+                rounds += 1;
+                if rounds == EXCHANGES {
+                    before_scan.set(gpu127::measured_aes_blocks());
+                }
+                exchange(peer, role, outgoing, expected).map_err(|_| Error::Context)
+            },
+            interval_position(issuance),
+            |peer, outgoing, incoming, deadline| {
+                interval_round += 1;
+                if interval_round == 1 {
+                    assert_eq!(
+                        gpu127::measured_aes_blocks() - before_scan.get(),
+                        gpu127::interval50::resources().unwrap().work.aes_blocks
+                    );
+                }
+                let lengths: Vec<_> = outgoing.iter().map(|part| part.len()).collect();
+                assert_eq!(
+                    lengths,
+                    match interval_round {
+                        1 => &[96, 96][..],
+                        2 => &[84, 84][..],
+                        3 => &[32][..],
+                        _ => panic!("unexpected Interval50 exchange"),
+                    }
+                );
+                exchange_interval(peer, role, outgoing, incoming, deadline)?;
+                if case == INTERVAL_SECOND_CHILD && role == 1 && interval_round == 2 {
+                    // Leave exponent intact; make multiplier look like the
+                    // exponent frame. Native validation must reject child 2.
+                    incoming.copy_within(..84, 84);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(rounds, EXCHANGES);
+        if case == INTERVAL_PAIRED {
+            let pending = pending.unwrap();
+            let (words, floor_width) = pending.oracle();
+            assert_eq!(floor_width, WIDTH);
+            assert_eq!(interval_round, 3);
+            let bytes = Zeroizing::new(words.map(u64::to_le_bytes).concat());
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(std::env::var_os("PLLM_RETAINED_ORACLE").unwrap())
+                .unwrap();
+            file.write_all(&bytes).unwrap();
+            drop(pending);
+        } else {
+            assert!(matches!(pending, Err(Error::Context)));
+            assert_eq!(interval_round, if role == 0 { 3 } else { 2 });
+        }
+        assert!(matches!(
+            request.run_interval(
+                row(&source),
+                (),
+                |_, _, _, _| panic!("replayed projection"),
+                |_, _, _, _| panic!("replayed row exchange"),
+                interval_position(issuance),
+                |_, _, _, _| panic!("replayed Interval50 exchange")
+            ),
+            Err(Error::Consumed)
+        ));
+        assert_eq!(budget.used_bytes(), 0);
+        return;
+    }
     let result = request.stage(
         row(&source),
         &mut peer,
-        |row, dealer, peer, deadline| {
-            bound(&dealer.socket, deadline)?;
-            bound(peer, deadline)?;
-            evaluate_projection(row, role, &mut dealer.socket, peer);
-            Ok(())
-        },
+        project,
         |peer, outgoing, expected, deadline| {
             bound(peer, deadline)?;
             rounds += 1;
@@ -377,7 +484,22 @@ fn evaluator() {
             let imported = imported.unwrap();
             assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
             assert!(budget.used_bytes() > live_before);
-            drop(imported);
+            if case == INTERVAL_WRONG_OWNER {
+                let evaluation = if role == 1 {
+                    let before = gpu127::measured_aes_blocks();
+                    let result = imported.evaluate_wrong_input_owner(peer);
+                    assert_eq!(gpu127::measured_aes_blocks(), before);
+                    result
+                } else {
+                    imported.evaluate(peer, |peer, outgoing, incoming, deadline| {
+                        assert_eq!(outgoing.len(), 2);
+                        exchange_interval(peer, role, outgoing, incoming, deadline)
+                    })
+                };
+                assert!(matches!(evaluation, Err(Error::Context)));
+            } else {
+                drop(imported);
+            }
         }
         drop(fill);
     } else if case == SUCCESS || (case == SECOND_PERMIT && role == 0) {
@@ -451,6 +573,11 @@ fn retained_width_896_interval_ingress() {
     ]);
 }
 
+#[test]
+fn retained_width_896_interval_paired_evaluation() {
+    run_process_cases(&[INTERVAL_PAIRED, INTERVAL_WRONG_OWNER, INTERVAL_SECOND_CHILD]);
+}
+
 fn run_process_cases(cases: &[&str]) {
     let executable = std::env::current_exe().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
@@ -503,8 +630,7 @@ fn run_process_cases(cases: &[&str]) {
             )),
             Err(Error::Consumed)
         ));
-        // Keep the dealer links open through the child imports; no evaluator
-        // result or scalar is sent back or saved by the interval cases.
+        // Keep original dealer custody through both evaluator processes.
         let (accepted, interval) = if interval_case(case) {
             let quote = IntervalResources::for_link::<Link>().unwrap();
             assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
@@ -547,12 +673,15 @@ fn run_process_cases(cases: &[&str]) {
                 }
                 assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
             }
-            drop(interval);
+            if case == INTERVAL_PAIRED {
+                check_interval_oracle(interval.unwrap().oracle_masks(), paths, &residual);
+            } else {
+                assert!(
+                    paths.iter().all(|path| !path.exists()),
+                    "{case}: partial result or scalar export"
+                );
+            }
             drop(fill);
-            assert!(
-                paths.iter().all(|path| !path.exists()),
-                "{case}: scalar export"
-            );
         } else if case == SUCCESS {
             assert_eq!(trace.permit_writes.get(), 2);
             check_terminal_oracle(accepted.unwrap().ok().unwrap().dealer, paths, &residual);
@@ -568,6 +697,27 @@ fn run_process_cases(cases: &[&str]) {
             );
         }
         assert_eq!(budget.used_bytes(), 0, "{case}: dealer reservations");
+    }
+}
+
+fn check_interval_oracle(masks: [u64; 2], paths: [std::path::PathBuf; 2], residual: &[i64]) {
+    let energy = GUARD
+        + residual
+            .iter()
+            .map(|x| x.div_euclid(1 << SHIFT).pow(2) as u64)
+            .sum::<u64>();
+    let exponent = energy.ilog2();
+    let expected = [u64::from(exponent), 1u64 << (49 - exponent)];
+    let [left, right] = paths.map(|path| Zeroizing::new(fs::read(path).unwrap()));
+    assert_eq!(left.len(), 16);
+    assert_eq!(*left, *right);
+    for (index, bits) in [13, 50].into_iter().enumerate() {
+        let start = index * 8;
+        let word = u64::from_le_bytes(left[start..start + 8].try_into().unwrap());
+        assert_eq!(
+            word.wrapping_sub(masks[index]) & ((1 << bits) - 1),
+            expected[index]
+        );
     }
 }
 

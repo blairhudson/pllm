@@ -1,6 +1,6 @@
-# Paired Interval50: role-local ingress seam
+# Paired Interval50: role-local ingress and evaluation
 
-## Implemented ingress boundary
+## Implemented boundary
 
 `retained::AcceptedPair::issue_interval` consumes the managed dealer position
 after both staged receipts. `EvaluatorRequest::stage_interval` imports one
@@ -14,11 +14,21 @@ retained dealer masks and evaluator floor tiles stay in their original owners.
 The fixed 1040-byte record is an existing `material_wire` envelope around the
 744-byte GPU50 key and two 88-byte correction/Select records, exponent first.
 Each child is two correction words, the Select nonce and five Select words.
-Packet import ends at opaque fresh custody; neither evaluator begins the scan
-or publishes a result. A managed two-process evaluation/acknowledgement step
-must still connect the private masked words to the native paired scan, hold
-both outputs until bilateral acceptance and arrange common retirement. The
-width-896 inverse-table continuation remains separate.
+`EvaluatorRequest::run_interval` stages and evaluates over the same owned,
+authenticated peer endpoint and original deadline. Each role consumes its own
+staged masked word and GPU50 key in one scan, feeding both native correction
+children in order. The binding, role, budget and exact local predecessor floor
+owner must match before the scan. The two evaluator-only exchanges each carry
+both ordered native frames. A final peer-only confirmation binds the sender,
+paired position and both masked outputs. Local failures erase provisional work
+and close the endpoint; a peer that fails its multiplier child cannot confirm.
+Neither scalar, native frame, output nor confirmation goes to the dealer.
+
+The resulting `PendingInterval` keeps both outputs and original evaluator
+floors opaque. A future owning region still needs a bilateral acceptance and
+retirement contract before it can consume those outputs; peer confirmation
+alone does not authorize publication. The width-896 inverse table remains
+separate.
 
 The first transport boundary ends at the two **masked** Interval50 outputs:
 exponent in ring13 and normalization multiplier `u` in ring50. It does not
@@ -119,16 +129,27 @@ out=$(mktemp -d target/sigma-interval50-oracle.XXXXXX)
 .venv/bin/python -m examples.benchmarks.qwen_sigma_masked_projection \
   --row-energy-oracle --output "$out/report.json"
 CARGO_TARGET_DIR="$out/cargo" RUST_MIN_STACK=8388608 \
-  cargo +1.85.1 test --locked -j 1 -p pllm-garble --lib \
+  cargo +1.85.1 test --locked --offline -j 1 -p pllm-garble --lib \
   masked_wire_reference::typed::layernorm4::parent::interval_tests
+CARGO_TARGET_DIR="$out/cargo" RUST_MIN_STACK=8388608 \
+  cargo +1.85.1 test --locked --offline -j 1 -p pllm-garble --lib \
+  masked_wire_reference::public_projection::residual_floor::row_energy::retained::tests::process
 ```
 
-The clear oracle pins the width-896 generated energies and exact RecSqrt
-coordinates/table outputs at the test boundary. The native tests use those
+The clear oracle pins width-896 generated energies and exact RecSqrt
+coordinates/table outputs at the test boundary. The original D43 native tests use those
 energies as fresh test-only local roots, exercise both original paired
 outputs, reject replacing the second final frame after the first passes,
 and check one-use retirement and budget release. The native clear-root
 fixture uses the positive half of its existing signed descriptor; the
-clear oracle alone covers high-bit unsigned scalar controls. The prior
-two-child `--row-energy-fixture` is the separate producer check. These
-checks do not connect the producer to Interval50 across a process boundary.
+clear oracle alone covers high-bit unsigned scalar controls.
+
+The `retained_width_896_interval_paired_evaluation` Rust test drives the
+retained producer and evaluator-only native Interval50 exchanges across two
+processes. Its deterministic floor row supplies an independent integer
+exponent/multiplier oracle. Test-only terminal files compare both evaluators'
+paired masked outputs using locally retained dealer output masks. A substituted
+input owner and a substituted multiplier frame both retire the request without
+terminal output. AES accounting checks a single scan per role and zero scan
+work for the wrong owner. The tests also check consumed request slots and zero
+remaining logical reservations.

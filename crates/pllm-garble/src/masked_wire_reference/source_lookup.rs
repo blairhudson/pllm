@@ -196,7 +196,7 @@ fn add(parts: &[usize]) -> Result<usize, Error> {
 fn mul(a: usize, b: usize) -> Result<usize, Error> {
     a.checked_mul(b).ok_or(Error::Resource)
 }
-fn first_frame_bytes(spec: Spec) -> usize {
+const fn first_frame_bytes(spec: Spec) -> usize {
     HEADER + 16 * spec.lanes
 }
 #[cfg(test)]

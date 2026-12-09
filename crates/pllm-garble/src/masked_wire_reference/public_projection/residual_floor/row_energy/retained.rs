@@ -5,9 +5,11 @@ use super::*;
 mod control;
 pub use control::{
     AcceptedPair, ControlFrame, ControlLink, EvaluatorRequest, IntervalDealer, IntervalEvaluator,
-    IntervalPosition, IntervalResources, ManagedRequest, CONTROL_BYTES,
+    IntervalPosition, IntervalResources, ManagedRequest, PendingInterval, CONTROL_BYTES,
 };
-pub(in crate::masked_wire_reference) use control::{IntervalMaskLoan, IntervalReadLoan};
+pub(in crate::masked_wire_reference) use control::{
+    IntervalMaskLoan, IntervalReadLoan, IntervalValueLoan,
+};
 
 #[derive(Clone, Copy)]
 pub struct Position {

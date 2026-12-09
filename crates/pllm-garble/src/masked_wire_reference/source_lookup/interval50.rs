@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 pub(in crate::masked_wire_reference) mod ingress;
 
-fn spec(bits: u8) -> Spec {
+const fn spec(bits: u8) -> Spec {
     Spec {
         index_bits: 50,
         output_bits: bits,
@@ -485,38 +485,18 @@ impl<C: AllocationContext> PartyFor<C> {
             return Err(Error::Context);
         }
         p.phase = 1;
-        let raw = gpu127::interval50::scan(
+        let bodies = begin_children(
             p.key.as_ref().ok_or(Error::Consumed)?,
             loan.masked(),
             allowance,
-        )
-        .map_err(gpu_error)?;
-        let mut scans = [None, None];
-        for (i, slot) in scans.iter_mut().enumerate() {
-            let lease = p.scans[i].take().ok_or(Error::Consumed)?;
-            let mut counts = Zeroizing::new(allocate(1, lease.budget.budget())?);
-            counts.push(*raw.count);
-            let mut sums = Zeroizing::new(allocate(1, lease.budget.budget())?);
-            sums.push(raw.sums[i]);
-            let mut hash = Sha256::new();
-            hash.update(b"pllm.sigma.interval51.masked-energy.v1");
-            hash.update(p.bindings[i]);
-            hash.update(loan.masked().to_le_bytes());
-            *slot = Some(correction::ScanResultFor {
-                sums,
-                counts,
-                role: p.role,
-                spec: spec(if i == 0 { 13 } else { 50 }),
-                binding: p.bindings[i],
-                digest: hash.finalize().into(),
-                lease,
-            });
-        }
-        let f0 = p.children[0].begin(scans[0].take().ok_or(Error::Consumed)?)?;
-        let f1 = p.children[1].begin(scans[1].take().ok_or(Error::Consumed)?)?;
+            p.role,
+            p.bindings,
+            &mut p.scans,
+            &mut p.children,
+        )?;
         let lease = p.lease.split(arc_extra::<C>()?)?;
         let result = FramesFor {
-            bodies: [f0, f1],
+            bodies,
             source: Arc::clone(&p.source),
             lease,
         };
@@ -535,8 +515,7 @@ impl<C: AllocationContext> PartyFor<C> {
         if !matches!(p.phase, 1 | 2) {
             return Err(Error::Consumed);
         }
-        let a = p.children[0].advance(peer[0])?;
-        let b = p.children[1].advance(peer[1])?;
+        let [a, b] = advance_children(&mut p.children, peer)?;
         let lease = p.lease.split(arc_extra::<C>()?)?;
         let result = match (a, b, p.phase) {
             (StepFor::Frame(a), StepFor::Frame(b), 1) => {
@@ -561,4 +540,53 @@ impl<C: AllocationContext> PartyFor<C> {
         guard.armed = false;
         Ok(result)
     }
+}
+
+fn begin_children<C: AllocationContext>(
+    key: &GpuKey,
+    masked: u64,
+    allowance: gpu127::interval50::ScanWork,
+    role: u8,
+    bindings: [[u8; 32]; 2],
+    leases: &mut [Option<LeaseFor<C>>; 2],
+    children: &mut [correction::CorrectionFor<C>; 2],
+) -> Result<[FrameFor<C>; 2], Error> {
+    if !key.matches_party(role) {
+        return Err(Error::Context);
+    }
+    let raw = gpu127::interval50::scan(key, masked, allowance).map_err(gpu_error)?;
+    let mut scans = [None, None];
+    for (i, slot) in scans.iter_mut().enumerate() {
+        let lease = leases[i].take().ok_or(Error::Consumed)?;
+        let mut counts = Zeroizing::new(allocate(1, lease.budget.budget())?);
+        counts.push(*raw.count);
+        let mut sums = Zeroizing::new(allocate(1, lease.budget.budget())?);
+        sums.push(raw.sums[i]);
+        let mut hash = Sha256::new();
+        hash.update(b"pllm.sigma.interval51.masked-energy.v1");
+        hash.update(bindings[i]);
+        hash.update(masked.to_le_bytes());
+        *slot = Some(correction::ScanResultFor {
+            sums,
+            counts,
+            role,
+            spec: spec([13, 50][i]),
+            binding: bindings[i],
+            digest: hash.finalize().into(),
+            lease,
+        });
+    }
+    let [exponent, multiplier] = scans;
+    Ok([
+        children[0].begin(exponent.ok_or(Error::Consumed)?)?,
+        children[1].begin(multiplier.ok_or(Error::Consumed)?)?,
+    ])
+}
+
+fn advance_children<C: AllocationContext>(
+    children: &mut [correction::CorrectionFor<C>; 2],
+    peer: [&[u8]; 2],
+) -> Result<[StepFor<C>; 2], Error> {
+    // The exponent result remains local and drops if multiplier validation fails.
+    Ok([children[0].advance(peer[0])?, children[1].advance(peer[1])?])
 }
