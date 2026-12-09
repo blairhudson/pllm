@@ -7,6 +7,8 @@
 mod arithmetic;
 mod code;
 mod memory;
+#[path = "../ordered_reply_fixation.rs"]
+pub(crate) mod ordered_reply_fixation;
 mod protocol;
 mod publication;
 pub mod window_plan;

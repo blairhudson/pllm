@@ -1,8 +1,20 @@
 //! Exactly two ordered raw-field Protocol-2 batches, one exclusive lease.
+//! Original and auxiliary replies can be fixed one batch at a time, while
+//! challenge draws and output release remain whole-request barriers.
 //! No dependency transform, tentative output, numeric decoder or SDK authority.
 
 use super::super::memory::{RequestAllocationPlan, Reservation};
+use super::super::ordered_reply_fixation::{FixationError, OrderedReplies};
 use super::*;
+
+impl From<FixationError> for Error {
+    fn from(value: FixationError) -> Self {
+        match value {
+            FixationError::Order => Self::Binding,
+            FixationError::Incomplete => Self::Shape,
+        }
+    }
+}
 
 /// Four private claims. Drop cancels both spent attempts. Not Clone/Debug/serde.
 ///
@@ -20,6 +32,7 @@ use super::*;
 /// ```
 pub struct Protocol2Request {
     claims: [[Claim; BATCH_SIZE]; 2],
+    originals: OrderedReplies<[Words; BATCH_SIZE], 2>,
     _controls: Reservation,
     lease: Lease,
 }
@@ -32,6 +45,7 @@ pub struct Protocol2Request {
 /// ```
 pub struct ChallengedRequest {
     batches: [ChallengedBatch; 2],
+    auxiliary: OrderedReplies<Words, 2>,
     _controls: Reservation,
     _lease: Lease,
 }
@@ -89,6 +103,7 @@ impl Client {
         Ok((
             Protocol2Request {
                 claims: [[a, b], [c, d]],
+                originals: OrderedReplies::new(),
                 _controls: controls,
                 lease,
             },
@@ -96,6 +111,7 @@ impl Client {
         ))
     }
 
+    /// Convenience entry for a fresh request with all four original replies.
     pub fn begin_request_verification(
         &mut self,
         request: Protocol2Request,
@@ -108,6 +124,49 @@ impl Client {
         &mut self,
         request: Protocol2Request,
         responses: &[ReplyView<'_>],
+        challenges: impl FnMut(&Memory) -> Result<[Sparse; REPETITIONS]>,
+    ) -> Result<(ChallengedRequest, [PrimaryChallenge; 2])> {
+        if responses.len() != 4 {
+            return Err(Error::Shape);
+        }
+        // Validate ALL framing/canonical values before copying any original.
+        for (claim, reply) in request.claims.iter().flatten().zip(responses) {
+            self.check_header(reply.header, claim.header)?;
+            canonical(reply.values, DIMENSION)?;
+        }
+        let request = self.fix_request_originals(request, 0, &responses[..2])?;
+        let request = self.fix_request_originals(request, 1, &responses[2..])?;
+        self.challenge_request_with(request, challenges)
+    }
+
+    /// Copy one complete original batch in request order (ordinals 0, then 1).
+    /// No value or challenge is exposed; failure consumes the entire request.
+    pub fn fix_request_originals(
+        &mut self,
+        request: Protocol2Request,
+        ordinal: usize,
+        replies: &[ReplyView<'_>],
+    ) -> Result<Protocol2Request> {
+        let originals = request.originals.try_fix(ordinal, |batch| {
+            self.fix_originals(&request.claims[batch], replies)
+        })?;
+        Ok(Protocol2Request {
+            originals,
+            ..request
+        })
+    }
+
+    /// Draw primary challenges only after both original batches are fixed.
+    pub fn challenge_request(
+        &mut self,
+        request: Protocol2Request,
+    ) -> Result<(ChallengedRequest, [PrimaryChallenge; 2])> {
+        self.challenge_request_with(request, |memory| checks(memory, LENGTH))
+    }
+
+    fn challenge_request_with(
+        &mut self,
+        request: Protocol2Request,
         mut challenges: impl FnMut(&Memory) -> Result<[Sparse; REPETITIONS]>,
     ) -> Result<(ChallengedRequest, [PrimaryChallenge; 2])> {
         // Declare the lease FIRST so every moved private local dies before it
@@ -115,16 +174,10 @@ impl Client {
         let lease = request.lease;
         let controls = request._controls;
         let [a, b] = request.claims;
-        if responses.len() != 4 {
-            return Err(Error::Shape);
+        let [oa, ob] = request.originals.finish()?;
+        if !Arc::ptr_eq(&lease.0, &self.control) {
+            return Err(Error::Binding);
         }
-        // Validate ALL framing/canonical values before copying any original.
-        for (claim, reply) in a.iter().chain(b.iter()).zip(responses) {
-            self.check_header(reply.header, claim.header)?;
-            canonical(reply.values, DIMENSION)?;
-        }
-        let oa = self.fix_originals(&a, &responses[..2])?;
-        let ob = self.fix_originals(&b, &responses[2..])?;
         let ea = self.encode_originals(&oa)?;
         let eb = self.encode_originals(&ob)?;
         let (a, pa) = self.prepare_encoded_batch(a, oa, ea, &mut challenges)?;
@@ -132,6 +185,7 @@ impl Client {
         Ok((
             ChallengedRequest {
                 batches: [a, b],
+                auxiliary: OrderedReplies::new(),
                 _controls: controls,
                 _lease: lease,
             },
@@ -139,6 +193,7 @@ impl Client {
         ))
     }
 
+    /// Convenience entry for a challenged request with both auxiliary replies.
     pub fn finish_request(
         &mut self,
         request: ChallengedRequest,
@@ -153,7 +208,7 @@ impl Client {
         &mut self,
         request: ChallengedRequest,
         auxiliary: &[AuxiliaryReplyView<'_>],
-        mut challenges: impl FnMut(&Memory) -> Result<[Sparse; REPETITIONS]>,
+        challenges: impl FnMut(&Memory) -> Result<[Sparse; REPETITIONS]>,
     ) -> Result<AcceptedRequest> {
         if auxiliary.len() != 2 {
             return Err(Error::Shape);
@@ -163,8 +218,43 @@ impl Client {
             self.check_header(reply.header, batch.header)?;
             canonical(reply.values, REPETITIONS * SECONDARY_DIMENSION)?;
         }
-        let a = self.fix_auxiliary(&request.batches[0], auxiliary[0])?;
-        let b = self.fix_auxiliary(&request.batches[1], auxiliary[1])?;
+        let request = self.fix_request_auxiliary(request, 0, auxiliary[0])?;
+        let request = self.fix_request_auxiliary(request, 1, auxiliary[1])?;
+        self.verify_request_with(request, challenges)
+    }
+
+    /// Copy one complete auxiliary batch in request order (ordinals 0, then 1).
+    /// No secondary challenge is sampled; failure consumes the entire request.
+    pub fn fix_request_auxiliary(
+        &mut self,
+        request: ChallengedRequest,
+        ordinal: usize,
+        reply: AuxiliaryReplyView<'_>,
+    ) -> Result<ChallengedRequest> {
+        let auxiliary = request.auxiliary.try_fix(ordinal, |batch| {
+            self.fix_auxiliary(&request.batches[batch], reply)
+        })?;
+        Ok(ChallengedRequest {
+            auxiliary,
+            ..request
+        })
+    }
+
+    /// Draw private secondary challenges, check every batch, then release all
+    /// outputs together. An incomplete auxiliary pass consumes the request.
+    pub fn verify_request(&mut self, request: ChallengedRequest) -> Result<AcceptedRequest> {
+        self.verify_request_with(request, |memory| checks(memory, SECONDARY_LENGTH))
+    }
+
+    fn verify_request_with(
+        &mut self,
+        request: ChallengedRequest,
+        mut challenges: impl FnMut(&Memory) -> Result<[Sparse; REPETITIONS]>,
+    ) -> Result<AcceptedRequest> {
+        let [a, b] = request.auxiliary.finish()?;
+        if !Arc::ptr_eq(&request._lease.0, &self.control) {
+            return Err(Error::Binding);
+        }
         let sa = challenges(&self.material.memory)?;
         let sb = challenges(&self.material.memory)?;
         let (ma, _ta) = self.check_equations(&request.batches[0], &a, &sa)?;

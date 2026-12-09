@@ -87,14 +87,18 @@ fn four_generated_nonzero_products_atomic_acceptance_and_global_events() {
     drop(r);
     drop(frames);
     let (r, frames) = fixed_issue(&mut c, &x);
-    let replies = originals(&mut s, &frames);
     testing::begin_fixation_trace();
-    let (r, p) = begin(
-        &mut c,
-        r,
-        &replies.iter().map(Reply::view).collect::<Vec<_>>(),
-    )
-    .unwrap();
+    let mut r = r;
+    for (ordinal, [left, right]) in frames.iter().enumerate() {
+        let left = s.evaluate(left.view()).unwrap();
+        let right = s.evaluate(right.view()).unwrap();
+        r = c
+            .fix_request_originals(r, ordinal, &[left.view(), right.view()])
+            .unwrap();
+    }
+    let (mut r, p) = c
+        .challenge_request_with(r, |m| primary(m, LENGTH, Event::PrimaryDraw))
+        .unwrap();
     assert_eq!(
         testing::take_fixation_trace(),
         vec![
@@ -104,13 +108,15 @@ fn four_generated_nonzero_products_atomic_acceptance_and_global_events() {
             Event::PrimaryDraw
         ]
     );
-    let aux = [
-        s.project(p[0].view()).unwrap(),
-        s.project(p[1].view()).unwrap(),
-    ];
-    assert!(matches!(s.project(p[0].view()), Err(Error::Replay)));
     testing::begin_fixation_trace();
-    let accepted = finish(&mut c, r, &[aux[0].view(), aux[1].view()]).unwrap();
+    for (ordinal, challenge) in p.iter().enumerate() {
+        let aux = s.project(challenge.view()).unwrap();
+        r = c.fix_request_auxiliary(r, ordinal, aux.view()).unwrap();
+    }
+    assert!(matches!(s.project(p[0].view()), Err(Error::Replay)));
+    let accepted = c
+        .verify_request_with(r, |m| primary(m, SECONDARY_LENGTH, Event::SecondaryDraw))
+        .unwrap();
     assert_eq!(
         testing::take_fixation_trace(),
         vec![
@@ -137,6 +143,82 @@ fn four_generated_nonzero_products_atomic_acceptance_and_global_events() {
     }
     assert!(!c.has_live_window());
     assert!(c.memory_stats().charged_peak_bytes <= super::super::super::ALLOCATION_CEILING);
+}
+
+#[test]
+fn staged_incomplete_duplicate_or_skipped_originals_burn_without_primary_draws() {
+    for bad in [None, Some(0), Some(2)] {
+        let f = Fixture::new();
+        let (mut c, mut s) = f.roles().unwrap();
+        let (r, frames) = fixed_issue(&mut c, &inputs());
+        let replies = originals(&mut s, &frames);
+        let first = [replies[0].view(), replies[1].view()];
+        let r = c.fix_request_originals(r, 0, &first).unwrap();
+        match bad {
+            Some(ordinal) => assert!(matches!(
+                c.fix_request_originals(r, ordinal, &first),
+                Err(Error::Binding)
+            )),
+            None => assert!(matches!(
+                c.challenge_request_with(r, |_| panic!("primary on incomplete pass")),
+                Err(Error::Shape)
+            )),
+        }
+        assert_eq!(c.attempts_issued(), 2);
+        assert!(!c.has_live_window());
+    }
+}
+
+#[test]
+fn staged_incomplete_auxiliary_pass_burns_without_secondary_draws() {
+    let f = Fixture::new();
+    let (mut c, mut s) = f.roles().unwrap();
+    let (r, frames) = fixed_issue(&mut c, &inputs());
+    let replies = originals(&mut s, &frames);
+    let (r, primary) = begin(&mut c, r, &replies.each_ref().map(Reply::view)).unwrap();
+    let aux = s.project(primary[0].view()).unwrap();
+    let r = c.fix_request_auxiliary(r, 0, aux.view()).unwrap();
+    assert!(matches!(
+        c.verify_request_with(r, |_| panic!("secondary on incomplete pass")),
+        Err(Error::Shape)
+    ));
+    assert_eq!(c.attempts_issued(), 2);
+    assert!(!c.has_live_window());
+}
+
+#[test]
+fn staged_barriers_reject_other_client_after_complete_fixation() {
+    let f = Fixture::new();
+    let (mut c, mut s) = f.roles().unwrap();
+    let (mut other, _) = f.roles().unwrap();
+    let (r, frames) = fixed_issue(&mut c, &inputs());
+    let replies = originals(&mut s, &frames);
+    let r = c
+        .fix_request_originals(r, 0, &[replies[0].view(), replies[1].view()])
+        .unwrap();
+    let r = c
+        .fix_request_originals(r, 1, &[replies[2].view(), replies[3].view()])
+        .unwrap();
+    assert!(matches!(
+        other.challenge_request_with(r, |_| panic!("primary on other client")),
+        Err(Error::Binding)
+    ));
+    assert!(!c.has_live_window());
+
+    let (r, frames) = fixed_issue(&mut c, &inputs());
+    let replies = originals(&mut s, &frames);
+    let (mut r, primary) = begin(&mut c, r, &replies.each_ref().map(Reply::view)).unwrap();
+    for (ordinal, challenge) in primary.iter().enumerate() {
+        let aux = s.project(challenge.view()).unwrap();
+        r = c.fix_request_auxiliary(r, ordinal, aux.view()).unwrap();
+    }
+    assert!(matches!(
+        other.verify_request_with(r, |_| panic!("secondary on other client")),
+        Err(Error::Binding)
+    ));
+    assert_eq!(c.attempts_issued(), 4);
+    assert_eq!(other.attempts_issued(), 0);
+    assert!(!c.has_live_window());
 }
 
 #[test]
