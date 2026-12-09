@@ -217,3 +217,38 @@ the existing `--row-energy-fixture` diagnostic: four exact energies, 3,584
 exact floors, two bound refusals and both late-frame refusals. This covers one
 generated fixture under a trusted local issuer. Socket deadlines and supervised
 exits are test checkpoints; synchronous preparation has no hard timing claim.
+
+### Generated cross-process RMSNorm through public gamma
+
+The same fixture continues from the accepted Interval50 pair through product,
+`TR50,42`, index, inverse lookup, normalization, and public gamma. The original
+role-local floors, masks, and links stay with their owners. The live suffix
+opens no intermediate; only the terminal test oracle compares outputs after
+both gamma receipts.
+
+For the guarded energy `16,376`, the independent integer oracle gives truncation
+`255`, lookup index `8141`, inverse code `3931097`, and first-floor row
+`[-1920, -960, 0, 959]` repeated 224 times. Public gamma and the second signed
+floor give `[-2053, 1026, 0, -480, 0, -1, 0, 959]` repeated 112 times. All 896
+lanes match; 224 differ from applying a single floor. The final signed
+little-endian `i64` row has SHA-256
+`e62c67dd5a1398d16d595cefd528c2e7b66cce5cf63ecfe26263d7cbf1657ece`.
+
+The late fault drops role 1's gamma receipt after role 0 stages. The dealer
+refuses acceptance and replay, neither evaluator emits terminal output,
+both children exit successfully, and all three reservation counters return to
+zero. Peak logical reservations were 2,690,764 B for the dealer and 1,327,918 B
+per evaluator. These are not RSS measurements.
+
+```sh
+out=$(mktemp -d target/sigma-rmsnorm.XXXXXX)
+CARGO_TARGET_DIR="$out/cargo" RUST_MIN_STACK=8388608 \
+  cargo +1.85.1 test --locked --offline -j1 -p pllm-garble --lib \
+  masked_wire_reference::public_projection::residual_floor::row_energy::retained \
+  -- --test-threads=1
+```
+
+The retained filter passed 31 tests, with two child entry points ignored by the
+parent harness. Independent review cleared the generated, trusted-local-issuer
+fixture. This does not qualify a trained checkpoint, private gamma, or remote
+deployment.
