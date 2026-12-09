@@ -1,6 +1,10 @@
 //! Width-896 inverse-table coordinate. Linear in the two additive masks;
 //! the dealer and evaluators apply the same map to their own operands.
 use super::*;
+use crate::masked_wire_reference::source_lookup::retained_inverse::TABLE_SHA256;
+
+mod inverse;
+pub use inverse::{AcceptedInverse, InverseDealer, InversePosition, InverseResources};
 
 const START: &[u8; 8] = b"PLLMXB01";
 const INDEX: Staging = Staging {
@@ -8,13 +12,6 @@ const INDEX: Staging = Staging {
     permit: b"PLLMXP01",
     staged: b"PLLMXS01",
 };
-
-// SHA-256 of all 8192 u64 LE entries of the source-derived width-896
-// RecSqrt table (ring13 -> ring50 Q12), in ascending index order.
-const TABLE_SHA256: [u8; 32] = [
-    0xe6, 0x6c, 0xfc, 0x18, 0xd4, 0x93, 0xe2, 0x0c, 0xe9, 0x3d, 0xed, 0x5b, 0x2c, 0xf1, 0x97, 0x2e,
-    0x03, 0xf6, 0x31, 0xd2, 0x76, 0x80, 0x32, 0x88, 0xb0, 0x3a, 0x46, 0x54, 0xcd, 0xcf, 0x4a, 0x06,
-];
 
 /// Fresh width-896 index position pinned independently by each principal.
 #[derive(Clone, Copy)]
@@ -123,11 +120,9 @@ impl IndexResources {
 }
 
 struct IndexCustody<'b, Link> {
-    #[allow(dead_code)] // Private dealer mask for a future owning lookup.
     mask: Zeroizing<u64>,
     row: AcceptedPair<'b, Link>,
     binding: [u8; 32],
-    #[allow(dead_code)] // Retain the exact lookup input wire and index issuance.
     position: IndexPosition,
     _lease: Lease<'b>,
 }
@@ -196,12 +191,9 @@ impl<'b, Link: ControlLink> AcceptedTruncation<'b, Link> {
 }
 
 pub(in super::super::super::super) struct PendingIndex<'b, Link> {
-    #[allow(dead_code)] // Private masked index for a future owning lookup.
     output: Zeroizing<u64>,
     row: PrivateStage<'b, Link>,
-    #[allow(dead_code)] // Retain the table-bound provenance for the owning lookup.
     binding: [u8; 32],
-    #[allow(dead_code)]
     position: IndexPosition,
     _lease: Lease<'b>,
 }

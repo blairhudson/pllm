@@ -5,11 +5,11 @@ use crate::masked_wire_reference::elementwise_product as product;
 
 mod truncation;
 pub use truncation::{
-    AcceptedIndex, AcceptedTruncation, IndexDealer, IndexPosition, IndexResources,
-    TruncationDealer, TruncationPosition, TruncationResources,
+    AcceptedIndex, AcceptedInverse, AcceptedTruncation, IndexDealer, IndexPosition, IndexResources,
+    InverseDealer, InversePosition, InverseResources, TruncationDealer, TruncationPosition,
+    TruncationResources,
 };
 
-const WIDTH: usize = 896;
 const PRODUCT: Staging = Staging {
     ready: b"PLLMCR01",
     permit: b"PLLMCP01",

@@ -460,6 +460,96 @@ pub(super) fn control_bytes<C: AllocationContext>() -> usize {
 }
 
 impl<C: AllocationContext> CorrectionFor<C> {
+    pub(super) const FRESH_LANE_BYTES: usize = 2 * 8 + selection::PartyFor::<C>::FRESH_LANE_BYTES;
+
+    fn write_scalar_lane(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        let state = self.state.as_ref().ok_or(Error::Consumed)?;
+        if self.spec.lanes != 1 || state.phase != 0 || self.scan_lease.is_some() {
+            return Err(Error::Context);
+        }
+        for word in &self.masks[0] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        self.select
+            .as_ref()
+            .ok_or(Error::Consumed)?
+            .write_fresh_lane(out)
+    }
+
+    fn read_scalar_lane(
+        descriptor: ValidatedDescriptor,
+        binding: [u8; 32],
+        context: selection::Context,
+        role: u8,
+        bytes: &[u8],
+        mut lease: LeaseFor<C>,
+    ) -> Result<Self, Error> {
+        let spec = descriptor.0.wire_spec;
+        let quote = resources_validated::<C>(descriptor)?;
+        if spec.lanes != 1 || bytes.len() != Self::FRESH_LANE_BYTES {
+            return Err(Error::Context);
+        }
+        if lease.bytes != quote.party {
+            return Err(Error::Resource);
+        }
+        let words = crate::material_wire::decode_fixed_words::<2>(&bytes[..16], spec.output_bits)?;
+        if words[1] > 1 {
+            return Err(Error::Context);
+        }
+        let select_lease = lease.split(quote.select.party_reservation_bytes)?;
+        let budget = lease.budget.budget();
+        let mut masks = Zeroizing::new(allocate(1, budget)?);
+        masks.push(*words);
+        let correction = zeros(1, budget)?;
+        let select = selection::PartyFor::read_fresh_lane(
+            spec.select(),
+            context,
+            role,
+            &bytes[16..],
+            select_lease,
+        )?;
+        Ok(Self {
+            masks,
+            retained_counts: None,
+            state: Some(CorrectionState {
+                arithmetic: Zeroizing::new(Vec::new()),
+                correction,
+                digest: [0; 32],
+                phase: 0,
+            }),
+            select: Some(select),
+            scan_lease: None,
+            role,
+            spec,
+            binding,
+            lease,
+        })
+    }
+
+    pub(super) fn write_inverse_lane(&self, out: &mut Vec<u8>) -> Result<(), Error> {
+        if self.spec != ValidatedDescriptor::norm_inverse().0.wire_spec {
+            return Err(Error::Context);
+        }
+        self.write_scalar_lane(out)
+    }
+
+    pub(super) fn read_inverse_lane(
+        seal: super::retained_inverse::IngressSeal,
+        role: u8,
+        bytes: &[u8],
+        lease: LeaseFor<C>,
+    ) -> Result<Self, Error> {
+        let (binding, context) = seal.consume();
+        Self::read_scalar_lane(
+            ValidatedDescriptor::norm_inverse(),
+            binding,
+            context,
+            role,
+            bytes,
+            lease,
+        )
+    }
+
     pub(super) fn cancel(&mut self) {
         self.state = None;
         self.retained_counts = None;

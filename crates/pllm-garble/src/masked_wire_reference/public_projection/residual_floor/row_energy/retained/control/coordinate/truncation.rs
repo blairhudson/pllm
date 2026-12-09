@@ -4,7 +4,10 @@ use super::*;
 use arithmetic::{material, Context, Gate, Spec, Step};
 
 mod index;
-pub use index::{AcceptedIndex, IndexDealer, IndexPosition, IndexResources};
+pub use index::{
+    AcceptedIndex, AcceptedInverse, IndexDealer, IndexPosition, IndexResources, InverseDealer,
+    InversePosition, InverseResources,
+};
 
 const SPEC: Spec = Spec {
     bits: 50,

@@ -32,7 +32,8 @@ struct IssuedKeyLane {
 }
 
 // Distinct private family: never manufacture the ordinary D19 lane/seal from
-// a caller profile or table. Only issue_parts after real GPU13 key issuance.
+// a caller profile or table. Private inverse owners issue these only after
+// actual GPU13 key issuance.
 struct Norm13KeyLane {
     index: usize,
 }
@@ -100,6 +101,7 @@ const WORKSPACE: usize = 8 << 10;
 
 pub(super) mod interval50;
 pub(super) mod norm13;
+pub(super) mod retained_inverse;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
@@ -713,7 +715,7 @@ fn select_context(context: Context, binding: [u8; 32]) -> selection::Context {
 }
 
 /// Source's modulo-four correction uses each complete signed count, NOT an
-/// assumption that individual counts are +/-1. n<=10 bounds signed arithmetic.
+/// assumption that individual counts are +/-1. The admitted scans have n<=13.
 fn correction(role: u8, signed_count: i64) -> u64 {
     if role == 0 {
         ((signed_count + 1).rem_euclid(4) / 2) as u64

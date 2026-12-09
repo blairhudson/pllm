@@ -2,11 +2,14 @@
 //! an authenticated channel. There is no scalar import or dealer opening.
 use super::*;
 
+pub(in crate::masked_wire_reference) const WIDTH: usize = 896;
+
 mod control;
 pub use control::{
-    AcceptedIndex, AcceptedInterval, AcceptedPair, AcceptedProduct, AcceptedTruncation,
+    AcceptedIndex, AcceptedInterval, AcceptedInverse, AcceptedPair, AcceptedProduct, AcceptedTruncation,
     ControlFrame, ControlLink, EvaluatorRequest, IndexDealer, IndexPosition, IndexResources,
-    IntervalDealer, IntervalEvaluator, IntervalPosition, IntervalResources, ManagedRequest,
+    IntervalDealer, IntervalEvaluator, IntervalPosition, IntervalResources, InverseDealer,
+    InversePosition, InverseResources, ManagedRequest,
     ProductDealer, ProductPosition, ProductResources, TruncationDealer, TruncationPosition,
     TruncationResources, CONTROL_BYTES,
 };
@@ -29,6 +32,40 @@ pub struct Position {
 pub enum Principal {
     Dealer,
     Evaluator(u8),
+}
+
+/// A loan of the original sealed index, created only by its retaining owner.
+pub(in crate::masked_wire_reference) struct InverseIndexLoan<'a> {
+    word: &'a u64,
+    budget: &'a arithmetic::Budget,
+    principal: Principal,
+    row: Position,
+    row_issuance: [u8; 32],
+    predecessor: [u8; 32],
+    position: IndexPosition,
+}
+
+impl<'a> InverseIndexLoan<'a> {
+    pub(in crate::masked_wire_reference) fn bind(
+        self,
+        next: InversePosition,
+        budget: &arithmetic::Budget,
+        principal: Principal,
+    ) -> Result<(Position, [u8; 32], [u8; 32], &'a u64), Error> {
+        if self.principal != principal
+            || !std::ptr::eq(self.budget, budget)
+            || [[0; 32], self.row_issuance, self.position.issuance].contains(&next.issuance)
+            || [[0; 32], self.position.output_wire].contains(&next.output_wire)
+        {
+            return Err(Error::Context);
+        }
+        Ok((
+            self.row,
+            self.predecessor,
+            self.position.output_wire,
+            self.word,
+        ))
+    }
 }
 
 /// One local admission slot. The authenticated request owner must create it

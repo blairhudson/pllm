@@ -49,6 +49,10 @@ const TRUNCATION_RECEIPT_LOSS: &str = "interval-product-truncation-receipt-loss"
 const INDEX_PAIRED: &str = "interval-product-truncation-index-paired";
 const INDEX_FOREIGN: &str = "interval-product-truncation-index-foreign";
 const INDEX_RECEIPT_LOSS: &str = "interval-product-truncation-index-receipt-loss";
+const INVERSE_PAIRED: &str = "interval-product-truncation-index-inverse-paired";
+const INVERSE_FOREIGN: &str = "interval-product-truncation-index-inverse-foreign";
+const INVERSE_SHORT: &str = "interval-product-truncation-index-inverse-evaluator-short";
+const INVERSE_RECEIPT_LOSS: &str = "interval-product-truncation-index-inverse-receipt-loss";
 const TERMINAL_ORACLE: u8 = 1;
 
 fn interval_case(case: &str) -> bool {
@@ -77,6 +81,17 @@ fn truncation_case(case: &str) -> bool {
 
 fn index_case(case: &str) -> bool {
     case.starts_with("interval-product-truncation-index-")
+}
+
+fn inverse_case(case: &str) -> bool {
+    case.starts_with("interval-product-truncation-index-inverse-")
+}
+
+fn inverse_position(issuance: [u8; 32]) -> InversePosition {
+    InversePosition {
+        issuance: Sha256::digest(index_position(issuance).issuance).into(),
+        output_wire: [52; 32],
+    }
 }
 
 fn index_position(issuance: [u8; 32]) -> IndexPosition {
@@ -157,6 +172,10 @@ struct Trace {
     index_permits: Cell<usize>,
     index_receipts: Cell<usize>,
     index_receipt_lost: Cell<bool>,
+    inverse_packets: Cell<usize>,
+    inverse_permits: Cell<usize>,
+    inverse_receipts: Cell<usize>,
+    inverse_receipt_lost: Cell<bool>,
 }
 
 struct Link {
@@ -227,6 +246,14 @@ impl ControlLink for Link {
                     }
                     trace.index_receipts.set(trace.index_receipts.get() + 1);
                 }
+                b"PLLMVS01" => {
+                    if self.case == INVERSE_RECEIPT_LOSS && self.role == 1 {
+                        assert_eq!(trace.inverse_receipts.get(), 1);
+                        trace.inverse_receipt_lost.set(true);
+                        return Err(Error::Context);
+                    }
+                    trace.inverse_receipts.set(trace.inverse_receipts.get() + 1);
+                }
                 _ => {}
             }
         }
@@ -259,6 +286,9 @@ impl ControlLink for Link {
                 assert_eq!(trace.truncation_receipts.get(), 2);
                 trace.index_starts.set(trace.index_starts.get() + 1);
                 return Ok(());
+            } else if &frame[..8] == b"PLLMVP01" {
+                trace.inverse_permits.set(trace.inverse_permits.get() + 1);
+                b"PLLMVS01"
             } else if &frame[..8] == b"PLLMXP01" {
                 trace.index_permits.set(trace.index_permits.get() + 1);
                 b"PLLMXS01"
@@ -315,6 +345,15 @@ impl ControlLink for Link {
                 "under-capacity truncation read"
             );
         }
+        if self.case == INVERSE_SHORT && self.role == 1 {
+            assert_ne!(
+                bytes.len(),
+                InverseResources::for_link::<Link>()
+                    .unwrap()
+                    .packet_per_role,
+                "under-capacity inverse read"
+            );
+        }
         bound(&self.socket, deadline)?;
         self.socket.read_exact(bytes).map_err(|_| Error::Context)
     }
@@ -322,6 +361,10 @@ impl ControlLink for Link {
     fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
         bound(&self.socket, deadline)?;
         if let Some(trace) = &self.dealer_trace {
+            if bytes.starts_with(b"PLLMRI01") {
+                assert_eq!(trace.index_receipts.get(), 2);
+                trace.inverse_packets.set(trace.inverse_packets.get() + 1);
+            }
             if product_case(&self.case) && bytes.starts_with(b"PLLMSP02") && bytes.len() == 144 {
                 trace.product_packets.set(trace.product_packets.get() + 1);
             }
@@ -681,11 +724,64 @@ fn evaluator() {
                                     write_words([pending
                                         .terminal_oracle(TERMINAL_ORACLE)
                                         .unwrap()]);
+                                } else if inverse_case(&case) {
+                                    drop(fill);
+                                    let quote = InverseResources::for_link::<Link>().unwrap();
+                                    let short = case == INVERSE_SHORT && role == 1;
+                                    let _fill = budget
+                                        .reserve(
+                                            (64 << 20)
+                                                - budget.used_bytes()
+                                                - quote.evaluator_per_role
+                                                + usize::from(short),
+                                        )
+                                        .unwrap();
+                                    if short {
+                                        budget.fail_after.store(1, Ordering::SeqCst);
+                                    }
+                                    let mut position = inverse_position(issuance);
+                                    if case == INVERSE_FOREIGN && role == 1 {
+                                        position.issuance[0] ^= 1;
+                                    }
+                                    let before = gpu127::measured_aes_blocks();
+                                    let mut rounds = 0;
+                                    let output = pending.stage_inverse(
+                                        position,
+                                        &mut peer,
+                                        |peer, outgoing, incoming, deadline| {
+                                            rounds += 1;
+                                            exchange_interval(
+                                                peer, role, outgoing, incoming, deadline,
+                                            )
+                                        },
+                                    );
+                                    if short {
+                                        assert!(matches!(output, Err(Error::Resource)));
+                                        assert_eq!(budget.fail_after.load(Ordering::SeqCst), 1);
+                                        assert_eq!(gpu127::measured_aes_blocks(), before);
+                                        assert_eq!(rounds, 0);
+                                    } else if matches!(
+                                        case.as_str(),
+                                        INVERSE_FOREIGN | INVERSE_SHORT
+                                    ) {
+                                        assert!(matches!(output, Err(Error::Context)));
+                                        assert_eq!(rounds, usize::from(role == 0));
+                                    } else {
+                                        assert_eq!(rounds, 3);
+                                        assert_eq!(gpu127::measured_aes_blocks() - before, 126);
+                                        let output = output.unwrap();
+                                        if case == INVERSE_PAIRED {
+                                            write_words([output
+                                                .terminal_oracle(TERMINAL_ORACLE)
+                                                .unwrap()]);
+                                        } else {
+                                            output.wait_for_retirement().unwrap();
+                                        }
+                                    }
                                 } else {
                                     pending.wait_for_retirement().unwrap();
                                 }
                             }
-                            drop(fill);
                         }
                         _ if short => {
                             assert!(matches!(staged, Err(Error::Resource)));
@@ -925,6 +1021,16 @@ fn retained_width_896_inverse_table_index() {
     run_process_cases(&[INDEX_PAIRED, INDEX_FOREIGN, INDEX_RECEIPT_LOSS]);
 }
 
+#[test]
+fn retained_width_896_protected_inverse_lookup() {
+    run_process_cases(&[
+        INVERSE_PAIRED,
+        INVERSE_FOREIGN,
+        INVERSE_SHORT,
+        INVERSE_RECEIPT_LOSS,
+    ]);
+}
+
 fn run_process_cases(cases: &[&str]) {
     let executable = std::env::current_exe().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
@@ -992,6 +1098,8 @@ fn run_process_cases(cases: &[&str]) {
         let mut truncation_oracle = None;
         let mut index_acceptance = None;
         let mut index_oracle = None;
+        let mut inverse_acceptance = None;
+        let mut inverse_oracle = None;
         let (accepted, interval) = if interval_case(case) {
             let quote = IntervalResources::for_link::<Link>().unwrap();
             assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
@@ -1074,12 +1182,45 @@ fn run_process_cases(cases: &[&str]) {
                                 let mut result = dealer.accept();
                                 assert!(matches!(dealer.accept(), Err(Error::Consumed)));
                                 assert!(paths.iter().all(|path| !path.exists()));
-                                if let Ok(accepted) = &mut result {
-                                    assert_eq!(case, INDEX_PAIRED);
-                                    index_oracle =
-                                        Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                                if inverse_case(case) {
+                                    let accepted = result.ok().unwrap();
+                                    drop(fill);
+                                    let quote = InverseResources::for_link::<Link>().unwrap();
+                                    assert_eq!(
+                                        quote.combined,
+                                        quote.dealer + 2 * quote.evaluator_per_role
+                                    );
+                                    fill = budget
+                                        .reserve((64 << 20) - budget.used_bytes() - quote.dealer)
+                                        .unwrap();
+                                    inverse_acceptance = Some(
+                                        accepted
+                                            .issue_inverse(inverse_position(issuance))
+                                            .and_then(|mut dealer| {
+                                                let accepted = dealer.accept();
+                                                assert!(matches!(
+                                                    dealer.accept(),
+                                                    Err(Error::Consumed)
+                                                ));
+                                                assert!(paths.iter().all(|path| !path.exists()));
+                                                accepted
+                                            }),
+                                    );
+                                    if let Some(Ok(accepted)) = &mut inverse_acceptance {
+                                        assert_eq!(case, INVERSE_PAIRED);
+                                        inverse_oracle = Some(
+                                            accepted.terminal_oracle(TERMINAL_ORACLE).unwrap(),
+                                        );
+                                    }
+                                } else {
+                                    if let Ok(accepted) = &mut result {
+                                        assert_eq!(case, INDEX_PAIRED);
+                                        index_oracle = Some(
+                                            accepted.terminal_oracle(TERMINAL_ORACLE).unwrap(),
+                                        );
+                                    }
+                                    index_acceptance = Some(result);
                                 }
-                                index_acceptance = Some(result);
                             } else {
                                 if let Ok(accepted) = &mut result {
                                     assert_eq!(case, TRUNCATION_PAIRED);
@@ -1171,6 +1312,37 @@ fn run_process_cases(cases: &[&str]) {
                                 usize::from(case == INDEX_RECEIPT_LOSS)
                             );
                             assert_eq!(trace.index_receipt_lost.get(), case == INDEX_RECEIPT_LOSS);
+                            assert!(paths.iter().all(|path| !path.exists()));
+                        }
+                    }
+                    INVERSE_PAIRED | INVERSE_FOREIGN | INVERSE_SHORT | INVERSE_RECEIPT_LOSS => {
+                        assert_eq!(trace.index_receipts.get(), 2);
+                        if case == INVERSE_SHORT {
+                            // The short evaluator can close before the dealer
+                            // reaches its material write on the second link.
+                            assert!((1..=2).contains(&trace.inverse_packets.get()));
+                        } else {
+                            assert_eq!(trace.inverse_packets.get(), 2);
+                        }
+                        if case == INVERSE_PAIRED {
+                            assert_eq!(trace.inverse_permits.get(), 2);
+                            assert_eq!(trace.inverse_receipts.get(), 2);
+                            check_inverse_oracle(inverse_oracle.unwrap(), paths, residual);
+                            inverse_acceptance.unwrap().unwrap().retire();
+                        } else {
+                            assert!(matches!(inverse_acceptance, Some(Err(Error::Context))));
+                            assert_eq!(
+                                trace.inverse_permits.get(),
+                                if case == INVERSE_RECEIPT_LOSS { 2 } else { 0 }
+                            );
+                            assert_eq!(
+                                trace.inverse_receipts.get(),
+                                usize::from(case == INVERSE_RECEIPT_LOSS)
+                            );
+                            assert_eq!(
+                                trace.inverse_receipt_lost.get(),
+                                case == INVERSE_RECEIPT_LOSS
+                            );
                             assert!(paths.iter().all(|path| !path.exists()));
                         }
                     }
@@ -1268,7 +1440,7 @@ fn run_process_cases(cases: &[&str]) {
     }
 }
 
-fn check_index_oracle(mask: u64, paths: [std::path::PathBuf; 2], residual: &[i64]) {
+fn oracle_index(residual: &[i64]) -> u64 {
     let energy = 1 + residual
         .iter()
         .map(|x| x.div_euclid(4096).pow(2) as u64)
@@ -1276,8 +1448,25 @@ fn check_index_oracle(mask: u64, paths: [std::path::PathBuf; 2], residual: &[i64
     assert_eq!(energy, 896);
     let exponent = energy.ilog2();
     let mantissa = 128 * energy / (1 << exponent) - 128;
-    let expected = 64 * mantissa + u64::from(exponent);
-    assert_eq!(expected, 6153);
+    let index = 64 * mantissa + u64::from(exponent);
+    assert_eq!(index, 6153);
+    index
+}
+
+fn check_inverse_oracle(mask: u64, paths: [std::path::PathBuf; 2], residual: &[i64]) {
+    let index = oracle_index(residual);
+    let denominator = (128 + u128::from(index / 64)) << (index % 64);
+    let expected = ((896u128 << 55) / denominator).isqrt() as u64;
+    assert_eq!(expected, 16_777_216);
+    let [left, right] = paths.map(|path| Zeroizing::new(fs::read(path).unwrap()));
+    assert_eq!(*left, *right);
+    let word = u64::from_le_bytes(left.as_slice().try_into().unwrap());
+    assert!(word < 1 << 50 && mask < 1 << 50);
+    assert_eq!(word.wrapping_sub(mask) & ((1 << 50) - 1), expected);
+}
+
+fn check_index_oracle(mask: u64, paths: [std::path::PathBuf; 2], residual: &[i64]) {
+    let expected = oracle_index(residual);
     let [left, right] = paths.map(|path| Zeroizing::new(fs::read(path).unwrap()));
     assert_eq!(*left, *right);
     let word = u64::from_le_bytes(left.as_slice().try_into().unwrap());
