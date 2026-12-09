@@ -6,14 +6,13 @@ pub(in crate::masked_wire_reference) const WIDTH: usize = 896;
 
 mod control;
 pub use control::{
-    AcceptedIndex, AcceptedInterval, AcceptedInverse, AcceptedNormalization, AcceptedPair,
-    AcceptedProduct, AcceptedTruncation,
-    ControlFrame, ControlLink, EvaluatorRequest, IndexDealer, IndexPosition, IndexResources,
+    AcceptedGamma, AcceptedIndex, AcceptedInterval, AcceptedInverse, AcceptedNormalization,
+    AcceptedPair, AcceptedProduct, AcceptedTruncation, ControlFrame, ControlLink, EvaluatorRequest,
+    GammaDealer, GammaPosition, GammaResources, IndexDealer, IndexPosition, IndexResources,
     IntervalDealer, IntervalEvaluator, IntervalPosition, IntervalResources, InverseDealer,
     InversePosition, InverseResources, ManagedRequest, NormalizationDealer, NormalizationPosition,
-    NormalizationResources,
-    ProductDealer, ProductPosition, ProductResources, TruncationDealer, TruncationPosition,
-    TruncationResources, CONTROL_BYTES,
+    NormalizationResources, ProductDealer, ProductPosition, ProductResources, PublicGamma,
+    PublicGammaPin, TruncationDealer, TruncationPosition, TruncationResources, CONTROL_BYTES,
 };
 pub(in crate::masked_wire_reference) use control::{
     IntervalMaskLoan, IntervalReadLoan, IntervalValueLoan,

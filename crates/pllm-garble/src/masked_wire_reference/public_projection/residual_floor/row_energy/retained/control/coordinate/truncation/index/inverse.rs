@@ -6,7 +6,8 @@ use crate::masked_wire_reference::source_lookup::{self, retained_inverse as nati
 
 mod normalization;
 pub use normalization::{
-    AcceptedNormalization, NormalizationDealer, NormalizationPosition, NormalizationResources,
+    AcceptedGamma, AcceptedNormalization, GammaDealer, GammaPosition, GammaResources,
+    NormalizationDealer, NormalizationPosition, NormalizationResources, PublicGamma, PublicGammaPin,
 };
 
 const INVERSE: Staging = Staging {

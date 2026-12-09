@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 mod coordinate;
 pub use coordinate::{
-    AcceptedIndex, AcceptedInverse, AcceptedNormalization, AcceptedProduct, AcceptedTruncation,
-    IndexDealer, IndexPosition, IndexResources, InverseDealer, InversePosition, InverseResources,
-    NormalizationDealer, NormalizationPosition, NormalizationResources, ProductDealer,
-    ProductPosition, ProductResources, TruncationDealer, TruncationPosition, TruncationResources,
+    AcceptedGamma, AcceptedIndex, AcceptedInverse, AcceptedNormalization, AcceptedProduct,
+    AcceptedTruncation, GammaDealer, GammaPosition, GammaResources, IndexDealer, IndexPosition,
+    IndexResources, InverseDealer, InversePosition, InverseResources, NormalizationDealer,
+    NormalizationPosition, NormalizationResources, ProductDealer, ProductPosition, ProductResources,
+    PublicGamma, PublicGammaPin, TruncationDealer, TruncationPosition, TruncationResources,
 };
 
 const ROW: Staging = Staging {

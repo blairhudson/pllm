@@ -5,8 +5,9 @@ use crate::masked_wire_reference::source_lookup::retained_inverse::TABLE_SHA256;
 
 mod inverse;
 pub use inverse::{
-    AcceptedInverse, AcceptedNormalization, InverseDealer, InversePosition, InverseResources,
-    NormalizationDealer, NormalizationPosition, NormalizationResources,
+    AcceptedGamma, AcceptedInverse, AcceptedNormalization, GammaDealer, GammaPosition,
+    GammaResources, InverseDealer, InversePosition, InverseResources, NormalizationDealer,
+    NormalizationPosition, NormalizationResources, PublicGamma, PublicGammaPin,
 };
 
 const START: &[u8; 8] = b"PLLMXB01";

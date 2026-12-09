@@ -58,6 +58,11 @@ const NORMALIZATION_ORDER: &str = "interval-product-truncation-index-inverse-nor
 const NORMALIZATION_INNER: &str = "interval-product-truncation-index-inverse-normalization-inner";
 const NORMALIZATION_SHORT: &str = "interval-product-truncation-index-inverse-normalization-short";
 const NORMALIZATION_LATE: &str = "interval-product-truncation-index-inverse-normalization-late";
+const GAMMA_PAIRED: &str = "interval-product-truncation-index-inverse-normalization-gamma-paired";
+const GAMMA_SOURCE: &str = "interval-product-truncation-index-inverse-normalization-gamma-source";
+const GAMMA_ORDER: &str = "interval-product-truncation-index-inverse-normalization-gamma-order";
+const GAMMA_SHORT: &str = "interval-product-truncation-index-inverse-normalization-gamma-short";
+const GAMMA_LATE: &str = "interval-product-truncation-index-inverse-normalization-gamma-late";
 const TERMINAL_ORACLE: u8 = 1;
 
 fn interval_case(case: &str) -> bool {
@@ -94,6 +99,37 @@ fn inverse_case(case: &str) -> bool {
 
 fn normalization_case(case: &str) -> bool {
     case.starts_with("interval-product-truncation-index-inverse-normalization-")
+}
+
+fn gamma_case(case: &str) -> bool {
+    matches!(
+        case,
+        GAMMA_PAIRED | GAMMA_SOURCE | GAMMA_ORDER | GAMMA_SHORT | GAMMA_LATE
+    )
+}
+
+fn gamma_position(issuance: [u8; 32]) -> GammaPosition {
+    GammaPosition {
+        issuance: Sha256::digest(normalization_position(issuance).issuance).into(),
+        output_wire: [54; 32],
+    }
+}
+
+fn gamma_codes() -> [i16; WIDTH] {
+    std::array::from_fn(|i| [4378, -4378, 4095, -2047, 0, 1, -1, 4096][i % 8])
+}
+
+fn gamma_pin(codes: &[i16; WIDTH], source: [u8; 32]) -> PublicGammaPin {
+    let norm_site = POSITION.operation;
+    PublicGammaPin {
+        source,
+        norm_site,
+        commitment: PublicGamma::commitment(source, norm_site, codes).unwrap(),
+    }
+}
+
+fn gamma_source() -> [u8; 32] {
+    Sha256::digest(b"generated width-896 public gamma fixture v1").into()
 }
 
 fn normalization_position(issuance: [u8; 32]) -> NormalizationPosition {
@@ -197,6 +233,10 @@ struct Trace {
     normalization_permits: Cell<usize>,
     normalization_receipts: Cell<usize>,
     normalization_fault: Cell<bool>,
+    gamma_packets: Cell<usize>,
+    gamma_permits: Cell<usize>,
+    gamma_receipts: Cell<usize>,
+    gamma_receipt_lost: Cell<bool>,
 }
 
 struct Link {
@@ -281,7 +321,17 @@ impl ControlLink for Link {
                         trace.normalization_fault.set(true);
                         return Err(Error::Context);
                     }
-                    trace.normalization_receipts.set(trace.normalization_receipts.get() + 1);
+                    trace
+                        .normalization_receipts
+                        .set(trace.normalization_receipts.get() + 1);
+                }
+                b"PLLMGS01" => {
+                    if self.case == GAMMA_LATE && self.role == 1 {
+                        assert_eq!(trace.gamma_receipts.get(), 1);
+                        trace.gamma_receipt_lost.set(true);
+                        return Err(Error::Context);
+                    }
+                    trace.gamma_receipts.set(trace.gamma_receipts.get() + 1);
                 }
                 _ => {}
             }
@@ -315,8 +365,13 @@ impl ControlLink for Link {
                 assert_eq!(trace.truncation_receipts.get(), 2);
                 trace.index_starts.set(trace.index_starts.get() + 1);
                 return Ok(());
+            } else if &frame[..8] == b"PLLMGP01" {
+                trace.gamma_permits.set(trace.gamma_permits.get() + 1);
+                b"PLLMGS01"
             } else if &frame[..8] == b"PLLMNP01" {
-                trace.normalization_permits.set(trace.normalization_permits.get() + 1);
+                trace
+                    .normalization_permits
+                    .set(trace.normalization_permits.get() + 1);
                 b"PLLMNS01"
             } else if &frame[..8] == b"PLLMVP01" {
                 trace.inverse_permits.set(trace.inverse_permits.get() + 1);
@@ -393,6 +448,12 @@ impl ControlLink for Link {
     fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
         bound(&self.socket, deadline)?;
         if let Some(trace) = &self.dealer_trace {
+            if gamma_case(&self.case)
+                && trace.normalization_receipts.get() == 2
+                && bytes.starts_with(b"PLLMSA02")
+            {
+                trace.gamma_packets.set(trace.gamma_packets.get() + 1);
+            }
             if normalization_case(&self.case)
                 && trace.inverse_receipts.get() == 2
                 && bytes.starts_with(b"PLLMSP02")
@@ -402,9 +463,14 @@ impl ControlLink for Link {
                 count.set(tile + 1);
                 if self.role == 1 && self.case == NORMALIZATION_ORDER {
                     if tile == 0 {
-                        *trace.first_normalization_product.borrow_mut() = Some(Zeroizing::new(bytes.to_vec()));
+                        *trace.first_normalization_product.borrow_mut() =
+                            Some(Zeroizing::new(bytes.to_vec()));
                     } else if tile == 1 {
-                        let first = trace.first_normalization_product.borrow_mut().take().unwrap();
+                        let first = trace
+                            .first_normalization_product
+                            .borrow_mut()
+                            .take()
+                            .unwrap();
                         assert_eq!(first.len(), bytes.len());
                         trace.normalization_fault.set(true);
                         return self.socket.write_all(&first).map_err(|_| Error::Context);
@@ -837,12 +903,17 @@ fn evaluator() {
                                                 .unwrap()]);
                                         } else if normalization_case(&case) {
                                             drop(_fill);
-                                            let quote = NormalizationResources::for_link::<Link>().unwrap();
+                                            let quote =
+                                                NormalizationResources::for_link::<Link>().unwrap();
                                             let short = case == NORMALIZATION_SHORT && role == 1;
-                                            let _fill_normalization = budget.reserve(
-                                                (64 << 20) - budget.used_bytes() - quote.evaluator_per_role
-                                                    + usize::from(short),
-                                            ).unwrap();
+                                            let _fill_normalization = budget
+                                                .reserve(
+                                                    (64 << 20)
+                                                        - budget.used_bytes()
+                                                        - quote.evaluator_per_role
+                                                        + usize::from(short),
+                                                )
+                                                .unwrap();
                                             if short {
                                                 budget.fail_after.store(1, Ordering::SeqCst);
                                             }
@@ -852,33 +923,139 @@ fn evaluator() {
                                                 &mut peer,
                                                 |peer, outgoing, incoming, deadline| {
                                                     rounds += 1;
-                                                    exchange_interval(peer, role, outgoing, incoming, deadline)
+                                                    exchange_interval(
+                                                        peer, role, outgoing, incoming, deadline,
+                                                    )
                                                 },
                                             );
-                                            match case.as_str() {
-                                                NORMALIZATION_PAIRED | NORMALIZATION_LATE => {
-                                                    assert_eq!(rounds, 3 * WIDTH.div_ceil(MAX_LANES) + 1);
-                                                    let pending = staged.unwrap();
-                                                    if case == NORMALIZATION_PAIRED {
-                                                        write_oracle_words(&pending.terminal_oracle(TERMINAL_ORACLE).unwrap());
-                                                    } else {
-                                                        pending.wait_for_retirement().unwrap();
+                                            if gamma_case(&case) {
+                                                assert_eq!(
+                                                    rounds,
+                                                    3 * WIDTH.div_ceil(MAX_LANES) + 1
+                                                );
+                                                drop(_fill_normalization);
+                                                let pending = staged.unwrap();
+                                                let quote =
+                                                    GammaResources::for_link::<Link>().unwrap();
+                                                let _fill = budget
+                                                    .reserve(
+                                                        (64 << 20)
+                                                            - budget.used_bytes()
+                                                            - quote.evaluator_per_role,
+                                                    )
+                                                    .unwrap();
+                                                let mut codes = gamma_codes();
+                                                let mut source = gamma_source();
+                                                if role == 1 && case == GAMMA_ORDER {
+                                                    codes.swap(0, 1);
+                                                }
+                                                if role == 1 && case == GAMMA_SOURCE {
+                                                    source[0] ^= 1;
+                                                }
+                                                // Independently admitted but incompatible metadata on role 1.
+                                                let gamma = PublicGamma::bind(
+                                                    gamma_pin(&codes, source),
+                                                    &codes,
+                                                )
+                                                .unwrap();
+                                                let mut rounds = 0;
+                                                let staged = pending.stage_gamma(
+                                                    &gamma,
+                                                    gamma_position(issuance),
+                                                    &mut peer,
+                                                    |peer, outgoing, incoming, deadline| {
+                                                        rounds += 1;
+                                                        exchange_interval(
+                                                            peer, role, outgoing, incoming,
+                                                            deadline,
+                                                        )
+                                                    },
+                                                );
+                                                match case.as_str() {
+                                                    GAMMA_PAIRED | GAMMA_LATE => {
+                                                        let pending = staged.unwrap();
+                                                        assert_eq!(
+                                                            rounds,
+                                                            2 * WIDTH.div_ceil(MAX_LANES) + 1
+                                                        );
+                                                        if case == GAMMA_PAIRED {
+                                                            write_oracle_words(
+                                                                &pending
+                                                                    .terminal_oracle(
+                                                                        TERMINAL_ORACLE,
+                                                                    )
+                                                                    .unwrap(),
+                                                            );
+                                                        } else {
+                                                            pending.wait_for_retirement().unwrap();
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        assert!(matches!(
+                                                            staged,
+                                                            Err(Error::Context)
+                                                        ));
+                                                        assert!(
+                                                            rounds
+                                                                <= usize::from(
+                                                                    case != GAMMA_SHORT
+                                                                        && role == 0
+                                                                )
+                                                        );
                                                     }
                                                 }
-                                                NORMALIZATION_SHORT if short => {
-                                                    assert_eq!(rounds, 0);
-                                                    assert_eq!(budget.fail_after.load(Ordering::SeqCst), 1);
-                                                    assert!(matches!(staged, Err(Error::Resource)));
+                                            } else {
+                                                match case.as_str() {
+                                                    NORMALIZATION_PAIRED | NORMALIZATION_LATE => {
+                                                        assert_eq!(
+                                                            rounds,
+                                                            3 * WIDTH.div_ceil(MAX_LANES) + 1
+                                                        );
+                                                        let pending = staged.unwrap();
+                                                        if case == NORMALIZATION_PAIRED {
+                                                            write_oracle_words(
+                                                                &pending
+                                                                    .terminal_oracle(
+                                                                        TERMINAL_ORACLE,
+                                                                    )
+                                                                    .unwrap(),
+                                                            );
+                                                        } else {
+                                                            pending.wait_for_retirement().unwrap();
+                                                        }
+                                                    }
+                                                    NORMALIZATION_SHORT if short => {
+                                                        assert_eq!(rounds, 0);
+                                                        assert_eq!(
+                                                            budget
+                                                                .fail_after
+                                                                .load(Ordering::SeqCst),
+                                                            1
+                                                        );
+                                                        assert!(matches!(
+                                                            staged,
+                                                            Err(Error::Resource)
+                                                        ));
+                                                    }
+                                                    NORMALIZATION_SHORT => {
+                                                        assert!(rounds <= 1);
+                                                        assert!(matches!(
+                                                            staged,
+                                                            Err(Error::Context)
+                                                        ));
+                                                    }
+                                                    NORMALIZATION_ORDER | NORMALIZATION_INNER => {
+                                                        assert_eq!(
+                                                            rounds,
+                                                            3 + usize::from(role == 0)
+                                                        );
+                                                        assert!(matches!(
+                                                            staged,
+                                                            Err(Error::Context)
+                                                        ));
+                                                    }
+                                                    _ => unreachable!(),
                                                 }
-                                                NORMALIZATION_SHORT => {
-                                                    assert!(rounds <= 1);
-                                                    assert!(matches!(staged, Err(Error::Context)));
-                                                }
-                                                NORMALIZATION_ORDER | NORMALIZATION_INNER => {
-                                                    assert_eq!(rounds, 3 + usize::from(role == 0));
-                                                    assert!(matches!(staged, Err(Error::Context)));
-                                                }
-                                                _ => unreachable!(),
                                             }
                                         } else {
                                             output.wait_for_retirement().unwrap();
@@ -1153,6 +1330,49 @@ fn retained_width_896_first_protected_normalization_floor() {
     ]);
 }
 
+#[test]
+fn retained_width_896_public_gamma_second_floor() {
+    run_process_cases(&[
+        GAMMA_PAIRED,
+        GAMMA_SOURCE,
+        GAMMA_ORDER,
+        GAMMA_SHORT,
+        GAMMA_LATE,
+    ]);
+}
+
+#[test]
+fn public_gamma_pin_rejects_wrong_source_order_site_and_coarse_bound() {
+    let mut codes = gamma_codes();
+    let pin = gamma_pin(&codes, gamma_source());
+    assert!(PublicGamma::bind(pin, &codes).is_ok());
+    let wrong_source = PublicGammaPin {
+        source: [9; 32],
+        ..pin
+    };
+    let wrong_site = PublicGammaPin {
+        norm_site: [8; 32],
+        ..pin
+    };
+    assert!(matches!(
+        PublicGamma::bind(wrong_source, &codes),
+        Err(Error::Context)
+    ));
+    assert!(matches!(
+        PublicGamma::bind(wrong_site, &codes),
+        Err(Error::Context)
+    ));
+    codes.swap(0, 1);
+    assert!(matches!(
+        PublicGamma::bind(pin, &codes),
+        Err(Error::Context)
+    ));
+    for invalid in [-4379, 4379, i16::MIN] {
+        codes[WIDTH - 1] = invalid;
+        assert!(matches!(PublicGamma::bind(pin, &codes), Err(Error::Domain)));
+    }
+}
+
 fn run_process_cases(cases: &[&str]) {
     let executable = std::env::current_exe().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
@@ -1231,6 +1451,8 @@ fn run_process_cases(cases: &[&str]) {
         let mut inverse_oracle = None;
         let mut normalization_acceptance = None;
         let mut normalization_oracle = None;
+        let mut gamma_acceptance = None;
+        let mut gamma_oracle = None;
         let (accepted, interval) = if interval_case(case) {
             let quote = IntervalResources::for_link::<Link>().unwrap();
             assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
@@ -1339,24 +1561,86 @@ fn run_process_cases(cases: &[&str]) {
                                     );
                                     if let Some(Ok(accepted)) = &mut inverse_acceptance {
                                         if normalization_case(case) {
-                                            let accepted = inverse_acceptance.take().unwrap().ok().unwrap();
+                                            let accepted =
+                                                inverse_acceptance.take().unwrap().ok().unwrap();
                                             drop(fill);
-                                            let quote = NormalizationResources::for_link::<Link>().unwrap();
-                                            assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
+                                            let quote =
+                                                NormalizationResources::for_link::<Link>().unwrap();
+                                            assert_eq!(
+                                                quote.combined,
+                                                quote.dealer + 2 * quote.evaluator_per_role
+                                            );
                                             fill = budget
-                                                .reserve((64 << 20) - budget.used_bytes() - quote.dealer)
+                                                .reserve(
+                                                    (64 << 20) - budget.used_bytes() - quote.dealer,
+                                                )
                                                 .unwrap();
-                                            let result = accepted.issue_normalization(normalization_position(issuance))
+                                            let result = accepted
+                                                .issue_normalization(normalization_position(
+                                                    issuance,
+                                                ))
                                                 .and_then(|mut dealer| {
                                                     let accepted = dealer.accept();
-                                                    assert!(matches!(dealer.accept(), Err(Error::Consumed)));
+                                                    assert!(matches!(
+                                                        dealer.accept(),
+                                                        Err(Error::Consumed)
+                                                    ));
                                                     accepted
                                                 });
                                             assert!(paths.iter().all(|path| !path.exists()));
-                                            normalization_acceptance = Some(result);
-                                            if let Some(Ok(accepted)) = &mut normalization_acceptance {
+                                            if gamma_case(case) {
+                                                let accepted = result.ok().unwrap();
+                                                drop(fill);
+                                                let quote =
+                                                    GammaResources::for_link::<Link>().unwrap();
+                                                assert_eq!(
+                                                    quote.combined,
+                                                    quote.dealer + 2 * quote.evaluator_per_role
+                                                );
+                                                let short = case == GAMMA_SHORT;
+                                                fill = budget
+                                                    .reserve(
+                                                        (64 << 20)
+                                                            - budget.used_bytes()
+                                                            - quote.dealer
+                                                            + usize::from(short),
+                                                    )
+                                                    .unwrap();
+                                                let codes = gamma_codes();
+                                                let gamma = PublicGamma::bind(
+                                                    gamma_pin(&codes, gamma_source()),
+                                                    &codes,
+                                                )
+                                                .unwrap();
+                                                let result = accepted
+                                                    .issue_gamma(&gamma, gamma_position(issuance))
+                                                    .and_then(|mut dealer| {
+                                                        let accepted = dealer.accept();
+                                                        assert!(matches!(
+                                                            dealer.accept(),
+                                                            Err(Error::Consumed)
+                                                        ));
+                                                        accepted
+                                                    });
+                                                assert!(paths.iter().all(|path| !path.exists()));
+                                                gamma_acceptance = Some(result);
+                                                if let Some(Ok(accepted)) = &mut gamma_acceptance {
+                                                    assert_eq!(case, GAMMA_PAIRED);
+                                                    gamma_oracle = Some(
+                                                        accepted
+                                                            .terminal_oracle(TERMINAL_ORACLE)
+                                                            .unwrap(),
+                                                    );
+                                                }
+                                            } else if let Ok(accepted) =
+                                                normalization_acceptance.insert(result)
+                                            {
                                                 assert_eq!(case, NORMALIZATION_PAIRED);
-                                                normalization_oracle = Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                                                normalization_oracle = Some(
+                                                    accepted
+                                                        .terminal_oracle(TERMINAL_ORACLE)
+                                                        .unwrap(),
+                                                );
                                             }
                                         } else {
                                             assert_eq!(case, INVERSE_PAIRED);
@@ -1499,27 +1783,78 @@ fn run_process_cases(cases: &[&str]) {
                             assert!(paths.iter().all(|path| !path.exists()));
                         }
                     }
+                    case if gamma_case(case) => {
+                        assert_eq!(trace.normalization_receipts.get(), 2);
+                        let complete = matches!(case, GAMMA_PAIRED | GAMMA_LATE);
+                        assert_eq!(trace.gamma_permits.get(), if complete { 2 } else { 0 });
+                        assert_eq!(trace.gamma_receipt_lost.get(), case == GAMMA_LATE);
+                        let result = gamma_acceptance.unwrap();
+                        match case {
+                            GAMMA_PAIRED => {
+                                assert_eq!(trace.gamma_receipts.get(), 2);
+                                check_normalization_oracle(
+                                    &gamma_oracle.unwrap(),
+                                    &paths,
+                                    residual,
+                                    Some(&gamma_codes()),
+                                );
+                                result.unwrap().retire();
+                            }
+                            GAMMA_SHORT => {
+                                assert_eq!(trace.gamma_packets.get(), 0);
+                                assert!(matches!(result, Err(Error::Resource)));
+                            }
+                            _ => {
+                                assert_eq!(
+                                    trace.gamma_receipts.get(),
+                                    usize::from(case == GAMMA_LATE)
+                                );
+                                assert!(matches!(result, Err(Error::Context)));
+                            }
+                        }
+                        if complete {
+                            assert_eq!(trace.gamma_packets.get(), 2 * WIDTH.div_ceil(MAX_LANES));
+                        }
+                        if case != GAMMA_PAIRED {
+                            assert!(paths.iter().all(|path| !path.exists()));
+                        }
+                    }
                     NORMALIZATION_PAIRED | NORMALIZATION_ORDER | NORMALIZATION_INNER
                     | NORMALIZATION_SHORT | NORMALIZATION_LATE => {
                         assert_eq!(trace.inverse_receipts.get(), 2);
                         let result = normalization_acceptance.unwrap();
                         let complete = matches!(case, NORMALIZATION_PAIRED | NORMALIZATION_LATE);
-                        assert_eq!(trace.normalization_permits.get(), if complete { 2 } else { 0 });
+                        assert_eq!(
+                            trace.normalization_permits.get(),
+                            if complete { 2 } else { 0 }
+                        );
                         if complete {
                             for count in &trace.normalization_products {
                                 assert_eq!(count.get(), WIDTH.div_ceil(MAX_LANES));
                             }
                         }
-                        assert_eq!(trace.normalization_fault.get(), matches!(
-                            case, NORMALIZATION_LATE | NORMALIZATION_INNER | NORMALIZATION_ORDER
-                        ));
+                        assert_eq!(
+                            trace.normalization_fault.get(),
+                            matches!(
+                                case,
+                                NORMALIZATION_LATE | NORMALIZATION_INNER | NORMALIZATION_ORDER
+                            )
+                        );
                         if case == NORMALIZATION_PAIRED {
                             assert_eq!(trace.normalization_receipts.get(), 2);
-                            check_normalization_oracle(&normalization_oracle.unwrap(), paths, residual);
+                            check_normalization_oracle(
+                                &normalization_oracle.unwrap(),
+                                &paths,
+                                residual,
+                                None,
+                            );
                             result.unwrap().retire();
                         } else {
                             assert!(matches!(result, Err(Error::Context)));
-                            assert_eq!(trace.normalization_receipts.get(), usize::from(case == NORMALIZATION_LATE));
+                            assert_eq!(
+                                trace.normalization_receipts.get(),
+                                usize::from(case == NORMALIZATION_LATE)
+                            );
                             assert!(paths.iter().all(|path| !path.exists()));
                         }
                     }
@@ -1642,24 +1977,54 @@ fn check_inverse_oracle(mask: u64, paths: [std::path::PathBuf; 2], residual: &[i
     assert_eq!(word.wrapping_sub(mask) & ((1 << 50) - 1), expected);
 }
 
-fn check_normalization_oracle(masks: &[u64], paths: [std::path::PathBuf; 2], residual: &[i64]) {
-    let floors = residual.iter().map(|value| i128::from(value.div_euclid(4096)));
-    let energy = 1 + floors.clone().map(|value| value.pow(2) as u128).sum::<u128>();
+fn check_normalization_oracle(
+    masks: &[u64],
+    paths: &[std::path::PathBuf; 2],
+    residual: &[i64],
+    gamma: Option<&[i16; WIDTH]>,
+) {
+    let floors = residual
+        .iter()
+        .map(|value| i128::from(value.div_euclid(4096)));
+    let energy = 1 + floors
+        .clone()
+        .map(|value| value.pow(2) as u128)
+        .sum::<u128>();
     let exponent = energy.ilog2();
     let denominator = ((128 * energy) >> exponent) << exponent;
     let inverse = (((896u128) << 55) / denominator).isqrt() as i128;
-    assert!(floors.clone().any(|value| value < 0 && (value * inverse) % 4096 != 0));
-    let [left, right] = paths.map(|path| Zeroizing::new(fs::read(path).unwrap()));
+    assert!(floors
+        .clone()
+        .any(|value| value < 0 && (value * inverse) % 4096 != 0));
+    let [left, right] = paths
+        .each_ref()
+        .map(|path| Zeroizing::new(fs::read(path).unwrap()));
     assert_eq!(*left, *right);
     assert_eq!(left.len(), WIDTH * 8);
     assert_eq!(masks.len(), WIDTH);
     let ring = 1i128 << 50;
+    let mut negative_nonmultiple = false;
+    let mut differs_from_collapsed = false;
     for (lane, ((word, &mask), value)) in left.chunks_exact(8).zip(masks).zip(floors).enumerate() {
         let word = i128::from(u64::from_le_bytes(word.try_into().unwrap()));
         assert!(word < ring && i128::from(mask) < ring);
         let actual = (word - i128::from(mask)).rem_euclid(ring);
-        let expected = (value * inverse).div_euclid(4096).rem_euclid(ring);
-        assert_eq!(actual, expected, "lane {lane}");
+        let normalized = (value * inverse).div_euclid(4096);
+        let expected = if let Some(gamma) = gamma {
+            let code = i128::from(gamma[lane]);
+            let product = normalized * code;
+            let floor = product.div_euclid(4096);
+            negative_nonmultiple |= product < 0 && product % 4096 != 0;
+            differs_from_collapsed |= floor != (value * inverse * code).div_euclid(4096 * 4096);
+            floor
+        } else {
+            normalized
+        };
+        assert_eq!(actual, expected.rem_euclid(ring), "lane {lane}");
+    }
+    if gamma.is_some() {
+        assert!(negative_nonmultiple);
+        assert!(differs_from_collapsed);
     }
 }
 

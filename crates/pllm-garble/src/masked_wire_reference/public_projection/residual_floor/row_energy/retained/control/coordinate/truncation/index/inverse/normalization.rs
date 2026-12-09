@@ -4,6 +4,11 @@ use super::*;
 use crate::masked_wire_reference::elementwise_product as multiply;
 use arithmetic::{material, Context, Gate, Spec, Step};
 
+mod gamma;
+pub use gamma::{
+    AcceptedGamma, GammaDealer, GammaPosition, GammaResources, PublicGamma, PublicGammaPin,
+};
+
 const TILES: usize = WIDTH.div_ceil(MAX_LANES);
 const NORMALIZATION: Staging = Staging {
     ready: b"PLLMNR01",
@@ -198,9 +203,10 @@ impl NormalizationResources {
 }
 
 struct Custody<'b, Link> {
-    _masks: [arithmetic::OutputMasks<'b>; TILES],
+    masks: [arithmetic::OutputMasks<'b>; TILES],
     row: AcceptedPair<'b, Link>,
     binding: [u8; 32],
+    position: NormalizationPosition,
     _lease: Lease<'b>,
 }
 
@@ -294,17 +300,20 @@ impl<'b, Link: ControlLink> AcceptedInverse<'b, Link> {
         }
         live(deadline)?;
         Ok(NormalizationDealer(Some(Custody {
-            _masks: masks.map(|tile| tile.expect("complete scheduled coverage")),
+            masks: masks.map(|tile| tile.expect("complete scheduled coverage")),
             row,
             binding: schedule.binding,
+            position: next,
             _lease: lease,
         })))
     }
 }
 
 pub(in super::super::super::super::super::super) struct PendingNormalization<'b, Link> {
-    _outputs: [arithmetic::MaskedOutput<'b>; TILES],
+    outputs: [arithmetic::MaskedOutput<'b>; TILES],
     row: PrivateStage<'b, Link>,
+    binding: [u8; 32],
+    position: NormalizationPosition,
     _lease: Lease<'b>,
 }
 
@@ -387,43 +396,75 @@ impl<'b, Link: ControlLink> PendingInverse<'b, Link> {
             exchange(peer, &[contribution.as_bytes()], product_input, deadline)?;
             live(deadline)?;
             let product = product.finish(product_input).map_err(arithmetic_error)?;
-            let carry = floor.begin(product.values()).map_err(arithmetic_error)?;
-            exchange(peer, &[carry.as_bytes()], &mut incoming, deadline)?;
-            live(deadline)?;
-            drop(carry);
-            let Step::Frame(share) = floor.advance(&incoming).map_err(arithmetic_error)? else {
-                return Err(Error::Context);
-            };
-            exchange(peer, &[share.as_bytes()], &mut incoming, deadline)?;
-            live(deadline)?;
-            let Step::Output(output) = floor.advance(&incoming).map_err(arithmetic_error)? else {
-                return Err(Error::Context);
-            };
+            let output = finish_floor(
+                &mut floor,
+                product.values(),
+                &mut incoming,
+                peer,
+                deadline,
+                &mut exchange,
+            )?;
             for word in output.values() {
                 agreement.update(word.to_le_bytes());
             }
             *slot = Some(output);
         }
-        let confirmation = |sender| {
-            Zeroizing::new(<[u8; 32]>::from(
-                agreement.clone().chain_update([sender]).finalize(),
-            ))
-        };
-        let sent = confirmation(role);
-        let expected = confirmation(role ^ 1);
-        let mut incoming = Zeroizing::new([0; 32]);
-        live(deadline)?;
-        exchange(peer, &[&sent[..]], &mut incoming[..], deadline)?;
-        if *incoming != *expected {
-            return Err(Error::Context);
-        }
+        confirm(agreement, role, peer, deadline, &mut exchange)?;
         NORMALIZATION.stage(&mut row.link, schedule.binding, role, deadline)?;
         Ok(PendingNormalization {
-            _outputs: outputs.map(|tile| tile.expect("complete scheduled coverage")),
+            outputs: outputs.map(|tile| tile.expect("complete scheduled coverage")),
             row,
+            binding: schedule.binding,
+            position: next,
             _lease: lease,
         })
     }
+}
+
+fn finish_floor<'b, Peer>(
+    floor: &mut arithmetic::Party<'b>,
+    words: &[u64],
+    incoming: &mut [u8],
+    peer: &mut Peer,
+    deadline: Instant,
+    exchange: &mut impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+) -> Result<arithmetic::MaskedOutput<'b>, Error> {
+    let carry = floor.begin(words).map_err(arithmetic_error)?;
+    exchange(peer, &[carry.as_bytes()], incoming, deadline)?;
+    live(deadline)?;
+    drop(carry);
+    let Step::Frame(share) = floor.advance(incoming).map_err(arithmetic_error)? else {
+        return Err(Error::Context);
+    };
+    exchange(peer, &[share.as_bytes()], incoming, deadline)?;
+    live(deadline)?;
+    let Step::Output(output) = floor.advance(incoming).map_err(arithmetic_error)? else {
+        return Err(Error::Context);
+    };
+    Ok(output)
+}
+
+fn confirm<Peer>(
+    agreement: Sha256,
+    role: u8,
+    peer: &mut Peer,
+    deadline: Instant,
+    exchange: &mut impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let confirmation = |sender| {
+        Zeroizing::new(<[u8; 32]>::from(
+            agreement.clone().chain_update([sender]).finalize(),
+        ))
+    };
+    let sent = confirmation(role);
+    let expected = confirmation(role ^ 1);
+    let mut incoming = Zeroizing::new([0; 32]);
+    live(deadline)?;
+    exchange(peer, &[&sent[..]], &mut incoming[..], deadline)?;
+    if *incoming != *expected {
+        return Err(Error::Context);
+    }
+    Ok(())
 }
 
 impl<Link: ControlLink> PendingNormalization<'_, Link> {
@@ -472,6 +513,47 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
         .stage_normalization(normalization, &mut peer, exchange)?
         .wait_for_retirement()
     }
+
+    /// Run both signed floors and keep the second result on its original link
+    /// until retirement. The public source must come from local admission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_public_gamma<Peer>(
+        &mut self,
+        row: ProjectionRow<'_, '_>,
+        mut peer: Peer,
+        project: impl FnOnce(
+            &mut ProjectionRow<'_, '_>,
+            &mut Link,
+            &mut Peer,
+            Instant,
+        ) -> Result<(), Error>,
+        exchange_row: impl FnMut(&mut Peer, &[u8], usize, Instant) -> Result<Zeroizing<Vec<u8>>, Error>,
+        interval: IntervalPosition,
+        product: ProductPosition,
+        truncation: TruncationPosition,
+        index: IndexPosition,
+        inverse: InversePosition,
+        normalization: NormalizationPosition,
+        gamma: &PublicGamma<'_>,
+        next: GammaPosition,
+        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.stage_completed_inverse(
+            row,
+            &mut peer,
+            project,
+            exchange_row,
+            interval,
+            product,
+            truncation,
+            index,
+            inverse,
+            &mut exchange,
+        )?
+        .stage_normalization(normalization, &mut peer, &mut exchange)?
+        .stage_gamma(gamma, next, &mut peer, exchange)?
+        .wait_for_retirement()
+    }
 }
 
 #[cfg(test)]
@@ -485,7 +567,7 @@ impl<Link: ControlLink> AcceptedNormalization<'_, Link> {
         }
         Ok(Zeroizing::new(
             self.0
-                ._masks
+                .masks
                 .iter()
                 .flat_map(|tile| tile.values().iter().copied())
                 .collect(),
@@ -508,7 +590,7 @@ impl<Link: ControlLink> PendingNormalization<'_, Link> {
         }
         live(self.row.deadline)?;
         Ok(Zeroizing::new(
-            self._outputs
+            self.outputs
                 .iter()
                 .flat_map(|tile| tile.values().iter().copied())
                 .collect(),
