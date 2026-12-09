@@ -9,6 +9,169 @@ use serde_json::Value;
 
 const SENTINEL: u16 = 0x5555;
 
+mod softmax {
+    use super::super::{
+        exp_nonpositive_rn32_scratch_words, exp_nonpositive_rn32_with_scratch, softmax_row,
+        softmax_row_bf16_into, softmax_row_bf16_scratch_words, softmax_row_bf16_work,
+        stage_softmax_exponentials, Error, EXP_NONPOSITIVE_RN32_WORK,
+    };
+    use super::SENTINEL;
+
+    const SCRATCH_SENTINEL: u64 = 0xa5a5_a5a5_a5a5_a5a5;
+    include!("attention_bf16_softmax_vectors.in");
+
+    #[test]
+    fn exact_words_for_all_synthetic_causal_rows_and_numeric_edges() {
+        assert_eq!(CAUSAL.len(), 16);
+        assert_eq!(
+            CAUSAL.iter().map(|(_, expected)| expected.len()).sum::<usize>(),
+            72,
+        );
+        for (index, &(scores, expected)) in CAUSAL.iter().enumerate() {
+            assert_eq!(scores.len(), index % 8 + 1);
+            assert_eq!(expected.len(), scores.len());
+        }
+        for &(scores, expected) in EDGE.iter().chain(CAUSAL) {
+            let width = scores.len();
+            let words = softmax_row_bf16_scratch_words(width).unwrap();
+            let work = softmax_row_bf16_work(width).unwrap();
+            let mut output = vec![SENTINEL; width + 1];
+            let mut scratch = vec![SCRATCH_SENTINEL; words + 1];
+            softmax_row_bf16_into(scores, &mut output, &mut scratch, work).unwrap();
+            assert_eq!(&output[..width], expected, "{scores:04x?}");
+            assert_eq!(output[width], SENTINEL);
+            assert_eq!(&scratch[..words], vec![0; words]);
+            assert_eq!(scratch[words], SCRATCH_SENTINEL);
+        }
+    }
+
+    #[test]
+    fn max_prefers_positive_zero_and_exp_receives_full_rn32_deltas() {
+        for (scores, expected) in [
+            (&[0x8000][..], &[0][..]),
+            (&[0x8000, 0, 0x8000], &[0x8000_0000, 0, 0x8000_0000]),
+            (&[0xbf80, 0x3c24], &[0xbf81_4800, 0]),
+        ] {
+            let mut seen = Vec::new();
+            let width = scores.len();
+            let mut output = vec![SENTINEL; width];
+            let mut scratch = vec![0; softmax_row_bf16_scratch_words(width).unwrap()];
+            let work = softmax_row_bf16_work(width).unwrap();
+            softmax_row(
+                scores,
+                &mut output,
+                &mut scratch,
+                work,
+                |delta, scratch, allowance| {
+                    seen.push(delta.to_bits());
+                    assert_eq!(allowance, EXP_NONPOSITIVE_RN32_WORK);
+                    exp_nonpositive_rn32_with_scratch(delta, scratch, allowance)
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, expected);
+        }
+    }
+
+    #[test]
+    fn denominator_is_the_increasing_index_rn32_sum() {
+        let mut exp_scratch = vec![0; exp_nonpositive_rn32_scratch_words()];
+        let mut staged = [0; 3];
+        for &(scores, expected) in ORDERED_SUM {
+            let sum = stage_softmax_exponentials(
+                scores,
+                &mut exp_scratch,
+                &mut staged,
+                exp_nonpositive_rn32_with_scratch,
+            )
+            .unwrap();
+            assert_eq!(sum.to_bits(), expected);
+        }
+    }
+
+    #[test]
+    fn public_preflight_is_element_blind_and_preserves_buffers() {
+        let work = softmax_row_bf16_work(2).unwrap();
+        let words = softmax_row_bf16_scratch_words(2).unwrap();
+        let exp_words = exp_nonpositive_rn32_scratch_words();
+        assert_eq!(words, exp_words + 2);
+        assert_eq!(
+            softmax_row_bf16_work(usize::MAX / EXP_NONPOSITIVE_RN32_WORK),
+            Err(Error::WorkLimit),
+        );
+        assert_eq!(
+            softmax_row_bf16_scratch_words(usize::MAX),
+            Err(Error::WorkLimit),
+        );
+        let bad = [0x7fc1; 2];
+        let mut output = [SENTINEL; 2];
+        let mut scratch = vec![SCRATCH_SENTINEL; words];
+        for (scores, out, capacity, limit, error) in [
+            (&[][..], 2, words, work, Error::Geometry),
+            (&bad, 1, words, work, Error::Capacity),
+            (&bad, 2, exp_words - 1, work, Error::Capacity),
+            (&bad, 2, words - 1, work, Error::Capacity),
+            (&bad, 2, words, work - 1, Error::WorkLimit),
+        ] {
+            assert_eq!(
+                softmax_row_bf16_into(scores, &mut output[..out], &mut scratch[..capacity], limit),
+                Err(error),
+            );
+            assert_eq!(output, [SENTINEL; 2]);
+            assert_eq!(scratch, vec![SCRATCH_SENTINEL; words]);
+        }
+        softmax_row_bf16_into(&[0; 2], &mut output, &mut scratch, work).unwrap();
+        assert_eq!(output, [0x3f00; 2]);
+        assert_eq!(scratch, vec![0; words]);
+    }
+
+    #[test]
+    fn late_input_delta_and_exp_refusals_withhold_output_and_wipe_active_scratch() {
+        let work = softmax_row_bf16_work(3).unwrap();
+        let mut output = [SENTINEL; 4];
+        for scores in [
+            &[0, 0, 0xff81][..], // Last input fails the max pass.
+            &[0x7f7f, 0xff7f],   // Last finite score overflows RN32 subtraction.
+        ] {
+            let words = softmax_row_bf16_scratch_words(scores.len()).unwrap();
+            let mut scratch = vec![SCRATCH_SENTINEL; words + 1];
+            assert_eq!(
+                softmax_row_bf16_into(scores, &mut output, &mut scratch, work),
+                Err(Error::NonFinite),
+            );
+            assert_eq!(output, [SENTINEL; 4]);
+            assert_eq!(&scratch[..words], vec![0; words]);
+            assert_eq!(scratch[words], SCRATCH_SENTINEL);
+        }
+
+        let words = softmax_row_bf16_scratch_words(3).unwrap();
+        let mut scratch = vec![SCRATCH_SENTINEL; words + 1];
+        let mut calls = 0;
+        let result = softmax_row(
+            &[0, 0xbf80, 0xc000],
+            &mut output,
+            &mut scratch,
+            work,
+            |delta, exp_scratch, allowance| {
+                calls += 1;
+                if calls == 3 {
+                    // Simulate an inconclusive final exp after two real successful calls.
+                    assert_eq!(delta.to_bits(), 0xc000_0000);
+                    exp_scratch[0] = SCRATCH_SENTINEL;
+                    Err(Error::TieMismatch)
+                } else {
+                    exp_nonpositive_rn32_with_scratch(delta, exp_scratch, allowance)
+                }
+            },
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(result, Err(Error::TieMismatch));
+        assert_eq!(output, [SENTINEL; 4]);
+        assert_eq!(&scratch[..words], vec![0; words]);
+        assert_eq!(scratch[words], SCRATCH_SENTINEL);
+    }
+}
+
 fn word(value: &Value) -> u32 {
     u32::from_str_radix(value.as_str().unwrap(), 16).unwrap()
 }

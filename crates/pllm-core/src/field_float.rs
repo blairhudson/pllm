@@ -45,6 +45,7 @@ pub use local_bf16::{
 mod attention_bf16;
 pub use attention_bf16::{
     context_row_bf16_into, context_row_bf16_work, score_row_bf16_into, score_row_bf16_work,
+    softmax_row_bf16_into, softmax_row_bf16_scratch_words, softmax_row_bf16_work,
 };
 
 mod rms_norm;

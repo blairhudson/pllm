@@ -1,12 +1,13 @@
-//! Clear, model-neutral attention contractions, not an attention executor.
+//! Clear, model-neutral attention row arithmetic, not an attention executor.
 //!
-//! Implements numeric-source-recovery §3.2 D32 and §3.3 steps 3/4 only. Caller
-//! selects visible rows and supplies alpha/probabilities; none establish source
-//! authority, softmax authenticity, GQA/mask/cache policy or a model profile.
+//! Caller selects the visible prefix and supplies the contraction scale; these
+//! routines establish no source authority, GQA/mask/cache policy or model profile.
 use super::{
-    add_rn32, dot_bf16_rn32, dot_bf16_rn32_work, f32_to_bf16, mul_rn32,
-    promote_bf16, Error, FINITE_R32_WORK,
+    add_rn32, div_rn32, dot_bf16_rn32, dot_bf16_rn32_work,
+    exp_nonpositive_rn32_scratch_words, exp_nonpositive_rn32_with_scratch, f32_to_bf16,
+    mul_rn32, promote_bf16, Error, EXP_NONPOSITIVE_RN32_WORK, FINITE_R32_WORK,
 };
+use crate::kernel_support::WipeGuard;
 
 // Reuse the complete local-dot allowance for each output, including its two
 // primitive calls and 2048 OTHER units per term. Its fixed 4096 covers inner
@@ -140,6 +141,107 @@ pub fn context_row_bf16_into(
         active.fill(0);
     }
     result
+}
+
+/// Caller scratch in `u64` words: one scalar exp workspace and one staging
+/// word per visible score. Excludes scalar locals and hidden stack copies.
+pub fn softmax_row_bf16_scratch_words(width: usize) -> Result<usize, Error> {
+    geometry(1, width)?;
+    width
+        .checked_add(exp_nonpositive_rn32_scratch_words())
+        .ok_or(Error::WorkLimit)
+}
+
+/// Worst-case logical work for a visible row, independent of score contents.
+/// Each element pays for exp, three finite RN32 ops, both promotions, max
+/// comparison, conversion, staging, publication and row-scratch wipe.
+/// Fixed slack includes shape/control and an extra wipe of the 82-word exp
+/// workspace (even if input validation fails before exp's guard is armed).
+pub fn softmax_row_bf16_work(width: usize) -> Result<usize, Error> {
+    softmax_row_bf16_scratch_words(width)?;
+    let per_element = EXP_NONPOSITIVE_RN32_WORK + 3 * FINITE_R32_WORK + OTHER_PER_OUTPUT;
+    width
+        .checked_mul(per_element)
+        .and_then(|n| n.checked_add(OTHER_FIXED))
+        .ok_or(Error::WorkLimit)
+}
+
+/// Softmax over one nonempty, already-masked visible BF16 row. Uses a finite
+/// numerical max (+0 wins a tie with -0), RN32 score-minus-max, certified RN32
+/// exp, increasing-index RN32 sum from +0, then RN32 division and BF16 cast.
+/// Underflow is gradual; returned BF16 words are not renormalized.
+///
+/// Width, work and both buffer capacities are checked without visiting scores.
+/// Errors leave all output untouched, including subtraction overflow and
+/// inconclusive exp. Once admitted, active scratch is wiped on success, error
+/// or ordinary unwind. Spare tails are untouched. Clear local arithmetic only;
+/// numeric errors do not authorize private online abort.
+pub fn softmax_row_bf16_into(
+    scores: &[u16],
+    output: &mut [u16],
+    scratch: &mut [u64],
+    work_limit: usize,
+) -> Result<(), Error> {
+    softmax_row(
+        scores,
+        output,
+        scratch,
+        work_limit,
+        exp_nonpositive_rn32_with_scratch,
+    )
+}
+
+fn softmax_row(
+    scores: &[u16],
+    output: &mut [u16],
+    scratch: &mut [u64],
+    work_limit: usize,
+    exp: impl FnMut(f32, &mut [u64], usize) -> Result<f32, Error>,
+) -> Result<(), Error> {
+    let width = scores.len();
+    let scratch_words = softmax_row_bf16_scratch_words(width)?;
+    let work = softmax_row_bf16_work(width)?;
+    if scratch.len() < scratch_words {
+        return Err(Error::Capacity);
+    }
+    preflight(work, width, output.len(), work_limit)?;
+
+    let guard = WipeGuard::new(&mut scratch[..scratch_words]);
+    let (exp_scratch, staged) = guard.words.split_at_mut(exp_nonpositive_rn32_scratch_words());
+    let sum = stage_softmax_exponentials(scores, exp_scratch, staged, exp)?;
+    for slot in staged.iter_mut() {
+        let exponential = f32::from_bits(*slot as u32);
+        *slot = u64::from(f32_to_bf16(div_rn32(exponential, sum)?)?);
+    }
+    for (output, &word) in output[..width].iter_mut().zip(staged.iter()) {
+        *output = word as u16;
+    }
+    Ok(())
+}
+
+fn stage_softmax_exponentials(
+    scores: &[u16],
+    exp_scratch: &mut [u64],
+    staged: &mut [u64],
+    mut exp: impl FnMut(f32, &mut [u64], usize) -> Result<f32, Error>,
+) -> Result<f32, Error> {
+    let mut maximum = promote_bf16(scores[0])?;
+    for &score in &scores[1..] {
+        let score = promote_bf16(score)?;
+        // On finite inputs only, total_cmp is numerical with -0 before +0.
+        if score.total_cmp(&maximum).is_gt() {
+            maximum = score;
+        }
+    }
+    let negative_max = f32::from_bits(maximum.to_bits() ^ 0x8000_0000);
+    let mut sum = f32::from_bits(0);
+    for (&score, slot) in scores.iter().zip(staged.iter_mut()) {
+        let delta = add_rn32(promote_bf16(score)?, negative_max)?;
+        let exponential = exp(delta, exp_scratch, EXP_NONPOSITIVE_RN32_WORK)?;
+        sum = add_rn32(sum, exponential)?;
+        *slot = u64::from(exponential.to_bits());
+    }
+    Ok(sum)
 }
 
 #[cfg(test)]
