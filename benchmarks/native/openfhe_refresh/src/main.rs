@@ -1,14 +1,26 @@
-use std::{collections::BTreeSet, env, process::ExitCode};
+use std::{
+    collections::BTreeSet,
+    env,
+    io::{self, Read, Write},
+    process::ExitCode,
+};
 
 const SLOTS: usize = 8;
 const Q_LIMBS: usize = 25;
 const P_LIMBS: usize = 9;
 const RING: u64 = 65536;
 const SLOT_TOLERANCE: f64 = 1e-5;
+const RESIDUAL_SLOTS: usize = 4096;
 
 unsafe extern "C" {
     fn pllm_openfhe_check_ingress(slots: *const f64, decoded: *mut f64, count: usize) -> i32;
     fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize) -> u32;
+    fn pllm_openfhe_check_residual(
+        projection: *const f64,
+        residual: *const f64,
+        output: *mut f64,
+        count: usize,
+    ) -> i32;
 }
 
 fn check_ingress() -> Result<(), &'static str> {
@@ -70,12 +82,54 @@ fn inspect_profile() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_residual() -> Result<(), &'static str> {
+    // This harness protocol accepts only two full, generated real-slot vectors.
+    let mut bytes = vec![0_u8; 2 * RESIDUAL_SLOTS * size_of::<f64>()];
+    let mut input = io::stdin().lock();
+    input
+        .read_exact(&mut bytes)
+        .map_err(|_| "short residual fixture")?;
+    if input.read(&mut [0]).map_err(|_| "residual fixture I/O")? != 0 {
+        return Err("trailing residual fixture bytes");
+    }
+    let slots: Vec<_> = bytes
+        .chunks_exact(size_of::<f64>())
+        .map(|word| f64::from_le_bytes(word.try_into().unwrap()))
+        .collect();
+    if slots.iter().any(|&slot| !(-1.0..=1.0).contains(&slot)) {
+        return Err("residual fixture slot is outside [-1, 1]");
+    }
+    let (projection, residual) = slots.split_at(RESIDUAL_SLOTS);
+    let mut output = vec![f64::NAN; RESIDUAL_SLOTS];
+    // Both input slices and the distinct output buffer have exactly `count` slots.
+    let status = unsafe {
+        pllm_openfhe_check_residual(
+            projection.as_ptr(),
+            residual.as_ptr(),
+            output.as_mut_ptr(),
+            output.len(),
+        )
+    };
+    if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
+        return Err("OpenFHE residual conformance failed");
+    }
+    let mut reply = Vec::with_capacity(output.len() * size_of::<f64>());
+    for slot in output {
+        reply.extend_from_slice(&slot.to_le_bytes());
+    }
+    io::stdout()
+        .lock()
+        .write_all(&reply)
+        .map_err(|_| "could not write the terminal residual output")
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [mode] if mode == "ingress" => check_ingress(),
         [mode] if mode == "profile" => inspect_profile(),
-        _ => Err("usage: pllm-openfhe-refresh-probe <ingress|profile>"),
+        [mode] if mode == "residual-add-v1" => check_residual(),
+        _ => Err("usage: pllm-openfhe-refresh-probe <ingress|profile|residual-add-v1>"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

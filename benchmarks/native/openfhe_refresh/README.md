@@ -42,3 +42,17 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
   It does not generate keys, precompute bootstrap transforms, or encrypt
   anything. See the [qualification notes](../../../paper/methods/rust-he-backend-qualification.md)
   for the lifetime admission and oracle requirements before refresh.
+- `residual-add-v1` is used by the shared SEAL/OpenFHE experiment. Both
+  adapters encrypt an independently computed dense projection fixture and
+  the original residual. They consume one projection level, downswitch the
+  residual, add at the matched scale, and decrypt only the sum. OpenFHE's
+  adapter is in-process inside its local Rust probe; this command does not
+  exercise remote key custody, full attention, or refresh.
+
+```sh
+PYTHONPATH=python .venv/bin/python -m examples.benchmarks.qwen_ckks_backend_residual \
+  --openfhe-probe "$work/cargo/release/pllm-openfhe-refresh-probe"
+```
+
+Use `--backend seal` to run without OpenFHE. `--require-refresh` currently
+refuses either shallow profile before session setup.

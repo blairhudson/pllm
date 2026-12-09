@@ -91,12 +91,24 @@ def _repeat(arithmetic, plane):
     return plane.ravel().tolist() * (arithmetic.encoder.slot_count() // plane.size)
 
 
-def _packed_residual(client, residual_input, rows):
-    if residual_input.shape != (rows, INPUT_WIDTH) or not np.isfinite(residual_input).all():
-        raise ValueError("input differs from the fixed CKKS residual block schedule")
+def pack_diagonal_zero(block, slots):
+    """Pack a feature block at diagonal zero and repeat it across CKKS slots."""
+    tile_size = FEATURES * POSITIONS * ROWS
+    if (block.ndim != 2 or not 1 <= len(block) <= ROWS or block.shape[1] != FEATURES
+            or slots < tile_size or slots % tile_size or not np.isfinite(block).all()):
+        raise ValueError("input differs from the CKKS diagonal-zero layout")
     plane = np.zeros((FEATURES, POSITIONS, ROWS))
-    plane[:, 0, :rows] = residual_input[:, OUTPUT_CHANNEL_OFFSET:OUTPUT_CHANNEL_OFFSET + FEATURES].T
-    return _repeat(client, plane)
+    plane[:, 0, :len(block)] = block.T
+    return plane.ravel().tolist() * (slots // tile_size)
+
+
+def _packed_residual(client, residual_input, rows):
+    if residual_input.shape != (rows, INPUT_WIDTH):
+        raise ValueError("input differs from the fixed CKKS residual block schedule")
+    block = residual_input[:, OUTPUT_CHANNEL_OFFSET:OUTPUT_CHANNEL_OFFSET + FEATURES]
+    if not np.isfinite(residual_input[:, :OUTPUT_CHANNEL_OFFSET]).all():
+        raise ValueError("input differs from the fixed CKKS residual block schedule")
+    return pack_diagonal_zero(block, client.encoder.slot_count())
 
 
 def _layout(ordinal):

@@ -275,9 +275,19 @@ decryption; an evaluator only receives public evaluation material.
 
 Reuse the [CKKS arithmetic boundary](../../python/pllm/runtime/ckks_reference.py)
 and [client/evaluator split](../../python/pllm/runtime/ckks_provider.py).
-The first portability slice should use the same generated residual and
-dense oracle across adapters. Expose only the public slot layout, admitted
-level/scale state, and arithmetic that slice needs. Backend-dependent
+The [first portability slice](../../examples/benchmarks/qwen_ckks_backend_residual.py)
+uses the same generated residual, slot packing, and dense oracle across
+adapters. Both SEAL 4.3.3 and OpenFHE 1.6.1 met the `5×10⁻⁵` absolute
+tolerance across all 4096 slots per phase, including repeats and padding
+(prefill four, decode one). Representative maximum errors across phases
+were `1.14×10⁻⁸` and `1.94×10⁻⁷`, respectively. Both consume one level on
+the encrypted dense projection fixture, switch the residual down, and open
+only the sum. A refresh requirement refuses both shallow profiles before
+session setup. This is local residual-add evidence; the projection fixture
+is computed in the clear and OpenFHE's evaluator runs inside the local probe.
+
+Expose only the public slot layout, admitted level/scale state, and
+arithmetic the experiment needs. Backend-dependent
 rescale corrections still need to be explicit: for example, the current
 NEXUS schedule reads SEAL's dropped primes to compensate for scale
 normalization. Preserve that numeric recipe when moving parameter access

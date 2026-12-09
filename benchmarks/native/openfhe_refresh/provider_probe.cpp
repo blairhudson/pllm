@@ -2,6 +2,7 @@
 #include "scheme/ckksrns/ckksrns-fhe.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -16,6 +17,7 @@ using Context = CryptoContextImpl<DCRTPoly>;
 
 static_assert(NATIVEINT == 64);
 static_assert(PARTIAL_SUM_RADIX == 4);
+constexpr std::size_t residual_slots = 4096;
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -148,6 +150,58 @@ uint32_t inspect_refresh_profile(uint64_t* limbs) {
     return qp->GetModulus().GetMSB();
 }
 
+// This evaluator receives ciphertexts and a public context, with no decryption key.
+Ciphertext<DCRTPoly> add_residual(const CryptoContext<DCRTPoly>& context,
+                                 const Ciphertext<DCRTPoly>& projection,
+                                 const Ciphertext<DCRTPoly>& residual) {
+    constexpr double target_scale = 0x1p40;
+    auto depleted = context->Rescale(context->EvalMult(projection, 1.0));
+    const auto drift = std::abs(depleted->GetScalingFactor() / target_scale - 1);
+    require(depleted->GetLevel() == 1 && depleted->GetNoiseScaleDeg() == 1 && drift <= 0.0001,
+            "projection differs from the level-zero residual profile");
+    depleted->SetScalingFactor(target_scale);
+    auto aligned = context->LevelReduce(residual, nullptr, 1);
+    require(aligned->GetLevel() == depleted->GetLevel() && aligned->GetNoiseScaleDeg() == 1 &&
+                aligned->GetScalingFactor() == depleted->GetScalingFactor(),
+            "residual modulus switch changed the scale or missed the target level");
+    return context->EvalAdd(depleted, aligned);
+}
+
+void check_residual(const double* projection, const double* residual, double* decoded) {
+    CCParams<CryptoContextCKKSRNS> params;
+    params.SetRingDim(8192);
+    params.SetBatchSize(residual_slots);
+    params.SetMultiplicativeDepth(1);
+    params.SetFirstModSize(50);
+    params.SetScalingModSize(40);
+    params.SetScalingTechnique(FIXEDMANUAL);
+    params.SetKeySwitchTechnique(BV);
+    params.SetSecurityLevel(HEStd_128_classic);
+    params.SetSecretKeyDist(UNIFORM_TERNARY);
+    auto context = GenCryptoContext(params);
+    require(context->GetRingDimension() == 8192 &&
+                context->GetCryptoParameters()->GetElementParams()->GetParams().size() == 2,
+            "unexpected residual basis shape");
+    context->Enable(PKE);
+    context->Enable(LEVELEDSHE);
+    const auto keys = context->KeyGen();
+    const auto encrypt = [&](const double* slots) {
+        const std::vector<double> values(slots, slots + residual_slots);
+        return context->Encrypt(keys.publicKey, context->MakeCKKSPackedPlaintext(values));
+    };
+    const auto ciphertext = add_residual(context, encrypt(projection), encrypt(residual));
+    require(ciphertext->GetElements().size() == 2 &&
+                ciphertext->GetElements().front().GetNumOfElements() == 1 &&
+                ciphertext->GetLevel() == 1 && ciphertext->GetNoiseScaleDeg() == 1 &&
+                ciphertext->GetScalingFactor() == 0x1p40,
+            "residual ciphertext has an unexpected size, scale or level");
+    Plaintext output;
+    require(context->Decrypt(keys.secretKey, ciphertext, &output).isValid, "terminal decryption failed");
+    const auto& actual = output->GetRealPackedValue();
+    require(actual.size() == residual_slots, "wrong residual slot layout");
+    std::copy(actual.begin(), actual.end(), decoded);
+}
+
 }  // namespace
 
 // Rust supplies eight input and eight output slots, in separate buffers.
@@ -178,5 +232,21 @@ extern "C" uint32_t pllm_openfhe_inspect_refresh_profile(uint64_t* limbs, std::s
         return 0;
     } catch (...) {
         return 0;
+    }
+}
+
+extern "C" int pllm_openfhe_check_residual(
+    const double* projection, const double* residual, double* output, std::size_t count) noexcept {
+    if (count != residual_slots) {
+        return 1;
+    }
+    try {
+        check_residual(projection, residual, output);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
     }
 }
