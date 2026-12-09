@@ -997,11 +997,38 @@ It excludes bandwidth, key generation, smaller batches, tape writes and
 online peer exchanges. Public checkpoint staging does not remove these fresh
 one-use records from full-request accounting.
 
+The [description-only Linear-floor comparison](../../examples/papers/fusefss_resource_quote.py)
+prices both lowerings on the same pinned request and TensorV1 chunks. Body
+Linear nodes floor their padded outputs, so this walk covers **5+5 body rows**
+and 3,345,152 Linear floor lanes, including the head. The nominal 4+5
+active-prefix count is a separate projection.
+
+| Complete quoted resource | Joined ARS | Truncation then sign extension |
+| --- | ---: | ---: |
+| Fresh material across both holders (bytes) | 33,105,059,472 | 31,124,729,488 |
+| Material packet upper bound across both holders (bytes) | 40,568,481,584 | 39,390,988,080 |
+| Tape and replay-guard disk bound across both holders (bytes) | 47,125,050,768 | 46,215,169,424 |
+| Peer-frame bytes across both holders | 6,082,488,008 | 6,725,052,712 |
+| Cumulative work (units) | 223,002,376,158 | 228,111,336,070 |
+| Material records per holder | 26,592,302 | 29,937,454 |
+| Minimum serial material ACKs across both holders | 831,010 | 935,546 |
+| ACK-only lower bound at 30 ms RTT (hours) | 6.93 | 7.80 |
+
+Split floor saves 6.0% fresh material but adds peer traffic, work, and serial
+acknowledgements. The comparison completed under the descriptive limits; it
+did not perform topology admission, launch roles, or measure WAN performance.
+Execution still uses joined ARS.
+
 ```sh
 env -u PYTHONPATH HF_HUB_OFFLINE=1 .venv/bin/python \
   examples/papers/fusefss_resource_quote.py --workload paper-4x2 \
   --work-policy mixed-work-40 --observe-peer-frames \
   --output target/fusefss-paper-4x2-extended-quote.json
+
+env -u PYTHONPATH HF_HUB_OFFLINE=1 .venv/bin/python \
+  examples/papers/fusefss_resource_quote.py --workload paper-4x2 \
+  --work-policy mixed-work-40 --observe-peer-frames --floor-policy compare-linear \
+  --output target/fusefss-paper-4x2-linear-floor-comparison.json
 
 env -u PYTHONPATH HF_HUB_OFFLINE=1 HF_HUB_CACHE="$HOME/.cache/huggingface/hub" \
   PLLM_RUN_FSS_TOPOLOGY_ADMISSION=1 .venv/bin/python -m pytest -o pythonpath= -s \
