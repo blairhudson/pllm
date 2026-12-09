@@ -242,13 +242,25 @@ impl<'a> TiledProjection<'a> {
         layout: Layout,
         material: MaterialEncoding,
     ) -> Result<ProjectionRow<'_, 'a>, Error> {
-        first.checked_add(self.lanes as u64).ok_or(Error::Domain)?;
-        let binding =
-            binding_with_material(self.context(session, first), self.lanes, layout, material);
+        self.row_with_context(self.context(session, first), layout, material)
+    }
+
+    fn row_with_context(
+        &self,
+        context: Context,
+        layout: Layout,
+        material: MaterialEncoding,
+    ) -> Result<ProjectionRow<'_, 'a>, Error> {
+        context
+            .first_tensor_index
+            .checked_add(self.lanes as u64)
+            .ok_or(Error::Domain)?;
+        let binding = binding_with_material(context, self.lanes, layout, material);
         Ok(ProjectionRow {
             projection: self,
-            session,
-            first,
+            context,
+            session: context.session,
+            first: context.first_tensor_index,
             layout,
             material,
             binding,
@@ -275,6 +287,7 @@ impl<'a> TiledProjection<'a> {
 /// trusted issuer. The combined frame binds the ordered per-tile issuances.
 pub struct ProjectionRow<'p, 'a> {
     projection: &'p TiledProjection<'a>,
+    context: Context,
     session: [u8; 32],
     first: u64,
     layout: Layout,
@@ -294,9 +307,10 @@ impl ProjectionRow<'_, '_> {
             .get(self.next)?
             .geometry
             .input_elements();
-        let context = self
-            .projection
-            .context(self.session, self.first + (self.next * MAX_LANES) as u64);
+        let context = Context {
+            first_tensor_index: self.first + (self.next * MAX_LANES) as u64,
+            ..self.context
+        };
         Some((context, lanes))
     }
 

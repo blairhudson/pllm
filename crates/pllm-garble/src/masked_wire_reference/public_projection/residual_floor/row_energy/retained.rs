@@ -8,6 +8,8 @@ pub(in crate::masked_wire_reference) const WIDTH: usize = 896;
 pub const GENERATED_ENERGY_GUARD: u64 = 15_032;
 
 mod control;
+mod owned;
+pub use owned::{LocalGeneratedEnergy, LocalGeneratedRequest};
 pub use control::{
     AcceptedGamma, AcceptedIndex, AcceptedInterval, AcceptedInverse, AcceptedNormalization,
     AcceptedPair, AcceptedProduct, AcceptedTruncation, ControlFrame, ControlLink, EvaluatorRequest,
@@ -94,13 +96,18 @@ impl EnergyProfile {
     fn bind_addend(self, release: &mut Release) {
         // The first retained frame must refuse a different profile before
         // reading floor or square material. Legacy residual bytes stay exact.
-        if let Self::Generated(commitment) = self {
-            release.binding = Sha256::new()
+        release.binding = self.addend_binding(release.binding);
+    }
+
+    fn addend_binding(self, projection_binding: [u8; 32]) -> [u8; 32] {
+        match self {
+            Self::Legacy => projection_binding,
+            Self::Generated(commitment) => Sha256::new()
                 .chain_update(b"pllm.sigma.generated-rmsnorm-addend.v1\0")
-                .chain_update(release.binding)
+                .chain_update(projection_binding)
                 .chain_update(commitment)
                 .finalize()
-                .into();
+                .into(),
         }
     }
 }
@@ -176,7 +183,7 @@ impl<'b> Admission<'b> {
 
     /// Admit the generated-only native producer at a locally pinned site.
     /// Managed request transport continues to use its legacy admission.
-    pub fn new_generated(
+    fn new_generated(
         position: Position,
         projection: &TiledProjection<'_>,
         pin: GeneratedEnergyPin,
@@ -250,21 +257,39 @@ impl<'b> Admission<'b> {
             .projection
             .validate_energy_inputs(residual_q24, self.profile.guard())?;
         let width = row.projection.outputs;
+        let storage = self.reserve_dealer(width)?;
+        project(&mut row)?;
+        let (wire, residual, addend) =
+            row.prepare_floor_input(residual_q24, |release| self.profile.bind_addend(release))?;
+        let mut prepared = self.prepare_backing(position, wire, residual, limit, storage)?;
+        prepared.addend = addend;
+        Ok(prepared)
+    }
+
+    fn reserve_dealer(&self, width: usize) -> Result<DealerStorage<'b>, Error> {
         let count = width.div_ceil(MAX_LANES);
         let staging = self
             .budget
             .reserve(frame_bytes(width)? + count * size_of::<TilePackets<'_>>())
             .map_err(arithmetic_error)?;
-        let mut floors = Floors::reserve::<DealerInput<'_>>(count, self.budget)?;
-        project(&mut row)?;
-        let (mut wire, residual, addend) =
-            row.prepare_floor_input(residual_q24, |release| self.profile.bind_addend(release))?;
+        let floors = Floors::reserve::<DealerInput<'_>>(count, self.budget)?;
+        Ok(DealerStorage { floors, staging })
+    }
+
+    fn prepare_backing(
+        &self,
+        position: Position,
+        mut wire: Wire,
+        residual: Release,
+        limit: u64,
+        DealerStorage { mut floors, staging }: DealerStorage<'b>,
+    ) -> Result<Prepared<'b>, Error> {
         let binding = bind(
             position,
             self.source,
             self.issuance,
             &mut wire,
-            width,
+            residual.masks.len(),
             self.profile,
             limit,
         );
@@ -272,7 +297,7 @@ impl<'b> Admission<'b> {
             floors.tiles.push(floor);
         })?;
         Ok(Prepared {
-            addend,
+            addend: Vec::new(),
             tiles,
             pending: DealerPending(DealerInput {
                 binding,
@@ -357,17 +382,32 @@ impl<'b> Admission<'b> {
         role: u8,
         storage: EvaluatorStorage<'b>,
         addend: &[u8],
+        (read, exchange): (
+            impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+            impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+        ),
+    ) -> Result<(Completed<'b>, Ready<'b>), Error> {
+        let (wire, residual) =
+            row.channel_floor_input(addend, |release| self.profile.bind_addend(release))?;
+        self.evaluate_backing(position, wire, residual, role, storage, (read, exchange))
+    }
+
+    fn evaluate_backing(
+        &self,
+        position: Position,
+        mut wire: Wire,
+        residual: Release,
+        role: u8,
+        storage: EvaluatorStorage<'b>,
         (read, mut exchange): (
             impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
             impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
         ),
     ) -> Result<(Completed<'b>, Ready<'b>), Error> {
-        let width = row.projection.outputs;
+        let width = residual.masks.len();
         let guard = self.profile.guard();
         let limit = energy_limit(width, guard)?;
         let EvaluatorStorage { mut floors, ready } = storage;
-        let (mut wire, residual) =
-            row.channel_floor_input(addend, |release| self.profile.bind_addend(release))?;
         let binding = bind(
             position,
             self.source,
@@ -465,6 +505,11 @@ struct Floors<'b, Tile> {
 struct EvaluatorStorage<'b> {
     floors: Floors<'b, arithmetic::MaskedOutput<'b>>,
     ready: Lease<'b>,
+}
+
+struct DealerStorage<'b> {
+    floors: Floors<'b, arithmetic::OutputMasks<'b>>,
+    staging: Lease<'b>,
 }
 
 impl<'b, Tile> Floors<'b, Tile> {
