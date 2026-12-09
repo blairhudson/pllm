@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from .ckks_reference import sum_rotated
 from .ckks_softmax import reciprocal
 
 PERIOD = 8
@@ -147,20 +148,16 @@ class InterleavedGQACache(_InterleavedKV):
         a = self.arithmetic
         cache = self._state[1][family]
         if family == "key":
-            result = a.multiply(x, cache[index])
-            for stride in self.SCORE_REDUCTION:
-                result = a.add(result, a.rotate(result, stride))
             # Only chunk zero of each head is read: other chunk positions can
             # cross the head boundary during the unmasked reduction.
-            return result
+            return sum_rotated(a, a.multiply(x, cache[index]), self.SCORE_REDUCTION, doubling=True)
 
         first = index * self.FEATURES
         products = (
             a.multiply(self._rotate(x, self.KEY_TILE * feature), cache[first + feature])
             for feature in range(self.FEATURES)
         )
-        result = reduce(a.add, products)
-        return a.add(result, self._rotate(result, 1))
+        return sum_rotated(a, reduce(a.add, products), (self.LANES,))
 
     @classmethod
     def read_count(cls, family, active):

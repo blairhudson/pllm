@@ -137,6 +137,25 @@ class Arithmetic:
         return result
 
 
+def sum_rotated(arithmetic, ciphertext, steps, *, doubling=False):
+    """Reduce packed CKKS lanes with a public, ordered rotation schedule.
+
+    The sequential form sums rotations of the input by prefix sums of steps
+    (including zero); the doubling form sums all subset offsets. Each step
+    uses one declared rotation and one addition, with no rescale or opening.
+    The caller owns the packing and must mask or select the valid result lanes.
+    """
+    if doubling:
+        for step in steps:
+            ciphertext = arithmetic.add(ciphertext, arithmetic.rotate(ciphertext, step))
+        return ciphertext
+    result = shifted = ciphertext
+    for step in steps:
+        shifted = arithmetic.rotate(shifted, step)
+        result = arithmetic.add(result, shifted)
+    return result
+
+
 class Provider:
     def __init__(self, seal, context, public, galois, relin, directory,
                  parameters, session, binding, queries):

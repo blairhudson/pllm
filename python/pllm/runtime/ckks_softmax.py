@@ -6,7 +6,10 @@ delta1=1, delta2=2, and unit-factor Goldschmidt iterations are PLLM adaptations.
 """
 from __future__ import annotations
 
+from itertools import repeat
 from time import perf_counter
+
+from .ckks_reference import sum_rotated
 
 BOUND = 0.125
 DEPTH = 14
@@ -24,11 +27,7 @@ THOR_EXP = (
 def row_sum(a, x, width):
     # Repeated rows occupy all slots. Sequential one-step rotation needs only
     # one evaluation key and never reads a data-dependent address.
-    result, shifted = x, x
-    for _ in range(1, width):
-        shifted = a.rotate(shifted, 1)
-        result = a.add(result, shifted)
-    return result
+    return sum_rotated(a, x, repeat(1, width - 1))
 
 
 def double_to(a, x, factor):

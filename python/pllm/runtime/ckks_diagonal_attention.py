@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from .ckks_reference import sum_rotated
+
 POSITIONS = 8
 FEATURES = 64
 HALF = POSITIONS * POSITIONS * FEATURES
@@ -20,9 +22,7 @@ _KEY = (_ROW[:, None] + _ROW) % POSITIONS
 def evaluate(arithmetic, packed, *, scores):
     """Multiply the two operand halves and reduce along features or diagonals."""
     result = arithmetic.multiply(packed, arithmetic.rotate(packed, HALF))
-    for step in SCORE_ROTATIONS if scores else VALUE_ROTATIONS:
-        result = arithmetic.add(result, arithmetic.rotate(result, step))
-    return result
+    return sum_rotated(arithmetic, result, SCORE_ROTATIONS if scores else VALUE_ROTATIONS, doubling=True)
 
 
 def _pad(matrix, columns):

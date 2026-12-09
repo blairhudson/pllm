@@ -1,10 +1,12 @@
 """Fixed encrypted upper-diagonal attention, with only the context decrypted."""
 
 import math
+from itertools import repeat
 
 import numpy as np
 
 from .ckks_diagonal_attention import FEATURES, POSITIONS
+from .ckks_reference import sum_rotated
 from .ckks_softmax import NEXUS_DENOMINATOR, THOR_EXP, polynomial, reciprocal, repeated_square
 
 ROWS = 4
@@ -28,14 +30,6 @@ _KEY = (_DIAGONAL[:, None] + _ROW) % POSITIONS
 def _repeat(arithmetic, plane):
     plane = np.broadcast_to(plane, (FEATURES, POSITIONS, ROWS))
     return plane.ravel().tolist() * (arithmetic.encoder.slot_count() // plane.size)
-
-
-def _sum(a, x, stride, count):
-    result, shifted = x, x
-    for _ in range(count - 1):
-        shifted = a.rotate(shifted, stride)
-        result = a.add(result, shifted)
-    return result
 
 
 def _layout(ordinal):
@@ -63,7 +57,8 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False):
     active, mask = _layout(ordinal)
     product = a.multiply(query, key)
     # Feature wraps are periodic: each feature receives the same diagonal scores.
-    scores = _sum(a, _sum(a, product, ROTATIONS[1], 8), ROTATIONS[2], 8)
+    scores = sum_rotated(a, product, repeat(ROTATIONS[1], 7))
+    scores = sum_rotated(a, scores, repeat(ROTATIONS[2], 7))
     del product
     if nexus:
         # Q already carries the public base scale and a zero on masked lanes.
@@ -78,11 +73,11 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False):
         root = polynomial(a, scores, coefficients)
         weights = a.multiply(root, root)
         iterations = RECIPROCAL_ITERATIONS
-    denominator = _sum(a, weights, ROTATIONS[0], POSITIONS)
+    denominator = sum_rotated(a, weights, repeat(ROTATIONS[0], POSITIONS - 1))
     inverse = reciprocal(a, denominator, iterations)
     # Only diagonal-zero slots survive both reductions without crossing a
     # feature boundary. Clear the other lanes before returning the ciphertext.
-    weighted = _sum(a, a.multiply(weights, value), ROTATIONS[0], POSITIONS)
+    weighted = sum_rotated(a, a.multiply(weights, value), repeat(ROTATIONS[0], POSITIONS - 1))
     output_mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
     return a.multiply_plain(a.multiply(weighted, inverse), _repeat(a, output_mask.astype(float)))
 
