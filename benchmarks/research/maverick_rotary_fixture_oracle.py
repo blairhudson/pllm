@@ -1,0 +1,91 @@
+"""Reproduce the sealed Maverick rotary fixture's coefficient and output bits.
+
+Run with ``python -m benchmarks.research.maverick_rotary_fixture_oracle``.
+This uses exact rational arithmetic and certified scalar rounding from the
+decoder oracle. It reads no checkpoint and calls no host libm or native kernel.
+"""
+
+from fractions import Fraction
+from hashlib import sha256
+from struct import pack
+from types import SimpleNamespace
+
+from benchmarks.research import decoder_numeric_reference as decoder
+from benchmarks.research import maverick_numeric_encoding_oracle as encoding
+
+
+WIDTH = 128
+SIDE = 256
+THETA = 10_000
+TOKENS = (1, 2, 4, 5, 7, 8, 10, 11)
+GAMMA = (0x3F80, 0x4000, 0x4080, 0x4100, 0x3F00, 0x3E80)
+WEIGHTS = (0x01, 0x03, 0x38, 0xB0, 0xBC, 0x34)
+SCALES = (0x3F80, 0x4000, 0x4080, 0x4100)
+
+
+def digest(words):
+    """SHA-256 of ordered little-endian BF16 words."""
+    return sha256(b"".join(pack("<H", word) for word in words)).hexdigest()
+
+
+def coefficient_words(table):
+    return (word for pair in table for row in pair for word in row[: WIDTH // 2])
+
+
+def fixture_outputs(table):
+    blocks = tuple(
+        tuple(encoding.projection_q8(word, scale) for word in WEIGHTS) for scale in SCALES
+    )
+    matrix = [
+        [
+            blocks[2 * (row // WIDTH) + col // WIDTH][
+                ((row * 37 + col * 11) ^ (row // 3 + col // 5)) % len(WEIGHTS)
+            ]
+            for col in range(SIDE)
+        ]
+        for row in range(SIDE)
+    ]
+    gamma = tuple(GAMMA[i % len(GAMMA)] for i in range(SIDE))
+    query = [[], []]
+    key, value = [], []
+    for position, token in enumerate(TOKENS):
+        embedding = tuple(
+            GAMMA[(token * SIDE + col) % len(GAMMA)]
+            ^ (0x8000 if token >= 3 and col == token else 0)
+            for col in range(SIDE)
+        )
+        activation = [
+            encoding.q8_i64(encoding.decode_bf16(word).value)
+            for word in decoder.norm(embedding, gamma)
+        ]
+        dots = [sum(a * b for a, b in zip(row, activation)) for row in matrix]
+        projected = [encoding.round_bf16_bits(Fraction(dot, 65536)) for dot in dots]
+        for head, rows in enumerate(query):
+            base = head * WIDTH
+            normalized = decoder.norm(projected[base : base + WIDTH], gamma[:WIDTH])
+            rows.extend(decoder.rope(normalized, table[position]))
+        normalized = decoder.norm(projected[:WIDTH], [word ^ 0x8000 for word in gamma[:WIDTH]])
+        key.extend(decoder.rope(normalized, table[position]))
+        value.extend(encoding.round_bf16_bits(Fraction(-dot, 65536)) for dot in dots[:WIDTH])
+    return query[0] + query[1], key, value
+
+
+def main():
+    table = decoder.rotary_coefficients(SimpleNamespace(width=WIDTH, theta=THETA))
+    print("table:", digest(coefficient_words(table)))
+    for label, words in zip(("Q", "K", "V"), fixture_outputs(table)):
+        print(f"{label}: {digest(words)} ({len(words)} words)")
+    print("[")
+    for pair in table:
+        print("    [")
+        for row in pair:
+            print("        [")
+            for start in range(0, WIDTH // 2, 8):
+                print("            " + ", ".join(f"0x{word:04x}" for word in row[start : start + 8]) + ",")
+            print("        ],")
+        print("    ],")
+    print("]")
+
+
+if __name__ == "__main__":
+    main()

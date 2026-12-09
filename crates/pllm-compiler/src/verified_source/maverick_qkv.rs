@@ -7,6 +7,9 @@ use pllm_core::field_float::{rms_norm_bf16_row_into, rms_norm_bf16_row_work};
 use pllm_models::{ModelOperation, ModelOperator, StateKind};
 use std::sync::Arc;
 
+#[path = "maverick_rotary.rs"]
+pub(in super::super::super::super) mod rotary;
+
 const WIDTH: usize = 128;
 const Q_HEADS: usize = SIDE / WIDTH;
 const HEAD_NORMS: usize = (Q_HEADS + 1) * POSITIONS;
@@ -21,6 +24,7 @@ pub(in super::super::super::super) struct QkvRequest<'p, 'r, 'i> {
     v: Narrow<'p, 'r, 'i>,
     q_gamma: Gamma,
     k_gamma: Gamma,
+    norm_operations: [usize; 2],
     horizon: AttemptHorizon,
     #[cfg(test)]
     final_fault: Option<ReplyFault>,
@@ -32,6 +36,7 @@ pub(in super::super::super::super) struct QkvOutput<'p, 'r> {
     k: Zeroizing<HeadWords<1>>,
     v: Zeroizing<Inputs<WIDTH>>,
     _source: [&'p Fp8Projection<'r>; 3],
+    norm_operations: [usize; 2],
     _charge: OwnedExternalCharge,
 }
 
@@ -110,15 +115,8 @@ impl<'p, 'r, 'i> QkvRequest<'p, 'r, 'i> {
                 bytes,
                 work.checked_add(binding_work).ok_or(Error::Bounds)?,
             )?;
-            let gamma = bind_heads(&graph.operations, [&q.0, &k.0, &v.0])?;
-            let index = |selected| {
-                graph
-                    .operations
-                    .iter()
-                    .position(|op| std::ptr::eq(op, selected))
-                    .ok_or(Error::Binding)
-            };
-            (charge, [index(gamma[0])?, index(gamma[1])?])
+            let heads = bind_heads(&graph.operations, [&q.0, &k.0, &v.0])?;
+            (charge, operation_indices(&graph.operations, heads.norms)?)
         };
         if codes.pins()? != code_pins {
             return Err(CapsuleError::Binding.into());
@@ -143,6 +141,7 @@ impl<'p, 'r, 'i> QkvRequest<'p, 'r, 'i> {
             v: Narrow::prepare(v, grids[2], code_pins, codes, plan, inputs[2])?,
             q_gamma,
             k_gamma,
+            norm_operations: gamma_ops,
             horizon: AttemptHorizon {
                 next: 0,
                 limit: grids.iter().map(|grid| grid.batch_count() as usize).sum(),
@@ -180,6 +179,7 @@ impl<'p, 'r, 'i> QkvRequest<'p, 'r, 'i> {
             k,
             v,
             _source: sources,
+            norm_operations: self.norm_operations,
             _charge: self.charge,
         })
     }
@@ -211,10 +211,27 @@ fn unique<'a>(
     Ok(op)
 }
 
+struct HeadEdges<'a> {
+    norms: [&'a ModelOperation; 2],
+    rotary: [&'a ModelOperation; 2],
+}
+
+fn operation_indices(
+    ops: &[ModelOperation],
+    selected: [&ModelOperation; 2],
+) -> Result<[usize; 2], Error> {
+    let index = |selected| {
+        ops.iter()
+            .position(|op| std::ptr::eq(op, selected))
+            .ok_or(Error::Binding)
+    };
+    Ok([index(selected[0])?, index(selected[1])?])
+}
+
 fn bind_heads<'a>(
     ops: &'a [ModelOperation],
     sources: [&RawTensor<'_>; 3],
-) -> Result<[&'a ModelOperation; 2], Error> {
+) -> Result<HeadEdges<'a>, Error> {
     let consumer = |producer: &ModelOperation, operator, input_count, kind| {
         unique(ops, |op| {
             op.layer == producer.layer
@@ -280,7 +297,10 @@ fn bind_heads<'a>(
     if q.attributes["weight"] == k.attributes["weight"] {
         return Err(Error::Binding);
     }
-    Ok([q, k])
+    Ok(HeadEdges {
+        norms: [q, k],
+        rotary: [q_role, k_role],
+    })
 }
 
 fn read_gamma(parts: &RawRegistration<'_>, norm: &ModelOperation) -> Result<Gamma, Error> {

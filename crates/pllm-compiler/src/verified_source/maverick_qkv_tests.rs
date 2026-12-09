@@ -129,7 +129,7 @@ fn sealed_qkv_prefix_matches_independent_words_and_rejects_final_pair_faults() {
     let inspection = reader.inspect_idle().unwrap();
     let parts = inspection.parts();
     let ops = &parts.final_custody.original.plan().prefill.operations;
-    let bound = bind_heads(ops, [&q.0, &k.0, &v.0]).unwrap();
+    let bound = bind_heads(ops, [&q.0, &k.0, &v.0]).unwrap().norms;
     let index = ops
         .iter()
         .position(|op| std::ptr::eq(op, bound[1]))
@@ -184,7 +184,10 @@ fn sealed_qkv_prefix_matches_independent_words_and_rejects_final_pair_faults() {
 
 /// Origin-only diagnostic. A singleton causal row has BF16 probability one
 /// for any finite score. This does not execute rotary, scores or softmax.
-fn check_singleton_o(output: QkvOutput<'_, '_>, o: &Fp8Projection<'_>) -> Result<(), PairError> {
+pub(super) fn check_singleton_o(
+    output: QkvOutput<'_, '_>,
+    o: &Fp8Projection<'_>,
+) -> Result<(), PairError> {
     let [q, k, v] = output._source;
     assert!(std::ptr::eq(o.0.reader, v.0.reader));
     let reader = o.0.reader;
@@ -204,9 +207,7 @@ fn check_singleton_o(output: QkvOutput<'_, '_>, o: &Fp8Projection<'_>) -> Result
             })
             .unwrap()
         };
-        let [q_norm, k_norm] = bind_heads(ops, [&q.0, &k.0, &v.0])?;
-        let q_rope = follow(q_norm, ModelOperator::RotaryEmbedding);
-        let k_rope = follow(k_norm, ModelOperator::RotaryEmbedding);
+        let [q_rope, k_rope] = bind_heads(ops, [&q.0, &k.0, &v.0])?.rotary;
         let v_heads = follow(&ops[v.0.operation], ModelOperator::Reshape);
         let visible = |op| {
             let append = follow(op, ModelOperator::KvCacheAppend);
