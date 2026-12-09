@@ -308,9 +308,11 @@ def _generated_header(phase):
 def _matches_generated_header(header, expected):
     if type(header) is not dict:
         return False
-    for field in ("positions", "shape"):
-        values = header.get(field)
-        if type(values) is not list or any(type(value) is not int for value in values):
+    for field, value in expected.items():
+        actual = header.get(field)
+        if type(actual) is not type(value):
+            return False
+        if type(actual) is list and any(type(item) is not int for item in actual):
             return False
     return header == expected
 
@@ -397,12 +399,17 @@ def _check_generated_codes(recovered, activation, weights, activation_scales, we
     return max_error
 
 
-def generated_handoff():
-    """Run the guarded W8A8 K projection and share-local split-half RoPE."""
-    rng = np.random.default_rng(712)
+def _generated_key_weights(rng):
     weights = rng.integers(-7, 8, size=(QWEN_K_WIDTH, QWEN_HIDDEN_WIDTH), dtype=np.int8)
     # Unequal dyadic scales exercise scale alignment within each rotary pair.
     weight_scales = np.exp2(-(4 + np.arange(QWEN_K_WIDTH) % 3)).astype(np.float32)
+    return weights, weight_scales
+
+
+def generated_handoff():
+    """Run the guarded W8A8 K projection and share-local split-half RoPE."""
+    rng = np.random.default_rng(712)
+    weights, weight_scales = _generated_key_weights(rng)
     phases = tuple(GENERATED_PHASES)
     headers = [_generated_header(phase) for phase in phases]
     plans = [_generated_rotation(weights, weight_scales, GENERATED_PHASES[phase]) for phase in phases]
