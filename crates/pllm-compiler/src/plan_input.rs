@@ -213,8 +213,7 @@ impl Frame {
     };
 }
 
-#[derive(Clone, Copy, Default, Debug)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct SourceCounts {
     pub spans: usize,
     pub objects: usize,
