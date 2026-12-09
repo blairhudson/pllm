@@ -237,7 +237,21 @@ If admitted, require a strictly increased usable tower budget. Square and
 rescale while preserving one further usable multiplication level, a
 continuation the depleted two-tower input cannot support. Check all
 prefill/decode slots against the independent residual-squared oracle with
-only terminal client decryption. No backend was built and no refresh ran.
+only terminal client decryption.
+
+**Prototype evidence (local Apple Silicon).** The
+[standalone Rust probe](../../benchmarks/native/openfhe_refresh/README.md)
+built with pinned OpenFHE and checked the small HYBRID key codec against
+original-key arithmetic: identical rotate/square ciphertext coefficients,
+level and scale; all eight terminal slots within `2.63×10⁻⁷` of the independent
+oracle; short, trailing, and noncanonical records refused. The separate
+public context probe returned 25 Q and nine P limbs with a 1549-bit actual
+QP product under the 1747-bit table limit. Its ordered-basis CSV (header
+included) has SHA-256
+`001b481d938c23c6c3669ca7a603acb90ff9193f4fd4c5bd31513cb32bbe9e97`.
+Public context generation peaked at 75.7 MiB RSS. The measurement excludes
+keys, transform tables, encrypted operators, and refresh. The whole-lifetime
+reservation and separate-role custody checks remain prerequisites for refresh.
 
 Complex-slot qualification remains separate. The pinned sparse
 [CtS-first path](
@@ -248,6 +262,33 @@ explicitly carries two components, and [admission requires five entry towers](
 https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L1247-L1259)
 at `(3,3)` and noise-scale degree one. The two-tower real fixture and its
 memory quote cannot qualify that path or ROSETTA's scheme conversion.
+
+#### Interchangeable HE backends
+
+Choose the backend and versioned numeric profile when admitting an HE
+session. The experiment owns the operator recipe, logical packing, input
+range, output error budget, and required capabilities; the adapter supplies
+the profile's exact parameters, cost and level/scale rules, key and wire
+formats, and evaluator implementation. Bind the choice into the session and
+reject unsupported capabilities before setup or key import. The client owns
+decryption; an evaluator only receives public evaluation material.
+
+Reuse the [CKKS arithmetic boundary](../../python/pllm/runtime/ckks_reference.py)
+and [client/evaluator split](../../python/pllm/runtime/ckks_provider.py).
+The first portability slice should use the same generated residual and
+dense oracle across adapters. Expose only the public slot layout, admitted
+level/scale state, and arithmetic that slice needs. Backend-dependent
+rescale corrections still need to be explicit: for example, the current
+NEXUS schedule reads SEAL's dropped primes to compensate for scale
+normalization. Preserve that numeric recipe when moving parameter access
+behind the adapter.
+
+Keep SEAL available for existing shallow CKKS experiments. Qualify
+OpenFHE refresh and scheme conversion as separate optional capabilities;
+a schedule requiring refresh must use a qualified refresh backend for its
+encrypted region. Keys, ciphertexts, and resident encrypted KV stay with
+their originating backend and context. Moving live encrypted state to
+another backend would require a separately qualified conversion.
 
 ## 2. Requirements used for qualification
 

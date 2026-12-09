@@ -1,0 +1,44 @@
+# OpenFHE CKKS qualification probe
+
+Standalone Rust experiment with a private C++ adapter for OpenFHE v1.6.1.
+Run from the PLLM repository root. This build is outside the normal Cargo
+workspace and Python wheel.
+
+```sh
+work="$PWD/target/openfhe-v1.6.1"
+git clone --depth 1 --branch v1.6.1 --single-branch \
+  https://github.com/openfheorg/openfhe-development.git "$work/source"
+test "$(git -C "$work/source" rev-parse HEAD)" = b59e1f291965f14fbee5172cd83a20f5b856204f
+git -C "$work/source" submodule update --init third-party/cereal
+
+uv tool run --from cmake==3.31.10 cmake -S "$work/source" -B "$work/build" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$work/install" \
+  -DBUILD_STATIC=ON -DBUILD_SHARED=OFF -DBUILD_UNITTESTS=OFF \
+  -DBUILD_EXAMPLES=OFF -DBUILD_BENCHMARKS=OFF -DWITH_OPENMP=OFF \
+  -DWITH_NUMA_INTERLEAVE=OFF
+uv tool run --from cmake==3.31.10 cmake --build "$work/build" --parallel 1
+uv tool run --from cmake==3.31.10 cmake --install "$work/build"
+
+uv tool run --from cmake==3.31.10 cmake -S benchmarks/native/openfhe_refresh \
+  -B "$work/ingress" -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$work/install"
+uv tool run --from cmake==3.31.10 cmake --build "$work/ingress" --parallel 1
+PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib" \
+  CARGO_TARGET_DIR="$work/cargo" cargo +1.85.1 build --offline --locked --release -j1 \
+  --manifest-path benchmarks/native/openfhe_refresh/Cargo.toml
+
+"$work/cargo/release/pllm-openfhe-refresh-probe" ingress
+"$work/cargo/release/pllm-openfhe-refresh-probe" profile
+```
+
+- `ingress` runs a small, same-process HYBRID rotate/square control. The
+  imported keys reproduce the ciphertext coefficients, level and scale of
+  the original keys; Rust checks all eight terminal plaintext slots. The
+  codec reads locally sized coefficient records in 4 KiB blocks and rejects
+  short, trailing and out-of-range records. The caller owns authenticated
+  context and record-role binding; this smoke test does not exercise separate
+  processes or provide a whole-import memory bound.
+- `profile` generates the public Qwen-candidate context, checks the
+  cyclotomic order of each returned root, and prints the ordered Q/P basis.
+  It does not generate keys, precompute bootstrap transforms, or encrypt
+  anything. See the [qualification notes](../../../paper/methods/rust-he-backend-qualification.md)
+  for the lifetime admission and oracle requirements before refresh.

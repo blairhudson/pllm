@@ -1,0 +1,9 @@
+[package]
+name = "pllm-openfhe-refresh-probe"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+# Keep this external backend out of normal PLLM builds.
+[workspace]
