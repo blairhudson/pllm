@@ -36,6 +36,67 @@ def retired(owner, handle):
 
 @pytest.mark.skipif(not hasattr(os, "writev"), reason="OS has no vectored write")
 @pytest.mark.parametrize("storage", ["inline", "external_aad"])
+def test_batch_groups_by_count_and_bytes_and_preserves_tape(tmp_path, monkeypatch, storage):
+    rows = tuple((str(i).encode(), bytes([i]) * size)
+                 for i, size in enumerate([100] * 6 + [9000, 9000, 17000, 100]))
+    with_owners = [tape.MaterialTape("12" * 32, "worker_a", records=len(rows),
+        packet_bytes=17000, total_packet_bytes=sum(len(packet) for _, packet in rows),
+        metadata_storage=storage, directory=tmp_path) for _ in range(2)]
+    serial, grouped = with_owners
+    grouped._aead = serial._aead  # Test-only deterministic framing/AAD oracle.
+    iovecs = 3 if storage == "inline" else 2
+    calls, writev = [], os.writev
+
+    def observe(fd, parts):
+        if fd == grouped._file.fileno():
+            calls.append((len(parts), sum(map(len, parts))))
+        return writev(fd, parts)
+
+    monkeypatch.setattr(os, "writev", observe)
+    try:
+        for metadata, packet in rows:
+            serial.append(metadata, packet)
+        grouped.append_batch(rows, lambda: False)
+        assert [count // iovecs for count, _ in calls] == [5, 2, 1, 1, 1]
+        assert all(size <= 16 << 10 for index, (_, size) in enumerate(calls) if index != 3)
+        assert contents(serial) == contents(grouped)
+        for owner in with_owners:
+            owner.seal()
+            assert [owner.take(metadata) for metadata, _ in rows] == [packet for _, packet in rows]
+            owner.finish()
+        assert serial.receipt() == grouped.receipt()
+    finally:
+        for owner in with_owners:
+            owner.close()
+
+
+@pytest.mark.skipif(not hasattr(os, "writev"), reason="OS has no vectored write")
+def test_partial_group_os_write_burns_without_committing_group(tmp_path, monkeypatch):
+    owner = make(tmp_path, records=7)
+    handle, calls = owner._file, []
+    writev = os.writev
+
+    def fail(fd, parts):
+        calls.append(len(parts))
+        if len(calls) == 1:
+            return writev(fd, parts)
+        if len(calls) == 2:
+            return os.write(fd, parts[0][:3])
+        raise OSError("private write failure")
+
+    monkeypatch.setattr(os, "writev", fail)
+    with pytest.raises(tape.MaterialTapeError, match="operation failed"):
+        owner.append_batch(((b"meta", b"packet"),) * 7, lambda: False)
+    assert calls == [10, 4, 4]
+    receipt = owner.receipt()
+    assert receipt["records_written"] == 5 and receipt["packet_bytes_written"] == 30
+    assert receipt["encrypted_file_bytes_written"] == 5 * (40 + 6) + 3
+    assert receipt["sealed_digest"] is None
+    retired(owner, handle)
+
+
+@pytest.mark.skipif(not hasattr(os, "writev"), reason="OS has no vectored write")
+@pytest.mark.parametrize("storage", ["inline", "external_aad"])
 def test_actual_writev_one_call_per_record_original_objects_framing_nonce_and_seal(tmp_path, monkeypatch, storage):
     owner = make(tmp_path, storage)
     real_writev, real_sync = os.writev, os.fsync

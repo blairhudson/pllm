@@ -31,6 +31,8 @@ import threading
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .fss_protocol import MATERIAL_BATCH_RECORDS
+
 MAX_METADATA_BYTES = 4096
 MAX_PACKET_BYTES = 16 << 20
 MAX_TOTAL_PACKET_BYTES = 256 << 20
@@ -46,6 +48,11 @@ _ORDINAL_BYTES = 4
 _NONCE_BYTES = 12
 _TAG_BYTES = 16
 _BUFFER_SLACK = 64 << 10
+# Charge the group to append's existing slack: at most 16 KiB of framed
+# ciphertext/header/metadata and 15 iovecs (POSIX guarantees at least 16).
+# The remaining 48 KiB covers fixed Python object/view/hash and iovec staging.
+_WRITE_WINDOW_BYTES = 16 << 10
+_WRITE_WINDOW_RECORDS = 5
 # Local online receive policy; not a tape/wire/numeric profile. Kept identical
 # to the shared native provider window and checked by price_transport.
 MATERIAL_RECEIVE_RECORDS = 8
@@ -64,6 +71,22 @@ MAX_RECORDS = min(_ENCODED_RECORDS, MAX_TOTAL_PACKET_BYTES,
 
 class MaterialTapeError(ValueError):
     """Fixed, payload-free failure; the active tape is consumed on every error."""
+
+
+class _WriteWindow:
+    __slots__ = ("parts", "bytes", "packet_bytes", "records")
+
+    def __init__(self):
+        self.parts = []
+        self.bytes = self.packet_bytes = self.records = 0
+
+    def flush(self, tape):
+        if self.records:
+            tape._write_parts(self.parts)
+            tape._packets_written += self.packet_bytes
+            tape._records_written += self.records
+            self.parts.clear()
+            self.bytes = self.packet_bytes = self.records = 0
 
 
 class _ReadWindow:
@@ -217,9 +240,9 @@ class MaterialTape:
             raise MaterialTapeError("material tape file bound exceeds limit")
         disk = total + records * overhead
         ciphertext = packet + _TAG_BYTES if records else 0
-        # append retains one ciphertext and bounded AAD/header; take retains a
-        # ciphertext bytearray, its bytes conversion and returned clear packet.
-        # Slack also covers bounded memoryviews/hash/header/object staging. Crypto
+        # Append prices one ciphertext and bounded AAD/header, plus slack for
+        # the write window and view/hash/object staging. Take retains a ciphertext
+        # bytearray, its bytes conversion and returned clear packet. Crypto
         # library internal copies and allocator metadata remain caller-priced.
         # Keep these live bounds in v2 too: full metadata is still input/AAD.
         append = ciphertext + 2 * metadata_bytes_per_record + _BUFFER_SLACK
@@ -342,23 +365,19 @@ class MaterialTape:
             offset += count
 
     def _write_record(self, header, metadata, ciphertext):
+        self._write_parts((header, ciphertext) if metadata is None else (header, metadata, ciphertext))
+
+    def _write_parts(self, parts):
         writev = getattr(os, "writev", None)
         # Never bypass a wrapper's write/failure/serialization semantics. Native
         # TemporaryFile on supported POSIX systems is unbuffered, exact FileIO.
         if writev is None or type(self._file) is not FileIO:
-            self._write_all(header)
-            if metadata is not None:
-                self._write_all(metadata)
-            self._write_all(ciphertext)
+            for part in parts:
+                self._write_all(part)
             return
-        # Existing price().append_buffer_bytes reserves _BUFFER_SLACK (64 KiB)
-        # for bounded view/hash/header/object staging. This path uses at most
-        # three iov slots, four live base/tail views plus one hash slice, one
-        # shrinking <=3-entry list, fixed cursor/count integers, and CPython's
-        # <=3 Py_buffer/iovec descriptors. No new payload backing or retained
-        # owner; native crypto scratch/allocator/RSS remain outside this quote.
-        views = ([memoryview(header), memoryview(ciphertext)] if metadata is None else
-                 [memoryview(header), memoryview(metadata), memoryview(ciphertext)])
+        # One view per bounded iov slot, plus one tail or hash slice. Only
+        # accepted OS bytes advance the write counter and streaming commitment.
+        views = [memoryview(part) for part in parts]
         remaining = sum(map(len, views))
         fd = self._file.fileno()
         while views:
@@ -382,27 +401,63 @@ class MaterialTape:
 
     def append(self, metadata: bytes, packet: bytes) -> None:
         with self._operation():
-            if self._state != "writing":
-                raise MaterialTapeError("material tape is not writable")
-            self._metadata(metadata)
-            r = self._resources
-            if (self._records_written >= r.records or type(packet) is not bytes
-                    or not 0 < len(packet) <= r.packet_bytes
-                    or self._packets_written + len(packet) > r.total_packet_bytes):
-                raise MaterialTapeError("material tape packet or record budget exceeded")
-            stored_metadata = len(metadata) if r.metadata_storage == "inline" else 0
-            frame_bytes = _HEADER.size + stored_metadata + len(packet) + _TAG_BYTES
-            if self._written + frame_bytes > r.max_file_bytes:
-                raise MaterialTapeError("material tape file budget exceeded")
-            ordinal = self._records_written
-            nonce = ordinal.to_bytes(_NONCE_BYTES, "big")
-            header = _HEADER.pack(len(metadata), len(packet) + _TAG_BYTES, nonce)
-            ciphertext = self._aead.encrypt(nonce, packet, self._aad(ordinal, header, metadata))
-            if len(ciphertext) != len(packet) + _TAG_BYTES:
-                raise MaterialTapeError("material tape encryption size differs")
-            self._write_record(header, metadata if r.metadata_storage == "inline" else None, ciphertext)
+            self._append_locked(metadata, packet, None)
+
+    def _append_locked(self, metadata, packet, window):
+        if self._state != "writing":
+            raise MaterialTapeError("material tape is not writable")
+        self._metadata(metadata)
+        r = self._resources
+        ordinal = self._records_written + (window.records if window else 0)
+        pending_packets = window.packet_bytes if window else 0
+        if (ordinal >= r.records or type(packet) is not bytes
+                or not 0 < len(packet) <= r.packet_bytes
+                or self._packets_written + pending_packets + len(packet) > r.total_packet_bytes):
+            raise MaterialTapeError("material tape packet or record budget exceeded")
+        stored_metadata = metadata if r.metadata_storage == "inline" else None
+        frame_bytes = _HEADER.size + (len(stored_metadata) if stored_metadata else 0) + len(packet) + _TAG_BYTES
+        pending_bytes = window.bytes if window else 0
+        if self._written + pending_bytes + frame_bytes > r.max_file_bytes:
+            raise MaterialTapeError("material tape file budget exceeded")
+        if window and (window.records == _WRITE_WINDOW_RECORDS
+                       or pending_bytes + frame_bytes > _WRITE_WINDOW_BYTES):
+            window.flush(self)
+        nonce = ordinal.to_bytes(_NONCE_BYTES, "big")
+        header = _HEADER.pack(len(metadata), len(packet) + _TAG_BYTES, nonce)
+        ciphertext = self._aead.encrypt(nonce, packet, self._aad(ordinal, header, metadata))
+        if len(ciphertext) != len(packet) + _TAG_BYTES:
+            raise MaterialTapeError("material tape encryption size differs")
+        if window and frame_bytes <= _WRITE_WINDOW_BYTES:
+            window.parts.append(header)
+            if stored_metadata is not None:
+                window.parts.append(stored_metadata)
+            window.parts.append(ciphertext)
+            window.bytes += frame_bytes
+            window.packet_bytes += len(packet)
+            window.records += 1
+        else:
+            self._write_record(header, stored_metadata, ciphertext)
             self._packets_written += len(packet)
             self._records_written += 1
+
+    def append_batch(self, records, cancelled):
+        """Write a validated delivery under one lock; never ACK a staged suffix."""
+        with self._operation():
+            if type(records) is not tuple or not 1 <= len(records) <= MATERIAL_BATCH_RECORDS:
+                raise MaterialTapeError("material tape batch differs")
+            window = _WriteWindow() if hasattr(os, "writev") and type(self._file) is FileIO else None
+            try:
+                for metadata, packet in records:
+                    if cancelled():
+                        raise MaterialTapeError("material tape batch retired")
+                    self._append_locked(metadata, packet, window)
+                if cancelled():
+                    raise MaterialTapeError("material tape batch retired")
+                if window is not None:
+                    window.flush(self)
+            finally:
+                if window is not None:
+                    window.parts.clear()
 
     def seal(self) -> None:
         with self._operation():

@@ -83,15 +83,15 @@ def double(base_double, monkeypatch, request):
             self.running = False
     monkeypatch.setattr(native, "metadata", metadata)
     monkeypatch.setattr(native, "run", run)
-    original_call, original_append = worker.native_call, worker.MaterialTape.append
+    original_call, original_append = worker.native_call, worker.MaterialTape._append_locked
     async def call(function, *args, **kwargs):
         if function.__name__ == "append_batch": d.batch_jobs.append(function.__name__)
         return await original_call(function, *args, **kwargs)
-    def append(owner, metadata, packet):
+    def append(owner, metadata, packet, window):
         d.append_threads.append(threading.get_ident())
-        return original_append(owner, metadata, packet)
+        return original_append(owner, metadata, packet, window)
     monkeypatch.setattr(worker, "native_call", call)
-    monkeypatch.setattr(worker.MaterialTape, "append", append)
+    monkeypatch.setattr(worker.MaterialTape, "_append_locked", append)
     return d
 
 
@@ -469,16 +469,18 @@ async def test_client_lost_batch_ack_drains_all_three_native_source_and_storage_
 @pytest.mark.asyncio
 async def test_partial_batch_append_failure_retires_file_and_has_no_ack_or_retry(cluster, monkeypatch):
     await cluster.ready()
-    append, calls, owners = worker.MaterialTape.append, [], []
-    def fail(owner, meta, packet):
+    append, calls, owners = worker.MaterialTape._append_locked, [], []
+    def fail(owner, meta, packet, window):
         calls.append(packet)
         owners.append(owner)
         if len(calls) == 2: raise OSError("private partial write error")
-        return append(owner, meta, packet)
-    monkeypatch.setattr(worker.MaterialTape, "append", fail)
+        return append(owner, meta, packet, window)
+    monkeypatch.setattr(worker.MaterialTape, "_append_locked", fail)
     assert (await send(cluster, envelope(cluster))).status_code == 400
     assert len(calls) == 2 and len(cluster.double.batch_jobs) == 1
-    assert owners[0].receipt()["records_written"] == 1
+    # The failed delivery never writes the staged prefix or returns an ACK.
+    assert owners[0].receipt()["records_written"] == 0
+    assert owners[0].receipt()["encrypted_file_bytes_written"] == 0
     assert all(owner.closed and owner._file is None for owner in owners)
     assert (await send(cluster, envelope(cluster))).status_code == 409
 
@@ -488,13 +490,13 @@ async def test_partial_batch_append_failure_retires_file_and_has_no_ack_or_retry
 async def test_cancel_partial_batch_append_waits_for_thread_before_refunding_memory_or_disk(cluster, monkeypatch):
     await cluster.ready()
     entered, release = threading.Event(), threading.Event()
-    append, owners = worker.MaterialTape.append, []
-    def blocked(owner, meta, packet):
+    append, owners = worker.MaterialTape._append_locked, []
+    def blocked(owner, meta, packet, window):
         owners.append(owner)
-        append(owner, meta, packet)
+        append(owner, meta, packet, window)
         entered.set()
         assert release.wait(5)
-    monkeypatch.setattr(worker.MaterialTape, "append", blocked)
+    monkeypatch.setattr(worker.MaterialTape, "_append_locked", blocked)
     receiving = asyncio.create_task(send(cluster, envelope(cluster)))
     cancellation = None
     try:
@@ -522,15 +524,16 @@ async def test_expiry_during_batch_keeps_fixed_deadline_and_retires_partial_tape
     clock.monotonic = lambda: clock.now
     monkeypatch.setattr(worker, "time", clock)
     await cluster.ready()
-    append, owners = worker.MaterialTape.append, []
-    def expire(owner, meta, packet):
-        append(owner, meta, packet)
+    append, owners = worker.MaterialTape._append_locked, []
+    def expire(owner, meta, packet, window):
+        append(owner, meta, packet, window)
         owners.append(owner)
         clock.now = 1301
-    monkeypatch.setattr(worker.MaterialTape, "append", expire)
+    monkeypatch.setattr(worker.MaterialTape, "_append_locked", expire)
     assert (await send(cluster, envelope(cluster, count=count))).status_code == 400
     assert len(owners) == 1 and owners[0].closed
-    assert owners[0].receipt()["records_written"] == 1
+    assert owners[0].receipt()["records_written"] == 0
+    assert owners[0].receipt()["encrypted_file_bytes_written"] == 0
     assert (await cluster.metrics("worker_a"))["active_sessions"] == 0
 
 

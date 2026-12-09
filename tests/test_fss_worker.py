@@ -268,17 +268,17 @@ def double(monkeypatch):
         # using canonical metadata, without reading its encrypted backing file.
         Double.sealed_roles.add(tape._test_role)
         return result
-    real_append = worker.MaterialTape.append
-    def append(tape, meta, packet):
+    real_append = worker.MaterialTape._append_locked
+    def append(tape, meta, packet, window):
         tape._test_role = p.HOLDERS[p.metadata(meta)["role"]]
-        return real_append(tape, meta, packet)
+        return real_append(tape, meta, packet, window)
 
     monkeypatch.setattr(worker, "reserve_incremental_memory", reserve)
     monkeypatch.setattr(worker, "resolve_client_source", metadata)
     monkeypatch.setattr(worker, "load_role_source", load)
     monkeypatch.setattr(worker._native, "FssRoleRequest", Native, raising=False)
     monkeypatch.setattr(worker.MaterialTape, "seal", seal)
-    monkeypatch.setattr(worker.MaterialTape, "append", append)
+    monkeypatch.setattr(worker.MaterialTape, "_append_locked", append)
     real_disk = worker.reserve_incremental_disk
     @contextmanager
     def reserve_storage(amount, *, directory):

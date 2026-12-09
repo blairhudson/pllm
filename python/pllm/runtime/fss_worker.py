@@ -1015,14 +1015,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                         meta = callback_meta(attempt, metadata, "material", p.HOLDERS.index(role))
                         if len(packet) > meta["packet_bytes_bound"]:
                             raise ValueError("FuseFSS material packet differs")
-                    def append_batch():
-                        for metadata, packet in records:
-                            if attempt.cancelled():
-                                raise ValueError("FuseFSS material batch retired")
-                            attempt.tape.append(metadata, packet)
                     # No executor job per record, and no partial-batch ACK. A
                     # cancelled/failing append drains before the attempt retires.
-                    await native_call(append_batch, _cancel=attempt.signal)
+                    await native_call(attempt.tape.append_batch, records, attempt.cancelled, _cancel=attempt.signal)
                     if attempt.cancelled():
                         raise ValueError("FuseFSS material batch retired")
                     attempt.material_count += count

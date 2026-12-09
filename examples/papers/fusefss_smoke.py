@@ -57,7 +57,7 @@ def dense_tensor_smoke(path=Path("target/fusefss-dense-delivery-smoke")):
         name="generated-fss-dense-tensor", pipeline__components__linear__online_schedule="tensor-v1")
 
 
-def _experiment(path, *, requests, dense):
+def _experiment(path, *, requests, dense, input_rows=1):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
 
@@ -70,7 +70,7 @@ def _experiment(path, *, requests, dense):
     if dense:
         config = {"model_type": "qwen2", "hidden_size": 2, "intermediate_size": 2,
                   "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1,
-                  "vocab_size": 3, "max_position_embeddings": 4, "hidden_act": "silu",
+                  "vocab_size": 3, "max_position_embeddings": max(4, input_rows + 2), "hidden_act": "silu",
                   "rms_norm_eps": 1e-6, "rope_theta": 10000, "tie_word_embeddings": True,
                   "bos_token_id": 1, "eos_token_id": 0}
     (root / "config.json").write_text(json.dumps(config))
@@ -79,7 +79,8 @@ def _experiment(path, *, requests, dense):
     prompt_token = "user: hello" if dense else "user: hello\nassistant:"
     tokenizer = Tokenizer(WordLevel({"zero": 0, prompt_token: 1, "<unk>": 2}, unk_token="<unk>"))
     tokenizer.save(str(root / "tokenizer.json"))
-    (root / "tokenizer_config.json").write_text(json.dumps({"add_bos_token": False, "model_max_length": 4}))
+    (root / "tokenizer_config.json").write_text(json.dumps({
+        "add_bos_token": False, "model_max_length": config.get("max_position_embeddings", 4)}))
     tensors = {
         "transformer.wte.weight": ([3, 2], [((r*7+c*5) % 17-8)*256 for r in range(3) for c in range(2)]),
         "transformer.wpe.weight": ([4, 2], [((r*3+c*11) % 13-6)*128 for r in range(4) for c in range(2)]),
@@ -129,4 +130,4 @@ def _experiment(path, *, requests, dense):
             "kernels": Cpu(),
         }),
         Deployment.local(root=str(path / "roles")),
-        ExecutionBudget(requests=requests, max_input_tokens=1, max_new_tokens=2))
+        ExecutionBudget(requests=requests, max_input_tokens=input_rows, max_new_tokens=2))
