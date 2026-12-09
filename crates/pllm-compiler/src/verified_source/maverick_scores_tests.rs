@@ -287,7 +287,7 @@ fn sealed_attention_rejects_substituted_source_edges_state_and_geometry() {
     let check = |graph: &DecoderGraph| {
         let heads = bind_heads(&graph.operations, sources)?;
         let (_, mask) = bind_scores(reader, graph, heads.rotary, sources[2].operation)?;
-        bind_context(graph, mask, heads.value)
+        bind_context(graph, mask, heads.value).map(|_| ())
     };
     assert!(check(graph).is_ok());
 

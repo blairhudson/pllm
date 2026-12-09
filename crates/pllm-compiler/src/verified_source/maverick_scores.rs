@@ -7,6 +7,9 @@ use pllm_core::field_float::{
     softmax_row_bf16_work, RSQRT_WORK,
 };
 
+#[path = "maverick_o_integer.rs"]
+mod output_projection;
+
 const KV_HEADS: usize = 1;
 const GROUP_SIZE: usize = Q_HEADS / KV_HEADS;
 const SCORES_PER_HEAD: usize = POSITIONS * (POSITIONS + 1) / 2;
@@ -62,6 +65,7 @@ struct ContextQuote {
 
 struct AttentionAdmission<'r> {
     binding: ScoreBinding<'r>,
+    context_operation: usize,
     score_work: [usize; POSITIONS],
     score_charge: OwnedExternalCharge,
     context: ContextQuote,
@@ -70,6 +74,7 @@ struct AttentionAdmission<'r> {
 
 pub(in super::super::super::super::super::super) struct ContextRequest<'p, 'r, 'i> {
     score: ScoreRequest<'p, 'r, 'i>,
+    context_operation: usize,
     quote: ContextQuote,
     #[cfg(test)]
     fault: Option<ArithmeticFault>,
@@ -178,6 +183,7 @@ impl<'p, 'r, 'i> ContextRequest<'p, 'r, 'i> {
                 bad_last_query: false,
                 charge: admission.score_charge,
             },
+            context_operation: admission.context_operation,
             quote: admission.context,
             #[cfg(test)]
             fault: None,
@@ -190,6 +196,7 @@ impl<'p, 'r, 'i> ContextRequest<'p, 'r, 'i> {
     ) -> Result<ContextOutput, PairError> {
         let Self {
             score,
+            context_operation: _,
             quote,
             mut charge,
             #[cfg(test)]
@@ -267,9 +274,15 @@ fn admit_attention<'r>(
     let context_charge = admit_reader(&parts, context.bytes, context.work)?;
     let heads = bind_heads(&graph.operations, sources)?;
     let (binding, mask) = bind_scores(reader, graph, heads.rotary, sources[2].operation)?;
-    bind_context(graph, mask, heads.value)?;
+    let context_op = bind_context(graph, mask, heads.value)?;
+    let context_operation = graph
+        .operations
+        .iter()
+        .position(|op| std::ptr::eq(op, context_op))
+        .ok_or(Error::Binding)?;
     Ok(AttentionAdmission {
         binding,
+        context_operation,
         score_work,
         score_charge,
         context,
@@ -425,11 +438,11 @@ fn bind_scores<'r, 'g>(
     Ok((binding, mask))
 }
 
-fn bind_context(
-    graph: &DecoderGraph,
+fn bind_context<'g>(
+    graph: &'g DecoderGraph,
     mask: &ModelOperation,
     value: &ModelOperation,
-) -> Result<(), Error> {
+) -> Result<&'g ModelOperation, Error> {
     let visible = bind_visible_prefix(graph, value, StateKind::Value, "state.layer.0.value")?;
     let probabilities = follow(graph, mask, ModelOperator::Softmax, None)?;
     let context = follow(graph, probabilities, ModelOperator::AttentionValues, None)?;
@@ -445,7 +458,7 @@ fn bind_context(
     {
         return Err(Error::Binding);
     }
-    Ok(())
+    Ok(context)
 }
 
 impl<'r> ScoreBinding<'r> {

@@ -1,64 +1,16 @@
 //! Numeric replay only: sealed O weights and private context, with local field
 //! products standing in for accepted replies. This issues no O claims.
 use super::*;
+use output_projection::{lift, pair_enclosure, require_centered};
 use pllm_core::field_float::{
     column_partials::IntegerColumnPartials, decode_reply_bf16, integer_interval::IntegerInterval,
-    Error as NumericError,
 };
 
 const COLUMNS: usize = SIDE / DIMENSION;
 const FRACTIONAL_BITS: u32 = 16;
 const _: () = assert!(COLUMNS == 4 && DIMENSION % 2 == 0);
 
-fn pair_enclosure(
-    weights: &[i64; DIMENSION],
-    input: &[i64; DIMENSION],
-) -> Result<IntegerInterval, NumericError> {
-    weights.chunks_exact(2).zip(input.chunks_exact(2)).try_fold(
-        IntegerInterval::default(),
-        |sum, (weight, input)| {
-            let positive = weight[0]
-                .max(0)
-                .checked_add(weight[1].max(0))
-                .ok_or(NumericError::IntegerRange)?;
-            let negative = weight[0]
-                .min(0)
-                .checked_add(weight[1].min(0))
-                .ok_or(NumericError::IntegerRange)?;
-            let low = input[0].min(input[1]);
-            let high = input[0].max(input[1]);
-            sum.checked_add(IntegerInterval::from_signed_sums(
-                positive, negative, low, high,
-            )?)
-        },
-    )
-}
-
-fn require_centered(interval: IntegerInterval) -> Result<(), PairError> {
-    if interval.max_abs() > CENTERED_LIMIT {
-        return Err(PairError::NoWrap);
-    }
-    Ok(())
-}
-
-fn lift(residue: u32, interval: IntegerInterval) -> Result<i64, PairError> {
-    require_centered(interval)?;
-    if residue >= FIELD {
-        return Err(CapsuleError::Field.into());
-    }
-    let residue = i64::from(residue);
-    let centered = if residue > CENTERED_LIMIT as i64 {
-        residue - i64::from(FIELD)
-    } else {
-        residue
-    };
-    if !interval.contains(centered) {
-        return Err(PairError::NoWrap);
-    }
-    Ok(centered)
-}
-
-fn local_reply(weights: &[i64; DIMENSION], input: &[i64; DIMENSION]) -> u32 {
+fn local_reply(weights: &[i64], input: &[i64; DIMENSION]) -> u32 {
     weights.iter().zip(input).fold(0, |sum, (&weight, &value)| {
         let product = i64::from(q8_to_field(weight)) * i64::from(q8_to_field(value));
         q8_to_field(i64::from(sum) + product)
@@ -118,9 +70,10 @@ fn sealed_o_integer_reduction_matches_full_fixture_oracle() {
         let mut matrix = Zeroizing::new([0; WORDS]);
         raw.import_q8(&mut matrix).unwrap();
         for (position, input) in input.iter().enumerate() {
-            let input = input[extent.column as usize..].first_chunk().unwrap();
+            let input = input[extent.column as usize..]
+                .first_chunk::<DIMENSION>()
+                .unwrap();
             for (local_row, weights) in matrix.chunks_exact(DIMENSION).enumerate() {
-                let weights = weights.try_into().unwrap();
                 let interval = pair_enclosure(weights, input).unwrap();
                 require_centered(interval).unwrap();
                 max_endpoint = max_endpoint.max(interval.max_abs());
@@ -205,7 +158,7 @@ fn sealed_o_token_zero_witness_requires_wide_sum_and_tighter_bounds() {
         let row = 130 / DIMENSION * DIMENSION;
         let mut matrix = Zeroizing::new([0; WORDS]);
         o.tile(row, column).unwrap().import_q8(&mut matrix).unwrap();
-        let weights = matrix[(130 - row) * DIMENSION..].first_chunk().unwrap();
+        let weights = &matrix[(130 - row) * DIMENSION..][..DIMENSION];
         let input = activation[column % WIDTH..].first_chunk().unwrap();
         let pair_bound = pair_enclosure(weights, input).unwrap();
         assert_eq!(require_centered(pair_bound).is_ok(), ordinal == 0);

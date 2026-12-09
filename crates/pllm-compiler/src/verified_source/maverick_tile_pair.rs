@@ -19,6 +19,7 @@ pub(in super::super) enum PairError {
     Source(Error),
     Capsule(CapsuleError),
     NoWrap,
+    Cancelled,
 }
 
 impl From<Error> for PairError {
