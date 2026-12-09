@@ -19,6 +19,67 @@ def signed(word):
     return (word ^ (1 << 49)) - (1 << 49)
 
 
+def run_projection_probe(executable, request, *arguments):
+    payload = json.dumps(request)
+    before = os.times()
+    execution = subprocess.run(
+        [executable.resolve(), *arguments], input=payload,
+        text=True, stdout=subprocess.PIPE, timeout=240, check=True,
+    )
+    after = os.times()
+    report = json.loads(execution.stdout)
+    if report.pop("debug_assertions") or report["evaluator_processes"] != 2:
+        raise RuntimeError("expected a release projection probe with two evaluators")
+    report["seconds"]["child_cpu"] = (
+        after.children_user - before.children_user + after.children_system - before.children_system
+    )
+    return report
+
+
+def fusefss_projection(executable, gate_q12, up_q12, lanes, width, lane_major_weights, *, split):
+    report = run_projection_probe(
+        executable, [gate_q12, up_q12, lanes, width, lane_major_weights, split],
+        "--process-projection",
+    )
+    words = report.pop("outputs")
+    if any(type(word) is not int or not 0 <= word <= MASK for word in words):
+        raise RuntimeError("invalid FuseFSS Q24 ring word")
+    return [signed(word) for word in words], report
+
+
+def fusefss_projection_oracle(gate_q12, up_q12, weights):
+    import torch
+
+    gated = [signed(x) * y // Q12 for x, y in zip(oracle(gate_q12), up_q12, strict=True)]
+    # Independent contraction with the checkpoint matrix in lane-major orientation.
+    return torch.tensor(gated).reshape(-1, weights.shape[0]) @ weights
+
+
+def generation_projection_trial(model, tokens, control, replace):
+    """Capture layer-zero prefill and actual feedback, injecting the arm's result."""
+    import torch
+
+    mlp = model.model.layers[0].mlp
+    phases = iter((("prefill", tokens.shape[1]), ("decode", 1)))
+    reports = {}
+
+    def forward(hidden):
+        phase, rows = next(phases)
+        gate, up = mlp.gate_proj(hidden), mlp.up_proj(hidden)
+        if any(x.shape != (1, rows, mlp.down_proj.in_features) or not torch.isfinite(x).all()
+               for x in (gate, up)):
+            raise ValueError("unexpected Qwen gated projection inputs")
+        output, reports[phase] = replace(phase, hidden, gate, up)
+        return output
+
+    start = perf_counter()
+    with patch.object(mlp, "forward", forward):
+        selected = generate(model, tokens, decode=True)
+    if selected != control or set(reports) != {"prefill", "decode"}:
+        raise RuntimeError("protected prefill/decode differs from FP32 token selection")
+    return {"selected_ids": selected, "generation_seconds_with_oracle": perf_counter() - start, **reports}
+
+
 def benchmark(executable, samples, *, paper_prompt=False):
     import torch
     from torch.nn import functional as F
@@ -37,36 +98,18 @@ def benchmark(executable, samples, *, paper_prompt=False):
     results = {"joined_ars": [], "split_tr_sign_extend": []}
 
     def trial(split):
-        phases = iter(("prefill", "decode"))
-        reports = {}
         projected_rows = []
 
-        def replace(hidden):
-            phase = next(phases)
-            gate, up = mlp.gate_proj(hidden), mlp.up_proj(hidden)
-            if not (torch.isfinite(gate).all() and torch.isfinite(up).all()):
-                raise ValueError("nonfinite gated projection inputs")
+        def replace(phase, hidden, gate, up):
             gate_q12, up_q12 = [
                 torch.round(x.double() * Q12).to(torch.int64).flatten().tolist()
                 for x in (gate, up)
             ]
             start = perf_counter()
-            request = json.dumps([gate_q12, up_q12, lanes, width, public_weights, split])
-            before = os.times()
-            execution = subprocess.run(
-                [executable.resolve(), "--process-projection"], input=request,
-                text=True, stdout=subprocess.PIPE, timeout=240, check=True,
+            projected, report = fusefss_projection(
+                executable, gate_q12, up_q12, lanes, width, public_weights, split=split,
             )
-            after = os.times()
-            report = json.loads(execution.stdout)
-            if report.pop("debug_assertions"):
-                raise RuntimeError("build fusefss_silu in release mode")
-            if report["evaluator_processes"] != 2:
-                raise RuntimeError("expected two FuseFSS evaluators")
-            projected = [signed(word) for word in report.pop("outputs")]
-            gated = [signed(x) * y // Q12 for x, y in zip(oracle(gate_q12), up_q12, strict=True)]
-            # Integer contraction is independent of the native public-matrix traversal.
-            expected = torch.tensor(gated).reshape(-1, lanes) @ weights
+            expected = fusefss_projection_oracle(gate_q12, up_q12, weights)
             if (expected.abs() > MASK >> 1).any() or projected != expected.flatten().tolist():
                 raise RuntimeError(f"{phase}: Q24 projection disagrees with integer oracle")
             output = hidden.new_tensor(projected).reshape(*hidden.shape[:-1], width) / (Q12**2)
@@ -74,21 +117,11 @@ def benchmark(executable, samples, *, paper_prompt=False):
             report["max_abs_error_vs_fp32"] = float((output - fp32).abs().max())
             report["exact_q24_outputs"] = len(projected)
             report["all_role_link_bytes"] = sum(value for key, value in report.items() if key.endswith("_bytes"))
-            report["seconds"]["child_cpu"] = (
-                after.children_user - before.children_user + after.children_system - before.children_system
-            )
             report["seconds"]["through_integer_verification"] = perf_counter() - start
-            reports[phase] = report
             projected_rows.append(projected)
-            return output
+            return output, report
 
-        start = perf_counter()
-        with patch.object(mlp, "forward", replace):
-            selected = generate(model, tokens, decode=True)
-        seconds = perf_counter() - start
-        if selected != control or set(reports) != {"prefill", "decode"}:
-            raise RuntimeError("FuseFSS prefill/decode changed the FP32 token selection")
-        return {"selected_ids": selected, "generation_seconds_with_oracle": seconds, **reports}, projected_rows
+        return generation_projection_trial(model, tokens, control, replace), projected_rows
 
     modes = [("joined_ars", False), ("split_tr_sign_extend", True)]
     for sample in range(samples):
