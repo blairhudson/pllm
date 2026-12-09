@@ -266,6 +266,25 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   --nexus-softmax --output target/qwen-nexus-encrypted-attention.json
 ```
 
+A matched local control exercised both recipes through the shared CKKS
+weighted-value contraction. Each checked 320 generated context values against
+independent dense and recipe-specific oracles: four prefill rows and one
+decode row, at 64 features per row. The evaluator had no decryption key.
+
+| Recipe | Ciphertext products | Relinearizations | Rescales | Rotations | Ciphertext additions |
+|---|---:|---:|---:|---:|---:|
+| THOR | 24 | 24 | 38 | 28 | 40 |
+| NEXUS | 15 | 15 | 16 | 28 | 28 |
+
+Counts are per phase. Both generated controls passed. The fresh trained
+rerun did not launch: 13.265 GiB was available against the 24 GiB launch floor.
+The trained timing, traffic, and feedback results above are historical.
+
+```sh
+uv run --no-sync pytest -q tests/test_encrypted_state_and_lookup.py \
+  -k 'diagonal_chain and (thor or nexus)'
+```
+
 #### Full CacheMir GQA group across both packing boundaries
 
 The [Qwen cache benchmark](qwen-cachemir-gqa.json) uses all seven query heads
