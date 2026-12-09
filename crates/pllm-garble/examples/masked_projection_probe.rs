@@ -1,4 +1,4 @@
-//! Same-host process probe: masked gated SiLU → public-weight projection → residual.
+//! Masked gated SiLU → public-weight projection → residual; GapARS is local-only.
 use pllm_garble::masked_wire_reference::{
     self as mw,
     public_projection::{frame_bytes, TiledProjection},
@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
+
+#[path = "masked_projection_probe/local_floor.rs"]
+mod local_floor;
 
 const LAYOUT: Layout = Layout::Unfused;
 const MATERIAL: MaterialEncoding = MaterialEncoding::Seeded;
@@ -153,25 +156,25 @@ impl Drop for Worker {
     }
 }
 
-fn run(
-    gate: Vec<Vec<i64>>,
-    up: Vec<Vec<i64>>,
-    weights: Vec<u64>,
+fn admit<'a>(
+    gate: &Rows,
+    up: &Rows,
+    weights: &'a [u64],
     outputs: usize,
-    residual: Option<Vec<Vec<i64>>>,
-) -> Result<Value> {
+    residual: Option<&Rows>,
+) -> Result<TiledProjection<'a>> {
     let rows = gate.len();
     let lanes = gate.first().map_or(0, Vec::len);
     if !(1..=MAX_ROWS).contains(&rows) || rows != up.len() {
         return Err("invalid gated row count".into());
     }
     let projection = native(TiledProjection::new(
-        lanes, outputs, &weights, GATE_BOUND, UP_BOUND,
+        lanes, outputs, weights, GATE_BOUND, UP_BOUND,
     ))?;
-    for (gate, up) in gate.iter().zip(&up) {
+    for (gate, up) in gate.iter().zip(up) {
         native(projection.validate_inputs(gate, up))?;
     }
-    if let Some(residual) = &residual {
+    if let Some(residual) = residual {
         if residual.len() != rows {
             return Err("invalid residual row count".into());
         }
@@ -179,6 +182,19 @@ fn run(
             native(projection.validate_residual(row))?;
         }
     }
+    Ok(projection)
+}
+
+fn run(
+    gate: Rows,
+    up: Rows,
+    weights: Vec<u64>,
+    outputs: usize,
+    residual: Option<Rows>,
+) -> Result<Value> {
+    let projection = admit(&gate, &up, &weights, outputs, residual.as_ref())?;
+    let rows = gate.len();
+    let lanes = gate[0].len();
     let started = Instant::now();
     let (a, child_a) = UnixStream::pair()?;
     let (b, child_b) = UnixStream::pair()?;
@@ -287,9 +303,16 @@ fn run(
     }))
 }
 
-fn client(masked_residual: bool) -> Result<()> {
+#[derive(PartialEq, Eq)]
+enum Boundary {
+    Projection,
+    Residual,
+    LocalResidualFloor,
+}
+
+fn client(boundary: Boundary) -> Result<()> {
     let reader = io::stdin().lock().take(160 << 20);
-    let (gate, up, weights, outputs, residual) = if masked_residual {
+    let (gate, up, weights, outputs, residual) = if boundary != Boundary::Projection {
         let (gate, up, weights, outputs, residual): (Rows, Rows, Vec<i64>, usize, Rows) =
             serde_json::from_reader(reader)?;
         (gate, up, weights, outputs, Some(residual))
@@ -306,8 +329,15 @@ fn client(masked_residual: bool) -> Result<()> {
             }
             Ok(value as u64 & MASK)
         })
-        .collect::<std::result::Result<_, _>>()?;
-    println!("{}", run(gate, up, weights, outputs, residual)?);
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let report = match (boundary, residual) {
+        (Boundary::LocalResidualFloor, Some(residual)) => {
+            local_floor::run(&gate, &up, &weights, outputs, &residual)?
+        }
+        (Boundary::LocalResidualFloor, None) => return Err("missing residual rows".into()),
+        (_, residual) => run(gate, up, weights, outputs, residual)?,
+    };
+    println!("{report}");
     Ok(())
 }
 
@@ -315,8 +345,9 @@ fn main() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("0") => worker(0),
         Some("1") => worker(1),
-        Some("--masked-residual") => client(true),
-        None => client(false),
+        Some("--masked-residual") => client(Boundary::Residual),
+        Some("--local-residual-floor") => client(Boundary::LocalResidualFloor),
+        None => client(Boundary::Projection),
         Some(_) => Err("unexpected masked projection argument".into()),
     }
 }
