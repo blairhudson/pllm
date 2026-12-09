@@ -1,4 +1,4 @@
-"""Compare context-only and fused O-tile output on a generated Qwen2 layer slice."""
+"""Compare context, fused O tile and encrypted residual on a generated Qwen2 slice."""
 
 import argparse
 from collections import Counter
@@ -25,10 +25,11 @@ from pllm.runtime.ckks_diagonal_chain import (
     ROW_SCALE,
     SHAPES,
     EncryptedDiagonalAttention,
+    residual_cost,
 )
 
 
-def generated_layer():
+def generated_layer(*, with_inputs=False):
     """Generate one 64-wide query head and its KV head from a 128-wide input."""
     rng = np.random.default_rng(625)
     hidden = 2 * FEATURES
@@ -45,10 +46,11 @@ def generated_layer():
         left, right = np.split(x, 2, axis=-1)
         return x * np.cos(angles) + np.concatenate((-right, left), axis=-1) * np.sin(angles)
 
-    return rope(q), rope(k), v
+    qkv = (rope(q), rope(k), v)
+    return (qkv, inputs) if with_inputs else qkv
 
 
-def oracle(q, k, v, *, nexus, projected):
+def oracle(q, k, v, *, nexus, projected, residual_input=None):
     rows, prefix = len(q), len(k)
     active = np.arange(prefix - rows + 1, prefix + 1)
     visible = np.arange(prefix) < active[:, None]
@@ -71,11 +73,14 @@ def oracle(q, k, v, *, nexus, projected):
         projection = np.eye(FEATURES) * 0.5
         for feature in range(FEATURES):
             projection[feature, (feature + 1) % FEATURES] = -0.25
-        return context @ projection.T
+        # Dense oracle selects the original second half, independently of
+        # the encrypted layout and the residual frame metadata.
+        block = context @ projection.T
+        return block if residual_input is None else block + residual_input[:, 64:128]
     return context
 
 
-def run_arm(seal, native, qkv, operator, *, nexus, resident, projected):
+def run_arm(seal, native, qkv, operator, *, nexus, resident, projected, residual_inputs=None):
     q, k, v = qkv
     with TemporaryDirectory(prefix="pllm-ckks-projection-") as work:
         started = perf_counter()
@@ -92,12 +97,17 @@ def run_arm(seal, native, qkv, operator, *, nexus, resident, projected):
             phases = []
             for ordinal, (rows, prefix) in enumerate(SHAPES):
                 queries = q[prefix - rows:prefix]
-                expected = oracle(queries, k[:prefix], v[:prefix], nexus=nexus, projected=projected)
+                residual = None if residual_inputs is None else residual_inputs[prefix - rows:prefix]
+                expected = oracle(queries, k[:prefix], v[:prefix], nexus=nexus, projected=projected,
+                                  residual_input=residual)
                 append_start = prefix - rows if resident else 0
                 request_before, reply_before = connection.request_bytes, connection.reply_bytes
                 counts = Counter(engine.operation_counts)
                 started = perf_counter()
-                actual = engine.context(queries, k[append_start:prefix], v[append_start:prefix], 1 / np.sqrt(FEATURES))
+                actual = engine.context(
+                    queries, k[append_start:prefix], v[append_start:prefix], 1 / np.sqrt(FEATURES),
+                    residual_input=residual,
+                )
                 seconds = perf_counter() - started
                 error = float(np.max(np.abs(actual - expected)))
                 if error > CONTEXT_CKKS_ATOL or decryptor.decrypt.call_count != ordinal + 1:
@@ -132,33 +142,51 @@ def run_arm(seal, native, qkv, operator, *, nexus, resident, projected):
             connection.close()
     if connection.process.returncode != 0:
         raise RuntimeError("CKKS evaluator did not retire cleanly")
-    return {"setup_bytes": setup_bytes, "setup_seconds": setup_seconds, "phases": phases, "overrun_rejected": True}
+    report = {"setup_bytes": setup_bytes, "setup_seconds": setup_seconds, "phases": phases, "overrun_rejected": True}
+    if residual_inputs is not None:
+        report["residual_capacity_charge"] = residual_cost(client.parameters)
+        report["residual_input_remaining_levels"] = client.parameters["depth"]
+    if projected:
+        report["allocation_bytes_estimate"] = client.parameters["allocation_bytes_estimate"]
+    return report
 
 
-def benchmark():
+def benchmark(*, residual=False):
     import _sealapi_cpp as seal
     from pllm import _native
 
-    qkv = generated_layer()
+    qkv, inputs = generated_layer(with_inputs=True)
     methods = (
-        ("thor", provider.ENCRYPTED_DIAGONAL_ATTENTION, provider.PROJECTED_DIAGONAL_ATTENTION),
-        ("nexus", provider.NEXUS_DIAGONAL_ATTENTION, provider.PROJECTED_NEXUS_ATTENTION),
-        ("cachemir", provider.RESIDENT_DIAGONAL_ATTENTION, provider.PROJECTED_RESIDENT_ATTENTION),
+        ("thor", provider.ENCRYPTED_DIAGONAL_ATTENTION, provider.PROJECTED_DIAGONAL_ATTENTION,
+         provider.RESIDUAL_DIAGONAL_ATTENTION),
+        ("nexus", provider.NEXUS_DIAGONAL_ATTENTION, provider.PROJECTED_NEXUS_ATTENTION,
+         provider.RESIDUAL_NEXUS_ATTENTION),
+        ("cachemir", provider.RESIDENT_DIAGONAL_ATTENTION, provider.PROJECTED_RESIDENT_ATTENTION,
+         provider.RESIDUAL_RESIDENT_ATTENTION),
     )
     arms = {}
-    for method, baseline_operator, projected_operator in methods:
+    for method, baseline_operator, projected_operator, residual_operator in methods:
         options = {"nexus": method == "nexus", "resident": method == "cachemir"}
-        baseline = run_arm(seal, _native, qkv, baseline_operator, projected=False, **options)
-        projected = run_arm(seal, _native, qkv, projected_operator, projected=True, **options)
+        baseline = run_arm(seal, _native, qkv, projected_operator if residual else baseline_operator,
+                           projected=residual, **options)
+        projected = run_arm(seal, _native, qkv, residual_operator if residual else projected_operator,
+                            projected=True, residual_inputs=inputs if residual else None, **options)
+        expected_delta = (
+            {"ciphertext_additions": 1, "modulus_switches": 1} if residual else
+            {"ciphertext_additions": 1, "plaintext_multiplications": 1, "rescales": 1,
+             "rotations": 1, "scale_normalizations": 1}
+        )
         deltas = []
         for start, end in zip(baseline["phases"], projected["phases"], strict=True):
             initial_counts, final_counts = start["operation_counts"], end["operation_counts"]
             delta = {key: final_counts.get(key, 0) - initial_counts.get(key, 0)
                      for key in sorted(initial_counts.keys() | final_counts.keys())}
             delta = {key: value for key, value in delta.items() if value}
-            if delta != {"ciphertext_additions": 1, "plaintext_multiplications": 1, "rescales": 1,
-                         "rotations": 1, "scale_normalizations": 1}:
-                raise RuntimeError(f"projection cost differs from the declared one-level schedule: {delta}")
+            if delta != expected_delta:
+                raise RuntimeError(f"output cost differs from the declared schedule: {delta}")
+            request_delta = end["request_bytes"] - start["request_bytes"]
+            if residual and request_delta != projected["residual_capacity_charge"]["request_bytes"]:
+                raise RuntimeError("observed residual request cost differs from the admitted frame")
             deltas.append({
                 **{key: end[key] - start[key] for key in ("request_bytes", "reply_bytes", "seconds")},
                 "remaining_levels": end["output_state"]["remaining_levels"] - start["output_state"]["remaining_levels"],
@@ -166,19 +194,25 @@ def benchmark():
                 "operation_counts": delta,
             })
         arms[method] = {
-            "baseline": baseline, "projected": projected, "phase_deltas": deltas,
+            "projected_control" if residual else "baseline": baseline,
+            "projected_residual" if residual else "projected": projected,
+            "phase_deltas": deltas,
             "setup_bytes_delta": projected["setup_bytes"] - baseline["setup_bytes"],
         }
-    return {"scope": "local, generated Qwen2 one-head O tile; prefill 4 plus decode 1", "arms": arms}
+    scope = "local, generated Qwen2 one-head O tile; prefill 4 plus decode 1"
+    if residual:
+        scope += "; encrypted original input channels [64, 128)"
+    return {"scope": scope, "arms": arms}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--residual", action="store_true", help="compare projected control against projected plus residual")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark()
+    report = benchmark(residual=args.residual)
     with args.output.open("x") as output:
         json.dump(report, output, indent=2, allow_nan=False)
         output.write("\n")

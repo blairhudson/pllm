@@ -1,0 +1,500 @@
+{
+  "scope": "local, generated Qwen2 one-head O tile; prefill 4 plus decode 1; encrypted original input channels [64, 128)",
+  "arms": {
+    "thor": {
+      "projected_control": {
+        "setup_bytes": 511980356,
+        "setup_seconds": 5.399464708054438,
+        "phases": [
+          {
+            "rows": 4,
+            "causal_prefix": 4,
+            "new_kv_rows_sent": 4,
+            "final_outputs_checked": 256,
+            "max_abs_error_vs_dense_recipe": 1.7541481272254078e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": null,
+            "request_bytes": 23605365,
+            "reply_bytes": 528756,
+            "seconds": 2.4114711249712855,
+            "operation_counts": {
+              "ciphertext_multiplications": 24,
+              "relinearizations": 24,
+              "rescales": 39,
+              "scale_normalizations": 39,
+              "rotations": 29,
+              "ciphertext_additions": 41,
+              "plaintext_multiplications": 15,
+              "modulus_switches": 10,
+              "plaintext_additions": 7,
+              "ciphertext_negations": 1
+            }
+          },
+          {
+            "rows": 1,
+            "causal_prefix": 5,
+            "new_kv_rows_sent": 5,
+            "final_outputs_checked": 64,
+            "max_abs_error_vs_dense_recipe": 1.1030215654517228e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": null,
+            "request_bytes": 23605365,
+            "reply_bytes": 528756,
+            "seconds": 2.6759765839669853,
+            "operation_counts": {
+              "ciphertext_multiplications": 24,
+              "relinearizations": 24,
+              "rescales": 39,
+              "scale_normalizations": 39,
+              "rotations": 29,
+              "ciphertext_additions": 41,
+              "plaintext_multiplications": 15,
+              "modulus_switches": 10,
+              "plaintext_additions": 7,
+              "ciphertext_negations": 1
+            }
+          }
+        ],
+        "overrun_rejected": true,
+        "allocation_bytes_estimate": 2089693184
+      },
+      "projected_residual": {
+        "setup_bytes": 511980355,
+        "setup_seconds": 6.17535241600126,
+        "phases": [
+          {
+            "rows": 4,
+            "causal_prefix": 4,
+            "new_kv_rows_sent": 4,
+            "final_outputs_checked": 256,
+            "max_abs_error_vs_dense_recipe": 1.7527301548692087e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": null,
+            "request_bytes": 31473833,
+            "reply_bytes": 528756,
+            "seconds": 2.7582907921168953,
+            "operation_counts": {
+              "ciphertext_multiplications": 24,
+              "relinearizations": 24,
+              "rescales": 39,
+              "scale_normalizations": 39,
+              "rotations": 29,
+              "ciphertext_additions": 42,
+              "plaintext_multiplications": 15,
+              "modulus_switches": 11,
+              "plaintext_additions": 7,
+              "ciphertext_negations": 1
+            }
+          },
+          {
+            "rows": 1,
+            "causal_prefix": 5,
+            "new_kv_rows_sent": 5,
+            "final_outputs_checked": 64,
+            "max_abs_error_vs_dense_recipe": 1.107280372059094e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": null,
+            "request_bytes": 31473833,
+            "reply_bytes": 528756,
+            "seconds": 3.2038874169811606,
+            "operation_counts": {
+              "ciphertext_multiplications": 24,
+              "relinearizations": 24,
+              "rescales": 39,
+              "scale_normalizations": 39,
+              "rotations": 29,
+              "ciphertext_additions": 42,
+              "plaintext_multiplications": 15,
+              "modulus_switches": 11,
+              "plaintext_additions": 7,
+              "ciphertext_negations": 1
+            }
+          }
+        ],
+        "overrun_rejected": true,
+        "residual_capacity_charge": {
+          "request_bytes": 7868468,
+          "serialized_overlap_bytes": 31473872,
+          "live_ciphertext_capacity_bytes": 8925184
+        },
+        "residual_input_remaining_levels": 14,
+        "allocation_bytes_estimate": 2130092240
+      },
+      "phase_deltas": [
+        {
+          "request_bytes": 7868468,
+          "reply_bytes": 0,
+          "seconds": 0.34681966714560986,
+          "remaining_levels": 0,
+          "scale": 0.0,
+          "operation_counts": {
+            "ciphertext_additions": 1,
+            "modulus_switches": 1
+          }
+        },
+        {
+          "request_bytes": 7868468,
+          "reply_bytes": 0,
+          "seconds": 0.5279108330141753,
+          "remaining_levels": 0,
+          "scale": 0.0,
+          "operation_counts": {
+            "ciphertext_additions": 1,
+            "modulus_switches": 1
+          }
+        }
+      ],
+      "setup_bytes_delta": -1
+    },
+    "nexus": {
+      "projected_control": {
+        "setup_bytes": 511980353,
+        "setup_seconds": 7.356381915975362,
+        "phases": [
+          {
+            "rows": 4,
+            "causal_prefix": 4,
+            "new_kv_rows_sent": 4,
+            "final_outputs_checked": 256,
+            "max_abs_error_vs_dense_recipe": 1.3338824667363802e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": null,
+            "request_bytes": 23605365,
+            "reply_bytes": 528756,
+            "seconds": 2.303393208188936,
+            "operation_counts": {
+              "ciphertext_multiplications": 15,
+              "relinearizations": 15,
+              "rescales": 17,
+              "scale_normalizations": 17,
+              "rotations": 29,
+              "ciphertext_additions": 29,
+              "plaintext_additions": 5,
+              "ciphertext_negations": 1,
+              "modulus_switches": 3,
+              "plaintext_multiplications": 2
+            }
+          },
+          {
+            "rows": 1,
+            "causal_prefix": 5,
+            "new_kv_rows_sent": 5,
+            "final_outputs_checked": 64,
+            "max_abs_error_vs_dense_recipe": 8.717707379313211e-06,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": null,
+            "request_bytes": 23605365,
+            "reply_bytes": 528756,
+            "seconds": 2.067156125092879,
+            "operation_counts": {
+              "ciphertext_multiplications": 15,
+              "relinearizations": 15,
+              "rescales": 17,
+              "scale_normalizations": 17,
+              "rotations": 29,
+              "ciphertext_additions": 29,
+              "plaintext_additions": 5,
+              "ciphertext_negations": 1,
+              "modulus_switches": 3,
+              "plaintext_multiplications": 2
+            }
+          }
+        ],
+        "overrun_rejected": true,
+        "allocation_bytes_estimate": 2089693184
+      },
+      "projected_residual": {
+        "setup_bytes": 511980352,
+        "setup_seconds": 6.362972666043788,
+        "phases": [
+          {
+            "rows": 4,
+            "causal_prefix": 4,
+            "new_kv_rows_sent": 4,
+            "final_outputs_checked": 256,
+            "max_abs_error_vs_dense_recipe": 1.7521601955172716e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": null,
+            "request_bytes": 31473833,
+            "reply_bytes": 528756,
+            "seconds": 2.3450927501544356,
+            "operation_counts": {
+              "ciphertext_multiplications": 15,
+              "relinearizations": 15,
+              "rescales": 17,
+              "scale_normalizations": 17,
+              "rotations": 29,
+              "ciphertext_additions": 30,
+              "plaintext_additions": 5,
+              "ciphertext_negations": 1,
+              "modulus_switches": 4,
+              "plaintext_multiplications": 2
+            }
+          },
+          {
+            "rows": 1,
+            "causal_prefix": 5,
+            "new_kv_rows_sent": 5,
+            "final_outputs_checked": 64,
+            "max_abs_error_vs_dense_recipe": 7.217949284876735e-06,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": null,
+            "request_bytes": 31473833,
+            "reply_bytes": 528756,
+            "seconds": 2.2353592081926763,
+            "operation_counts": {
+              "ciphertext_multiplications": 15,
+              "relinearizations": 15,
+              "rescales": 17,
+              "scale_normalizations": 17,
+              "rotations": 29,
+              "ciphertext_additions": 30,
+              "plaintext_additions": 5,
+              "ciphertext_negations": 1,
+              "modulus_switches": 4,
+              "plaintext_multiplications": 2
+            }
+          }
+        ],
+        "overrun_rejected": true,
+        "residual_capacity_charge": {
+          "request_bytes": 7868468,
+          "serialized_overlap_bytes": 31473872,
+          "live_ciphertext_capacity_bytes": 8925184
+        },
+        "residual_input_remaining_levels": 14,
+        "allocation_bytes_estimate": 2130092240
+      },
+      "phase_deltas": [
+        {
+          "request_bytes": 7868468,
+          "reply_bytes": 0,
+          "seconds": 0.04169954196549952,
+          "remaining_levels": 0,
+          "scale": 0.0,
+          "operation_counts": {
+            "ciphertext_additions": 1,
+            "modulus_switches": 1
+          }
+        },
+        {
+          "request_bytes": 7868468,
+          "reply_bytes": 0,
+          "seconds": 0.16820308309979737,
+          "remaining_levels": 0,
+          "scale": 0.0,
+          "operation_counts": {
+            "ciphertext_additions": 1,
+            "modulus_switches": 1
+          }
+        }
+      ],
+      "setup_bytes_delta": -1
+    },
+    "cachemir": {
+      "projected_control": {
+        "setup_bytes": 511980356,
+        "setup_seconds": 6.356308875139803,
+        "phases": [
+          {
+            "rows": 4,
+            "causal_prefix": 4,
+            "new_kv_rows_sent": 4,
+            "final_outputs_checked": 256,
+            "max_abs_error_vs_dense_recipe": 1.756146932735403e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": [
+              14,
+              14
+            ],
+            "request_bytes": 31473781,
+            "reply_bytes": 528782,
+            "seconds": 3.084557665977627,
+            "operation_counts": {
+              "ciphertext_negations": 2,
+              "ciphertext_additions": 42,
+              "ciphertext_multiplications": 24,
+              "relinearizations": 24,
+              "rescales": 39,
+              "scale_normalizations": 39,
+              "rotations": 29,
+              "plaintext_multiplications": 15,
+              "modulus_switches": 10,
+              "plaintext_additions": 7
+            }
+          },
+          {
+            "rows": 1,
+            "causal_prefix": 5,
+            "new_kv_rows_sent": 1,
+            "final_outputs_checked": 64,
+            "max_abs_error_vs_dense_recipe": 1.1060364176557202e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": [
+              14,
+              14
+            ],
+            "request_bytes": 23605365,
+            "reply_bytes": 528782,
+            "seconds": 2.9733173749409616,
+            "operation_counts": {
+              "ciphertext_negations": 1,
+              "ciphertext_additions": 44,
+              "ciphertext_multiplications": 24,
+              "relinearizations": 24,
+              "rescales": 39,
+              "scale_normalizations": 39,
+              "rotations": 29,
+              "plaintext_multiplications": 15,
+              "modulus_switches": 10,
+              "plaintext_additions": 7
+            }
+          }
+        ],
+        "overrun_rejected": true,
+        "allocation_bytes_estimate": 2089693184
+      },
+      "projected_residual": {
+        "setup_bytes": 511980355,
+        "setup_seconds": 6.452425875002518,
+        "phases": [
+          {
+            "rows": 4,
+            "causal_prefix": 4,
+            "new_kv_rows_sent": 4,
+            "final_outputs_checked": 256,
+            "max_abs_error_vs_dense_recipe": 1.7570545161604834e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": [
+              14,
+              14
+            ],
+            "request_bytes": 39342249,
+            "reply_bytes": 528782,
+            "seconds": 3.391678750049323,
+            "operation_counts": {
+              "ciphertext_negations": 2,
+              "ciphertext_additions": 43,
+              "ciphertext_multiplications": 24,
+              "relinearizations": 24,
+              "rescales": 39,
+              "scale_normalizations": 39,
+              "rotations": 29,
+              "plaintext_multiplications": 15,
+              "modulus_switches": 11,
+              "plaintext_additions": 7
+            }
+          },
+          {
+            "rows": 1,
+            "causal_prefix": 5,
+            "new_kv_rows_sent": 1,
+            "final_outputs_checked": 64,
+            "max_abs_error_vs_dense_recipe": 1.1050486511732238e-05,
+            "client_decryptions": 1,
+            "output_state": {
+              "remaining_levels": 0,
+              "scale": 1099511627776.0
+            },
+            "cache_remaining_levels": [
+              14,
+              14
+            ],
+            "request_bytes": 31473833,
+            "reply_bytes": 528782,
+            "seconds": 3.5810847089160234,
+            "operation_counts": {
+              "ciphertext_negations": 1,
+              "ciphertext_additions": 45,
+              "ciphertext_multiplications": 24,
+              "relinearizations": 24,
+              "rescales": 39,
+              "scale_normalizations": 39,
+              "rotations": 29,
+              "plaintext_multiplications": 15,
+              "modulus_switches": 11,
+              "plaintext_additions": 7
+            }
+          }
+        ],
+        "overrun_rejected": true,
+        "residual_capacity_charge": {
+          "request_bytes": 7868468,
+          "serialized_overlap_bytes": 31473872,
+          "live_ciphertext_capacity_bytes": 8925184
+        },
+        "residual_input_remaining_levels": 14,
+        "allocation_bytes_estimate": 2130092240
+      },
+      "phase_deltas": [
+        {
+          "request_bytes": 7868468,
+          "reply_bytes": 0,
+          "seconds": 0.3071210840716958,
+          "remaining_levels": 0,
+          "scale": 0.0,
+          "operation_counts": {
+            "ciphertext_additions": 1,
+            "modulus_switches": 1
+          }
+        },
+        {
+          "request_bytes": 7868468,
+          "reply_bytes": 0,
+          "seconds": 0.6077673339750618,
+          "remaining_levels": 0,
+          "scale": 0.0,
+          "operation_counts": {
+            "ciphertext_additions": 1,
+            "modulus_switches": 1
+          }
+        }
+      ],
+      "setup_bytes_delta": -1
+    }
+  }
+}

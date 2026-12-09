@@ -20,12 +20,18 @@ def save_frame(obj, path: Path, capacity: int) -> bytes:
         path.unlink(missing_ok=True)
 
 
-def load_frame(obj, context, frame: bytes, path: Path, capacity: int):
+def validate_frame(frame, capacity: int) -> int:
+    """Check bounded serialization geometry and zero padding before import."""
     if len(frame) != capacity:
         raise ValueError("SEAL frame length differs from its public geometry")
     length = struct.unpack_from("<Q", frame)[0]
-    if not 0 < length <= capacity - 8 or any(frame[8 + length:]):
+    if not 0 < length <= capacity - 8 or any(memoryview(frame)[8 + length:]):
         raise ValueError("invalid bounded SEAL frame")
+    return length
+
+
+def load_frame(obj, context, frame, path: Path, capacity: int):
+    length = validate_frame(frame, capacity)
     try:
         path.write_bytes(frame[8:8 + length])
         if context is None:

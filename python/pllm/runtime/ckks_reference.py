@@ -85,6 +85,15 @@ class Arithmetic:
         self.counts["ciphertext_additions"] += 1
         return result
 
+    def add_downswitched(self, target, operand):
+        """Add at the target parms_id and scale, without rescaling either input."""
+        if operand.scale != target.scale or self.level(operand) < self.level(target):
+            raise ValueError("CKKS addend cannot switch down to the target level and scale")
+        aligned = self.switch(operand, target)
+        if aligned.parms_id() != target.parms_id() or aligned.scale != target.scale:
+            raise ValueError("CKKS switched addend differs from the target level or scale")
+        return self.add(target, aligned)
+
     def add_plain(self, x, value):
         plain, result = self.seal.Plaintext(), self.seal.Ciphertext()
         self.encoder.encode(value, x.parms_id(), self.scale, plain)
@@ -298,7 +307,8 @@ class Client:
 
 
 def _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts,
-                 queries, binding, softmax_width=None, rotation_stride=1, attention_profile=False):
+                 queries, binding, softmax_width=None, rotation_stride=1, attention_profile=False,
+                 attention_residual=False):
     if (type(queries) is not int or not 1 <= queries <= 64 or len(binding) != 32
             or type(rotation_stride) is not int or rotation_stride not in (1, 2, 4, 8, 16, 32, 64)
             or len(set(rotation_steps)) != len(rotation_steps)
@@ -308,14 +318,25 @@ def _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts
                        or (step > 0 and step & (step - 1) == 0)
                    ) for step in rotation_steps)):
         raise ValueError("invalid CKKS reference session geometry")
+    if attention_residual and not attention_profile:
+        raise ValueError("CKKS residual requires the admitted attention profile")
     if attention_profile:
-        from .ckks_diagonal_chain import OUTPUT_DEPTH, ROTATIONS
+        from .ckks_diagonal_chain import OUTPUT_DEPTH, ROTATIONS, residual_cost
 
         if (depth, rotation_steps, relinearization, live_ciphertexts, softmax_width, rotation_stride) != (
             OUTPUT_DEPTH, ROTATIONS, True, 32, None, 1,
         ):
             raise ValueError("CKKS attention requires its fixed admitted schedule")
         metadata = json.loads(native.ckks_attention_parameters())
+        if attention_residual:
+            p = metadata["parameters"]
+            cost = residual_cost(p)
+            charged = (
+                p["allocation_bytes_estimate"] + cost["serialized_overlap_bytes"] + cost["live_ciphertext_capacity_bytes"]
+            )
+            if charged > 2 << 30:
+                raise ValueError("CKKS residual exceeds the admitted attention allocation estimate")
+            p["allocation_bytes_estimate"] = charged
     elif softmax_width is None:
         metadata = json.loads(native.ckks_parameters(depth, len(rotation_steps), relinearization, live_ciphertexts))
     else:
@@ -347,9 +368,9 @@ def public_frame_sizes(p):
 
 def setup_client(seal, native, directory: Path, *, depth, rotation_steps, relinearization,
                  live_ciphertexts, queries, binding, softmax_width=None, rotation_stride=1,
-                 attention_profile=False):
+                 attention_profile=False, attention_residual=False):
     metadata = _parameters(native, depth, rotation_steps, relinearization, live_ciphertexts,
-                           queries, binding, softmax_width, rotation_stride, attention_profile)
+                           queries, binding, softmax_width, rotation_stride, attention_profile, attention_residual)
     p = metadata["parameters"]
     started = time.perf_counter()
     params = _make_parameters(seal, p)

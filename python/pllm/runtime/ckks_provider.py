@@ -27,10 +27,17 @@ RESIDENT_DIAGONAL_ATTENTION = "resident_diagonal_attention"
 PROJECTED_DIAGONAL_ATTENTION = "projected_diagonal_attention"
 PROJECTED_NEXUS_ATTENTION = "projected_nexus_attention"
 PROJECTED_RESIDENT_ATTENTION = "projected_resident_attention"
+RESIDUAL_DIAGONAL_ATTENTION = "residual_diagonal_attention"
+RESIDUAL_NEXUS_ATTENTION = "residual_nexus_attention"
+RESIDUAL_RESIDENT_ATTENTION = "residual_resident_attention"
+_RESIDUAL_OPERATORS = (RESIDUAL_DIAGONAL_ATTENTION, RESIDUAL_NEXUS_ATTENTION, RESIDUAL_RESIDENT_ATTENTION)
 _PROJECTED_BASE = {
     PROJECTED_DIAGONAL_ATTENTION: ENCRYPTED_DIAGONAL_ATTENTION,
     PROJECTED_NEXUS_ATTENTION: NEXUS_DIAGONAL_ATTENTION,
     PROJECTED_RESIDENT_ATTENTION: RESIDENT_DIAGONAL_ATTENTION,
+    RESIDUAL_DIAGONAL_ATTENTION: ENCRYPTED_DIAGONAL_ATTENTION,
+    RESIDUAL_NEXUS_ATTENTION: NEXUS_DIAGONAL_ATTENTION,
+    RESIDUAL_RESIDENT_ATTENTION: RESIDENT_DIAGONAL_ATTENTION,
 }
 _ENCRYPTED_ATTENTION_OPERATORS = (
     ENCRYPTED_DIAGONAL_ATTENTION, NEXUS_DIAGONAL_ATTENTION, RESIDENT_DIAGONAL_ATTENTION, *_PROJECTED_BASE,
@@ -43,7 +50,8 @@ def _options(operator, width, queries):
 
     if (operator in _ENCRYPTED_ATTENTION_OPERATORS and type(width) is int and width == diagonal.POSITIONS
             and type(queries) is int and queries == len(chain.SHAPES)):
-        return dict(depth=chain.OUTPUT_DEPTH, rotation_steps=chain.ROTATIONS, live_ciphertexts=32, attention_profile=True)
+        return dict(depth=chain.OUTPUT_DEPTH, rotation_steps=chain.ROTATIONS, live_ciphertexts=32,
+                    attention_profile=True, attention_residual=operator in _RESIDUAL_OPERATORS)
     if (operator == DIAGONAL_ATTENTION and type(width) is int and width == diagonal.SLOTS
             and type(queries) is int and queries == diagonal.QUERIES):
         return dict(depth=diagonal.DEPTH, rotation_steps=diagonal.ROTATIONS, live_ciphertexts=8)
@@ -179,12 +187,15 @@ def _serve(channel, directory):
     channel.sendall(encode_frame({"status": "ready"}))
     encrypted_attention = operator in _ENCRYPTED_ATTENTION_OPERATORS
     projected = operator in _PROJECTED_BASE
+    with_residual = operator in _RESIDUAL_OPERATORS
     base = _PROJECTED_BASE.get(operator, operator)
     payload_limit = 3 * capacity + ckks.HEADER_BYTES if encrypted_attention else 2 * capacity
+    residual_bytes = chain.residual_cost(parameters)["request_bytes"] if with_residual else 0
     while provider.alive:
         resident = base == RESIDENT_DIAGONAL_ATTENTION
         send_anchor = resident and provider.next_ordinal == 0
-        frame_limit = payload_limit + (capacity if send_anchor else 0)
+        request_end = payload_limit + (capacity if send_anchor else 0)
+        frame_limit = request_end + residual_bytes
         try:
             frame = recv_frame(channel, max_header=_MAX_HEADER, max_payload=frame_limit)
         except EOFError:
@@ -218,16 +229,22 @@ def _serve(channel, directory):
             ordinal = provider.next_ordinal
             end_query = ckks.HEADER_BYTES + capacity
             end_key = end_query + capacity
+            end_value = end_key + capacity
+            payload = memoryview(frame.payload)
+            residual = None
+            if with_residual:
+                residual = chain.checked_residual(
+                    session, binding, ordinal, payload[:request_end], payload[request_end:], capacity,
+                )
 
             output_state = {}
 
             def evaluate(arithmetic, query):
                 nonlocal resident_pair, negative_anchor
-                key = provider.load_input(frame.payload[end_query:end_key])
-                end_value = end_key + capacity
-                value = provider.load_input(frame.payload[end_key:end_value])
+                key = provider.load_input(payload[end_query:end_key])
+                value = provider.load_input(payload[end_key:end_value])
                 if send_anchor:
-                    negative_anchor = arithmetic.negate(provider.load_input(frame.payload[end_value:]))
+                    negative_anchor = arithmetic.negate(provider.load_input(payload[end_value:request_end]))
                 if resident_pair is not None:
                     key = arithmetic.add(resident_pair[0], key)
                     value = arithmetic.add(resident_pair[1], value)
@@ -238,11 +255,15 @@ def _serve(channel, directory):
                     arithmetic, query, key, value, ordinal=ordinal,
                     nexus=base == NEXUS_DIAGONAL_ATTENTION, projected=projected,
                 )
+                del key, value
+                if residual is not None:
+                    result = chain.add_residual(arithmetic, result, lambda: provider.load_input(residual))
                 if projected:
                     output_state.update(remaining_levels=arithmetic.level(result), scale=result.scale)
                 return result
 
-            output = provider.evaluate(frame.payload[:end_query], evaluate)
+            output = provider.evaluate(payload[:end_query], evaluate)
+            del evaluate, payload, residual, frame
             header = {"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}
             if projected:
                 header["output_state"] = output_state

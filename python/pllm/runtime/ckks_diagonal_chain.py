@@ -1,6 +1,8 @@
-"""Fixed encrypted upper-diagonal attention, with only the context decrypted."""
+"""Fixed encrypted upper-diagonal attention with one terminal client opening."""
 
+import hashlib
 import math
+import struct
 from itertools import repeat
 
 import numpy as np
@@ -8,11 +10,19 @@ import numpy as np
 from .ckks_diagonal_attention import FEATURES, POSITIONS
 from .ckks_reference import packed_diagonal_linear, sum_rotated
 from .ckks_softmax import NEXUS_DENOMINATOR, THOR_EXP, polynomial, reciprocal, repeated_square
+from .seal_frames import validate_frame
 
 ROWS = 4
 SHAPES = ((4, 4), (1, 5))
 ROTATIONS = (ROWS, ROWS * POSITIONS, ROWS * POSITIONS * 8)
 OUTPUT_DEPTH = 14
+INPUT_WIDTH = 2 * FEATURES
+# The generated public O tile contributes to the second hidden-width block.
+OUTPUT_CHANNEL_OFFSET = FEATURES
+# Role/version identifies feature-major periodic tiles with diagonal-zero
+# support, right zero-padded rows and zero in every other diagonal.
+_RESIDUAL_LAYOUT = struct.Struct("<8sQHH")
+RESIDUAL_HEADER_BYTES = _RESIDUAL_LAYOUT.size + 32
 ROW_SCALE = 0.875
 RECIPROCAL_ITERATIONS = 5
 CONTEXT_CKKS_ATOL = 5e-5
@@ -27,9 +37,56 @@ _DIAGONAL = np.arange(POSITIONS)
 _KEY = (_DIAGONAL[:, None] + _ROW) % POSITIONS
 
 
+def _residual_header(session, binding, ordinal, request, ciphertext):
+    rows, _ = SHAPES[ordinal]
+    layout = _RESIDUAL_LAYOUT.pack(b"PLRESID1", ordinal, rows, OUTPUT_CHANNEL_OFFSET)
+    digest = hashlib.sha256(session + binding + layout)
+    digest.update(request)
+    digest.update(ciphertext)
+    return layout + digest.digest()
+
+
+def with_residual(session, binding, ordinal, request, ciphertext):
+    header = _residual_header(session, binding, ordinal, request, ciphertext)
+    return b"".join((request, header, ciphertext))
+
+
+def checked_residual(session, binding, ordinal, request, frame, capacity):
+    """Return a serialized view; binding and public padding precede any import."""
+    if len(frame) != RESIDUAL_HEADER_BYTES + capacity:
+        raise ValueError("invalid CKKS residual frame length")
+    ciphertext = memoryview(frame)[RESIDUAL_HEADER_BYTES:]
+    if frame[:RESIDUAL_HEADER_BYTES] != _residual_header(session, binding, ordinal, request, ciphertext):
+        raise ValueError("CKKS residual request, phase or layout differs")
+    validate_frame(ciphertext, capacity)
+    return ciphertext
+
+
+def residual_cost(parameters):
+    """Conservative incremental capacity charge, not a measured RSS bound."""
+    input_bytes = parameters["ciphertext_frame_bytes"]
+    output_bytes = 2 * parameters["degree"] * 8 + 4096
+    request_bytes = RESIDUAL_HEADER_BYTES + input_bytes
+    return {
+        "request_bytes": request_bytes,
+        # Overlap of sender packing/framing and receiver chunking/join.
+        "serialized_overlap_bytes": 4 * request_bytes,
+        # One imported addend, plus the aligned addend and addition output.
+        "live_ciphertext_capacity_bytes": input_bytes + 2 * output_bytes,
+    }
+
+
 def _repeat(arithmetic, plane):
     plane = np.broadcast_to(plane, (FEATURES, POSITIONS, ROWS))
     return plane.ravel().tolist() * (arithmetic.encoder.slot_count() // plane.size)
+
+
+def _packed_residual(client, residual_input, rows):
+    if residual_input.shape != (rows, INPUT_WIDTH) or not np.isfinite(residual_input).all():
+        raise ValueError("input differs from the fixed CKKS residual block schedule")
+    plane = np.zeros((FEATURES, POSITIONS, ROWS))
+    plane[:, 0, :rows] = residual_input[:, OUTPUT_CHANNEL_OFFSET:OUTPUT_CHANNEL_OFFSET + FEATURES].T
+    return _repeat(client, plane)
 
 
 def _layout(ordinal):
@@ -94,6 +151,12 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False):
     return _finish_context(a, a.multiply(weighted, inverse), rows, projected)
 
 
+def add_residual(arithmetic, projected, load):
+    if arithmetic.level(projected) != 0 or projected.scale != arithmetic.scale or projected.size() != 2:
+        raise ValueError("CKKS residual requires the scheduled level-zero projection")
+    return arithmetic.add_downswitched(projected, load())
+
+
 class EncryptedDiagonalAttention:
     def __init__(self, client, provider, *, nexus=False, resident_cache=False):
         if nexus and resident_cache:
@@ -105,7 +168,7 @@ class EncryptedDiagonalAttention:
         self.cache_remaining_levels = None
         self.output_state = None
 
-    def context(self, query, key, value, scaling):
+    def context(self, query, key, value, scaling, *, residual_input=None):
         if self.client.next_ordinal >= len(SHAPES):
             raise ValueError("encrypted diagonal attention schedule is complete")
         ordinal = self.client.next_ordinal
@@ -114,6 +177,7 @@ class EncryptedDiagonalAttention:
         if (query.shape != (rows, FEATURES) or key.shape != (prefix - first, FEATURES)
                 or value.shape != key.shape or not all(np.isfinite(x).all() for x in (query, key, value))):
             raise ValueError("input differs from the fixed encrypted diagonal attention schedule")
+        residual = None if residual_input is None else _packed_residual(self.client, residual_input, rows)
 
         # A common first-key shift preserves the score spread. With a
         # resident cache, send raw K and an encrypted broadcast anchor once.
@@ -135,14 +199,22 @@ class EncryptedDiagonalAttention:
         padding = ((0, 0), (first, POSITIONS - prefix))
         k = np.pad(packed_keys.T, padding)[:, _KEY]
         v = np.pad(value.T, padding)[:, _KEY]
-        request = self.client.request(_repeat(self.client, q), unit_bound=False)
-        operands = self.client.encrypt_frame(_repeat(self.client, k)) + self.client.encrypt_frame(
-            _repeat(self.client, v),
-        )
-        if self.resident_cache and first == 0:
-            operands += self.client.encrypt_frame(_repeat(self.client, key[0, :, None, None]))
-        reply = self.provider.exchange("evaluate", request + operands)
-        context = self.client.receive(reply.payload, OUTPUT_DEPTH)
+        try:
+            request = self.client.request(_repeat(self.client, q), unit_bound=False)
+            operands = [self.client.encrypt_frame(_repeat(self.client, x)) for x in (k, v)]
+            if self.resident_cache and first == 0:
+                operands.append(self.client.encrypt_frame(_repeat(self.client, key[0, :, None, None])))
+            request = b"".join((request, *operands))
+            del operands
+            if residual is not None:
+                operand = self.client.encrypt_frame(residual)
+                request = with_residual(self.client.session, self.client.binding, ordinal, request, operand)
+                del operand
+            reply = self.provider.exchange("evaluate", request)
+            context = self.client.receive(reply.payload, OUTPUT_DEPTH)
+        except BaseException:
+            self.client.retire()
+            raise
         self.operation_counts = reply.header["operation_counts"]
         self.cache_remaining_levels = reply.header.get("cache_remaining_levels")
         self.output_state = reply.header.get("output_state")
