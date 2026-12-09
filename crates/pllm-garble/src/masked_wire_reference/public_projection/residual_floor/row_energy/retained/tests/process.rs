@@ -34,10 +34,24 @@ const INTERVAL_BAD_MULTIPLIER: &str = "interval-bad-multiplier";
 const INTERVAL_PAIRED: &str = "interval-paired";
 const INTERVAL_WRONG_OWNER: &str = "interval-wrong-owner";
 const INTERVAL_SECOND_CHILD: &str = "interval-second-child";
+const INTERVAL_CONFIRMATION: &str = "interval-asymmetric-confirmation";
+const INTERVAL_SECOND_PERMIT: &str = "interval-second-permit";
+const INTERVAL_RECEIPT_LOSS: &str = "interval-receipt-loss";
 const TERMINAL_ORACLE: u8 = 1;
 
 fn interval_case(case: &str) -> bool {
     case.starts_with("interval-")
+}
+
+fn interval_acceptance_case(case: &str) -> bool {
+    matches!(
+        case,
+        INTERVAL_PAIRED
+            | INTERVAL_SECOND_CHILD
+            | INTERVAL_CONFIRMATION
+            | INTERVAL_SECOND_PERMIT
+            | INTERVAL_RECEIPT_LOSS
+    )
 }
 
 fn interval_position(issuance: [u8; 32]) -> IntervalPosition {
@@ -81,6 +95,10 @@ struct Trace {
     left_staged: Cell<bool>,
     second_write_failed: Cell<bool>,
     interval_packets: Cell<usize>,
+    interval_ready: Cell<usize>,
+    interval_permits: Cell<usize>,
+    interval_receipts: Cell<usize>,
+    interval_receipt_lost: Cell<bool>,
 }
 
 struct Link {
@@ -111,7 +129,24 @@ impl ControlLink for Link {
         if usize::from(length[0]) != frame.len() {
             return Err(Error::Context);
         }
-        self.read_material(frame, deadline)
+        self.read_material(frame, deadline)?;
+        if let Some(trace) = &self.dealer_trace {
+            match &frame[..8] {
+                b"PLLMIR01" => trace.interval_ready.set(trace.interval_ready.get() + 1),
+                b"PLLMIS01" => {
+                    if self.case == INTERVAL_RECEIPT_LOSS && self.role == 1 {
+                        assert_eq!(trace.interval_receipts.get(), 1);
+                        trace.interval_receipt_lost.set(true);
+                        return Err(Error::Context);
+                    }
+                    trace
+                        .interval_receipts
+                        .set(trace.interval_receipts.get() + 1);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn send_control(&mut self, frame: &ControlFrame, deadline: Instant) -> Result<(), Error> {
@@ -119,7 +154,11 @@ impl ControlLink for Link {
         record[0] = CONTROL_BYTES as u8;
         record[1..=CONTROL_BYTES].copy_from_slice(frame);
         if let Some(trace) = self.dealer_trace.clone() {
-            if self.case == SECOND_PERMIT && self.role == 1 {
+            let late_permit = matches!(
+                (self.case.as_str(), &frame[..8]),
+                (SECOND_PERMIT, b"PLLMMP01") | (INTERVAL_SECOND_PERMIT, b"PLLMIP01")
+            );
+            if late_permit && self.role == 1 {
                 assert!(trace.left_staged.get());
                 self.socket.shutdown(Shutdown::Write).unwrap();
                 bound(&self.socket, deadline)?;
@@ -132,13 +171,19 @@ impl ControlLink for Link {
                 return Err(Error::Context);
             }
             self.send_material(&record[..=CONTROL_BYTES], deadline)?;
-            trace.permit_writes.set(trace.permit_writes.get() + 1);
-            if self.case == SECOND_PERMIT {
+            let staged_phase = if &frame[..8] == b"PLLMIP01" {
+                trace.interval_permits.set(trace.interval_permits.get() + 1);
+                b"PLLMIS01"
+            } else {
+                trace.permit_writes.set(trace.permit_writes.get() + 1);
+                b"PLLMMS01"
+            };
+            if late_permit {
                 assert_eq!(self.role, 0);
                 self.socket.shutdown(Shutdown::Write).unwrap();
                 let mut staged = [0; CONTROL_BYTES];
                 self.read_control(&mut staged, deadline)?;
-                assert_eq!(&staged[..8], b"PLLMMS01");
+                assert_eq!(&staged[..8], staged_phase);
                 assert_eq!(staged[8..], frame[8..]);
                 trace.left_staged.set(true);
             }
@@ -356,12 +401,12 @@ fn evaluator() {
         Ok(())
     };
     let mut rounds = 0;
-    if matches!(case.as_str(), INTERVAL_PAIRED | INTERVAL_SECOND_CHILD) {
+    if interval_acceptance_case(&case) {
         let mut interval_round = 0;
         let before_scan = Cell::new(0);
-        let pending = request.run_interval(
+        let pending = request.stage_completed_interval(
             row(&source),
-            peer,
+            &mut peer,
             project,
             |peer, outgoing, expected, deadline| {
                 bound(peer, deadline)?;
@@ -396,13 +441,17 @@ fn evaluator() {
                     // exponent frame. Native validation must reject child 2.
                     incoming.copy_within(..84, 84);
                 }
+                if case == INTERVAL_CONFIRMATION && role == 1 && interval_round == 3 {
+                    // Role 0 received the authentic confirmation. Only role 1
+                    // detects a mismatched peer confirmation.
+                    incoming[0] ^= 1;
+                }
                 Ok(())
             },
         );
         assert_eq!(rounds, EXCHANGES);
         if case == INTERVAL_PAIRED {
-            let pending = pending.unwrap();
-            let (words, floor_width) = pending.oracle();
+            let (words, floor_width) = pending.unwrap().terminal_oracle(TERMINAL_ORACLE).unwrap();
             assert_eq!(floor_width, WIDTH);
             assert_eq!(interval_round, 3);
             let bytes = Zeroizing::new(words.map(u64::to_le_bytes).concat());
@@ -412,11 +461,19 @@ fn evaluator() {
                 .open(std::env::var_os("PLLM_RETAINED_ORACLE").unwrap())
                 .unwrap();
             file.write_all(&bytes).unwrap();
-            drop(pending);
+        } else if case == INTERVAL_RECEIPT_LOSS || (case == INTERVAL_SECOND_PERMIT && role == 0) {
+            pending.unwrap().wait_for_retirement().unwrap();
+            assert_eq!(interval_round, 3);
         } else {
             assert!(matches!(pending, Err(Error::Context)));
-            assert_eq!(interval_round, if role == 0 { 3 } else { 2 });
+            let expected_rounds = if case == INTERVAL_SECOND_CHILD && role == 1 {
+                2
+            } else {
+                3
+            };
+            assert_eq!(interval_round, expected_rounds);
         }
+        drop(peer);
         assert!(matches!(
             request.run_interval(
                 row(&source),
@@ -487,11 +544,11 @@ fn evaluator() {
             if case == INTERVAL_WRONG_OWNER {
                 let evaluation = if role == 1 {
                     let before = gpu127::measured_aes_blocks();
-                    let result = imported.evaluate_wrong_input_owner(peer);
+                    let result = imported.evaluate_wrong_input_owner(&mut peer);
                     assert_eq!(gpu127::measured_aes_blocks(), before);
                     result
                 } else {
-                    imported.evaluate(peer, |peer, outgoing, incoming, deadline| {
+                    imported.evaluate(&mut peer, |peer, outgoing, incoming, deadline| {
                         assert_eq!(outgoing.len(), 2);
                         exchange_interval(peer, role, outgoing, incoming, deadline)
                     })
@@ -575,7 +632,14 @@ fn retained_width_896_interval_ingress() {
 
 #[test]
 fn retained_width_896_interval_paired_evaluation() {
-    run_process_cases(&[INTERVAL_PAIRED, INTERVAL_WRONG_OWNER, INTERVAL_SECOND_CHILD]);
+    run_process_cases(&[
+        INTERVAL_PAIRED,
+        INTERVAL_WRONG_OWNER,
+        INTERVAL_SECOND_CHILD,
+        INTERVAL_CONFIRMATION,
+        INTERVAL_SECOND_PERMIT,
+        INTERVAL_RECEIPT_LOSS,
+    ]);
 }
 
 fn run_process_cases(cases: &[&str]) {
@@ -631,6 +695,7 @@ fn run_process_cases(cases: &[&str]) {
             Err(Error::Consumed)
         ));
         // Keep original dealer custody through both evaluator processes.
+        let mut interval_acceptance = None;
         let (accepted, interval) = if interval_case(case) {
             let quote = IntervalResources::for_link::<Link>().unwrap();
             assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
@@ -639,7 +704,18 @@ fn run_process_cases(cases: &[&str]) {
             let fill = budget
                 .reserve((64 << 20) - budget.used_bytes() - quote.dealer + usize::from(short))
                 .unwrap();
-            let interval = pair.issue_interval(interval_position(issuance));
+            let mut interval = pair.issue_interval(interval_position(issuance));
+            if interval_acceptance_case(case) {
+                let dealer = interval.as_mut().ok().unwrap();
+                let mut result = dealer.accept();
+                assert!(matches!(dealer.accept(), Err(Error::Consumed)));
+                assert!(paths.iter().all(|path| !path.exists()));
+                if let Ok(accepted) = &mut result {
+                    assert_eq!(case, INTERVAL_PAIRED);
+                    accepted.notify_terminal_oracle(TERMINAL_ORACLE).unwrap();
+                }
+                interval_acceptance = Some(result);
+            }
             (None, Some((interval, fill)))
         } else {
             let mut accepted = accepted;
@@ -674,13 +750,38 @@ fn run_process_cases(cases: &[&str]) {
                 assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
             }
             if case == INTERVAL_PAIRED {
-                check_interval_oracle(interval.unwrap().oracle_masks(), paths, &residual);
+                let accepted = interval_acceptance.unwrap().unwrap();
+                assert_eq!(trace.interval_receipts.get(), 2);
+                check_interval_oracle(accepted.oracle_masks(), paths, &residual);
+                accepted.retire();
             } else {
+                if interval_acceptance_case(case) {
+                    assert!(matches!(interval_acceptance, Some(Err(Error::Context))));
+                }
+                match case {
+                    INTERVAL_CONFIRMATION => {
+                        assert_eq!(trace.interval_ready.get(), 1);
+                        assert_eq!(trace.interval_permits.get(), 0);
+                    }
+                    INTERVAL_SECOND_PERMIT => {
+                        assert_eq!(trace.interval_ready.get(), 2);
+                        assert_eq!(trace.interval_permits.get(), 1);
+                        assert_eq!(trace.interval_receipts.get(), 1);
+                        assert!(trace.second_write_failed.get());
+                    }
+                    INTERVAL_RECEIPT_LOSS => {
+                        assert_eq!(trace.interval_permits.get(), 2);
+                        assert_eq!(trace.interval_receipts.get(), 1);
+                        assert!(trace.interval_receipt_lost.get());
+                    }
+                    _ => {}
+                }
                 assert!(
                     paths.iter().all(|path| !path.exists()),
                     "{case}: partial result or scalar export"
                 );
             }
+            drop(interval);
             drop(fill);
         } else if case == SUCCESS {
             assert_eq!(trace.permit_writes.get(), 2);

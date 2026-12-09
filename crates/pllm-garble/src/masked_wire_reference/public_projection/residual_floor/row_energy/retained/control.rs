@@ -3,9 +3,16 @@ use super::*;
 use crate::masked_wire_reference::source_lookup::interval50::ingress;
 use std::time::{Duration, Instant};
 
-const READY: &[u8; 8] = b"PLLMMR01";
-const PERMIT: &[u8; 8] = b"PLLMMP01";
-const STAGED: &[u8; 8] = b"PLLMMS01";
+const ROW: Staging = Staging {
+    ready: b"PLLMMR01",
+    permit: b"PLLMMP01",
+    staged: b"PLLMMS01",
+};
+const INTERVAL: Staging = Staging {
+    ready: b"PLLMIR01",
+    permit: b"PLLMIP01",
+    staged: b"PLLMIS01",
+};
 const MAX_ATTEMPT: Duration = Duration::from_secs(120);
 pub const CONTROL_BYTES: usize = 41;
 pub type ControlFrame = [u8; CONTROL_BYTES];
@@ -29,17 +36,17 @@ fn live(deadline: Instant) -> Result<(), Error> {
     Ok(())
 }
 
-fn frame(kind: &[u8; 8], binding: Binding, role: u8) -> ControlFrame {
+fn frame(kind: &[u8; 8], binding: [u8; 32], role: u8) -> ControlFrame {
     let mut frame = [0; CONTROL_BYTES];
     frame[..8].copy_from_slice(kind);
     frame[8] = role;
-    frame[9..].copy_from_slice(&binding.digest);
+    frame[9..].copy_from_slice(&binding);
     frame
 }
 
 fn receive(
     kind: &[u8; 8],
-    binding: Binding,
+    binding: [u8; 32],
     role: u8,
     mut read: impl FnMut(&mut ControlFrame) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -49,6 +56,58 @@ fn receive(
         return Err(Error::Context);
     }
     Ok(())
+}
+
+struct Staging {
+    ready: &'static [u8; 8],
+    permit: &'static [u8; 8],
+    staged: &'static [u8; 8],
+}
+
+impl Staging {
+    fn accept(
+        &self,
+        links: &mut [impl ControlLink; 2],
+        binding: [u8; 32],
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        for (role, link) in links.iter_mut().enumerate() {
+            live(deadline)?;
+            receive(self.ready, binding, role as u8, |record| {
+                link.read_control(record, deadline)
+            })?;
+        }
+        for (role, link) in links.iter_mut().enumerate() {
+            live(deadline)?;
+            link.send_control(&frame(self.permit, binding, role as u8), deadline)?;
+        }
+        for (role, link) in links.iter_mut().enumerate() {
+            live(deadline)?;
+            receive(self.staged, binding, role as u8, |record| {
+                link.read_control(record, deadline)
+            })?;
+        }
+        live(deadline)
+    }
+
+    fn stage(
+        &self,
+        link: &mut impl ControlLink,
+        binding: [u8; 32],
+        role: u8,
+        deadline: Instant,
+    ) -> Result<(), Error> {
+        live(deadline)?;
+        link.send_control(&frame(self.ready, binding, role), deadline)?;
+        live(deadline)?;
+        receive(self.permit, binding, role, |record| {
+            link.read_control(record, deadline)
+        })?;
+        live(deadline)?;
+        // Identifies public custody only. No masked word or completion digest.
+        link.send_control(&frame(self.staged, binding, role), deadline)?;
+        live(deadline)
+    }
 }
 
 struct Attempt<'b, Link> {
@@ -135,21 +194,7 @@ impl<'b, Link: ControlLink> ManagedRequest<'b, Link> {
             }
         }
         let pending = prepared.retire_packets();
-        let binding = pending.0.binding;
-        for (role, link) in links.iter_mut().enumerate() {
-            receive(READY, binding, role as u8, |record| {
-                link.read_control(record, deadline)
-            })?;
-        }
-        for (role, link) in links.iter_mut().enumerate() {
-            link.send_control(&frame(PERMIT, binding, role as u8), deadline)?;
-        }
-        for (role, link) in links.iter_mut().enumerate() {
-            receive(STAGED, binding, role as u8, |record| {
-                link.read_control(record, deadline)
-            })?;
-        }
-        live(deadline)?;
+        ROW.accept(links, pending.0.binding.digest, deadline)?;
         let Attempt { links, _lease, .. } = attempt;
         // Sole acceptance: past both staged receipts, move all three owners
         // together. Every earlier exit drops pending material and both links.
@@ -194,12 +239,22 @@ pub struct IntervalResources {
 }
 
 impl IntervalResources {
+    const fn dealer_owner<Link>() -> usize {
+        size_of::<IntervalDealer<'_, Link>>()
+            + size_of::<AcceptedInterval<'_, Link>>()
+            + 4 * CONTROL_BYTES
+    }
+
+    const fn evaluator_owner<Link>() -> usize {
+        size_of::<IntervalEvaluator<'_, Link>>()
+            + size_of::<PendingInterval<'_, Link>>()
+            + 2 * CONTROL_BYTES
+    }
+
     pub fn for_link<Link: ControlLink>() -> Result<Self, Error> {
         let native = ingress::quote().map_err(arithmetic_error)?;
-        let dealer_owner = size_of::<IntervalDealer<'_, Link>>();
-        let evaluator_owner = size_of::<IntervalEvaluator<'_, Link>>()
-            .checked_add(size_of::<PendingInterval<'_, Link>>())
-            .ok_or(Error::Resource)?;
+        let dealer_owner = Self::dealer_owner::<Link>();
+        let evaluator_owner = Self::evaluator_owner::<Link>();
         let dealer = native
             .dealer
             .checked_add(dealer_owner)
@@ -301,13 +356,38 @@ impl IntervalValueLoan<'_, '_> {
     }
 }
 
-/// Dealer custody after issuing both role packets. No mask, packet, or endpoint
-/// accessor; dropping the owner retires both endpoints together.
-#[allow(dead_code)]
-pub struct IntervalDealer<'b, Link> {
-    _material: ingress::DealerMaterial<'b>,
-    _row: AcceptedPair<'b, Link>,
+/// One pending dealer position on the original role links.
+pub struct IntervalDealer<'b, Link>(Option<IntervalCustody<'b, Link>>);
+
+struct IntervalCustody<'b, Link> {
+    material: ingress::DealerMaterial<'b>,
+    row: AcceptedPair<'b, Link>,
     _lease: Lease<'b>,
+}
+
+/// Pair authority retains the dealer masks and both role custody links.
+/// Each role retains its own floors and paired outputs until retirement.
+/// No API converts a role's permit or receipt into an accepted continuation.
+pub struct AcceptedInterval<'b, Link>(IntervalCustody<'b, Link>);
+
+impl<'b, Link: ControlLink> IntervalDealer<'b, Link> {
+    pub fn accept(&mut self) -> Result<AcceptedInterval<'b, Link>, Error> {
+        let mut custody = self.0.take().ok_or(Error::Consumed)?;
+        INTERVAL.accept(
+            &mut custody.row.continuations,
+            custody.material.pair(),
+            custody.row.deadline,
+        )?;
+        Ok(AcceptedInterval(custody))
+    }
+}
+
+impl<Link: ControlLink> AcceptedInterval<'_, Link> {
+    /// Retire the pair by dropping one owner, including both custody links.
+    pub fn retire(self) {
+        let Self(custody) = self;
+        drop(custody);
+    }
 }
 
 impl<'b, Link: ControlLink> AcceptedPair<'b, Link> {
@@ -333,7 +413,7 @@ impl<'b, Link: ControlLink> AcceptedPair<'b, Link> {
             .reserve(quote.dealer)
             .map_err(arithmetic_error)?;
         let owner = reservation
-            .split(size_of::<IntervalDealer<'_, Link>>())
+            .split(IntervalResources::dealer_owner::<Link>())
             .map_err(arithmetic_error)?;
         let loan = IntervalMaskLoan {
             input: &self.dealer,
@@ -351,11 +431,11 @@ impl<'b, Link: ControlLink> AcceptedPair<'b, Link> {
             link.send_material(packet.as_bytes(), self.deadline)?;
         }
         live(self.deadline)?;
-        Ok(IntervalDealer {
-            _material: material,
-            _row: self,
+        Ok(IntervalDealer(Some(IntervalCustody {
+            material,
+            row: self,
             _lease: owner,
-        })
+        })))
     }
 }
 
@@ -425,7 +505,8 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
     /// Drive Interval50 over the same authenticated peer endpoint that stages
     /// row energy. `peer` must own that endpoint. The trusted adapter exchanges
     /// exact records under the original deadline without retaining frame copies
-    /// or replacing the endpoint. Failure drops the local peer and dealer links.
+    /// or replacing the endpoint. The peer and dealer links stay owned through
+    /// bounded retirement. A successful return means retirement, not acceptance.
     pub fn run_interval<Peer>(
         &mut self,
         row: ProjectionRow<'_, '_>,
@@ -439,9 +520,43 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
         exchange_row: impl FnMut(&mut Peer, &[u8], usize, Instant) -> Result<Zeroizing<Vec<u8>>, Error>,
         expected: IntervalPosition,
         exchange_interval: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.stage_completed_interval(
+            row,
+            &mut peer,
+            project,
+            exchange_row,
+            expected,
+            exchange_interval,
+        )?
+        .wait_for_retirement()
+    }
+
+    pub(super) fn stage_completed_interval<Peer>(
+        &mut self,
+        row: ProjectionRow<'_, '_>,
+        peer: &mut Peer,
+        project: impl FnOnce(
+            &mut ProjectionRow<'_, '_>,
+            &mut Link,
+            &mut Peer,
+            Instant,
+        ) -> Result<(), Error>,
+        exchange_row: impl FnMut(&mut Peer, &[u8], usize, Instant) -> Result<Zeroizing<Vec<u8>>, Error>,
+        expected: IntervalPosition,
+        exchange_interval: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
     ) -> Result<PendingInterval<'b, Link>, Error> {
-        self.stage_interval(row, &mut peer, project, exchange_row, expected)?
-            .evaluate(peer, exchange_interval)
+        let mut staged = self
+            .stage_interval(row, peer, project, exchange_row, expected)?
+            .evaluate(peer, exchange_interval)?;
+        let row = &mut staged.row;
+        INTERVAL.stage(
+            &mut row.link,
+            staged.values.pair(),
+            row.input.role,
+            row.deadline,
+        )?;
+        Ok(staged)
     }
 
     /// A permit authorizes private staging only. The evaluator-only peer
@@ -485,31 +600,20 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
             },
             |outgoing, expected| exchange(peer, outgoing, expected, deadline),
         )?;
-        let binding = ready.binding;
-        link.send_control(&frame(READY, binding, role), deadline)?;
-        receive(PERMIT, binding, role, |record| {
-            link.read_control(record, deadline)
-        })?;
-        live(deadline)?;
+        ROW.stage(link, ready.binding.digest, role, deadline)?;
         let Attempt {
             links: link,
             _lease,
             ..
         } = attempt;
-        let mut staged = PrivateStage {
+        Ok(PrivateStage {
             input: completed.0,
             link,
             position,
             issuance,
             deadline,
             _lease,
-        };
-        // Only public attempt/output identity. Neither the masked word nor
-        // its peer-only completion digest enters the staged receipt.
-        staged
-            .link
-            .send_control(&frame(STAGED, binding, role), deadline)?;
-        Ok(staged)
+        })
     }
 }
 
@@ -536,40 +640,42 @@ pub struct IntervalEvaluator<'b, Link> {
 /// Paired masked outputs and independently retained original floors. No
 /// release or output accessor exists at the current boundary.
 #[allow(dead_code)]
-pub struct PendingInterval<'b, Link> {
+pub(super) struct PendingInterval<'b, Link> {
     values: ingress::PendingValues<'b>,
     row: PrivateStage<'b, Link>,
     _lease: Lease<'b>,
 }
 
+impl<Link: ControlLink> PendingInterval<'_, Link> {
+    pub(super) fn wait_for_retirement(mut self) -> Result<(), Error> {
+        self.row.link.wait_for_retirement(self.row.deadline)
+    }
+}
+
 impl<'b, Link: ControlLink> IntervalEvaluator<'b, Link> {
     pub(super) fn evaluate<Peer>(
         self,
-        mut peer: Peer,
+        peer: &mut Peer,
         mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
     ) -> Result<PendingInterval<'b, Link>, Error> {
         let Self {
             material,
             mut row,
-            mut lease,
+            lease,
         } = self;
         let deadline = row.deadline;
         live(deadline)?;
-        let pending_lease = lease
-            .split(size_of::<PendingInterval<'_, Link>>())
-            .map_err(arithmetic_error)?;
         let values = material
             .evaluate(IntervalValueLoan(&mut row.input), |outgoing, incoming| {
                 live(deadline).map_err(|_| arithmetic::Error::Context)?;
-                exchange(&mut peer, outgoing, incoming, deadline)
-                    .map_err(|_| arithmetic::Error::Context)
+                exchange(peer, outgoing, incoming, deadline).map_err(|_| arithmetic::Error::Context)
             })
             .map_err(arithmetic_error)?;
         live(deadline)?;
         Ok(PendingInterval {
             values,
             row,
-            _lease: pending_lease,
+            _lease: lease,
         })
     }
 }
@@ -578,7 +684,7 @@ impl<'b, Link: ControlLink> IntervalEvaluator<'b, Link> {
 impl<'b, Link: ControlLink> IntervalEvaluator<'b, Link> {
     pub(super) fn evaluate_wrong_input_owner<Peer>(
         mut self,
-        peer: Peer,
+        peer: &mut Peer,
     ) -> Result<PendingInterval<'b, Link>, Error> {
         // Replace the owner with an equal-content allocation on the same
         // budget, keeping the original backing alive to rule out address reuse.
@@ -592,9 +698,17 @@ impl<'b, Link: ControlLink> IntervalEvaluator<'b, Link> {
 }
 
 #[cfg(test)]
-impl<Link> PendingInterval<'_, Link> {
-    pub(super) fn oracle(&self) -> ([u64; 2], usize) {
-        (
+impl<Link: ControlLink> PendingInterval<'_, Link> {
+    pub(super) fn terminal_oracle(mut self, marker: u8) -> Result<([u64; 2], usize), Error> {
+        let mut terminal = [0];
+        self.row
+            .link
+            .read_material(&mut terminal, self.row.deadline)?;
+        if terminal != [marker] {
+            return Err(Error::Context);
+        }
+        live(self.row.deadline)?;
+        Ok((
             self.values.oracle_words(),
             self.row
                 .input
@@ -603,14 +717,21 @@ impl<Link> PendingInterval<'_, Link> {
                 .iter()
                 .map(|tile| tile.values().len())
                 .sum(),
-        )
+        ))
     }
 }
 
 #[cfg(test)]
-impl<Link> IntervalDealer<'_, Link> {
+impl<Link: ControlLink> AcceptedInterval<'_, Link> {
+    pub(super) fn notify_terminal_oracle(&mut self, marker: u8) -> Result<(), Error> {
+        for link in &mut self.0.row.continuations {
+            link.send_material(&[marker], self.0.row.deadline)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn oracle_masks(&self) -> [u64; 2] {
-        self._material.oracle_masks()
+        self.0.material.oracle_masks()
     }
 }
 
@@ -634,9 +755,7 @@ impl<'b, Link: ControlLink> PrivateStage<'b, Link> {
             .reserve(quote.evaluator_per_role)
             .map_err(arithmetic_error)?;
         let owner = reservation
-            .split(
-                size_of::<IntervalEvaluator<'_, Link>>() + size_of::<PendingInterval<'_, Link>>(),
-            )
+            .split(IntervalResources::evaluator_owner::<Link>())
             .map_err(arithmetic_error)?;
         let admission = IntervalReadLoan {
             predecessor: self.input.binding.digest,
@@ -665,22 +784,18 @@ mod tests {
 
     #[test]
     fn control_rejects_foreign_binding_role_and_phase() {
-        let expected = Binding {
-            digest: [3; 32],
-            managed: true,
-        };
-        for (phase, wrong_phase) in [(READY, PERMIT), (STAGED, READY)] {
+        let expected = [3; 32];
+        for (phase, wrong_phase) in [
+            (ROW.ready, ROW.permit),
+            (ROW.staged, ROW.ready),
+            (INTERVAL.ready, ROW.ready),
+            (INTERVAL.permit, ROW.permit),
+            (INTERVAL.staged, ROW.staged),
+        ] {
             for foreign in [
                 frame(wrong_phase, expected, 0),
                 frame(phase, expected, 1),
-                frame(
-                    phase,
-                    Binding {
-                        digest: [4; 32],
-                        ..expected
-                    },
-                    0,
-                ),
+                frame(phase, [4; 32], 0),
             ] {
                 assert_eq!(
                     receive(phase, expected, 0, |bytes| {

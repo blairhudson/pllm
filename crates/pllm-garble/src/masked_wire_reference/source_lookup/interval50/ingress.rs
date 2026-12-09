@@ -177,9 +177,21 @@ pub(in crate::masked_wire_reference) struct EvaluatorMaterial<'b> {
 #[allow(dead_code)]
 pub(in crate::masked_wire_reference) struct PendingValues<'b> {
     bodies: [MaskedOutputFor<Counter<'b>>; 2],
-    _binding: Binding,
+    binding: Binding,
     _role: u8,
     _lease: LeaseFor<Counter<'b>>,
+}
+
+impl DealerMaterial<'_> {
+    pub(in crate::masked_wire_reference) fn pair(&self) -> [u8; 32] {
+        self.binding.pair
+    }
+}
+
+impl PendingValues<'_> {
+    pub(in crate::masked_wire_reference) fn pair(&self) -> [u8; 32] {
+        self.binding.pair
+    }
 }
 
 impl<'b> EvaluatorMaterial<'b> {
@@ -250,7 +262,7 @@ impl<'b> EvaluatorMaterial<'b> {
         }
         Ok(PendingValues {
             bodies: [exponent, multiplier],
-            _binding: binding,
+            binding,
             _role: role,
             _lease,
         })

@@ -24,11 +24,20 @@ paired position and both masked outputs. Local failures erase provisional work
 and close the endpoint; a peer that fails its multiplier child cannot confirm.
 Neither scalar, native frame, output nor confirmation goes to the dealer.
 
-The resulting `PendingInterval` keeps both outputs and original evaluator
-floors opaque. A future owning region still needs a bilateral acceptance and
-retirement contract before it can consume those outputs; peer confirmation
-alone does not authorize publication. The width-896 inverse table remains
-separate.
+After peer confirmation, roles use distinct Interval50 Ready, Permit, and
+Staged records on the original dealer links under the original deadline.
+Records identify only the public pair digest and sender/recipient role. The
+dealer burns its pending position before reading control and creates one
+opaque `AcceptedInterval` only after both bound staged receipts. The owner
+holds dealer masks and both role links; each role keeps its floors and paired
+outputs private and its peer endpoint live through bounded retirement.
+
+There is no cross-process accepted-output handoff. A local permit or receipt
+cannot tell a role that the dealer obtained both receipts, and separate
+notifications on these links can reach only one role. A downstream region
+needs its own bilateral acceptance boundary before consuming these outputs.
+The test-only terminal signal is sent after dealer acceptance to check the
+oracle; it is not a successor protocol.
 
 The first transport boundary ends at the two **masked** Interval50 outputs:
 exponent in ring13 and normalization multiplier `u` in ring50. It does not
@@ -67,7 +76,7 @@ approval.
   `CorrectionFor` and reconstructed `selection::PartyFor` have no fresh
   material codec. Exporting the GPU key alone cannot execute the pair.
 
-## Wire contract through paired completion
+## Wire contract through paired acceptance
 
 1. **Bind before issuance.** A consuming handoff from the original row-energy
    mask owner authorizes one Interval50 position. A separate consuming handoff
@@ -110,13 +119,13 @@ approval.
    parsing. Validate both children before exposing a fresh evaluator. A
    malformed/missing child, cancellation, disconnect or replay retires
    the pair and dependent uses; no same-position retry or half-result.
-   After evaluation, gate handoff on both roles acknowledging the same
-   bound position and completion transcript. On failure terminate the
-   position at both roles; discard any provisional outputs. Native exchange
-   is two 96-byte correction frames then two 84-byte Select frames per
-   role, before framing and completion ACKs. The current
-   paired native transition burns locally, and the current probe's ACK
-   only covers row energy, so neither closes this transport contract.
+    After evaluation, each role confirms the masked results over the peer link
+    before sending Ready. Permit authorizes private staging only. Dealer
+    acceptance requires both Staged records before the deadline. Failure closes
+    both dealer links; role-local custody retires on failure, EOF, or deadline.
+    Native exchange is two 96-byte correction frames then two 84-byte Select
+    frames per role, followed by the 32-byte peer-only confirmation. Dealer
+    control carries neither the native frames nor confirmation.
 4. **Leave results owner-bound.** Both outputs remain attached to the
    admitted source and role until passed by move into an owning modular
    product/TR/coordinate continuation. The exponent and `u` alone do not
@@ -147,9 +156,10 @@ clear oracle alone covers high-bit unsigned scalar controls.
 The `retained_width_896_interval_paired_evaluation` Rust test drives the
 retained producer and evaluator-only native Interval50 exchanges across two
 processes. Its deterministic floor row supplies an independent integer
-exponent/multiplier oracle. Test-only terminal files compare both evaluators'
-paired masked outputs using locally retained dealer output masks. A substituted
-input owner and a substituted multiplier frame both retire the request without
-terminal output. AES accounting checks a single scan per role and zero scan
-work for the wrong owner. The tests also check consumed request slots and zero
-remaining logical reservations.
+exponent/multiplier oracle. After both staged receipts, test-only terminal files
+compare both evaluators' paired masked outputs using locally retained dealer
+output masks. The failure cases cover a substituted input owner, a substituted
+multiplier frame, asymmetric peer confirmation, a second permit failing after
+role 0 stages, and loss of the second receipt. They check no terminal output or
+pair authority, spent slots, and zero remaining logical reservations. AES
+accounting checks one scan per role and zero scan work for the wrong owner.
