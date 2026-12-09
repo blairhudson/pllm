@@ -5,9 +5,10 @@ use crate::masked_wire_reference::elementwise_product as product;
 
 mod truncation;
 pub use truncation::{
-    AcceptedIndex, AcceptedInverse, AcceptedTruncation, IndexDealer, IndexPosition, IndexResources,
-    InverseDealer, InversePosition, InverseResources, TruncationDealer, TruncationPosition,
-    TruncationResources,
+    AcceptedIndex, AcceptedInverse, AcceptedNormalization, AcceptedTruncation, IndexDealer,
+    IndexPosition, IndexResources, InverseDealer, InversePosition, InverseResources,
+    NormalizationDealer, NormalizationPosition, NormalizationResources, TruncationDealer,
+    TruncationPosition, TruncationResources,
 };
 
 const PRODUCT: Staging = Staging {

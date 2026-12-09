@@ -4,6 +4,11 @@
 use super::*;
 use crate::masked_wire_reference::source_lookup::{self, retained_inverse as native};
 
+mod normalization;
+pub use normalization::{
+    AcceptedNormalization, NormalizationDealer, NormalizationPosition, NormalizationResources,
+};
+
 const INVERSE: Staging = Staging {
     ready: b"PLLMVR01",
     permit: b"PLLMVP01",
@@ -69,9 +74,10 @@ impl InverseResources {
 }
 
 struct InverseCustody<'b, Link> {
-    _mask: native::DealerOutput<'b>,
+    mask: native::DealerOutput<'b>,
     row: AcceptedPair<'b, Link>,
     binding: [u8; 32],
+    position: InversePosition,
     _lease: Lease<'b>,
 }
 
@@ -139,17 +145,20 @@ impl<'b, Link: ControlLink> AcceptedIndex<'b, Link> {
         }
         live(deadline)?;
         Ok(InverseDealer(Some(InverseCustody {
-            _mask: masks,
+            mask: masks,
             row,
             binding,
+            position: next,
             _lease: lease,
         })))
     }
 }
 
 pub(in super::super::super::super::super) struct PendingInverse<'b, Link> {
-    _output: source_lookup::MaskedOutput<'b>,
+    output: source_lookup::MaskedOutput<'b>,
     row: PrivateStage<'b, Link>,
+    binding: [u8; 32],
+    position: InversePosition,
     _lease: Lease<'b>,
 }
 
@@ -223,8 +232,10 @@ impl<'b, Link: ControlLink> PendingIndex<'b, Link> {
         }
         INVERSE.stage(&mut row.link, binding, role, deadline)?;
         Ok(PendingInverse {
-            _output: output,
+            output,
             row,
+            binding,
+            position: next,
             _lease: lease,
         })
     }
@@ -257,11 +268,37 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
         truncation: TruncationPosition,
         index: IndexPosition,
         inverse: InversePosition,
-        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+        exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.stage_completed_inverse(
+            row, &mut peer, project, exchange_row, interval, product, truncation, index,
+            inverse, exchange,
+        )?
+        .wait_for_retirement()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_completed_inverse<Peer>(
+        &mut self,
+        row: ProjectionRow<'_, '_>,
+        peer: &mut Peer,
+        project: impl FnOnce(
+            &mut ProjectionRow<'_, '_>,
+            &mut Link,
+            &mut Peer,
+            Instant,
+        ) -> Result<(), Error>,
+        exchange_row: impl FnMut(&mut Peer, &[u8], usize, Instant) -> Result<Zeroizing<Vec<u8>>, Error>,
+        interval: IntervalPosition,
+        product: ProductPosition,
+        truncation: TruncationPosition,
+        index: IndexPosition,
+        inverse: InversePosition,
+        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+    ) -> Result<PendingInverse<'b, Link>, Error> {
         self.stage_completed_truncation(
             row,
-            &mut peer,
+            peer,
             project,
             exchange_row,
             interval,
@@ -269,9 +306,8 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
             truncation,
             &mut exchange,
         )?
-        .stage_index(index, &mut peer, &mut exchange)?
-        .stage_inverse(inverse, &mut peer, exchange)?
-        .wait_for_retirement()
+        .stage_index(index, peer, &mut exchange)?
+        .stage_inverse(inverse, peer, exchange)
     }
 }
 
@@ -294,7 +330,7 @@ impl<Link: ControlLink> AcceptedInverse<'_, Link> {
         for link in &mut row.continuations {
             link.send_material(&[marker], row.deadline)?;
         }
-        Ok(self.0._mask.oracle())
+        Ok(*self.0.mask.word())
     }
 }
 
@@ -322,6 +358,6 @@ impl<Link: ControlLink> PendingInverse<'_, Link> {
                 .sum::<usize>(),
             WIDTH
         );
-        Ok(self._output.values()[0])
+        Ok(self.output.values()[0])
     }
 }

@@ -13,6 +13,7 @@ const KIND: u8 = 1;
 const GPU_BYTES: usize = 147;
 const ENTRIES: usize = 8192;
 const NUMERATOR: u128 = (WIDTH as u128) << 55;
+pub(in crate::masked_wire_reference) const TABLE_MAX: u64 = 502_196_753;
 const BODY_BYTES: usize = GPU_BYTES + correction::CorrectionFor::<&Budget>::FRESH_LANE_BYTES;
 const PACKET_BYTES: usize = BODY_BYTES + material_wire::ENVELOPE_BYTES;
 const SPEC: Spec = Spec {
@@ -32,13 +33,14 @@ fn entry(index: usize) -> u64 {
 
 fn certify(entries: impl Fn(usize) -> u64, mut retain: impl FnMut(u64)) -> Result<(), Error> {
     let mut hash = Sha256::new();
+    let mut maximum = 0;
     for index in 0..ENTRIES {
         let value = entries(index);
         let square = u128::from(value).pow(2);
         let divisor = ((128 + (index >> 6)) as u128) * (1u128 << (index & 63));
         // Prove the integer floor independently via its two adjacent squares.
         // Bound the candidate before squaring its successor.
-        if value > mask(50)
+        if value > TABLE_MAX
             || square
                 .checked_mul(divisor)
                 .is_none_or(|lower| lower > NUMERATOR)
@@ -49,10 +51,11 @@ fn certify(entries: impl Fn(usize) -> u64, mut retain: impl FnMut(u64)) -> Resul
         {
             return Err(Error::Context);
         }
+        maximum = maximum.max(value);
         hash.update(value.to_le_bytes());
         retain(value);
     }
-    if <[u8; 32]>::from(hash.finalize()) != TABLE_SHA256 {
+    if maximum != TABLE_MAX || <[u8; 32]>::from(hash.finalize()) != TABLE_SHA256 {
         return Err(Error::Context);
     }
     Ok(())
@@ -208,7 +211,13 @@ pub(in crate::masked_wire_reference) struct Issued<'b> {
 }
 
 pub(in crate::masked_wire_reference) struct DealerOutput<'b> {
-    _masks: ChildMasks<'b>,
+    masks: ChildMasks<'b>,
+}
+
+impl DealerOutput<'_> {
+    pub(in crate::masked_wire_reference) fn word(&self) -> &u64 {
+        &self.masks.values[0]
+    }
 }
 
 pub(in crate::masked_wire_reference) fn issue<'b>(
@@ -270,7 +279,7 @@ pub(in crate::masked_wire_reference) fn issue<'b>(
         encode(1, lease.split(PACKET_BYTES)?)?,
     ];
     Ok(Issued {
-        masks: DealerOutput { _masks: masks },
+        masks: DealerOutput { masks },
         packets,
         binding: binding.digest,
     })
@@ -355,13 +364,6 @@ pub(in crate::masked_wire_reference) fn evaluate<'b>(
         output,
         binding: digest,
     })
-}
-
-#[cfg(test)]
-impl DealerOutput<'_> {
-    pub(in crate::masked_wire_reference) fn oracle(&self) -> u64 {
-        self._masks.values[0]
-    }
 }
 
 #[cfg(test)]

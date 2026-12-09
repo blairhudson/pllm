@@ -6,10 +6,12 @@ pub(in crate::masked_wire_reference) const WIDTH: usize = 896;
 
 mod control;
 pub use control::{
-    AcceptedIndex, AcceptedInterval, AcceptedInverse, AcceptedPair, AcceptedProduct, AcceptedTruncation,
+    AcceptedIndex, AcceptedInterval, AcceptedInverse, AcceptedNormalization, AcceptedPair,
+    AcceptedProduct, AcceptedTruncation,
     ControlFrame, ControlLink, EvaluatorRequest, IndexDealer, IndexPosition, IndexResources,
     IntervalDealer, IntervalEvaluator, IntervalPosition, IntervalResources, InverseDealer,
-    InversePosition, InverseResources, ManagedRequest,
+    InversePosition, InverseResources, ManagedRequest, NormalizationDealer, NormalizationPosition,
+    NormalizationResources,
     ProductDealer, ProductPosition, ProductResources, TruncationDealer, TruncationPosition,
     TruncationResources, CONTROL_BYTES,
 };

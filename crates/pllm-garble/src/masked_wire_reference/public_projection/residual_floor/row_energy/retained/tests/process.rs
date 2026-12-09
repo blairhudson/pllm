@@ -3,7 +3,7 @@
 use super::*;
 use crate::compact_dpf::gpu127;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::Shutdown,
@@ -53,6 +53,11 @@ const INVERSE_PAIRED: &str = "interval-product-truncation-index-inverse-paired";
 const INVERSE_FOREIGN: &str = "interval-product-truncation-index-inverse-foreign";
 const INVERSE_SHORT: &str = "interval-product-truncation-index-inverse-evaluator-short";
 const INVERSE_RECEIPT_LOSS: &str = "interval-product-truncation-index-inverse-receipt-loss";
+const NORMALIZATION_PAIRED: &str = "interval-product-truncation-index-inverse-normalization-paired";
+const NORMALIZATION_ORDER: &str = "interval-product-truncation-index-inverse-normalization-order";
+const NORMALIZATION_INNER: &str = "interval-product-truncation-index-inverse-normalization-inner";
+const NORMALIZATION_SHORT: &str = "interval-product-truncation-index-inverse-normalization-short";
+const NORMALIZATION_LATE: &str = "interval-product-truncation-index-inverse-normalization-late";
 const TERMINAL_ORACLE: u8 = 1;
 
 fn interval_case(case: &str) -> bool {
@@ -85,6 +90,17 @@ fn index_case(case: &str) -> bool {
 
 fn inverse_case(case: &str) -> bool {
     case.starts_with("interval-product-truncation-index-inverse-")
+}
+
+fn normalization_case(case: &str) -> bool {
+    case.starts_with("interval-product-truncation-index-inverse-normalization-")
+}
+
+fn normalization_position(issuance: [u8; 32]) -> NormalizationPosition {
+    NormalizationPosition {
+        issuance: Sha256::digest(inverse_position(issuance).issuance).into(),
+        output_wire: [53; 32],
+    }
 }
 
 fn inverse_position(issuance: [u8; 32]) -> InversePosition {
@@ -176,6 +192,11 @@ struct Trace {
     inverse_permits: Cell<usize>,
     inverse_receipts: Cell<usize>,
     inverse_receipt_lost: Cell<bool>,
+    normalization_products: [Cell<usize>; 2],
+    first_normalization_product: RefCell<Option<Zeroizing<Vec<u8>>>>,
+    normalization_permits: Cell<usize>,
+    normalization_receipts: Cell<usize>,
+    normalization_fault: Cell<bool>,
 }
 
 struct Link {
@@ -254,6 +275,14 @@ impl ControlLink for Link {
                     }
                     trace.inverse_receipts.set(trace.inverse_receipts.get() + 1);
                 }
+                b"PLLMNS01" => {
+                    if self.case == NORMALIZATION_LATE && self.role == 1 {
+                        assert_eq!(trace.normalization_receipts.get(), 1);
+                        trace.normalization_fault.set(true);
+                        return Err(Error::Context);
+                    }
+                    trace.normalization_receipts.set(trace.normalization_receipts.get() + 1);
+                }
                 _ => {}
             }
         }
@@ -286,6 +315,9 @@ impl ControlLink for Link {
                 assert_eq!(trace.truncation_receipts.get(), 2);
                 trace.index_starts.set(trace.index_starts.get() + 1);
                 return Ok(());
+            } else if &frame[..8] == b"PLLMNP01" {
+                trace.normalization_permits.set(trace.normalization_permits.get() + 1);
+                b"PLLMNS01"
             } else if &frame[..8] == b"PLLMVP01" {
                 trace.inverse_permits.set(trace.inverse_permits.get() + 1);
                 b"PLLMVS01"
@@ -361,6 +393,35 @@ impl ControlLink for Link {
     fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
         bound(&self.socket, deadline)?;
         if let Some(trace) = &self.dealer_trace {
+            if normalization_case(&self.case)
+                && trace.inverse_receipts.get() == 2
+                && bytes.starts_with(b"PLLMSP02")
+            {
+                let count = &trace.normalization_products[usize::from(self.role)];
+                let tile = count.get();
+                count.set(tile + 1);
+                if self.role == 1 && self.case == NORMALIZATION_ORDER {
+                    if tile == 0 {
+                        *trace.first_normalization_product.borrow_mut() = Some(Zeroizing::new(bytes.to_vec()));
+                    } else if tile == 1 {
+                        let first = trace.first_normalization_product.borrow_mut().take().unwrap();
+                        assert_eq!(first.len(), bytes.len());
+                        trace.normalization_fault.set(true);
+                        return self.socket.write_all(&first).map_err(|_| Error::Context);
+                    }
+                }
+                if self.role == 1 && self.case == NORMALIZATION_INNER && tile == 1 {
+                    // Keep the outer envelope valid and break the ring50
+                    // canonical encoding of the last coefficient.
+                    let mut invalid = Zeroizing::new(bytes.to_vec());
+                    let checksum = invalid.len() - 32;
+                    invalid[checksum - 1] |= 0x80;
+                    let digest = Sha256::digest(&invalid[..checksum]);
+                    invalid[checksum..].copy_from_slice(&digest);
+                    trace.normalization_fault.set(true);
+                    return self.socket.write_all(&invalid).map_err(|_| Error::Context);
+                }
+            }
             if bytes.starts_with(b"PLLMRI01") {
                 assert_eq!(trace.index_receipts.get(), 2);
                 trace.inverse_packets.set(trace.inverse_packets.get() + 1);
@@ -774,6 +835,51 @@ fn evaluator() {
                                             write_words([output
                                                 .terminal_oracle(TERMINAL_ORACLE)
                                                 .unwrap()]);
+                                        } else if normalization_case(&case) {
+                                            drop(_fill);
+                                            let quote = NormalizationResources::for_link::<Link>().unwrap();
+                                            let short = case == NORMALIZATION_SHORT && role == 1;
+                                            let _fill_normalization = budget.reserve(
+                                                (64 << 20) - budget.used_bytes() - quote.evaluator_per_role
+                                                    + usize::from(short),
+                                            ).unwrap();
+                                            if short {
+                                                budget.fail_after.store(1, Ordering::SeqCst);
+                                            }
+                                            let mut rounds = 0;
+                                            let staged = output.stage_normalization(
+                                                normalization_position(issuance),
+                                                &mut peer,
+                                                |peer, outgoing, incoming, deadline| {
+                                                    rounds += 1;
+                                                    exchange_interval(peer, role, outgoing, incoming, deadline)
+                                                },
+                                            );
+                                            match case.as_str() {
+                                                NORMALIZATION_PAIRED | NORMALIZATION_LATE => {
+                                                    assert_eq!(rounds, 3 * WIDTH.div_ceil(MAX_LANES) + 1);
+                                                    let pending = staged.unwrap();
+                                                    if case == NORMALIZATION_PAIRED {
+                                                        write_oracle_words(&pending.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                                                    } else {
+                                                        pending.wait_for_retirement().unwrap();
+                                                    }
+                                                }
+                                                NORMALIZATION_SHORT if short => {
+                                                    assert_eq!(rounds, 0);
+                                                    assert_eq!(budget.fail_after.load(Ordering::SeqCst), 1);
+                                                    assert!(matches!(staged, Err(Error::Resource)));
+                                                }
+                                                NORMALIZATION_SHORT => {
+                                                    assert!(rounds <= 1);
+                                                    assert!(matches!(staged, Err(Error::Context)));
+                                                }
+                                                NORMALIZATION_ORDER | NORMALIZATION_INNER => {
+                                                    assert_eq!(rounds, 3 + usize::from(role == 0));
+                                                    assert!(matches!(staged, Err(Error::Context)));
+                                                }
+                                                _ => unreachable!(),
+                                            }
                                         } else {
                                             output.wait_for_retirement().unwrap();
                                         }
@@ -922,13 +1028,18 @@ fn write_pair(words: [u64; 2]) {
 }
 
 fn write_words<const N: usize>(words: [u64; N]) {
-    let bytes = Zeroizing::new(words.map(u64::to_le_bytes).concat());
+    write_oracle_words(&words);
+}
+
+fn write_oracle_words(words: &[u64]) {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(std::env::var_os("PLLM_RETAINED_ORACLE").unwrap())
         .unwrap();
-    file.write_all(&bytes).unwrap();
+    for word in words {
+        file.write_all(&word.to_le_bytes()).unwrap();
+    }
 }
 
 fn write_terminal_oracle(input: &EvaluatorInput<'_>) {
@@ -1031,6 +1142,17 @@ fn retained_width_896_protected_inverse_lookup() {
     ]);
 }
 
+#[test]
+fn retained_width_896_first_protected_normalization_floor() {
+    run_process_cases(&[
+        NORMALIZATION_PAIRED,
+        NORMALIZATION_ORDER,
+        NORMALIZATION_INNER,
+        NORMALIZATION_SHORT,
+        NORMALIZATION_LATE,
+    ]);
+}
+
 fn run_process_cases(cases: &[&str]) {
     let executable = std::env::current_exe().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
@@ -1044,8 +1166,15 @@ fn run_process_cases(cases: &[&str]) {
         .collect::<Vec<_>>();
     let mut unit_residual = vec![1i64 << SHIFT; WIDTH];
     unit_residual[0] = 0; // One guard plus 895 squared unit floors.
+    let mut normalization_residual = (0..WIDTH)
+        .map(|lane| if lane % 2 == 0 { -1 } else { 4097 })
+        .collect::<Vec<_>>();
+    normalization_residual[0] = 0;
+    normalization_residual[1..4].fill(-4097);
     for &case in cases {
-        let residual = if index_case(case) {
+        let residual = if normalization_case(case) {
+            normalization_residual.as_slice()
+        } else if index_case(case) {
             unit_residual.as_slice()
         } else {
             residual.as_slice()
@@ -1100,6 +1229,8 @@ fn run_process_cases(cases: &[&str]) {
         let mut index_oracle = None;
         let mut inverse_acceptance = None;
         let mut inverse_oracle = None;
+        let mut normalization_acceptance = None;
+        let mut normalization_oracle = None;
         let (accepted, interval) = if interval_case(case) {
             let quote = IntervalResources::for_link::<Link>().unwrap();
             assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
@@ -1207,10 +1338,32 @@ fn run_process_cases(cases: &[&str]) {
                                             }),
                                     );
                                     if let Some(Ok(accepted)) = &mut inverse_acceptance {
-                                        assert_eq!(case, INVERSE_PAIRED);
-                                        inverse_oracle = Some(
-                                            accepted.terminal_oracle(TERMINAL_ORACLE).unwrap(),
-                                        );
+                                        if normalization_case(case) {
+                                            let accepted = inverse_acceptance.take().unwrap().ok().unwrap();
+                                            drop(fill);
+                                            let quote = NormalizationResources::for_link::<Link>().unwrap();
+                                            assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
+                                            fill = budget
+                                                .reserve((64 << 20) - budget.used_bytes() - quote.dealer)
+                                                .unwrap();
+                                            let result = accepted.issue_normalization(normalization_position(issuance))
+                                                .and_then(|mut dealer| {
+                                                    let accepted = dealer.accept();
+                                                    assert!(matches!(dealer.accept(), Err(Error::Consumed)));
+                                                    accepted
+                                                });
+                                            assert!(paths.iter().all(|path| !path.exists()));
+                                            normalization_acceptance = Some(result);
+                                            if let Some(Ok(accepted)) = &mut normalization_acceptance {
+                                                assert_eq!(case, NORMALIZATION_PAIRED);
+                                                normalization_oracle = Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                                            }
+                                        } else {
+                                            assert_eq!(case, INVERSE_PAIRED);
+                                            inverse_oracle = Some(
+                                                accepted.terminal_oracle(TERMINAL_ORACLE).unwrap(),
+                                            );
+                                        }
                                     }
                                 } else {
                                     if let Ok(accepted) = &mut result {
@@ -1346,6 +1499,30 @@ fn run_process_cases(cases: &[&str]) {
                             assert!(paths.iter().all(|path| !path.exists()));
                         }
                     }
+                    NORMALIZATION_PAIRED | NORMALIZATION_ORDER | NORMALIZATION_INNER
+                    | NORMALIZATION_SHORT | NORMALIZATION_LATE => {
+                        assert_eq!(trace.inverse_receipts.get(), 2);
+                        let result = normalization_acceptance.unwrap();
+                        let complete = matches!(case, NORMALIZATION_PAIRED | NORMALIZATION_LATE);
+                        assert_eq!(trace.normalization_permits.get(), if complete { 2 } else { 0 });
+                        if complete {
+                            for count in &trace.normalization_products {
+                                assert_eq!(count.get(), WIDTH.div_ceil(MAX_LANES));
+                            }
+                        }
+                        assert_eq!(trace.normalization_fault.get(), matches!(
+                            case, NORMALIZATION_LATE | NORMALIZATION_INNER | NORMALIZATION_ORDER
+                        ));
+                        if case == NORMALIZATION_PAIRED {
+                            assert_eq!(trace.normalization_receipts.get(), 2);
+                            check_normalization_oracle(&normalization_oracle.unwrap(), paths, residual);
+                            result.unwrap().retire();
+                        } else {
+                            assert!(matches!(result, Err(Error::Context)));
+                            assert_eq!(trace.normalization_receipts.get(), usize::from(case == NORMALIZATION_LATE));
+                            assert!(paths.iter().all(|path| !path.exists()));
+                        }
+                    }
                     TRUNCATION_DEALER_SHORT
                     | TRUNCATION_EVALUATOR_SHORT
                     | TRUNCATION_RECEIPT_LOSS => {
@@ -1463,6 +1640,27 @@ fn check_inverse_oracle(mask: u64, paths: [std::path::PathBuf; 2], residual: &[i
     let word = u64::from_le_bytes(left.as_slice().try_into().unwrap());
     assert!(word < 1 << 50 && mask < 1 << 50);
     assert_eq!(word.wrapping_sub(mask) & ((1 << 50) - 1), expected);
+}
+
+fn check_normalization_oracle(masks: &[u64], paths: [std::path::PathBuf; 2], residual: &[i64]) {
+    let floors = residual.iter().map(|value| i128::from(value.div_euclid(4096)));
+    let energy = 1 + floors.clone().map(|value| value.pow(2) as u128).sum::<u128>();
+    let exponent = energy.ilog2();
+    let denominator = ((128 * energy) >> exponent) << exponent;
+    let inverse = (((896u128) << 55) / denominator).isqrt() as i128;
+    assert!(floors.clone().any(|value| value < 0 && (value * inverse) % 4096 != 0));
+    let [left, right] = paths.map(|path| Zeroizing::new(fs::read(path).unwrap()));
+    assert_eq!(*left, *right);
+    assert_eq!(left.len(), WIDTH * 8);
+    assert_eq!(masks.len(), WIDTH);
+    let ring = 1i128 << 50;
+    for (lane, ((word, &mask), value)) in left.chunks_exact(8).zip(masks).zip(floors).enumerate() {
+        let word = i128::from(u64::from_le_bytes(word.try_into().unwrap()));
+        assert!(word < ring && i128::from(mask) < ring);
+        let actual = (word - i128::from(mask)).rem_euclid(ring);
+        let expected = (value * inverse).div_euclid(4096).rem_euclid(ring);
+        assert_eq!(actual, expected, "lane {lane}");
+    }
 }
 
 fn check_index_oracle(mask: u64, paths: [std::path::PathBuf; 2], residual: &[i64]) {

@@ -4,7 +4,10 @@ use super::*;
 use crate::masked_wire_reference::source_lookup::retained_inverse::TABLE_SHA256;
 
 mod inverse;
-pub use inverse::{AcceptedInverse, InverseDealer, InversePosition, InverseResources};
+pub use inverse::{
+    AcceptedInverse, AcceptedNormalization, InverseDealer, InversePosition, InverseResources,
+    NormalizationDealer, NormalizationPosition, NormalizationResources,
+};
 
 const START: &[u8; 8] = b"PLLMXB01";
 const INDEX: Staging = Staging {

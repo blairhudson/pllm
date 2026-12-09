@@ -5,8 +5,9 @@ use arithmetic::{material, Context, Gate, Spec, Step};
 
 mod index;
 pub use index::{
-    AcceptedIndex, AcceptedInverse, IndexDealer, IndexPosition, IndexResources, InverseDealer,
-    InversePosition, InverseResources,
+    AcceptedIndex, AcceptedInverse, AcceptedNormalization, IndexDealer, IndexPosition,
+    IndexResources, InverseDealer, InversePosition, InverseResources, NormalizationDealer,
+    NormalizationPosition, NormalizationResources,
 };
 
 const SPEC: Spec = Spec {
