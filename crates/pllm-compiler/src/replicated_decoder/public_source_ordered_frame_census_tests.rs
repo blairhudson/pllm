@@ -442,8 +442,9 @@ fn ordered_frame_prefix_short_circuits_and_real_importer_branches() {
         assert_eq!(q.unit1().unwrap().content, expected_reads as u64);
         let cursor_before = p.cursor;
         // Diagnostic equality does not price String allocation/retirement.
-        let actual = importer.append(&key, offset, &bytes);
+        let (actual, scratch) = replay_frame_scratch_quote::capture(|| importer.append(&key, offset, &bytes));
         assert_eq!(actual.as_ref().map(|_| ()).map_err(|e| e.as_str()), literal, "{case}");
+        assert_eq!(scratch.len(), usize::from(!refused), "{case}");
         if case == "exact end" {
             assert_eq!(actual, Ok(()));
             let p = importer.0.as_ref().unwrap();

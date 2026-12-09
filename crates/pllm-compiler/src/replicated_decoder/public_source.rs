@@ -881,6 +881,8 @@ macro_rules! append_frame {
                 .map_err(|e| e.to_string())?;
         }
         let mut encoded = vec_zero::<u8>($bytes.len() * 2).map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        replay_frame_scratch_quote::observe($pending.cursor, $offset, $bytes.len(), &encoded);
         append_frame_words!($($arithmetic)+; $pending, tensor, encoded, $offset, $bytes);
         $pending.hash.update(&encoded);
         #[cfg(test)]
@@ -930,6 +932,10 @@ mod encode_census_tests;
 #[cfg(test)]
 #[path = "public_source_replay_frame_digest_quote.rs"]
 pub(super) mod replay_frame_digest_quote;
+
+#[cfg(test)]
+#[path = "public_source_replay_frame_scratch_quote.rs"]
+pub(super) mod replay_frame_scratch_quote;
 
 // Lexical macro scope: mount after the complete append-frame macro family.
 #[cfg(test)]
@@ -1598,7 +1604,7 @@ pub(self) fn append_row_witness_exact(
 // arithmetic, cfgs and surrounding function to the existing frozen pins.
 #[cfg(test)]
 pub(super) fn ordinary_append_source(source: &str) -> String {
-    // Erase only the dormant observation, never operational writer statements.
+    // Erase only dormant observations, never operational statements.
     let observation = concat!(
         "            #[cfg(test)]\n",
         "            observe_ordinary_encoded_write(\n",
@@ -1614,7 +1620,14 @@ pub(super) fn ordinary_append_source(source: &str) -> String {
     );
     assert_eq!(source.matches(digest_observation).count(), 1);
     assert_eq!(source.matches(&format!("        $pending.hash.update(&encoded);\n{digest_observation}        write_frame_writer!")).count(), 1);
-    let source = source.replace(observation, "").replace(digest_observation, "");
+    let scratch_observation = concat!(
+        "        #[cfg(test)]\n",
+        "        replay_frame_scratch_quote::observe($pending.cursor, $offset, $bytes.len(), &encoded);\n",
+    );
+    assert_eq!(source.matches(scratch_observation).count(), 1);
+    assert_eq!(source.matches(&format!("        let mut encoded = vec_zero::<u8>($bytes.len() * 2).map_err(|e| e.to_string())?;\n{scratch_observation}        append_frame_words!")).count(), 1);
+    let source = source.replace(observation, "").replace(digest_observation, "")
+        .replace(scratch_observation, "");
     let source = source.as_str();
     let (definition, append) = source.split_once("    pub fn append(").unwrap();
     let arm = |name: &str, pattern: &str| {

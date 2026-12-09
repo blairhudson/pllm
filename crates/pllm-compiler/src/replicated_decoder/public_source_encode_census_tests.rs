@@ -338,6 +338,8 @@ fn narrow_source_pins_keep_installed_kernel_order_and_ordinary_norm_scope() {
     let encode_to_writer = between(frame, "        let mut encoded =", "        $pending.offset +=");
     assert_eq!(encode_to_writer, concat!(
         " vec_zero::<u8>($bytes.len() * 2).map_err(|e| e.to_string())?;\n",
+        "        #[cfg(test)]\n",
+        "        replay_frame_scratch_quote::observe($pending.cursor, $offset, $bytes.len(), &encoded);\n",
         "        append_frame_words!($($arithmetic)+; $pending, tensor, encoded, $offset, $bytes);\n",
         "        $pending.hash.update(&encoded);\n",
         "        #[cfg(test)]\n",

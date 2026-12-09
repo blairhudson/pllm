@@ -429,6 +429,7 @@ fn proof_dispatch_uses_one_word_template_and_checked_fallback() {
         .matches("row_add!($arithmetic,").count(), 3);
     assert!(!words.contains("proof"));
     assert!(frame.contains(concat!("letmutencoded=vec_zero::<u8>($bytes.len()*2).map_err(|e|e.to_string())?;",
+        "#[cfg(test)]replay_frame_scratch_quote::observe($pending.cursor,$offset,$bytes.len(),&encoded);",
         "append_frame_words!($($arithmetic)+;$pending,tensor,encoded,$offset,$bytes);")));
     assert!(body(source, "fn append_row_witness(")
         .contains("append_frame!([proof,observe],[map],pending,key,offset,bytes);"));
