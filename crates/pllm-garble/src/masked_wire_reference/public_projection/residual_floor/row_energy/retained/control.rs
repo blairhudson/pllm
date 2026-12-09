@@ -3,6 +3,9 @@ use super::*;
 use crate::masked_wire_reference::source_lookup::interval50::ingress;
 use std::time::{Duration, Instant};
 
+mod coordinate;
+pub use coordinate::{AcceptedProduct, ProductDealer, ProductPosition, ProductResources};
+
 const ROW: Staging = Staging {
     ready: b"PLLMMR01",
     permit: b"PLLMMP01",

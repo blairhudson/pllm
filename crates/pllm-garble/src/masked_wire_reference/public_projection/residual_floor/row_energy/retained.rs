@@ -4,8 +4,9 @@ use super::*;
 
 mod control;
 pub use control::{
-    AcceptedInterval, AcceptedPair, ControlFrame, ControlLink, EvaluatorRequest, IntervalDealer,
-    IntervalEvaluator, IntervalPosition, IntervalResources, ManagedRequest, CONTROL_BYTES,
+    AcceptedInterval, AcceptedPair, AcceptedProduct, ControlFrame, ControlLink, EvaluatorRequest,
+    IntervalDealer, IntervalEvaluator, IntervalPosition, IntervalResources, ManagedRequest,
+    ProductDealer, ProductPosition, ProductResources, CONTROL_BYTES,
 };
 pub(in crate::masked_wire_reference) use control::{
     IntervalMaskLoan, IntervalReadLoan, IntervalValueLoan,

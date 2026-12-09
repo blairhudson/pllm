@@ -18,6 +18,7 @@ const INPUT_DOMAIN: &[u8] = b"pllm.sigma.elementwise-product.common-inputs.v1";
 const MAGIC: &[u8; 8] = b"PLLMSP01";
 const BITS: u8 = 50;
 const HEADER: usize = 76;
+pub(super) const SCALAR_FRAME_BYTES: usize = HEADER + size_of::<u64>();
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Context {

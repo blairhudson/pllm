@@ -37,6 +37,10 @@ const INTERVAL_SECOND_CHILD: &str = "interval-second-child";
 const INTERVAL_CONFIRMATION: &str = "interval-asymmetric-confirmation";
 const INTERVAL_SECOND_PERMIT: &str = "interval-second-permit";
 const INTERVAL_RECEIPT_LOSS: &str = "interval-receipt-loss";
+const PRODUCT_PAIRED: &str = "interval-product-paired";
+const PRODUCT_SHORT: &str = "interval-product-one-byte-short";
+const PRODUCT_FOREIGN: &str = "interval-product-foreign-issuance";
+const PRODUCT_RECEIPT_LOSS: &str = "interval-product-receipt-loss";
 const TERMINAL_ORACLE: u8 = 1;
 
 fn interval_case(case: &str) -> bool {
@@ -44,14 +48,26 @@ fn interval_case(case: &str) -> bool {
 }
 
 fn interval_acceptance_case(case: &str) -> bool {
-    matches!(
-        case,
-        INTERVAL_PAIRED
-            | INTERVAL_SECOND_CHILD
-            | INTERVAL_CONFIRMATION
-            | INTERVAL_SECOND_PERMIT
-            | INTERVAL_RECEIPT_LOSS
-    )
+    product_case(case)
+        || matches!(
+            case,
+            INTERVAL_PAIRED
+                | INTERVAL_SECOND_CHILD
+                | INTERVAL_CONFIRMATION
+                | INTERVAL_SECOND_PERMIT
+                | INTERVAL_RECEIPT_LOSS
+        )
+}
+
+fn product_case(case: &str) -> bool {
+    case.starts_with("interval-product-")
+}
+
+fn product_position(issuance: [u8; 32]) -> ProductPosition {
+    ProductPosition {
+        issuance: Sha256::digest(interval_position(issuance).issuance).into(),
+        output_wire: [51; 32],
+    }
 }
 
 fn interval_position(issuance: [u8; 32]) -> IntervalPosition {
@@ -99,6 +115,10 @@ struct Trace {
     interval_permits: Cell<usize>,
     interval_receipts: Cell<usize>,
     interval_receipt_lost: Cell<bool>,
+    product_packets: Cell<usize>,
+    product_permits: Cell<usize>,
+    product_receipts: Cell<usize>,
+    product_receipt_lost: Cell<bool>,
 }
 
 struct Link {
@@ -143,6 +163,14 @@ impl ControlLink for Link {
                         .interval_receipts
                         .set(trace.interval_receipts.get() + 1);
                 }
+                b"PLLMCS01" => {
+                    if self.case == PRODUCT_RECEIPT_LOSS && self.role == 1 {
+                        assert_eq!(trace.product_receipts.get(), 1);
+                        trace.product_receipt_lost.set(true);
+                        return Err(Error::Context);
+                    }
+                    trace.product_receipts.set(trace.product_receipts.get() + 1);
+                }
                 _ => {}
             }
         }
@@ -171,7 +199,10 @@ impl ControlLink for Link {
                 return Err(Error::Context);
             }
             self.send_material(&record[..=CONTROL_BYTES], deadline)?;
-            let staged_phase = if &frame[..8] == b"PLLMIP01" {
+            let staged_phase = if &frame[..8] == b"PLLMCP01" {
+                trace.product_permits.set(trace.product_permits.get() + 1);
+                b"PLLMCS01"
+            } else if &frame[..8] == b"PLLMIP01" {
                 trace.interval_permits.set(trace.interval_permits.get() + 1);
                 b"PLLMIS01"
             } else {
@@ -214,6 +245,9 @@ impl ControlLink for Link {
     fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
         bound(&self.socket, deadline)?;
         if let Some(trace) = &self.dealer_trace {
+            if product_case(&self.case) && bytes.starts_with(b"PLLMSP02") && bytes.len() == 144 {
+                trace.product_packets.set(trace.product_packets.get() + 1);
+            }
             if bytes.starts_with(b"PLLMIV01") {
                 trace.interval_packets.set(trace.interval_packets.get() + 1);
                 if self.case == INTERVAL_TRUNCATED && self.role == 1 {
@@ -450,17 +484,53 @@ fn evaluator() {
             },
         );
         assert_eq!(rounds, EXCHANGES);
-        if case == INTERVAL_PAIRED {
+        if product_case(&case) {
+            assert_eq!(interval_round, 3);
+            let mut next = product_position(issuance);
+            if case == PRODUCT_FOREIGN && role == 1 {
+                next.issuance[0] ^= 1;
+            }
+            let quote = ProductResources::for_link::<Link>().unwrap();
+            let fill = budget
+                .reserve((64 << 20) - budget.used_bytes() - quote.evaluator_per_role)
+                .unwrap();
+            let mut product_round = 0;
+            let staged = pending.unwrap().stage_product(
+                next,
+                &mut peer,
+                |peer, outgoing, incoming, deadline| {
+                    product_round += 1;
+                    assert_eq!(outgoing.len(), 1);
+                    assert_eq!(outgoing[0].len(), [84, 32][product_round - 1]);
+                    exchange_interval(peer, role, outgoing, incoming, deadline)
+                },
+            );
+            match case.as_str() {
+                PRODUCT_PAIRED => {
+                    assert_eq!(product_round, 2);
+                    let (words, floor_width) =
+                        staged.unwrap().terminal_oracle(TERMINAL_ORACLE).unwrap();
+                    assert_eq!(floor_width, WIDTH);
+                    write_pair(words);
+                }
+                PRODUCT_RECEIPT_LOSS => {
+                    assert_eq!(product_round, 2);
+                    staged.unwrap().wait_for_retirement().unwrap();
+                }
+                PRODUCT_SHORT | PRODUCT_FOREIGN => {
+                    assert!(matches!(staged, Err(Error::Context)));
+                    let expected_rounds = usize::from(case == PRODUCT_FOREIGN && role == 0);
+                    assert_eq!(product_round, expected_rounds);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
+            drop(fill);
+        } else if case == INTERVAL_PAIRED {
             let (words, floor_width) = pending.unwrap().terminal_oracle(TERMINAL_ORACLE).unwrap();
             assert_eq!(floor_width, WIDTH);
             assert_eq!(interval_round, 3);
-            let bytes = Zeroizing::new(words.map(u64::to_le_bytes).concat());
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(std::env::var_os("PLLM_RETAINED_ORACLE").unwrap())
-                .unwrap();
-            file.write_all(&bytes).unwrap();
+            write_pair(words);
         } else if case == INTERVAL_RECEIPT_LOSS || (case == INTERVAL_SECOND_PERMIT && role == 0) {
             pending.unwrap().wait_for_retirement().unwrap();
             assert_eq!(interval_round, 3);
@@ -577,6 +647,16 @@ fn evaluator() {
     assert_eq!(budget.used_bytes(), 0);
 }
 
+fn write_pair(words: [u64; 2]) {
+    let bytes = Zeroizing::new(words.map(u64::to_le_bytes).concat());
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(std::env::var_os("PLLM_RETAINED_ORACLE").unwrap())
+        .unwrap();
+    file.write_all(&bytes).unwrap();
+}
+
 fn write_terminal_oracle(input: &EvaluatorInput<'_>) {
     let mut oracle = OpenOptions::new()
         .write(true)
@@ -642,6 +722,16 @@ fn retained_width_896_interval_paired_evaluation() {
     ]);
 }
 
+#[test]
+fn retained_width_896_interval_coordinate_product() {
+    run_process_cases(&[
+        PRODUCT_PAIRED,
+        PRODUCT_SHORT,
+        PRODUCT_FOREIGN,
+        PRODUCT_RECEIPT_LOSS,
+    ]);
+}
+
 fn run_process_cases(cases: &[&str]) {
     let executable = std::env::current_exe().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
@@ -696,6 +786,8 @@ fn run_process_cases(cases: &[&str]) {
         ));
         // Keep original dealer custody through both evaluator processes.
         let mut interval_acceptance = None;
+        let mut product_acceptance = None;
+        let mut product_oracle = None;
         let (accepted, interval) = if interval_case(case) {
             let quote = IntervalResources::for_link::<Link>().unwrap();
             assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
@@ -710,13 +802,48 @@ fn run_process_cases(cases: &[&str]) {
                 let mut result = dealer.accept();
                 assert!(matches!(dealer.accept(), Err(Error::Consumed)));
                 assert!(paths.iter().all(|path| !path.exists()));
-                if let Ok(accepted) = &mut result {
-                    assert_eq!(case, INTERVAL_PAIRED);
-                    accepted.notify_terminal_oracle(TERMINAL_ORACLE).unwrap();
+                if product_case(case) {
+                    assert_eq!(trace.interval_receipts.get(), 2);
+                    let accepted = result.ok().unwrap();
+                    let quote = ProductResources::for_link::<Link>().unwrap();
+                    assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
+                    assert_eq!(quote.packet_per_role, 144);
+                    // Refill against the new quote while all predecessors remain live.
+                    drop(fill);
+                    let short = case == PRODUCT_SHORT;
+                    let fill = budget
+                        .reserve(
+                            (64 << 20) - budget.used_bytes() - quote.dealer + usize::from(short),
+                        )
+                        .unwrap();
+                    let issued = accepted.issue_product(product_position(issuance));
+                    if short {
+                        assert!(matches!(issued, Err(Error::Resource)));
+                        assert_eq!(trace.product_packets.get(), 0);
+                    } else {
+                        let mut dealer = issued.ok().unwrap();
+                        let mut result = dealer.accept();
+                        assert!(matches!(dealer.accept(), Err(Error::Consumed)));
+                        assert!(paths.iter().all(|path| !path.exists()));
+                        if let Ok(accepted) = &mut result {
+                            assert_eq!(case, PRODUCT_PAIRED);
+                            product_oracle =
+                                Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                        }
+                        product_acceptance = Some(result);
+                    }
+                    (None, Some((interval, fill)))
+                } else {
+                    if let Ok(accepted) = &mut result {
+                        assert_eq!(case, INTERVAL_PAIRED);
+                        accepted.notify_terminal_oracle(TERMINAL_ORACLE).unwrap();
+                    }
+                    interval_acceptance = Some(result);
+                    (None, Some((interval, fill)))
                 }
-                interval_acceptance = Some(result);
+            } else {
+                (None, Some((interval, fill)))
             }
-            (None, Some((interval, fill)))
         } else {
             let mut accepted = accepted;
             if let Ok(pair) = &mut accepted {
@@ -749,7 +876,30 @@ fn run_process_cases(cases: &[&str]) {
                 }
                 assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
             }
-            if case == INTERVAL_PAIRED {
+            if product_case(case) {
+                match case {
+                    PRODUCT_PAIRED => {
+                        assert_eq!(trace.product_receipts.get(), 2);
+                        check_product_oracle(product_oracle.unwrap(), paths, &residual);
+                        product_acceptance.unwrap().unwrap().retire();
+                    }
+                    PRODUCT_SHORT | PRODUCT_FOREIGN | PRODUCT_RECEIPT_LOSS => {
+                        if case != PRODUCT_SHORT {
+                            assert!(matches!(product_acceptance, Some(Err(Error::Context))));
+                            assert_eq!(trace.product_packets.get(), 2);
+                        }
+                        if case == PRODUCT_RECEIPT_LOSS {
+                            assert_eq!(trace.product_permits.get(), 2);
+                            assert_eq!(trace.product_receipts.get(), 1);
+                            assert!(trace.product_receipt_lost.get());
+                        } else {
+                            assert_eq!(trace.product_permits.get(), 0);
+                        }
+                        assert!(paths.iter().all(|path| !path.exists()));
+                    }
+                    _ => unreachable!(),
+                }
+            } else if case == INTERVAL_PAIRED {
                 let accepted = interval_acceptance.unwrap().unwrap();
                 assert_eq!(trace.interval_receipts.get(), 2);
                 check_interval_oracle(accepted.oracle_masks(), paths, &residual);
@@ -798,6 +948,26 @@ fn run_process_cases(cases: &[&str]) {
             );
         }
         assert_eq!(budget.used_bytes(), 0, "{case}: dealer reservations");
+    }
+}
+
+fn check_product_oracle(masks: [u64; 2], paths: [std::path::PathBuf; 2], residual: &[i64]) {
+    let energy = 1 + residual
+        .iter()
+        .map(|x| x.div_euclid(4096).pow(2) as u128)
+        .sum::<u128>();
+    let exponent = energy.ilog2();
+    let multiplier = 1u128 << (49 - exponent);
+    let expected = [
+        ((energy * multiplier) % (1 << 50)) as u64,
+        u64::from(exponent),
+    ];
+    let [left, right] = paths.map(|path| Zeroizing::new(fs::read(path).unwrap()));
+    assert_eq!(left.len(), 16);
+    assert_eq!(*left, *right);
+    for (i, bits) in [50, 13].into_iter().enumerate() {
+        let word = u64::from_le_bytes(left[8 * i..8 * (i + 1)].try_into().unwrap());
+        assert_eq!(word.wrapping_sub(masks[i]) & ((1 << bits) - 1), expected[i]);
     }
 }
 

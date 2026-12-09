@@ -27,21 +27,60 @@ pub(in crate::masked_wire_reference) fn issue<'b>(
 ) -> Result<(MasksFor<&'b Budget>, [MaterialPacket<'b>; 2]), Error> {
     let cost = resources_for::<&Budget>(first.len())?;
     let lease = budget.reserve(cost.combined_bytes)?;
+    issue_with_packets(context, first, second, lease, None)
+}
+
+pub(in crate::masked_wire_reference) fn issuer_bytes(lanes: usize) -> Result<usize, Error> {
+    add(
+        resources_for::<&Budget>(lanes)?.combined_bytes,
+        mul(2, packet_bytes(lanes))?,
+    )
+}
+
+/// Packet bytes and native issuance must both be admitted before entropy.
+/// The enclosing transition covers inline packet owners through delivery.
+pub(in crate::masked_wire_reference) fn issue_reserved<'b>(
+    context: Context,
+    first: &[u64],
+    second: &[u64],
+    mut lease: LeaseFor<&'b Budget>,
+) -> Result<(MasksFor<&'b Budget>, [MaterialPacket<'b>; 2]), Error> {
+    if lease.bytes != issuer_bytes(first.len())? {
+        return Err(Error::Resource);
+    }
+    let bytes = packet_bytes(first.len());
+    let packets = [lease.split(bytes)?, lease.split(bytes)?];
+    issue_with_packets(context, first, second, lease, Some(packets))
+}
+
+fn issue_with_packets<'b>(
+    context: Context,
+    first: &[u64],
+    second: &[u64],
+    lease: LeaseFor<&'b Budget>,
+    packets: Option<[LeaseFor<&'b Budget>; 2]>,
+) -> Result<(MasksFor<&'b Budget>, [MaterialPacket<'b>; 2]), Error> {
+    let budget = lease.budget;
     let nonce = nonce(context);
     let (masks, [left, right]) =
         issue_with_nonce(context, first, second, lease, Some(nonce), |bytes| {
             getrandom::fill(bytes).map_err(|_| Error::Randomness)
         })?;
-    let encode = |party: PartyFor<&'b Budget>| {
+    let encode = |party: PartyFor<&'b Budget>, reserved: Option<LeaseFor<&'b Budget>>| {
         let execution = party.execution.as_ref().ok_or(Error::Consumed)?;
-        material_wire::packet(
+        let self_owned = reserved.is_none();
+        let lease = match reserved {
+            Some(lease) => lease,
+            None => budget.reserve(packet_bytes(party.lanes))?,
+        };
+        let packet = material_wire::packet_reserved(
             MAGIC,
             KIND,
             party.role,
             party.binding,
             nonce,
-            RECORD * cost.lanes,
-            budget,
+            RECORD * party.lanes,
+            lease,
             |bytes| {
                 for coefficients in execution.coefficients.iter() {
                     for coefficient in coefficients {
@@ -50,10 +89,22 @@ pub(in crate::masked_wire_reference) fn issue<'b>(
                 }
                 Ok(())
             },
-        )?
-        .into_self_owned()
+        )?;
+        if self_owned {
+            packet.into_self_owned()
+        } else {
+            Ok(packet)
+        }
     };
-    Ok((masks, [encode(left)?, encode(right)?]))
+    let [a, b] = packets.map_or([None, None], |leases| leases.map(Some));
+    Ok((masks, [encode(left, a)?, encode(right, b)?]))
+}
+
+pub(in crate::masked_wire_reference) fn receiver_bytes(lanes: usize) -> Result<usize, Error> {
+    add(
+        resources_for::<&Budget>(lanes)?.party_bytes,
+        MaterialPacket::owned_reservation_bytes(packet_bytes(lanes))?,
+    )
 }
 
 pub(in crate::masked_wire_reference) fn receive<'b>(
@@ -63,6 +114,22 @@ pub(in crate::masked_wire_reference) fn receive<'b>(
     budget: &'b Budget,
     read: impl FnOnce(&mut [u8]) -> Result<(), Error>,
 ) -> Result<PartyFor<&'b Budget>, Error> {
+    receive_reserved(
+        context,
+        lanes,
+        role,
+        budget.reserve(receiver_bytes(lanes)?)?,
+        read,
+    )
+}
+
+pub(in crate::masked_wire_reference) fn receive_reserved<'b>(
+    context: Context,
+    lanes: usize,
+    role: u8,
+    mut admission: LeaseFor<&'b Budget>,
+    read: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+) -> Result<PartyFor<&'b Budget>, Error> {
     let cost = resources_for::<&Budget>(lanes)?;
     context.check(lanes)?;
     if role > 1 {
@@ -70,10 +137,10 @@ pub(in crate::masked_wire_reference) fn receive<'b>(
     }
     let nonce = nonce(context);
     let binding = binding(context, lanes, &nonce);
-    let mut admission = budget.reserve(add(
-        cost.party_bytes,
-        MaterialPacket::owned_reservation_bytes(packet_bytes(lanes))?,
-    )?)?;
+    if admission.bytes != receiver_bytes(lanes)? {
+        return Err(Error::Resource);
+    }
+    let budget = admission.budget;
     let packet = MaterialPacket::read_reserved(admission.split(packet_bytes(lanes))?, read)?;
     let body = material_wire::open(&packet, MAGIC, KIND, role, binding, nonce, RECORD * lanes)?;
     let mut coefficients = coefficients(lanes, budget)?;

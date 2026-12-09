@@ -78,6 +78,20 @@ impl Binding {
             outputs,
         })
     }
+
+    pub(in crate::masked_wire_reference) fn coordinate_source(
+        &self,
+    ) -> ([u8; 32], [u8; 32], [[u8; 32]; 3]) {
+        (
+            self.pair,
+            self.nonce,
+            [
+                self.outputs[0].input_wire,
+                self.outputs[1].output_wire,
+                self.outputs[0].output_wire,
+            ],
+        )
+    }
 }
 
 fn table() -> [u8; 32] {
@@ -122,6 +136,7 @@ const PEER_BYTES: usize = 2 * first_frame_bytes(spec(13));
 #[allow(dead_code)] // Simultaneous role-local transition and peer I/O slots.
 struct EvaluateControls<'b> {
     input: IntervalValueLoan<'b, 'b>,
+    masked: Zeroizing<u64>,
     key: GpuKey,
     owner: EvaluatorMaterial<'b>,
     frames: [FrameFor<Counter<'b>>; 2],
@@ -177,6 +192,9 @@ pub(in crate::masked_wire_reference) struct EvaluatorMaterial<'b> {
 #[allow(dead_code)]
 pub(in crate::masked_wire_reference) struct PendingValues<'b> {
     bodies: [MaskedOutputFor<Counter<'b>>; 2],
+    // Original masked S, moved from the row and used once by the scan.
+    // Only the owning coordinate successor may use it again.
+    energy: Option<Zeroizing<u64>>,
     binding: Binding,
     _role: u8,
     _lease: LeaseFor<Counter<'b>>,
@@ -186,11 +204,30 @@ impl DealerMaterial<'_> {
     pub(in crate::masked_wire_reference) fn pair(&self) -> [u8; 32] {
         self.binding.pair
     }
+
+    pub(in crate::masked_wire_reference) fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    pub(in crate::masked_wire_reference) fn multiplier_mask(&self) -> &[u64] {
+        &self.masks[1].values
+    }
 }
 
 impl PendingValues<'_> {
     pub(in crate::masked_wire_reference) fn pair(&self) -> [u8; 32] {
         self.binding.pair
+    }
+
+    pub(in crate::masked_wire_reference) fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
+    pub(in crate::masked_wire_reference) fn take_coordinate_operands(
+        &mut self,
+    ) -> Result<(Zeroizing<u64>, &[u64]), Error> {
+        let energy = self.energy.take().ok_or(Error::Consumed)?;
+        Ok((energy, self.bodies[1].values()))
     }
 }
 
@@ -223,7 +260,6 @@ impl<'b> EvaluatorMaterial<'b> {
             &mut children,
         )?;
         drop(key);
-        drop(masked);
         let mut incoming = Zeroizing::new([0; PEER_BYTES]);
         let [StepFor::Frame(exponent), StepFor::Frame(multiplier)] =
             exchange_children(&mut children, frames, &mut incoming[..], &mut exchange)?
@@ -262,6 +298,7 @@ impl<'b> EvaluatorMaterial<'b> {
         }
         Ok(PendingValues {
             bodies: [exponent, multiplier],
+            energy: Some(masked),
             binding,
             _role: role,
             _lease,
