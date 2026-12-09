@@ -22,6 +22,7 @@ import secrets
 import threading
 import tempfile
 import time
+from types import SimpleNamespace
 
 import httpx
 from starlette.applications import Starlette
@@ -122,6 +123,10 @@ async def _sample_progress(attempt):
         raise
     except BaseException:
         pass  # Diagnostics do not replace real errors or invent a deadline.
+
+
+class _TapeRetirementFailed(RuntimeError):
+    """The unresolved tape and its charges are retained in the memory ledger."""
 
 
 class _Attempt:
@@ -232,6 +237,8 @@ class _Attempt:
             except BaseException as error:
                 p.clear_failure_frames(error)
                 errors.append(True)
+                return False
+            return True
 
         if self.timer is not None:
             self.timer.cancel()
@@ -262,8 +269,8 @@ class _Attempt:
             await asyncio.gather(self.timer, return_exceptions=True)
         if self.native is not None:
             await drain(self.native.close)
-        if self.tape is not None:
-            await drain(self.tape.close)
+        if self.tape is not None and await drain(self.tape.close):
+            self.tape = None
         if self.loaded is not None:
             def close_source():
                 if self.source_disk_lease is not None:
@@ -281,7 +288,7 @@ class _Attempt:
                 self.disk_reservations.pop()
         self.clients.clear()
         self.mailbox = self.input = self.output = self.contract = None
-        self.native = self.tape = self.loaded = self.job = self.timer = None
+        self.native = self.loaded = self.job = self.timer = None
         self.transport_resources = None
         if not errors:
             self.source_disk_lease = None
@@ -292,6 +299,14 @@ class _Attempt:
             self.reservation = reservation
             self.progress_sample(_FAIL)
             self.progress = None
+            if self.tape is not None:
+                # Root the unresolved Python tape and original disk managers in
+                # the existing memory ledger, even if the app is dropped. Its
+                # sticky close can never authorize drain_failed to refund.
+                # Native failures have their own, unchanged ownership boundary.
+                reservation._manager.retain_failed((SimpleNamespace(
+                    close=self.tape.close, disk_reservations=self.disk_reservations),))
+                raise _TapeRetirementFailed("FuseFSS retirement failed") from None
             raise RuntimeError("FuseFSS retirement failed") from None
         try:
             reservation.close()
@@ -926,7 +941,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                             packet_bytes=price.packet_bytes, total_packet_bytes=price.total_packet_bytes,
                              capacity=price.capacity, metadata_bytes_per_record=price.metadata_bytes_per_record,
                              metadata_storage=price.metadata_storage,
-                             directory=tape_directory)
+                             directory=tape_directory,
+                             _retain_failed=lambda tape: setattr(attempt, "tape", tape))
                 attempt.job = asyncio.create_task(native_call(bind, _cancel=attempt.signal))
                 await asyncio.shield(attempt.job)
                 attempt.job = None
@@ -1080,6 +1096,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             handlers.add(task)
             admission_owned = False
             response = None
+            operation_failed = False
             try:
                 # Idempotent client retirement also joins cleanup already started
                 # by a failing callback/TTL. Never register that joiner among the
@@ -1130,6 +1147,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     response = await (peer(request, reservation) if is_peer else function(request, reservation))
                 return response
             except BaseException as error:
+                operation_failed = True
                 attempt = getattr(request.state, "attempt", attempt)
                 if attempt is not None:
                     attempt.retiring = True
@@ -1161,7 +1179,13 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 # Keep its lease until retirement has cleared captured payloads.
                 try:
                     if attempt is not None and attempt.retiring and attempt.close_task is None:
-                        await retire(attempt)
+                        try:
+                            await retire(attempt)
+                        except _TapeRetirementFailed:
+                            if not operation_failed:
+                                if response is not None and hasattr(response, "close"):
+                                    response.close()
+                                raise
                     elif function is admit and attempt is None and reservation is not None:
                         reservation.close()
                 finally:
@@ -1178,13 +1202,15 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             yield
         finally:
             closing = True
-            if active is not None:
-                await retire(active)
-            tasks = tuple(handlers)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await asyncio.gather(*tuple(retirements), return_exceptions=True)
+            try:
+                if active is not None:
+                    await retire(active)
+            finally:
+                tasks = tuple(handlers)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await asyncio.gather(*tuple(retirements), return_exceptions=True)
 
     async def healthz(request):
         return JSONResponse({"status": "healthy", "role": role})

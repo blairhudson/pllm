@@ -5,9 +5,11 @@ No installed-worker, model, numerical/security or serving qualification evidence
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager, nullcontext
+import gc
 import threading
 from types import SimpleNamespace
+import weakref
 
 import httpx
 import pytest
@@ -15,8 +17,10 @@ import pytest_asyncio
 
 from pllm import Deployment, ExecutionBudget, Model
 from pllm.configuration import Experiment
+from pllm.deployment import resources
 from pllm.profiles import FuseFssSourceCpu
 from pllm.runtime import fss_worker as worker, fss_protocol as p
+from pllm.runtime import fss_tape
 
 HTTPClient = httpx.AsyncClient
 PROFILE = "fusefss.gpt2-complete-ring50-q12.v1"
@@ -158,6 +162,10 @@ def double(monkeypatch):
         peer_transform = None
         rpc_log = []
 
+        @classmethod
+        def memory_held(cls):
+            return any(not row["closed"] for row in cls.reservations)
+
     @contextmanager
     def reserve(size):
         assert size == p.ROLE_MEMORY
@@ -176,7 +184,7 @@ def double(monkeypatch):
 
     def load(experiment, *, expected_pins, source, input_rows, outputs, cancelled):
         assert expected_pins == source.snapshot_pins
-        assert any(not r["closed"] for r in Double.reservations)
+        assert Double.memory_held()
         if Double.capacity == "decoder":
             row = next(r for r in reversed(Double.storage_reservations)
                        if r["thread"] == threading.get_ident() and not r["closed"])
@@ -551,6 +559,114 @@ async def test_tape_creation_failure_closes_already_admitted_native_owner(cluste
     assert cluster.double.natives[-1].closed
     assert not cluster.double.calls
     assert (await cluster.metrics('worker_a'))['active_sessions']==0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retirement", ["normal", "cancel", "append", "constructor"])
+async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch, retirement):
+    role, request = "worker_a", "1" * 64
+    double.making_role = role
+    memory, disk = resources._ClientCapacity(), resources._DiskCapacity()
+    monkeypatch.setattr(resources, "_capacity", memory)
+    monkeypatch.setattr(resources, "_disk_capacity", disk)
+    monkeypatch.setattr(memory, "observe", lambda: SimpleNamespace(headroom_bytes=4 * p.ROLE_MEMORY))
+    monkeypatch.setattr(worker, "reserve_incremental_memory", resources.reserve_incremental_memory)
+    monkeypatch.setattr(double, "memory_held", lambda: bool(memory._owners))
+    app = worker.create_fss_worker_app(configuration(), role, client_key(role),
+        peer_connections=connections(role), peer_credentials=credentials(role))
+    normal = retirement == "normal"
+    real_file = fss_tape.tempfile.TemporaryFile
+    handles, proxies, close_calls = [], [], []
+    original_disk = {}
+
+    class TapeFile:
+        def __init__(self, **kwargs):
+            original_disk.update(disk._owners)
+            self.handle = real_file(**kwargs)
+            handles.append(self.handle)
+            proxies.append(weakref.ref(self))
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def close(self):
+            close_calls.append(True)
+            if not normal:
+                raise OSError("injected close refusal")
+            self.handle.close()
+
+    def fail_operation(*_, **__):
+        raise fss_tape.MaterialTapeError("injected tape operation failure")
+
+    shutdown = nullcontext() if normal else pytest.raises(worker._TapeRetirementFailed)
+    try:
+        with shutdown:
+            async with app.router.lifespan_context(app), HTTPClient(
+                    transport=httpx.ASGITransport(app), base_url=ORIGINS[role],
+                    headers={"authorization": f"Bearer {client_key(role)}"}) as client:
+                manifest = p.unpack((await client.get("/v1/fss/manifest")).content)
+                epoch = manifest["epoch"]
+                epochs = {role: epoch, "worker_b": "2" * 64, "dealer": "3" * 64}
+                admission = {"request": request, "epoch": epoch, "epochs": epochs,
+                             "rows": 3, "outputs": 3, "contract": contract()}
+                assert (await client.post("/v1/fss/admit", content=p.pack(admission))).status_code == 200
+                original = dict(memory._owners)
+                path = f"/v1/fss/{request}"
+                with monkeypatch.context() as patch:
+                    patch.setattr(fss_tape.tempfile, "TemporaryFile", TapeFile)
+                    if retirement == "constructor":
+                        patch.setattr(fss_tape.AESGCM, "generate_key", fail_operation)
+                    bound = await client.post(f"{path}/bind", content=p.pack(
+                        {"request_frame": b"request:" + request.encode()}))
+
+                if retirement == "constructor":
+                    assert bound.status_code == 400 and not bound.content
+                else:
+                    assert bound.status_code == 200
+                    if retirement == "cancel":
+                        with pytest.raises(worker._TapeRetirementFailed):
+                            await client.post(f"{path}/cancel")
+                    elif retirement == "append":
+                        monkeypatch.setattr(fss_tape.MaterialTape, "_append_locked", fail_operation)
+                        material = {"sender": "dealer", "sender_epoch": epochs["dealer"],
+                                    "recipient_epoch": epoch, "sequence": 0,
+                                    "metadata": callback_metadata(request, "material", 0), "packet": b"packet"}
+                        rejected = await client.post(f"{path}/material", content=p.pack(material),
+                            headers={"authorization": f"Bearer {key('dealer', role)}"})
+                        assert rejected.status_code == 400 and not rejected.content
+                    else:
+                        retired = await client.post(f"{path}/cancel")
+                        assert p.unpack(retired.content) == {"retired": True}
+
+                assert original_disk and disk._owners == ({} if normal else original_disk)
+                assert all(n.closed for n in (*double.natives, *double.loaded))
+                if normal:
+                    assert not memory._owners and not disk._owners and handles[0].closed
+                    assert (await client.post(f"{path}/cancel")).status_code == 200
+                else:
+                    assert memory._owners == original
+                    assert disk._owners and all(not row["closed"] for row in double.storage_reservations)
+                    assert not handles[0].closed
+                    assert (await client.post(f"{path}/cancel")).status_code == 400
+                    assert (await client.post("/v1/fss/admit", content=p.pack(admission))).status_code == 409
+                    retained = next(iter(original)).retained
+                    assert retained.pending_retirement
+
+        assert close_calls == [True]
+        if not normal:
+            # The failed shutdown cannot refund either charge. Verify custody
+            # through the process ledger, independent of the app's active slot.
+            del app, client, shutdown
+            gc.collect()
+            assert retained._failed[0].close.__self__._file is proxies[0]()
+            assert proxies[0]() is not None and memory._owners == original
+            with pytest.raises(fss_tape.MaterialTapeError, match="file close is unconfirmed"):
+                retained.drain_failed()
+            assert close_calls == [True]
+            assert disk._owners == original_disk and memory._owners == original
+    finally:
+        for handle in handles:
+            handle.close()
 
 
 @pytest.mark.asyncio

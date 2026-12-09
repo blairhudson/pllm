@@ -15,7 +15,7 @@ Returned bytes survive retirement; neither Python nor OS secure erasure is claim
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import hashlib
 import hmac
@@ -184,6 +184,7 @@ class MaterialTape:
 
     I/O is synchronous and serialized. close/cancel waits for the current I/O
     operation, then drops the AEAD/key reference and closes the unlinked file.
+    A close exception fences use permanently and retains the unresolved handle.
     Callers must retire their own input/output copies independently.
     Only counters and streaming hashes survive each operation; no record index,
     metadata array or nonce ledger is retained. Native owns material-nonce replay
@@ -255,7 +256,7 @@ class MaterialTape:
     def __init__(self, request_id: str, role: str, *, records: int, packet_bytes: int,
                  total_packet_bytes: int, directory: Path | None = None,
                  capacity: str = "capsule", metadata_bytes_per_record: int = MAX_METADATA_BYTES,
-                 metadata_storage: str = "inline"):
+                 metadata_storage: str = "inline", _retain_failed=None):
         resources = self.price(records=records, packet_bytes=packet_bytes,
                                total_packet_bytes=total_packet_bytes, capacity=capacity,
                                 metadata_bytes_per_record=metadata_bytes_per_record,
@@ -269,6 +270,7 @@ class MaterialTape:
         self._resources = resources
         self._lock = threading.RLock()
         self._file = self._aead = None
+        self._close_uncertain = False
         self._state = "creating"
         self._written = self._read = self._packets_written = self._packets_read = 0
         self._records_written = self._records_read = 0
@@ -294,7 +296,12 @@ class MaterialTape:
             self._aead = AESGCM(AESGCM.generate_key(bit_length=256))
             self._state = "writing"
         except BaseException as error:
-            self._retire("failed")
+            with suppress(BaseException):  # Keep the original creation failure.
+                self._retire("failed")
+            if self._close_uncertain and _retain_failed is not None:
+                # The holder owns the charges even when construction cannot
+                # return this tape. This covers only an acquired Python handle.
+                _retain_failed(self)
             if isinstance(error, (MaterialTapeError, KeyboardInterrupt, SystemExit)):
                 raise
             raise MaterialTapeError("material tape creation failed") from None
@@ -320,17 +327,22 @@ class MaterialTape:
                     "sealed_digest": self._sealed_digest}
 
     def _retire(self, state):
-        handle = self._file
-        self._file = self._aead = self._binding = None
+        if self._close_uncertain:
+            raise MaterialTapeError("material tape file close is unconfirmed")
+        self._aead = self._binding = None
         self._write_hash = self._read_hash = None
-        self._state = state
-        if handle is not None:
+        if self._file is not None:
+            # A failed close may already have released the descriptor. Never
+            # retry it or infer settlement from a later no-op.
+            self._state = "failed"
+            self._close_uncertain = True
             try:
-                handle.close()
+                self._file.close()
             except Exception:
-                # Unbuffered FileIO retirement is best effort on OS failure;
-                # no payload/error text enters receipts, no resume remains.
-                pass
+                raise MaterialTapeError("material tape file close is unconfirmed") from None
+            self._file = None
+            self._close_uncertain = False
+        self._state = state
 
     @contextmanager
     def _operation(self):
@@ -338,7 +350,8 @@ class MaterialTape:
             try:
                 yield
             except BaseException as error:
-                self._retire("failed")
+                with suppress(BaseException):  # Preserve the operation failure.
+                    self._retire("failed")
                 if isinstance(error, (MaterialTapeError, KeyboardInterrupt, SystemExit)):
                     raise
                 raise MaterialTapeError("material tape operation failed") from None
@@ -623,7 +636,7 @@ class MaterialTape:
 
     def close(self) -> None:
         with self._lock:
-            if self._state in ("creating", "writing", "sealed"):
+            if self._close_uncertain or self._state in ("creating", "writing", "sealed"):
                 self._retire("closed")
 
     cancel = close
@@ -634,11 +647,16 @@ class MaterialTape:
                 raise MaterialTapeError("material tape is closed")
             return self
 
-    def __exit__(self, *_):
-        self.close()
+    def __exit__(self, exc_type, *_):
+        if exc_type is None:
+            self.close()
+        else:
+            with suppress(BaseException):
+                self.close()
 
     def __getstate__(self):
-        self.close()
+        with suppress(MaterialTapeError):
+            self.close()
         raise TypeError("material tapes cannot be copied or resumed")
 
     def __del__(self):

@@ -309,6 +309,51 @@ def test_io_and_crypto_errors_release_file_key_without_error_receipts(tmp_path, 
     assert "secret" not in repr(owner.receipt())
 
 
+@pytest.mark.parametrize("retirement", ["close", "finish", "failed-append"])
+def test_close_refusal_fences_tape_and_keeps_handle(tmp_path, monkeypatch, retirement):
+    owner = make(tmp_path)
+    handle = owner._file
+    primary = tape.MaterialTapeError("injected append failure")
+
+    class RefusingFile(FileProxy):
+        close_calls = 0
+
+        def close(self):
+            self.close_calls += 1
+            raise OSError("private close detail")
+
+    proxy = owner._file = RefusingFile(handle)
+    try:
+        if retirement == "finish":
+            fill(owner)
+            owner.take(b"native-meta-a")
+            owner.take(b"native-meta-b")
+        if retirement == "failed-append":
+            def fail_append(*_):
+                raise primary
+
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, "_append_locked", fail_append)
+                with pytest.raises(tape.MaterialTapeError) as caught:
+                    owner.append(b"meta", b"packet")
+                assert caught.value is primary
+        else:
+            with pytest.raises(tape.MaterialTapeError, match="file close is unconfirmed"):
+                getattr(owner, retirement)()
+
+        assert owner.closed and owner.receipt()["state"] == "failed"
+        assert owner._file is proxy and not handle.closed
+        assert owner._aead is None and owner._binding is None
+        with pytest.raises(tape.MaterialTapeError, match="not writable"):
+            owner.append(b"meta", b"packet")
+        for retire in (owner.close, owner.cancel):
+            with pytest.raises(tape.MaterialTapeError, match="file close is unconfirmed"):
+                retire()
+        assert proxy.close_calls == 1
+    finally:
+        handle.close()
+
+
 def test_partial_io_is_bounded_and_counted(tmp_path):
     owner = make(tmp_path)
     owner._file = FileProxy(owner._file, partial=True)
