@@ -16,26 +16,28 @@ from pllm.runtime.quantization import (
     quantize_weight_per_row,
     signed_dot_bound,
 )
-from pllm.runtime.tiled_bfv import TiledBFVClient, TiledBFVServer
+from pllm.runtime.tiled_bfv import TiledBFVClient, TiledBFVError, TiledBFVServer
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 MODULUS = 1_073_692_673
 TIMEOUT = 90
+QWEN_Q_WIDTH = 896
+GENERATED_PHASES = {"prefill": 4, "decode": 1}
 
 
 def _rotate_codes(residues, diagonal, cross, other):
     return (residues * diagonal + residues[:, other] * cross) % MODULUS
 
 
-def _evaluate(connection, oracle, public_context, weights, rotations):
+def _evaluate(connection, oracle, public_context, weights, rotations, guarded_handoff=False):
     with connection, oracle:
         server = TiledBFVServer(public_context, weights)
         connection.send({"ready": True, "secret_key": server.has_secret_key})
         for rotation in rotations:
             payloads = connection.recv()
             started = time.perf_counter()
-            responses, share = server.evaluate_to_shares(payloads)
+            responses, share = server.evaluate_to_shares(payloads, guarded_handoff=guarded_handoff)
             if rotation is not None:
                 share = _rotate_codes(share.astype(np.int64), *rotation)
             connection.send((responses, time.perf_counter() - started))
@@ -261,14 +263,93 @@ def benchmark(*, shared_rope=False):
     }
 
 
+def generated_handoff():
+    """Run the existing projection evaluator on generated W8A8 integers."""
+    rng = np.random.default_rng(712)
+    width = QWEN_Q_WIDTH
+    weights = rng.integers(-7, 8, size=(width, width), dtype=np.int8)
+    client = TiledBFVClient(width, width, plain_modulus=MODULUS, guarded_handoff=True)
+    spawn = multiprocessing.get_context("spawn")
+    with ExitStack() as stack:
+        connection, child, oracle, sender = (
+            stack.enter_context(pipe) for pipe in (*spawn.Pipe(), *spawn.Pipe(duplex=False))
+        )
+        process = spawn.Process(
+            target=_evaluate,
+            args=(child, sender, client.public_context, weights, [None] * len(GENERATED_PHASES), True),
+        )
+        process.start()
+        child.close()
+        sender.close()
+        try:
+            if _receive(connection) != {"ready": True, "secret_key": False}:
+                raise ValueError("invalid BFV evaluator setup")
+            results = {}
+            for phase, rows in GENERATED_PHASES.items():
+                activation = rng.integers(-127, 128, size=(rows, width), dtype=np.int8)
+                payloads = client.encrypt_many(activation)
+                connection.send(payloads)
+                responses, seconds = _receive(connection)
+                groups = client.group_sizes(rows)
+                # A legacy decoder must refuse the guarded layout before decryption.
+                try:
+                    client.decrypt_many(responses, groups)
+                except TiledBFVError as exc:
+                    if str(exc) != "invalid envelope kind, expected response":
+                        raise
+                else:
+                    raise RuntimeError("legacy decoder accepted a guarded BFV handoff")
+                client_share = client.decrypt_many(responses, groups, guarded_handoff=True)
+                if not oracle.poll(TIMEOUT):
+                    raise TimeoutError("BFV projection oracle share did not arrive")
+                provider = np.frombuffer(oracle.recv_bytes(4 * rows * width), dtype="<u4").reshape(rows, width)
+                expected = activation.astype(np.int64) @ weights.astype(np.int64).T
+                recovered = (client_share + provider) % MODULUS
+                recovered[recovered > MODULUS // 2] -= MODULUS
+                np.testing.assert_array_equal(recovered, expected)
+                results[phase] = {
+                    "rows": rows,
+                    "exact_outputs": int(expected.size),
+                    "handoff_row_rotations": len(groups) * client.output_tiles,
+                    "encrypted_input_bytes": sum(map(len, payloads)),
+                    "encrypted_client_share_bytes": sum(map(len, responses)),
+                    "oracle_share_bytes": provider.nbytes,
+                    "legacy_layout_refused": True,
+                    "evaluation_handoff_and_codec_seconds": seconds,
+                }
+            process.join(TIMEOUT)
+            if process.exitcode != 0:
+                raise RuntimeError("BFV projection evaluator did not retire cleanly")
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()
+    return {
+        "scope": "Local generated Qwen layer-0 Q projection; tiled BFV, one guarded slot shift and "
+                 "full-slot masking per output ciphertext; only the terminal oracle combines shares. "
+                 "No coefficient repacking or circuit-privacy qualification.",
+        "model": MODEL,
+        "shape_revision": REVISION,
+        "input_width": width,
+        "output_width": width,
+        "bfv_degree": client.slot_count,
+        "plaintext_modulus": MODULUS,
+        "public_setup_bytes": len(client.public_context),
+        "phases": results,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--shared-rope", action="store_true", help="Carry projection shares into query RoPE.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--shared-rope", action="store_true", help="Carry projection shares into query RoPE.")
+    mode.add_argument("--generated-handoff", action="store_true", help="Run a generated BFV slot handoff.")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    report = benchmark(shared_rope=args.shared_rope)
+    report = generated_handoff() if args.generated_handoff else benchmark(shared_rope=args.shared_rope)
     with args.output.open("x") as output:
         json.dump(report, output, indent=2)
         output.write("\n")

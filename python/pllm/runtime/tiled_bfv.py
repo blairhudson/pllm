@@ -22,6 +22,7 @@ _EVALUATION_GROUP_CHUNK = 4
 _MAGIC = b"PLLM-TILED-BFV"
 _VERSION = 1
 _BACKEND = "tiled-bfv"
+_GUARDED_SHARE_RESPONSE = "guarded-share-response"
 
 
 class TiledBFVUnavailable(RuntimeError):
@@ -200,6 +201,14 @@ def _new_context(seal: Any, plain_modulus: int):
     return parameters, context
 
 
+def _live_bfv_slots(slot_count, live_slots):
+    positions = list(live_slots)
+    if (not positions or any(type(slot) is not int or not 0 <= slot < slot_count for slot in positions)
+            or len(set(positions)) != len(positions)):
+        raise TiledBFVError("live BFV slots must be distinct in-range indices")
+    return positions
+
+
 def mask_bfv_slots_to_shares(seal, context, evaluator, encoder, ciphertext, live_slots):
     """Subtract a fresh full-slot mask in place; return its selected slots in layout order.
 
@@ -209,10 +218,7 @@ def mask_bfv_slots_to_shares(seal, context, evaluator, encoder, ciphertext, live
     the evaluation context.
     """
     slot_count = encoder.slot_count()
-    positions = list(live_slots)
-    if (not positions or any(type(slot) is not int or not 0 <= slot < slot_count for slot in positions)
-            or len(set(positions)) != len(positions)):
-        raise TiledBFVError("live BFV slots must be distinct in-range indices")
+    positions = _live_bfv_slots(slot_count, live_slots)
     data = context.get_context_data(ciphertext.parms_id())
     if data is None:
         raise TiledBFVError("ciphertext parameters do not belong to the BFV context")
@@ -222,6 +228,42 @@ def mask_bfv_slots_to_shares(seal, context, evaluator, encoder, ciphertext, live
     encoder.encode(mask.tolist(), plaintext)
     evaluator.sub_plain_inplace(ciphertext, plaintext)
     return mask[positions]
+
+
+def guarded_bfv_slots(slot_count, source_slots):
+    """Advance live lanes by one within each row, leaving each row's first slot non-live."""
+    positions = _live_bfv_slots(slot_count, source_slots)
+    row_size = slot_count // 2
+    if any((slot + 1) % row_size == 0 for slot in positions):
+        raise TiledBFVError("guarded BFV layout cannot wrap a live slot")
+    return [slot + 1 for slot in positions]
+
+
+def guarded_bfv_galois_element(slot_count):
+    return pow(3, -1, 2 * slot_count)
+
+
+def handoff_bfv_slots_to_shares(
+    seal, context, evaluator, encoder, ciphertext, source_slots, destination_slots, *, galois,
+):
+    """Rotate once under the existing BFV key, then mask all slots before release.
+
+    Only destination slots carry live shares; the guard slots are not asserted
+    to be zero. The ordered destination must match the consumer's layout.
+    SEAL parameters and Galois element checks do not prove same-key provenance.
+    """
+    slot_count = encoder.slot_count()
+    destination = _live_bfv_slots(slot_count, destination_slots)
+    if destination != guarded_bfv_slots(slot_count, source_slots):
+        raise TiledBFVError("guarded BFV destination does not match source layout")
+    if context.get_context_data(ciphertext.parms_id()) is None:
+        raise TiledBFVError("ciphertext parameters do not belong to the BFV context")
+    if not galois.has_key(guarded_bfv_galois_element(slot_count)):
+        raise TiledBFVError("missing guarded BFV rotation key")
+    shifted = seal.Ciphertext()
+    evaluator.rotate_rows(ciphertext, -1, galois, shifted)
+    provider = mask_bfv_slots_to_shares(seal, context, evaluator, encoder, shifted, destination)
+    return shifted, provider
 
 
 class TiledBFVClient:
@@ -235,6 +277,7 @@ class TiledBFVClient:
         plain_modulus: int,
         threads: int = 1,
         tenseal_path: str | Path | None = None,
+        guarded_handoff: bool = False,
         _shared: TiledBFVClient | None = None,
     ) -> None:
         self.input_width = _require_int(input_width, "input_width")
@@ -253,6 +296,8 @@ class TiledBFVClient:
             galois_keys = self.seal.GaloisKeys()
             baby_count = _baby_steps(SEGMENT_TARGET)
             galois_elements = [pow(3, step, 2 * POLY_MODULUS_DEGREE) for step in (1, baby_count)]
+            if guarded_handoff:
+                galois_elements.append(guarded_bfv_galois_element(POLY_MODULUS_DEGREE))
             generator.create_galois_keys(galois_elements, galois_keys)
             self.public_context = _pack(
                 "context",
@@ -344,7 +389,9 @@ class TiledBFVClient:
             offset += streams
         return payloads
 
-    def decrypt_many(self, responses: Sequence[bytes], group_sizes: Sequence[int]) -> np.ndarray:
+    def decrypt_many(
+        self, responses: Sequence[bytes], group_sizes: Sequence[int], *, guarded_handoff: bool = False,
+    ) -> np.ndarray:
         if isinstance(responses, (bytes, bytearray)) or isinstance(group_sizes, (bytes, bytearray)):
             raise TiledBFVError("responses and group_sizes must be sequences")
         response_list = list(responses)
@@ -355,14 +402,17 @@ class TiledBFVClient:
             raise TiledBFVError("group size exceeds ciphertext capacity")
 
         groups: list[np.ndarray] = []
+        kind = _GUARDED_SHARE_RESPONSE if guarded_handoff else "response"
         for payload, expected_streams in zip(response_list, sizes, strict=True):
-            envelope = _unpack(payload, "response", _RESPONSE_KEYS)
+            envelope = _unpack(payload, kind, _RESPONSE_KEYS)
             self._validate_shape(envelope, expected_streams, "output_tiles", self.output_tiles)
             ciphertexts = envelope["ciphertexts"]
             if not isinstance(ciphertexts, list) or len(ciphertexts) != self.output_tiles:
                 raise TiledBFVError("response ciphertext count does not match output tiles")
             output = np.empty((expected_streams, self.output_width), dtype=np.int64)
             bases = self._bases(expected_streams)
+            if guarded_handoff:
+                guarded_bfv_slots(self.slot_count, [base + self.output_tile_width - 1 for base in bases])
             for tile_index, ciphertext_payload in enumerate(ciphertexts):
                 if not isinstance(ciphertext_payload, bytes):
                     raise TiledBFVError("response ciphertext must be bytes")
@@ -382,6 +432,8 @@ class TiledBFVClient:
                 output_start = tile_index * self.output_tile_width
                 width = min(self.output_tile_width, self.output_width - output_start)
                 for stream, base in enumerate(bases):
+                    if guarded_handoff:
+                        base += 1
                     output[stream, output_start : output_start + width] = (
                         decoded[base : base + width] % self.plain_modulus
                     )
@@ -505,17 +557,26 @@ class TiledBFVServer:
         payloads: Sequence[bytes],
         *,
         cancel_event: threading.Event | None = None,
+        guarded_handoff: bool = False,
     ) -> tuple[list[bytes], np.ndarray]:
         """Return encrypted client shares and a separate provider share modulo p.
 
         Only the ciphertext envelopes go to the key owner. The provider must
-        retain its share or deliver it to a separate share holder.
+        retain its share or deliver it to a separate share holder. Guarded
+        handoff requires a matching public rotation key and guarded decoder.
         """
         requests = self._parse_requests(payloads)
+        if guarded_handoff:
+            if not self.galois_keys.has_key(guarded_bfv_galois_element(self.slot_count)):
+                raise TiledBFVError("missing guarded BFV rotation key")
+            max_streams = max(request["streams"] for request in requests)
+            guarded_bfv_slots(self.slot_count, [
+                base + self.output_tile_width - 1 for base in self._bases[:max_streams]
+            ])
         shares = np.empty((sum(request["streams"] for request in requests), self.output_width),
                           dtype=np.uint32)
         with self._lock:
-            responses = self._evaluate_locked(requests, cancel_event, shares)
+            responses = self._evaluate_locked(requests, cancel_event, shares, guarded_handoff)
         return responses, shares
 
     def _parse_requests(self, payloads):
@@ -561,6 +622,7 @@ class TiledBFVServer:
         requests: list[dict[str, Any]],
         cancel_event: threading.Event | None,
         shares: np.ndarray | None = None,
+        guarded_handoff: bool = False,
     ) -> list[bytes]:
         outputs: list[list[bytes]] = [[] for _ in requests]
         for output_start in range(0, self.output_width, self.output_tile_width):
@@ -573,18 +635,29 @@ class TiledBFVServer:
                 if shares is not None:
                     row_end = row_start + request["streams"]
                     column_end = min(output_start + self.output_tile_width, self.output_width)
-                    self._subtract_share(value, shares[row_start:row_end, output_start:column_end])
+                    value = self._subtract_share(
+                        value, shares[row_start:row_end, output_start:column_end], guarded_handoff,
+                    )
                     row_start = row_end
                 output.append(_save_seal(value))
-        return self._pack_responses(requests, outputs)
+        kind = _GUARDED_SHARE_RESPONSE if guarded_handoff else "response"
+        return self._pack_responses(requests, outputs, kind)
 
-    def _subtract_share(self, ciphertext, share):
-        positions = (
+    def _subtract_share(self, ciphertext, share, guarded_handoff):
+        positions = [
             base + column for base in self._bases[:len(share)] for column in range(share.shape[1])
-        )
-        share[:] = mask_bfv_slots_to_shares(
-            self.seal, self.context, self.evaluator, self.encoder, ciphertext, positions,
-        ).reshape(share.shape)
+        ]
+        if guarded_handoff:
+            ciphertext, provider = handoff_bfv_slots_to_shares(
+                self.seal, self.context, self.evaluator, self.encoder, ciphertext, positions,
+                guarded_bfv_slots(self.slot_count, positions), galois=self.galois_keys,
+            )
+        else:
+            provider = mask_bfv_slots_to_shares(
+                self.seal, self.context, self.evaluator, self.encoder, ciphertext, positions,
+            )
+        share[:] = provider.reshape(share.shape)
+        return ciphertext
 
     def _evaluate_output(
         self,
@@ -642,11 +715,11 @@ class TiledBFVServer:
             raise TiledBFVError("BFV evaluation cancelled")
 
     def _pack_responses(
-        self, requests: list[dict[str, Any]], outputs: list[list[bytes]]
+        self, requests: list[dict[str, Any]], outputs: list[list[bytes]], kind: str,
     ) -> list[bytes]:
         return [
             _pack(
-                "response",
+                kind,
                 input_width=self.input_width,
                 output_width=self.output_width,
                 streams=request["streams"],

@@ -11,6 +11,7 @@ from pllm.runtime.tiled_bfv import (
     TiledBFVClient,
     TiledBFVError,
     TiledBFVServer,
+    handoff_bfv_slots_to_shares,
     import_tenseal,
     mask_bfv_slots_to_shares,
 )
@@ -119,6 +120,49 @@ def test_sparse_slot_share_masks_full_ciphertext_in_layout_order(dense_client, m
     np.testing.assert_array_equal(actual, (original - mask) % MODULUS)
     np.testing.assert_array_equal(provider, mask[live])
     np.testing.assert_array_equal((actual[live] + provider) % MODULUS, original[live])
+
+
+def test_guarded_handoff_rotates_both_rows_then_masks_every_slot(monkeypatch):
+    client = TiledBFVClient(11, 9, plain_modulus=MODULUS, guarded_handoff=True)
+    server = TiledBFVServer(client.public_context, np.ones((9, 11), dtype=np.int8))
+    seal, slots, row = client.seal, client.slot_count, client.row_size
+    plain, ciphertext = seal.Plaintext(), seal.Ciphertext()
+    values = np.arange(slots, dtype=np.int64)
+    mask = ((23 * values + 1) % MODULUS).astype(np.uint32)
+    client.encoder.encode(values.tolist(), plain)
+    client._encryptor.encrypt_symmetric(plain, ciphertext)
+    calls = []
+
+    def sample(modulus, shape):
+        calls.append((modulus, shape))
+        return mask
+
+    monkeypatch.setattr("pllm.runtime.tiled_bfv.uniform_residues", sample)
+
+    def handoff(source, destination, galois=server.galois_keys):
+        return handoff_bfv_slots_to_shares(
+            seal, server.context, server.evaluator, server.encoder, ciphertext,
+            source, destination, galois=galois,
+        )
+
+    with pytest.raises(TiledBFVError, match="cannot wrap"):
+        handoff([row - 1], [row])
+    with pytest.raises(TiledBFVError, match="does not match"):
+        handoff([row + 2, 5, 0], [6, row + 3, 1])
+    with pytest.raises(TiledBFVError, match="missing guarded BFV rotation key"):
+        handoff([0], [1], seal.GaloisKeys())
+    assert calls == []
+
+    source, destination = [row + 2, 5, 0], [row + 3, 6, 1]
+    shifted, provider = handoff(source, destination)
+    assert calls == [(MODULUS, (slots,))]
+    client._decryptor.decrypt(shifted, plain)
+    decoded = np.asarray(client.encoder.decode_uint64(plain), dtype=np.int64)
+    rotated = np.roll(values.reshape(2, row), 1, axis=1).ravel()
+    np.testing.assert_array_equal(decoded, (rotated - mask) % MODULUS)
+    np.testing.assert_array_equal((decoded[destination] + provider) % MODULUS, values[source])
+    client._decryptor.decrypt(ciphertext, plain)
+    np.testing.assert_array_equal(client.encoder.decode_uint64(plain), values)
 
 
 def test_public_server_context_has_no_secret_key(

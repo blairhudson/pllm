@@ -19,7 +19,8 @@ from pllm.runtime.bfv_lookup import (
     reciprocal_slots,
 )
 from pllm.runtime.tiled_bfv import (
-    _load_parameters, _load_with_context, _save_seal, import_tenseal, mask_bfv_slots_to_shares,
+    TiledBFVError, _load_parameters, _load_with_context, _save_seal,
+    guarded_bfv_galois_element, handoff_bfv_slots_to_shares, import_tenseal,
 )
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -74,7 +75,19 @@ def _evaluate(connection, oracle, parameters, galois_payload, relin_payload, cou
             selected = evaluate_reciprocal_selection(
                 seal, evaluator, encoder, bits, count, galois=galois, relin=relin,
             )
-            mask = mask_bfv_slots_to_shares(seal, context, evaluator, encoder, selected, positions)
+            try:
+                handoff_bfv_slots_to_shares(
+                    seal, context, evaluator, encoder, selected, positions, positions, galois=galois,
+                )
+            except TiledBFVError as exc:
+                if str(exc) != "guarded BFV destination does not match source layout":
+                    raise
+            else:
+                raise RuntimeError("unshifted reciprocal destination passed guarded BFV layout binding")
+            selected, mask = handoff_bfv_slots_to_shares(
+                seal, context, evaluator, encoder, selected, positions,
+                [slot + 1 for slot in positions], galois=galois,
+            )
             connection.send((_save_seal(selected), perf_counter() - started))
             # Separate terminal test-only link. The evaluator never sees the
             # key-owner share; neither share is included in the report.
@@ -87,23 +100,25 @@ def _check_phase(seal, decryptor, encoder, context, connection, oracle, denomina
     if not connection.poll(TIMEOUT):
         raise TimeoutError("BFV reciprocal evaluator did not reply")
     response, seconds = connection.recv()
-    if not oracle.poll(TIMEOUT):
-        raise TimeoutError("BFV reciprocal oracle share did not arrive")
-    provider = np.frombuffer(oracle.recv_bytes(4 * len(denominators)), dtype="<u4")
     ciphertext = _load_with_context(seal, seal.Ciphertext, context, response, "masked reciprocal")
     noise = decryptor.invariant_noise_budget(ciphertext)
     if noise <= 0:
         raise RuntimeError("masked BFV reciprocal exhausted its noise budget")
     output = seal.Plaintext()
     decryptor.decrypt(ciphertext, output)
-    positions = list(reciprocal_slots(len(denominators)))
+    positions = [slot + 1 for slot in reciprocal_slots(len(denominators))]
     client = np.asarray(encoder.decode_uint64(output), dtype=np.int64)[positions]
+    if not oracle.poll(TIMEOUT):
+        raise TimeoutError("BFV reciprocal oracle share did not arrive")
+    provider = np.frombuffer(oracle.recv_bytes(4 * len(denominators)), dtype="<u4")
     recovered = (client + provider) % MODULUS
     np.testing.assert_array_equal(recovered, [_exact_reciprocal_code(x) for x in denominators])
     return {
         "rows": len(denominators) // HEADS,
         "exact_outputs": len(denominators),
         "masked_slots": DEGREE,
+        "handoff_row_rotations": 1,
+        "unshifted_destination_refused": True,
         "encrypted_input_bytes": sum(map(len, payloads)),
         "masked_ciphertext_bytes": len(response),
         "oracle_share_bytes": provider.nbytes,
@@ -125,7 +140,8 @@ def benchmark():
     encryptor = seal.Encryptor(context, generator.secret_key())
     decryptor = seal.Decryptor(context, generator.secret_key())
     galois, relin = seal.GaloisKeys(), seal.RelinKeys()
-    generator.create_galois_keys([pow(3, 1 << bit, 2 * DEGREE) for bit in range(6)], galois)
+    rotations = [pow(3, 1 << bit, 2 * DEGREE) for bit in range(6)]
+    generator.create_galois_keys([*rotations, guarded_bfv_galois_element(DEGREE)], galois)
     generator.create_relin_keys(relin)
     public_setup = tuple(map(_save_seal, (parameters, galois, relin)))
 
@@ -167,7 +183,8 @@ def benchmark():
         "scope": (
             "Local generated denominator fixture; key owner supplies encrypted bit slices. "
             "A separate evaluator with public parameters and evaluation keys runs BFV slot selection "
-            "and masks every slot. Only the terminal test oracle reconstructs the live reciprocal codes. "
+            "then a guarded slot shift and full-slot masking. Only the terminal test oracle reconstructs "
+            "the live reciprocal codes. "
             "No trained weights, encrypted denominator generation, CKKS/TFHE conversion, coefficient OLT "
             "or circuit-privacy qualification."
         ),
