@@ -1013,6 +1013,63 @@ RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib smollm2_c
 RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib authenticated_cursor_zero_dispatch_keeps_unfunded_lookup_body_closed -- --nocapture --test-threads=1
 ```
 
+### Qwen 4+2 checkpoint-source cost
+
+Reproduce the source geometry and conditional Legacy work operands using the
+checked-in public config and native source contract. This reads no checkpoint
+or tokenizer and uses synthetic commitment placeholders:
+
+```sh
+python -m examples.papers.puma_trained --qwen-source-cost
+```
+
+The pinned revision has 290 unique source tensors, 494,032,768 words and
+120,717 tensor-local frames. The tied lookup/readout table is counted once.
+The audit separates these owners:
+
+| Owner | Cost on the pinned geometry |
+| --- | --- |
+| SDK checked-path indexing and file hashes | Two header/index parses through a completed publisher import, two full hashes at admission and two more around import. If all tensors are BF16, the four hash passes read 3,952,262,144 tensor bytes; frame import separately reads 988,065,536 tensor bytes. Metadata bytes and filesystem caching are excluded. |
+| Native Legacy constructor | `compact_constructor_census!` charges 118,026,496 count work plus **5,909,722,104,064** width work before the reverse-norm quote. The width is the 151,936-way output, not the decoder's 896-wide hidden state. |
+| Native Legacy append and seal | The installed append formula would request **96,832,730,539,225,600** work units for the first full frame, if reached. The later seal feed multiplication would overflow `u64`. Both reuse the constructor's width term as a multiplier. |
+| Native snapshot owners | The disk reservation covers 1,976,131,072 bytes of raw F32 and 3,952,262,144 bytes each for collector and importer Q18, for 9,880,655,360 bytes total. These are payload reservation bytes, not RSS. |
+
+The checkpoint-free historical native witness requested **19,863,938,743 bytes**
+at construction against the 67,108,864-byte cap. Its guarded size-only
+counterfactual lowers that request to **61,146,807 bytes** and hits the next gate:
+**5,910,809,640,521** work requested against **982,325,138,312** remaining,
+before construction. The width-square term accounts for over 99.98% of the
+requested work. This is separate from a synthetic binding refusal and from
+the SmolLM2 first-frame quote and its 352.45-billion balance above. It does
+not establish a current trained Qwen gate.
+
+The separate typed payload diagnostic charges 3,562,562,288,791 units for
+collector leaves, including 824,560,725,972 for both writers. Even removing
+both collector writes and the entire separately quoted replay-write subtotal
+of 546,605,794,424 leaves **2,738,001,562,819** units in the collector alone,
+above the 1-trillion source-work ceiling before outer publisher charges.
+This is a conditional leaf quote, not the installed debit.
+
+Reusing a hash result for reopened mutable files would not authenticate the
+bytes sent to native. A safe reduction needs an admitted immutable byte owner
+or a commitment verified against the exact buffers passed to the importer,
+with failure retiring all provisional state. On seal the raw F32 source is
+replayed into an independently checked importer; Q18 is not a lossless
+substitute. Neither skipping path checks nor deleting a write fixes the
+dominant debit. The next cut is the native constructor's width-square work
+owner and its reuse in append/seal: account separately for bounded
+shape/descriptor traversal and for actual frame and replay operations before
+changing the debits.
+
+The historical native census, guard and typed payload diagnostics can be
+reproduced without model files:
+
+```sh
+RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib historical_qwen_wide_shape_comparator_refuses_capacity -- --nocapture
+RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib legacy_compact_qwen_24_layer_dense_constructor_operands_reveal_unforced_work_gate -- --nocapture
+RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib pinned_qwen_metadata_inventory_and_legacy_negative_screen -- --nocapture
+```
+
 ### Reproduce the screens and operator measurements
 
 From the repository root with the installed wheel and the pinned snapshot

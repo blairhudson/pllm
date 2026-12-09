@@ -12,6 +12,7 @@ Model/budget overrides are unqualified configurations, not trained candidates.
 """
 
 from dataclasses import replace
+from math import prod
 from pathlib import Path
 
 from pllm import ConfigurationError, Deployment, ExecutionBudget, Experiment, Model, Pipeline
@@ -270,10 +271,84 @@ def exact_token_benchmark(snapshot_path):
     )
 
 
+def qwen_source_cost_screen():
+    """Price the pinned 4+2 source stages from the checked-in public config."""
+    import json
+
+    from pllm import _native
+    from pllm.runtime.replicated_source import _encode_config
+
+    fixture = Path(__file__).resolve().parents[2] / "tests/fixtures/qwen25_0_5b_config.json"
+    config = json.loads(fixture.read_bytes())
+    recipe = exact_token_recipe("/synthetic/offline/qwen-4plus2/snapshot")
+    candidate = Experiment.from_spec(recipe["target"].to_spec()["parameters"]["model"]["experiment"])
+    contract = json.loads(_native.replicated_source_contract(
+        candidate.canonical_bytes(), _encode_config(config), 4, 2, "1" * 64, "2" * 64,
+    ))
+    shapes = contract["source_shapes"]
+    lanes = [prod(shape) for shape in shapes.values()]
+    words = sum(lanes)
+    frames = sum((n + 4095) // 4096 for n in lanes)
+    raw_bytes = contract["source_float32_bytes"]
+    if raw_bytes != words * 4 or (len(shapes), words, frames) != (290, 494_032_768, 120_717):
+        raise ValueError("pinned Qwen source geometry changed")
+
+    # The native pinned_qwen_metadata_inventory_and_legacy_negative_screen
+    # regression independently checks this operation census against the 4+2 plan.
+    operations = 28 * config["num_hidden_layers"] + 6
+    count_work = 256 * (operations + 1) ** 2
+    width_work = 256 * (contract["vocabulary"] + 1) ** 2
+    visits = count_work + width_work
+    encoded_bytes = words * 8
+    # Shape-derived bytes, assuming all checkpoint tensors are BF16; this does
+    # not inspect shard headers, index, digest, or physical I/O.
+    bf16_bytes = words * 2
+    return {
+        "model_id": candidate.pipeline.model.model_id,
+        "revision": candidate.pipeline.model.revision,
+        "input_capacity": 4,
+        "output_capacity": 2,
+        "tensor_count": len(shapes),
+        "source_words": words,
+        "source_frames": frames,
+        "sdk_source_io": {
+            "shard_index_header_passes_through_publisher": 2,
+            "checkpoint_hash_passes_at_admission": 2,
+            "additional_hash_passes_per_completed_import": 2,
+            "bf16_tensor_bytes_per_pass": bf16_bytes,
+            "bf16_tensor_bytes_read_by_four_hash_passes": 4 * bf16_bytes,
+            "bf16_tensor_bytes_read_by_publisher_frames": bf16_bytes,
+        },
+        "legacy_native_work": {
+            "constructor_count_term": count_work,
+            "constructor_width_term": width_work,
+            "constructor_before_reverse_work": visits,
+            "first_full_frame_debit_operand": visits * (4096 * 4 + 1),
+            "seal_replay_debit_operand_before_u64_check": visits * (words + 4 + 1),
+        },
+        "native_snapshot_payload_bytes": {
+            "publisher_raw_f32": raw_bytes,
+            "publisher_encoded_q18": encoded_bytes,
+            "reserved_importer_q18": encoded_bytes,
+            "total_disk_reservation": raw_bytes + 2 * encoded_bytes,
+        },
+        "scope": (
+            "Metadata only; synthetic commitment placeholders, no source resolution, "
+            "checkpoint reads, admission, execution, measured I/O, or RSS. Native "
+            "debit operands are conditional on reaching the corresponding phases."
+        ),
+    }
+
+
 if __name__ == "__main__":
     import argparse
     import json
 
-    parser = argparse.ArgumentParser(description=smollm2_resource_screen.__doc__)
-    parser.add_argument("--estimate-smollm2", type=Path, required=True, metavar="SNAPSHOT")
-    print(json.dumps(smollm2_resource_screen(parser.parse_args().estimate_smollm2), indent=2))
+    parser = argparse.ArgumentParser(description="Screen compact PUMA source costs.")
+    screens = parser.add_mutually_exclusive_group(required=True)
+    screens.add_argument("--estimate-smollm2", type=Path, metavar="SNAPSHOT")
+    screens.add_argument("--qwen-source-cost", action="store_true")
+    args = parser.parse_args()
+    screen = (qwen_source_cost_screen() if args.qwen_source_cost
+              else smollm2_resource_screen(args.estimate_smollm2))
+    print(json.dumps(screen, indent=2))
