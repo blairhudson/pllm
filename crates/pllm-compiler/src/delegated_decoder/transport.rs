@@ -46,6 +46,30 @@ fn plan(contract: &GkmRuntimeContract) -> Result<Vec<Step>, String> {
     Ok(calls)
 }
 
+fn publish_source(
+    contract: &GkmRuntimeContract,
+    source: &BoundSource,
+) -> Result<Publication, String> {
+    let stages: Vec<_> = contract
+        .decoder()
+        .matrices
+        .iter()
+        .zip(&source.matrices)
+        .map(|(spec, matrix)| Stage {
+            id: stage_id(spec),
+            matrix,
+        })
+        .collect();
+    // Preserve the legacy actual-source digest and publication source context.
+    Publication::publish_streamed_single_window(
+        source.digest,
+        &stages,
+        &source.table,
+        contract.decoder().capacity(),
+    )
+    .map_err(|error| error.to_string())
+}
+
 enum ClientWindow {
     Scalar(ClientWireWindow),
     Batch(gkm::ClientBatchWireWindow),
@@ -159,38 +183,29 @@ impl GkmTransportClient {
         contract: GkmRuntimeContract,
         bound: BoundSource,
     ) -> Result<Self, String> {
+        Self::from_source_with_publication(contract, bound, |contract, source| {
+            let publication = publish_source(contract, source)?;
+            let pin = publication.digest();
+            Ok((publication, pin))
+        })
+    }
+
+    fn from_source_with_publication(
+        contract: GkmRuntimeContract,
+        bound: BoundSource,
+        load: impl FnOnce(&GkmRuntimeContract, &BoundSource) -> Result<(Publication, [u8; 32]), String>,
+    ) -> Result<Self, String> {
         let calls = plan(&contract)?;
+        let (publication, publication_digest) = load(&contract, &bound)?;
         let BoundSource {
             matrices,
             table,
             local,
             digest: source,
         } = bound;
-        let stages: Vec<_> = contract
-            .decoder()
-            .matrices
-            .iter()
-            .zip(&matrices)
-            .map(|(spec, matrix)| Stage {
-                id: stage_id(spec),
-                matrix,
-            })
-            .collect();
-        // Preserve the legacy actual-source digest and publication source context.
-        // Runtime/Experiment identity additionally binds the request context below.
-        let publication = Arc::new(
-            Publication::publish_streamed_single_window(
-                source,
-                &stages,
-                &table,
-                contract.decoder().capacity(),
-            )
-            .map_err(|error| error.to_string())?,
-        );
-        drop(stages);
         drop(matrices);
         drop(table);
-        let publication_digest = publication.digest();
+        let publication = Arc::new(publication);
         let context = request_context(&contract, source);
         let client = gkm::Client::new(Arc::clone(&publication), publication_digest)
             .map_err(|error| error.to_string())?;
@@ -597,14 +612,24 @@ impl GkmTransportWorker {
         role: Worker,
         start: &[u8],
     ) -> Result<Self, String> {
-        let publication = Arc::new(
-            Publication::import_wire_streamed_single_window(
-                publication,
-                pin,
-                contract.decoder().capacity(),
-            )
-            .map_err(|error| error.to_string())?,
-        );
+        let publication = Publication::import_wire_streamed_single_window(
+            publication,
+            pin,
+            contract.decoder().capacity(),
+        )
+        .map_err(|error| error.to_string())?;
+        Self::from_publication(contract, bound, publication, pin, role, start)
+    }
+
+    fn from_publication(
+        contract: GkmRuntimeContract,
+        bound: BoundSource,
+        publication: Publication,
+        pin: [u8; 32],
+        role: Worker,
+        start: &[u8],
+    ) -> Result<Self, String> {
+        let publication = Arc::new(publication);
         let calls = plan(&contract)?;
         let BoundSource {
             matrices,
@@ -713,6 +738,17 @@ mod tests {
         rows: usize,
         tokens: usize,
     ) -> GkmRuntimeContract {
+        contract_mode_with_tokenizer(seeded, decoder, batch, rows, tokens, [2; 32])
+    }
+
+    fn contract_mode_with_tokenizer(
+        seeded: bool,
+        decoder: bool,
+        batch: bool,
+        rows: usize,
+        tokens: usize,
+        tokenizer: [u8; 32],
+    ) -> GkmRuntimeContract {
         let mut linear = json!({"sharing": if seeded { "seeded" } else { "full" }, "generation":"fixed_length_greedy"});
         if batch {
             linear["execution"] = json!("source_stage_batch_v1");
@@ -734,7 +770,7 @@ mod tests {
                 "num_hidden_layers":1, "num_attention_heads":2, "num_key_value_heads":1,
                 "vocab_size":16, "max_position_embeddings":16, "hidden_act":"silu",
                 "rms_norm_eps":1e-6, "rope_theta":10000.0, "tie_word_embeddings":true})),
-            rows, tokens, Digest::from_sha256([1; 32]), Digest::from_sha256([2; 32]),
+            rows, tokens, Digest::from_sha256([1; 32]), Digest::from_sha256(tokenizer),
         ).unwrap()
     }
 

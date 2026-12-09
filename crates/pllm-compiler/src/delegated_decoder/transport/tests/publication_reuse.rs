@@ -4,87 +4,158 @@
 //! digest, and `ApprovedSource` conveys no publisher authority.
 
 use super::*;
-use crate::delegated_decoder::GkmDecoderContract;
+use crate::delegated_decoder::GkmTransportImport;
 use pllm_garble::shared_allocation::Budget;
 
 const TOKEN: usize = 3;
 
-struct SourcePlanBinding {
+#[derive(Clone)]
+struct PublicationIdentity {
     source: [u8; 32],
     semantic_plan: [u8; 32],
     lowered_plan: Digest,
-}
-
-impl SourcePlanBinding {
-    fn from_bound_source(source: &BoundSource, decoder: &GkmDecoderContract) -> Self {
-        Self {
-            source: source.digest,
-            semantic_plan: crate::original_import::semantic_identity(&decoder.plan).unwrap(),
-            lowered_plan: decoder.digest(),
-        }
-    }
-}
-
-struct OperatorApproval {
-    binding: SourcePlanBinding,
-    sharing: gkm::SharingProfile,
     runtime_context: [u8; 32],
     pin: [u8; 32],
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ImportError {
-    MissingApproval,
-    Source,
-    Plan,
-    Profile,
-    Runtime,
-    Publication(gkm::Error),
+impl PublicationIdentity {
+    fn new(
+        contract: &GkmRuntimeContract,
+        source: &BoundSource,
+        pin: [u8; 32],
+    ) -> Result<Self, String> {
+        let decoder = contract.decoder();
+        Ok(Self {
+            source: source.digest,
+            semantic_plan: crate::original_import::semantic_identity(&decoder.plan)
+                .map_err(|_| reject("approved publication semantic identity unavailable"))?,
+            lowered_plan: decoder.digest(),
+            // Includes the SDK source lock, tokenizer, and execution contract.
+            runtime_context: request_context(contract, source.digest),
+            pin,
+        })
+    }
+}
+
+// Provisioned by the fixture operator from the trusted offline export.
+struct OperatorApproval(PublicationIdentity);
+
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    bytes: &'a [u8],
+    claimed_pin: [u8; 32],
+}
+
+fn require_scalar_full(contract: &GkmRuntimeContract) -> Result<(), String> {
+    if contract.sharing_profile() != gkm::SharingProfile::FullShares
+        || contract.execution().is_some()
+    {
+        return Err(reject("approval requires scalar full shares"));
+    }
+    Ok(())
 }
 
 fn import_approved(
     approval: Option<&OperatorApproval>,
     source: &BoundSource,
     contract: &GkmRuntimeContract,
-    candidate: &WireBytes,
-) -> Result<gkm::Client, ImportError> {
-    let approval = approval.ok_or(ImportError::MissingApproval)?;
-    let expected = SourcePlanBinding::from_bound_source(source, contract.decoder());
-    if approval.binding.semantic_plan != expected.semantic_plan
-        || approval.binding.lowered_plan != expected.lowered_plan
+    candidate: Candidate<'_>,
+) -> Result<(Publication, [u8; 32]), String> {
+    let OperatorApproval(approved) = approval.ok_or_else(|| reject("missing operator approval"))?;
+    require_scalar_full(contract)?;
+    let actual = PublicationIdentity::new(contract, source, candidate.claimed_pin)?;
+    if approved.semantic_plan != actual.semantic_plan
+        || approved.lowered_plan != actual.lowered_plan
     {
-        return Err(ImportError::Plan);
+        return Err(reject("approved publication plan mismatch"));
     }
-    if approval.binding.source != expected.source {
-        return Err(ImportError::Source);
+    if approved.source != actual.source {
+        return Err(reject("approved publication source mismatch"));
     }
-    if approval.sharing != contract.sharing_profile()
-        || approval.sharing != gkm::SharingProfile::FullShares
-        || contract.execution().is_some()
-    {
-        return Err(ImportError::Profile);
+    if approved.runtime_context != actual.runtime_context {
+        return Err(reject("approved publication runtime mismatch"));
     }
-    // Includes the exact SDK source lock, tokenizer, and execution contract.
-    if approval.runtime_context != request_context(contract, source.digest) {
-        return Err(ImportError::Runtime);
+    if actual.pin != approved.pin {
+        return Err(gkm::Error::Binding.to_string());
     }
-    // WireBytes retains the existing wire reservation. Canonical import takes
-    // its own General publication reservation before allocating native payload.
-    let publication = Publication::import_wire_with_capacity(
-        candidate.as_bytes(),
-        approval.pin,
+    let publication = Publication::import_wire_streamed_single_window(
+        candidate.bytes,
+        approved.pin,
         contract.decoder().capacity(),
     )
-    .map_err(ImportError::Publication)?;
-    if publication.context() != expected.source {
-        return Err(ImportError::Source);
+    .map_err(|error| error.to_string())?;
+    if publication.context() != actual.source {
+        return Err(reject("approved publication source mismatch"));
     }
-    gkm::Client::new(Arc::new(publication), approval.pin).map_err(ImportError::Publication)
+    Ok((publication, approved.pin))
+}
+
+impl GkmTransportImport {
+    fn export_offline(self) -> Result<(WireBytes, PublicationIdentity), String> {
+        self.with_source(|contract, source| {
+            require_scalar_full(&contract)?;
+            let publication = publish_source(&contract, &source)?;
+            let identity = PublicationIdentity::new(&contract, &source, publication.digest())?;
+            let bytes = publication
+                .export_wire()
+                .map_err(|error| error.to_string())?;
+            Ok((bytes, identity))
+        })
+    }
+
+    fn approved_client(
+        self,
+        approval: Option<&OperatorApproval>,
+        candidate: Candidate<'_>,
+    ) -> Result<GkmTransportClient, String> {
+        self.with_source(|contract, source| {
+            GkmTransportClient::from_source_with_publication(
+                contract,
+                source,
+                |contract, source| import_approved(approval, source, contract, candidate),
+            )
+        })
+    }
+
+    fn approved_worker(
+        self,
+        approval: Option<&OperatorApproval>,
+        candidate: Candidate<'_>,
+        role: Worker,
+        start: &[u8],
+    ) -> Result<GkmTransportWorker, String> {
+        self.with_source(|contract, source| {
+            let (publication, pin) = import_approved(approval, &source, &contract, candidate)?;
+            GkmTransportWorker::from_publication(contract, source, publication, pin, role, start)
+        })
+    }
+}
+
+fn assert_refused(
+    import: impl Fn() -> GkmTransportImport,
+    approval: Option<&OperatorApproval>,
+    candidate: Candidate<'_>,
+    error: String,
+) {
+    assert_eq!(
+        import().approved_client(approval, candidate).err(),
+        Some(error.clone())
+    );
+    for role in [Worker::Zero, Worker::One] {
+        // The approval error must win even over an invalid start.
+        assert_eq!(
+            import()
+                .approved_worker(approval, candidate, role, &[])
+                .err()
+                .as_ref(),
+            Some(&error)
+        );
+    }
 }
 
 struct Attempt {
     request_id: [u8; 32],
-    first_reply: Vec<u8>,
+    first_reply: WireBytes,
     accepted_values: Vec<Vec<u8>>,
     start_bytes: usize,
     request_bytes: usize,
@@ -92,74 +163,107 @@ struct Attempt {
 }
 
 fn run_attempt(
-    client: &gkm::Client,
-    publication: &[u8],
-    pin: [u8; 32],
-    context: [u8; 32],
-    calls: &[Step],
-    contract: &GkmRuntimeContract,
+    import: impl Fn() -> GkmTransportImport,
+    approval: &OperatorApproval,
+    candidate: Candidate<'_>,
     corrupt_final_claim: bool,
-) -> Result<Attempt, gkm::Error> {
-    let mut window = client.begin_wire(context, calls)?;
-    let starts = window.start_frames()?;
+) -> Result<Attempt, String> {
+    let mut client = import().approved_client(Some(approval), candidate)?;
+    let request_id = client.request_id();
+    let calls = client.calls.clone();
+    let starts = client.starts()?;
+    // A live streamed publication permits only one client owner.
+    assert!(matches!(
+        gkm::Client::new(
+            Arc::clone(client.publication.as_ref().unwrap()),
+            approval.0.pin
+        ),
+        Err(gkm::Error::Limit)
+    ));
     let mut workers = [Worker::Zero, Worker::One]
         .into_iter()
         .zip(&starts)
         .map(|(role, start)| {
-            mode_importer(false, false, false, 2, 2)
-                .worker(publication, pin, role, start.as_bytes())
-                .unwrap()
+            let worker =
+                import().approved_worker(Some(approval), candidate, role, start.as_bytes())?;
+            assert_eq!(worker.request_id()?, request_id);
+            Ok(worker)
         })
-        .collect::<Vec<_>>();
-    let mut first_reply = Vec::new();
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut first_reply = None;
     let mut tentative = Vec::new();
     let mut request_bytes = 0;
     let mut reply_bytes = 0;
     for (index, step) in calls.iter().enumerate() {
         let requests = match step {
-            Step::Lookup => window.lookup(TOKEN)?,
+            Step::Lookup => client.lookup(TOKEN)?,
             Step::Linear(id) => {
-                let spec = contract
+                let (stage, spec) = client
+                    .contract
                     .decoder()
                     .matrices
                     .iter()
-                    .find(|spec| stage_id(spec) == *id)
+                    .enumerate()
+                    .find(|(_, spec)| stage_id(spec) == *id)
                     .unwrap();
-                window.linear(&vec![2048; spec.columns])?
+                client.linear(stage, &1.0f32.to_le_bytes().repeat(spec.columns))?
             }
         };
         let zero = workers[0].execute(requests[0].as_bytes()).unwrap();
         let one = workers[1].execute(requests[1].as_bytes()).unwrap();
         request_bytes += requests.iter().map(WireBytes::len).sum::<usize>();
         reply_bytes += zero.len() + one.len();
-        if index == 0 {
-            first_reply.extend_from_slice(zero.as_bytes());
-        }
         let mut bad_reply;
         let one_bytes = if corrupt_final_claim && index + 1 == calls.len() {
             assert!(matches!(step, Step::Linear(_)));
             bad_reply = one.as_bytes().to_vec();
-            let body = bad_reply.len() - contract.decoder().vocabulary * 8;
+            let body = bad_reply.len() - client.contract.decoder().vocabulary * 8;
             bad_reply[body] ^= 1; // Flip the low bit of one head ring element.
             &bad_reply
         } else {
             one.as_bytes()
         };
-        let output = window.accept_replies(zero.as_bytes(), one_bytes).unwrap();
-        tentative.push(float_bytes(output.values).unwrap());
+        tentative.push(client.accept(zero.as_bytes(), one_bytes)?);
+        if index == 0 {
+            first_reply = Some(zero);
+        }
     }
     for worker in &mut workers {
-        worker.finish().unwrap(); // Worker completion conveys no acceptance.
+        let receipt: serde_json::Value = serde_json::from_slice(&worker.finish()?).unwrap();
+        assert_eq!(
+            receipt["schema_version"],
+            "pllm.gkm.sdk-worker-completion.v1"
+        );
+        assert_eq!(receipt["request"], json!(Digest::from_sha256(request_id)));
+        assert_eq!(
+            receipt["context"],
+            json!(Digest::from_sha256(approval.0.runtime_context))
+        );
+        assert_eq!(worker.finish().unwrap_err(), reject("retired"));
+        assert!(worker.request_id().is_err());
     }
-    let accepted = window.finish();
-    assert!(matches!(window.finish(), Err(gkm::Error::Retired)));
-    let accepted = accepted?;
-    assert_eq!(accepted.publication(), pin);
-    assert_eq!(accepted.steps(), calls.len());
-    assert_eq!(accepted.request_id(), window.request_id());
+    let accepted = client.finish();
+    assert_eq!(client.finish().unwrap_err(), reject("retired"));
+    assert!(client.starts().is_err());
+    let accepted: serde_json::Value = serde_json::from_slice(&accepted?).unwrap();
+    assert_eq!(accepted["schema_version"], "pllm.gkm.sdk-acceptance.v1");
+    assert_eq!(
+        accepted["publication"],
+        json!(Digest::from_sha256(approval.0.pin))
+    );
+    assert_eq!(
+        accepted["source"],
+        json!(Digest::from_sha256(approval.0.source))
+    );
+    assert_eq!(
+        accepted["context"],
+        json!(Digest::from_sha256(approval.0.runtime_context))
+    );
+    assert_eq!(accepted["steps"], calls.len());
+    assert_eq!(accepted["request"], json!(Digest::from_sha256(request_id)));
     Ok(Attempt {
-        request_id: accepted.request_id(),
-        first_reply,
+        request_id,
+        first_reply: first_reply.unwrap(),
         accepted_values: tentative,
         start_bytes: starts.iter().map(WireBytes::len).sum(),
         request_bytes,
@@ -173,107 +277,119 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
     let contract = contract_mode(false, false, false, 2, 2);
     let decoder = contract.decoder();
     let tensors = mode_tensors(&contract);
-    let borrowed = tensors
-        .iter()
-        .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
-        .collect();
-    let source = bind_source(decoder, &borrowed).unwrap();
-    let stages: Vec<_> = decoder
-        .matrices
-        .iter()
-        .zip(&source.matrices)
-        .map(|(spec, matrix)| Stage {
-            id: stage_id(spec),
-            matrix,
-        })
-        .collect();
-    let publish = || Publication::publish(source.digest, &stages, &source.table).unwrap();
-    let publisher = publish();
-    let approval = OperatorApproval {
-        binding: SourcePlanBinding::from_bound_source(&source, decoder),
-        sharing: contract.sharing_profile(),
-        runtime_context: request_context(&contract, source.digest),
-        pin: publisher.digest(),
+    let import = || import_tensors(contract_mode(false, false, false, 2, 2), &tensors);
+    let (bytes, offline_identity) = import().export_offline().unwrap();
+    // The operator installs this record before any caller can submit a candidate.
+    let approval = OperatorApproval(offline_identity);
+    let pin = approval.0.pin;
+    let candidate = Candidate {
+        bytes: bytes.as_bytes(),
+        claimed_pin: pin,
     };
-    let bytes = publisher.export_wire().unwrap();
-    drop(publisher);
+    assert_refused(import, None, candidate, reject("missing operator approval"));
 
     let mut changed_tensors = mode_tensors(&contract);
     changed_tensors.get_mut(&decoder.table).unwrap()[..4].copy_from_slice(&0.25f32.to_le_bytes());
-    let changed_borrowed = changed_tensors
-        .iter()
-        .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
-        .collect();
-    let changed_source = bind_source(decoder, &changed_borrowed).unwrap();
-    let shorter = contract_mode(false, false, false, 1, 2);
-    let shorter_source = bind_source(shorter.decoder(), &borrowed).unwrap();
-    let seeded = contract_mode(true, false, false, 2, 2);
-    let seeded_source = bind_source(seeded.decoder(), &borrowed).unwrap();
-    for (operator_record, bound_source, runtime, error) in [
-        (None, &source, &contract, ImportError::MissingApproval),
-        (
-            Some(&approval),
-            &changed_source,
-            &contract,
-            ImportError::Source,
-        ),
-        (
-            Some(&approval),
-            &shorter_source,
-            &shorter,
-            ImportError::Plan,
-        ),
-        (
-            Some(&approval),
-            &seeded_source,
-            &seeded,
-            ImportError::Profile,
-        ),
+    let changed_source =
+        || import_tensors(contract_mode(false, false, false, 2, 2), &changed_tensors);
+    assert_refused(
+        changed_source,
+        Some(&approval),
+        candidate,
+        reject("approved publication source mismatch"),
+    );
+    let (wrong_source_bytes, wrong_source_identity) = changed_source().export_offline().unwrap();
+    let inconsistent_approval = OperatorApproval(PublicationIdentity {
+        pin: wrong_source_identity.pin,
+        ..approval.0.clone()
+    });
+    assert_refused(
+        import,
+        Some(&inconsistent_approval),
+        Candidate {
+            bytes: wrong_source_bytes.as_bytes(),
+            claimed_pin: wrong_source_identity.pin,
+        },
+        reject("approved publication source mismatch"),
+    );
+    drop(wrong_source_bytes);
+    assert_refused(
+        || import_tensors(contract_mode(false, false, false, 1, 2), &tensors),
+        Some(&approval),
+        candidate,
+        reject("approved publication plan mismatch"),
+    );
+    assert_refused(
+        || {
+            import_tensors(
+                contract_mode_with_tokenizer(false, false, false, 2, 2, [3; 32]),
+                &tensors,
+            )
+        },
+        Some(&approval),
+        candidate,
+        reject("approved publication runtime mismatch"),
+    );
+    for (seeded, batch) in [(true, false), (false, true)] {
+        let unsupported = || mode_importer(seeded, false, batch, 2, 2);
+        let error = reject("approval requires scalar full shares");
+        assert_eq!(unsupported().export_offline().err().as_ref(), Some(&error));
+        assert_refused(unsupported, Some(&approval), candidate, error);
+    }
+    for altered in [
+        PublicationIdentity {
+            semantic_plan: [0; 32],
+            ..approval.0.clone()
+        },
+        PublicationIdentity {
+            lowered_plan: Digest::from_sha256([0; 32]),
+            ..approval.0.clone()
+        },
     ] {
-        assert_eq!(
-            import_approved(operator_record, bound_source, runtime, &bytes).err(),
-            Some(error)
+        assert_refused(
+            import,
+            Some(&OperatorApproval(altered)),
+            candidate,
+            reject("approved publication plan mismatch"),
         );
     }
+    let altered_pin = OperatorApproval(PublicationIdentity {
+        pin: [0; 32],
+        ..approval.0.clone()
+    });
+    assert_refused(
+        import,
+        Some(&altered_pin),
+        candidate,
+        gkm::Error::Binding.to_string(),
+    );
 
     // A second publication for the same source is valid under its own pin;
     // both its bytes and embedded pin are foreign to the operator approval.
-    let foreign = publish();
-    let foreign_pin = foreign.digest();
-    let foreign_bytes = foreign.export_wire().unwrap();
-    drop(foreign);
-    assert_ne!(foreign_pin, approval.pin);
-    assert!(Publication::import_wire(foreign_bytes.as_bytes(), foreign_pin).is_ok());
-    assert_eq!(
-        import_approved(Some(&approval), &source, &contract, &foreign_bytes).err(),
-        Some(ImportError::Publication(gkm::Error::Binding))
-    );
+    let (foreign_bytes, foreign_identity) = import().export_offline().unwrap();
+    assert_ne!(foreign_identity.pin, pin);
+    assert!(Publication::import_wire_streamed_single_window(
+        foreign_bytes.as_bytes(),
+        foreign_identity.pin,
+        decoder.capacity()
+    )
+    .is_ok());
+    for claimed_pin in [foreign_identity.pin, pin] {
+        assert_refused(
+            import,
+            Some(&approval),
+            Candidate {
+                bytes: foreign_bytes.as_bytes(),
+                claimed_pin,
+            },
+            gkm::Error::Binding.to_string(),
+        );
+    }
     drop(foreign_bytes);
 
-    let pin = approval.pin;
-    let verifier = import_approved(Some(&approval), &source, &contract, &bytes).unwrap();
     let calls = plan(&contract).unwrap();
-    let context = request_context(&contract, source.digest);
-    let first = run_attempt(
-        &verifier,
-        bytes.as_bytes(),
-        pin,
-        context,
-        &calls,
-        &contract,
-        false,
-    )
-    .unwrap();
-    let second = run_attempt(
-        &verifier,
-        bytes.as_bytes(),
-        pin,
-        context,
-        &calls,
-        &contract,
-        false,
-    )
-    .unwrap();
+    let first = run_attempt(import, &approval, candidate, false).unwrap();
+    let second = run_attempt(import, &approval, candidate, false).unwrap();
     assert_ne!(first.request_id, second.request_id);
     assert_eq!(first.accepted_values, second.accepted_values);
     assert_eq!(first.start_bytes, second.start_bytes);
@@ -318,39 +434,43 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
         }
     }
 
-    // The worker independently joins the source and the complete compiled plan.
-    let mut replay = verifier.begin_wire(context, &calls).unwrap();
-    let starts = replay.start_frames().unwrap();
-    let start = starts[0].as_bytes();
-    let wrong_source_or_plan = [
-        import_tensors(contract_mode(false, false, false, 2, 2), &changed_tensors),
-        import_tensors(contract_mode(false, false, false, 1, 2), &tensors),
-    ];
-    for importer in wrong_source_or_plan {
-        let error = importer
-            .worker(bytes.as_bytes(), pin, Worker::Zero, start)
-            .err()
-            .unwrap();
-        assert!(
-            error.contains("transport publication source mismatch"),
-            "{error}"
-        );
-    }
-    let mut shortened = verifier
-        .begin_wire(context, &calls[..calls.len() - 1])
-        .unwrap();
-    let short_starts = shortened.start_frames().unwrap();
-    assert!(mode_importer(false, false, false, 2, 2)
-        .worker(
-            bytes.as_bytes(),
+    // An approved publication does not authorize a foreign context or schedule.
+    for (context, schedule) in [
+        (approval.0.runtime_context, &calls[..calls.len() - 1]),
+        ([0; 32], calls.as_slice()),
+    ] {
+        let publication = Publication::import_wire_streamed_single_window(
+            candidate.bytes,
             pin,
-            Worker::Zero,
-            short_starts[0].as_bytes()
+            decoder.capacity(),
         )
-        .is_err());
-    drop(shortened);
+        .unwrap();
+        let verifier = gkm::Client::new(Arc::new(publication), pin).unwrap();
+        let mut window = verifier.begin_wire(context, schedule).unwrap();
+        let starts = window.start_frames().unwrap();
+        assert!(matches!(
+            verifier.begin_wire(context, schedule),
+            Err(gkm::Error::Retired)
+        ));
+        for (role, start) in [Worker::Zero, Worker::One].into_iter().zip(&starts) {
+            assert_eq!(
+                import()
+                    .approved_worker(Some(&approval), candidate, role, start.as_bytes())
+                    .err(),
+                Some(gkm::Error::Binding.to_string())
+            );
+        }
+    }
 
-    assert!(Publication::import_wire(&bytes.as_bytes()[..bytes.len() - 1], pin).is_err());
+    assert_refused(
+        import,
+        Some(&approval),
+        Candidate {
+            bytes: &candidate.bytes[..bytes.len() - 1],
+            claimed_pin: pin,
+        },
+        gkm::Error::Binding.to_string(),
+    );
     {
         let budget = Budget::new(decoder.capacity().max_publication_wire_bytes()).unwrap();
         let _backing = budget.charge_external(bytes.len()).unwrap();
@@ -359,38 +479,44 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
         assert_eq!(substituted.capacity(), bytes.len());
         substituted.extend_from_slice(bytes.as_bytes());
         *substituted.last_mut().unwrap() ^= 1; // Keep the expected pin in the header.
-        assert!(matches!(
-            Publication::import_wire(&substituted, pin),
-            Err(gkm::Error::Binding)
-        ));
+        assert_refused(
+            import,
+            Some(&approval),
+            Candidate {
+                bytes: &substituted,
+                claimed_pin: pin,
+            },
+            gkm::Error::Binding.to_string(),
+        );
     }
 
-    let one_worker = mode_importer(false, false, false, 2, 2).worker(
-        bytes.as_bytes(),
-        pin,
-        Worker::One,
-        starts[1].as_bytes(),
-    );
+    let mut replay = import()
+        .approved_client(Some(&approval), candidate)
+        .unwrap();
+    let starts = replay.starts().unwrap();
+    let mut one_worker = import()
+        .approved_worker(
+            Some(&approval),
+            candidate,
+            Worker::One,
+            starts[1].as_bytes(),
+        )
+        .unwrap();
     let request = replay.lookup(TOKEN).unwrap();
-    let fresh = one_worker.unwrap().execute(request[1].as_bytes()).unwrap();
-    assert!(matches!(
-        replay.accept_replies(&first.first_reply, fresh.as_bytes()),
-        Err(gkm::Error::Binding)
-    ));
-    assert!(matches!(replay.finish(), Err(gkm::Error::Retired)));
+    let fresh = one_worker.execute(request[1].as_bytes()).unwrap();
+    assert_eq!(
+        replay
+            .accept(first.first_reply.as_bytes(), fresh.as_bytes())
+            .unwrap_err(),
+        gkm::Error::Binding.to_string()
+    );
+    assert_eq!(replay.finish().unwrap_err(), reject("retired"));
+    one_worker.abort();
 
-    assert!(matches!(
-        run_attempt(
-            &verifier,
-            bytes.as_bytes(),
-            pin,
-            context,
-            &calls,
-            &contract,
-            true
-        ),
-        Err(gkm::Error::Verification)
-    ));
+    assert_eq!(
+        run_attempt(import, &approval, candidate, true).err(),
+        Some(gkm::Error::Verification.to_string())
+    );
 
     println!(
         "{}",
@@ -400,12 +526,12 @@ fn locally_pinned_qwen_publication_reuses_immutable_verifier_metadata() {
                 "source_f32_bytes_per_import": tensors.values().map(Vec::len).sum::<usize>(),
                 "publication_bytes": bytes.len(),
                 "trusted_pin_bytes": pin.len(),
-                "publisher_setup_count": 1,
+                "approved_publisher_setup_count": 1,
                 "owner_weight_scalar_terms": decoder.matrices.iter().map(|spec| spec.rows * spec.columns).sum::<usize>(),
                 "owner_table_row_hashes": decoder.vocabulary,
-                "verifier_import_count": 1,
             },
             "per_successful_attempt": {
+                "client_source_and_publication_imports": 1,
                 "worker_source_and_publication_imports": 2,
                 "worker_publication_bytes_in_process": 2 * bytes.len(),
                 "start_frame_bytes": first.start_bytes,

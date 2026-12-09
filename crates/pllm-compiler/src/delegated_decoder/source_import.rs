@@ -245,21 +245,29 @@ impl GkmTransportImport {
         ))
     }
 
-    pub fn client(mut self) -> Result<GkmTransportClient, String> {
+    pub(super) fn with_source<T>(
+        mut self,
+        consume: impl FnOnce(GkmRuntimeContract, BoundSource) -> Result<T, String>,
+    ) -> Result<T, String> {
         let (source, _permit) = self.finish_source()?;
-        // Reservation remains live through publication construction and transfer.
-        GkmTransportClient::from_source(self.contract, source)
+        // Reservation remains live through construction and transfer.
+        consume(self.contract, source)
+    }
+
+    pub fn client(self) -> Result<GkmTransportClient, String> {
+        self.with_source(GkmTransportClient::from_source)
     }
 
     pub fn worker(
-        mut self,
+        self,
         publication: &[u8],
         pin: [u8; 32],
         role: Worker,
         start: &[u8],
     ) -> Result<GkmTransportWorker, String> {
-        let (source, _permit) = self.finish_source()?;
-        GkmTransportWorker::from_source(self.contract, source, publication, pin, role, start)
+        self.with_source(|contract, source| {
+            GkmTransportWorker::from_source(contract, source, publication, pin, role, start)
+        })
     }
 
     pub fn abort(&mut self) {
