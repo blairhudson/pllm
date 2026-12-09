@@ -49,7 +49,7 @@ def _evaluate(connection, oracle, public_context, weights, rotations, *, guarded
             if guarded_handoff:
                 header = _generated_header(tuple(GENERATED_PHASES)[index])
                 request_header, payloads = payloads
-                if request_header != header:
+                if not _matches_generated_header(request_header, header):
                     raise ValueError("BFV request does not match the K layout and position schedule")
                 if rotation is None:
                     raise ValueError("guarded K handoff requires a share-local RoPE plan")
@@ -305,6 +305,16 @@ def _generated_header(phase):
     }
 
 
+def _matches_generated_header(header, expected):
+    if type(header) is not dict:
+        return False
+    for field in ("positions", "shape"):
+        values = header.get(field)
+        if type(values) is not list or any(type(value) is not int for value in values):
+            return False
+    return header == expected
+
+
 def _generated_rotation(weights, scales, positions):
     cosine, sine = default_rotary_coefficients(np.asarray(positions), QWEN_HEAD_DIM, QWEN_THETA)
     head_shape = (1, QWEN_KV_HEADS, len(positions), QWEN_HEAD_DIM)
@@ -329,16 +339,16 @@ def _require_generated_share(share, header):
         raise ValueError("invalid or incomplete rotated BFV share")
 
 
-def _terminal_key_codes(client_share, provider_frame, phase):
+def _terminal_key_codes(client_share, provider_frame, phase, rotation):
     header = _generated_header(phase)
-    _require_generated_share(client_share, header)
-    expected_bytes = client_share.size * SHARE_DTYPE.itemsize
+    expected_bytes = len(header["positions"]) * QWEN_K_WIDTH * SHARE_DTYPE.itemsize
     frame = decode_frame(provider_frame, max_header=SHARE_HEADER_LIMIT, max_payload=expected_bytes)
-    if frame.header != header or len(frame.payload) != expected_bytes:
+    if not _matches_generated_header(frame.header, header) or len(frame.payload) != expected_bytes:
         raise ValueError("BFV oracle share does not match K layout, position schedule or length")
+    _require_generated_share(client_share, header)
     provider = np.frombuffer(frame.payload, dtype=SHARE_DTYPE).reshape(client_share.shape)
     _require_generated_share(provider, header)
-    recovered = (client_share.astype(np.int64) + provider) % MODULUS
+    recovered = (_rotate_codes(client_share, *rotation) + provider) % MODULUS
     recovered[recovered > MODULUS // 2] -= MODULUS
     return recovered
 
@@ -436,13 +446,11 @@ def generated_handoff():
                 else:
                     raise RuntimeError("legacy decoder accepted a guarded BFV handoff")
                 client_share = client.decrypt_many(responses, groups, guarded_handoff=True)
-                _require_generated_share(client_share, header)
-                client_share = _rotate_codes(client_share, *rotation)
                 if not oracle.poll(TIMEOUT):
                     raise TimeoutError("rotated BFV oracle share did not arrive")
-                max_frame_bytes = PREFIX.size + SHARE_HEADER_LIMIT + client_share.size * SHARE_DTYPE.itemsize
+                max_frame_bytes = PREFIX.size + SHARE_HEADER_LIMIT + rows * QWEN_K_WIDTH * SHARE_DTYPE.itemsize
                 frame = oracle.recv_bytes(max_frame_bytes)
-                recovered = _terminal_key_codes(client_share, frame, phase)
+                recovered = _terminal_key_codes(client_share, frame, phase, rotation)
                 error = _check_generated_codes(recovered, activation, weights, activation_scales, weight_scales,
                                                output_scales, positions, bits, bound)
                 results[phase] = {
