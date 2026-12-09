@@ -12,21 +12,27 @@ impl Drop for Host {
 }
 
 fn sealed() -> (Host, Vec<usize>) {
-    // One synthetic dense layer at the existing planner's column and row
-    // granularity. Only the explicit host pin approves these fixture bytes.
-    let mut config: serde_json::Value =
-        serde_json::from_slice(super::super::raw_fixture::CONFIG).unwrap();
-    config["hidden_size"] = 256.into();
-    config["intermediate_size"] = 128.into();
-    config["vocab_size"] = 256.into();
-    config["tie_word_embeddings"] = true.into();
-    let config = serde_json::to_vec(&config).unwrap();
-    let mut fixture = Fixture::from_config(&config);
+    // Qwen3 lowers to bias-free projections. Qwen2 has Q/K/V biases even
+    // when the fixture config sets attention_bias to false.
+    let config = br#"{
+        "model_type":"qwen3","hidden_size":256,"intermediate_size":128,
+        "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
+        "head_dim":128,"vocab_size":256,"max_position_embeddings":16,
+        "rms_norm_eps":0.000001,"hidden_act":"silu","tie_word_embeddings":true,
+        "attention_bias":false,"rope_theta":10000.0,"attention_dropout":0.0,
+        "use_cache":true,"use_sliding_window":false,"max_window_layers":1,
+        "layer_types":["full_attention"]
+    }"#;
+    seal(config)
+}
+
+fn seal(config: &[u8]) -> (Host, Vec<usize>) {
+    let mut fixture = Fixture::from_config(config);
     let mut experiment: serde_json::Value = serde_json::from_slice(fixture.experiment).unwrap();
     experiment["budget"]["max_input_tokens"] = 8.into();
     let experiment = serde_json::to_vec(&experiment).unwrap();
     let header =
-        SourceHeaderEntry::begin_raw_entry(&experiment, &config, 8, 2, [1; 32], [2; 32], [3; 32])
+        SourceHeaderEntry::begin_raw_entry(&experiment, config, 8, 2, [1; 32], [2; 32], [3; 32])
             .unwrap();
     fixture.semantic = semantic_identity(header.original.plan()).unwrap();
     let ordinals = header
@@ -61,6 +67,22 @@ fn sealed() -> (Host, Vec<usize>) {
     }
     host.0.finish().unwrap();
     (host, ordinals)
+}
+
+#[test]
+fn sealed_catalog_refuses_a_biased_original() {
+    let mut config: serde_json::Value =
+        serde_json::from_slice(super::super::raw_fixture::CONFIG).unwrap();
+    config["hidden_size"] = 256.into();
+    config["intermediate_size"] = 128.into();
+    config["vocab_size"] = 256.into();
+    let (host, ordinals) = seal(&serde_json::to_vec(&config).unwrap());
+    let reader = host.0.claim_reader().unwrap();
+    assert!(matches!(usage(&reader, ordinals[0]), Err(Error::Binding)));
+    assert!(matches!(
+        join(&reader, [2; 32], &ordinals),
+        Err(JoinError::Source(Error::Binding))
+    ));
 }
 
 #[test]
