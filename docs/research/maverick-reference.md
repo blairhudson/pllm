@@ -171,6 +171,33 @@ allocation prices and legacy digest stability. They are correctness checks, not
 serving measurements. Tests live in
 `crates/pllm-compiler/src/delegation_publication_inventory/tests.rs`.
 
+## Sealed D32 prefill prefix
+
+The generated bias-free fixture exercises eight prefill positions with sealed
+E4M3FN weights and 128×128 block scales. The source catalog describes seven
+body projections (72 full 64×64 tiles). The verified prefix covers the first
+RMSNorm, Q/K/V projections, and distinct Q/K head RMSNorms. Q uses 16 tiles;
+K and V use eight each. One request admits the combined budget and consumes
+128 Protocol 2 pairs (256 claims) under one attempt horizon. All 4,096 BF16
+output words matched an independent oracle. Faults in either reply stage of
+the final pair withheld the entire prefix. This is serial verification with
+atomic release; original replies across all pairs are not fixed before the
+first challenge.
+
+The sealed Q/K rotary descriptors and position edges are bound, but the
+plan specifies Q30/libm coefficients rather than source-bound D32 coefficients,
+and the runtime lacks the correctly rounded D32 softmax exponential. At
+position zero, causal attention has one key, so each head's context is exactly
+the first V row. For that context the independent O-projection absolute-product
+bound is 2,617,797,760, above the unchanged 1,006,632,960 no-wrap ceiling.
+The diagnostic refuses before any O issuance and releases no context, KV,
+or residual. All-position attention and complete-layer execution remain
+unqualified.
+
+Focused regressions:
+`crates/pllm-compiler/src/verified_source/maverick_projection_tests.rs` and
+`crates/pllm-compiler/src/verified_source/maverick_qkv_tests.rs`.
+
 ## Next promotion gate
 
 Establish a concrete code-distance/failure certificate and reviewed dual-LPN
