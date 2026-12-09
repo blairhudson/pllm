@@ -761,7 +761,12 @@ mod tests {
         tokens: usize,
     ) -> super::super::GkmTransportImport {
         let contract = contract_mode(seeded, decoder, batch, rows, tokens);
-        let tensors: Vec<_> = contract
+        let tensors = mode_tensors(&contract);
+        import_tensors(contract, &tensors)
+    }
+
+    fn mode_tensors(contract: &GkmRuntimeContract) -> BTreeMap<String, Vec<u8>> {
+        contract
             .decoder()
             .source_shapes()
             .iter()
@@ -778,13 +783,21 @@ mod tests {
                     .collect();
                 (name.clone(), values)
             })
-            .collect();
+            .collect()
+    }
+
+    fn import_tensors(
+        contract: GkmRuntimeContract,
+        tensors: &BTreeMap<String, Vec<u8>>,
+    ) -> super::super::GkmTransportImport {
         let mut importer = super::super::GkmTransportImport::new(contract).unwrap();
         for (name, bytes) in tensors {
-            importer.push(&name, 0, &bytes).unwrap();
+            importer.push(name, 0, bytes).unwrap();
         }
         importer
     }
+
+    mod publication_reuse;
 
     #[test]
     fn source_stage_transport_matches_scalar_t1_t2_full_seeded_and_decode() {
