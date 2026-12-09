@@ -5,9 +5,12 @@ import math
 
 import numpy as np
 import pytest
+from starlette.testclient import TestClient
 
 from pllm import _native
 from pllm.runtime import delegated_source as source
+from pllm.runtime import delegated_worker
+from pllm.runtime.delegated_protocol import pack, unpack
 
 import test_delegated_transport_binding as binding
 from test_delegated_source import sdk_experiment, write_source_fixture
@@ -168,3 +171,55 @@ def test_source_failure_retires_partial_import_before_publication(tmp_path, monk
     assert len(owners) == 1 and seen
     with pytest.raises(ValueError, match="retired"):
         owners[0].client()
+
+
+@pytest.mark.parametrize("role", delegated_worker.ROLES)
+@pytest.mark.parametrize("claim_replacement", [False, True], ids=["original-pin", "replacement-pin"])
+def test_legacy_admission_checks_claimed_pin_but_has_no_operator_pin(
+        tmp_path, role, claim_replacement):
+    """Generated boundary case for future opt-in approval; legacy stays compatible."""
+    write_source_fixture(tmp_path)
+    experiment = sdk_experiment(tmp_path)
+    admitted = source.admit_source(experiment)
+    original = admitted.load_transport(experiment, 1, 1)
+    try:
+        original_pin = original.publication_digest()
+        original_contract = original.contract()
+    finally:
+        original.abort()
+
+    # Same locally admitted checkpoint and exact plan/context. The client
+    # constructor issues a fresh publication and binds its own native pin.
+    candidate = admitted.load_transport(experiment, 1, 1)
+    try:
+        assert candidate.contract() == original_contract
+        publication = candidate.publication()
+        replacement_pin = candidate.publication_digest()
+        assert replacement_pin != original_pin
+        rid = candidate.request_id().hex()
+        start = candidate.starts()[delegated_worker.ROLES.index(role)]
+
+        key = "k" * 32
+        app = delegated_worker.create_delegated_worker_app(experiment, role, key)
+        with TestClient(app, headers={"Authorization": f"Bearer {key}"}) as http:
+            manifest = unpack(http.get("/v1/delegation/manifest").content)
+            assert manifest["source_lock"] == admitted.source_lock_digest
+            assert manifest["tokenizer"] == admitted.tokenizer_digest
+            body = pack({
+                "schema": "pllm.gkm.admit.v1", "request": rid, "epoch": manifest["epoch"],
+                "configuration": manifest["configuration"], "source_lock": manifest["source_lock"],
+                "tokenizer": manifest["tokenizer"], "input_rows": 1, "output_tokens": 1,
+                "publication": publication, "pin": replacement_pin if claim_replacement else original_pin,
+                "start": start,
+            })
+            reply = http.post("/v1/delegation/admit", content=body)
+            if claim_replacement:
+                assert reply.status_code == 200
+                assert unpack(reply.content)["request"] == rid
+                assert http.post(f"/v1/delegation/{rid}/cancel").status_code == 200
+            else:
+                assert reply.status_code == 400
+            assert app.state.delegated_owner.active is None
+            assert http.post("/v1/delegation/admit", content=body).status_code == 400
+    finally:
+        candidate.abort()
