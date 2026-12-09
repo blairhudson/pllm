@@ -184,19 +184,28 @@ the final pair withheld the entire prefix. This is serial verification with
 atomic release; original replies across all pairs are not fixed before the
 first challenge.
 
-The sealed Q/K rotary descriptors and position edges are bound, but the
-plan specifies Q30/libm coefficients rather than source-bound D32 coefficients,
-and the runtime lacks the correctly rounded D32 softmax exponential. At
-position zero, causal attention has one key, so each head's context is exactly
-the first V row. For that context the independent O-projection absolute-product
+The fixture binds the sealed Q/K rotary descriptors and position edges to a
+pinned D32 coefficient table. The score adapter then checks the sealed K
+initialize and visible-prefix edges, the two-query-heads-per-KV-head mapping,
+head width 128, and the causal mask's position edge. It admits scratch and
+work before issuance, including 16 calls to the existing BF16 score row
+kernel. All 72 visible BF16 scores (9,216 ordered products) matched the
+independent `dot32` oracle with `RN32(1/sqrt(128)) = 0x3db504f3`. Future keys
+are excluded; scores and K remain private to the fixture. Late verified
+reply or score failures release no score output.
+
+Correctly rounded D32 softmax remains open. At position zero, causal
+attention has one key, so each head's context is exactly the first V row.
+For that context the independent O-projection absolute-product
 bound is 2,617,797,760, above the unchanged 1,006,632,960 no-wrap ceiling.
 The diagnostic refuses before any O issuance and releases no context, KV,
-or residual. All-position attention and complete-layer execution remain
-unqualified.
+or residual. Trained Qwen, all-position attention, and complete-layer
+execution remain unqualified.
 
-Focused regressions:
-`crates/pllm-compiler/src/verified_source/maverick_projection_tests.rs` and
-`crates/pllm-compiler/src/verified_source/maverick_qkv_tests.rs`.
+Focused regressions live in `crates/pllm-compiler/src/verified_source/`:
+`maverick_projection_tests.rs`, `maverick_qkv_tests.rs`, `maverick_rotary_tests.rs`,
+and `maverick_scores_tests.rs`. Regenerate the independent bits with
+`python -m benchmarks.research.maverick_rotary_fixture_oracle`.
 
 ## Next promotion gate
 

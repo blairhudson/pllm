@@ -7,6 +7,9 @@ use pllm_core::field_float::{rope_bf16_supplied_into, rope_bf16_supplied_work};
 use pllm_models::{DecoderGraph, DecoderMode};
 use sha2::{Digest, Sha256};
 
+#[path = "maverick_scores.rs"]
+pub(in super::super::super::super::super) mod scores;
+
 const LAYOUT: &str = "batch_heads_sequence_feature";
 const D32_PROFILE: &str = "pllm.numeric.rope.d32.rn32-coefficients.bf16-split-half.v1";
 const SEMANTIC_PROFILE: &str = "pllm.numeric.rope.q30.libm.v1";

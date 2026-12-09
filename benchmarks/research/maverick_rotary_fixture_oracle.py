@@ -1,4 +1,4 @@
-"""Reproduce the sealed Maverick rotary fixture's coefficient and output bits.
+"""Reproduce the sealed Maverick rotary and causal score fixture bits.
 
 Run with ``python -m benchmarks.research.maverick_rotary_fixture_oracle``.
 This uses exact rational arithmetic and certified scalar rounding from the
@@ -70,11 +70,33 @@ def fixture_outputs(table):
     return query[0] + query[1], key, value
 
 
+def fixture_scores(query, key):
+    """Head-major, then query position, then increasing visible key position."""
+    math = decoder.scalar_owner()
+    alpha = math.rsqrt_f32(math.round_f32(WIDTH))
+    scores = []
+    for head in range(2):
+        for position in range(len(TOKENS)):
+            start = (head * len(TOKENS) + position) * WIDTH
+            q = query[start : start + WIDTH]
+            for j in range(position + 1):
+                k = key[j * WIDTH : (j + 1) * WIDTH]
+                dot = decoder.dot32(q, k)
+                scores.append(decoder._r16(decoder._op32(decoder._promote(decoder._r16(dot)), alpha, "mul")))
+    return alpha, scores
+
+
 def main():
     table = decoder.rotary_coefficients(SimpleNamespace(width=WIDTH, theta=THETA))
     print("table:", digest(coefficient_words(table)))
-    for label, words in zip(("Q", "K", "V"), fixture_outputs(table)):
+    query, key, value = fixture_outputs(table)
+    for label, words in zip(("Q", "K", "V"), (query, key, value)):
         print(f"{label}: {digest(words)} ({len(words)} words)")
+    alpha, scores = fixture_scores(query, key)
+    print(f"alpha: 0x{alpha:08x}")
+    print(f"scores: {digest(scores)} ({len(scores)} words, {len(scores) * WIDTH} ordered products)")
+    for start in range(0, len(scores), 8):
+        print("    " + ", ".join(f"0x{word:04x}" for word in scores[start : start + 8]) + ",")
     print("[")
     for pair in table:
         print("    [")
