@@ -1050,6 +1050,18 @@ of 546,605,794,424 leaves **2,738,001,562,819** units in the collector alone,
 above the 1-trillion source-work ceiling before outer publisher charges.
 This is a conditional leaf quote, not the installed debit.
 
+The test-only frame census independently enumerates success-path events for
+the first full embedding frame. Each pass reads 16,384 raw F32 bytes, converts
+4,096 Q18 words, and closes four matrix rows. Collection writes 49,152 bytes
+across the raw and encoded files; replay reads the raw frame and writes another
+32,768 encoded bytes. The typed collection scanner makes 4,096 SHA updates
+over 32,768 bytes; the legacy scanner and replay importer each make one update
+over the same byte count. The typed collection payload quote is **28,731,553**
+work units. Even with the width term removed, the historical legacy append
+operand is **1,933,864,136,960** units. These prices cover different work:
+the census does not execute append or replay, and the typed payload quote
+does not cover the whole legacy debit.
+
 Reusing a hash result for reopened mutable files would not authenticate the
 bytes sent to native. A safe reduction needs an admitted immutable byte owner
 or a commitment verified against the exact buffers passed to the importer,
@@ -1068,6 +1080,7 @@ reproduced without model files:
 RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib historical_qwen_wide_shape_comparator_refuses_capacity -- --nocapture
 RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib legacy_compact_qwen_24_layer_dense_constructor_operands_reveal_unforced_work_gate -- --nocapture
 RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib pinned_qwen_metadata_inventory_and_legacy_negative_screen -- --nocapture
+RUST_MIN_STACK=8388608 cargo test --locked -j 1 -p pllm-compiler --lib frame_census_tiny_and_bounds -- --nocapture
 ```
 
 ### Reproduce the screens and operator measurements
