@@ -18,7 +18,9 @@ pub use dependent::{DependentBatch, DependentRequest};
 
 #[path = "request.rs"]
 mod request;
-pub use request::{AcceptedRequest, ChallengedRequest, Protocol2Request};
+pub use request::{
+    AcceptedRequest, ChallengedRequest, DependentProtocol2Request, Protocol2Request,
+};
 
 const BATCH_SLOT: u8 = u8::MAX;
 

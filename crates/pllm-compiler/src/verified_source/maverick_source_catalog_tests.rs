@@ -134,6 +134,42 @@ fn sealed_catalog_refuses_omission_reorder_and_wrong_pin_then_binds_all_original
 }
 
 #[test]
+fn sealed_generated_layer_catalog_has_no_native_publication_geometry() {
+    use pllm_core::maverick_batch::{
+        AllocationPlan, Error as CapsuleError, ALLOCATION_CEILING, BATCH_SIZE,
+    };
+
+    let (host, ordinals) = sealed();
+    let reader = host.0.claim_reader().unwrap();
+    let catalog = join(&reader, [2; 32], &ordinals).unwrap();
+    let (head, layer) = catalog.matrices.split_last().unwrap();
+    assert_eq!(head.usage, Use::FinalPosition);
+    assert_eq!(layer.len(), 7);
+    for (original, shape) in layer.iter().zip([
+        (256, 256),
+        (128, 256),
+        (128, 256),
+        (256, 256),
+        (128, 256),
+        (128, 256),
+        (256, 128),
+    ]) {
+        assert_eq!(original.usage, Use::EightPositions);
+        assert_eq!((original.rows, original.columns), shape);
+        assert_eq!(
+            AllocationPlan::for_shape(
+                shape.0 as usize,
+                shape.1 as usize,
+                BATCH_SIZE,
+                ALLOCATION_CEILING,
+            )
+            .err(),
+            Some(CapsuleError::Shape)
+        );
+    }
+}
+
+#[test]
 fn exact_original_work_publishes_all_one_short_releases_staging() {
     for short in [false, true] {
         let (host, ordinals) = sealed();

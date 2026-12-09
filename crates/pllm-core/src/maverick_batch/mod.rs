@@ -17,9 +17,9 @@ pub use code::CodeDescription;
 pub use memory::{AllocationPlan, MemoryStats, RequestAllocationPlan, ALLOCATION_CEILING};
 pub use protocol::{
     AcceptedBatch, AcceptedOutput, AcceptedRequest, AuxiliaryReply, AuxiliaryReplyView, Batch,
-    ChallengedBatch, ChallengedRequest, Client, DependentBatch, DependentRequest, Header, Mode,
-    PrimaryChallenge, PrimaryChallengeView, Protocol2Request, Query, Reply, ReplyView, Request,
-    RequestView, Server,
+    ChallengedBatch, ChallengedRequest, Client, DependentBatch, DependentProtocol2Request,
+    DependentRequest, Header, Mode, PrimaryChallenge, PrimaryChallengeView, Protocol2Request,
+    Query, Reply, ReplyView, Request, RequestView, Server,
 };
 pub use publication::{
     preprocess, PublicationParts, PublicationView, SetupInputs, UnvalidatedPublication,

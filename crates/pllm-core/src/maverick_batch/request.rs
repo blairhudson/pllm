@@ -1,7 +1,8 @@
 //! Exactly two ordered raw-field Protocol-2 batches, one exclusive lease.
 //! Original and auxiliary replies can be fixed one batch at a time, while
 //! challenge draws and output release remain whole-request barriers.
-//! No dependency transform, tentative output, numeric decoder or SDK authority.
+//! Optional fixed slot-wise dependency; no tentative output API, numeric
+//! decoder or SDK authority.
 
 use super::super::memory::{RequestAllocationPlan, Reservation};
 use super::super::ordered_reply_fixation::{FixationError, OrderedReplies};
@@ -34,6 +35,29 @@ pub struct Protocol2Request {
     claims: [[Claim; BATCH_SIZE]; 2],
     originals: OrderedReplies<[Words; BATCH_SIZE], 2>,
     _controls: Reservation,
+    lease: Lease,
+}
+
+/// First stage of two ordered Protocol-2 batches with a slot-wise dependency.
+/// The second batch uses the private demasks of the first batch as inputs to
+/// the same two bound matrices. Drop cancels both spent batch ordinals.
+///
+/// ```compile_fail
+/// use pllm_core::maverick_batch::{Client, DependentProtocol2Request, ReplyView};
+/// fn replay(c: &mut Client, r: DependentProtocol2Request, replies: &[ReplyView<'_>]) {
+///     let _ = c.continue_dependent_request(r, replies);
+///     let _ = c.continue_dependent_request(r, replies);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use pllm_core::maverick_batch::DependentProtocol2Request;
+/// fn expose(r: &DependentProtocol2Request) -> &[u32] { r.outputs()[0].values() }
+/// ```
+pub struct DependentProtocol2Request {
+    first_claims: [Claim; BATCH_SIZE],
+    second_header: Header,
+    controls: Reservation,
     lease: Lease,
 }
 
@@ -86,8 +110,6 @@ impl Client {
         // The same counter burns TWO ordinals even on later malformed input,
         // failed preflight, entropy/allocation failure, cancellation or Busy.
         let (first, lease) = self.reserve_ordinals(Mode::Batch, 2)?;
-        let mut second = first;
-        second.attempt = second.attempt.checked_add(1).ok_or(Error::Attempts)?;
         for batch in inputs {
             for input in batch {
                 canonical(input, DIMENSION)?;
@@ -95,20 +117,109 @@ impl Client {
         }
         self.request_allocation_plan()?; // no allocation or entropy before quote
         let controls = self.material.memory.reserve(4096)?;
-        let memory = &self.material.memory;
-        let (a, ra) = self.claim(first, 0, inputs[0][0], noise(memory)?)?;
-        let (b, rb) = self.claim(first, 1, inputs[0][1], noise(memory)?)?;
-        let (c, rc) = self.claim(second, 0, inputs[1][0], noise(memory)?)?;
-        let (d, rd) = self.claim(second, 1, inputs[1][1], noise(memory)?)?;
+        let (first_claims, first_requests) = self.request_claims(first, inputs[0], &mut noise)?;
+        let (second_claims, second_requests) =
+            self.request_claims(second_header(first), inputs[1], &mut noise)?;
         Ok((
             Protocol2Request {
-                claims: [[a, b], [c, d]],
+                claims: [first_claims, second_claims],
                 originals: OrderedReplies::new(),
                 _controls: controls,
                 lease,
             },
-            [[ra, rb], [rc, rd]],
+            [first_requests, second_requests],
         ))
+    }
+
+    /// Issue only the first two originals. No verifier challenge is drawn.
+    pub fn issue_dependent_request(
+        &mut self,
+        inputs: [&[u32]; BATCH_SIZE],
+    ) -> Result<(DependentProtocol2Request, [Request; BATCH_SIZE])> {
+        self.issue_dependent_request_with(inputs, |memory| {
+            Sparse::sample(memory, &mut OsRandom, LENGTH, PRIVACY_WEIGHT)
+        })
+    }
+
+    fn issue_dependent_request_with(
+        &mut self,
+        inputs: [&[u32]; BATCH_SIZE],
+        noise: impl FnMut(&Memory) -> Result<Sparse>,
+    ) -> Result<(DependentProtocol2Request, [Request; BATCH_SIZE])> {
+        let (first, lease) = self.reserve_ordinals(Mode::Batch, 2)?;
+        for input in inputs {
+            canonical(input, DIMENSION)?;
+        }
+        RequestAllocationPlan::quote_dependent(&self.material.memory)?;
+        let controls = self.material.memory.reserve(4096)?;
+        let (first_claims, requests) = self.request_claims(first, inputs, noise)?;
+        Ok((
+            DependentProtocol2Request {
+                first_claims,
+                second_header: second_header(first),
+                controls,
+                lease,
+            },
+            requests,
+        ))
+    }
+
+    /// Copy both first originals before privately demasking them and issuing
+    /// their descendants. Call `fix_request_originals` at ordinal 1, then
+    /// use the ordinary request verifier. The saved ordinal 0 cannot be replaced.
+    pub fn continue_dependent_request(
+        &mut self,
+        owner: DependentProtocol2Request,
+        replies: &[ReplyView<'_>],
+    ) -> Result<(Protocol2Request, [Request; BATCH_SIZE])> {
+        self.continue_dependent_request_with(owner, replies, |memory| {
+            Sparse::sample(memory, &mut OsRandom, LENGTH, PRIVACY_WEIGHT)
+        })
+    }
+
+    fn continue_dependent_request_with(
+        &mut self,
+        owner: DependentProtocol2Request,
+        replies: &[ReplyView<'_>],
+        noise: impl FnMut(&Memory) -> Result<Sparse>,
+    ) -> Result<(Protocol2Request, [Request; BATCH_SIZE])> {
+        // Retire private claims, originals and demasks before releasing the lease.
+        let lease = owner.lease;
+        let controls = owner.controls;
+        let first_claims = owner.first_claims;
+        let fixed = self.fix_originals(&first_claims, replies)?;
+        #[cfg(test)]
+        super::super::testing::record(super::super::testing::FixationEvent::DependentBatchFixed);
+        let memory = &self.material.memory;
+        let left = demask_values(memory, &first_claims[0], fixed[0].as_slice())?;
+        let right = demask_values(memory, &first_claims[1], fixed[1].as_slice())?;
+        let (second_claims, requests) = self.request_claims(
+            owner.second_header,
+            [left.as_slice(), right.as_slice()],
+            noise,
+        )?;
+        let originals = OrderedReplies::new().try_fix::<Error>(0, |_| Ok(fixed))?;
+        Ok((
+            Protocol2Request {
+                claims: [first_claims, second_claims],
+                originals,
+                _controls: controls,
+                lease,
+            },
+            requests,
+        ))
+    }
+
+    fn request_claims(
+        &self,
+        header: Header,
+        inputs: [&[u32]; BATCH_SIZE],
+        mut noise: impl FnMut(&Memory) -> Result<Sparse>,
+    ) -> Result<([Claim; BATCH_SIZE], [Request; BATCH_SIZE])> {
+        let memory = &self.material.memory;
+        let (a, ra) = self.claim(header, 0, inputs[0], noise(memory)?)?;
+        let (b, rb) = self.claim(header, 1, inputs[1], noise(memory)?)?;
+        Ok(([a, b], [ra, rb]))
     }
 
     /// Convenience entry for a fresh request with all four original replies.
@@ -269,6 +380,15 @@ impl Client {
             self.accept_batch(&request.batches[1])?,
         ];
         Ok(AcceptedRequest { batches: outputs })
+    }
+}
+
+// The request owner always reserves two contiguous ordinals, checked by the
+// ledger before returning the first header.
+fn second_header(first: Header) -> Header {
+    Header {
+        attempt: first.attempt + 1,
+        ..first
     }
 }
 

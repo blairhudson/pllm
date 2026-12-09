@@ -25,6 +25,14 @@ impl RequestAllocationPlan {
         self.quoted_peak_bytes
     }
     pub(super) fn quote(memory: &Memory) -> Result<Self> {
+        Self::quote_with_demasks(memory, 0)
+    }
+
+    pub(super) fn quote_dependent(memory: &Memory) -> Result<Self> {
+        Self::quote_with_demasks(memory, BATCH_SIZE)
+    }
+
+    fn quote_with_demasks(memory: &Memory, demasks: usize) -> Result<Self> {
         let mut extra = 4096_usize; // charged request controls/stack/trace allowance
                                     // All four claims (input+correction), requests, server originals,
                                     // private fixed originals and atomic output staging: 7*4 buffers.
@@ -33,7 +41,7 @@ impl RequestAllocationPlan {
                                     // and server auxiliary replies; both secondary sets and syndrome
                                     // dense/first/result scratch. No reuse or early refund credit.
         for (count, words) in [
-            (28, DIMENSION),
+            (28 + demasks, DIMENSION),
             (5, LENGTH),
             (4, 2 * PRIVACY_WEIGHT),
             (4, LENGTH),

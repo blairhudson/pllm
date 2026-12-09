@@ -74,6 +74,217 @@ fn finish(
     })
 }
 
+fn exact_product(matrix: &[u32], input: &[u32]) -> Vec<u32> {
+    matrix
+        .chunks_exact(DIMENSION)
+        .map(|row| {
+            (row.iter()
+                .zip(input)
+                .map(|(&a, &b)| u128::from(a) * u128::from(b))
+                .sum::<u128>()
+                % u128::from(FIELD)) as u32
+        })
+        .collect()
+}
+
+#[test]
+fn dependent_request_matches_exact_oracle_or_releases_nothing() {
+    let f = Fixture::new();
+    let (mut c, mut s) = f.roles().unwrap();
+    let idle = c.memory_stats().charged_live_bytes;
+    let input = inputs();
+    let first =
+        std::array::from_fn::<_, BATCH_SIZE, _>(|i| exact_product(&f.matrices[i], &input[0][i]));
+    let second =
+        std::array::from_fn::<_, BATCH_SIZE, _>(|i| exact_product(&f.matrices[i], &first[i]));
+    for fault in [
+        None,
+        Some("ancestor"),
+        Some("late original"),
+        Some("late auxiliary"),
+    ] {
+        let mut draws = 0;
+        let mut noise = |m: &Memory| {
+            draws += 1;
+            Sparse::from_pairs(
+                m,
+                LENGTH,
+                PRIVACY_WEIGHT,
+                &testing::challenge(LENGTH, PRIVACY_WEIGHT, draws),
+            )
+        };
+        let (owner, frames) = c
+            .issue_dependent_request_with(views(&input)[0], &mut noise)
+            .unwrap();
+        let initial = frames.map(|frame| s.evaluate(frame.view()).unwrap());
+        let mut transport = initial[1].view().values.to_vec();
+        if fault == Some("ancestor") {
+            transport[0] = (transport[0] + 1) % FIELD;
+        }
+        let mut right = initial[1].view();
+        right.values = &transport;
+        testing::begin_fixation_trace();
+        let (owner, frames) = c
+            .continue_dependent_request_with(owner, &[initial[0].view(), right], &mut noise)
+            .unwrap();
+        transport.fill(FIELD);
+        assert_eq!(testing::take_fixation_trace(), [Event::DependentBatchFixed]);
+
+        let last = frames
+            .each_ref()
+            .map(|frame| s.evaluate(frame.view()).unwrap());
+        let mut transport = last[1].view().values.to_vec();
+        if fault == Some("late original") {
+            transport[0] = (transport[0] + 1) % FIELD;
+        }
+        let mut right = last[1].view();
+        right.values = &transport;
+        testing::begin_fixation_trace();
+        let owner = c
+            .fix_request_originals(owner, 1, &[last[0].view(), right])
+            .unwrap();
+        let (owner, challenge) = c
+            .challenge_request_with(owner, |m| primary(m, LENGTH, Event::PrimaryDraw))
+            .unwrap();
+        assert_eq!(
+            testing::take_fixation_trace(),
+            [
+                Event::OriginalsFixed,
+                Event::OriginalsFixed,
+                Event::PrimaryDraw,
+                Event::PrimaryDraw,
+            ]
+        );
+
+        let aux = challenge.map(|challenge| s.project(challenge.view()).unwrap());
+        let mut late_aux = aux[1].view();
+        let mut transport = late_aux.values.to_vec();
+        if fault == Some("late auxiliary") {
+            // Perturb the last challenge's last slot orthogonally to its
+            // masked input, preserving the corresponding original equation.
+            let masked = frames[1].view().values;
+            let base = (REPETITIONS - 1) * SECONDARY_DIMENSION + DIMENSION;
+            let j = masked.iter().position(|&v| v != 0).unwrap();
+            let k = (j + 1) % DIMENSION;
+            let p = u64::from(FIELD);
+            transport[base + j] =
+                ((u64::from(transport[base + j]) + u64::from(masked[k])) % p) as u32;
+            transport[base + k] =
+                ((u64::from(transport[base + k]) + p - u64::from(masked[j])) % p) as u32;
+            assert_ne!(transport, late_aux.values);
+            assert_eq!(
+                exact_product(&transport[base..], masked),
+                exact_product(&late_aux.values[base..], masked)
+            );
+        }
+        late_aux.values = &transport;
+        testing::begin_fixation_trace();
+        let result = finish(&mut c, owner, &[aux[0].view(), late_aux]);
+        assert_eq!(
+            testing::take_fixation_trace(),
+            [
+                Event::AuxiliaryFixed,
+                Event::AuxiliaryFixed,
+                Event::SecondaryDraw,
+                Event::SecondaryDraw,
+            ]
+        );
+        if fault.is_some() {
+            assert!(matches!(result, Err(Error::Rejected)));
+        } else {
+            let accepted = result.unwrap();
+            for (batch, expected) in accepted.batches().iter().zip([&first, &second]) {
+                for (output, expected) in batch.outputs().iter().zip(expected) {
+                    assert_eq!(output.values(), expected);
+                }
+            }
+        }
+        assert!(!c.has_live_window());
+    }
+    assert_eq!(c.attempts_issued(), 8);
+    assert_eq!(c.memory_stats().charged_live_bytes, idle);
+}
+
+#[test]
+fn dependent_transition_retires_on_bad_binding_entropy_or_duplicate() {
+    let f = Fixture::new();
+    let (mut c, mut s) = f.roles().unwrap();
+    let (mut foreign, _) = f.roles().unwrap();
+    let idle = c.memory_stats().charged_live_bytes;
+    for fault in 0..4 {
+        let (owner, frames) = c.issue_dependent_request(views(&inputs())[0]).unwrap();
+        let first = frames.map(|frame| s.evaluate(frame.view()).unwrap());
+        let replies = first.each_ref().map(Reply::view);
+        match fault {
+            0 => assert!(matches!(
+                c.continue_dependent_request_with(owner, &[replies[1], replies[0]], |_| {
+                    panic!("noise before first originals fixed")
+                }),
+                Err(Error::Binding)
+            )),
+            1 => assert!(matches!(
+                foreign.continue_dependent_request_with(owner, &replies, |_| {
+                    panic!("noise on foreign client")
+                }),
+                Err(Error::Binding)
+            )),
+            2 => assert!(matches!(
+                c.continue_dependent_request_with(owner, &replies, |_| Err(Error::Randomness)),
+                Err(Error::Randomness)
+            )),
+            _ => {
+                let (owner, _) = c.continue_dependent_request(owner, &replies).unwrap();
+                assert!(matches!(
+                    c.fix_request_originals(owner, 0, &replies),
+                    Err(Error::Binding)
+                ));
+            }
+        }
+        assert!(!c.has_live_window());
+    }
+    assert_eq!(c.attempts_issued(), 8);
+    assert_eq!(foreign.attempts_issued(), 0);
+    assert_eq!(c.memory_stats().charged_live_bytes, idle);
+}
+
+#[test]
+fn dependent_quote_accounts_for_private_demasks_before_issuing() {
+    for short in [false, true] {
+        let (mut client, _server) = Fixture::new().roles().unwrap();
+        let memory = client.material.memory.clone();
+        let ordinary = client.request_allocation_plan().unwrap();
+        let dependent = RequestAllocationPlan::quote_dependent(&memory).unwrap();
+        assert!(
+            dependent.additional_bytes() - ordinary.additional_bytes()
+                >= BATCH_SIZE * DIMENSION * size_of::<u32>()
+        );
+        let stats = memory.stats();
+        let _occupied = memory
+            .reserve(stats.ceiling_bytes - dependent.quoted_peak_bytes() + usize::from(short))
+            .unwrap();
+        let mut entropy = false;
+        let result = client.issue_dependent_request_with(views(&inputs())[0], |memory| {
+            entropy = true;
+            Sparse::from_pairs(
+                memory,
+                LENGTH,
+                PRIVACY_WEIGHT,
+                &testing::challenge(LENGTH, PRIVACY_WEIGHT, 1),
+            )
+        });
+        if short {
+            assert!(matches!(result, Err(Error::Allocation)));
+            assert!(!entropy);
+        } else {
+            assert!(result.is_ok());
+            assert!(entropy);
+        }
+        drop(result);
+        assert_eq!(client.attempts_issued(), 2);
+        assert!(!client.has_live_window());
+    }
+}
+
 #[test]
 fn four_generated_nonzero_products_atomic_acceptance_and_global_events() {
     let f = Fixture::new();
@@ -128,16 +339,7 @@ fn four_generated_nonzero_products_atomic_acceptance_and_global_events() {
     );
     for (batch, accepted) in accepted.batches().iter().enumerate() {
         for (slot, out) in accepted.outputs().iter().enumerate() {
-            let expected: Vec<u32> = f.matrices[slot]
-                .chunks_exact(DIMENSION)
-                .map(|row| {
-                    (row.iter()
-                        .zip(&x[batch][slot])
-                        .map(|(&a, &b)| u128::from(a) * u128::from(b))
-                        .sum::<u128>()
-                        % u128::from(FIELD)) as u32
-                })
-                .collect();
+            let expected = exact_product(&f.matrices[slot], &x[batch][slot]);
             assert_eq!(out.values(), expected);
         }
     }

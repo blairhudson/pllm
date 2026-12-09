@@ -53,6 +53,7 @@ pub fn with_live_lease<T>(client: &mut Client, operation: impl FnOnce(&mut Clien
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FixationEvent {
+    DependentBatchFixed,
     FirstOriginalFixed,
     DependentNoise,
     OriginalsFixed,
