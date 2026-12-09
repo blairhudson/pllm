@@ -250,9 +250,28 @@ impl ValidatedPublication {
     /// Copies public server-owned buffers; private state is never shared.
     /// The shared allocation meter contains only resource counters.
     pub fn split(self) -> Result<(Client, Server)> {
+        self.split_inner(None)
+    }
+
+    /// Domain-bind a fresh session to an independently checked public context.
+    /// The publication field in protocol headers remains the algebra digest.
+    pub fn split_with_context(self, context: [u8; 32]) -> Result<(Client, Server)> {
+        self.split_inner(Some(context))
+    }
+
+    fn split_inner(self, context: Option<[u8; 32]>) -> Result<(Client, Server)> {
         let mut session = [0; 32];
         getrandom::fill(&mut session).map_err(|_| Error::Randomness)?;
         let m = self.material;
+        if let Some(context) = context {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(b"pllm.maverick.context-session.v1\0");
+            hash.update(context);
+            hash.update(m.binding);
+            hash.update(session);
+            session = hash.finalize().into();
+        }
         let server = Server {
             memory: m.memory.clone(),
             matrices: [

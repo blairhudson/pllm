@@ -9,6 +9,9 @@ use pllm_core::maverick_batch::window_plan::{
 use pllm_core::maverick_batch::{BATCH_SIZE, DIMENSION};
 use pllm_models::ModelOperator;
 
+#[path = "maverick_tile_pair.rs"]
+pub(super) mod tile_pair;
+
 #[derive(Debug)]
 pub(super) enum JoinError {
     Source(Error),
@@ -122,19 +125,19 @@ impl LayerCatalog<'_> {
         {
             return Err(Error::Binding);
         }
-        Ok(Fp8Projection(tensor))
+        Ok(Fp8Projection(tensor, record))
     }
 }
 
 /// A D32 projection from this catalog's original reader. The host manifest
 /// only admits E4M3FN under D32; it does not imply honest no-wrap for an input.
-pub(super) struct Fp8Projection<'r>(RawTensor<'r>);
+pub(super) struct Fp8Projection<'r>(RawTensor<'r>, OriginalMatrix);
 
 pub(super) struct Fp8Tile<'p, 'r> {
     window: SourceWindow,
     weights: [u8; DIMENSION * DIMENSION],
     scales: [u16; 1],
-    _projection: &'p Fp8Projection<'r>,
+    projection: &'p Fp8Projection<'r>,
     _charge: OwnedExternalCharge,
 }
 
@@ -190,7 +193,7 @@ impl<'r> Fp8Projection<'r> {
             },
             weights: [0; DIMENSION * DIMENSION],
             scales: [scale],
-            _projection: self,
+            projection: self,
             _charge: charge,
         };
         for (local, output) in tile.weights.chunks_exact_mut(DIMENSION).enumerate() {

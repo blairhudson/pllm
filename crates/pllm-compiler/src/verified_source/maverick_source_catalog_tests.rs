@@ -1,7 +1,7 @@
 use super::super::raw_fixture::{Fixture, Tensor};
 use super::*;
 
-struct Host(RawHost);
+pub(super) struct Host(pub(super) RawHost);
 
 impl Drop for Host {
     fn drop(&mut self) {
@@ -30,7 +30,7 @@ fn seal(config: &[u8]) -> (Host, Vec<usize>) {
     seal_fixture(Fixture::from_config(config), config)
 }
 
-fn seal_fixture(mut fixture: Fixture, config: &[u8]) -> (Host, Vec<usize>) {
+pub(super) fn seal_fixture(mut fixture: Fixture, config: &[u8]) -> (Host, Vec<usize>) {
     let mut experiment: serde_json::Value = serde_json::from_slice(fixture.experiment).unwrap();
     experiment["budget"]["max_input_tokens"] = 8.into();
     let experiment = serde_json::to_vec(&experiment).unwrap();
@@ -240,7 +240,7 @@ fn coefficient_pattern(row: usize, column: usize) -> usize {
     ((row * 37 + column * 11) ^ (row / 3 + column / 5)) % FP8_BYTES.len()
 }
 
-fn d32_fixture() -> (Fixture, Vec<u8>) {
+pub(super) fn d32_fixture() -> (Fixture, Vec<u8>) {
     let mut config: serde_json::Value = serde_json::from_slice(LAYER_CONFIG).unwrap();
     config["quantization_config"] = serde_json::json!({
         "quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]
@@ -311,6 +311,14 @@ fn d32_fixture() -> (Fixture, Vec<u8>) {
     assert_eq!(fixture.tensors.len(), descriptors);
     fixture.reemit(body).unwrap();
     (fixture, config)
+}
+
+pub(super) fn oracle_q8(row: usize, column: usize) -> i64 {
+    // Exact rational E4M3FN numerator over 512, independent of import.
+    let numerator = [1, 3, 512, -256, -768, 384][coefficient_pattern(row, column)];
+    let scale = 1 << (2 * (row / 128) + column / 128);
+    let twice_q8 = numerator * scale;
+    twice_q8 / 2 + i64::from(twice_q8 % 4 == 3)
 }
 
 fn oracle_bf16(dot: i64) -> u16 {
@@ -404,11 +412,7 @@ fn d32_sealed_projection_matches_exact_dense_integer_oracle_across_scale_boundar
     for (row, output) in dense.iter_mut().enumerate() {
         let mut component_bound = 0;
         for column in 0..AXIS {
-            // Exact rational E4M3FN numerator over 512, independent of import.
-            let numerator = [1, 3, 512, -256, -768, 384][coefficient_pattern(row, column)];
-            let scale = 1 << (2 * (row / 128) + column / 128);
-            let twice_q8 = numerator * scale;
-            let q8 = twice_q8 / 2 + i64::from(twice_q8 % 4 == 3);
+            let q8 = oracle_q8(row, column);
             let input = [256, 128, -192, 64][column % 4];
             let term = q8 * input;
             *output += term;

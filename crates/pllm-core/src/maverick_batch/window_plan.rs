@@ -103,6 +103,11 @@ impl CapsuleGrid {
         self.batches
     }
 
+    /// Descriptive total across all pairs; no execution admission or barrier.
+    pub fn claim_count(self) -> Result<u64> {
+        mul(self.batches, BATCH_SIZE as u64)
+    }
+
     /// Output rows, input columns, then adjacent position pairs. Extents are
     /// half-open and full-size; no padding, dropped remainder, or transpose.
     pub fn batch(self, ordinal: u64) -> Result<(CapsuleTile, [u64; BATCH_SIZE])> {
