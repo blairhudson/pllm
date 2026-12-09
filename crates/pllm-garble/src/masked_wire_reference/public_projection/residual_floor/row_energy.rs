@@ -5,8 +5,11 @@ use crate::{
     shared_allocation::Lease,
 };
 
+pub mod retained;
+
 const BOUND: u64 = 1 << 19;
 const RING: u64 = 1 << OUTPUT_BITS;
+const GUARD: u64 = 1;
 const ENERGY_OUTPUT: &[u8; 8] = b"PLLMPJ06";
 
 /// Per-role product channel cost, excluding length prefixes and the row ACK.
@@ -47,7 +50,7 @@ fn energy_limit(width: usize) -> Result<u64, Error> {
     frame_bytes(width)?;
     (width as u64)
         .checked_mul(BOUND * BOUND)
-        .and_then(|energy| energy.checked_add(1))
+        .and_then(|energy| energy.checked_add(GUARD))
         .filter(|&energy| energy < RING)
         .ok_or(Error::Domain)
 }
@@ -111,7 +114,7 @@ impl EnergyRelease<'_> {
             OUTPUT_BITS,
         )?;
         let energy = words.next().ok_or(Error::Context)?.wrapping_sub(*self.mask) & (RING - 1);
-        if !(1..=self.limit).contains(&energy) {
+        if !(GUARD..=self.limit).contains(&energy) {
             return Err(Error::Domain);
         }
         Ok(energy)
@@ -130,29 +133,7 @@ impl ProjectionRow<'_, '_> {
             .reserve(size_of::<EnergyRelease<'_>>())
             .map_err(arithmetic_error)?;
         let (wire, release, addend) = self.prepare_floor_input(residual_q24)?;
-        let mut tiles = Vec::with_capacity(release.masks.len().div_ceil(MAX_LANES));
-        let mut mask = Zeroizing::new(0u64);
-        for (index, input) in release.masks.chunks(MAX_LANES).enumerate() {
-            let context = wire.context(index)?;
-            let (output, floor) = arithmetic::material::issue_for_channel(
-                profile(input.len()),
-                context,
-                input,
-                budget,
-            )
-            .map_err(arithmetic_error)?;
-            let (squares, product) = product::channel::issue(
-                product_context(context),
-                output.values(),
-                output.values(),
-                budget,
-            )
-            .map_err(arithmetic_error)?;
-            for &word in squares.values() {
-                *mask = mask.wrapping_add(word) & (RING - 1);
-            }
-            tiles.push(TilePackets { floor, product });
-        }
+        let (tiles, mask) = issue_tiles(&wire, &release.masks, budget, |_| {})?;
         Ok(Material {
             addend,
             tiles,
@@ -173,47 +154,90 @@ impl ProjectionRow<'_, '_> {
         role: u8,
         addend: &[u8],
         budget: &arithmetic::Budget,
-        mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
-        mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+        read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+        exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
         energy_limit(self.projection.outputs)?;
         let (wire, residual) = self.channel_floor_input(addend)?;
-        let mut energy = Zeroizing::new([1u64]);
-        for (index, input) in residual.masks.chunks(MAX_LANES).enumerate() {
-            let context = wire.context(index)?;
-            let floor = evaluate_floor_tile(
-                profile(input.len()),
-                context,
-                role,
-                input,
-                budget,
-                &mut read,
-                &mut exchange,
-            )?;
-            let mut party = product::channel::receive(
-                product_context(context),
-                input.len(),
-                role,
-                budget,
-                &mut read,
-            )
-            .map_err(arithmetic_error)?;
-            let share = party
-                .begin(floor.values(), floor.values())
-                .map_err(arithmetic_error)?;
-            let incoming = exchange(share.as_bytes(), tile_cost(input.len())?.peer_bytes)?;
-            let squares = party.finish(&incoming).map_err(arithmetic_error)?;
-            for &word in squares.values() {
-                energy[0] = energy[0].wrapping_add(word) & (RING - 1);
-            }
-        }
+        let energy = evaluate_tiles(&wire, &residual.masks, role, budget, read, exchange, |_| {})?;
         Ok(Zeroizing::new(frame(
             ENERGY_OUTPUT,
             &wire.binding,
             &wire.nonce,
-            &*energy,
+            &[*energy],
         )))
     }
+}
+
+fn issue_tiles<'b>(
+    wire: &Wire,
+    inputs: &[u64],
+    budget: &'b arithmetic::Budget,
+    mut retain: impl FnMut(arithmetic::OutputMasks<'b>),
+) -> Result<(Vec<TilePackets<'b>>, Zeroizing<u64>), Error> {
+    let mut tiles = Vec::with_capacity(inputs.len().div_ceil(MAX_LANES));
+    let mut mask = Zeroizing::new(0u64);
+    for (index, input) in inputs.chunks(MAX_LANES).enumerate() {
+        let context = wire.context(index)?;
+        let (output, floor) =
+            arithmetic::material::issue_for_channel(profile(input.len()), context, input, budget)
+                .map_err(arithmetic_error)?;
+        let (squares, product) = product::channel::issue(
+            product_context(context),
+            output.values(),
+            output.values(),
+            budget,
+        )
+        .map_err(arithmetic_error)?;
+        for &word in squares.values() {
+            *mask = mask.wrapping_add(word) & (RING - 1);
+        }
+        retain(output);
+        tiles.push(TilePackets { floor, product });
+    }
+    Ok((tiles, mask))
+}
+
+fn evaluate_tiles<'b>(
+    wire: &Wire,
+    inputs: &[u64],
+    role: u8,
+    budget: &'b arithmetic::Budget,
+    mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+    mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+    mut retain: impl FnMut(arithmetic::MaskedOutput<'b>),
+) -> Result<Zeroizing<u64>, Error> {
+    let mut energy = Zeroizing::new(GUARD);
+    for (index, input) in inputs.chunks(MAX_LANES).enumerate() {
+        let context = wire.context(index)?;
+        let floor = evaluate_floor_tile(
+            profile(input.len()),
+            context,
+            role,
+            input,
+            budget,
+            &mut read,
+            &mut exchange,
+        )?;
+        let mut party = product::channel::receive(
+            product_context(context),
+            input.len(),
+            role,
+            budget,
+            &mut read,
+        )
+        .map_err(arithmetic_error)?;
+        let share = party
+            .begin(floor.values(), floor.values())
+            .map_err(arithmetic_error)?;
+        let incoming = exchange(share.as_bytes(), tile_cost(input.len())?.peer_bytes)?;
+        let squares = party.finish(&incoming).map_err(arithmetic_error)?;
+        for &word in squares.values() {
+            *energy = energy.wrapping_add(word) & (RING - 1);
+        }
+        retain(floor);
+    }
+    Ok(energy)
 }
 
 #[cfg(test)]
