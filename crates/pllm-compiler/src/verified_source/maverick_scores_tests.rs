@@ -1,10 +1,14 @@
 use super::super::super::super::super::super::super::tests::{leave_reader_work, pay_sibling};
+use super::super::super::super::super::super::tests::{oracle_bf16, oracle_q8};
 use super::super::super::super::super::super::{join_layer, MAX_PROGRAM_BYTES};
 use super::super::super::super::tests::{
-    accepted_norm, identity_codes, seal_distinct_norm_fixture, used,
+    accepted_norm, fixture_norm_words, identity_codes, q8_word, seal_distinct_norm_fixture, used,
 };
 use super::*;
 use serde_json::json;
+
+#[path = "maverick_o_numeric_tests.rs"]
+mod o_numeric;
 
 // python -m benchmarks.research.maverick_rotary_fixture_oracle
 const EXPECTED: ScoreWords = [

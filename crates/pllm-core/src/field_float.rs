@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub mod column_partials;
+pub mod integer_interval;
 pub mod window_linear;
 
 mod rsqrt;
@@ -348,12 +349,22 @@ pub fn decode_reply_bf16(residue: u32) -> Result<u16, Error> {
     } else {
         i64::from(residue) - i64::from(CODED_LINEAR_FIELD)
     };
-    if centered == 0 {
+    round_scaled_integer_bf16(centered, 16)
+}
+
+/// Round `value * 2^-fractional_bits` directly to BF16, ties to even.
+/// Up to 126 fractional bits are supported so every nonzero i64 is BF16-normal.
+/// Integer zero becomes positive zero.
+fn round_scaled_integer_bf16(value: i64, fractional_bits: u32) -> Result<u16, Error> {
+    if fractional_bits > 126 {
+        return Err(Error::IntegerRange);
+    }
+    if value == 0 {
         return Ok(0);
     }
-    let magnitude = centered.unsigned_abs();
+    let magnitude = value.unsigned_abs();
     let high = 63 - magnitude.leading_zeros();
-    let mut unbiased = high as i32 - 16;
+    let mut unbiased = high as i32 - fractional_bits as i32;
     let mut significand = if high > 7 {
         div_round_ties_even_i128(i128::from(magnitude), 1_i128 << (high - 7)) as u16
     } else {
@@ -363,8 +374,7 @@ pub fn decode_reply_bf16(residue: u32) -> Result<u16, Error> {
         significand = 128;
         unbiased += 1;
     }
-    // Every nonzero canonical reply /65536 is BF16-normal, within [-15360,15360].
-    Ok((u16::from(centered < 0) << 15) | (((unbiased + 127) as u16) << 7) | (significand & 127))
+    Ok((u16::from(value < 0) << 15) | (((unbiased + 127) as u16) << 7) | (significand & 127))
 }
 
 /// Method-neutral [output,input] tiled source geometry. No edge-block padding.

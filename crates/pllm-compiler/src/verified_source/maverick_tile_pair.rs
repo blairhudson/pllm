@@ -201,14 +201,8 @@ impl<'p, 'r> Fp8Tile<'p, 'r> {
         matrix: &mut [u32; WORDS],
         row_sums: &mut [u64],
     ) -> Result<(), PairError> {
-        let [rows, columns] = self.projection.0.shape();
-        let (window, weights, scales) = self.numeric();
         let mut q8 = Zeroizing::new([0_i64; WORDS]);
-        Block128Geometry::new(rows, columns)
-            .and_then(|geometry| {
-                geometry.import_q8_window(window, weights, scales, &mut *q8, IMPORT_WORK)
-            })
-            .map_err(|_| CapsuleError::Field)?;
+        self.import_q8(&mut q8)?;
         for (row, sum) in q8.chunks_exact(DIMENSION).zip(row_sums) {
             *sum = row
                 .iter()
@@ -220,6 +214,16 @@ impl<'p, 'r> Fp8Tile<'p, 'r> {
             *out = q8_to_field(word);
         }
         Ok(())
+    }
+
+    fn import_q8(&self, output: &mut [i64; WORDS]) -> Result<(), CapsuleError> {
+        let [rows, columns] = self.projection.0.shape();
+        let (window, weights, scales) = self.numeric();
+        Block128Geometry::new(rows, columns)
+            .and_then(|geometry| {
+                geometry.import_q8_window(window, weights, scales, output, IMPORT_WORK)
+            })
+            .map_err(|_| CapsuleError::Field)
     }
 }
 
