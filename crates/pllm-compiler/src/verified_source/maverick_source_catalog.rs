@@ -1,10 +1,12 @@
 //! Inactive M-X-I source join. Only a sealed original reader can issue this
-//! catalog. The resulting inventory describes windows; it admits no execution.
+//! catalog. Source-bound numeric tiles are clear projection inputs only;
+//! this module admits no delegated execution or publication.
 use super::*;
+use pllm_core::field_float::window_linear::SourceWindow;
 use pllm_core::maverick_batch::window_plan::{
     CapsuleGrid, CapsuleTile, Inventory, OriginalMatrix, Refused, Summary, Use, MAX_RECORDS,
 };
-use pllm_core::maverick_batch::BATCH_SIZE;
+use pllm_core::maverick_batch::{BATCH_SIZE, DIMENSION};
 use pllm_models::ModelOperator;
 
 #[derive(Debug)]
@@ -104,6 +106,143 @@ impl LayerCatalog<'_> {
         }
         Err(JoinError::Planner(Refused::Order))
     }
+
+    pub(super) fn fp8_projection(&self, ordinal: usize) -> Result<Fp8Projection<'_>, Error> {
+        let reader = self.originals.reader;
+        // The catalog owns the control slots; price each lookup and extent
+        // rebind independently of the RawReader::weight admission.
+        reader.prepay_bootstrap(4096 + self.originals.matrices.len() as u64 * 128)?;
+        let tensor = reader.weight(RawGraph::Prefill, ordinal)?;
+        let (record, dtype) =
+            bind_tensor(reader, &tensor, self.originals.plan, Use::EightPositions)?;
+        if dtype != raw::RawScalarType::E4m3Fn
+            || !self.originals.matrices.iter().any(|original| {
+                original.operation == record.operation && original.source == record.source
+            })
+        {
+            return Err(Error::Binding);
+        }
+        Ok(Fp8Projection(tensor))
+    }
+}
+
+/// A D32 projection from this catalog's original reader. The host manifest
+/// only admits E4M3FN under D32; it does not imply honest no-wrap for an input.
+pub(super) struct Fp8Projection<'r>(RawTensor<'r>);
+
+pub(super) struct Fp8Tile<'p, 'r> {
+    window: SourceWindow,
+    weights: [u8; DIMENSION * DIMENSION],
+    scales: [u16; 1],
+    _projection: &'p Fp8Projection<'r>,
+    _charge: OwnedExternalCharge,
+}
+
+impl Fp8Tile<'_, '_> {
+    pub(super) fn numeric(&self) -> (SourceWindow, &[u8], &[u16]) {
+        (self.window, &self.weights, &self.scales)
+    }
+}
+
+impl Drop for Fp8Tile<'_, '_> {
+    fn drop(&mut self) {
+        self.weights.fill(0);
+        self.scales.fill(0);
+    }
+}
+
+const TILE_CONTROL_BYTES: usize = layout_sum([
+    layout_mul(4, size_of::<Fp8Tile<'static, 'static>>()),
+    layout_mul(4, size_of::<Result<Fp8Tile<'static, 'static>, Error>>()),
+    layout_mul(4, size_of::<LegacyReaderInspection<'static>>()),
+    layout_mul(4, size_of::<RawRegistration<'static>>()),
+    RAW_SHARED_IO_CONTROL_BYTES,
+    layout_mul(64, size_of::<usize>()),
+]);
+const TILE_WORK: u64 = layout_work(layout_add(layout_mul(2, TILE_CONTROL_BYTES), 4 * FRAME));
+
+impl<'r> Fp8Projection<'r> {
+    pub(super) fn tile(&self, row: usize, column: usize) -> Result<Fp8Tile<'_, 'r>, Error> {
+        self.0.reader.prepay_bootstrap(128)?;
+        let [rows, columns] = self.0.shape();
+        if row % DIMENSION != 0
+            || column % DIMENSION != 0
+            || plus(row, DIMENSION)? > rows
+            || plus(column, DIMENSION)? > columns
+        {
+            return Err(Error::Shape);
+        }
+        let operation = self.0.reader.begin_operation()?;
+        let (charge, scale) = {
+            let inspection = operation.inspect()?;
+            let parts = inspection.parts();
+            let charge = admit_reader(&parts, TILE_CONTROL_BYTES, TILE_WORK)?;
+            let scale = self.scale_at(&parts, row, column)?;
+            (charge, scale)
+        };
+        operation.commit()?;
+        let mut tile = Fp8Tile {
+            window: SourceWindow {
+                row_start: row,
+                rows: DIMENSION,
+                column_start: column,
+                columns: DIMENSION,
+            },
+            weights: [0; DIMENSION * DIMENSION],
+            scales: [scale],
+            _projection: self,
+            _charge: charge,
+        };
+        for (local, output) in tile.weights.chunks_exact_mut(DIMENSION).enumerate() {
+            let offset = plus(mul(plus(row, local)?, columns)?, column)?;
+            let window = self
+                .0
+                .read(u64::try_from(offset).map_err(|_| Error::Bounds)?, DIMENSION)?;
+            output.copy_from_slice(window.bytes());
+        }
+        Ok(tile)
+    }
+
+    // Scale selection is inseparable from the sealed weight and its global
+    // coordinates. No caller-provided scale name, offset or numeric buffer.
+    fn scale_at(
+        &self,
+        parts: &RawRegistration<'_>,
+        row: usize,
+        column: usize,
+    ) -> Result<u16, Error> {
+        let inventory = &parts.physical.inventory;
+        let weight = inventory.tensors.get(self.0.tensor).ok_or(Error::Binding)?;
+        let index = weight.scale_index.ok_or(Error::Binding)?;
+        let scale = inventory.tensors.get(index).ok_or(Error::Binding)?;
+        check_scale(weight, scale)?;
+        let [rows, columns] = self.0.shape();
+        let cell =
+            raw::block128_scale_index(rows, columns, row, column).map_err(|_| Error::Shape)?;
+        let offset = u64::try_from(mul(cell, 2)?).map_err(|_| Error::Bounds)?;
+        let end = offset.checked_add(2).ok_or(Error::Bounds)?;
+        if end > scale.end.checked_sub(scale.begin).ok_or(Error::Bounds)? {
+            return Err(Error::Bounds);
+        }
+        let backing = parts.physical.files.get(scale.file).ok_or(Error::Binding)?;
+        let file = backing.file.as_ref().ok_or(Error::Binding)?;
+        let original = backing.original.upgrade().ok_or(Error::Binding)?;
+        let pin = inventory.files.get(scale.file).ok_or(Error::Binding)?;
+        if !Arc::ptr_eq(&original, file) || file.size() != pin.size {
+            return Err(Error::Binding);
+        }
+        let position = data_start(file)?
+            .checked_add(scale.begin)
+            .and_then(|start| start.checked_add(offset))
+            .ok_or(Error::Bounds)?;
+        if position.checked_add(2).is_none_or(|end| end > file.size()) {
+            return Err(Error::Bounds);
+        }
+        let mut bytes = [0; 2];
+        file.read_unformatted(position, &mut bytes)
+            .map_err(|_| Error::Binding)?;
+        Ok(u16::from_le_bytes(bytes))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -125,6 +264,7 @@ const CONTROL_BYTES: usize = layout_sum([
     layout_mul(4, size_of::<Result<LayerCatalog<'static>, JoinError>>()),
     layout_mul(4, size_of::<CapsuleGrid>()),
     layout_mul(4, size_of::<Result<LayerBatch<'static>, JoinError>>()),
+    layout_mul(4, size_of::<Result<Fp8Projection<'static>, Error>>()),
     layout_mul(4, size_of::<Inventory<'static>>()),
     layout_mul(4, size_of::<Result<Inventory<'static>, Refused>>()),
     layout_mul(4, size_of::<Sha256>()),

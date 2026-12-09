@@ -1,4 +1,4 @@
-use super::super::raw_fixture::Fixture;
+use super::super::raw_fixture::{Fixture, Tensor};
 use super::*;
 
 struct Host(RawHost);
@@ -11,10 +11,8 @@ impl Drop for Host {
     }
 }
 
-fn sealed() -> (Host, Vec<usize>) {
-    // Qwen3 lowers to bias-free projections. Qwen2 has Q/K/V biases even
-    // when the fixture config sets attention_bias to false.
-    let config = br#"{
+// Bias-free body; Qwen2 has Q/K/V biases even with attention_bias false.
+const LAYER_CONFIG: &[u8] = br#"{
         "model_type":"qwen3","hidden_size":256,"intermediate_size":128,
         "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
         "head_dim":128,"vocab_size":256,"max_position_embeddings":16,
@@ -23,11 +21,16 @@ fn sealed() -> (Host, Vec<usize>) {
         "use_cache":true,"use_sliding_window":false,"max_window_layers":1,
         "layer_types":["full_attention"]
     }"#;
-    seal(config)
+
+fn sealed() -> (Host, Vec<usize>) {
+    seal(LAYER_CONFIG)
 }
 
 fn seal(config: &[u8]) -> (Host, Vec<usize>) {
-    let mut fixture = Fixture::from_config(config);
+    seal_fixture(Fixture::from_config(config), config)
+}
+
+fn seal_fixture(mut fixture: Fixture, config: &[u8]) -> (Host, Vec<usize>) {
     let mut experiment: serde_json::Value = serde_json::from_slice(fixture.experiment).unwrap();
     experiment["budget"]["max_input_tokens"] = 8.into();
     let experiment = serde_json::to_vec(&experiment).unwrap();
@@ -183,6 +186,10 @@ fn sealed_layer_geometry_covers_all_originals_tiles_and_pairs_in_order() {
     let prefill = join(&reader, [2; 32], &ordinals).unwrap();
     let layer = join_layer(&reader, [2; 32], 0, &ordinals[..7]).unwrap();
     assert_eq!(layer.body_dtype(), BodyDtype::IneligibleBf16);
+    assert!(matches!(
+        layer.fp8_projection(ordinals[0]),
+        Err(Error::Binding)
+    ));
     assert_eq!((layer.tile_count(), layer.batch_count()), (72, 288));
     let mut ordinal = 0;
     for (index, (rows, columns)) in [
@@ -224,6 +231,252 @@ fn sealed_layer_geometry_covers_all_originals_tiles_and_pairs_in_order() {
         layer.batch(ordinal),
         Err(JoinError::Planner(Refused::Order))
     ));
+}
+
+const FP8_BYTES: [u8; 6] = [0x01, 0x03, 0x38, 0xb0, 0xbc, 0x34];
+const BF16_SCALES: [u16; 4] = [0x3f80, 0x4000, 0x4080, 0x4100];
+
+fn coefficient_pattern(row: usize, column: usize) -> usize {
+    ((row * 37 + column * 11) ^ (row / 3 + column / 5)) % FP8_BYTES.len()
+}
+
+fn d32_fixture() -> (Fixture, Vec<u8>) {
+    let mut config: serde_json::Value = serde_json::from_slice(LAYER_CONFIG).unwrap();
+    config["quantization_config"] = serde_json::json!({
+        "quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [128, 128]
+    });
+    let config = serde_json::to_vec(&config).unwrap();
+    let mut fixture = Fixture::from_config(&config);
+    let descriptors = fixture.tensors.len() + 7;
+    let capacity = fixture.tensors.last().unwrap().end as usize + 7 * 8;
+    fixture.reserve_edit(descriptors, capacity).unwrap();
+    fixture.recipe = "D32".into();
+    let shard = &fixture.files[2].1;
+    let data = 8 + u64::from_le_bytes(shard[..8].try_into().unwrap()) as usize;
+    let ops = &fixture
+        .seed
+        .as_ref()
+        .unwrap()
+        .original
+        .plan()
+        .prefill
+        .operations;
+    let mut body = exact_vec(capacity).unwrap();
+    // Append derived scales after all original tensors so there is no staging
+    // vector or caller-supplied list of projection names.
+    for tensor in &mut fixture.tensors {
+        let begin = body.len() as u64;
+        if ops.iter().any(|op| {
+            op.operator == ModelOperator::Linear
+                && op.attributes["weight"].as_str() == Some(&tensor.name)
+        }) {
+            let [rows, columns] = tensor.shape[..] else {
+                panic!("expected a projection matrix");
+            };
+            tensor.dtype = "F8_E4M3".into();
+            tensor.scale = Some(format!("{}.scale", tensor.name));
+            for row in 0..rows {
+                for column in 0..columns {
+                    body.push(FP8_BYTES[coefficient_pattern(row, column)]);
+                }
+            }
+        } else {
+            body.extend_from_slice(
+                &shard[data + tensor.begin as usize..data + tensor.end as usize],
+            );
+        }
+        tensor.begin = begin;
+        tensor.end = body.len() as u64;
+    }
+    let originals = fixture.tensors.len();
+    for index in 0..originals {
+        let tensor = &fixture.tensors[index];
+        let Some(name) = tensor.scale.clone() else {
+            continue;
+        };
+        let shape = vec![tensor.shape[0] / 128, tensor.shape[1] / 128];
+        let begin = body.len() as u64;
+        for word in &BF16_SCALES[..shape[0] * shape[1]] {
+            body.extend_from_slice(&word.to_le_bytes());
+        }
+        fixture.tensors.push(Tensor {
+            name,
+            shape,
+            dtype: "BF16".into(),
+            begin,
+            end: body.len() as u64,
+            scale: None,
+        });
+    }
+    assert_eq!(fixture.tensors.len(), descriptors);
+    fixture.reemit(body).unwrap();
+    (fixture, config)
+}
+
+fn oracle_bf16(dot: i64) -> u16 {
+    if dot == 0 {
+        return 0;
+    }
+    let magnitude = dot.unsigned_abs();
+    let highest = magnitude.ilog2();
+    let significand = if highest < 7 {
+        magnitude << (7 - highest)
+    } else {
+        let denominator = 1 << (highest - 7);
+        let quotient = magnitude / denominator;
+        let remainder = magnitude % denominator;
+        quotient
+            + u64::from(
+                remainder * 2 > denominator || (remainder * 2 == denominator && quotient % 2 == 1),
+            )
+    };
+    (u16::from(dot < 0) << 15) | ((((highest + 111) * 128) as u16) + significand as u16 - 128)
+}
+
+#[test]
+fn d32_sealed_projection_matches_exact_dense_integer_oracle_across_scale_boundaries() {
+    use pllm_core::field_float::{
+        window_linear::{BandScratch, LinearSession, QuantizedInput},
+        Block128Geometry,
+    };
+
+    const AXIS: usize = 256;
+    const P: i64 = 2_013_265_921;
+    const H: i64 = (P - 1) / 2;
+    let (fixture, config) = d32_fixture();
+    let (host, ordinals) = seal_fixture(fixture, &config);
+    let reader = host.0.claim_reader().unwrap();
+    let layer = join_layer(&reader, [2; 32], 0, &ordinals[..7]).unwrap();
+    assert_eq!(layer.body_dtype(), BodyDtype::BlockScaledE4m3Fn);
+    assert!(matches!(
+        layer.fp8_projection(ordinals[7]),
+        Err(Error::Binding)
+    ));
+    let projection = layer.fp8_projection(ordinals[0]).unwrap();
+    assert_eq!(projection.0.shape(), [AXIS, AXIS]);
+    assert!(matches!(projection.tile(0, 65), Err(Error::Shape)));
+
+    let geometry = Block128Geometry::new(AXIS, AXIS).unwrap();
+    let record = layer.batch(0).unwrap().original;
+    let grid = CapsuleGrid::new(record).unwrap();
+    assert_eq!(grid.tile_count(), 16);
+    let charged_bytes = || {
+        host.0
+            .root
+            .inspect_host()
+            .unwrap()
+            .parts()
+            .final_custody
+            .root
+            .budget()
+            .used_bytes()
+    };
+    let baseline = charged_bytes();
+    let tile = projection.tile(128, 128).unwrap();
+    assert_eq!(
+        charged_bytes() - baseline,
+        TILE_CONTROL_BYTES + size_of::<OwnedExternalCharge>()
+    );
+    drop(tile);
+    assert_eq!(charged_bytes(), baseline);
+
+    // Work limits and privately staged scratch are also covered for this
+    // clear test consumer, separately from each source window's own charge.
+    let numeric_work = LinearSession::required_work(geometry).unwrap();
+    let numeric_scratch = {
+        let inspection = reader.inspect_idle().unwrap();
+        admit_reader(
+            &inspection.parts(),
+            layout_sum([
+                4 * size_of::<[u32; AXIS]>(), // input, tentative/output, band input
+                2 * size_of::<[u16; AXIS]>(), // BF16 input and output
+                size_of::<[i64; AXIS]>(),     // independent dense result
+                size_of::<[u32; DIMENSION]>(),
+                size_of::<[i64; DIMENSION * DIMENSION]>(),
+                16 * size_of::<LinearSession<'static, 'static>>(), // test control and moves
+            ]),
+            (numeric_work + 3 * AXIS) as u64,
+        )
+        .unwrap()
+    };
+    let input_bf16 = std::array::from_fn::<_, AXIS, _>(|j| [0x3f80, 0x3f00, 0xbf40, 0x3e80][j % 4]);
+    let mut dense = [0; AXIS];
+    for (row, output) in dense.iter_mut().enumerate() {
+        let mut component_bound = 0;
+        for column in 0..AXIS {
+            // Exact rational E4M3FN numerator over 512, independent of import.
+            let numerator = [1, 3, 512, -256, -768, 384][coefficient_pattern(row, column)];
+            let scale = 1 << (2 * (row / 128) + column / 128);
+            let twice_q8 = numerator * scale;
+            let q8 = twice_q8 / 2 + i64::from(twice_q8 % 4 == 3);
+            let input = [256, 128, -192, 64][column % 4];
+            let term = q8 * input;
+            *output += term;
+            component_bound += term.abs();
+        }
+        // Exact component certificate for this source and this BF16 input.
+        assert!(component_bound <= H);
+    }
+    assert!(dense.iter().any(|&dot| dot > 0));
+    assert!(dense.iter().any(|&dot| dot < 0));
+
+    let mut input_words = [0; AXIS];
+    let mut tentative = [0; AXIS];
+    let mut field = [0; AXIS];
+    let mut bf16 = [0; AXIS];
+    let mut band_input = [0; AXIS];
+    let mut sums = [0; DIMENSION];
+    let mut coefficients = [0; DIMENSION * DIMENSION];
+    let input = QuantizedInput::new(geometry, &input_bf16, &mut input_words, 3 * AXIS).unwrap();
+    let mut session =
+        LinearSession::new(&input, &mut tentative, &mut field, &mut bf16, numeric_work).unwrap();
+    let mut ordinal = 0;
+    for row in (0..AXIS).step_by(DIMENSION) {
+        let mut band = session
+            .band(
+                geometry,
+                &input,
+                row,
+                DIMENSION,
+                BandScratch {
+                    input: &mut band_input,
+                    sums: &mut sums,
+                    coefficients: &mut coefficients,
+                },
+            )
+            .unwrap();
+        for column in (0..AXIS).step_by(DIMENSION) {
+            let batch = layer.batch(ordinal).unwrap();
+            assert_eq!(batch.original.operation, record.operation);
+            let tile = projection
+                .tile(batch.tile.row as usize, batch.tile.column as usize)
+                .unwrap();
+            let (window, weights, scales) = tile.numeric();
+            assert_eq!(scales, &[BF16_SCALES[2 * (row / 128) + column / 128]]);
+            band = band.append_fp8(window, weights, scales).unwrap();
+            ordinal += 4; // This clear matvec tests one input, without role or pair execution.
+        }
+        session = band.finish().unwrap();
+    }
+    assert_eq!(ordinal, grid.batch_count());
+    let completed = session.finish().unwrap();
+    for (row, dot) in dense.into_iter().enumerate() {
+        assert_eq!(
+            completed.field[row],
+            dot.rem_euclid(P) as u32,
+            "field row {row}"
+        );
+        assert_eq!(completed.bf16[row], oracle_bf16(dot), "BF16 row {row}");
+    }
+    drop(input);
+    drop(numeric_scratch);
+}
+
+#[test]
+fn d31_manifest_cannot_bind_d32_fp8_payload() {
+    let (mut fixture, _) = d32_fixture();
+    fixture.recipe = "D31".into();
+    assert!(matches!(fixture.with_expected(|_| ()), Err(Error::Binding)));
 }
 
 #[test]
