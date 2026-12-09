@@ -19,6 +19,7 @@ unsafe extern "C" {
     fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize) -> u32;
     fn pllm_openfhe_inspect_refresh_plan(indices: *mut u32, count: usize) -> i32;
     fn pllm_openfhe_check_refresh_public_setup() -> i32;
+    fn pllm_openfhe_measure_refresh_key_generation(expected_automorphisms: usize) -> i32;
     fn pllm_openfhe_check_residual(
         inputs: *const f64,
         input_words: usize,
@@ -47,7 +48,8 @@ fn check_ingress() -> Result<(), &'static str> {
     }
     println!(
         "ingress: {SLOTS} slots matched, max_error={max_error:.3e}, \
-         exact_ciphertext_control=true, malformed_records_rejected=3"
+         exact_ciphertext_control=true, complex_conjugate_slots={SLOTS}, \
+         one_key_at_a_time=true, malformed_records_rejected=3"
     );
     Ok(())
 }
@@ -154,6 +156,18 @@ fn check_refresh_public_setup() -> Result<(), &'static str> {
     Ok(())
 }
 
+fn measure_refresh_key_generation() -> Result<(), &'static str> {
+    // The adapter generates and discards one serialized key at a time.
+    if unsafe { pllm_openfhe_measure_refresh_key_generation(REFRESH_AUTOMORPHISMS) } != 0 {
+        return Err("OpenFHE refresh key generation failed");
+    }
+    println!(
+        "refresh-keygen-setup: automorphisms={REFRESH_AUTOMORPHISMS}, \
+         relinearization=1, one_key_at_a_time=true, transforms_precomputed=false"
+    );
+    Ok(())
+}
+
 fn check_residual() -> Result<(), &'static str> {
     // Two full generated real-slot vectors per phase. Validate the full
     // fixture before creating the session and only write a complete reply.
@@ -202,9 +216,10 @@ fn main() -> ExitCode {
         [mode] if mode == "profile" => inspect_profile(),
         [mode] if mode == "refresh-plan" => inspect_refresh_plan(),
         [mode] if mode == "refresh-public-setup" => check_refresh_public_setup(),
+        [mode] if mode == "refresh-keygen-setup" => measure_refresh_key_generation(),
         [mode] if mode == "residual-add-v1" => check_residual(),
         _ => Err("usage: pllm-openfhe-refresh-probe \
-             <ingress|profile|refresh-plan|refresh-public-setup|residual-add-v1>"),
+              <ingress|profile|refresh-plan|refresh-public-setup|refresh-keygen-setup|residual-add-v1>"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

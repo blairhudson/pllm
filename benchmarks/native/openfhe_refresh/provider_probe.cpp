@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -27,6 +29,18 @@ void require(bool condition, const char* message) {
     if (!condition) {
         throw std::runtime_error(message);
     }
+}
+
+void require_no_evaluation_keys() {
+    require(Context::GetAllEvalAutomorphismKeys().empty() && Context::GetAllEvalMultKeys().empty(),
+            "unexpected evaluation-key registry entries");
+}
+
+EvalKey<DCRTPoly> generate_automorphism_key(const PrivateKey<DCRTPoly>& secret, uint32_t index) {
+    const auto context = secret->GetCryptoContext();
+    auto one_key = context->GetScheme()->EvalAutomorphismKeyGen(secret, {index});
+    require(one_key->size() == 1, "expected exactly one generated automorphism key");
+    return std::move(one_key->at(index));
 }
 
 std::string export_key(const EvalKey<DCRTPoly>& key) {
@@ -63,26 +77,40 @@ void check_ingress(const double* slots, double* decoded) {
     params.SetKeySwitchTechnique(HYBRID);
     params.SetNumLargeDigits(2);
     params.SetSecurityLevel(HEStd_128_classic);
+    params.SetCKKSDataType(COMPLEX);
     auto context = GenCryptoContext(params);
     context->Enable(PKE);
     context->Enable(KEYSWITCH);
     context->Enable(LEVELEDSHE);
     auto keys = context->KeyGen();
     const auto tag = keys.secretKey->GetKeyTag();
-    context->EvalMultKeyGen(keys.secretKey);
-    context->EvalRotateKeyGen(keys.secretKey, {1});
+    const auto rotation_index = context->FindAutomorphismIndex(1);
+    const auto conjugation_index = context->GetCyclotomicOrder() - 1;
     const std::vector<double> input(slots, slots + 8);
     auto encrypted = context->Encrypt(keys.publicKey, context->MakeCKKSPackedPlaintext(input));
-    auto control_rotated = context->EvalRotate(encrypted, 1);
+    std::vector<std::complex<double>> complex_input;
+    for (const auto slot : input) {
+        complex_input.emplace_back(slot, slot / 2);
+    }
+    auto encrypted_complex = context->Encrypt(keys.publicKey, context->MakeCKKSPackedPlaintext(complex_input));
+    using Rotations = std::map<uint32_t, EvalKey<DCRTPoly>>;
+    const auto stage_key = [&](uint32_t index, ConstCiphertext<DCRTPoly> ciphertext,
+                               Ciphertext<DCRTPoly>& control) {
+        Rotations single_key{{index, generate_automorphism_key(keys.secretKey, index)}};
+        require_no_evaluation_keys();
+        control = context->EvalAutomorphism(ciphertext, index, single_key);
+        return export_key(single_key.at(index));
+    };
+    Ciphertext<DCRTPoly> control_rotated, control_conjugated;
+    auto rotation_bytes = stage_key(rotation_index, encrypted, control_rotated);
+    auto conjugation_bytes = stage_key(conjugation_index, encrypted_complex, control_conjugated);
+    context->EvalMultKeyGen(keys.secretKey);
     auto control_squared = context->Rescale(context->EvalMult(control_rotated, control_rotated));
-    const auto rotation_index = context->FindAutomorphismIndex(1);
-    auto rotation_bytes = export_key(Context::GetEvalAutomorphismKeyMap(tag).at(rotation_index));
     auto mult_bytes = export_key(Context::GetEvalMultKeyVector(tag).at(0));
     const auto coefficient = Context::GetEvalMultKeyVector(tag).at(0)->GetBVector().back()
                                  .GetAllElements().back().GetValues().GetLength() - 1;
     const auto final_word = Context::GetEvalMultKeyVector(tag).at(0)->GetBVector().back()
                                 .GetAllElements().back()[coefficient];
-    Context::ClearEvalAutomorphismKeys(tag);
     Context::ClearEvalMultKeys(tag);
 
     auto malformed = mult_bytes;
@@ -100,11 +128,12 @@ void check_ingress(const double* slots, double* decoded) {
 
     auto mult = import_key(std::move(mult_bytes), context, tag);
     auto rotation = import_key(std::move(rotation_bytes), context, tag);
+    auto conjugation = import_key(std::move(conjugation_bytes), context, tag);
     require(mult->GetBVector().back().GetAllElements().back()[coefficient] == final_word,
             "last key coefficient changed");
-    using Rotations = std::map<uint32_t, EvalKey<DCRTPoly>>;
     auto map = std::make_shared<Rotations>();
     map->emplace(rotation_index, std::move(rotation));
+    map->emplace(conjugation_index, std::move(conjugation));
     Context::InsertEvalAutomorphismKey(std::move(map), tag);
     Context::InsertEvalMultKey({std::move(mult)}, tag);
 
@@ -118,9 +147,21 @@ void check_ingress(const double* slots, double* decoded) {
     require(context->Decrypt(keys.secretKey, squared, &output).isValid, "terminal decryption failed");
     const auto& actual = output->GetRealPackedValue();
     require(actual.size() == input.size(), "wrong output layout");
-    std::copy(actual.begin(), actual.end(), decoded);
+
+    auto conjugated = context->EvalAutomorphism(encrypted_complex, conjugation_index,
+                                                Context::GetEvalAutomorphismKeyMap(tag));
+    require(conjugated->GetElements() == control_conjugated->GetElements(),
+            "import changed the conjugate ciphertext");
+    require(context->Decrypt(keys.secretKey, conjugated, &output).isValid, "conjugate decryption failed");
+    const auto& complex_output = output->GetCKKSPackedValue();
+    require(complex_output.size() == complex_input.size(), "wrong complex output layout");
+    for (std::size_t index = 0; index < complex_output.size(); ++index) {
+        require(std::abs(complex_output[index] - std::conj(complex_input[index])) <= 1e-5,
+                "conjugate differs from the complex slot oracle");
+    }
     Context::ClearEvalMultKeys(tag);
     Context::ClearEvalAutomorphismKeys(tag);
+    std::copy(actual.begin(), actual.end(), decoded);
 }
 
 CryptoContext<DCRTPoly> refresh_context() {
@@ -158,11 +199,6 @@ uint32_t inspect_refresh_profile(uint64_t* limbs) {
     return qp->GetModulus().GetMSB();
 }
 
-void require_no_evaluation_keys() {
-    require(Context::GetAllEvalAutomorphismKeys().empty() && Context::GetAllEvalMultKeys().empty(),
-            "public setup unexpectedly populated evaluation-key registries");
-}
-
 CryptoContext<DCRTPoly> prepare_refresh_context() {
     auto context = refresh_context();
     context->Enable(FHE);
@@ -181,6 +217,26 @@ void inspect_refresh_plan(uint32_t* indices, std::size_t count) {
 void check_refresh_public_setup() {
     const auto context = prepare_refresh_context();
     context->EvalBootstrapPrecompute(refresh_slots);
+    require_no_evaluation_keys();
+}
+
+void measure_refresh_key_generation(std::size_t expected_automorphisms) {
+    auto context = prepare_refresh_context();
+    context->Enable(PKE);
+    context->Enable(KEYSWITCH);
+    context->Enable(LEVELEDSHE);
+    const auto indices = context->GetScheme()->EvalBootstrapKeyMapIndices(context, refresh_slots);
+    require(indices.size() == expected_automorphisms, "unexpected refresh key map size");
+    std::ofstream sink("/dev/null", std::ios::binary);
+    require(sink.is_open(), "could not open the key measurement sink");
+    const auto keys = context->KeyGen();
+    for (const auto index : indices) {
+        pllm::openfhe::write_eval_key(sink, generate_automorphism_key(keys.secretKey, index));
+        require_no_evaluation_keys();
+    }
+    pllm::openfhe::write_eval_key(sink, context->GetScheme()->EvalMultKeyGen(keys.secretKey));
+    sink.close();
+    require(!sink.fail(), "could not finish the key measurement sink");
     require_no_evaluation_keys();
 }
 
@@ -291,6 +347,18 @@ extern "C" int pllm_openfhe_inspect_refresh_plan(uint32_t* indices, std::size_t 
 extern "C" int pllm_openfhe_check_refresh_public_setup() noexcept {
     try {
         check_refresh_public_setup();
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_measure_refresh_key_generation(std::size_t expected_automorphisms) noexcept {
+    try {
+        measure_refresh_key_generation(expected_automorphisms);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

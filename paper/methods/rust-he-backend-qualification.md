@@ -274,7 +274,47 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
  algebra scratch, separate-role custody, and reservation through retirement
  remain prerequisites for a refresh run.
 
-Complex-slot qualification remains separate. The pinned sparse
+ **Client key generation.** The stock
+ [bootstrap key generator](
+ https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L359-L395)
+ keeps the entire automorphism map alive until it returns. Staging its output
+ record by record therefore does not bound client generation to one key.
+ The [single-index generator](
+ https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/schemebase/base-leveledshe.cpp#L336-L379)
+ uses the same permutation and HYBRID switch for a one-element index list;
+ the conjugation path uses the same `M-1` permutation, which is its own
+ inverse. Generate, stream, then drop each key without registering the
+ client map. For one rotation, the named polynomial buffers comprise the
+ client key pair (three Q polynomials), permuted secret (one Q), one output
+ key (four QP) and the [extended secret and current Gaussian error](
+ https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/keyswitch/keyswitch-hybrid.cpp#L58-L134)
+ (two QP), totaling `4×12.5 + 6×17 = 152 MiB` before limb temporaries,
+ context, writer buffers and process overhead. Evaluator ingress can fill
+ one complete key in place with the 4 KiB coefficient codec; no packed
+ 68 MiB input buffer is needed if the caller gives it a bounded record
+ stream. The small ingress control exercised the one-index path and matched
+ all eight complex conjugate slots as well as the rotate/square oracle.
+ `refresh-keygen-setup` generated all 19 keys for the pinned Qwen profile,
+ wrote one key at a time to `/dev/null`, and kept both registries empty.
+ It took 2.57 seconds, peaked at 231.17 MiB RSS and did not increase system
+ Swapouts. No table construction, evaluator import or refresh ran.
+
+ In the evaluator's [CtS transform](
+ https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
+ price the raised input and transform clone separately. With four hoisted
+ rotations, two digits and the Horner outer, inner and current product,
+ the visible accumulation buffers use up to `4×24 + 16×(24+9)` native
+ limbs (312 MiB), excluding the original two-tower input and callee
+ scratch. Giant rotations additionally invoke basis reduction and digit
+ reconstruction while the hoisted rotations live. The [Chebyshev phase](
+ https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-advancedshe.cpp#L722-L814)
+ retains 11 distinct two-component power ciphertexts (`k=7`, `m=4`,
+ `T2[0]` aliases `T.back()`) plus recursive evaluation and relinearization
+ scratch. Its power buffers do not overlap the CtS hoist, but raised input
+ and transforms stay live. These are buffer counts for specific source
+ scopes; they do not bound allocator retention or whole-process peak.
+
+ Complex-slot qualification remains separate. The pinned sparse
 [CtS-first path](
 https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L1004-L1075)
 uses a single conjugate sum/polynomial path. The [StC-first complex path](

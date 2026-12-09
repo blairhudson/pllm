@@ -30,12 +30,15 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
 "$work/cargo/release/pllm-openfhe-refresh-probe" profile
 /usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-plan
 /usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-public-setup
+/usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-keygen-setup
 ```
 
 - `ingress` runs a small, same-process HYBRID rotate/square control. The
   imported keys reproduce the ciphertext coefficients, level and scale of
   the original keys; Rust checks all eight terminal plaintext slots. The
-  codec reads locally sized coefficient records in 4 KiB blocks and rejects
+  same one-index generation path produces a conjugation key that matches
+  direct conjugation on all eight complex slots after import. The codec
+  reads locally sized coefficient records in 4 KiB blocks and rejects
   short, trailing and out-of-range records. The caller owns authenticated
   context and record-role binding; this smoke test does not exercise separate
   processes or provide a whole-import memory bound.
@@ -54,6 +57,11 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
   empty before and after precomputation. Run separately to measure setup RSS;
   it uses about 2.30 GiB on the recorded Apple Silicon host. It does not
   allocate keys, encrypt, or run refresh.
+- `refresh-keygen-setup` generates the same 18 automorphism keys and one
+  relinearization key and serializes each to `/dev/null` before generating
+  the next. It keeps the client registry empty and builds no bootstrap
+  transform tables. It measures client-side setup, without evaluator import
+  or refresh.
 - `residual-add-v1` is used by the shared SEAL/OpenFHE experiment. Both
   adapters encrypt an independently computed dense projection fixture and
   the original residual. They consume one projection level, downswitch the
