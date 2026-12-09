@@ -8,6 +8,9 @@ use super::super::super::TILE_WORK;
 use super::super::super::{join_layer, MAX_PROGRAM_BYTES};
 use super::*;
 
+const BANDS: usize = SIDE / DIMENSION;
+const ACCEPTED_TOKENS: [u64; POSITIONS] = [1, 2, 4, 5, 7, 8, 10, 11];
+
 #[test]
 fn projection_eight_positions_match_dense_oracle_and_final_fault_releases_nothing() {
     let (fixture, config) = d32_fixture();
@@ -46,7 +49,9 @@ fn projection_eight_positions_match_dense_oracle_and_final_fault_releases_nothin
     });
     let input_q8 =
         |pos, col| [256, 128, -192, 64, 0, -128, 384, 32, -256, 192, -64][index(pos, col)];
-    let admit = |expected, input| ProjectionRequest::admit(&source, expected, pins, codes, input);
+    let admit = |expected, input| {
+        ProjectionRequest::<SIDE, SIDE>::admit(&source, expected, pins, codes, input)
+    };
     let used = || {
         host.0
             .root
@@ -69,7 +74,8 @@ fn projection_eight_positions_match_dense_oracle_and_final_fault_releases_nothin
         Err(PairError::Capsule(CapsuleError::Binding))
     ));
 
-    let (bytes, work) = quote(AllocationPlan::bounded().unwrap()).unwrap();
+    let grid = bound_grid::<SIDE, SIDE>(source.0.shape(), &source.1).unwrap();
+    let (bytes, work) = quote::<SIDE, SIDE>(AllocationPlan::bounded().unwrap(), grid).unwrap();
     let blocker = {
         let inspection = reader.inspect_idle().unwrap();
         let parts = inspection.parts();
@@ -151,7 +157,7 @@ fn projection_eight_positions_match_dense_oracle_and_final_fault_releases_nothin
 
     // Leave the shared ledger one unit short of the final source read.
     // Its failure must leave no admitted request capable of issuing pairs.
-    let source_work = TILES as u64
+    let source_work = MAX_TILES as u64
         * (128 + TILE_WORK + DIMENSION as u64 * (READ_BOOTSTRAP_WORK + RAW_WINDOW_WORK));
     let sibling = leave_reader_work(&host.0, work + source_work, true);
     assert!(matches!(
@@ -164,15 +170,17 @@ fn projection_eight_positions_match_dense_oracle_and_final_fault_releases_nothin
 }
 
 #[test]
-fn root_horizon_cannot_reissue_ordinals_or_extend_past_sixty_four() {
-    let mut horizon = AttemptHorizon { next: 0 };
-    for ordinal in 0..ATTEMPTS {
-        assert_eq!(horizon.burn(ordinal + 1), Err(CapsuleError::Binding));
-        assert_eq!(horizon.burn(ordinal), Ok(()));
+fn root_horizon_cannot_reissue_ordinals_or_extend_past_grid() {
+    for limit in [32, MAX_PROJECTION_ATTEMPTS] {
+        let mut horizon = AttemptHorizon { next: 0, limit };
+        for ordinal in 0..limit {
+            assert_eq!(horizon.burn(ordinal + 1), Err(CapsuleError::Binding));
+            assert_eq!(horizon.burn(ordinal), Ok(()));
+        }
+        assert_eq!(horizon.next, limit);
+        assert_eq!(horizon.burn(limit), Err(CapsuleError::Attempts));
+        assert_eq!(horizon.burn(0), Err(CapsuleError::Attempts));
     }
-    assert_eq!(horizon.next, 64);
-    assert_eq!(horizon.burn(64), Err(CapsuleError::Attempts));
-    assert_eq!(horizon.burn(0), Err(CapsuleError::Attempts));
 }
 
 fn seal_norm_fixture() -> (Host, Vec<usize>) {
@@ -201,19 +209,96 @@ fn seal_norm_fixture() -> (Host, Vec<usize>) {
     seal_fixture(fixture, &config)
 }
 
+fn accepted_norm(host: &Host) -> RawFirstNormActivation {
+    let input = host
+        .0
+        .claim_reader()
+        .unwrap()
+        .admit_tokens(RawGraph::Prefill, &ACCEPTED_TOKENS)
+        .unwrap();
+    PrivateSourceInstance::new(input)
+        .token_lookup()
+        .unwrap()
+        .first_bf16_norm()
+        .unwrap()
+}
+
+fn identity_codes<'a>(
+    indices: &'a [u32; SECONDARY_LENGTH],
+    ones: &'a [u32; SECONDARY_LENGTH],
+) -> PairCodes<'a> {
+    let code = |dimension| {
+        let len = dimension * pllm_core::maverick_batch::REPEAT;
+        CodeDescription {
+            field: FIELD,
+            dimension,
+            first_permutation: &indices[..len],
+            second_permutation: &indices[..len],
+            first_scale: &ones[..len],
+            second_scale: &ones[..len],
+        }
+    };
+    PairCodes {
+        privacy: [code(DIMENSION); 2],
+        primary: code(DIMENSION),
+        secondary: code(SECONDARY_DIMENSION),
+    }
+}
+
+fn used(host: &RawHost) -> usize {
+    host.root
+        .inspect_host()
+        .unwrap()
+        .parts()
+        .final_custody
+        .root
+        .budget()
+        .used_bytes()
+}
+
+fn fixture_norm_words(token: usize) -> [u16; SIDE] {
+    let promote = |word: u16| f32::from_bits(u32::from(word) << 16);
+    let gamma = fixture_gamma();
+    let cast = |x: f32| {
+        let bits = x.to_bits();
+        let hi = bits >> 16;
+        let tail = bits & 0xffff;
+        (hi + u32::from(tail > 0x8000 || (tail == 0x8000 && hi % 2 == 1))) as u16
+    };
+    let input = std::array::from_fn::<_, SIDE, _>(|col| {
+        let word = gamma[(token * SIDE + col) % 6];
+        promote(word ^ (u16::from(token >= 3 && col == token) << 15))
+    });
+    let sum = input.iter().fold(0f32, |sum, &x| sum + x * x);
+    let adjusted = sum / SIDE as f32 + 1e-6f32;
+    let inv = (1.0 / f64::from(adjusted).sqrt()) as f32;
+    // Certify the proposed single RN32 rounding with exact dyadics:
+    // adjusted * each squared midpoint straddles 1. Midpoints here
+    // have a 25-bit significand; the product fits in 74 bits.
+    let sig = |x: f32| u128::from((x.to_bits() & 0x7fffff) | 0x800000);
+    let exp = |x: f32| ((x.to_bits() >> 23) & 255) as i32 - 150;
+    for neighbor in [inv.to_bits() - 1, inv.to_bits() + 1] {
+        let neighbor = f32::from_bits(neighbor);
+        assert_eq!(exp(neighbor), exp(inv));
+        let midpoint = sig(inv) + sig(neighbor);
+        let product = sig(adjusted) * midpoint * midpoint;
+        let one = 1u128 << -(exp(adjusted) + 2 * (exp(inv) - 1));
+        assert_eq!(product.cmp(&one), neighbor.partial_cmp(&inv).unwrap());
+    }
+    std::array::from_fn(|col| cast(promote(cast(input[col] * inv)) * promote(gamma[col])))
+}
+
+fn fixture_gamma() -> [u16; SIDE] {
+    std::array::from_fn(|col| [0x3f80, 0x4000, 0x4080, 0x4100, 0x3f00, 0x3e80][col % 6])
+}
+
+fn q8_word(word: u16) -> i64 {
+    (f32::from_bits(u32::from(word) << 16) * 256.0).round_ties_even() as i64
+}
+
 #[test]
 fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
     let (host, ordinals) = seal_norm_fixture();
-    let used = |host: &RawHost| {
-        host.root
-            .inspect_host()
-            .unwrap()
-            .parts()
-            .final_custody
-            .root
-            .budget()
-            .used_bytes()
-    };
     let reader = host.0.claim_reader().unwrap();
     // Claim controls remain rooted until host retirement.
     let initial = used(&host.0);
@@ -235,51 +320,14 @@ fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
     assert_eq!(norm_counts(), (reads + 2, factories + 1)); // one header and one gamma window
     assert!(used(&host.0) - before >= (SIDE + POSITIONS * SIDE) * size_of::<u16>());
     norm.check_source(&host.0).unwrap();
-    let promote = |word: u16| f32::from_bits(u32::from(word) << 16);
-    let gamma = std::array::from_fn::<_, SIDE, _>(|col| {
-        [0x3f80, 0x4000, 0x4080, 0x4100, 0x3f00, 0x3e80][col % 6]
-    });
-    assert!(norm.original_gamma_matches_for_tests(&host.0, &gamma));
-    let cast = |x: f32| {
-        let bits = x.to_bits();
-        let hi = bits >> 16;
-        let tail = bits & 0xffff;
-        (hi + u32::from(tail > 0x8000 || (tail == 0x8000 && hi % 2 == 1))) as u16
-    };
-    let mut phase_q8 = [[0i64; SIDE]; 3];
+    assert!(norm.original_gamma_matches_for_tests(&host.0, &fixture_gamma()));
     for (row, actual) in norm.words().chunks_exact(SIDE).enumerate() {
-        let input = std::array::from_fn::<_, SIDE, _>(|col| {
-            let word = gamma[(row * SIDE + col) % 6];
-            promote(word ^ (u16::from(row >= 3 && col == row) << 15))
-        });
-        let sum = input.iter().fold(0f32, |sum, &x| sum + x * x);
-        let adjusted = sum / SIDE as f32 + 1e-6f32;
-        let inv = (1.0 / f64::from(adjusted).sqrt()) as f32;
-        // Certify the proposed single RN32 rounding with exact dyadics:
-        // adjusted * each squared midpoint straddles 1. Midpoints here
-        // have a 25-bit significand; the product fits in 74 bits.
-        let sig = |x: f32| u128::from((x.to_bits() & 0x7fffff) | 0x800000);
-        let exp = |x: f32| ((x.to_bits() >> 23) & 255) as i32 - 150;
-        for neighbor in [inv.to_bits() - 1, inv.to_bits() + 1] {
-            let neighbor = f32::from_bits(neighbor);
-            assert_eq!(exp(neighbor), exp(inv));
-            let midpoint = sig(inv) + sig(neighbor);
-            let product = sig(adjusted) * midpoint * midpoint;
-            let one = 1u128 << -(exp(adjusted) + 2 * (exp(inv) - 1));
-            assert_eq!(product.cmp(&one), neighbor.partial_cmp(&inv).unwrap());
-        }
-        for col in 0..SIDE {
-            let expected = cast(promote(cast(input[col] * inv)) * promote(gamma[col]));
-            assert_eq!(actual[col], expected, "row {row}, column {col}");
-            if row < 3 {
-                phase_q8[row][col] = (promote(expected) * 256.0).round_ties_even() as i64;
-            }
-        }
+        assert_eq!(actual, &fixture_norm_words(row), "row {row}");
         for prior in norm.words()[..row * SIDE].chunks_exact(SIDE) {
             assert_ne!(prior, actual);
         }
     }
-    let witness = &phase_q8[0];
+    let witness = fixture_norm_words(0).map(q8_word);
     let max_input = witness
         .iter()
         .map(|&word| word.unsigned_abs())
@@ -303,18 +351,7 @@ fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
 
     let catalog = join_layer(norm.reader(), [2; 32], 0, &ordinals[..7]).unwrap();
     let (foreign, foreign_ordinals) = seal_norm_fixture();
-    let accepted_tokens = [1, 2, 4, 5, 7, 8, 10, 11];
-    let accepted_input = foreign
-        .0
-        .claim_reader()
-        .unwrap()
-        .admit_tokens(RawGraph::Prefill, &accepted_tokens)
-        .unwrap();
-    let accepted_norm = PrivateSourceInstance::new(accepted_input)
-        .token_lookup()
-        .unwrap()
-        .first_bf16_norm()
-        .unwrap();
+    let accepted_norm = accepted_norm(&foreign);
     let foreign_catalog =
         join_layer(accepted_norm.reader(), [2; 32], 0, &foreign_ordinals[..7]).unwrap();
     let foreign_q = foreign_catalog.fp8_projection(foreign_ordinals[0]).unwrap();
@@ -328,25 +365,10 @@ fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
     let q = catalog.fp8_projection(ordinals[0]).unwrap();
     let indices = std::array::from_fn::<_, SECONDARY_LENGTH, _>(|i| i as u32);
     let ones = [1; SECONDARY_LENGTH];
-    let code = |dimension| {
-        let len = dimension * pllm_core::maverick_batch::REPEAT;
-        CodeDescription {
-            field: FIELD,
-            dimension,
-            first_permutation: &indices[..len],
-            second_permutation: &indices[..len],
-            first_scale: &ones[..len],
-            second_scale: &ones[..len],
-        }
-    };
-    let codes = PairCodes {
-        privacy: [code(DIMENSION); 2],
-        primary: code(DIMENSION),
-        secondary: code(SECONDARY_DIMENSION),
-    };
+    let codes = identity_codes(&indices, &ones);
     let baseline = used(&host.0);
     assert!(matches!(
-        ProjectionRequest::admit_from_first_norm(
+        ProjectionRequest::<SIDE, SIDE>::admit_from_first_norm(
             &q,
             q.tile_pin(0, 0),
             codes.pins().unwrap(),
@@ -359,7 +381,7 @@ fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
 
     // These eight distinct source rows avoid phase 0; use the same gate, Q
     // coefficients and sealed gamma as the refused request.
-    let accepted = ProjectionRequest::admit_from_first_norm(
+    let accepted = ProjectionRequest::<SIDE, SIDE>::admit_from_first_norm(
         &foreign_q,
         foreign_q.tile_pin(0, 0),
         codes.pins().unwrap(),
@@ -369,19 +391,13 @@ fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
     .unwrap()
     .run()
     .unwrap();
-    for (pos, token) in accepted_tokens.into_iter().enumerate() {
-        let token = token as usize;
-        let input = phase_q8[token % 3];
+    for (pos, token) in ACCEPTED_TOKENS.into_iter().enumerate() {
+        let input = fixture_norm_words(token as usize).map(q8_word);
         assert!(
             input.iter().map(|word| word.unsigned_abs()).max().unwrap() * max_l1 <= CENTERED_LIMIT
         );
         for row in 0..SIDE {
-            let exact = (0..SIDE)
-                .map(|col| {
-                    let sign = if token >= 3 && col == token { -1 } else { 1 };
-                    oracle_q8(row, col) * input[col] * sign
-                })
-                .sum();
+            let exact = (0..SIDE).map(|col| oracle_q8(row, col) * input[col]).sum();
             assert_eq!(
                 accepted.values()[pos][row],
                 oracle_bf16(exact),
@@ -395,4 +411,103 @@ fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
     drop(catalog);
     drop(norm);
     assert_eq!(used(&host.0), initial);
+}
+
+#[test]
+fn sealed_rectangular_k_matches_dense_oracle_and_releases_only_after_all_pairs() {
+    const ROWS: usize = 128;
+    const COLS: usize = SIDE;
+    let (host, ordinals) = seal_norm_fixture();
+    let norm = accepted_norm(&host);
+    let reader = norm.reader();
+    let catalog = join_layer(reader, [2; 32], 0, &ordinals[..7]).unwrap();
+    let k = catalog.fp8_projection(ordinals[1]).unwrap();
+    let origin = k.tile_pin(0, 0);
+    let grid = bound_grid::<ROWS, COLS>(k.0.shape(), &k.1).unwrap();
+    assert_eq!(
+        (grid.tile_count(), grid.batch_count(), grid.claim_count()),
+        (8, 32, Ok(64))
+    );
+    let indices = std::array::from_fn(|i| i as u32);
+    let ones = [1; SECONDARY_LENGTH];
+    let codes = identity_codes(&indices, &ones);
+    let pins = codes.pins().unwrap();
+    let baseline = used(&host.0);
+    assert!(matches!(
+        ProjectionRequest::<COLS, ROWS>::admit(&k, origin, pins, codes, &[[0; ROWS]; POSITIONS]),
+        Err(PairError::Source(Error::Shape))
+    ));
+    let mut partial = k.1;
+    partial.rows -= 1;
+    assert!(matches!(
+        bound_grid::<{ ROWS - 1 }, COLS>([ROWS - 1, COLS], &partial),
+        Err(PairError::Source(Error::Shape))
+    ));
+    let admit =
+        || ProjectionRequest::<ROWS, COLS>::admit_from_first_norm(&k, origin, pins, codes, &norm);
+    let (bytes, work) = quote::<ROWS, COLS>(AllocationPlan::bounded().unwrap(), grid).unwrap();
+    let blocker = {
+        let inspection = reader.inspect_idle().unwrap();
+        let parts = inspection.parts();
+        let pad = MAX_PROGRAM_BYTES + 1 - baseline - bytes - 2 * size_of::<OwnedExternalCharge>();
+        parts.final_custody.root.charge_external(pad).unwrap()
+    };
+    assert!(matches!(admit(), Err(PairError::Source(Error::Bounds))));
+    drop(blocker);
+    assert_eq!(used(&host.0), baseline);
+
+    for fault in [ReplyFault::Original, ReplyFault::Auxiliary] {
+        let mut request = admit().unwrap();
+        assert_eq!(request.horizon.limit, 32);
+        assert_eq!(
+            used(&host.0),
+            baseline + bytes + size_of::<OwnedExternalCharge>()
+        );
+        request.final_fault = Some(fault);
+        assert!(matches!(
+            request.run(),
+            Err(PairError::Capsule(CapsuleError::Rejected))
+        ));
+        assert_eq!(used(&host.0), baseline);
+    }
+    let output = admit().unwrap().run().unwrap();
+    let max_l1 = (0..ROWS)
+        .map(|row| {
+            (0..COLS)
+                .map(|col| oracle_q8(row, col).unsigned_abs())
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap();
+    for (pos, token) in ACCEPTED_TOKENS.into_iter().enumerate() {
+        let words = fixture_norm_words(token as usize);
+        assert_eq!(&norm.words()[pos * COLS..][..COLS], &words);
+        let q8 = words.map(q8_word);
+        let max_input = q8.iter().map(|word| word.unsigned_abs()).max().unwrap();
+        assert!(max_input * max_l1 <= CENTERED_LIMIT);
+        for row in 0..ROWS {
+            let exact = (0..COLS).map(|col| oracle_q8(row, col) * q8[col]).sum();
+            assert_eq!(
+                output.values()[pos][row],
+                oracle_bf16(exact),
+                "token {token}, K row {row}"
+            );
+        }
+    }
+    drop(output);
+    assert_eq!(used(&host.0), baseline);
+
+    let source_work = grid.tile_count()
+        * (128 + TILE_WORK + DIMENSION as u64 * (READ_BOOTSTRAP_WORK + RAW_WINDOW_WORK));
+    // The normalized entry point also charges the semantic edge lookup.
+    // Test the same projection owner's exact work boundary via its raw-word entry.
+    let sibling = leave_reader_work(&host.0, work + source_work, true);
+    let inputs = ACCEPTED_TOKENS.map(|token| fixture_norm_words(token as usize));
+    assert!(matches!(
+        ProjectionRequest::<ROWS, COLS>::admit(&k, origin, pins, codes, &inputs),
+        Err(PairError::Source(Error::Bounds))
+    ));
+    assert!(pay_sibling(&host.0, &sibling, 0).is_err());
+    drop(sibling);
+    assert_eq!(used(&host.0), baseline);
 }

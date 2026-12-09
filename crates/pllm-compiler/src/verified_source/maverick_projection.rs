@@ -1,19 +1,18 @@
 //! In-process serial atomic release for one sealed D32 projection.
 //! Earlier pairs verify before later transcripts exist; there is no global
 //! fixation barrier and no composed soundness or privacy claim.
-use super::super::{CapsuleGrid, RawFirstNormActivation};
+use super::super::{CapsuleGrid, OriginalMatrix, RawFirstNormActivation};
 use super::*;
 use pllm_core::field_float::column_partials::ColumnPartials;
 
 const SIDE: usize = 256;
 const POSITIONS: usize = 8;
-const BANDS: usize = SIDE / DIMENSION;
-const TILES: usize = BANDS * BANDS;
 const PAIRS_PER_TILE: usize = POSITIONS / BATCH_SIZE;
-const ATTEMPTS: usize = TILES * PAIRS_PER_TILE;
+const MAX_TILES: usize = (SIDE / DIMENSION) * (SIDE / DIMENSION);
+const MAX_PROJECTION_ATTEMPTS: usize = MAX_TILES * PAIRS_PER_TILE;
 const _: () = assert!(PAIRS_PER_TILE <= MAX_ATTEMPTS as usize);
-type Inputs = [[u16; SIDE]; POSITIONS];
-type Partials = ColumnPartials<SIDE, POSITIONS>;
+type Inputs<const COLUMNS: usize> = [[u16; COLUMNS]; POSITIONS];
+type Partials<const ROWS: usize> = ColumnPartials<ROWS, POSITIONS>;
 type Matrix = Zeroizing<[u32; WORDS]>;
 
 struct PreparedTile {
@@ -21,25 +20,50 @@ struct PreparedTile {
     matrix: Matrix,
 }
 
-// Vec payload, pinned input borrow and converted values, accumulator and final
-// output, rounding temporaries and move slots. The raw reader separately
-// admits live source I/O while this reservation remains held.
-const PROJECTION_BYTES: usize = TILES * size_of::<PreparedTile>()
-    + 8 * (size_of::<Inputs>() + size_of::<Partials>() + size_of::<[u32; SIDE * POSITIONS]>())
-    + BRIDGE_BYTES;
+fn bound_grid<const ROWS: usize, const COLUMNS: usize>(
+    shape: [usize; 2],
+    original: &OriginalMatrix,
+) -> Result<CapsuleGrid, PairError> {
+    if shape != [ROWS, COLUMNS]
+        || [original.rows, original.columns] != [ROWS as u64, COLUMNS as u64]
+        || ROWS > SIDE
+        || COLUMNS > SIDE
+    {
+        return Err(Error::Shape.into());
+    }
+    let grid = CapsuleGrid::new(original).map_err(|_| Error::Shape)?;
+    if grid.tile_count() > MAX_TILES as u64
+        || grid.batch_count() > MAX_PROJECTION_ATTEMPTS as u64
+        || grid.batch_count() != grid.tile_count() * PAIRS_PER_TILE as u64
+    {
+        return Err(Error::Shape.into());
+    }
+    Ok(grid)
+}
 
-fn quote(plan: AllocationPlan) -> Result<(usize, u64), PairError> {
+fn quote<const ROWS: usize, const COLUMNS: usize>(
+    plan: AllocationPlan,
+    grid: CapsuleGrid,
+) -> Result<(usize, u64), PairError> {
+    // Prepared tiles, converted inputs, private sums, output and move slots.
+    // Raw I/O admits its live buffers separately while this charge is held.
+    let projection_bytes = grid.tile_count() as usize * size_of::<PreparedTile>()
+        + 8 * (size_of::<Inputs<ROWS>>()
+            + size_of::<Partials<ROWS>>()
+            + size_of::<[[u32; COLUMNS]; POSITIONS]>())
+        + BRIDGE_BYTES;
     let bytes = plan
         .planned_peak_bytes()
-        .checked_add(PROJECTION_BYTES)
+        .checked_add(projection_bytes)
         .ok_or(Error::Bounds)?;
+    let claims = grid.claim_count().map_err(|_| Error::Bounds)?;
     let work = capsule_work(plan, PAIRS_PER_TILE as u32)
-        .checked_mul(TILES as u64)
+        .checked_mul(grid.tile_count())
         .and_then(|n| {
             n.checked_add(
                 CODE_PIN_WORK
-                    + 2 * PROJECTION_BYTES as u64
-                    + 16 * (SIDE * POSITIONS + ATTEMPTS * BATCH_SIZE * DIMENSION) as u64,
+                    + 2 * projection_bytes as u64
+                    + 16 * ((COLUMNS * POSITIONS) as u64 + claims * DIMENSION as u64),
             )
         })
         .ok_or(Error::Bounds)?;
@@ -48,11 +72,12 @@ fn quote(plan: AllocationPlan) -> Result<(usize, u64), PairError> {
 
 struct AttemptHorizon {
     next: usize,
+    limit: usize,
 }
 
 impl AttemptHorizon {
     fn burn(&mut self, ordinal: usize) -> Result<(), CapsuleError> {
-        if self.next >= ATTEMPTS {
+        if self.next >= self.limit {
             return Err(CapsuleError::Attempts);
         }
         if self.next != ordinal {
@@ -63,41 +88,49 @@ impl AttemptHorizon {
     }
 }
 
-pub(in super::super::super) struct ProjectionOutput<'p, 'r> {
-    values: Zeroizing<Inputs>,
+pub(in super::super::super) struct ProjectionOutput<'p, 'r, const ROWS: usize> {
+    values: Zeroizing<Inputs<ROWS>>,
     _source: &'p Fp8Projection<'r>,
     _charge: OwnedExternalCharge,
 }
 
-impl ProjectionOutput<'_, '_> {
-    pub(in super::super::super) fn values(&self) -> &Inputs {
+impl<const ROWS: usize> ProjectionOutput<'_, '_, ROWS> {
+    pub(in super::super::super) fn values(&self) -> &Inputs<ROWS> {
         &self.values
     }
 }
 
 /// The request owns every prepared tile and one exact root horizon. Only the
 /// consuming `run` can access the per-tile protocol owners or release outputs.
-pub(in super::super::super) struct ProjectionRequest<'p, 'r, 'i> {
+pub(in super::super::super) struct ProjectionRequest<
+    'p,
+    'r,
+    'i,
+    const ROWS: usize,
+    const COLUMNS: usize,
+> {
     source: &'p Fp8Projection<'r>,
     grid: CapsuleGrid,
     codes: PairCodes<'i>,
     code_pins: CodePins,
     plan: AllocationPlan,
     tiles: Vec<PreparedTile>,
-    input: Zeroizing<[[u32; SIDE]; POSITIONS]>,
+    input: Zeroizing<[[u32; COLUMNS]; POSITIONS]>,
     horizon: AttemptHorizon,
     #[cfg(test)]
     final_fault: Option<ReplyFault>,
     charge: OwnedExternalCharge,
 }
 
-impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
+impl<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize>
+    ProjectionRequest<'p, 'r, 'i, ROWS, COLUMNS>
+{
     pub(in super::super::super) fn admit(
         source: &'p Fp8Projection<'r>,
         expected_origin: TilePin,
         code_pins: CodePins,
         codes: PairCodes<'i>,
-        inputs: &Inputs,
+        inputs: &Inputs<COLUMNS>,
     ) -> Result<Self, PairError> {
         Self::admit_words(
             source,
@@ -115,7 +148,7 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
         codes: PairCodes<'i>,
         norm: &RawFirstNormActivation,
     ) -> Result<Self, PairError> {
-        if norm.shape() != [1, POSITIONS, SIDE] {
+        if norm.shape() != [1, POSITIONS, COLUMNS] {
             return Err(Error::Shape.into());
         }
         Self::admit_words(
@@ -134,20 +167,15 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
         codes: PairCodes<'i>,
         inputs: &[u16],
     ) -> Result<Self, PairError> {
-        let grid = CapsuleGrid::new(&source.1).map_err(|_| Error::Shape)?;
-        if inputs.len() != POSITIONS * SIDE
-            || source.0.shape() != [SIDE, SIDE]
-            || grid.tile_count() != TILES as u64
-            || grid.batch_count() != ATTEMPTS as u64
-            || grid.claim_count().map_err(|_| Error::Bounds)? != (ATTEMPTS * BATCH_SIZE) as u64
-        {
+        let grid = bound_grid::<ROWS, COLUMNS>(source.0.shape(), &source.1)?;
+        if inputs.len() != POSITIONS * COLUMNS {
             return Err(Error::Shape.into());
         }
         if source.tile_pin(0, 0) != expected_origin {
             return Err(CapsuleError::Binding.into());
         }
         let plan = AllocationPlan::bounded()?;
-        let (bytes, work) = quote(plan)?;
+        let (bytes, work) = quote::<ROWS, COLUMNS>(plan, grid)?;
         let charge = {
             let inspection = source.0.reader.inspect_idle()?;
             admit_reader(&inspection.parts(), bytes, work)?
@@ -160,9 +188,12 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
         // this phase. A successful request has already paid all source and
         // execution work on the same root; run never reads or debits source.
         let mut tiles = Vec::new();
-        tiles.try_reserve_exact(TILES).map_err(|_| Error::Bounds)?;
-        let mut row_l1 = [0; SIDE];
-        for index in 0..TILES {
+        let tile_count = grid.tile_count() as usize;
+        tiles
+            .try_reserve_exact(tile_count)
+            .map_err(|_| Error::Bounds)?;
+        let mut row_l1 = [0; ROWS];
+        for index in 0..tile_count {
             let (extent, _) = grid
                 .batch((index * PAIRS_PER_TILE) as u64)
                 .map_err(|_| Error::Shape)?;
@@ -175,10 +206,11 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
             tiles.push(PreparedTile { pin, matrix });
         }
         let max_row_l1 = row_l1.into_iter().max().unwrap_or(0);
-        let mut q8 = Zeroizing::new([0; SIDE]);
-        let mut input = Zeroizing::new([[0; SIDE]; POSITIONS]);
-        for (original, field) in inputs.chunks_exact(SIDE).zip(input.iter_mut()) {
-            import_bf16_q8_into(original, &mut *q8, 2 * SIDE).map_err(|_| CapsuleError::Field)?;
+        let mut q8 = Zeroizing::new([0; COLUMNS]);
+        let mut input = Zeroizing::new([[0; COLUMNS]; POSITIONS]);
+        for (original, field) in inputs.chunks_exact(COLUMNS).zip(input.iter_mut()) {
+            import_bf16_q8_into(original, &mut *q8, 2 * COLUMNS)
+                .map_err(|_| CapsuleError::Field)?;
             let max_input = q8.iter().map(|word| word.unsigned_abs()).max().unwrap_or(0);
             if max_row_l1
                 .checked_mul(max_input)
@@ -198,15 +230,21 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
             plan,
             tiles,
             input,
-            horizon: AttemptHorizon { next: 0 },
+            horizon: AttemptHorizon {
+                next: 0,
+                limit: grid.batch_count() as usize,
+            },
             #[cfg(test)]
             final_fault: None,
             charge,
         })
     }
 
-    pub(in super::super::super) fn run(mut self) -> Result<ProjectionOutput<'p, 'r>, PairError> {
-        let mut partials = Partials::new(DIMENSION, BANDS, BATCH_SIZE).map_err(|_| Error::Shape)?;
+    pub(in super::super::super) fn run(
+        mut self,
+    ) -> Result<ProjectionOutput<'p, 'r, ROWS>, PairError> {
+        let mut partials =
+            Partials::new(DIMENSION, COLUMNS / DIMENSION, BATCH_SIZE).map_err(|_| Error::Shape)?;
         for (index, tile) in self.tiles.into_iter().enumerate() {
             let first_ordinal = index * PAIRS_PER_TILE;
             let (extent, _) = self
@@ -230,7 +268,7 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
                 let inputs = positions.map(|pos| &self.input[pos as usize][column..][..DIMENSION]);
                 self.horizon.burn(ordinal)?;
                 #[cfg(test)]
-                if ordinal + 1 == ATTEMPTS {
+                if ordinal + 1 == self.horizon.limit {
                     protocol.fault = self.final_fault;
                 }
                 let accepted = protocol.verify(inputs)?;
@@ -240,7 +278,7 @@ impl<'p, 'r, 'i> ProjectionRequest<'p, 'r, 'i> {
                     .map_err(|_| CapsuleError::Binding)?;
             }
         }
-        if self.horizon.next != ATTEMPTS {
+        if self.horizon.next != self.horizon.limit {
             return Err(CapsuleError::Attempts.into());
         }
         let values = partials.finish().map_err(|_| CapsuleError::Binding)?;
