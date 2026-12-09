@@ -1157,6 +1157,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             admission_owned = False
             response = None
             operation_failed = False
+            frame_cleanup_failed = False
             try:
                 # Idempotent client retirement also joins cleanup already started
                 # by a failing callback/TTL. Never register that joiner among the
@@ -1215,11 +1216,14 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                 if attempt is not None:
                     attempt.retiring = True
                     attempt.signal()
-                p.clear_failure_frames(error)
+                if reservation is not None and reservation.release_observation is not None:
+                    frame_cleanup_failed = not reservation.clear_failure(error, p.clear_failure_frames)
+                else:
+                    p.clear_failure_frames(error)
                 if response is not None and hasattr(response, "close"):
                     with suppress(BaseException):  # Preserve the operation failure.
                         response.close()
-                if not isinstance(error, Exception):
+                if frame_cleanup_failed or not isinstance(error, Exception):
                     raise
                 if function is metrics:
                     # Authenticated public diagnostics only. Keep the empty body,
@@ -1241,6 +1245,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     admission_lock.release()
                 # Remove this handler before retirement joins handlers/native.
                 # Keep its lease until retirement has cleared captured payloads.
+                observed = reservation is not None and reservation.release_observation is not None
                 try:
                     try:
                         if attempt is not None and attempt.retiring and attempt.close_task is None:
@@ -1248,7 +1253,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                         elif function is admit and attempt is None and reservation is not None:
                             reservation.close()
                     except BaseException as error:
-                        if not (operation_failed and isinstance(error, _RetirementFailed)):
+                        if observed:
+                            reservation.clear_failure(error, p.clear_failure_frames)
+                        if not (frame_cleanup_failed or (operation_failed and isinstance(error, _RetirementFailed))):
                             operation_failed = True
                             raise
                     finally:
@@ -1260,7 +1267,10 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                         except BaseException as error:
                             if not operation_failed:
                                 raise
-                            p.clear_failure_frames(error)
+                            if observed:
+                                reservation.clear_failure(error, p.clear_failure_frames)
+                            else:
+                                p.clear_failure_frames(error)
                 except BaseException:
                     if isinstance(response, _PayloadResponse):
                         with suppress(BaseException):
@@ -1294,9 +1304,11 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         True proves local settlement; False means failed/unknown. Neither says
         whether a reply reached a peer. A caller timeout leaves observation intact.
         """
-        if (active is not None and active.request_id is not None
-                and active.request_id == request_id and active.release_observation is not None):
-            return active.release_observation.wait
+        candidate = active
+        observation = candidate.release_observation if candidate is not None else None
+        if (observation is not None and observation._on_loop()
+                and candidate.request_id is not None and candidate.request_id == request_id):
+            return observation.wait
         return None
 
     app = Starlette(routes=[

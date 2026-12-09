@@ -67,6 +67,8 @@ class _ReleaseObservation:
         self._outcome = self._loop.create_future()
 
     async def wait(self):
+        if not self._on_loop():
+            raise RuntimeError("reservation observation requires its owning loop")
         # Cancellation affects only this waiter, not the shared outcome.
         return await asyncio.shield(self._outcome)
 
@@ -74,14 +76,17 @@ class _ReleaseObservation:
         if not self._outcome.done():
             self._outcome.set_result(released)
 
-    def _finish(self, released):
+    def _on_loop(self):
         try:
-            on_loop = asyncio.get_running_loop() is self._loop
+            return asyncio.get_running_loop() is self._loop
         except RuntimeError:
-            on_loop = False
-        if on_loop:
+            return False
+
+    def _finish(self, released):
+        if self._on_loop():
             self._publish(released)
         else:
+            # Notification only, not synchronization of root or reply ownership.
             with suppress(RuntimeError):  # No waiter can resume on a closed loop.
                 self._loop.call_soon_threadsafe(self._publish, released)
 
@@ -94,6 +99,8 @@ class _Reservation:
         self._manager = None
         self._references = 0
         self.release_observation = _ReleaseObservation() if observe_release else None
+        self._clearing_failures = 0
+        self._failure_uncertain = False
         manager.__enter__()
         self._manager = manager
         self._references = 1
@@ -104,10 +111,28 @@ class _Reservation:
             raise ValueError("GKM reservation root is retired")
         return _ReplyLease(self)
 
+    def clear_failure(self, error, clear_frames):
+        """Fence observed release while failure frames may still own payloads."""
+        self._clearing_failures += 1
+        try:
+            clear_frames(error)
+        except BaseException:
+            self._failure_uncertain = True
+            self.release_observation._finish(False)
+            return False
+        finally:
+            self._clearing_failures -= 1
+        return True
+
     def _release(self):
         self._references -= 1
         if self._references == 0:
             observation = self.release_observation
+            if observation is not None and (self._clearing_failures or self._failure_uncertain):
+                # Leave the original manager in prearmed custody. Final release
+                # is one-shot; a later clear cannot authorize another exit.
+                observation._finish(False)
+                return
             manager = self._manager
             if observation is None:
                 self._manager = None  # Preserve unobserved callers' exit contract.
@@ -169,6 +194,9 @@ class _PayloadResponse(Response):
 
     def _clear_failure(self, error):
         root = self._lease._reservation if self._lease is not None else None
+        if root is not None and root.release_observation is not None:
+            root.clear_failure(error, _clear_failure_frames)
+            return
         retirement = root._manager if root is not None else None
         if not isinstance(retirement, _WorkerRetirement):
             try:

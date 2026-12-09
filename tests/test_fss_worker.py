@@ -21,7 +21,7 @@ from pllm.configuration import Experiment
 from pllm.deployment import resources
 from pllm.profiles import FuseFssSourceCpu
 from pllm.runtime import fss_worker as worker, fss_protocol as p
-from pllm.runtime import fss_tape
+from pllm.runtime import delegated_worker, fss_tape
 
 HTTPClient = httpx.AsyncClient
 PROFILE = "fusefss.gpt2-complete-ring50-q12.v1"
@@ -567,6 +567,7 @@ async def test_tape_creation_failure_closes_already_admitted_native_owner(cluste
 @pytest.mark.parametrize("retirement", [
     "normal", "cancel", "append", "constructor", "before_close", "after_close",
     "disk_exit", "memory_exit", "append_memory_exit", "send_and_memory_exit",
+    "send_clear", "send_clear_failure", "endpoint_clear", "endpoint_clear_failure",
 ])
 async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch, role, retirement):
     request = "1" * 64
@@ -579,7 +580,11 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
     monkeypatch.setattr(double, "memory_held", lambda: bool(memory._owners))
     app = worker.create_fss_worker_app(configuration(), role, client_key(role),
         peer_connections=connections(role), peer_credentials=credentials(role))
-    normal = retirement == "normal"
+    normal = retirement in {"normal", "send_clear", "endpoint_clear"}
+    frame_cleanup = retirement in {
+        "send_clear", "send_clear_failure", "endpoint_clear", "endpoint_clear_failure",
+    }
+    clear_failed = retirement in {"send_clear_failure", "endpoint_clear_failure"}
     memory_exit = retirement in {"memory_exit", "append_memory_exit", "send_and_memory_exit"}
     file_refuses = retirement in {"cancel", "append", "constructor"}
     real_file = fss_tape.tempfile.TemporaryFile
@@ -620,7 +625,7 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
         return result
 
     monkeypatch.setattr(worker, "native_call", fail_cleanup_call)
-    shutdown = nullcontext() if normal or memory_exit else pytest.raises(worker._RetirementFailed)
+    shutdown = nullcontext() if normal or memory_exit or frame_cleanup else pytest.raises(worker._RetirementFailed)
     try:
         with shutdown:
             async with app.router.lifespan_context(app), HTTPClient(
@@ -679,6 +684,61 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                         with pytest.raises(OSError) as caught:
                             await app(post_scope(role, request, "cancel"), empty_request, fail_send)
                         assert caught.value is primary
+                    elif frame_cleanup:
+                        primary = OSError("injected payload failure")
+                        is_send = retirement.startswith("send_")
+                        clear_owner = delegated_worker if is_send else p
+                        clear_name = "_clear_failure_frames" if is_send else "clear_failure_frames"
+                        clear_frames = getattr(clear_owner, clear_name)
+                        payload = b"retained endpoint input"
+                        cleared = []
+
+                        async def fail_send(message):
+                            if message["type"] == "http.response.body":
+                                raise primary
+
+                        async def fail_receive():
+                            message = {"body": payload}
+                            if message["body"]:
+                                raise primary
+
+                        async def send_rejection(message):
+                            if message["type"] == "http.response.start":
+                                assert message["status"] == (500 if clear_failed else 400)
+
+                        def clear(error):
+                            assert error is primary
+                            assert memory._owners == original
+                            with pytest.raises(worker._RetirementFailed):
+                                retained.drain_failed()
+                            cleared.append(error)
+                            if clear_failed:
+                                raise RuntimeError("injected traceback cleanup refusal")
+                            clear_frames(error)
+
+                        with monkeypatch.context() as patch:
+                            patch.setattr(clear_owner, clear_name, clear)
+                            scope = post_scope(role, request, "cancel")
+                            if is_send or clear_failed:
+                                with pytest.raises(OSError) as caught:
+                                    await app(scope, empty_request if is_send else fail_receive,
+                                              fail_send if is_send else send_rejection)
+                                assert caught.value is primary
+                            else:
+                                await app(scope, fail_receive, send_rejection)
+                        assert cleared == [primary]
+                        tb = primary.__traceback__
+                        failure_function = fail_send if is_send else fail_receive
+                        while tb is not None and tb.tb_frame.f_code is not failure_function.__code__:
+                            tb = tb.tb_next
+                        assert tb is not None
+                        retained_body = tb.tb_frame.f_locals.get("message", {}).get("body")
+                        expected_body = p.pack({"retired": True}) if is_send else payload
+                        assert retained_body == (expected_body if clear_failed else None)
+                        if clear_failed:
+                            # Even later cleanup of the same traceback is not
+                            # refund authority for the abandoned reservation.
+                            clear_frames(primary)
                     elif retirement in {"append", "append_memory_exit"}:
                         monkeypatch.setattr(fss_tape.MaterialTape, "_append_locked", fail_operation)
                         material = {"sender": "dealer", "sender_epoch": epochs["dealer"],
@@ -691,7 +751,7 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                         retired = await client.post(f"{path}/cancel")
                         assert p.unpack(retired.content) == {"retired": True}
 
-                expected_disk = {} if normal or memory_exit else original_disk
+                expected_disk = {} if normal or memory_exit or frame_cleanup else original_disk
                 assert original_disk and disk._owners == expected_disk
                 assert all(n.closed for n in (*double.natives, *double.loaded))
                 assert await asyncio.wait_for(observe_retirement(), 1) is normal
@@ -700,8 +760,9 @@ async def test_holder_tape_settlement_owns_original_charges(double, monkeypatch,
                     assert (await client.post(f"{path}/cancel")).status_code == 200
                 else:
                     assert memory._owners == original
-                    assert handles[0].closed == (memory_exit or retirement in {"after_close", "disk_exit"})
-                    if not memory_exit:
+                    assert handles[0].closed == (
+                        memory_exit or frame_cleanup or retirement in {"after_close", "disk_exit"})
+                    if not (memory_exit or frame_cleanup):
                         assert all(not row["closed"] for row in double.storage_reservations)
                         for _ in range(2):
                             assert (await client.post(f"{path}/cancel")).status_code == 400
@@ -957,6 +1018,9 @@ async def test_holder_retirement_observer_joins_final_finish_send(cluster, role,
     observe = app.state.retirement_observer(request)
     assert app.state.retirement_observer("wrong request") is None
     assert cluster.apps["dealer"].state.retirement_observer(request) is None
+    assert await asyncio.to_thread(app.state.retirement_observer, request) is None
+    with pytest.raises(RuntimeError, match="owning loop"):
+        await asyncio.to_thread(lambda: asyncio.run(observe()))
     held = [row for row in cluster.double.reservations if not row["closed"]]
     sending, release = asyncio.Event(), asyncio.Event()
     sent = []
