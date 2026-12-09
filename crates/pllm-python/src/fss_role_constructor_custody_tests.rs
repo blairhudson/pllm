@@ -24,11 +24,11 @@ pub(super) fn before_return(py: Python<'_>, role: &NativeRoleRequest) -> PyResul
     }
 }
 
-const WAIT: Duration = Duration::from_secs(30);
+pub(super) const WAIT: Duration = Duration::from_secs(30);
 
 // Same tiny Qwen2 Decoder geometry and zero/unit F32 weights as the compiler's
 // import_tests.rs. Decoder capacity owns real anonymous table files.
-fn fixture(py: Python<'_>) -> (Py<NativeProgram>, Vec<u8>, Vec<u8>) {
+pub(super) fn fixture(py: Python<'_>) -> (Py<NativeProgram>, Vec<u8>, channel::ClientRequest) {
     let config = canonical_bytes(&json!({
         "model_type":"qwen2", "hidden_size":2, "intermediate_size":2,
         "num_hidden_layers":1, "num_attention_heads":1, "num_key_value_heads":1,
@@ -94,19 +94,17 @@ fn fixture(py: Python<'_>) -> (Py<NativeProgram>, Vec<u8>, Vec<u8>) {
     }
     let program = builder.call_method0("seal").unwrap();
     let program = program.cast::<NativeProgram>().unwrap();
-    let request = {
+    let client = {
         let program = program.borrow();
         let digest = program.checked_contract_digest(&contract).unwrap();
         let manifest =
             Manifest::new(digest, program.input_digest, program.borrow().unwrap()).unwrap();
-        let client =
-            channel::ClientRequest::new(digest, [7; 32], [manifest.as_bytes(); 3], &[0]).unwrap();
-        client.manifest_bytes().to_vec()
+        channel::ClientRequest::new(digest, [7; 32], [manifest.as_bytes(); 3], &[0]).unwrap()
     };
-    (program.clone().unbind(), contract, request)
+    (program.clone().unbind(), contract, client)
 }
 
-fn open_backing(backing: &[FileBacking]) -> BTreeSet<(u64, u64)> {
+pub(super) fn open_backing(backing: &[FileBacking]) -> BTreeSet<(u64, u64)> {
     #[cfg(target_os = "macos")]
     let dir = "/dev/fd";
     #[cfg(target_os = "linux")]
@@ -139,7 +137,8 @@ fn open_backing(backing: &[FileBacking]) -> BTreeSet<(u64, u64)> {
 
 fn constructor_custody(role: u8, refuse: bool) {
     Python::initialize();
-    let (program, contract, request) = Python::attach(fixture);
+    let (program, contract, client) = Python::attach(fixture);
+    let request = client.manifest_bytes().to_vec();
     let worker_program = Python::attach(|py| program.clone_ref(py));
     let (entered_tx, entered) = mpsc::sync_channel(1);
     let (release, released) = mpsc::sync_channel(1);

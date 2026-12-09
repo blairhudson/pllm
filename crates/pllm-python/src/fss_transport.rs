@@ -751,7 +751,11 @@ impl NativeRoleRequest {
         self.control.clear();
         // Unregister first, then wait without the GIL for an external cancel
         // callback that already claimed this transport. No callback outlives run.
-        py.detach(|| self.control.wait_cancel());
+        py.detach(|| {
+            #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+            run_custody_tests::before_cancel_drain(&owner, &self.control);
+            self.control.wait_cancel();
+        });
         let result = match result {
             Ok(result) => result,
             Err(payload) => std::panic::resume_unwind(payload),
@@ -838,6 +842,10 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "fss_role_constructor_custody_tests.rs"]
 mod constructor_custody_tests;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+#[path = "fss_role_run_custody_tests.rs"]
+mod run_custody_tests;
 
 #[cfg(test)]
 mod pricing_diagnostic_tests {
