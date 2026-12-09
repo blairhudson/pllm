@@ -13,6 +13,7 @@ use std::{
     },
     process::{Child, Command, Stdio},
     rc::Rc,
+    sync::atomic::Ordering,
     time::Instant,
 };
 
@@ -41,6 +42,10 @@ const PRODUCT_PAIRED: &str = "interval-product-paired";
 const PRODUCT_SHORT: &str = "interval-product-one-byte-short";
 const PRODUCT_FOREIGN: &str = "interval-product-foreign-issuance";
 const PRODUCT_RECEIPT_LOSS: &str = "interval-product-receipt-loss";
+const TRUNCATION_PAIRED: &str = "interval-product-truncation-paired";
+const TRUNCATION_DEALER_SHORT: &str = "interval-product-truncation-dealer-short";
+const TRUNCATION_EVALUATOR_SHORT: &str = "interval-product-truncation-evaluator-short";
+const TRUNCATION_RECEIPT_LOSS: &str = "interval-product-truncation-receipt-loss";
 const TERMINAL_ORACLE: u8 = 1;
 
 fn interval_case(case: &str) -> bool {
@@ -61,6 +66,17 @@ fn interval_acceptance_case(case: &str) -> bool {
 
 fn product_case(case: &str) -> bool {
     case.starts_with("interval-product-")
+}
+
+fn truncation_case(case: &str) -> bool {
+    case.starts_with("interval-product-truncation-")
+}
+
+fn truncation_position(issuance: [u8; 32]) -> TruncationPosition {
+    TruncationPosition {
+        issuance: Sha256::digest(product_position(issuance).issuance).into(),
+        output_wire: [8; 32],
+    }
 }
 
 fn product_position(issuance: [u8; 32]) -> ProductPosition {
@@ -119,6 +135,10 @@ struct Trace {
     product_permits: Cell<usize>,
     product_receipts: Cell<usize>,
     product_receipt_lost: Cell<bool>,
+    truncation_packets: Cell<usize>,
+    truncation_permits: Cell<usize>,
+    truncation_receipts: Cell<usize>,
+    truncation_receipt_lost: Cell<bool>,
 }
 
 struct Link {
@@ -171,6 +191,16 @@ impl ControlLink for Link {
                     }
                     trace.product_receipts.set(trace.product_receipts.get() + 1);
                 }
+                b"PLLMTS01" => {
+                    if self.case == TRUNCATION_RECEIPT_LOSS && self.role == 1 {
+                        assert_eq!(trace.truncation_receipts.get(), 1);
+                        trace.truncation_receipt_lost.set(true);
+                        return Err(Error::Context);
+                    }
+                    trace
+                        .truncation_receipts
+                        .set(trace.truncation_receipts.get() + 1);
+                }
                 _ => {}
             }
         }
@@ -199,7 +229,12 @@ impl ControlLink for Link {
                 return Err(Error::Context);
             }
             self.send_material(&record[..=CONTROL_BYTES], deadline)?;
-            let staged_phase = if &frame[..8] == b"PLLMCP01" {
+            let staged_phase = if &frame[..8] == b"PLLMTP01" {
+                trace
+                    .truncation_permits
+                    .set(trace.truncation_permits.get() + 1);
+                b"PLLMTS01"
+            } else if &frame[..8] == b"PLLMCP01" {
                 trace.product_permits.set(trace.product_permits.get() + 1);
                 b"PLLMCS01"
             } else if &frame[..8] == b"PLLMIP01" {
@@ -238,6 +273,15 @@ impl ControlLink for Link {
             !(self.case == INTERVAL_EVALUATOR_SHORT && self.role == 1 && bytes.len() == 1040),
             "under-capacity import read material"
         );
+        if self.case == TRUNCATION_EVALUATOR_SHORT && self.role == 1 {
+            assert_ne!(
+                bytes.len(),
+                TruncationResources::for_link::<Link>()
+                    .unwrap()
+                    .packet_per_role,
+                "under-capacity truncation read"
+            );
+        }
         bound(&self.socket, deadline)?;
         self.socket.read_exact(bytes).map_err(|_| Error::Context)
     }
@@ -247,6 +291,14 @@ impl ControlLink for Link {
         if let Some(trace) = &self.dealer_trace {
             if product_case(&self.case) && bytes.starts_with(b"PLLMSP02") && bytes.len() == 144 {
                 trace.product_packets.set(trace.product_packets.get() + 1);
+            }
+            if truncation_case(&self.case)
+                && trace.product_receipts.get() == 2
+                && bytes.starts_with(b"PLLMSA02")
+            {
+                trace
+                    .truncation_packets
+                    .set(trace.truncation_packets.get() + 1);
             }
             if bytes.starts_with(b"PLLMIV01") {
                 trace.interval_packets.set(trace.interval_packets.get() + 1);
@@ -505,6 +557,8 @@ fn evaluator() {
                     exchange_interval(peer, role, outgoing, incoming, deadline)
                 },
             );
+            assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
+            drop(fill);
             match case.as_str() {
                 PRODUCT_PAIRED => {
                     assert_eq!(product_round, 2);
@@ -522,10 +576,56 @@ fn evaluator() {
                     let expected_rounds = usize::from(case == PRODUCT_FOREIGN && role == 0);
                     assert_eq!(product_round, expected_rounds);
                 }
+                _ if truncation_case(&case) => {
+                    assert_eq!(product_round, 2);
+                    let quote = TruncationResources::for_link::<Link>().unwrap();
+                    let short = case == TRUNCATION_EVALUATOR_SHORT && role == 1;
+                    let fill = budget
+                        .reserve(
+                            (64 << 20) - budget.used_bytes() - quote.evaluator_per_role
+                                + usize::from(short),
+                        )
+                        .unwrap();
+                    if short {
+                        budget.fail_after.store(1, Ordering::SeqCst);
+                    }
+                    let mut rounds = 0;
+                    let staged = staged.unwrap().stage_truncation(
+                        truncation_position(issuance),
+                        &mut peer,
+                        |peer, outgoing, incoming, deadline| {
+                            rounds += 1;
+                            assert_eq!(outgoing.len(), 1);
+                            assert_eq!(outgoing[0].len(), [84, 84, 32][rounds - 1]);
+                            exchange_interval(peer, role, outgoing, incoming, deadline)
+                        },
+                    );
+                    match case.as_str() {
+                        TRUNCATION_PAIRED => {
+                            assert_eq!(rounds, 3);
+                            let (words, floor_width) =
+                                staged.unwrap().terminal_oracle(TERMINAL_ORACLE).unwrap();
+                            assert_eq!(floor_width, WIDTH);
+                            write_pair(words);
+                        }
+                        TRUNCATION_RECEIPT_LOSS => {
+                            assert_eq!(rounds, 3);
+                            staged.unwrap().wait_for_retirement().unwrap();
+                        }
+                        _ if short => {
+                            assert!(matches!(staged, Err(Error::Resource)));
+                            assert_eq!(rounds, 0);
+                            assert_eq!(budget.fail_after.load(Ordering::SeqCst), 1);
+                        }
+                        _ => {
+                            assert!(matches!(staged, Err(Error::Context)));
+                            assert_eq!(rounds, usize::from(case == TRUNCATION_EVALUATOR_SHORT));
+                        }
+                    }
+                    drop(fill);
+                }
                 _ => unreachable!(),
             }
-            assert_eq!(budget.admitted_peak_bytes(), 64 << 20);
-            drop(fill);
         } else if case == INTERVAL_PAIRED {
             let (words, floor_width) = pending.unwrap().terminal_oracle(TERMINAL_ORACLE).unwrap();
             assert_eq!(floor_width, WIDTH);
@@ -732,6 +832,16 @@ fn retained_width_896_interval_coordinate_product() {
     ]);
 }
 
+#[test]
+fn retained_width_896_interval_coordinate_truncation() {
+    run_process_cases(&[
+        TRUNCATION_PAIRED,
+        TRUNCATION_DEALER_SHORT,
+        TRUNCATION_EVALUATOR_SHORT,
+        TRUNCATION_RECEIPT_LOSS,
+    ]);
+}
+
 fn run_process_cases(cases: &[&str]) {
     let executable = std::env::current_exe().unwrap();
     let (_, module) = module_path!().split_once("::").unwrap();
@@ -788,6 +898,8 @@ fn run_process_cases(cases: &[&str]) {
         let mut interval_acceptance = None;
         let mut product_acceptance = None;
         let mut product_oracle = None;
+        let mut truncation_acceptance = None;
+        let mut truncation_oracle = None;
         let (accepted, interval) = if interval_case(case) {
             let quote = IntervalResources::for_link::<Link>().unwrap();
             assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
@@ -811,7 +923,7 @@ fn run_process_cases(cases: &[&str]) {
                     // Refill against the new quote while all predecessors remain live.
                     drop(fill);
                     let short = case == PRODUCT_SHORT;
-                    let fill = budget
+                    let mut fill = budget
                         .reserve(
                             (64 << 20) - budget.used_bytes() - quote.dealer + usize::from(short),
                         )
@@ -825,12 +937,49 @@ fn run_process_cases(cases: &[&str]) {
                         let mut result = dealer.accept();
                         assert!(matches!(dealer.accept(), Err(Error::Consumed)));
                         assert!(paths.iter().all(|path| !path.exists()));
-                        if let Ok(accepted) = &mut result {
-                            assert_eq!(case, PRODUCT_PAIRED);
-                            product_oracle =
-                                Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                        if truncation_case(case) {
+                            assert_eq!(trace.product_receipts.get(), 2);
+                            let accepted = result.ok().unwrap();
+                            drop(fill);
+                            let quote = TruncationResources::for_link::<Link>().unwrap();
+                            assert_eq!(quote.combined, quote.dealer + 2 * quote.evaluator_per_role);
+                            let short = case == TRUNCATION_DEALER_SHORT;
+                            fill = budget
+                                .reserve(
+                                    (64 << 20) - budget.used_bytes() - quote.dealer
+                                        + usize::from(short),
+                                )
+                                .unwrap();
+                            let before = gpu127::measured_aes_blocks();
+                            if short {
+                                budget.fail_after.store(1, Ordering::SeqCst);
+                            }
+                            let mut result = accepted
+                                .issue_truncation(truncation_position(issuance))
+                                .and_then(|mut dealer| {
+                                    let accepted = dealer.accept();
+                                    assert!(matches!(dealer.accept(), Err(Error::Consumed)));
+                                    accepted
+                                });
+                            if short {
+                                assert_eq!(budget.fail_after.load(Ordering::SeqCst), 1);
+                                assert_eq!(gpu127::measured_aes_blocks(), before);
+                            }
+                            assert!(paths.iter().all(|path| !path.exists()));
+                            if let Ok(accepted) = &mut result {
+                                assert_eq!(case, TRUNCATION_PAIRED);
+                                truncation_oracle =
+                                    Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                            }
+                            truncation_acceptance = Some(result);
+                        } else {
+                            if let Ok(accepted) = &mut result {
+                                assert_eq!(case, PRODUCT_PAIRED);
+                                product_oracle =
+                                    Some(accepted.terminal_oracle(TERMINAL_ORACLE).unwrap());
+                            }
+                            product_acceptance = Some(result);
                         }
-                        product_acceptance = Some(result);
                     }
                     (None, Some((interval, fill)))
                 } else {
@@ -880,8 +1029,40 @@ fn run_process_cases(cases: &[&str]) {
                 match case {
                     PRODUCT_PAIRED => {
                         assert_eq!(trace.product_receipts.get(), 2);
-                        check_product_oracle(product_oracle.unwrap(), paths, &residual);
+                        check_coordinate_oracle(product_oracle.unwrap(), paths, &residual, 0);
                         product_acceptance.unwrap().unwrap().retire();
+                    }
+                    TRUNCATION_PAIRED => {
+                        assert_eq!(trace.truncation_packets.get(), 2);
+                        assert_eq!(trace.truncation_receipts.get(), 2);
+                        check_coordinate_oracle(truncation_oracle.unwrap(), paths, &residual, 42);
+                        truncation_acceptance.unwrap().unwrap().retire();
+                    }
+                    TRUNCATION_DEALER_SHORT
+                    | TRUNCATION_EVALUATOR_SHORT
+                    | TRUNCATION_RECEIPT_LOSS => {
+                        match case {
+                            TRUNCATION_DEALER_SHORT => {
+                                assert!(matches!(
+                                    truncation_acceptance,
+                                    Some(Err(Error::Resource))
+                                ));
+                                assert_eq!(trace.truncation_packets.get(), 0);
+                                assert_eq!(trace.truncation_permits.get(), 0);
+                            }
+                            TRUNCATION_EVALUATOR_SHORT => {
+                                assert!(matches!(truncation_acceptance, Some(Err(Error::Context))));
+                                assert_eq!(trace.truncation_permits.get(), 0);
+                            }
+                            TRUNCATION_RECEIPT_LOSS => {
+                                assert!(matches!(truncation_acceptance, Some(Err(Error::Context))));
+                                assert_eq!(trace.truncation_permits.get(), 2);
+                                assert_eq!(trace.truncation_receipts.get(), 1);
+                                assert!(trace.truncation_receipt_lost.get());
+                            }
+                            _ => unreachable!(),
+                        }
+                        assert!(paths.iter().all(|path| !path.exists()));
                     }
                     PRODUCT_SHORT | PRODUCT_FOREIGN | PRODUCT_RECEIPT_LOSS => {
                         if case != PRODUCT_SHORT {
@@ -951,7 +1132,12 @@ fn run_process_cases(cases: &[&str]) {
     }
 }
 
-fn check_product_oracle(masks: [u64; 2], paths: [std::path::PathBuf; 2], residual: &[i64]) {
+fn check_coordinate_oracle(
+    masks: [u64; 2],
+    paths: [std::path::PathBuf; 2],
+    residual: &[i64],
+    shift: u32,
+) {
     let energy = 1 + residual
         .iter()
         .map(|x| x.div_euclid(4096).pow(2) as u128)
@@ -959,13 +1145,13 @@ fn check_product_oracle(masks: [u64; 2], paths: [std::path::PathBuf; 2], residua
     let exponent = energy.ilog2();
     let multiplier = 1u128 << (49 - exponent);
     let expected = [
-        ((energy * multiplier) % (1 << 50)) as u64,
+        (((energy * multiplier) % (1 << 50)) >> shift) as u64,
         u64::from(exponent),
     ];
     let [left, right] = paths.map(|path| Zeroizing::new(fs::read(path).unwrap()));
     assert_eq!(left.len(), 16);
     assert_eq!(*left, *right);
-    for (i, bits) in [50, 13].into_iter().enumerate() {
+    for (i, bits) in [50 - shift, 13].into_iter().enumerate() {
         let word = u64::from_le_bytes(left[8 * i..8 * (i + 1)].try_into().unwrap());
         assert_eq!(word.wrapping_sub(masks[i]) & ((1 << bits) - 1), expected[i]);
     }

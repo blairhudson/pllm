@@ -199,6 +199,13 @@ fn validate_constants(spec: Spec, constants: &[u64; 3]) -> Result<(), Error> {
 
 impl<'b> PartyFor<&'b Budget> {
     pub fn export_material(self) -> Result<Handoff<'b>, Error> {
+        self.export_with(|budget, bytes| budget.reserve(bytes))
+    }
+
+    fn export_with(
+        self,
+        reserve: impl FnOnce(&'b Budget, usize) -> Result<Lease<'b>, Error>,
+    ) -> Result<Handoff<'b>, Error> {
         let PartyFor { id, spec, binding, state, lease } = self;
         let mut stage = ExportStage { execution: state, original: Some(lease), workspace: None };
         let cost = resources(spec)?;
@@ -223,9 +230,11 @@ impl<'b> PartyFor<&'b Budget> {
         }
         let descriptor = descriptor(spec, id, binding)?;
         let budget = stage.original.as_ref().ok_or(Error::Consumed)?.budget;
-        stage.workspace = Some(budget.reserve(cost.incremental_reservation_bytes - cost.packet_bytes)?);
-        let packet = material_wire::packet(MAGIC, KIND, id, descriptor, binding,
-            cost.body_bytes, budget, |bytes| {
+        let mut workspace = reserve(budget, cost.incremental_reservation_bytes)?;
+        let packet_lease = workspace.split(cost.packet_bytes)?;
+        stage.workspace = Some(workspace);
+        let packet = material_wire::packet_reserved(MAGIC, KIND, id, descriptor, binding,
+            cost.body_bytes, packet_lease, |bytes| {
                 let execution = stage.execution.as_ref().ok_or(Error::Consumed)?;
                 for lane in &execution.lanes {
                     let encoded = lane.key.material_with_reservation(cost.key_codec_bytes, |requested| {
@@ -351,6 +360,38 @@ pub(in super::super) fn issue_for_channel<'b>(
     Ok((masks, [encode(left)?, encode(right)?]))
 }
 
+/// Covers both original parties and both export workspaces, including packet
+/// backing. The caller can reserve this together with its stage owners.
+pub(in super::super) fn channel_issuer_bytes(spec: Spec) -> Result<usize, Error> {
+    let native = super::resources(spec)?.combined_reservation_bytes;
+    let export = resources(spec)?.incremental_reservation_bytes;
+    sum(&[native, export, export]).and_then(|bytes| {
+        if bytes <= MAX_ALLOCATION_BYTES { Ok(bytes) } else { Err(Error::Resource) }
+    })
+}
+
+pub(in super::super) fn issue_channel_reserved<'b>(
+    spec: Spec,
+    context: Context,
+    input_masks: &[u64],
+    mut reservation: Lease<'b>,
+) -> Result<(OutputMasks<'b>, [Packet<'b>; 2]), Error> {
+    if reservation.bytes != channel_issuer_bytes(spec)? {
+        return Err(Error::Resource);
+    }
+    let native = reservation.split(super::resources(spec)?.combined_reservation_bytes)?;
+    let nonce = channel_nonce(context.operation);
+    let (masks, [left, right]) = issue_reserved_with_nonce(
+        spec, context, input_masks, native, Some(nonce),
+        |bytes| getrandom::fill(bytes).map_err(|_| Error::Randomness),
+    )?;
+    let mut encode = |party: Party<'b>| -> Result<Packet<'b>, Error> {
+        let (_, packet) = party.export_with(|_, bytes| reservation.split(bytes))?.into_parts();
+        Ok(packet)
+    };
+    Ok((masks, [encode(left)?, encode(right)?]))
+}
+
 /// Read exactly one tile into bounded storage. The caller consumes its
 /// role-local row/position even on read or validation failure; these bytes
 /// alone confer no right to admit a packet. No local ImportPermit crosses the
@@ -366,10 +407,28 @@ pub(in super::super) fn receive_for_channel<'b>(
     if role > 1 {
         return Err(Error::Context);
     }
+    let admission = budget.reserve(resources(spec)?.combined_reservation_bytes)?;
+    receive_channel_reserved(spec, context, role, admission, read)
+}
+
+pub(in super::super) fn receive_channel_reserved<'b>(
+    spec: Spec,
+    context: Context,
+    role: u8,
+    mut admission: Lease<'b>,
+    read: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+) -> Result<Party<'b>, Error> {
+    context.validate(spec.lanes)?;
+    if role > 1 {
+        return Err(Error::Context);
+    }
     let cost = resources(spec)?;
+    if admission.bytes != cost.combined_reservation_bytes {
+        return Err(Error::Resource);
+    }
+    let budget = admission.budget;
     let binding = super::binding(spec, context, channel_nonce(context.operation));
     let descriptor = descriptor(spec, role, binding)?;
-    let mut admission = budget.reserve(cost.combined_reservation_bytes)?;
     let original = admission.split(cost.original_reservation_bytes)?;
     // Carry the same packet backing and lease from the read through decode.
     let packet = MaterialPacket::read_reserved(admission.split(cost.packet_bytes)?, read)?;

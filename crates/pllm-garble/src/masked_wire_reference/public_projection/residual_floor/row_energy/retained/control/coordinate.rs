@@ -3,6 +3,9 @@
 use super::*;
 use crate::masked_wire_reference::elementwise_product as product;
 
+mod truncation;
+pub use truncation::{AcceptedTruncation, TruncationDealer, TruncationPosition, TruncationResources};
+
 const WIDTH: usize = 896;
 const PRODUCT: Staging = Staging {
     ready: b"PLLMCR01",
@@ -110,6 +113,7 @@ impl ProductResources {
 struct ProductCustody<'b, Link> {
     mask: product::MasksFor<Counter<'b>>,
     interval: AcceptedInterval<'b, Link>,
+    position: ProductPosition,
     binding: [u8; 32],
     _lease: Lease<'b>,
 }
@@ -177,6 +181,7 @@ impl<'b, Link: ControlLink> AcceptedInterval<'b, Link> {
         Ok(ProductDealer(Some(ProductCustody {
             mask,
             interval: self,
+            position: next,
             binding: context.stage,
             _lease: reservation,
         })))
@@ -188,6 +193,8 @@ impl<'b, Link: ControlLink> AcceptedInterval<'b, Link> {
 pub(in super::super) struct PendingProduct<'b, Link> {
     output: product::OutputFor<Counter<'b>>,
     interval: PendingInterval<'b, Link>,
+    position: ProductPosition,
+    binding: [u8; 32],
     _lease: Lease<'b>,
 }
 
@@ -261,6 +268,8 @@ impl<'b, Link: ControlLink> PendingInterval<'b, Link> {
         Ok(PendingProduct {
             output,
             interval: self,
+            position: next,
+            binding: context.stage,
             _lease: reservation,
         })
     }
@@ -285,16 +294,36 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
         product: ProductPosition,
         mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        self.stage_completed_interval(
+        self.stage_completed_product(
             row,
             &mut peer,
             project,
             exchange_row,
             interval,
+            product,
             &mut exchange,
         )?
-        .stage_product(product, &mut peer, exchange)?
         .wait_for_retirement()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_completed_product<Peer>(
+        &mut self,
+        row: ProjectionRow<'_, '_>,
+        peer: &mut Peer,
+        project: impl FnOnce(
+            &mut ProjectionRow<'_, '_>,
+            &mut Link,
+            &mut Peer,
+            Instant,
+        ) -> Result<(), Error>,
+        exchange_row: impl FnMut(&mut Peer, &[u8], usize, Instant) -> Result<Zeroizing<Vec<u8>>, Error>,
+        interval: IntervalPosition,
+        product: ProductPosition,
+        mut exchange: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
+    ) -> Result<PendingProduct<'b, Link>, Error> {
+        self.stage_completed_interval(row, peer, project, exchange_row, interval, &mut exchange)?
+            .stage_product(product, peer, exchange)
     }
 }
 

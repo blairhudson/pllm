@@ -168,6 +168,60 @@ fn channel_parties_burn_after_late_rejection_or_cancellation() {
     assert_eq!(receiver.used_bytes(), 0);
 }
 
+#[test]
+fn reserved_channel_tr50_42_matches_unsigned_shift() {
+    let spec = Spec { bits: 50, lanes: 1, gate: Gate::Tr { shift: 42 } };
+    let issuer = channel_issuer_bytes(spec).unwrap();
+    let receiver = resources(spec).unwrap().combined_reservation_bytes;
+    let dealer = Budget::new(issuer).unwrap();
+    let budgets = [Budget::new(receiver).unwrap(), Budget::new(receiver).unwrap()];
+    let short = dealer.reserve(issuer - 1).unwrap();
+    assert!(matches!(
+        issue_channel_reserved(spec, context(1), &[0], short),
+        Err(Error::Resource)
+    ));
+    assert_eq!(dealer.used_bytes(), 0);
+
+    let n = 1u64 << 50;
+    let shift_unit = 1u64 << 42;
+    let values = [0, 1, shift_unit - 1, shift_unit, shift_unit + 1, n / 2 - 1, n / 2, n - 1];
+    for (index, (word, input_mask)) in values.into_iter()
+        .flat_map(|word| [0, shift_unit - 1, n - 1].map(|mask| (word, mask)))
+        .enumerate()
+    {
+        let context = context(index as u8 + 2);
+        let (mask, packets) = issue_channel_reserved(
+            spec, context, &[input_mask], dealer.reserve(issuer).unwrap(),
+        ).unwrap();
+        let [mut left, mut right] = [0u8, 1].map(|role| {
+            let budget = &budgets[usize::from(role)];
+            let packet = &packets[usize::from(role)];
+            receive_channel_reserved(
+                spec, context, role, budget.reserve(receiver).unwrap(),
+                |dst| {
+                    assert_eq!(budget.used_bytes(), receiver);
+                    dst.copy_from_slice(packet.as_bytes());
+                    Ok(())
+                },
+            ).unwrap()
+        });
+        let masked = [(word + input_mask) % n];
+        let carry_a = left.begin(&masked).unwrap();
+        let carry_b = right.begin(&masked).unwrap();
+        let Step::Frame(a) = left.advance(carry_b.as_bytes()).unwrap() else { panic!("carry") };
+        let Step::Frame(b) = right.advance(carry_a.as_bytes()).unwrap() else { panic!("carry") };
+        let Step::Output(x) = left.advance(b.as_bytes()).unwrap() else { panic!("output") };
+        let Step::Output(y) = right.advance(a.as_bytes()).unwrap() else { panic!("output") };
+        assert_eq!(x.values(), y.values());
+        assert_eq!((x.values()[0] + 256 - mask.values()[0]) % 256, word >> 42);
+        assert!(matches!(left.begin(&masked), Err(Error::Consumed)));
+        assert!(matches!(right.begin(&masked), Err(Error::Consumed)));
+        drop((mask, packets, left, right, carry_a, carry_b, a, b, x, y));
+        assert_eq!(dealer.used_bytes(), 0);
+        assert!(budgets.iter().all(|budget| budget.used_bytes() == 0));
+    }
+}
+
 fn issue_pair<'b>(spec: Spec, tag: u8, budget: &'b Budget) -> (OutputMasks<'b>, [Party<'b>; 2]) {
     let masks = vec![5; spec.lanes];
     let mut byte = tag;

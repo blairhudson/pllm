@@ -4,7 +4,10 @@ use crate::masked_wire_reference::source_lookup::interval50::ingress;
 use std::time::{Duration, Instant};
 
 mod coordinate;
-pub use coordinate::{AcceptedProduct, ProductDealer, ProductPosition, ProductResources};
+pub use coordinate::{
+    AcceptedProduct, AcceptedTruncation, ProductDealer, ProductPosition, ProductResources,
+    TruncationDealer, TruncationPosition, TruncationResources,
+};
 
 const ROW: Staging = Staging {
     ready: b"PLLMMR01",

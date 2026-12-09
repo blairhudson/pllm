@@ -25,6 +25,7 @@ pub const DOMAIN: &str = "pllm.sigma.gpu127-full-ring-masks.v1";
 pub const MAX_LANES: usize = super::MAX_LANES;
 const MAGIC: &[u8; 8] = b"PLLMSA01";
 const HEADER: usize = 8 + 32 + 32 + 1 + 1 + 2;
+pub(super) const SCALAR_FRAME_BYTES: usize = HEADER + size_of::<u64>();
 const ALLOCATOR: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
