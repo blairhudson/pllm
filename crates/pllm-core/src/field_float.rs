@@ -22,6 +22,13 @@ mod fixed_uint;
 mod finite_r32;
 pub use finite_r32::{add_rn32, div_rn32, mul_rn32, FINITE_R32_WORK};
 
+mod exp_q256;
+mod exp_rn32;
+pub use exp_rn32::{
+    exp_nonpositive_rn32_scratch_words, exp_nonpositive_rn32_with_scratch,
+    EXP_NONPOSITIVE_RN32_WORK,
+};
+
 mod silu;
 pub use silu::{
     silu_bf16_rn32_with_scratch, silu_bf16_rn32_work, silu_bf16_scratch_words,

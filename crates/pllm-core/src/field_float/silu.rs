@@ -9,6 +9,7 @@
 //! or compiler-generated/hidden Rust copies; ordinary unwind is not abort.
 
 use super::{finite_r32, fixed_uint as wide, f32_to_bf16, Error};
+use super::exp_q256::{coefficient, directed_divide, square, take, taylor};
 use crate::kernel_support::WipeGuard;
 use wide::{U1024, U512};
 
@@ -90,34 +91,6 @@ fn scalar(value: f32, bf16: bool) -> Result<Scalar, Error> {
     if bf16 { Ok(Scalar::Bf16(f32_to_bf16(value)?)) } else { Ok(Scalar::Rn32(value)) }
 }
 
-// Returns references only. No owner wrapper or wide backing outside scratch.
-fn take<const N: usize>(words: &mut [u64]) -> Result<(&mut [u64; N], &mut [u64]), Error> {
-    if words.len() < N { return Err(Error::Geometry); }
-    let (head, rest) = words.split_at_mut(N);
-    Ok((head.try_into().map_err(|_| Error::Geometry)?, rest))
-}
-
-// Sparse coefficient*2^shift, into the ALREADY initialized prefix.
-fn coefficient(out: &mut U512, value: u64, shift: usize) {
-    let limb = shift / 64;
-    let offset = shift % 64;
-    out[limb] = value << offset;
-    if offset != 0 && limb + 1 < 8 {
-        out[limb + 1] = value >> (64 - offset);
-    }
-}
-
-fn scaled_product(
-    a: &U512, b: &U512, d: u64, ceil: bool,
-    product: &mut U1024, q: &mut U512,
-) -> Result<(), Error> {
-    wide::mul_into(a, b, product);
-    let sticky = wide::shr_words_div_word_into(product, 4, d, q)
-        .map_err(|_| Error::IntegerRange)?;
-    if ceil && sticky && wide::increment(q) { return Err(Error::IntegerRange); }
-    Ok(())
-}
-
 fn endpoint(
     a: &U512, scale: &U512, exp: &U512, negative: bool, ceil: bool,
     den: &mut U512, out: &mut U512, product: &mut U1024, q: &mut U512,
@@ -125,10 +98,7 @@ fn endpoint(
 ) -> Result<(), Error> {
     if wide::add_into(scale, exp, den) { return Err(Error::IntegerRange); }
     wide::mul_into(a, if negative { scale } else { exp }, product);
-    wide::div_rem_into(product, den, q, rem, trial).map_err(|_| Error::IntegerRange)?;
-    let mut remainder = 0_u64;
-    for limb in rem.iter() { remainder |= *limb; }
-    if ceil && remainder != 0 && wide::increment(q) { return Err(Error::IntegerRange); }
+    directed_divide(product, den, ceil, q, rem, trial)?;
     out.copy_from_slice(q);
     Ok(())
 }
@@ -187,10 +157,6 @@ fn kernel<const FAULT: u8>(
     coefficient(a, mantissa, exponent + 122); // Q*a, a=m*2^(exponent-134)
     coefficient(t, mantissa, exponent + 115); // Exact A/128, not rounded.
     scale[4] = 1;
-    term_lo[4] = 1;
-    term_hi[4] = 1;
-    sum_lo[4] = 1;
-    sum_hi[4] = 1;
 
     // A<2^263, T<Q. Taylor directed upper term error <2 quanta, summed
     // error <128+tail1; exp(t)<11/4 gives initial upper/Q<3. Seven squares
@@ -198,23 +164,10 @@ fn kernel<const FAULT: u8>(
     // Thus Q+E fits 512, products fit 1024; endpoint numerators <2^775
     // (negative <2^519), and ceil quotient<=A<2^263. Overflow errors below
     // are fail-closed invariant diagnostics, not allowed finite-domain refusals.
-    for k in 1..=64_u64 {
-        scaled_product(term_lo, t, k, false, product, q)?;
-        term_lo.copy_from_slice(q);
-        if wide::add_assign(sum_lo, term_lo) { return Err(Error::IntegerRange); }
-        scaled_product(term_hi, t, k, true, product, q)?;
-        term_hi.copy_from_slice(q);
-        if wide::add_assign(sum_hi, term_hi) { return Err(Error::IntegerRange); }
-    }
-    if wide::increment(sum_hi) { return Err(Error::IntegerRange); } // Omitted tail <1/Q.
+    taylor(t, term_lo, term_hi, sum_lo, sum_hi, product, q)?;
     #[cfg(test)]
     fault::<FAULT>(2)?;
-    for _ in 0..7 {
-        scaled_product(sum_lo, sum_lo, 1, false, product, q)?;
-        sum_lo.copy_from_slice(q);
-        scaled_product(sum_hi, sum_hi, 1, true, product, q)?;
-        sum_hi.copy_from_slice(q);
-    }
+    square(sum_lo, sum_hi, product, q)?;
     // Positive a*E/(Q+E) increases with E; negative magnitude a*Q/(Q+E)
     // decreases. Both rounded endpoints stay live until RN32 equality is checked.
     endpoint(a, scale, if negative { sum_hi } else { sum_lo }, negative, false,
