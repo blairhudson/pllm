@@ -1,4 +1,4 @@
-//! Masked gated SiLU → public-weight projection → residual → signed floor.
+//! Masked gated SiLU → public-weight projection → residual → signed floor → optional row energy.
 use pllm_garble::masked_wire_reference::{
     self as mw,
     arithmetic,
@@ -13,7 +13,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::net::UnixStream,
     },
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitCode, Stdio},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -79,7 +79,7 @@ fn exchange_floor(
     Ok(incoming)
 }
 
-fn acknowledge_floor(peer: &mut UnixStream, role: u8) -> Result<()> {
+fn acknowledge_row(peer: &mut UnixStream, role: u8) -> io::Result<()> {
     // Role 0 cannot publish if role 1 rejects its last share (or vice versa).
     let ready = [1];
     if role == 0 {
@@ -88,7 +88,7 @@ fn acknowledge_floor(peer: &mut UnixStream, role: u8) -> Result<()> {
     let mut incoming = [0];
     peer.read_exact(&mut incoming)?;
     if incoming != ready {
-        return Err("residual floor peer did not finish".into());
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "row peer did not finish"));
     }
     if role == 1 {
         peer.write_all(&ready)?;
@@ -101,7 +101,17 @@ fn floor_budget() -> Result<arithmetic::Budget> {
         .map_err(|e| format!("residual floor budget: {e:?}"))?)
 }
 
-fn worker(role: u8) -> Result<()> {
+// Distinct from generic process failures. Both rejection outcomes are issued
+// only after the role's arithmetic budget reaches zero.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum WorkerOutcome {
+    Complete = 0,
+    RejectedFinalFrame = 2,
+    PublicationBlocked = 3,
+}
+
+fn worker(role: u8) -> Result<WorkerOutcome> {
     let mut client = timed(UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?))?;
     let mut peer = timed(UnixStream::from(io::stdout().as_fd().try_clone_to_owned()?))?;
     let rows = number(&mut client)?;
@@ -180,6 +190,7 @@ fn worker(role: u8) -> Result<()> {
                 exchanges += outputs.div_ceil(mw::MAX_LANES);
             }
             let mut round = 0;
+            let mut completed_round = 0;
             let read = |bytes: &mut [u8]| client.read_exact(bytes).map_err(|_| arithmetic::Error::Context);
             let exchange = |frame: &[u8], exact_len| {
                 round += 1;
@@ -196,6 +207,9 @@ fn worker(role: u8) -> Result<()> {
                     sent_product_bytes += 4 + frame.len();
                     sent_product_frames += 1;
                 }
+                if incoming.is_ok() {
+                    completed_round = round;
+                }
                 incoming.map_err(|_| mw::Error::Context)
             };
             let result = if energy_mode {
@@ -207,8 +221,25 @@ fn worker(role: u8) -> Result<()> {
                 return Err("residual floor evaluator left material live".into());
             }
             let stage = if energy_mode { "row energy" } else { "residual floor" };
+            if reject && role == 1 && completed_round == exchanges
+                && matches!(&result, Err(mw::Error::Context))
+            {
+                return Ok(WorkerOutcome::RejectedFinalFrame);
+            }
             let output = result.map_err(|e| format!("{stage} role {role} exchange {round}/{exchanges}: {e:?}; material retired"))?;
-            acknowledge_floor(&mut peer, role)?;
+            if let Err(error) = acknowledge_row(&mut peer, role) {
+                drop(output);
+                if reject && role == 0 && completed_round == exchanges
+                    && matches!(
+                        error.kind(),
+                        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                    )
+                {
+                    return Ok(WorkerOutcome::PublicationBlocked);
+                }
+                return Err(error.into());
+            }
             sent_peer_bytes += 1;
             sent_acks += 1;
             output
@@ -226,7 +257,7 @@ fn worker(role: u8) -> Result<()> {
             client.write_all(&(count as u64).to_le_bytes())?;
         }
     }
-    Ok(())
+    Ok(WorkerOutcome::Complete)
 }
 
 struct Worker(Child);
@@ -552,9 +583,16 @@ fn check_late_rejection(
     if budget.used_bytes() != 0 {
         return Err("late rejection left dealer material live".into());
     }
-    for (worker, process) in workers.iter_mut().zip(processes) {
-        if worker.read(&mut [0])? != 0 || process.0.wait()?.success() {
-            return Err("late rejected frame released a result or succeeded".into());
+    let outcomes = [WorkerOutcome::PublicationBlocked, WorkerOutcome::RejectedFinalFrame];
+    for (role, ((worker, process), outcome)) in
+        workers.iter_mut().zip(processes).zip(outcomes).enumerate()
+    {
+        if worker.read(&mut [0])? != 0 {
+            return Err(format!("late rejected frame released bytes from role {role}").into());
+        }
+        let status = process.0.wait()?;
+        if status.code() != Some(i32::from(outcome as u8)) {
+            return Err(format!("unexpected late rejection status from role {role}: {status}").into());
         }
     }
     Ok(json!({
@@ -563,6 +601,10 @@ fn check_late_rejection(
         "dealer_pid": std::process::id(),
         "result_bytes": 0,
         "dealer_budget_bytes_after_rejection": budget.used_bytes(),
+        "evaluator_retirement": [
+            {"role": 0, "terminal": "publication_blocked", "budget_bytes": 0},
+            {"role": 1, "terminal": "final_frame_rejected", "budget_bytes": 0},
+        ],
     }))
 }
 
@@ -608,10 +650,11 @@ fn client(boundary: Boundary) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
+    let worker_exit = |role| worker(role).map(|outcome| ExitCode::from(outcome as u8));
     match std::env::args().nth(1).as_deref() {
-        Some("0") => worker(0),
-        Some("1") => worker(1),
+        Some("0") => return worker_exit(0),
+        Some("1") => return worker_exit(1),
         Some("--masked-residual") => client(Boundary::Residual),
         Some("--local-residual-floor") => client(Boundary::LocalResidualFloor),
         Some("--masked-residual-floor") => client(Boundary::ChannelResidualFloor),
@@ -620,5 +663,6 @@ fn main() -> Result<()> {
         Some("--reject-late-energy-frame") => client(Boundary::RejectEnergy),
         None => client(Boundary::Projection),
         Some(_) => Err("unexpected masked projection argument".into()),
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }

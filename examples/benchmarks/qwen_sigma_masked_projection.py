@@ -31,6 +31,34 @@ def projected_oracle(gate, up, weights):
     return projected
 
 
+def invoke_fixture(executable, gate, up, weights, residual, mode):
+    return subprocess.run(
+        [executable.resolve(), mode],
+        input=json.dumps([gate, up, [x for row in weights for x in row], len(weights), residual]),
+        text=True, capture_output=True, timeout=30,
+    )
+
+
+def check_late_peer_rejection(executable, gate, up, weights, residual, mode):
+    result = invoke_fixture(executable, gate[:1], up[:1], weights, residual[:1], mode)
+    if result.returncode:
+        raise RuntimeError(f"{mode} failed: {result.stderr.strip()}")
+    report = json.loads(result.stdout)
+    validate_evaluator_pids(report)
+    if (
+        not report["late_peer_frame_rejected"]
+        or report["result_bytes"] != 0
+        or report["dealer_budget_bytes_after_rejection"] != 0
+        or report["evaluator_retirement"] != [
+            {"role": 0, "terminal": "publication_blocked", "budget_bytes": 0},
+            {"role": 1, "terminal": "final_frame_rejected", "budget_bytes": 0},
+        ]
+        or {"row_energies_q24", "outputs_q12", "outputs_q24"} & report.keys()
+    ):
+        raise RuntimeError(f"{mode} did not retire all material without releasing a result")
+    return report
+
+
 def benchmark_residual_floor_fixture(executable, *, isolated):
     """Check native signed floors, including the tail, without loading a checkpoint."""
     width = TILE_LANES + 1
@@ -56,17 +84,9 @@ def benchmark_residual_floor_fixture(executable, *, isolated):
         for p_row, r_row in zip(projected, residual, strict=True)
     ]
     boundary = "--masked-residual-floor" if isolated else "--local-residual-floor"
-    tiled_weights = [x for row in weights for x in row]
 
-    def invoke(gate_rows, up_rows, residual_rows, mode=boundary):
-        return subprocess.run(
-            [executable.resolve(), mode],
-            input=json.dumps([gate_rows, up_rows, tiled_weights, width, residual_rows]),
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=30,
-        )
+    def invoke(gate_rows, up_rows, residual_rows):
+        return invoke_fixture(executable, gate_rows, up_rows, weights, residual_rows, boundary)
 
     result = invoke(gate, up, residual)
     if result.returncode:
@@ -91,21 +111,9 @@ def benchmark_residual_floor_fixture(executable, *, isolated):
         if not (0 < report["residual_floor_peer_bytes"] < counts["peer_frames_with_lengths"]
                 and counts["dealer_residual_floor_material"] > 0):
             raise RuntimeError("incomplete residual floor byte accounting")
-        rejected = invoke(gate[:1], up[:1], residual[:1], "--reject-late-floor-frame")
-        if rejected.returncode:
-            raise RuntimeError(f"late residual floor rejection check failed: {rejected.stderr.strip()}")
-        diagnostic = json.loads(rejected.stdout)
-        validate_evaluator_pids(diagnostic)
-        if (
-            not diagnostic["late_peer_frame_rejected"]
-            or diagnostic["result_bytes"] != 0
-            or diagnostic["dealer_budget_bytes_after_rejection"] != 0
-            or "residual floor role 1 exchange 4/4: Context; material retired" not in rejected.stderr
-            or "outputs_q12" in diagnostic
-            or "outputs_q24" in diagnostic
-        ):
-            raise RuntimeError("late peer rejection did not retire material without releasing a result")
-        report["rejected_late_peer_frame"] = diagnostic
+        report["rejected_late_peer_frame"] = check_late_peer_rejection(
+            executable, gate, up, weights, residual, "--reject-late-floor-frame",
+        )
 
     # Violate the advertised combined bound by one on either side. The
     # actual sum is still inside the quarter ring; admission must use the
@@ -137,7 +145,7 @@ def benchmark_local_residual_floor(executable):
 
 
 def benchmark_row_energy(executable):
-    """Check an unwrapped Q24 sum of squared signed floors on generated Qwen rows."""
+    """Check floors and unwrapped Q24 energies, including both late faults, on the same rows."""
     rows, width, bound = 4, 896, 1 << 19
     rng = Random(0)
     gate = [[rng.randrange(-4 * Q12, 4 * Q12) * Q12 for _ in range(TILE_LANES)]
@@ -159,12 +167,8 @@ def benchmark_row_energy(executable):
         for sums_row, p_row in zip(sums, projected, strict=True)
     ]
 
-    def invoke(gate, up, weights, residual, *, mode="--masked-row-energy"):
-        return subprocess.run(
-            [executable.resolve(), mode],
-            input=json.dumps([gate, up, [x for row in weights for x in row], width, residual]),
-            text=True, capture_output=True, timeout=30,
-        )
+    def invoke(gate, up, weights, residual):
+        return invoke_fixture(executable, gate, up, weights, residual, "--masked-row-energy")
 
     def checked(result, expected):
         if result.returncode:
@@ -180,10 +184,11 @@ def benchmark_row_energy(executable):
             raise RuntimeError("masked row energies differ from the unwrapped integer oracle")
         return report
 
-    expected = [
-        1 + sum(((x + r) // Q12) ** 2 for x, r in zip(p_row, r_row, strict=True))
+    floors = [
+        [(x + r) // Q12 for x, r in zip(p_row, r_row, strict=True)]
         for p_row, r_row in zip(projected, residual, strict=True)
     ]
+    expected = [1 + sum(x * x for x in row) for row in floors]
     if expected[1] != 1 or not all(1 <= x < 1 << 50 for x in expected):
         raise RuntimeError("invalid energy oracle fixture")
     report = checked(invoke(gate, up, weights, residual), expected)
@@ -211,24 +216,31 @@ def benchmark_row_energy(executable):
         if not rejected.returncode or rejected.stdout or "masked projection: Domain" not in rejected.stderr:
             raise RuntimeError("row energy accepted a bound+1 floor")
 
-    rejected = invoke(gate[:1], up[:1], weights, residual[:1], mode="--reject-late-energy-frame")
-    if rejected.returncode:
-        raise RuntimeError(f"late energy rejection check failed: {rejected.stderr.strip()}")
-    fault = json.loads(rejected.stdout)
-    validate_evaluator_pids(fault)
-    exchanges = 3 * len(tiles)
+    floor_result = invoke_fixture(executable, gate, up, weights, residual, "--masked-residual-floor")
+    if floor_result.returncode:
+        raise RuntimeError(f"Qwen-shaped floor probe failed: {floor_result.stderr.strip()}")
+    floor_report = json.loads(floor_result.stdout)
+    validate_evaluator_pids(floor_report)
     if (
-        not fault["late_peer_frame_rejected"] or fault["result_bytes"] != 0
-        or fault["dealer_budget_bytes_after_rejection"] != 0
-        or f"row energy role 1 exchange {exchanges}/{exchanges}: Context; material retired" not in rejected.stderr
-        or {"row_energies_q24", "outputs_q12", "outputs_q24"} & fault.keys()
+        floor_report["debug_assertions"] or floor_report["output_ring_bits"] != 50
+        or floor_report["execution"] != "separate_process_reference"
+        or {"row_energies_q24", "outputs_q24"} & floor_report.keys()
+        or floor_report["outputs_q12"] != floors
     ):
-        raise RuntimeError("late product frame rejection leaked result or material")
+        raise RuntimeError("Qwen-shaped residual floors differ from the integer oracle")
+
     return {
         "scope": "Checkpoint-free generated Qwen-shaped rows; separate same-host evaluators, trusted dealer.",
         "rows": rows, "width": width, "tile_lanes": tiles, "exact_q24_energies": len(expected),
+        "exact_q12_floor_outputs": sum(map(len, floors)),
         "bound_endpoint_lanes": width, "rejected_bound_plus_one_cases": 2,
-        "rejected_late_peer_frame": fault, **report,
+        "rejected_late_floor_frame": check_late_peer_rejection(
+            executable, gate, up, weights, residual, "--reject-late-floor-frame",
+        ),
+        "rejected_late_peer_frame": check_late_peer_rejection(
+            executable, gate, up, weights, residual, "--reject-late-energy-frame",
+        ),
+        **report,
     }
 
 
@@ -395,7 +407,7 @@ def main():
     boundary.add_argument("--residual-floor-fixture", action="store_true",
                           help="check signed floors and late rejection across two children without a checkpoint")
     boundary.add_argument("--row-energy-fixture", action="store_true",
-                          help="check uncentered Q24 energy on generated Qwen-shaped rows")
+                          help="check floors, Q24 energy and both late faults on generated Qwen-shaped rows")
     boundary.add_argument(
         "--local-residual-floor",
         action="store_true",
