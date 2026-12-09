@@ -9,7 +9,7 @@ pub(super) fn record_producer_entry() {
     PRODUCER_ENTRIES.with(|count| count.set(count.get() + 1));
 }
 
-fn position() -> Position {
+pub(super) fn position() -> Position {
     Position {
         plan: [1; 32],
         request: [2; 32],
@@ -21,7 +21,7 @@ fn position() -> Position {
     }
 }
 
-fn pin(projection: &TiledProjection<'_>, position: Position) -> GeneratedEnergyPin {
+pub(super) fn pin(projection: &TiledProjection<'_>, position: Position) -> GeneratedEnergyPin {
     let source = Sha256::digest(b"fixture/generated-qwen2-norm").into();
     GeneratedEnergyPin {
         source,
@@ -31,7 +31,7 @@ fn pin(projection: &TiledProjection<'_>, position: Position) -> GeneratedEnergyP
     }
 }
 
-fn budgets() -> [arithmetic::Budget; 3] {
+pub(super) fn budgets() -> [arithmetic::Budget; 3] {
     [(); 3].map(|_| arithmetic::Budget::new(64 << 20).unwrap())
 }
 

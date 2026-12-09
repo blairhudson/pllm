@@ -119,34 +119,51 @@ impl Staging {
     }
 }
 
-struct Attempt<'b, Link> {
-    admission: Admission<'b>,
-    links: Link,
-    deadline: Instant,
+pub(super) struct Attempt<'b, Link> {
+    pub(super) admission: Admission<'b>,
+    pub(super) links: Link,
+    pub(super) deadline: Instant,
     _lease: Lease<'b>,
 }
 
 impl<'b, Link> Attempt<'b, Link> {
-    fn new(
+    pub(super) fn new(
         admission: Admission<'b>,
         links: Link,
         deadline: Instant,
         control_slots: usize,
     ) -> Result<Self, Error> {
+        let lease = Self::reserve(&admission, deadline, control_slots)?;
+        Ok(Self::reserved(admission, links, deadline, lease))
+    }
+
+    pub(super) fn reserve(
+        admission: &Admission<'b>,
+        deadline: Instant,
+        control_slots: usize,
+    ) -> Result<Lease<'b>, Error> {
         let now = Instant::now();
         if deadline <= now || deadline.duration_since(now) > MAX_ATTEMPT {
             return Err(Error::Context);
         }
-        let _lease = admission
+        admission
             .budget
             .reserve(size_of::<Self>() + control_slots * CONTROL_BYTES)
-            .map_err(arithmetic_error)?;
-        Ok(Self {
+            .map_err(arithmetic_error)
+    }
+
+    pub(super) fn reserved(
+        admission: Admission<'b>,
+        links: Link,
+        deadline: Instant,
+        _lease: Lease<'b>,
+    ) -> Self {
+        Self {
             admission,
             links,
             deadline,
             _lease,
-        })
+        }
     }
 }
 
@@ -188,23 +205,46 @@ impl<'b, Link: ControlLink> ManagedRequest<'b, Link> {
         let deadline = *deadline;
         live(deadline)?;
         let position = admission.claim(&row, Principal::Dealer)?;
-        let issuance = admission.issuance.ok_or(Error::Context)?;
         let [left, right] = &mut *links;
         let prepared = admission.prepare_claimed(position, row, residual, |row| {
             project(row, [left, right], deadline)
         })?;
-        for link in &mut *links {
-            link.send_material(prepared.addend(), deadline)?;
+        attempt.accept_row(position, prepared)
+    }
+}
+
+impl<'b, Link: ControlLink> Attempt<'b, [Link; 2]> {
+    pub(super) fn accept_row(
+        mut self,
+        position: Position,
+        prepared: Prepared<'b>,
+    ) -> Result<AcceptedPair<'b, Link>, Error> {
+        let issuance = self.admission.issuance.ok_or(Error::Context)?;
+        if !prepared.pending.0.binding.managed
+            || self.admission.principal != Principal::Dealer
+            || !std::ptr::eq(
+                prepared.pending.0.floors._lease.budget,
+                self.admission.budget,
+            )
+        {
+            return Err(Error::Context);
+        }
+        let deadline = self.deadline;
+        live(deadline)?;
+        if !prepared.addend().is_empty() {
+            for link in &mut self.links {
+                link.send_material(prepared.addend(), deadline)?;
+            }
         }
         for tile in prepared.tiles() {
-            for (role, link) in links.iter_mut().enumerate() {
+            for (role, link) in self.links.iter_mut().enumerate() {
                 link.send_material(tile.floor[role].as_bytes(), deadline)?;
                 link.send_material(tile.product[role].as_bytes(), deadline)?;
             }
         }
         let pending = prepared.retire_packets();
-        ROW.accept(links, pending.0.binding.digest, deadline)?;
-        let Attempt { links, _lease, .. } = attempt;
+        ROW.accept(&mut self.links, pending.0.binding.digest, deadline)?;
+        let Attempt { links, _lease, .. } = self;
         // Sole acceptance: past both staged receipts, move all three owners
         // together. Every earlier exit drops pending material and both links.
         Ok(AcceptedPair {
@@ -555,17 +595,9 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
         expected: IntervalPosition,
         exchange_interval: impl FnMut(&mut Peer, &[&[u8]], &mut [u8], Instant) -> Result<(), Error>,
     ) -> Result<PendingInterval<'b, Link>, Error> {
-        let mut staged = self
-            .stage_interval(row, peer, project, exchange_row, expected)?
-            .evaluate(peer, exchange_interval)?;
-        let row = &mut staged.row;
-        INTERVAL.stage(
-            &mut row.link,
-            staged.values.pair(),
-            row.input.role,
-            row.deadline,
-        )?;
-        Ok(staged)
+        self.stage_interval(row, peer, project, exchange_row, expected)?
+            .evaluate(peer, exchange_interval)?
+            .stage()
     }
 
     /// A permit authorizes private staging only. The evaluator-only peer
@@ -595,7 +627,6 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
             return Err(Error::Context);
         };
         let position = admission.claim(&row, Principal::Evaluator(role))?;
-        let issuance = admission.issuance.ok_or(Error::Context)?;
         let storage = admission.reserve_evaluator(row.projection.outputs)?;
         project(&mut row, link, peer, deadline)?;
         let (completed, ready) = admission.evaluate_channel_claimed(
@@ -609,19 +640,40 @@ impl<'b, Link: ControlLink> EvaluatorRequest<'b, Link> {
             },
             |outgoing, expected| exchange(peer, outgoing, expected, deadline),
         )?;
-        ROW.stage(link, ready.binding.digest, role, deadline)?;
-        let Attempt {
-            links: link,
-            _lease,
-            ..
-        } = attempt;
+        attempt.stage_row(position, completed, ready)
+    }
+}
+
+impl<'b, Link: ControlLink> Attempt<'b, Link> {
+    pub(super) fn stage_row(
+        mut self,
+        position: Position,
+        completed: Completed<'b>,
+        ready: Ready<'b>,
+    ) -> Result<PrivateStage<'b, Link>, Error> {
+        let issuance = self.admission.issuance.ok_or(Error::Context)?;
+        let input = completed.0;
+        if !input.binding.managed
+            || input.binding != ready.binding
+            || input.role != ready.role
+            || self.admission.principal != Principal::Evaluator(input.role)
+            || !std::ptr::eq(input.floors._lease.budget, self.admission.budget)
+        {
+            return Err(Error::Context);
+        }
+        ROW.stage(
+            &mut self.links,
+            ready.binding.digest,
+            input.role,
+            self.deadline,
+        )?;
         Ok(PrivateStage {
-            input: completed.0,
-            link,
+            input,
+            link: self.links,
             position,
             issuance,
-            deadline,
-            _lease,
+            deadline: self.deadline,
+            _lease: self._lease,
         })
     }
 }
@@ -656,6 +708,22 @@ pub(super) struct PendingInterval<'b, Link> {
 }
 
 impl<Link: ControlLink> PendingInterval<'_, Link> {
+    #[cfg(all(test, unix))]
+    pub(super) fn local_oracle(&self) -> ([u64; 2], &EvaluatorInput<'_>) {
+        (self.values.oracle_words(), &self.row.input)
+    }
+
+    pub(super) fn stage(mut self) -> Result<Self, Error> {
+        let row = &mut self.row;
+        INTERVAL.stage(
+            &mut row.link,
+            self.values.pair(),
+            row.input.role,
+            row.deadline,
+        )?;
+        Ok(self)
+    }
+
     pub(super) fn wait_for_retirement(mut self) -> Result<(), Error> {
         self.row.link.wait_for_retirement(self.row.deadline)
     }
@@ -732,6 +800,11 @@ impl<Link: ControlLink> PendingInterval<'_, Link> {
 
 #[cfg(test)]
 impl<Link: ControlLink> AcceptedInterval<'_, Link> {
+    #[cfg(unix)]
+    pub(super) fn local_row_oracle(&self) -> &DealerInput<'_> {
+        &self.0.row.dealer
+    }
+
     pub(super) fn notify_terminal_oracle(&mut self, marker: u8) -> Result<(), Error> {
         for link in &mut self.0.row.continuations {
             link.send_material(&[marker], self.0.row.deadline)?;

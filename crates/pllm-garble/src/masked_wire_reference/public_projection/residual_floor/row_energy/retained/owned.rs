@@ -3,6 +3,9 @@
 use super::*;
 use std::{sync::mpsc, thread};
 
+#[cfg(unix)]
+mod interval;
+
 const LAYOUT: Layout = Layout::Unfused;
 const MATERIAL: MaterialEncoding = MaterialEncoding::Seeded;
 const ROLES: [Principal; 3] = [
@@ -24,6 +27,8 @@ pub struct LocalGeneratedEnergy<'b> {
 struct Attempt<'p, 'a, 'b> {
     projection: &'p TiledProjection<'a>,
     context: Context,
+    #[cfg(unix)]
+    issuance: [u8; 32],
     slots: [Slot<'b>; 3],
     _lease: Lease<'b>,
 }
@@ -107,6 +112,8 @@ impl<'p, 'a, 'b> LocalGeneratedRequest<'p, 'a, 'b> {
         Ok(Self(Some(Attempt {
             projection,
             context,
+            #[cfg(unix)]
+            issuance,
             slots: admissions.map(|admission| Slot {
                 expected_backing: admission.profile.addend_binding(projection_binding),
                 admission,
@@ -153,6 +160,33 @@ impl<'b> Attempt<'_, '_, 'b> {
         up: &[i64],
         residual: &[i64],
     ) -> Result<LocalGeneratedEnergy<'b>, Error> {
+        let ProducedRow {
+            prepared,
+            evaluators: [left, right],
+            _rows,
+            ..
+        } = self.prepare(gate, up, residual)?;
+        let [_, left_slot, right_slot] = &self.slots;
+        let [(left, l), (right, r)] = evaluate_pair(
+            &prepared,
+            [
+                (&left_slot.admission, left.row, left.storage),
+                (&right_slot.admission, right.row, right.storage),
+            ],
+        )?;
+        let (dealer, [l, r]) = prepared.retire_packets().into_input([Some(l), Some(r)])?;
+        Ok(LocalGeneratedEnergy {
+            dealer,
+            evaluators: [left.into_input(l)?, right.into_input(r)?],
+        })
+    }
+
+    fn prepare(
+        &mut self,
+        gate: &[i64],
+        up: &[i64],
+        residual: &[i64],
+    ) -> Result<ProducedRow<'b>, Error> {
         let projection = self.projection;
         projection.validate_inputs(gate, up)?;
         // TiledProjection proves B = max_o(sum_i |w[o,i]|) * gate_bound *
@@ -165,7 +199,7 @@ impl<'b> Attempt<'_, '_, 'b> {
         let left_storage = left.admission.reserve_evaluator(WIDTH)?;
         let right_storage = right.admission.reserve_evaluator(WIDTH)?;
         let row_bytes = WIDTH * size_of::<u64>();
-        let _rows = [
+        let rows_storage = [
             dealer
                 .admission
                 .budget
@@ -206,19 +240,36 @@ impl<'b> Attempt<'_, '_, 'b> {
             dealer
                 .admission
                 .prepare_backing(position, wire, backing, limit, dealer_storage)?;
-        let [(left, l), (right, r)] = evaluate_pair(
-            &prepared,
-            [
-                (&left.admission, left_row, left_storage),
-                (&right.admission, right_row, right_storage),
+        Ok(ProducedRow {
+            #[cfg(unix)]
+            position,
+            prepared,
+            evaluators: [
+                ProducedEvaluator {
+                    row: left_row,
+                    storage: left_storage,
+                },
+                ProducedEvaluator {
+                    row: right_row,
+                    storage: right_storage,
+                },
             ],
-        )?;
-        let (dealer, [l, r]) = prepared.retire_packets().into_input([Some(l), Some(r)])?;
-        Ok(LocalGeneratedEnergy {
-            dealer,
-            evaluators: [left.into_input(l)?, right.into_input(r)?],
+            _rows: rows_storage,
         })
     }
+}
+
+struct ProducedRow<'b> {
+    #[cfg(unix)]
+    position: Position,
+    prepared: Prepared<'b>,
+    evaluators: [ProducedEvaluator<'b>; 2],
+    _rows: [Lease<'b>; 3],
+}
+
+struct ProducedEvaluator<'b> {
+    row: (Position, Wire, Release),
+    storage: EvaluatorStorage<'b>,
 }
 
 fn produce(

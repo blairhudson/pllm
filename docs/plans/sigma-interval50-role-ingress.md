@@ -163,3 +163,33 @@ multiplier frame, asymmetric peer confirmation, a second permit failing after
 role 0 stages, and loss of the second receipt. They check no terminal output or
 pair authority, spent slots, and zero remaining logical reservations. AES
 accounting checks one scan per role and zero scan work for the wrong owner.
+
+### Local generated retained ingress
+
+On Unix, `LocalGeneratedRequest::execute_interval` moves the approved generated
+producer's three width-896 backings into the existing managed row acceptance
+and native Interval50 ingress. The local scheduler supplies the ordered
+successor wires and issuance. The adapter fixes the two dealer links and the
+evaluator-only peer link before production; each evaluator keeps its own
+retained floors. The generated profile uses the 15,032 guard, and success
+requires both Interval50 staged receipts before the adapter retires all owners.
+
+The `generated_managed_interval_*` tests drive the live producer. The independent
+Decimal projection oracle in `examples/benchmarks/qwen_sigma_masked_projection.py`
+gives a Q12 SiLU code of 2995 for unity input. Alternating signed unity weights
+and residuals give floors `[-2, -1, 0, 1]` repeated 224 times, guarded energy
+16,376, exponent 13, and multiplier 68,719,476,736. Both evaluator outputs
+match. Substituted owner and successor wire are refused, and replay is refused
+after success or failure. The last-receipt fault observes role 0's receipt at the
+dealer and drops role 1's receipt: no accepted result escapes, and all three
+budgets return to zero.
+
+With Rust 1.85.1, the `masked_wire_reference::public_projection` test filter
+passed 36 tests with one child entry point ignored, including the unchanged
+legacy cross-process tests. `cargo check -p pllm-garble` also passed.
+The cross-process fixture constructs legacy `ProjectionRow`s independently.
+Generated cross-process qualification still needs each original backing
+produced in its owning process under the same authenticated source, site,
+request and issuance, then moved in-process into that role's managed slot.
+The local socket pairs exercise the managed exchange without supplying that
+process admission or producer placement.
