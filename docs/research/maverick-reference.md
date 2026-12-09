@@ -209,6 +209,14 @@ absolute-product bound of 2,617,797,760 exceeds the unchanged 1,006,632,960
 no-wrap ceiling. The diagnostic releases no context, KV or residual. Trained
 Qwen and complete-layer execution remain unqualified.
 
+The generated source also has an exact counterexample to an all-token O
+no-wrap certificate. With public token 0 at position 0, both heads read the same
+singleton V row. At O row 130, all four signed 64-column partials fit, but their
+sum is −1,081,494,112, outside the centered field range. Lifting the final
+BabyBear residue gives +931,771,809 (BF16 `0x465e`); the direct wide sum rounds to
+BF16 `0xc681`. Later tokens cannot change this causal position. Per-tile bounds
+therefore cannot certify the existing full-row interpretation for this source.
+
 Focused regressions live in `crates/pllm-compiler/src/verified_source/`:
 `maverick_projection_tests.rs`, `maverick_qkv_tests.rs`, `maverick_rotary_tests.rs`,
 and `maverick_scores_tests.rs`. Regenerate the independent bits with

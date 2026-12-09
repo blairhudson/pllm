@@ -1,4 +1,4 @@
-"""Reproduce the sealed Maverick rotary, causal score and context fixture bits.
+"""Reproduce the sealed Maverick attention fixture and O-projection range witness.
 
 Run with ``python -m benchmarks.research.maverick_rotary_fixture_oracle``.
 This uses exact rational arithmetic and certified scalar rounding from the
@@ -32,11 +32,11 @@ def coefficient_words(table):
     return (word for pair in table for row in pair for word in row[: WIDTH // 2])
 
 
-def fixture_outputs(table):
+def fixture_matrix():
     blocks = tuple(
         tuple(encoding.projection_q8(word, scale) for word in WEIGHTS) for scale in SCALES
     )
-    matrix = [
+    return [
         [
             blocks[2 * (row // WIDTH) + col // WIDTH][
                 ((row * 37 + col * 11) ^ (row // 3 + col // 5)) % len(WEIGHTS)
@@ -45,10 +45,14 @@ def fixture_outputs(table):
         ]
         for row in range(SIDE)
     ]
+
+
+def fixture_outputs(table, tokens=TOKENS):
+    matrix = fixture_matrix()
     gamma = tuple(GAMMA[i % len(GAMMA)] for i in range(SIDE))
     query = [[], []]
     key, value = [], []
-    for position, token in enumerate(TOKENS):
+    for position, token in enumerate(tokens):
         embedding = tuple(
             GAMMA[(token * SIDE + col) % len(GAMMA)]
             ^ (0x8000 if token >= 3 and col == token else 0)
@@ -102,6 +106,15 @@ def fixture_attention(scores, value):
     return probabilities, context
 
 
+def singleton_o_witness(table):
+    """Return the four exact column partials for public token 0 at O row 130."""
+    _, _, value = fixture_outputs(table, tokens=(0,))
+    # A one-key softmax is exactly one. Both query heads use the same V head.
+    activation = [encoding.q8_i64(encoding.decode_bf16(word).value) for word in value] * 2
+    products = [weight * word for weight, word in zip(fixture_matrix()[130], activation)]
+    return [sum(products[start : start + 64]) for start in range(0, SIDE, 64)]
+
+
 def main():
     table = decoder.rotary_coefficients(SimpleNamespace(width=WIDTH, theta=THETA))
     print("table:", digest(coefficient_words(table)))
@@ -118,6 +131,16 @@ def main():
     for start in range(0, len(probabilities), 8):
         print("    " + ", ".join(f"0x{word:04x}" for word in probabilities[start : start + 8]) + ",")
     print(f"context: {digest(context)} ({len(context)} words)")
+    partials = singleton_o_witness(table)
+    dot = sum(partials)
+    centered = encoding.centered_reply(dot % encoding.BABYBEAR)
+    wide_word = encoding.round_bf16_bits(Fraction(dot, 65536))
+    field_word = encoding.centered_reply_to_bf16_bits(dot % encoding.BABYBEAR)
+    print(f"O range witness (token 0, position 0, row 130): {partials}")
+    print(
+        f"    signed dot {dot}, BF16 0x{wide_word:04x}; "
+        f"centered {centered}, BF16 0x{field_word:04x}"
+    )
     print("[")
     for pair in table:
         print("    [")
