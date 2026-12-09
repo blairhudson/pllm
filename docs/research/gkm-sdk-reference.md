@@ -159,6 +159,20 @@ Confidential transport, non-collusion and the paper's verification assumptions
 retain their separate contracts. This implementation review is not independent
 cryptographic certification.
 
+### Locally approved verifier-publication fixture
+
+The native `locally_pinned_qwen_publication_reuses_immutable_verifier_metadata`
+test reuses one 4,792-byte publication in two generated Qwen2 scalar full-share
+windows. A separately provisioned 32-byte pin is bound to the exact source,
+semantic and lowered plans, and runtime profile before charged import. Both
+fresh attempts match the independent integer oracle. Missing or wrong approval,
+replacement of both artifact and pin with a valid foreign publication, reply
+replay, and final-claim corruption all reject.
+
+This fixture does not provision model-owner approval through the SDK. Its
+operator record is test-owned; the deployed streamed publication still permits
+one window.
+
 ## Opt-in source-stage batching
 
 `OpenWeightVerifiableOutsourcing(execution="source_stage_batch_v1")` selects
