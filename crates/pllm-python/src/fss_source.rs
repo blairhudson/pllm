@@ -98,6 +98,24 @@ fn source_description<'py>(py: Python<'py>, description: pllm_compiler::fss_deco
         record.set_item("work_policy", name)?;
         record.set_item("work_ceiling", ceiling)?;
     }
+    if let Some(transport) = description.floor_transport {
+        let census = PyDict::new(py);
+        let material = transport.fresh_material_bytes_both_holders;
+        census.set_item("fresh_material_bytes_both_holders", material)?;
+        census.set_item("fresh_material_bytes_per_holder", material / 2)?;
+        census.set_item("linear_floor_lanes", transport.linear_floor_lanes)?;
+        census.set_item("records_per_holder", transport.records_per_holder)?;
+        census.set_item("packet_bytes_per_holder_bound", transport.packet_bytes_per_holder_bound)?;
+        census.set_item("largest_packet_bytes_bound", transport.largest_packet_bytes_bound)?;
+        census.set_item("peer_frames_per_holder", transport.peer_frames_per_holder)?;
+        census.set_item("peer_frame_bytes_both_holders", transport.peer_frame_bytes_both_holders)?;
+        use pllm_runtime::fss_decoder::transport::CALLBACK_METADATA_BYTES_BOUND;
+        census.set_item("callback_metadata_bytes_bound", CALLBACK_METADATA_BYTES_BOUND)?;
+        let guard = transport.replay_guard_disk_bytes_per_holder(description.capacity);
+        census.set_item("replay_guard_disk_bytes_per_holder", guard.ok())?;
+        census.set_item("replay_guard_refusal", guard.err().map(|err| format!("{err:?}")))?;
+        record.set_item("floor_transport", census)?;
+    }
     match description.extent {
         DescriptionExtent::Complete => {
             record.set_item("extent", "complete")?;
@@ -126,12 +144,14 @@ mod description_tests {
             // DTO conversion only: no synthetic Source or public limit setter.
             let context = AdmissionContext::new(AdmissionStage::ResourceQuote, AdmissionGate::FrameBytes);
             let description = SourceDescription {
+                capacity: pllm_compiler::fss_decoder::Capacity::Capsule,
                 resources: Resources { material_bytes: usize::MAX, ..Resources::default() },
                 first_material: Some(AdmissionContext::new(AdmissionStage::ResourceQuote, AdmissionGate::MaterialBytes)),
                 first_material_selection: Some(0),
                 extent: DescriptionExtent::Partial(AdmissionFailure::from(Error::Resource).with_context_if_absent(context)),
                 selection: 0, node: 1, material_wire_bytes: None, work_policy: None,
                 observe_peer_frames: false, first_frame_refusal: None, first_frame_selection: None,
+                floor_transport: None,
             };
             let record = source_description(py, description).unwrap();
             assert_eq!(record.get_item("extent").unwrap().unwrap().extract::<String>().unwrap(), "partial");
@@ -408,21 +428,38 @@ impl NativeSourceBuilder {
 
     /// Scalar description only. Complete is NOT execution admission; Partial
     /// counters may reflect different intra-kernel progress after overflow.
-    #[pyo3(signature = (*, work_policy=None, observe_peer_frames=false))]
+    #[pyo3(signature = (*, work_policy=None, observe_peer_frames=false, floor_policy=None))]
     fn describe_tensor<'py>(&mut self, py: Python<'py>, work_policy: Option<&str>,
         #[pyo3(from_py_with = strict_observe_peer_frames)] observe_peer_frames: bool,
+        floor_policy: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        use pllm_compiler::fss_decoder::import::SourceDescriptionWorkPolicy;
+        use pllm_compiler::fss_decoder::import::{SourceDescriptionFloorPolicy, SourceDescriptionWorkPolicy};
         let policy = match work_policy {
             None => SourceDescriptionWorkPolicy::Default,
             Some("mixed-work-40") => SourceDescriptionWorkPolicy::MixedWork40,
             Some(_) => return Err(invalid("FuseFSS unsupported source-description work policy")),
         };
+        let floor = match floor_policy {
+            None => SourceDescriptionFloorPolicy::Default,
+            Some("compare-linear") => SourceDescriptionFloorPolicy::CompareLinear,
+            Some(_) => return Err(invalid("FuseFSS unsupported source-description floor policy")),
+        };
         let owner = self.take()?;
-        let description = py.detach(|| owner.describe_with_options_context(
-            pllm_compiler::fss_decoder::OnlineSchedule::TensorV1, policy, observe_peer_frames,
+        let (joined, split) = py.detach(|| owner.describe_with_floor_policy_context(
+            pllm_compiler::fss_decoder::OnlineSchedule::TensorV1, policy, observe_peer_frames, floor,
         )).map_err(native_error_context)?;
-        source_description(py, description)
+        let joined = source_description(py, joined)?;
+        if let Some(split) = split {
+            let comparison = PyDict::new(py);
+            comparison.set_item("joined_ars", joined)?;
+            comparison.set_item("tr_then_sign_extend", source_description(py, split)?)?;
+            let result = PyDict::new(py);
+            result.set_item("schema", "pllm.fss.linear_floor_comparison.v1")?;
+            result.set_item("arms", comparison)?;
+            Ok(result)
+        } else {
+            Ok(joined)
+        }
     }
 }
 

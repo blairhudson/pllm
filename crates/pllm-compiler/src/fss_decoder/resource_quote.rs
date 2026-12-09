@@ -8,6 +8,7 @@
 //! Logical accounting only, not physical-memory or full-capacity authority.
 use super::{AdmissionContext, AdmissionFailure, AdmissionGate, AdmissionStage, Capacity, Error, Limits, Resources};
 use pllm_garble::fusefss_backend::composition::{self, cache, wavefront};
+use pllm_garble::fusefss_backend::wire::ImportGuard;
 use pllm_models::DecoderPlan;
 
 // Twelve known entrypoint schedule births, for the native Resources cumulative
@@ -27,6 +28,58 @@ fn mul(a: usize, b: usize) -> Result<usize, Error> {
 }
 fn array_bytes<T>(capacity: usize) -> Result<usize, Error> {
     pllm_models::owned_backing::checked_array_bytes::<T>(capacity).map_err(|_| Error::Resource)
+}
+
+/// Description-only packet and frame census for successfully priced kernels.
+/// Both holders have the same public packet bounds and frame geometry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FloorTransportQuote {
+    pub linear_floor_lanes: usize,
+    pub fresh_material_bytes_both_holders: usize,
+    pub records_per_holder: usize,
+    pub packet_bytes_per_holder_bound: usize,
+    pub largest_packet_bytes_bound: usize,
+    pub peer_frames_per_holder: usize,
+    pub peer_frame_bytes_both_holders: usize,
+}
+
+impl FloorTransportQuote {
+    pub(super) fn kernel(
+        &mut self, plan: &composition::Plan<'_>, wave: Option<wavefront::Resources>,
+    ) -> Result<(), Error> {
+        let resources = plan.resources();
+        let mut next = *self;
+        for pc in plan.material_steps() {
+            let packet = plan.step_transport_resources(pc)?.packet_bytes_bound;
+            next.records_per_holder = add(next.records_per_holder, 1)?;
+            next.packet_bytes_per_holder_bound = add(next.packet_bytes_per_holder_bound, packet)?;
+            next.largest_packet_bytes_bound = next.largest_packet_bytes_bound.max(packet);
+        }
+        if next.records_per_holder - self.records_per_holder != resources.secret_steps {
+            return Err(Error::Context);
+        }
+        next.peer_frames_per_holder = add(next.peer_frames_per_holder,
+            wave.map_or(resources.frames_per_party, |w| w.rounds))?;
+        next.peer_frame_bytes_both_holders = add(next.peer_frame_bytes_both_holders,
+            match wave {
+                Some(w) => mul(2, w.frame_bytes_per_party)?,
+                None => resources.frame_bytes_total,
+            })?;
+        next.fresh_material_bytes_both_holders = add(next.fresh_material_bytes_both_holders,
+            resources.private_material_bytes_total)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn replay_guard_disk_bytes_per_holder(self, capacity: Capacity) -> Result<u64, Error> {
+        let records = self.records_per_holder.max(1);
+        if capacity == Capacity::Decoder {
+            Ok(ImportGuard::indexed_file_resources(records)?.disk_bytes)
+        } else {
+            ImportGuard::indexed_reservation_bytes(records)?;
+            Ok(0)
+        }
+    }
 }
 
 pub(super) struct Quote<'a> {

@@ -162,6 +162,46 @@ def test_paper_quote_funds_and_prices_exact_geometry(study, monkeypatch):
     )
 
 
+def test_paper_floor_comparison_prices_each_arm_and_retains_refusals(study, monkeypatch):
+    refusal = {"gate": "Work"}
+    arm = {
+        "extent": "complete",
+        "stop_context": None,
+        "resources": {"work": 100, "private_material_cumulative_bytes": 5000},
+        "floor_transport": {
+            "records_per_holder": 65, "packet_bytes_per_holder_bound": 6000,
+            "largest_packet_bytes_bound": 100, "callback_metadata_bytes_bound": 1024,
+            "replay_guard_disk_bytes_per_holder": 8448,
+            "peer_frames_per_holder": 3,
+        },
+    }
+    split = {**arm, "extent": "partial", "stop_context": refusal, "floor_transport": {
+        **arm["floor_transport"], "packet_bytes_per_holder_bound": (32 << 30) + 1,
+    }}
+    config = Mock()
+    monkeypatch.setattr(study, "resolve_target", Mock(return_value=SimpleNamespace(configuration=config)))
+    describe = Mock(return_value={"arms": {"joined_ars": arm, "tr_then_sign_extend": split}})
+    monkeypatch.setattr(study, "describe_source", describe)
+    report = study.resource_quote(workload="paper-4x2", floor_policy="compare-linear")
+    config.with_params.assert_called_once_with(budget__max_input_tokens=4, budget__max_new_tokens=2)
+    assert describe.call_count == 1
+    assert describe.call_args.kwargs["floor_policy"] == "compare-linear"
+    assert "work_policy" not in describe.call_args.kwargs
+    assert report["execution_admitted"] is False
+    assert report["linear_body_row_policy"] == "padded-to-maximum-sequence"
+    joined = report["arms"]["joined_ars"]
+    assert joined["floor_transport"]["tape_bytes_per_holder_bound"] == 8600
+    assert joined["floor_transport"]["tape_plus_guard_bytes_both_holders_bound"] == 34096
+    assert joined["floor_transport"]["serial_material_ack_lower_bound"] == 4
+    assert joined["floor_transport"]["peer_frames_both_holders"] == 6
+    assert "tape_refusal" not in arm["floor_transport"]
+    split_quote = report["arms"]["tr_then_sign_extend"]
+    assert split_quote["stop_context"] == refusal
+    assert split_quote["floor_transport"]["census_scope"] == "priced-kernel-prefix"
+    assert split_quote["floor_transport"]["tape_bytes_per_holder_bound"] is None
+    assert split_quote["floor_transport"]["tape_refusal"] == "material tape limits exceed bounds"
+
+
 def test_unknown_work_policy_rejected_before_factory(study, monkeypatch):
     resolve = Mock()
     describe = Mock()

@@ -8,7 +8,7 @@ use pllm_garble::{
     fusefss_backend::{
         composition::{
             cache::{self, SourceTableCache},
-            gates, kernels, norm, wavefront, Plan,
+            gates, kernels, norm, wavefront, Plan, SignedFloorMode,
         },
         Budget,
     },
@@ -411,6 +411,7 @@ pub(super) struct Diagnostic {
     pub selection: usize,
     pub node: usize,
     pub material_wire_bytes: Option<usize>,
+    pub floor_transport: Option<resource_quote::FloorTransportQuote>,
 }
 
 #[derive(Debug)]
@@ -424,12 +425,16 @@ pub(super) enum DiagnosticExtent {
     Partial(AdmissionFailure<Error>),
 }
 
-pub(super) fn diagnose(program: &Program, observe_peer_frames: bool) -> Diagnostic {
+pub(super) fn diagnose(
+    program: &Program, observe_peer_frames: bool,
+    floor: Option<SignedFloorMode>,
+) -> Diagnostic {
     let mut diagnostic = Diagnostic {
         resources: program.resources, first_material: None, first_material_selection: None,
         first_frame_refusal: None, first_frame_selection: None,
         extent: DiagnosticExtent::Complete, selection: 0, node: 0,
         material_wire_bytes: None,
+        floor_transport: floor.map(|_| resource_quote::FloorTransportQuote::default()),
     };
     let result = (|| -> Result<(), AdmissionFailure<Error>> {
         let context = Context { plan: program.digest, session: [1; 32],
@@ -441,6 +446,7 @@ pub(super) fn diagnose(program: &Program, observe_peer_frames: bool) -> Diagnost
         // by execution entrypoints, and no Program is mutated or returned.
         state.observed_material = Some(None);
         if observe_peer_frames { state.observed_frames = Some(None); }
+        state.floor_quote = floor.map(|mode| (mode, resource_quote::FloorTransportQuote::default()));
         let input = Zeroizing::new(zeros(program.initial)?);
         let result = state.execute_context(&input);
         diagnostic.resources = state.resources;
@@ -450,6 +456,7 @@ pub(super) fn diagnose(program: &Program, observe_peer_frames: bool) -> Diagnost
         diagnostic.first_frame_selection = state.observed_frame_selection;
         diagnostic.selection = state.selection;
         diagnostic.node = state.node;
+        diagnostic.floor_transport = state.floor_quote.map(|(_, transport)| transport);
         drop(result?);
         Ok(())
     })();
@@ -642,6 +649,8 @@ struct Schedule<'a, 'd, 'c, 'b> {
     // Fixed stack scalars only; no new retained allocation or transport owner.
     observed_frames: Option<Option<AdmissionContext>>,
     observed_frame_selection: Option<usize>,
+    // Set only by diagnose(), which owns both the walk and all Plans it builds.
+    floor_quote: Option<(SignedFloorMode, resource_quote::FloorTransportQuote)>,
 }
 impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
     /// Allocation-free first stage, shared by every Code body. All operands are
@@ -827,6 +836,7 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
             observed_material_selection: None,
             observed_frames: None,
             observed_frame_selection: None,
+            floor_quote: None,
         })
     }
     fn cancel(&mut self) {
@@ -963,7 +973,12 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
             context.kernel.get_or_insert(self.resources.kernels);
             self.observed_frame_selection.get_or_insert(self.selection);
         }
-        finished.map_err(|mut failure| {
+        finished.and_then(|()| {
+            if let Some((_, transport)) = &mut self.floor_quote {
+                transport.kernel(plan, wave.map(|(resources, _)| resources)).map_err(quote_failure)?;
+            }
+            Ok(())
+        }).map_err(|mut failure| {
             if let Some(context) = &mut failure.context {
                 context.node.get_or_insert(self.node);
                 context.kernel.get_or_insert(self.resources.kernels);
@@ -1106,7 +1121,17 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
         Ok(())
     }
 
-    fn floor_values(&mut self, values: &mut [u64], range: Range) -> Result<(), AdmissionFailure<Error>> {
+    fn floor_values(
+        &mut self, values: &mut [u64], range: Range, linear: bool,
+    ) -> Result<(), AdmissionFailure<Error>> {
+        let mode = if linear {
+            self.floor_quote.as_ref().map(|(mode, _)| *mode)
+        } else {
+            None
+        };
+        if mode.is_some() && (self.driver.is_some() || self.visitor.is_some()) {
+            return Err(Error::Context.into());
+        }
         let binding = self.binding();
         let online = self.program.online;
         let chunk_size = if online == OnlineSchedule::TensorV1 {
@@ -1119,8 +1144,18 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
             inputs.extend(chunk.iter().map(|&v| v & MASK));
             let n = chunk.len();
             let output = self.kernel_context(&inputs, n, |b| {
-                online.repeat(kernels::floor(binding, range.gate(), 12, b)?.0, n)
+                let plan = match mode {
+                    Some(mode) => kernels::floor_with_mode(binding, range.gate(), 12, mode, b)?.0,
+                    None => kernels::floor(binding, range.gate(), 12, b)?.0,
+                };
+                online.repeat(plan, n)
             })?;
+            if linear {
+                if let Some((_, transport)) = &mut self.floor_quote {
+                    transport.linear_floor_lanes =
+                        checked_add(transport.linear_floor_lanes, n)?;
+                }
+            }
             chunk.copy_from_slice(&output);
         }
         Ok(())
@@ -1593,7 +1628,7 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
                         }
                     }
                     self.local(x.len().checked_mul(columns).ok_or(Error::Resource)?)?;
-                    self.floor_values(&mut out, raw_range.ok_or(Error::Domain)?)?;
+                    self.floor_values(&mut out, raw_range.ok_or(Error::Domain)?, true)?;
                     if let Some(b) = bias {
                         let bias = p.source.tensors[b]
                             .resident_values()
@@ -1931,7 +1966,7 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
                                 terms.push(value.wrapping_mul(word(coefficient)) & MASK);
                             }
                         }
-                        self.floor_values(&mut terms, bound.ok_or(Error::Domain)?)?;
+                        self.floor_values(&mut terms, bound.ok_or(Error::Domain)?, false)?;
                         for (lane, pair) in (start..start + count).enumerate() {
                             let i = pair / (d / 2) * d + pair % (d / 2);
                             out[i] = terms[4 * lane].wrapping_add(terms[4 * lane + 1]) & MASK;

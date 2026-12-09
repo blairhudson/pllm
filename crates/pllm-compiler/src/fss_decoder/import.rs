@@ -8,6 +8,7 @@ use super::{
 };
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+pub use super::resource_quote::FloorTransportQuote;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
@@ -88,6 +89,37 @@ mod description_tests {
             assert!(!std::mem::needs_drop::<SourceDescription>());
         }
     }
+
+    #[test]
+    fn linear_floor_comparison_preserves_joined_totals_and_prices_split_records() {
+        let online = super::super::OnlineSchedule::TensorV1;
+        let baseline = tiny().describe_with_schedule_context(online).unwrap();
+        let (joined, split) = tiny().describe_with_floor_policy_context(
+            online, SourceDescriptionWorkPolicy::Default, false,
+            SourceDescriptionFloorPolicy::CompareLinear,
+        ).unwrap();
+        let split = split.unwrap();
+        assert!(matches!(joined.extent, DescriptionExtent::Complete));
+        assert!(matches!(split.extent, DescriptionExtent::Complete));
+        assert!(baseline.floor_transport.is_none());
+        assert_eq!(format!("{:?}", joined.resources), format!("{:?}", baseline.resources));
+        assert_eq!(joined.resources.kernels, split.resources.kernels);
+        let a = joined.floor_transport.unwrap();
+        let b = split.floor_transport.unwrap();
+        let lanes = a.linear_floor_lanes;
+        assert!(lanes > 0);
+        assert_eq!(b.linear_floor_lanes, lanes);
+        assert_eq!(b.records_per_holder - a.records_per_holder, lanes);
+        assert_eq!(a.records_per_holder, joined.resources.primitive_requests_per_party);
+        assert_eq!(b.records_per_holder, split.resources.primitive_requests_per_party);
+        assert_eq!(a.fresh_material_bytes_both_holders, joined.resources.material_bytes);
+        assert_eq!(b.fresh_material_bytes_both_holders, split.resources.material_bytes);
+        assert_eq!(a.fresh_material_bytes_both_holders - b.fresh_material_bytes_both_holders, 592 * lanes);
+        assert_eq!(a.packet_bytes_per_holder_bound - b.packet_bytes_per_holder_bound, 176 * lanes);
+        assert!(b.peer_frames_per_holder > a.peer_frames_per_holder);
+        assert_eq!(a.peer_frame_bytes_both_holders, joined.resources.frame_bytes);
+        assert_eq!(b.peer_frame_bytes_both_holders, split.resources.frame_bytes);
+    }
 }
 
 pub struct SourceBuilder {
@@ -151,9 +183,18 @@ impl SourceDescriptionWorkPolicy {
     }
 }
 
+/// Selects a scalar comparison using the same validated Program and chunking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceDescriptionFloorPolicy {
+    #[default]
+    Default,
+    CompareLinear,
+}
+
 /// Scalars only; no source custody, binding, obligations, capsule or Program.
 #[derive(Clone, Copy, Debug)]
 pub struct SourceDescription {
+    pub capacity: Capacity,
     /// Partial records are raw accounting: fields can reflect different progress
     /// within a failed kernel after a mid-update overflow, not a coherent prefix.
     pub resources: super::Resources,
@@ -170,6 +211,7 @@ pub struct SourceDescription {
     pub material_wire_bytes: Option<usize>,
     /// Present only for explicit opt-in; mixed ledger units, not a host bound.
     pub work_policy: Option<(&'static str, usize)>,
+    pub floor_transport: Option<FloorTransportQuote>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -460,6 +502,17 @@ impl SourceBuilder {
         self, online: super::OnlineSchedule, policy: SourceDescriptionWorkPolicy,
         observe_peer_frames: bool,
     ) -> Result<SourceDescription, AdmissionFailure<Error>> {
+        self.describe_with_floor_policy_context(
+            online, policy, observe_peer_frames, SourceDescriptionFloorPolicy::Default,
+        ).map(|(joined, _)| joined)
+    }
+
+    /// Price both Linear floor lowerings, with identical source and limits.
+    /// The split arm is available only in the scalar TensorV1 description.
+    pub fn describe_with_floor_policy_context(
+        self, online: super::OnlineSchedule, policy: SourceDescriptionWorkPolicy,
+        observe_peer_frames: bool, floor: SourceDescriptionFloorPolicy,
+    ) -> Result<(SourceDescription, Option<SourceDescription>), AdmissionFailure<Error>> {
         // The legacy scalar-description route cannot stand in for selected
         // compilation or a real Driver/material execution witness.
         if self.pending.as_ref().and_then(|p| p.resolved.as_ref()).is_some() {
@@ -470,13 +523,14 @@ impl SourceBuilder {
         let ownership = compile_ownership(&imported.plan, &imported.source, imported.phases)
             .map_err(|error| AdmissionFailure::from(error).with_context_if_absent(
                 AdmissionContext::new(AdmissionStage::CompileOwnership, AdmissionGate::Ownership)))?;
-        let mut limits = Limits::for_capacity(imported.source.capacity());
+        let capacity = imported.source.capacity();
+        let mut limits = Limits::for_capacity(capacity);
         limits.max_work = policy.ceiling(limits.max_work).map_err(|error|
             AdmissionFailure::from(error).with_context_if_absent(AdmissionContext::new(
                 AdmissionStage::SourceCompile, AdmissionGate::ProgramConstruction)))?;
         let expected_profile = imported.numeric_profile;
-        let diagnostic = Program::diagnose_validated_options(&imported.plan, imported.source,
-            imported.outputs, limits, online, policy, observe_peer_frames, |program| {
+        let (joined, split) = Program::diagnose_validated_floor_policy(&imported.plan, imported.source,
+            imported.outputs, limits, online, policy, observe_peer_frames, floor, |program| {
                 if program.resources().metadata_bytes < ownership.schedule_metadata_credit_floor {
                     return Err(AdmissionFailure::from(Error::Context).with_context_if_absent(
                         AdmissionContext::new(AdmissionStage::CompileOwnership, AdmissionGate::Ownership)));
@@ -487,7 +541,8 @@ impl SourceBuilder {
                 }
                 Ok(())
             })?;
-        Ok(SourceDescription {
+        let describe = |diagnostic: super::runtime::Diagnostic| SourceDescription {
+            capacity,
             resources: diagnostic.resources,
             first_material: diagnostic.first_material,
             first_material_selection: diagnostic.first_material_selection,
@@ -504,7 +559,9 @@ impl SourceBuilder {
                 SourceDescriptionWorkPolicy::Default => None,
                 SourceDescriptionWorkPolicy::MixedWork40 => Some(("mixed-work-40", limits.max_work)),
             },
-        })
+            floor_transport: diagnostic.floor_transport,
+        };
+        Ok((describe(joined), split.map(describe)))
     }
 
     pub fn cancel(&mut self) {

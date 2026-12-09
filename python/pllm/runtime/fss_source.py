@@ -574,7 +574,7 @@ def load_role_source(experiment, *, expected_pins, input_rows=None, outputs=None
 
 
 def describe_source(experiment, *, cancelled=None, lifecycle=None, on_failure=None, work_policy=None,
-                    observe_peer_frames=False, input_rows=None, outputs=None,
+                    observe_peer_frames=False, floor_policy=None, input_rows=None, outputs=None,
                     _source=None, _expected_pins=None, _custody=None):
     """Import/recheck actual source and describe tensor-v1 without a Client.
 
@@ -588,12 +588,17 @@ def describe_source(experiment, *, cancelled=None, lifecycle=None, on_failure=No
     or an execution limit change. Default serialization remains unchanged.
     observe_peer_frames records the first predicted cumulative peer-frame refusal
     without emitting frames; actual transport/public-copy/native limits stay hard.
+    compare-linear prices joined and split Linear floors on one validated program.
     """
     if work_policy is not None and (type(work_policy) is not str or work_policy != "mixed-work-40"):
         raise FssSourceError("FuseFSS unsupported source-description work policy")
     if type(observe_peer_frames) is not bool:
         raise FssSourceError("FuseFSS observe_peer_frames requires bool")
+    if floor_policy is not None and (type(floor_policy) is not str or floor_policy != "compare-linear"):
+        raise FssSourceError("FuseFSS unsupported source-description floor policy")
     internal = {}
+    if floor_policy is not None:
+        internal["floor_policy"] = floor_policy
     if _source is not None:
         internal["source"] = _source
     if _custody is not None:
@@ -610,8 +615,8 @@ def describe_source(experiment, *, cancelled=None, lifecycle=None, on_failure=No
 
 
 def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, cancelled=None, source=None,
-                 lifecycle=None, on_failure=None, describe_only=False, work_policy=None,
-                 observe_peer_frames=False, _custody=None):
+                  lifecycle=None, on_failure=None, describe_only=False, work_policy=None,
+                  observe_peer_frames=False, floor_policy=None, _custody=None):
     # One import-through-recheck path. The descriptive terminal cannot produce
     # a program; normal seal/manifest order and cleanup remain unchanged.
     failure_notified = False
@@ -671,10 +676,11 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
         fixed_owner = _native.resolved_experiment_fixed_owner_bytes()
         with tokenizer_admission.reserve_decoder_metadata(
                 extra_bytes=fixed_owner + _RESOLVED_DESCRIPTOR_BACKING_BYTES):
+            options = {} if floor_policy is None else {"floor_policy": floor_policy}
             return _load_bound_source_in_metadata(
                 source, experiment, rows, outputs, cancelled=cancelled, lifecycle=lifecycle,
                 notify_failure_once=notify_failure_once, describe_only=describe_only,
-                work_policy=work_policy, observe_peer_frames=observe_peer_frames, _custody=_custody)
+                 work_policy=work_policy, observe_peer_frames=observe_peer_frames, _custody=_custody, **options)
     except BaseException:
         notify_failure_once()  # Also covers refusal to acquire the metadata scope.
         raise
@@ -682,7 +688,7 @@ def _load_source(experiment, *, expected_pins, input_rows=None, outputs=None, ca
 
 def _load_bound_source_in_metadata(source, experiment, rows, outputs, *, cancelled, lifecycle,
                                    notify_failure_once, describe_only, work_policy,
-                                   observe_peer_frames, _custody):
+                                   observe_peer_frames, _custody, floor_policy=None):
     # Scope spans contract/lock/store/manifest metadata and conservative overlap
     # with building. It does not replace native budgets or productive custody,
     # nor prove that the historical allowance prices the complete live peak.
@@ -776,6 +782,8 @@ def _load_bound_source_in_metadata(source, experiment, rows, outputs, *, cancell
                 options["work_policy"] = work_policy
             if observe_peer_frames:
                 options["observe_peer_frames"] = True
+            if floor_policy is not None:
+                options["floor_policy"] = floor_policy
             _cancelled(cancelled)
             if _custody is not None:
                 _custody.begin()

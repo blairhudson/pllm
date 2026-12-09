@@ -641,11 +641,33 @@ impl Program {
         policy: super::import::SourceDescriptionWorkPolicy, observe_peer_frames: bool,
         validate: impl FnOnce(&Self) -> Result<(), AdmissionFailure<Error>>,
     ) -> Result<super::runtime::Diagnostic, AdmissionFailure<Error>> {
+        Self::diagnose_validated_floor_policy(plan, source, selections, limits, online,
+            policy, observe_peer_frames, super::import::SourceDescriptionFloorPolicy::Default,
+            validate).map(|(joined, _)| joined)
+    }
+
+    pub(super) fn diagnose_validated_floor_policy(
+        plan: &DecoderPlan, source: Source, selections: usize,
+        limits: Limits, online: OnlineSchedule,
+        policy: super::import::SourceDescriptionWorkPolicy, observe_peer_frames: bool,
+        floor: super::import::SourceDescriptionFloorPolicy,
+        validate: impl FnOnce(&Self) -> Result<(), AdmissionFailure<Error>>,
+    ) -> Result<(super::runtime::Diagnostic, Option<super::runtime::Diagnostic>), AdmissionFailure<Error>> {
+        use pllm_garble::fusefss_backend::composition::SignedFloorMode;
+        use super::import::SourceDescriptionFloorPolicy;
         let context = AdmissionContext::new(AdmissionStage::SourceCompile, AdmissionGate::ProgramConstruction);
+        let compare = floor == SourceDescriptionFloorPolicy::CompareLinear;
+        if compare && online != OnlineSchedule::TensorV1 {
+            return Err(AdmissionFailure::from(Error::Unsupported).with_context_if_absent(context));
+        }
         let program = Self::construct_with_work_policy(plan, source, selections, limits, online, policy)
             .map_err(|error| AdmissionFailure::from(error).with_context_if_absent(context))?;
         validate(&program)?;
-        Ok(super::runtime::diagnose(&program, observe_peer_frames))
+        let joined = super::runtime::diagnose(&program, observe_peer_frames,
+            compare.then_some(SignedFloorMode::Ars));
+        let split = compare.then(|| super::runtime::diagnose(
+            &program, observe_peer_frames, Some(SignedFloorMode::TrThenSignExtend)));
+        Ok((joined, split))
     }
 
     fn construct_with_schedule(
