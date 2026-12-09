@@ -34,7 +34,9 @@ fn fixture(budget: &OwnedBudget, input: i64) -> Fixture {
     fixture_at_mask(budget, input, None)
 }
 fn fixture_at_mask(budget: &OwnedBudget, input: i64, forced: Option<u64>) -> Fixture {
-    assert!((0..1 << 29).contains(&input));
+    // This clear-root fixture uses D43's signed descriptor. All admitted
+    // width-896 energies fit its nonnegative half; it is not unsigned ingress.
+    assert!((0..1 << 49).contains(&input));
     let context = budget.reserve_native(0).unwrap().budget.share();
     // Concrete fixture move/result/scope slots; not numeric outside-owner credit.
     let controls = LeaseFor::reserve(
@@ -49,7 +51,7 @@ fn fixture_at_mask(budget: &OwnedBudget, input: i64, forced: Option<u64>) -> Fix
     )
     .unwrap();
     let mut dealer = OwnedLocalDealer::new(identity(), [73; 32], [75; 32], budget).unwrap();
-    let bound = BoundRange::new(0, 1 << 29).unwrap();
+    let bound = BoundRange::new(0, (1 << 49) - 1).unwrap();
     let root = if let Some(word) = forced {
         let bytes = dealer.root_reservation_bytes(edge(7), &bound).unwrap();
         dealer
@@ -170,12 +172,20 @@ fn plain(input: u64) -> [u64; 2] {
 #[test]
 fn genuine_scalar_component_both_payloads_endpoints_and_distinct_bindings() {
     let budget = OwnedBudget::new(8 << 20).unwrap();
+    let baseline = budget.budget().used_bytes();
     for (input, forced) in [
         (0, None),
         (1, None),
         (127, None),
         (128, Some((1 << 50) - 128)),
         ((1 << 27) - 1, None),
+        // Exact scalar inputs from the generated width-896 row-energy oracle
+        // (including the zero row above, whose guarded energy is one).
+        // No role obtains the clear scalar from a predecessor in this fixture.
+        (903, None),
+        (5_226_826_923_788, None),
+        (5_191_590_231_734, None),
+        (1 + 896 * (1 << 19) * (1 << 19), None),
     ] {
         let mut f = fixture_at_mask(&budget, input, forced);
         if forced.is_some() {
@@ -228,7 +238,94 @@ fn genuine_scalar_component_both_payloads_endpoints_and_distinct_bindings() {
                 plain(input as u64)[i]
             );
         }
+        assert!(matches!(
+            a.advance([gb.frame(0).unwrap(), gb.frame(1).unwrap()]),
+            Err(Error::Consumed)
+        ));
     }
+    assert_eq!(budget.budget().used_bytes(), baseline);
+}
+
+#[test]
+fn paired_frame_ingress_rejects_substituted_second_payload_and_retires() {
+    let budget = OwnedBudget::new(8 << 20).unwrap();
+    let baseline = budget.budget().used_bytes();
+    let q = native::resources::<C>().unwrap();
+    for substitute in ["other payload", "old phase", "other role", "other issuance"] {
+        let mut f = fixture(&budget, 903);
+        let mut foreign = fixture(&budget, 903);
+        let (_m, [mut a, mut b]) = native::issue_reserved_with(
+            mask(&mut f),
+            budget.reserve_native(q.combined).unwrap(),
+            fill,
+        )
+        .unwrap();
+        // Same public context, different issuance nonce.
+        let (_foreign_masks, [mut c, mut d]) = native::issue_reserved_with(
+            mask(&mut foreign),
+            budget.reserve_native(q.combined).unwrap(),
+            |bytes| {
+                bytes.fill(0x6a);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let [fa, fb, fc, _fd] = [
+            a.begin(value(&mut f, 0), q.scan.work).unwrap(),
+            b.begin(value(&mut f, 1), q.scan.work).unwrap(),
+            c.begin(value(&mut foreign, 0), q.scan.work).unwrap(),
+            d.begin(value(&mut foreign, 1), q.scan.work).unwrap(),
+        ];
+        let native::Step::Frames(ga) = a
+            .advance([fb.frame(0).unwrap(), fb.frame(1).unwrap()])
+            .unwrap()
+        else {
+            panic!("expected second-round frames")
+        };
+        let native::Step::Frames(gb) = b
+            .advance([fa.frame(0).unwrap(), fa.frame(1).unwrap()])
+            .unwrap()
+        else {
+            panic!("expected second-round frames")
+        };
+        let native::Step::Frames(gd) = d
+            .advance([fc.frame(0).unwrap(), fc.frame(1).unwrap()])
+            .unwrap()
+        else {
+            panic!("expected second-round frames")
+        };
+        let wrong = match substitute {
+            "other payload" => gb.frame(0),
+            "old phase" => fb.frame(1),
+            "other role" => ga.frame(1),
+            "other issuance" => gd.frame(1),
+            _ => unreachable!(),
+        }
+        .unwrap();
+        // The exponent branch can finish before the invalid multiplier is
+        // read. No partial Values escapes, and the correct pair cannot retry.
+        assert!(
+            matches!(
+                a.advance([gb.frame(0).unwrap(), wrong]),
+                Err(Error::Context)
+            ),
+            "{substitute}"
+        );
+        assert!(
+            matches!(
+                a.advance([gb.frame(0).unwrap(), gb.frame(1).unwrap()]),
+                Err(Error::Consumed)
+            ),
+            "{substitute}"
+        );
+        // In-process paired Interval50 has local retirement only.
+        b.cancel();
+        assert!(matches!(
+            b.advance([ga.frame(0).unwrap(), ga.frame(1).unwrap()]),
+            Err(Error::Consumed)
+        ));
+    }
+    assert_eq!(budget.budget().used_bytes(), baseline);
 }
 
 #[test]

@@ -1,0 +1,114 @@
+# Paired Interval50: role-local ingress seam
+
+The first transport boundary ends at the two **masked** Interval50 outputs:
+exponent in ring13 and normalization multiplier `u` in ring50. It does not
+evaluate the width-dependent inverse table, apply RMSNorm, or extend the D43
+approval.
+
+## Existing owners
+
+- `public_projection/residual_floor/row_energy.rs`: the width-896 synthetic
+  producer adds one Q24 **code** after summing squared Q12 floor codes. Admission
+  bounds each floor by `2^19` in magnitude, so the unsigned scalar satisfies
+  `1 <= S <= 1 + 896 * 2^38 < 2^50`. Each evaluator computes a common masked
+  scalar; `EnergyRelease` owns the dealer mask and currently only exposes
+  a consuming diagnostic decode. The two-child probe sends the masked scalar
+  to the dealer after the bilateral row ACK. Neither that decode nor a raw
+  diagnostic frame is a continuation capability.
+- `source_lookup/interval50.rs`: one GPU50 key pair feeds two independent
+  correction/Select children in fixed exponent-then-`u` order. `MasksFor`
+  owns both output masks; each `PartyFor` owns just its GPU key, its two
+  correction/Select states and scan/control leases. The pair uses one scan
+  per evaluator. Frames and outputs retain the original declaration via
+  `Arc`; the ingress checks `EnergyBinding`, role, and pointer equality with
+  the original D43 source. This identity is local, as is the budget identity
+  checked at issuance.
+- D43's `typed/layernorm4/parent` mints the energy loans from a fixed
+  producer and ordered use ledger. Its runtime coordination has both
+  evaluator slots, and its continuation retains dealer material. Neither
+  the keeper nor the coordination object is a role-local export.
+- `compact_dpf/gpu127.rs` has a canonical 744-byte role-specific GPU50 key
+  codec. It validates profile and role but carries no row, source, issuance,
+  or correction/Select identity. `material_wire` already supplies a bounded
+  role/binding/nonce/body envelope, exact reads and checked fixed-word decode.
+  Its SHA-256 is a framing checksum; caller-owned authenticated admission
+  supplies provenance and replay protection. `elementwise_product/channel.rs`
+  is a precedent for reading under reservation, not an Interval50 codec.
+  `CorrectionFor` and reconstructed `selection::PartyFor` have no fresh
+  material codec. Exporting the GPU key alone cannot execute the pair.
+
+## Missing wire contract
+
+1. **Bind before issuance.** A consuming handoff from the original row-energy
+   mask owner authorizes one Interval50 position. A separate consuming handoff
+   from each evaluator's own completed row-energy output supplies its single
+   canonical masked word after bilateral completion. Pin plan, session,
+   operation, row/tensor position, predecessor wire and issuance, consumer
+   use, source/numeric profile (unsigned ring50/Q24, width, guard code and
+   admitted bound), both ordered output wires, and fresh paired issuance.
+   Each recipient must have these expectations from authenticated session
+   state, independently of fields in received bytes. An equal digest or
+   duly formatted scalar cannot manufacture producer authority. Keep the
+   input mask with the dealer; do not call `EnergyRelease::decode`.
+2. **Move one fresh evaluator bundle per role.** Under one outer
+   `material_wire` envelope, the fixed body is one existing GPU50 key
+   followed by ring13 correction/Select and ring50 correction/Select. Each
+   child carries its existing 32-byte Select issuance nonce, two role-local
+   correction words (arithmetic and XOR predicate mask contributions) and
+   five role-local Select coefficients. The fresh correction share is zeroed
+   scratch, computed later from the scan, and does not travel. Fixed
+   little-endian `u64` records give a 920-byte body and a 1040-byte packet
+   before transport framing. Each predicate contribution must be a bit;
+   all other words must be canonical in the child's ring. Derive the
+   correction binding from the admitted output context, table identity and
+   paired nonce. Retain the existing Select nonce at fresh issuance (only
+   its binding survives today) so the receiver can derive the corresponding
+   Select binding from that child's correction context. No phase, scan result,
+   work buffer, dealer mask, dealer keeper, or opposite-role state travels.
+   The new codec belongs at the native correction and Select owners; its
+   import path reconstructs *fresh* state using those existing owners and
+   transitions. Do not build an evaluator that accepts a caller-supplied
+   exponent, multiplier, or coordinate.
+3. **Reserve and retire the pair as one position.** Quote dealer issuance,
+   simultaneous original/encoded backings, complete per-role decode and
+   evaluator state, scan and Select work, transport staging, and retained
+   sources/frames/outputs before material factories; each process enforces
+   its own counter and the admission checks the combined bounded quote.
+   Quote exact packet geometry independently of the packet; do not trust a
+   sender's sizes or substitute wire bytes for resident bytes. After an
+   authenticated attempt claims the expected position, burn it before body
+   parsing. Validate both children before exposing a fresh evaluator. A
+   malformed/missing child, cancellation, disconnect or replay retires
+   the pair and dependent uses; no same-position retry or half-result.
+   After evaluation, gate handoff on both roles acknowledging the same
+   bound position and completion transcript. On failure terminate the
+   position at both roles; discard any provisional outputs. Native exchange
+   is two 96-byte correction frames then two 84-byte Select frames per
+   role, before framing and completion ACKs. The current
+   paired native transition burns locally, and the current probe's ACK
+   only covers row energy, so neither closes this transport contract.
+4. **Leave results owner-bound.** Both outputs remain attached to the
+   admitted source and role until passed by move into an owning modular
+   product/TR/coordinate continuation. The exponent and `u` alone do not
+   compute RecSqrt, and D43's width-4 inverse table cannot serve width 896.
+
+## Runnable conformance at the current boundary
+
+```sh
+out=$(mktemp -d target/sigma-interval50-oracle.XXXXXX)
+.venv/bin/python -m examples.benchmarks.qwen_sigma_masked_projection \
+  --row-energy-oracle --output "$out/report.json"
+CARGO_TARGET_DIR="$out/cargo" RUST_MIN_STACK=8388608 \
+  cargo +1.85.1 test --locked -j 1 -p pllm-garble --lib \
+  masked_wire_reference::typed::layernorm4::parent::interval_tests
+```
+
+The clear oracle pins the width-896 generated energies and exact RecSqrt
+coordinates/table outputs at the test boundary. The native tests use those
+energies as fresh test-only local roots, exercise both original paired
+outputs, reject replacing the second final frame after the first passes,
+and check one-use retirement and budget release. The native clear-root
+fixture uses the positive half of its existing signed descriptor; the
+clear oracle alone covers high-bit unsigned scalar controls. The prior
+two-child `--row-energy-fixture` is the separate producer check. These
+checks do not connect the producer to Interval50 across a process boundary.
