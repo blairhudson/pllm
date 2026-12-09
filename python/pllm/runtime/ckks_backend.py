@@ -7,6 +7,8 @@ from enum import Enum
 class Capability(Enum):
     RESIDUAL_ADD = "residual-add"
     REAL_REFRESH = "real-refresh"
+    CKKS_TO_FHEW = "ckks-to-fhew"
+    FHEW_TO_CKKS = "fhew-to-ckks"
 
 
 @dataclass(frozen=True)

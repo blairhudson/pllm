@@ -15,6 +15,7 @@ from pllm.runtime.ckks_backend import Capability, Profile
 from pllm.runtime.ckks_diagonal_chain import (
     CONTEXT_CKKS_ATOL,
     FEATURES,
+    OUTPUT_CHANNEL_OFFSET,
     POSITIONS,
     ROWS,
     SHAPES,
@@ -32,7 +33,7 @@ OPENFHE = Profile("openfhe-1.6.1-ckks-residual-v1", SLOTS, SCALE_BITS, SECURITY_
                   frozenset({Capability.RESIDUAL_ADD}))
 
 
-def seal_residual(projection, residual):
+def seal_residual(operands):
     import _sealapi_cpp as seal
     from pllm import _native
 
@@ -40,33 +41,36 @@ def seal_residual(projection, residual):
     with TemporaryDirectory(prefix="pllm-seal-residual-") as directory:
         client, provider, _ = ckks_reference.setup(
             seal, _native, Path(directory), depth=1, rotation_steps=(), relinearization=False,
-            live_ciphertexts=4, queries=1, binding=binding,
+            live_ciphertexts=4, queries=len(operands), binding=binding,
         )
         try:
             if client.encoder.slot_count() != SLOTS:
                 raise ValueError("SEAL slot count differs from the admitted profile")
-            request = client.request(projection)
-            operand = client.encrypt_frame(residual)
+            outputs = []
+            for projection, residual in operands:
+                request = client.request(projection)
+                operand = client.encrypt_frame(residual)
 
-            def evaluate(arithmetic, encrypted_projection):
-                depleted = arithmetic.multiply_plain(encrypted_projection, 1.0)
-                return add_residual(arithmetic, depleted, lambda: provider.load_input(operand))
+                def evaluate(arithmetic, encrypted_projection):
+                    depleted = arithmetic.multiply_plain(encrypted_projection, 1.0)
+                    return add_residual(arithmetic, depleted, lambda: provider.load_input(operand))
 
-            return client.receive(provider.evaluate(request, evaluate), output_depth=1)
+                outputs.append(client.receive(provider.evaluate(request, evaluate), output_depth=1))
+            return outputs
         finally:
             provider.retire()
             client.retire()
 
 
-def openfhe_residual(executable, projection, residual):
-    fixture = np.asarray((projection, residual), dtype="<f8")
+def openfhe_residual(executable, operands):
+    fixture = np.asarray(operands, dtype="<f8")
     reply = subprocess.run(
         [str(executable), "residual-add-v1"], input=fixture.tobytes(),
         stdout=subprocess.PIPE, check=True, timeout=30,
     ).stdout
-    if len(reply) != SLOTS * fixture.itemsize:
+    if len(reply) != len(operands) * SLOTS * fixture.itemsize:
         raise ValueError("OpenFHE output length differs from the admitted profile")
-    return np.frombuffer(reply, dtype="<f8")
+    return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
 
 
 def benchmark(backends, *, require_refresh=False):
@@ -82,15 +86,14 @@ def benchmark(backends, *, require_refresh=False):
                       capabilities=capabilities)
 
     (q, k, v), inputs = generated_layer(with_inputs=True)
-    results = []
+    operands, expected_outputs = [], []
     for rows, prefix in SHAPES:
         start = prefix - rows
         projection = oracle(q[start:prefix], k[:prefix], v[:prefix], nexus=False, projected=True)
-        residual = inputs[start:prefix, 64:128]
+        residual = inputs[start:prefix, OUTPUT_CHANNEL_OFFSET:OUTPUT_CHANNEL_OFFSET + FEATURES]
         if max(np.abs(projection).max(), np.abs(residual).max()) > 1:
             raise ValueError("generated residual fixture exceeds the admitted input range")
-        packed_projection = pack_diagonal_zero(projection, SLOTS)
-        packed_residual = pack_diagonal_zero(residual, SLOTS)
+        operands.append((pack_diagonal_zero(projection, SLOTS), pack_diagonal_zero(residual, SLOTS)))
 
         # Dense oracle places valid rows independently of the shared packer.
         expected = np.zeros(SLOTS)
@@ -100,15 +103,19 @@ def benchmark(backends, *, require_refresh=False):
                 offset = base + feature * POSITIONS * ROWS
                 expected[offset:offset + rows] = block[:, feature]
 
-        for profile, evaluate in backends:
-            actual = np.asarray(evaluate(packed_projection, packed_residual))
-            if actual.shape != expected.shape or not np.isfinite(actual).all():
-                raise ValueError(f"{profile.id} returned an invalid residual output")
+        expected_outputs.append(expected)
+
+    results = []
+    for profile, run_session in backends:
+        outputs = np.asarray(run_session(operands))
+        if outputs.shape != (len(SHAPES), SLOTS) or not np.isfinite(outputs).all():
+            raise ValueError(f"{profile.id} returned an invalid residual output")
+        for (rows, prefix), actual, expected in zip(SHAPES, outputs, expected_outputs, strict=True):
             max_error = float(np.max(np.abs(actual - expected)))
             if max_error > CONTEXT_CKKS_ATOL:
                 raise ValueError(f"{profile.id} residual error {max_error:.3g} exceeds tolerance")
             results.append({
-                "profile": profile.id, "phase": "prefill" if start == 0 else "decode",
+                "profile": profile.id, "phase": "prefill" if prefix == rows else "decode",
                 "rows": rows, "slots_checked": SLOTS, "max_abs_error": max_error,
             })
     return {
@@ -131,7 +138,7 @@ def main():
         if args.openfhe_probe is None:
             parser.error("--openfhe-probe is required for OpenFHE")
         executable = args.openfhe_probe.resolve()
-        backends.append((OPENFHE, lambda x, y: openfhe_residual(executable, x, y)))
+        backends.append((OPENFHE, lambda operands: openfhe_residual(executable, operands)))
     try:
         report = benchmark(backends, require_refresh=args.require_refresh)
     except ValueError as error:

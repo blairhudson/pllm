@@ -18,6 +18,7 @@ using Context = CryptoContextImpl<DCRTPoly>;
 static_assert(NATIVEINT == 64);
 static_assert(PARTIAL_SUM_RADIX == 4);
 constexpr std::size_t residual_slots = 4096;
+constexpr std::size_t residual_phases = 2;
 constexpr uint32_t refresh_ring = 65536;
 constexpr uint32_t refresh_slots = 4096;
 const std::vector<uint32_t> refresh_budget = {3, 3};
@@ -183,7 +184,7 @@ Ciphertext<DCRTPoly> add_residual(const CryptoContext<DCRTPoly>& context,
     return context->EvalAdd(depleted, aligned);
 }
 
-void check_residual(const double* projection, const double* residual, double* decoded) {
+void check_residual(const double* inputs, double* decoded) {
     CCParams<CryptoContextCKKSRNS> params;
     params.SetRingDim(8192);
     params.SetBatchSize(residual_slots);
@@ -205,17 +206,21 @@ void check_residual(const double* projection, const double* residual, double* de
         const std::vector<double> values(slots, slots + residual_slots);
         return context->Encrypt(keys.publicKey, context->MakeCKKSPackedPlaintext(values));
     };
-    const auto ciphertext = add_residual(context, encrypt(projection), encrypt(residual));
-    require(ciphertext->GetElements().size() == 2 &&
-                ciphertext->GetElements().front().GetNumOfElements() == 1 &&
-                ciphertext->GetLevel() == 1 && ciphertext->GetNoiseScaleDeg() == 1 &&
-                ciphertext->GetScalingFactor() == 0x1p40,
-            "residual ciphertext has an unexpected size, scale or level");
-    Plaintext output;
-    require(context->Decrypt(keys.secretKey, ciphertext, &output).isValid, "terminal decryption failed");
-    const auto& actual = output->GetRealPackedValue();
-    require(actual.size() == residual_slots, "wrong residual slot layout");
-    std::copy(actual.begin(), actual.end(), decoded);
+    for (std::size_t phase = 0; phase < residual_phases; ++phase) {
+        const auto* projection = inputs + phase * 2 * residual_slots;
+        const auto* residual = projection + residual_slots;
+        const auto ciphertext = add_residual(context, encrypt(projection), encrypt(residual));
+        require(ciphertext->GetElements().size() == 2 &&
+                    ciphertext->GetElements().front().GetNumOfElements() == 1 &&
+                    ciphertext->GetLevel() == 1 && ciphertext->GetNoiseScaleDeg() == 1 &&
+                    ciphertext->GetScalingFactor() == 0x1p40,
+                "residual ciphertext has an unexpected size, scale or level");
+        Plaintext output;
+        require(context->Decrypt(keys.secretKey, ciphertext, &output).isValid, "terminal decryption failed");
+        const auto& actual = output->GetRealPackedValue();
+        require(actual.size() == residual_slots, "wrong residual slot layout");
+        std::copy(actual.begin(), actual.end(), decoded + phase * residual_slots);
+    }
 }
 
 }  // namespace
@@ -267,12 +272,13 @@ extern "C" int pllm_openfhe_inspect_refresh_plan(uint32_t* indices, std::size_t 
 }
 
 extern "C" int pllm_openfhe_check_residual(
-    const double* projection, const double* residual, double* output, std::size_t count) noexcept {
-    if (count != residual_slots) {
+    const double* inputs, std::size_t input_words, double* output, std::size_t output_words) noexcept {
+    if (inputs == nullptr || output == nullptr || input_words != 2 * residual_phases * residual_slots ||
+        output_words != residual_phases * residual_slots) {
         return 1;
     }
     try {
-        check_residual(projection, residual, output);
+        check_residual(inputs, output);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

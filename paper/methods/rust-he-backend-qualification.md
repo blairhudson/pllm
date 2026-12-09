@@ -288,8 +288,9 @@ The [first portability slice](../../examples/benchmarks/qwen_ckks_backend_residu
 uses the same generated residual, slot packing, and dense oracle across
 adapters. Both SEAL 4.3.3 and OpenFHE 1.6.1 met the `5×10⁻⁵` absolute
 tolerance across all 4096 slots per phase, including repeats and padding
-(prefill four, decode one). Representative maximum errors across phases
-were `1.14×10⁻⁸` and `1.94×10⁻⁷`, respectively. Both consume one level on
+(prefill four, decode one) in one session per backend. Representative
+maximum errors across phases were `1.32×10⁻⁸` and `1.71×10⁻⁷`, respectively.
+Both consume one level on
 the encrypted dense projection fixture, switch the residual down, and open
 only the sum. A refresh requirement refuses both shallow profiles before
 session setup. This is local residual-add evidence; the projection fixture

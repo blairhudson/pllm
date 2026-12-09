@@ -11,6 +11,7 @@ const P_LIMBS: usize = 9;
 const RING: u64 = 65536;
 const SLOT_TOLERANCE: f64 = 1e-5;
 const RESIDUAL_SLOTS: usize = 4096;
+const RESIDUAL_PHASES: usize = 2;
 const REFRESH_AUTOMORPHISMS: usize = 18;
 
 unsafe extern "C" {
@@ -18,10 +19,10 @@ unsafe extern "C" {
     fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize) -> u32;
     fn pllm_openfhe_inspect_refresh_plan(indices: *mut u32, count: usize) -> i32;
     fn pllm_openfhe_check_residual(
-        projection: *const f64,
-        residual: *const f64,
+        inputs: *const f64,
+        input_words: usize,
         output: *mut f64,
-        count: usize,
+        output_words: usize,
     ) -> i32;
 }
 
@@ -131,8 +132,9 @@ fn inspect_refresh_plan() -> Result<(), &'static str> {
 }
 
 fn check_residual() -> Result<(), &'static str> {
-    // This harness protocol accepts only two full, generated real-slot vectors.
-    let mut bytes = vec![0_u8; 2 * RESIDUAL_SLOTS * size_of::<f64>()];
+    // Two full generated real-slot vectors per phase. Validate the full
+    // fixture before creating the session and only write a complete reply.
+    let mut bytes = vec![0_u8; 2 * RESIDUAL_PHASES * RESIDUAL_SLOTS * size_of::<f64>()];
     let mut input = io::stdin().lock();
     input
         .read_exact(&mut bytes)
@@ -147,13 +149,12 @@ fn check_residual() -> Result<(), &'static str> {
     if slots.iter().any(|&slot| !(-1.0..=1.0).contains(&slot)) {
         return Err("residual fixture slot is outside [-1, 1]");
     }
-    let (projection, residual) = slots.split_at(RESIDUAL_SLOTS);
-    let mut output = vec![f64::NAN; RESIDUAL_SLOTS];
-    // Both input slices and the distinct output buffer have exactly `count` slots.
+    let mut output = vec![f64::NAN; RESIDUAL_PHASES * RESIDUAL_SLOTS];
+    // Input and output are distinct buffers with the lengths passed below.
     let status = unsafe {
         pllm_openfhe_check_residual(
-            projection.as_ptr(),
-            residual.as_ptr(),
+            slots.as_ptr(),
+            slots.len(),
             output.as_mut_ptr(),
             output.len(),
         )

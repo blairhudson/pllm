@@ -51,7 +51,8 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
 - `residual-add-v1` is used by the shared SEAL/OpenFHE experiment. Both
   adapters encrypt an independently computed dense projection fixture and
   the original residual. They consume one projection level, downswitch the
-  residual, add at the matched scale, and decrypt only the sum. OpenFHE's
+  residual, add at the matched scale, and decrypt only the sum. One session
+  per adapter handles both generated phases with its own keys. OpenFHE's
   adapter is in-process inside its local Rust probe; this command does not
   exercise remote key custody, full attention, or refresh.
 
