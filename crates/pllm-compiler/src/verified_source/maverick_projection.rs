@@ -5,6 +5,9 @@ use super::super::{CapsuleGrid, OriginalMatrix, RawFirstNormActivation};
 use super::*;
 use pllm_core::field_float::column_partials::ColumnPartials;
 
+#[path = "maverick_qkv.rs"]
+pub(in super::super::super) mod qkv;
+
 const SIDE: usize = 256;
 const POSITIONS: usize = 8;
 const PAIRS_PER_TILE: usize = POSITIONS / BATCH_SIZE;
@@ -109,6 +112,14 @@ pub(in super::super::super) struct ProjectionRequest<
     const ROWS: usize,
     const COLUMNS: usize,
 > {
+    prepared: PreparedProjection<'p, 'r, 'i, ROWS, COLUMNS>,
+    horizon: AttemptHorizon,
+    #[cfg(test)]
+    final_fault: Option<ReplyFault>,
+    charge: OwnedExternalCharge,
+}
+
+struct PreparedProjection<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize> {
     source: &'p Fp8Projection<'r>,
     grid: CapsuleGrid,
     codes: PairCodes<'i>,
@@ -116,10 +127,6 @@ pub(in super::super::super) struct ProjectionRequest<
     plan: AllocationPlan,
     tiles: Vec<PreparedTile>,
     input: Zeroizing<[[u32; COLUMNS]; POSITIONS]>,
-    horizon: AttemptHorizon,
-    #[cfg(test)]
-    final_fault: Option<ReplyFault>,
-    charge: OwnedExternalCharge,
 }
 
 impl<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize>
@@ -183,7 +190,49 @@ impl<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize>
         if codes.pins()? != code_pins {
             return Err(CapsuleError::Binding.into());
         }
+        Ok(Self {
+            prepared: PreparedProjection::prepare(source, grid, code_pins, codes, plan, inputs)?,
+            horizon: AttemptHorizon {
+                next: 0,
+                limit: grid.batch_count() as usize,
+            },
+            #[cfg(test)]
+            final_fault: None,
+            charge,
+        })
+    }
 
+    pub(in super::super::super) fn run(
+        mut self,
+    ) -> Result<ProjectionOutput<'p, 'r, ROWS>, PairError> {
+        let source = self.prepared.source;
+        let values = self.prepared.run(
+            &mut self.horizon,
+            #[cfg(test)]
+            self.final_fault,
+        )?;
+        if self.horizon.next != self.horizon.limit {
+            return Err(CapsuleError::Attempts.into());
+        }
+        Ok(ProjectionOutput {
+            values,
+            _source: source,
+            _charge: self.charge,
+        })
+    }
+}
+
+impl<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize>
+    PreparedProjection<'p, 'r, 'i, ROWS, COLUMNS>
+{
+    fn prepare(
+        source: &'p Fp8Projection<'r>,
+        grid: CapsuleGrid,
+        code_pins: CodePins,
+        codes: PairCodes<'i>,
+        plan: AllocationPlan,
+        inputs: &[u16],
+    ) -> Result<Self, PairError> {
         // Every raw source read runs its existing debit and custody checks in
         // this phase. A successful request has already paid all source and
         // execution work on the same root; run never reads or debits source.
@@ -230,19 +279,15 @@ impl<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize>
             plan,
             tiles,
             input,
-            horizon: AttemptHorizon {
-                next: 0,
-                limit: grid.batch_count() as usize,
-            },
-            #[cfg(test)]
-            final_fault: None,
-            charge,
         })
     }
 
-    pub(in super::super::super) fn run(
-        mut self,
-    ) -> Result<ProjectionOutput<'p, 'r, ROWS>, PairError> {
+    fn run(
+        self,
+        horizon: &mut AttemptHorizon,
+        #[cfg(test)] final_fault: Option<ReplyFault>,
+    ) -> Result<Zeroizing<Inputs<ROWS>>, PairError> {
+        let start = horizon.next;
         let mut partials =
             Partials::new(DIMENSION, COLUMNS / DIMENSION, BATCH_SIZE).map_err(|_| Error::Shape)?;
         for (index, tile) in self.tiles.into_iter().enumerate() {
@@ -266,10 +311,10 @@ impl<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize>
                 let ordinal = first_ordinal + pair;
                 let (_, positions) = self.grid.batch(ordinal as u64).map_err(|_| Error::Shape)?;
                 let inputs = positions.map(|pos| &self.input[pos as usize][column..][..DIMENSION]);
-                self.horizon.burn(ordinal)?;
+                horizon.burn(start + ordinal)?;
                 #[cfg(test)]
-                if ordinal + 1 == self.horizon.limit {
-                    protocol.fault = self.final_fault;
+                if start + ordinal + 1 == horizon.limit {
+                    protocol.fault = final_fault;
                 }
                 let accepted = protocol.verify(inputs)?;
                 let [first, second] = accepted.outputs();
@@ -278,15 +323,7 @@ impl<'p, 'r, 'i, const ROWS: usize, const COLUMNS: usize>
                     .map_err(|_| CapsuleError::Binding)?;
             }
         }
-        if self.horizon.next != self.horizon.limit {
-            return Err(CapsuleError::Attempts.into());
-        }
-        let values = partials.finish().map_err(|_| CapsuleError::Binding)?;
-        Ok(ProjectionOutput {
-            values,
-            _source: self.source,
-            _charge: self.charge,
-        })
+        partials.finish().map_err(|_| CapsuleError::Binding.into())
     }
 }
 

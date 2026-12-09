@@ -643,6 +643,20 @@ fn norm_weight_offset(value: Option<&serde_json::Value>) -> Result<u64,Error> {
     match value.and_then(|v|v.as_u64()) {Some(0)=>Ok(0),_=>Err(Error::Binding)}
 }
 
+pub(super) fn direct_norm_epsilon(op: &pllm_models::ModelOperation) -> Result<u32,Error> {
+    norm_weight_offset(op.attributes.get("weight_offset"))?;
+    NormDecimal::new().parse(op.attributes.get("epsilon").and_then(|v|v.as_str()).ok_or(Error::Binding)?)
+}
+
+pub(super) fn check_norm_gamma(gamma: &ExpectedTensor, width: usize, bytes: usize) -> Result<(),Error> {
+    if gamma.rank!=1 || gamma.shape[0]!=width || gamma.dtype!=raw::RawScalarType::Bf16Le
+        || gamma.scale.is_some() || gamma.scale_index.is_some() || gamma.begin%2!=0
+        || gamma.end.checked_sub(gamma.begin)!=Some(u64::try_from(bytes).map_err(|_|Error::Bounds)?) {
+        return Err(Error::Shape);
+    }
+    Ok(())
+}
+
 impl RawLookupActivation {
     pub(super) fn admit_input_norm_spec(self) -> Result<AdmittedRawNormSpec,Error> {
         self.admit_input_norm_spec_with(PrimitiveQuote::checked(0,0)?)
@@ -696,9 +710,7 @@ impl RawLookupActivation {
         }
         let tensor=locals.tensor.ok_or(Error::Binding)?;
         let gamma=&premise.tensors[tensor];
-        if gamma.rank!=1 || gamma.shape[0]!=locals.shape[2] || gamma.dtype!=raw::RawScalarType::Bf16Le
-            || gamma.scale.is_some() || gamma.scale_index.is_some() || gamma.begin%2!=0
-            || gamma.end.checked_sub(gamma.begin)!=Some(u64::try_from(locals.bytes).map_err(|_|Error::Bounds)?) { return Err(Error::Shape); }
+        check_norm_gamma(gamma,locals.shape[2],locals.bytes)?;
         let backing=payload.physical.files.get(gamma.file).ok_or(Error::Binding)?;
         locals.weak=Some(backing.original.clone());
         locals.original=locals.weak.as_ref().and_then(|w|w.upgrade());

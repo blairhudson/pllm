@@ -9,7 +9,7 @@ use super::super::super::{join_layer, MAX_PROGRAM_BYTES};
 use super::*;
 
 const BANDS: usize = SIDE / DIMENSION;
-const ACCEPTED_TOKENS: [u64; POSITIONS] = [1, 2, 4, 5, 7, 8, 10, 11];
+pub(super) const ACCEPTED_TOKENS: [u64; POSITIONS] = [1, 2, 4, 5, 7, 8, 10, 11];
 
 #[test]
 fn projection_eight_positions_match_dense_oracle_and_final_fault_releases_nothing() {
@@ -120,7 +120,7 @@ fn projection_eight_positions_match_dense_oracle_and_final_fault_releases_nothin
     assert_eq!(used(), baseline);
 
     let mut swapped = admit(origin, &inputs).unwrap();
-    swapped.tiles.swap(0, 1);
+    swapped.prepared.tiles.swap(0, 1);
     assert!(matches!(
         swapped.run(),
         Err(PairError::Capsule(CapsuleError::Binding))
@@ -171,7 +171,7 @@ fn projection_eight_positions_match_dense_oracle_and_final_fault_releases_nothin
 
 #[test]
 fn root_horizon_cannot_reissue_ordinals_or_extend_past_grid() {
-    for limit in [32, MAX_PROJECTION_ATTEMPTS] {
+    for limit in [32, MAX_PROJECTION_ATTEMPTS, 128] {
         let mut horizon = AttemptHorizon { next: 0, limit };
         for ordinal in 0..limit {
             assert_eq!(horizon.burn(ordinal + 1), Err(CapsuleError::Binding));
@@ -184,13 +184,23 @@ fn root_horizon_cannot_reissue_ordinals_or_extend_past_grid() {
 }
 
 fn seal_norm_fixture() -> (Host, Vec<usize>) {
+    seal_distinct_norm_fixture(false)
+}
+
+pub(super) fn seal_distinct_norm_fixture(distinct_qkv: bool) -> (Host, Vec<usize>) {
     let (mut fixture, config) = d32_fixture();
     let shard_len = fixture.files[2].1.len();
     let seed = fixture.seed.as_mut().unwrap();
     seed.admit_collection(
         0,
         seed.collection_charge.payload_bytes(),
-        (shard_len + 128) as u64,
+        (shard_len
+            + 128
+            + if distinct_qkv {
+                WIDTH_FOR_FIXTURE + 128 * SIDE
+            } else {
+                0
+            }) as u64,
     )
     .unwrap();
     let embedding = fixture
@@ -205,11 +215,30 @@ fn seal_norm_fixture() -> (Host, Vec<usize>) {
     for row in 3..12 {
         shard[data + embedding.begin as usize + 2 * (row * SIDE + row) + 1] ^= 0x80;
     }
+    if distinct_qkv {
+        let target = |name| {
+            fixture
+                .tensors
+                .iter()
+                .find(|tensor| tensor.name == name)
+                .unwrap()
+        };
+        let k_gamma = target("model.layers.0.self_attn.k_norm.weight");
+        for word in (k_gamma.begin as usize..k_gamma.end as usize).step_by(2) {
+            shard[data + word + 1] ^= 0x80;
+        }
+        let v = target("model.layers.0.self_attn.v_proj.weight");
+        for byte in &mut shard[data + v.begin as usize..data + v.end as usize] {
+            *byte ^= 0x80;
+        }
+    }
     fixture.hashes[2] = Sha256::digest(shard).into();
     seal_fixture(fixture, &config)
 }
 
-fn accepted_norm(host: &Host) -> RawFirstNormActivation {
+const WIDTH_FOR_FIXTURE: usize = 128;
+
+pub(super) fn accepted_norm(host: &Host) -> RawFirstNormActivation {
     let input = host
         .0
         .claim_reader()
@@ -223,7 +252,7 @@ fn accepted_norm(host: &Host) -> RawFirstNormActivation {
         .unwrap()
 }
 
-fn identity_codes<'a>(
+pub(super) fn identity_codes<'a>(
     indices: &'a [u32; SECONDARY_LENGTH],
     ones: &'a [u32; SECONDARY_LENGTH],
 ) -> PairCodes<'a> {
@@ -245,7 +274,7 @@ fn identity_codes<'a>(
     }
 }
 
-fn used(host: &RawHost) -> usize {
+pub(super) fn used(host: &RawHost) -> usize {
     host.root
         .inspect_host()
         .unwrap()
@@ -256,21 +285,29 @@ fn used(host: &RawHost) -> usize {
         .used_bytes()
 }
 
-fn fixture_norm_words(token: usize) -> [u16; SIDE] {
+pub(super) fn fixture_norm_words(token: usize) -> [u16; SIDE] {
+    let gamma = fixture_gamma::<SIDE>();
+    let input = std::array::from_fn(|col| {
+        gamma[(token * SIDE + col) % 6] ^ (u16::from(token >= 3 && col == token) << 15)
+    });
+    oracle_norm(&input, &gamma)
+}
+
+pub(super) fn oracle_norm<const WIDTH: usize>(
+    input: &[u16; WIDTH],
+    gamma: &[u16; WIDTH],
+) -> [u16; WIDTH] {
     let promote = |word: u16| f32::from_bits(u32::from(word) << 16);
-    let gamma = fixture_gamma();
     let cast = |x: f32| {
         let bits = x.to_bits();
         let hi = bits >> 16;
         let tail = bits & 0xffff;
         (hi + u32::from(tail > 0x8000 || (tail == 0x8000 && hi % 2 == 1))) as u16
     };
-    let input = std::array::from_fn::<_, SIDE, _>(|col| {
-        let word = gamma[(token * SIDE + col) % 6];
-        promote(word ^ (u16::from(token >= 3 && col == token) << 15))
-    });
-    let sum = input.iter().fold(0f32, |sum, &x| sum + x * x);
-    let adjusted = sum / SIDE as f32 + 1e-6f32;
+    let sum = input
+        .iter()
+        .fold(0f32, |sum, &x| sum + promote(x) * promote(x));
+    let adjusted = sum / WIDTH as f32 + 1e-6f32;
     let inv = (1.0 / f64::from(adjusted).sqrt()) as f32;
     // Certify the proposed single RN32 rounding with exact dyadics:
     // adjusted * each squared midpoint straddles 1. Midpoints here
@@ -285,14 +322,14 @@ fn fixture_norm_words(token: usize) -> [u16; SIDE] {
         let one = 1u128 << -(exp(adjusted) + 2 * (exp(inv) - 1));
         assert_eq!(product.cmp(&one), neighbor.partial_cmp(&inv).unwrap());
     }
-    std::array::from_fn(|col| cast(promote(cast(input[col] * inv)) * promote(gamma[col])))
+    std::array::from_fn(|col| cast(promote(cast(promote(input[col]) * inv)) * promote(gamma[col])))
 }
 
-fn fixture_gamma() -> [u16; SIDE] {
+pub(super) fn fixture_gamma<const WIDTH: usize>() -> [u16; WIDTH] {
     std::array::from_fn(|col| [0x3f80, 0x4000, 0x4080, 0x4100, 0x3f00, 0x3e80][col % 6])
 }
 
-fn q8_word(word: u16) -> i64 {
+pub(super) fn q8_word(word: u16) -> i64 {
     (f32::from_bits(u32::from(word) << 16) * 256.0).round_ties_even() as i64
 }
 
@@ -320,7 +357,7 @@ fn sealed_first_norm_matches_oracle_and_obeys_existing_q_admission() {
     assert_eq!(norm_counts(), (reads + 2, factories + 1)); // one header and one gamma window
     assert!(used(&host.0) - before >= (SIDE + POSITIONS * SIDE) * size_of::<u16>());
     norm.check_source(&host.0).unwrap();
-    assert!(norm.original_gamma_matches_for_tests(&host.0, &fixture_gamma()));
+    assert!(norm.original_gamma_matches_for_tests(&host.0, &fixture_gamma::<SIDE>()));
     for (row, actual) in norm.words().chunks_exact(SIDE).enumerate() {
         assert_eq!(actual, &fixture_norm_words(row), "row {row}");
         for prior in norm.words()[..row * SIDE].chunks_exact(SIDE) {
