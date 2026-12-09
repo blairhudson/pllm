@@ -6,7 +6,7 @@ from itertools import repeat
 import numpy as np
 
 from .ckks_diagonal_attention import FEATURES, POSITIONS
-from .ckks_reference import sum_rotated
+from .ckks_reference import packed_diagonal_linear, sum_rotated
 from .ckks_softmax import NEXUS_DENOMINATOR, THOR_EXP, polynomial, reciprocal, repeated_square
 
 ROWS = 4
@@ -52,7 +52,20 @@ def _nexus_base_scale(context, active, mask):
     return np.where(mask, math.exp(correction) * (NEXUS_ROW_SCALE / active) ** (1 / NEXUS_DENOMINATOR), 0)
 
 
-def evaluate(a, query, key, value, *, ordinal, nexus=False):
+def _finish_context(a, context, rows, projected):
+    mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
+    if not projected:
+        return a.multiply_plain(context, _repeat(a, mask.astype(float)))
+    # Fixed generated O block: y[f] = x[f]/2 - x[(f+1) % FEATURES]/4.
+    # Feature-stride rotation preserves row and diagonal, including wrap in
+    # the periodic tile. Fuse the existing output mask into both diagonals.
+    return packed_diagonal_linear(a, context, (
+        (0, _repeat(a, mask * 0.5)),
+        (ROTATIONS[1], _repeat(a, mask * -0.25)),
+    ))
+
+
+def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False):
     rows, _ = SHAPES[ordinal]
     active, mask = _layout(ordinal)
     product = a.multiply(query, key)
@@ -78,8 +91,7 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False):
     # Only diagonal-zero slots survive both reductions without crossing a
     # feature boundary. Clear the other lanes before returning the ciphertext.
     weighted = a.sum_products(((weights, value),), rotations=repeat(ROTATIONS[0], POSITIONS - 1))
-    output_mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
-    return a.multiply_plain(a.multiply(weighted, inverse), _repeat(a, output_mask.astype(float)))
+    return _finish_context(a, a.multiply(weighted, inverse), rows, projected)
 
 
 class EncryptedDiagonalAttention:
@@ -91,6 +103,7 @@ class EncryptedDiagonalAttention:
         self.resident_cache = resident_cache
         self.operation_counts = {}
         self.cache_remaining_levels = None
+        self.output_state = None
 
     def context(self, query, key, value, scaling):
         if self.client.next_ordinal >= len(SHAPES):
@@ -132,6 +145,7 @@ class EncryptedDiagonalAttention:
         context = self.client.receive(reply.payload, OUTPUT_DEPTH)
         self.operation_counts = reply.header["operation_counts"]
         self.cache_remaining_levels = reply.header.get("cache_remaining_levels")
+        self.output_state = reply.header.get("output_state")
         # Identical periodic tiles encode the same context. The median
         # suppresses occasional per-slot decoding error spikes.
         tiles = np.asarray(context).reshape(-1, FEATURES, POSITIONS, ROWS)

@@ -24,8 +24,16 @@ DIAGONAL_ATTENTION = "diagonal_attention"
 ENCRYPTED_DIAGONAL_ATTENTION = "encrypted_diagonal_attention"
 NEXUS_DIAGONAL_ATTENTION = "nexus_diagonal_attention"
 RESIDENT_DIAGONAL_ATTENTION = "resident_diagonal_attention"
+PROJECTED_DIAGONAL_ATTENTION = "projected_diagonal_attention"
+PROJECTED_NEXUS_ATTENTION = "projected_nexus_attention"
+PROJECTED_RESIDENT_ATTENTION = "projected_resident_attention"
+_PROJECTED_BASE = {
+    PROJECTED_DIAGONAL_ATTENTION: ENCRYPTED_DIAGONAL_ATTENTION,
+    PROJECTED_NEXUS_ATTENTION: NEXUS_DIAGONAL_ATTENTION,
+    PROJECTED_RESIDENT_ATTENTION: RESIDENT_DIAGONAL_ATTENTION,
+}
 _ENCRYPTED_ATTENTION_OPERATORS = (
-    ENCRYPTED_DIAGONAL_ATTENTION, NEXUS_DIAGONAL_ATTENTION, RESIDENT_DIAGONAL_ATTENTION,
+    ENCRYPTED_DIAGONAL_ATTENTION, NEXUS_DIAGONAL_ATTENTION, RESIDENT_DIAGONAL_ATTENTION, *_PROJECTED_BASE,
 )
 
 
@@ -170,9 +178,11 @@ def _serve(channel, directory):
         cache = interleaved.InterleavedGQACache(provider.arithmetic, _native)
     channel.sendall(encode_frame({"status": "ready"}))
     encrypted_attention = operator in _ENCRYPTED_ATTENTION_OPERATORS
+    projected = operator in _PROJECTED_BASE
+    base = _PROJECTED_BASE.get(operator, operator)
     payload_limit = 3 * capacity + ckks.HEADER_BYTES if encrypted_attention else 2 * capacity
     while provider.alive:
-        resident = operator == RESIDENT_DIAGONAL_ATTENTION
+        resident = base == RESIDENT_DIAGONAL_ATTENTION
         send_anchor = resident and provider.next_ordinal == 0
         frame_limit = payload_limit + (capacity if send_anchor else 0)
         try:
@@ -209,6 +219,8 @@ def _serve(channel, directory):
             end_query = ckks.HEADER_BYTES + capacity
             end_key = end_query + capacity
 
+            output_state = {}
+
             def evaluate(arithmetic, query):
                 nonlocal resident_pair, negative_anchor
                 key = provider.load_input(frame.payload[end_query:end_key])
@@ -222,12 +234,18 @@ def _serve(channel, directory):
                 if resident:
                     resident_pair = (key, value)
                     key = arithmetic.add(key, negative_anchor)
-                return chain.evaluate(
-                    arithmetic, query, key, value, ordinal=ordinal, nexus=operator == NEXUS_DIAGONAL_ATTENTION,
+                result = chain.evaluate(
+                    arithmetic, query, key, value, ordinal=ordinal,
+                    nexus=base == NEXUS_DIAGONAL_ATTENTION, projected=projected,
                 )
+                if projected:
+                    output_state.update(remaining_levels=arithmetic.level(result), scale=result.scale)
+                return result
 
             output = provider.evaluate(frame.payload[:end_query], evaluate)
             header = {"status": "ok", "operation_counts": dict(provider.arithmetic.counts)}
+            if projected:
+                header["output_state"] = output_state
             if resident_pair is not None:
                 header["cache_remaining_levels"] = [provider.arithmetic.level(part) for part in resident_pair]
             reply = encode_frame(header, output)

@@ -408,24 +408,46 @@ def setup(seal, native, directory: Path, **options):
     return client, provider, metadata
 
 
+def packed_diagonal_linear(arithmetic, x, terms, *, chained=False):
+    """Apply public packed diagonals at a common input level, consuming one level.
+
+    Each term supplies its rotation (relative to the previous term if chained)
+    and plaintext coefficients. Logical layout and any fused lane mask belong
+    to the caller. This operator does not repack or refresh ciphertexts.
+    """
+    if arithmetic.level(x) < 1:
+        raise ValueError("CKKS packed projection requires an unused rescale level")
+    result, shifted = None, x
+    for step, coefficients in terms:
+        if not chained:
+            shifted = x
+        if step:
+            shifted = arithmetic.rotate(shifted, step)
+        if coefficients is not None:
+            term = arithmetic.multiply_plain(shifted, coefficients)
+            result = term if result is None else arithmetic.add(result, term)
+    if result is None:
+        result = arithmetic.multiply_plain(arithmetic.switch(arithmetic.zero(), x), 1.0)
+    return result
+
+
 def diagonal_linear(arithmetic, x, diagonals, key_policy, *, batch_size=1):
-    width, result, shifted = len(diagonals), None, x
+    width = len(diagonals)
     slots = arithmetic.encoder.slot_count()
     if (type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32, 64)
             or width * batch_size > slots or slots % (width * batch_size)):
         raise ValueError("CKKS interleaved batch exceeds admitted slots")
-    for index, diagonal in enumerate(diagonals):
-        if index:
-            shifted = arithmetic.rotate(shifted if key_policy == "single" else x,
-                                         batch_size if key_policy == "single" else index * batch_size)
-        if any(diagonal):
-            interleaved = [coefficient for coefficient in diagonal for _ in range(batch_size)]
-            term = arithmetic.multiply_plain(shifted, interleaved * (slots // (width * batch_size)))
-            result = term if result is None else arithmetic.add(result, term)
-    if result is None:
-        # Public zero weights still follow the same output-level contract.
-        result = arithmetic.multiply_plain(arithmetic.zero(), 1.0)
-    return result
+
+    def terms():
+        for index, diagonal in enumerate(diagonals):
+            step = (min(index, 1) if key_policy == "single" else index) * batch_size
+            coefficients = None
+            if any(diagonal):
+                interleaved = [coefficient for coefficient in diagonal for _ in range(batch_size)]
+                coefficients = interleaved * (slots // (width * batch_size))
+            yield step, coefficients
+
+    return packed_diagonal_linear(arithmetic, x, terms(), chained=key_policy == "single")
 
 
 # Unqualified, source-only metadata contract. Deliberately not used by Arithmetic,

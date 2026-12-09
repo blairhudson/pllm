@@ -19,6 +19,7 @@ class SlotOracle:
         self.rotations = []
         self.encoder = SimpleNamespace(slot_count=lambda: FEATURES * POSITIONS * chain.ROWS)
 
+    level = staticmethod(lambda _: 1)
     add = add_plain = staticmethod(np.add)
     multiply = multiply_plain = staticmethod(np.multiply)
     negate = staticmethod(np.negative)
@@ -47,7 +48,8 @@ def test_periodic_softmax_row_sum_uses_only_one_step_key(width):
 
 @pytest.mark.parametrize("ordinal", [0, 1])
 @pytest.mark.parametrize("nexus", [False, True], ids=["polynomial", "repeated-square"])
-def test_diagonal_context_uses_only_its_declared_rotations(ordinal, nexus, monkeypatch):
+@pytest.mark.parametrize("projected", [False, True])
+def test_diagonal_context_uses_only_its_declared_rotations(ordinal, nexus, projected, monkeypatch):
     rng = np.random.default_rng(0)
     rows, prefix = chain.SHAPES[ordinal]
     q, k, v = [rng.uniform(-0.45, 0.45, (n, FEATURES)) for n in (rows, prefix, prefix)]
@@ -87,14 +89,18 @@ def test_diagonal_context_uses_only_its_declared_rotations(ordinal, nexus, monke
     weights = np.where(visible, exp * (scale / active[:, None]), 0)
     denom = weights.sum(axis=1)
     expected = np.zeros(shape)
-    expected[:, 0, :rows] = (weights @ v * ((1 - (1 - denom)**(2**iterations)) / denom)[:, None]).T
+    context = weights @ v * ((1 - (1 - denom)**(2**iterations)) / denom)[:, None]
+    if projected:
+        context = 0.5 * context - 0.25 * np.roll(context, -1, axis=1)
+    expected[:, 0, :rows] = context.T
 
     actual = chain.evaluate(
-        arithmetic, q_slots.ravel(), k_slots.ravel(), v_slots.ravel(), ordinal=ordinal, nexus=nexus,
+        arithmetic, q_slots.ravel(), k_slots.ravel(), v_slots.ravel(), ordinal=ordinal, nexus=nexus, projected=projected,
     )
     np.testing.assert_allclose(actual.reshape(shape), expected, atol=1e-12, rtol=0)
     row, first_feature, second_feature = chain.ROTATIONS
-    assert arithmetic.rotations == [first_feature] * 7 + [second_feature] * 7 + [row] * (2 * (POSITIONS - 1))
+    expected_rotations = [first_feature] * 7 + [second_feature] * 7 + [row] * (2 * (POSITIONS - 1))
+    assert arithmetic.rotations == expected_rotations + ([first_feature] if projected else [])
 
 
 def test_encrypted_product_sum_aligns_inputs_and_checks_accumulator_level(tmp_path):
@@ -123,6 +129,10 @@ def test_encrypted_product_sum_aligns_inputs_and_checks_accumulator_level(tmp_pa
             assert a.level(result) == 0 and result.scale == float(2**40) and result.size() == 2
             assert a.level(query) == a.level(operand) == 2
             assert a.level(lower) == 1
+            counts = a.counts.copy()
+            with pytest.raises(ValueError, match="packed projection requires an unused rescale level"):
+                ckks.packed_diagonal_linear(a, result, ((1, 0.5),))
+            assert a.counts == counts
             return result
 
         reply = provider.evaluate(request, evaluate)
