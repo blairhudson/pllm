@@ -142,6 +142,23 @@ impl<'b> MaterialPacket<'b> {
             _lease: lease,
         })
     }
+    /// Read directly into packet backing using an already admitted capacity lease.
+    pub(crate) fn read_reserved(
+        lease: Lease<'b>,
+        read: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        let len = lease.bytes;
+        if !(ENVELOPE_BYTES..=MAX_ALLOCATION_BYTES).contains(&len) {
+            return Err(Error::Resource);
+        }
+        let mut bytes = Zeroizing::new(allocate(len, lease.budget)?);
+        if bytes.capacity() != len {
+            return Err(Error::Resource);
+        }
+        bytes.resize(len, 0);
+        read(&mut bytes)?;
+        Ok(Self { bytes, _lease: lease })
+    }
     pub fn nonce(&self) -> [u8; 32] {
         self.bytes[48..80].try_into().unwrap()
     }

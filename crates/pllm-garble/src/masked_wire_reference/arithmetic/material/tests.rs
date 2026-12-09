@@ -109,6 +109,37 @@ fn channel_material_checks_independent_role_wire_session_and_profile() {
 }
 
 #[test]
+fn channel_read_and_decode_keep_the_original_tight_admission() {
+    let sender = Budget::new(64 << 20).unwrap();
+    let spec = Spec { bits: 40, lanes: 2, gate: Gate::GapArsWide { shift: 12, output_bits: 50 } };
+    let context = context(9);
+    let (_, [left, _]) = issue_for_channel(spec, context, &[5; 2], &sender).unwrap();
+    let cost = resources(spec).unwrap();
+    let sibling_bytes = 17;
+    let limit = cost.combined_reservation_bytes + sibling_bytes;
+    let receiver = Budget::new(limit).unwrap();
+    let sibling = receiver.reserve(sibling_bytes).unwrap();
+    // One packet allocation before read; only the three execution allocations
+    // may follow. A second packet backing would exhaust this allowance.
+    receiver.fail_after.store(4, Ordering::SeqCst);
+    let updates = receiver.test_accounting_updates();
+    let party = receive_for_channel(spec, context, 0, &receiver, |dst| {
+        assert_eq!(receiver.used_bytes(), limit);
+        assert!(matches!(receiver.reserve(1), Err(Error::Resource)));
+        dst.copy_from_slice(left.as_bytes());
+        Ok(())
+    }).unwrap();
+    // One aggregate reserve, then releases of the packet and remaining workspace.
+    assert_eq!(receiver.test_accounting_updates(), updates + 3);
+    assert_eq!(receiver.fail_after.load(Ordering::SeqCst), 0);
+    assert_eq!(receiver.used_bytes(), sibling_bytes + cost.original_reservation_bytes);
+    drop(party);
+    assert_eq!(receiver.used_bytes(), sibling_bytes);
+    drop(sibling);
+    assert_eq!(receiver.used_bytes(), 0);
+}
+
+#[test]
 fn channel_parties_burn_after_late_rejection_or_cancellation() {
     let sender = Budget::new(64 << 20).unwrap();
     let receiver = Budget::new(64 << 20).unwrap();

@@ -369,25 +369,10 @@ pub(in super::super) fn receive_for_channel<'b>(
     let cost = resources(spec)?;
     let binding = super::binding(spec, context, channel_nonce(context.operation));
     let descriptor = descriptor(spec, role, binding)?;
-    // Hold the packet-copy slot for the entire read. Its lease is replaced
-    // by MaterialPacket's own reservation before decoding.
-    let mut admission = budget.reserve(sum(&[
-        cost.combined_reservation_bytes,
-        cost.packet_bytes,
-        size_of::<Zeroizing<Vec<u8>>>(),
-        ALLOCATOR,
-    ])?)?;
+    let mut admission = budget.reserve(cost.combined_reservation_bytes)?;
     let original = admission.split(cost.original_reservation_bytes)?;
-    let packet_slot = admission.split(cost.packet_bytes)?;
-    let mut bytes = Zeroizing::new(allocate(cost.packet_bytes, budget)?);
-    if bytes.capacity() != cost.packet_bytes {
-        return Err(Error::Resource);
-    }
-    bytes.resize(cost.packet_bytes, 0);
-    read(&mut bytes)?;
-    drop(packet_slot);
-    let packet = MaterialPacket::from_bytes(&bytes, budget)?;
-    drop(bytes);
+    // Carry the same packet backing and lease from the read through decode.
+    let packet = MaterialPacket::read_reserved(admission.split(cost.packet_bytes)?, read)?;
     let body = material_wire::open(&packet, MAGIC, KIND, role, descriptor, binding, cost.body_bytes)?;
     let execution = decode_body(spec, role, body, budget)?;
     Ok(PartyFor { id: role, spec, binding, state: Some(execution), lease: original })

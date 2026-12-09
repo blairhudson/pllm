@@ -75,6 +75,7 @@ def benchmark_residual_floor_fixture(executable, *, isolated):
         report["debug_assertions"]
         or report["execution"] != ("separate_process_reference" if isolated else "in_process_reference")
         or report["evaluator_processes"] != (2 if isolated else 0)
+        or (not isolated and report["evaluator_roles"] != 2)
         or report["output_ring_bits"] != 50
         or report["max_tile_lanes"] != TILE_LANES
         or (report["gate_bound"], report["up_bound"]) != (6, 4)
