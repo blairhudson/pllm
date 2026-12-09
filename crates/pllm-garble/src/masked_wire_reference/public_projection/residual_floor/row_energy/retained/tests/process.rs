@@ -2,6 +2,7 @@
 //! Test-only terminal files are separate from both protocol links.
 use super::*;
 use std::{
+    cell::Cell,
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     net::Shutdown,
@@ -10,6 +11,8 @@ use std::{
         unix::net::UnixStream,
     },
     process::{Child, Command, Stdio},
+    rc::Rc,
+    time::Instant,
 };
 
 const LAYOUT: Layout = Layout::Unfused;
@@ -19,6 +22,8 @@ const SUCCESS: &str = "complete";
 const LATE: &str = "late-disconnect";
 const REPEAT: &str = "repeated-ready";
 const FOREIGN: &str = "foreign-ready";
+const SECOND_PERMIT: &str = "second-permit-write";
+const TERMINAL_ORACLE: u8 = 1;
 
 fn row<'p>(source: &'p TiledProjection<'_>) -> ProjectionRow<'p, 'p> {
     source
@@ -47,14 +52,115 @@ fn receive(stream: &mut UnixStream, bytes: usize) -> io::Result<Zeroizing<Vec<u8
     Ok(result)
 }
 
-fn read_control(mut stream: &UnixStream, frame: &mut ControlFrame) -> Result<(), Error> {
-    stream.read_exact(frame).map_err(|_| Error::Context)?;
-    // These bound one-row links carry exactly one control per direction.
-    // Half-close prevents trailing records (or scalar data) at the boundary.
-    if stream.read(&mut [0]).map_err(|_| Error::Context)? != 0 {
+#[derive(Default)]
+struct Trace {
+    permit_writes: Cell<usize>,
+    left_staged: Cell<bool>,
+    second_write_failed: Cell<bool>,
+}
+
+struct Link {
+    socket: UnixStream,
+    case: String,
+    role: u8,
+    dealer_trace: Option<Rc<Trace>>,
+}
+
+fn bound(stream: &UnixStream, deadline: Instant) -> Result<(), Error> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
         return Err(Error::Context);
     }
-    Ok(())
+    let timeout = Some(remaining.min(Duration::from_secs(30)));
+    stream
+        .set_read_timeout(timeout)
+        .map_err(|_| Error::Context)?;
+    stream
+        .set_write_timeout(timeout)
+        .map_err(|_| Error::Context)
+}
+
+impl ControlLink for Link {
+    fn read_control(&mut self, frame: &mut ControlFrame, deadline: Instant) -> Result<(), Error> {
+        let mut length = [0];
+        self.read_material(&mut length, deadline)?;
+        if usize::from(length[0]) != frame.len() {
+            return Err(Error::Context);
+        }
+        self.read_material(frame, deadline)
+    }
+
+    fn send_control(&mut self, frame: &ControlFrame, deadline: Instant) -> Result<(), Error> {
+        let mut record = [0; 1 + 2 * CONTROL_BYTES];
+        record[0] = CONTROL_BYTES as u8;
+        record[1..=CONTROL_BYTES].copy_from_slice(frame);
+        if let Some(trace) = self.dealer_trace.clone() {
+            if self.case == SECOND_PERMIT && self.role == 1 {
+                assert!(trace.left_staged.get());
+                self.socket.shutdown(Shutdown::Write).unwrap();
+                bound(&self.socket, deadline)?;
+                let failure = self
+                    .socket
+                    .write_all(&record[..=CONTROL_BYTES])
+                    .unwrap_err();
+                assert_eq!(failure.kind(), io::ErrorKind::BrokenPipe);
+                trace.second_write_failed.set(true);
+                return Err(Error::Context);
+            }
+            self.send_material(&record[..=CONTROL_BYTES], deadline)?;
+            trace.permit_writes.set(trace.permit_writes.get() + 1);
+            if self.case == SECOND_PERMIT {
+                assert_eq!(self.role, 0);
+                self.socket.shutdown(Shutdown::Write).unwrap();
+                let mut staged = [0; CONTROL_BYTES];
+                self.read_control(&mut staged, deadline)?;
+                assert_eq!(&staged[..8], b"PLLMMS01");
+                assert_eq!(staged[8..], frame[8..]);
+                trace.left_staged.set(true);
+            }
+            return Ok(());
+        }
+        if self.role == 1 && &frame[..8] == b"PLLMMR01" {
+            if self.case == FOREIGN {
+                record[10] ^= 1;
+            }
+            if self.case == REPEAT {
+                record[0] *= 2;
+                record[1 + CONTROL_BYTES..].copy_from_slice(frame);
+                return self.send_material(&record, deadline);
+            }
+        }
+        self.send_material(&record[..=CONTROL_BYTES], deadline)
+    }
+
+    fn read_material(&mut self, bytes: &mut [u8], deadline: Instant) -> Result<(), Error> {
+        bound(&self.socket, deadline)?;
+        self.socket.read_exact(bytes).map_err(|_| Error::Context)
+    }
+
+    fn send_material(&mut self, bytes: &[u8], deadline: Instant) -> Result<(), Error> {
+        bound(&self.socket, deadline)?;
+        self.socket.write_all(bytes).map_err(|_| Error::Context)
+    }
+
+    fn wait_for_retirement(&mut self, deadline: Instant) -> Result<(), Error> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Context);
+        }
+        let timeout = remaining.min(Duration::from_secs(30));
+        if let Err(error) = self.socket.set_read_timeout(Some(timeout)) {
+            // Darwin rejects timeout updates after disconnect. The staged
+            // write already set a bounded read timeout; still verify EOF.
+            if error.kind() != io::ErrorKind::InvalidInput {
+                return Err(Error::Context);
+            }
+        }
+        if self.socket.read(&mut [0]).map_err(|_| Error::Context)? != 0 {
+            return Err(Error::Context);
+        }
+        Ok(())
+    }
 }
 
 fn exchange(
@@ -73,18 +179,21 @@ fn exchange(
     Ok(incoming)
 }
 
-fn issue_projection(row: &mut ProjectionRow<'_, '_>, sockets: &mut [UnixStream; 2]) {
+fn issue_projection(
+    row: &mut ProjectionRow<'_, '_>,
+    links: [&mut Link; 2],
+    deadline: Instant,
+) -> Result<(), Error> {
     let (context, lanes) = row.next_tile().unwrap();
     let (mut client, parties) =
         issue_reference_with_material(context, lanes, LAYOUT, MATERIAL).unwrap();
     let (input, correction) = row.prepare_next(&mut client, &[0], &[0]).unwrap();
-    for (socket, party) in sockets.iter_mut().zip(parties) {
-        socket
-            .write_all(&transport::export_party(party).unwrap())
-            .unwrap();
-        socket.write_all(&correction).unwrap();
-        socket.write_all(&input).unwrap();
+    for (link, party) in links.into_iter().zip(parties) {
+        link.send_material(&transport::export_party(party).unwrap(), deadline)?;
+        link.send_material(&correction, deadline)?;
+        link.send_material(&input, deadline)?;
     }
+    Ok(())
 }
 
 fn evaluate_projection(
@@ -128,7 +237,7 @@ fn evaluator() {
     let case = std::env::var("PLLM_RETAINED_CASE").unwrap();
     let hex = std::env::var("PLLM_RETAINED_ISSUANCE").unwrap();
     let issuance = std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap());
-    let mut dealer = timed(UnixStream::from(
+    let dealer = timed(UnixStream::from(
         io::stdin().as_fd().try_clone_to_owned().unwrap(),
     ));
     let mut peer = timed(UnixStream::from(
@@ -137,28 +246,36 @@ fn evaluator() {
     let coefficients = [0; WIDTH];
     let source = TiledProjection::new(1, WIDTH, &coefficients, 1, 1).unwrap();
     let budget = arithmetic::Budget::new(64 << 20).unwrap();
-    let mut admission = Admission::new_channel(
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut request = EvaluatorRequest::new(
         POSITION,
         &source,
-        Principal::Evaluator(role),
+        role,
         issuance,
         &budget,
-    );
-    let mut projected = row(&source);
-    evaluate_projection(&mut projected, role, &mut dealer, &mut peer);
-    let mut rounds = 0;
-    let evaluated = admission.evaluate_channel(
-        projected,
-        role,
-        |bytes| {
-            dealer
-                .read_exact(bytes)
-                .map_err(|_| arithmetic::Error::Context)
+        Link {
+            socket: dealer,
+            case: case.clone(),
+            role,
+            dealer_trace: None,
         },
-        |outgoing, expected| {
+        deadline,
+    )
+    .unwrap();
+    let mut rounds = 0;
+    let result = request.stage(
+        row(&source),
+        &mut peer,
+        |row, dealer, peer, deadline| {
+            bound(&dealer.socket, deadline)?;
+            bound(peer, deadline)?;
+            evaluate_projection(row, role, &mut dealer.socket, peer);
+            Ok(())
+        },
+        |peer, outgoing, expected, deadline| {
+            bound(peer, deadline)?;
             rounds += 1;
-            let incoming =
-                exchange(&mut peer, role, outgoing, expected).map_err(|_| Error::Context)?;
+            let incoming = exchange(peer, role, outgoing, expected).map_err(|_| Error::Context)?;
             if case == LATE && role == 1 && rounds == EXCHANGES {
                 // Final completion was sent, but this role will never send Ready.
                 peer.shutdown(Shutdown::Both).unwrap();
@@ -169,61 +286,59 @@ fn evaluator() {
     );
     assert_eq!(rounds, EXCHANGES);
     assert!(matches!(
-        admission.evaluate_channel(
+        request.stage(
             row(&source),
-            role,
-            |_| panic!("replayed admission read material"),
-            |_, _| panic!("replayed admission exchanged material")
+            &mut peer,
+            |_, _, _, _| panic!("replayed admission read material"),
+            |_, _, _, _| panic!("replayed admission exchanged material")
         ),
         Err(Error::Consumed)
     ));
-    let result = match evaluated {
-        Ok((completed, ready)) => {
-            let waiting = ready
-                .send_on_channel(|frame| {
-                    let mut frame = *frame;
-                    if role == 1 && case == FOREIGN {
-                        frame[9] ^= 1;
-                    }
-                    dealer.write_all(&frame).map_err(|_| Error::Context)?;
-                    if role == 1 && case == REPEAT {
-                        dealer.write_all(&frame).map_err(|_| Error::Context)?;
-                    }
-                    dealer.shutdown(Shutdown::Write).map_err(|_| Error::Context)
-                })
-                .unwrap();
-            completed.into_channel_input(waiting, |frame| read_control(&dealer, frame))
+    if case == SUCCESS || (case == SECOND_PERMIT && role == 0) {
+        let mut staged = result.unwrap();
+        assert!(budget.used_bytes() > 0);
+        if case == SUCCESS {
+            let mut terminal = [0];
+            staged.link.read_material(&mut terminal, deadline).unwrap();
+            assert_eq!(terminal, [TERMINAL_ORACLE]);
+            write_terminal_oracle(&staged.input);
+        } else {
+            staged.link.wait_for_retirement(deadline).unwrap();
         }
-        Err(error) => {
-            assert!(role == 1 && case == LATE);
-            dealer.shutdown(Shutdown::Write).unwrap();
-            Err(error)
-        }
-    };
-    if case == SUCCESS {
-        let input = result.unwrap();
-        let mut staged = Zeroizing::new(Vec::with_capacity(WIDTH + 1));
-        staged.push(*input.word);
-        for tile in &input.floors.tiles {
-            staged.extend_from_slice(tile.values());
-        }
-        drop(input);
-        assert_eq!(budget.used_bytes(), 0);
-        let mut oracle = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(std::env::var_os("PLLM_RETAINED_ORACLE").unwrap())
-            .unwrap();
-        for word in staged.iter() {
-            oracle.write_all(&word.to_le_bytes()).unwrap();
-        }
+        drop(staged);
     } else {
         assert!(matches!(result, Err(Error::Context)));
-        assert_eq!(budget.used_bytes(), 0);
+    }
+    assert_eq!(budget.used_bytes(), 0);
+}
+
+fn write_terminal_oracle(input: &EvaluatorInput<'_>) {
+    let mut oracle = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(std::env::var_os("PLLM_RETAINED_ORACLE").unwrap())
+        .unwrap();
+    let words = std::iter::once(&*input.word)
+        .chain(input.floors.tiles.iter().flat_map(|tile| tile.values()));
+    for word in words {
+        oracle.write_all(&word.to_le_bytes()).unwrap();
     }
 }
 
 struct Worker(Child);
+
+impl Worker {
+    fn join(&mut self, deadline: Instant, case: &str) {
+        while Instant::now() < deadline {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success(), "{case}: evaluator failed");
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{case}: evaluator did not retire before deadline");
+    }
+}
 
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -244,7 +359,8 @@ fn retained_width_896_cross_process() {
     let residual = (0..WIDTH)
         .map(|index| [low, high, -4097, -1][index % 4])
         .collect::<Vec<_>>();
-    for case in [SUCCESS, LATE, REPEAT, FOREIGN] {
+    for case in [SUCCESS, LATE, REPEAT, FOREIGN, SECOND_PERMIT] {
+        let deadline = Instant::now() + Duration::from_secs(90);
         let oracle = tempfile::tempdir().unwrap();
         let paths = [0, 1].map(|role| oracle.path().join(role.to_string()));
         let mut issuance = [0; 32];
@@ -266,55 +382,46 @@ fn retained_width_896_cross_process() {
                     .unwrap();
                 (timed(dealer), Worker(process))
             });
-        let mut projected = row(&source);
         let budget = arithmetic::Budget::new(64 << 20).unwrap();
-        let mut admission =
-            Admission::new_channel(POSITION, &source, Principal::Dealer, issuance, &budget);
-        // Keep socket endpoints fixed to their role; no listener or reconnect
-        // path can create another admission for this request.
-        let mut sockets = [left, right];
-        issue_projection(&mut projected, &mut sockets);
-        let prepared = admission.prepare(projected, &residual).unwrap();
+        let trace = Rc::new(Trace::default());
+        let mut sockets = [Some(left), Some(right)];
+        let links = [0, 1].map(|role| Link {
+            socket: sockets[role].take().unwrap(),
+            case: case.to_owned(),
+            role: role as u8,
+            dealer_trace: Some(trace.clone()),
+        });
+        let mut request =
+            ManagedRequest::new(POSITION, &source, issuance, &budget, links, deadline).unwrap();
+        let mut accepted = request.finish(row(&source), &residual, issue_projection);
         assert!(matches!(
-            admission.prepare(row(&source), &residual),
+            request.finish(row(&source), &residual, |_, _, _| panic!(
+                "replayed producer I/O"
+            )),
             Err(Error::Consumed)
         ));
-        for socket in sockets.iter_mut() {
-            socket.write_all(prepared.addend()).unwrap();
-        }
-        for tile in prepared.tiles() {
-            for (role, socket) in sockets.iter_mut().enumerate() {
-                socket.write_all(tile.floor[role].as_bytes()).unwrap();
-                socket.write_all(tile.product[role].as_bytes()).unwrap();
+        if let Ok(pair) = &mut accepted {
+            assert_eq!(case, SUCCESS);
+            assert!(paths.iter().all(|path| !path.exists()));
+            // Test-only terminal consumer. Neither evaluator receives this
+            // signal until the request gate has accepted both receipts.
+            for link in &mut pair.continuations {
+                link.send_material(&[TERMINAL_ORACLE], deadline).unwrap();
+                link.socket.shutdown(Shutdown::Write).unwrap();
             }
         }
-        let mut permit_count = 0;
-        let dealer = prepared.retire_packets().into_channel_input(
-            |role, bytes| read_control(&sockets[usize::from(role)], bytes),
-            |permits| {
-                // Use the same fixed endpoints after both Ready records pass.
-                for (mut socket, permit) in sockets.iter().zip(permits) {
-                    socket.write_all(&permit).map_err(|_| Error::Context)?;
-                    permit_count += 1;
-                }
-                Ok(())
-            },
-        );
-        for socket in sockets {
-            socket.shutdown(Shutdown::Write).unwrap();
-        }
         for worker in [&mut left_worker, &mut right_worker] {
-            assert!(
-                worker.0.wait().unwrap().success(),
-                "{case}: evaluator failed"
-            );
+            worker.join(deadline, case);
         }
         if case == SUCCESS {
-            assert_eq!(permit_count, 2);
-            check_terminal_oracle(dealer.unwrap(), paths, &residual);
+            assert_eq!(trace.permit_writes.get(), 2);
+            check_terminal_oracle(accepted.unwrap().dealer, paths, &residual);
         } else {
-            assert!(matches!(dealer, Err(Error::Context)), "{case}");
-            assert_eq!(permit_count, 0, "{case}");
+            assert!(matches!(accepted, Err(Error::Context)), "{case}");
+            let late_write = case == SECOND_PERMIT;
+            assert_eq!(trace.permit_writes.get(), usize::from(late_write), "{case}");
+            assert_eq!(trace.left_staged.get(), late_write, "{case}");
+            assert_eq!(trace.second_write_failed.get(), late_write, "{case}");
             assert!(
                 paths.iter().all(|path| !path.exists()),
                 "{case}: partial result"

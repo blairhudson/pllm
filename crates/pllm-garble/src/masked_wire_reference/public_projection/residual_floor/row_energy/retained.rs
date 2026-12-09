@@ -3,7 +3,9 @@
 use super::*;
 
 mod control;
-pub use control::{AwaitingPermit, ControlFrame, CONTROL_BYTES};
+pub use control::{
+    AcceptedPair, ControlFrame, ControlLink, EvaluatorRequest, ManagedRequest, CONTROL_BYTES,
+};
 
 #[derive(Clone, Copy)]
 pub struct Position {
@@ -59,7 +61,7 @@ impl<'b> Admission<'b> {
     /// The owner supplies the expected position, principal and fresh issuance
     /// from local admission, and must retain this slot across transport changes.
     /// Never create one from an incoming frame or on reconnect.
-    pub fn new_channel(
+    fn new_channel(
         position: Position,
         source: &TiledProjection<'_>,
         principal: Principal,
@@ -94,6 +96,16 @@ impl<'b> Admission<'b> {
         residual_q24: &[i64],
     ) -> Result<Prepared<'b>, Error> {
         let position = self.claim(&row, Principal::Dealer)?;
+        self.prepare_claimed(position, row, residual_q24, |_| Ok(()))
+    }
+
+    fn prepare_claimed(
+        &self,
+        position: Position,
+        mut row: ProjectionRow<'_, '_>,
+        residual_q24: &[i64],
+        project: impl FnOnce(&mut ProjectionRow<'_, '_>) -> Result<(), Error>,
+    ) -> Result<Prepared<'b>, Error> {
         row.projection.validate_row_energy(residual_q24)?;
         let width = row.projection.outputs;
         let limit = energy_limit(width)?;
@@ -103,6 +115,7 @@ impl<'b> Admission<'b> {
             .reserve(frame_bytes(width)? + count * size_of::<TilePackets<'_>>())
             .map_err(arithmetic_error)?;
         let mut floors = Floors::reserve::<DealerInput<'_>>(count, self.budget)?;
+        project(&mut row)?;
         let (mut wire, residual, addend) = row.prepare_floor_input(residual_q24)?;
         let binding = bind(
             position,
@@ -143,22 +156,37 @@ impl<'b> Admission<'b> {
         if role > 1 || self.issuance.is_some() {
             return Err(Error::Context);
         }
-        self.evaluate_claimed(position, row, role, addend, read, exchange)
+        let storage = self.reserve_evaluator(row.projection.outputs)?;
+        self.evaluate_claimed(position, row, role, storage, addend, (read, exchange))
     }
 
     /// Claim before reading even the first addend byte. `read` is the already
     /// authenticated dealer channel, `exchange` the separate evaluator link.
-    pub fn evaluate_channel(
+    #[cfg(test)]
+    fn evaluate_channel(
         &mut self,
         row: ProjectionRow<'_, '_>,
         role: u8,
-        mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+        read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
         exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
     ) -> Result<(Completed<'b>, Ready<'b>), Error> {
         let position = self.claim(&row, Principal::Evaluator(role))?;
         if role > 1 || self.issuance.is_none() {
             return Err(Error::Context);
         }
+        let storage = self.reserve_evaluator(row.projection.outputs)?;
+        self.evaluate_channel_claimed(position, row, role, storage, read, exchange)
+    }
+
+    fn evaluate_channel_claimed(
+        &self,
+        position: Position,
+        row: ProjectionRow<'_, '_>,
+        role: u8,
+        storage: EvaluatorStorage<'b>,
+        mut read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+        exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<(Completed<'b>, Ready<'b>), Error> {
         let bytes = frame_bytes(row.projection.outputs)?;
         let _lease = self.budget.reserve(bytes).map_err(arithmetic_error)?;
         let mut addend = Zeroizing::new(
@@ -166,7 +194,17 @@ impl<'b> Admission<'b> {
         );
         addend.resize(bytes, 0);
         read(&mut addend).map_err(arithmetic_error)?;
-        self.evaluate_claimed(position, row, role, &addend, read, exchange)
+        self.evaluate_claimed(position, row, role, storage, &addend, (read, exchange))
+    }
+
+    fn reserve_evaluator(&self, width: usize) -> Result<EvaluatorStorage<'b>, Error> {
+        energy_limit(width)?;
+        let floors = Floors::reserve::<EvaluatorInput<'_>>(width.div_ceil(MAX_LANES), self.budget)?;
+        let ready = self
+            .budget
+            .reserve(size_of::<Ready<'_>>())
+            .map_err(arithmetic_error)?;
+        Ok(EvaluatorStorage { floors, ready })
     }
 
     fn evaluate_claimed(
@@ -174,18 +212,16 @@ impl<'b> Admission<'b> {
         position: Position,
         row: ProjectionRow<'_, '_>,
         role: u8,
+        storage: EvaluatorStorage<'b>,
         addend: &[u8],
-        read: impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
-        mut exchange: impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+        (read, mut exchange): (
+            impl FnMut(&mut [u8]) -> Result<(), arithmetic::Error>,
+            impl FnMut(&[u8], usize) -> Result<Zeroizing<Vec<u8>>, Error>,
+        ),
     ) -> Result<(Completed<'b>, Ready<'b>), Error> {
         let width = row.projection.outputs;
         let limit = energy_limit(width)?;
-        let mut floors =
-            Floors::reserve::<EvaluatorInput<'_>>(width.div_ceil(MAX_LANES), self.budget)?;
-        let ready_lease = self
-            .budget
-            .reserve(size_of::<Ready<'_>>())
-            .map_err(arithmetic_error)?;
+        let EvaluatorStorage { mut floors, ready } = storage;
         let (mut wire, residual) = row.channel_floor_input(addend)?;
         let binding = bind(
             position,
@@ -219,7 +255,7 @@ impl<'b> Admission<'b> {
             Ready {
                 binding,
                 role,
-                _lease: ready_lease,
+                _lease: ready,
             },
         ))
     }
@@ -274,6 +310,11 @@ fn completion(binding: Binding, role: u8, word: &u64) -> [u8; 32] {
 struct Floors<'b, Tile> {
     tiles: Vec<Tile>,
     _lease: Lease<'b>,
+}
+
+struct EvaluatorStorage<'b> {
+    floors: Floors<'b, arithmetic::MaskedOutput<'b>>,
+    ready: Lease<'b>,
 }
 
 impl<'b, Tile> Floors<'b, Tile> {
