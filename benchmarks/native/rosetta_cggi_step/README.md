@@ -57,8 +57,8 @@ After a separate native slot, use the same locked build above. Set
 .venv/bin/python -m benchmarks.research.cggi_rotation_fixture --native "$BIN" \
   --corrupt-late-row > target/rosetta-cggi-step/refusal.stdout \
   2> target/rosetta-cggi-step/refusal.stderr
-status=$?
-test "$status" -eq 1 && test ! -s target/rosetta-cggi-step/refusal.stdout &&
+negative_rc=$?
+test "$negative_rc" -eq 1 && test ! -s target/rosetta-cggi-step/refusal.stdout &&
   grep -Fx 'verified late rotation-row refusal: exit 1, empty native stdout' \
     target/rosetta-cggi-step/refusal.stderr
 ```
@@ -94,5 +94,26 @@ Without native execution:
 
 The local Python reference and packed switch passed in 8.39 s with
 34.16 MiB command max RSS. The selected mask addressed **35,964 rows /
-503,496 B** of packed data. Native two-step parity and late native
-refusal await the next slot.
+503,496 B** of packed data.
+
+Native validation of exact `9e3aecc3` inputs (2026-12-11), one run
+per arm:
+
+| Command | Wall time | Command max RSS |
+|---|---:|---:|
+| Rust 1.85.1 offline locked release build, `-j1` | 45.73 s | 867,074,048 B |
+| Positive Python/native control | 9.43 s | 34,799,616 B |
+| Late-row refusal | 0.07 s | 28,016,640 B |
+
+Positive: both signed branches, 8,192 schoolbook coefficients, 2,049
+extracted words, three packed-switch words and terminal minus-phase
+passed. Actual reads: 16 positioned rotation rows (524,288 B) and
+35,964 packed switch rows (503,496 B). Negative: final row (ordinal 15,
+second coordinate) failed its digest; exit 1, native and wrapper stdout
+both empty. Darwin `time -l` reports command max RSS, not simultaneous
+role RSS. Pressure stayed normal (level 1), host swapouts unchanged,
+36 GiB disk free. Inputs unchanged, disposable Cargo target removed and
+exclusive slot released. Local build/refusal logs:
+`target/rosetta-cggi-two-step.NGueMR/`. See the
+[pinned stream estimate](../../../docs/plans/lwe-row-storage.md#pinned-full-stream-cost-and-bridge)
+for the distinct full geometry.
