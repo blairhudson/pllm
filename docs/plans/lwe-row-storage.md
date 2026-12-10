@@ -273,14 +273,50 @@ writer and toy sampler for this control. The Rust `torus_lwe.rs` sampler
 has fixed binary secrets, a different modulus, gadget and bounded errors;
 it supplies no STD128 ternary/Gaussian sampler contract.
 
-**Remaining accumulator gap.** The fixture generates the RLWE input at
-the client. Genuine CGGI still needs an evaluator-owned prime-ring LUT
-accumulator, ring-GSW evaluation-key generation, encrypted blind rotation
-with prime-ring external products, and a coefficient-domain handoff
-under the bound ring secret. Then qualify independent uniform/ternary/
-Gaussian sampling, noise and lifecycle, and the floor/final PBS schedule.
-The local run establishes only the post-accumulation boundary and bounded
-local IPC; it does not qualify STD128, a genuine PBS or trained custody.
+### Generated prime-ring accumulator control
+
+Run `python -m benchmarks.research.lwe_sampled_row_switch --blind-rotation`
+with either rounding variant. Reuse degree-four prime polynomials and
+the same extraction, manifest, bounded socket-free pipe and packed switch.
+The Rust torus CMUX already demonstrates the `f + ExtProduct(t−f, bit)`
+contract with fixed caller budgets; its wrapping `u64` arithmetic and
+eight radix-256 digits do not apply at the 54-bit prime. The packed
+switch layout handles scalar LWE rows under `2^35`, not ring-GSW material.
+The toy ring path uses the existing schoolbook product, shared with
+generation, and exact seven low radix-256 digits of canonical
+prime residues; ring-GSW rows fit in a fixed-size private ingress frame.
+
+The client encrypts a four-entry LUT polynomial and prepares two selectors
+with row phases `−bit · s · 256^d` for the mask component and
+`bit · 256^d` for the body component under the same ring key `s`.
+For an already aligned toy LWE mask and body `(a,b)` on the eight-position
+grid, the evaluator rotates both accumulator components by `X^(-b)`,
+then applies two encrypted CMUXes for `X^(a_i)` to obtain
+`X^(-(b−<a,bit>))`. It then extracts coefficient zero and calls the same
+packed switch. No intermediate ciphertext is returned. The live client
+decrypts only its 24-byte terminal reply and checks the signed LUT
+extension. A separate public-key-fixture test checks all four selector
+patterns and all eight phases at three masks (96 cases), comparing the
+full resulting phase polynomial to an independent diagonal product and
+clear extended LUT. The test keys and intermediate phase checks belong
+to that public test only.
+
+The rotation request adds 1,795 bytes (three grid words, 224 64-bit key
+words), for 29,708 bytes including the original header and row digests.
+Each request uses two fixed CMUXes with 896 schoolbook product terms in
+total. No variable allocation from peer-declared geometry. Off-grid words
+and noncanonical key coefficients refuse with empty stdout, as do the
+existing extraction/switch failures.
+
+**Limits.** Degree four, two binary selectors, ±1 ring key coefficients,
+independent uniform ring masks, and noiseless LUT and ring-GSW rows:
+this is correctness algebra, not secure LWE/RLWE sampling. The packed
+LWE rows still use toy uniform `{-1,0,1}` error. The control does not
+hide a non-aligned phase or supply real CGGI: it leaves qualified
+ternary/Gaussian sampling and BRK noise, production ring products,
+modulus/grid conversion, the floor/final PBS schedule, and authenticated
+role/key lifecycle unimplemented. ROSETTA's whole-phase index correction
+and trained qualification remain separate.
 
 ### Parameter and ownership audit before a key-generating slot
 

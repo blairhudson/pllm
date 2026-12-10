@@ -18,6 +18,7 @@ from benchmarks.research.lwe_sampled_row_switch import (
     GEOMETRY,
     LIMITS as ROLE_LIMITS,
     REQUEST,
+    ROTATION,
     SOURCE_MODULUS,
     TARGET_MODULUS,
     encrypt_polynomial,
@@ -71,7 +72,7 @@ def test_extracted_sample_recovers_generated_constant_exactly():
         assert phase == plaintext[0]
 
 
-@pytest.mark.parametrize("fault", ["trailing", "mode", "coefficient", "late-row"])
+@pytest.mark.parametrize("fault", ["trailing", "mode", "coefficient", "late-row", "off-grid", "rotation-key"])
 def test_extraction_evaluator_refuses_without_ciphertext_release(tmp_path, fault):
     binding = replace(BINDING, geometry=GEOMETRY)
     path = tmp_path / "rows"
@@ -92,14 +93,22 @@ def test_extraction_evaluator_refuses_without_ciphertext_release(tmp_path, fault
             writer.write(bytes((original[0] ^ 1,)))
     header = REQUEST.pack(binding.epoch, binding.source_id, binding.target_id, 2 if fault == "mode" else 0,
                           *mask, 0, 0, 0, 0)
-    payload = header + manifest.tags + (b"\0" if fault == "trailing" else b"")
+    rotate_lut = fault in ("off-grid", "rotation-key")
+    rotation = bytearray(ROTATION.size) if rotate_lut else bytearray()
+    if fault == "off-grid":
+        rotation[0] = 8
+    if fault == "rotation-key":
+        rotation[3:11] = SOURCE_MODULUS.to_bytes(8, "little")
+    payload = header + rotation + manifest.tags + (b"\0" if fault == "trailing" else b"")
     with path.open("rb") as reader:
-        process = invoke_evaluator(reader.fileno(), payload)
+        process = invoke_evaluator(reader.fileno(), payload, rotate_lut)
     diagnostics = {
         "trailing": b"wrong switch manifest length",
         "mode": b"unknown switch rounding",
         "coefficient": b"noncanonical RLWE coefficient",
         "late-row": b"row authentication mismatch",
+        "off-grid": b"off-grid rotation word",
+        "rotation-key": b"noncanonical rotation key",
     }
     assert process.returncode == 1
     assert process.stdout == b""
