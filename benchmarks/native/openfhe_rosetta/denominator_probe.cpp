@@ -6,6 +6,7 @@
 #include "ciphertext-ser.h"
 #include "cryptocontext-ser.h"
 #include "key/key-ser.h"
+#include "rgsw-acc-common.h"
 #include "scheme/ckksrns/ckksrns-ser.h"
 
 #include <array>
@@ -214,8 +215,10 @@ void run_synthetic(bool debug_opens) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 5 && std::string_view(argv[1]) == "--forward-client")
-            forward_client(argv[2], forward_slot(argv[3]), argv[4]);
+        if (argc == 5 && (std::string_view(argv[1]) == "--forward-client" ||
+                          std::string_view(argv[1]) == "--opaque-branch-client"))
+            forward_client(argv[2], forward_slot(argv[3]), argv[4],
+                           std::string_view(argv[1]) == "--opaque-branch-client");
         else if (argc == 6 && std::string_view(argv[1]) == "--forward-evaluator")
             forward_evaluator(argv[2], forward_slot(argv[3]), argv[4], argv[5]);
         else if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
@@ -227,7 +230,8 @@ int main(int argc, char** argv) {
         else
             throw std::runtime_error(
                 "usage: pllm_openfhe_rosetta --parameters-only|--synthetic-terminal-only|--synthetic-debug-opens"
-                "|--forward-client DIR SLOT BINDING|--forward-evaluator DIR SLOT BINDING SOURCE");
+                "|--forward-client DIR SLOT BINDING|--opaque-branch-client DIR SLOT BINDING"
+                "|--forward-evaluator DIR SLOT BINDING SOURCE");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

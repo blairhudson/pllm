@@ -1,4 +1,4 @@
-//! Fixed geometry, public fixture only; stdout is a private test transcript.
+//! Fixed geometry; stdout is a private test transcript.
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -22,6 +22,7 @@ const FLOOR_KEY: &[u8; 32] = b"public CGGI first floor LWE key!";
 const DENSE_EPOCH: u64 = 3;
 const DENSE_KEY: &[u8; 32] = b"public CGGI dense floor LWE key!";
 const DENSE_DOMAIN: &[u8] = b"pllm/cggi-public-dense-first-floor/v1\0";
+const OPAQUE_DOMAIN: &[u8] = b"pllm/cggi-opaque-positive-branch/v1\0";
 const BETA: u64 = 128;
 const ACTIVE: [usize; 2] = [0, INGRESS_DIMENSION - 1];
 type PolynomialPair = [Vec<u64>; COMPONENTS];
@@ -46,6 +47,7 @@ struct Rows {
     bytes: Vec<u8>,
     count: usize,
     domain: &'static [u8],
+    binding: Option<[u8; 32]>,
 }
 
 impl Rows {
@@ -66,6 +68,7 @@ impl Rows {
             bytes,
             count: 0,
             domain,
+            binding: None,
         })
     }
 
@@ -79,6 +82,9 @@ impl Rows {
             .read_exact_at(&mut self.bytes, (ordinal * OUTPUT_BYTES) as u64)?;
         let mut digest = Sha256::new();
         digest.update(self.domain);
+        if let Some(binding) = self.binding {
+            digest.update(binding);
+        }
         // Version fixes ring, epoch, key and the step/polarity/power/lane order.
         digest.update((ordinal as u64).to_le_bytes());
         digest.update(&self.bytes);
@@ -145,7 +151,7 @@ pub fn run(path: &Path) -> io::Result<()> {
     }
     drop(decoded);
     let rows = Rows::open(path, tags, bytes, DOMAIN)?;
-    let (accumulator, count, first_step) = rotate(accumulator, rows, &SHIFTS, true)?;
+    let (accumulator, count, first_step) = rotate(accumulator, rows, &SHIFTS, true, true)?;
     let first_step = first_step.ok_or_else(|| invalid("missing first rotation step"))?;
     write_transcript(count, Some(&first_step), &accumulator)
 }
@@ -210,7 +216,37 @@ pub fn first_floor(path: &Path, dense: bool) -> io::Result<()> {
             .collect(),
     ];
     let rows = Rows::open(path, tags, vec![0; OUTPUT_BYTES], domain)?;
-    let (accumulator, count, _) = rotate(accumulator, rows, &shifts, false)?;
+    let (accumulator, count, _) = rotate(accumulator, rows, &shifts, false, true)?;
+    write_transcript(count, None, &accumulator)
+}
+
+pub fn opaque_branch(path: &Path) -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    let shift = read_word(&mut input)?;
+    if shift == 0 || shift >= GRID as u64 {
+        return Err(invalid("invalid opaque branch shift"));
+    }
+    let mut descriptor = [0; 32];
+    input.read_exact(&mut descriptor)?;
+    let mut bytes = vec![0; OUTPUT_BYTES];
+    input.read_exact(&mut bytes)?;
+    let tags = read_tags(&mut input, ROWS)?;
+    drop(input);
+    let mut binding = Sha256::new();
+    binding.update(OPAQUE_DOMAIN);
+    binding.update(descriptor);
+    binding.update(shift.to_le_bytes());
+    binding.update(&bytes);
+    let mut accumulator: PolynomialPair = std::array::from_fn(|_| vec![0; DEGREE]);
+    for (words, encoded) in accumulator
+        .iter_mut()
+        .zip(bytes.chunks_exact(OUTPUT_BYTES / COMPONENTS))
+    {
+        decode(encoded, words)?;
+    }
+    let mut rows = Rows::open(path, tags, bytes, OPAQUE_DOMAIN)?;
+    rows.binding = Some(binding.finalize().into());
+    let (accumulator, count, _) = rotate(accumulator, rows, &[shift as usize], false, false)?;
     write_transcript(count, None, &accumulator)
 }
 
@@ -219,6 +255,7 @@ fn rotate(
     mut rows: Rows,
     shifts: &[usize],
     retain_first: bool,
+    both_signs: bool,
 ) -> io::Result<(PolynomialPair, u64, Option<PolynomialPair>)> {
     let ntt = ntt()?;
     let ntt_error = |error| io::Error::other(format!("rotation NTT: {error:?}"));
@@ -237,7 +274,13 @@ fn rotate(
             );
             ntt.forward_into(&decoded, digit).map_err(ntt_error)?;
         }
-        for branch_shift in [shift, GRID - shift] {
+        let shifts = [shift, GRID - shift];
+        let branches = if both_signs {
+            &shifts[..]
+        } else {
+            &shifts[..1]
+        };
+        for &branch_shift in branches {
             for sum in &mut sums {
                 sum.fill(0);
             }

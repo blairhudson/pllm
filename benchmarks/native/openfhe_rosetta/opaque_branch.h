@@ -1,0 +1,98 @@
+// Generated-only coordinate 0, positive indicator; no LWE return switch.
+constexpr size_t kBranchN = 2048;
+constexpr uint64_t kBranchQ = 18014398509404161;
+constexpr uint64_t kBranchGrid = 2 * kBranchN;
+constexpr int64_t kBranchNoiseLimit = 1LL << 37;
+
+template <class Poly>
+void write_branch_poly(const Poly& poly) {
+    std::array<char, kBranchN * 8> bytes{};
+    for (size_t i = 0; i < kBranchN; ++i) {
+        const auto word = poly[i].ConvertToInt();
+        for (size_t j = 0; j < 8; ++j)
+            bytes[8 * i + j] = static_cast<char>((word >> (8 * j)) & 255);
+    }
+    std::cout.write(bytes.data(), bytes.size());
+}
+
+uint64_t branch_lut(uint64_t index) {
+    const auto value = index < kBranchN ? kForwardQ - kBranchGrid / 4 : kBranchGrid / 4;
+    return (kBranchQ / kForwardQ) * value;
+}
+
+void run_opaque_branch(BinFHEContext& binfhe, uint64_t coefficient, uint64_t mask, uint64_t body) {
+    if (coefficient != 0 && coefficient != 1 && coefficient != (1ULL << 35) - 1)
+        throw std::runtime_error("invalid opaque branch key geometry");
+    const auto projected_mask = mask % kBranchGrid;
+    const auto projected_body = (body + 128) % kBranchGrid;
+    if (!projected_mask)
+        throw std::runtime_error("zero opaque branch shift");
+    const bool bit = coefficient == 1;
+    const auto& ring = binfhe.GetParams()->GetRingGSWParams();
+    if (ring->GetQ().ConvertToInt() != kBranchQ || ring->GetN() != kBranchN ||
+        ring->GetBaseGParams(0).baseG != (1U << 18) || ring->GetBaseGParams(0).digitsG != 3)
+        throw std::runtime_error("unexpected opaque ring geometry");
+    const auto& params = ring->GetPolyParams();
+    const auto secret = binfhe.KeyGenN();
+    NativePoly key(params);
+    key.SetValues(secret->GetElement(), Format::COEFFICIENT);
+    key.SetFormat(Format::EVALUATION);
+    {
+        DiscreteUniformGeneratorImpl<NativeVector> uniform;
+        NativePoly a(uniform, params, Format::COEFFICIENT);
+        NativePoly b(ring->GetDgg(), params, Format::COEFFICIENT);
+        auto product = a;
+        product.SetFormat(Format::EVALUATION);
+        product *= key;
+        product.SetFormat(Format::COEFFICIENT);
+        b += product;
+        for (size_t i = 0; i < kBranchN; ++i)
+            b[i].ModAddFastEq(branch_lut((kBranchGrid + projected_body - i) % kBranchGrid), kBranchQ);
+        write_branch_poly(a);
+        write_branch_poly(b);
+    }
+    {
+        auto rows = RGSWEncrypt(ring, params, key, ring->GetDgg(), 0,
+                                GadgetMonomial{0, bit ? GadgetTerm::ADD : GadgetTerm::NONE});
+        if (rows.size() != 4)
+            throw std::runtime_error("wrong opaque branch row count");
+        for (auto& row : rows) {
+            for (auto& poly : row) {
+                poly.SetFormat(Format::COEFFICIENT);
+                write_branch_poly(poly);
+            }
+        }
+    }
+    std::cout.flush();
+    if (!std::cout)
+        throw std::runtime_error("opaque branch write failed");
+
+    // Private terminal check accepts only one complete constant extraction.
+    // Closing the input on a rejected evaluator arm skips the opening.
+    std::array<unsigned char, (kBranchN + 1) * 8> bytes{};
+    if (std::cin.peek() == EOF)
+        return;
+    if (!std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) || std::cin.get() != EOF)
+        throw std::runtime_error("invalid opaque terminal length");
+    const NativeInteger modulus(kBranchQ);
+    NativeInteger product(0), terminal(0);
+    for (size_t i = 0; i <= kBranchN; ++i) {
+        uint64_t word = 0;
+        for (size_t j = 0; j < 8; ++j)
+            word |= uint64_t(bytes[i * 8 + j]) << (8 * j);
+        if (word >= kBranchQ)
+            throw std::runtime_error("noncanonical opaque terminal word");
+        if (i < kBranchN)
+            product.ModAddFastEq(NativeInteger(word).ModMul(secret->GetElement()[i], modulus), modulus);
+        else
+            terminal = word;
+    }
+    const auto offset = bit ? projected_mask : 0;
+    const auto index = (kBranchGrid + projected_body - offset % kBranchN) % kBranchGrid;
+    const auto value = branch_lut(index);
+    const auto ideal = offset < kBranchN ? value : kBranchQ - value;
+    const auto residual = terminal.ModSub(product, modulus).ModSub(ideal, modulus).ConvertToInt();
+    if (residual > kBranchNoiseLimit && residual < kBranchQ - kBranchNoiseLimit)
+        throw std::runtime_error("opaque branch exceeded private noise bound");
+    std::cout << "checked\n";
+}

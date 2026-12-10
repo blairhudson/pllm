@@ -138,6 +138,9 @@ fn main() -> io::Result<()> {
         if flag == "--dense-first-floor-test" {
             return rotation::first_floor(path.as_ref(), true);
         }
+        if flag == "--opaque-branch-test" {
+            return rotation::opaque_branch(path.as_ref());
+        }
     }
     if !arguments.is_empty() {
         return Err(io::Error::new(

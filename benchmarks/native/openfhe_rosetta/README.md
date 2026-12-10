@@ -118,6 +118,77 @@ Both roles retired per arm, all five fixture directories and the
 disposable CMake directory were removed, and host pressure stayed
 normal with unchanged swapouts.
 
+### Generated opaque single-branch ingress
+
+`rosetta_opaque_branch` uses the real Q25 export at slot 1 and the
+forward client's actual LWE key. The client samples a fresh degree-2048
+ring key with `KeyGenN`, a noisy encryption of the initial LUT, and
+four coefficient-domain rows with OpenFHE's pinned `RGSWEncrypt`.
+The rows encrypt the positive indicator at public coordinate 0. The
+launcher rejects a zero projected shift rather than counting it as
+rotation coverage. It never selects a coordinate or retries based on
+the secret. The negative indicator, remaining coordinates, packed
+switch, and first-floor subtraction are outside this control.
+
+The local launcher binds the fixed branch and geometry, entire Q25
+export (including slot, epoch, key ID and source digest), shift,
+encrypted accumulator, and ordered row bytes. It supplies the manifest
+over the private evaluator pipe and the rows through a distinct
+read-only backing. The ring key is fresh per frame; neither secret,
+the indicator, the random draws, nor a phase is serialized to the
+launcher or evaluator. This is a trusted local experiment.
+The deterministic public sparse and dense fixtures remain arithmetic
+controls; their rows aren't used with the actual key.
+
+The independent schoolbook oracle checks all 4,096 output coefficients
+and 2,049 extraction words before the client receives the extraction.
+The client alone checks the centered terminal error against the ideal
+conditional negacyclic rotation, including its wrap sign, with a
+predeclared absolute bound of `2^37` ring-Q units. This fixture bound
+covers initial noise, approximate decomposition and gadget noise; it
+does not establish a distribution tail, a guarantee for 1,305
+coordinates, or a security claim.
+
+After a separate native START, set `CMAKE` to the approved absolute
+CMake 3.31.10 executable and use fresh disposable build directories
+under `target/`. From workspace root:
+
+```sh
+"$CMAKE" -S benchmarks/native/openfhe_rosetta -B "$DISPOSABLE_CMAKE_BUILD" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DOpenFHE_DIR="$PWD/target/openfhe-v1.6.1/install/lib/OpenFHE"
+"$CMAKE" --build "$DISPOSABLE_CMAKE_BUILD" --target pllm_openfhe_rosetta --parallel 1
+CARGO_TARGET_DIR="$DISPOSABLE_CARGO_TARGET" cargo +1.85.1 build \
+  --manifest-path benchmarks/native/rosetta_cggi_step/Cargo.toml \
+  --release --locked --offline -j1
+```
+
+Set `BIN` and `ROTATION` to the two built executables:
+
+```sh
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION"
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --late-row \
+  >target/rosetta-opaque-late.stdout 2>target/rosetta-opaque-late.stderr
+test "$?" -eq 1 && test ! -s target/rosetta-opaque-late.stdout &&
+  grep -F 'verified opaque late-row refusal: ordinal 3 after 3 verified reads; no terminal output' \
+    target/rosetta-opaque-late.stderr
+```
+
+The positive arm reads four rows (131,072 B) and uses 14 NTTs
+for the single product. The refusal arm reads the fourth row and
+rejects it after authenticating the first three. Client material is
+163,840 B including the accumulator, with 128 B of row tags from the
+launcher; the terminal extraction pipe carries 16,392 B on success
+and zero bytes on refusal. The client samples 10,240 uniform and
+10,240 Gaussian ring coefficients across the accumulator and four
+rows. Provisionally allow 180 s, 3 GiB sampled aggregate RSS, and up
+to 1 GiB forward bundle plus the 128 KiB backing per arm; count both
+builds separately. The prior forward-only arms peaked at 619.17 MiB
+sampled RSS. The new sampler, rotation, and combined role peaks
+remain unmeasured.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

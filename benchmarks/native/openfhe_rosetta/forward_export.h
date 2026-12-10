@@ -38,7 +38,9 @@ void forward_load(const Path& path, Value& value) {
         throw std::runtime_error("forward bundle read failed: " + path.filename().string());
 }
 
-void forward_client(const Path& directory, unsigned slot, std::string_view binding) {
+#include "opaque_branch.h"
+
+void forward_client(const Path& directory, unsigned slot, std::string_view binding, bool opaque_branch) {
     if (!forward_hex(binding, 64))
         throw std::runtime_error("invalid forward binding");
     auto context = make_context();
@@ -77,7 +79,8 @@ void forward_client(const Path& directory, unsigned slot, std::string_view bindi
     input.reset();
     keys.publicKey.reset();
     keys.secretKey.reset();
-    binfhe.reset();
+    if (!opaque_branch)
+        binfhe.reset();
     context.reset();
     CryptoContextFactory<DCRTPoly>::ReleaseAllContexts();
     std::cout << "ready\n" << std::flush;
@@ -92,7 +95,8 @@ void forward_client(const Path& directory, unsigned slot, std::string_view bindi
     if (!std::cin || header != expected)
         throw std::runtime_error("forward descriptor mismatch");
     std::array<unsigned char, kForwardBytes> body{};
-    if (!std::cin.read(reinterpret_cast<char*>(body.data()), body.size()) || std::cin.get() != EOF)
+    if (!std::cin.read(reinterpret_cast<char*>(body.data()), body.size()) ||
+        (!opaque_branch && std::cin.get() != EOF))
         throw std::runtime_error("wrong forward payload length");
 
     std::array<uint64_t, kForwardDimension + 1> words{};
@@ -106,6 +110,10 @@ void forward_client(const Path& directory, unsigned slot, std::string_view bindi
     constexpr uint64_t kSwitchQ = 1ULL << 35;
     if (s.GetLength() != kForwardDimension || s.GetModulus().ConvertToInt() != kSwitchQ)
         throw std::runtime_error("unexpected forward secret geometry");
+    if (opaque_branch) {
+        run_opaque_branch(*binfhe, s[0].ConvertToInt(), words[0], words.back());
+        return;
+    }
     int64_t phase = words.back();
     for (size_t i = 0; i < kForwardDimension; ++i) {
         const auto coefficient = s[i].ConvertToInt();
