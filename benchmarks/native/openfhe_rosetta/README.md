@@ -39,6 +39,59 @@ The bounded differences fit inside the signed LWE message interval with
 gain 32 and `p = 2^25 / (2 * 128)`. That check excludes nominal modular
 wrap only.
 
+## Generated split-role forward export
+
+The standalone client runs `EvalCKKStoFHEWSetup` and
+`EvalCKKStoFHEWKeyGen` with the same four-slot CKKS profile, STD128
+fixed GINX parameters, and a 27-bit intermediate modulus. It serializes
+the public forward context, BinFHE parameters, automorphism keys, and
+encrypted generated weights. It drops CKKS setup objects and static
+key maps before a fresh evaluator starts. The LWE secret stays in the
+client process for a single terminal phase check.
+
+The evaluator reconstructs the forward precompute at exactly `1/4096`,
+computes the encrypted denominator and threshold differences, and
+exports one explicitly selected sample before `EvalSign`. The private
+pipe transports 1,305 ordered canonical little-endian Q25 mask words
+and one body word (10,448 bytes) under a versioned descriptor bound to
+the slot, ephemeral epoch, client-assigned LWE key ID, and SHA-256 of
+the serialized source. This is a trusted local launcher and private
+temporary directory; the descriptor check does not authenticate an
+untrusted remote evaluator or archive. No secret key is serialized.
+
+After an authorized native build, set `BIN` to `pllm_openfhe_rosetta` and run:
+
+```sh
+.venv/bin/python -m benchmarks.research.rosetta_forward_export --native "$BIN" --slot 1
+.venv/bin/python -m benchmarks.research.rosetta_forward_export --native "$BIN" --slot 2
+(
+for fault in slot epoch key; do
+  .venv/bin/python -m benchmarks.research.rosetta_forward_export \
+    --native "$BIN" --slot 1 --fault "$fault" \
+    > "target/rosetta-forward-$fault.stdout" 2> "target/rosetta-forward-$fault.stderr"
+  test "$?" -eq 1 && test ! -s "target/rosetta-forward-$fault.stdout" &&
+    grep -F "verified forward $fault refusal: exit 1, no terminal output" \
+      "target/rosetta-forward-$fault.stderr" || exit 1
+done
+)
+```
+
+The positive arms cover opposite centered phases. The independent
+rational oracle predicts Q25 phases `6144`, `2048`, `-6144`, and
+`18432` before reduction modulo `2^25`. The initial fixture acceptance
+limit is 256 Q25 units, pending measurement; it is not a first-floor
+margin bound. Each fault changes one descriptor field on an otherwise
+valid export and requires rejection before terminal decryption.
+
+Provisionally allow 180 s per cold role pair, 3 GiB sampled aggregate
+RSS and a 1 GiB serialized forward bundle. Run arms sequentially and
+measure build charges separately. The automorphism payload estimate is
+232 MiB (rotations 1, 2, 4 and conjugation); key setup temporarily adds
+an estimated 58 MiB for multiplication. Serialization, allocator
+retention, and evaluator peak are unmeasured. This experiment stops
+at the Q25 boundary; it creates no blind-rotation or packed-switch
+backing and does not qualify first-floor composition.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

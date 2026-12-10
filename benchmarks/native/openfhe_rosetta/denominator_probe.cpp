@@ -2,10 +2,18 @@
 // material only; the process contains both the client and evaluator roles.
 #include "openfhe.h"
 #include "binfhecontext.h"
+#include "binfhecontext-ser.h"
+#include "ciphertext-ser.h"
+#include "cryptocontext-ser.h"
+#include "key/key-ser.h"
+#include "scheme/ckksrns/ckksrns-ser.h"
 
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
@@ -39,10 +47,14 @@ Encrypted sum_slots(const Context& context, const Encrypted& value) {
     return context->EvalAdd(pairs, context->EvalRotate(pairs, 2));
 }
 
+Encrypted threshold_difference(const Context& context, const Encrypted& denominator) {
+    auto thresholds = context->MakeCKKSPackedPlaintext(kThresholds, 1, denominator->GetLevel(), nullptr, kSlots);
+    return context->EvalSub(denominator, thresholds);
+}
+
 Result evaluate(const Context& context, const Encrypted& weights, std::vector<Encrypted>* diagnostics) {
     auto denominator = sum_slots(context, weights);
-    auto thresholds = context->MakeCKKSPackedPlaintext(kThresholds, 1, denominator->GetLevel(), nullptr, kSlots);
-    auto difference = context->EvalSub(denominator, thresholds);
+    auto difference = threshold_difference(context, denominator);
     auto binfhe = context->GetBinCCForSchemeSwitch();
     const auto begin = Clock::now();
     auto lwe = context->EvalCKKStoFHEW(difference, kSlots);
@@ -147,6 +159,8 @@ void check_parameters_without_keys() {
                  "baseKS=32 baseG=2^18 digitsG=3 beta=128; no keys generated\n";
 }
 
+#include "forward_export.h"
+
 void run_synthetic(bool debug_opens) {
     std::vector<double> weights(kSlots);
     bool has_maximum = false;
@@ -200,7 +214,11 @@ void run_synthetic(bool debug_opens) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
+        if (argc == 5 && std::string_view(argv[1]) == "--forward-client")
+            forward_client(argv[2], forward_slot(argv[3]), argv[4]);
+        else if (argc == 6 && std::string_view(argv[1]) == "--forward-evaluator")
+            forward_evaluator(argv[2], forward_slot(argv[3]), argv[4], argv[5]);
+        else if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
             check_parameters_without_keys();
         else if (argc == 2 && std::string_view(argv[1]) == "--synthetic-terminal-only")
             run_synthetic(false);
@@ -208,7 +226,8 @@ int main(int argc, char** argv) {
             run_synthetic(true);
         else
             throw std::runtime_error(
-                "usage: pllm_openfhe_rosetta --parameters-only|--synthetic-terminal-only|--synthetic-debug-opens");
+                "usage: pllm_openfhe_rosetta --parameters-only|--synthetic-terminal-only|--synthetic-debug-opens"
+                "|--forward-client DIR SLOT BINDING|--forward-evaluator DIR SLOT BINDING SOURCE");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
