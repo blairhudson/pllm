@@ -48,6 +48,21 @@ class _NumericRefusal(ValueError):
     pass
 
 
+class _WeightQuantizationError(_NumericRefusal):
+    pass
+
+
+class _RmsGuardError(_NumericRefusal):
+    pass
+
+
+_RMS_EXIT_BASE = {
+    _LiteralStage.INPUT_NORM: 90,
+    _LiteralStage.POST_ATTENTION_NORM: 98,
+    _LiteralStage.FINAL_NORM: 106,
+}
+
+
 @contextmanager
 def oracle_phase(exit_code):
     """Report only a fixed phase code to the benchmark supervisor."""
@@ -67,7 +82,16 @@ def _literal_stage(stage, ref):
         raise SystemExit(code) from None
     except (OSError, EOFError):
         raise SystemExit(code + 1) from None
-    except (_NumericRefusal, ref.RingRangeError, ArithmeticError):
+    except (_NumericRefusal, ref.RingRangeError, ArithmeticError) as error:
+        # RMS-only offsets: gamma quantization, native guard, then scalar checks.
+        rms_base = _RMS_EXIT_BASE.get(stage)
+        if rms_base is not None:
+            if isinstance(error, _WeightQuantizationError):
+                raise SystemExit(rms_base) from None
+            if isinstance(error, _RmsGuardError):
+                raise SystemExit(rms_base + 1) from None
+            if isinstance(error, ref.NormRingError):
+                raise SystemExit(rms_base + 2 + int(error.check)) from None
         raise SystemExit(code + 2) from None
     except ValueError:
         raise SystemExit(code + 3) from None
@@ -89,7 +113,7 @@ def quantize_bf16(raw):
     words = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
     rounded = np.rint(words.view(np.float32).astype(np.float64) * ONE)
     if not np.all((rounded >= -HALF) & (rounded < HALF)):
-        raise _NumericRefusal("invalid public Q12 weight")
+        raise _WeightQuantizationError("invalid public Q12 weight")
     return rounded.astype(np.int64)
 
 
@@ -149,7 +173,7 @@ def ring(value):
 def rms(ref, x, gamma):
     guard = math.isqrt((HALF - 2) // x.shape[-1])
     if np.any(np.abs(x) > guard):
-        raise _NumericRefusal("oracle RMS row violates the checked-range profile")
+        raise _RmsGuardError("oracle RMS row violates the checked-range profile")
     return np.asarray(ref.norm(x.tolist(), gamma.tolist(), [0] * x.shape[-1],
                                "rms", ref.Trace(), "rms"), dtype=np.int64)
 

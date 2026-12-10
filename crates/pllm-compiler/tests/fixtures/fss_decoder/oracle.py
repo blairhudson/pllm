@@ -6,6 +6,7 @@ D13 graph decisions are enumerated in NUMERIC_DECISIONS.md.
 
 from fractions import Fraction
 from hashlib import sha256
+from enum import IntEnum
 from math import isqrt
 from pathlib import Path
 import json
@@ -37,6 +38,20 @@ def integer(x, lo, hi):
 
 class RingRangeError(ValueError):
     """An exact integer cannot be represented in the signed ring."""
+
+
+class NormCheck(IntEnum):
+    ROW_SUM_OR_CENTERING = 0
+    SQUARES_OR_EPSILON = 1
+    RECIPROCAL = 2
+    INVERSE_PRODUCT = 3
+    AFFINE = 4
+
+
+class NormRingError(RingRangeError):
+    def __init__(self, check):
+        super().__init__("exact bounded integer required")
+        self.check = check
 
 
 def checked(x):
@@ -144,29 +159,35 @@ def linear(x, weights, bias, tr, name):
 
 
 def norm(x, gamma, beta, kind, tr, name):
+    def check(value, step):
+        try:
+            return checked(value)
+        except RingRangeError:
+            raise NormRingError(step) from None
+
     k = len(gamma)
     means, centered, sums, exponents, mantissas, indices, inverses, products, q, affine, out = ([] for _ in range(11))
     totals, mean_products, squares = [], [], []
     for row in x:
         total = 0
         for v in row:
-            total = checked(total + v)
-        mean_product = checked(total * (ONE // k)) if kind == "layer" else 0
+            total = check(total + v, NormCheck.ROW_SUM_OR_CENTERING)
+        mean_product = check(total * (ONE // k), NormCheck.ROW_SUM_OR_CENTERING) if kind == "layer" else 0
         mean = mean_product // ONE
-        z = [checked(v - mean) for v in row]
+        z = [check(v - mean, NormCheck.ROW_SUM_OR_CENTERING) for v in row]
         s = 0
-        squared = [checked(v * v) for v in z]
+        squared = [check(v * v, NormCheck.SQUARES_OR_EPSILON) for v in z]
         for v in squared:
-            s = checked(s + v)
-        s = checked(s + 1)
+            s = check(s + v, NormCheck.SQUARES_OR_EPSILON)
+        s = check(s + 1, NormCheck.SQUARES_OR_EPSILON)
         e = s.bit_length() - 1
         m = (s * 128 // (1 << e)) - 128
         inverse = isqrt(((1 << 48) * k * 128) // ((128 + m) * (1 << e)))
-        checked(inverse)
-        p = [checked(v * inverse) for v in z]
+        check(inverse, NormCheck.RECIPROCAL)
+        p = [check(v * inverse, NormCheck.INVERSE_PRODUCT) for v in z]
         normalized = [v // ONE for v in p]
-        a = [checked(v * g) for v, g in zip(normalized, gamma)]
-        output = [checked(v // ONE + b) for v, b in zip(a, beta)]
+        a = [check(v * g, NormCheck.AFFINE) for v, g in zip(normalized, gamma)]
+        output = [check(v // ONE + b, NormCheck.AFFINE) for v, b in zip(a, beta)]
         means.append(mean); centered.append(z); sums.append(s)
         exponents.append(e); mantissas.append(m); indices.append(64 * m + e)
         inverses.append(inverse); products.append(p); q.append(normalized)

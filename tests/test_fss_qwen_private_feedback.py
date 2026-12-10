@@ -357,8 +357,60 @@ def test_bf16_oracle_rounding_matches_scalar_contract():
     words = words[exponent < 164]
     expected = [ref.ieee_q12("bf16", f"{word:04x}") for word in words]
     assert quantize_bf16(words.astype("<u2").tobytes()).tolist() == expected
-    with pytest.raises(ValueError, match="invalid public Q12"):
-        quantize_bf16(bytes.fromhex("807f"))
+    assert quantize_bf16(bytes.fromhex("00d2")).tolist() == [-(1 << 49)]
+    for raw in ("0052", "01d2", "807f"):
+        with pytest.raises(ValueError, match="invalid public Q12"):
+            quantize_bf16(bytes.fromhex(raw))
+
+
+@pytest.mark.parametrize(("gamma_word", "outside_guard", "expected"), [
+    (0x7F80, False, 90),  # Nonfinite before normalization.
+    (0x3F80, True, 91),   # Safe exact sparse sum, invalid native coordinate.
+    (0x5000, False, 96),  # Valid BF16/Q12 gamma, invalid raw affine product.
+])
+def test_input_rms_distinguishes_public_quantization_guard_and_affine(
+        gamma_word, outside_guard, expected):
+    from math import isqrt
+
+    import numpy as np
+    from examples.papers import fusefss_qwen_oracle as oracle
+
+    row = np.zeros((1, oracle.WIDTH), dtype=np.int64)
+    bound = isqrt((oracle.HALF - 2) // oracle.WIDTH)
+    row[0, 0] = bound + 1 if outside_guard else oracle.ONE
+
+    class GeneratedRows:
+        def rows(self, name, shape, start, stop):
+            return row
+
+        def vector(self, name, width):
+            return oracle.quantize_bf16(np.full(width, gamma_word, dtype="<u2").tobytes())
+
+    ref = oracle.scalar_reference()
+    if outside_guard:
+        scalar_row = row.tolist()
+        assert sum(v * v for v in scalar_row[0]) + 1 < oracle.HALF
+        assert ref.norm(scalar_row, [oracle.ONE] * oracle.WIDTH, [0] * oracle.WIDTH,
+                        "rms", ref.Trace(), "rms")[0][0] > 0
+    with pytest.raises(SystemExit) as error:
+        oracle.logits(ref, GeneratedRows(), [oracle.INPUT], None, None)
+    assert str(error.value) == str(expected)
+    assert error.value.__suppress_context__
+
+
+@pytest.mark.parametrize(("row", "expected"), [
+    ([1 << 48, 1 << 48], 92),
+    ([1 << 24, 1 << 24], 93),
+])
+def test_exact_scalar_rms_diagnostic_distinguishes_sum_and_square_checks(row, expected):
+    from examples.papers import fusefss_qwen_oracle as oracle
+
+    ref = oracle.scalar_reference()
+    with pytest.raises(SystemExit) as error:
+        with oracle._literal_stage(oracle._LiteralStage.INPUT_NORM, ref):
+            # Bypass the earlier native guard solely to test scalar refusal mapping.
+            ref.norm([row], [oracle.ONE] * 2, [0, 0], "rms", ref.Trace(), "rms")
+    assert str(error.value) == str(expected)
 
 
 def test_oracle_silu_checks_full_qwen_mlp_width():
