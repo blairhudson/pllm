@@ -741,19 +741,76 @@ This ordinary generated test used no checkpoint or trained admission.
 Same-process role ownership does not qualify separate-process custody;
 bilateral readiness does not establish distributed atomic commit.
 
-**Next protected attention boundary.** The next generated gate is direct
-role-to-role process transport and one-use endpoint provisioning, with
-separate retire acknowledgements before terminal opening. The existing
-centered-lift issuer returns two in-memory endpoints; the Python binding
-has no role-local export/import or cross-process provisioning API.
-Existing peer session and local inventory owners can consume admitted
-frames and triples once provisioned. The trained 24/16/8 GiB policy still
-applies to real checkpoint work. The legacy tiled layer-0 Q benchmark
-opens Q before attention; neither generated bridge produces protected Q
-from BFV projection/RoPE. Trained raw QK still needs that Q path, exact
-common-scale admission and per-head bounds. Trained attention also needs
-protected V and a qualified score-scale/softmax/value path. Independent OT
-and BFV circuit privacy remain unqualified.
+**Generated full-width BFV Q/RoPE (live, local processes).**
+`157c827cd862fe3e690883ec9e4e73876bbd3c0f` uses one encrypted decode
+query at position 4 and four owned packing blocks of 256, 256, 256 and
+128 contiguous lanes (14 heads × 64). The provider keeps independent
+full-coefficient masks; the client decrypts masked replies and adds local
+bias. Both apply fixed-point RoPE locally. This control opens rotated
+residues only at the terminal scalar oracle, after both roles exit.
+
+Reproduce from that clean detached checkout. Set `PYTHON` to the absolute
+path of the isolated Python 3.13.15 environment with the `7880d561` wheel
+and dependency fallback above. Wheel SHA-256:
+`215154c77a1f45b9b060aa0227ac7a0ec3e0e885eb04f92832919cf3241b0d42`;
+installed native SHA-256:
+`df5dd7bd8d4f66840037913879ebdfa78c78bcab2cb0b053dfee9f929480f526`;
+TenSEAL 0.3.17 `_sealapi_cpp.cpython-313-darwin.so` SHA-256:
+`218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14`.
+Benchmarks resolved from the detached checkout; the owned packer and native
+extract/embed/divide resolved from the wheel. Their sources were unchanged
+between the pins. Run with normal host pressure and available headroom:
+
+```sh
+/usr/bin/time -l env PLLM_TEST_BUMBLEBEE_NATIVE_Q=1 \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  "$PYTHON" -E -s -m pytest -v -x -o pythonpath= -o junit_family=xunit1 \
+  --durations=3 --junitxml=../q-native.xml \
+  tests/test_qwen_bumblebee_query_rope.py::test_live_generated_q_decode_owned_blocks
+```
+
+**All three arms passed** (16.08 s pytest, 16.19 s wall). Success matched
+**896/896 Q codes**; reply noise budgets were **22, 22, 22, 22 bits**.
+Application frames were 135,265 B for the query and 135,265 / 135,267 /
+135,267 / 135,266 B for the replies (676,330 B total), plus 4,821,504 B
+of padded setup and a 1 B readiness acknowledgement, excluding pipe
+prefixes and terminal oracle traffic. Missing the final block or swapping
+the last two retired both roles with clean exits and EOF on both terminal
+channels; neither arm opened or published output. Role windows were
+5.250 / 5.294 / 5.387 s for success / missing / swapped. `time -l`
+reported **116,457,472 B (111.06 MiB) maximum process RSS**; simultaneous
+aggregate RSS, per-role peaks and SEAL pools were not measured. Pressure
+was normal; available headroom was 11,382,587,392 → 11,846,582,272 B;
+swap used and swapouts stayed at 2,336,030,720 B and 92,303,281 pages.
+This generated control did not access a checkpoint or qualify trained Q,
+centered-lift process custody, or security.
+
+**Next protected QK boundary.** An in-process generated join can reuse the
+BFV Q owners and existing per-lane lift exchange, consume each role's Q
+residues after the entire block cohort is admitted, and score against its
+own retained K from the same request. Bind Q geometry, exact lane scales
+and bounds, decode position and cache generation under one committed
+schedule. Align Q directly to the admitted K unit using centered lift;
+quote signed per-head bounds on the original BFV units and pass the
+certified aligned Q bounds to raw grouped QK. No rotated Q opening or
+share-local upscale belongs in this join. Only the terminal raw score
+oracle opens results after retirement. The extra 896 lane pairs require
+1,792 endpoints, 1,792 bilateral lift exchanges and 1,640,576 B of native
+lift frames (excluding outer transport and provisioning). A full local Q
+row is 3,584 B of BFV residues or 7,168 B as ring64 shares. The existing
+five-key raw QK still uses 4,480 scalar products for 70 scores; replacing
+the synthetic Q shares does not add a second multiply.
+
+The installed separate-process path additionally needs authenticated
+role transport and one-use role-only phase-zero material delivery. The
+existing issuer returns two in-memory endpoints; it exposes no such
+cross-process import. Existing peer session and inventory owners can
+consume admitted frames and triples once provisioned. The trained
+24/16/8 GiB policy still applies to real checkpoint work. Trained
+attention also needs protected V and a qualified score-scale, softmax and
+value path. Independent OT and BFV circuit privacy remain unqualified.
 
 Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
 head placement, and complete quality and lifecycle measurements remain missing.
