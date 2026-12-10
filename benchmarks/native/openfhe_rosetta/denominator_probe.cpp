@@ -161,6 +161,7 @@ void check_parameters_without_keys() {
 }
 
 #include "forward_export.h"
+#include "ckks_denominator_control.h"
 
 void run_synthetic(bool debug_opens) {
     std::vector<double> weights(kSlots);
@@ -216,7 +217,11 @@ void run_synthetic(bool debug_opens) {
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
-        if (argc == 5 && mode == "--forward-client")
+        if (argc == 3 && mode == "--ckks-denominator-owner")
+            denominator_owner(argv[2]);
+        else if (argc == 5 && mode == "--ckks-denominator-evaluator")
+            return denominator_evaluator(argv[2], argv[3], argv[4]);
+        else if (argc == 5 && mode == "--forward-client")
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::Export);
         else if (argc == 5 && mode == "--opaque-branch-client")
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::OpaqueBranch);
@@ -253,7 +258,8 @@ int main(int argc, char** argv) {
                   "|--full-rotation-return-client DIR SLOT BINDING"
                   "|--guarded-owner BINDING"
                   "|--guarded-accuracy-owner BINDING"
-                  "|--forward-evaluator DIR SLOT BINDING SOURCE");
+                 "|--forward-evaluator DIR SLOT BINDING SOURCE"
+                 "|--ckks-denominator-owner DIR|--ckks-denominator-evaluator DIR KEY FAULT");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

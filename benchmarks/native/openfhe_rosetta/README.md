@@ -91,6 +91,79 @@ an estimated 58 MiB for multiplication. This experiment stops
 at the Q25 boundary; it creates no blind-rotation or packed-switch
 backing and does not qualify first-floor composition.
 
+### Standalone generated CKKS denominator (source-only packet)
+
+This opt-in control encrypts the fixed four scores `(0,-1/4,-1/2,-3/4)`.
+The public fixture proves the maximum is zero. The independent alternating
+Taylor 17/18 rational intervals isolate Q12 numerators `(4096,3190,2484,1935)`
+in unique ties-even cells. The Horner cubic in the encrypted scores agrees
+at these four nodes. Rotations `+1`, `+2` sum the width-four row; a plaintext
+mask keeps logical slot zero. The target is `(11705/4096,0,0,0)`, with fixed
+absolute tolerance `2^-13` on each logical lane. This is an observed-error
+test, not a CKKS certificate or a continuous exponential/rounding circuit.
+
+Pinned OpenFHE schedule (level, noise-scale degree): fresh plaintext and
+ciphertext `(0,1)` at real-scale table entry 0; scalar multiply `(0,2)`;
+two Horner ct products `(1,2)` and `(2,2)`. In
+`ckksrns-leveledshe.cpp`, `AdjustLevelsAndDepthInPlace` aligns the fresh
+multiplicand to the degree-2 operand; `AdjustLevelsAndDepthToOneInPlace`
+drops one tower on both before each product. Scalar adds and rotations
+preserve level and degree. Encode the mask at `(3,1)`; the
+`c1lvl + compositeDegree == c2lvl` branch drops one tower from the sum,
+then the plaintext multiply sets canonical `GetScalingFactorRealBig(3)`.
+The result is `(3,2)`, 18 ordered Q towers, two polynomials, four logical
+slots. The owner and evaluator verify scale exactly against that context
+table; no successful sample is used to select metadata.
+
+The trusted local launcher binds the fixed recipe, layout, request nonce,
+key tag, and SHA-256 digests of the context, source, evaluation keys and
+result. It reaps the keyless evaluator, rechecks the binding, and unlinks
+the setup bundle before allowing a single private owner opening. The owner
+checks result metadata before decrypting and all logical lanes afterward.
+Only fixed status is emitted by the launcher after owner exit and directory
+retirement. Faults require no opening and empty stdout. Expected refusal is
+exit 1; unexpected failures, including premature native faults, exit 2.
+
+Future packet: use a clean checkout of this source, the pinned OpenFHE
+1.6.1 install (`OPENFHE_DIR`), and pinned CMake executable (`CMAKE`).
+Use disposable outputs. No Rust build is needed. Run each arm once in a
+fresh directory; stop on any unexpected status:
+
+```sh
+python3 -B -m benchmarks.research.rosetta_ckks_denominator || exit 1
+WORK=$(mktemp -d "$PWD/target/rosetta-ckks-denominator.XXXXXXXX") || exit 1
+"$CMAKE" -S benchmarks/native/openfhe_rosetta -B "$WORK/build" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" -DOpenFHE_DIR="$OPENFHE_DIR" || exit 1
+"$CMAKE" --build "$WORK/build" --target pllm_openfhe_rosetta --parallel 1 || exit 1
+BIN="$WORK/build/pllm_openfhe_rosetta"
+for arm in none fixture recipe request layout context malformed level key scale slots result; do
+  python3 -B -m benchmarks.research.rosetta_ckks_denominator \
+    --probe "$BIN" --work-root "$WORK" --fault "$arm" \
+    > "$WORK/$arm.stdout" 2> "$WORK/$arm.stderr"
+  status=$?
+  if [ "$arm" = none ]; then
+    test "$status" -eq 0 &&
+      test "$(cat "$WORK/$arm.stdout")" = "generated CKKS denominator diagnostic passed" || exit 1
+  else
+    test "$status" -eq 1 && test ! -s "$WORK/$arm.stdout" &&
+      grep -Fx "generated CKKS denominator diagnostic refused" "$WORK/$arm.stderr" || exit 1
+  fi
+done
+```
+
+Use existing 180 s / 3 GiB sampled group RSS limits and normal pressure,
+headroom/disk and zero-swap-growth checks. Record build and role times,
+sampled group RSS (excluding page cache), peak logical and allocated
+temporary bytes, pinned-input hash parity, and retirement. The launcher
+enforces the shared role deadline; RSS and host checks belong to packet
+supervision. Estimated raw payloads: three 58 MiB evaluation keys, 21 MiB
+source and 18 MiB output, or 213 MiB if all overlap. Serialization overhead,
+context, key setup and evaluation scratch are additional. The forward
+packet below measured up to 619.17 MiB group RSS for different work; there
+are no native timings or RSS measurements for this control. No reciprocal,
+forward export, PBS, checkpoint or trained claim is part of the packet.
+
 ### Native evidence: `b62a826b`
 
 Absolute cached CMake 3.31.10 and AppleClang 21 configured against
