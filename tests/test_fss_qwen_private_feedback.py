@@ -37,6 +37,46 @@ def test_private_feedback_launcher_refuses_before_snapshot_or_child(tmp_path, mo
     assert not output.exists()
 
 
+def test_private_feedback_ordinary_policy_refuses_before_setup(tmp_path, monkeypatch):
+    from examples.papers.fusefss_qwen_minimal import benchmark_private_feedback
+    from pllm.runtime import fss_benchmark_audit, host_swap
+    from pllm.runtime.benchmark_memory import BenchmarkMemoryError
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    page = 16384
+    available = (24 << 30) - page
+    samples = []
+
+    def snapshot():
+        samples.append(available)
+        return {
+            "schema": "pllm.host_swap_observation.v1",
+            "abi": host_swap.ABI, "counter_source": host_swap.COUNTER_SOURCE,
+            "page_size_source": host_swap.PAGE_SOURCE, "free_source": host_swap.FREE_SOURCE,
+            "available_estimate_source": fss_benchmark_audit.trained_resource_policy().availability_identity,
+            "headroom_metric": "available_estimate_bytes", "page_bytes": page,
+            "free_count_including_speculative": available // page, "inactive_count": 0,
+            "speculative_count": 0, "free_bytes": available, "available_estimate_bytes": available,
+            "physical_total_bytes": 32 << 30, "swap_used_bytes": 0,
+            "swapout_pages": 0, "swapout_bytes": 0, "pageout_bytes_diagnostic": 0,
+            "pressure": "normal",
+        }
+
+    def unexpected_snapshot():
+        pytest.fail("pinned snapshot accessed despite ordinary launch refusal")
+
+    monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
+    monkeypatch.setattr(fss_benchmark_audit, "pinned_snapshot", unexpected_snapshot)
+    output = tmp_path / "report.json"
+    with pytest.raises(ResourcePolicyViolation) as raised:
+        benchmark_private_feedback(timeout=5400, output=output)
+    assert isinstance(raised.value.__cause__, BenchmarkMemoryError)
+    assert "phase=launch" in str(raised.value)
+    assert f"available={available} bytes" in str(raised.value)
+    assert f"required={24 << 30} bytes" in str(raised.value)
+    assert samples and not output.exists()
+
+
 def test_bf16_oracle_rounding_matches_scalar_contract():
     import numpy as np
     from examples.papers.fusefss_qwen_oracle import quantize_bf16, scalar_reference
