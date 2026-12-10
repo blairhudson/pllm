@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 from math import prod
@@ -38,16 +39,45 @@ CHECKPOINT_TENSORS = 290
 CHECKPOINT_CONFIG_LIMIT = 16 << 10
 CHECKPOINT_HEADER_LIMIT = 1 << 20
 CHECKPOINT_READ_LIMIT = 2 << 20  # Covers the widest selected BF16 row block and hash chunks.
-POST_NORM_GAIN = 16
 WIDTH = 128
 KEY_SPOOL_CACHE_ALLOWANCE = 64 << 20
 CONTINUATION_LAUNCH_FLOOR = 9_219_061_234
 GENERATED_PLAN_RSS_BYTES = 632_799_232
 GENERATED_LIVE_RSS_BYTES = 5_573_672_960
-# Analytic pre-margin subtotal for the frozen quote_control(43) profile.
+# Analytic pre-margin subtotal for the frozen trained 43-bit profile.
 TRAINED_LIVE_RSS_BASIS = 5_903_887_144
 TRAINED_STAGING_ALLOWANCE = 32 << 20
 TRAINED_LIVE_SCRATCH_FLOOR = 3 << 30
+# Retain the original admission allowance for the two copies of the plan.
+TRAINED_PLAN_COPY_RESERVE = 72  # Two 6-byte doubling records per phase, two copies.
+
+
+@dataclass(frozen=True)
+class PostRmsProfile:
+    identity: str
+    gain: int
+    epsilon: float = 1e-6
+    width: int = WIDTH
+    row_stride: int = 32
+
+    def binding(self):
+        low, high = SCALED_ENERGY_RANGE
+        return {
+            "identity": self.identity, "gain": self.gain, "epsilon": self.epsilon,
+            "width": self.width, "row_stride": self.row_stride, "slots": SLOTS,
+            "scaled_energy": [low, high], "degree": len(_INVERSE_RMS) - 1,
+        }
+
+    def require_energy(self, energy):
+        scaled = energy * self.gain**2
+        low, high = SCALED_ENERGY_RANGE
+        if not np.all((scaled >= low) & (scaled <= high)):
+            raise ValueError("post-attention residual exceeds the fixed RMS energy profile")
+        return scaled
+
+
+GENERATED_POST_RMS = PostRmsProfile("openfhe-post-rms/generated-v1", 64)
+TRAINED_POST_RMS = PostRmsProfile("openfhe-post-rms/checkpoint-v1", 16)
 
 
 def key_spool_quote(key_bytes, phases):
@@ -151,17 +181,25 @@ def _schedule_quote(plan, output):
     }
 
 
-def post_plan(towers, gamma, rows, epsilon, gain):
+def post_plan(towers, gamma, rows, profile):
+    if np.shape(gamma) != (profile.width,) or profile.width * profile.row_stride != SLOTS:
+        raise ValueError("post-RMS gamma or slot geometry differs from the bound profile")
     post = PackedSchedule(SLOTS, towers, unary=True)
     output = packed_rms_norm(
-        post, 0, gamma, active_rows=rows, row_stride=32, epsilon=epsilon,
-        input_gain=gain, rotation_keys=ROTATION_KEYS,
+        post, 0, gamma, active_rows=rows, row_stride=profile.row_stride, epsilon=profile.epsilon,
+        input_gain=profile.gain, rotation_keys=ROTATION_KEYS,
     )
     return post, output
 
 
-def quote_control(scale_bits):
+def _post_plan_digest(encoded):
+    # The last plaintext vector contains model gamma, not profile constants.
+    return hashlib.sha256(encoded[:-8 * SLOTS]).hexdigest()
+
+
+def quote_control(scale_bits, *, trained=False):
     q = {43: 53, 42: 54}[scale_bits]
+    profile = TRAINED_POST_RMS if trained else GENERATED_POST_RMS
     phases = []
     for phase, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
         norm = PackedSchedule(SLOTS, q, unary=True)
@@ -173,7 +211,8 @@ def quote_control(scale_bits):
         context = mean_centered_attention_context(
             attention, 0, 1, 2, ordinal=phase, shapes=TWO_DECODE_SHAPES,
         )
-        post, post_out = post_plan(attention.towers[context] - 1, np.ones(WIDTH), rows, 1e-6, 64)
+        post, post_out = post_plan(attention.towers[context] - 1, np.ones(WIDTH), rows, profile)
+        post_bytes = post.encode(post_out, output_towers=10)
         silu = PackedSchedule(SLOTS, post.towers[post_out] - 1, unary=True)
         activation = packed_silu(silu, 0)
         phases.append({
@@ -181,6 +220,7 @@ def quote_control(scale_bits):
             "input_norm": _schedule_quote(norm, norm_out),
             "attention": _schedule_quote(attention, context),
             "post_attention_norm": _schedule_quote(post, post_out),
+            "post_rms_profile_sha256": _post_plan_digest(post_bytes),
             "silu": _schedule_quote(silu, activation),
             "terminal_towers": silu.towers[activation] - 2,
         })
@@ -223,7 +263,8 @@ def quote_control(scale_bits):
     phase_peak = max(sum(stage.values()) for stage in phase_owners.values())
     spool = key_spool_quote(key_bytes, phases)
     memory = refresh_memory_quote(
-        sum(owners.values()) + phase_peak, 2 * table_bytes + ingress_and_reply_allowance,
+        sum(owners.values()) + phase_peak,
+        2 * table_bytes + ingress_and_reply_allowance + (TRAINED_PLAN_COPY_RESERVE if trained else 0),
     )
     memory["launch_available_bytes"] = max(
         CONTINUATION_LAUNCH_FLOOR, memory["launch_available_bytes"] + spool["cache_allowance_bytes"],
@@ -237,7 +278,8 @@ def quote_control(scale_bits):
         "rotation_keys": ROTATION_KEYS, "rotation_chains": ROTATION_CHAINS, "relinearization_keys": 1,
         "coefficient_bytes_per_key": key_bytes, "bootstrap_table_bytes": 0,
         "key_spool": spool,
-        "public_plan_bytes": table_bytes, "max_live_towers_allowance": max_live_towers,
+        "public_plan_bytes": table_bytes, "post_rms_profile": profile.binding(),
+        "max_live_towers_allowance": max_live_towers,
         "common_owners_bytes": owners, "phase_owners_bytes": phase_owners,
         "memory": memory,
         "phases": phases,
@@ -360,7 +402,7 @@ def _trained_weights(checkpoint, resources):
                                 ("down", (HIDDEN, intermediate)))
         )
     return (embeddings, gamma, projections, output, post_gamma, mlp,
-            config["rms_norm_eps"], config["rope_theta"], POST_NORM_GAIN)
+             config["rms_norm_eps"], config["rope_theta"])
 
 
 def _generated_weights():
@@ -374,12 +416,15 @@ def _generated_weights():
     identity = np.eye(WIDTH)
     output = (identity + np.roll(identity, 1, axis=1) / 4) / 64
     mlp = (identity / 4, np.roll(identity, 9, axis=1) / 8, np.roll(identity, 3, axis=1) / 4)
-    return embeddings, np.ones(HIDDEN), projections, output, np.ones(WIDTH), mlp, 1e-6, 1e6, 64
+    return embeddings, np.ones(HIDDEN), projections, output, np.ones(WIDTH), mlp, 1e-6, 1e6
 
 
 def continuation_fixture(checkpoint=None, *, resources=None):
     staged = _trained_weights(checkpoint, resources) if checkpoint is not None else _generated_weights()
-    embeddings, gamma, projections, output, post_gamma, mlp, epsilon, theta, gain = staged
+    embeddings, gamma, projections, output, post_gamma, mlp, epsilon, theta = staged
+    profile = TRAINED_POST_RMS if checkpoint is not None else GENERATED_POST_RMS
+    if epsilon != profile.epsilon:
+        raise ValueError("post-RMS epsilon differs from the bound profile")
     qkv_plan_bytes, qkv = qkv_plan(
         embeddings, gamma, projections, epsilon, theta, input_towers=53, attention_layout=True,
         norm_rotation_keys=ROTATION_KEYS,
@@ -392,14 +437,11 @@ def continuation_fixture(checkpoint=None, *, resources=None):
     parts, expected = [], []
     active_energy, active_gate = [], []
     for phase, (rows, _) in enumerate(TWO_DECODE_SHAPES):
-        post, result = post_plan(19, post_gamma, rows, epsilon, gain)
+        post, result = post_plan(19, post_gamma, rows, profile)
         parts.append(post.encode(result, output_towers=10))
         residual = attention_reference[phase, 0, 0].reshape(WIDTH, -1)[:, :rows].T
         energy = np.mean(residual**2, axis=1, keepdims=True) + epsilon
-        scaled_energy = energy * gain**2
-        low, high = SCALED_ENERGY_RANGE
-        if not np.all((scaled_energy >= low) & (scaled_energy <= high)):
-            raise ValueError("post-attention residual exceeds the fixed RMS energy profile")
+        scaled_energy = profile.require_energy(energy)
         normalized = residual / np.sqrt(energy) * post_gamma
         gate, up = (normalized @ weight.T for weight in mlp[:2])
         if not np.all(np.abs(gate) <= GATE_RANGE):
@@ -424,7 +466,8 @@ def continuation_fixture(checkpoint=None, *, resources=None):
         "weights_bytes": CHECKPOINT_BYTES,
     }
     return fixture, plan, np.asarray(expected), staging, {
-        "post_norm_gain": gain,
+        "post_norm_gain": profile.gain, "post_rms_profile": profile.binding(),
+        "packed_plan_sha256": hashlib.sha256(plan).hexdigest(),
         "scaled_post_norm_energy": [float(min(active_energy)), float(max(active_energy))],
         "maximum_abs_gate_per_phase": active_gate,
     }
@@ -432,10 +475,21 @@ def continuation_fixture(checkpoint=None, *, resources=None):
 
 def _admit_fixture(quote, checkpoint, resources):
     fixture, plan, expected, staging, ranges = continuation_fixture(checkpoint, resources=resources)
-    if len(plan) > quote["public_plan_bytes"]:
-        raise ValueError("native plan exceeds its memory quote")
-    if checkpoint is not None and not np.all(np.isfinite(expected)):
-        raise ValueError("trained continuation oracle contains nonfinite values")
+    if len(plan) != quote["public_plan_bytes"]:
+        raise ValueError("native plan bytes differ from the exact quote")
+    if ranges["post_rms_profile"] != quote["post_rms_profile"]:
+        raise ValueError("post-RMS profile differs from the bound quote")
+    phases = quote["phases"]
+    end = len(plan) - phases[0]["silu"]["plan_bytes"] - 3 * WIDTH**2 * 8
+    for phase in reversed(phases):
+        start = end - phase["post_attention_norm"]["plan_bytes"]
+        if _post_plan_digest(memoryview(plan)[start:end]) != phase["post_rms_profile_sha256"]:
+            raise ValueError("packed post-RMS program differs from the bound quote")
+        end = start
+    if hashlib.sha256(plan).hexdigest() != ranges["packed_plan_sha256"]:
+        raise ValueError("packed plan differs from its staged digest")
+    if expected.shape != (len(TWO_DECODE_SHAPES), SLOTS) or not np.all(np.isfinite(expected)):
+        raise ValueError("continuation oracle geometry or nonfinite values violate the bound profile")
     if resources is not None:
         resources.check()
     return fixture, plan, expected, staging, ranges
@@ -443,7 +497,7 @@ def _admit_fixture(quote, checkpoint, resources):
 
 def _measure_checkpoint_plan(checkpoint, resources):
     start = perf_counter()
-    quote = quote_control(43)
+    quote = quote_control(43, trained=True)
     resources.observe()
     fixture, plan, expected, staging, ranges = _admit_fixture(quote, checkpoint, resources)
     return {
@@ -490,7 +544,7 @@ def ckks_resource_policy(quote):
 
 def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, resources=None):
     start = perf_counter()
-    quote = quote_control(43)
+    quote = quote_control(43, trained=checkpoint is not None)
     disk_floor = quote["key_spool"]["coefficient_bytes_on_disk"]
     if checkpoint is not None:
         memory = quote["memory"]

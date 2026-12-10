@@ -570,10 +570,10 @@ def test_trained_continuation_materializes_quote_under_scope(monkeypatch, capsys
         start_scope(scope)
         active = scope
 
-    def materialize(bits):
+    def materialize(bits, *, trained):
         nonlocal pressure
         assert active is not None and not active.monitor_exited
-        quote = quote_control(bits)
+        quote = quote_control(bits, trained=trained)
         if fault == "pressure":
             pressure = "warning"
         else:
@@ -591,7 +591,7 @@ def test_trained_continuation_materializes_quote_under_scope(monkeypatch, capsys
         assert "memory pressure refusal" in str(refusal.value.__cause__)
     else:
         assert "differs from its trained admission" in str(refusal.value)
-    experiment.quote_control.assert_called_once_with(43)
+    experiment.quote_control.assert_called_once_with(43, trained=True)
     experiment._admit_fixture.assert_not_called()
     experiment.run_roles.assert_not_called()
     assert active.monitor_exited
@@ -857,6 +857,7 @@ def test_trained_continuation_publishes_after_scope_handoff(monkeypatch, capsys,
 
 @pytest.mark.parametrize("fault", [None, "range", "plan bytes", "nonfinite"])
 def test_trained_checkpoint_plan_only(monkeypatch, capsys, fault):
+    import hashlib
     import numpy as np
     from examples.benchmarks import openfhe_ckks_continuation as experiment
     from pllm.runtime import host_swap
@@ -867,7 +868,15 @@ def test_trained_checkpoint_plan_only(monkeypatch, capsys, fault):
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(3))
     monkeypatch.setattr(experiment.shutil, "disk_usage", Mock(side_effect=AssertionError("native scratch")))
     monkeypatch.setattr(experiment, "run_roles", Mock(side_effect=AssertionError("native role launch")))
-    monkeypatch.setattr(experiment, "quote_control", Mock(return_value={"public_plan_bytes": 4}))
+    quote = experiment.quote_control(43, trained=True)
+    monkeypatch.setattr(experiment, "quote_control", Mock(return_value=quote))
+    post_plans = [
+        experiment.post_plan(19, np.ones(128), phase["rows"], experiment.TRAINED_POST_RMS)
+        for phase in quote["phases"]
+    ]
+    tail = b"".join(post.encode(out, output_towers=10) for post, out in post_plans)
+    tail += bytes(quote["phases"][0]["silu"]["plan_bytes"] + 3 * 128**2 * 8)
+    plan = bytes(quote["public_plan_bytes"] - len(tail)) + tail
     active = None
 
     def fixture(checkpoint, *, resources):
@@ -880,18 +889,21 @@ def test_trained_checkpoint_plan_only(monkeypatch, capsys, fault):
         expected = np.zeros((3, 4096))
         if fault == "nonfinite":
             expected[0, 0] = np.nan
-        return b"fixture", b"oversized" if fault == "plan bytes" else b"plan", expected, {}, {}
+        return b"fixture", plan[:-1] if fault == "plan bytes" else plan, expected, {}, {
+            "post_rms_profile": quote["post_rms_profile"],
+            "packed_plan_sha256": hashlib.sha256(plan).hexdigest(),
+        }
 
     monkeypatch.setattr(experiment, "continuation_fixture", fixture)
     if fault is None:
         experiment.main()
         report = json.loads(capsys.readouterr().out)
-        assert report["public_plan_bytes"] == 4
+        assert report["public_plan_bytes"] == quote["public_plan_bytes"]
         assert (report["oracle_phases"], report["oracle_slots_per_phase"]) == (3, 4096)
         assert "checked_terminal_slots" not in report
         assert active.finished
     else:
-        with pytest.raises(ValueError, match="fixed SiLU profile|exceeds its memory quote|nonfinite"):
+        with pytest.raises(ValueError, match="fixed SiLU profile|bytes differ from the exact quote|nonfinite"):
             experiment.main()
         assert not capsys.readouterr().out
     assert active.monitor_exited
@@ -1030,7 +1042,59 @@ def test_nexus_feedback_generated_recipe(rows, prefix):
     assert 0 < phases[0]["max_abs_approximation_error_vs_fp32"] < 1e-4
 
 
-def test_generated_continuation_keeps_diagnostic_cli(monkeypatch, capsys):
+@pytest.fixture(scope="module")
+def generated_post_rms_fixture():
+    import numpy as np
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+
+    x, gamma, projections, output, _, mlp, epsilon, theta = experiment._generated_weights()
+    post_gamma = np.linspace(0.75, 1.25, 128)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(experiment, "_generated_weights", lambda: (
+            x, gamma, projections, output, post_gamma, mlp, epsilon, theta,
+        ))
+        packed = experiment.continuation_fixture()
+
+    # Independent dense operations, including RoPE and row-by-row causal softmax.
+    normalized = x * gamma / np.sqrt(np.sum(x**2, axis=1, keepdims=True) / 896 + epsilon)
+    query, key, value = [
+        (normalized @ w.T + b).reshape(6, -1, 64) for w, b in projections
+    ]
+    angles = np.outer(np.arange(6), theta ** (-np.arange(32) / 32))
+    cosine, sine = np.cos(angles)[:, None, :], np.sin(angles)[:, None, :]
+
+    def rotate(heads):
+        left, right = np.split(heads, 2, axis=-1)
+        return np.concatenate((left * cosine - right * sine, right * cosine + left * sine), axis=-1)
+
+    query, key = rotate(query), rotate(key)
+    oracle = np.zeros((3, 128, 32))
+    for phase, positions in enumerate((range(4), range(4, 5), range(5, 6))):
+        for row, position in enumerate(positions):
+            logits = query[position] @ key[:position + 1, 0].T / 8
+            mass = np.exp(logits - logits.max(axis=1, keepdims=True))
+            attention = (mass / mass.sum(axis=1, keepdims=True)) @ value[:position + 1, 0]
+            residual = x[position, :128] + output @ attention.ravel()
+            z = post_gamma * residual / np.sqrt(residual @ residual / 128 + epsilon)
+            gate = mlp[0] @ z
+            oracle[phase, :, row] = residual + mlp[2] @ (gate / (1 + np.exp(-gate)) * (mlp[1] @ z))
+    np.testing.assert_allclose(packed[2], oracle.reshape(3, 4096), atol=3e-12, rtol=0)
+    quote = experiment.quote_control(43)
+    end = len(packed[1]) - quote["phases"][0]["silu"]["plan_bytes"] - 3 * 128**2 * 8
+    for phase in reversed(range(3)):
+        active_rows = quote["phases"][phase]["rows"]
+        assert not packed[2].reshape(3, 128, 32)[phase, :, active_rows:].any()
+        encoded_gamma = np.frombuffer(packed[1], dtype="<f8", count=4096, offset=end - 4096 * 8).reshape(128, 32)
+        np.testing.assert_array_equal(encoded_gamma[:, :active_rows], np.repeat(post_gamma[:, None], active_rows, axis=1))
+        assert not encoded_gamma[:, active_rows:].any()
+        end -= quote["phases"][phase]["post_attention_norm"]["plan_bytes"]
+    return packed, oracle.reshape(3, 4096)
+
+
+@pytest.mark.parametrize("fault", [
+    None, "identity", "epsilon", "plan bytes", "same-size mutation", "gamma mutation", "terminal padding",
+])
+def test_generated_continuation_keeps_diagnostic_cli(monkeypatch, capsys, generated_post_rms_fixture, fault):
     from examples.benchmarks import openfhe_ckks_continuation as experiment
     from pllm.runtime import host_swap
     import numpy as np
@@ -1039,17 +1103,66 @@ def test_generated_continuation_keeps_diagnostic_cli(monkeypatch, capsys):
     monkeypatch.setattr(host_swap, "host_snapshot", Mock(side_effect=AssertionError("unexpected shared scope")))
     monkeypatch.setattr(experiment.shutil, "disk_usage",
                         Mock(return_value=SimpleNamespace(free=4 << 30)))
-    expected = np.ones((3, 2), dtype="<f8")
-    fixture = Mock(return_value=(b"fixture", b"plan", expected, None, {}))
+    (inputs, plan, expected, _, ranges), oracle = generated_post_rms_fixture
+    if fault == "identity":
+        ranges = dict(ranges, post_rms_profile={**ranges["post_rms_profile"], "identity": "unpriced"})
+    elif fault == "epsilon":
+        ranges = dict(ranges, post_rms_profile={**ranges["post_rms_profile"], "epsilon": 2e-6})
+    elif fault == "plan bytes":
+        plan = plan[:-1]
+    elif fault in ("same-size mutation", "gamma mutation"):
+        quote = experiment.quote_control(43)
+        tail = quote["phases"][0]["silu"]["plan_bytes"] + 3 * 128**2 * 8
+        last_post_bytes = quote["phases"][-1]["post_attention_norm"]["plan_bytes"]
+        offset = len(plan) - tail - (last_post_bytes if fault == "same-size mutation" else 1)
+        plan = bytearray(plan)
+        plan[offset] ^= 1
+    fixture = Mock(return_value=(inputs, plan, expected, None, ranges))
     monkeypatch.setattr(experiment, "continuation_fixture", fixture)
-    run = Mock(return_value=expected.tobytes())
+    actual = oracle.astype("<f8", copy=True)
+    if fault == "terminal padding":
+        actual[0, 4] = 2 * experiment.CONTEXT_CKKS_ATOL
+    run = Mock(return_value=actual.tobytes())
     monkeypatch.setattr(experiment, "run_roles", run)
+    if fault is not None:
+        with pytest.raises(ValueError, match="differs|bytes differ"):
+            experiment.main()
+        assert run.call_count == (1 if fault == "terminal padding" else 0)
+        assert not capsys.readouterr().out
+        return
     experiment.main()
     fixture.assert_called_once_with(None, resources=None)
     assert run.call_args.kwargs["resources"] is None
     output = capsys.readouterr().out
-    assert '"checked_terminal_slots": 6' in output and '"memory": {}' in output
+    assert '"checked_terminal_slots": 12288' in output and '"memory": {}' in output
     assert '"resource_policy"' not in output
+
+
+def test_post_rms_energy_boundaries_and_cancellation(monkeypatch, capsys):
+    import numpy as np
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+
+    profile = experiment.GENERATED_POST_RMS
+    edges = np.array([0.5, 2.0])
+    np.testing.assert_array_equal(profile.require_energy(edges / profile.gain**2), edges)
+    for energy in (np.nextafter(0.5, 0), np.nextafter(2.0, 3), np.nan):
+        with pytest.raises(ValueError, match="fixed RMS energy profile"):
+            profile.require_energy(energy / profile.gain**2)
+    real_block = experiment.block_fixture
+
+    def cancel_residual(*args, **kwargs):
+        fixture, plan, expected = real_block(*args, **kwargs)
+        expected[0, 0, 0] = 0  # Opposite projection and skip leave zero energy before epsilon.
+        return fixture, plan, expected
+
+    monkeypatch.setattr(sys, "argv", ["continuation", "--openfhe-probe", "probe"])
+    monkeypatch.setattr(experiment.shutil, "disk_usage", lambda _: SimpleNamespace(free=4 << 30))
+    monkeypatch.setattr(experiment, "block_fixture", cancel_residual)
+    monkeypatch.setattr(experiment, "run_roles", Mock())
+    with pytest.raises(ValueError, match="fixed RMS energy profile"):
+        experiment.main()
+    experiment.run_roles.assert_not_called()
+    assert not capsys.readouterr().out
 
 
 def test_continuation_spool_quote_preserves_guard_and_separates_io():
@@ -1057,6 +1170,20 @@ def test_continuation_spool_quote_preserves_guard_and_separates_io():
     from examples.benchmarks.openfhe_refresh_roles import REFRESH_RSS_CAP
 
     quote = quote_control(43)
+    trained = quote_control(43, trained=True)
+    assert trained["public_plan_bytes"] == quote["public_plan_bytes"] - 36
+    assert trained["memory"] == quote["memory"]
+    assert [phase["post_rms_profile_sha256"] for phase in quote["phases"]] == [
+        "8526972cbdb2bbc116c5ed1c094addfa63cc3de81312abd9ff6a42a6c76c5e06",
+        "e0bb15fdb42b82fee508c419e85294e977c43b9a7632765e1bcd5c2401835ebe",
+        "e0bb15fdb42b82fee508c419e85294e977c43b9a7632765e1bcd5c2401835ebe",
+    ]
+    for bound, gain in ((quote, 64), (trained, 16)):
+        profile = bound["post_rms_profile"]
+        assert (profile["gain"], profile["epsilon"], profile["width"], profile["row_stride"]) == (gain, 1e-6, 128, 32)
+        assert (profile["scaled_energy"], profile["degree"]) == ([0.5, 2.0], 12)
+        assert all(phase["post_attention_norm"]["live_towers"] == 195 for phase in bound["phases"])
+        assert all(phase["terminal_towers"] == 2 for phase in bound["phases"])
     spool = quote["key_spool"]
     key_bytes = quote["coefficient_bytes_per_key"]
     assert spool["stage_key_counts"] == [[7, 2, 4, 6, 6]] * 3

@@ -906,6 +906,47 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   and SiLU gate envelope `[-3, 3]`, plus existing input and attention
   range checks. Refuse on any mismatch.
 
+  The bound checkpoint-only run at `3f62ff89` verified the pinned source,
+  then refused at post-attention RMS energy before any native role started.
+  The log did not identify miss direction. The post-RMS denominator
+  is 128: the signed residual contains the first 128 skip channels and the
+  contribution from two query heads through the corresponding O slice.
+  Gamma multiplies after normalization; omitted channels do not contribute
+  to the energy. The generated degree-12 profile uses gain 64; the trained
+  profile still uses 16 with the same scaled interval and stays gated.
+  Quote and compiler bind the public profile identity, epsilon and packed
+  geometry; admission checks exact total plan bytes, the public post-RMS
+  program, and the digest of the staged plan including model coefficients.
+  The trained plan is 36 B shorter; its original two-copy allowance stays
+  in the resource quote.
+
+  A public proof must cover every admitted row, including the upstream
+  ciphertext error allowance. One sufficient route: prove a lower bound
+  on the skip's 2-norm and a smaller upper bound on the projected attention
+  2-norm; their positive difference, less the propagation margin, gives
+  a residual-norm lower bound by the reverse triangle inequality. A
+  direct interval or certified enumeration of a declared public domain
+  could also establish separation from cancellation. No such positive
+  bound has been established for the trained slice; epsilon alone gives
+  scaled energy `0.000256` at gain 16. A refusal or measured private range
+  cannot select a replacement profile.
+
+  The error proof must bound approximate attention and skip error first.
+  For exact residual `r` and upstream error `d`, the energy error is at
+  most `(2||r||₂||d||₂ + ||d||₂²)/128`; the interval must contain both
+  energies. Bound inverse-root sensitivity by `1/(2 L^(3/2))` using the
+  lower unscaled energy `L`, then add the polynomial, encoding and CKKS
+  errors. An inverse-root relative error `η` alone contributes at most
+  `η sqrt(128) ||gamma||∞` to the normalized row's 2-norm. Propagate
+  through the gate and up weight norms; for gate `g` and up vector `u`,
+  bound gated-product error by
+  `||u_approx||∞ L_SiLU ||Δg||₂ + ||SiLU(g)||∞ ||Δu||₂`, with
+  `L_SiLU` covering the admitted interval. Add the SiLU approximation,
+  down-projection, skip, and circuit errors and require the existing
+  `5e-5` terminal maximum, including padding. The generated dense oracle
+  and mocked terminal check test the contract; they do not establish a
+  trained error budget or new encrypted parity.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
