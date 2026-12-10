@@ -21,6 +21,7 @@ const FRAME_LIMIT: usize = 32 << 10;
 const CONFIG_PREFIX: usize = 4;
 const STREAM_CONTROL_BYTES: u64 = 64 << 10;
 const ARG_PREFIX: &str = "PLLM_FSS_QUOTE_";
+const PINNED_CONTROL_BYTES: u64 = 4 * streaming::CONTRACT_BYTES as u64;
 
 fn receive_quote(
     path: &Path,
@@ -30,11 +31,12 @@ fn receive_quote(
     device: u64,
     config_digest: &str,
     streaming: bool,
+    manifest_digest: Option<&str>,
     output: &mut [u8; RESULT_BYTES],
 ) -> Result<usize, &'static str> {
     let start = Instant::now();
     let cancelled = || start.elapsed() >= budget;
-    let read_packet = || loop {
+    let read_packet = |path: &Path| loop {
         if cancelled() {
             return Err("input timeout");
         }
@@ -46,11 +48,20 @@ fn receive_quote(
             Err(_) => return Err("packet open"),
         }
     };
-    let mut packet = read_packet()?;
+    let mut packet = read_packet(path)?;
     let info = packet.metadata().map_err(|_| "packet metadata")?;
+    let pinned = manifest_digest.is_some();
+    let transfer_limit = if pinned {
+        streaming::CONTRACT_BYTES
+    } else {
+        FRAME_LIMIT
+    };
+    if pinned && !streaming {
+        return Err("stream envelope");
+    }
     if !info.is_file()
         || info.dev() != device
-        || info.len() > (CONFIG_PREFIX + CONFIG_LIMIT + FRAME_LIMIT) as u64
+        || info.len() > (CONFIG_PREFIX + CONFIG_LIMIT + transfer_limit) as u64
     {
         return Err("packet envelope");
     }
@@ -70,15 +81,16 @@ fn receive_quote(
     let length = u32::from_le_bytes(length) as usize;
     if length == 0
         || length > CONFIG_LIMIT
-        || !(CONFIG_PREFIX + length..=CONFIG_PREFIX + length + FRAME_LIMIT)
+        || !(CONFIG_PREFIX + length..=CONFIG_PREFIX + length + transfer_limit)
             .contains(&(info.len() as usize))
     {
         return Err("config envelope");
     }
     let mut config = vec![0; length];
     packet.read_exact(&mut config).map_err(|_| "config bytes")?;
-    if serde_json::from_slice::<serde_json::Value>(&config).map_err(|_| "config json")?
-        != dense_fixture_config(2)
+    if !pinned
+        && serde_json::from_slice::<serde_json::Value>(&config).map_err(|_| "config json")?
+            != dense_fixture_config(2)
     {
         return Err("config geometry or rotary");
     }
@@ -97,20 +109,35 @@ fn receive_quote(
     if admitted.source_config_sha256 != config_digest {
         return Err("locked config digest");
     }
-    if admitted.width != 2
-        || admitted.vocabulary != 3
-        || admitted.rotary_shapes.is_empty()
-        || admitted
-            .rotary_shapes
-            .values()
-            .any(|shape| shape.as_slice() != [2, 2])
-    {
+    if if pinned {
+        (
+            admitted.width,
+            admitted.vocabulary,
+            admitted.maximum_sequence,
+        ) != (896, 151936, 2)
+    } else {
+        admitted.width != 2
+            || admitted.vocabulary != 3
+            || admitted.rotary_shapes.is_empty()
+            || admitted
+                .rotary_shapes
+                .values()
+                .any(|shape| shape.as_slice() != [2, 2])
+    } {
         return Err("native config binding");
     }
     // Same-device ledger values supplied by the parent, not independent leases.
     // Fund native phases plus a conservative allowance for the Python owners
     // and all staged packet/control bytes, through final backing retirement.
-    let stream = if streaming {
+    let stream = if let Some(expected) = manifest_digest {
+        let mut raw = vec![0; info.len() as usize - CONFIG_PREFIX - length];
+        packet.read_exact(&mut raw).map_err(|_| "stream envelope")?;
+        if raw.is_empty() || packet.read(&mut [0]).map_err(|_| "stream envelope")? != 0 {
+            return Err("stream envelope");
+        }
+        let (tensors, bytes, rotary) = streaming::PhysicalManifest::bind(&raw, expected, admitted)?;
+        Some((tensors, bytes, None, rotary))
+    } else if streaming {
         let (tensors, bytes) =
             streaming::inventory(admitted, |_, shape| Some(streaming::fixture_dtype(shape)))?;
         let rotary = streaming::rotary_inventory(admitted)?;
@@ -124,7 +151,7 @@ fn receive_quote(
         if packet.read(&mut [0]).map_err(|_| "stream envelope")? != 0 {
             return Err("stream envelope");
         }
-        Some((tensors, bytes, digest, rotary))
+        Some((tensors, bytes, Some(digest), rotary))
     } else {
         None
     };
@@ -138,22 +165,50 @@ fn receive_quote(
             .collect::<Vec<_>>()
     };
     let scratch_free = disk
-        .checked_sub(
-            stream
-                .as_ref()
-                .map_or(0, |stream| stream.1 + STREAM_CONTROL_BYTES),
-        )
+        .checked_sub(stream.as_ref().map_or(0, |stream| {
+            stream.1
+                + if pinned {
+                    PINNED_CONTROL_BYTES
+                } else {
+                    STREAM_CONTROL_BYTES
+                }
+        }))
         .ok_or("funding")?;
     // The extra MiB above the original raw reader allowance covers the
     // stream inventory clone, 64 KiB frame/rotary windows and bounded digest.
-    let overlap = if streaming { 2 << 20 } else { 1 << 20 };
+    let (overlap, external) = if pinned {
+        (16 << 20, (256 << 20) + PINNED_CONTROL_BYTES as usize)
+    } else {
+        (if streaming { 2 << 20 } else { 1 << 20 }, 128 << 20)
+    };
     let mut draft =
-        fund(builder, overlap, 128 << 20, memory, scratch_free).map_err(|_| "funding")?;
+        fund(builder, overlap, external, memory, scratch_free).map_err(|_| "funding")?;
     if cancelled() {
         return Err("append timeout");
     }
     if let Some((tensors, bytes, digest, rotary)) = stream {
         drop(packet);
+        let digest = if let Some(digest) = digest {
+            digest
+        } else {
+            // Funding and independent native inventory/rotary parity have passed.
+            // The supervisor still owns both children and controls reader start.
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path.with_file_name("quote.ready"))
+                .map_err(|_| "stream envelope")?;
+            let mut handoff = read_packet(&path.with_file_name("quote.digest"))?;
+            let info = handoff.metadata().map_err(|_| "stream envelope")?;
+            if !info.is_file() || info.dev() != device || info.len() != 32 {
+                return Err("stream envelope");
+            }
+            let mut digest = [0; 32];
+            handoff
+                .read_exact(&mut digest)
+                .map_err(|_| "stream envelope")?;
+            digest
+        };
         streaming::append_spool(path, device, bytes, digest, &tensors, &mut draft, cancelled)?;
         drop(tensors);
         streaming::append_rotary(&mut draft, rotary, cancelled)?;
@@ -177,6 +232,9 @@ fn generated_quote_child() {
     let mut result = [0; RESULT_BYTES];
     let fds = || fs::read_dir("/dev/fd").unwrap().count();
     let before = fds();
+    let manifest = std::env::var(format!("{ARG_PREFIX}PHYSICAL_MANIFEST"))
+        .ok()
+        .filter(|digest| !digest.is_empty());
     let receipt = receive_quote(
         Path::new(&arg("PACKET")),
         Duration::from_secs_f64(budget),
@@ -185,6 +243,7 @@ fn generated_quote_child() {
         arg("DEVICE").parse().unwrap(),
         &arg("CONFIG_DIGEST"),
         std::env::var(format!("{ARG_PREFIX}STREAM")).is_ok_and(|mode| mode == "1"),
+        manifest.as_deref(),
         &mut result,
     );
     assert_eq!(fds(), before); // Includes packet and ordinary file-backed source owners.
@@ -201,6 +260,8 @@ fn generated_quote_child() {
                 "stream digest" => 45,
                 "stream envelope" => 46,
                 "stream frame" => 47,
+                "stream manifest pin" | "stream inventory" | "native config binding" => 48,
+                "funding" => 49,
                 _ => panic!("unexpected generated quote refusal: {reason}"),
             });
         }
@@ -225,6 +286,91 @@ fn exact_energy_generated_supervised_quote() {
 fn exact_energy_generated_streaming_quote() {
     streaming::check_continuation();
     run_generated(true);
+}
+
+#[test]
+fn exact_energy_pinned_geometry_metadata_only() {
+    // Generated config with pinned geometry. No checkpoint resolution or data.
+    let mut config = dense_fixture_config(4864);
+    for (name, value) in [
+        ("hidden_size", 896),
+        ("num_hidden_layers", 24),
+        ("num_attention_heads", 14),
+        ("num_key_value_heads", 2),
+        ("vocab_size", 151936),
+        ("max_position_embeddings", 32768),
+        ("rope_theta", 1_000_000),
+    ] {
+        config[name] = serde_json::json!(value);
+    }
+    let config = serde_json::to_vec(&config).unwrap();
+    let builder = SourceBuilder::new_with_capacity(
+        &config,
+        1,
+        2,
+        crate::fss_decoder::sdk::DENSE_ROPE_CHECKED_NUMERIC,
+        Capacity::Decoder,
+    )
+    .unwrap();
+    let admitted = builder.admitted().unwrap();
+    assert_eq!(admitted.source_shapes.len(), 290);
+    assert_eq!(admitted.rotary_shapes.len(), 48);
+    assert_eq!(
+        admitted.source_shapes["model.embed_tokens.weight"],
+        [151936, 896]
+    );
+    assert_eq!(
+        admitted.source_layouts["model.embed_tokens.weight"],
+        "rows_features"
+    );
+    use sha2::{Digest, Sha256};
+    let mut inventory_hash = Sha256::new();
+    let mut tensors = std::collections::BTreeMap::new();
+    for (name, shape) in &admitted.source_shapes {
+        let layout = &admitted.source_layouts[name];
+        inventory_hash.update(serde_json::to_vec(&(name, shape, layout, "BF16")).unwrap());
+        inventory_hash.update(b"\n");
+        tensors.insert(name, (shape, layout, "BF16"));
+    }
+    assert_eq!(
+        format!("{:x}", inventory_hash.finalize()),
+        "6ec9ca5cd4b39874fbff4717355eb3542f033391a0a301957295bca70ac46db7"
+    );
+    // Frozen independently from the Python host reference at [2, 64].
+    let rotary = admitted
+        .rotary_shapes
+        .keys()
+        .map(|name| {
+            (
+                name,
+                "0d057add69453c97e0cd97aa293ecdfbdc80db10dca05913190d4ec656254bf3",
+            )
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut manifest = serde_json::json!({
+        "pins": {"config": admitted.source_config_sha256, "tokenizer": "synthetic",
+                 "source_lock": "synthetic", "checkpoint": "synthetic"},
+        "shard_bytes": 988065536u64 + (64 << 10),
+        "tensors": tensors,
+        "rotary_sha256": rotary,
+    });
+    let bind = |manifest: &serde_json::Value, pin: Option<&str>| {
+        let raw = serde_json::to_vec(manifest).unwrap();
+        let actual = format!("{:x}", Sha256::digest(&raw));
+        streaming::PhysicalManifest::bind(&raw, pin.unwrap_or(&actual), admitted)
+            .map(|(weights, wire, rotary)| (weights.len(), wire, rotary.len()))
+    };
+    let (count, wire, tables) = bind(&manifest, None).unwrap();
+    assert_eq!((count, tables), (290, 48));
+    assert!(wire > 988065536);
+    assert_eq!(bind(&manifest, Some("changed")), Err("stream manifest pin"));
+    let square = "model.layers.0.self_attn.q_proj.weight";
+    manifest["tensors"][square][1] = serde_json::json!("input_output");
+    assert_eq!(bind(&manifest, None), Err("stream inventory"));
+    manifest["tensors"][square][1] = serde_json::json!("output_input");
+    let id = admitted.rotary_shapes.keys().next().unwrap();
+    manifest["rotary_sha256"][id] = serde_json::json!("changed");
+    assert_eq!(bind(&manifest, None), Err("stream rotary"));
 }
 
 fn run_generated(stream: bool) {

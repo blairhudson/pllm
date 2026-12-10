@@ -1,4 +1,4 @@
-"""Generated-only exact-lock supervision. No pinned selector or SDK entry."""
+"""Private exact-lock supervision. No public selector or SDK entry."""
 
 import json
 import math
@@ -16,11 +16,12 @@ from pllm.deployment.resources import (
 )
 from pllm.runtime._authenticated_safetensors import _append_sealed_shard
 from pllm.runtime._authenticated_source_file import _SelectedFile
-from pllm.runtime._fss_qualification_lock import _select_lock
+from pllm.runtime._fss_qualification_lock import _select_lock, _select_pinned_lock
 from pllm.runtime._fss_resource_policy import estimated_continuation_resource_policy
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
 from qualification_frames import WeightSpool
+from qualification_plan import CONTRACT_BYTES, HEADER_BYTES, RECEIPT_LAYOUT, READER_OVERLAP, WORK_LIMIT
 
 
 SHARD_BYTES = 16 << 10
@@ -59,22 +60,27 @@ def _await_input(path, deadline):
     raise TimeoutError("generated input deadline expired")
 
 
-def _read_shard(path, deadline, output, *, streaming=False):
+def _read_shard(path, deadline, output, *, streaming=False, pinned=False):
     _await_input(path, deadline)
+    control_limit = CONTRACT_BYTES if pinned else SHARD_BYTES
     with path.open("rb") as stream:
-        raw = stream.read(SHARD_BYTES + 1)
-    if len(raw) > SHARD_BYTES:
-        raise ValueError("generated reader input exceeds bound")
-    selected, shard, shapes = json.loads(raw)
+        raw = stream.read(control_limit + 1)
+    if len(raw) > control_limit:
+        raise ValueError("qualification reader input exceeds bound")
+    selected, shard, shapes, *funding = json.loads(raw)
     blob, basename, size, identity, digest = selected
     row = _SelectedFile(blob, basename, size, tuple(identity), bytes.fromhex(digest))
     if streaming:
         spool = WeightSpool.quote(shapes)
-        price = spool.reader_quote(file_bytes=row.size, header_limit=SHARD_BYTES)
-        if row.size > SHARD_BYTES or price.bridge_payload_peak_bytes > 1 << 20:
+        header = HEADER_BYTES if pinned else SHARD_BYTES
+        price = spool.reader_quote(file_bytes=row.size, header_limit=header)
+        if pinned:
+            if funding != [spool.disk_bytes] or price.bridge_payload_peak_bytes > READER_OVERLAP:
+                raise ValueError("qualification streaming reader envelope")
+        elif funding or row.size > SHARD_BYTES or price.bridge_payload_peak_bytes > 1 << 20:
             raise ValueError("generated streaming reader envelope")
-        return spool.ingest(shard, row, output, header_limit=SHARD_BYTES,
-                            funded_disk_bytes=FRAME_BYTES,
+        return spool.ingest(shard, row, output, header_limit=header,
+                            funded_disk_bytes=spool.disk_bytes if pinned else FRAME_BYTES,
                             cancelled=lambda: time.monotonic() >= deadline)
     inventory = {name: (tuple(shape), "F32") for name, shape in shapes.items()}
     ordinals = {name: index for index, name in enumerate(sorted(shapes))}
@@ -113,13 +119,13 @@ def _check_frames(raw, inventory):
         raise ValueError("generated frame terminal differs")
 
 
-def _receipt(raw):
+def _receipt(raw, layout=LAYOUT):
     row = json.loads(raw)
     if (type(row) is not dict or set(row) != {
             "schema", "profile", "execution_admitted", "layout", *DIGESTS, *COUNTS}
             or row["schema"] != SCHEMA or row["profile"] != PROFILE
             or row["execution_admitted"] is not False
-            or row["layout"] != LAYOUT
+            or row["layout"] != list(layout)
             or any(type(n) is not int for n in row["layout"])
             or any(type(row[k]) is not list or len(row[k]) != 32
                    or any(type(n) is not int or not 0 <= n < 256 for n in row[k])
@@ -142,9 +148,37 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
     """
     if model.source != "fixture/generated" or model.local_files_only is not True:
         raise ValueError("generated fixture source required")
+    return _supervise(
+        lambda check: _select_lock(root, model, pins, source_limit=SHARD_BYTES, cancelled=check),
+        pins, inventory, reader=reader, quote=quote, directory=directory, timeout=timeout,
+        snapshot=snapshot, cancelled=cancelled, stream_backing=stream_backing,
+    )
+
+
+def _supervise_pinned(model, plan, *, reader, quote, directory, timeout, cancelled=lambda: False):
+    """Private call: commands and independently bound plan are trusted local inputs."""
+    from pllm.runtime.fss_benchmark_audit import SNAPSHOT_PINS
+
+    if dict(plan.pins) != SNAPSHOT_PINS:
+        raise ValueError("qualification plan differs from exact benchmark pins")
+    return _supervise(
+        lambda check: _select_pinned_lock(model, cancelled=check),
+        dict(plan.pins), plan.reader_inventory(), reader=reader, quote=quote, directory=directory,
+        timeout=timeout, snapshot=None, cancelled=cancelled, stream_backing=plan.backing_bytes,
+        plan=plan,
+    )
+
+
+def _supervise(select, pins, inventory, *, reader, quote, directory, timeout, snapshot, cancelled,
+               stream_backing, plan=None):
     if type(timeout) not in (float, int) or not 0 < timeout <= 600:
         raise ValueError("generated quote requires finite deadline at most 600s")
-    scope = ExecutionResourceScope(estimated_continuation_resource_policy(), snapshot=snapshot)
+    policy = estimated_continuation_resource_policy()
+    memory_bytes = MEMORY_BYTES if plan is None else plan.memory_bytes
+    disk_bytes = SCRATCH_BYTES if plan is None else plan.disk_bytes
+    if memory_bytes > policy.aggregate_rss_bytes:
+        raise ValueError("qualification memory exceeds scope cap")
+    scope = ExecutionResourceScope(policy, snapshot=snapshot)
     entry = scope._scopefull
     deadline = scope.clock() + timeout
     slot = scratch = memory = disk_manager = disk = None
@@ -187,10 +221,10 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
         scope.start()
         slot = reserve_cleanup_slot()
         slot.retain(scope, retire)
-        memory = reserve_incremental_memory(MEMORY_BYTES)
+        memory = reserve_incremental_memory(memory_bytes)
         memory.__enter__()
         disk_manager = reserve_incremental_disk(
-            SCRATCH_BYTES, directory=directory, minimum_free_bytes=RESERVE_BYTES)
+            disk_bytes, directory=directory, minimum_free_bytes=RESERVE_BYTES)
         disk = disk_manager.__enter__()
         running()
         scratch = Path(tempfile.mkdtemp(prefix="generated-fss-", dir=directory))
@@ -202,25 +236,30 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
         reader_output = scratch / "reader.frames"
         streaming = stream_backing is not None
         env["PLLM_FSS_QUOTE_STREAM"] = "1" if streaming else "0"
+        env["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] = "" if plan is None else plan.manifest_digest
         quote_child = scope.launch(
             subprocess.Popen,
-            [*quote, str(MEMORY_BYTES), str(SCRATCH_BYTES + RESERVE_BYTES),
+            [*quote, str(memory_bytes), str(disk_bytes + RESERVE_BYTES),
              str(disk.observation.device), pins["config"], str(packet),
              str(scope.remaining(deadline))],
             result_limit=RESULT_BYTES, cwd=scratch, env=env,
         )
         reader_child = scope.launch(
             subprocess.Popen, [*reader, str(reader_input), str(reader_output), str(deadline),
-                               *(["--streaming"] if streaming else [])],
+                                *(["--pinned-stream"] if plan else ["--streaming"] if streaming else [])],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             cwd=scratch, env=env,
         )
         running()
-        selection = _select_lock(root, model, pins, source_limit=SHARD_BYTES, cancelled=check)
+        selection = select(check)
+        if plan is not None:
+            plan.verify_selection(selection)
         if not 0 < len(selection.config) <= CONFIG_BYTES:
             raise ValueError("generated config exceeds transfer envelope")
         inventory = dict(sorted(inventory.items()))
-        if streaming:
+        if plan is not None:
+            controls = [plan.spool.disk_bytes]
+        elif streaming:
             spool = WeightSpool.quote(inventory)
             # One spool, its small digest and two private control files.
             if (spool.disk_bytes > FRAME_BYTES or stream_backing < 0
@@ -233,12 +272,24 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
                 or sum(FRAME.size + 4 * math.prod(shape) for shape in inventory.values()) + 4
                 > FRAME_BYTES):
             raise ValueError("generated inventory exceeds frame envelope")
+        if plan is None:
+            controls = []
         blob = selection.blob
         metadata = json.dumps(((blob.path, blob.basename, blob.size, blob.identity,
-                                blob.sha256.hex()), selection.shard_name, inventory)).encode()
-        if len(metadata) > SHARD_BYTES:
+                                 blob.sha256.hex()), selection.shard_name, inventory, *controls)).encode()
+        if len(metadata) > (SHARD_BYTES if plan is None else CONTRACT_BYTES):
             raise ValueError("generated reader input exceeds bound")
         running()
+        if plan is not None:
+            _write_input(packet, struct.pack("<I", len(selection.config)), selection.config,
+                         plan.manifest)
+            while not (scratch / "quote.ready").is_file():
+                running()
+                if quote_child.poll() is not None:
+                    raise RuntimeError("native qualification preflight refused")
+                time.sleep(0.01)
+            selection.recheck()
+            running()
         _write_input(reader_input, metadata)
         scope.communicate(reader_child, timeout=scope.remaining(deadline))
         if reader_child.returncode != 0:
@@ -256,10 +307,19 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
             _check_frames(frames, inventory)
         running()
         selection.recheck()
-        _write_input(packet, struct.pack("<I", len(selection.config)), selection.config, frames)
+        if plan is None:
+            _write_input(packet, struct.pack("<I", len(selection.config)), selection.config, frames)
+        else:
+            _write_input(scratch / "quote.digest", frames)
         running()
         raw = scope.collect_bounded_result(quote_child, timeout=scope.remaining(deadline))
-        result = _receipt(raw)
+        if plan is None:
+            result = _receipt(raw)
+        else:
+            result = _receipt(raw, RECEIPT_LAYOUT)
+            if (result["work"] > WORK_LIMIT or result["source_disk_bytes"] != plan.backing_bytes
+                    or result["scan_peak_bytes"] > plan.memory_bytes):
+                raise ValueError("qualification scalar exceeds funded plan")
         running()
         selection.recheck()
         drain()
@@ -292,13 +352,14 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
 
 if __name__ == "__main__":
     path, output, end, *mode = sys.argv[1:]
-    if mode not in ([], ["--streaming"]):
+    if mode not in ([], ["--streaming"], ["--pinned-stream"]):
         raise ValueError("invalid generated reader mode")
     _await_input(Path(path), float(end))
     def private_open(path, flags):
         return os.open(path, flags, 0o600)
 
     with open(output, "xb", opener=private_open if mode else None) as stream:
-        digest = _read_shard(Path(path), float(end), stream, streaming=bool(mode))
+        digest = _read_shard(Path(path), float(end), stream, streaming=bool(mode),
+                             pinned=mode == ["--pinned-stream"])
     if mode:
         _write_input(Path(output).with_suffix(".digest"), digest)

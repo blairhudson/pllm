@@ -1,0 +1,195 @@
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from pllm.deployment import resources as ledger
+from pllm.runtime import benchmark_memory, fss_benchmark_audit
+from test_benchmark_resource_policy import _install_registry_domain
+
+
+FIXTURE = Path(__file__).resolve().parents[1] / "crates/pllm-compiler/tests/fixtures/fss_decoder"
+ROTARY = "0d057add69453c97e0cd97aa293ecdfbdc80db10dca05913190d4ec656254bf3"
+INVENTORY = "6ec9ca5cd4b39874fbff4717355eb3542f033391a0a301957295bca70ac46db7"
+
+
+@pytest.fixture
+def contract(monkeypatch):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    config = b"generated metadata only"
+    pins = dict(config=hashlib.sha256(config).hexdigest(),
+                checkpoint="a" * 64, source_lock="b" * 64, tokenizer="c" * 64)
+    physical = {
+        "model.embed_tokens.weight": ([151936, 896], "rows_features"),
+        "model.norm.weight": ([896], "features"),
+    }
+    ops = []
+    for layer in range(24):
+        prefix = f"model.layers.{layer}"
+        for key in ("input_layernorm", "post_attention_layernorm"):
+            physical[f"{prefix}.{key}.weight"] = ([896], "features")
+        for key, width in (("q", 896), ("k", 128), ("v", 128)):
+            physical[f"{prefix}.self_attn.{key}_proj.weight"] = ([width, 896], "output_input")
+            physical[f"{prefix}.self_attn.{key}_proj.bias"] = ([width], "features")
+        physical[f"{prefix}.self_attn.o_proj.weight"] = ([896, 896], "output_input")
+        for key in ("gate", "up", "down"):
+            shape = [896, 4864] if key == "down" else [4864, 896]
+            physical[f"{prefix}.mlp.{key}_proj.weight"] = (shape, "output_input")
+        for key in ("q", "k"):
+            ops.append(dict(id=f"layer.{layer}.rope_{key}", operator="rotary_embedding",
+                            output_shape=[1, 14 if key == "q" else 2, 1, 64],
+                            attributes=dict(theta=1_000_000, rotary_dimensions=64,
+                                            pairing="split_half", position_policy="sequential_absolute",
+                                            coefficient_profile="pllm.numeric.rope.q30.libm.v1",
+                                            tail_policy="unchanged")))
+    payload = 2 * 494032768
+    manifest = dict(pins=pins.copy(), shard_bytes=payload + (64 << 10),
+                    tensors={name: [shape.copy(), layout, "BF16"]
+                             for name, (shape, layout) in physical.items()},
+                    rotary_sha256={op["id"]: ROTARY for op in ops})
+    native = dict(
+        source_config_sha256=pins["config"], input_rows=1, output_tokens=2, width=896,
+        vocabulary=151936, numeric_profile="fusefss.dense-rope-checked-ranges-ring50-q12.v1",
+        capacity="decoder", maximum_sequence=2, plan={"prefill": {"operations": ops}},
+        source_shapes={name: shape for name, (shape, _) in physical.items()},
+        source_layouts={name: layout for name, (_, layout) in physical.items()},
+        rotary_shapes={op["id"]: [2, 64] for op in ops}, source_disk_bytes=4 << 30,
+        ingestion_peak_bound=32 << 20, compile_prepare_peak_bound=64 << 20,
+        scan_allocation_cap=64 << 20, work_limit=1 << 38,
+    )
+    return manifest, native, pins, config
+
+
+def _bind(manifest, native, pins, *, digest=None, rss=8 << 30):
+    from qualification_plan import QualificationPlan
+
+    raw = json.dumps(manifest, sort_keys=True).encode()
+    return QualificationPlan.bind(raw, digest or hashlib.sha256(raw).hexdigest(), native, pins,
+                                  aggregate_rss_bytes=rss)
+
+
+def test_pinned_geometry_source_quote_and_lock_handoff(contract):
+    manifest, native, pins, config = contract
+    plan = _bind(manifest, native, pins)
+    ordered = b"".join(json.dumps([name, *entry], separators=(",", ":")).encode() + b"\n"
+                       for name, entry in sorted(manifest["tensors"].items()))
+    assert hashlib.sha256(ordered).hexdigest() == INVENTORY
+    assert len(plan.spool.inventory) == 290
+    assert plan.shard_bytes == manifest["shard_bytes"]
+    assert sum(tensor[-1] for tensor in plan.spool.inventory) == 988065536
+    assert plan.disk_bytes == plan.spool.disk_bytes + native["source_disk_bytes"] + (1 << 20)
+    assert plan.reader_hash_bytes > 2 * plan.shard_bytes
+    assert plan.reader_pread_bytes > plan.shard_bytes
+    assert plan.memory_bytes == (321 << 20)
+    selection = SimpleNamespace(snapshot_pins=pins.copy(), config=config,
+                                blob=SimpleNamespace(size=plan.shard_bytes), recheck=Mock())
+    plan.verify_selection(selection)
+    selection.recheck.assert_called_once_with()
+    selection.blob.size -= 1
+    with pytest.raises(ValueError, match="lock differs"):
+        plan.verify_selection(selection)
+    selection.recheck.assert_called_once_with()
+
+
+@pytest.mark.parametrize(("substitution", "reason"), [
+    ("dtype", "manifest pin"),
+    ("orientation", "physical layout"),
+    ("shape", "physical layout"),
+    ("missing", "physical inventory"),
+    ("rotary", "host rotary"),
+    ("theta", "rotary geometry"),
+    ("config", "profile or lock"),
+    ("work", "work limit"),
+    ("memory", "owner overlap"),
+])
+def test_pinned_geometry_refuses_substitution(contract, substitution, reason):
+    manifest, native, pins, _ = contract
+    digest = None
+    rss = 8 << 30
+    square = "model.layers.0.self_attn.q_proj.weight"
+    if substitution == "dtype":
+        digest = hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()
+        manifest["tensors"][square][2] = "F16"  # same byte extent, different meaning
+    elif substitution == "orientation":
+        native["source_layouts"][square] = "input_output"  # square shape is unchanged
+    elif substitution == "shape":
+        manifest["tensors"][square][0].reverse()
+        manifest["tensors"][square][0][0] += 1
+    elif substitution == "missing":
+        native["source_shapes"].pop(square)
+    elif substitution == "rotary":
+        manifest["rotary_sha256"]["layer.0.rope_q"] = "0" * 64
+    elif substitution == "theta":
+        native["plan"]["prefill"]["operations"][0]["attributes"]["theta"] = 10_000
+    elif substitution == "config":
+        native["source_config_sha256"] = "0" * 64
+    elif substitution == "work":
+        native["work_limit"] += 1
+    elif substitution == "memory":
+        rss = 320 << 20
+    with pytest.raises(ValueError, match=reason):
+        _bind(manifest, native, pins, digest=digest, rss=rss)
+
+
+def test_funded_exact_lock_withholds_reader_input_on_native_refusal(contract, tmp_path, monkeypatch):
+    import supervised_quote as join
+
+    manifest, native, pins, config = contract
+    plan = _bind(manifest, native, pins)
+    monkeypatch.setattr(fss_benchmark_audit, "SNAPSHOT_PINS", pins)
+    domain = _install_registry_domain(monkeypatch)
+    monkeypatch.setattr(benchmark_memory, "host_memory", lambda: SimpleNamespace(
+        available=8 << 30, total=16 << 30, reserve=1 << 30, pressure="normal"))
+    monkeypatch.setattr(ledger, "_linux_memory_headroom", lambda: None)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(
+        total=32 << 30, free=16 << 30))
+    owners = dict(ledger._capacity._owners), dict(ledger._disk_capacity._owners)
+    selection = SimpleNamespace(snapshot_pins=pins.copy(), config=config, shard_name="test.safetensors",
+                                blob=SimpleNamespace(path="/unopened", basename="unopened",
+                                                     size=plan.shard_bytes, identity=(),
+                                                     sha256=bytes(32)), recheck=Mock())
+
+    def select(_model, *, cancelled):
+        scope = domain["_CONTROLLED_ENTRY"].scope
+        assert scope.thread.is_alive() and len(scope.members) >= 2
+        assert plan.memory_bytes in ledger._capacity._owners.values()
+        assert dict(ledger._disk_capacity._owners) != owners[1]
+        assert not cancelled()
+        return selection
+
+    monkeypatch.setattr(join, "_select_pinned_lock", select)
+    sentinel = tmp_path / "copied"
+    reader = """
+import sys, time
+from pathlib import Path
+while not Path(sys.argv[1]).exists():
+    time.sleep(.01)
+Path(sys.argv[0]).touch()
+"""
+    quote = """
+import os, sys, time
+from pathlib import Path
+packet = Path(sys.argv[-2])
+while not packet.exists():
+    time.sleep(.01)
+assert not packet.with_name("reader.json").exists()
+assert os.environ["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] == sys.argv[0]
+sys.exit(48)
+"""
+    with pytest.raises(RuntimeError, match="native qualification preflight refused"):
+        join._supervise_pinned(
+            object(), plan, directory=tmp_path, timeout=10,
+            reader=(sys.executable, "-c", reader, os.fspath(sentinel)),
+            quote=(sys.executable, "-c", quote, plan.manifest_digest),
+        )
+    selection.recheck.assert_called_once_with()
+    assert not list(tmp_path.iterdir())
+    assert dict(ledger._capacity._owners) == owners[0]
+    assert dict(ledger._disk_capacity._owners) == owners[1]
+    assert domain["_CONTROLLED_ENTRY"] is None

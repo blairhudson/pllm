@@ -2,10 +2,72 @@
 use super::*;
 use crate::fss_decoder::{import::MAX_FRAME_BYTES, sdk::SourcePreflight};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 const HEADER: usize = 17;
 const TERMINAL: &[u8; 4] = b"done";
 const PAYLOAD_LIMIT: u64 = 4 << 30;
+pub(super) const CONTRACT_BYTES: usize = 256 << 10;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PhysicalManifest {
+    pins: BTreeMap<String, String>,
+    shard_bytes: u64,
+    tensors: BTreeMap<String, (Vec<usize>, String, String)>,
+    rotary_sha256: BTreeMap<String, String>,
+}
+
+impl PhysicalManifest {
+    pub(super) fn bind(
+        raw: &[u8],
+        digest: &str,
+        admitted: &SourcePreflight,
+    ) -> Result<(Vec<TensorSpec>, u64, Vec<RotarySpec>), &'static str> {
+        if format!("{:x}", Sha256::digest(raw)) != digest {
+            return Err("stream manifest pin");
+        }
+        let this: Self = serde_json::from_slice(raw).map_err(|_| "stream inventory")?;
+        if this.pins.len() != 4
+            || !["config", "checkpoint", "source_lock", "tokenizer"]
+                .iter()
+                .all(|name| this.pins.contains_key(*name))
+            || this.pins["config"] != admitted.source_config_sha256
+            || this.tensors.len() != admitted.source_shapes.len()
+            || this.shard_bytes > PAYLOAD_LIMIT
+        {
+            return Err("stream inventory");
+        }
+        let (tensors, wire) = inventory(admitted, |name, shape| {
+            let (expected_shape, expected_layout, dtype) = this.tensors.get(name)?;
+            (shape == expected_shape && admitted.source_layouts.get(name)? == expected_layout)
+                .then_some(dtype.as_str())
+        })?;
+        let payload: u64 = tensors.iter().map(|tensor| tensor.bytes as u64).sum();
+        if !(payload + 9..=payload + 8 + (4 << 20)).contains(&this.shard_bytes) {
+            return Err("stream inventory");
+        }
+        let rotary = rotary_inventory(admitted)?;
+        if rotary.len() != 48 || rotary.len() != this.rotary_sha256.len() {
+            return Err("stream rotary");
+        }
+        for table in &rotary {
+            if (table.rows, table.width, table.theta) != (2, 64, 1_000_000) {
+                return Err("stream rotary");
+            }
+            let mut cosine = Vec::new();
+            let mut sine = Vec::new();
+            rotary_frame(table, 0, table.rows * table.width, &mut cosine, &mut sine);
+            let mut hash = Sha256::new();
+            hash.update(cosine);
+            hash.update(sine);
+            if this.rotary_sha256.get(&table.operation) != Some(&format!("{:x}", hash.finalize())) {
+                return Err("stream rotary");
+            }
+        }
+        Ok((tensors, wire, rotary))
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Dtype {
@@ -40,9 +102,9 @@ pub(super) struct TensorSpec {
     bytes: usize,
 }
 
-pub(super) fn inventory(
+pub(super) fn inventory<'a>(
     admitted: &SourcePreflight,
-    expected_dtype: impl Fn(&str, &[usize]) -> Option<&'static str>,
+    expected_dtype: impl Fn(&str, &[usize]) -> Option<&'a str>,
 ) -> Result<(Vec<TensorSpec>, u64), &'static str> {
     let shapes = &admitted.source_shapes;
     if shapes.is_empty() || shapes.len() > 1024 {
@@ -261,33 +323,44 @@ pub(super) fn append_rotary(
     let elements_per_frame = MAX_FRAME_BYTES / 8;
     let mut cosine = Vec::with_capacity(4 * elements_per_frame);
     let mut sine = Vec::with_capacity(4 * elements_per_frame);
-    for RotarySpec {
-        operation,
-        rows,
-        width,
-        theta,
-    } in tables
-    {
-        for begin in (0..rows * width).step_by(elements_per_frame) {
+    for table in tables {
+        let extent = table.rows * table.width;
+        for begin in (0..extent).step_by(elements_per_frame) {
             if cancelled() {
                 return Err("stream timeout");
             }
             cosine.clear();
             sine.clear();
-            for index in begin..(begin + elements_per_frame).min(rows * width) {
-                let feature = index % (width / 2);
-                let angle = (index / width) as f64
-                    * (theta as f64).powf(-2.0 * feature as f64 / width as f64);
-                cosine.extend((angle.cos() as f32).to_le_bytes());
-                sine.extend((angle.sin() as f32).to_le_bytes());
-            }
+            rotary_frame(
+                &table,
+                begin,
+                (begin + elements_per_frame).min(extent),
+                &mut cosine,
+                &mut sine,
+            );
             draft
                 .0
-                .append_rotary(&operation, begin, &cosine, &sine)
+                .append_rotary(&table.operation, begin, &cosine, &sine)
                 .map_err(|_| "stream rotary")?;
         }
     }
     Ok(())
+}
+
+fn rotary_frame(
+    table: &RotarySpec,
+    begin: usize,
+    end: usize,
+    cosine: &mut Vec<u8>,
+    sine: &mut Vec<u8>,
+) {
+    for index in begin..end {
+        let feature = index % (table.width / 2);
+        let angle = (index / table.width) as f64
+            * (table.theta as f64).powf(-2.0 * feature as f64 / table.width as f64);
+        cosine.extend((angle.cos() as f32).to_le_bytes());
+        sine.extend((angle.sin() as f32).to_le_bytes());
+    }
 }
 
 pub(super) fn check_continuation() {

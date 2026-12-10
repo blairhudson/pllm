@@ -1119,3 +1119,49 @@ CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=83
   /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
   -p pllm-compiler --lib exact_energy_generated_streaming_quote -- --ignored --nocapture
 ```
+
+The clean `6e139d3ecdf7ce7164f1ba2515c7256302fb3f96` run with command
+correction `b7b39181` passed 369 installed-wheel tests and the streaming
+selector (1 passed, 3.49 s). Log:
+`target/fusefss-6e139d3e-wheel.XoYbchpY/validation.log`.
+The selector qualified seven arms with retirement: mixed BF16/F32 and
+rotary success; config digest, rotary, authenticated-NaN append, late
+corruption, truncation, and dtype refusals. Success quoted 402 spool bytes,
+14 source frames, 2,100,034 reader hash bytes, a 4,347-byte reader bridge
+peak, 1,088 native backing bytes, 87,449,614 work units, a 25,635,226-byte
+scan peak, and 4,037 records and 951 scan frames per holder.
+
+The installed Darwin runtime sampled **10,909,614,080** available bytes
+out of **34,359,738,368** physical bytes with normal pressure.
+Pre-Cargo gate: **12,179,030,016** available bytes and **52,496,486,400**
+free disk bytes. Swapouts stayed at **92,303,281**; pressure stayed normal,
+provider inventory was unchanged, scratch was empty, disposable paths
+were removed, and the slot was released. The quoted peaks are allocation
+bounds, not measured RSS.
+
+### Pinned-geometry private prerequisite
+
+`qualification_plan.py` reconciles a separately pinned physical manifest
+(exact lock/config/tokenizer/checkpoint IDs, dtype, storage shape and
+orientation, and rotary digests) with native preflight metadata. It prices
+descriptor hash and read work, the 64 KiB framed spool, simultaneous
+reader/native ingestion and backing, compile/scan allowance, control
+overhead and scratch. The private launcher owns both children and both
+leases before selecting the exact lock. The reader cannot begin copying
+until the native child independently matches inventory, checks rotary
+bytes and confirms funding. Reader exit and exact-lock recheck precede the
+digest handoff; bounded receipt publication follows backing/child/lease
+retirement and final telemetry. The 5 GiB / 1 GiB / 8 GiB / zero-additional-
+swap guards remain in force.
+
+`tests/test_fss_qualification_plan.py` uses generated metadata only. The
+synthetic all-BF16 inventory has 290 tensors, 988,065,536 payload bytes
+and 48 rotary tables of shape `[2, 64]`; these are fixture inputs, not
+verified checkpoint metadata. It checks substitutions and a supervised
+native-preflight refusal that leaves the reader unfed and returns both
+leases. `exact_energy_pinned_geometry_metadata_only` defines the matching
+native inventory digest and rotary checks, without reading weights.
+Native validation of this new packet is pending. The pinned physical
+manifest and authenticated native preflight totals still need to be
+supplied for a real exact-lock attempt; no full-width source-derived
+compile/scan, RSS, or deadline fit has been established.
