@@ -2072,7 +2072,7 @@ whether the added precision is worth a generated BFV adapter; if so,
 qualify one generated block's four signed replies, order/one-use and
 noise before the full protected join. No pinned pass is inferred.
 
-**Frozen pinned radix CPU comparison (unrun).** Executable source and
+**Frozen pinned radix CPU comparison.** Executable source and
 generated regressions: `b583482c4ced4796f9b976fa1160b315b141844e`.
 Use the same absolute exact-revision cache and whole-file publisher pins;
 require the independently recorded Q+K selection commitment below.
@@ -2154,6 +2154,115 @@ assert audit.resource_quote(radix=True)["launch_available_bytes"] == 3_833_148_0
     --expected-qk-source-sha256 4da7b571b393b322e759e7be0337fc85c4427fd4b63b1e7241825526de7acdad
 )
 ```
+
+**Pinned radix CPU result (both floors passed).** One authorized attempt
+used clean `b583482c` and the `b50dc146` invocation. Publisher verification
+authenticated 988,097,824 shard bytes; the distinct Q+K selection matched
+the invocation pin and the radix schedule digest was
+`f466805de34334c17093e4fda52b5d725eef2a3d75f35eb8e54059f465fd68d6`.
+Both arms matched 1,536/1,536 signed projection codes and 70/70 independent
+signed-floor scores, passed scale divisibility and the strict signed gap,
+and certified every score for ring64. The four limb dots fit the signed
+BFV modulus 1,073,692,673: low/high weight-digit maxima for either
+activation digit were 7,705,090 / 4,504,563 for Q and
+7,620,762 / 4,413,250 for K. Recombination matched the full-word dot
+oracle (Q/K bounds 294,038,983,168 / 288,262,771,200); independent signed
+wide-lane maxima were 10,867,475,408,444,356 / 7,208,712,385,997,759.
+
+| Floor | Maximum signed score bound | Ring64 | FP64 NRMSE | Max error / reference RMS |
+|---|---:|---:|---:|---:|
+| 24 | 951,122,445,837,971,256 | 70/70 | 0.01654153% | 0.05879033% |
+| 25 | 237,780,613,597,563,075 | 70/70 | 0.01656341% | 0.05888705% |
+
+INT8 direct again refused ring64 (0/70) and FP64 (16.25344092% NRMSE,
+56.71865366% max/RMS); INT8 floor16 certified 70/70 but refused FP64
+(16.25623575%, 56.74902559%). Neither refusal selected a fallback.
+
+[Aggregate report](../target/bumblebee-clear-qk-radix-live.IXOHEo6y/report.json)
+SHA-256 `6560696e2a929ad06cb0236ee51e2bfee3a0beb1a353ffd236c748a2f7015500`.
+[Preflight](../target/bumblebee-clear-qk-radix-live.IXOHEo6y/preflight.log)
+showed no competing workload, 49 GiB free disk and 11,681,021,952 B
+available versus the 3,833,148,008 B launch gate. The report recorded
+122,028,032 B sampled owned aggregate peak RSS and 11,270,930,432 B
+minimum available before the final observation. Pressure stayed normal
+with zero growth in swap-used and swapouts across monitored handoff and
+[postflight](../target/bumblebee-clear-qk-radix-live.IXOHEo6y/postflight.json).
+The report was published after handoff; the owned checkout, staging
+and audit process were gone at
+[cleanup](../target/bumblebee-clear-qk-radix-live.IXOHEo6y/cleanup.log).
+The slot was released. This is pinned CPU evidence only.
+
+**Generated protected continuation: floor25 and a four-product bridge.**
+Use fixed floor25 for the first protected packet: it passed the
+generated dense and pinned CPU screens and provides about four times
+the pinned score-box headroom. Keep floor24 as CPU evidence.
+
+The existing owned K driver takes one fixed-INT8 matrix and one digit
+per row; the Q adapter consumes one masked four-block cohort with one
+operation. `NativeKeyCache.append` handles up to two activation limbs,
+and `WideQueryPlan` admits only unshifted INT8 with one Q lift cohort.
+None can consume the four-product radix protocol by changing a
+precision flag. Freeze the role-local bridge first at
+`0a5afd5e422585b083490e41a42765f207555f9b`: `RadixProductOrder`
+domain-separates `(0,0),(0,1),(1,0),(1,1)` from the projection operation
+and `LocalRadixDot` consumes only the bound role/session/shape/unit in
+that order, combining the centered local words with `1,255,255,65025`.
+Swap, replay, wrong-role or cancellation discards partial state.
+The lightweight suite passed 173 tests, seven opt-in native skips.
+The bridge has not yet been wired to BFV delivery or the cache.
+
+**Next generated native packet definition (no runnable command yet).**
+
+1. Adapt existing owned K packing and Q blocks
+   `256+256+256+128` to deliver one generated cohort at a time. Bind
+   projection/session/request, row and phase, activation and weight
+   digit, and block/lane order before issuing one-use endpoints.
+   Commit the weight pair to the admitted full-word matrix and validate
+   block frames before delivery. For each limb use separate provider
+   masks and the existing identity centered lift; multiply by radix
+   powers only in ring64, before client bias and public f16 RoPE.
+   Retire BFV ciphertexts and their role buffers before the next cohort.
+2. Preflight both limb matrices, raw/recombined dot bounds, signed
+   wide-lane bounds and inverse-unit divisibility, plus all 70 shifted
+   score boxes before provisioning. Use the explicit bound
+   `ceil(B / 2^25)` per signed floored lane, then the existing
+   `signed_qk_code_bound` for each grouped score. Use
+   `SharedComputeParty.truncate_exact` with one-use mask plus 24 bound
+   carries per cohort and a 1,536-element session opening budget.
+   Shift completed K rows before the existing bilateral readiness and
+   atomic local append; shift Q once before resident grouped multiply
+   and sum. Bind both independent units, generation five, floors and
+   operation names. V remains a generated retention sentinel.
+3. Split the terminal tests: in a separate generated projection-only
+   arm, retire both roles/sockets before opening exactly 1,536 wide
+   projection codes against independent full-word scalar oracles. In
+   the composed success arm, open only 70 scores after retirement;
+   compare with independently floored scalar Q/K scores and the original
+   FP64 reference. Use fresh sessions and material in every arm. For
+   the composed fault, corrupt the final Q limb's final lift label after
+   all five shifted KV rows commit. Require 6,144 pairs spent, all five
+   row floors spent, unused Q floor and grouped triple canceled, no
+   grouped multiply, five unchanged and inaccessible resident K/V
+   rows, both roles/sockets retired, no plaintext terminal reconstruction
+   and no score/report publication.
+4. Count actual framed BFV and peer bytes and separately identify inner
+   lift/opening bodies and provisioning traffic (in-process issuance
+   is not network delivery). Require positive measured noise on all
+   36 actual replies per arm, including the fault. The 16.25 MB BFV
+   reuse estimate above is not a gate: a first serial implementation
+   can use four independent setups, budgeting about 47.16 MB from
+   four times the measured 11,788,721 B framed fixed-INT8 control before
+   new tags. Lift quote: 11,249,664 B bodies. Floor25: 1,204,224 B
+   opening bodies, 1,536 mask elements and 36,864 carry products; QK:
+   143,360 B opening bodies and 4,480 products. Mask/triple ring arrays
+   for both roles total 2,672,640 B with all material resident (before
+   objects and dealer temporaries). Use serial BFV packing and bounded
+   role-local accumulators; price measured-admission-independent
+   launch headroom from the prior 4,788,506,568 B generated BFV quote
+   plus itemized adapter/material/temp charges with margin before
+   freezing a runnable packet. Retain 2 GiB ongoing reserve, 8 GiB
+   sampled aggregate cap, normal pressure, zero swap growth and
+   deferred no-replace publication through retirement.
 
 Reproduce the generated aggregate with the verified isolated Python:
 
