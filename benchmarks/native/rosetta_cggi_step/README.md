@@ -117,3 +117,73 @@ exclusive slot released. Local build/refusal logs:
 `target/rosetta-cggi-two-step.NGueMR/`. See the
 [pinned stream estimate](../../../docs/plans/lwe-row-storage.md#pinned-full-stream-cost-and-bridge)
 for the distinct full geometry.
+
+## Generated first-floor PBS splice
+
+`cggi_first_floor_fixture` uses full-width canonical ingress and return
+(`1305 + 1` words at `2^25`), the pinned `N=2048` ring and a radix-32
+packed switch through `2^35`. Both keys are fixed public test keys. Only
+mask coordinates 0 and 1304 are nonzero after grid projection; all
+coordinates carry high bits. The native adapter validates epoch, modulus
+and key before reading rows, adds 128 to the body, reduces words modulo
+4096 and builds the pinned first LUT. The two active coordinates exercise
+both selector signs and a negacyclic wrap. Both branches at each coordinate
+share the pre-update digits. Omitted coordinates have zero rotations and
+no row material; this arm reads 16 rotation rows, not 10,440.
+
+The native evaluator retires rotation owners before emitting a bounded
+private coefficient/extraction transcript. The Python harness compares
+4,096 coefficients to schoolbook and 2,049 extracted words to the
+constant diagonal. Then it stages a full-layout **sparse** packed
+backing: 444,416 addressable slots, 13,907 materialized selected rows,
+no valid tags for the holes. It independently enumerates serial ordinals
+and compares all 1,306 returned words at `2^25` before the public
+key owner's terminal subtraction check. The packed reader takes a
+read-only descriptor, retires it before the opening, and rejects the
+last selected row if corrupted (ordinal 444,261 after 13,906 successful
+reads). A late packed fault may follow a successful **private** native
+transcript; public stdout must still be empty. This is generated
+arithmetic and ownership coverage, not CKKS export or sampler/noise
+parity.
+
+Lightweight oracle:
+
+```sh
+.venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --reference-only
+```
+
+After a separately authorized native slot, use the locked build above:
+
+```sh
+BIN="$CARGO_TARGET_DIR/release/pllm-rosetta-cggi-step"
+/usr/bin/time -l .venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --native "$BIN"
+for fault in modulus epoch late-row; do
+  negative_rc=0
+  /usr/bin/time -l .venv/bin/python -m benchmarks.research.cggi_first_floor_fixture \
+    --native "$BIN" --fault "$fault" > "target/first-floor-$fault.stdout" \
+    2> "target/first-floor-$fault.stderr" || negative_rc=$?
+  test "$negative_rc" -eq 1 && test ! -s "target/first-floor-$fault.stdout" || exit 1
+  case "$fault" in
+    late-row) expected='verified late packed refusal: ordinal 444261, 13906 successful reads' ;;
+    *) expected="verified first-floor $fault refusal: exit 1, empty native stdout" ;;
+  esac
+  grep -Fx "$expected" "target/first-floor-$fault.stderr" || exit 1
+done
+```
+
+Observed source-stage evidence: the Python oracle took 8.04 s at
+29.45 MiB command max RSS and predicted **79,464,598 B** of packed
+reads, with zero subtraction phase error. A separate 560-row sample
+took 0.181 s to stage and 0.136 s to read/check, including its last-row
+refusal. Scale that sample only as a rough allowance: book **2 minutes**
+for the prior ~46 s cold build, two ~15–25 s substantive arms, two
+small descriptor refusals and cleanup. Budget **1.25 GiB build
+headroom**, **128 MiB runtime headroom** and **4 GiB free disk above
+the host reserve** for the disposable target and one sparse backing.
+The switch file has a 2.365 GiB logical extent; materialized row bytes
+are about 76 MiB, with additional filesystem allocation and cache
+unmeasured. Native rotation source counts remain 208 KiB of vector
+buffers plus 512 B of tags (48 NTTs). The staged switch has up to
+27.125 MiB of tag payload during finalization, then one 13.563 MiB
+tag owner and one decoded row at evaluation. These are planning
+figures, not measured native peaks.

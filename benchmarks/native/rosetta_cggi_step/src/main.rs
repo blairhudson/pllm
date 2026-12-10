@@ -132,6 +132,9 @@ fn main() -> io::Result<()> {
         if flag == "--rotation-test" {
             return rotation::run(path.as_ref());
         }
+        if flag == "--first-floor-test" {
+            return rotation::first_floor(path.as_ref());
+        }
     }
     if !arguments.is_empty() {
         return Err(io::Error::new(
