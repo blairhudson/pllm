@@ -3,11 +3,13 @@ from fractions import Fraction
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import struct
 import subprocess
 import sys
 from collections import Counter
 from threading import get_ident
+from time import perf_counter
 from types import SimpleNamespace
 from weakref import WeakSet, ref
 
@@ -1710,8 +1712,144 @@ def _check_supervised_wide_rows(tmp_path, monkeypatch, late_fault, *, stub):
     return report
 
 
+def _run_pinned_wide_packet(output, monkeypatch, *, stub):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    open_row = wide.terminal
+    decrypt = trained.coefficient._decrypt_coefficients
+    send = trained._send
+
+    def arm(resources, fault, snapshot):
+        opened, noises, frames = [], [], []
+        started = perf_counter()
+
+        def terminal(binding, *shares):
+            assert not fault and not output.exists()
+            assert not resources.members and not resources.roots
+            opened.append((binding.phase, binding.position))
+            return open_row(binding, *shares)
+
+        def observe_decrypt(*args, **kwargs):
+            result = decrypt(*args, **kwargs)
+            noises.append(result[1])
+            return result
+
+        def observe_send(connection, payload, resources=None):
+            send(connection, payload, resources)
+            frames.append(len(payload) + 4)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(wide, "terminal", terminal)
+            scoped.setattr(trained.coefficient, "_decrypt_coefficients", observe_decrypt)
+            scoped.setattr(trained, "_send", observe_send)
+            result = _check_generated_bfv_join(
+                None, scoped, fault, projected_query=False, wide_rope=True,
+                stub=stub, profile="int8", resources=resources, snapshot=snapshot,
+            )
+        assert opened == ([] if fault else list(trained.SCHEDULE))
+        assert not output.exists()
+        if not stub:
+            assert len(noises) == len(trained.SCHEDULE) and min(noises) > 0
+            assert sum(frames) == 6_290_569
+        return {**result, "bfv_bytes": sum(frames), "reply_noise_bits": noises,
+                "wall_seconds": perf_counter() - started,
+                "resource_policy_through_arm": resources.freeze_diagnostics()}
+
+    wide.publish_pinned_packet(output, arm)
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_PINNED_WIDE") != "1", reason="opt-in pinned trained K/RoPE")
+def test_live_pinned_trained_wide_packet(monkeypatch):
+    path = Path(os.environ["PLLM_BUMBLEBEE_PINNED_WIDE_REPORT"])
+    assert path.is_absolute()
+    _run_pinned_wide_packet(path, monkeypatch, stub=False)
+    report = json.loads(path.read_bytes())
+    assert report["complete"] and report["source_kind"] == "checkpoint"
+    assert report["exact_terminal_codes_checked"] == report["fault"]["spent_lift_pairs"] == 640
+    assert report["fault"]["terminal_rows"] == 0 and report["fault"]["prior_kv_rows_preserved"] == 4
+
+
+@pytest.mark.parametrize("mutation", [None, "config", "tensor", "oracle", "publication"])
+def test_pinned_trained_wide_packet_sparse(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, mutation):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime import host_swap
+
+    shard, size = pinned_sparse_source()
+    with shard.open("r+b") as file:
+        file.seek(8)
+        header = json.loads(file.read(size))
+        for name, row in [(trained.STAGED_EMBEDDING, token) for token in trained.TOKENS] + [
+                (trained.STAGED_NORM, 0)]:
+            file.seek(8 + size + header[name]["data_offsets"][0] + row * trained.WIDTH * 2)
+            file.write(np.where((np.arange(trained.WIDTH) + row) % 3 == 0, -1, 1)
+                       .astype(FLOAT_DTYPES["BF16"]).tobytes())
+    config = shard.parent / "config.json"
+    monkeypatch.setattr(trained, "PUBLISHER_CONFIG_SHA256", sha256(config.read_bytes()).hexdigest())
+    monkeypatch.setattr(wide, "ATTESTED_SOURCE_SHA256", _independent_k_source_pin(shard))
+    admitted = []
+    prepare = wide.prepare_pinned_rows
+
+    def observe_preflight(*arrays, **bindings):
+        for array in arrays:
+            assert not array.flags.writeable
+            with pytest.raises(ValueError):
+                array.setflags(write=True)
+        admitted.append(bindings)
+        return prepare(*arrays, **bindings)
+
+    monkeypatch.setattr(wide, "prepare_pinned_rows", observe_preflight)
+    if mutation == "config":
+        config.write_bytes(config.read_bytes() + b"\n")
+    if mutation == "tensor":
+        with shard.open("r+b") as file:
+            file.seek(8 + size + header[trained.STAGED_EMBEDDING]["data_offsets"][0]
+                      + trained.TOKENS[0] * trained.WIDTH * 2)
+            file.write(b"\x00\x00")
+    if mutation == "oracle":
+        oracle = wide._scalar_oracle
+
+        def corrupt_oracle(*args):
+            codes = oracle(*args)
+            codes[-1] += args[4] == trained.SCHEDULE[-1][1]
+            return codes
+
+        monkeypatch.setattr(wide, "_scalar_oracle", corrupt_oracle)
+    if mutation == "publication":
+        snapshot = host_swap.host_snapshot()
+        observe = trained.ExecutionResourceScope._final_observation
+        final = False
+
+        def veto_after_sealing(scope):
+            nonlocal final
+            final |= scope.publication.file_state == "PUBLISHED"
+            return observe(scope)
+
+        monkeypatch.setattr(host_swap, "host_snapshot", lambda: {
+            **snapshot, "swap_used_bytes": snapshot["swap_used_bytes"] + int(final),
+        })
+        monkeypatch.setattr(trained.ExecutionResourceScope, "_final_observation", veto_after_sealing)
+    output = tmp_path / "trained-wide.json"
+    if mutation is not None:
+        match = {"config": "publisher SHA-256", "tensor": "independently supplied pin",
+                 "oracle": "signed integer oracle disagreement", "publication": "swap growth"}[mutation]
+        with pytest.raises((ValueError, RuntimeError, ResourcePolicyViolation), match=match):
+            _run_pinned_wide_packet(output, monkeypatch, stub=True)
+        assert not output.exists() and not list(tmp_path.glob(".trained-wide.json-*"))
+        assert len(admitted) == (0 if mutation in ("config", "tensor") else 2)
+        return
+    _run_pinned_wide_packet(output, monkeypatch, stub=True)
+    report = json.loads(output.read_bytes())
+    assert report["source_sha256"] == wide.ATTESTED_SOURCE_SHA256
+    assert report["exact_terminal_codes_checked"] == report["fault"]["spent_lift_pairs"] == 640
+    assert report["fault"]["terminal_rows"] == 0 and report["fault"]["prior_kv_rows_preserved"] == 4
+    fault, success = admitted
+    assert fault["request"] != success["request"] and fault["session"] != success["session"]
+    assert {arm["profile"] for arm in admitted} == {"int8"}
+
+
 def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, projected_query,
-                               wide_rope=False, stub=False, profile=None, resources=None):
+                               wide_rope=False, stub=False, profile=None, resources=None, snapshot=None):
     supervised = resources is not None
     if not stub:
         pytest.importorskip("tenseal")
@@ -1739,7 +1877,11 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
     monkeypatch.setattr(trained, "subprocess", SimpleNamespace(Popen=refuse, DEVNULL=None))
     if wide_rope:
         monkeypatch.setattr(trained, "_bounded_checkpoint", refuse)
-        wide, normalized, weights, bias, wide_weights = _wide_fixture()
+        if snapshot is None:
+            wide, normalized, weights, bias, wide_weights = _wide_fixture()
+        else:
+            from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+            normalized, weights, bias, wide_weights, prepared = snapshot
     else:
         normalized, weights, bias, staging = trained._bounded_checkpoint()
         assert staging["tensor_read_bytes"] == 240384
@@ -1750,7 +1892,7 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
     q_bounds = (((3, target),) * trained.DIM,) * 14
     operation = "generated.bfv.raw_qk"
     schedule = trained.SCHEDULE[-1:] if wide_rope and not supervised else trained.SCHEDULE
-    if supervised:
+    if supervised and snapshot is None:
         normalized = np.roll(np.tile(normalized, (len(schedule), 1)), 3, axis=1)
         for i in range(len(schedule)):
             normalized[i] = np.roll(normalized[i], i) * (i + 1) / 8
@@ -1763,8 +1905,10 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             normalized, weights, bias, gamma, source_sha256=sha256(b"generated-schedule").hexdigest(),
             session=session, request=request, profile=profile,
         )
+    if supervised:
         raw_plan = prepared[0][0]
         model = raw_plan.plan
+        request, session = raw_plan.request, raw_plan.session
         target = raw_plan.target_scale
         limbs = tuple(binding.limbs()[0] for binding, _, _ in prepared)
     elif wide_rope:
@@ -2116,6 +2260,11 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 assert [len(rows) for rows in staged_rows] == [4, 4]
                 for rows in staged_rows:
                     rows.clear()
+                if snapshot is not None:
+                    if not stub:
+                        assert sum(lift_sizes) == 1_171_840
+                    return {"spent_lift_pairs": len(issued), "prior_kv_rows_preserved": 4,
+                            "inner_lift_bytes": sum(lift_sizes), "terminal_rows": 0}
                 raise refusal
             assert [len(rows) for rows in staged_rows] == [5, 5]
             if not stub:
@@ -2126,7 +2275,11 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             for i, (binding, client, provider) in enumerate(zip(bindings, *staged_rows, strict=True)):
                 resources.check()
                 codes = wide.terminal(binding, client, provider)
-                _wide_oracles(codes, binding, normalized[i:i + 1], weights, bias, wide_weights)
+                if snapshot is None:
+                    _wide_oracles(codes, binding, normalized[i:i + 1], weights, bias, wide_weights)
+                elif codes.ravel().tolist() != wide._scalar_oracle(
+                        normalized[i], wide_weights, bias, binding.codebook, binding.position, binding.target_scale):
+                    raise RuntimeError("trained wide signed integer oracle disagreement")
                 actual[i] = codes.ravel() * float(binding.target_scale)
             _, _, _, reference, rms, baseline = clear._references(
                 normalized.astype(np.float64), weights.astype(np.float64), bias.astype(np.float64),

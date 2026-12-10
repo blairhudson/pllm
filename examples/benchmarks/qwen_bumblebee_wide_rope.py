@@ -5,6 +5,7 @@ from fractions import Fraction
 from hashlib import sha256
 import json
 import math
+import os
 
 import numpy as np
 
@@ -297,6 +298,70 @@ def supervised_generated_quote():
 def supervised_generated_policy():
     reserve = key.resource_quote()["host_reserve_bytes"]
     return key._priced_policy(supervised_generated_quote()["launch_available_bytes"] - reserve, reserve)
+
+
+ATTESTED_SOURCE_SHA256 = "036ad42b96af14e6792fca23eb8aab6eebbb5b1ba976fa423883533050358c92"
+
+
+def supervised_pinned_quote():
+    base = key.resource_quote()
+    generated = supervised_generated_quote()
+    # Generated floor already charges the full backing file and bounded
+    # reader. Add a conservative immutable FP32 snapshot even though part
+    # of it overlaps the original staging allowance.
+    snapshot = 4 * ((len(key.SCHEDULE) + key.CHANNELS + 1) * key.WIDTH + key.CHANNELS)
+    # Both arms are admitted before BFV; keep the second arm's independent
+    # contract and quantized weights alive during the first arm.
+    second_arm = generated["row_staging_bytes"] + key.WEIGHT_BYTES
+    extra = snapshot + second_arm
+    return {**generated, "source_backing_already_charged_bytes": base["source_backing_bytes"],
+            "immutable_source_bytes": snapshot, "second_arm_preflight_bytes": second_arm,
+            "trained_increment_with_margin_bytes": extra + (extra + 3) // 4,
+            "launch_available_bytes": generated["launch_available_bytes"] + extra + (extra + 3) // 4}
+
+
+def _freeze_array(value):
+    return np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
+
+
+def publish_pinned_packet(output, run_arm):
+    """Run fault then success against one authenticated, immutable local snapshot."""
+    quote = supervised_pinned_quote()
+    reserve = key.resource_quote()["host_reserve_bytes"]
+    policy = key._priced_policy(quote["launch_available_bytes"] - reserve, reserve)
+
+    def run(resources):
+        x, w, bias, accounting, gamma = key._bounded_checkpoint(
+            expected_source_digest=ATTESTED_SOURCE_SHA256,
+            expected_config_digest=key.PUBLISHER_CONFIG_SHA256, include_norm=True,
+        )
+        resources.observe()
+        source = accounting["verified_source_sha256"]
+        if source != ATTESTED_SOURCE_SHA256:
+            raise ValueError("wide packet source differs from attested pin")
+        x, w, bias, gamma = map(_freeze_array, (x, w, bias, gamma))
+        packet_id = os.urandom(32)
+        arms = []
+        for arm in ("final-lane-rollback", "exact"):
+            request = sha256(json.dumps([
+                "pllm.bumblebee.layer0-k.validation.v1", packet_id.hex(), arm, key.linear.MODEL,
+                key.linear.REVISION, key.PUBLISHER_CONFIG_SHA256, source, key.TOKENS, key.SCHEDULE, "int8",
+            ], separators=(",", ":")).encode()).digest()
+            arms.append(prepare_pinned_rows(x, w, bias, gamma, source_sha256=source,
+                                            session=os.urandom(32), request=request, profile="int8"))
+        resources.observe()
+        fault = run_arm(resources, True, (x, w, bias, *arms[0]))
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(output)
+        resources.observe()
+        success = run_arm(resources, False, (x, w, bias, *arms[1]))
+        return {**success, "source_kind": "checkpoint", "model": key.linear.MODEL,
+                "revision": key.linear.REVISION, "source_sha256": source,
+                "publisher_config_sha256": key.PUBLISHER_CONFIG_SHA256,
+                "source_staging": accounting, "fault": fault,
+                "resource_quote": quote}
+
+    key._controlled_report(output, policy, run)
 
 
 def _clear_rows(x, weights, bias, book):

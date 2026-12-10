@@ -215,7 +215,8 @@ def _source_digest(value):
     return value
 
 
-def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None, include_norm=False):
+def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
+                        expected_config_digest=None, include_norm=False):
     from pllm.runtime import source_io
 
     if expected_source_digest is not None:
@@ -236,7 +237,8 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None, in
 
     config_bytes = source_io._read_range(config_path, config_identity, 0, config_identity[9],
                                          limit=STAGED_HEADER_LIMIT)
-    if whole_file_pins is not None and not compare_digest(sha256(config_bytes).hexdigest(), whole_file_pins[0]):
+    config_pin = whole_file_pins[0] if whole_file_pins is not None else expected_config_digest
+    if config_pin is not None and not compare_digest(sha256(config_bytes).hexdigest(), config_pin):
         raise ValueError("checkpoint config differs from publisher SHA-256")
     config = source_io._checkpoint_json(config_bytes, "checkpoint config")
     _validate_checkpoint_config(config)
