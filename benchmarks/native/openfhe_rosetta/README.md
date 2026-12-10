@@ -899,6 +899,79 @@ OpenFHE pins matched, and detached source, fixtures and disposable
 builds were removed. Final teardown including rehash took 0.37 s.
 Logs: `target/rosetta-composed-native._4s309am/`.
 
+### Independent CRT verification arm
+
+`--full-rotation-return --crt-verifier "$CRT"` opts into the independent
+C++17 comparator. The default still uses Python NTT. Both processes
+receive the same shifts and original accumulator; the evaluator uses its
+existing SHA-256 row checks and retires before the comparator starts. The
+comparator opens the same staged file read-only, streams all 10,440 rows,
+and checks exact EOF on the backing and its control pipe. Its separate
+CRC-32 tags detect fixture corruption only. The unchanged first/last
+schoolbook calculations read from that same file. Only after exact
+4,096+2,049 word parity and both subprocesses have retired does the
+harness unlink the rotation file and request KSK issuance. The independent
+1,306-word KSK return check is unchanged.
+
+The CRT pipe carries **85,000 B** (32 B header, 10,440 B shifts,
+32,768 B accumulator and 41,760 B CRCs). CRT rereads **342,097,920 B**,
+endpoint checks read **524,288 B**, and the comparator produces
+**114,696 B** internally. There is no second row file. CRC calculation
+runs inside rotation staging; measure its cost there against the
+prior staging time. Conservatively charge the entire **15.822 s**
+standalone oracle calibration, plus **5 s** for integration, and apply
+25% margin to that plus the observed **30.335 s** non-oracle part of
+the positive arm: **63.95 s** against **180 s**. This is a quote;
+new execution has not been measured.
+
+The prior composed arm peaked at 1,164.36 MiB sampled group RSS, and
+the standalone full comparator at 2,359,296 B comparator-only RSS.
+They are separate measurements. The retained comparator transcript and
+pipe are bounded; comparator/evaluator working sets do not overlap.
+Keep **3 GiB** sampled aggregate RSS and the existing **768 MiB** cache
+overlap allowance (at least **3.75 GiB** free+inactive). Monitor normal
+pressure, disk headroom and zero swapout growth through cleanup.
+
+After a separate START, build the pinned OpenFHE and Rust probes above
+from the exact clean commit, with disposable outputs. Separately build
+the independent comparator with the same CMake binary:
+
+```sh
+"$CMAKE" -S benchmarks/native/rosetta_exact_oracle -B "$CRT_BUILD" -DCMAKE_BUILD_TYPE=Release
+"$CMAKE" --build "$CRT_BUILD" --target pllm_rosetta_exact_oracle --parallel 1
+CRT="$CRT_BUILD/pllm_rosetta_exact_oracle"
+```
+
+Run once each, stopping on unexpected failure:
+
+```sh
+(
+run_crt() {
+  .venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+    --native "$BIN" --rotation "$ROTATION" --full-rotation-return --crt-verifier "$CRT" "$@"
+}
+run_crt >target/rosetta-crt-positive.stdout 2>target/rosetta-crt-positive.stderr || exit 1
+grep -F '1306 exact Q25 words; no opening or output ciphertext' target/rosetta-crt-positive.stdout || exit 1
+for fault in malformed late-crc; do
+  run_crt --crt-fault "$fault" >"target/rosetta-crt-$fault.stdout" 2>"target/rosetta-crt-$fault.stderr"
+  test "$?" -eq 1 && test ! -s "target/rosetta-crt-$fault.stdout" || exit 1
+  grep -F "verified CRT $fault refusal:" "target/rosetta-crt-$fault.stderr" || exit 1
+done
+run_crt --late-ksk >target/rosetta-crt-late-ksk.stdout 2>target/rosetta-crt-late-ksk.stderr
+test "$?" -eq 1 && test ! -s target/rosetta-crt-late-ksk.stdout || exit 1
+grep -F 'authenticated reads; no terminal output or opening' target/rosetta-crt-late-ksk.stderr
+)
+```
+
+The malformed arm rejects the geometry before reading rows; the CRC
+arm rejects row 10,439. Neither can reach KSK issuance. The late KSK
+arm must reach rotation parity and reject the final consumed ordinal
+after `issued_count - 1` authenticated rows. Measure each arm's total
+wall, sampled group and comparator RSS, phase latencies, scratch
+allocation, and role and backing retirement. Compare positive wall
+against **112.97 s** and oracle time against **82.635 s** from the
+existing positive arm. No arm opens a phase or publishes ciphertext.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

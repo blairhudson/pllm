@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from dataclasses import replace
 from pathlib import Path
 from time import monotonic
@@ -128,7 +129,77 @@ def batch_reference(accumulator, shifts, path, deadline):
     return encode_extraction(acc)
 
 
-def stage_batch(client, path, export, shift_words, accumulator, corrupt, deadline, coordinates=BATCH_COORDINATES):
+def verifier_crc(ordinal_bytes, row):
+    return zlib.crc32(row, zlib.crc32(ordinal_bytes))
+
+
+def check_crt_checkpoints(initial, shifts, transcript, read_coordinate, deadline):
+    if len(transcript) != 3 * PAIR + EXTRACTION.size:
+        raise RuntimeError("wrong CRT transcript size")
+    first, last_input, last = (transcript[i:i + PAIR] for i in range(0, 3 * PAIR, PAIR))
+    endpoints = ((0, initial, first), (len(shifts) - 1, tuple(polys(last_input)), last))
+    for index, before, after in endpoints:
+        if monotonic() >= deadline:
+            raise TimeoutError("CRT checkpoint deadline exceeded")
+        shift = shifts[index]
+        expected, extraction = encode_extraction(
+            reference_step(before, read_coordinate(index), (shift, -shift), ring.schoolbook)
+        )
+        if expected != after:
+            raise RuntimeError(f"CRT schoolbook state {index} mismatch")
+    if extraction != transcript[3 * PAIR:]:
+        raise RuntimeError("CRT schoolbook extraction mismatch")
+    return last, extraction
+
+
+def crt_batch_reference(verifier, path, accumulator, shifts, tags, fault, deadline):
+    coordinates = len(shifts)
+    if coordinates != FULL_BATCH_COORDINATES or len(tags) != 8 * coordinates * 4:
+        raise RuntimeError("wrong CRT backing geometry")
+    start = monotonic()
+    header_count = coordinates + int(fault == "malformed")
+    header = struct.pack("<8sQQQ", b"RCRTBK\x01\0", ring.N, ring.Q, header_count)
+    if fault == "late-crc":
+        tags = tags[:-1] + bytes([tags[-1] ^ 1])
+    ingress = header + struct.pack(f"<{coordinates}Q", *shifts) + accumulator + tags
+    result = subprocess.run(
+        [verifier, "--backing", path], input=ingress, capture_output=True,
+        timeout=max(0, deadline - monotonic()),
+    )
+    verifier_time = monotonic() - start
+    print(f"CRT handoff {len(ingress)} B; comparator incl I/O {verifier_time:.3f} s; "
+          f"CRT transcript {len(result.stdout)} B", file=sys.stderr)
+    if fault:
+        expected = b"wrong geometry\n" if fault == "malformed" else b"CRC mismatch at row 10439\n"
+        if (result.returncode, result.stdout, result.stderr) != (1, b"", expected):
+            raise RuntimeError("CRT verifier fault did not refuse with the expected diagnostic and empty stdout")
+        raise SystemExit(f"verified CRT {fault} refusal: {expected.decode().strip()}; no KSK issuance, output or opening")
+    if result.returncode or result.stderr:
+        raise RuntimeError(f"CRT verifier failed: {result.stderr.decode(errors='replace')}")
+    start = monotonic()
+    with path.open("rb") as backing:
+        def read_coordinate(index):
+            backing.seek(index * 2 * ROWS * PAIR)
+            matrices = []
+            for ordinal in range(index * 2 * ROWS, (index + 1) * 2 * ROWS):
+                row = backing.read(PAIR)
+                tag, = struct.unpack_from("<I", tags, ordinal * 4)
+                if len(row) != PAIR or verifier_crc(struct.pack("<Q", ordinal), row) != tag:
+                    raise RuntimeError(f"CRT endpoint row {ordinal} CRC mismatch")
+                if ordinal % ROWS == 0:
+                    matrices.append([])
+                matrices[-1].extend(polys(row))
+            return matrices
+
+        expected = check_crt_checkpoints(tuple(polys(accumulator)), shifts, result.stdout, read_coordinate, deadline)
+    print(f"endpoint schoolbook incl reads {monotonic() - start:.3f} s; "
+          f"shared backing CRT {coordinates * 2 * ROWS * PAIR} B + endpoints {4 * ROWS * PAIR} B",
+          file=sys.stderr)
+    return expected
+
+
+def stage_batch(client, path, export, shift_words, accumulator, corrupt, deadline, coordinates=BATCH_COORDINATES,
+                *, verifier_tags=None):
     domain = FULL_BATCH_DOMAIN if coordinates == FULL_BATCH_COORDINATES else BATCH_DOMAIN
     descriptor = hashlib.sha256(domain + export).digest()
     binding = hashlib.sha256(domain + descriptor + shift_words + accumulator).digest()
@@ -139,7 +210,10 @@ def stage_batch(client, path, export, shift_words, accumulator, corrupt, deadlin
         for ordinal in range(count):
             row = read_exact(client.stdout, PAIR, deadline)
             start = monotonic()
-            tags.extend(hashlib.sha256(domain + binding + struct.pack("<Q", ordinal) + row).digest())
+            ordinal_bytes = struct.pack("<Q", ordinal)
+            tags.extend(hashlib.sha256(domain + binding + ordinal_bytes + row).digest())
+            if verifier_tags is not None:
+                verifier_tags.extend(struct.pack("<I", verifier_crc(ordinal_bytes, row)))
             if corrupt and ordinal == count - 1:
                 row = row[:-1] + bytes([row[-1] ^ 1])
             if output.write(row) != PAIR:
@@ -344,13 +418,18 @@ def full_batch_wall_quote():
     )
 
 
-def full_return_wall_quote():
+def full_return_wall_quote(use_crt=False):
+    if use_crt:
+        # Measured non-oracle time from the opaque return plus standalone
+        # CRT handoff/oracle and a separate integration allowance.
+        return 1.25 * (112.97 - 82.635 + 15.822 + 5)
     # bd6297e5 full rotation + c52f8785 two-sign same-key return, with
     # duplicate setup left charged and 25% margin.
     return 1.25 * (96.16 + 26.28)
 
 
-def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_COORDINATES, *, same_key=False):
+def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_COORDINATES, *,
+              same_key=False, verifier=None, verifier_fault=None):
     slot = 1
     binding = secrets.token_hex(32)
     full = coordinates == FULL_BATCH_COORDINATES
@@ -370,9 +449,10 @@ def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_
             setup_time = start - setup_start
             handoff(client, source, export)
             accumulator = read_exact(client.stdout, PAIR, deadline)
+            verifier_tags = bytearray() if verifier is not None else None
             request, backing_time = stage_batch(client, path, export, shift_words, accumulator,
                                                 corrupt and not same_key,
-                                                deadline, coordinates)
+                                                deadline, coordinates, verifier_tags=verifier_tags)
             sampling_ns, = struct.unpack("<Q", read_exact(client.stdout, 8, deadline))
             stage_time = monotonic() - start
             retire_time = None
@@ -385,7 +465,8 @@ def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_
             bundle_allocated = sum(entry.stat().st_blocks * 512 for entry in directory.iterdir() if entry != path)
             evaluator_time, oracle_time, extraction = evaluate_batch(
                 rotation, rotation_mode, path, count, info.st_size, request, accumulator, shifts,
-                corrupt and not same_key, deadline,
+                corrupt and not same_key, deadline, verifier=verifier, verifier_tags=verifier_tags,
+                verifier_fault=verifier_fault,
             )
             if same_key:
                 start = monotonic()
@@ -418,7 +499,8 @@ def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_
     return timings, sizes
 
 
-def evaluate_batch(rotation, rotation_mode, path, count, size, request, accumulator, shifts, corrupt, deadline):
+def evaluate_batch(rotation, rotation_mode, path, count, size, request, accumulator, shifts, corrupt, deadline, *,
+                   verifier=None, verifier_tags=None, verifier_fault=None):
     if size != count * PAIR:
         raise RuntimeError("wrong staged rotation batch size")
     start = monotonic()
@@ -437,7 +519,12 @@ def evaluate_batch(rotation, rotation_mode, path, count, size, request, accumula
         if result.returncode or result.stderr:
             raise RuntimeError(f"rotation batch evaluator failed: {result.stderr.decode(errors='replace')}")
         start = monotonic()
-        expected, extraction = batch_reference(accumulator, shifts, path, deadline)
+        if verifier is None:
+            expected, extraction = batch_reference(accumulator, shifts, path, deadline)
+        else:
+            expected, extraction = crt_batch_reference(
+                verifier, path, accumulator, shifts, verifier_tags, verifier_fault, deadline
+            )
         if monotonic() >= deadline:
             raise TimeoutError("rotation batch deadline exceeded")
         oracle_time = monotonic() - start
@@ -530,10 +617,16 @@ def main():
     batch.add_argument("--full-rotation-batch", action="store_true")
     batch.add_argument("--full-rotation-return", action="store_true")
     parser.add_argument("--late-ksk", action="store_true")
+    parser.add_argument("--crt-verifier", type=Path, help="independent CRT executable for the full opaque return")
+    parser.add_argument("--crt-fault", choices=("malformed", "late-crc"))
     parser.add_argument("--return-fault", choices=("late", "set", "replay", "brk"))
     args = parser.parse_args()
     if args.late_ksk and not args.full_rotation_return:
         parser.error("--late-ksk requires --full-rotation-return")
+    if args.crt_verifier and not args.full_rotation_return:
+        parser.error("--crt-verifier requires --full-rotation-return")
+    if args.crt_fault and (not args.crt_verifier or args.late_ksk):
+        parser.error("--crt-fault requires --crt-verifier and cannot be combined with --late-ksk")
     if args.public_signed_effects:
         if any((args.native, args.late_row, args.selected_pilot, args.pilot_fault,
                 args.selected_return, args.two_sign, args.return_fault, args.rotation_batch, args.full_rotation_batch,
@@ -549,7 +642,7 @@ def main():
         if args.full_rotation_return and args.late_row:
             parser.error("--full-rotation-return uses --late-ksk, not --late-row")
         if not args.rotation_batch:
-            quote = full_return_wall_quote() if args.full_rotation_return else full_batch_wall_quote()
+            quote = full_return_wall_quote(bool(args.crt_verifier)) if args.full_rotation_return else full_batch_wall_quote()
             if quote >= BATCH_TIMEOUT:
                 mode = "full rotation return" if args.full_rotation_return else "full rotation batch"
                 raise SystemExit(f"{mode} preflight refused: positive-arm estimate {quote:.2f} s "
@@ -560,7 +653,9 @@ def main():
         with tempfile.TemporaryDirectory(prefix="rosetta-opaque-branch.", dir=Path("target").resolve()) as tmp:
             report = run_batch(args.native.resolve(), args.rotation.resolve(), Path(tmp),
                                args.late_row or args.late_ksk, deadline, coordinates,
-                               same_key=args.full_rotation_return)
+                                same_key=args.full_rotation_return,
+                                verifier=args.crt_verifier.resolve() if args.crt_verifier else None,
+                                verifier_fault=args.crt_fault)
             cleanup_start = monotonic()
         if monotonic() >= deadline:
             raise TimeoutError("rotation batch cleanup exceeded deadline")

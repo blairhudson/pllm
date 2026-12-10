@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -177,9 +178,14 @@ uint64_t word(const unsigned char* bytes) {
 }
 
 template <std::size_t Size>
-void read_exact(std::array<unsigned char, Size>& bytes) {
-    if (!std::cin.read(reinterpret_cast<char*>(bytes.data()), Size))
+void read_exact(std::array<unsigned char, Size>& bytes, std::istream& input = std::cin) {
+    if (!input.read(reinterpret_cast<char*>(bytes.data()), Size))
         throw std::runtime_error("short request");
+}
+
+void exact_eof(std::istream& input) {
+    if (input.peek() != std::char_traits<char>::eof() || !input.eof() || input.bad())
+        throw std::runtime_error("expected exact request EOF");
 }
 
 Polynomial polynomial(const unsigned char* bytes) {
@@ -193,7 +199,7 @@ Polynomial polynomial(const unsigned char* bytes) {
 }
 
 // CRC-32 detects fixture corruption; it is not cryptographic authentication.
-uint32_t crc32(const unsigned char* bytes, std::size_t size) {
+uint32_t crc32(const unsigned char* bytes, std::size_t size, uint32_t prior = 0) {
     static const auto table = [] {
         std::array<uint32_t, 256> entries{};
         for (uint32_t i = 0; i < entries.size(); ++i) {
@@ -204,28 +210,36 @@ uint32_t crc32(const unsigned char* bytes, std::size_t size) {
         }
         return entries;
     }();
-    uint32_t value = UINT32_MAX;
+    uint32_t value = prior ^ UINT32_MAX;
     for (std::size_t k = 0; k < size; ++k)
         value = (value >> 8) ^ table[(value ^ bytes[k]) & 255];
     return value ^ UINT32_MAX;
 }
 
-Rows read_rows(std::size_t coordinate, std::size_t branch) {
+Rows read_rows(std::size_t coordinate, std::size_t branch, std::istream* backing) {
     Rows rows{};
     for (std::size_t row = 0; row < 4; ++row) {
-        std::array<unsigned char, 8 + 2 * N * 8> record{};
+        std::array<unsigned char, 8> ordinal_bytes{};
+        std::array<unsigned char, 2 * N * 8> record{};
         std::array<unsigned char, 4> tag{};
-        read_exact(record);
-        read_exact(tag);
         const auto ordinal = (coordinate * 2 + branch) * 4 + row;
-        if (word(record.data()) != ordinal)
+        if (backing) {
+            for (std::size_t k = 0; k < ordinal_bytes.size(); ++k)
+                ordinal_bytes[k] = (uint64_t{ordinal} >> (8 * k)) & 255;
+            read_exact(record, *backing);
+        } else {
+            read_exact(ordinal_bytes);
+            read_exact(record);
+        }
+        read_exact(tag);
+        if (word(ordinal_bytes.data()) != ordinal)
             throw std::runtime_error("unexpected row ordinal");
         const uint32_t transmitted = uint32_t{tag[0]} | (uint32_t{tag[1]} << 8)
             | (uint32_t{tag[2]} << 16) | (uint32_t{tag[3]} << 24);
-        if (transmitted != crc32(record.data(), record.size()))
+        if (transmitted != crc32(record.data(), record.size(), crc32(ordinal_bytes.data(), ordinal_bytes.size())))
             throw std::runtime_error("CRC mismatch at row " + std::to_string(ordinal));
-        rows[2 * row] = polynomial(record.data() + 8);
-        rows[2 * row + 1] = polynomial(record.data() + 8 + N * 8);
+        rows[2 * row] = polynomial(record.data());
+        rows[2 * row + 1] = polynomial(record.data() + N * 8);
     }
     return rows;
 }
@@ -246,13 +260,17 @@ void append(std::vector<char>& transcript, uint64_t value) {
         transcript.push_back(static_cast<char>((value >> (8 * k)) & 255));
 }
 
-std::vector<char> compare() {
+std::vector<char> compare(std::istream* backing) {
     std::array<unsigned char, 32> header{};
     read_exact(header);
     const std::array<unsigned char, 8> dense_magic{'R', 'C', 'R', 'T', '3', '2', 1, 0};
     const std::array<unsigned char, 8> full_magic{'R', 'C', 'R', 'T', 'F', 'W', 1, 0};
-    const bool full = std::equal(full_magic.begin(), full_magic.end(), header.begin());
-    if (!full && !std::equal(dense_magic.begin(), dense_magic.end(), header.begin()))
+    const std::array<unsigned char, 8> backing_magic{'R', 'C', 'R', 'T', 'B', 'K', 1, 0};
+    const auto matches = [&](const auto& magic) {
+        return std::equal(magic.begin(), magic.end(), header.begin());
+    };
+    const bool full = backing || matches(full_magic);
+    if (backing ? !matches(backing_magic) : (!full && !matches(dense_magic)))
         throw std::runtime_error("invalid request version");
     const auto coordinates = full ? FullCoordinates : Coordinates;
     if (word(header.data() + 8) != N || word(header.data() + 16) != Q
@@ -293,7 +311,7 @@ std::vector<char> compare() {
         conv2.prepare(digits);
         const auto shift = shifts[i];
         for (std::size_t branch = 0; branch < 2; ++branch) {
-            const auto rows = read_rows(i, branch);
+            const auto rows = read_rows(i, branch, backing);
             const auto r0 = conv0.multiply(rows), r1 = conv1.multiply(rows), r2 = conv2.multiply(rows);
             Pair delta{};
             for (std::size_t lane = 0; lane < 2; ++lane)
@@ -304,8 +322,9 @@ std::vector<char> compare() {
         if (!full || i == 0 || i + 1 == coordinates)
             append_state();
     }
-    if (std::cin.peek() != std::char_traits<char>::eof() || !std::cin.eof() || std::cin.bad())
-        throw std::runtime_error("expected exact request EOF");
+    exact_eof(std::cin);
+    if (backing)
+        exact_eof(*backing);
     append(transcript, acc[0][0]);
     for (std::size_t k = N - 1; k > 0; --k)
         append(transcript, (Q - acc[0][k]) % Q);
@@ -314,9 +333,17 @@ std::vector<char> compare() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
     try {
-        const auto transcript = compare();
+        std::ifstream backing;
+        if (argc != 1) {
+            if (argc != 3 || std::string(argv[1]) != "--backing")
+                throw std::runtime_error("expected --backing PATH");
+            backing.open(argv[2], std::ios::binary);
+            if (!backing)
+                throw std::runtime_error("cannot open rotation backing");
+        }
+        const auto transcript = compare(argc == 1 ? nullptr : &backing);
         std::cout.write(transcript.data(), transcript.size());
         return std::cout ? 0 : 1;
     } catch (const std::exception& error) {

@@ -114,20 +114,13 @@ def python_transcript(path, acc, shifts, deadline=float("inf"), full=False):
 
 
 def check_full_checkpoints(path, initial, shifts, transcript, deadline):
-    assert len(transcript) == 3 * STATE_BYTES + (N + 1) * 8
-    last_input = tuple(opaque.polys(transcript[STATE_BYTES:2 * STATE_BYTES]))
     prefix = HEADER.size + len(shifts) * 8 + STATE_BYTES
     with path.open("rb") as stream:
-        for coordinate, before, offset in ((0, initial, 0), (len(shifts) - 1, last_input, 2 * STATE_BYTES)):
-            if monotonic() >= deadline:
-                raise TimeoutError("schoolbook checkpoint timed out")
+        def read_coordinate(coordinate):
             stream.seek(prefix + coordinate * 8 * RECORD_BYTES)
-            matrices = read_matrices(stream, coordinate)
-            shift = shifts[coordinate]
-            after = opaque.reference_step(before, matrices, (shift, -shift), ring.schoolbook)
-            encoded, extraction = opaque.encode_extraction(after)
-            assert encoded == transcript[offset:offset + STATE_BYTES], f"schoolbook state {coordinate} mismatch"
-        assert extraction == transcript[3 * STATE_BYTES:]
+            return read_matrices(stream, coordinate)
+
+        opaque.check_crt_checkpoints(initial, shifts, transcript, read_coordinate, deadline)
 
 
 def inject(path, fault, coordinates=COORDINATES):
