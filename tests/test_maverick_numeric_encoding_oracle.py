@@ -237,6 +237,33 @@ class MaverickNumericEncodingOracleTests(unittest.TestCase):
             self.assertEqual(self.o.decode_bf16(direct).value, sign * 258)
             self.assertEqual(self.o.decode_bf16(via_f32).value, sign * 256)
 
+    def test_generated_q_lifts_each_tile_then_rounds_the_complete_integer(self):
+        generated = importlib.import_module("benchmarks.research.maverick_generated_q_oracle")
+        result = generated.generated_q_oracle()
+        self.assertEqual(len(result.bf16_words), 8)
+        self.assertTrue(all(len(position) == 256 for position in result.bf16_words))
+        self.assertEqual(result.max_tile_bound, 268_435_456)
+        self.assertEqual(result.whole_row_wraps, 4)
+        self.assertEqual(result.tile_rounding_mismatches, 388)
+        self.assertEqual(result.bf16_sha256(),
+                         "ca493558d92a9ac8a63a8f591e8cd8af2175fc4d051584377ef15de8d4e28c0e")
+
+        self.assertEqual(result.dots_q16[0][:2], (1 << 30, -(1 << 30)))
+        self.assertEqual(result.dots_q16[7][:2], (-(1 << 30), 1 << 30))
+        self.assertEqual(result.bf16_words[0][:2], (0x4680, 0xC680))
+        self.assertEqual(result.bf16_words[7][:2], (0xC680, 0x4680))
+        # Center-lifting only after modular accumulation silently flips sign.
+        self.assertEqual(self.o.centered_reply_to_bf16_bits(1 << 30), 0xC660)
+
+        expected = (0x4380, 0x4380, 0x4381, 0x4381, 0x4382, 0x4382)
+        midpoints = tuple((value << 16) + offset
+                          for value in (257, 259) for offset in (-1, 0, 1))
+        for position, sign, sign_bit in ((1, 1, 0), (2, -1, 0x8000)):
+            self.assertEqual(result.dots_q16[position][2:8],
+                             tuple(sign * value for value in midpoints))
+            self.assertEqual(result.bf16_words[position][2:8],
+                             tuple(sign_bit | word for word in expected))
+
     def test_small_field_dot_composition_is_not_a_model_or_no_wrap_proof(self):
         # Two scalar imports, two BF16 inputs. Distinct multiplication directions
         # and a negative coefficient exercise the exact map end-to-end.
