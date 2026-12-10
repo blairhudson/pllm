@@ -29,6 +29,7 @@ mod network;
 mod offset_transport;
 mod owned_arguments;
 mod owned_raw_input;
+mod centered_lift;
 mod packed_embedding;
 mod paged;
 mod polynomial_shift;
@@ -1863,6 +1864,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     logrow_product::register(module)?;
     mixed_gated::register(module)?;
     secret_replication::register(module)?;
+    centered_lift::register(module)?;
     packed_embedding::register(module)?;
     ckks::register(module)?;
     token_pruning::register(module)?;

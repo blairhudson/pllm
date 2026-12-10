@@ -10,7 +10,9 @@ import numpy as np
 from examples.benchmarks import qwen_bumblebee_trained_key as key
 from pllm.runtime.framing import decode_frame, encode_frame
 from pllm.runtime.semantic_attention import _grouped_heads
+from pllm.runtime.shared_attention import SharedKVCache
 from pllm.runtime.shared_attention_bounds import common_scale_factor, common_scale_qk_bound
+from pllm.runtime.shared_mpc import SharedTensor
 
 
 _KIND = "pllm.bumblebee.generated_k_lift.v1"
@@ -108,7 +110,7 @@ class KeyHandoff:
         self._header = _header(binding, role)
         self._spent = False
 
-    def consume(self, frame, lift_lane):
+    async def consume(self, frame, lift_lane):
         """Invoke role-local centered lift; return only the completed local KV row.
 
         ``lift_lane`` receives (role, residue, modulus, factor, shift, context).
@@ -135,7 +137,7 @@ class KeyHandoff:
         words = bytearray()
         for lane, (residue, (_, scale)) in enumerate(zip(residues, binding.lanes, strict=True)):
             factor = common_scale_factor(scale, binding.target_scale, binding.shift)
-            word = lift_lane(
+            word = await lift_lane(
                 role, int(residue), key.MODULUS, factor, binding.shift,
                 {"plan": binding.plan, "session": binding.session, "operation": operation,
                  "first_tensor_index": lane},
@@ -144,3 +146,124 @@ class KeyHandoff:
                 raise ValueError("centered lift returned an invalid local ring64 share")
             words += word.to_bytes(8, "little")
         return LocalKeyRow(binding, role, bytes(words))
+
+
+class NativeKeyCache:
+    """Generated-only role-local centered lift and shared KV append."""
+
+    def __init__(self, compute, bindings):
+        self._bindings = tuple(bindings)
+        schedule = tuple((binding.phase, binding.position) for binding in self._bindings)
+        if not schedule or schedule != key.SCHEDULE[:len(schedule)]:
+            raise ValueError("generated KV schedule must be a nonempty benchmark prefix")
+        commitment = compute.peer.state.commitment
+        if (
+            any(
+                binding.plan.hex() != commitment.model_fingerprint
+                or binding.session.hex() != commitment.session_id
+                or binding.request.hex() != commitment.graph_fingerprint
+                for binding in self._bindings
+            )
+            or commitment.scale_fingerprint
+            != sha256(b"".join(binding.operation() for binding in self._bindings)).hexdigest()
+        ):
+            raise ValueError("generated KV peer commitment differs")
+        self._compute = compute
+        self._next = 0
+        self._busy = False
+        self._retired = False
+        self._cache = SharedKVCache(compute.runtime.session_id, compute.runtime.party, len(schedule))
+
+    async def append(self, binding, frame, value, take_endpoint):
+        """Take one native endpoint per lane; the dealer receives no residue."""
+        if self._busy:
+            raise ValueError("generated KV append already active")
+        if self._retired:
+            raise ValueError("generated KV owner retired")
+        self._busy = True
+        peer = self._compute.peer
+        role = self._cache.party
+        try:
+            scale = binding.target_scale.denominator
+            if (self._next >= len(self._bindings) or binding != self._bindings[self._next]
+                    or binding.target_scale.numerator != 1 or scale < 2 or scale & (scale - 1)
+                    or value.session_id != self._cache.session_id or value.party != role
+                    or value.shape != key.KEY_SHAPE or value.scale != scale
+                    or (self._cache.key is not None and self._cache.key.scale != scale)):
+                raise ValueError("generated KV append binding differs")
+            operation = binding.operation().hex()
+            row = await KeyHandoff(binding, role).consume(
+                frame, lambda *lane: self._lift_lane(take_endpoint, *lane),
+            )
+            keys = SharedTensor(self._cache.session_id, operation, role, row.kv_row(), scale)
+            # Stage the complete row locally before either side commits.
+            staged = SharedKVCache(self._cache.session_id, role, self._cache.maximum_tokens,
+                                   self._cache.key, self._cache.value)
+            staged.append(keys, value)
+            for tensor in staged.tensors():
+                tensor.values.flags.writeable = False
+            if await peer.exchange("centered_lift.kv_ready", operation, b"") != b"":
+                raise ValueError("invalid generated KV readiness frame")
+            self._cache = staged
+            self._next += 1
+        except BaseException:
+            self._retired = True
+            peer.state.abort("generated KV append failed")
+            self._compute.preprocessing.cancel()
+            await peer.close()
+            raise
+        finally:
+            self._busy = False
+
+    async def _lift_lane(self, take_endpoint, role, residue, modulus, factor, shift, context):
+        peer = self._compute.peer
+        endpoint = take_endpoint(role, modulus, factor, shift, context)
+        lane = context["first_tensor_index"]
+        index = f"{context['operation'].hex()}.{lane}"
+        try:
+            outbound = endpoint.start(
+                self._cache.party, residue, modulus, factor, shift,
+                context["plan"], context["session"], context["operation"], lane,
+            )
+            inbound = await peer.exchange("centered_lift.input", f"{index}.input", outbound)
+            outbound, word = endpoint.advance(inbound)
+            if type(outbound) is not bytes or word is not None:
+                raise ValueError("unexpected centered lift input phase")
+            inbound = await peer.exchange("centered_lift.labels", f"{index}.labels", outbound)
+            outbound, word = endpoint.advance(inbound)
+            if outbound is not None or type(word) is not int:
+                raise ValueError("unexpected centered lift completion phase")
+            return word
+        finally:
+            endpoint.cancel()
+
+    def tensors(self):
+        if self._busy or self._retired:
+            raise ValueError("generated KV owner unavailable")
+        return self._cache.tensors()
+
+    async def retire(self):
+        if self._busy:
+            raise ValueError("generated KV append already active")
+        self._retired = True
+        self._compute.preprocessing.cancel()
+        await self._compute.peer.close()
+
+    async def raw_qk(self, query, query_lanes, *, operation):
+        keys, _ = self.tensors()
+        if (query.session_id != keys.session_id or query.party != keys.party or query.scale != keys.scale
+                or query.shape != (1, _QUERY_HEADS, 1, key.DIM)):
+            raise ValueError("generated raw QK binding differs")
+        if any(scale != Fraction(1, keys.scale) for head in query_lanes for _, scale in head):
+            raise ValueError("generated raw QK query scale differs")
+        for binding in self._bindings[:self._next]:
+            binding.quote_query_heads(query_lanes, accumulator_bits=64)
+        repeats = _QUERY_HEADS // key.HEADS
+        grouped = np.repeat(keys.values, repeats, axis=1)
+        shape = (1, _QUERY_HEADS, 1, keys.shape[2], key.DIM)
+        left = SharedTensor(keys.session_id, query.tensor_id, query.party,
+                            np.ascontiguousarray(np.broadcast_to(query.values[..., None, :], shape)), query.scale)
+        right = SharedTensor(keys.session_id, keys.tensor_id, keys.party,
+                             np.ascontiguousarray(grouped[:, :, None, :, :]), keys.scale)
+        products = await self._compute.multiply(left, right, operation)
+        return self._compute.runtime.sum_axis(products, -1, f"{operation}.sum")
