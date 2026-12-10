@@ -8,11 +8,13 @@ import selectors
 import struct
 import subprocess
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from time import monotonic
 
 from benchmarks.research import cggi_external_product_fixture as ring
 from benchmarks.research import rosetta_forward_export as forward
+from benchmarks.research import rosetta_selected_rows as selected
 from benchmarks.research.cggi_rotation_fixture import rotated
 
 DOMAIN = b"pllm/cggi-opaque-positive-branch/v1\0"
@@ -72,11 +74,57 @@ def reference(accumulator, backing, shift):
     return struct.pack(f"<{2 * ring.N}Q", *a, *b), EXTRACTION.pack(*extracted)
 
 
-def run(native, rotation, directory, late):
+def selected_pilot(client, directory, extraction, request, fault, deadline):
+    if fault == "replay":
+        done, errors = client.communicate(extraction * 2, timeout=max(0, deadline - monotonic()))
+        if client.returncode != 1 or done or b"invalid opaque terminal length" not in errors:
+            raise RuntimeError("selected client did not refuse duplicate issuance before sampling")
+        raise SystemExit("verified selected pilot duplicate extraction refusal; zero row bytes")
+
+    client.stdin.write(extraction)
+    client.stdin.close()
+    client.stdin = None
+    binding = hashlib.sha256(selected.DOMAIN + request + extraction).digest()
+    path = directory / "selected-packed"
+    records = (read_exact(client.stdout, selected.RECORD.size, deadline) for _ in range(selected.COUNT))
+    manifest = selected.stage(path, binding, extraction, records, corrupt=fault == "late")
+    with selectors.DefaultSelector() as ready:
+        ready.register(client.stdout, selectors.EVENT_READ)
+        if not ready.select(max(0, deadline - monotonic())):
+            raise TimeoutError("selected row client did not close its row stream")
+        if os.read(client.stdout.fileno(), 1):
+            raise RuntimeError("extra selected row stream bytes")
+    done, errors = client.communicate(timeout=max(0, deadline - monotonic()))
+    if client.returncode or done or errors:
+        raise RuntimeError("selected row client did not retire after exact issuance")
+
+    if fault == "set":
+        manifest = replace(manifest, ordinals=(manifest.ordinals[1], *manifest.ordinals[1:]))
+        try:
+            selected.verify(path, binding, extraction, manifest)
+        except ValueError as error:
+            if str(error) == "selected row manifest mismatch" and path.exists():
+                raise SystemExit("verified selected pilot duplicate ordinal refusal before backing access") from None
+            raise
+        raise RuntimeError("selected row manifest unexpectedly accepted")
+
+    try:
+        count = selected.verify(path, binding, extraction, manifest)
+    except selected.RowMismatch as error:
+        if fault == "late" and error.verified == selected.COUNT - 1 and error.ordinal == manifest.ordinals[-1]:
+            raise SystemExit(f"verified {error}; no ciphertext return") from None
+        raise
+    if fault:
+        raise RuntimeError("selected row fault unexpectedly accepted")
+    return count
+
+
+def run(native, rotation, directory, late, pilot=False, fault=None):
     slot = 1
     binding = secrets.token_hex(32)
     deadline = monotonic() + 180
-    command = [native, "--opaque-branch-client", directory, str(slot), binding]
+    client_mode = "--selected-row-client" if pilot else "--opaque-branch-client"
+    command = [native, client_mode, directory, str(slot), binding]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
         try:
             if read_exact(client.stdout, 6, deadline) != b"ready\n":
@@ -123,6 +171,9 @@ def run(native, rotation, directory, late):
             accumulator, extracted = reference(acc, backing, shift)
             if result.stdout != struct.pack("<2Q", ROWS, len(backing)) + accumulator + extracted:
                 raise RuntimeError("opaque rotation word or read-count mismatch")
+            if pilot:
+                path.unlink()
+                return bundle, selected_pilot(client, directory, extracted, request, fault, deadline)
             # Client sees only the terminal extraction, after exact oracle acceptance.
             done, errors = client.communicate(extracted, timeout=max(0, deadline - monotonic()))
             if client.returncode or done != b"checked\n" or errors:
@@ -139,9 +190,19 @@ def main():
     parser.add_argument("--native", type=Path, required=True)
     parser.add_argument("--rotation", type=Path, required=True)
     parser.add_argument("--late-row", action="store_true")
+    parser.add_argument("--selected-pilot", action="store_true")
+    parser.add_argument("--pilot-fault", choices=("late", "set", "replay"))
     args = parser.parse_args()
+    if (args.pilot_fault and not args.selected_pilot) or (args.selected_pilot and args.late_row):
+        parser.error("use --pilot-fault only with --selected-pilot, separately from --late-row")
     with tempfile.TemporaryDirectory(prefix="rosetta-opaque-branch.", dir=Path("target").resolve()) as tmp:
-        bundle = run(args.native.resolve(), args.rotation.resolve(), Path(tmp), args.late_row)
+        bundle = run(args.native.resolve(), args.rotation.resolve(), Path(tmp), args.late_row,
+                     args.selected_pilot, args.pilot_fault)
+    if args.selected_pilot:
+        bundle, count = bundle
+        print(f"selected row pilot passed: {count} rows / {count * selected.LAYOUT.row_bytes} B; "
+              f"forward bundle {bundle} B; no ciphertext return")
+        return
     print(f"opaque branch passed: 4 rows / {ROWS * PAIR} B, 4096 accumulator words, "
           f"2049 extraction words, private noise bound; forward bundle {bundle} B")
 

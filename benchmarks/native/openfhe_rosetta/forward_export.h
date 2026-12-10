@@ -40,7 +40,10 @@ void forward_load(const Path& path, Value& value) {
 
 #include "opaque_branch.h"
 
-void forward_client(const Path& directory, unsigned slot, std::string_view binding, bool opaque_branch) {
+enum class ForwardMode { Export, OpaqueBranch, SelectedRows };
+
+void forward_client(const Path& directory, unsigned slot, std::string_view binding, ForwardMode mode) {
+    const bool opaque_branch = mode != ForwardMode::Export;
     if (!forward_hex(binding, 64))
         throw std::runtime_error("invalid forward binding");
     auto context = make_context();
@@ -111,7 +114,7 @@ void forward_client(const Path& directory, unsigned slot, std::string_view bindi
     if (s.GetLength() != kForwardDimension || s.GetModulus().ConvertToInt() != kSwitchQ)
         throw std::runtime_error("unexpected forward secret geometry");
     if (opaque_branch) {
-        run_opaque_branch(*binfhe, s[0].ConvertToInt(), words[0], words.back());
+        run_opaque_branch(*binfhe, secret, words[0], words.back(), mode == ForwardMode::SelectedRows);
         return;
     }
     int64_t phase = words.back();

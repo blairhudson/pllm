@@ -4,6 +4,8 @@ constexpr uint64_t kBranchQ = 18014398509404161;
 constexpr uint64_t kBranchGrid = 2 * kBranchN;
 constexpr int64_t kBranchNoiseLimit = 1LL << 37;
 
+#include "selected_rows.h"
+
 template <class Poly>
 void write_branch_poly(const Poly& poly) {
     std::array<char, kBranchN * 8> bytes{};
@@ -20,7 +22,9 @@ uint64_t branch_lut(uint64_t index) {
     return (kBranchQ / kForwardQ) * value;
 }
 
-void run_opaque_branch(BinFHEContext& binfhe, uint64_t coefficient, uint64_t mask, uint64_t body) {
+void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
+                       uint64_t mask, uint64_t body, bool pilot) {
+    const auto coefficient = forward_key->GetElement()[0].ConvertToInt();
     if (coefficient != 0 && coefficient != 1 && coefficient != (1ULL << 35) - 1)
         throw std::runtime_error("invalid opaque branch key geometry");
     const auto projected_mask = mask % kBranchGrid;
@@ -67,26 +71,30 @@ void run_opaque_branch(BinFHEContext& binfhe, uint64_t coefficient, uint64_t mas
     if (!std::cout)
         throw std::runtime_error("opaque branch write failed");
 
-    // Private terminal check accepts only one complete constant extraction.
-    // Closing the input on a rejected evaluator arm skips the opening.
+    // One exact extraction from the trusted launcher, then EOF. In pilot
+    // mode it selects rows and is never opened.
     std::array<unsigned char, (kBranchN + 1) * 8> bytes{};
     if (std::cin.peek() == EOF)
         return;
     if (!std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) || std::cin.get() != EOF)
         throw std::runtime_error("invalid opaque terminal length");
-    const NativeInteger modulus(kBranchQ);
-    NativeInteger product(0), terminal(0);
+    std::array<uint64_t, kBranchN + 1> extraction{};
     for (size_t i = 0; i <= kBranchN; ++i) {
         uint64_t word = 0;
         for (size_t j = 0; j < 8; ++j)
             word |= uint64_t(bytes[i * 8 + j]) << (8 * j);
         if (word >= kBranchQ)
             throw std::runtime_error("noncanonical opaque terminal word");
-        if (i < kBranchN)
-            product.ModAddFastEq(NativeInteger(word).ModMul(secret->GetElement()[i], modulus), modulus);
-        else
-            terminal = word;
+        extraction[i] = word;
     }
+    if (pilot) {
+        sample_selected_rows(binfhe, forward_key, secret, extraction);
+        return;
+    }
+    const NativeInteger modulus(kBranchQ);
+    NativeInteger product(0), terminal(extraction.back());
+    for (size_t i = 0; i < kBranchN; ++i)
+        product.ModAddFastEq(NativeInteger(extraction[i]).ModMul(secret->GetElement()[i], modulus), modulus);
     const auto offset = bit ? projected_mask : 0;
     const auto index = (kBranchGrid + projected_body - offset % kBranchN) % kBranchGrid;
     const auto value = branch_lut(index);

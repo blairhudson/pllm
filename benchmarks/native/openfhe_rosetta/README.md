@@ -209,6 +209,72 @@ allocation measurement for that backing. Both builds and both
 fixture directories were removed; role processes retired, pinned
 inputs were unchanged, and host swapouts stayed at 92,303,281.
 
+### Generated compact selected-row sampler pilot
+
+This separate opt-in mode keeps the validated Q25 export, fixed
+coordinate 0 positive branch, and exact 4,096/2,049-word oracle.
+Forward and rotation evaluators exit before row issuance. The original
+client owns both secrets and accepts exactly one oracle-checked
+extraction from the trusted local launcher followed by EOF. It
+validates the entire frame before drawing any sample. Appending a
+second request refuses before issuance; the client exits after the
+first batch and has no retry path under that key pair.
+
+The public selection rule takes the first 256 ascending canonical
+full-table ordinals among the extraction's nonzero radix-32 digits,
+after pinned binary64 Q-to-`2^35` conversion. Canonical order is
+coordinate, digit, then position. The native half-cell witness
+`9007199254964224` must convert to `17179869185`; exact half-up gives
+`17179869184` and omits the unit digit. No witness alters the real
+extraction. The `2^35`-to-Q25 conversion and return remain outside
+this pilot.
+
+The per-row sampler uses OpenFHE `SwitchModulus`, full-width uniform
+masks and `GetDggKS().GenerateInteger`, with the original forward key
+as target and the fresh branch ring key as source. This reproduces
+the selected rows' sampling law; it does not reproduce a dense
+table's draw sequence. The launcher checks native ordinal order against
+its own derivation, compares packed bytes to an independent wide-integer
+oracle, and seals a separate manifest bound to rotation and extraction.
+The verifier re-derives the expected set before opening the read-only
+backing, unlinks it, and checks each positioned read and canonical
+padding. The late-row arm flips the last stored row after its tag is
+computed. The pilot has no key-switch arithmetic, extraction opening,
+noise report, or ciphertext return, even on success. Row selection is
+visible in this generated local control.
+
+After separate native START, use the two disposable builds above and
+run each arm once from the workspace root:
+
+```sh
+(
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --selected-pilot || exit 1
+for fault in late set replay; do
+  .venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+    --native "$BIN" --rotation "$ROTATION" --selected-pilot --pilot-fault "$fault" \
+    >"target/rosetta-selected-$fault.stdout" 2>"target/rosetta-selected-$fault.stderr"
+  test "$?" -eq 1 && test ! -s "target/rosetta-selected-$fault.stdout" || exit 1
+  case "$fault" in
+    late) expected='digest mismatch after 255 authenticated reads; no ciphertext return' ;;
+    set) expected='duplicate ordinal refusal before backing access' ;;
+    replay) expected='duplicate extraction refusal; zero row bytes' ;;
+  esac
+  grep -F "$expected" "target/rosetta-selected-$fault.stderr" || exit 1
+done
+)
+```
+
+Per issuing arm: 334,080 uniform mask words and 256 Gaussian errors;
+2,675,712 B on the row pipe including ordinals, 1,462,784 B of
+contiguous backing with no holes, plus 9,216 B of ordinal/tag
+payload. Sampling and staging stream one row at a time. Provisionally
+retain 180 s, 3 GiB sampled aggregate RSS, and up to 1 GiB forward
+bundle plus rotation and packed backings per arm. Measure sampler and
+packing wall time, peak RSS, and actual allocation before pricing
+the complete selected set. Stop at unexpected failures, including a
+zero projected shift.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
