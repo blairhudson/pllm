@@ -717,6 +717,76 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   or guard errors. No terminal plaintext or parity result was emitted.
   This is partial residency evidence for the existing all-key schedule.
 
+  **Next generated control: stage-local evaluation keys (design, unrun).**
+  The plan-staging high-water mark was 426 MB, versus 3.00 GB after
+  importing keys and 3.96 GB sampled evaluator peak before QKV.
+  Target key lifetime first. Each 43-bit evaluation key carries
+  306,184,192 B of coefficients. The current nine-key registry carries
+  2,755,657,728 B. The proposed evaluator residency per phase is:
+
+  | Stage | Physical rotation steps | Relin | Coefficient bytes |
+  | --- | --- | --- | ---: |
+  | Input RMSNorm | 4, 32, 64, 256, 512, 2048 | yes | 2,143,289,344 |
+  | Dense QKV | 4, 32 | no | 612,368,384 |
+  | K/V and both Q repacks | -32, 1, 4, 2048 | no | 1,224,736,768 |
+  | Both attention heads and O | 4, 32, 64, 256, 512 | yes | 1,837,105,152 |
+  | Post RMSNorm and SwiGLU | 32, 64, 256, 512, 2048 | yes | 1,837,105,152 |
+
+  The packed attention plan already realizes logical 16 as four
+  rotations by 4 and logical 1024 as two by 512. Dense QKV stays at
+  stride 4 even on decode. Repack uses plaintext products, so it
+  needs no relin key. Repack both Qs before attention, keeping their
+  original head and O accumulation order; holding the second 42-tower
+  Q costs 84 MiB until used. This avoids reloading repack keys between
+  heads. Drop keys before importing replacements: 584 MiB less in
+  input norm, 2,044 MiB less during QKV, and at least 876 MiB less
+  in each subsequent stage. These are coefficient deltas, not RSS
+  predictions. The attention stage still owns the resident KV and
+  Q operands. Measure allocator retention at each transition.
+
+  Reuse the bounded coefficient writer/reader. One candidate backing
+  store is an evaluator-owned, unlinked temporary file with a fixed
+  nine-record layout and bounded I/O buffers. Spool once from the
+  existing stream without constructing all nine OpenFHE objects;
+  decode and validate each record before first use. Replay evaluation
+  keys only and never spill or reload the client secret key. Between
+  synchronous operators erase expired entries from the tagged map
+  and clear relin when absent from the next stage. Keep only the
+  intersection, with no copied key owners across transitions, and
+  assert the exact registry before resuming. Write 2,755,657,728 B to
+  scratch once; read 36 records (11,022,630,912 B), of which 27 are
+  reloads (8,266,973,184 B). Pipe key traffic stays at nine records.
+  These are logical bytes; filesystem caching and I/O time need
+  measurement. Keep scratch descriptor owner-scoped and close it with
+  the evaluator on failure or success. Preserve terminal-only reply
+  and the existing final key-registry emptiness check.
+
+  Second priority: retain whole-plan validation before admission but
+  materialize only each phase's dense QKV table if sampled memory
+  still warrants it. Future decode QKV tables alone total 33,685,504 B;
+  prefill's own dense table is 67,174,400 B and cannot be removed by
+  phasing. Keep packed-operator last-use retirement; the 671 live
+  towers traced for input norm represent 1,342 MiB of ciphertext
+  coefficients, so profile that stage before adding a new execution
+  schedule. Neither change should relax validation or alter precision.
+
+  Before native startup, exercise fixed record lengths, stage set
+  differences and failure cleanup with small mock records. In the
+  separately authorized one-thread generated run, report registry
+  counts and sampled RSS immediately before retirement, after retirement
+  and after import for each stage, plus I/O counts and times. Check that
+  weak references to erased evaluation-key objects have expired; an
+  empty registry alone does not prove deallocation. QKV must
+  run with just two rotation keys and no relin; final reply requires
+  empty registries, retired scratch and only terminal decryption.
+  Require parity across all three 4+2 phases and all 12,288 terminal
+  slots at the original `5e-5` tolerance, including padding, with
+  the same level and scale checks. Keep launch headroom 9,219,061,234 B,
+  ongoing reserve 1 GiB, sampled aggregate RSS cap 8 GiB, normal
+  pressure and zero swap growth. A pressure refusal or keys remaining
+  live beyond their stage fails the control; do not repeat the old
+  schedule. No checkpoint in this stage.
+
   An OpenMP build held the checkpoint, packed schedule, and admission
   limits fixed. On the same binary, the two-head control took
   643.93 s at one thread and 305.86 s at four threads (2.11× speedup).
