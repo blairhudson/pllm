@@ -703,11 +703,10 @@ pub(crate) fn matrix_reservation_bytes_for<C: AllocationContext>(
         Some(value) => value,
         None => return Err(Error::Resource),
     };
-    let t00 =
-        match size_of::<MatrixPartyFor<C>>().checked_add(size_of::<CommonMaskedFor<C, Ring>>()) {
-            Some(value) => value,
-            None => return Err(Error::Resource),
-        };
+    let t00 = match size_of::<MatrixPartyFor<C>>().checked_add(size_of::<CommonMaskedFor<C, Ring>>()) {
+        Some(value) => value,
+        None => return Err(Error::Resource),
+    };
     let t01 = match t00.checked_add(dt) {
         Some(value) => value,
         None => return Err(Error::Resource),
@@ -1201,10 +1200,7 @@ impl<C: AllocationContext> MatrixPartyFor<C> {
     // 8 nodes: 16 operand U + 8 named U + dt = 25 U; 8 Options + read = 9;
     // 8 node errors + dt read + native forwarding = 10.
     const TYPED_CALC: Option<usize> = 'inventory: {
-        let s0 = match matrix::party::PartyFor::<C>::NATIVE_CALC {
-            Some(value) => value,
-            None => break 'inventory None,
-        };
+        let s0 = match matrix::party::PartyFor::<C>::NATIVE_CALC { Some(value) => value, None => break 'inventory None };
         let padding1 = match align_of::<matrix::Spec>().checked_sub(1) {
             Some(value) => value,
             None => break 'inventory None,
@@ -1305,23 +1301,11 @@ impl<C: AllocationContext> MatrixPartyFor<C> {
             Ok(value) => value,
             Err(error) => return Err(error),
         };
-        let CommonMaskedFor {
-            backing,
-            binding,
-            role,
-            _kind: kind,
-            _lease: typed_lease,
-        } = common;
+        let CommonMaskedFor { backing, binding, role, _kind: kind, _lease: typed_lease } = common;
         match backing {
             CommonBackingFor::Matrix(original) => {
                 let native: matrix::party::OpaqueNative<C> = original.into_opaque();
-                let out: OpaqueTyped<C> = OpaqueTyped {
-                    native,
-                    binding,
-                    role,
-                    kind,
-                    typed_lease,
-                };
+                let out: OpaqueTyped<C> = OpaqueTyped { native, binding, role, kind, typed_lease };
                 Ok(out)
             }
             _ => {
@@ -2145,18 +2129,9 @@ mod reserved_adapter_tests {
             .unwrap();
         let (mask, [mut a, mut b]) = dealer
             .matrix_reserved_with(
-                [9; 32],
-                spec(),
-                x,
-                w,
-                edge(5, 24, false),
-                [10; 32],
-                MatrixRange::RequireSignedNoWrap,
-                original,
-                &mut |bytes| {
-                    bytes.fill(7);
-                    Ok(())
-                },
+                [9; 32], spec(), x, w, edge(5, 24, false), [10; 32],
+                MatrixRange::RequireSignedNoWrap, original,
+                &mut |bytes| { bytes.fill(7); Ok(()) },
             )
             .unwrap();
         let af = a.begin(x0, w0, &mut || false).unwrap();
@@ -2169,10 +2144,7 @@ mod reserved_adapter_tests {
         assert_eq!(typed_counter, root_counter);
         let opaque = a.finish_opaque(bf.as_bytes()).unwrap();
         let ordinary = b.finish(af.as_bytes()).unwrap();
-        assert_eq!(
-            opaque.typed_lease.budget.budget() as *const Budget,
-            typed_counter
-        );
+        assert_eq!(opaque.typed_lease.budget.budget() as *const Budget, typed_counter);
         assert_eq!(
             opaque.typed_lease.bytes,
             original_bytes - size_of::<MatrixPartyFor<OwnedBudgetContext>>(),
@@ -2184,14 +2156,8 @@ mod reserved_adapter_tests {
         drop(budget);
         drop((mask, a, b, af, bf, ordinary));
         let observer = weak.upgrade().unwrap();
-        assert!(std::ptr::eq(
-            opaque.typed_lease.budget.budget(),
-            observer.as_ref()
-        ));
-        assert_eq!(
-            opaque.typed_lease.budget.budget() as *const Budget,
-            root_counter
-        );
+        assert!(std::ptr::eq(opaque.typed_lease.budget.budget(), observer.as_ref()));
+        assert_eq!(opaque.typed_lease.budget.budget() as *const Budget, root_counter);
         drop(observer);
         drop(opaque);
         assert!(weak.upgrade().is_none());
@@ -2206,41 +2172,23 @@ mod reserved_adapter_tests {
             let baseline = budget.used_bytes();
             let (x, [x0, x1]) = root(&mut dealer, 3, false, 12, -4096);
             let (w, [w0, w1]) = root(&mut dealer, 4, true, 12, 4096);
-            let original = budget
-                .reserve(matrix_reservation_bytes(spec()).unwrap())
-                .unwrap();
-            let (mask, [mut a, mut b]) = dealer
-                .matrix_reserved_with(
-                    [9; 32],
-                    spec(),
-                    x,
-                    w,
-                    edge(5, 24, false),
-                    [10; 32],
-                    MatrixRange::RequireSignedNoWrap,
-                    original,
-                    &mut |bytes| {
-                        bytes.fill(7);
-                        Ok(())
-                    },
-                )
-                .unwrap();
+            let original = budget.reserve(matrix_reservation_bytes(spec()).unwrap()).unwrap();
+            let (mask, [mut a, mut b]) = dealer.matrix_reserved_with(
+                [9; 32], spec(), x, w, edge(5, 24, false), [10; 32],
+                MatrixRange::RequireSignedNoWrap, original,
+                &mut |bytes| { bytes.fill(7); Ok(()) },
+            ).unwrap();
             let af = a.begin(x0, w0, &mut || false).unwrap();
             let bf = b.begin(x1, w1, &mut || false).unwrap();
             let expected_lease = a.lease.as_ref().unwrap().bytes - size_of::<MatrixParty<'_>>();
             let expected_binding = a.output;
             let used = budget.used_bytes();
             // Any attempted allocation after begin would fail.
-            budget
-                .fail_after
-                .store(0, std::sync::atomic::Ordering::SeqCst);
+            budget.fail_after.store(0, std::sync::atomic::Ordering::SeqCst);
             if invalid {
                 assert!(matches!(a.finish_opaque(&[]), Err(Error::Domain)));
                 assert!(a.native.is_none());
-                assert_eq!(
-                    a.lease.as_ref().unwrap().bytes,
-                    size_of::<MatrixParty<'_>>()
-                );
+                assert_eq!(a.lease.as_ref().unwrap().bytes, size_of::<MatrixParty<'_>>());
                 b.cancel();
             } else {
                 let opaque = a.finish_opaque(bf.as_bytes()).unwrap();
@@ -2259,6 +2207,7 @@ mod reserved_adapter_tests {
     }
 }
 
+
 #[cfg(test)]
 mod opaque_finished_tests {
     use super::*;
@@ -2268,18 +2217,12 @@ mod opaque_finished_tests {
         use crate::shared_allocation::MAX_ALLOCATION_BYTES;
         let _serial = matrix::TEST_SERIAL.lock().unwrap();
         fn layout<T>(label: &str) -> usize {
-            println!(
-                "{label}: {} size={} align={}",
-                std::any::type_name::<T>(),
-                size_of::<T>(),
-                align_of::<T>()
-            );
+            println!("{label}: {} size={} align={}", std::any::type_name::<T>(),
+                size_of::<T>(), align_of::<T>());
             size_of::<T>()
         }
         #[derive(Default)]
-        struct Ledger {
-            bytes: usize,
-        }
+        struct Ledger { bytes: usize }
         impl Ledger {
             fn bytes(&mut self, label: &str, bytes: usize) {
                 println!("slot {label}: {bytes}");
@@ -2294,9 +2237,7 @@ mod opaque_finished_tests {
                 let slot = size.checked_add(slack).expect(label);
                 self.bytes(label, slot.checked_mul(count).expect(label));
             }
-            fn raw<T>(&mut self, label: &str) {
-                self.bytes(label, layout::<T>(label));
-            }
+            fn raw<T>(&mut self, label: &str) { self.bytes(label, layout::<T>(label)); }
         }
         fn reference_controller_existing_layout_terms() {
             // PARTIAL target-layout observations, not controller funding certification.
@@ -2326,10 +2267,7 @@ mod opaque_finished_tests {
             issuance.slots::<[u8; 32]>("A11/consumer-formation-parameter", 2);
             issuance.slots::<MatrixRange>("A11/range-formation-parameter", 2);
             issuance.slots::<Option<LeaseFor<C>>>("A11/reservation-formation-parameter", 2);
-            issuance.slots::<Option<matrix::party::IssuanceTicket>>(
-                "A11/ticket-formation-parameter",
-                2,
-            );
+            issuance.slots::<Option<matrix::party::IssuanceTicket>>("A11/ticket-formation-parameter", 2);
             issuance.slot::<MatrixIssuedFor<C>>("A11/local-tuple");
             issuance.slots::<Result<MatrixIssuedFor<C>, Error>>("A11/return-receiver", 2);
             issuance.slot::<DealerMaskFor<C, Ring>>("A11/destructured-mask");
@@ -2353,36 +2291,24 @@ mod opaque_finished_tests {
             let mut validation = Ledger::default();
             // validation-census.md DimensionsBody: selected non-closure terms ONLY.
             validation.slot::<std::ops::RangeInclusive<u8>>("V/DimensionsBody/bits-range");
-            validation
-                .slots::<&std::ops::RangeInclusive<u8>>("V/DimensionsBody/bits-range-reference", 2);
+            validation.slots::<&std::ops::RangeInclusive<u8>>("V/DimensionsBody/bits-range-reference", 2);
             validation.slots::<&u8>("V/DimensionsBody/bits-reference", 2);
-            validation
-                .slots::<std::slice::Iter<'_, usize>>("V/DimensionsBody/iter-return-receiver", 2);
-            validation.slots::<&mut std::slice::Iter<'_, usize>>(
-                "V/DimensionsBody/any-iterator-reference",
-                2,
-            );
+            validation.slots::<std::slice::Iter<'_, usize>>("V/DimensionsBody/iter-return-receiver", 2);
+            validation.slots::<&mut std::slice::Iter<'_, usize>>("V/DimensionsBody/any-iterator-reference", 2);
             // L: actual array and iterator layouts, NOT component-size sums.
             validation.slots::<[i128; 2]>("V/L/endpoint-arrays", 3);
             validation.slots::<[i128; 2]>("V/L/into-iter-array-boundaries", 6);
             validation.slots::<std::array::IntoIter<i128, 2>>("V/L/into-iter-return-receiver", 6);
             validation.slots::<std::array::IntoIter<i128, 2>>("V/L/named-loop-iterators", 3);
-            validation
-                .slots::<&mut std::array::IntoIter<i128, 2>>("V/L/next-receiver-boundaries", 18);
+            validation.slots::<&mut std::array::IntoIter<i128, 2>>("V/L/next-receiver-boundaries", 18);
             validation.slots::<Option<i128>>("V/L/next-return-receiver", 18);
-            println!(
-                "validation selected range/iterator terms ONLY: {}",
-                validation.bytes
-            );
+            println!("validation selected range/iterator terms ONLY: {}", validation.bytes);
             // Other validation terms, exact source closures and proposed controller/
             // payer/quote/root records remain unmeasured here; no stand-ins allowed.
             // Vec/Arc header layouts never establish original backing capacities.
         }
         fn sum(values: &[usize]) -> usize {
-            values
-                .iter()
-                .try_fold(0usize, |n, &v| n.checked_add(v))
-                .unwrap()
+            values.iter().try_fold(0usize, |n, &v| n.checked_add(v)).unwrap()
         }
         fn node(ledger: &mut Ledger, label: &str) {
             println!("checked node {label}");
@@ -2403,8 +2329,8 @@ mod opaque_finished_tests {
             geometry.raw::<Result<Geometry, Error>>("producer/mapped-geometry-result");
             layout::<Geometry>("geometry/record");
             layout::<GeometryError>("geometry/error");
-            let dimensions_phase =
-                layout::<[usize; 3]>("helper/dimensions-elements").max(geometry.bytes);
+            let dimensions_phase = layout::<[usize; 3]>("helper/dimensions-elements")
+                .max(geometry.bytes);
             let mut ledger = Ledger::default();
             ledger.raw::<matrix::Spec>("helper/dimensions-input");
             ledger.raw::<Result<Q, Error>>("producer/dimensions-result");
@@ -2454,22 +2380,16 @@ mod opaque_finished_tests {
             node(&mut ledger, "n30:all-allocators");
             ledger.slot::<Error>("error/combined-cap");
             ledger.slot::<matrix::party::Resources>("receiver/named-out");
-            ledger.slot::<Result<matrix::party::Resources, Error>>(
-                "producer/context-resources-return",
-            );
+            ledger.slot::<Result<matrix::party::Resources, Error>>("producer/context-resources-return");
             ledger.slot::<Result<matrix::party::Resources, Error>>("receiver/public-forwarding");
-            ledger.slot::<Result<matrix::party::Resources, Error>>(
-                "producer/public-resources-return",
-            );
+            ledger.slot::<Result<matrix::party::Resources, Error>>("producer/public-resources-return");
             ledger.slot::<Result<matrix::party::Resources, Error>>("receiver/public-caller");
             ledger.slot::<[usize; 2]>("producer/party-macs-array");
             ledger.slot::<bool>("operand/cap-comparison");
             ledger.bytes
         }
         fn typed_calculation() -> usize {
-            let mut ledger = Ledger {
-                bytes: native_calculation(),
-            };
+            let mut ledger = Ledger { bytes: native_calculation() };
             ledger.slot::<matrix::Spec>("helper/public-matrix-reservation-input");
             ledger.slot::<matrix::Spec>("helper/context-matrix-reservation-input");
             ledger.slot::<matrix::party::Resources>("receiver/native-resources");
@@ -2493,11 +2413,9 @@ mod opaque_finished_tests {
         }
         fn transfer_slots<C: AllocationContext>() -> usize {
             let mut ledger = Ledger::default();
-            ledger
-                .slot::<Result<CommonMaskedFor<C, Ring>, Error>>("producer/finish-closure-return");
+            ledger.slot::<Result<CommonMaskedFor<C, Ring>, Error>>("producer/finish-closure-return");
             ledger.slot::<Result<CommonMaskedFor<C, Ring>, Error>>("receiver/finish-named-result");
-            ledger
-                .slot::<Result<CommonMaskedFor<C, Ring>, Error>>("producer/finish-function-return");
+            ledger.slot::<Result<CommonMaskedFor<C, Ring>, Error>>("producer/finish-function-return");
             ledger.slot::<Result<CommonMaskedFor<C, Ring>, Error>>("receiver/finish_opaque");
             ledger.slot::<CommonMaskedFor<C, Ring>>("receiver/common");
             ledger.slot::<CommonBackingFor<C>>("destructure/backing");
@@ -2517,13 +2435,8 @@ mod opaque_finished_tests {
             ledger.bytes
         }
         fn spec() -> matrix::Spec {
-            matrix::Spec {
-                bits: 50,
-                rows: 1,
-                inner: 1,
-                columns: 1,
-                layout: matrix::MatrixLayout::InputOutput,
-            }
+            matrix::Spec { bits: 50, rows: 1, inner: 1, columns: 1,
+                layout: matrix::MatrixLayout::InputOutput }
         }
         fn source() -> SourceIdentity {
             SourceIdentity::new([11; 32], [12; 32], approved_implementation())
@@ -2536,31 +2449,16 @@ mod opaque_finished_tests {
                 Numeric::new(50, f, Interpretation::Signed).unwrap(),
                 Representation::CommonAdditiveMasked,
                 private.then_some(WeightVisibility::Private),
-            )
-            .unwrap()
+            ).unwrap()
         }
-        fn root<C: AllocationContext>(
-            d: &mut LocalDealerFor<C>,
-            id: u8,
-            private: bool,
-            value: i64,
-        ) -> (DealerMaskFor<C, Ring>, [CommonMaskedFor<C, Ring>; 2]) {
-            d.prepare_root(
-                edge(id, 12, private),
-                BoundRange::new(-8192, 8192).unwrap(),
-                [9; 32],
-            )
-            .unwrap()
-            .encode(&[value])
-            .unwrap()
+        fn root<C: AllocationContext>(d: &mut LocalDealerFor<C>, id: u8, private: bool, value: i64)
+            -> (DealerMaskFor<C, Ring>, [CommonMaskedFor<C, Ring>; 2])
+        {
+            d.prepare_root(edge(id, 12, private), BoundRange::new(-8192, 8192).unwrap(), [9; 32])
+                .unwrap().encode(&[value]).unwrap()
         }
         #[derive(Clone, Copy)]
-        struct Expected {
-            party: usize,
-            retained: usize,
-            native_retained: usize,
-            total: usize,
-        }
+        struct Expected { party: usize, retained: usize, native_retained: usize, total: usize }
         fn expected<C: AllocationContext>() -> Expected {
             println!("typed context {}", std::any::type_name::<C>());
             layout::<CommonMaskedFor<C, Ring>>("typed/G");
@@ -2569,27 +2467,16 @@ mod opaque_finished_tests {
             layout::<OpaqueTyped<C>>("typed/T");
             let dt = transfer_slots::<C>();
             assert_eq!(MatrixPartyFor::<C>::FINISHED_TRANSFER_BYTES, Some(dt));
-            assert_eq!(
-                matrix::party::PartyFor::<C>::NATIVE_CALC,
-                Some(native_calculation())
-            );
+            assert_eq!(matrix::party::PartyFor::<C>::NATIVE_CALC, Some(native_calculation()));
             assert_eq!(MatrixPartyFor::<C>::TYPED_CALC, Some(typed_calculation()));
             let retained = sum(&[size_of::<CommonMaskedFor<C, Ring>>(), dt]);
             let party = sum(&[size_of::<MatrixPartyFor<C>>(), retained]);
             // Native quote is a composed component, independently validated by
             // current_native_slot_funding. This test cannot inspect N's fields.
             let native = matrix::party::resources_for_context::<C>(spec()).unwrap();
-            let frame = sum(&[
-                native.frame_bytes,
-                size_of::<matrix::party::FrameFor<C>>(),
-                64,
-            ]);
-            let native_retained = native
-                .party_reservation_bytes
-                .checked_sub(frame)
-                .unwrap()
-                .checked_sub(size_of::<matrix::party::PartyFor<C>>())
-                .unwrap();
+            let frame = sum(&[native.frame_bytes, size_of::<matrix::party::FrameFor<C>>(), 64]);
+            let native_retained = native.party_reservation_bytes.checked_sub(frame).unwrap()
+                .checked_sub(size_of::<matrix::party::PartyFor<C>>()).unwrap();
             let mut incremental = Ledger::default();
             incremental.bytes("owner/left-typed-party-and-slots", party);
             incremental.bytes("owner/right-typed-party-and-slots", party);
@@ -2598,19 +2485,12 @@ mod opaque_finished_tests {
             incremental.raw::<DealerMaskFor<C, Ring>>("owner/output-dealer-mask");
             let total = sum(&[native.reservation_bytes, incremental.bytes]);
             assert_eq!(matrix_reservation_bytes_for::<C>(spec()).unwrap(), total);
-            Expected {
-                party,
-                retained,
-                native_retained,
-                total,
-            }
+            Expected { party, retained, native_retained, total }
         }
         fn transfer<C: AllocationContext>(
-            mask: DealerMaskFor<C, Ring>,
-            [mut a, mut b]: [MatrixPartyFor<C>; 2],
+            mask: DealerMaskFor<C, Ring>, [mut a, mut b]: [MatrixPartyFor<C>; 2],
             [x0, x1]: [CommonMaskedFor<C, Ring>; 2],
-            [w0, w1]: [CommonMaskedFor<C, Ring>; 2],
-            expected: Expected,
+            [w0, w1]: [CommonMaskedFor<C, Ring>; 2], expected: Expected,
         ) -> OpaqueTyped<C> {
             assert_eq!(a.lease.as_ref().unwrap().bytes, expected.party);
             assert_eq!(b.lease.as_ref().unwrap().bytes, expected.party);
@@ -2620,41 +2500,20 @@ mod opaque_finished_tests {
             let af = a.begin(x0, w0, &mut || false).unwrap();
             let bf = b.begin(x1, w1, &mut || false).unwrap();
             assert_eq!(a.lease.as_ref().unwrap().bytes, expected.party);
-            a.lease
-                .as_ref()
-                .unwrap()
-                .budget
-                .budget()
-                .fail_after
-                .store(0, std::sync::atomic::Ordering::SeqCst);
+            a.lease.as_ref().unwrap().budget.budget().fail_after.store(0, std::sync::atomic::Ordering::SeqCst);
             let used = a.lease.as_ref().unwrap().budget.budget().used_bytes();
-            let updates = a
-                .lease
-                .as_ref()
-                .unwrap()
-                .budget
-                .budget()
-                .test_accounting_updates();
+            let updates = a.lease.as_ref().unwrap().budget.budget().test_accounting_updates();
             let opaque = a.finish_opaque(bf.as_bytes()).unwrap();
             assert_eq!(opaque.typed_lease.budget.budget().used_bytes(), used);
-            assert_eq!(
-                opaque.typed_lease.budget.budget().test_accounting_updates(),
-                updates
-            );
+            assert_eq!(opaque.typed_lease.budget.budget().test_accounting_updates(), updates);
             assert_eq!(opaque.binding, binding);
             assert_eq!(opaque.role, role);
             assert_eq!(opaque.typed_lease.budget.budget() as *const Budget, counter);
             assert_eq!(opaque.typed_lease.bytes, expected.retained);
-            assert_eq!(
-                a.lease.as_ref().unwrap().bytes,
-                size_of::<MatrixPartyFor<C>>()
-            );
+            assert_eq!(a.lease.as_ref().unwrap().bytes, size_of::<MatrixPartyFor<C>>());
             let ordinary = b.finish(af.as_bytes()).unwrap();
             assert_eq!(ordinary._lease.bytes, expected.retained);
-            assert_eq!(
-                b.lease.as_ref().unwrap().bytes,
-                size_of::<MatrixPartyFor<C>>()
-            );
+            assert_eq!(b.lease.as_ref().unwrap().bytes, size_of::<MatrixPartyFor<C>>());
             drop((mask, a, b, af, bf, ordinary));
             opaque
         }
@@ -2673,47 +2532,20 @@ mod opaque_finished_tests {
             let mut dealer = LocalDealer::new(source(), [1; 32], [2; 32], &budget).unwrap();
             let (x, xc) = root(&mut dealer, 3, false, -4096);
             let (w, wc) = root(&mut dealer, 4, true, 4096);
-            let original = budget
-                .reserve(borrowed.total.checked_sub(usize::from(short)).unwrap())
-                .unwrap();
+            let original = budget.reserve(borrowed.total.checked_sub(usize::from(short)).unwrap()).unwrap();
             // Fill all remaining capacity, proving exact admission uses only the
             // original slice; this blocker is test-only, never workload authority.
-            let blocker = budget
-                .reserve(
-                    MAX_ALLOCATION_BYTES
-                        .checked_sub(budget.used_bytes())
-                        .unwrap(),
-                )
-                .unwrap();
-            if short {
-                budget
-                    .fail_after
-                    .store(0, std::sync::atomic::Ordering::SeqCst);
-            }
+            let blocker = budget.reserve(MAX_ALLOCATION_BYTES.checked_sub(budget.used_bytes()).unwrap()).unwrap();
+            if short { budget.fail_after.store(0, std::sync::atomic::Ordering::SeqCst); }
             let mut draws = 0;
-            let result = dealer.matrix_reserved_with(
-                [9; 32],
-                spec(),
-                x,
-                w,
-                edge(5, 24, false),
-                [10; 32],
-                MatrixRange::RequireSignedNoWrap,
-                original,
-                &mut |bytes| {
-                    draws += 1;
-                    bytes.fill(7);
-                    Ok(())
-                },
-            );
+            let result = dealer.matrix_reserved_with([9; 32], spec(), x, w, edge(5, 24, false),
+                [10; 32], MatrixRange::RequireSignedNoWrap, original,
+                &mut |bytes| { draws += 1; bytes.fill(7); Ok(()) });
             drop(blocker);
             if short {
                 assert!(matches!(result, Err(Error::Resource)));
                 assert_eq!(draws, 0);
-                assert_eq!(
-                    budget.fail_after.load(std::sync::atomic::Ordering::SeqCst),
-                    0
-                );
+                assert_eq!(budget.fail_after.load(std::sync::atomic::Ordering::SeqCst), 0);
                 drop((xc, wc, dealer));
                 assert_eq!(budget.used_bytes(), 0);
             } else {
@@ -2722,10 +2554,7 @@ mod opaque_finished_tests {
                 let opaque = transfer(mask, parties, xc, wc, borrowed);
                 assert!(std::ptr::eq(opaque.typed_lease.budget, &budget));
                 drop(dealer);
-                assert_eq!(
-                    budget.used_bytes(),
-                    sum(&[borrowed.retained, borrowed.native_retained])
-                );
+                assert_eq!(budget.used_bytes(), sum(&[borrowed.retained, borrowed.native_retained]));
                 drop(opaque);
                 assert_eq!(budget.used_bytes(), 0);
             }
@@ -2737,49 +2566,18 @@ mod opaque_finished_tests {
             let mut dealer = OwnedLocalDealer::new(source(), [1; 32], [2; 32], &budget).unwrap();
             let (x, xc) = root(&mut dealer, 3, false, -4096);
             let (w, wc) = root(&mut dealer, 4, true, 4096);
-            let original = budget
-                .reserve_native(owned.total.checked_sub(usize::from(short)).unwrap())
-                .unwrap();
-            let blocker = budget
-                .reserve_native(
-                    MAX_ALLOCATION_BYTES
-                        .checked_sub(budget.budget().used_bytes())
-                        .unwrap(),
-                )
-                .unwrap();
-            if short {
-                budget
-                    .budget()
-                    .fail_after
-                    .store(0, std::sync::atomic::Ordering::SeqCst);
-            }
+            let original = budget.reserve_native(owned.total.checked_sub(usize::from(short)).unwrap()).unwrap();
+            let blocker = budget.reserve_native(MAX_ALLOCATION_BYTES.checked_sub(budget.budget().used_bytes()).unwrap()).unwrap();
+            if short { budget.budget().fail_after.store(0, std::sync::atomic::Ordering::SeqCst); }
             let mut draws = 0;
-            let result = dealer.matrix_reserved_with(
-                [9; 32],
-                spec(),
-                x,
-                w,
-                edge(5, 24, false),
-                [10; 32],
-                MatrixRange::RequireSignedNoWrap,
-                original,
-                &mut |bytes| {
-                    draws += 1;
-                    bytes.fill(7);
-                    Ok(())
-                },
-            );
+            let result = dealer.matrix_reserved_with([9; 32], spec(), x, w, edge(5, 24, false),
+                [10; 32], MatrixRange::RequireSignedNoWrap, original,
+                &mut |bytes| { draws += 1; bytes.fill(7); Ok(()) });
             drop(blocker);
             if short {
                 assert!(matches!(result, Err(Error::Resource)));
                 assert_eq!(draws, 0);
-                assert_eq!(
-                    budget
-                        .budget()
-                        .fail_after
-                        .load(std::sync::atomic::Ordering::SeqCst),
-                    0
-                );
+                assert_eq!(budget.budget().fail_after.load(std::sync::atomic::Ordering::SeqCst), 0);
                 drop((xc, wc, dealer));
                 assert_eq!(budget.budget().used_bytes(), bootstrap);
             } else {
@@ -2789,10 +2587,7 @@ mod opaque_finished_tests {
                 assert_eq!(opaque.typed_lease.budget.budget() as *const Budget, counter);
                 drop((dealer, budget));
                 let observer = weak.upgrade().unwrap();
-                assert_eq!(
-                    observer.used_bytes(),
-                    sum(&[fixed, owned.retained, owned.native_retained])
-                );
+                assert_eq!(observer.used_bytes(), sum(&[fixed, owned.retained, owned.native_retained]));
                 drop(opaque);
                 assert_eq!(observer.used_bytes(), fixed);
                 drop(observer);
@@ -2802,47 +2597,21 @@ mod opaque_finished_tests {
         let mut overflow = spec();
         overflow.rows = usize::MAX;
         overflow.inner = 2;
-        assert!(matches!(
-            matrix_reservation_bytes_for::<&Budget>(overflow),
-            Err(Error::Resource)
-        ));
-        assert!(matches!(
-            matrix_reservation_bytes_for::<OwnedBudgetContext>(overflow),
-            Err(Error::Resource)
-        ));
+        assert!(matches!(matrix_reservation_bytes_for::<&Budget>(overflow), Err(Error::Resource)));
+        assert!(matches!(matrix_reservation_bytes_for::<OwnedBudgetContext>(overflow), Err(Error::Resource)));
         {
             let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
             let mut dealer = LocalDealer::new(source(), [1; 32], [2; 32], &budget).unwrap();
             let (x, xc) = root(&mut dealer, 3, false, -4096);
             let (w, wc) = root(&mut dealer, 4, true, 4096);
             let original = budget.reserve(borrowed.total).unwrap();
-            budget
-                .fail_after
-                .store(0, std::sync::atomic::Ordering::SeqCst);
+            budget.fail_after.store(0, std::sync::atomic::Ordering::SeqCst);
             let mut draws = 0;
-            assert!(matches!(
-                dealer.matrix_reserved_with(
-                    [9; 32],
-                    overflow,
-                    x,
-                    w,
-                    edge(5, 24, false),
-                    [10; 32],
-                    MatrixRange::RequireSignedNoWrap,
-                    original,
-                    &mut |bytes| {
-                        draws += bytes.len();
-                        bytes.fill(7);
-                        Ok(())
-                    }
-                ),
-                Err(Error::Resource)
-            ));
+            assert!(matches!(dealer.matrix_reserved_with([9; 32], overflow, x, w,
+                edge(5, 24, false), [10; 32], MatrixRange::RequireSignedNoWrap, original,
+                &mut |bytes| { draws += bytes.len(); bytes.fill(7); Ok(()) }), Err(Error::Resource)));
             assert_eq!(draws, 0);
-            assert_eq!(
-                budget.fail_after.load(std::sync::atomic::Ordering::SeqCst),
-                0
-            );
+            assert_eq!(budget.fail_after.load(std::sync::atomic::Ordering::SeqCst), 0);
             drop((dealer, xc, wc));
             assert_eq!(budget.used_bytes(), 0);
         }
@@ -2852,37 +2621,13 @@ mod opaque_finished_tests {
             let (x, xc) = root(&mut dealer, 3, false, -4096);
             let (w, wc) = root(&mut dealer, 4, true, 4096);
             let original = budget.reserve_native(owned.total).unwrap();
-            budget
-                .budget()
-                .fail_after
-                .store(0, std::sync::atomic::Ordering::SeqCst);
+            budget.budget().fail_after.store(0, std::sync::atomic::Ordering::SeqCst);
             let mut draws = 0;
-            assert!(matches!(
-                dealer.matrix_reserved_with(
-                    [9; 32],
-                    overflow,
-                    x,
-                    w,
-                    edge(5, 24, false),
-                    [10; 32],
-                    MatrixRange::RequireSignedNoWrap,
-                    original,
-                    &mut |bytes| {
-                        draws += bytes.len();
-                        bytes.fill(7);
-                        Ok(())
-                    }
-                ),
-                Err(Error::Resource)
-            ));
+            assert!(matches!(dealer.matrix_reserved_with([9; 32], overflow, x, w,
+                edge(5, 24, false), [10; 32], MatrixRange::RequireSignedNoWrap, original,
+                &mut |bytes| { draws += bytes.len(); bytes.fill(7); Ok(()) }), Err(Error::Resource)));
             assert_eq!(draws, 0);
-            assert_eq!(
-                budget
-                    .budget()
-                    .fail_after
-                    .load(std::sync::atomic::Ordering::SeqCst),
-                0
-            );
+            assert_eq!(budget.budget().fail_after.load(std::sync::atomic::Ordering::SeqCst), 0);
             drop((dealer, xc, wc));
             assert_eq!(budget.budget().used_bytes(), bootstrap);
         }
@@ -2897,28 +2642,17 @@ mod opaque_finished_tests {
         send_sync::<OpaqueTyped<OwnedBudgetContext>>();
         fn check<C: AllocationContext>() {
             let spec = matrix::Spec {
-                bits: 50,
-                rows: 1,
-                inner: 1,
-                columns: 1,
+                bits: 50, rows: 1, inner: 1, columns: 1,
                 layout: matrix::MatrixLayout::OutputInput,
             };
             let native = matrix::party::resources_for_context::<C>(spec).unwrap();
             let dt = MatrixPartyFor::<C>::FINISHED_TRANSFER_BYTES.unwrap();
-            assert_eq!(
-                matrix_reservation_bytes_for::<C>(spec).unwrap(),
+            assert_eq!(matrix_reservation_bytes_for::<C>(spec).unwrap(),
                 native.reservation_bytes
-                    + 2 * (size_of::<MatrixPartyFor<C>>()
-                        + size_of::<CommonMaskedFor<C, Ring>>()
-                        + dt)
-                    + 8 * native.output_elements
-                    + ALLOCATOR
-                    + size_of::<DealerMaskFor<C, Ring>>()
-            );
-            assert!(
-                MatrixPartyFor::<C>::TYPED_CALC.unwrap()
-                    > matrix::party::PartyFor::<C>::NATIVE_CALC.unwrap()
-            );
+                + 2 * (size_of::<MatrixPartyFor<C>>() + size_of::<CommonMaskedFor<C, Ring>>() + dt)
+                + 8 * native.output_elements + ALLOCATOR + size_of::<DealerMaskFor<C, Ring>>());
+            assert!(MatrixPartyFor::<C>::TYPED_CALC.unwrap()
+                > matrix::party::PartyFor::<C>::NATIVE_CALC.unwrap());
         }
         check::<&Budget>();
         check::<OwnedBudgetContext>();
