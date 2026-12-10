@@ -397,19 +397,46 @@ coordinate guard is never a premise for a candidate certificate. Missing
 gamma and validly encoded but overflowing gamma must fail in compile. The
 test owns no dealer, holder or material endpoint.
 
-Next **source-bound** native command, with `CARGO_TARGET_DIR` and `TMPDIR`
+Frozen `3d1a3fd3` source-bound validation passed (1 test, 0.30 s after a
+92 s clean build): one layer, width 2, vocabulary 3, initial 1 / padded 2 /
+selections 2. The compile and scan kernel and record counts agreed. A
+different source at the same layout failed at the scan manifest check;
+missing gamma and signed-A50 gamma whose raw affine product overflows failed
+in compile. No material or endpoint was created.
+
+| Generated BatchV1 / FrozenWindow quote | Result |
+| --- | ---: |
+| Records / frames per holder | 4,037 / 951 |
+| Largest / cumulative packet bound per holder (bytes) | 43,256 / 3,975,644 |
+| Tape / replay guard per holder (bytes) | 4,137,124 / 270,336 |
+| Three source owners / scratch with reserve (bytes) | 3,264 / 2,156,301,832 |
+| Combined native/batch reservation (bytes) | 25,636,570 |
+| Batch native / Python overlap (bytes) | 2,123,888 / 11,014,144 |
+| Native / Python receive per holder (bytes) | 101,912 / 655,360 |
+| Work / local compile and scan (s) | 87,450,958 / 0.092978 and 0.100832 |
+| Dealer 40 Mbps tape serialization / one 40 ms RTT per frame estimates (s) | 1.654850 / 38.040000 |
+
+Pressure stayed normal and swapouts stayed at 92,303,281. Scratch was empty,
+and detached checkout, disposable Cargo target and scratch were removed.
+Evidence: `target/fusefss-3d1a3fd3.fPY91rq9/validation.log`.
+
+Next **generated sealed-source terminal** command, with `CARGO_TARGET_DIR` and `TMPDIR`
 pointed at fresh disposable paths after the native slot is free:
 
 ```sh
 RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
-  -p pllm-compiler --lib exact_energy_source_bound_compile_scan -- --nocapture
+  -p pllm-compiler --lib exact_energy_sealed_source_quote_terminal -- --nocapture
 ```
 
-This packet freezes the assertions, not their native results. Its scan uses
-real `BatchV1` and `FrozenWindow` owners and emits a complete quote only after
-kernel and record counts agree. Before freeze, the 19 generated reference
-cases, existing tape framing/ceiling regression, formatting and diff checks
-passed. Disk numbers are the Decoder v2
+This packet exercises `SourceBuilder::append`, `append_rotary`, consuming
+`seal_source`, and the existing `compile_ownership` gate before deliberately
+entering the test-only candidate compile/scan. It rejects incomplete input
+at seal and asserts parity with the recorded program and transport price.
+The terminal returns scalar prices and digests, not the program, transport
+admission, or an executable SDK descriptor. It requires a separate native
+validation slot. Before freeze, 19 generated reference cases, one tape
+pricing regression, Rust formatting, and scoped diff checks passed. Disk
+numbers above are the Decoder v2
 external-AAD formula from `MaterialTape.price` applied to actual scan counts,
 plus two guards, three source owners and the free-space reserve. The native
 scan peak already includes native receive and native/Python batch. It prints
@@ -417,16 +444,56 @@ Python receive separately and does not claim a process/RSS price. Quote
 compile and scan time are local wall time for this fixture. Tape serialization
 and serialized round latency are separate estimates, not request elapsed time.
 
-**Full-width follow-up:** reuse the funded source qualification lifetime
-from `examples/papers/fusefss_resource_quote.py` with a sealed full-geometry
-source and the same candidate compile/scan. The existing Python
-`describe_tensor` launcher cannot select the test-only profile; its
-`compare-linear` arms are legacy floors, and a completed description is not
-the transport scan. Pass the full scan's scalar counts and window
-reservations to `price_transport` for a whole-topology quote. Keep the first
-hard refusal; partial counters cannot price a complete tape. Full-width
-source facts, scan totals, Python/process peak, and online deadline remain
-unpriced.
+**Pinned full-width packet is blocked:** the repository lacks a funded,
+descriptor-backed pinned import bridge into this private terminal.
+`runtime/source_io.py::_read_range` opens the path for each frame and
+compares `lstat`/`stat`/`fstat` identity; its source lock hashes a separate
+open. This is not a digest and import on the same retained descriptor.
+`fusefss_qwen_oracle.py` hashes and parses on one descriptor but consumes
+private prefixes and is not the bounded source importer. The Python native
+`describe_tensor` terminal cannot select the candidate and cannot run its
+transport scan. Do not repurpose either command as the candidate quote.
+
+Review requirements for the missing bridge:
+
+1. Reuse the exact local revision and config/checkpoint/source-lock pins in
+   `runtime/fss_benchmark_audit.py`. Bound config (16 KiB), file count, weight
+   file length and Safetensors header using the existing source inventory
+   limits. Hash raw config and parse those same bytes; hash weights and read
+   the header and all requested ranges on the same retained regular-file
+   descriptor. Check identity before and after both passes. Validate tensor
+   names, layouts, shapes, dtype and ranges against the native inventory;
+   feed at most `import::MAX_FRAME_BYTES` (64 KiB) per ordered append. Use
+   the existing rotary procedure, padded rows zero and one, and seal only
+   after all pin and identity checks. Verify the original source-lock
+   membership and hashes, including its tokenizer entry; no tokenizer
+   instance or private prefix is needed to derive all-vocabulary facts.
+2. Fund one immutable source owner through retirement using the existing
+   `_funded_source_qualification` lifetime and `SourcePhaseAdmission`.
+   At pinned geometry the source-only native scratch floor is
+   3,973,580,800 + 2 GiB = 6,121,064,448 bytes. The geometry-only
+   ingest/compile quotes above exclude external reader/monitor owners; for
+   the loaded source use `compile_ownership` and its actual phase and
+   retained-owner bounds. Install `ExecutionResourceScope` before the first
+   pin read (the funded lifetime's watchdog starts after resolve); keep
+   5 GiB launch / 1 GiB ongoing, 8 GiB aggregate RSS, normal pressure and no
+   swapout growth through cleanup. Use an external 600 s source-quote
+   command deadline plus cooperative cancellation at frame/phase boundaries.
+   Do not apply a 4 KiB process-wide `RLIMIT_FSIZE` to the importer: that
+   would also cap legitimate source backing writes. Bound the separate
+   result channel to 4 KiB and emit only closed stage/reason or public price
+   scalars after retirement.
+3. Require width 896, vocab 151,936, 24 layers and 49 RMS sites across
+   both two-row selections (196 total visits). Run fresh candidate compile
+   with the Decoder work ceiling `2^38`, then `BatchV1`/`FrozenWindow` scan,
+   preserving the first refusal and its public stage. The tree's admissible
+   energy and actual gamma are rechecked at every site, including final RMS,
+   with subsequent affine/projection and producer facts derived by the
+   existing source-bound ledger. On a complete scan pass counts and window
+   reservations to `price_transport`; partial counters cannot price a
+   complete tape. No checkpoint-bearing command is frozen until that
+   bridge is implemented, reviewed, and separately authorized. Full-width
+   facts, scan totals, process peak and trained deadline remain unpriced.
 
 * **Disk:** price each Decoder v2 tape with `MaterialTape.price` (maximum
   packet, cumulative packet bytes and single whole-request record count; 40

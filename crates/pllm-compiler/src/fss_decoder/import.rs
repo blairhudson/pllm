@@ -231,7 +231,7 @@ pub struct CompileOwnership {
     pub schedule_retained_owner_bound: usize,
 }
 
-fn compile_ownership(
+pub(super) fn compile_ownership(
     plan: &pllm_models::DecoderPlan,
     source: &Source,
     phases: sdk::SourcePhaseAdmission,

@@ -2,6 +2,7 @@
 use super::*;
 use crate::fss_decoder::{
     channel::{ClientRequest, Manifest, Request},
+    import::{compile_ownership, SourceBuilder},
     program::Code,
     runtime::tests::dense_fixture,
     source::TensorImport,
@@ -112,10 +113,17 @@ struct CandidateQuote(Program);
 
 impl CandidateQuote {
     fn compile(semantic: &DecoderPlan, source: Source) -> Result<Self, Error> {
+        Self::compile_context(semantic, source).map_err(|failure| failure.error)
+    }
+
+    fn compile_context(
+        semantic: &DecoderPlan,
+        source: Source,
+    ) -> Result<Self, crate::fss_decoder::AdmissionFailure<Error>> {
         if source.capacity() != Capacity::Decoder || source.disk_backing()?.is_empty() {
-            return Err(Error::Context);
+            return Err(Error::Context.into());
         }
-        let program = Program::compile_with_schedule(
+        let program = Program::compile_with_schedule_context(
             semantic,
             source.with_generated_exact_energy(),
             2,
@@ -139,6 +147,173 @@ impl CandidateQuote {
             MaterialReceive::FrozenWindow,
         )
     }
+}
+
+/// Test-only terminal for a bounded source stream. Successful sealing is not
+/// proof of checkpoint provenance; that belongs to the caller's pinned reader.
+fn scan_imported_candidate(
+    builder: SourceBuilder,
+) -> Result<ImportedCandidatePrice, ImportedCandidateRefusal> {
+    use ImportedCandidateRefusal::*;
+
+    let imported = builder.seal_source().map_err(Seal)?;
+    if imported.outputs != 2
+        || imported.resolved.is_some()
+        || imported.numeric_profile != crate::fss_decoder::sdk::DENSE_ROPE_CHECKED_NUMERIC
+    {
+        return Err(Binding);
+    }
+    let ownership =
+        compile_ownership(&imported.plan, &imported.source, imported.phases).map_err(Ownership)?;
+    let quote =
+        CandidateQuote::compile_context(&imported.plan, imported.source).map_err(Compile)?;
+    let binding = QuoteBinding::of(&quote.0);
+    if binding.profile != crate::fss_decoder::sdk::GENERATED_EXACT_ENERGY_NUMERIC
+        || binding.layout.0 != 1
+        || binding.layout.1 != 2
+        || binding.layout.2 != 2
+    {
+        return Err(Binding);
+    }
+    let resources = quote.0.resources();
+    if resources.metadata_bytes < ownership.schedule_metadata_credit_floor {
+        return Err(Binding);
+    }
+    let source_disk_bytes = quote.0.source_disk_bytes();
+    // No additional descriptor or semantic plan lives through the scan.
+    drop(imported.plan);
+    let scan = quote.scan(binding).map_err(Scan)?;
+    if scan.kernels() != resources.kernels
+        || scan.primitive_requests_per_party() != resources.primitive_requests_per_party
+    {
+        return Err(Counts);
+    }
+    let batch = scan.delivery_batch().ok_or(Counts)?;
+    let receive = scan.material_receive().ok_or(Counts)?;
+    Ok(ImportedCandidatePrice {
+        binding,
+        input_digest: imported.input_digest,
+        source_disk_bytes,
+        phases: ownership.phases,
+        resources,
+        records: scan.primitive_requests_per_party(),
+        largest_packet: scan.largest_packet_bytes(),
+        cumulative_packets: scan.cumulative_packet_bytes_per_party_bound(),
+        guard_disk_bytes: scan.guard_disk_bytes(),
+        peak_bytes: scan.combined_reservation_bytes(),
+        native_batch_bytes: batch.native_reservation_bytes(),
+        python_batch_bytes: batch.python_overlap_bytes(),
+        native_receive_bytes: receive.native_reservation_bytes(),
+        python_receive_bytes: receive.python_overlap_bytes(),
+        frames: scan.frames_per_party(),
+    })
+}
+
+#[derive(Debug)]
+enum ImportedCandidateRefusal {
+    Seal(Error),
+    Binding,
+    Ownership(Error),
+    Compile(crate::fss_decoder::AdmissionFailure<Error>),
+    Scan(AdmissionFailure),
+    Counts,
+}
+
+struct ImportedCandidatePrice {
+    binding: QuoteBinding,
+    input_digest: [u8; 32],
+    source_disk_bytes: u64,
+    phases: crate::fss_decoder::sdk::SourcePhaseAdmission,
+    resources: crate::fss_decoder::program::Resources,
+    records: usize,
+    largest_packet: usize,
+    cumulative_packets: usize,
+    guard_disk_bytes: u64,
+    peak_bytes: usize,
+    native_batch_bytes: usize,
+    python_batch_bytes: usize,
+    native_receive_bytes: usize,
+    python_receive_bytes: usize,
+    frames: usize,
+}
+
+#[test]
+fn exact_energy_sealed_source_quote_terminal() {
+    use crate::fss_decoder::sdk::DENSE_ROPE_CHECKED_NUMERIC;
+
+    let (config, _, _) = dense_fixture();
+    let config = serde_json::to_vec(&config).unwrap();
+    let make_builder = || {
+        SourceBuilder::new_with_capacity(
+            &config,
+            1,
+            2,
+            DENSE_ROPE_CHECKED_NUMERIC,
+            Capacity::Decoder,
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        scan_imported_candidate(make_builder()),
+        Err(ImportedCandidateRefusal::Seal(Error::Context))
+    ));
+    let (_, source) = file_source(false, SourceCase::NonzeroBody);
+    let mut builder = make_builder();
+    for (name, shape) in builder.admitted().unwrap().source_shapes.clone() {
+        let tensor = &source.tensors[source.find(&name, &shape).unwrap()];
+        let mut codes = vec![0; tensor.len()];
+        tensor.read_range(0, &mut codes).unwrap();
+        for (index, chunk) in codes.chunks(3).enumerate() {
+            let bytes: Vec<_> = chunk
+                .iter()
+                .flat_map(|&code| (code as f32 / 4096.).to_le_bytes())
+                .collect();
+            builder
+                .append(&name, WeightDtype::F32, index * 3, &bytes)
+                .unwrap();
+        }
+    }
+    let cosine = [
+        1f32,
+        1.,
+        f32::from_bits(0x3f0a5140),
+        f32::from_bits(0x3f0a5140),
+    ];
+    let sine = [
+        0f32,
+        0.,
+        f32::from_bits(0x3f576aa4),
+        f32::from_bits(0x3f576aa4),
+    ];
+    let cosine: Vec<_> = cosine.into_iter().flat_map(f32::to_le_bytes).collect();
+    let sine: Vec<_> = sine.into_iter().flat_map(f32::to_le_bytes).collect();
+    for (name, shape) in builder.admitted().unwrap().rotary_shapes.clone() {
+        assert_eq!(shape, [2, 2]);
+        builder.append_rotary(&name, 0, &cosine, &sine).unwrap();
+    }
+    let price = scan_imported_candidate(builder).unwrap();
+    assert_eq!(price.binding.source, source.digest());
+    assert_eq!(price.binding.layout, (1, 2, 2, 3));
+    assert_ne!(price.input_digest, [0; 32]);
+    assert_eq!(price.source_disk_bytes, 1_088);
+    assert!(price.phases.ingestion_peak_bound <= MAX_ALLOCATION_BYTES);
+    assert!(price.phases.compile_prepare_peak_bound <= MAX_ALLOCATION_BYTES);
+    assert_eq!(price.resources.work, 87_450_958);
+    assert_eq!((price.records, price.frames), (4_037, 951));
+    assert_eq!(
+        (price.largest_packet, price.cumulative_packets),
+        (43_256, 3_975_644)
+    );
+    assert_eq!(price.guard_disk_bytes, 270_336);
+    assert_eq!(price.peak_bytes, 25_636_570);
+    assert_eq!(
+        (price.native_batch_bytes, price.python_batch_bytes),
+        (2_123_888, 11_014_144)
+    );
+    assert_eq!(
+        (price.native_receive_bytes, price.python_receive_bytes),
+        (101_912, 655_360)
+    );
 }
 
 #[test]
