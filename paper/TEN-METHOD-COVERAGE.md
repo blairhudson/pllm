@@ -1310,7 +1310,7 @@ remaining processes. [Log](../target/bumblebee-five-row-live.ZmbeHRuv/native.log
 and [JUnit](../target/bumblebee-five-row-live.ZmbeHRuv/native.xml).
 Generated evidence only; no checkpoint or trained BFV execution.
 
-**Pinned trained packet (cache correction frozen for review, trained arms unrun).** Use clean
+**Pinned trained packet (passed, fixed INT8-wide).** Use clean
 `2fd1c7930fcbcf3df679415f65811af0e532b8d1`, isolated Python 3.13.15 and the
 `7880d561` wheel, `_native.abi3.so`, and TenSEAL 0.3.17 pins above. Verify
 artifact hashes and import origins, no competing native work, and live host
@@ -1345,9 +1345,8 @@ bounded reader scratch. Add 480,768 B for immutable source arrays plus
 encoded bias and quantized weights. Including 25% margin, the increment
 is 3,378,400 B and the launch floor is **4,288,568,488 B**. Retain 2 GiB
 ongoing reserve, 8 GiB sampled aggregate RSS cap, normal pressure and zero
-swap growth. These are source-derived allowances, not measured trained
-RSS, SEAL-pool, kernel socket or per-role peaks. Expected traffic per arm
-matches generated framing; trained noise and throughput are unmeasured.
+swap growth. These are source-derived allowances. SEAL-pool, kernel
+socket and per-role peaks remain unmeasured.
 Lightweight validation: 123 passed; the single two-arm opt-in test collected.
 
 The single prior attempt at `2fd1c793` stopped in offline snapshot
@@ -1401,14 +1400,107 @@ test "$(stat -L -f '%z' "$SNAPSHOT/model.safetensors")" = 988097824
   --basetemp "$SCRATCH" tests/test_qwen_bumblebee_trained_key.py::test_live_pinned_trained_wide_packet
 ```
 
-Scope is a fixed trained layer-0 K/RoPE slice with generated V-cache
-sentinels. Both roles and dealer remain in-process. No separate-process
-custody, protected attention or full-request qualification.
+The corrected `e0d1c981` invocation passed at clean `2fd1c793` with the
+verified wheel, native and TenSEAL bindings above. The source reader
+verified the attested selected digest and read 240,384 B of BF16 payload
+(largest read 28,672 B), retaining 480,768 B of FP32 arrays. File-cache
+residency was unmeasured.
+
+| Trained case | Reply noise (bits) | Arm wall time | Sampled aggregate peak RSS through arm |
+|---|---:|---:|---:|
+| Final-lane rollback (first) | 22 / 22 / 22 / 22 / 22 | 5.082670 s | 163,397,632 B |
+| Exact (second) | 22 / 22 / 22 / 22 / 22 | 5.167096 s | 188,301,312 B |
+
+Success matched **640/640 independent signed codes** after both roles and
+sockets retired. NRMSE was **0.8529202440%** and maximum error/reference RMS
+**5.0292621083%** (Q8: **0.0316720823%** and **0.2165177930%**); all
+unchanged FP64/Q8 screens passed. The fault spent all 640 one-use pairs,
+preserved four prior K/V rows unchanged and inaccessible, retired both
+roles and sockets, opened no terminal rows and published no standalone
+report. Each arm transferred 6,290,569 B BFV including setup and framing,
+and 1,171,840 B inner lift bodies excluding outer peer frames, handshake,
+readiness and provisioning. Packet elapsed time was 10.70 s; sampled
+aggregate peak RSS was 188,301,312 B and minimum available memory was
+11,630,575,616 B in the serialized window before final observation.
+`time -l` reported 190,332,928 B process maximum RSS. Monitoring passed
+through final sampling and handoff, with normal pressure, zero swap-used
+or swapout growth and no cleanup errors, staging or remaining processes.
+[Aggregate report](../target/bumblebee-trained-cache.EbMhU0Mp/trained-wide-report.json) ·
+[Run log](../target/bumblebee-trained-cache.EbMhU0Mp/trained-wide.log).
+This qualifies only the trained layer-0 K/RoPE slice. Both roles and the
+test dealer ran in one process; V rows were generated sentinels.
+
+**Next gate: wide Q → resident wide K → raw grouped scores.** Q can reuse
+the same public gamma-derived INT8 activation step and the same normalized
+decode row. Its 896 output channels (14 heads × 64) do not increase the
+per-lane BFV dot bound (`127 × sum(abs(weight_codes)) ≤ 14,451,584`).
+Reuse the four owned packing blocks (`256+256+256+128`), lift only the
+masked raw dots, add bias once on the client in each lane's dot units,
+and apply f16 RoPE locally with partner indices spanning the full head
+layout. Bind blocks, lanes, phase, request/session, verified source,
+profile and the exact five-row K operations/cache generation. The raw-dot
+contract and consumer are currently K-shaped. The bounded loader checks
+Q header inventory but its K-only selected digest covers no Q payload.
+Q adds 1,607,424 B BF16 (weight and bias) and 3,214,848 B if both are
+retained as FP32, before Q contracts, workspace and provisioning.
+
+Q's output step is `activation_step × Q_weight_envelope / 2^16`, with
+an independently chosen public dyadic weight envelope. K's step can
+differ. `SharedTensor` and role-local `SharedKVCache` already store widened
+ring64 K words and a public denominator; keep K and its generated V
+sentinels unchanged. `SharedComputeParty.multiply` carries the product
+of Q and K denominators, so raw QK can retain independent Q/K steps by
+checking each step against its own commitment. Do not relabel either
+share's scale. `NativeKeyCache` explicitly refuses wide QK today; its old
+Q consumer and `common_scale_qk_bound` certify BFV-to-common-scale lift,
+not already-wide inputs. Require a new signed certificate *before*
+provisioning: for every query head and K position compute
+`sum_i(Bq[i] × Bk[i]) < 2^63` with Python integers, pairing seven Q heads
+per K head. Only then may roles reuse the existing grouped broadcast,
+one-use Beaver multiply and sum. The multiply exchanges masked
+differences; Q and K are never reconstructed. Open only 70 scores, after
+both roles retire.
+
+**Concrete blocker:** safe BFV dots and individually safe wide words do
+not prove signed ring64 accumulation, even when Q and K steps are equal.
+The generated boundary proof uses gamma and input all ones, constant
+weight 127, zero bias and positions 4/0. Both projections fit; one exact
+64-lane score is `46,997,000,972,548,482,007,040`, which wraps ring64.
+Run the source-only proof with:
+
+```sh
+python -m pytest -q tests/test_qwen_bumblebee_trained_key.py::test_generated_wide_qk_requires_its_own_signed_certificate
+```
+
+Next generated join fixture: extend the supervised 4+1 wide K fixture
+with one generated full-width Q decode, public passing and wrapping
+certificates, and a final Q block/lane fault. Require 70/70 independent
+signed score codes and an independent FP64 score comparison on success;
+check five K and four Q replies for positive noise. Fault retains all
+five K/V rows unchanged and inaccessible, burns the request and unused
+material, and emits no terminal score or report. The additional Q step
+needs 896 lift pairs (estimated 1,640,576 B inner frames), plus one
+4,480-element triple and 143,360 B of masked-opening array payload
+across both directions. These omit Q BFV frames and setup effects,
+headers, provisioning and allocator costs.
+
+Before any trained QK command, separately authorize source-only Q+K
+attestation and CPU admission on the exact same pinned rows, checking Q
+bias/no-wrap, per-lane wide bounds, all 70 accumulators and signed and FP64
+oracles against predeclared score screens. Trained Q accuracy, its
+particular signed certificates and equal output scales are unverified.
+If the exact public certificate refuses, stop: any coarser precision
+needs a separately qualified protected conversion or lower-precision
+RoPE schedule and fresh FP64 evidence; an exact wider accumulator needs
+a wider multiplication and share contract. No implicit rescale, smaller
+observed bound or wraparound fallback.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
-existing issuer returns two in-memory endpoints; it exposes no such
-cross-process import. Existing peer session and inventory owners can
+existing issuer and role-only importer handle move-only in-memory
+material; there is no bounded wire codec and direct authenticated
+delivery for those centered-lift endpoints, nor a role-local raw-dot
+sink in the separated BFV child. Existing peer session and inventory owners can
 consume admitted frames and triples once provisioned. First qualify one
 generated lane with the dealer sending each role's fresh endpoint directly
 over preassigned role channels. Reuse `material_wire::MaterialPacket`

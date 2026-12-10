@@ -2,6 +2,23 @@
 from fractions import Fraction
 
 
+def signed_qk_code_bound(query_bounds, key_bounds, *, accumulator_bits: int) -> int:
+    """Bound a dot of already encoded ring words, without rescaling either operand."""
+    if len(query_bounds) != len(key_bounds) or not 1 <= len(query_bounds) <= 4096:
+        raise ValueError("QK lane geometry differs")
+    if type(accumulator_bits) is not int or not 2 <= accumulator_bits <= 64:
+        raise ValueError("invalid QK ring geometry")
+    limit = 1 << (accumulator_bits - 1)
+    bound = 0
+    for q, k in zip(query_bounds, key_bounds, strict=True):
+        if any(type(word) is not int or not 0 <= word < limit for word in (q, k)):
+            raise ValueError("QK operand bound exceeds its signed ring")
+        bound += q * k
+    if bound >= limit:
+        raise ValueError("QK signed accumulator bound exceeds its ring")
+    return bound
+
+
 def common_scale_factor(source_scale: Fraction, target_scale: Fraction, shift: int) -> int:
     """Quote the same public multiplier used by the private centered lift."""
     if not (isinstance(source_scale, Fraction) and isinstance(target_scale, Fraction)

@@ -1580,6 +1580,41 @@ def test_generated_wide_rope_numeric_contract():
         wide.admit(binding.plan, binding.session, binding.request, quantized, np.full_like(bias, 2**60))
 
 
+def test_generated_wide_qk_requires_its_own_signed_certificate():
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime.shared_attention_bounds import signed_qk_code_bound
+
+    # This one head pair suffices to refuse an otherwise valid grouped join.
+    # All rows of the generated matrix quantize to 127 at weight step 1.
+    row = np.ones((1, trained.WIDTH), dtype=np.float32)
+    book = wide.codebook("int8", row[0])
+    assert book.scale == Fraction(1, 4)
+    weights = wide._binary32_weights(np.full((trained.CHANNELS, trained.WIDTH), 127, dtype=np.float32))
+    bias = np.zeros(trained.CHANNELS, dtype=np.float32)
+    ids = b"p" * 32, b"s" * 32, b"r" * 32
+    key_row, _ = wide._plan_row(*ids, weights, bias, trained.SCHEDULE[0], book)
+    query_row, _ = wide._plan_row(*ids, weights, bias, trained.SCHEDULE[-1], book)
+    assert key_row.target_scale == query_row.target_scale == Fraction(1, 1 << 18)
+    assert max(key_row.dot_bounds + query_row.dot_bounds) == 14_451_584
+    assert max(key_row.wide_bounds + query_row.wide_bounds) < 1 << 63
+
+    # The scalar oracle uses Python integers, independent of the lane bounds.
+    # The score actually wraps, so tighter analysis alone cannot admit this fixture.
+    def head(binding):
+        return wide._scalar_oracle(row[0], weights, bias, book, binding.position,
+                                   binding.target_scale)[:trained.DIM]
+
+    score = sum(q * k for q, k in zip(head(query_row), head(key_row), strict=True))
+    assert score == 46_997_000_972_548_482_007_040
+    assert score > 1 << 64
+    with pytest.raises(ValueError, match="signed accumulator"):
+        signed_qk_code_bound(query_row.wide_bounds[:trained.DIM],
+                             key_row.wide_bounds[:trained.DIM], accumulator_bits=64)
+    assert signed_qk_code_bound((1 << 62, (1 << 62) - 1), (1, 1), accumulator_bits=64) == (1 << 63) - 1
+    with pytest.raises(ValueError, match="signed accumulator"):
+        signed_qk_code_bound((1 << 62, 1 << 62), (1, 1), accumulator_bits=64)
+
+
 @pytest.mark.he
 @pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_WIDE_ROPE") != "1", reason="opt-in raw BFV to wide RoPE")
 @pytest.mark.parametrize("late_fault", [False, True], ids=["terminal-parity", "last-lane-rollback"])
