@@ -53,8 +53,8 @@ void guarded_owner(std::string_view binding, bool diagnostic) {
     for (size_t i = 0; i < kForwardDimension; ++i)
         input[i] = masks[i].ConvertToInt();
     input.back() = (guarded_dot(input, coefficients) + nominal + limit) % kForwardQ;
-    const auto residual = (input.back() - guarded_dot(input, coefficients) - nominal) % kForwardQ;
-    if (residual > limit && residual < kForwardQ - limit)
+    const auto ingress_residual = (input.back() - guarded_dot(input, coefficients) - nominal) % kForwardQ;
+    if (ingress_residual > limit && ingress_residual < kForwardQ - limit)
         throw std::runtime_error("guarded ingress phase refusal");
     std::cout << "ready\n" << guarded_bytes(input) << std::flush;
     input.back() = (input.back() + 128) % kForwardQ;
@@ -99,10 +99,10 @@ void guarded_owner(std::string_view binding, bool diagnostic) {
     // of both LUT outputs and the observed final phase.
     constexpr uint64_t expected = nominal / kBranchGrid * kBranchGrid;
     const auto phase = (input.back() - guarded_dot(input, coefficients)) % kForwardQ;
-    const auto residual = static_cast<int64_t>((phase + kForwardQ / 2 - expected) % kForwardQ)
+    const auto terminal_residual = static_cast<int64_t>((phase + kForwardQ / 2 - expected) % kForwardQ)
         - static_cast<int64_t>(kForwardQ / 2);
     const auto nearest = ((phase + kBranchGrid / 2) / kBranchGrid * kBranchGrid) % kForwardQ;
-    if (residual < -833 || residual > 833 || nearest != expected)
+    if (terminal_residual < -833 || terminal_residual > 833 || nearest != expected)
         throw std::runtime_error("guarded private accuracy refused");
     std::cout << "checked\n";
 }
