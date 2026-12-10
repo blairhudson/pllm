@@ -206,6 +206,141 @@ already included against this rounded oracle. The 190-code ingress allowance
 would leave over 186.949 codes for export and any remaining ingress terms;
 no export bound is established.
 
+### No-key intermediate switch provenance (source-only packet)
+
+`pllm_openfhe_intermediate` uses the public `CCParams` block from
+`SWITCHCKKSRNS::EvalCKKStoFHEWSetup`: depth zero, equal first/scaling modulus
+settings, FIXEDMANUAL, REAL, inherited ring dimension, batch size and security
+level, and the stock HYBRID defaults. It calls `GenCryptoContext` and reads
+the installed parameter objects. It also uses the setup's public BinFHE
+parameter constructor with STD128, GINX, no arbitrary functions or dynamic
+mode, and output `logQ=25`. Neither constructor makes a key. Context generation
+does use library-internal random witnesses for public prime/root construction;
+this is distinct from sampling keys, ciphertexts, errors or a fresh-zero pad.
+If those public witness draws are disallowed for a future run, the stock
+constructor itself cannot be run under that restriction.
+
+Direct observations in the planned transcript: exact ordered Q, auxiliary
+and concatenated QP moduli and roots; configured profiles checked against
+actual ring/order, batch, digit count and digit width; hexadecimal binary64
+scale tables; BinFHE `n,N,q,Q,qKS`, base and digit count; public BSGS rotation
+indices and transform-level setting. `SchSwchParams` is populated from the
+outer context with the public setter; the switch setup is never called. The
+independent Python verifier reconstructs the ordered bases, verifies
+primality, congruence and primitive root order, and compares every row before
+running the exact rational budget screen. Unknown or inconsistent artifacts
+refuse; there is no pass mode based on newly observed expectations.
+
+| Setting | Expected intermediate Q | Root (order 131072) | Actual bits | Conditional subtotal (Q25 codes) |
+| ---: | ---: | ---: | ---: | ---: |
+| 27 | 135135233 | 2413 | 28 | 8474.294007 |
+| 33 | 8590983169 | 50741 | 34 | 211.603315 |
+| 34 | 17180393473 | 102945 | 35 | 145.585192 |
+| 35 | 34362359809 | 295322 | 36 | 112.568575 |
+
+Pinned `SinglePrimeModuliGen` uses `NextPrime(FirstPrime(setting,131072),
+131072)` here, not a prime search below `2^setting`. The historical
+`132120577` is a valid NTT prime but fails the exact setting-27 provenance
+check even with its own valid root. This resolves the source derivation;
+installed parity remains pending. Each intermediate profile expects one Q
+tower, one digit of width one, and one auxiliary tower `(1152921504606584833,
+18043022392882)`, all at degree 65,536. This auxiliary modulus happens to
+equal the outer bottom Q; the bases have different roles. Outer geometry
+expects 21 Q towers, eight auxiliary towers, two digits of width 11, and
+unchanged FLEXIBLEAUTO scales.
+
+The planned no-key carrier observes `(level, degree, Q towers, scale)`
+through the exact public alignment operations starting from the denominator
+output metadata: `(3,2,18,0x1.000060002b4p+80)` → Compress
+`(18,1,3,0x1.00009c004ed01p+40)` → scalar multiply and rescale
+`(19,1,2,0x1.000064c36194ap+40)` before the explicit metadata reset to
+`S19=0x1.0002998526e61p+40`. It uses one zero polynomial, no phase or noise
+observation. The rest is **source reconstruction**, common to all settings:
+
+- Sparse transform: four logical slots, test exponents `(1,5,9,13)` modulo
+  16, `U1=i U0`, four diagonals, BSGS step four, rotations `1..4`
+  (the sparse fold uses `+4`), and extraction stride 8192. The `LCF=1`
+  plaintext schedule means two outer Q towers plus eight auxiliary towers,
+  level 19, degree one and metadata scale `S19`. The existing `1/4096`
+  transform input multiplier becomes `(1/4096) * (binary64(M)/S20)` before
+  public diagonal encoding, with `M` the outer bottom modulus.
+- The extended product is level 19, degree two with metadata scale
+  `0x1.000533110ff13p+80`; sparse fold and `KeySwitchDown` leave two Q towers
+  before the final rescale. That drops outer Q tower 1, giving level 20,
+  degree one, one Q tower and scale `0x1.0002b70a50339p+40`. Only then does
+  the first coefficientwise drop target intermediate Q.
+- Actual transform plaintext words, live keyed transform/rescale metadata,
+  approximate modulus-down and key-switch errors, coefficient drop/extract
+  parity and actual export error are unavailable in this packet. The private
+  transform plaintext precompute is behind the switch object's initialized
+  state; the public rotation helper and carrier do not observe those words.
+
+Budget screen charges the dense first drop under norm 65,536 (including
+binary64), intermediate HYBRID under the stated noise/support assumptions,
+conditional producer `3.051`, pad noise, and `76.5` for mask/body rounding.
+That last charge assumes fresh same-key uniform masks under independent
+ideal engine words conditional on prior history, and exact final rounding.
+Stock export supplies neither this pad nor an exact-integer rounding
+contract. Deterministic final rounding alone can cost `500.5`. The strict
+LUT gate accepts `190` and refuses `191` (`191+833=1024`); the exact ledger
+also checks remaining headroom equality and refuses a positive overrun.
+Settings 34/35 leave approximately `44.415`/`77.431` codes only under
+those premises, before still-missing threshold/scaling, sparse
+slot-to-coefficient, outer HYBRID, and final rescale charges.
+
+**Joint view for independent parameter review.** Inventory by owner,
+modulus, key relation, and multiplicity across requests and epochs:
+
+- Outer evaluator view: original dense-key CKKS public material actually
+  provisioned, input/denominator and aligned ciphertexts, relin, rotation
+  and conjugation keys, extended QP hoisted/rotated components and the
+  bottom-M ciphertext. Distinguish keys generated by stock setup from keys
+  retained or transported by the standalone roles.
+- At intermediate Q: the dense-key ciphertext after the first drop; stock
+  encrypted-zero template under its separate intermediate key; HYBRID
+  A/B polynomials over intermediate Q×aux that switch the lifted original
+  dense key to the zero-padded forward key, and the switched RLWE pair and
+  extracted `(1305 masks, body)` per lane. Padding does not increase the
+  number of independent forward secret coordinates. Record who sees each of
+  these, even if transient; include correlations between lanes of one ring
+  ciphertext and that the template exists separately from any proposed pad.
+- Proposed same-forward-key pad and padded sum at intermediate Q, including
+  separate visibility of pad, input and sum; rounded Q25 output; any Q25
+  bootstrap material encrypting that forward key under per-epoch ring keys;
+  selected ring-to-forward LWE KSK rows at `qKS=2^35`, base 32, seven digits,
+  and both returned Q25 samples. Record key reuse, effective dimensions,
+  sample counts, and allowed collusion across the complete view.
+
+This inventory and public parameter checks confer no security finding or
+authorization. All candidate export profiles remain on HOLD.
+
+Future smallest packet: one pinned serial Release build and one no-key
+probe invocation covering all four settings. Use the same clean checkout,
+pinned install/manifest and resource preflight as the encoder packet. Verify
+pins with ordinary `shasum -a 256 -c` before and after, from the manifest
+root. Record configure/build/probe timings, transcript bytes, sampled group
+RSS excluding cache, pressure, headroom, disk, swapouts and teardown. The
+synthetic transcript is 3,522 B; native timing and RSS are unmeasured. Use
+the existing 180 s / 3 GiB limits and disposable outputs. Stop on mismatch.
+
+```sh
+python3 -B -m benchmarks.research.rosetta_intermediate --self-check || exit 1
+WORK=$(mktemp -d "$PWD/target/rosetta-intermediate.XXXXXXXX") || exit 1
+"$CMAKE" -S benchmarks/native/openfhe_rosetta -B "$WORK/build" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" -DOpenFHE_DIR="$OPENFHE_DIR" || exit 1
+"$CMAKE" --build "$WORK/build" --target pllm_openfhe_intermediate --parallel 1 || exit 1
+"$WORK/build/pllm_openfhe_intermediate" > "$WORK/artifacts" || exit 1
+python3 -B -m benchmarks.research.rosetta_intermediate < "$WORK/artifacts" || exit 1
+for arm in historical-27 root aux digit scale level rotation order trailing; do
+  python3 -B -m benchmarks.research.rosetta_intermediate --fault "$arm" \
+    < "$WORK/artifacts" > "$WORK/$arm.stdout" 2> "$WORK/$arm.stderr"
+  status=$?
+  test "$status" -eq 1 && test ! -s "$WORK/$arm.stdout" &&
+    grep -q '^intermediate profile check refused: artifact mismatch:' "$WORK/$arm.stderr" || exit 1
+done
+```
+
 ### Standalone generated CKKS denominator (source-only packet)
 
 This opt-in control encrypts the fixed four scores `(0,-1/4,-1/2,-3/4)`.
