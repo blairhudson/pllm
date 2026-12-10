@@ -193,6 +193,8 @@ class WideQueryPlan:
         for projection in (q, *self.keys):
             is_query = projection is q
             shape = _QUERY_SHAPE if is_query else key.KEY_SHAPE
+            if projection.rotate is not True:
+                raise ValueError("wide Q/K projections require RoPE")
             projection.validate_scale()
             if (projection.shape != shape or len(projection.wide_bounds) != shape[1] * key.DIM
                     or (projection.plan, projection.session, projection.request, projection.codebook)

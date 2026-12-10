@@ -2891,6 +2891,11 @@ checked before material issue. V uses a separately bound inverse unit
 and identity in place of RoPE. Each role stages its completed K floor
 until the corresponding V floor and bilateral readiness complete;
 only then does it install both rows at the next resident generation.
+K-only transport admission and the wide QK join require RoPE for K
+and Q. The paired K/V transport admits identity V only in its V
+position. A generated regression passes a full valid V schedule,
+with independently bound value weights and units, to both K
+boundaries and verifies refusal before the dealer can run.
 
 The generated projection-only diagnostic compares 640 signed V codes
 against an independent full-word integer oracle after both owners and
@@ -2904,7 +2909,7 @@ Generated controls also reject substituted activation planes and a
 signed-wide overflow before provisioning. Masked BFV residues and
 centered lift are stubbed; peer exact floors, KV installation and
 publication/retirement gates run through the ordinary shared APIs.
-The focused suite passed **195 tests**, with 3 opt-ins skipped and 28 HE
+The focused suite passed **196 tests**, with 3 opt-ins skipped and 28 HE
 cases deselected:
 
 ```sh
@@ -2934,6 +2939,20 @@ then add 25% to the increment. Keep the 2 GiB ongoing reserve, 8 GiB
 sampled cap, normal pressure and zero swap growth through retirement
 and handoff. This is an estimate; native reply noise and allocation
 are unmeasured for this seam.
+
+**Pending measured V packet.** Require 40 individually measured positive
+BFV reply noise budgets, exactly 16,571,072 framed BFV bytes and 5,120
+one-use lift pairs per complete K/V transcript. The success arm must
+complete ten signed floors and reproduce all 640 signed V codes and
+the FP64 screens after both roles and transports retire. The last-lane
+refusal must spend all 5,120 pairs; the swapped final cohort must spend
+4,992 and cancel 128. Both fault arms must complete nine floors, cancel
+the unused final V floor, preserve both four-row resident prefixes,
+and withhold projection and report output through final observation,
+monitor join and scope release. The positive-noise and fixed wire
+counts apply to a fault injected at the consuming boundary after BFV
+delivery; a transport-level rejection must account for actual traffic
+without claiming a complete transcript.
 
 The next consumer still needs a protected conversion from QK's
 `S_q*S_k` denominator to the softmax unit with the exact `1/8` factor,

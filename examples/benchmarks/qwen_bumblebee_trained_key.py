@@ -572,15 +572,20 @@ def _radix_k_planes(bindings, weights):
 
 
 def _radix_k_schedule(weights, rows):
+    return _radix_projection_schedule(weights, rows, rotate=True)
+
+
+def _radix_projection_schedule(weights, rows, *, rotate):
     from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection, validate_radix_activation_planes
 
     bindings = tuple(binding for binding, _ in rows)
-    if (any(type(b) is not RadixProjection or b.shape != KEY_SHAPE for b in bindings)
+    if (any(type(b) is not RadixProjection or b.shape != KEY_SHAPE or b.rotate is not rotate
+            for b in bindings)
             or tuple((b.phase, b.position) for b in bindings) != SCHEDULE
-            or any((b.plan, b.session, b.request, b.codebook, b.rotate) !=
-                   (bindings[0].plan, bindings[0].session, bindings[0].request, bindings[0].codebook, bindings[0].rotate)
+            or any((b.plan, b.session, b.request, b.codebook) !=
+                   (bindings[0].plan, bindings[0].session, bindings[0].request, bindings[0].codebook)
                    for b in bindings)):
-        raise ValueError("invalid supervised radix K schedule")
+        raise ValueError(f"invalid supervised radix {'K' if rotate else 'V'} schedule")
     _radix_k_planes(bindings, weights)
     products, input_rows, schedule = [], [], []
     for binding, digits in rows:
@@ -597,7 +602,7 @@ def _radix_kv_schedule(keys, values):
     from examples.benchmarks.qwen_bumblebee_wide_rope import RADIX_PRODUCTS
 
     k, kp, ki, _ = _radix_k_schedule(*keys)
-    v, vp, vi, _ = _radix_k_schedule(*values)
+    v, vp, vi, _ = _radix_projection_schedule(*values, rotate=False)
     contract = RadixKVPlan(k, v)
     if any(not np.array_equal(a, b) for a, b in zip(ki, vi, strict=True)):
         raise ValueError("radix K/V must derive from the same activation planes")

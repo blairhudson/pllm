@@ -2178,7 +2178,7 @@ def test_generated_radix_projected_kv(case, monkeypatch, tmp_path, admitted_darw
                                          rotate=rotate) for step in trained.SCHEDULE)
         rows = tuple((binding, tuple(map(wide._freeze_array, book.encode(row[None]))))
                      for (binding, _, _), row in zip(admitted, x, strict=True))
-        bindings, products, inputs, steps = trained._radix_k_schedule(weights, rows)
+        bindings, products, inputs, steps = trained._radix_projection_schedule(weights, rows, rotate=rotate)
         return weights, bindings, products, inputs, steps, tuple(bias for _, bias, _ in admitted), rows
 
     k = prepare(kw, kb, rotate=True)
@@ -2376,6 +2376,51 @@ def _check_radix_floor_join(case, monkeypatch, resources=None):
     x, gamma, sources = precision._fixture()
     ids = b"p" * 32, os.urandom(32) if resources is not None else b"s" * 32, b"r" * 32
     return _run_radix_floor_join(case, monkeypatch, x, gamma, sources, ids, resources)
+
+
+def test_generated_radix_rejects_value_as_key_before_dealer(monkeypatch):
+    from dataclasses import replace
+
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime.shared_mpc import ReferenceDealer
+
+    x, gamma, sources = precision._fixture()
+    ids = b"p" * 32, b"s" * 32, b"r" * 32
+    book, join, admitted, prepared = _prepare_radix_floor25(x, gamma, sources, ids)
+    k_weights = admitted[0][3]
+    v_matrix, v_bias = sources[1]
+    v_weights = precision._radix_weights(np.roll(v_matrix, 9, axis=1) * np.float32(8))
+    values = tuple(wide.admit_radix(*ids, v_weights, -v_bias, step, book,
+                                   heads=trained.HEADS, rotate=False)[0] for step in trained.SCHEDULE)
+    v_rows = tuple((binding, row[1]) for binding, row in zip(values, prepared[:-1], strict=True))
+    q = join.projection
+    # The normal planner already disallows identity rotation at Q width.
+    q_without_rope = replace(q, row=replace(q.row, rotate=False))
+    # Honest QK and paired KV admit at exactly these shapes and units.
+    assert len(join.exact_slots()) == 6
+    assert trained._radix_k_schedule(k_weights, prepared[:-1])[0] == join.keys
+    kv, products, _, _ = trained._radix_kv_schedule((k_weights, prepared[:-1]), (v_weights, v_rows))
+    assert kv.keys == join.keys and kv.values == values
+    assert len(products) == 40 and len(kv.exact_slots()) == 10
+    assert values[0].floor_scale != join.keys[0].floor_scale
+
+    def dealer_tripwire(*args, **kwargs):
+        pytest.fail("projection role must fail admission before dealer issue")
+
+    monkeypatch.setattr(ReferenceDealer, "__init__", dealer_tripwire)
+    with pytest.raises(ValueError, match="invalid supervised radix K schedule"):
+        trained._radix_k_schedule(v_weights, v_rows)
+        ReferenceDealer(ids[1].hex())
+    with pytest.raises(ValueError, match="wide Q/K projections require RoPE"):
+        handoff.WideQueryPlan(values, q, len(values))
+        ReferenceDealer(ids[1].hex())
+    with pytest.raises(ValueError, match="wide Q/K projections require RoPE"):
+        handoff.WideQueryPlan(join.keys, q_without_rope, len(values))
+        ReferenceDealer(ids[1].hex())
+    with pytest.raises(ValueError, match="invalid supervised radix V schedule"):
+        trained._radix_kv_schedule((k_weights, prepared[:-1]), (k_weights, prepared[:-1]))
+        ReferenceDealer(ids[1].hex())
 
 
 def _prepare_radix_floor25(x, gamma, sources, ids):
