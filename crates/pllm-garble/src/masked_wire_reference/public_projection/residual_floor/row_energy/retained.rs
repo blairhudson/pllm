@@ -11,6 +11,7 @@ mod control;
 mod owned;
 mod producer_range;
 mod source_producer;
+pub(crate) use producer_range::checked_dot_range;
 pub use producer_range::checked_projection_residual_range;
 pub use source_producer::{SourceProducer, SourceProducerPin};
 pub use owned::{LocalGeneratedEnergy, LocalGeneratedRequest};

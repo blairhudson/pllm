@@ -11,7 +11,19 @@ pub fn checked_projection_residual_range(
     dot_shift: u8,
     residual_q24: [i128; 2],
 ) -> Result<[i128; 2], Error> {
-    if coefficients.is_empty() || coefficients.len() != inputs.len() || dot_shift >= 127 {
+    if dot_shift >= 127 {
+        return Err(Error::Domain);
+    }
+    let dot = checked_dot_range(coefficients, inputs)?;
+    checked_residual_floor(dot.map(|endpoint| endpoint >> dot_shift), residual_q24)
+}
+
+/// Inclusive signed dot bounds before any ring check, rescale or residual add.
+pub(crate) fn checked_dot_range(
+    coefficients: &[i128],
+    inputs: &[[i128; 2]],
+) -> Result<[i128; 2], Error> {
+    if coefficients.is_empty() || coefficients.len() != inputs.len() {
         return Err(Error::Domain);
     }
     let mut dot = [0i128; 2];
@@ -24,7 +36,7 @@ pub fn checked_projection_residual_range(
         dot[0] = dot[0].checked_add(a.min(b)).ok_or(Error::Domain)?;
         dot[1] = dot[1].checked_add(a.max(b)).ok_or(Error::Domain)?;
     }
-    checked_residual_floor(dot.map(|endpoint| endpoint >> dot_shift), residual_q24)
+    Ok(dot)
 }
 
 pub(super) fn checked_residual_floor(

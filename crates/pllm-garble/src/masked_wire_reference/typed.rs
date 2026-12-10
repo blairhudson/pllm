@@ -76,6 +76,7 @@ pub use nexp::{
 pub use nexp::{nexp_declaration_resources, validate_nexp_clear_root, NexpDeclarationResources};
 mod linear_activation;
 mod material;
+pub mod public_projection_residual;
 mod region;
 mod role_coordination;
 mod selection_bridge;
