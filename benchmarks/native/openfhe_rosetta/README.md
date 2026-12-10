@@ -525,6 +525,68 @@ All roles, fixtures, builds and detached source retired. All 355 installed
 OpenFHE pins matched; pressure stayed normal and swapouts stayed at
 92,303,281. Logs: `target/rosetta-two-sign-native.aq1y__34/`.
 
+### Generated 32-coordinate actual-key rotation throughput
+
+`--rotation-batch` uses slot 1 and coordinates 0–31 of its bound Q25
+export. One client ring key encrypts both ternary indicators at every
+coordinate, including zero projected shifts. The client streams four
+rows per indicator through the existing pinned sampler and retires
+before evaluation. A fresh frame binding and distinct batch domain
+fix coordinate, polarity and row order. The launcher seals one row at
+a time into the immutable positioned backing. The native evaluator
+applies both products from the same pre-update digits and carries one
+accumulator across all 32 steps.
+
+The independent Python transform compares all 4,096 final accumulator
+coefficients and 2,049 extraction words, with schoolbook checks at
+coordinates 0 and 31. No key switch, ciphertext return, accuracy
+check or client opening occurs. The fault corrupts row 255 after
+tagging and requires refusal after 255 authenticated reads, with
+empty native and wrapper stdout.
+
+Expected volumes per arm: 256 rows / 8,388,608 B of positioned backing,
+8,192 B of row tags, and 8,421,384 B on the client material pipe
+(backing, 32,768 B accumulator and eight-byte aggregate sampler timer).
+The export adds 10,622 B. Producer draws 524,288 uniform and as many
+Gaussian coefficients for rows, plus 2,048 of each for the accumulator;
+row construction holds one four-row indicator at a time. The oracle
+reads one indicator at a time except at the two schoolbook checkpoints,
+where it holds one coordinate. The fixture reports measured backing
+and bundle logical/allocated bytes before cleanup. The outer run must
+sample process-group RSS and live fixture allocation; logical volume
+does not substitute for either measurement.
+
+After a separate native START, use the same pinned builds and resource
+preflight as above: normal pressure, free headroom/disk, unchanged
+swapouts, 180 s and 3 GiB group RSS per arm, 1 GiB forward bundle plus
+bounded backing. If preflight refuses, stop without widening limits.
+Report setup, native `RGSWEncrypt` time, backing hash/write, overlapped
+staging wall time (includes coefficient conversion and pipe), client
+retirement, evaluator, independent oracle and fixture cleanup. The
+aggregate sampler timer is generated benchmarking telemetry, outside
+any real-secret timing or security claim.
+
+```sh
+(
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --rotation-batch \
+  >target/rosetta-batch-positive.stdout 2>target/rosetta-batch-positive.stderr || exit 1
+grep -F '4096 exact accumulator and 2049 extraction words; no return or opening' \
+  target/rosetta-batch-positive.stdout || exit 1
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --rotation-batch --late-row \
+  >target/rosetta-batch-late.stdout 2>target/rosetta-batch-late.stderr
+test "$?" -eq 1 && test ! -s target/rosetta-batch-late.stdout || exit 1
+grep -F 'ordinal 255 after 255 verified reads; no output or opening' \
+  target/rosetta-batch-late.stderr || exit 1
+)
+```
+
+Lightweight mock positive/fault checks exercised the full 8 MiB stream,
+binding, read-only backing, exact oracle and pre-evaluation client
+retirement. The positive mock oracle took 5.98 s using zero rows.
+That does not measure genuine sampling or native evaluation.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

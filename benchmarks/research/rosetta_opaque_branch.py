@@ -1,4 +1,4 @@
-"""Generated Q25 ingress and one noisy positive CGGI branch at coordinate zero."""
+"""Generated Q25 ingress and bounded opaque CGGI rotation controls."""
 
 import argparse
 import hashlib
@@ -7,6 +7,7 @@ import secrets
 import selectors
 import struct
 import subprocess
+import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +20,8 @@ from benchmarks.research.cggi_rotation_fixture import rotated
 
 DOMAIN = b"pllm/cggi-opaque-positive-branch/v1\0"
 TWO_SIGN_DOMAIN = b"pllm/cggi-opaque-two-sign-branch/v1\0"
+BATCH_DOMAIN = b"pllm/cggi-opaque-two-sign-32/v1\0"
+BATCH_COORDINATES = 32
 PAIR = 2 * ring.N * 8
 ROWS = 4
 EXTRACTION = struct.Struct(f"<{ring.N + 1}Q")
@@ -56,19 +59,17 @@ def rotation_request(frame, shift, accumulator, backing, two_sign=False):
     return shift_word + descriptor + accumulator + tags
 
 
-def reference(accumulator, backing, shift, two_sign=False):
-    def polys(data):
-        for poly in struct.iter_unpack(f"<{ring.N}Q", data):
-            if max(poly) >= ring.Q:
-                raise RuntimeError("noncanonical opaque ring word")
-            yield poly
+def polys(data):
+    for poly in struct.iter_unpack(f"<{ring.N}Q", data):
+        if max(poly) >= ring.Q:
+            raise RuntimeError("noncanonical opaque ring word")
+        yield poly
 
-    acc = tuple(polys(accumulator))
+
+def reference_step(acc, matrices, branches, product):
     digits = ring.paired_digits(acc, ring.euclidean_digits)
-    branches = (shift, -shift) if two_sign else (shift,)
-    for index, signed_shift in enumerate(branches):
-        start = index * ROWS * PAIR
-        delta = ring.schoolbook(digits, tuple(polys(backing[start:start + ROWS * PAIR])))
+    for matrix, signed_shift in zip(matrices, branches, strict=True):
+        delta = product(digits, matrix)
         acc = tuple(
             tuple(
                 (old + moved - product) % ring.Q
@@ -76,9 +77,60 @@ def reference(accumulator, backing, shift, two_sign=False):
             )
             for poly, delta_poly in zip(acc, delta, strict=True)
         )
+    return acc
+
+
+def encode_extraction(acc):
     a, b = acc
     extracted = (a[0], *((-x) % ring.Q for x in reversed(a[1:])), b[0])
     return struct.pack(f"<{2 * ring.N}Q", *a, *b), EXTRACTION.pack(*extracted)
+
+
+def reference(accumulator, backing, shift, two_sign=False):
+    branches = (shift, -shift) if two_sign else (shift,)
+    matrices = (tuple(polys(backing[i:i + ROWS * PAIR])) for i in range(0, len(backing), ROWS * PAIR))
+    return encode_extraction(reference_step(tuple(polys(accumulator)), matrices, branches, ring.schoolbook))
+
+
+def batch_reference(accumulator, shifts, path, deadline):
+    acc = tuple(polys(accumulator))
+    with path.open("rb") as backing:
+        for index, shift in enumerate(shifts):
+            if monotonic() >= deadline:
+                raise TimeoutError("rotation batch oracle timed out")
+            matrices = (tuple(polys(backing.read(ROWS * PAIR))) for _ in range(2))
+            branches = (shift, -shift)
+            if index in (0, len(shifts) - 1):
+                pair = tuple(matrices)
+                actual = reference_step(acc, pair, branches, ring.ntt_product)
+                if actual != reference_step(acc, pair, branches, ring.schoolbook):
+                    raise AssertionError(f"rotation batch schoolbook mismatch at coordinate {index}")
+                acc = actual
+            else:
+                acc = reference_step(acc, matrices, branches, ring.ntt_product)
+        if backing.read(1):
+            raise RuntimeError("overlong rotation batch backing")
+    return encode_extraction(acc)
+
+
+def stage_batch(client, path, export, shift_words, accumulator, corrupt, deadline):
+    descriptor = hashlib.sha256(BATCH_DOMAIN + export).digest()
+    binding = hashlib.sha256(BATCH_DOMAIN + descriptor + shift_words + accumulator).digest()
+    count = BATCH_COORDINATES * 2 * ROWS
+    tags = bytearray()
+    backing_time = 0.0
+    with path.open("xb", buffering=0) as output:
+        for ordinal in range(count):
+            row = read_exact(client.stdout, PAIR, deadline)
+            start = monotonic()
+            tags.extend(hashlib.sha256(BATCH_DOMAIN + binding + struct.pack("<Q", ordinal) + row).digest())
+            if corrupt and ordinal == count - 1:
+                row = row[:-1] + bytes([row[-1] ^ 1])
+            if output.write(row) != PAIR:
+                raise OSError("short batch backing write")
+            backing_time += monotonic() - start
+    path.chmod(0o400)
+    return shift_words + descriptor + accumulator + tags, backing_time
 
 
 def public_signed_effects(rotation=None):
@@ -220,6 +272,92 @@ def selected_return(client, directory, extraction, request, fault, deadline):
     return count
 
 
+def send_export(client, native, directory, slot, binding, deadline):
+    if read_exact(client.stdout, 6, deadline) != b"ready\n":
+        raise RuntimeError("invalid opaque client readiness")
+    bundle, source = forward.bundle_size_and_source(directory)
+    export = subprocess.run(
+        [native, "--forward-evaluator", directory, str(slot), binding, source],
+        check=True, capture_output=True, timeout=max(0, deadline - monotonic()),
+    ).stdout
+    header = forward.response_header(slot, binding.encode(), source.encode())
+    if len(export) != len(header) + forward.PAYLOAD_BYTES or not export.startswith(header):
+        raise RuntimeError("invalid opaque forward export")
+    return bundle, source, export, len(header)
+
+
+def handoff(client, source, export):
+    client.stdin.write(source.encode() + b"\n" + export)
+    client.stdin.flush()
+
+
+def run_batch(native, rotation, directory, corrupt, deadline):
+    slot = 1
+    binding = secrets.token_hex(32)
+    command = [native, "--rotation-batch-client", directory, str(slot), binding]
+    path = directory / "opaque-rotation"
+    setup_start = monotonic()
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+        try:
+            bundle, source, export, offset = send_export(client, native, directory, slot, binding, deadline)
+            shifts = tuple(-mask % GRID for mask in struct.unpack_from(f"<{BATCH_COORDINATES}Q", export, offset))
+            shift_words = struct.pack(f"<{BATCH_COORDINATES}Q", *shifts)
+            start = monotonic()
+            setup_time = start - setup_start
+            handoff(client, source, export)
+            accumulator = read_exact(client.stdout, PAIR, deadline)
+            request, backing_time = stage_batch(client, path, export, shift_words, accumulator, corrupt, deadline)
+            sampling_ns, = struct.unpack("<Q", read_exact(client.stdout, 8, deadline))
+            stage_time = monotonic() - start
+            start = monotonic()
+            done, errors = client.communicate(timeout=max(0, deadline - monotonic()))
+            if client.returncode or done or errors:
+                raise RuntimeError("rotation batch client did not retire without opening")
+            retire_time = monotonic() - start
+        finally:
+            if client.poll() is None:
+                client.kill()
+                client.wait()
+
+    info = path.stat()
+    count = BATCH_COORDINATES * 2 * ROWS
+    if info.st_size != count * PAIR:
+        raise RuntimeError("wrong staged rotation batch size")
+    bundle_allocated = sum(entry.stat().st_blocks * 512 for entry in directory.iterdir() if entry != path)
+    start = monotonic()
+    result = subprocess.run(
+        [rotation, "--opaque-rotation-batch-test", path], input=request,
+        capture_output=True, timeout=max(0, deadline - monotonic()),
+    )
+    evaluator_time = monotonic() - start
+    oracle_time = None
+    if corrupt:
+        last = count - 1
+        if result.returncode != 1 or result.stdout or f"rotation row {last} digest mismatch".encode() not in result.stderr:
+            raise RuntimeError(f"rotation batch did not refuse at row {last} with empty stdout")
+    else:
+        if result.returncode or result.stderr:
+            raise RuntimeError(f"rotation batch evaluator failed: {result.stderr.decode(errors='replace')}")
+        start = monotonic()
+        expected, extraction = batch_reference(accumulator, shifts, path, deadline)
+        if monotonic() >= deadline:
+            raise TimeoutError("rotation batch deadline exceeded")
+        oracle_time = monotonic() - start
+        if result.stdout != struct.pack("<2Q", count, info.st_size) + expected + extraction:
+            raise RuntimeError("rotation batch word or read-count mismatch")
+    return (
+        f"setup {setup_time:.3f} s; sampler {sampling_ns / 1e9:.3f} s; "
+        f"backing hash/write {backing_time:.3f} s; overlapped staging {stage_time:.3f} s; "
+        f"client retirement {retire_time:.3f} s; evaluator {evaluator_time:.3f} s; "
+        f"oracle {'skipped' if oracle_time is None else f'{oracle_time:.3f} s'}",
+        f"export {len(export)} B; client ring and timing pipe {PAIR + info.st_size + 8} B; "
+        f"bundle {bundle} B logical/{bundle_allocated} B allocated; "
+        f"rotation backing {info.st_size} B logical/{info.st_blocks * 512} B allocated; "
+        f"row tags {count * 32} B; positioned reads {count - int(corrupt)} authenticated, "
+        f"{count * PAIR} B fetched",
+    )
+
+
 def run(native, rotation, directory, late, pilot=False, fault=None, full=False, two_sign=False):
     slot = 1
     binding = secrets.token_hex(32)
@@ -235,22 +373,12 @@ def run(native, rotation, directory, late, pilot=False, fault=None, full=False, 
     command = [native, client_mode, directory, str(slot), binding]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
         try:
-            if read_exact(client.stdout, 6, deadline) != b"ready\n":
-                raise RuntimeError("invalid opaque client readiness")
-            bundle, source = forward.bundle_size_and_source(directory)
-            export = subprocess.run(
-                [native, "--forward-evaluator", directory, str(slot), binding, source],
-                check=True, capture_output=True, timeout=max(0, deadline - monotonic()),
-            ).stdout
-            header = forward.response_header(slot, binding.encode(), source.encode())
-            if len(export) != len(header) + forward.PAYLOAD_BYTES or not export.startswith(header):
-                raise RuntimeError("invalid opaque forward export")
-            mask = struct.unpack_from("<Q", export, len(header))[0]
+            bundle, source, export, offset = send_export(client, native, directory, slot, binding, deadline)
+            mask = struct.unpack_from("<Q", export, offset)[0]
             shift = -mask % GRID
             if not shift:
                 raise RuntimeError("zero opaque branch shift")
-            client.stdin.write(source.encode() + b"\n" + export)
-            client.stdin.flush()
+            handoff(client, source, export)
             acc = read_exact(client.stdout, PAIR, deadline)
             backing = read_exact(client.stdout, row_count * PAIR, deadline)
             request = rotation_request(export, shift, acc, backing, two_sign)
@@ -309,16 +437,36 @@ def main():
     parser.add_argument("--pilot-fault", choices=("late", "set", "replay"))
     parser.add_argument("--selected-return", action="store_true")
     parser.add_argument("--two-sign", action="store_true")
+    parser.add_argument("--rotation-batch", action="store_true")
     parser.add_argument("--return-fault", choices=("late", "set", "replay", "brk"))
     args = parser.parse_args()
     if args.public_signed_effects:
         if any((args.native, args.late_row, args.selected_pilot, args.pilot_fault,
-                args.selected_return, args.two_sign, args.return_fault)):
+                args.selected_return, args.two_sign, args.return_fault, args.rotation_batch)):
             parser.error("--public-signed-effects only accepts optional --rotation")
         public_signed_effects(args.rotation.resolve() if args.rotation else None)
         return
     if not args.native or not args.rotation:
         parser.error("--native and --rotation are required outside the public signed-effect control")
+    if args.rotation_batch:
+        if any((args.selected_pilot, args.pilot_fault, args.selected_return, args.two_sign, args.return_fault)):
+            parser.error("--rotation-batch only accepts --late-row in addition to binary paths")
+        deadline = monotonic() + 180
+        with tempfile.TemporaryDirectory(prefix="rosetta-opaque-branch.", dir=Path("target").resolve()) as tmp:
+            timings, sizes = run_batch(args.native.resolve(), args.rotation.resolve(), Path(tmp),
+                                       args.late_row, deadline)
+            cleanup_start = monotonic()
+        if monotonic() >= deadline:
+            raise TimeoutError("rotation batch cleanup exceeded deadline")
+        print(timings, file=sys.stderr)
+        print(sizes, file=sys.stderr)
+        print(f"fixture cleanup {monotonic() - cleanup_start:.3f} s", file=sys.stderr)
+        if args.late_row:
+            raise SystemExit("verified rotation batch late-row refusal: ordinal 255 after 255 verified reads; "
+                             "no output or opening")
+        print("rotation batch passed: 32 coordinates, 256 rows, 4096 exact accumulator and "
+              "2049 extraction words; no return or opening")
+        return
     if (args.pilot_fault and not args.selected_pilot) or (args.selected_pilot and args.late_row):
         parser.error("use --pilot-fault only with --selected-pilot, separately from --late-row")
     if (args.return_fault and not args.selected_return) or (

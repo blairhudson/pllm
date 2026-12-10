@@ -139,10 +139,13 @@ fn main() -> io::Result<()> {
             return rotation::first_floor(path.as_ref(), true);
         }
         if flag == "--opaque-branch-test" {
-            return rotation::opaque_branch(path.as_ref(), false);
+            return rotation::opaque_branch(path.as_ref(), false, false);
         }
         if flag == "--opaque-two-sign-test" {
-            return rotation::opaque_branch(path.as_ref(), true);
+            return rotation::opaque_branch(path.as_ref(), true, false);
+        }
+        if flag == "--opaque-rotation-batch-test" {
+            return rotation::opaque_branch(path.as_ref(), true, true);
         }
     }
     if !arguments.is_empty() {

@@ -23,16 +23,20 @@ uint64_t branch_lut(uint64_t index) {
 }
 
 void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
-                       uint64_t mask, uint64_t body, bool pilot, bool full, bool two_sign) {
-    const auto coefficient = forward_key->GetElement()[0].ConvertToInt();
-    if (coefficient != 0 && coefficient != 1 && coefficient != (1ULL << 35) - 1)
-        throw std::runtime_error("invalid opaque branch key geometry");
-    const auto projected_mask = mask % kBranchGrid;
-    const auto projected_body = (body + 128) % kBranchGrid;
-    if (!projected_mask)
+                       const std::array<uint64_t, kForwardDimension + 1>& words,
+                       bool pilot, bool full, bool two_sign, bool batch) {
+    constexpr size_t batch_coordinates = 32;
+    const size_t coordinates = batch ? batch_coordinates : 1;
+    const auto& forward_secret = forward_key->GetElement();
+    for (size_t i = 0; i < coordinates; ++i) {
+        const auto coefficient = forward_secret[i].ConvertToInt();
+        if (coefficient != 0 && coefficient != 1 && coefficient != kPilotQ - 1)
+            throw std::runtime_error("invalid opaque branch key geometry");
+    }
+    const auto projected_mask = words[0] % kBranchGrid;
+    const auto projected_body = (words.back() + 128) % kBranchGrid;
+    if (!batch && !projected_mask)
         throw std::runtime_error("zero opaque branch shift");
-    const bool positive = coefficient == 1;
-    const bool negative = coefficient == kPilotQ - 1;
     const auto& ring = binfhe.GetParams()->GetRingGSWParams();
     if (ring->GetQ().ConvertToInt() != kBranchQ || ring->GetN() != kBranchN ||
         ring->GetBaseGParams(0).baseG != (1U << 18) || ring->GetBaseGParams(0).digitsG != 3)
@@ -56,9 +60,12 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
         write_branch_poly(a);
         write_branch_poly(b);
     }
+    std::chrono::steady_clock::duration sampling{};
     const auto write_indicator = [&](bool bit) {
+        const auto start = std::chrono::steady_clock::now();
         auto rows = RGSWEncrypt(ring, params, key, ring->GetDgg(), 0,
                                 GadgetMonomial{0, bit ? GadgetTerm::ADD : GadgetTerm::NONE});
+        sampling += std::chrono::steady_clock::now() - start;
         if (rows.size() != 4)
             throw std::runtime_error("wrong opaque branch row count");
         for (auto& row : rows) {
@@ -68,12 +75,26 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
             }
         }
     };
-    write_indicator(positive);
-    if (two_sign)
-        write_indicator(negative);
+    for (size_t i = 0; i < coordinates; ++i) {
+        const auto coefficient = forward_secret[i].ConvertToInt();
+        write_indicator(coefficient == 1);
+        if (two_sign || batch)
+            write_indicator(coefficient == kPilotQ - 1);
+    }
+    if (batch) {
+        const auto elapsed = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(sampling).count());
+        for (size_t i = 0; i < 8; ++i)
+            std::cout.put(static_cast<char>((elapsed >> (8 * i)) & 255));
+    }
     std::cout.flush();
     if (!std::cout)
         throw std::runtime_error("opaque branch write failed");
+    if (batch) {
+        if (std::cin.peek() != EOF)
+            throw std::runtime_error("rotation batch does not accept terminal frames");
+        return;
+    }
 
     // One exact extraction from the trusted launcher. Selected modes
     // never open it. Full mode uses a distinct request opcode and keeps the
@@ -95,7 +116,9 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
             throw std::runtime_error("noncanonical opaque terminal word");
         extraction[i] = word;
     }
-    const auto offset = positive ? projected_mask : (two_sign && negative ? kBranchGrid - projected_mask : 0);
+    const auto coefficient = forward_secret[0].ConvertToInt();
+    const auto offset = coefficient == 1 ? projected_mask :
+        (two_sign && coefficient == kPilotQ - 1 ? kBranchGrid - projected_mask : 0);
     const auto index = (kBranchGrid + projected_body - offset % kBranchN) % kBranchGrid;
     const auto value = branch_lut(index);
     const auto ideal = offset < kBranchN ? value : kBranchQ - value;

@@ -24,6 +24,8 @@ const DENSE_KEY: &[u8; 32] = b"public CGGI dense floor LWE key!";
 const DENSE_DOMAIN: &[u8] = b"pllm/cggi-public-dense-first-floor/v1\0";
 const OPAQUE_DOMAIN: &[u8] = b"pllm/cggi-opaque-positive-branch/v1\0";
 const TWO_SIGN_DOMAIN: &[u8] = b"pllm/cggi-opaque-two-sign-branch/v1\0";
+const BATCH_DOMAIN: &[u8] = b"pllm/cggi-opaque-two-sign-32/v1\0";
+const BATCH_COORDINATES: usize = 32;
 const BETA: u64 = 128;
 const ACTIVE: [usize; 2] = [0, INGRESS_DIMENSION - 1];
 type PolynomialPair = [Vec<u64>; COMPONENTS];
@@ -221,17 +223,26 @@ pub fn first_floor(path: &Path, dense: bool) -> io::Result<()> {
     write_transcript(count, None, &accumulator)
 }
 
-pub fn opaque_branch(path: &Path, both_signs: bool) -> io::Result<()> {
+pub fn opaque_branch(path: &Path, both_signs: bool, batch: bool) -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let shift = read_word(&mut input)?;
-    if shift == 0 || shift >= GRID as u64 {
-        return Err(invalid("invalid opaque branch shift"));
+    let coordinates = if batch { BATCH_COORDINATES } else { 1 };
+    let mut shifts = Vec::with_capacity(coordinates);
+    let mut encoded_shifts = Vec::with_capacity(coordinates * 8);
+    for _ in 0..coordinates {
+        let shift = read_word(&mut input)?;
+        if shift >= GRID as u64 || (!batch && shift == 0) {
+            return Err(invalid("invalid opaque branch shift"));
+        }
+        shifts.push(shift as usize);
+        encoded_shifts.extend_from_slice(&shift.to_le_bytes());
     }
     let mut descriptor = [0; 32];
     input.read_exact(&mut descriptor)?;
     let mut bytes = vec![0; OUTPUT_BYTES];
     input.read_exact(&mut bytes)?;
-    let (domain, row_count) = if both_signs {
+    let (domain, row_count) = if batch {
+        (BATCH_DOMAIN, 2 * ROWS * coordinates)
+    } else if both_signs {
         (TWO_SIGN_DOMAIN, 2 * ROWS)
     } else {
         (OPAQUE_DOMAIN, ROWS)
@@ -241,7 +252,7 @@ pub fn opaque_branch(path: &Path, both_signs: bool) -> io::Result<()> {
     let mut binding = Sha256::new();
     binding.update(domain);
     binding.update(descriptor);
-    binding.update(shift.to_le_bytes());
+    binding.update(encoded_shifts);
     binding.update(&bytes);
     let mut accumulator: PolynomialPair = std::array::from_fn(|_| vec![0; DEGREE]);
     for (words, encoded) in accumulator
@@ -252,7 +263,7 @@ pub fn opaque_branch(path: &Path, both_signs: bool) -> io::Result<()> {
     }
     let mut rows = Rows::open(path, tags, bytes, domain)?;
     rows.binding = Some(binding.finalize().into());
-    let (accumulator, count, _) = rotate(accumulator, rows, &[shift as usize], false, both_signs)?;
+    let (accumulator, count, _) = rotate(accumulator, rows, &shifts, false, both_signs)?;
     write_transcript(count, None, &accumulator)
 }
 
