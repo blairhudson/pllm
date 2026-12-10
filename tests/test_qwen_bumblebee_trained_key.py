@@ -713,6 +713,47 @@ def test_live_full_width_key_with_bias_and_rotary(tmp_path, admitted_darwin, mon
 
 
 @pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_BOUNDED") != "1", reason="opt-in sparse bounded BFV integration")
+def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch):
+    pytest.importorskip("tenseal")
+    pinned_sparse_source()
+    output = tmp_path / "generated-bounded.json"
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--bounded", "--output", str(output)])
+    monkeypatch.setattr(trained, "SafeTensorStore", lambda *_: pytest.fail("candidate used slice fallback"))
+    providers = []
+    opened = []
+    launch = trained.ExecutionResourceScope.launch
+    open_terminal = trained._open_terminal
+
+    def track_launch(resources, factory, command, *args, **kwargs):
+        assert command[1:4] == ["-m", "examples.benchmarks.qwen_bumblebee_trained_key", "--owned-provider"]
+        proc = launch(resources, factory, command, *args, **kwargs)
+        providers.append((resources, proc))
+        return proc
+
+    def verify_retirement(*args):
+        (resources, provider), = providers
+        assert provider.returncode == 0
+        assert resources._scopefull.records["retire"].action_ack
+        assert not output.exists()
+        result = open_terminal(*args)
+        opened.append(result.size)
+        return result
+
+    monkeypatch.setattr(trained.ExecutionResourceScope, "launch", track_launch)
+    monkeypatch.setattr(trained, "_open_terminal", verify_retirement)
+    trained.main()
+    result = json.loads(output.read_bytes())
+    assert result["complete"] and result["exact_terminal_codes_checked"] == sum(opened) == 640
+    assert result["bounded_source_staging"]["tensor_read_bytes"] == 240384
+    assert result["resource_policy"]["sampled_peak_aggregate_rss_bytes"] > 0
+    assert result["local_setup_bytes"] == trained.coefficient.PARAMS_BYTES + trained.coefficient.GALOIS_BYTES
+    assert [(row["phase"], row["position"]) for row in result["rows"]] == list(trained.SCHEDULE)
+    assert all(row["masked_reply_noise_bits"] > 0 and row["query_bytes"] and row["reply_bytes"]
+               for row in result["rows"])
+
+
+@pytest.mark.he
 @pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_OWNED") != "1", reason="opt-in owned BFV differential")
 def test_live_generated_owned_projection_differential(tmp_path, admitted_darwin, monkeypatch, record_property):
     """Run both evaluator paths on one fixture, with fresh keys and a terminal oracle in each."""
