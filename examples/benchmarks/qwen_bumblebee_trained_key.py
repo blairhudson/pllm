@@ -8,6 +8,7 @@ from hashlib import file_digest, sha256
 from hmac import compare_digest
 import json
 import math
+import os
 from pathlib import Path
 import select
 import socket
@@ -874,33 +875,38 @@ def main():
 def _controlled_report(path, policy, run):
     resources = ExecutionResourceScope(policy)
     entry = resources._scopefull
-    try:
-        resources.start()
-        if path.exists():
-            raise FileExistsError(path)
-        report = run(resources)
-        resources.begin_terminal()
-        entry.run(entry.records["retire"])
-        document = {
-            **report, "complete": True,
-            "resource_policy": {
-                **resources.freeze_diagnostics(),
-                "launch_available_bytes": policy.launch_available_bytes,
-                "ongoing_available_bytes": policy.ongoing_available_bytes,
-            },
-        }
-        document = resources._action(entry.records["result"], lambda: document)
-        deadline = resources.operation_deadline(30)
-        stage = _ReportStage(path, document, resources, exclusive=True).prepare(resources, deadline)
-        resources.publication_eligible(publication=stage)
-        # Preserve exclusive output creation; the ordinary stage owns cleanup.
-        stage.publish()
-        entry.output = path
-        resources.finish(publication=stage)
-        resources._success_handoff()
-    except BaseException as error:
-        entry.fail(error)
-        raise
+    with ExitStack() as staging:
+        try:
+            resources.start()
+            if path.exists() or path.is_symlink():
+                raise FileExistsError(path)
+            report = run(resources)
+            resources.begin_terminal()
+            entry.run(entry.records["retire"])
+            document = {
+                **report, "complete": True,
+                "resource_policy": {
+                    **resources.freeze_diagnostics(),
+                    "launch_available_bytes": policy.launch_available_bytes,
+                    "ongoing_available_bytes": policy.ongoing_available_bytes,
+                },
+            }
+            document = resources._action(entry.records["result"], lambda: document)
+            deadline = resources.operation_deadline(30)
+            directory = staging.enter_context(TemporaryDirectory(prefix=f".{path.name}-", dir=path.parent))
+            sealed = Path(directory) / "report.json"
+            stage = _ReportStage(sealed, document, resources, exclusive=True).prepare(resources, deadline)
+            resources.publication_eligible(publication=stage)
+            stage.publish()
+            entry.output = sealed
+            resources.finish(publication=stage)
+            resources._success_handoff()
+        except BaseException as error:
+            entry.fail(error)
+            raise
+        # The final monitor sample and handoff can veto the sealed report.
+        # Make the public no-replace link the first action after both succeed.
+        os.link(sealed, path)
 
 
 if __name__ == "__main__":

@@ -250,22 +250,25 @@ def test_clear_wide_codebook_pinned_publication_gates(
             clear.publish(out, pin, wide.diagnose)
     assert not out.exists()
     snapshot = host_swap.host_snapshot()
-    prepare = trained._ReportStage.prepare
-    staged = False
+    final_observation = trained.ExecutionResourceScope._final_observation
+    final_sample = False
     with monkeypatch.context() as scoped:
-        def stage_then_swap(stage, *args, **kwargs):
-            nonlocal staged
-            result = prepare(stage, *args, **kwargs)
-            staged = True
-            return result
+        def swap_at_final_sample(scope):
+            nonlocal final_sample
+            stage = scope.publication
+            if stage.file_state == "PUBLISHED":
+                assert stage.destination.is_file() and stage.destination != out
+                assert not out.exists()
+                final_sample = True
+            return final_observation(scope)
 
         scoped.setattr(host_swap, "host_snapshot", lambda: {
-            **snapshot, "swap_used_bytes": snapshot["swap_used_bytes"] + int(staged),
+            **snapshot, "swap_used_bytes": snapshot["swap_used_bytes"] + int(final_sample),
         })
-        scoped.setattr(trained._ReportStage, "prepare", stage_then_swap)
+        scoped.setattr(trained.ExecutionResourceScope, "_final_observation", swap_at_final_sample)
         with pytest.raises(ResourcePolicyViolation, match="swap growth"):
             clear.publish(out, pin, wide.diagnose)
-    assert not out.exists() and not list(tmp_path.glob(".wide-report.json*"))
+    assert final_sample and not out.exists() and not list(tmp_path.glob(".wide-report.json*"))
     clear.publish(out, pin, wide.diagnose)
     report = json.loads(out.read_bytes())
     assert report["complete"] and report["source_sha256"] == pin
@@ -1258,7 +1261,7 @@ def admitted_darwin(monkeypatch):
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: snapshot.copy())
 
 
-def test_owned_process_and_exclusive_publication(tmp_path, admitted_darwin):
+def test_owned_process_and_exclusive_publication(tmp_path, admitted_darwin, monkeypatch):
     output = tmp_path / "result.json"
 
     def run(resources):
@@ -1280,12 +1283,16 @@ def test_owned_process_and_exclusive_publication(tmp_path, admitted_darwin):
 
     raced = tmp_path / "raced.json"
 
-    def concurrent_publication(resources):
-        raced.write_bytes(b"other writer")
-        return {}
+    success_handoff = trained.ExecutionResourceScope._success_handoff
 
+    def concurrent_publication(resources):
+        success_handoff(resources)
+        assert not raced.exists()
+        raced.write_bytes(b"other writer")
+
+    monkeypatch.setattr(trained.ExecutionResourceScope, "_success_handoff", concurrent_publication)
     with pytest.raises(FileExistsError):
-        trained._controlled_report(raced, trained.MAPPED_POLICY, concurrent_publication)
+        trained._controlled_report(raced, trained.MAPPED_POLICY, lambda _: {})
     assert raced.read_bytes() == b"other writer"
     assert set(tmp_path.iterdir()) == {output, raced}
 
