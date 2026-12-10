@@ -3,17 +3,16 @@
 This standalone Rust adapter evaluates one four-row encrypted indicator
 external product at degree 2048 and modulus 18014398509404161. It reuses
 PLLM's `NegacyclicNtt`; the adapter takes only ciphertext and evaluation
-rows. The Python fixture owns the independent
-schoolbook comparison and terminal minus-phase check. This qualifies one
-arithmetic step if parity passes, not CGGI or STD128.
+rows. The Python fixture owns the independent schoolbook comparison and
+terminal minus-phase check. This qualifies one arithmetic step, not
+CGGI or STD128.
 
-After the native build hold is lifted, run from the repository root
-with the Cargo dependency cache available:
+Run from the repository root with the Cargo dependency cache available:
 
 ```sh
 mkdir -p target/rosetta-cggi-step
 export CARGO_TARGET_DIR="$(mktemp -d "$PWD/target/rosetta-cggi-cargo.XXXXXX")"
-cargo +1.85.1 build --offline --release -j1 \
+cargo +1.85.1 build --offline --locked --release -j1 \
   --manifest-path benchmarks/native/rosetta_cggi_step/Cargo.toml &&
   .venv/bin/python -m benchmarks.research.cggi_external_product_fixture --emit-input \
     > target/rosetta-cggi-step/input.bin &&
@@ -38,3 +37,12 @@ input and transform scratch, publication holds 32 KiB of results plus
 allocator overhead, runtime RSS, and Python. One product uses fourteen
 NTTs (twelve forward, two inverse), eight pointwise products and eight
 pointwise additions.
+
+Local macOS ARM64 validation of adapter source `b1a7152d` passed all
+4,096 coefficient comparisons and the terminal minus-phase check.
+Short, trailing, and noncanonical final-word inputs each exited 1 with
+empty stdout. Darwin `time -l` reported 48.64 s and 820.80 MiB maximum
+RSS for the locked build, 0.25 s and 5.86 MiB for one native product,
+and 2.28 s and 25.59 MiB for the independent Python check. These are
+command-level measurements, not aggregate host RSS. Command swap counts
+were zero.
