@@ -835,6 +835,113 @@ def test_trained_checkpoint_plan_only(monkeypatch, capsys, fault):
     assert active.monitor_exited
 
 
+@pytest.mark.parametrize("fault", [None, "admission", "oracle", "exit", "final sample"])
+def test_supervised_nexus_feedback_publication(monkeypatch, tmp_path, fault):
+    from examples.benchmarks import qwen_thor_diagonal_attention as experiment
+    from pllm.runtime import ckks_provider, host_swap
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope, ResourcePolicyViolation
+
+    output = tmp_path / "nexus.json"
+    active = None
+    children = []
+    launch = ExecutionResourceScope.launch
+
+    def snapshot():
+        assert not output.exists()
+        pressure = ("warning" if fault == "final sample" and active is not None
+                    and active.final_request == 3 else "normal")
+        return _refresh_observation(23 if fault == "admission" else 26, pressure=pressure)
+
+    def launch_fake(scope, factory, command, **kwargs):
+        assert command[1:4] == ["-I", "-m", "pllm.runtime.ckks_provider"]
+        code = ("import socket, sys; s=socket.socket(fileno=int(sys.argv[1]));"
+                "assert s.recv(4096); assert not s.recv(1); sys.exit(int(sys.argv[2]))")
+        child = launch(scope, factory, [sys.executable, "-c", code, command[-1],
+                                       str(int(fault == "exit"))], **kwargs)
+        children.append(child)
+        return child
+
+    def measure(*, nexus, checkpoint, resources):
+        nonlocal active
+        assert nexus and checkpoint == tmp_path
+        active = resources
+        if fault == "oracle":
+            raise ValueError("independent FP32 oracle refused")
+        client = SimpleNamespace(parameters={"ciphertext_frame_bytes": 32}, remaining=2,
+                                 session=b"s" * 32, binding=b"b" * 32)
+        connection = ckks_provider.Connection(
+            client, {}, ckks_provider.NEXUS_DIAGONAL_ATTENTION, 8, resources=resources,
+        )
+        connection.close()
+        resources.communicate(connection.process, timeout=1)
+        if connection.process.returncode != 0:
+            raise RuntimeError("CKKS evaluator retirement failed")
+        return {"selected_ids": list(experiment.EXPECTED_IDS)}
+
+    monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
+    monkeypatch.setattr(ExecutionResourceScope, "launch", launch_fake)
+    monkeypatch.setattr(ckks_provider.ckks, "public_frame_sizes", lambda _: {})
+    monkeypatch.setattr(ckks_provider.Connection, "_receive",
+                        lambda *_: SimpleNamespace(header={"status": "ready"}))
+    monkeypatch.setattr(experiment, "benchmark", measure)
+    if fault is None:
+        experiment.supervised_nexus(tmp_path, output)
+        report = json.loads(output.read_text())
+        assert report["selected_ids"] == [34208, 916]
+        assert report["complete"] is True
+        assert active.finished
+    else:
+        errors = {"admission": (ResourcePolicyViolation, "available floor violated"),
+                  "oracle": (ValueError, "FP32 oracle refused"),
+                  "exit": (RuntimeError, "evaluator retirement failed"),
+                  "final sample": (ResourcePolicyViolation, "memory pressure refusal")}
+        error, message = errors[fault]
+        with pytest.raises(error, match=message):
+            experiment.supervised_nexus(tmp_path, output)
+        assert not output.exists()
+    assert len(children) == int(fault not in ("admission", "oracle"))
+    assert all(child.returncode == int(fault == "exit") for child in children)
+    assert active is None or active.monitor_exited
+    assert list(tmp_path.iterdir()) == ([output] if fault is None else [])
+
+
+@pytest.mark.parametrize("rows,prefix", [(4, 4), (1, 5)])
+def test_nexus_feedback_generated_recipe(rows, prefix):
+    from examples.benchmarks import qwen_thor_diagonal_attention as experiment
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(13)
+    q, k, v = (rng.normal(0, 0.03, size=(length, 64)) for length in (rows, prefix, prefix))
+    scale = 0.125
+    clear, recipe = [], []
+    for row, query in enumerate(q):
+        stop = prefix - rows + row + 1
+        logits = (k[:stop] - k[0]) @ query * scale
+        exp = np.exp(logits)
+        clear.append(exp @ v[:stop] / sum(exp))
+        power = 1 + logits / 256
+        for _ in range(8):
+            power *= power
+        weights = power * (1.25 / stop)
+        error = 1 - sum(weights)
+        reciprocal = (1 + error) * (1 + error**2) * (1 + error**4)
+        recipe.append((weights @ v[:stop]) * reciprocal)
+    oracle = torch.tensor(np.asarray(clear)[None, :, None, :], dtype=torch.float64)
+    phases = []
+    context = Mock(return_value=np.asarray(recipe))
+    engine = SimpleNamespace(operation_counts={}, nexus=True, resident_cache=False, context=context,
+                             provider=SimpleNamespace(request_bytes=0, reply_bytes=0))
+    experiment.encrypted_attention(
+        engine, lambda *a, **kw: (oracle, None), phases, SimpleNamespace(layer_idx=0),
+        *(torch.tensor(a[None, None]) for a in (q, k, v)), None, scale,
+    )
+    assert context.call_count == 1
+    assert phases[0]["context_lanes_checked"] == rows * 64
+    assert phases[0]["max_abs_ckks_error_vs_clear_recipe"] < 1e-14
+    assert 0 < phases[0]["max_abs_approximation_error_vs_fp32"] < 1e-4
+
+
 def test_generated_continuation_keeps_diagnostic_cli(monkeypatch, capsys):
     from examples.benchmarks import openfhe_ckks_continuation as experiment
     from pllm.runtime import host_swap

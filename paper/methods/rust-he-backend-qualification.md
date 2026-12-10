@@ -971,22 +971,53 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   | CacheMir | `cachemir-seal.json` | Same normalization, evaluator-resident encrypted K/V with first-key shift and append-only decode input; 14 remaining levels per K/V head after both phases; max CKKS-vs-recipe error `6.709e-6` rounded up. Next common encrypted continuation uses the same plan gate, with resident K/V verified separately from CacheMir's level DAG, refresh and server-weight custody. |
   | NEXUS | No trained SEAL feedback artifact recorded | Distinct repeated-squaring operator already selectable. Requires its own admitted trained feedback run, range/oracle checks and role retirement; no THOR or CacheMir credit. |
 
-  Under separate trained-run authorization and supervision, the existing
-  one-head NEXUS feedback command is:
+  **NEXUS SEAL preflight.** Use a clean checkout of the commit introducing
+  supervised NEXUS. Freeze its benchmark and `python/pllm` imports, plus
+  the offline interpreter and its installed Python packages. The controller
+  imports from the checkout; the evaluator uses `python -I` and loads the
+  installed `pllm.runtime.ckks_provider`. Its pinned SHA-256 is
+  `8373cfce75cf9ff47cb01ab2f59220952e40cbdac7425c36f156a6eb3e39efb4`;
+  its evaluator code and wire protocol match the checkout (ownership
+  changes are controller-only). Verify the installed CKKS arithmetic,
+  framing and SEAL helper Python modules against the checkout. Verify these
+  local binaries and their `otool -L` identities before a serialized run:
+
+  | Installed artifact | SHA-256 |
+  | --- | --- |
+  | `_sealapi_cpp.cpython-313-darwin.so` | `218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14` |
+  | `pllm/_native.abi3.so` | `3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f` |
+
+  Verify no concurrent qualification process, a new output path, normal
+  Darwin pressure, stable swap-used/Swapouts and at least 24 GiB available
+  before launch. The launcher rechecks admission before checkpoint reads
+  and evaluator launch, then enforces 16 GiB ongoing and 8 GiB sampled
+  aggregate RSS for controller and evaluator through evaluator retirement
+  and final monitor acceptance. Use the same local SEAL measurement
+  (`/usr/bin/time -l`);
+  allow 180 seconds plus cleanup in the serialized slot. THOR and CacheMir
+  measured 12.83 s and 11.69 s locally; NEXUS runtime/RSS are unmeasured.
+  This arm uses no OpenFHE probe or key spool.
 
   ```sh
-  PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 UV_OFFLINE=1 \
-    "$PYTHON" -u -m examples.benchmarks.qwen_thor_diagonal_attention \
-    --nexus-softmax --output target/qwen-resource-runs/nexus-seal.json
+  SNAPSHOT="$HOME/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/7ae557604adf67be50417f59c2c2f167def9a775"
+  PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 UV_OFFLINE=1 \
+    /usr/bin/time -l "$PYTHON" -u -m examples.benchmarks.qwen_thor_diagonal_attention \
+    --nexus-softmax --checkpoint "$SNAPSHOT" --output "$NEW_REPORT"
   ```
 
-  Freeze the installed SEAL/native operator and pinned local checkpoint.
-  Use a new output path. Require both phases, 320 checked lanes,
+  Freeze the pinned local snapshot for this run. Reuse the bounded config
+  and shard digest verification above; the Hugging Face load reopens the
+  verified local shard, with identity checked again before role launch.
+  Use the pinned literal prompt IDs `[785, 3974, 13876, 38835]` and compare
+  both live selected IDs against a separate all-FP32 pass and `[34208,916]`.
+  Require both phases, 320 checked lanes,
   repeated-squaring range and reciprocal admission, CKKS error at most
   `5e-5`, approximation error at most `1e-4`, clean evaluator exit, and
-  rest-of-model FP32 token parity. The existing SEAL CLI needs admission
-  covering the checkpoint and both roles, with publication withheld
-  until resource acceptance. This path does not qualify NEXUS's two-key
+  report publication only after final monitor acceptance. Generated tests
+  cover the clear recipe and supervised publication using a synthetic
+  socket evaluator; trained encryption and token parity remain unrun.
+  This path does not qualify NEXUS's two-key
   coefficient packing, encrypted Argmax, or persistent state.
 
   In the earlier 36-tower attention-only control, an OpenMP build

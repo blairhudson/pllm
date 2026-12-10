@@ -73,11 +73,15 @@ def _options(operator, width, queries):
 
 
 class Connection:
-    def __init__(self, client, frames, operator, width):
+    def __init__(self, client, frames, operator, width, *, resources=None):
+        self._resources = resources
         parent, child = socket.socketpair()
         try:
             with child:
-                self.process = subprocess.Popen(
+                launch = subprocess.Popen if resources is None else lambda *a, **kw: resources.launch(
+                    subprocess.Popen, *a, **kw,
+                )
+                self.process = launch(
                     [sys.executable, "-I", "-m", "pllm.runtime.ckks_provider", str(child.fileno())],
                     pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -130,6 +134,8 @@ class Connection:
 
     def close(self):
         self._socket.close()
+        if self._resources is not None:
+            return  # The benchmark resource owner collects/retires the child.
         try:
             self.process.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -137,13 +143,15 @@ class Connection:
             self.process.wait()
 
 
-def open_session(seal, native, directory, *, operator, width, queries, binding):
+def open_session(seal, native, directory, *, operator, width, queries, binding, resources=None):
     client, frames, _ = ckks.setup_client(
         seal, native, directory, queries=queries, binding=binding, relinearization=True,
         **_options(operator, width, queries),
     )
     try:
-        return client, Connection(client, frames, operator, width)
+        if resources is not None:
+            resources.check()
+        return client, Connection(client, frames, operator, width, resources=resources)
     except BaseException:
         client.retire()
         raise

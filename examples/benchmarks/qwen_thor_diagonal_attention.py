@@ -27,6 +27,8 @@ from pllm.runtime.ckks_diagonal_chain import (
 from pllm.runtime.ckks_softmax import NEXUS_DENOMINATOR
 
 PROMPT = "The quick brown fox"
+PROMPT_IDS = (785, 3974, 13876, 38835)
+EXPECTED_IDS = (34208, 916)
 
 
 def attention(engine, eager, phases, module, query, key, value, attention_mask, scaling, **kwargs):
@@ -84,7 +86,7 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
     active = np.arange(prefix - rows + 1, prefix + 1)
     valid = np.arange(prefix)[None, :] < active[:, None]
     scores = q @ (k - k[0]).T * scaling
-    if np.any(np.abs(scores[valid]) > 2):
+    if not np.all(np.isfinite(scores[valid])) or np.any(np.abs(scores[valid]) > 2):
         raise ValueError("attention exceeds the qualified exponential interval")
     if engine.nexus:
         exponential = (1 + scores / NEXUS_DENOMINATOR) ** NEXUS_DENOMINATOR
@@ -99,13 +101,15 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
         raise ValueError("attention exceeds the reciprocal convergence interval")
     residual = (1 - denominator) ** (2**iterations)
     expected = (scaled @ v) * ((1 - residual) / denominator)[:, None]
-    start = prefix - rows if engine.resident_cache else 0
-    context = engine.context(q, k[start:], v[start:], scaling)
     fp32 = output[0, :, 0].numpy()
     approximation_error = float(np.max(np.abs(expected - fp32)))
+    if not np.isfinite(approximation_error) or approximation_error > 1e-4:
+        raise ValueError(f"clear attention recipe exceeds tolerance: {approximation_error=}")
+    start = prefix - rows if engine.resident_cache else 0
+    context = engine.context(q, k[start:], v[start:], scaling)
     ckks_error = float(np.max(np.abs(context - expected)))
-    if ckks_error > CONTEXT_CKKS_ATOL or approximation_error > 1e-4:
-        raise ValueError(f"encrypted attention exceeds tolerance: {ckks_error=}, {approximation_error=}")
+    if not np.isfinite(ckks_error) or ckks_error > CONTEXT_CKKS_ATOL:
+        raise ValueError(f"encrypted attention exceeds tolerance: {ckks_error=}")
     output[0, :, 0] = output.new_tensor(context)
     phases.append({
         "phase": "prefill" if rows > 1 else "decode", "query_rows": rows, "key_prefix": prefix,
@@ -124,19 +128,37 @@ def encrypted_attention(engine, eager, phases, module, query, key, value, attent
     return output, weights
 
 
-def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False):
+def _load_pinned_model(checkpoint, resources, model_class, config_class, dtype):
+    from examples.benchmarks.openfhe_ckks_continuation import _locked_checkpoint_reader
+
+    with _locked_checkpoint_reader(checkpoint, resources) as (config, _):
+        return model_class.from_pretrained(
+            checkpoint, config=config_class.from_dict(config), dtype=dtype,
+            attn_implementation="eager", local_files_only=True, use_safetensors=True,
+        ).eval()
+
+
+def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False, checkpoint=None, resources=None):
     import _sealapi_cpp as seal
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoModelForCausalLM, AutoTokenizer, Qwen2Config
     from transformers.models.qwen2 import modeling_qwen2
 
-    options = {"revision": REVISION, "local_files_only": True}
-    tokenizer = AutoTokenizer.from_pretrained(MODEL, **options)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL, dtype=torch.float32, attn_implementation="eager", **options,
-    ).eval()
-    tokens = tokenizer(PROMPT, add_special_tokens=False, return_tensors="pt").input_ids
+    if resources is None:
+        options = {"revision": REVISION, "local_files_only": True}
+        tokenizer = AutoTokenizer.from_pretrained(MODEL, **options)
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL, dtype=torch.float32, attn_implementation="eager", **options,
+        ).eval()
+        tokens = tokenizer(PROMPT, add_special_tokens=False, return_tensors="pt").input_ids
+    else:
+        model = _load_pinned_model(checkpoint, resources, AutoModelForCausalLM, Qwen2Config, torch.float32)
+        tokens = torch.tensor([PROMPT_IDS], dtype=torch.long)
     control, control_seconds, _ = generate(model, tokens)
+    if resources is not None:
+        if tuple(control) != EXPECTED_IDS:
+            raise ValueError("independent FP32 oracle differs from the pinned feedback tokens")
+        resources.check()
     phases = []
     if encrypted_softmax or nexus or resident_cache:
         if resident_cache:
@@ -177,6 +199,7 @@ def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False):
         client, provider = ckks_provider.open_session(
             seal, _native, Path(directory), operator=operator, width=width, queries=queries,
             binding=hashlib.sha256(f"{operator}|{MODEL}|{REVISION}|0|0".encode()).digest(),
+            resources=resources,
         )
         setup_seconds = perf_counter() - started
         try:
@@ -189,20 +212,56 @@ def benchmark(*, encrypted_softmax=False, nexus=False, resident_cache=False):
             if client.next_ordinal != queries:
                 raise RuntimeError("incomplete encrypted diagonal attention schedule")
         finally:
-            client.retire()
-            provider.close()
+            try:
+                client.retire()
+            finally:
+                provider.close()
+        if resources is not None:
+            resources.communicate(provider.process, timeout=1)
     if provider.process.returncode != 0 or selected != control:
         raise RuntimeError("CKKS evaluator retirement or generated-token parity failed")
+    if resources is not None and [(p["query_rows"], p["key_prefix"], p["context_lanes_checked"])
+                                  for p in phases] != [(4, 4, 256), (1, 5, 64)]:
+        raise RuntimeError("incomplete NEXUS feedback oracle coverage")
     return {
         "model": MODEL, "revision": REVISION, "prompt": PROMPT, "layer": 0, "query_head": 0, "kv_head": 0,
-        "scope": scope, "physical_slots": client.parameters["degree"] // 2,
+        "scope": scope, "operator": operator, "physical_slots": client.parameters["degree"] // 2,
         "positions": POSITIONS, "head_width": FEATURES,
         "setup_bytes": provider.setup_bytes, "setup_seconds": setup_seconds,
         "all_link_bytes": provider.setup_bytes + provider.request_bytes + provider.reply_bytes,
         "first_token_seconds_with_setup_and_oracle": setup_seconds + first_token_seconds,
         "generation_seconds_with_oracle": seconds, "control_seconds": control_seconds,
         "selected_ids": selected, "fp32_selected_ids": control, "phases": phases,
-    }
+        "evaluator_exit_code": provider.process.returncode,
+    } | ({"prompt_ids": list(PROMPT_IDS)} if resources is not None else {})
+
+
+def supervised_nexus(checkpoint, output):
+    from pllm.metrics.benchmark_runner import _ReportStage
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+    from pllm.runtime.fss_benchmark_audit import trained_resource_policy
+
+    resources = ExecutionResourceScope(trained_resource_policy())
+    entry = resources._scopefull
+    try:
+        resources.start()
+        report = benchmark(nexus=True, checkpoint=checkpoint, resources=resources)
+        resources.begin_terminal()
+        entry.run(entry.records["retire"])
+        report["resource_policy"] = resources.freeze_diagnostics()
+        report["complete"] = True
+        resources._action(entry.records["result"], lambda: json.dumps(report, allow_nan=False))
+        entry.output = output
+        deadline = resources.operation_deadline()
+        stage = _ReportStage(output, report, resources, exclusive=True).prepare(resources, deadline)
+        resources.publication_eligible(publication=stage)
+        resources.finish(publication=stage)
+        resources.remaining(deadline)
+        stage.publish()
+        resources._success_handoff()
+    except BaseException as exc:
+        entry.fail(exc)
+        raise
 
 
 def main():
@@ -211,10 +270,19 @@ def main():
     method.add_argument("--encrypted-softmax", action="store_true", help="use THOR-inspired encrypted softmax")
     method.add_argument("--nexus-softmax", action="store_true", help="use NEXUS-inspired encrypted softmax")
     method.add_argument("--resident-cache", action="store_true", help="keep one encrypted K/V pair across decode")
+    parser.add_argument("--checkpoint", type=Path, help="require trained supervision for the NEXUS feedback arm")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
+    if args.nexus_softmax:
+        if args.checkpoint is None or args.checkpoint.name != REVISION:
+            parser.error("--nexus-softmax requires --checkpoint pointing to the pinned snapshot directory")
+        supervised_nexus(args.checkpoint, args.output)
+        print(args.output)
+        return
+    if args.checkpoint is not None:
+        parser.error("--checkpoint requires --nexus-softmax")
     report = benchmark(
         encrypted_softmax=args.encrypted_softmax, nexus=args.nexus_softmax, resident_cache=args.resident_cache,
     )
