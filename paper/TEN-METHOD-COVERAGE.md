@@ -1586,6 +1586,103 @@ bind the four Q blocks and measure positive noise on all five K and
 four Q replies, alongside independent FP64 scores. This in-process
 fixture does not qualify a separate-process join.
 
+**Coherent native lift-only pass (generated, local).** Clean
+`a7574dec0f3939bd3141d27f3d340a21c0c11b66`, offline locked Rust 1.85.1
+`-j 1`, arm64 abi3 (macOS 11.0 minimum, SDK 27.2), installed and checked
+against the detached source. SHA-256:
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `pllm_run-0.1.0a2-cp311-abi3-macosx_11_0_arm64.whl` | `eb42258cc0a916c2de4a15f5c34dc53b3b602c0b7103c22f6c55fbaa582dc6b8` |
+| installed `pllm/_native.abi3.so` | `0c363a43b7cca0a7b71477ba0544617d04cf13f0ef24fa4109a4a2e81720b31e` |
+| installed `pllm/runtime/shared_attention_bounds.py` | `106070b4ede326ca39de02b2a61c37e43b4714ab0328b805b1dc01c445394dc9` |
+
+Five installed lightweight checks and both native arms passed. Exact:
+70/70 signed scores matched after both roles and peer sockets retired;
+neither Q nor K was opened. Final-Q-lane fault: all 1,536 lift pairs
+spent, unused triple canceled, five prior K/V rows preserved by
+identity and value, zero multiplication rounds and no score. The native
+packet took 5.31 s wall at 94.56 MiB one-process maximum RSS; the build
+took 162.98 s at 2.54 GiB maximum RSS (`time -l`). Host boundary
+observations showed 10.66 GiB available at build entry, 11.26 GiB at
+test entry, normal pressure and unchanged swap through cleanup. Per-arm
+RSS and live BFV traffic were not measured. Disposable Cargo outputs,
+detached checkout and pytest scratch were removed; no owned process
+remained and the slot was released.
+[Native log](../target/bumblebee-wide-qk.7rZAKeHn/native.log),
+[binding](../target/bumblebee-wide-qk.7rZAKeHn/installed-binding.log),
+[cleanup](../target/bumblebee-wide-qk.7rZAKeHn/cleanup.log).
+
+**Next generated BFV integration packet (defined, not run).** Exact
+source `5e5857686dcf2feccad8edbca960126cf6ccd1f0`. Five actual masked
+K replies feed the existing supervised wide K owner; four actual
+masked Q block replies (256+256+256+128) feed the certified wide join.
+Both paths lift role-local raw residues before local f16 RoPE, with
+bias added only on the client share. Q cohort headers bind the join
+operation, decode position/phase and lane interval. K completes before
+Q; lift inputs are ordered and one-use. The public INT8 input scale is
+1/4; independent Q and K output units are 2^-24 and 2^-25. Sparse
+projection weights keep every output lane live (no zero multiplier);
+the maximum raw-dot bound is 23,876 for either matrix and the maximum
+of the 70 signed score certificates is 5,852,409,917,617,455,134,
+below 2^63. These are public pre-provisioning certificates for this
+fixture, not dense or checkpoint admission.
+
+Measure actual BFV reply noise on all nine replies (strictly positive)
+in both arms. Require 70/70 exact signed scores plus an independent
+FP64 comparison after retirement (NRMSE ≤1%, max error/reference RMS
+≤5%, generated raw-score screens). Lightweight sparse success measured
+0.0002931% and 0.0008626%, respectively, using stub lift endpoints.
+Late final-Q-lane fault must spend all 1,536 pairs, cancel the triple,
+preserve all five resident K/V rows and withhold scores; the report
+may carry only fault/traffic/resource counters. Both roles and the
+test-only dealer share one process. 131 lightweight checks passed;
+both native cases collected. No checkpoint, trained QK/V or
+separate-process custody is exercised.
+
+Estimated per arm: 6,290,569 B K + 5,498,152 B Q = 11,788,721 B BFV
+including setup/framing/ack; 2,812,416 B inner lift frames on success
+and at most that on fault, plus up to 143,360 B masked-opening array
+bodies on success only. Excludes peer envelopes, readiness, and
+provisioning transport. The launch floor is 4,788,506,568 B: the
+supervised K floor plus 320 MiB for Q packing including SEAL slack
+and 64 MiB for Q/score staging, with 25% margin on the increment.
+This is an admission estimate. Retain the 2 GiB ongoing reserve,
+8 GiB sampled aggregate RSS cap, normal pressure and zero swap
+growth; observe through teardown, terminal verification and report
+handoff. Q and K run sequentially; per-role RSS and SEAL allocator
+peaks are not observable here.
+
+After slot authorization, use a clean checkout of the exact source
+above and the isolated Python 3.13.15 installation from the coherent
+lift-only pass. Its wheel archive was cleaned; verify the installed
+native and bounds hashes against the table and their import origins
+before running. Use the earlier dependencies-only `.pth` setup
+with the workspace site-packages for TenSEAL 0.3.17 (which is absent
+from the coherent lift-only environment). Verify `pllm`, `_native`,
+`shared_attention_bounds`, and `coefficient_repacking` resolve from the
+isolated installation, and the fixture/benchmarks resolve from the
+clean checkout. Require `pack_lwes_owned`,
+`coefficient_repacking_{extract,embed,divide}` and
+`generated_centered_lift_issue`. Verify TenSEAL's `_sealapi_cpp` hash
+above, `_tenseal_cpp` SHA-256
+`56aa375311ac47ee34c47296f8ccb372b79f42180827f1faee5166d8a4de81f7`
+and `libtenseal.dylib` SHA-256
+`307ceeb8c0f88e9f67fb29526eb14bb05f86721fb83a7c206463b0a19e28b313`
+in that dependency root. From the checkout with absolute verified
+`PYTHON`, fresh `SCRATCH` and fresh `JUNIT`, and no `PYTHONHOME` or
+`PYTHONPATH`:
+
+```sh
+/usr/bin/time -l env PLLM_TEST_BUMBLEBEE_WIDE_QK_BFV=1 \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  /usr/bin/perl -e 'alarm 120; exec @ARGV or die "exec: $!"' \
+  "$PYTHON" -E -s -m pytest -q -x -o pythonpath= --basetemp "$SCRATCH" \
+  --junitxml "$JUNIT" tests/test_qwen_bumblebee_trained_key.py::test_live_generated_bfv_wide_qk
+```
+
 Before any trained QK command, separately authorize source-only Q+K
 attestation and CPU admission on the exact same pinned rows, checking Q
 bias/no-wrap, per-lane wide bounds, all 70 accumulators and signed and FP64
