@@ -555,9 +555,9 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   projection and RoPE at one level. There is no refresh or intermediate
   opening: 12 input towers become two at the terminal QKV tiles.
   The client checked all 24,576 slots, including padding, against
-  independent dense float64 projection followed by RoPE. Worst error
-  was `1.01e-6` against `5e-5`. The local run took 27.03 s and sampled
-  2.09 GiB peak aggregate RSS with zero swap growth. Operator ciphertext
+  independent dense float64 projection followed by RoPE. Two fresh-key
+  runs had worst error `1.01e-6` against `5e-5`, took 27.03–27.29 s, and
+  sampled up to 2.10 GiB aggregate RSS with zero swap growth. Ciphertext
   upload was 12 MiB and download 4 MiB per phase, excluding keys and the
   97.59 MiB public plan across all three phases. This tests QKV/RoPE
   separately from attention; no encrypted repacking or K/V append into
@@ -579,7 +579,18 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   of 12,450 MiB before scratch. This rules out a direct expansion of
   the resident refresh profile under the 8 GiB cap.
 
- In the evaluator's [CtS transform](
+  A separate public-parameter check omitted bootstrapping at `N=131072`
+  (`FLEXIBLEAUTO`, 60-bit first modulus, 57-bit scaling, two HYBRID
+  digits, `HEStd_128_classic`). A 36-tower chain, which budgets one
+  additional level for layout conversion, passed with 18 P towers
+  (3,136 QP bits). Each full-basis evaluation key has 216 MiB of
+  coefficients. Forty Q towers also passed (3,484 QP bits); 44 were
+  refused. This is a path to test terminal attention without the
+  resident bootstrap tables. It does not yet price the full key set
+  for layout conversion, bound resident memory, or qualify the
+  composed encrypted block.
+
+  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted
  rotations, two digits and the Horner outer, inner and current product,
