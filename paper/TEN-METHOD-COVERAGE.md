@@ -2954,6 +2954,192 @@ counts apply to a fault injected at the consuming boundary after BFV
 delivery; a transport-level rejection must account for actual traffic
 without claiming a complete transcript.
 
+#### Generated native K/V launcher (review pending)
+
+Run projection separately from the two refusal cases. The actual K/V-only
+launch floor is **3,086,785,888 B**: 751,441,792 B subtotal for one
+client/provider setup and one live BFV cohort, two radix matrices, live
+lift endpoints, peer buffers, floors and terminal scratch (including the
+fixture's unused Q allocation), plus 25% margin and 2 GiB host reserve.
+No checkpoint reader, Q projection or grouped score runs. Live limits are
+2 GiB ongoing headroom using Darwin free+inactive, 8 GiB sampled aggregate
+RSS at 50 ms, normal pressure, zero swap-used and swapout growth, and
+600 s per invocation with the existing inner deadlines. RSS includes both
+roles in one process and any owned children; no per-role or SEAL-pool RSS.
+
+The retained wheel predates `SharedKVCache.append(independent_units=...)`.
+The launcher binds only that Python module to the hash-verified frozen
+checkout, without putting the source package on `sys.path` or modifying the
+wheel. The other PLLM runtime modules and native extension come from the
+verified installed wheel, and TenSEAL comes from the isolated copy.
+Review this mixed source/wheel binding before any native authorization.
+
+From a clean detached checkout at `1fea5fff`, set `RUN` to a fresh
+owned absolute directory under the main workspace `target/`; use a different
+directory for each arm. Before `BINDING_ONLY=0`, confirm exclusive custody,
+free disk, launch headroom, normal pressure and baseline swap. Retain launcher
+stdout/stderr. Default `BINDING_ONLY=1` verifies origins and hashes without
+PLLM/TenSEAL imports or pytest. `ARM=projection` opens only V after retirement;
+`ARM=faults` opens nothing.
+
+```sh
+(
+  set -eu
+  ROOT=/Users/blairhudson/workspace/pllm
+  PYTHON="$ROOT/target/bumblebee-wide-qk.7rZAKeHn/venv/bin/python"
+  : "${RUN:?set a fresh absolute owned run directory under target}"
+  case "$RUN" in "$ROOT"/target/*) ;; *) exit 1 ;; esac
+  SELECTOR=tests/test_qwen_bumblebee_trained_key.py::test_live_generated_radix_kv
+  case "${ARM:-projection}" in
+    projection) set -- "$SELECTOR[projection]" ;;
+    faults) set -- "$SELECTOR[late-v]" "$SELECTOR[swapped-v]" ;;
+    *) exit 1 ;;
+  esac
+  SCRATCH="$RUN/pytest"
+  JUNIT="$RUN/native.xml"
+  test -d "$RUN"
+  test "$(cd "$RUN" && pwd -P)" = "$RUN"
+  test ! -e "$SCRATCH" && test ! -L "$SCRATCH" || exit 1
+  test ! -e "$JUNIT" && test ! -L "$JUNIT" || exit 1
+  test "$(git rev-parse HEAD)" = 1fea5fffee179b777ef581d7adcf55c7ceae6e6a
+  test -z "$(git status --porcelain --untracked-files=all)"
+  test "$(df -Pk "$RUN" | awk 'NR == 2 {print $4}')" -ge 1048576
+  unset PYTHONHOME PYTHONPATH PYTEST_ADDOPTS PYTEST_PLUGINS HF_HUB_CACHE
+  SITE=$("$PYTHON" -E -s -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+  WORKSPACE_SITE="$ROOT/.venv/lib/python3.13/site-packages"
+  TEN_CACHE="$(uv cache dir)/wheels-v7/pypi/tenseal/0.3.17-cp313-cp313-macosx_14_0_arm64"
+  STAGING=$(mktemp -d "$RUN/bindings.XXXXXXXX")
+  trap 'rm -r "$STAGING"' EXIT
+  TEN_ONLY="$STAGING/tenseal-only"
+  mkdir "$TEN_ONLY" "$STAGING/tmp"
+  cp -R "$TEN_CACHE/tenseal" "$TEN_ONLY/"
+  cp "$TEN_CACHE/_sealapi_cpp.cpython-313-darwin.so" \
+    "$TEN_CACHE/_tenseal_cpp.cpython-313-darwin.so" "$TEN_CACHE/libtenseal.dylib" "$TEN_ONLY/"
+  test -z "$(find "$TEN_ONLY" -type l -print)"
+  /usr/bin/time -l env PLLM_TEST_BUMBLEBEE_RADIX_KV=1 \
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+    NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+    TMPDIR="$STAGING/tmp" SITE="$SITE" WORKSPACE_SITE="$WORKSPACE_SITE" \
+    TEN_ONLY="$TEN_ONLY" BINDING_ONLY="${BINDING_ONLY:-1}" \
+    /usr/bin/perl -e 'alarm 600; exec @ARGV or die "exec: $!"' \
+    "$PYTHON" -B -E -s -c '
+import hashlib, importlib, json, os, runpy, sys
+from importlib.machinery import PathFinder
+from pathlib import Path
+
+site, workspace, ten = (Path(os.environ[n]).resolve() for n in ("SITE", "WORKSPACE_SITE", "TEN_ONLY"))
+source = Path.cwd()
+assert sys.prefix != sys.base_prefix and sys.version_info[:3] == (3, 13, 15)
+assert site.is_relative_to(Path(sys.prefix).resolve())
+assert not any(Path(p).resolve().is_relative_to(workspace) for p in sys.path)
+assert [p for p in sys.path if PathFinder.find_spec("pllm", [p])] == [str(site)]
+assert not PathFinder.find_spec("tenseal")
+sys.path.append(str(ten))
+
+def origin(name, root, search=None):
+    lookup = name if search is None else name.rsplit(".", 1)[-1]
+    spec = PathFinder.find_spec(lookup, search)
+    assert spec is not None, name
+    if spec.submodule_search_locations:
+        assert all(Path(p).resolve().is_relative_to(root) for p in spec.submodule_search_locations)
+    if spec.origin is not None:
+        path = Path(spec.origin).resolve()
+        assert path.is_relative_to(root), (name, path)
+        print(name, path, flush=True)
+        return path
+    assert spec.submodule_search_locations, name
+    print(name, list(spec.submodule_search_locations), flush=True)
+
+def pin(path, expected):
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    assert actual == expected, (path, actual)
+    print(actual, path, flush=True)
+    return data
+
+pllm = origin("pllm", site)
+runtime = origin("pllm.runtime", site, [str(pllm.parent)])
+installed = [str(runtime.parent)]
+pin(origin("pllm._native", site, [str(pllm.parent)]), "0c363a43b7cca0a7b71477ba0544617d04cf13f0ef24fa4109a4a2e81720b31e")
+pin(origin("pllm.runtime.shared_attention_bounds", site, installed), "106070b4ede326ca39de02b2a61c37e43b4714ab0328b805b1dc01c445394dc9")
+runtime_modules = ("coefficient_repacking", "host_swap", "benchmark_resources",
+                   "shared_mpc", "shared_party", "shared_session")
+for name in runtime_modules:
+    origin(f"pllm.runtime.{name}", site, installed)
+for name in ("numpy", "pytest"):
+    origin(name, site)
+tenseal = origin("tenseal", ten)
+origin("tenseal.sealapi", ten, [str(tenseal.parent)])
+pin(origin("_sealapi_cpp", ten), "218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14")
+pin(origin("_tenseal_cpp", ten), "56aa375311ac47ee34c47296f8ccb372b79f42180827f1faee5166d8a4de81f7")
+pin(ten / "libtenseal.dylib", "307ceeb8c0f88e9f67fb29526eb14bb05f86721fb83a7c206463b0a19e28b313")
+origin("examples", source)
+benchmarks = source / "examples/benchmarks"
+origin("examples.benchmarks", source, [str(benchmarks.parent)])
+for name in ("trained_key", "wide_rope", "share_handoff", "coefficient_pair",
+             "qk_precision", "clear_qk", "clear_diagnostic", "linear"):
+    origin(f"examples.benchmarks.qwen_bumblebee_{name}", source, [str(benchmarks)])
+origin("test_qwen_bumblebee_trained_key", source, [str(source / "tests")])
+shared_attention = origin("pllm.runtime.shared_attention", source, [str(source / "python/pllm/runtime")])
+attention_bytes = pin(shared_attention, "206598ae6e74e7502426fdd1a0a8f2389c9d573f43b044013980851d8dcb4fdf")
+attention_code = compile(attention_bytes, str(shared_attention), "exec")
+
+binding_only = os.environ["BINDING_ONLY"]
+assert binding_only in {"0", "1"}
+if binding_only == "1":
+    assert not {"pllm", "pllm._native", "tenseal", "_sealapi_cpp", "_tenseal_cpp"} & sys.modules.keys()
+    print("Binding-only preflight passed; no PLLM or TenSEAL imports.")
+else:
+    host_swap = importlib.import_module("pllm.runtime.host_swap")
+    assert Path(host_swap.__file__).resolve().is_relative_to(site)
+    baseline = host_swap.host_snapshot()
+    print("Host baseline:", json.dumps(baseline, sort_keys=True), flush=True)
+    assert baseline["available_estimate_source"] == "pllm.darwin.HOST_VM_INFO64.rev1.free_count+inactive_count.v1"
+    assert baseline["pressure"] == "normal" and baseline["available_estimate_bytes"] >= 3_086_785_888
+    name = "pllm.runtime.shared_attention"
+    assert name not in sys.modules
+    spec = importlib.util.spec_from_file_location(name, shared_attention)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    exec(attention_code, module.__dict__)
+    sys.modules["pllm.runtime"].shared_attention = module
+    assert Path(module.__file__).resolve() == shared_attention
+    import inspect
+    assert "independent_units" in inspect.signature(module.SharedKVCache.append).parameters
+    for name, root in (
+        ("pllm", site), ("pllm._native", site), ("pllm.runtime.shared_attention_bounds", site),
+        *((f"pllm.runtime.{name}", site) for name in runtime_modules),
+        ("tenseal", ten), ("tenseal.sealapi", ten), ("_sealapi_cpp", ten), ("_tenseal_cpp", ten),
+    ):
+        module = importlib.import_module(name)
+        assert Path(module.__file__).resolve().is_relative_to(root), (name, module.__file__)
+    assert sys.modules["tenseal"].__version__ == "0.3.17"
+    assert callable(sys.modules["pllm.runtime.coefficient_repacking"].pack_lwes_owned)
+    for symbol in ("generated_centered_lift_issue", "coefficient_repacking_extract",
+                   "coefficient_repacking_embed", "coefficient_repacking_divide"):
+        assert callable(getattr(sys.modules["pllm._native"], symbol))
+    runpy.run_module("pytest", run_name="__main__", alter_sys=True)
+' -q -x --tb=short -o pythonpath= -o junit_family=xunit1 --basetemp "$SCRATCH" \
+    --junitxml "$JUNIT" "$@"
+)
+```
+
+Verify all selected cases and their distinct aggregate JUnit properties.
+Retain the projection's aggregate `generated-v.json` before removing pytest
+scratch. Require no report or private staging in either refusal case. Verify
+postflight and post-cleanup pressure/swap, processes and owned paths, then
+release custody. No fallback or unchanged retry.
+
+Validation at `1fea5fff`: 196 lightweight tests passed, 3 opt-ins
+skipped and 31 HE cases deselected; all three exact selectors collected
+with their opt-in set. `/bin/sh -n` and both binding-only arms passed in
+a clean detached checkout. All six hash checks and expected origins
+matched; the checkout and staged copies were removed. Logs:
+[`projection`](../target/bumblebee-generated-kv-binding.eU9Z0QDn/projection/binding.log)
+and [`faults`](../target/bumblebee-generated-kv-binding.eU9Z0QDn/faults/binding.log).
+The real-import launcher branch and native cases have not run.
+
 The next consumer still needs a protected conversion from QK's
 `S_q*S_k` denominator to the softmax unit with the exact `1/8` factor,
 a certified logit range and five-position normalization/weighted-V
