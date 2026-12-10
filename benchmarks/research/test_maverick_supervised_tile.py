@@ -11,6 +11,25 @@ from . import maverick_supervised_tile as control
 
 
 PIN = "02" * 32
+ACK = b'{"approval": "' + PIN.encode() + b'", "verified_dots": 128, "source_retired": true}\n'
+
+
+def observation(available, *, pressure="normal"):
+    from pllm._benchmark_contract import RESOURCE_AVAILABILITY
+    from pllm.runtime import host_swap
+
+    page = 16384
+    return dict(
+        schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
+        counter_source=host_swap.COUNTER_SOURCE,
+        available_estimate_source=RESOURCE_AVAILABILITY, free_source=host_swap.FREE_SOURCE,
+        page_size_source=host_swap.PAGE_SOURCE, headroom_metric="available_estimate_bytes",
+        page_bytes=page, free_count_including_speculative=available // page,
+        inactive_count=0, speculative_count=0, free_bytes=available,
+        available_estimate_bytes=available, physical_total_bytes=32 << 30,
+        swap_used_bytes=0, swapout_pages=0, swapout_bytes=0, pageout_bytes_diagnostic=0,
+        pressure=pressure,
+    )
 
 
 class WorkerFixture:
@@ -93,26 +112,14 @@ class SupervisedTileTests(unittest.TestCase):
 
         # Build a structurally valid sample one page below launch admission,
         # while still above the ongoing reserve.
-        page = 16384
-        available = (3 << 30) - page
-        observation = dict(
-            schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
-            counter_source=host_swap.COUNTER_SOURCE,
-            available_estimate_source=RESOURCE_AVAILABILITY, free_source=host_swap.FREE_SOURCE,
-            page_size_source=host_swap.PAGE_SOURCE, headroom_metric="available_estimate_bytes",
-            page_bytes=page, free_count_including_speculative=available // page,
-            inactive_count=0, speculative_count=0, free_bytes=available,
-            available_estimate_bytes=available, physical_total_bytes=32 << 30,
-            swap_used_bytes=0, swapout_pages=0, swapout_bytes=0, pageout_bytes_diagnostic=0,
-            pressure="normal",
-        )
+        output = BytesIO()
         with (patch.object(sys, "platform", "darwin"),
               patch.object(sys, "version_info", (3, 13)),
               patch.object(sys, "abiflags", "", create=True),
               patch.object(control.platform, "machine", return_value="arm64"),
-              patch.object(host_swap, "host_snapshot", return_value=observation),
+              patch.object(host_swap, "host_snapshot", return_value=observation((3 << 30) - 16384)),
               patch.object(benchmark_resources.ExecutionResourceScope, "launch") as launch,
-              patch("builtins.print") as output,
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
               patch.object(sys, "argv", ["tile", "--approval", PIN])):
             scope = control._resource_scope()
             with (patch.object(control, "_resource_scope", return_value=scope),
@@ -128,7 +135,7 @@ class SupervisedTileTests(unittest.TestCase):
         self.assertEqual(policy.interval_seconds, 0.1)
         self.assertEqual(policy.availability_identity, RESOURCE_AVAILABILITY)
         launch.assert_not_called()
-        output.assert_not_called()
+        self.assertEqual(output.getvalue(), b"")
 
     def test_worker_exact_inventory_and_retirement(self):
         fixture = WorkerFixture()
@@ -218,29 +225,26 @@ class SupervisedTileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected generated worker exit"):
                 control.main()
 
+        output = BytesIO()
         with (patch.object(sys, "argv", ["tile", "--approval", PIN, "--late-fault"]),
               patch.object(control, "run", return_value=None) as run,
-              patch("builtins.print") as output):
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output))):
             control.main()
             run.assert_called_once_with(PIN, late_fault=True)
-            output.assert_not_called()
+        self.assertEqual(output.getvalue(), b"")
 
     def test_report_requires_worker_ack_and_supervisor_success(self):
-        ack = (
-            b'{"approval": "' + PIN.encode()
-            + b'", "verified_dots": 128, "source_retired": true}\n'
-        )
         retired = control._RETIRED_AFTER_LATE_CANCEL
         for stdout, stderr, status, late_fault, terminal_failure, accepted in [
             (b"", b"", 1, False, False, False),
             (b"", b"", 1, True, False, False),
-            (ack, b"", retired, True, False, False),
+            (ACK, b"", retired, True, False, False),
             (b"", b"diagnostic", retired, True, False, False),
             (b"", b"", retired, False, False, False),
             (b"", b"", retired, True, True, False),
             (b"", b"", retired, True, False, True),
-            (ack, b"", 0, False, True, False),
-            (ack, b"", 0, False, False, True),
+            (ACK, b"", 0, False, True, False),
+            (ACK, b"", 0, False, False, True),
         ]:
             with self.subTest(status=status, late_fault=late_fault, terminal_failure=terminal_failure):
                 scope = Mock()
@@ -263,31 +267,92 @@ class SupervisedTileTests(unittest.TestCase):
                             scope.freeze_diagnostics.assert_not_called()
                             scope.publication_eligible.assert_not_called()
                         else:
-                            self.assertEqual(report["verified_dots"], 128)
-                            self.assertTrue(report["source_retired"])
+                            self.assertEqual(report, (
+                                b'{"control": "generated-d31-bf16-first-tile", '
+                                + ACK[1:-2] + b', "resources": {"healthy": true}}\n'
+                            ))
                             scope.publication_eligible.assert_called_once()
                         scope._scopefull.run.assert_called_once_with("retire")
                         scope.finish.assert_called_once()
                         scope._success_handoff.assert_called_once()
 
-    def test_cli_withholds_report_on_late_resource_veto(self):
+    def test_cli_emits_staged_report_only_after_supervisor_settlement(self):
         from pllm.runtime.benchmark_resources import ResourcePolicyViolation
 
-        for veto in ("publication_eligible", "finish", "_success_handoff"):
+        for veto in ("publication_eligible", "finish", "_success_handoff", None):
             with self.subTest(veto=veto):
                 scope = Mock()
                 scope._scopefull.records = {"retire": "retire"}
                 scope.launch.return_value.returncode = 0
-                scope.communicate.return_value = (
-                    b'{"approval": "' + PIN.encode()
-                    + b'", "verified_dots": 128, "source_retired": true}\n', b"",
-                )
-                getattr(scope, veto).side_effect = ResourcePolicyViolation("late resource veto")
+                scope.communicate.return_value = ACK, b""
+                scope.freeze_diagnostics.return_value = {"healthy": True}
+                output = BytesIO()
+                scope._success_handoff.side_effect = lambda: self.assertEqual(output.getvalue(), b"")
+                if veto is not None:
+                    getattr(scope, veto).side_effect = ResourcePolicyViolation("late resource veto")
                 with (patch.object(control, "_resource_scope", return_value=scope),
                       patch.object(sys, "argv", ["tile", "--approval", PIN]),
-                      patch("builtins.print") as output,
-                      self.assertRaisesRegex(ResourcePolicyViolation, "late resource veto")):
-                    control.main()
+                      patch.object(sys, "stdout", SimpleNamespace(buffer=output))):
+                    if veto is None:
+                        control.main()
+                    else:
+                        with self.assertRaisesRegex(ResourcePolicyViolation, "late resource veto"):
+                            control.main()
                 scope._scopefull.run.assert_called_once_with("retire")
-                scope._scopefull.fail.assert_called_once()
-                output.assert_not_called()
+                if veto is None:
+                    scope._scopefull.fail.assert_not_called()
+                    self.assertEqual(output.getvalue(), (
+                        b'{"control": "generated-d31-bf16-first-tile", '
+                        + ACK[1:-2] + b', "resources": {"healthy": true}}\n'
+                    ))
+                else:
+                    scope._scopefull.fail.assert_called_once()
+                    self.assertEqual(output.getvalue(), b"")
+
+    def test_real_scope_final_observation_vetoes_staged_stdout(self):
+        from pllm.runtime import benchmark_resources, host_swap
+
+        scope_type = benchmark_resources.ExecutionResourceScope
+        output = BytesIO()
+        staged = []
+        observations = []
+        dumps = control.json.dumps
+        healthy = observation(4 << 30)
+        warning = observation(4 << 30, pressure="warning")
+
+        def snapshot():
+            # Freeze and publication eligibility get healthy readings. Fail
+            # the separate observation requested by finish, through the monitor.
+            request = scope.final_request
+            if request >= 2:
+                observations.append((request, bool(staged), output.getvalue()))
+            return warning if request >= 3 else healthy
+
+        def serialize(value, **kwargs):
+            encoded = dumps(value, **kwargs)
+            if isinstance(value, dict) and "control" in value:
+                self.assertTrue(scope._scopefull.records["retire"].action_ack)
+                self.assertTrue(scope.thread.is_alive())
+                staged.append(encoded)
+            return encoded
+
+        with (patch.object(sys, "platform", "darwin"),
+              patch.object(sys, "version_info", (3, 13)),
+              patch.object(sys, "abiflags", "", create=True),
+              patch.object(control.platform, "machine", return_value="arm64"),
+              patch.object(host_swap, "host_snapshot", side_effect=snapshot),
+              patch.object(scope_type, "launch", return_value=SimpleNamespace(returncode=0)),
+              patch.object(scope_type, "communicate", return_value=(ACK, b"")),
+              patch.object(control.json, "dumps", side_effect=serialize),
+              patch.object(sys, "argv", ["tile", "--approval", PIN]),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output))):
+            scope = control._resource_scope()
+            with (patch.object(control, "_resource_scope", return_value=scope),
+                  self.assertRaisesRegex(benchmark_resources.ResourcePolicyViolation, "pressure")):
+                control.main()
+        self.assertEqual(len(staged), 1)
+        self.assertIn((2, True, b""), observations)
+        self.assertIn((3, True, b""), observations)
+        self.assertTrue(scope.monitor_joined)
+        self.assertFalse(scope.finished)
+        self.assertEqual(output.getvalue(), b"")

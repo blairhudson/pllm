@@ -167,7 +167,7 @@ def _resource_scope():
 
 
 def run(approval, *, late_fault=False):
-    """Return the report only after the exact source and supervisor retire."""
+    """Stage stdout under monitoring; return it only after supervisor settlement."""
     pin = _approval(approval)
     if type(late_fault) is not bool:
         raise ValueError("invalid generated fault flag")
@@ -188,11 +188,12 @@ def run(approval, *, late_fault=False):
             raise ValueError("generated tile worker did not prove verification and retirement")
         scope.begin_terminal()
         scope._scopefull.run(scope._scopefull.records["retire"])
-        report = None
+        public_stdout = None
         if not late_fault:
             diagnostics = scope.freeze_diagnostics()
             report = {"control": "generated-d31-bf16-first-tile", **expected,
                       "resources": diagnostics}
+            public_stdout = json.dumps(report, allow_nan=False).encode("ascii") + b"\n"
             scope.publication_eligible()
         scope.finish()
         scope._success_handoff()
@@ -201,7 +202,7 @@ def run(approval, *, late_fault=False):
         scope.terminal_error = error
         scope._scopefull.fail(error, delivering_original=True, outward=error)
         raise
-    return report
+    return public_stdout
 
 
 def main():
@@ -222,9 +223,9 @@ def main():
     parser.add_argument("--approval", required=True)
     parser.add_argument("--late-fault", action="store_true")
     args = parser.parse_args()
-    report = run(args.approval, late_fault=args.late_fault)
-    if report is not None:
-        print(json.dumps(report))
+    public_stdout = run(args.approval, late_fault=args.late_fault)
+    if public_stdout is not None:
+        sys.stdout.buffer.write(public_stdout)
 
 
 if __name__ == "__main__":
