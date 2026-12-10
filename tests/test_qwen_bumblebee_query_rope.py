@@ -454,7 +454,25 @@ async def _deliver_radix_query(join, weights, digits, sinks, resources):
     join.projection.bfv_weight_planes(weights)
     products = join.projection.bfv_products()
     operation = join.operation()
-    noise = []
+    noise, sent = [], [0, 0]
+
+    class CountedPeer:
+        def __init__(self, peer, role):
+            self.peer, self.role = peer, role
+
+        def __getattr__(self, name):
+            return getattr(self.peer, name)
+
+        def __enter__(self):
+            self.peer.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.peer.__exit__(*exc)
+
+        def send_bytes(self, body):
+            self.peer.send_bytes(body)
+            sent[self.role] += 4 + len(body)
     for i, product in enumerate(products):
         resources.check()
         consume_client, consume_provider = sinks(product)
@@ -466,9 +484,10 @@ async def _deliver_radix_query(join, weights, digits, sinks, resources):
         client, provider = multiprocessing.Pipe()
         with client, provider:
             result = await asyncio.gather(
-                asyncio.to_thread(_decode_client, client, None, digits[product.digits[0]], None, None, None,
+                asyncio.to_thread(_decode_client, CountedPeer(client, 0), None,
+                                  digits[product.digits[0]], None, None, None,
                                   consume=client_sink, radix_product=product, radix_join=operation),
-                asyncio.to_thread(_decode_provider, provider, None, weights, None, None,
+                asyncio.to_thread(_decode_provider, CountedPeer(provider, 1), None, weights, None, None,
                                   consume=consume_provider, radix_product=product, radix_join=operation),
                 return_exceptions=True,
             )
@@ -479,7 +498,8 @@ async def _deliver_radix_query(join, weights, digits, sinks, resources):
                 or (i < len(products) - 1 and result != [None, None])):
             raise ValueError("incomplete or premature radix Q projection")
     resources.check()
-    return result, tuple(noise), _radix_q_wire_quote(products, operation)
+    wire = sum(sent)
+    return result, tuple(noise), wire
 
 
 @pytest.mark.parametrize("late", [False, True])
@@ -503,6 +523,7 @@ def test_generated_radix_q_staged_delivery(monkeypatch, radix_q_delivery, late):
         assert plane is digits[radix_product.digits[0]]
         if late and radix_product == products[-1]:
             raise ValueError("late radix Q block")
+        peer.send_bytes(b"ack")
         return consume(source, (21,) * len(BLOCKS))
 
     def provider(peer, terminal, public, rotation, fault, *, consume, radix_product, radix_join):
@@ -521,7 +542,7 @@ def test_generated_radix_q_staged_delivery(monkeypatch, radix_q_delivery, late):
     else:
         results, noise, wire = asyncio.run(run)
         assert results == [0, 1] and noise == (21,) * 16
-        assert wire == _radix_q_wire_quote(products, join.operation())
+        assert wire == 4 * (4 + len(b"ack"))
     assert delivered[0] == delivered[1] == [product.operation() for product in products[:3 if late else 4]]
 
 

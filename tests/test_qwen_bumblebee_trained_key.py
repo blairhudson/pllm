@@ -2147,6 +2147,14 @@ def test_generated_role_local_radix_dot(fault):
 @pytest.mark.parametrize("fault", [False, True])
 def test_generated_radix_exact_floor_join(fault, monkeypatch):
     """Stub BFV/lift delivery; exercise the real peer, exact floor, KV and score APIs."""
+    _check_radix_floor_join("late-cohort" if fault else "score", monkeypatch)
+
+
+def test_generated_radix_projection_only(monkeypatch):
+    assert _check_radix_floor_join("projection", monkeypatch)["signed_projection_codes"] == 1536
+
+
+def _check_radix_floor_join(case, monkeypatch, resources=None):
     from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
     from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
     from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
@@ -2155,7 +2163,10 @@ def test_generated_radix_exact_floor_join(fault, monkeypatch):
 
     x, gamma, (q_source, k_source) = precision._fixture()
     book = wide.codebook("radix255", gamma)
-    plan, session, request = b"p" * 32, b"s" * 32, b"r" * 32
+    native = resources is not None
+    fault = case == "late-cohort"
+    projection = case == "projection"
+    plan, session, request = b"p" * 32, os.urandom(32) if native else b"s" * 32, b"r" * 32
     sources = (k_source,) * 5 + (q_source,)
     rows = (*x, x[-1])
     admitted = []
@@ -2167,6 +2178,13 @@ def test_generated_radix_exact_floor_join(fault, monkeypatch):
     keys = tuple(a[0] for a in admitted[:-1])
     q = admitted[-1][0]
     join = handoff.WideQueryPlan(keys, q, 5)
+    prepared = tuple((binding, tuple(map(wide._freeze_array, book.encode(row[None]))))
+                     for (binding, _, _, _), row in zip(admitted, rows, strict=True))
+    # Prove both ordered weight/activation planes and all 70 signed score
+    # bounds before issuing even test-only dealer material.
+    trained._radix_k_schedule(admitted[0][3], prepared[:-1])
+    q.bfv_weight_planes(admitted[-1][3])
+    assert all(np.any(digit) for digit in prepared[-1][1])
     slots = join.exact_slots()
     assert sum(int(np.prod(slot.shape)) for slot in slots) == 1536
     assert sum(map(len, join.score_bounds)) == 70
@@ -2182,13 +2200,16 @@ def test_generated_radix_exact_floor_join(fault, monkeypatch):
             op = f"{slot.operation_id}.carry.{bit}"
             for inventory, triple in zip(inventories, dealer.multiplication_triples(slot.shape, op), strict=True):
                 inventory.add_triple(op, triple)
-    for inventory, triple in zip(inventories, dealer.multiplication_triples(
-            (1, 14, 1, 5, 64), join.score_operation()), strict=True):
-        inventory.add_triple(join.score_operation(), triple)
+    if not projection:
+        for inventory, triple in zip(inventories, dealer.multiplication_triples(
+                (1, 14, 1, 5, 64), join.score_operation()), strict=True):
+            inventory.add_triple(join.score_operation(), triple)
+    for inventory in inventories:
         inventory.bind_exact_admission(admission)
 
     local_words = {}
     fail_at = q.product_order().operation(*wide.RADIX_PRODUCTS[-1]), 895
+    traffic = {}
 
     async def lift(owner, _, role, residue, modulus, factor, shift, context):
         operation, lane = context["operation"], context["first_tensor_index"]
@@ -2197,7 +2218,59 @@ def test_generated_radix_exact_floor_join(fault, monkeypatch):
             raise ValueError("late generated lift refusal")
         return int(local_words[operation][role].flat[lane])
 
-    monkeypatch.setattr(handoff.NativeKeyCache, "_lift_lane", lift)
+    addresses = tuple((binding.product_order().operation(*digits), lane)
+                      for binding in (*keys, q) for digits in wide.RADIX_PRODUCTS
+                      for lane in range(binding.heads * trained.DIM))
+    issued, pending, retired = [], {}, set()
+    inner_bytes = 0
+
+    class Endpoint:
+        def __init__(self, address, role, inner):
+            self.address, self.role, self.inner = address, role, inner
+            self.round = 0
+
+        def start(self, *args):
+            nonlocal inner_bytes
+            payload = self.inner.start(*args)
+            inner_bytes += len(payload)
+            return payload
+
+        def advance(self, payload):
+            nonlocal inner_bytes
+            self.round += 1
+            if fault and self.address == fail_at and self.round == 2:
+                raise ValueError("late generated lift refusal")
+            payload, word = self.inner.advance(payload)
+            if payload is not None:
+                inner_bytes += len(payload)
+            return payload, word
+
+        def cancel(self):
+            self.inner.cancel()
+            retired.add((*self.address, self.role))
+
+    def take(role, modulus, factor, shift, context):
+        from pllm._native import generated_centered_lift_issue
+
+        resources.check()
+        address = context["operation"], context["first_tensor_index"]
+        if not pending:
+            assert address == addresses[len(issued)]
+            issued.append(address)
+            pair = generated_centered_lift_issue(modulus, factor, shift, plan, session, *address)
+            pending.update((r, Endpoint(address, r, endpoint)) for r, endpoint in enumerate(pair))
+        else:
+            assert address == issued[-1]
+        return pending.pop(role)
+
+    if not native:
+        monkeypatch.setattr(handoff.NativeKeyCache, "_lift_lane", lift)
+
+    class ProjectionOwner(handoff.NativeKeyCache):
+        async def _score_resident(self, query, *, operation):
+            # Projection-only arm: return the local Q word to the retired
+            # terminal oracle without executing the grouped multiplication.
+            return query
 
     async def run():
         fingerprints = "a" * 64, "b" * 64
@@ -2209,6 +2282,7 @@ def test_generated_radix_exact_floor_join(fault, monkeypatch):
         a, b = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
         sockets = _LiftLoopback(a, b), _LiftLoopback(b, a)
         owners, computes = [], []
+        owner_type = ProjectionOwner if projection else handoff.NativeKeyCache
         for role, socket in enumerate(sockets):
             compute = SharedComputeParty(
                 PartyRuntime(session_id, role, burn_ledger=PreprocessingBurnLedger(capacity=151)),
@@ -2217,41 +2291,99 @@ def test_generated_radix_exact_floor_join(fault, monkeypatch):
                                      authenticated_peer_fingerprint=fingerprints[1 - role]),
                 inventories[role], max_opening_elements=4480, truncation="exact",
             )
-            owners.append(handoff.NativeKeyCache(compute, keys, query=join))
+            owners.append(owner_type(compute, keys, query=join))
             computes.append(compute)
+        values = [dealer.split(np.full(binding.shape, i + 1, dtype=np.int64),
+                               f"sentinel.{i}", scale=binding.floor_scale)
+                  for i, binding in enumerate(keys)]
+        projections = [{}, {}] if projection else None
+        refusals = []
+
+        async def deliver(i, role, raw, digits):
+            binding, bias, _, _ = admitted[i]
+            query = i == len(keys)
+            frame = handoff.radix_frame(binding, role, digits, raw.reshape(binding.shape),
+                                       join=join.operation() if query else None)
+            local_bias = bias if role == 0 and digits == wide.RADIX_PRODUCTS[-1] else None
+            try:
+                if query:
+                    return await owners[role].consume_query(join, role, frame, take,
+                                                            client_bias=local_bias, digits=digits)
+                value = await owners[role].append(binding, frame, values[i][role], take,
+                                                  client_bias=local_bias, digits=digits)
+                if projection and value is not None:
+                    projections[role][i] = value
+            except ValueError as exc:
+                if not (fault and query and digits == wide.RADIX_PRODUCTS[-1]
+                        and str(exc) == "late generated lift refusal"):
+                    raise
+                refusals.append(role)
+
         result = None
         try:
-            for i, ((binding, codes, weight_digits, _), row) in enumerate(zip(admitted, rows, strict=True)):
-                query = i == 5
-                if query:
-                    resident = tuple(owner.tensors() for owner in owners)
-                    prior = tuple(tuple(t.values.copy() for t in kv) for kv in resident)
-                else:
-                    values = dealer.split(np.full(binding.shape, i + 1, dtype=np.int64),
-                                          f"sentinel.{i}", scale=binding.floor_scale)
-                activation = book.encode(row[None])
+            async def stub_row(i):
+                binding, _, weight_digits, _ = admitted[i]
+                activation = prepared[i][1]
                 for digits in wide.RADIX_PRODUCTS:
                     act, weight = digits
                     product = binding.product_order().operation(*digits)
                     dot = weight_digits[weight].astype(np.int64) @ activation[act].astype(np.int64)
                     local_words[product] = tuple(t.values for t in dealer.split(dot, product.hex()))
-                    frames = tuple(handoff.radix_frame(
-                        binding, r, digits, np.zeros(binding.shape, dtype=trained.linear.SHARE_DTYPE),
-                        join=join.operation() if query else None,
-                    ) for r in (0, 1))
-                    bias = codes if digits == wide.RADIX_PRODUCTS[-1] else None
-                    calls = (owner.consume_query(join, r, frames[r], None,
-                                                 client_bias=bias if r == 0 else None, digits=digits)
-                             if query else owner.append(binding, frames[r], values[r], None,
-                                                        client_bias=bias if r == 0 else None, digits=digits)
-                             for r, owner in enumerate(owners))
-                    final_fault = query and fault and digits == wide.RADIX_PRODUCTS[-1]
-                    result = await asyncio.gather(*calls, return_exceptions=final_fault)
+                    raw = np.zeros(binding.shape, dtype=trained.linear.SHARE_DTYPE)
+                    delivered = await asyncio.gather(*(deliver(i, r, raw, digits) for r in (0, 1)),
+                                                     return_exceptions=True)
                     del local_words[product]
+                    for value in delivered:
+                        if isinstance(value, BaseException):
+                            raise value
                     if digits != wide.RADIX_PRODUCTS[-1]:
-                        assert result == [None, None]
+                        assert delivered == [None, None]
+                return delivered
+
+            if native:
+                from test_qwen_bumblebee_query_rope import _deliver_radix_query, _radix_q_wire_quote
+
+                loop = asyncio.get_running_loop()
+
+                def sink(i, role, digits, raw):
+                    return asyncio.run_coroutine_threadsafe(deliver(i, role, raw, digits), loop).result()
+
+                def k_sink(role):
+                    def consume(phase, position, raw, product):
+                        return sink(trained.SCHEDULE.index((phase, position)), role, product.digits, raw)
+                    return consume
+
+                k_stats = await asyncio.to_thread(
+                    trained._run_projection, x, None, k_source[1], trained.SCHEDULE, resources=resources,
+                    owned=True, generated_sinks=lambda *_: (k_sink(0), k_sink(1)),
+                    generated_radix=(admitted[0][3], prepared[:-1]),
+                )
+                traffic["k_noise_bits"] = [row["masked_reply_noise_bits"] for row in k_stats["rows"]]
+                traffic["k_framed_bytes"] = k_stats["framed_bfv_bytes"]
+                assert len(traffic["k_noise_bits"]) == 20 and min(traffic["k_noise_bits"]) > 0
+            else:
+                for i in range(len(keys)):
+                    await stub_row(i)
+
+            resident = tuple(owner.tensors() for owner in owners)
+            prior = tuple(tuple(t.values.copy() for t in kv) for kv in resident)
+            if native:
+                def q_sinks(product):
+                    return tuple(lambda raw, r=r: sink(len(keys), r, product.digits, raw) for r in (0, 1))
+
+                result, noise, wire = await _deliver_radix_query(
+                    join, admitted[-1][3], prepared[-1][1], q_sinks, resources)
+                assert wire == _radix_q_wire_quote(q.bfv_products(), join.operation())
+                assert len(noise) == 16 and min(noise) > 0
+                assert tuple(issued) == addresses and not pending and len(retired) == 2 * len(issued)
+                assert len(issued) == 6144 and inner_bytes == 1831 * len(issued)
+                traffic.update(q_noise_bits=noise, q_framed_bytes=wire,
+                               lift_pairs=len(issued), inner_lift_bytes=inner_bytes)
+            else:
+                result = await stub_row(len(keys))
             if fault:
-                assert all(str(exc) == "late generated lift refusal" for exc in result)
+                assert sorted(refusals) == [0, 1] and result == [None, None]
+                traffic.update(prior_kv_rows_preserved=len(keys), terminal_openings=0)
                 assert all(c.runtime.stats.multiplication_rounds == 5 * 24 for c in computes)
                 for r, owner in enumerate(owners):
                     with pytest.raises(ValueError, match="owner unavailable"):
@@ -2261,20 +2393,81 @@ def test_generated_radix_exact_floor_join(fault, monkeypatch):
                         assert current is original
                         np.testing.assert_array_equal(current.values, saved)
         finally:
+            for endpoint in pending.values():
+                endpoint.cancel()
             await asyncio.gather(*(owner.retire() for owner in owners))
         assert all(s.closed for s in sockets)
         assert all(inv.remaining == 0 for inv in inventories)
+        if native:
+            resources.begin_terminal()
+            resources.observe()
         if not fault:
-            assert all(c.runtime.stats.multiplication_rounds == 6 * 24 + 1 for c in computes)
+            assert all(c.runtime.stats.multiplication_rounds == 6 * 24 + (not projection) for c in computes)
             codes = [tuple(v // (1 << 25) for v in wide._scalar_oracle(
                 row, weights, bias, book, binding.position, binding.target_scale))
                      for (binding, _, _, weights), row, (_, bias) in zip(admitted, rows, sources, strict=True)]
-            scores = [[sum(codes[-1][h * 64 + j] * k[h // 7 * 64 + j] for j in range(64))
-                       for k in codes[:-1]] for h in range(14)]
-            assert all(t.scale == q.floor_scale * keys[0].floor_scale for t in result)
-            np.testing.assert_array_equal(reconstruct(*result).view("<i8")[0, :, 0, :], scores)
+            if projection:
+                for i, expected in enumerate(codes):
+                    pair = result if i == len(keys) else [local[i] for local in projections]
+                    np.testing.assert_array_equal(reconstruct(*pair).view("<i8").ravel(), expected)
+                traffic["signed_projection_codes"] = sum(map(len, codes))
+            else:
+                scores = [[sum(codes[-1][h * 64 + j] * k[h // 7 * 64 + j] for j in range(64))
+                           for k in codes[:-1]] for h in range(14)]
+                assert all(t.scale == q.floor_scale * keys[0].floor_scale for t in result)
+                actual = reconstruct(*result).view("<i8")[0, :, 0, :]
+                np.testing.assert_array_equal(actual, scores)
+                traffic.update(_check_fp64_scores(x, (k_source, q_source), actual,
+                                                  1 / (q.floor_scale * keys[0].floor_scale)))
+        if native:
+            resources.observe()
+        return traffic
 
-    asyncio.run(run())
+    return asyncio.run(run())
+
+
+@pytest.mark.he
+@pytest.mark.parametrize("case", [
+    pytest.param("projection", marks=pytest.mark.skipif(
+        os.getenv("PLLM_TEST_BUMBLEBEE_RADIX_PROJECTION") != "1", reason="opt-in projection opening")),
+    pytest.param("score", marks=pytest.mark.skipif(
+        os.getenv("PLLM_TEST_BUMBLEBEE_RADIX_QK") != "1", reason="opt-in terminal score")),
+    pytest.param("late-cohort", marks=pytest.mark.skipif(
+        os.getenv("PLLM_TEST_BUMBLEBEE_RADIX_QK") != "1", reason="opt-in late-cohort refusal")),
+])
+def test_live_generated_radix_floor25(case, tmp_path, monkeypatch, record_property):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    class ExpectedRefusal(Exception):
+        pass
+
+    output = tmp_path / "generated-radix-floor25.json"
+    reserve = trained.resource_quote()["host_reserve_bytes"]
+    # Existing sequential K/Q allowance plus 128 MiB for radix planes and
+    # exact-floor material, with the same 25% margin.
+    floor = wide.supervised_generated_quote()["launch_available_bytes"] + 640 * trained.MIB
+    policy = trained._priced_policy(floor - reserve, reserve)
+    fault_counters = {}
+
+    def run(resources):
+        report = _check_radix_floor_join(case, monkeypatch, resources)
+        if case == "late-cohort":
+            fault_counters.update(report, resource_observation=resources.diagnostics())
+            raise ExpectedRefusal("final Q product refused before exact floor")
+        return report
+
+    if case == "late-cohort":
+        with pytest.raises(ExpectedRefusal, match="final Q product refused"):
+            trained._controlled_report(output, policy, run)
+        assert not output.exists()
+        assert not list(tmp_path.glob(f".{output.name}-*"))
+        report = fault_counters
+    else:
+        trained._controlled_report(output, policy, run)
+        report = json.loads(output.read_text())
+    assert ("signed_projection_codes" in report) == (case == "projection")
+    assert ("signed_scores" in report) == (case == "score")
+    record_property("generated_radix_floor25", json.dumps(report, allow_nan=False))
 
 
 def test_generated_radix_k_transport_binding():
@@ -2647,10 +2840,14 @@ def _check_wide_qk_join(case, *, native, bfv_fixture=False, resources=None):
 
 
 def _check_wide_qk_fp64(x, wb, scores, unit):
+    return _check_fp64_scores(x, tuple((w.values.astype(np.float64) * w.scales[:, None], b)
+                                      for w, b in wb), scores, unit)
+
+
+def _check_fp64_scores(x, wb, scores, unit):
     def rotate(row, weights_bias, position):
         w, b = weights_bias
-        projected = ((w.values.astype(np.float64) * w.scales[:, None]) @ row.astype(np.float64)
-                     + b).reshape(-1, trained.DIM)
+        projected = (w.astype(np.float64) @ row.astype(np.float64) + b).reshape(-1, trained.DIM)
         lanes = np.arange(trained.DIM // 2)
         angle = position / trained.linear.QWEN_THETA ** (2 * lanes / trained.DIM)
         a, c = np.split(projected, 2, axis=1)
