@@ -155,8 +155,143 @@ RUST_MIN_STACK=8388608 cargo +1.85.1 test -j 1 -p pllm-garble \
   exact_energy_packet -- --nocapture --test-threads=1
 ```
 
-The next packet defines a real Plan/Wavefront/file-transport quote and
-protected two-role boundary cases. The A50 Rust packet was neither built nor
-run here. Generated affine is unity with zero beta; a later profile must bind
-real affine and explicitly preserve zero on refusal if nonzero beta is used.
-Do not route either alternative from the current profile.
+## Frozen A50 result and pinned replacement audit
+
+Clean `12ba7ecc`, Rust 1.85.1, `-j 1`: both Rust cases passed (56.71 s
+build, 46.95 s tests). The width-896 Plan used actual masked frame exchange
+and fresh test material between two local roles. All eight rows matched the
+independent integer reference, including sparse acceptance, dense refusal,
+square and subtree wrap aliases, the uneven tree's tail, and both sides of
+the epsilon boundary. Refused rows reconstructed zero and validity false.
+The 19 Python reference cases separately covered padding, feedback and
+withholding both selections; native completion was not tested. Wavefront
+numbers below come from schedule construction, not timed Wavefront execution.
+Postflight found no matching processes, normal pressure, unchanged swapouts,
+and retired disposable checkout/target. Local log:
+`target/fusefss-a50-12ba7ecc.Yku9rGtU/test.log`.
+
+| Constructed per-row quote | Checked baseline | A50 tree | Certified bypass |
+| --- | ---: | ---: | ---: |
+| Indexed packet bound per holder | 9,732,880 | 12,912,064 | 3,754,768 |
+| Tape body bound per holder | 10,138,360 | 13,496,584 | 3,909,368 |
+| Wavefront rounds | 118 | 173 | 69 |
+| Grouped peer bytes per holder | 1,218,576 | 1,771,100 | 393,276 |
+| Largest grouped frame | 33,428 | 33,428 | 26,644 |
+| Private material across both holders | 16,473,216 | 21,485,264 | 6,567,040 |
+
+Tree plus sticky AND has 17,349 primitive frames per holder before grouping.
+The tree kernel's combined Plan/Wavefront reservation is 10,836,784 bytes;
+indexed worker/dealer reservations are 3,524,486/3,470,688 bytes, and temporary
+builder values reserve 28,680 bytes. Largest indexed packet bound (43,256)
+and import/export overlap bounds (128,502 / 105,490) equal the baseline RMS.
+These are separate reservation views, not quantities to sum into process RSS.
+
+For a screening comparison, hold all other pinned operations fixed. There
+are 24 decoder layers with two RMS sites each, one final RMS, and four
+physical row visits per site (two rows in each of two selections). Replace
+the old guard + RMS + sticky AND at each chosen visit by tree + sticky AND
+or by certified RMS alone. Keep all final mask and release costs. Per visit,
+relative to checked, the deltas are:
+
+| Metric | Tree | Certified bypass |
+| --- | ---: | ---: |
+| Kernels | −1 | −2 |
+| Records per holder | +4,476 | −6,272 |
+| Tape-body bytes per holder | +3,358,224 | −6,228,992 |
+| Wavefront rounds | +55 | −49 |
+| Grouped peer bytes, both holders | +1,105,048 | −1,650,600 |
+| Private material, both holders | +5,012,048 | −9,906,176 |
+| Compiler work, native + 12 schedule births | +57,190,320 | −81,830,342 |
+
+The work row applies `2 * cumulative_work + 12 * construction_work` from
+`resource_quote.rs`; the precharged backing work and the residual together
+give the full schedule term. Stored lookup-chunk tariff cancels for this
+replacement (same RMS table and no table in guard/sticky). Public-copy
+backing metadata and any changed source/lowering costs need actual
+compiler entrypoint quotes. Work units are not elapsed time or source-owner
+work debits.
+
+All-tree replacement adds 877,296 records, 658,211,904 tape-body bytes per
+holder, 10,780 rounds, 216,589,408 grouped peer bytes across both holders,
+982,361,408 private material bytes across both, and 11,209,302,720 logical
+work units. For that isolated delta to fit, the old request must be at most
+8,373,345,184 cumulative peer bytes, 33,377,376,960 private material bytes,
+and 263,668,604,224 work units before other changes. A fresh complete quote
+must also check public copies and every admission prefix. These are thresholds
+against the existing 8 GiB / 32 GiB / `2^38` cumulative caps, not a claim
+that the old request's counters equal the historical disk quote.
+
+Exact scratch replacement under fixed source layout is
+`D_new = D_old + 2 * (Δtape_body + G(R_old + Δrecords) - G(R_old))`.
+`D_old` includes three unchanged Q12 owners, two tape headers, both guards
+and the 2 GiB reserve. Guard extent is `33 * next_power_of_two(2 * R)`:
+the 4 GiB file cap allows at most `2^25` records per holder, so all-tree
+needs `R_old <= 32,677,136`. On any admitted all-tree crossing, incremental
+guard extent is at most 1,107,296,256 bytes per holder. Applying that bound
+and the tape delta to the **historical** 35.041 GB yields a 36.36–38.57 GB
+disk screen, below the ~55.86 GB free after the generated run. That does not
+qualify the current scratch lease, guard tier, or exact source tariff; the
+151.5 GB metadata ceiling is not the baseline. A fresh scan must derive
+counts and quote max packet/body, both guards, and actual filesystem free
+bytes before spawning or writing tapes.
+
+The compiler also charges two additional Plan owners and all three cache
+owners. With this packet's 271,368 bytes of retained-table plus metadata per
+role, the tree kernel local peak formula gives 17,432,184 bytes versus
+14,987,848 for baseline RMS (2,444,336 difference); the compiler takes a
+maximum over kernels, not a sum over visits. The historical 58.89 MiB
+transport quote left ~5.11 MiB under the 64 MiB cap, so this increment could
+fit at unchanged metadata, frontiers, table/bridge peaks and batch windows.
+It cannot settle whether a different kernel dominates, or whether real
+affine bounds, a changed producer proof, or program metadata move those
+peaks. Require fresh native and Python transport admission, 5 GiB launch
+and 1 GiB ongoing headroom, 8 GiB sampled aggregate RSS, normal pressure,
+zero additional swapouts and owner retirement. The 256 MiB oracle allowance
+is a separate pre-topology charge.
+
+The 5,400 s ordinary pinned deadline has ~2,040 s over the historical
+56-minute generated extrapolation, before import/retirement and all tree
+work. No width-896 end-to-end or shaped WAN time is implied by the debug row
+test. At the shared 40 Mbps uplink the two added tape bodies alone represent
+~263 s of dealer serialization if transferred; added peer bytes represent
+~22 s per holder at 40 Mbps and the 10,780 extra dependent rounds would
+cost ~431 s at 40 ms RTT if all sequential and RTT-bound. Those are separate
+estimates, not additive benchmark timings. Nothing here rules out local fit;
+time, whole-topology counters, and actual live memory remain qualification
+blockers.
+
+### Hybrid and smallest generated integration
+
+Choose certified sites statically when building the separately bound program.
+If `t` visits use tree and `c` use certificates, multiply the two table
+columns by `t` and `c` and add once to the baseline before guard rounding.
+For 49 replaced sites, `t + c = 196` with four visits per site. Seventeen
+fully certified sites offset the all-tree material increase, 18 offset
+tape bytes and 21 offset records; these are price break-even counts,
+not certificates. Certifying only the first embedding-backed RMS would
+replace four tree visits and save 42,992 records and 38,348,864 tape bytes
+per holder relative to all-tree. It requires an immutable exact maximum
+embedding row energy including token zero and all feedback IDs plus a
+valid affine proof. Certifying later sites needs the original unclipped
+producer fact for each residual predecessor over both prefixes (including
+padded queries), the widened accepted output/affine proof, and revalidation
+of all downstream consumers. The old guard-clipped premise is circular.
+No pinned certificate count or trained fit is established.
+
+Next source scope: extract a generated-only width-parameterized A50 row
+kernel using the cached reciprocal, bind source and numeric contract, then
+drive it from the existing one-layer `decoder_execution_tests.rs` fixture
+under a separate generated profile. Route quote, scan, dealer and holder
+construction through the same `runtime.rs` RMS row dispatch, including the
+extra validity output. Reuse the existing sticky AND and final gating of
+both selections. Independently verify an accepted sparse row and first- and
+second-phase refusals (active, padding-token-zero, feedback), with fixed
+schedule/material counts and no first-token release on a later failure.
+Then reuse the existing channel harness with fresh per-request material,
+one source owner per role and one tape/guard per holder: check quote/scan
+equality, complete tape consumption on success, withholding and owner
+retirement on failure, and wrong-profile/replay refusal. Keep legacy
+profile identities and routes intact; generated tests should use nontrivial
+gamma and explicitly ensure zero fallback for any supported nonzero beta.
+Only after this packet passes should a pinned-profile complete native quote
+and separate trained authorization be considered.
