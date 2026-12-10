@@ -553,6 +553,14 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   Q/K towers. With one level for dense QKV, the unfused chain needs at least
   35 input towers before any layout costs. A 35-tower Q chain alone exceeds
   the current ring's 1747-bit security limit at the qualified 57-bit scale.
+  A no-key OpenFHE parameter check confirmed that `N=65536` refuses
+  this depth and `N=131072` admits 35 Q and 18 P towers (3077 QP bits,
+  two HYBRID digits). Keeping the same `(3,3)` bootstrap budget and `(4,4)`
+  transform split at the larger ring would need 20 rotation keys and
+  one relinearization key. Their coefficients alone total 4452 MiB;
+  resident bootstrap transform coefficients add 7998 MiB, for a floor
+  of 12,450 MiB before scratch. This rules out a direct expansion of
+  the resident refresh profile under the 8 GiB cap.
 
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
