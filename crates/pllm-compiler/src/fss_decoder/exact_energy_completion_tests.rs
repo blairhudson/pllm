@@ -12,6 +12,9 @@ use crate::fss_decoder::{
 const SPARSE: i64 = 18_000_000;
 const DENSE: i64 = 17_000_000;
 
+#[path = "exact_energy_descriptor_tests.rs"]
+mod descriptor;
+
 fn program(exact: bool, bad_padding: bool) -> Program {
     let (semantic, source) = file_source(bad_padding, SourceCase::Completion);
     let source = if exact {
@@ -276,6 +279,21 @@ fn exact_energy_sealed_source_quote_terminal() {
                 .unwrap();
         }
     }
+    append_fixture_rotary(&mut builder);
+    let source_digest = source.digest();
+    drop(source);
+    let price = scan_imported_candidate(builder).unwrap();
+    assert!(!std::mem::needs_drop::<ImportedCandidatePrice>());
+    assert_eq!(price.binding.source, source_digest);
+    assert_eq!(price.binding.layout, (1, 2, 2, 3));
+    assert_ne!(price.input_digest, [0; 32]);
+    assert_eq!(price.source_disk_bytes, 1_088);
+    assert!(price.phases.ingestion_peak_bound <= MAX_ALLOCATION_BYTES);
+    assert!(price.phases.compile_prepare_peak_bound <= MAX_ALLOCATION_BYTES);
+    assert_fixture_price(&price);
+}
+
+fn append_fixture_rotary(builder: &mut SourceBuilder) {
     let cosine = [
         1f32,
         1.,
@@ -294,16 +312,9 @@ fn exact_energy_sealed_source_quote_terminal() {
         assert_eq!(shape, [2, 2]);
         builder.append_rotary(&name, 0, &cosine, &sine).unwrap();
     }
-    let source_digest = source.digest();
-    drop(source);
-    let price = scan_imported_candidate(builder).unwrap();
-    assert!(!std::mem::needs_drop::<ImportedCandidatePrice>());
-    assert_eq!(price.binding.source, source_digest);
-    assert_eq!(price.binding.layout, (1, 2, 2, 3));
-    assert_ne!(price.input_digest, [0; 32]);
-    assert_eq!(price.source_disk_bytes, 1_088);
-    assert!(price.phases.ingestion_peak_bound <= MAX_ALLOCATION_BYTES);
-    assert!(price.phases.compile_prepare_peak_bound <= MAX_ALLOCATION_BYTES);
+}
+
+fn assert_fixture_price(price: &ImportedCandidatePrice) {
     let (semantic, direct_source) = file_source(false, SourceCase::NonzeroBody);
     // Both paths use TensorImport and the same rotary payload constructor.
     // SourceBuilder reserves exactly the admitted lengths; direct collect/push
