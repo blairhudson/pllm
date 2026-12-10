@@ -28,11 +28,9 @@ def resource_quote():
 
 
 def _projection_codes(row, plan, encoded_bias, weights, bias):
-    (digit,) = plan.codebook.encode(row[None, :])
-    dot = weights.values.astype(np.int64) @ digit.astype(np.int64)
-    if np.any(np.abs(dot) > plan.dot_bounds):
-        raise RuntimeError("clear Q+K dot exceeds its BFV certificate")
-    actual = plan.wide_row(0, dot.astype("<i8").view("<u8"), encoded_bias).ravel().view("<i8")
+    digits = plan.codebook.encode(row[None, :])
+    words = wide._clear_limb_words(plan, weights.values.astype(np.int64), digits)
+    actual = plan.wide_row(0, words, encoded_bias).ravel().view("<i8")
     oracle = wide._scalar_oracle(row, weights, bias, plan.codebook, plan.position, plan.target_scale)
     if actual.tolist() != oracle or any(abs(v) > b for v, b in zip(oracle, plan.wide_bounds, strict=True)):
         raise RuntimeError("clear Q+K signed projection oracle disagreement")

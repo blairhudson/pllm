@@ -1976,6 +1976,27 @@ def test_generated_dense_wide_qk_exact_floor_reference():
     _check_wide_qk_fp64(x, wb, np.asarray(scores, dtype=np.int64), coarse_unit)
 
 
+def test_generated_dense_qk_precision_attribution():
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+
+    report = precision.run()
+    assert report["thresholds"] == {"nrmse": .01, "max_over_reference_rms": .05}
+    for profile in report["profiles"].values():
+        assert profile["signed_projection_codes"] == 1536
+        assert 2 * max(profile["bfv_dot_bounds"]) < trained.MODULUS
+        assert all(shift["signed_scores"] == 70 for shift in profile["shifts"].values())
+    fixed = report["profiles"]["int8/int8"]
+    assert fixed["ordered_score_deltas"]["activation"]["cumulative_error"]["nrmse"] > .1
+    radix = report["profiles"]["radix255/radix255"]
+    assert radix["ordered_score_deltas"]["activation"]["cumulative_error"]["nrmse"] < .01
+    assert radix["shifts"][16]["status"] == "ring64_refusal"
+    shifted = radix["shifts"][17]
+    assert shifted["ring64_certified_scores"] == 70
+    assert shifted["status"] == "accuracy_refusal"
+    assert shifted["nrmse"] > .01
+    assert shifted["max_over_reference_rms"] < .05
+
+
 @pytest.mark.parametrize("dense", [False, True])
 def test_clear_qk_cpu_admission(dense):
     from examples.benchmarks import qwen_bumblebee_clear_qk as audit

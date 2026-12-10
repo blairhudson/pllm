@@ -1851,7 +1851,7 @@ adds no peer round but changes the rotation itself. Neither option
 may run as an implicit fallback. Require generated protected exact
 parity, one-use and late-fault checks before a trained retry.
 
-**Pinned CPU-only Q+K audit (frozen, not run on the checkpoint).**
+**Pinned CPU-only Q+K audit.**
 [`qwen_bumblebee_clear_qk.py`](../examples/benchmarks/qwen_bumblebee_clear_qk.py)
 uses the existing bounded descriptor reader at exact
 `7ae557604adf67be50417f59c2c2f167def9a775`. It verifies both publisher
@@ -1933,8 +1933,121 @@ env -u PYTHONHOME -u PYTHONPATH -u HF_HUB_CACHE \
   --cache-root "$CACHE" --output "$REPORT"
 ```
 
-No checkpoint was opened for this audit. Trained QK/V,
-separate-process custody and full generation remain unqualified.
+**Pinned CPU result (both profiles refused).** The single authorized clean
+`c25177371b1d60150d926dca7d3991fa1c61302a` attempt used the verified isolated
+`a7574dec` installation and exact offline cache. Publisher verification
+authenticated 988,097,824 shard bytes; bounded staging read 1,847,808 selected
+tensor bytes. The distinct Q+K commitment was
+`4da7b571b393b322e759e7be0337fc85c4427fd4b63b1e7241825526de7acdad`,
+and the schedule digest was
+`17561b83e60672a3b7e194dfbc95d475d9de4d45f84afb0c5de27b231233bb8b`.
+CPU comparisons matched 1,536/1,536 signed projection codes and 70/70
+independent signed scores per profile. Raw BFV bounds were Q **4,485,386**
+and K **4,397,375** under modulus **1,073,692,673**; both fit signed no-wrap.
+This is a certificate without BFV ciphertext evaluation.
+
+| Profile | Maximum signed score box | Ring64 scores certified | FP64 NRMSE | Max error / reference RMS | Refusal |
+|---|---:|---:|---:|---:|---|
+| INT8-wide-f16 | 62,331,976,068,789,534,766,009 | 0/70 | 16.2534409167% | 56.7186536621% | Ring64 and FP64 |
+| INT8-wide-f16-floor16 | 14,512,823,466,946 | 70/70 | 16.2562357486% | 56.7490255918% | FP64 |
+
+Floor16 passed the strict signed gap, unit divisibility and signed-floor
+oracle. Maximum observed floor-only score delta was 1.1898051677 in real
+score units (certified ≤908.8142721); FP64 NRMSE changed by only +0.002795
+percentage points and max error/RMS by +0.030372 points. Those aggregate
+differences are not the NRMSE of the shift error vector. The 1%/5% screens
+reject both profiles before any protected material is issued.
+
+[Exact aggregate report](../target/bumblebee-clear-qk-live.S8riOI8V/report.json)
+SHA-256 `e6b02cc3b323e19bfda9daa9a626111abdcbd5f1d227641c8b30c2645d1815e7`;
+[run log](../target/bumblebee-clear-qk-live.S8riOI8V/audit.log),
+[preflight](../target/bumblebee-clear-qk-live.S8riOI8V/preflight.log),
+[cleanup](../target/bumblebee-clear-qk-live.S8riOI8V/cleanup.log).
+Wall time 0.69 s; sampled owned-controller aggregate RSS 96,632,832 B before
+final observation (`time -l` process maximum 96,665,600 B). Entry headroom
+11,646,222,336 B exceeded 3,783,668,328 B; monitored minimum 11,396,186,112 B.
+Pressure stayed normal and swap-used and Mach swapouts did not grow through
+handoff and cleanup. No monitor/cleanup errors, staged report directory or
+audit process remained; the owned checkout was removed and slot released.
+
+**Generated precision attribution.** K-only projection error is normalized
+by K's own RMS (pinned fixed INT8: 0.852920% NRMSE, 5.029262% max/RMS under
+its K-specific screens). Grouped score error is normalized by the RMS of
+the 70 reference dot products. For each dot it includes `Δq·k + q·Δk +
+Δq·Δk`; small K-row error alone gives no bound relative to a possibly
+small score RMS. The pinned aggregate rules out floor16 as the main error
+source but does not identify Q/K activation, weights, bias or f16 RoPE
+individually.
+
+The generated dense control uses the same full geometry with seed 144,
+fixed RMSNorm-domain codebooks and non-grid weights. It changes Q then K
+for each stage (activation, per-output weight, bias, f16 RoPE), using the
+original FP64 scores and RMS throughout. Ordered delta vectors telescope;
+their norms need not add. For fixed INT8 the Q/K delta NRMSEs were
+13.69269%/16.58089% for activation, 0.96092%/0.83786% for weight,
+0.01364%/0.01777% for bias, and 0.00173%/0.00176% for f16 RoPE.
+With radix-255 for both activations, the activation-only experiment
+(FP64 weights/bias/RoPE) was 0.09418% NRMSE / 0.19947% max/RMS; the Q/K
+weight deltas were 0.96309%/0.85284%, putting the complete profile above
+the NRMSE screen even before floor. These are generated attributions,
+not estimates of the pinned error split. The earlier dense control used
+grid-aligned activations/weights and primarily tested accumulator bounds.
+
+All generated profiles matched 1,536 projection / 70 score codes and
+certified the per-limb raw BFV bounds (Q 4,259,072; K 4,174,998, under the
+same modulus). The smallest symmetric signed-floor shift certifying all
+70 scores for each profile is below; the next smaller shift fails at
+least one box, while shift 24 worsens accuracy. The mixed profiles improve
+one side but leave the other side's activation error.
+
+| Q / K activation | Symmetric shift | Max signed score box | NRMSE / max error-RMS | Extra BFV query/reply estimate | Extra inner lift / pairs | Floor opening bodies / carry products |
+|---|---:|---:|---:|---:|---:|---:|
+| INT8 / INT8 | 9 | 2,466,261,708,286,363,883 | 17.91684% / 45.03098% | 0 | 0 | 417,792 B / 12,288 |
+| INT8 / radix-255 | 13 | 2,466,261,801,574,498,799 | 13.82602% / 38.02675% | ≈1,353,845 B | 1,171,840 B / 640 | 614,400 B / 18,432 |
+| radix-255 / INT8 | 13 | 2,466,261,835,518,898,404 | 16.32085% / 46.31760% | ≈676,330 B | 1,640,576 B / 896 | 614,400 B / 18,432 |
+| radix-255 / radix-255 | 17 | 2,466,261,753,652,859,659 | 1.22222% / 2.72005% | ≈2,030,175 B | 2,812,416 B / 1,536 | 811,008 B / 24,576 |
+
+BFV increments price one more query/reply per K row (using the measured
+radix decode increment) or one more four-reply Q cohort (using fixed-INT8
+four-block framing). They assume setup reuse and exclude new limb-tag
+header changes; the Q adapter does not yet support radix limbs. Each BFV
+reply needs its own noise measurement. Inner frames exclude peer envelopes
+and provisioning. Floor costs include 1,536 fresh masks and `b` exchanges
+per shifted cohort, plus the unchanged QK multiplication. None of these
+generated profiles pass both score screens.
+
+**Next generated gate.** Keep radix-255 activations on both sides and
+replace per-output INT8 weights with a separately named public per-output
+radix-255 weight profile in this CPU control first. The FP64-weight
+ablation passes both screens, isolating weight precision as the next
+measurement. Signed 8-bit digit cross-dots have a shape-only bound
+`896*127*127 = 14,451,584` each, within signed BFV. Integer recombination
+can happen only after each dot's centered lift unless a distinct combined
+BFV certificate passes. Relative to radix activations alone, the direct
+two-by-two decomposition doubles dot/reply and lift work (1,536 × 2
+additional lift pairs, 5,624,832 B inner lift and approximately 2.44 MB
+additional replies at existing frame sizes, assuming encrypted-query and
+setup reuse; a second activation-query cohort would add traffic).
+Recompute the recombined signed-lane gap and all score bounds before
+choosing shifts. Smaller f16 coefficient precision or asymmetric shifts
+can change the ring/cost tradeoff; neither addresses the dominant weight
+error measured before shifting in the radix-activation control. If the generated weight
+profile passes, the missing trained measurement is the same Q/K attribution
+and independent exact/FP64 comparison on the authenticated pinned rows,
+with no private arrays/scales published. No trained profile is admitted
+from this generated result.
+
+Reproduce the generated aggregate with the verified isolated Python:
+
+```sh
+env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_qk_precision
+```
+
+155 lightweight tests passed; seven opt-in cases skipped. This follow-up
+did not reread a checkpoint or run a provider/native/build or occupy a
+slot. Protected trained QK/V, separate-process custody and full generation
+remain unqualified.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The

@@ -390,17 +390,22 @@ def publish_pinned_packet(output, run_arm):
     key._controlled_report(output, policy, run)
 
 
+def _clear_limb_words(plan, weight_words, digits):
+    words = np.zeros(len(plan.dot_bounds), dtype="<u8")
+    for limb, digit in zip(plan.limbs(), digits, strict=True):
+        dot = weight_words @ digit.astype(np.int64)
+        if np.any(np.abs(dot) > plan.dot_bounds):
+            raise RuntimeError("wide clear limb exceeds signed BFV certificate")
+        words += dot.astype("<i8", copy=False).view("<u8") * limb.multiplier
+    return words
+
+
 def _clear_rows(x, weights, bias, book):
     actual = np.empty((len(key.SCHEDULE), key.CHANNELS), dtype=np.float64)
     ids = (bytes(32),) * 3  # CPU arithmetic only; no transport identities.
     weight_words = weights.values.astype(np.int64)
     for i, (plan, encoded_bias, digits) in enumerate(_admitted_rows(x, weights, bias, book, ids)):
-        words = np.zeros(key.CHANNELS, dtype="<u8")
-        for limb, digit in zip(plan.limbs(), digits, strict=True):
-            dot = weight_words @ digit.astype(np.int64)
-            if np.any(np.abs(dot) > plan.dot_bounds):
-                raise RuntimeError("wide clear limb exceeds signed BFV certificate")
-            words += dot.astype("<i8", copy=False).view("<u8") * limb.multiplier
+        words = _clear_limb_words(plan, weight_words, digits)
         signed = plan.wide_row(0, words, encoded_bias).ravel().view("<i8")
         expected = _scalar_oracle(x[i], weights, bias, book, plan.position, plan.target_scale)
         if (any(abs(v) > limit for v, limit in zip(expected, plan.wide_bounds, strict=True))
