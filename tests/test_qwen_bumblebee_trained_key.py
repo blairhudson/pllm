@@ -204,6 +204,75 @@ def test_clear_source_pin_and_late_oracle_failure_publish_nothing(
     assert set(result["profiles"]) == {"fixed", "restricted"}
 
 
+def test_clear_wide_codebook_boundary_accuracy_and_refusal():
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    x, w, bias, gamma = _clear_diagnostic_fixture()
+    x[:, 0] = .125  # Half an INT8 step; radix-255 represents it exactly.
+    report = wide.diagnose(x, w, bias, gamma)
+    assert report["profiles"]["int8"] == {"status": "accuracy", "exact_codes": 640}
+    assert report["profiles"]["radix255"]["status"] == "pass"
+    assert report["profiles"]["radix255"]["exact_codes"] == 640
+    json.dumps(report, allow_nan=False)
+    x[:, 0] = 0
+    report = wide.diagnose(x, w, bias, gamma)
+    assert not report["nrmse_delta_available"]
+    assert all(row["nrmse"] == 0 and row["exact_codes"] == 640 for row in report["profiles"].values())
+    bias.fill(np.finfo(np.float32).max)
+    assert wide.diagnose(x, w, bias, gamma)["profiles"] == {
+        name: {"status": "public_certificate"} for name in wide.PROFILES
+    }
+
+
+def test_clear_wide_codebook_pinned_publication_gates(
+        tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch):
+    from examples.benchmarks import qwen_bumblebee_clear_diagnostic as clear
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    shard, _ = pinned_sparse_source()
+    pin = _independent_k_source_pin(shard)
+    out = tmp_path / "wide-report.json"
+    with pytest.raises(ValueError, match="independently supplied pin"):
+        clear.publish(out, "1" * 64, wide.diagnose)
+    assert not out.exists()
+    oracle = wide._scalar_oracle
+
+    def bad_oracle(row, weights, bias, book, position, target):
+        codes = oracle(row, weights, bias, book, position, target)
+        codes[-1] += position == trained.SCHEDULE[-1][1]
+        return codes
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(wide, "_scalar_oracle", bad_oracle)
+        with pytest.raises(RuntimeError, match="signed integer oracle disagreement"):
+            clear.publish(out, pin, wide.diagnose)
+    assert not out.exists()
+    snapshot = host_swap.host_snapshot()
+    prepare = trained._ReportStage.prepare
+    staged = False
+    with monkeypatch.context() as scoped:
+        def stage_then_swap(stage, *args, **kwargs):
+            nonlocal staged
+            result = prepare(stage, *args, **kwargs)
+            staged = True
+            return result
+
+        scoped.setattr(host_swap, "host_snapshot", lambda: {
+            **snapshot, "swap_used_bytes": snapshot["swap_used_bytes"] + int(staged),
+        })
+        scoped.setattr(trained._ReportStage, "prepare", stage_then_swap)
+        with pytest.raises(ResourcePolicyViolation, match="swap growth"):
+            clear.publish(out, pin, wide.diagnose)
+    assert not out.exists() and not list(tmp_path.glob(".wide-report.json*"))
+    clear.publish(out, pin, wide.diagnose)
+    report = json.loads(out.read_bytes())
+    assert report["complete"] and report["source_sha256"] == pin
+    assert report["resource_policy"]["launch_available_bytes"] == 3_741_725_288
+    assert set(report["profiles"]) == set(wide.PROFILES)
+
+
 def _public_rope_fixture():
     weights = np.full((trained.CHANNELS, trained.WIDTH), 127 / 128, dtype=np.float32)
     bias = np.full(trained.CHANNELS, 3_000_000 / 8192, dtype=np.float32)

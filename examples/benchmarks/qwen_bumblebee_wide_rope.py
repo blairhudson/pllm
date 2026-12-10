@@ -1,4 +1,4 @@
-"""Generated raw BFV dot -> identity lift -> role-local ring64 RoPE."""
+"""Wide-ring K/RoPE contracts and pinned CPU-only precision diagnostic."""
 
 from dataclasses import dataclass
 from fractions import Fraction
@@ -9,6 +9,7 @@ import math
 import numpy as np
 
 from examples.benchmarks import qwen_bumblebee_trained_key as key
+from examples.benchmarks import qwen_bumblebee_clear_diagnostic as clear
 from examples.benchmarks.qwen_bumblebee_clear_diagnostic import DOMAIN_SLACK, _fixed_scale, _tables
 
 
@@ -16,6 +17,7 @@ BITS = 16
 INPUT_SCALE = Fraction(1, 64)
 RADIX = 255
 PROFILES = {"int8": 127, "radix255": 32512}
+CPU_PROFILE = "pllm.bumblebee.layer0-k.clear-wide-codebook.v1"
 
 
 @dataclass(frozen=True)
@@ -83,9 +85,10 @@ class RawDotPlan:
     bias_digest: str
     wide_bounds: tuple[int, ...]
     codebook: Codebook | None = None
+    phase: str = key.SCHEDULE[-1][0]
+    position: int = key.SCHEDULE[-1][1]
 
     wire_kind = "generated.bfv.raw_dot_wide_rope.v1"
-    phase, position = key.SCHEDULE[-1]
     lift_scale = Fraction(1)
     shift = 1  # The existing factor contract derives 2; lift is exact identity.
 
@@ -136,7 +139,15 @@ class RawDotPlan:
         return (local * diagonal + local[list(self.partner)] * cross).reshape(key.KEY_SHAPE)
 
 
+class PublicWideRefusal(ValueError):
+    """Public scale or signed certificate exceeds the supported envelope."""
+
+
 def admit(plan, session, request, weights, bias, *, public_codebook=None):
+    return _plan_row(plan, session, request, weights, bias, key.SCHEDULE[-1], public_codebook)
+
+
+def _plan_row(plan, session, request, weights, bias, phase_position, public_codebook):
     if (any(type(digest) is not bytes or len(digest) != 32 for digest in (plan, session, request))
             or weights.values.shape != (key.CHANNELS, key.WIDTH) or weights.values.dtype != np.int8
             or np.any(weights.values == -128) or weights.scales.shape != (key.CHANNELS,)
@@ -150,15 +161,16 @@ def admit(plan, session, request, weights, bias, *, public_codebook=None):
     input_scale = INPUT_SCALE if public_codebook is None else public_codebook.scale
     target = input_scale * common / (1 << BITS)
     if target.numerator != 1 or not 2 <= target.denominator <= 1 << 63:
-        raise ValueError("raw dot output needs a supported public dyadic scale")
+        raise PublicWideRefusal("raw dot output needs a supported public dyadic scale")
     dot = tuple(map(int, 127 * np.abs(weights.values.astype(np.int64)).sum(axis=1)))
     if any(2 * bound >= key.MODULUS for bound in dot):
-        raise ValueError("raw dot exceeds signed BFV range")
+        raise PublicWideRefusal("raw dot exceeds signed BFV range")
     codes = tuple(round(Fraction(float(b)) / (input_scale * Fraction(s)))
                   for b, s in zip(bias, scales, strict=True))
     if any(abs(code) >= 1 << 63 for code in codes):
-        raise ValueError("raw dot bias exceeds signed wide range")
-    cosine, sine = _tables(RawDotPlan.position)
+        raise PublicWideRefusal("raw dot bias exceeds signed wide range")
+    phase, position = phase_position
+    cosine, sine = _tables(position)
     lanes = np.arange(key.CHANNELS).reshape(key.HEADS, key.DIM)
     partner = tuple(map(int, np.roll(lanes, key.DIM // 2, axis=1).ravel()))
     signs = np.tile(np.repeat([-1, 1], key.DIM // 2), key.HEADS)
@@ -171,11 +183,11 @@ def admit(plan, session, request, weights, bias, *, public_codebook=None):
     bounds = tuple(abs(diagonal[i]) * magnitude[i] + abs(cross[i]) * magnitude[j]
                    for i, j in enumerate(partner))
     if any(bound >= 1 << 63 for bound in bounds):
-        raise ValueError("raw dot rotation exceeds signed wide range")
+        raise PublicWideRefusal("raw dot rotation exceeds signed wide range")
     local_bias = np.array(codes, dtype="<i8")
     binding = RawDotPlan(plan, session, request, sha256(weights.values.tobytes()).hexdigest(), scales, target,
                           dot, diagonal, cross, partner, sha256(local_bias.tobytes()).hexdigest(), bounds,
-                          public_codebook)
+                          public_codebook, phase=phase, position=position)
     local_bias.flags.writeable = False
     return binding, local_bias
 
@@ -192,3 +204,83 @@ def terminal(binding, client, provider):
     if any(abs(int(code)) > bound for code, bound in zip(signed.flat, binding.wide_bounds, strict=True)):
         raise ValueError("wide RoPE terminal exceeds signed certificate")
     return signed
+
+
+def _scalar_oracle(row, weights, bias, book, position, target):
+    # Quantize directly to signed words, without using limbs, array dots, or
+    # the planner's bias/rotation coefficients.
+    words = [round(Fraction(float(value)) / book.scale) for value in row]
+    units = [book.scale * Fraction(float(scale)) for scale in weights.scales]
+    projected = [
+        sum(a * int(w) for a, w in zip(words, lane, strict=True))
+        + round(Fraction(float(b)) / unit)
+        for lane, b, unit in zip(weights.values, bias, units, strict=True)
+    ]
+    half = key.DIM // 2
+    result = []
+    for i, value in enumerate(projected):
+        lane = i % key.DIM
+        j = i - lane + (lane + half) % key.DIM
+        angle = position / key.linear.QWEN_THETA ** ((lane % half) / half)
+        cross = math.sin(angle) * (-1 if lane < half else 1)
+        result.append(round(math.cos(angle) * float(units[i] / target)) * value
+                      + round(cross * float(units[j] / target)) * projected[j])
+    return result
+
+
+def _clear_rows(x, weights, bias, book):
+    actual = np.empty((len(key.SCHEDULE), key.CHANNELS), dtype=np.float64)
+    ids = (bytes(32),) * 3  # CPU arithmetic only; no transport identities.
+    weight_words = weights.values.astype(np.int64)
+    for i, (phase, position) in enumerate(key.SCHEDULE):
+        plan, encoded_bias = _plan_row(*ids, weights, bias, (phase, position), book)
+        words = np.zeros(key.CHANNELS, dtype="<u8")
+        for limb, digit in zip(plan.limbs(), book.encode(x[i:i + 1]), strict=True):
+            dot = weight_words @ digit.astype(np.int64)
+            if np.any(np.abs(dot) > plan.dot_bounds):
+                raise RuntimeError("wide clear limb exceeds signed BFV certificate")
+            words += dot.astype("<i8", copy=False).view("<u8") * limb.multiplier
+        signed = plan.wide_row(0, words, encoded_bias).ravel().view("<i8")
+        expected = _scalar_oracle(x[i], weights, bias, book, position, plan.target_scale)
+        if (any(abs(v) > limit for v, limit in zip(expected, plan.wide_bounds, strict=True))
+                or signed.tolist() != expected):
+            raise RuntimeError("wide clear signed integer oracle disagreement")
+        actual[i] = signed * float(plan.target_scale)
+    return actual
+
+
+def diagnose(x, w, bias, gamma):
+    x, w, real_bias, gamma = clear._validated_source(x, w, bias, gamma)
+    # Match the generated path's binary32 weight units without native dispatch.
+    weights_fp32 = w.astype(np.float32)
+    maxima = np.max(np.abs(weights_fp32), axis=1)
+    scales = np.where(maxima == 0, np.float32(1), maxima / 127)
+    if np.any(scales == 0):
+        raise ValueError("wide clear weight scale underflow")
+    weight_codes = np.clip(np.rint(weights_fp32 / scales[:, None]), -127, 127).astype(np.int8)
+    weights = key.QuantizedWeight(weight_codes, scales, 8)
+    _, _, _, reference, rms, baseline = clear._references(x, w, real_bias)
+    profiles = {}
+    for profile in PROFILES:
+        exact_codes = 0
+        try:
+            book = codebook(profile, gamma)
+            actual = _clear_rows(x, weights, bias, book)
+            exact_codes = actual.size
+            metrics = clear._screen(actual, reference, rms, baseline)
+            profiles[profile] = {"status": "pass", **metrics, "exact_codes": exact_codes}
+        except PublicWideRefusal:
+            profiles[profile] = {"status": "public_certificate"}
+        except clear.ProfileRefusal as error:
+            profiles[profile] = {"status": str(error), "exact_codes": exact_codes}
+    return {"profile": CPU_PROFILE, "shape": [1, key.HEADS, len(key.SCHEDULE), key.DIM],
+            "thresholds": clear.SCREENS, "fraction_bits": BITS,
+            "nrmse_delta_available": rms != 0, "high_precision_q8": baseline, "profiles": profiles}
+
+
+def main():
+    clear.main(evaluate=diagnose, description="Pinned layer-0 K/RoPE wide-codebook CPU diagnostic.")
+
+
+if __name__ == "__main__":
+    main()

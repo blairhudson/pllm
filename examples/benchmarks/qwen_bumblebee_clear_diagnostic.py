@@ -158,6 +158,15 @@ def _metrics(actual, reference, rms):
     return metrics
 
 
+def _screen(actual, reference, rms, baseline):
+    metrics = _metrics(actual, reference, rms)
+    if (metrics.get("status") == "zero_reference_mismatch" or metrics["nrmse"] > SCREENS["nrmse"]
+            or metrics["max_over_reference_rms"] > SCREENS["max_over_reference_rms"]
+            or (rms != 0 and metrics["nrmse"] > baseline["nrmse"] + SCREENS["nrmse_delta"])):
+        raise ProfileRefusal("accuracy")
+    return metrics
+
+
 def _evaluate(x, w, bias, weights, scales, activation_scales, floor, plans, reference, rms, baseline):
     if np.any(activation_scales < floor):
         raise ProfileRefusal("underfloor")
@@ -193,17 +202,13 @@ def _evaluate(x, w, bias, weights, scales, activation_scales, floor, plans, refe
         rotation_error = actual[row] - _rotated(projection * raw_scale, position)
         parts = np.maximum(parts, [_absmax(_rotated(e, position))
                                   for e in (activation_error, weight_error, bias_error)] + [_absmax(rotation_error)])
-    metrics = _metrics(actual, reference, rms)
-    if (metrics.get("status") == "zero_reference_mismatch" or metrics["nrmse"] > SCREENS["nrmse"]
-            or metrics["max_over_reference_rms"] > SCREENS["max_over_reference_rms"]
-            or (rms != 0 and metrics["nrmse"] > baseline["nrmse"] + SCREENS["nrmse_delta"])):
-        raise ProfileRefusal("accuracy")
+    metrics = _screen(actual, reference, rms, baseline)
     return {"status": "pass", **metrics, "exact_codes": actual.size,
             "fraction_bits": [plan[3] for plan in plans],
             "max_abs_error_parts": dict(zip(("activation", "weight", "bias", "rotation"), parts.tolist(), strict=True))}
 
 
-def diagnose(x, w, bias, gamma):
+def _validated_source(x, w, bias, gamma):
     rows = len(key.SCHEDULE)
     if (x.shape != (rows, key.WIDTH) or w.shape != (key.CHANNELS, key.WIDTH)
             or bias.shape != (key.CHANNELS,) or gamma.shape != (key.WIDTH,)
@@ -214,6 +219,10 @@ def diagnose(x, w, bias, gamma):
     if (np.any(x[:, ~active] != 0)
             or np.any(np.sum((x[:, active] / gamma[active]) ** 2, axis=1) > key.WIDTH * DOMAIN_SLACK**2)):
         raise ValueError("clear diagnostic input outside RMSNorm domain")
+    return x, w, bias, gamma
+
+
+def _references(x, w, bias):
     scales = _adaptive(w)
     weights = _codes(w, scales[:, None])
     adaptive = _adaptive(x)
@@ -224,6 +233,13 @@ def diagnose(x, w, bias, gamma):
                            for row, (_, position) in zip(quant_x @ quant_w.T + bias, key.SCHEDULE, strict=True)])
     rms = float(np.linalg.norm(reference) / math.sqrt(reference.size))
     baseline = _metrics(comparator, reference, rms)
+    return weights, scales, adaptive, reference, rms, baseline
+
+
+def diagnose(x, w, bias, gamma):
+    x, w, bias, gamma = _validated_source(x, w, bias, gamma)
+    rows = len(key.SCHEDULE)
+    weights, scales, adaptive, reference, rms, baseline = _references(x, w, bias)
     profiles = {}
     for name in ("fixed", "restricted"):
         try:
@@ -244,27 +260,31 @@ def diagnose(x, w, bias, gamma):
             "nrmse_delta_available": rms != 0, "high_precision_q8": baseline, "profiles": profiles}
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--expected-source-sha256", type=key._source_digest, required=True)
-    args = parser.parse_args()
-    if args.output.exists() or not args.output.parent.is_dir():
-        parser.error("--output must be a new file in an existing directory")
+def publish(output, source_digest, evaluate):
     quote = resource_quote()
     policy = key._priced_policy(quote["launch_available_bytes"] - quote["reserve_bytes"], quote["reserve_bytes"])
 
     def run(resources):
         x, w, bias, accounting, gamma = key._bounded_checkpoint(
-            expected_source_digest=args.expected_source_sha256, include_norm=True,
+            expected_source_digest=source_digest, include_norm=True,
         )
         resources.observe()
-        report = diagnose(x, w, bias, gamma)
+        report = evaluate(x, w, bias, gamma)
         resources.observe()
         return {**report, "model": key.linear.MODEL, "revision": key.linear.REVISION,
                 "source_sha256": accounting["verified_source_sha256"], "resource_quote": quote}
 
-    key._controlled_report(args.output, policy, run)
+    key._controlled_report(output, policy, run)
+
+
+def main(*, evaluate=diagnose, description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--expected-source-sha256", type=key._source_digest, required=True)
+    args = parser.parse_args()
+    if args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir():
+        parser.error("--output must be a new file in an existing directory")
+    publish(args.output, args.expected_source_sha256, evaluate)
 
 
 if __name__ == "__main__":
