@@ -1233,7 +1233,7 @@ counters; no staging, cleanup errors or diagnostic processes remained.
 This qualifies the pinned five-row CPU arithmetic and accuracy only. No
 BFV or lift work, provider, private output, or trained protocol ran.
 
-**Next trained K/RoPE gate (blocked on the supervised transport owner).**
+**Next trained K/RoPE gate (pending generated native validation).**
 Use fixed INT8-wide first on the same attested four prefill rows and one
 decode row. Radix-255-wide is a separate explicit profile with no automatic
 fallback. `0f87bcda9eb3a0cfefbc4d6977ee9dec58200b78` freezes the generated
@@ -1248,31 +1248,51 @@ the checked wide certificate. The sparse generated test compares all
 640 signed codes per profile, checks binding changes and rejects an invalid
 final row before setup. All 116 lightweight tests passed.
 
-The current native raw-dot driver admits only one generated decode row and
-rejects a live `resources` scope with consuming sinks. Its thread/socket
-adapter and test-local lift dealer are not a supervised five-row trained
-executor. Smallest unblock: a monitored five-row in-process driver that
-uses the admitted row/limb sequence, scopes one-use endpoint issuance and
-both socket owners, and proves both roles have retired before opening any
-row. Required success: 640 exact signed codes, unchanged FP64/Q8 screens,
-and positive native BFV noise on every reply. Required fault: fail the
-final lane before decode append readiness, burn issued material, retain
-the four prior KV rows unchanged and inaccessible, retire both roles,
-and publish no terminal output. Use the same no-replace publication gate.
+`bd68413539c92b8d347e7dad7b985e6a808bc82b` adds the supervised generated
+five-row fixed-INT8 control. It uses one BFV setup, the ordered row and
+lane sequence, and role-local lift, bias and f16 RoPE. The resource scope
+encloses the projection worker, transport sockets, role retirement,
+terminal oracles and the no-replace report handoff. Lightweight tests
+with stub lift endpoints checked 640 exact signed codes and unchanged
+FP64/Q8 screens. The final-lane fault spent all 640 pairs, kept the four
+prior K/V rows unchanged and inaccessible, and never called terminal
+reconstruction or published a report. The native packet will exercise
+the same two cases with real BFV and lift, requiring positive noise on
+all five replies in each arm. The lightweight suite passed 118 tests
+and collected the two native cases without running either.
+
 The in-memory role-only material importer does not provide a cross-process
 codec or authenticated direct dealer delivery; the separated BFV child
-has no raw-dot consuming mode. No separate-process or trained readiness.
+has no raw-dot consuming mode. This control shares one process, a
+test-local dealer and in-memory lift peer queues.
 
 For existing generated framing, estimated five-row BFV traffic (one shared
 setup) is 6,290,569 B fixed INT8 or 7,644,422 B radix-255. Inner lift bodies
 are 1,171,840 B or 2,343,680 B for 640 or 1,280 lift pairs; outer peer
-frames, handshake, readiness and provisioning are excluded. Quote the
-new driver's live provisioning, retained rows and terminal scratch on top
-of the existing 4,203,770,088 B bounded trained launch floor; the CPU
-quote and generated RSS are not a trained memory estimate. Retain the
-2 GiB ongoing reserve, 8 GiB sampled aggregate cap, normal pressure and
-zero swap through retirement and final sample. No trained command is
-frozen until that driver and its incremental quote are reviewed.
+frames, handshake, readiness and provisioning are excluded. The generated
+control conservatively adds 2,106,752 B for digit/contract staging,
+52,623,360 B for overlapping lift provisioning (two pairs at the Rust
+wire-limit allocation model), 8,388,608 B for peer buffers and 2,017,280 B
+for KV generations, staged shares and terminal scratch. With 25% margin,
+the increment is 81,420,000 B above the 4,203,770,088 B bounded floor:
+4,285,190,088 B launch, with the same 2 GiB ongoing reserve, 8 GiB sampled
+aggregate RSS cap, normal pressure and zero swap through the final sample.
+These are planning allowances, not measured allocator, SEAL-pool, kernel
+socket or per-role peaks. There is no cross-process provisioning charge
+or trained invocation in this packet.
+
+Next run, after a separate native slot is authorized: from a clean
+`bd684135` checkout with the pinned isolated `7880d561` wheel/native and
+TenSEAL 0.3.17 binding above, run only these two cases under live Darwin
+admission. `$PYTHON` is the absolute path to that isolated interpreter.
+
+```sh
+env PLLM_TEST_BUMBLEBEE_SUPERVISED_WIDE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON" -E -s -m pytest -v -x -o pythonpath= \
+  tests/test_qwen_bumblebee_trained_key.py::test_live_generated_supervised_wide_rows
+```
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
