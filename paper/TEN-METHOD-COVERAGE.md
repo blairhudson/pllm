@@ -1233,7 +1233,7 @@ counters; no staging, cleanup errors or diagnostic processes remained.
 This qualifies the pinned five-row CPU arithmetic and accuracy only. No
 BFV or lift work, provider, private output, or trained protocol ran.
 
-**Next trained K/RoPE gate (pending generated native validation).**
+**Five-row wide K/RoPE validation.**
 Use fixed INT8-wide first on the same attested four prefill rows and one
 decode row. Radix-255-wide is a separate explicit profile with no automatic
 fallback. `0f87bcda9eb3a0cfefbc4d6977ee9dec58200b78` freezes the generated
@@ -1256,10 +1256,7 @@ terminal oracles and the no-replace report handoff. Lightweight tests
 with stub lift endpoints checked 640 exact signed codes and unchanged
 FP64/Q8 screens. The final-lane fault spent all 640 pairs, kept the four
 prior K/V rows unchanged and inaccessible, and never called terminal
-reconstruction or published a report. The native packet will exercise
-the same two cases with real BFV and lift, requiring positive noise on
-all five replies in each arm. The lightweight suite passed 118 tests
-and collected the two native cases without running either.
+reconstruction or published a report. The lightweight suite passed 118 tests.
 
 The in-memory role-only material importer does not provide a cross-process
 codec or authenticated direct dealer delivery; the separated BFV child
@@ -1281,10 +1278,9 @@ These are planning allowances, not measured allocator, SEAL-pool, kernel
 socket or per-role peaks. There is no cross-process provisioning charge
 or trained invocation in this packet.
 
-Next run, after a separate native slot is authorized: from a clean
-`bd684135` checkout with the pinned isolated `7880d561` wheel/native and
-TenSEAL 0.3.17 binding above, run only these two cases under live Darwin
-admission. `$PYTHON` is the absolute path to that isolated interpreter.
+The two generated native cases passed at clean `bd684135` using the pinned
+isolated `7880d561` wheel/native and TenSEAL 0.3.17 binding above. Replay
+selector and environment:
 
 ```sh
 env PLLM_TEST_BUMBLEBEE_SUPERVISED_WIDE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
@@ -1293,6 +1289,80 @@ env PLLM_TEST_BUMBLEBEE_SUPERVISED_WIDE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON" -E -s -m pytest -v -x -o pythonpath= \
   tests/test_qwen_bumblebee_trained_key.py::test_live_generated_supervised_wide_rows
 ```
+
+| Generated case | BFV reply noise, bits | Wall time | Sampled aggregate peak RSS |
+|---|---|---:|---:|
+| Exact | 22 / 22 / 23 / 22 / 22 | 5.145 s | 164,118,528 B |
+| Final-lane rollback | 21 / 21 / 22 / 21 / 21 | 5.004 s | 164,102,144 B |
+
+Success matched 640/640 independent signed codes and passed the FP64
+screens (0.0031447145% NRMSE, 0.0071430068% max error/reference RMS;
+Q8 0.3443855477% and 1.6509785119%). Reconstruction and publication
+followed role and socket retirement. The fault spent all 640 one-use pairs,
+preserved four prior K/V rows, and emitted no terminal row or report. Each
+case transferred 6,290,569 B BFV including setup and framing and 1,171,840 B
+inner lift bodies excluding peer envelopes, handshake, readiness and
+provisioning. Packet wall time was 10.47 s; process high-water RSS was
+164,282,368 B. Both roles and the test dealer shared one process. The live
+launch, reserve and aggregate cap checks held through teardown and final
+sampling, with normal pressure, no swap growth, staging, cleanup errors or
+remaining processes. [Log](../target/bumblebee-five-row-live.ZmbeHRuv/native.log)
+and [JUnit](../target/bumblebee-five-row-live.ZmbeHRuv/native.xml).
+Generated evidence only; no checkpoint or trained BFV execution.
+
+**Pinned trained packet (frozen for review, unrun).** Use clean
+`fffa700eeb7d7697dea3c76aee7ec99f71654aae`, isolated Python 3.13.15 and the
+`7880d561` wheel, `_native.abi3.so`, and TenSEAL 0.3.17 pins above. Verify
+artifact hashes and import origins, no competing native work, and live host
+and disk admission before launch. Uses only the local
+`7ae557604adf67be50417f59c2c2f167def9a775` snapshot, publisher config pin
+`18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45` and
+attested selected source pin
+`036ad42b96af14e6792fca23eb8aab6eebbb5b1ba976fa423883533050358c92`.
+The earlier full-shard publisher attestation establishes provenance;
+this packet rechecks config, full header inventory and selected ranges
+and closes the descriptor before BFV. The two arms share one immutable
+FP32 snapshot, but preflight independent requests, sessions, row/limb
+contracts and one-use material. Only fixed INT8-wide is admitted.
+
+Run final-lane rollback first: all five replies must have positive noise,
+all 640 lift pairs must be spent, four prior K/V rows must remain unchanged
+and inaccessible, and roles and sockets must retire without reconstruction
+or publication. Then run exact: require five positive noise budgets, 640
+independent signed codes and unchanged aggregate FP64/Q8 screens after
+retirement. The single aggregate report includes fault counters only after
+success. Monitoring covers source staging, both arms, retirement, oracles
+and private report sealing through final sample and handoff. The final
+no-replace link exposes the sealed report only after that gate.
+
+The generated floor already charges 988,097,824 B checkpoint backing and
+bounded reader scratch. Add 480,768 B for immutable source arrays plus
+2,221,952 B for the second arm's simultaneously resident contracts, digits,
+encoded bias and quantized weights. Including 25% margin, the increment
+is 3,378,400 B and the launch floor is **4,288,568,488 B**. Retain 2 GiB
+ongoing reserve, 8 GiB sampled aggregate RSS cap, normal pressure and zero
+swap growth. These are source-derived allowances, not measured trained
+RSS, SEAL-pool, kernel socket or per-role peaks. Expected traffic per arm
+matches generated framing; trained noise and throughput are unmeasured.
+Lightweight validation: 123 passed; the single two-arm opt-in test collected.
+
+After independent review and separate run authorization, set `$PYTHON` to
+the verified isolated interpreter, `$REPORT` to a new absolute file in an
+existing output directory, and `$SCRATCH` to a new absolute pytest scratch
+directory. From the clean detached checkout run:
+
+```sh
+/usr/bin/time -l env PLLM_TEST_BUMBLEBEE_PINNED_WIDE=1 \
+  PLLM_BUMBLEBEE_PINNED_WIDE_REPORT="$REPORT" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON" -E -s -m pytest -q -x --tb=short -o pythonpath= \
+  --basetemp "$SCRATCH" tests/test_qwen_bumblebee_trained_key.py::test_live_pinned_trained_wide_packet
+```
+
+Scope is a fixed trained layer-0 K/RoPE slice with generated V-cache
+sentinels. Both roles and dealer remain in-process. No separate-process
+custody, protected attention or full-request qualification.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
