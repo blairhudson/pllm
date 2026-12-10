@@ -121,6 +121,99 @@ def _independent_k_source_pin(path):
     return digest.hexdigest()
 
 
+def test_attest_sparse_source_reuses_open_shard_and_range_transcript(pinned_sparse_source, monkeypatch):
+    path, _ = pinned_sparse_source()
+    pin = _independent_k_source_pin(path)
+    config = (path.parent / "config.json").read_bytes()
+    fixture_shard = sha256(b"synthetic sparse stream verifier result")
+    hashed_fds = []
+    pread = os.pread
+
+    def verified(stream, algorithm):
+        assert algorithm == "sha256"
+        assert os.fstat(stream.fileno()).st_size == trained.CHECKPOINT_BYTES
+        hashed_fds.append(stream.fileno())
+        return fixture_shard
+
+    def read(fd, count, offset):
+        assert hashed_fds == [fd]
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(trained, "file_digest", verified)
+    monkeypatch.setattr(os, "pread", read)
+    report = trained._bounded_checkpoint(whole_file_pins=(sha256(config).hexdigest(), fixture_shard.hexdigest()))
+    assert report["expected_source_sha256"] == pin
+    assert report["tensor_read_bytes"] == 240384
+    fd, = hashed_fds
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    with pytest.raises(ValueError, match="config differs"):
+        trained._bounded_checkpoint(whole_file_pins=("0" * 64, fixture_shard.hexdigest()))
+    assert hashed_fds == [fd]
+
+
+@pytest.mark.parametrize("fault", [None, "bad_digest", "truncate", "substitute", "mutate", "late_mutation"])
+def test_attest_compact_stream_rejects_changed_shard(sparse_staged_source, monkeypatch, fault):
+    shapes = {**trained.STAGED_TENSORS, trained.STAGED_EMBEDDING: (5, trained.WIDTH)}
+    monkeypatch.setattr(trained, "STAGED_TENSORS", shapes)
+    monkeypatch.setattr(trained, "TOKENS", tuple(range(5)))
+    path, _ = sparse_staged_source()
+    fixture_pin = sha256(path.read_bytes()).hexdigest()
+    if fault == "bad_digest":
+        fixture_pin = "0" * 64
+    if fault in {"truncate", "substitute", "mutate"}:
+        file_digest = trained.file_digest
+
+        def changed(stream, algorithm):
+            result = file_digest(stream, algorithm)
+            if fault == "substitute":
+                other = path.with_suffix(".replacement")
+                other.write_bytes(path.read_bytes())
+                other.replace(path)
+            else:
+                with path.open("r+b") as writable:
+                    if fault == "truncate":
+                        writable.truncate(path.stat().st_size - 1)
+                    else:
+                        writable.write(b"\xff")
+            return result
+
+        monkeypatch.setattr(trained, "file_digest", changed)
+    if fault == "late_mutation":
+        pread = os.pread
+
+        def mutate_after_last_read(fd, count, offset):
+            result = pread(fd, count, offset)
+            if offset + count == path.stat().st_size:
+                with path.open("r+b") as writable:
+                    writable.write(b"\xff")
+            return result
+
+        monkeypatch.setattr(os, "pread", mutate_after_last_read)
+    if fault is None:
+        _, accounting = trained._stage_source(path, shapes, expected_shard_digest=fixture_pin)
+        assert accounting["tensor_read_bytes"] == 240384
+    else:
+        with pytest.raises(ValueError, match="identity changed|shard differs"):
+            trained._stage_source(path, shapes, expected_shard_digest=fixture_pin)
+
+
+def test_attest_cli_passes_publisher_pins_without_provider(tmp_path, monkeypatch):
+    output = tmp_path / "attested.json"
+    monkeypatch.setattr(sys, "argv", ["attest", "--attest-source", "--output", str(output)])
+    monkeypatch.setattr(trained, "benchmark", lambda *_a, **_kw: pytest.fail("projection started"))
+    monkeypatch.setattr(trained, "_bounded_checkpoint", lambda *, whole_file_pins: whole_file_pins)
+
+    def report(path, policy, run):
+        assert path == output
+        assert policy.launch_available_bytes == 3_722_064_488
+        assert policy.ongoing_available_bytes == trained.bounded_resource_policy().ongoing_available_bytes
+        assert run(None) == (trained.PUBLISHER_CONFIG_SHA256, trained.PUBLISHER_SHARD_SHA256)
+
+    monkeypatch.setattr(trained, "_controlled_report", report)
+    trained.main()
+
+
 @pytest.mark.parametrize("bind_source", [False, True], ids=["default", "digest-bound"])
 def test_bounded_trained_entry_reuses_projection_and_closes_source(pinned_sparse_source, monkeypatch, bind_source):
     path, header_bytes = pinned_sparse_source()

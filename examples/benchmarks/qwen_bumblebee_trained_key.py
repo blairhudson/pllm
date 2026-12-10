@@ -3,7 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from hmac import compare_digest
 import json
 import math
@@ -59,6 +59,8 @@ CHECKPOINT_BYTES = 988_097_824
 MIB = 1 << 20
 STAGED_HEADER_LIMIT = 64 << 10
 STAGED_WEIGHT_ROWS = 16
+PUBLISHER_CONFIG_SHA256 = "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45"
+PUBLISHER_SHARD_SHA256 = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
 STAGED_EMBEDDING = "model.embed_tokens.weight"
 STAGED_NORM = "model.layers.0.input_layernorm.weight"
 STAGED_WEIGHT = "model.layers.0.self_attn.k_proj.weight"
@@ -121,17 +123,21 @@ def resource_quote():
     }
 
 
-def bounded_resource_policy():
-    quote = resource_quote()
-    if quote["aggregate_peak_with_25_percent_margin_bytes"] > MAPPED_POLICY.aggregate_rss_bytes:
+def _priced_policy(peak, reserve):
+    if peak > MAPPED_POLICY.aggregate_rss_bytes:
         raise ValueError("bounded K/RoPE estimate exceeds sampled RSS cap")
     return BenchmarkResourcePolicy(
-        launch_available_bytes=quote["launch_available_bytes"],
-        ongoing_available_bytes=quote["host_reserve_bytes"],
+        launch_available_bytes=peak + reserve,
+        ongoing_available_bytes=reserve,
         aggregate_rss_bytes=MAPPED_POLICY.aggregate_rss_bytes,
         allowed_swap_growth_bytes=MAPPED_POLICY.allowed_swap_growth_bytes,
         interval_seconds=MAPPED_POLICY.interval_seconds, availability_identity=AVAILABLE_SOURCE,
     )
+
+
+def bounded_resource_policy():
+    quote = resource_quote()
+    return _priced_policy(quote["aggregate_peak_with_25_percent_margin_bytes"], quote["host_reserve_bytes"])
 
 
 def _checkpoint_files():
@@ -201,7 +207,7 @@ def _source_digest(value):
     return value
 
 
-def _bounded_checkpoint(*, expected_source_digest=None):
+def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None):
     from pllm.runtime import source_io
 
     if expected_source_digest is not None:
@@ -222,21 +228,30 @@ def _bounded_checkpoint(*, expected_source_digest=None):
 
     config_bytes = source_io._read_range(config_path, config_identity, 0, config_identity[9],
                                          limit=STAGED_HEADER_LIMIT)
+    if whole_file_pins is not None and not compare_digest(sha256(config_bytes).hexdigest(), whole_file_pins[0]):
+        raise ValueError("checkpoint config differs from publisher SHA-256")
     config = source_io._checkpoint_json(config_bytes, "checkpoint config")
     _validate_checkpoint_config(config)
     if (config.get("num_hidden_layers"), config.get("intermediate_size"),
             config.get("tie_word_embeddings")) != (24, 4864, True):
         raise ValueError("checkpoint differs from the pinned tensor inventory")
     digest = None
-    if expected_source_digest is not None:
+    if expected_source_digest is not None or whole_file_pins is not None:
         domain = f"pllm.bumblebee.layer0-k.source.v1\0{linear.MODEL}\0{linear.REVISION}\0"
         digest = sha256(domain.encode())
         digest.update(struct.pack("<QQ", CHECKPOINT_BYTES, len(config_bytes)))
         digest.update(config_bytes)
     (inputs, gamma, weights, bias), accounting = _stage_source(
         shard, _pinned_tensor_shapes(), identity=shard_identity, check_inventory=check_inventory,
-        digest=digest,
+        digest=digest, expected_shard_digest=None if whole_file_pins is None else whole_file_pins[1],
     )
+    if whole_file_pins is not None:
+        return {
+            "model": linear.MODEL, "revision": linear.REVISION,
+            "expected_source_sha256": digest.hexdigest(),
+            "config_bytes": config_identity[9], "authenticated_shard_bytes": shard_identity[9],
+            **accounting,
+        }
     if digest is not None:
         if not compare_digest(digest.hexdigest(), expected_source_digest):
             raise ValueError("bounded K source digest differs from independently supplied pin")
@@ -245,7 +260,8 @@ def _bounded_checkpoint(*, expected_source_digest=None):
     return _normalize(inputs, gamma, config["rms_norm_eps"]), weights, bias, accounting
 
 
-def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None, digest=None):
+def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None, digest=None,
+                  expected_shard_digest=None):
     """Validate all physical ranges, stage only selected tensors with one descriptor."""
     import os
 
@@ -286,6 +302,15 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
             raw = read_exact(offset, count, STAGED_HEADER_LIMIT)
             metadata_bytes += count
             return raw
+
+        if expected_shard_digest is not None:
+            check_identity()
+            # Borrow the same descriptor; subsequent bounded reads use pread.
+            with os.fdopen(fd, "rb", buffering=0, closefd=False) as stream:
+                verified = file_digest(stream, "sha256").hexdigest()
+            check_identity()
+            if not compare_digest(verified, expected_shard_digest):
+                raise ValueError("checkpoint shard differs from publisher SHA-256")
 
         specs = checkpoint_shards.parse_shards(
             [(path.name, size)], file_size=lambda size: size,
@@ -678,12 +703,27 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--bounded", action="store_true", help="Use bounded checkpoint staging and owned BFV packing")
     parser.add_argument("--expected-source-sha256", type=_source_digest,
-                        help="Independently supplied SHA-256 for the bounded K source transcript")
+                         help="Independently supplied SHA-256 for the bounded K source transcript")
+    parser.add_argument("--attest-source", action="store_true",
+                        help="Verify publisher files offline and emit only the bounded K source pin and metadata")
     args = parser.parse_args()
+    if args.attest_source and (args.bounded or args.expected_source_sha256 is not None):
+        parser.error("--attest-source is a separate source-only operation")
     if args.expected_source_sha256 is not None and not args.bounded:
         parser.error("--expected-source-sha256 requires --bounded")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
+    if args.attest_source:
+        quote = resource_quote()
+        # Charge full backing plus source staging and 1 MiB stream scratch
+        # (CPython file_digest uses a 256 KiB buffer), then the usual margin.
+        peak = quote["phase_live_bytes_estimate"]["checkpoint_slice"] + MIB
+        policy = _priced_policy(peak + (peak + 3) // 4, quote["host_reserve_bytes"])
+        _controlled_report(args.output, policy, lambda _resources: _bounded_checkpoint(
+            whole_file_pins=(PUBLISHER_CONFIG_SHA256, PUBLISHER_SHARD_SHA256),
+        ))
+        print(args.output)
+        return
     policy = bounded_resource_policy() if args.bounded else MAPPED_POLICY
     _controlled_report(args.output, policy, lambda resources: benchmark(
         resources, bounded=args.bounded, expected_source_digest=args.expected_source_sha256,

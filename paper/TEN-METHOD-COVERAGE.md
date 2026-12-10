@@ -900,8 +900,30 @@ In a separately supervised source-only step, verify exact sizes and
 whole-file SHA-256 using bounded streaming on a stable read-only snapshot.
 Derive the v1 range digest from those authenticated bytes, retaining file
 identity across verification and derivation; emit the pin only after both
-whole-file checks pass. Then schedule one offline `--bounded
---expected-source-sha256 HEX` trained run with fresh output and real admission.
+whole-file checks pass. From the frozen checkout, set `PYTHON` to the
+verified isolated installation and `ATTEST` and `REPORT` to distinct new
+files in existing directories. Run the two steps under separate supervision:
+
+```sh
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+export MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1
+
+"$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_trained_key \
+  --attest-source --output "$ATTEST"
+
+# Only after successful attestation and trained-slot admission:
+PIN=$("$PYTHON" -E -s -c 'import json,sys; print(json.load(open(sys.argv[1]))["expected_source_sha256"])' "$ATTEST")
+"$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_trained_key \
+  --bounded --expected-source-sha256 "$PIN" --output "$REPORT"
+```
+
+Attestation launch floor is 3,722,064,488 B: 1,259,664,672 B for
+the full source backing, staging, process allowance and 1 MiB streaming
+scratch; 314,916,168 B margin; and 2 GiB host reserve. It uses the same
+ongoing reserve, RSS cap, pressure, swap and publication checks as the
+bounded run. The source descriptor closes before publication. Attestation
+creates no provider, checkpoint copy, or retained tensor payload.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
