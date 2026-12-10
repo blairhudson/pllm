@@ -9,6 +9,7 @@ use std::{cell::Cell, io::Read, net::Shutdown, os::unix::net::UnixStream, rc::Rc
 mod fixture;
 
 const PREFLIGHT: [u8; 1] = [1];
+const ROW_STAGED: &[u8; 8] = b"PLLMMS01";
 
 #[derive(Clone, Copy)]
 struct Schedule {
@@ -354,11 +355,14 @@ struct Link {
     role: u8,
     trace: Rc<Trace>,
     lose_receipt: Option<&'static [u8; 8]>,
+    replay_row: Option<ControlFrame>,
 }
 
 #[derive(Default)]
 struct Trace {
     sent_material: Cell<usize>,
+    row_receipts: Cell<u8>,
+    right_row: Cell<Option<ControlFrame>>,
     interval_receipts: Cell<usize>,
     gamma_receipts: Cell<u8>,
 }
@@ -370,6 +374,7 @@ impl Link {
             role,
             trace: Rc::default(),
             lose_receipt: None,
+            replay_row: None,
         }
     }
 }
@@ -377,6 +382,14 @@ impl Link {
 impl ControlLink for Link {
     fn read_control(&mut self, frame: &mut ControlFrame, deadline: Instant) -> Result<(), Error> {
         read(&mut self.socket, frame, deadline)?;
+        if frame.starts_with(ROW_STAGED) {
+            self.trace
+                .row_receipts
+                .set(self.trace.row_receipts.get() | (1 << self.role));
+            if self.role == 1 {
+                self.trace.right_row.set(Some(*frame));
+            }
+        }
         if frame.starts_with(b"PLLMIS01") {
             self.trace
                 .interval_receipts
@@ -400,6 +413,11 @@ impl ControlLink for Link {
                 .map_err(|_| Error::Context)?;
             return Ok(());
         }
+        let frame = if frame.starts_with(ROW_STAGED) {
+            self.replay_row.as_ref().unwrap_or(frame)
+        } else {
+            frame
+        };
         write(&mut self.socket, frame, deadline)
     }
 

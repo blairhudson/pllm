@@ -11,6 +11,7 @@ use std::{
 };
 
 mod rmsnorm;
+mod tiled;
 
 const MEMORY: usize = 64 << 20;
 const Q24: i64 = 1 << 24;
@@ -50,15 +51,19 @@ fn schedule(projection: &TiledProjection<'_>, issuance: [u8; 32]) -> Schedule {
         position,
         pin: pin(projection, position),
         issuance,
-        next: IntervalPosition {
-            issuance: Sha256::new()
-                .chain_update(b"generated-width-896-process/interval/v1")
-                .chain_update(issuance)
-                .finalize()
-                .into(),
-            exponent_wire: [22; 32],
-            multiplier_wire: [23; 32],
-        },
+        next: interval_position(issuance),
+    }
+}
+
+fn interval_position(issuance: [u8; 32]) -> IntervalPosition {
+    IntervalPosition {
+        issuance: Sha256::new()
+            .chain_update(b"generated-width-896-process/interval/v1")
+            .chain_update(issuance)
+            .finalize()
+            .into(),
+        exponent_wire: [22; 32],
+        multiplier_wire: [23; 32],
     }
 }
 
@@ -157,7 +162,12 @@ fn generated_evaluator() {
                         .chain(row.input.floors.tiles.iter().flat_map(|tile| tile.values())),
                 );
             } else if matches!(case.as_str(), RMSNORM | GAMMA_LATE) {
-                rmsnorm::evaluate(row, &mut peer, schedule, &budget, &case).unwrap();
+                let output =
+                    rmsnorm::evaluate(row, &mut peer, schedule.into(), &budget, case == RMSNORM)
+                        .unwrap();
+                if let Some(words) = output {
+                    write_oracle(words.iter());
+                }
             } else {
                 let pending = row
                     .read_interval(next)
@@ -337,7 +347,7 @@ fn generated_width_896_cross_process() {
                 16_376
             );
         } else if matches!(case, RMSNORM | GAMMA_LATE) {
-            let result = rmsnorm::issue(pair.unwrap(), schedule, &budget);
+            let result = rmsnorm::issue(pair.unwrap(), schedule.into(), &budget);
             assert!(paths.iter().all(|path| !path.exists()));
             assert_eq!(trace.interval_receipts.get(), 2);
             if case == RMSNORM {

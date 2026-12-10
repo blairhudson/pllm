@@ -29,7 +29,22 @@ fn producer<'w>(
     ProjectionResidualDealer<C, 4>,
     [ProjectionResidualRole<'w, C, 4>; 2],
 ) {
-    let source = SourceIdentity::new([6; 32], [7; 32], approved_implementation());
+    producer_at_source(position, [6; 32], budget, weights, skip, right_ready)
+}
+
+pub(in super::super) fn producer_at_source<'w>(
+    position: Position,
+    checkpoint: [u8; 32],
+    budget: &OwnedBudget,
+    weights: &'w [u64; WIDTH],
+    skip: &[i64; WIDTH],
+    right_ready: bool,
+) -> (
+    GeneratedTiledProjectionResidualPin,
+    ProjectionResidualDealer<C, 4>,
+    [ProjectionResidualRole<'w, C, 4>; 2],
+) {
+    let source = SourceIdentity::new(checkpoint, [7; 32], approved_implementation());
     let mut dealer =
         OwnedLocalDealer::new(source, position.plan, position.session, budget).unwrap();
     let edge = |producer, wire, first, lanes, fractional_bits| {

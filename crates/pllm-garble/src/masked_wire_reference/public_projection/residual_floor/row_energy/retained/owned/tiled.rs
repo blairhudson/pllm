@@ -11,7 +11,15 @@ pub struct LocalTiledNormRequest<'b, C: AllocationContext>(Option<Attempt<'b, C>
 struct Attempt<'b, C: AllocationContext> {
     slots: [Slot<'b>; 3],
     producer: ProjectionResidualDealer<C, 4>,
+    #[cfg(all(test, unix))]
+    issuance: [u8; 32],
     _lease: Lease<'b>,
+}
+
+struct PreparedTiledRow<'b> {
+    admissions: [Admission<'b>; 3],
+    row: ProducedRow<'b>,
+    _attempt: Lease<'b>,
 }
 
 impl<'b, C: AllocationContext> LocalTiledNormRequest<'b, C> {
@@ -69,6 +77,8 @@ impl<'b, C: AllocationContext> LocalTiledNormRequest<'b, C> {
         Ok(Self(Some(Attempt {
             slots,
             producer,
+            #[cfg(all(test, unix))]
+            issuance,
             _lease: lease,
         })))
     }
@@ -79,15 +89,38 @@ impl<'b, C: AllocationContext> LocalTiledNormRequest<'b, C> {
         &mut self,
         roles: [ProjectionResidualRole<'_, C, 4>; 2],
     ) -> Result<LocalGeneratedEnergy<'b>, Error> {
-        self.0.take().ok_or(Error::Consumed)?.execute(roles)
+        let PreparedTiledRow {
+            admissions: [_, left, right],
+            row,
+            _attempt,
+        } = self.0.take().ok_or(Error::Consumed)?.prepare(roles)?;
+        let [l, r] = row.evaluators;
+        let pair = evaluate_pair(
+            &row.prepared,
+            [(&left, l.row, l.storage), (&right, r.row, r.storage)],
+        )?;
+        finish_energy(row.prepared, pair)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn prepare_managed(
+        &mut self,
+        roles: [ProjectionResidualRole<'_, C, 4>; 2],
+    ) -> Result<([Admission<'b>; 3], ProducedRow<'b>, Lease<'b>), Error> {
+        let mut attempt = self.0.take().ok_or(Error::Consumed)?;
+        for slot in &mut attempt.slots {
+            slot.admission.issuance = Some(attempt.issuance);
+        }
+        let prepared = attempt.prepare(roles)?;
+        Ok((prepared.admissions, prepared.row, prepared._attempt))
     }
 }
 
 impl<'b, C: AllocationContext> Attempt<'b, C> {
-    fn execute(
+    fn prepare(
         mut self,
         roles: [ProjectionResidualRole<'_, C, 4>; 2],
-    ) -> Result<LocalGeneratedEnergy<'b>, Error> {
+    ) -> Result<PreparedTiledRow<'b>, Error> {
         let [dealer, left, right] = &mut self.slots;
         let dealer_storage = dealer.admission.reserve_dealer(WIDTH)?;
         let left_storage = left.admission.reserve_evaluator(WIDTH)?;
@@ -103,7 +136,8 @@ impl<'b, C: AllocationContext> Attempt<'b, C> {
             row.resize(WIDTH, 0);
             Ok::<_, Error>((row, lease))
         };
-        let [(d, _d), (l, _l), (r, _r)] = [allocate(dealer)?, allocate(left)?, allocate(right)?];
+        let [(d, d_lease), (l, l_lease), (r, r_lease)] =
+            [allocate(dealer)?, allocate(left)?, allocate(right)?];
         let mut rows = [d, l, r];
         let nonce = self
             .producer
@@ -137,14 +171,26 @@ impl<'b, C: AllocationContext> Attempt<'b, C> {
             dealer
                 .admission
                 .prepare_backing(position, wire, backing, limit, dealer_storage)?;
-        let pair = evaluate_pair(
-            &prepared,
-            [
-                (&left.admission, left_row, left_storage),
-                (&right.admission, right_row, right_storage),
-            ],
-        )?;
-        finish_energy(prepared, pair)
+        Ok(PreparedTiledRow {
+            admissions: self.slots.map(|slot| slot.admission),
+            row: ProducedRow {
+                #[cfg(unix)]
+                position,
+                prepared,
+                evaluators: [
+                    ProducedEvaluator {
+                        row: left_row,
+                        storage: left_storage,
+                    },
+                    ProducedEvaluator {
+                        row: right_row,
+                        storage: right_storage,
+                    },
+                ],
+                _rows: [d_lease, l_lease, r_lease],
+            },
+            _attempt: self._lease,
+        })
     }
 }
 
@@ -160,3 +206,5 @@ pub(super) fn drop_test_completion() -> bool {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(super) use tests::producer_at_source;

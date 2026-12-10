@@ -5,7 +5,26 @@ use crate::masked_wire_reference::public_projection::residual_floor::row_energy:
     ProductPosition, PublicGamma, PublicGammaPin, TruncationPosition,
 };
 
-const GAMMA: [i16; 8] = [13312, -32768, 4095, -2047, 0, 1, -1, 4096];
+pub(super) const GAMMA: [i16; 8] = [13312, -32768, 4095, -2047, 0, 1, -1, 4096];
+
+#[derive(Clone, Copy)]
+pub(super) struct NormSchedule {
+    pub(super) position: Position,
+    pub(super) source: [u8; 32],
+    pub(super) guard: u64,
+    pub(super) next: IntervalPosition,
+}
+
+impl From<Schedule> for NormSchedule {
+    fn from(schedule: Schedule) -> Self {
+        Self {
+            position: schedule.position,
+            source: schedule.pin.source,
+            guard: schedule.pin.guard,
+            next: schedule.next,
+        }
+    }
+}
 
 struct Successors {
     product: ProductPosition,
@@ -17,7 +36,7 @@ struct Successors {
 }
 
 impl Successors {
-    fn new(schedule: Schedule) -> Self {
+    fn new(schedule: NormSchedule) -> Self {
         let issuance = |stage: &[u8]| {
             Sha256::new()
                 .chain_update(b"generated-width-896-process/rmsnorm/v1\0")
@@ -59,11 +78,11 @@ fn gamma_codes() -> [i16; WIDTH] {
     std::array::from_fn(|lane| GAMMA[lane % GAMMA.len()])
 }
 
-fn bind_gamma(schedule: Schedule, codes: &[i16; WIDTH]) -> Result<PublicGamma<'_>, Error> {
+fn bind_gamma(schedule: NormSchedule, codes: &[i16; WIDTH]) -> Result<PublicGamma<'_>, Error> {
     // Every principal supplies its own pin from the immutable local fixture.
     let source = Sha256::digest(b"fixture/generated-qwen2-norm").into();
     let norm_site = Sha256::digest(b"layer.1.input_norm").into();
-    if schedule.pin.source != source || schedule.position.operation != norm_site {
+    if schedule.source != source || schedule.position.operation != norm_site {
         return Err(Error::Context);
     }
     PublicGamma::bind_at_guard(
@@ -77,7 +96,7 @@ fn bind_gamma(schedule: Schedule, codes: &[i16; WIDTH]) -> Result<PublicGamma<'_
                 &gamma_codes(),
             )?,
         },
-        schedule.pin.guard,
+        schedule.guard,
         codes,
     )
 }
@@ -90,7 +109,7 @@ fn accept_once<T>(mut accept: impl FnMut() -> Result<T, Error>) -> Result<T, Err
 
 pub(super) fn issue<'b>(
     row: AcceptedPair<'b, Link>,
-    schedule: Schedule,
+    schedule: NormSchedule,
     budget: &'b arithmetic::Budget,
 ) -> Result<AcceptedGamma<'b, Link>, Error> {
     let next = Successors::new(schedule);
@@ -121,10 +140,10 @@ pub(super) fn issue<'b>(
 pub(super) fn evaluate(
     row: PrivateStage<'_, Link>,
     peer: &mut Peer<'_>,
-    schedule: Schedule,
+    schedule: NormSchedule,
     budget: &arithmetic::Budget,
-    case: &str,
-) -> Result<(), Error> {
+    terminal: bool,
+) -> Result<Option<Zeroizing<Vec<u64>>>, Error> {
     let next = Successors::new(schedule);
     let coefficients = gamma_codes();
     let gamma = bind_gamma(schedule, &coefficients)?;
@@ -144,12 +163,12 @@ pub(super) fn evaluate(
         peer.role,
         budget.admitted_peak_bytes()
     );
-    if case == RMSNORM {
-        write_oracle(output.terminal_oracle(TERMINAL)?.iter());
+    if terminal {
+        output.terminal_oracle(TERMINAL).map(Some)
     } else {
         output.wait_for_retirement()?;
+        Ok(None)
     }
-    Ok(())
 }
 
 pub(super) fn compare(words: [u64; WIDTH], masks: &[u64]) {
