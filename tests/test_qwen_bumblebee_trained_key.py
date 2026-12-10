@@ -4,6 +4,7 @@ import struct
 import subprocess
 import sys
 from collections import Counter
+from types import SimpleNamespace
 from weakref import WeakSet, ref
 
 import numpy as np
@@ -19,19 +20,23 @@ from pllm.runtime.safetensors_store import FLOAT_DTYPES, SafeTensorStore
 @pytest.fixture
 def sparse_staged_source(tmp_path):
     path = tmp_path / "model.safetensors"
-    header = {}
-    end = 0
-    for key, shape in trained.STAGED_TENSORS.items():
-        start = end
-        end += 2 * int(np.prod(shape))
-        header[key] = {"dtype": "BF16", "shape": list(shape), "data_offsets": [start, end]}
-
-    def write(change=None):
+    def write(change=None, *, full=False):
+        shapes = dict(trained.STAGED_TENSORS)
+        if full:
+            shapes.update(trained._pinned_tensor_shapes())
+        header = {}
+        end = 0
+        for key, shape in shapes.items():
+            start = end
+            end += 2 * int(np.prod(shape))
+            header[key] = {"dtype": "BF16", "shape": list(shape), "data_offsets": [start, end]}
         entries = json.loads(json.dumps(header))
         if change:
             change(entries)
-        encoded = json.dumps(entries).encode()
-        encoded += b" " * (-len(encoded) % 8)
+        encoded = json.dumps(entries, separators=(",", ":")).encode()
+        padding = trained.CHECKPOINT_BYTES - end - 8 - len(encoded) if full else -len(encoded) % 8
+        assert padding >= 0
+        encoded += b" " * padding
         with path.open("wb") as file:
             file.write(struct.pack("<Q", len(encoded)))
             file.write(encoded)
@@ -57,6 +62,133 @@ def sparse_staged_source(tmp_path):
     return write
 
 
+@pytest.fixture
+def pinned_sparse_source(sparse_staged_source, monkeypatch):
+    def create(change=None):
+        shard, header_bytes = sparse_staged_source(change, full=True)
+        (shard.parent / "config.json").write_text(json.dumps({
+            "model_type": "qwen2", "hidden_size": 896, "num_attention_heads": 14,
+            "num_key_value_heads": 2, "vocab_size": 151936, "rope_theta": trained.linear.QWEN_THETA,
+            "rms_norm_eps": 1e-6, "num_hidden_layers": 24, "intermediate_size": 4864,
+            "tie_word_embeddings": True,
+        }))
+        # Match the installed HF snapshot layout: stable entry and separately
+        # checked blob identity.
+        blob = shard.with_suffix(".blob")
+        shard.rename(blob)
+        shard.symlink_to(blob.name)
+
+        def resolve(model, *, revision, local_files_only):
+            assert (model, revision, local_files_only) == (trained.linear.MODEL, trained.linear.REVISION, True)
+            return SimpleNamespace(path=shard.parent)
+
+        monkeypatch.setattr(trained, "resolve_huggingface_source", resolve)
+        return shard, header_bytes
+
+    return create
+
+
+def test_bounded_trained_entry_reuses_projection_and_closes_source(pinned_sparse_source, monkeypatch):
+    path, header_bytes = pinned_sparse_source()
+    expected = trained._checkpoint()
+    monkeypatch.setattr(trained, "SafeTensorStore", lambda *_: pytest.fail("candidate used slice fallback"))
+    pread = os.pread
+    reads = []
+
+    def capture(fd, count, offset):
+        reads.append((fd, count, offset))
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(os, "pread", capture)
+    resources = SimpleNamespace(observe=lambda: None)
+
+    def project(*args, **kwargs):
+        for got, want in zip(args[:3], expected, strict=True):
+            np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+        assert args[3] == trained.SCHEDULE and kwargs == {"resources": resources, "owned": True}
+        assert len({fd for fd, *_ in reads}) == 1
+        with pytest.raises(OSError):
+            os.fstat(reads[0][0])
+        return {"exact_terminal_codes_checked": 640, "rows": ["same projection/oracle entry"]}
+
+    monkeypatch.setattr(trained, "_run_projection", project)
+    report = trained.benchmark(resources, bounded=True)
+    assert report["exact_terminal_codes_checked"] == 640
+    assert report["resource_quote"] == trained.resource_quote()
+    assert report["bounded_source_staging"]["metadata_read_bytes"] == 8 + header_bytes
+    assert report["bounded_source_staging"]["config_read_bytes"] == (path.parent / "config.json").stat().st_size
+    assert report["bounded_source_staging"]["tensor_read_bytes"] == 240384
+    assert path.stat().st_size == trained.CHECKPOINT_BYTES
+    assert len(trained._pinned_tensor_shapes()) == 290
+    base = 8 + header_bytes
+    row = 2 * trained.WIDTH
+    gamma = base + 151936 * row
+    weight = gamma + row
+    assert [(count, offset) for _, count, offset in reads] == [
+        (8, 0), (header_bytes, 8),
+        *((row, base + token * row) for token in trained.TOKENS), (row, gamma),
+        *((16 * row, weight + first * row) for first in range(0, trained.CHANNELS, 16)),
+        (2 * trained.CHANNELS, weight + trained.CHANNELS * row),
+    ]
+
+
+@pytest.mark.parametrize("fault", ["wrong accessed", "missing accessed", "unused overlap", "index", "config"])
+def test_bounded_trained_entry_fails_before_projection(pinned_sparse_source, monkeypatch, fault):
+    def change(entries):
+        if fault == "wrong accessed":
+            entries[trained.STAGED_BIAS]["dtype"] = "F16"
+        elif fault == "missing accessed":
+            del entries[trained.STAGED_BIAS]
+        elif fault == "unused overlap":
+            entries["model.norm.weight"]["data_offsets"] = entries[trained.STAGED_NORM]["data_offsets"]
+
+    path, _ = pinned_sparse_source(change)
+    pread = os.pread
+    calls = []
+
+    def capture(fd, count, offset):
+        calls.append((fd, offset))
+        raw = pread(fd, count, offset)
+        if offset == 8 and fault == "index":
+            (path.parent / "model.safetensors.index.json").write_text("{}")
+        if offset == 8 and fault == "config":
+            config = path.parent / "config.json"
+            config.rename(config.with_suffix(".old"))
+            config.write_bytes(config.with_suffix(".old").read_bytes())
+        return raw
+
+    monkeypatch.setattr(os, "pread", capture)
+    monkeypatch.setattr(trained, "_run_projection", lambda *_a, **_kw: pytest.fail("projection started"))
+    with pytest.raises(ValueError, match="requires BF16|gapped|inventory or config identity"):
+        trained.benchmark(None, bounded=True)
+    assert [offset for _, offset in calls] == [0, 8]
+    with pytest.raises(OSError):
+        os.fstat(calls[0][0])
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_trained_cli_keeps_comparator_default_and_policy(tmp_path, monkeypatch, bounded):
+    output = tmp_path / "result.json"
+    args = ["benchmark", "--output", str(output)]
+    if bounded:
+        args.append("--bounded")
+    monkeypatch.setattr(sys, "argv", args)
+    resources = object()
+    calls = []
+
+    def report(path, policy, run):
+        assert path == output and policy is trained.TRAINED_POLICY
+        run(resources)
+
+    def benchmark(scope, *, bounded):
+        calls.append((scope, bounded))
+
+    monkeypatch.setattr(trained, "_controlled_report", report)
+    monkeypatch.setattr(trained, "benchmark", benchmark)
+    trained.main()
+    assert calls == [(resources, bounded)]
+
+
 def test_staged_source_matches_sparse_slice_route(sparse_staged_source, monkeypatch):
     path, header_bytes = sparse_staged_source()
     store = SafeTensorStore(path.parent)
@@ -79,7 +211,7 @@ def test_staged_source_matches_sparse_slice_route(sparse_staged_source, monkeypa
         return pread(fd, count, offset)
 
     monkeypatch.setattr(os, "pread", capture)
-    actual, accounting = trained._stage_generated_source(path)
+    actual, accounting = trained._stage_source(path, trained.STAGED_TENSORS)
     for got, want in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
         assert got.dtype == np.float32 and got.flags.c_contiguous
@@ -127,7 +259,7 @@ def test_staged_source_rejects_invalid_geometry(sparse_staged_source, monkeypatc
 
     monkeypatch.setattr(os, "pread", capture)
     with pytest.raises(ValueError, match=error):
-        trained._stage_generated_source(path)
+        trained._stage_source(path, trained.STAGED_TENSORS)
     assert calls == [0, 8]
 
 
@@ -160,7 +292,7 @@ def test_staged_source_fails_closed_and_retires_fd(sparse_staged_source, monkeyp
 
     monkeypatch.setattr(os, "pread", inject)
     with pytest.raises(ValueError, match="header exceeds|short read|identity changed"):
-        trained._stage_generated_source(path)
+        trained._stage_source(path, trained.STAGED_TENSORS)
     assert len(calls) == stop_after
     with pytest.raises(OSError):
         os.fstat(calls[0][0])
@@ -427,7 +559,7 @@ def test_owned_projection_transfers_products_and_retires_query(tmp_path, monkeyp
 def test_generated_owned_projection_refuses_missing_shared_api(monkeypatch):
     monkeypatch.delattr(trained.coefficient.packing, "pack_lwes_owned", raising=False)
     with pytest.raises(RuntimeError, match="requires the shared pack_lwes_owned API"):
-        trained._run_projection(None, None, None, trained.SCHEDULE, generated_owned=True)
+        trained._run_projection(None, None, None, trained.SCHEDULE, owned=True)
 
 
 @pytest.mark.parametrize("change", [
@@ -592,6 +724,7 @@ def test_live_generated_owned_projection_differential(tmp_path, admitted_darwin,
 
     monkeypatch.setattr(trained, "resolve_huggingface_source", refuse_checkpoint)
     monkeypatch.setattr(trained, "_checkpoint", refuse_checkpoint)
+    monkeypatch.setattr(trained, "_bounded_checkpoint", refuse_checkpoint)
     rng = np.random.default_rng(711)
     activation = rng.normal(0, 0.4, (len(trained.SCHEDULE), trained.WIDTH)).astype(np.float32)
     weights = rng.normal(0, 0.025, (trained.CHANNELS, trained.WIDTH)).astype(np.float32)
@@ -623,7 +756,7 @@ def test_live_generated_owned_projection_differential(tmp_path, admitted_darwin,
             monkeypatch.setattr(resources, "launch", track_launch)
             monkeypatch.setattr(trained, "_open_terminal", after_retirement)
             return trained._run_projection(
-                activation, weights, bias, trained.SCHEDULE, resources=resources, generated_owned=owned,
+                activation, weights, bias, trained.SCHEDULE, resources=resources, owned=owned,
             )
 
         trained._controlled_report(output, trained.TRAINED_POLICY, run)

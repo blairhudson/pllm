@@ -96,19 +96,32 @@ def resource_quote():
     }
 
 
-def _checkpoint():
+def _checkpoint_files():
     path = resolve_huggingface_source(linear.MODEL, revision=linear.REVISION, local_files_only=True).path
     shards = list(path.glob("*.safetensors"))
     if (len(shards) != 1 or shards[0].name != "model.safetensors"
             or shards[0].stat().st_size != CHECKPOINT_BYTES
             or any(path.glob("*.safetensors.index.json"))):
         raise ValueError("checkpoint backing files differ from the bounded source quote")
-    config = json.loads((path / "config.json").read_text())
+    return path, shards[0]
+
+
+def _validate_checkpoint_config(config):
     fields = ("model_type", "hidden_size", "num_attention_heads", "num_key_value_heads", "vocab_size", "rope_theta")
     expected = ("qwen2", WIDTH, 14, HEADS, 151936, linear.QWEN_THETA)
     if (tuple(config.get(key) for key in fields) != expected or config.get("rope_scaling")
             or config.get("head_dim", DIM) != DIM or config.get("rms_norm_eps") != 1e-6):
         raise ValueError("checkpoint differs from the pinned Qwen K and RMSNorm profile")
+
+
+def _normalize(inputs, gamma, epsilon):
+    return inputs / np.sqrt(np.mean(inputs ** 2, axis=1, keepdims=True) + epsilon) * gamma
+
+
+def _checkpoint():
+    path, _ = _checkpoint_files()
+    config = json.loads((path / "config.json").read_text())
+    _validate_checkpoint_config(config)
     store = SafeTensorStore(path)
 
     def read(key, shape, selection=slice(None)):
@@ -123,25 +136,78 @@ def _checkpoint():
     ])
     layer = "model.layers.0"
     gamma = read(f"{layer}.input_layernorm.weight", (WIDTH,))
-    normalized = inputs / np.sqrt(np.mean(inputs ** 2, axis=1, keepdims=True) + config["rms_norm_eps"]) * gamma
+    normalized = _normalize(inputs, gamma, config["rms_norm_eps"])
     key = f"{layer}.self_attn.k_proj"
     return normalized, read(f"{key}.weight", (CHANNELS, WIDTH)), read(f"{key}.bias", (CHANNELS,))
 
 
-def _stage_generated_source(path):
-    """Generated single-shard control only; the trained entry still uses _checkpoint."""
+def _pinned_tensor_shapes():
+    shapes = {STAGED_EMBEDDING: STAGED_TENSORS[STAGED_EMBEDDING], "model.norm.weight": (WIDTH,)}
+    for layer in range(24):
+        prefix = f"model.layers.{layer}"
+        for projection, channels in (("q", WIDTH), ("k", CHANNELS), ("v", CHANNELS)):
+            shapes[f"{prefix}.self_attn.{projection}_proj.weight"] = (channels, WIDTH)
+            shapes[f"{prefix}.self_attn.{projection}_proj.bias"] = (channels,)
+        shapes[f"{prefix}.self_attn.o_proj.weight"] = (WIDTH, WIDTH)
+        shapes[f"{prefix}.mlp.gate_proj.weight"] = (4864, WIDTH)
+        shapes[f"{prefix}.mlp.up_proj.weight"] = (4864, WIDTH)
+        shapes[f"{prefix}.mlp.down_proj.weight"] = (WIDTH, 4864)
+        shapes[f"{prefix}.input_layernorm.weight"] = (WIDTH,)
+        shapes[f"{prefix}.post_attention_layernorm.weight"] = (WIDTH,)
+    return shapes
+
+
+def _bounded_checkpoint():
+    from pllm.runtime import source_io
+
+    root, shard = _checkpoint_files()
+    config_path = root / "config.json"
+    config_identity = source_io._checkpoint_identity(config_path)
+    shard_identity = source_io._checkpoint_identity(shard)
+    if shard_identity[9] != CHECKPOINT_BYTES:
+        raise ValueError("checkpoint shard size changed before staging")
+
+    def check_inventory():
+        # The pinned shard is unindexed. Check this independently of its inode.
+        if (list(root.glob("*.safetensors")) != [shard]
+                or any(root.glob("*.safetensors.index.json"))
+                or source_io._checkpoint_identity(config_path) != config_identity):
+            raise ValueError("checkpoint inventory or config identity changed")
+
+    config = source_io._checkpoint_json(
+        source_io._read_range(config_path, config_identity, 0, config_identity[9],
+                              limit=STAGED_HEADER_LIMIT), "checkpoint config",
+    )
+    _validate_checkpoint_config(config)
+    if (config.get("num_hidden_layers"), config.get("intermediate_size"),
+            config.get("tie_word_embeddings")) != (24, 4864, True):
+        raise ValueError("checkpoint differs from the pinned tensor inventory")
+    (inputs, gamma, weights, bias), accounting = _stage_source(
+        shard, _pinned_tensor_shapes(), identity=shard_identity, check_inventory=check_inventory,
+    )
+    accounting["config_read_bytes"] = config_identity[9]
+    return _normalize(inputs, gamma, config["rms_norm_eps"]), weights, bias, accounting
+
+
+def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None):
+    """Validate all physical ranges, stage only selected tensors with one descriptor."""
     import os
 
     from pllm.runtime import checkpoint_shards, source_io
 
-    identity = source_io._checkpoint_identity(path)
+    if identity is None:
+        identity = source_io._checkpoint_identity(path)
     size = identity[9]
     bf16 = checkpoint_shards.FLOAT_DTYPES["BF16"]
     metadata_bytes = tensor_bytes = largest_tensor_read = 0
 
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    # HF snapshots may point to a blob. Bind both the snapshot entry and the
+    # opened target, and refuse a final symlink at the resolved target path.
+    fd = os.open(path.resolve(strict=True), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     try:
         def check_identity():
+            if check_inventory is not None:
+                check_inventory()
             if (source_io._stat_identity(os.fstat(fd)) != identity[6:]
                     or source_io._checkpoint_identity(path) != identity):
                 raise ValueError("staged source identity changed")
@@ -166,8 +232,8 @@ def _stage_generated_source(path):
             [(path.name, size)], file_size=lambda size: size,
             read_range=read_metadata, read_index=None,
             parse_json=lambda raw, label, _limit: source_io._checkpoint_json(raw, label),
-            validate_shape=lambda key, shape: tuple(shape) == STAGED_TENSORS.get(key),
-            tensor_count=len(STAGED_TENSORS), max_rank=2,
+            validate_shape=lambda key, shape: tuple(shape) == expected_shapes.get(key),
+            tensor_count=len(expected_shapes), max_rank=2,
             header_limit=STAGED_HEADER_LIMIT, metadata_limit=STAGED_HEADER_LIMIT, fail=ValueError,
         )
         if any(spec[2] != "BF16" for spec in specs.values()):
@@ -359,9 +425,12 @@ def _check_oracle(key, positions, activation, weights, bias, fractions, fp_activ
     return float(np.max(np.abs(actual - fp.reshape(-1, CHANNELS))))
 
 
-def benchmark(resources):
+def benchmark(resources, *, bounded=False):
     started = perf_counter()
-    normalized, fp_weights, bias = _checkpoint()
+    if bounded:
+        normalized, fp_weights, bias, accounting = _bounded_checkpoint()
+    else:
+        normalized, fp_weights, bias = _checkpoint()
     resources.observe()
     checkpoint_seconds = perf_counter() - started
     return {
@@ -372,15 +441,16 @@ def benchmark(resources):
                  "Only the trusted terminal opens K, after provider retirement. "
                  "No circuit-privacy, malicious-input, or distributed-OT claim.",
         "token_fixture": TOKENS,
-        **_run_projection(normalized, fp_weights, bias, SCHEDULE, resources=resources),
+        **_run_projection(normalized, fp_weights, bias, SCHEDULE, resources=resources, owned=bounded),
+        **({"bounded_source_staging": accounting} if bounded else {}),
         "checkpoint_slice_seconds": checkpoint_seconds,
         "resource_quote": resource_quote(),
     }
 
 
-def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, generated_owned=False):
-    if generated_owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
-        raise RuntimeError("generated owned packing requires the shared pack_lwes_owned API")
+def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False):
+    if owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
+        raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
     from tenseal import sealapi as seal
 
     activation = quantize_activation_per_row(normalized, bits=8)
@@ -410,7 +480,7 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, g
         parameter_frame = coefficient.save_frame(parameters, directory / "parameters", coefficient.PARAMS_BYTES)
         galois_frame = coefficient.save_frame(galois, directory / "galois", coefficient.GALOIS_BYTES)
         fds = (child.fileno(), sender.fileno())
-        provider_mode = "--generated-owned-provider" if generated_owned else "--provider"
+        provider_mode = "--owned-provider" if owned else "--provider"
         command = [sys.executable, "-m", "examples.benchmarks.qwen_bumblebee_trained_key",
                    provider_mode, str(fds[0]), str(fds[1]), json.dumps(schedule)]
         if resources is None:
@@ -493,25 +563,26 @@ def _open_terminal(client, provider):
 
 
 def main():
-    if sys.argv[1:2] in (["--provider"], ["--generated-owned-provider"]):
+    if sys.argv[1:2] in (["--provider"], ["--owned-provider"]):
         _, mode, connection_fd, terminal_fd, encoded = sys.argv
         schedule = tuple(tuple(row) for row in json.loads(encoded))
         if not schedule or schedule != tuple(row for row in SCHEDULE if row in schedule):
             raise ValueError("unsupported public provider schedule")
         pack_owned = None
-        if mode == "--generated-owned-provider":
+        if mode == "--owned-provider":
             pack_owned = getattr(coefficient.packing, "pack_lwes_owned", None)
             if not callable(pack_owned):
-                raise RuntimeError("generated owned packing requires the shared pack_lwes_owned API")
+                raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
         _provider(socket.socket(fileno=int(connection_fd)), socket.socket(fileno=int(terminal_fd)),
                   schedule, pack_owned=pack_owned)
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--bounded", action="store_true", help="Use bounded checkpoint staging and owned BFV packing")
     args = parser.parse_args()
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    _controlled_report(args.output, TRAINED_POLICY, benchmark)
+    _controlled_report(args.output, TRAINED_POLICY, lambda resources: benchmark(resources, bounded=args.bounded))
     print(args.output)
 
 
