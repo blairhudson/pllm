@@ -10,7 +10,7 @@ import numpy as np
 from examples.benchmarks import qwen_bumblebee_trained_key as key
 
 
-PROFILE = "pllm.bumblebee.layer0-k.clear.v1"
+PROFILE = "pllm.bumblebee.layer0-k.clear.v2"
 QMAX = 127
 FLOOR_BITS = (-24, 16)
 DOMAIN_SLACK = 1 + 2**-16  # Float32 RMSNorm staging slack, checked locally.
@@ -145,10 +145,17 @@ def _float_reference(x, weights, bias):
 def _metrics(actual, reference, rms):
     error = np.abs(actual - reference)
     maximum = float(np.max(error))
-    if not math.isfinite(maximum) or (rms == 0 and maximum != 0):
-        raise ProfileRefusal("accuracy")
-    return {"nrmse": float(np.linalg.norm(error) / math.sqrt(error.size) / rms) if rms else 0.0,
-            "max_over_reference_rms": maximum / rms if rms else 0.0}
+    if not math.isfinite(maximum) or not math.isfinite(rms):
+        raise RuntimeError("nonfinite clear accuracy calculation")
+    if rms == 0:
+        if maximum != 0:
+            return {"status": "zero_reference_mismatch", "max_abs_error": maximum}
+        return {"nrmse": 0.0, "max_over_reference_rms": 0.0}
+    metrics = {"nrmse": float(np.linalg.norm(error) / math.sqrt(error.size) / rms),
+               "max_over_reference_rms": maximum / rms}
+    if not all(math.isfinite(value) for value in metrics.values()):
+        raise RuntimeError("nonfinite clear accuracy calculation")
+    return metrics
 
 
 def _evaluate(x, w, bias, weights, scales, activation_scales, floor, plans, reference, rms, baseline):
@@ -187,8 +194,9 @@ def _evaluate(x, w, bias, weights, scales, activation_scales, floor, plans, refe
         parts = np.maximum(parts, [_absmax(_rotated(e, position))
                                   for e in (activation_error, weight_error, bias_error)] + [_absmax(rotation_error)])
     metrics = _metrics(actual, reference, rms)
-    if (metrics["nrmse"] > SCREENS["nrmse"] or metrics["max_over_reference_rms"] > SCREENS["max_over_reference_rms"]
-            or metrics["nrmse"] > baseline["nrmse"] + SCREENS["nrmse_delta"]):
+    if (metrics.get("status") == "zero_reference_mismatch" or metrics["nrmse"] > SCREENS["nrmse"]
+            or metrics["max_over_reference_rms"] > SCREENS["max_over_reference_rms"]
+            or (rms != 0 and metrics["nrmse"] > baseline["nrmse"] + SCREENS["nrmse_delta"])):
         raise ProfileRefusal("accuracy")
     return {"status": "pass", **metrics, "exact_codes": actual.size,
             "fraction_bits": [plan[3] for plan in plans],
@@ -233,7 +241,7 @@ def diagnose(x, w, bias, gamma):
         except ProfileRefusal as error:
             profiles[name] = {"status": str(error)}
     return {"profile": PROFILE, "shape": [1, key.HEADS, rows, key.DIM], "thresholds": SCREENS,
-            "high_precision_q8": baseline, "profiles": profiles}
+            "nrmse_delta_available": rms != 0, "high_precision_q8": baseline, "profiles": profiles}
 
 
 def main():

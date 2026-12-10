@@ -957,7 +957,7 @@ five positions, then actual local admission and trained oracle/noise
 checks. The generated profile is unavailable from the trained CLI.
 
 **Frozen CPU precision diagnostic (trained execution pending).** The isolated
-`pllm.bumblebee.layer0-k.clear.v1` diagnostic stages the same digest-bound
+`pllm.bumblebee.layer0-k.clear.v2` diagnostic stages the same digest-bound
 source and compares three clear calculations over the same five positions:
 
 - **Fixed:** smallest public dyadic step `2^e` with `e` in `[-24,16]` that
@@ -978,7 +978,11 @@ They compare all 640 signed codes with a scalar integer oracle. Independent
 scalar float64 projection and RoPE provide the quality reference. The
 slice-only screens are NRMSE ≤ 5%, maximum error / reference RMS ≤ 25%,
 and NRMSE ≤ comparator NRMSE + 1 percentage point. A zero reference
-requires exact zero. Only aggregate metrics, aggregate error contributions
+requires exact zero for each candidate and makes the NRMSE delta
+unavailable. If Q8 disagrees with a zero reference, its result is
+`zero_reference_mismatch` with finite maximum absolute error and no
+relative metrics; both candidates are still evaluated. Only aggregate
+metrics, aggregate error contributions
 (activation, weight, bias, rotation), public schedule, or a fixed refusal
 category are published. Source, oracle and resource faults withhold the
 report. No private scales, activations or codes are published.

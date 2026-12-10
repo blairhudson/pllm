@@ -144,8 +144,9 @@ def test_clear_combined_box_support_matches_extreme_codes():
 
     weights = np.array([[127, -127], [127, -127]], dtype=np.int8)
     extra = np.array([1, 2])
+    cosine = sine = np.array([1., 0.])
     rotation, _, _, _, bound = trained.linear._fixed_point_rotation(
-        weights, np.ones(2), np.ones(2), np.ones(2), 2,
+        weights, np.ones(2), cosine, sine, 2,
         extra_bound=extra, combined_support=True,
     )
     diagonal, cross, partner = rotation
@@ -153,7 +154,24 @@ def test_clear_combined_box_support_matches_extreme_codes():
     for x0, x1, b0, b1 in itertools.product((-127, 127), (-127, 127), (-1, 1), (-2, 2)):
         unrotated = weights.astype(np.int64) @ [x0, x1] + [b0, b1]
         extreme = max(extreme, int(np.max(np.abs(diagonal * unrotated + cross * unrotated[partner]))))
-    assert extreme == bound
+    triangle = np.max(np.abs(diagonal) * (127 * np.abs(weights.astype(np.int64)).sum(axis=1) + extra)
+                      + np.abs(cross) * (127 * np.abs(weights[partner].astype(np.int64)).sum(axis=1) + extra[partner]))
+    assert extreme == bound == 768
+    assert triangle == 16_516_864 and bound < triangle
+
+
+def test_clear_zero_reference_with_nonzero_q8_publishes_finite_refusals():
+    from examples.benchmarks import qwen_bumblebee_clear_diagnostic as clear
+
+    x, w, bias, gamma = _clear_diagnostic_fixture()
+    w[:, 1] = 2
+    bias.fill(-1)
+    report = clear.diagnose(x, w, bias, gamma)
+    assert report["nrmse_delta_available"] is False
+    comparator = report["high_precision_q8"]
+    assert comparator["status"] == "zero_reference_mismatch" and comparator["max_abs_error"] > 0
+    assert report["profiles"] == {name: {"status": "accuracy"} for name in ("fixed", "restricted")}
+    json.dumps(report, allow_nan=False)
 
 
 def test_clear_source_pin_and_late_oracle_failure_publish_nothing(
