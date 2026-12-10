@@ -793,6 +793,48 @@ def test_trained_continuation_publishes_after_scope_handoff(monkeypatch, capsys,
         assert not capsys.readouterr().out
 
 
+@pytest.mark.parametrize("fault", [None, "range", "plan bytes", "nonfinite"])
+def test_trained_checkpoint_plan_only(monkeypatch, capsys, fault):
+    import numpy as np
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+    from pllm.runtime import host_swap
+
+    monkeypatch.setattr(sys, "argv", [
+        "continuation", "--checkpoint-plan-only", "--checkpoint", experiment.CHECKPOINT_REVISION,
+    ])
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(26))
+    monkeypatch.setattr(experiment.shutil, "disk_usage", Mock(side_effect=AssertionError("native scratch")))
+    monkeypatch.setattr(experiment, "run_roles", Mock(side_effect=AssertionError("native role launch")))
+    monkeypatch.setattr(experiment, "quote_control", Mock(return_value={"public_plan_bytes": 4}))
+    active = None
+
+    def fixture(checkpoint, *, resources):
+        nonlocal active
+        active = resources
+        assert checkpoint.name == experiment.CHECKPOINT_REVISION
+        resources.check()
+        if fault == "range":
+            raise ValueError("post-attention gate exceeds the fixed SiLU profile")
+        expected = np.zeros((3, 4096))
+        if fault == "nonfinite":
+            expected[0, 0] = np.nan
+        return b"fixture", b"oversized" if fault == "plan bytes" else b"plan", expected, {}, {}
+
+    monkeypatch.setattr(experiment, "continuation_fixture", fixture)
+    if fault is None:
+        experiment.main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["public_plan_bytes"] == 4
+        assert (report["oracle_phases"], report["oracle_slots_per_phase"]) == (3, 4096)
+        assert "checked_terminal_slots" not in report
+        assert active.finished
+    else:
+        with pytest.raises(ValueError, match="fixed SiLU profile|exceeds its memory quote|nonfinite"):
+            experiment.main()
+        assert not capsys.readouterr().out
+    assert active.monitor_exited
+
+
 def test_generated_continuation_keeps_diagnostic_cli(monkeypatch, capsys):
     from examples.benchmarks import openfhe_ckks_continuation as experiment
     from pllm.runtime import host_swap

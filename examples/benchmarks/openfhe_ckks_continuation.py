@@ -424,16 +424,36 @@ def continuation_fixture(checkpoint=None, *, resources=None):
     }
 
 
+def _admit_fixture(quote, checkpoint, resources):
+    fixture, plan, expected, staging, ranges = continuation_fixture(checkpoint, resources=resources)
+    if len(plan) > quote["public_plan_bytes"]:
+        raise ValueError("native plan exceeds its memory quote")
+    if checkpoint is not None and not np.all(np.isfinite(expected)):
+        raise ValueError("trained continuation oracle contains nonfinite values")
+    if resources is not None:
+        resources.check()
+    return fixture, plan, expected, staging, ranges
+
+
+def _measure_checkpoint_plan(checkpoint, resources):
+    start = perf_counter()
+    fixture, plan, expected, staging, ranges = _admit_fixture(quote_control(43), checkpoint, resources)
+    return {
+        "scope": "trained checkpoint and clear plan admission only; no native roles or encrypted parity",
+        "fixture_bytes": len(fixture), "public_plan_bytes": len(plan),
+        "oracle_slots_per_phase": expected.shape[1],
+        "oracle_phases": len(expected),
+        "ranges": ranges, "staging": staging,
+        "elapsed_seconds": perf_counter() - start,
+    }
+
+
 def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, resources=None):
     start = perf_counter()
     quote = quote_control(43)
     if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < quote["key_spool"]["coefficient_bytes_on_disk"]:
         raise ValueError("insufficient temporary disk space for continuation evaluation keys")
-    fixture, plan, expected, staging, ranges = continuation_fixture(checkpoint, resources=resources)
-    if len(plan) > quote["public_plan_bytes"]:
-        raise ValueError("native plan exceeds its memory quote")
-    if resources is not None:
-        resources.check()
+    fixture, plan, expected, staging, ranges = _admit_fixture(quote, checkpoint, resources)
     memory = {}
     output = run_roles(
         probe, fixture, packed_plan=plan, resident_kv=True, two_decodes=True, attention_block=(2, 1),
@@ -457,10 +477,7 @@ def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, reso
     }
 
 
-def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
-    if checkpoint is None:
-        return _measure_live_control(probe, checkpoint, timeout, evaluator_threads=evaluator_threads)
-
+def _supervise_trained(measure):
     from pllm.runtime.benchmark_resources import ExecutionResourceScope
     from pllm.runtime.fss_benchmark_audit import trained_resource_policy
 
@@ -468,9 +485,7 @@ def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
     entry = resources._scopefull
     try:
         resources.start()
-        report = _measure_live_control(
-            probe, checkpoint, timeout, evaluator_threads=evaluator_threads, resources=resources,
-        )
+        report = measure(resources)
         # Same success-only ordering as the ordinary runner. This CLI only
         # publishes to stdout, so it needs no private file staging.
         resources.begin_terminal()
@@ -486,14 +501,30 @@ def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
         raise
 
 
+def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
+    if checkpoint is None:
+        return _measure_live_control(probe, checkpoint, timeout, evaluator_threads=evaluator_threads)
+    return _supervise_trained(lambda resources: _measure_live_control(
+        probe, checkpoint, timeout, evaluator_threads=evaluator_threads, resources=resources,
+    ))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--quote-control", type=int, choices=(42, 43), help="quote without native or checkpoint IO")
-    parser.add_argument("--openfhe-probe", type=Path, help="run the generated control unless a checkpoint is supplied")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--quote-control", type=int, choices=(42, 43), help="quote without native or checkpoint IO")
+    mode.add_argument("--openfhe-probe", type=Path, help="run the generated control unless a checkpoint is supplied")
+    mode.add_argument("--checkpoint-plan-only", action="store_true", help="verify and stage a checkpoint without native roles")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--timeout", type=int, default=2700)
     parser.add_argument("--evaluator-threads", type=int, choices=(1, 4), default=4)
     args = parser.parse_args()
+    if args.checkpoint_plan_only:
+        if args.checkpoint is None:
+            parser.error("--checkpoint-plan-only requires --checkpoint")
+        report = _supervise_trained(lambda resources: _measure_checkpoint_plan(args.checkpoint, resources))
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return
     if args.quote_control is not None:
         print(json.dumps(quote_control(args.quote_control), indent=2, allow_nan=False))
         return
@@ -503,7 +534,7 @@ def main():
                          indent=2, allow_nan=False))
         return
     if args.checkpoint is not None:
-        parser.error("--checkpoint requires --openfhe-probe")
+        parser.error("--checkpoint requires --openfhe-probe or --checkpoint-plan-only")
     print(json.dumps({
         "scope": "clear fixed-point rounding surrogate; no encrypted arithmetic or checkpoint",
         "gate_range": [-GATE_RANGE, GATE_RANGE],

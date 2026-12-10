@@ -937,6 +937,58 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   request-length KV lifecycle and end-to-end parity. THOR, NEXUS and
   CacheMir still need their separate operator and custody qualification.
 
+  **Checkpoint plan gate (before reserving a long native slot).** From
+  the frozen continuation checkout with the same offline interpreter:
+
+  ```sh
+  PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 UV_OFFLINE=1 \
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 "$PYTHON" -u \
+    -m examples.benchmarks.openfhe_ckks_continuation \
+    --checkpoint-plan-only --checkpoint "$LOCAL_SNAPSHOT"
+  ```
+
+  Uses the same trained resource owner, descriptor verification, range
+  checks, packed-plan byte limit and finite oracle as the live command.
+  Publishes only sizes/ranges after final monitoring; no probe, scratch
+  spool, ciphertext or keygen. A pass admits a plan, not an encrypted
+  result. The live command above must re-admit the same inputs with
+  `--checkpoint "$LOCAL_SNAPSHOT" --timeout 2700` (replace `1800`),
+  a separate exclusive slot and matching probe/link fingerprints. Stop
+  on any gate refusal. This is shared arithmetic evidence; it does not
+  implement any method's complete token-feedback contract.
+
+  **Separate trained feedback evidence (local SEAL).** The pinned
+  Qwen2.5-0.5B prompt `The quick brown fox` ran four input tokens and
+  two selected output tokens (`[34208, 916]`, matching FP32), with one
+  protected layer-0 query/KV head and 256 prefill + 64 decode context
+  lanes checked. The client opened only the protected head's context
+  for the otherwise clear Qwen harness. No protected MLP, encrypted
+  token selection, or private feedback claim.
+
+  | Method | Local artifact under `target/qwen-resource-runs/` | Method-specific evidence or next gate |
+  | --- | --- | --- |
+  | THOR | `thor-seal.json` | Square-polynomial normalization; max CKKS-vs-recipe error `6.687e-6` rounded up. Relative K and V supplied again for decode. Next common encrypted continuation uses the OpenFHE plan gate above; independently needs THOR-specific layout/normalization, projection and cross-layer qualification. |
+  | CacheMir | `cachemir-seal.json` | Same normalization, evaluator-resident encrypted K/V with first-key shift and append-only decode input; 14 remaining levels per K/V head after both phases; max CKKS-vs-recipe error `6.709e-6` rounded up. Next common encrypted continuation uses the same plan gate, with resident K/V verified separately from CacheMir's level DAG, refresh and server-weight custody. |
+  | NEXUS | No trained SEAL feedback artifact recorded | Distinct repeated-squaring operator already selectable. Requires its own admitted trained feedback run, range/oracle checks and role retirement; no THOR or CacheMir credit. |
+
+  Under separate trained-run authorization and supervision, the existing
+  one-head NEXUS feedback command is:
+
+  ```sh
+  PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 UV_OFFLINE=1 \
+    "$PYTHON" -u -m examples.benchmarks.qwen_thor_diagonal_attention \
+    --nexus-softmax --output target/qwen-resource-runs/nexus-seal.json
+  ```
+
+  Freeze the installed SEAL/native operator and pinned local checkpoint.
+  Use a new output path. Require both phases, 320 checked lanes,
+  repeated-squaring range and reciprocal admission, CKKS error at most
+  `5e-5`, approximation error at most `1e-4`, clean evaluator exit, and
+  rest-of-model FP32 token parity. The existing SEAL CLI needs admission
+  covering the checkpoint and both roles, with publication withheld
+  until resource acceptance. This path does not qualify NEXUS's two-key
+  coefficient packing, encrypted Argmax, or persistent state.
+
   In the earlier 36-tower attention-only control, an OpenMP build
   held the checkpoint, packed schedule, and admission
   limits fixed. On the same binary, the two-head control took
