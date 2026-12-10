@@ -326,6 +326,63 @@ public-carrier arithmetic only. It gives no keyed rotation or HYBRID phase
 bound, stock-cache parity, export validation, or new headroom credit.
 All profiles remain on HOLD.
 
+### Generated split-owner conversion oracle (Python only)
+
+Run `python3 -B -m benchmarks.research.rosetta_split_owner`. The fixture
+starts at bottom `M=1152921504606584833`, lane zero, under the original
+65,536-coordinate dense ternary key. It uses the `coefficient_extraction`
+contract: `(b0, a0, -a[N-1], ..., -a[1])`, phase `b + a·s`, no division or
+key change. Two owners hold additive dense-key shares modulo M and add
+matching shares of `b` to their local dot products. Only the public test
+oracle receives both phase shares. It tests canonical carry subtraction
+and exact nearest Q25 phase rounding; odd M makes an exact half-tie
+impossible. The full numerator fits in 86 bits and cannot in general be
+evaluated as a ring-64 truncation.
+
+The fixed rounded denominator `11705/4096` maps to code `23410` before
+centering. The public `-16370` shift (threshold `-16384`, alignment `+14`)
+gives `7040`, with residue `2944` and unchanged original floor. The oracle
+forms a synthetic `(A,B)` under the 1,305-coordinate output key, with
+`B = phase + alignment + e + A·s (mod 2^25)`. The mask, key and noise are
+declared deterministic test inputs, never sampled. An independent signed
+negacyclic convolution, rational rounding of centered phases on both sides
+of boundaries, and direct synthetic output phase check verify the arithmetic.
+The predeclared budget is rounded up: conditional bottom-M error `6.272`
+plus exact rounding `0.5` leaves `183.228` for output encryption and any
+other uncharged terms; total `190` passes, `191` refuses with conditional
+first-PBS bound `833`. No keyed bottom-M certificate or output-noise
+certificate follows from the oracle.
+
+The transcript models a single issued immutable request/source/lane/context,
+key-domain and modulus binding. Mismatch or fault burns the issued fixture;
+success, failure and mismatch cannot be replayed against that issuance.
+Successful public trace: binding, consumed, owners retired, Q25 handoff.
+Refusal returns fixed status with no payload. No share values, partial
+phase, key words or intermediate ciphertext appear in modeled role events.
+Only the sealed Q25 output goes to the evaluator, after modeled retirement;
+the Python oracle can inspect all **public synthetic** inputs and provides
+neither secure erasure nor cross-process replay protection.
+
+Future roles require authenticated, noncolluding share owners isolated from
+the evaluator and the full-key terminal recipient. Individual owners may
+see the bound public dense ciphertext and their own secret/phase shares;
+they may not receive the other owner's shares or any unmasked or partial
+phase besides their own local share. The terminal key holder must not get
+the ingress handoff. Actual transcript privacy, authenticated source
+commitment and one-use ledger, sampler custody, and retirement of bridge
+shares/scratch before Q25 handoff remain runtime obligations. The evaluator
+view still includes original dense-key CKKS/automorphism artifacts, the
+Q25 ingress sample and existing two-epoch material.
+
+`coefficient_torus_conversion` is limited to binary dimensions at most
+2,048 and component rounding; it does not implement this phase map.
+Existing LWE row-switch references consume test rows; none supplies this
+bridge. Party-local PUMA/share conversions and shared MPC offer ownership,
+burn and Boolean-conversion patterns. The missing primitive is a bound
+odd-M secret-shared carry/reduction and exact phase map composed with
+joint randomized Q25 LWE formation, revealing only the final ciphertext.
+No runtime or trust/routing change. Both HYBRID profiles remain on HOLD.
+
 ### No-key intermediate switch provenance (source-only packet)
 
 `pllm_openfhe_intermediate` uses the public `CCParams` block from
