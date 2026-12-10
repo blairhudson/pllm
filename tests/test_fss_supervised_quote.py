@@ -93,6 +93,75 @@ assert origins.splitlines() == [sys.prefix, pllm.__file__]
     )
 
 
+@pytest.mark.parametrize("join_fault", [None, "missing_ack", "after_ack"])
+def test_native_refusal_requires_terminal_custody(tmp_path, monkeypatch, join_fault):
+    monkeypatch.syspath_prepend(str(FIXTURE))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(ROOT / "python"), str(FIXTURE))))
+    import run_supervised_quote as launcher
+    import supervised_quote as join
+
+    domain = _install_registry_domain(monkeypatch)
+    monkeypatch.setattr(benchmark_memory, "host_memory", lambda: SimpleNamespace(
+        available=8 << 30, total=16 << 30, reserve=1 << 30, pressure="normal"))
+    monkeypatch.setattr(ledger, "_linux_memory_headroom", lambda: None)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(
+        total=16 << 30, free=8 << 30))
+    monkeypatch.setattr(launcher, "_reader_command",
+                        lambda: (sys.executable, str(FIXTURE / "supervised_quote.py")))
+    supervise = join.supervise_generated
+    monkeypatch.setattr(join, "supervise_generated",
+                        lambda *args, **kwargs: supervise(*args, **kwargs, snapshot=observation))
+
+    (tmp_path / "config.json").write_text('{"model_type":"qwen2","rope_theta":10000}')
+    (tmp_path / "inventory.json").write_text('[["x",[[1],"F32"]]]')
+    header = b'{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+    (tmp_path / "nan.safetensors").write_bytes(
+        struct.pack("<Q", len(header)) + header + struct.pack("<f", float("nan")))
+    quote = tmp_path / "quote"
+    quote.write_text(f"""#!{sys.executable}
+import os, time
+from pathlib import Path
+from supervised_quote import _await_input
+_await_input(Path(os.environ["PLLM_FSS_QUOTE_PACKET"]), time.monotonic() + 10)
+raise SystemExit(44)
+""")
+    quote.chmod(0o700)
+
+    joined = []
+    monitor_join = join.ExecutionResourceScope._join_monitor
+
+    def join_monitor(scope):
+        # This seam runs after the real child wait and scratch retirement.
+        assert not list((tmp_path / "append" / "scratch").iterdir())
+        joined.append(scope)
+        if join_fault == "missing_ack":
+            # Stop the real thread in this test without delivering the scope's
+            # physical acknowledgement. No live thread survives the test.
+            scope.thread.join(timeout=5)
+            assert not scope.thread.is_alive()
+            raise RuntimeError("generated monitor join acknowledgement lost")
+        monitor_join(scope)
+        if join_fault == "after_ack":
+            raise RuntimeError("generated monitor join failed after acknowledgement")
+
+    monkeypatch.setattr(join.ExecutionResourceScope, "_join_monitor", join_monitor)
+    if join_fault is None:
+        launcher.run(tmp_path, str(quote), "generated", "append", stream_backing=0)
+    else:
+        expected = ("resource scope did not release" if join_fault == "missing_ack"
+                    else "resource terminal phase failed: monitor_join")
+        with pytest.raises(AssertionError, match=expected) as refused:
+            launcher.run(tmp_path, str(quote), "generated", "append", stream_backing=0)
+        assert str(refused.value.__context__) == "bounded result child failed"
+    scope, = joined
+    entry = scope._scopefull
+    assert not scope.thread.is_alive()
+    if join_fault == "missing_ack":
+        assert domain["_CONTROLLED_ENTRY"] is entry and entry.state == "QUARANTINED"
+    else:
+        assert domain["_CONTROLLED_ENTRY"] is None and entry.state == "RELEASED"
+
+
 @pytest.mark.parametrize(("streaming", "fault"), [
     (False, fault) for fault in (
         None, "memory", "disk", "lock", "reader", "frame", "quote", "cancel", "receipt",

@@ -197,7 +197,7 @@ fn generated_quote_child() {
                 "locked config digest" => 41,
                 "config geometry or rotary" | "stream rotary" => 42,
                 "ordered F32 frames" => 43,
-                "F32 append" => 44,
+                "F32 append" | "stream append" => 44,
                 "stream digest" => 45,
                 "stream envelope" => 46,
                 "stream frame" => 47,

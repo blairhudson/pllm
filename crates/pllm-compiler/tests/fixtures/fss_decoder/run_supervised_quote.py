@@ -68,9 +68,11 @@ def run(fixture, executable, selector, fault, *, stream_backing=None):
     stage = join._write_input
     collect = join.ExecutionResourceScope.collect_bounded_result
     native = []
+    scopes = []
 
     def collect_receipt(scope, process, *, timeout):
         native.append(process)
+        scopes.append(scope)
         return collect(scope, process, timeout=timeout)
 
     def stage_fault(path, *parts):
@@ -112,6 +114,22 @@ def run(fixture, executable, selector, fault, *, stream_backing=None):
     except RuntimeError as error:
         if fault == "success" or str(error) != "bounded result child failed":
             raise
+        scope, = scopes
+        entry = scope._scopefull
+        # Failure delivery preserves the original error even when cleanup or
+        # monitor shutdown fails. Require independent terminal acknowledgements.
+        assert entry.state == "RELEASED", f"{fault}: resource scope did not release"
+        assert entry.failed and entry.primaryraw is error
+        for phase in ("terminal_budget", "retire", "monitor_stop", "monitor_join",
+                      "monitor_run", "monitor_exit"):
+            record = entry.records[phase]
+            assert record.action_ack and record.raw_error is None, (
+                f"{fault}: resource terminal phase failed: {phase}")
+        assert scope.local_error is None and not scope.cleanup_errors
+        assert all(record.raw_error is None for record in entry.records_iter()
+                   if record.phase in {"monitor_wait", "observation"}), (
+            f"{fault}: resource monitor failed")
+        scope.remaining(entry.deadline)
     else:
         assert fault == "success", f"{fault} produced a receipt"
         assert result["records_per_holder"] == 4037
