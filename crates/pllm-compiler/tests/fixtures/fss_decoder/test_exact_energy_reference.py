@@ -4,7 +4,9 @@ from random import Random
 
 import pytest
 
-from exact_energy_reference import HALF, ONE, release_tokens, rms_row, two_selection_result
+from exact_energy_reference import (
+    HALF, ONE, checked_tree_energy, release_tokens, rms_row, two_selection_result,
+)
 from oracle import Trace, norm
 
 
@@ -62,6 +64,23 @@ def test_exact_energy_admission(row, valid):
     denominator = sum(value * value for value in bounded) + 1
     assert denominator < 1 << 59
     assert (bounded == list(row) and denominator < HALF) is valid
+    assert checked_tree_energy(row) == (
+        sum(value * value for value in row) + 1 if valid else 1, valid
+    )
+
+
+@pytest.mark.parametrize("row", [
+    (1 << 24, -(1 << 24), 1 << 24, -(1 << 24), 7),  # A50 wrap aliases 49.
+    (1 << 24, 0, -(1 << 24)),  # Odd tail must still join the root.
+    (0,) * (WIDTH - 1) + (-(1 << 25),),  # Invalid last leaf survives odd levels.
+    (-(1 << 24), 4, -7),
+    (-1,),
+    ZERO,
+])
+def test_checked_tree_partial_validity(row):
+    energy = sum(value * value for value in row)
+    valid = energy <= HALF - 2
+    assert checked_tree_energy(row) == (energy + 1 if valid else 1, valid)
 
 
 def test_reciprocal_bucket_and_both_signed_floors():
@@ -105,7 +124,11 @@ def test_padding_and_feedback_keep_failure_sticky_and_mask_both_selections(
         seen.append(row)
         return (2, 3)[len(seen) - 1]
 
-    masked, valid = two_selection_result(embedding, 1, GAMMA, select)
+    def normalize(row, gamma):
+        _, valid = checked_tree_energy(row)
+        return rms_row(row, gamma) if valid else (ZERO, False)
+
+    masked, valid = two_selection_result(embedding, 1, GAMMA, select, normalize=normalize)
     assert (masked, valid) == expected
     assert release_tokens(masked, valid) == released
     assert seen == [independent_rms(embedding[token], GAMMA)[0] for token in (1, 2)]

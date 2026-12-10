@@ -32,7 +32,7 @@ does not locate a particular row or RMS site.
 ## Protected alternative and component prices
 
 Unrestricted width-896 rows need 108 unsigned bits for `sum(x²) + 1`. The
-protected conversions are limited to 64-bit words. One exact decomposition is
+live composition conversions are limited to 50-bit words. One algebraic decomposition is
 `x = lo + 2^25 hi`, with unsigned 25-bit `lo` and signed 25-bit `hi`. Compute
 `lo²`, `hi·lo` and `hi²` in widened arithmetic, reduce each component across the
 row (each sum fits signed 64), then compose signed shifted terms with protected
@@ -40,16 +40,11 @@ carries into the wide nonnegative energy. Secure limb extraction, carry and
 comparison, sticky validity, and zero selection still need lowering and prices.
 Do not square the original A50 word: e.g. `(2^25)²` aliases zero.
 
-A cheaper exact alternative applies a protected necessary coordinate test
-`|x| <= floor(sqrt(2^49 - 2))`, independent of width. Mask failing coordinates
-before signed extension and squaring, and include the membership conjunction
-in the row validity. Now the width-896 sum plus epsilon fits unsigned A59;
-compare there before narrowing. This accepts sparse rows excluded by the old
-`floor(sqrt((2^49 - 2)/896))` guard. Existing balanced membership, sign
-extension, multiplication, public addition, unsigned comparison, and selection
-are reusable; a new jointly bound proof for the A59 reduction, narrow-after-
-check, and final mask is still needed. No branch or record count may depend on
-private acceptance.
+The rejected A59 design applied a necessary coordinate test
+`|x| <= floor(sqrt(2^49 - 2))`, then masked before widening and squaring.
+Its width-896 sum fits unsigned A59 algebraically. The following historical
+component estimates describe that design and the limb alternative; they omit
+range checks and do not price the A50 replacement below.
 
 | Direct scalar component | Row | Full 1+2 per RMS site | All 49 width-896 RMS sites |
 | --- | ---: | ---: | ---: |
@@ -91,54 +86,66 @@ two replay guards, and reserve. Historical pinned topology figures cannot
 qualify either alternative. No checkpoint or native execution informed these
 estimates.
 
-## Test-only A59 lowering and next packet
+## Frozen A59 result
 
-`crates/pllm-garble/src/fusefss_backend/composition/exact_energy_packet_tests.rs`
-constructs a generated full width-896 row from existing protected Builder
-operations. The rotated A50 comparisons establish inclusive membership.
-Select zero per failing coordinate, sign-extend to A59, square and locally
-sum shares plus one. The sum is unsigned: it can exceed the signed A59
-maximum but cannot reach `2^59`. Combine `S < 2^49` with balanced membership
-in A59, select safe `S = 1` on failure, then narrow both safe S and the proven
-bit to A50. Reuse the source reciprocal index, immutable lookup, and signed
-floors. Correlated source preflight proves the raw inverse product and affine
-bounds against the screened interval and post-check energy bound. Gate the
-coordinates with the validity bit before normalization so the generated
-zero-beta RMS outputs zero on failure. No bound, checkpoint location, or
-activation crosses a runtime interface.
+`fb9ebeb0` compiled but both Rust tests failed with `Error::Domain` (exit 101)
+while building the candidate, before protected evaluation or candidate quote.
+The first refusal is `Builder::constant(59, 1)`: Builder, conversions, and
+typed comparison descriptors each independently cap widths at 50. Observed
+old guard/RMS prices respectively: 48/69 Wavefront rounds; 825,176/393,276
+peer bytes per holder; 9,906,128/6,567,040 private bytes across both holders;
+8,653,178/8,392,448 bytes of combined Plan/Wavefront reservation. The slot was
+released with normal pressure and unchanged swapouts. No width cap was raised.
 
-The norm node in the live tensor-v1 profile already prices each cross-coordinate
-row with `wavefront::Schedule::new` on a scalar Plan. Repeating a pointwise
-template does not add cross-lane edges; the candidate uses the same row Plan
-and scheduler construction, rather than quoting independent lanes as one
-reduction. The generated test prices the actual plan's wire records, packet
-bounds, material, frames, rounds, peak/native wave scratch and indexed file
-transport overlaps. It compares the replacement against old whole-row guard
-plus cached RMS and includes the existing sticky AND on both sides. The
-request still needs the current final token mask and aggregate validity gate;
-these are unchanged in the replacement calculation. Candidate row validity
-and intermediate shares stay private; fresh material and existing replay
-guards still apply; no private early exit.
+## Test-only A50 checked tree
 
-| Scope | Old records per holder | Candidate records per holder | Added tape framing bytes per holder |
+Let `E = 2^49 - 2`. At each leaf, rotated unsigned comparisons test
+`|x| <= isqrt(E)`. Rejecting a coordinate is necessary: its square alone
+would exceed `E`. Mask failing coordinates **before** multiplying their
+A50 shares. Each leaf then holds `(exact square, valid)` or `(0, false)`.
+For two child energies in `[0,E]`, unsigned A50 addition is exact because
+`2E < 2^50`. Compare the parent sum to `E`, AND that result with both child
+bits, and select zero energy on failure. Nonnegative terms make overflow
+irreversible; an invalid child stays invalid even if masking makes the next
+sum small. Carry an unpaired child forward unchanged.
+
+The root valid energy has room for `+1`; on failure the reciprocal receives
+safe `S = 1`. The root bit masks coordinates before the generated zero-beta
+RMS. The existing sticky AND is separately charged; the request retains both
+final token masks and the aggregate release gate. No private branches,
+intermediate openings, or reuse of issued material. Logical tree width 896
+is distinct from request padding: all four visits per site still count,
+including token-zero padded rows.
+
+| Scope | Old records/holder | Checked tree | Certified bypass |
 | --- | ---: | ---: | ---: |
-| One generated row | 10,137 | 11,934 | 71,880 |
-| One RMS site, fixed 1+2 | 40,548 | 47,736 | 287,520 |
-| 49 sites, 196 visits | 1,986,852 | 2,339,064 | 14,088,480 |
+| One generated row | 10,137 | 14,613 | 3,865 |
+| One RMS site, fixed 1+2 | 40,548 | 58,452 | 15,460 |
+| 49 sites, 196 visits | 1,986,852 | 2,864,148 | 757,540 |
 
-These are static instruction counts, including unchanged sticky AND. Two
-added secrets per coordinate (screen and sign extension), plus five
-post-reduction secrets, account for the delta of 1,797 per row. The A59 square
-replaces the A50 square. The all-site **standalone** indexed guard extent is
-138,412,032 bytes old versus 276,824,064 bytes new per holder. Whole-topology
-extent must instead use `R_new = R_base + 352212` before rounding:
-`G(R_new) = 33 * next_power_of_two(2 * R_new)` per holder. Given exact old and
-new row packet totals `P_old` and `P_new`, add
-`2 * (196 * (P_new - P_old) + 14088480 + G(R_new) - G(R_base))`
-to the complete existing disk quote. Three source backing owners, file
-headers, and reserve stay funded. Wire/frame/round deltas use the corresponding
-per-row measured schedule prices; scratch uses overlapping peaks and the
-request-wide provider windows, not visit multiplication.
+Static prices from actual primitive layouts: one nontrivial unsigned A50
+comparison includes two DCF queries and B2A (two records, 3,120 packet bytes,
+280 ungrouped frame bytes per holder, 5,456 private bytes across holders).
+A50 select costs one record, 144 packet bytes, 96 ungrouped frame bytes and
+48 private bytes across holders. The tree replaces each existing membership
+merge with one compare and three selects. One additional coordinate select
+per leaf completes the net delta: `895` comparisons and `2,686` selects, or
+4,476 records, 3,179,184 packet bytes per holder, 508,456 ungrouped frame
+bytes per holder, and 5,012,048 private bytes across holders per row. Old and
+tree totals include the same sticky AND. The conditional certified route
+elides the whole guard and leaves prior sticky state unchanged. Compared to
+bypass, tree adds 10,748 records, 9,157,296 packet bytes per holder, and
+14,918,224 private bytes across holders per row: 2,687 nontrivial compares,
+5,373 selects, and the sticky product.
+
+At 196 visits, add 877,296 records and 658,211,904 tape-body bytes per holder
+(623,120,064 packet bytes plus 35,091,840 framing bytes). Round guard storage
+only after adding the record delta to the **whole request**:
+`G(R) = 33 * next_power_of_two(2 * R)` per holder. Total scratch adjustment is
+`2 * (658211904 + G(R_base + 877296) - G(R_base))`; sources, fixed tape headers,
+and reserve stay funded. This is a replacement delta, not a fresh topology
+quote or admission result. Wavefront rounds, grouped bytes and overlapping
+native scratch need actual plan construction; scratch is not a visit multiple.
 
 After native validation is authorized, run the packet from the repository root
 with a disposable `CARGO_TARGET_DIR` under `target/`:
@@ -148,9 +155,8 @@ RUST_MIN_STACK=8388608 cargo +1.85.1 test -j 1 -p pllm-garble \
   exact_energy_packet -- --nocapture --test-threads=1
 ```
 
-The packet defines a real-plan quote and protected two-role generated boundary
-cases; neither Rust test was built or run here. Actual frame, round, material
-and scratch numbers stay pending that command. Generated affine is unity with
-zero beta; a later source profile must separately bind real affine and
-unconditional producer certificates, or use the protected fallback. Do not
-route either from the current profile or reuse the generated quote as admission.
+The next packet defines a real Plan/Wavefront/file-transport quote and
+protected two-role boundary cases. The A50 Rust packet was neither built nor
+run here. Generated affine is unity with zero beta; a later profile must bind
+real affine and explicitly preserve zero on refusal if nonzero beta is used.
+Do not route either alternative from the current profile.

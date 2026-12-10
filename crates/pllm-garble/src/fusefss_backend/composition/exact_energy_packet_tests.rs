@@ -8,9 +8,8 @@ use crate::fusefss_backend::{
 };
 
 const WIDTH: usize = 896;
-const A59: u8 = 59;
 const ENERGY_MAX: u128 = (1 << 49) - 2;
-const CONSTRUCTION_SCRATCH: usize = (3 * WIDTH + 1) * size_of::<Value>();
+const CONSTRUCTION_SCRATCH: usize = (4 * WIDTH + 1) * size_of::<Value>();
 const GAMMA: [i64; WIDTH] = [4096; WIDTH];
 const BETA: [i64; WIDTH] = [0; WIDTH];
 const SOURCE: [u8; 32] = [83; 32];
@@ -31,65 +30,59 @@ fn tables(budget: &Budget) -> cache::SourceTableCache<'_> {
     .unwrap()
 }
 
-fn rms_a59<'a>(
+fn rms_checked_tree<'a>(
     tables: &cache::SourceTableCache<'a>,
     budget: &'a Budget,
 ) -> Result<Plan<'a>, Error> {
     let radius = ENERGY_MAX.isqrt() as i64;
     let spec = assume(Kind::Rms, -radius, radius, &GAMMA, &BETA);
     preflight_inner(&spec, inverse_max(WIDTH), Some(ENERGY_MAX))?;
-    assert!(WIDTH as u128 * (radius as u128).pow(2) + 1 < 1 << A59);
 
     let _scratch = budget.reserve(CONSTRUCTION_SCRATCH)?;
-    let mut members = allocate(WIDTH, budget)?;
+    let mut partials = allocate(WIDTH, budget)?;
     let mut screened = allocate(WIDTH, budget)?;
     let mut outputs = allocate(WIDTH + 1, budget)?;
     let mut b = Builder::new(
         SOURCE,
-        b"generated-only-a59-rms-width896.v1",
+        b"generated-only-a50-checked-tree-rms-width896.v1",
         &[BITS; WIDTH],
         budget,
     )?;
     let z50 = b.constant(BITS, 0)?;
     let sign = b.constant(BITS, HALF as u64)?;
-    let one59 = b.constant(A59, 1)?;
-    let zero59 = b.constant(A59, 0)?;
-    let mut denominator = one59;
+    let one = b.constant(BITS, 1)?;
     for i in 0..WIDTH {
         let x = b.input(i)?;
         let ordered = b.add(x, sign)?;
         let below = b.lt_unsigned(ordered, (HALF - i128::from(radius)) as u64)?;
         let below_upper = b.lt_unsigned(ordered, (HALF + i128::from(radius) + 1) as u64)?;
         let member = b.select(below, z50, below_upper)?;
-        members.push(member);
         let kept = b.select(member, x, z50)?;
         screened.push(kept);
-        let widened = b.convert(
-            kept,
-            Operation::SignExtend {
-                range: SignedRange::full_ring(BITS)?,
-            },
-            A59,
-        )?;
-        let square = b.multiply(widened, widened)?;
-        denominator = b.add(denominator, square)?;
+        let square = b.multiply(kept, kept)?;
+        partials.push((square, member));
     }
-    while members.len() > 1 {
-        let length = members.len();
+    while partials.len() > 1 {
+        let length = partials.len();
         for i in 0..length / 2 {
-            members[i] = b.select(members[2 * i], members[2 * i + 1], z50)?;
+            let (left, left_ok) = partials[2 * i];
+            let (right, right_ok) = partials[2 * i + 1];
+            // Children are in [0, ENERGY_MAX], including invalid zeros.
+            // Their unsigned sum fits A50 even when bit 49 is set.
+            let sum = b.add(left, right)?;
+            let fits = b.lt_unsigned(sum, ENERGY_MAX as u64 + 1)?;
+            let children_ok = b.select(left_ok, right_ok, z50)?;
+            let valid = b.select(children_ok, fits, z50)?;
+            partials[i] = (b.select(valid, sum, z50)?, valid);
         }
         if length % 2 != 0 {
-            members[length / 2] = members[length - 1];
+            partials[length / 2] = partials[length - 1];
         }
-        members.truncate(length.div_ceil(2));
+        partials.truncate(length.div_ceil(2));
     }
-    let all_members = b.convert(members[0], Operation::ZeroExtend, A59)?;
-    let energy_ok = b.lt_unsigned(denominator, HALF as u64)?;
-    let valid59 = b.select(all_members, energy_ok, zero59)?;
-    let safe_s = b.select(valid59, denominator, one59)?;
-    let s = b.narrow(safe_s, BITS)?;
-    let valid = b.narrow(valid59, BITS)?;
+    let (energy, valid) = partials[0];
+    // The proof includes room for epsilon. Invalid zero energy gives S = 1.
+    let s = b.add(energy, one)?;
     let bucket = index(&mut b, s)?;
     let table = b.source_table(tables, cache::Kind::Rsqrt { k: WIDTH })?;
     let inverse = b.lookup(bucket.index, table)?;
@@ -149,7 +142,7 @@ impl Price {
 }
 
 #[test]
-fn quote_exact_a59_rms_generated_row() {
+fn quote_exact_a50_rms_generated_row() {
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let tables = tables(&budget);
     let old_radius = (ENERGY_MAX / WIDTH as u128).isqrt() as i64;
@@ -159,6 +152,7 @@ fn quote_exact_a59_rms_generated_row() {
     }; WIDTH];
     let mut old = Price::default();
     let mut new = Price::default();
+    let mut certified = Price::default();
     {
         let (plan, _) = kernels::checked_range_balanced(
             BINDING,
@@ -185,12 +179,19 @@ fn quote_exact_a59_rms_generated_row() {
         old.add("old RMS", &plan);
     }
     {
-        let plan = rms_a59(&tables, &budget).unwrap();
-        new.add("candidate fused RMS", &plan);
+        let plan = rms_checked_tree(&tables, &budget).unwrap();
+        new.add("candidate checked-tree RMS", &plan);
         println!(
             "candidate row temporary registers={CONSTRUCTION_SCRATCH} bytes; source cache={:?}",
             tables.stats()
         );
+    }
+    {
+        // Price only: the unconditional producer premise is separate.
+        let radius = ENERGY_MAX.isqrt() as i64;
+        let spec = assume(Kind::Rms, -radius, radius, &GAMMA, &BETA);
+        let plan = compile_cached_with_row_energy(SOURCE, &spec, ENERGY_MAX, &tables).unwrap();
+        certified.add("source-certified RMS (conditional price)", &plan);
     }
     {
         let (sticky, _) = kernels::validity_and(BINDING, &budget).unwrap();
@@ -198,8 +199,11 @@ fn quote_exact_a59_rms_generated_row() {
         new.add("unchanged sticky validity", &sticky);
     }
     assert_eq!(old.records, 10_137);
-    assert_eq!(new.records - old.records, 2 * WIDTH + 5);
-    for (label, price) in [("old", old), ("new", new)] {
+    assert_eq!(new.records - old.records, WIDTH + 4 * (WIDTH - 1));
+    assert_eq!(certified.records, 3_865);
+    assert_eq!(new.packets - old.packets, 3_179_184);
+    assert_eq!(new.material - old.material, 5_012_048);
+    for (label, price) in [("old", old), ("new", new), ("certified", certified)] {
         for visits in [1, 4, 196] {
             price.show(label, visits);
         }
@@ -207,21 +211,30 @@ fn quote_exact_a59_rms_generated_row() {
 }
 
 #[test]
-fn protected_exact_a59_rms_generated_boundaries() {
+fn protected_exact_a50_rms_generated_boundaries() {
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let tables = tables(&budget);
-    let plan = rms_a59(&tables, &budget).unwrap();
+    let plan = rms_checked_tree(&tables, &budget).unwrap();
     let old_radius = (ENERGY_MAX / WIDTH as u128).isqrt() as i64;
     let mut sparse = [0; WIDTH];
     sparse[0] = -old_radius - 1;
     sparse[1] = 1;
     let mut alias = [0; WIDTH];
     alias[0] = 1 << 25;
+    let mut wrapped_subtrees = [0; WIDTH];
+    wrapped_subtrees[..4].copy_from_slice(&[1 << 24, -(1 << 24), 1 << 24, -(1 << 24)]);
+    let mut tail_overflow = [0; WIDTH];
+    tail_overflow[0] = 1 << 24;
+    tail_overflow[WIDTH - 1] = -(1 << 24);
     for row in [
         sparse,
         [old_radius + 1; WIDTH],
         [ENERGY_MAX.isqrt() as i64; WIDTH],
         alias,
+        wrapped_subtrees,
+        tail_overflow,
+        row_with_energy(ENERGY_MAX),
+        row_with_energy(ENERGY_MAX + 1),
     ] {
         let energy = 1 + row
             .iter()
@@ -240,4 +253,16 @@ fn protected_exact_a59_rms_generated_boundaries() {
         }
         assert_eq!(execute(&plan, &row.map(word)), expected);
     }
+}
+
+fn row_with_energy(energy: u128) -> [i64; WIDTH] {
+    let mut row = [0; WIDTH];
+    let mut next = 0;
+    for shift in 0..25 {
+        for _ in 0..((energy >> (2 * shift)) & 3) {
+            row[next] = -(1 << shift);
+            next += 1;
+        }
+    }
+    row
 }

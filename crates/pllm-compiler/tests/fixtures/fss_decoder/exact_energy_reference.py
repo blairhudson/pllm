@@ -4,12 +4,35 @@ from math import isqrt
 
 ONE = 1 << 12
 HALF = 1 << 49
+ENERGY_MAX = HALF - 2
 
 
 def signed50(value):
     if type(value) is not int or not -HALF <= value < HALF:
         raise ValueError("expected a signed50 integer")
     return value
+
+
+def checked_tree_energy(row):
+    """Clear model of the A50 circuit; return safe denominator and row bit."""
+    radius = isqrt(ENERGY_MAX)
+    partials = []
+    for value in map(signed50, row):
+        valid = -radius <= value <= radius
+        partials.append(((value if valid else 0) ** 2, valid))
+    while len(partials) > 1:
+        merged = []
+        for left, right in zip(partials[::2], partials[1::2]):
+            total = left[0] + right[0]
+            assert total < 2 * HALF
+            fits = total <= ENERGY_MAX
+            valid = left[1] and right[1] and fits
+            merged.append((total if valid else 0, valid))
+        if len(partials) % 2:
+            merged.append(partials[-1])
+        partials = merged
+    energy, valid = partials[0]
+    return energy + 1, valid
 
 
 def rms_row(row, gamma):
@@ -30,13 +53,13 @@ def rms_row(row, gamma):
                  for value, weight in zip(normalized, gamma)), True
 
 
-def two_selection_result(embedding, initial, gamma, select):
+def two_selection_result(embedding, initial, gamma, select, *, normalize=rms_row):
     """Exercise fixed two-row traversal, feedback, and final masking in clear."""
     tokens = [initial, 0]
     selected = []
     valid = True
     for phase in range(2):
-        rows = [rms_row(embedding[token], gamma) for token in tokens]
+        rows = [normalize(embedding[token], gamma) for token in tokens]
         valid &= all(accepted for _, accepted in rows)
         token = select(rows[phase][0])
         selected.append(token)
