@@ -521,6 +521,17 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   the polynomial powers: zeroing only the coefficients for those lanes
   does not prevent their powers from amplifying CKKS noise.
 
+  The full evaluator-centered run passed all 172,032 terminal slots across
+  14 query heads, two resident K/V heads, and the dense 896×896 O projection.
+  Worst signed and square/rescale errors were `6.11e-6` and `1.52e-6`
+  against `5e-5`. It took 747.93 s locally, 18.1% longer than the
+  client-shift run; evaluator phases took 244.18, 246.26, and 249.59 s.
+  Peak sampled aggregate RSS rose from 5.53 to 5.77 GiB, with zero swap
+  or swapout growth. Operator ciphertext upload fell to 426 MiB per phase
+  (21.7% less at prefill and 16.8% less per decode). Download stayed at
+  49 MiB per phase. Only the client decrypts terminal outputs; Q/K/V and
+  RoPE still enter as client-staged tensors for fixed tokens.
+
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted
