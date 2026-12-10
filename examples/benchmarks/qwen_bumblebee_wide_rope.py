@@ -21,6 +21,13 @@ PROFILES = {"int8": 127, "radix255": 32512}
 CPU_PROFILE = "pllm.bumblebee.layer0-k.clear-wide-codebook.v1"
 
 
+def _radix_digits(words):
+    if np.any(np.abs(words.astype(np.int64)) > PROFILES["radix255"]):
+        raise ValueError("word outside balanced radix-255 range")
+    high = (words + 127) // RADIX
+    return (words - RADIX * high).astype(np.int8), high.astype(np.int8)
+
+
 @dataclass(frozen=True)
 class Codebook:
     profile: str
@@ -43,8 +50,7 @@ class Codebook:
         words = q.astype(np.int32)[0]
         if self.profile == "int8":
             return (words.astype(np.int8),)
-        high = (words + 127) // RADIX
-        return ((words - RADIX * high).astype(np.int8), high.astype(np.int8))
+        return _radix_digits(words)
 
 
 def codebook(profile, gamma):
@@ -181,15 +187,23 @@ def _plan_row(plan, session, request, weights, bias, phase_position, public_code
             or weights.scales.dtype != np.float32 or not np.all(np.isfinite(weights.scales) & (weights.scales > 0))
             or bias.shape != (channels,) or bias.dtype != np.float32 or not np.all(np.isfinite(bias))):
         raise ValueError("invalid raw dot public geometry")
+    dot = tuple(map(int, 127 * np.abs(weights.values.astype(np.int64)).sum(axis=1)))
+    if any(2 * bound >= key.MODULUS for bound in dot):
+        raise PublicWideRefusal("raw dot exceeds signed BFV range")
+    multiplier = 1 if public_codebook is None else PROFILES[public_codebook.profile] // 127
+    return _plan_rotation(plan, session, request, weights, bias, phase_position, public_codebook,
+                          heads, dot, [multiplier * bound for bound in dot])
+
+
+def _plan_rotation(plan, session, request, weights, bias, phase_position, public_codebook,
+                   heads, digit_bounds, raw_bounds):
+    channels = heads * key.DIM
     scales = tuple(map(float, weights.scales))
     common = _dyadic_weight_envelope(scales)
     input_scale = INPUT_SCALE if public_codebook is None else public_codebook.scale
     target = input_scale * common / (1 << BITS)
     if target.numerator != 1 or not 2 <= target.denominator <= 1 << 63:
         raise PublicWideRefusal("raw dot output needs a supported public dyadic scale")
-    dot = tuple(map(int, 127 * np.abs(weights.values.astype(np.int64)).sum(axis=1)))
-    if any(2 * bound >= key.MODULUS for bound in dot):
-        raise PublicWideRefusal("raw dot exceeds signed BFV range")
     codes = tuple(round(Fraction(float(b)) / (input_scale * Fraction(s)))
                   for b, s in zip(bias, scales, strict=True))
     if any(abs(code) >= 1 << 63 for code in codes):
@@ -205,15 +219,14 @@ def _plan_row(plan, session, request, weights, bias, phase_position, public_code
     diagonal = tuple(round(float(c) * s * unit) for c, s in zip(cosine, scales, strict=True))
     cross = tuple(round(float(s) * int(sign) * scales[j] * unit)
                   for s, sign, j in zip(sine, signs, partner, strict=True))
-    multiplier = 1 if public_codebook is None else PROFILES[public_codebook.profile] // 127
-    magnitude = [multiplier * d + abs(b) for d, b in zip(dot, codes, strict=True)]
+    magnitude = [d + abs(b) for d, b in zip(raw_bounds, codes, strict=True)]
     bounds = tuple(abs(diagonal[i]) * magnitude[i] + abs(cross[i]) * magnitude[j]
                    for i, j in enumerate(partner))
     if any(bound >= 1 << 63 for bound in bounds):
         raise PublicWideRefusal("raw dot rotation exceeds signed wide range")
     local_bias = np.array(codes, dtype="<i8")
     binding = RawDotPlan(plan, session, request, sha256(weights.values.tobytes()).hexdigest(), scales, target,
-                          dot, diagonal, cross, partner, sha256(local_bias.tobytes()).hexdigest(), bounds,
+                           digit_bounds, diagonal, cross, partner, sha256(local_bias.tobytes()).hexdigest(), bounds,
                          public_codebook, phase=phase, position=position, heads=heads)
     local_bias.flags.writeable = False
     return binding, local_bias

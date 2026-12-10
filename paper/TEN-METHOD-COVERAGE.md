@@ -2016,26 +2016,61 @@ and provisioning. Floor costs include 1,536 fresh masks and `b` exchanges
 per shifted cohort, plus the unchanged QK multiplication. None of these
 generated profiles pass both score screens.
 
-**Next generated gate.** Keep radix-255 activations on both sides and
-replace per-output INT8 weights with a separately named public per-output
-radix-255 weight profile in this CPU control first. The FP64-weight
-ablation passes both screens, isolating weight precision as the next
-measurement. Signed 8-bit digit cross-dots have a shape-only bound
-`896*127*127 = 14,451,584` each, within signed BFV. Integer recombination
-can happen only after each dot's centered lift unless a distinct combined
-BFV certificate passes. Relative to radix activations alone, the direct
-two-by-two decomposition doubles dot/reply and lift work (1,536 × 2
-additional lift pairs, 5,624,832 B inner lift and approximately 2.44 MB
-additional replies at existing frame sizes, assuming encrypted-query and
-setup reuse; a second activation-query cohort would add traffic).
-Recompute the recombined signed-lane gap and all score bounds before
-choosing shifts. Smaller f16 coefficient precision or asymmetric shifts
-can change the ring/cost tradeoff; neither addresses the dominant weight
-error measured before shifting in the radix-activation control. If the generated weight
-profile passes, the missing trained measurement is the same Q/K attribution
-and independent exact/FP64 comparison on the authenticated pinned rows,
-with no private arrays/scales published. No trained profile is admitted
-from this generated result.
+**Generated radix-255 activation and weight reference.** The seed-144
+control now includes a separate two-by-two profile. Each activation gets
+two balanced signed digits; per-output binary32 weight scales map weights
+to 32,512 signed magnitude before the same split. For each of the four
+digit dots, model BFV reduction and signed centering before weighting by
+`1, 255, 255, 255²`. Compare the recombined dot to the exact unsplit
+integer dot, then add bias once and compare all 1,536 signed RoPE codes
+to the scalar projection oracle. The original FP64 weights, bias and
+trigonometric rotation provide a separate score oracle. K weights and
+bias are scaled by exactly 1/2 for this generated arm to exercise
+independent Q/K units `2^-41` and `2^-42`, keeping one K unit for all five
+rows and scaling the FP64 reference by the same factor.
+
+| Certificate maximum | Q | K |
+|---|---:|---:|
+| BFV dot, low weight digit, either activation digit | 7,670,165 | 7,666,609 |
+| BFV dot, high weight digit, either activation digit | 4,274,566 | 4,189,984 |
+| Recombined raw dot | 279,089,542,912 | 273,507,655,168 |
+| Recombined wide RoPE lane | 8,710,004,565,600,034 | 8,815,537,166,622,847 |
+
+Every digit bound is below the signed BFV half-modulus. The shape-only
+bound is `896*127*127 = 14,451,584` per digit dot. The recombined bound
+uses `32,512 * sum(abs(full weight codes))` after establishing exact
+digit decomposition. Both rotated maxima leave the strict `<2^62`
+protected truncation gap. All profiles below matched all 70 exact signed
+scores (`divmod` oracle, including negative nonmultiples).
+
+| Two-by-two profile | Maximum score box | Ring64 certificates | FP64 NRMSE / max error-RMS |
+|---|---:|---:|---:|
+| Unshifted | 2,776,864,186,941,117,871,211,883,585,900,469 | 0/70 | 0.093170% / 0.202159% |
+| Signed floor24 | 9,865,403,405,699,670,786 | 14/70 | 0.093127% / 0.202163% |
+| Signed floor25 | 2,466,350,858,497,896,825 | 70/70 | **0.093155% / 0.202374%** |
+
+Floor25 is the smallest symmetric shift certified here and passes both
+unchanged 1%/5% screens. Negative limbs/carry, signed BFV and wide overflow,
+wrong unit, strict gap and insufficient-score-certificate controls are
+covered. One-limb fixed INT8 and activation-only radix-255 remain explicit
+controls; the pinned fixed INT8 refusals above are unchanged.
+
+| Cost for direct two-by-two protected implementation | Estimate |
+|---|---|
+| BFV ciphertexts / packing | 12 activation queries with weight-digit reuse and 36 masked replies (20 K, 16 Q), versus 6/9 fixed INT8 and 12/18 radix activations alone. Dot/pack evaluation count is four times fixed INT8. |
+| BFV traffic | About 16.25 MB total at existing framing: 11.79 MB fixed INT8 + 2.03 MB activation limbs + 2.44 MB for 18 extra replies. Assumes same setup and encrypted-query reuse, before new limb tags or extra readiness frames. |
+| Reply noise | No noise measured here. Separate digit evaluations do not multiply ciphertexts by `255` or `255²` before decrypting, but differing digit magnitudes and dense accumulation change noise. Measure positive budget on all 36 replies; sparse 21–22 bits is not a dense noise bound. |
+| One-use centered lift | 6,144 independent pairs for 1,536 lanes, 4,608 more than fixed INT8 and 3,072 more than activation-only. At 1,831 B/pair: 11,249,664 B inner frames, before peer envelopes and material delivery. |
+| Protected floor25 | On recombined values only: 1,536 one-use masks, 36,864 Beaver carry products, 25 exchanges per shifted cohort, 1,204,224 B masked opening bodies. |
+| Protected grouped multiply | Unchanged: 4,480 Beaver products in one exchange, 143,360 B opening bodies on success. |
+
+Next feasible measurement: a separately authorized pinned CPU-only
+two-by-two score audit using the existing authenticated Q+K selection
+and unchanged FP64 screens, reporting only aggregate component errors,
+per-limb/recombined bounds and certified shift counts. That determines
+whether the added precision is worth a generated BFV adapter; if so,
+qualify one generated block's four signed replies, order/one-use and
+noise before the full protected join. No pinned pass is inferred.
 
 Reproduce the generated aggregate with the verified isolated Python:
 
@@ -2044,7 +2079,9 @@ env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_qk_precision
 ```
 
-155 lightweight tests passed; seven opt-in cases skipped. This follow-up
+[Generated aggregate](../target/bumblebee-clear-qk-live.S8riOI8V/generated-radix-weight.json)
+SHA-256 `3e76cd520afbbb47ce33981c9449898ce3005c07bcfd72b07ca1709b2e64f07f`.
+157 lightweight tests passed; seven opt-in cases skipped. This follow-up
 did not reread a checkpoint or run a provider/native/build or occupy a
 slot. Protected trained QK/V, separate-process custody and full generation
 remain unqualified.

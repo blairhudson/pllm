@@ -47,6 +47,10 @@ def _float_rope(row, matrix, bias, position):
 
 
 def _score_profile(q, keys, q_words, k_words, reference, rms, bits):
+    for row in (q, *keys):
+        row.validate_scale()
+    if any(k.target_scale != keys[0].target_scale for k in keys):
+        raise ValueError("clear Q+K resident units changed")
     divisor = 1 << bits
     unit = q.target_scale * keys[0].target_scale
     q_actual, q_oracle = q_words

@@ -1995,6 +1995,53 @@ def test_generated_dense_qk_precision_attribution():
     assert shifted["status"] == "accuracy_refusal"
     assert shifted["nrmse"] > .01
     assert shifted["max_over_reference_rms"] < .05
+    doubled = report["profiles"]["radix255-activation-weight"]
+    assert doubled["inverse_units"] == [1 << 41, 1 << 42]
+    assert max(doubled["maximum_wide_bounds"]) < 1 << 62
+    assert doubled["shifts"][24]["ring64_certified_scores"] == 14
+    accepted = doubled["shifts"][25]
+    assert accepted["status"] == "pass"
+    assert accepted["ring64_certified_scores"] == 70
+    assert accepted["maximum_score_bound"] == 2_466_350_858_497_896_825
+
+
+def test_generated_radix_signed_carry_and_bfv_refusal(monkeypatch):
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    activation = np.array([-32512, -128, -127, 128, 32512], dtype=np.int32)
+    weights = np.array([[128, -32512, 127, -128, -32512]], dtype=np.int32)
+    digits = wide._radix_digits(activation)
+    assert digits[0].tolist() == [-127, 127, -127, -127, 127]
+    assert digits[1].tolist() == [-127, -1, 0, 1, 127]
+    weight_digits = tuple(digit.astype(np.int64) for digit in wide._radix_digits(weights))
+    bounds = precision._radix_dot_bounds(weight_digits)
+    actual, = precision._radix_dot_words(digits, weight_digits, bounds)
+    assert actual == sum(int(a) * int(w) for a, w in zip(activation, weights[0], strict=True))
+    assert actual < 0
+    monkeypatch.setattr(trained, "MODULUS", 2 * max(map(max, bounds)) - 1)
+    with pytest.raises(wide.PublicWideRefusal, match="signed BFV range"):
+        precision._radix_dot_bounds(weight_digits)
+
+
+def test_generated_qk_score_rejects_wrong_unit_and_signed_gap():
+    from dataclasses import replace
+
+    from examples.benchmarks import qwen_bumblebee_clear_qk as audit
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    keys, (q, _), _, (_, (weights, bias)) = _wide_qk_fixture()
+    bindings = tuple(row for row, _ in keys)
+    with pytest.raises(wide.PublicWideRefusal, match="rotation exceeds signed wide range"):
+        wide._plan_rotation(q.plan, q.session, q.request, weights, bias, trained.SCHEDULE[-1],
+                            q.codebook, q.heads, q.dot_bounds, (1 << 62,) * len(q.dot_bounds))
+    with pytest.raises(ValueError, match="identity or scale"):
+        audit._score_profile(replace(q, target_scale=q.target_scale / 2), bindings,
+                             (), (), None, None, 16)
+    no_gap = replace(q, wide_bounds=(1 << 62, *q.wide_bounds[1:]))
+    assert audit._score_profile(no_gap, bindings, ((), ()), (), None, None, 16) == {
+        "status": "truncate_signed_gap_or_scale",
+    }
 
 
 @pytest.mark.parametrize("dense", [False, True])
