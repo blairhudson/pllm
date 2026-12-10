@@ -28,6 +28,63 @@ def _radix_digits(words):
     return (words - RADIX * high).astype(np.int8), high.astype(np.int8)
 
 
+RADIX_PRODUCTS = ((0, 0), (0, 1), (1, 0), (1, 1))
+
+
+@dataclass(frozen=True)
+class RadixProductOrder:
+    """Commit to the four activation/weight products of one projection."""
+
+    projection: bytes
+
+    def __post_init__(self):
+        if type(self.projection) is not bytes or len(self.projection) != 32:
+            raise ValueError("invalid radix projection operation")
+
+    def operation(self, activation_digit, weight_digit):
+        if (type(activation_digit) is not int or type(weight_digit) is not int
+                or (activation_digit, weight_digit) not in RADIX_PRODUCTS):
+            raise ValueError("invalid radix product digits")
+        return sha256(b"generated.bfv.radix255-product.v1\0" + self.projection
+                      + bytes((activation_digit, weight_digit))).digest()
+
+
+class LocalRadixDot:
+    """Accumulate one role's centered ring64 products, before bias/RoPE."""
+
+    def __init__(self, order, session, role, shape):
+        self._order = order
+        self._session = session
+        self._role = role
+        self._shape = shape
+        self._pending = np.zeros(shape, dtype="<u8")
+        self._next = 0
+
+    def cancel(self):
+        self._pending = None
+
+    def consume(self, product):
+        if self._pending is None:
+            raise ValueError("radix projection accumulator unavailable")
+        try:
+            a, w = RADIX_PRODUCTS[self._next]
+            operation = self._order.operation(a, w).hex()
+            if (product.session_id, product.party, product.shape, product.scale, product.tensor_id) != (
+                    self._session, self._role, self._shape, 1, operation):
+                raise ValueError("radix product identity, order or ring unit differs")
+            self._pending += np.uint64(RADIX ** (a + w)) * product.values
+            self._next += 1
+            if self._next < len(RADIX_PRODUCTS):
+                return None
+            result = self._pending
+            result.flags.writeable = False
+            self.cancel()
+            return result
+        except BaseException:
+            self.cancel()
+            raise
+
+
 @dataclass(frozen=True)
 class Codebook:
     profile: str

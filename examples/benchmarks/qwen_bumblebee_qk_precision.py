@@ -58,16 +58,15 @@ def _radix_dot_bounds(weight_digits):
 def _radix_dot_words(digits, weight_digits, bounds):
     """Clear model of centering each of four products before recombination."""
     raw = np.zeros(len(bounds[0]), dtype=np.int64)
-    for a, activation in enumerate(digits):
-        for w, matrix in enumerate(weight_digits):
-            dot = matrix @ activation.astype(np.int64)
-            if np.any(np.abs(dot) > bounds[w]):
-                raise RuntimeError("radix limb dot exceeds its certificate")
-            residue = dot % key.MODULUS
-            centered = np.where(2 * residue < key.MODULUS, residue, residue - key.MODULUS)
-            if not np.array_equal(centered, dot):
-                raise RuntimeError("radix limb does not survive signed centering")
-            raw += centered * wide.RADIX ** (a + w)
+    for a, w in wide.RADIX_PRODUCTS:
+        dot = weight_digits[w] @ digits[a].astype(np.int64)
+        if np.any(np.abs(dot) > bounds[w]):
+            raise RuntimeError("radix limb dot exceeds its certificate")
+        residue = dot % key.MODULUS
+        centered = np.where(2 * residue < key.MODULUS, residue, residue - key.MODULUS)
+        if not np.array_equal(centered, dot):
+            raise RuntimeError("radix limb does not survive signed centering")
+        raw += centered * wide.RADIX ** (a + w)
     return raw
 
 

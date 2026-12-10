@@ -2102,6 +2102,48 @@ def test_clear_qk_radix_requires_independent_pin(tmp_path, monkeypatch, capsys):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("fault", [None, "swapped", "replay", "foreign", "cancel"])
+def test_generated_role_local_radix_dot(fault):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime.shared_mpc import ReferenceDealer, reconstruct, SharedTensor
+
+    session = "a" * 64
+    dealer = ReferenceDealer(session)
+    order = wide.RadixProductOrder(b"p" * 32)
+    owners = [wide.LocalRadixDot(order, session, role, (2,)) for role in (0, 1)]
+    dots = [(-79, 5), (41, -19), (-68, 11), (-36, 63)]
+    operations = [order.operation(*digits).hex() for digits in wide.RADIX_PRODUCTS]
+    assert len(set(operations)) == 4
+    assert set(operations).isdisjoint(wide.RadixProductOrder(b"q" * 32).operation(*d).hex()
+                                     for d in wide.RADIX_PRODUCTS)
+    shares = [dealer.split(np.array(dot, dtype=np.int64), op) for op, dot in zip(operations, dots, strict=True)]
+    for cohort in shares[:3]:
+        assert [owner.consume(local) for owner, local in zip(owners, cohort, strict=True)] == [None, None]
+    if fault:
+        for role, owner in enumerate(owners):
+            product = shares[-1][role]
+            if fault == "cancel":
+                owner.cancel()
+            elif fault in ("swapped", "replay"):
+                product = shares[1 if fault == "swapped" else 2][role]
+            else:
+                product = SharedTensor(session, product.tensor_id, 1 - role, product.values)
+            with pytest.raises(ValueError, match="accumulator unavailable|identity, order or ring unit differs"):
+                owner.consume(product)
+            with pytest.raises(ValueError, match="accumulator unavailable"):
+                owner.consume(shares[-1][role])
+        return
+    local = [owner.consume(shares[-1][role]) for role, owner in enumerate(owners)]
+    assert all(not words.flags.writeable for words in local)
+    for role, owner in enumerate(owners):
+        with pytest.raises(ValueError, match="accumulator unavailable"):
+            owner.consume(shares[-1][role])
+    result = reconstruct(*(SharedTensor(session, "terminal.generated-dot", role, words)
+                           for role, words in enumerate(local)))
+    expected = [ll + 255 * (lh + hl) + 65025 * hh for ll, lh, hl, hh in zip(*dots, strict=True)]
+    np.testing.assert_array_equal(result.view("<i8"), expected)
+
+
 @pytest.mark.parametrize("case", ["exact", "wrong-scale", "final-q-lane"])
 def test_generated_wide_qk_join(case):
     _check_wide_qk_join(case, native=False)
