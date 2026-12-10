@@ -1383,9 +1383,96 @@ def test_live_bfv_query_joins_resident_keys(pinned_sparse_source, monkeypatch, l
     _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, projected_query=True)
 
 
-def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, projected_query):
-    pytest.importorskip("tenseal")
-    from pllm._native import generated_centered_lift_issue
+def _wide_fixture():
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    x = ((np.arange(trained.WIDTH) % 251 - 125) / 64).astype(np.float32)[None, :]
+    x[0, 0] = 127 / 64
+    lanes = np.arange(trained.CHANNELS)
+    words = (lanes[:, None] * 11 + np.arange(trained.WIDTH) * 7) % 251 - 125
+    words[:, 0] = 127
+    scales = np.ldexp(np.ones(trained.CHANNELS, dtype=np.float32), -6 - lanes % 3)
+    weights = (words * scales[:, None]).astype(np.float32)
+    bias = ((lanes % 29 - 14) / 4096).astype(np.float32)
+    quantized = trained.QuantizedWeight(words.astype(np.int8), scales, 8)
+    return wide, x, weights, bias, quantized
+
+
+def _wide_oracles(recovered, binding, x, weights, bias, quantized):
+    import math
+    from examples.benchmarks.qwen_bumblebee_clear_diagnostic import SCREENS
+
+    source = [int(v * 64) for v in x[0]]
+    dots = [sum(a * int(w) for a, w in zip(source, row, strict=True)) for row in quantized.values]
+    np.testing.assert_array_equal(dots, quantized.values.astype(np.int64) @ source)
+    units = [Fraction(float(s)) / 64 for s in quantized.scales]
+    biased = [d + round(Fraction(float(b)) / u) for d, b, u in zip(dots, bias, units, strict=True)]
+    fp = [math.fsum(float(a) * float(w) for a, w in zip(x[0], row, strict=True)) + float(b)
+          for row, b in zip(weights, bias, strict=True)]
+    integer, real = [], []
+    for i in range(trained.CHANNELS):
+        lane = i % 64
+        j = i - lane + ((lane + 32) % 64)
+        angle = 4 / (1_000_000 ** ((lane % 32) / 32))
+        c, s = math.cos(angle), math.sin(angle) * (-1 if lane < 32 else 1)
+        integer.append(round(c * float(units[i] / binding.target_scale)) * biased[i]
+                       + round(s * float(units[j] / binding.target_scale)) * biased[j])
+        real.append(c * fp[i] + s * fp[j])
+    np.testing.assert_array_equal(recovered.ravel(), integer)
+    # This fixture lies on the public input/weight codebooks, so the high-precision
+    # Q8 reference with original bias and FP64 rotation has zero quantization error.
+    error = recovered.ravel() * float(binding.target_scale) - np.array(real)
+    ref_rms = np.linalg.norm(real) / np.sqrt(len(real))
+    assert np.linalg.norm(error) / np.sqrt(len(error)) / ref_rms <= SCREENS["nrmse_delta"]
+    assert np.max(np.abs(error)) / ref_rms <= SCREENS["max_over_reference_rms"]
+
+
+def test_generated_wide_rope_numeric_contract():
+    from pllm.runtime.shared_mpc import SharedTensor
+
+    wide, x, weights, bias, quantized = _wide_fixture()
+    binding, encoded = wide.admit(b"p" * 32, b"s" * 32, b"r" * 32, quantized, bias)
+    assert max(binding.dot_bounds) <= 14_451_584
+    assert max(binding.wide_bounds) < 1 << 63
+    assert handoff.common_scale_factor(binding.lanes[0][1], binding.lift_scale, binding.shift) == 2
+    dot = (quantized.values.astype(np.int64) @ (x[0] * 64).astype(np.int64)).reshape(trained.KEY_SHAPE).view("<u8")
+    rng = np.random.default_rng(14)
+    mask = rng.bit_generator.random_raw(dot.shape)
+    rows = [binding.wide_row(0, dot - mask, encoded), binding.wide_row(1, mask, None)]
+    shares = tuple(SharedTensor(binding.session.hex(), binding.operation().hex(), role, row,
+                                binding.target_scale.denominator) for role, row in enumerate(rows))
+    _wide_oracles(wide.terminal(binding, *shares), binding, x, weights, bias, quantized)
+    with pytest.raises(ValueError, match="provider cannot add bias"):
+        binding.wide_row(1, mask, encoded)
+    with pytest.raises(ValueError, match="bias differs"):
+        binding.wide_row(0, dot - mask, encoded + 1)
+    with pytest.raises(ValueError, match="terminal identity"):
+        wide.terminal(binding, *reversed(shares))
+    with pytest.raises(ValueError, match="signed certificate"):
+        bad = SharedTensor(shares[0].session_id, shares[0].tensor_id, 0,
+                           np.full(dot.shape, 1 << 63, dtype="<u8") - shares[1].values, shares[0].scale)
+        wide.terminal(binding, bad, shares[1])
+    with pytest.raises(ValueError, match="wide range"):
+        wide.admit(binding.plan, binding.session, binding.request, quantized, np.full_like(bias, 2**60))
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_WIDE_ROPE") != "1", reason="opt-in raw BFV to wide RoPE")
+@pytest.mark.parametrize("late_fault", [False, True], ids=["terminal-parity", "last-lane-rollback"])
+def test_live_generated_raw_dot_wide_rope(monkeypatch, late_fault):
+    _check_generated_bfv_join(None, monkeypatch, late_fault, projected_query=False, wide_rope=True)
+
+
+@pytest.mark.parametrize("late_fault", [False, True], ids=["terminal-parity", "last-lane-rollback"])
+def test_generated_wide_rope_cache_lifecycle(monkeypatch, late_fault):
+    _check_generated_bfv_join(None, monkeypatch, late_fault, projected_query=False, wide_rope=True, stub=True)
+
+
+def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, projected_query,
+                              wide_rope=False, stub=False):
+    if not stub:
+        pytest.importorskip("tenseal")
+        from pllm._native import generated_centered_lift_issue
     from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
     from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
     from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
@@ -1394,7 +1481,8 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
         from multiprocessing import Pipe
         from test_qwen_bumblebee_query_rope import _decode_client, _decode_provider, _generated_query, _plan, _scalar_decode
 
-    pinned_sparse_source()
+    if not wide_rope:
+        pinned_sparse_source()
 
     def refuse(*_args, **_kwargs):
         pytest.fail("generated composition entered the slice, subprocess, or BFV terminal route")
@@ -1403,28 +1491,70 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
     monkeypatch.setattr(trained, "SafeTensorStore", refuse)
     monkeypatch.setattr(trained, "_open_terminal", refuse)
     monkeypatch.setattr(trained.subprocess, "Popen", refuse)
-    normalized, weights, bias, staging = trained._bounded_checkpoint()
-    assert staging["tensor_read_bytes"] == 240384
+    if wide_rope:
+        monkeypatch.setattr(trained, "_bounded_checkpoint", refuse)
+        wide, normalized, weights, bias, wide_weights = _wide_fixture()
+    else:
+        normalized, weights, bias, staging = trained._bounded_checkpoint()
+        assert staging["tensor_read_bytes"] == 240384
     shape = (1, 14, 1, 5, trained.DIM)
     q = (np.arange(14 * trained.DIM, dtype=np.int64) % 7 - 3).reshape(1, 14, 1, trained.DIM)
     request, model, session = (sha256(label).digest() for label in (b"bfv lift request", b"bfv lift model", os.urandom(32)))
     target, shift = Fraction(1, 4096), 20
     q_bounds = (((3, target),) * trained.DIM,) * 14
     operation = "generated.bfv.raw_qk"
-    schedule = trained.SCHEDULE
+    schedule = trained.SCHEDULE[-1:] if wide_rope else trained.SCHEDULE
+    if wide_rope:
+        raw_plan, encoded_bias = wide.admit(model, session, request, wide_weights, bias)
+        target = raw_plan.target_scale
     if projected_query:
         q_inputs, q_weights, q_scales, q_activation, q_bias = _generated_query()
         rotation, q_bits, q_bias_codes, q_limits, q_units = _plan(q_weights, q_scales, q_activation[-1:], q_bias, (4,))
+
+    if stub:
+        # Precomputed synthetic shares exercise the Python lifecycle, not a native protocol.
+        dots = wide_weights.values.astype(np.int64) @ (normalized[0] * 64).astype(np.int64)
+        rng = np.random.default_rng(75)
+        odd_mask = rng.integers(trained.MODULUS, size=trained.CHANNELS)
+        residues = tuple(np.array(r, dtype=trained.linear.SHARE_DTYPE).reshape(trained.KEY_SHAPE)
+                         for r in ((dots - odd_mask) % trained.MODULUS, odd_mask))
+        wide_mask = rng.bit_generator.random_raw(dots.shape)
+        outputs = (dots.view("<u8") - wide_mask, wide_mask)
+
+        class StubEndpoint:
+            def __init__(self, role, lane):
+                self.role, self.lane, self.phase = role, lane, 0
+
+            def start(self, role, residue, modulus, factor, shift, plan, session, operation, lane):
+                assert (role, modulus, factor, shift, plan, session, operation, lane) == (
+                    self.role, trained.MODULUS, 2, 1, raw_plan.plan, raw_plan.session,
+                    raw_plan.operation(), self.lane)
+                assert residue == residues[role].flat[lane]
+                return b"input"
+
+            def advance(self, frame):
+                self.phase += 1
+                if self.phase == 1:
+                    assert frame == b"input"
+                    return b"labels", None
+                if frame != b"labels":
+                    raise ValueError("centered lift: truncated fixture frame")
+                return None, int(outputs[self.role][self.lane])
+
+            def cancel(self):
+                pass
 
     async def run():
         loop = asyncio.get_running_loop()
         owners, sockets, inventories = [], [], []
         pending, issued, active, failures = {}, set(), set(), {}
         previous = [None, None]
+        wide_rows = [None, None]
         thread_ids = [None, None]
         admissions = []
         corruptions = []
         completed = None
+        lift_sizes = []
 
         class Endpoint:
             def __init__(self, inner, role, address):
@@ -1432,7 +1562,9 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 self.steps = 0
 
             def start(self, *args):
-                return self.inner.start(*args)
+                frame = self.inner.start(*args)
+                lift_sizes.append(len(frame))
+                return frame
 
             def advance(self, frame):
                 self.steps += 1
@@ -1440,7 +1572,10 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                         and self.address == last_address):
                     corruptions.append(self.address)
                     frame = frame[:-1]
-                return self.inner.advance(frame)
+                outbound, word = self.inner.advance(frame)
+                if outbound is not None:
+                    lift_sizes.append(len(outbound))
+                return outbound, word
 
             def cancel(self):
                 self.inner.cancel()
@@ -1451,9 +1586,10 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             if address not in pending:
                 assert not pending and address not in issued
                 issued.add(address)
-                pending[address] = dict(enumerate(generated_centered_lift_issue(
-                    modulus, factor, bits, context["plan"], context["session"], *address,
-                )))
+                pair = (tuple(StubEndpoint(role, address[1]) for role in (0, 1)) if stub else
+                        generated_centered_lift_issue(
+                            modulus, factor, bits, context["plan"], context["session"], *address))
+                pending[address] = dict(enumerate(pair))
             endpoint = pending[address].pop(role)
             if not pending[address]:
                 del pending[address]
@@ -1465,12 +1601,17 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             owner = owners[role]
             value = v_rows[row][role]
             try:
-                await owner.append(bindings[row], frame, value, take_endpoint)
+                if wide_rope:
+                    wide_rows[role] = await owner.append(bindings[row], frame, value, take_endpoint,
+                                                        client_bias=encoded_bias if role == 0 else None)
+                else:
+                    await owner.append(bindings[row], frame, value, take_endpoint)
             except Exception as exc:
                 failures[role] = exc
                 raise
             retained = owner.tensors()
-            assert all(tensor.party == role and tensor.shape[2] == row + 1 for tensor in retained)
+            length = len(trained.SCHEDULE) if wide_rope else row + 1
+            assert all(tensor.party == role and tensor.shape[2] == length for tensor in retained)
             np.testing.assert_array_equal(retained[1].values[:, :, -1:, :], value.values)
             if previous[role]:
                 for current, prior in zip(retained, previous[role], strict=True):
@@ -1490,11 +1631,11 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
 
         async def configure(activation, quantized_weights, plans):
             nonlocal bindings, v_rows, q_shares, query, score_operation, last_address
-            bindings = handoff.bind_bfv_rows(
+            bindings = (raw_plan,) if wide_rope else handoff.bind_bfv_rows(
                 model, session, request, activation, quantized_weights, plans, target_scale=target, shift=shift,
             )
             operations = b"".join(binding.operation() for binding in bindings)
-            exchanges = 5 * (2 * trained.CHANNELS + 1) + 1
+            exchanges = len(schedule) * (2 * trained.CHANNELS + 1) + 1
             if projected_query:
                 lanes = tuple(zip(map(int, q_limits[0]), q_units[0], strict=True))
                 query = handoff.QueryPlan(bindings, lanes, generation=5)
@@ -1503,8 +1644,9 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 score_operation = query.score_operation()
                 last_address = query.operation(), len(lanes) - 1
             else:
-                for binding in bindings:
-                    binding.quote_query_heads(q_bounds, accumulator_bits=64)
+                if not wide_rope:
+                    for binding in bindings:
+                        binding.quote_query_heads(q_bounds, accumulator_bits=64)
                 last_address = bindings[-1].operation(), trained.CHANNELS - 1
             admissions.append((activation, quantized_weights, plans))
             fingerprints = tuple(sha256(bytes([role])).hexdigest() for role in (0, 1))
@@ -1515,14 +1657,15 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             dealer = ReferenceDealer(session.hex())
             v_rows = [dealer.split(np.full(trained.KEY_SHAPE, row + 1, dtype=np.int64),
                                    f"value.{row}", scale=target.denominator) for row in range(5)]
-            if not projected_query:
+            if not projected_query and not wide_rope:
                 q_shares = dealer.split(q, "query", scale=target.denominator)
-            triples = dealer.multiplication_triples(shape, score_operation)
+            triples = None if wide_rope else dealer.multiplication_triples(shape, score_operation)
             incoming, outgoing = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
             sockets.extend((_LiftLoopback(incoming, outgoing), _LiftLoopback(outgoing, incoming)))
             for role, socket in enumerate(sockets):
                 inventory = LocalPreprocessingInventory(session.hex(), role, capacity=1)
-                inventory.add_triple(score_operation, triples[role])
+                if triples is not None:
+                    inventory.add_triple(score_operation, triples[role])
                 inventories.append(inventory)
                 compute = SharedComputeParty(
                     PartyRuntime(session.hex(), role, burn_ledger=PreprocessingBurnLedger(capacity=1)),
@@ -1532,7 +1675,13 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                     ),
                     inventory, max_opening_elements=int(np.prod(shape)),
                 )
-                owners.append(handoff.NativeKeyCache(compute, bindings, query=query))
+                resident = (tuple((v_rows[i][role], v_rows[i][role]) for i in range(len(trained.SCHEDULE) - 1))
+                            if wide_rope else None)
+                owners.append(handoff.NativeKeyCache(compute, bindings, query=query, resident=resident))
+                if wide_rope:
+                    previous[role] = owners[role].tensors()
+            if wide_rope:
+                v_rows = v_rows[-1:]
             return sink(0), sink(1)
 
         bindings = v_rows = q_shares = query = last_address = None
@@ -1544,7 +1693,16 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
         def project():
             return trained._run_projection(
                 normalized, weights, bias, schedule, owned=True, generated_sinks=configure_from_projection,
+                generated_raw_plan=raw_plan if wide_rope else None,
             )
+
+        async def project_wide_fixture():
+            await configure(None, None, None)
+            results = await asyncio.gather(*(consume(role, *schedule[0], handoff.key_frame(
+                raw_plan, role, residues[role])) for role in (0, 1)), return_exceptions=True)
+            if isinstance(results[0], BaseException):
+                raise results[0]
+            assert results == [None, None]
 
         async def project_query():
             def query_sink(role):
@@ -1567,14 +1725,19 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 )
 
         try:
-            if late_fault and not projected_query:
+            if stub and not late_fault:
+                await project_wide_fixture()
+            elif late_fault and not projected_query:
                 with pytest.raises(ValueError, match="centered lift:"):
-                    await asyncio.to_thread(project)
+                    if stub:
+                        await project_wide_fixture()
+                    else:
+                        await asyncio.to_thread(project)
                 assert set(failures) == {0, 1}
                 assert isinstance(failures[1], EOFError)
                 assert corruptions == [(bindings[-1].operation(), trained.CHANNELS - 1)]
                 for role, owner in enumerate(owners):
-                    assert owner._next == 4
+                    assert owner._next == (0 if wide_rope else 4)
                     assert all(old is actual for old, actual in
                                zip(previous[role], owner._cache.tensors(), strict=True))
             else:
@@ -1603,7 +1766,7 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                             if isinstance(result, BaseException):
                                 raise result
                         completed = (None, output)
-                else:
+                elif not wide_rope:
                     output = await asyncio.gather(*(owner.raw_qk(q_shares[role], q_bounds, operation=operation)
                                                     for role, owner in enumerate(owners)))
                     completed = (tuple(row[0] for row in previous), output)
@@ -1612,14 +1775,23 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 for endpoint in pair.values():
                     endpoint.cancel()
             await asyncio.gather(*(owner.retire() for owner in owners))
-        assert not pending and not active and len(issued) == (1536 if projected_query else 640)
+        assert not pending and not active and len(issued) == (1536 if projected_query else len(schedule) * 128)
         assert all(socket.closed for socket in sockets)
         assert all(inventory.remaining == 0 for inventory in inventories)
         for owner in owners:
             with pytest.raises(ValueError, match="owner unavailable"):
                 owner.tensors()
         if late_fault:
-            assert completed is None
+            assert completed is None and wide_rows == [None, None]
+            return
+
+        if wide_rope:
+            if not stub:
+                row, = projection["rows"]
+                assert (trained.WEIGHT_BYTES + projection["local_setup_bytes"] +
+                        row["query_bytes"] + row["reply_bytes"] + 5 * 4) == 5_207_407
+                assert sum(lift_sizes) == 128 * (4 * 78 + 31 * (1 + 3 * 16))
+            _wide_oracles(wide.terminal(raw_plan, *wide_rows), raw_plan, normalized, weights, bias, wide_weights)
             return
 
         activation, quantized_weights, plans = admissions[0]

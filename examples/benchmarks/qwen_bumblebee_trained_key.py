@@ -429,7 +429,7 @@ def _key_layout(residues):
     return residues[0, KEY_CHANNELS]
 
 
-def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, public_rope=False):
+def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, public_rope=False, raw_plan=None):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
@@ -447,6 +447,8 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
         count = CHANNELS * WIDTH
         weights = QuantizedWeight(np.frombuffer(raw[:count], np.int8).reshape(CHANNELS, WIDTH),
                                    np.frombuffer(raw[count:], "<f4"), 8)
+        if raw_plan is not None:
+            raw_plan.validate_weights(weights)
         if public_rope:
             public_plans = _read_public_rope_setup(
                 _receive(connection, PUBLIC_ROPE_BYTES), weights, schedule,
@@ -465,8 +467,9 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
         for row, (phase, position) in enumerate(schedule):
             request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES)
             query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES)
-            rotation = (public_plans[row][0] if public_rope else
-                        linear._generated_rotation(weights.values, weights.scales, (position,))[0])
+            if raw_plan is None:
+                rotation = (public_plans[row][0] if public_rope else
+                            linear._generated_rotation(weights.values, weights.scales, (position,))[0])
             packed, share = coefficient._project_and_mask(
                 query, seal, native, context, keys, directory, weights.values, pack_owned=pack_owned,
             )
@@ -474,7 +477,9 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
             if pack_owned is not None:
                 del packed
             _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position), response))
-            rotated = _key_layout(linear._rotate_codes(share, *rotation).astype(linear.SHARE_DTYPE))
+            if raw_plan is None:
+                share = linear._rotate_codes(share, *rotation)
+            rotated = _key_layout(share.astype(linear.SHARE_DTYPE))
             if consume is None:
                 _send(terminal, encode_frame(_header("rotated_provider_key", phase, position), rotated.tobytes()))
             else:
@@ -642,24 +647,33 @@ def benchmark(resources, *, bounded=False, expected_source_digest=None):
 
 
 def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False,
-                    generated_sinks=None, generated_public_rope=False):
+                    generated_sinks=None, generated_public_rope=False, generated_raw_plan=None):
     if owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
         raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
-    if generated_sinks is not None and (not owned or schedule != SCHEDULE or resources is not None):
+    raw_dot = generated_raw_plan is not None
+    raw_scale = float(generated_raw_plan.input_scale) if raw_dot else None
+    if raw_dot and (generated_sinks is None or generated_public_rope or schedule != SCHEDULE[-1:]
+                    or normalized.shape != (1, WIDTH)
+                    or not math.isfinite(raw_scale) or raw_scale <= 0
+                    or np.any(np.abs(normalized.astype(np.float64)) > 127 * raw_scale)):
+        raise ValueError("invalid generated raw dot projection")
+    if generated_sinks is not None and (not owned or (not raw_dot and schedule != SCHEDULE) or resources is not None):
         raise ValueError("generated K consumers require the full owned in-process control")
     if generated_public_rope and not owned:
         raise ValueError("generated public RoPE requires owned packing")
 
-    activation = quantize_activation_per_row(normalized, bits=8)
+    activation = quantize_activation_per_row(normalized, bits=8, scales=raw_scale)
     weights = quantize_weight_per_row(fp_weights, bits=8)
+    if raw_dot:
+        generated_raw_plan.validate_weights(weights)
     if (2 * coefficient.DOT_COEFFICIENT >= coefficient.DEGREE
             or 2 * signed_dot_bound(WIDTH, 8, 8) >= MODULUS
             or np.any(~np.any(weights.values, axis=1))):
         raise ValueError("trained coefficient K projection is outside its admitted geometry")
     setup = _public_rope_setup(bias, weights, schedule) if generated_public_rope else None
     public_plans = _read_public_rope_setup(setup, weights, schedule) if setup is not None else (None,) * len(schedule)
-    plans = [_biased_plan(weights, bias, a, pos, public_plan=plan)
-             for a, (_, pos), plan in zip(activation.scales, schedule, public_plans, strict=True)]
+    plans = (None if raw_dot else [_biased_plan(weights, bias, a, pos, public_plan=plan)
+                                  for a, (_, pos), plan in zip(activation.scales, schedule, public_plans, strict=True)])
     error_quote = (_generated_rope_error(normalized, fp_weights, bias, activation, weights, schedule, plans)
                    if generated_public_rope else None)
     if generated_sinks is not None:
@@ -688,7 +702,7 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             provider_task = worker.submit(
                 _provider, child, None, schedule,
                 pack_owned=coefficient.packing.pack_lwes_owned, consume=consume_provider,
-                public_rope=generated_public_rope,
+                public_rope=generated_public_rope, raw_plan=generated_raw_plan,
             )
         else:
             terminal, sender = (stack.enter_context(end) for end in socket.socketpair())
@@ -714,7 +728,6 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             for row, (phase, position) in enumerate(schedule):
                 if resources is not None:
                     resources.check()
-                rotation, _, bits, bias_codes, bound = plans[row]
                 started = perf_counter()
                 query = seal.Ciphertext()
                 encryptor.encrypt_symmetric(coefficient._polynomial(seal, activation.values[row]), query)
@@ -727,9 +740,10 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 client_share, noise = coefficient._decrypt_coefficients(
                     reply_payload, seal, local, decryptor, directory, CHANNELS,
                 )
-                rotated = _key_layout(
-                    linear._rotate_codes((client_share + bias_codes) % MODULUS, *rotation).astype(linear.SHARE_DTYPE),
-                )
+                if not raw_dot:
+                    rotation, _, bits, bias_codes, bound = plans[row]
+                    client_share = linear._rotate_codes((client_share + bias_codes) % MODULUS, *rotation)
+                rotated = _key_layout(client_share.astype(linear.SHARE_DTYPE))
                 terminal_bytes = 0
                 if generated_sinks is None:
                     frame = _receive(terminal, PREFIX.size + linear.SHARE_HEADER_LIMIT + SHARE_BYTES, resources)
@@ -739,8 +753,8 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 else:
                     consume_client(phase, position, rotated)
                 records.append({
-                    "phase": phase, "position": position, "rotation_fraction_bits": bits,
-                    "signed_code_bound_with_bias": bound, "masked_reply_noise_bits": noise,
+                    "phase": phase, "position": position, "masked_reply_noise_bits": noise,
+                    **({} if raw_dot else {"rotation_fraction_bits": bits, "signed_code_bound_with_bias": bound}),
                     "query_bytes": len(request), "reply_bytes": len(reply), "terminal_only_bytes": terminal_bytes,
                     "local_operator_seconds": perf_counter() - started,
                 })
