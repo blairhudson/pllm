@@ -367,8 +367,9 @@ small keys and trusted local ingress do not qualify CGGI or STD128.
 
 ### Pinned-scale bridge: one CGGI external product
 
-**Next experiment (design only).** Independently implement one 64-bit
-external product in PLLM Rust at the [pinned OpenFHE profile][openfhe-profile]:
+**Validated single product.** The adapter at `b1a7152d` implements one
+64-bit external product in PLLM Rust at the
+[pinned OpenFHE profile][openfhe-profile]:
 `Q=18014398509404161`, `N=2048`, `G=2^18`, three gadget digits,
 `q=2N=4096`, index dimension 1305, and switch modulus `2^35`.
 Use one encrypted indicator matrix (one half of a BRK entry, four rows
@@ -376,6 +377,17 @@ of two polynomials), one already encrypted accumulator, and no LWE
 switching key. One row alone would miss interleaving and carry behavior;
 the four-row product costs 128 KiB of fixture data and tests both.
 No `BTKeyGen`, full rotation, trained input, or upstream runtime dependency.
+The [standalone lock and reproduction commands][native-cggi] landed in
+`e070e48d`. `Cargo.lock` SHA-256 is
+`2541bb32ff2fb0c170e88dd0af0fb6a3431b4a4b6d2399224b66cc6f17f5c5b1`.
+Rust 1.85.1 offline resolution followed by the locked release `-j1`
+build passed. Python matched all 4,096 coefficients against schoolbook
+before the terminal minus-phase check. A one-byte short frame, a one-byte
+trailing frame and a noncanonical final word each exited 1 with zero
+stdout bytes. Local Darwin `time -l` results: build 48.64 s / 820.80 MiB
+max RSS; native product 0.25 s / 5.86 MiB; Python oracle 2.28 s /
+25.59 MiB. These are command-level observations; the count of swaps
+was zero for each command, not a host swap measurement.
 
 | Boundary | Changes from `1037848b` |
 |---|---|
@@ -461,7 +473,98 @@ Do not reveal a denominator, segment, distance, or secret-dependent
 refusal to the evaluator. Without a uniform guarantee or a reviewed
 protected boundary, exact live admission remains blocked.
 
+### Next gate: two signed updates, extraction, and packed switch
+
+**Generated fixture only.** Keep `N`, `Q`, `G`, the two retained digit
+powers, `q=4096`, and `qKS=2^35`. Use a two-coordinate index secret
+`(+1, −1)`, with public shift inputs `u=1, N+3` (`a=−u mod q`) and a
+nonzero public body. This is the smallest chain with a live positive
+branch and a live negative branch at distinct updates. Each coordinate
+has two encrypted indicator matrices; construct and consume both
+branches, even for an indicator of zero. Use prescribed nonzero signed
+row errors on both polarities, including zero indicators, so dropping
+an inactive branch changes coefficients. Use dense deterministic public
+mask/body words, including the existing edge cases, and a public fixture
+secret. Reuse the single-product row construction for bits 0 and 1.
+Only two coordinates of the rotation and the source geometry of the
+switch are exercised; output dimension and switch radix are deliberately
+reduced. This is not a full bootstrap, sampler, or live LUT admission test.
+
+1. Initialize the encrypted accumulator as `X^b·C`, where the
+   plaintext of `C` has coefficient `j` equal to the anti-periodic
+   fixture table at `−j`. Bind this convention and validate separate
+   body/mask ordering at the boundary.
+2. For each coordinate, take the four interleaved digit transforms from
+   its **current** accumulator and retain them across both branches.
+   Stream the four `+` rows, then the four `−` rows. Accumulate products
+   for one branch in two spectra, inverse them into recycled buffers,
+   and add the coefficient-domain signed monomial difference to the
+   accumulator in place. The second branch still uses the pre-update
+   digit spectra. Implement `X^u−1` and `X^(−u)−1` by signed scatter
+   modulo `2N`; `N+3` and its inverse exercise negacyclic wrap.
+3. Retire ring scratch before extracting `(a₀,−aₙ₋₁,…,−a₁;b₀)`.
+   Bind the 2,049-word canonical sample at `Q` to the same ring key/epoch
+   as the switch source. Pass it privately to the existing
+   `switch_extracted` with `PackedRows`, using `Q→2^35→4096`.
+   Fixture switch geometry is `(2048, 2, 2^35, base=2)` to keep a
+   complete image small; use the existing row writer with uniform
+   fixture masks and prescribed signed errors, one row at a time.
+   Pinned binary64 is the compatibility arm; exact half-up, if run,
+   is a separate arm with independently derived expected words.
+
+**Oracle and refusal.** Run the reference separately on the public
+fixture. At each update, compare both coefficient polynomials against
+Euclidean decomposition, schoolbook external products and an independent
+destination-index rotation formula; a final-only check can miss
+compensating errors. Intermediate comparisons are test-only assertions
+on internal ciphertext, with no intermediate decryptions or output.
+Check every extracted word and compare its constant minus-phase equation
+with a direct ring diagonal in the reference. Derive selected switch
+rows from independent digit quotients and deterministic fixture
+coordinates; compare all three returned words before the single client
+terminal opening. The expected phase includes dropped-digit truncation,
+both branches' row errors, key-switch errors and both componentwise
+modulus switches; an ideal unrounded LUT value is not the oracle.
+
+Validate exact file geometry, canonical words and tags from a trusted
+fixture channel before using each row. Bind ring, key/epoch, coordinate,
+polarity, component, gadget power and ordinal; use a pinned read-only
+descriptor. Assert nonzero exit and empty result stdout for swapped
+branches/rows, short or late-corrupt rotation rows, invalid extraction
+geometry, and a corrupt final selected switch row. A valid ring result
+must stay private until the switch completes; no partial branch,
+accumulator, or extraction frame goes to result stdout.
+
+**Two-update budget (derived, not measured).** Sixteen 32-KiB rotation
+rows = **512 KiB** logical payload read; 512 B trusted row tags,
+excluding descriptor/header. Rotation uses 48 NTTs (40 forward, eight
+inverse), 540,672 butterflies, 1,359,872 modular multiplies including
+pointwise products, and separately counted sums/monomial updates. The
+oracle's 32 schoolbook products cost 134,217,728 signed terms.
+Rotation peak numeric buffers: **208 KiB**, from 32 KiB accumulator,
+64 KiB retained digit spectra, 32 KiB encoded row, 48 KiB working
+polynomials (decode, row spectrum, product), and 32 KiB running sums.
+Reuse decode/product for the two inverse outputs; no second accumulator.
+
+The switch image contains 71,680 packed rows × 14 B = 1,003,520 B,
+plus the existing 112 B header; selected row reads are at most that
+payload, with exact reads depending on the converted mask popcount.
+Whole-chain logical row reads are at most **1,527,808 B**, excluding
+headers, authentication metadata and file-cache amplification.
+The switch manifest holds **2,293,760 B** of tags. Budget three
+16,392 B sample-width payloads (wire, decoded and converted), a 14 B
+packed row, and three-word decoded rows and accumulators. That is about
+**2.24 MiB** of switch-phase logical payload before Python objects and
+metadata; keep the manifest out of the ring phase, or charge its full
+overlap. Generation has **4,587,520 B** of tag payload at
+`bytearray→bytes` finalization, plus one generated row and key material.
+Process RSS, Python objects, checker scratch, simultaneous roles and
+file-cache residency are separate charges; budget up to both files
+resident in cache until measured. Figures above do not change the
+single-product measurements or trained admission.
+
 [openfhe-profile]: ../../benchmarks/native/openfhe_rosetta/README.md
+[native-cggi]: ../../benchmarks/native/rosetta_cggi_step/README.md
 [rosetta-window]: rosetta-reciprocal-round-trip.md#3-representations-homcomp-and-floor-without-a-roundingclamp-shortcut
 
 ### Parameter and ownership audit before a key-generating slot
