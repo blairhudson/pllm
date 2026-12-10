@@ -422,6 +422,78 @@ detached checkout were removed. All 355 OpenFHE install hashes
 matched. Pressure stayed normal and swapouts remained at
 92,303,281. Logs: `target/rosetta-return-native.gz6lulcl/`.
 
+### Generated two-sign return, slot 1 / coordinate 0
+
+Add `--two-sign` to `--selected-return` to sample both `[s0 = +1]`
+and `[s0 = -1]` once under the original forward and ring keys. The
+client sends four positive rows followed by four negative rows under
+a distinct transcript domain. It neither reveals the indicator nor
+chooses keys to force a sign. The evaluator consumes all eight rows
+using the **same pre-update digits** for both external products,
+applying `X^-a0 - 1` and `X^+a0 - 1` respectively. Python schoolbook
+checks every accumulator coefficient and extraction word before the
+existing complete selected return. Its independent oracle compares
+all 1,306 Q25 words before the client alone opens the terminal under
+the unchanged ±2,048 Q25 bound, now against the private signed ideal.
+
+Public noiseless controls exercise positive, negative, zero, and
+artificial simultaneous indicators across negacyclic wrap. The last
+case distinguishes shared digits from re-decomposing after the first
+branch; it is not a possible ternary-key indicator pair. The positive
+control also checks the existing one-sign reference result:
+
+```sh
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch --public-signed-effects
+```
+
+The Python controls passed in 10.90 s at 29.30 MiB maximum RSS.
+Mocked BRK and KSK refusal checks withheld the terminal frame; the
+KSK mock targeted the last consumed row, which was not the largest
+ordinal, and rejected after 328 authenticated reads.
+
+After a separate native START, use the same pinned clean detached
+builds and provisional per-arm limits as the one-sign return (180 s,
+3 GiB sampled group RSS, 1 GiB forward bundle plus bounded backings).
+Run each arm once and stop at unexpected failures, including a zero
+projected shift. Supply `--rotation` to the public controls to check
+the standalone Rust path, then run the three actual-key arms:
+
+```sh
+(
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --public-signed-effects --rotation "$ROTATION" || exit 1
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --selected-return --two-sign || exit 1
+for fault in brk late; do
+  .venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+    --native "$BIN" --rotation "$ROTATION" --selected-return --two-sign --return-fault "$fault" \
+    >"target/rosetta-two-sign-$fault.stdout" 2>"target/rosetta-two-sign-$fault.stderr"
+  test "$?" -eq 1 && test ! -s "target/rosetta-two-sign-$fault.stdout" || exit 1
+  case "$fault" in
+    brk) expected='ordinal 7 after 7 verified reads; no terminal output' ;;
+    late) expected='authenticated reads; no terminal output' ;;
+  esac
+  grep -F "$expected" "target/rosetta-two-sign-$fault.stderr" || exit 1
+done
+)
+```
+
+BRK fault corrupts row 7, withholding the rotation transcript and
+any row issuance. KSK fault targets the last consumed ordinal and
+requires precisely `selected_count - 1` authenticated reads, with no
+terminal frame. The original client retires on EOF in both faults;
+the forward and rotation evaluators have already exited. Existing
+malformed-set and replay faults remain available with `--two-sign`.
+
+Per actual-key arm: 262,144 B of BRK rows plus a 32,768 B encrypted
+accumulator; 18,432 uniform and 18,432 Gaussian ring coefficients.
+Selected KSK budget is unchanged. Relative to the measured one-sign
+arm, add 131,072 B BRK scratch and one schoolbook external product.
+This is a budget comparison, not a measured two-sign native run.
+A sampled real-key arm executes both branches but may exercise only
+one nonzero indicator or neither. This gate does not cover more than
+one coordinate or perform either complete floor bootstrap.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

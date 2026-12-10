@@ -23,7 +23,7 @@ uint64_t branch_lut(uint64_t index) {
 }
 
 void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
-                       uint64_t mask, uint64_t body, bool pilot, bool full) {
+                       uint64_t mask, uint64_t body, bool pilot, bool full, bool two_sign) {
     const auto coefficient = forward_key->GetElement()[0].ConvertToInt();
     if (coefficient != 0 && coefficient != 1 && coefficient != (1ULL << 35) - 1)
         throw std::runtime_error("invalid opaque branch key geometry");
@@ -31,7 +31,8 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
     const auto projected_body = (body + 128) % kBranchGrid;
     if (!projected_mask)
         throw std::runtime_error("zero opaque branch shift");
-    const bool bit = coefficient == 1;
+    const bool positive = coefficient == 1;
+    const bool negative = coefficient == kPilotQ - 1;
     const auto& ring = binfhe.GetParams()->GetRingGSWParams();
     if (ring->GetQ().ConvertToInt() != kBranchQ || ring->GetN() != kBranchN ||
         ring->GetBaseGParams(0).baseG != (1U << 18) || ring->GetBaseGParams(0).digitsG != 3)
@@ -55,7 +56,7 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
         write_branch_poly(a);
         write_branch_poly(b);
     }
-    {
+    const auto write_indicator = [&](bool bit) {
         auto rows = RGSWEncrypt(ring, params, key, ring->GetDgg(), 0,
                                 GadgetMonomial{0, bit ? GadgetTerm::ADD : GadgetTerm::NONE});
         if (rows.size() != 4)
@@ -66,7 +67,10 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
                 write_branch_poly(poly);
             }
         }
-    }
+    };
+    write_indicator(positive);
+    if (two_sign)
+        write_indicator(negative);
     std::cout.flush();
     if (!std::cout)
         throw std::runtime_error("opaque branch write failed");
@@ -91,7 +95,7 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
             throw std::runtime_error("noncanonical opaque terminal word");
         extraction[i] = word;
     }
-    const auto offset = bit ? projected_mask : 0;
+    const auto offset = positive ? projected_mask : (two_sign && negative ? kBranchGrid - projected_mask : 0);
     const auto index = (kBranchGrid + projected_body - offset % kBranchN) % kBranchGrid;
     const auto value = branch_lut(index);
     const auto ideal = offset < kBranchN ? value : kBranchQ - value;

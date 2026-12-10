@@ -23,6 +23,7 @@ const DENSE_EPOCH: u64 = 3;
 const DENSE_KEY: &[u8; 32] = b"public CGGI dense floor LWE key!";
 const DENSE_DOMAIN: &[u8] = b"pllm/cggi-public-dense-first-floor/v1\0";
 const OPAQUE_DOMAIN: &[u8] = b"pllm/cggi-opaque-positive-branch/v1\0";
+const TWO_SIGN_DOMAIN: &[u8] = b"pllm/cggi-opaque-two-sign-branch/v1\0";
 const BETA: u64 = 128;
 const ACTIVE: [usize; 2] = [0, INGRESS_DIMENSION - 1];
 type PolynomialPair = [Vec<u64>; COMPONENTS];
@@ -220,7 +221,7 @@ pub fn first_floor(path: &Path, dense: bool) -> io::Result<()> {
     write_transcript(count, None, &accumulator)
 }
 
-pub fn opaque_branch(path: &Path) -> io::Result<()> {
+pub fn opaque_branch(path: &Path, both_signs: bool) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let shift = read_word(&mut input)?;
     if shift == 0 || shift >= GRID as u64 {
@@ -230,10 +231,15 @@ pub fn opaque_branch(path: &Path) -> io::Result<()> {
     input.read_exact(&mut descriptor)?;
     let mut bytes = vec![0; OUTPUT_BYTES];
     input.read_exact(&mut bytes)?;
-    let tags = read_tags(&mut input, ROWS)?;
+    let (domain, row_count) = if both_signs {
+        (TWO_SIGN_DOMAIN, 2 * ROWS)
+    } else {
+        (OPAQUE_DOMAIN, ROWS)
+    };
+    let tags = read_tags(&mut input, row_count)?;
     drop(input);
     let mut binding = Sha256::new();
-    binding.update(OPAQUE_DOMAIN);
+    binding.update(domain);
     binding.update(descriptor);
     binding.update(shift.to_le_bytes());
     binding.update(&bytes);
@@ -244,9 +250,9 @@ pub fn opaque_branch(path: &Path) -> io::Result<()> {
     {
         decode(encoded, words)?;
     }
-    let mut rows = Rows::open(path, tags, bytes, OPAQUE_DOMAIN)?;
+    let mut rows = Rows::open(path, tags, bytes, domain)?;
     rows.binding = Some(binding.finalize().into());
-    let (accumulator, count, _) = rotate(accumulator, rows, &[shift as usize], false, false)?;
+    let (accumulator, count, _) = rotate(accumulator, rows, &[shift as usize], false, both_signs)?;
     write_transcript(count, None, &accumulator)
 }
 

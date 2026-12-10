@@ -224,6 +224,8 @@ int main(int argc, char** argv) {
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::SelectedRows);
         else if (argc == 5 && mode == "--selected-return-client")
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::SelectedReturn);
+        else if (argc == 5 && mode == "--two-sign-return-client")
+            forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::TwoSignReturn);
         else if (argc == 6 && std::string_view(argv[1]) == "--forward-evaluator")
             forward_evaluator(argv[2], forward_slot(argv[3]), argv[4], argv[5]);
         else if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
@@ -237,6 +239,7 @@ int main(int argc, char** argv) {
                 "usage: pllm_openfhe_rosetta --parameters-only|--synthetic-terminal-only|--synthetic-debug-opens"
                 "|--forward-client DIR SLOT BINDING|--opaque-branch-client DIR SLOT BINDING"
                  "|--selected-row-client DIR SLOT BINDING|--selected-return-client DIR SLOT BINDING"
+                 "|--two-sign-return-client DIR SLOT BINDING"
                  "|--forward-evaluator DIR SLOT BINDING SOURCE");
         return 0;
     } catch (const std::exception& error) {
