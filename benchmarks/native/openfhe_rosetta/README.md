@@ -186,8 +186,28 @@ and zero bytes on refusal. The client samples 10,240 uniform and
 rows. Provisionally allow 180 s, 3 GiB sampled aggregate RSS, and up
 to 1 GiB forward bundle plus the 128 KiB backing per arm; count both
 builds separately. The prior forward-only arms peaked at 619.17 MiB
-sampled RSS. The new sampler, rotation, and combined role peaks
-remain unmeasured.
+sampled RSS.
+
+Native validation of `53e92117`: cached CMake 3.31.10 and the pinned
+OpenFHE 1.6.1 install configured in 0.24 s / 27.52 MiB and built in
+11.57 s / 1,338.28 MiB. The Rust 1.85.1 locked, offline serial release
+build took 44.28 s / 852.91 MiB. RSS figures are sampled process-group
+peaks on Darwin.
+
+| Arm | Result | Wall (s) | Sampled group RSS (MiB) | Peak sampled fixture allocation (B) |
+|---|---|---:|---:|---:|
+| Positive | Exact 4,096 accumulator and 2,049 extraction words; private bound passed | 4.37 | 1,162.00 | 335,716,352 |
+| Late row | Exit 1 at ordinal 3 after three authenticated reads; empty native and launcher stdout; no client opening | 1.60 | 1,160.89 | 335,585,280 |
+
+Positive counted four positioned reads (131,072 B) and a
+335,576,068 B logical forward bundle. Each arm received a
+10,622 B Q25 export including its descriptor, and the
+client sent 163,840 B of opaque material. Only positive sent the
+16,392 B extraction back to the client. The late arm's backing could
+retire between allocation samples, so its sampled peak is not an
+allocation measurement for that backing. Both builds and both
+fixture directories were removed; role processes retired, pinned
+inputs were unchanged, and host swapouts stayed at 92,303,281.
 
 ## Admission blocker
 
