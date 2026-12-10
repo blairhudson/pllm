@@ -1310,7 +1310,7 @@ remaining processes. [Log](../target/bumblebee-five-row-live.ZmbeHRuv/native.log
 and [JUnit](../target/bumblebee-five-row-live.ZmbeHRuv/native.xml).
 Generated evidence only; no checkpoint or trained BFV execution.
 
-**Pinned trained packet (frozen for review, unrun).** Use clean
+**Pinned trained packet (cache correction frozen for review, trained arms unrun).** Use clean
 `2fd1c7930fcbcf3df679415f65811af0e532b8d1`, isolated Python 3.13.15 and the
 `7880d561` wheel, `_native.abi3.so`, and TenSEAL 0.3.17 pins above. Verify
 artifact hashes and import origins, no competing native work, and live host
@@ -1319,7 +1319,9 @@ and disk admission before launch. Uses only the local
 `18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45` and
 attested selected source pin
 `036ad42b96af14e6792fca23eb8aab6eebbb5b1ba976fa423883533050358c92`.
-The earlier full-shard publisher attestation establishes provenance;
+The [earlier full-shard publisher attestation](../target/bumblebee-attest.Q6MbmRsK/attested.json)
+establishes provenance against shard pin
+`fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`;
 this packet rechecks config, full header inventory and selected ranges
 and closes the descriptor before BFV. The two arms share one immutable
 FP32 snapshot, but preflight independent requests, sessions, row/limb
@@ -1348,14 +1350,51 @@ RSS, SEAL-pool, kernel socket or per-role peaks. Expected traffic per arm
 matches generated framing; trained noise and throughput are unmeasured.
 Lightweight validation: 123 passed; the single two-arm opt-in test collected.
 
+The single prior attempt at `2fd1c793` stopped in offline snapshot
+resolution, before any checkpoint payload read or either arm.
+[`trained-wide.log`](../target/bumblebee-trained-wide.WjePR7VN/trained-wide.log)
+records the refusal. `tests/conftest.py` isolates `XDG_CACHE_HOME`; the
+resolver passes `cache_dir=None` and `local_files_only=True`. Hugging Face
+then uses `HF_HUB_CACHE` ahead of `HUGGINGFACE_HUB_CACHE`, `HF_HOME` and
+`XDG_CACHE_HOME`. With a full commit SHA it checks that snapshot directory
+directly, without resolving a branch or downloading. Isolated subprocesses
+using the actual conftest and installed resolver verified that an explicit
+absolute cache resolves the generated exact revision under XDG isolation,
+that an absent revision refuses, and that omitting the cache refuses under
+XDG isolation. Only empty generated fixture files were used.
+
 After independent review and separate run authorization, set `$PYTHON` to
-the verified isolated interpreter, `$REPORT` to a new absolute file in an
-existing output directory, and `$SCRATCH` to a new absolute pytest scratch
-directory. From the clean detached checkout run:
+`/Users/blairhudson/workspace/pllm/target/bumblebee-lift-7880d561.qLRhjeQz/venv/bin/python`,
+`$REPORT` to a new absolute file in an existing output directory, and
+`$SCRATCH` to a new absolute pytest scratch directory. Preflight in order:
+
+1. Verify clean source pin, wheel/native/TenSEAL hashes and import origins,
+   fresh output and scratch paths, disk and exclusivity.
+2. Check normal pressure and available memory at least 4,288,568,488 B;
+   record swap-used and swapout baselines.
+3. Check the exact local snapshot layout and file sizes using metadata
+   only, as below. The absolute cache root is derived from the attestation
+   invocation's default cache on this host; its contents were not checked
+   during the correction. If the layout is absent or different, stop.
+4. Run the single selector with the same explicit cache. The in-process live
+   launch check still runs before source resolution; the existing reader
+   authenticates config and selected ranges before either BFV arm.
 
 ```sh
+set -e
+CACHE=/Users/blairhudson/.cache/huggingface/hub
+REV=7ae557604adf67be50417f59c2c2f167def9a775
+SNAPSHOT="$CACHE/models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/$REV"
+test ! -e Qwen/Qwen2.5-0.5B-Instruct
+test ! -L Qwen/Qwen2.5-0.5B-Instruct
+test -d "$SNAPSHOT"
+test -f "$SNAPSHOT/config.json"
+test -f "$SNAPSHOT/model.safetensors"
+test "$(stat -L -f '%z' "$SNAPSHOT/config.json")" = 659
+test "$(stat -L -f '%z' "$SNAPSHOT/model.safetensors")" = 988097824
 /usr/bin/time -l env PLLM_TEST_BUMBLEBEE_PINNED_WIDE=1 \
-  PLLM_BUMBLEBEE_PINNED_WIDE_REPORT="$REPORT" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  PLLM_BUMBLEBEE_PINNED_WIDE_REPORT="$REPORT" HF_HUB_CACHE="$CACHE" \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
   OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
   MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
   PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON" -E -s -m pytest -q -x --tb=short -o pythonpath= \
