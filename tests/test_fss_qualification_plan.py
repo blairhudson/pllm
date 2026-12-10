@@ -164,32 +164,59 @@ def test_funded_exact_lock_withholds_reader_input_on_native_refusal(contract, tm
         return selection
 
     monkeypatch.setattr(join, "_select_pinned_lock", select)
+    children = []
+    published = []
+    launch = join.ExecutionResourceScope.launch
+    write_input = join._write_input
+
+    def track_launch(scope, *args, **kwargs):
+        child = launch(scope, *args, **kwargs)
+        children.append(child)
+        return child
+
+    def track_input(path, *parts):
+        published.append(path.name)
+        return write_input(path, *parts)
+
+    monkeypatch.setattr(join.ExecutionResourceScope, "launch", track_launch)
+    monkeypatch.setattr(join, "_write_input", track_input)
+    watching = tmp_path / "watching"
     sentinel = tmp_path / "copied"
     reader = """
 import sys, time
 from pathlib import Path
-while not Path(sys.argv[1]).exists():
+watching, copied, reader_input, output, deadline, mode = sys.argv[1:]
+assert Path(reader_input).name == "reader.json" and mode == "--pinned-stream"
+Path(watching).touch()
+while not Path(reader_input).exists():
     time.sleep(.01)
-Path(sys.argv[0]).touch()
+Path(copied).touch()
 """
     quote = """
 import os, sys, time
 from pathlib import Path
-packet = Path(sys.argv[-2])
-while not packet.exists():
+pin, watching, memory, disk, device, config, packet, deadline = sys.argv[1:]
+packet = Path(packet)
+while not packet.exists() or not Path(watching).exists():
     time.sleep(.01)
 assert not packet.with_name("reader.json").exists()
-assert os.environ["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] == sys.argv[0]
+assert os.environ["PLLM_FSS_QUOTE_PHYSICAL_MANIFEST"] == pin
 sys.exit(48)
 """
     with pytest.raises(RuntimeError, match="native qualification preflight refused"):
         join._supervise_pinned(
             object(), plan, directory=tmp_path, timeout=10,
-            reader=(sys.executable, "-c", reader, os.fspath(sentinel)),
-            quote=(sys.executable, "-c", quote, plan.manifest_digest),
+            reader=(sys.executable, "-c", reader, os.fspath(watching), os.fspath(sentinel)),
+            quote=(sys.executable, "-c", quote, plan.manifest_digest, os.fspath(watching)),
         )
+    quote_child, reader_child = children
+    assert quote_child.returncode == 48
+    assert reader_child.returncode is not None
+    assert watching.is_file()
+    assert not sentinel.exists()
+    assert published == ["quote.packet"]
     selection.recheck.assert_called_once_with()
-    assert not list(tmp_path.iterdir())
+    assert list(tmp_path.iterdir()) == [watching]
     assert dict(ledger._capacity._owners) == owners[0]
     assert dict(ledger._disk_capacity._owners) == owners[1]
     assert domain["_CONTROLLED_ENTRY"] is None

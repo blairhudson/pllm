@@ -1103,6 +1103,7 @@ After verifying build environment origins:
 /usr/bin/timeout 60s "$packet/build-env/bin/python" -EsB -m pytest -o pythonpath= \
   -q tests/test_authenticated_safetensors.py \
   tests/test_authenticated_source_file.py tests/test_fss_supervised_quote.py \
+  tests/test_fss_qualification_plan.py \
   tests/test_bounded_owned_result.py tests/test_benchmark_resource_policy.py \
   tests/test_benchmark_timeouts.py \
   crates/pllm-compiler/tests/fixtures/fss_decoder/test_exact_energy_reference.py
@@ -1157,11 +1158,30 @@ swap guards remain in force.
 `tests/test_fss_qualification_plan.py` uses generated metadata only. The
 synthetic all-BF16 inventory has 290 tensors, 988,065,536 payload bytes
 and 48 rotary tables of shape `[2, 64]`; these are fixture inputs, not
-verified checkpoint metadata. It checks substitutions and a supervised
-native-preflight refusal that leaves the reader unfed and returns both
-leases. `exact_energy_pinned_geometry_metadata_only` defines the matching
-native inventory digest and rotary checks, without reading weights.
-Native validation of this new packet is pending. The pinned physical
-manifest and authenticated native preflight totals still need to be
-supplied for a real exact-lock attempt; no full-width source-derived
-compile/scan, RSS, or deadline fit has been established.
+verified checkpoint metadata. The Python regression waits for the reader
+to watch `reader.json`, checks the actual manifest-pin argument in the
+quote child, and requires exit 48. It verifies that only `quote.packet`
+was published, the reader never received input, both children retired,
+and both leases were returned. The scoped checkpoint-free lightweight
+suite passed 380 tests in the development environment; this does not
+replace the installed-wheel gate above.
+
+For the pinned metadata-only packet, use the same offline same-source
+wheel build/install, origin checks, scoped `-EsB -m pytest -o pythonpath=`
+suite, and Darwin and host gates above. After creating the disposable
+scratch directory, run this non-ignored selector in place of the streaming
+selector:
+
+```sh
+CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=8388608 \
+  /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler --lib \
+  fss_decoder::transport::tests::exact_energy_completion::quote_adapter::supervised::exact_energy_pinned_geometry_metadata_only \
+  -- --exact --nocapture
+```
+
+The selector checks the native inventory digest and rotary parity
+without reading weights. Native validation of this packet is pending.
+The pinned physical manifest and authenticated native preflight totals
+still need to be supplied for a real exact-lock attempt; no full-width
+source-derived compile/scan, RSS, or deadline fit has been established.
