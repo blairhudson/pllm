@@ -208,6 +208,52 @@ def test_oracle_phase_omits_private_exception_detail():
     assert error.value.__suppress_context__
 
 
+@pytest.mark.parametrize(("failure", "expected"), [
+    ("missing", 32),
+    ("wrong_dtype", 32),
+    ("truncated", 33),
+    ("nonfinite", 34),
+    ("scalar_ring", 34),
+    ("contract", 35),
+    ("unexpected", 36),
+])
+def test_oracle_literal_diagnostics_are_fixed(failure, expected):
+    import io
+
+    from examples.papers import fusefss_qwen_oracle as oracle
+
+    ref = oracle.scalar_reference()
+
+    class GeneratedInput(io.BytesIO):
+        def read(self, count):
+            if failure == "truncated":
+                return b""
+            if failure == "contract":
+                raise ValueError("private tensor detail")
+            if failure == "unexpected":
+                raise RuntimeError("private tensor detail")
+            if failure == "scalar_ring":
+                ref.checked(oracle.HALF)
+            return b"\x80\x7f" * (count // 2)
+
+    checkpoint = oracle.Checkpoint.__new__(oracle.Checkpoint)
+    checkpoint.stream = GeneratedInput()
+    checkpoint.data_offset = 0
+    checkpoint.header = {} if failure == "missing" else {
+        "model.embed_tokens.weight": {
+            "shape": [oracle.VOCAB, oracle.WIDTH],
+            "data_offsets": [0, 2 * oracle.VOCAB * oracle.WIDTH],
+            "dtype": "F16" if failure == "wrong_dtype" else "BF16",
+        },
+    }
+    with pytest.raises(SystemExit) as error:
+        with oracle.oracle_phase(24):
+            oracle.logits(ref, checkpoint, [oracle.INPUT], None, None)
+    assert error.value.code == expected
+    assert error.value.__suppress_context__
+    assert str(error.value) == str(expected)
+
+
 @pytest.mark.parametrize("failure", [
     "missing_policy", "weakened_policy", "mixed_suite", "mismatch", "timeout",
     "late_policy", "estimated_policy", None,
@@ -336,6 +382,99 @@ def test_oracle_silu_checks_full_qwen_mlp_width():
     actual = silu_activation(ref, gate, table)
     assert actual.dtype == np.int64
     assert actual.tolist() == [[scalar_silu(value) for value in row] for row in gate.tolist()]
+
+
+def test_oracle_full_geometry_logits_on_generated_checkpoint(monkeypatch):
+    import json
+    import struct
+    from math import isqrt
+
+    import numpy as np
+    from examples.papers import fusefss_qwen_oracle as oracle
+
+    class GeneratedWeights:
+        def __init__(self):
+            self.entries = {}
+            self.offsets = {}
+            self.size = 0
+
+        def add(self, name, shape, fill):
+            begin = self.size
+            self.size += 2 * int(np.prod(shape))
+            self.entries[name] = {"shape": shape, "data_offsets": [begin, self.size], "dtype": "BF16"}
+            self.offsets[begin] = (shape, fill)
+
+        def finish(self):
+            self.header = json.dumps(self.entries).encode()
+            self.position = 0
+
+        def seek(self, position):
+            self.position = position
+
+        def read(self, count):
+            position = self.position
+            self.position += count
+            if position == 0:
+                return struct.pack("<Q", len(self.header))
+            if position == 8:
+                return self.header
+            offset = position - 8 - len(self.header)
+            begin = max(start for start in self.offsets if start <= offset)
+            shape, fill = self.offsets[begin]
+            width = shape[1] if len(shape) == 2 else 1
+            start, remainder = divmod(offset - begin, 2 * width)
+            rows, tail = divmod(count, 2 * width)
+            assert not remainder and not tail and start + rows <= shape[0]
+            words = np.full((rows, width), fill, dtype="<u2")
+            if begin == 0:
+                for token, word in ((oracle.INPUT, 0x3F80), (17, 0xBF80), (oracle.VOCAB - 1, 0x3F80)):
+                    if start <= token < start + rows:
+                        words[token - start, 0] = word
+            return words.tobytes()
+
+    weights = GeneratedWeights()
+    width, mlp, kv_width = 896, 4864, 128
+    weights.add("model.embed_tokens.weight", (151936, width), 0)
+    for layer in range(24):
+        base = f"model.layers.{layer}."
+        for norm in ("input_layernorm", "post_attention_layernorm"):
+            weights.add(base + norm + ".weight", (width,), 0x3F80)
+        for name, outputs in (("q", width), ("k", kv_width), ("v", kv_width)):
+            weights.add(base + f"self_attn.{name}_proj.weight", (outputs, width), 0)
+            weights.add(base + f"self_attn.{name}_proj.bias", (outputs,), 0x3D80 if name == "v" else 0)
+        weights.add(base + "self_attn.o_proj.weight", (width, width), 0)
+        weights.add(base + "mlp.gate_proj.weight", (mlp, width), 0x3D80)
+        weights.add(base + "mlp.up_proj.weight", (mlp, width), 0xBD80)
+        weights.add(base + "mlp.down_proj.weight", (width, mlp), 0)
+    weights.add("model.norm.weight", (width,), 0x3F80)
+    weights.finish()
+    checkpoint = oracle.Checkpoint(weights)
+    ref = oracle.scalar_reference()
+    tables = ref.load_tables()
+    rope = oracle.rotary_tables(ref, 1_000_000, 2)
+    softmax = ref.softmax
+    masks = []
+
+    def check_softmax(row, position, tables, trace, name):
+        result = softmax(row, position, tables, trace, name)
+        assert row == [0, 0]
+        assert result[0] > 0
+        assert (result[1] > 0) == (position == 1)
+        masks.append(position)
+        return result
+
+    monkeypatch.setattr(ref, "softmax", check_softmax)
+    for prefix, sign in (([oracle.INPUT], 1), ([oracle.INPUT, 17], -1)):
+        actual = oracle.logits(ref, checkpoint, prefix, tables, rope)
+        # All residual updates vanish. The chosen ±1 embedding has S=2^24+1,
+        # so the frozen mantissa bucket is zero and inverse is floor(sqrt(896)*4096).
+        value = sign * isqrt(width * 4096**2)
+        expected = np.zeros(151936, dtype=np.int64)
+        expected[[oracle.INPUT, 17, oracle.VOCAB - 1]] = [value, -value, value]
+        np.testing.assert_array_equal(actual, expected)
+        assert int(np.argmax(actual)) == prefix[-1]
+        assert masks == [0, len(prefix) - 1] * (24 * 14)
+        masks.clear()
 
 
 def test_exact_continuation_private_inputs_survive_owned_prompt_preflight():

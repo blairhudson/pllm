@@ -35,7 +35,13 @@ def integer(x, lo, hi):
     return x
 
 
+class RingRangeError(ValueError):
+    """An exact integer cannot be represented in the signed ring."""
+
+
 def checked(x):
+    if type(x) is int and not -HALF <= x < HALF:
+        raise RingRangeError("exact bounded integer required")
     return integer(x, -HALF, HALF - 1)
 
 

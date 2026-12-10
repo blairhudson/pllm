@@ -1,6 +1,7 @@
 """Independent integer oracle for the pinned FuseFSS 1+2 continuation."""
 
 from contextlib import contextmanager
+from enum import IntEnum
 import hashlib
 import importlib.util
 import json
@@ -25,6 +26,28 @@ ONE = 4096
 HALF = 1 << 49
 
 
+class _LiteralStage(IntEnum):
+    EMBEDDING = 0
+    INPUT_NORM = 1
+    QKV = 2
+    ATTENTION = 3
+    ATTENTION_RESIDUAL = 4
+    POST_ATTENTION_NORM = 5
+    MLP_PROJECTIONS = 6
+    MLP_GATE = 7
+    MLP_RESIDUAL = 8
+    FINAL_NORM = 9
+    TIED_HEAD = 10
+
+
+class _CheckpointLayoutError(ValueError):
+    pass
+
+
+class _NumericRefusal(ValueError):
+    pass
+
+
 @contextmanager
 def oracle_phase(exit_code):
     """Report only a fixed phase code to the benchmark supervisor."""
@@ -32,6 +55,24 @@ def oracle_phase(exit_code):
         yield
     except Exception:
         raise SystemExit(exit_code) from None
+
+
+@contextmanager
+def _literal_stage(stage, ref):
+    # Exit 32 + 5*stage + reason: layout, I/O, numeric, contract, unexpected.
+    code = 32 + 5 * stage
+    try:
+        yield
+    except _CheckpointLayoutError:
+        raise SystemExit(code) from None
+    except (OSError, EOFError):
+        raise SystemExit(code + 1) from None
+    except (_NumericRefusal, ref.RingRangeError, ArithmeticError):
+        raise SystemExit(code + 2) from None
+    except ValueError:
+        raise SystemExit(code + 3) from None
+    except Exception:
+        raise SystemExit(code + 4) from None
 
 
 def scalar_reference():
@@ -48,7 +89,7 @@ def quantize_bf16(raw):
     words = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
     rounded = np.rint(words.view(np.float32).astype(np.float64) * ONE)
     if not np.all((rounded >= -HALF) & (rounded < HALF)):
-        raise ValueError("invalid public Q12 weight")
+        raise _NumericRefusal("invalid public Q12 weight")
     return rounded.astype(np.int64)
 
 
@@ -62,17 +103,23 @@ class Checkpoint:
         self.data_offset = 8 + header_length
 
     def rows(self, name, shape, start, stop):
-        entry = self.header[name]
-        begin, end = entry["data_offsets"]
+        try:
+            entry = self.header[name]
+            begin, end = entry["data_offsets"]
+            actual_shape = tuple(entry["shape"])
+            dtype = entry["dtype"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise _CheckpointLayoutError("invalid oracle weight entry") from error
         width = math.prod(shape[1:])
-        if (tuple(entry["shape"]) != shape or not 0 <= start < stop <= shape[0]
-                or entry["dtype"] != "BF16" or end - begin != 2 * math.prod(shape)):
-            raise ValueError(f"unexpected oracle weight geometry: {name}")
+        if (actual_shape != shape or not 0 <= start < stop <= shape[0]
+                or dtype != "BF16" or type(begin) is not int or type(end) is not int
+                or begin < 0 or end - begin != 2 * math.prod(shape)):
+            raise _CheckpointLayoutError("unexpected oracle weight geometry")
         self.stream.seek(self.data_offset + begin + 2 * start * width)
         count = 2 * (stop - start) * width
         raw = self.stream.read(count)
         if len(raw) != count:
-            raise ValueError("truncated oracle weight")
+            raise EOFError("truncated oracle weight")
         return quantize_bf16(raw).reshape((stop - start,) + shape[1:])
 
     def vector(self, name, width):
@@ -86,7 +133,7 @@ class Checkpoint:
             weights = self.rows(name, (outputs, features), start, stop)
             # Prove every product and every partial sum fits signed ring50.
             if int(np.max(np.abs(x))) * int(np.max(np.abs(weights))) * features >= HALF:
-                raise ValueError("oracle dot exceeds signed ring50 bound")
+                raise _NumericRefusal("oracle dot exceeds signed ring50 bound")
             result[:, start:stop] = x @ weights.T // ONE
         if bias is not None:
             result += self.vector(bias, outputs)
@@ -95,14 +142,14 @@ class Checkpoint:
 
 def ring(value):
     if np.any((value < -HALF) | (value >= HALF)):
-        raise ValueError("oracle value outside signed ring50")
+        raise _NumericRefusal("oracle value outside signed ring50")
     return value
 
 
 def rms(ref, x, gamma):
     guard = math.isqrt((HALF - 2) // x.shape[-1])
     if np.any(np.abs(x) > guard):
-        raise ValueError("oracle RMS row violates the checked-range profile")
+        raise _NumericRefusal("oracle RMS row violates the checked-range profile")
     return np.asarray(ref.norm(x.tolist(), gamma.tolist(), [0] * x.shape[-1],
                                "rms", ref.Trace(), "rms"), dtype=np.int64)
 
@@ -151,26 +198,38 @@ def attention(ref, tables, rope, prefix, q, k, v):
 def logits(ref, checkpoint, prefix, tables, rope):
     embedding = "model.embed_tokens.weight"
     tokens = prefix + [0] * (2 - len(prefix))
-    x = np.concatenate([checkpoint.rows(embedding, (VOCAB, WIDTH), t, t + 1) for t in tokens])
+    with _literal_stage(_LiteralStage.EMBEDDING, ref):
+        x = np.concatenate([checkpoint.rows(embedding, (VOCAB, WIDTH), t, t + 1) for t in tokens])
     for layer in range(LAYERS):
         base = f"model.layers.{layer}."
-        a = rms(ref, x, checkpoint.vector(base + "input_layernorm.weight", WIDTH))
-        q, k, v = [
-            checkpoint.project(a, base + f"self_attn.{name}_proj.weight", width,
-                               bias=base + f"self_attn.{name}_proj.bias")
-            for name, width in (("q", WIDTH), ("k", KV_HEADS * HEAD_WIDTH), ("v", KV_HEADS * HEAD_WIDTH))
-        ]
-        merged = attention(ref, tables, rope, len(prefix), q, k, v)
-        x = ring(x + checkpoint.project(merged, base + "self_attn.o_proj.weight", WIDTH))
-        a = rms(ref, x, checkpoint.vector(base + "post_attention_layernorm.weight", WIDTH))
-        gate = checkpoint.project(a, base + "mlp.gate_proj.weight", MLP)
-        up = checkpoint.project(a, base + "mlp.up_proj.weight", MLP)
-        silu = silu_activation(ref, gate, tables["silu"])
-        if int(np.max(np.abs(silu))) * int(np.max(np.abs(up))) >= HALF:
-            raise ValueError("oracle SiLU product exceeds signed ring50 bound")
-        x = ring(x + checkpoint.project(silu * up // ONE, base + "mlp.down_proj.weight", WIDTH))
-    final = rms(ref, x, checkpoint.vector("model.norm.weight", WIDTH))
-    return checkpoint.project(final[len(prefix) - 1:len(prefix)], embedding, VOCAB)[0]
+        with _literal_stage(_LiteralStage.INPUT_NORM, ref):
+            a = rms(ref, x, checkpoint.vector(base + "input_layernorm.weight", WIDTH))
+        with _literal_stage(_LiteralStage.QKV, ref):
+            q, k, v = [
+                checkpoint.project(a, base + f"self_attn.{name}_proj.weight", width,
+                                   bias=base + f"self_attn.{name}_proj.bias")
+                for name, width in (("q", WIDTH), ("k", KV_HEADS * HEAD_WIDTH), ("v", KV_HEADS * HEAD_WIDTH))
+            ]
+        with _literal_stage(_LiteralStage.ATTENTION, ref):
+            merged = attention(ref, tables, rope, len(prefix), q, k, v)
+        with _literal_stage(_LiteralStage.ATTENTION_RESIDUAL, ref):
+            x = ring(x + checkpoint.project(merged, base + "self_attn.o_proj.weight", WIDTH))
+        with _literal_stage(_LiteralStage.POST_ATTENTION_NORM, ref):
+            a = rms(ref, x, checkpoint.vector(base + "post_attention_layernorm.weight", WIDTH))
+        with _literal_stage(_LiteralStage.MLP_PROJECTIONS, ref):
+            gate = checkpoint.project(a, base + "mlp.gate_proj.weight", MLP)
+            up = checkpoint.project(a, base + "mlp.up_proj.weight", MLP)
+        with _literal_stage(_LiteralStage.MLP_GATE, ref):
+            silu = silu_activation(ref, gate, tables["silu"])
+            if int(np.max(np.abs(silu))) * int(np.max(np.abs(up))) >= HALF:
+                raise _NumericRefusal("oracle SiLU product exceeds signed ring50 bound")
+            gated = silu * up // ONE
+        with _literal_stage(_LiteralStage.MLP_RESIDUAL, ref):
+            x = ring(x + checkpoint.project(gated, base + "mlp.down_proj.weight", WIDTH))
+    with _literal_stage(_LiteralStage.FINAL_NORM, ref):
+        final = rms(ref, x, checkpoint.vector("model.norm.weight", WIDTH))
+    with _literal_stage(_LiteralStage.TIED_HEAD, ref):
+        return checkpoint.project(final[len(prefix) - 1:len(prefix)], embedding, VOCAB)[0]
 
 
 def run(snapshot):
