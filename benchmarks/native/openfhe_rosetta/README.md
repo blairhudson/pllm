@@ -1254,6 +1254,43 @@ cleanup checks, swapouts stayed at 92,303,281, and all 355 installed
 OpenFHE pins matched. The detached checkout and disposable build directory
 were removed. Local build logs: `target/rosetta-diagnostic-native.rxza4chy/`.
 
+The corrected packet passed all six expected outcomes at clean detached
+`0c27031330fb05accc6af2db95f867a48c8c0476`. The fix renamed only the two
+residual variables and their references; the scoped diff check, 8,192-phase
+Python reference and public signed-effect controls passed. Pinned serial
+OpenFHE and CRT Release builds took 11.960 s and 0.746 s, respectively;
+locked/offline Rust 1.85.1 `-j1` took 43.722 s.
+
+| Arm | Exit | Wall (s) | Peak sampled group RSS (B) |
+| --- | ---: | ---: | ---: |
+| Positive | 0 | 76.766 | 117,211,136 |
+| Substituted predecessor | 1 | 38.135 | 112,328,704 |
+| Cross-epoch replay | 1 | 38.254 | 112,181,248 |
+| Late epoch-two KSK corruption | 1 | 77.433 | 117,522,432 |
+| Substituted terminal frame | 1 | 76.314 | 117,489,664 |
+| Replayed terminal header | 1 | 76.556 | 117,211,136 |
+
+The positive status required both genuine epochs: 10,440 authenticated
+rotation rows, exact 4,096 accumulator, 2,049 extraction and 1,306 return
+words per epoch, then exact final subtraction and the sole private opening.
+The owner's threshold and nearest-grid checks passed; only the fixed
+success line appeared, with empty stderr. Each fault exited with empty
+stdout and only its fixed refusal on stderr. Predecessor and cross-epoch
+replay refused before epoch-two sampling; the late KSK and both terminal
+binding faults refused before opening.
+
+Group RSS sums simultaneous launcher and native descendants, excludes host
+page cache, and peaked at 112.08 MiB. Each positive rotation backing was
+342,097,920 B logical; the two KSK backings were 78,784,632 B and
+78,264,658 B logical. The positive arm's largest sampled live allocation
+was 358,612,992 B; the sum of sampled file peaks across both epochs was
+884,015,104 B (843.06 MiB), below the separately charged 864 MiB reserve.
+This sum is an allocation observation, not a cache residency measurement.
+The 180 s and 3 GiB limits held, free+inactive stayed above 3.844 GiB,
+pressure was normal, and swapouts stayed at 92,303,281. Roles, backings,
+detached checkout and disposable builds retired; all 355 installed OpenFHE
+pins matched. Local logs: `target/rosetta-diagnostic-native.1xuptpcq/`.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
