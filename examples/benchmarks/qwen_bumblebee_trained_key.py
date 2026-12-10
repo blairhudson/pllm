@@ -214,7 +214,7 @@ def _source_digest(value):
     return value
 
 
-def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None):
+def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None, include_norm=False):
     from pllm.runtime import source_io
 
     if expected_source_digest is not None:
@@ -264,7 +264,8 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None):
             raise ValueError("bounded K source digest differs from independently supplied pin")
         accounting["verified_source_sha256"] = expected_source_digest
     accounting["config_read_bytes"] = config_identity[9]
-    return _normalize(inputs, gamma, config["rms_norm_eps"]), weights, bias, accounting
+    staged = _normalize(inputs, gamma, config["rms_norm_eps"]), weights, bias, accounting
+    return (*staged, gamma) if include_norm else staged
 
 
 def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None, digest=None,

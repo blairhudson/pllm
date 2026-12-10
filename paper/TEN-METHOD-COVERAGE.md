@@ -956,6 +956,54 @@ and error tolerance for the declared 896-input/128-output geometry and
 five positions, then actual local admission and trained oracle/noise
 checks. The generated profile is unavailable from the trained CLI.
 
+**Frozen CPU precision diagnostic (trained execution pending).** The isolated
+`pllm.bumblebee.layer0-k.clear.v1` diagnostic stages the same digest-bound
+source and compares three clear calculations over the same five positions:
+
+- **Fixed:** smallest public dyadic step `2^e` with `e` in `[-24,16]` that
+  covers `sqrt(896) * max(abs(gamma)) * (1 + 2^-16)` in codes `[-127,127]`.
+  Select 8–4 RoPE fraction bits per public position.
+- **Restricted:** smallest dyadic floor on that same grid allowing 8–5
+  fraction bits at every position using only public weights and bias. Use
+  adaptive `max(abs(x))/127` locally for nonzero rows; refuse underfloor
+  rather than changing precision. Exact zero rows use the public floor.
+  Both profiles check the gamma-weighted RMSNorm domain locally, with
+  zero gamma requiring zero activation.
+- **High-precision Q8:** adaptive Q8 dot product with float64 dequantization,
+  original bias and float64 RoPE; a quality comparator without BFV limits.
+
+Both candidate profiles use ties-to-even without clipping and widened
+`127 * sum(abs(d*w + c*w_partner))` plus the public encoded-bias envelope.
+They compare all 640 signed codes with a scalar integer oracle. Independent
+scalar float64 projection and RoPE provide the quality reference. The
+slice-only screens are NRMSE ≤ 5%, maximum error / reference RMS ≤ 25%,
+and NRMSE ≤ comparator NRMSE + 1 percentage point. A zero reference
+requires exact zero. Only aggregate metrics, aggregate error contributions
+(activation, weight, bias, rotation), public schedule, or a fixed refusal
+category are published. Source, oracle and resource faults withhold the
+report. No private scales, activations or codes are published.
+
+For one future authorized invocation, use the verified isolated `PYTHON`
+above, the clean frozen diagnostic source checkout, and a new `CLEAR_REPORT`
+in an existing directory:
+
+```sh
+env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+  "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_clear_diagnostic \
+    --expected-source-sha256 036ad42b96af14e6792fca23eb8aab6eebbb5b1ba976fa423883533050358c92 \
+    --output "$CLEAR_REPORT"
+```
+
+The diagnostic prices 988,097,824 B of source backing within the
+1,258,616,096 B staging phase, plus 16 MiB CPU scratch, 318,848,328 B
+margin and a 2 GiB host reserve: 3,741,725,288 B at entry.
+The existing 2 GiB ongoing reserve, 8 GiB sampled aggregate RSS cap,
+normal pressure and zero swap growth apply through publication.
+This command has no provider or BFV stage. It does not activate the
+trained BFV CLI or qualify its noise, accuracy, or quantizer parity.
+
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
 existing issuer returns two in-memory endpoints; it exposes no such

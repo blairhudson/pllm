@@ -84,7 +84,10 @@ def _generate(model, tokens):
     return [feedback.item(), decode.logits.argmax(dim=-1).item()]
 
 
-def _fixed_point_rotation(weight_codes, scales, cosine, sine, head_dim, *, extra_bound=None):
+def _fixed_point_rotation(weight_codes, scales, cosine, sine, head_dim, *, extra_bound=None,
+                          combined_support=False, minimum_bits=4):
+    if not 4 <= minimum_bits <= 8 or (combined_support and extra_bound is None):
+        raise ValueError("invalid public RoPE precision or support contract")
     if extra_bound is not None:
         signed_limit = MODULUS // 2
         if (not isinstance(extra_bound, np.ndarray)
@@ -111,12 +114,20 @@ def _fixed_point_rotation(weight_codes, scales, cosine, sine, head_dim, *, extra
     projection_bound = 127 * np.abs(weight_codes.astype(np.int64)).sum(axis=1)
     if extra_bound is not None:
         # The validated operands cap each weighted sum at < 2**40.
-        projection_bound += extra_bound.astype(np.int64)
-    for bits in (8, 7, 6, 5, 4):
+        extra_bound = extra_bound.astype(np.int64)
+        projection_bound += extra_bound
+    if combined_support:
+        weights = weight_codes.astype(np.int64)
+    for bits in range(8, minimum_bits - 1, -1):
         unit = 1 << bits
         diagonal = np.rint(cosine * scales / paired_scale * unit).astype(np.int64)
         cross = np.rint(sine * scales[other] / paired_scale * unit).astype(np.int64)
-        bound = np.max(np.abs(diagonal) * projection_bound + np.abs(cross) * projection_bound[other])
+        if combined_support:
+            combined = diagonal[..., None] * weights + cross[..., None] * weights[other]
+            bound = np.max(127 * np.abs(combined).sum(axis=-1)
+                           + np.abs(diagonal) * extra_bound + np.abs(cross) * extra_bound[other])
+        else:
+            bound = np.max(np.abs(diagonal) * projection_bound + np.abs(cross) * projection_bound[other])
         if 2 * bound < MODULUS:
             break
     else:

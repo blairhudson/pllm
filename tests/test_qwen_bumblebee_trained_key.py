@@ -95,6 +95,97 @@ def pinned_sparse_source(sparse_staged_source, monkeypatch):
     return create
 
 
+def _clear_diagnostic_fixture():
+    x = np.zeros((5, 896), dtype=np.float32)
+    w = np.zeros((128, 896), dtype=np.float32)
+    bias = np.zeros(128, dtype=np.float32)
+    gamma = np.ones(896, dtype=np.float32)
+    x[:, 0] = 1
+    w[:, 0] = 1
+    return x, w, bias, gamma
+
+
+def test_clear_precision_profiles_oracle_zero_and_no_fallback():
+    from examples.benchmarks import qwen_bumblebee_clear_diagnostic as clear
+
+    x, w, bias, gamma = _clear_diagnostic_fixture()
+    report = clear.diagnose(x, w, bias, gamma)
+    assert report["shape"] == [1, 2, 5, 64]
+    assert report["thresholds"] == {"nrmse": 0.05, "max_over_reference_rms": 0.25, "nrmse_delta": 0.01}
+    fixed, restricted = report["profiles"].values()
+    assert fixed["public_scale_floor"] == .25 and restricted["public_scale_floor"] == 2**-24
+    assert fixed["exact_codes"] == restricted["exact_codes"] == 640
+    assert min(restricted["fraction_bits"]) >= 5
+    assert set(fixed["max_abs_error_parts"]) == {"activation", "weight", "bias", "rotation"}
+    x[:, 0] = .125
+    profiles = clear.diagnose(x, w, bias, gamma)["profiles"]
+    assert profiles["fixed"] == {"status": "accuracy"}
+    assert profiles["restricted"]["status"] == "pass"
+    x[0, 0] = 2**-24
+    assert clear.diagnose(x, w, bias, gamma)["profiles"]["restricted"] == {"status": "underfloor"}
+    x.fill(0)
+    zero = clear.diagnose(x, w, bias, gamma)
+    assert zero["high_precision_q8"] == {"nrmse": 0, "max_over_reference_rms": 0}
+    assert all(p["exact_codes"] == 640 for p in zero["profiles"].values())
+    np.testing.assert_array_equal(clear._codes(np.array([-1.5, -.5, .5, 1.5]), 1.), [-2, 0, 0, 2])
+    with pytest.raises(clear.ProfileRefusal, match="code_range"):
+        clear._codes(np.array([127.5]), 1.)
+    bias.fill(np.finfo(np.float32).max)
+    assert all(p == {"status": "public_wrap"} for p in clear.diagnose(x, w, bias, gamma)["profiles"].values())
+    bias.fill(0)
+    gamma[0] = 0
+    x[0, 0] = 1
+    with pytest.raises(ValueError, match="outside RMSNorm domain"):
+        clear.diagnose(x, w, bias, gamma)
+
+
+def test_clear_combined_box_support_matches_extreme_codes():
+    import itertools
+
+    weights = np.array([[127, -127], [127, -127]], dtype=np.int8)
+    extra = np.array([1, 2])
+    rotation, _, _, _, bound = trained.linear._fixed_point_rotation(
+        weights, np.ones(2), np.ones(2), np.ones(2), 2,
+        extra_bound=extra, combined_support=True,
+    )
+    diagonal, cross, partner = rotation
+    extreme = 0
+    for x0, x1, b0, b1 in itertools.product((-127, 127), (-127, 127), (-1, 1), (-2, 2)):
+        unrotated = weights.astype(np.int64) @ [x0, x1] + [b0, b1]
+        extreme = max(extreme, int(np.max(np.abs(diagonal * unrotated + cross * unrotated[partner]))))
+    assert extreme == bound
+
+
+def test_clear_source_pin_and_late_oracle_failure_publish_nothing(
+        tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch):
+    from examples.benchmarks import qwen_bumblebee_clear_diagnostic as clear
+
+    shard, _ = pinned_sparse_source()
+    pin = _independent_k_source_pin(shard)
+    out = tmp_path / "clear-report.json"
+    monkeypatch.setattr(trained, "_run_projection", lambda *_a, **_kw: pytest.fail("BFV started"))
+    monkeypatch.setattr(sys, "argv", ["clear", "--output", str(out), "--expected-source-sha256", "1" * 64])
+    with pytest.raises(ValueError, match="independently supplied pin"):
+        clear.main()
+    assert not out.exists()
+    monkeypatch.setattr(sys, "argv", ["clear", "--output", str(out), "--expected-source-sha256", pin])
+    original = clear._scalar_key
+
+    def final_lane(position, lane, *args):
+        return original(position, lane, *args) + (position == 4 and lane == 127)
+
+    monkeypatch.setattr(clear, "_scalar_key", final_lane)
+    with pytest.raises(RuntimeError, match="integer oracle disagreement"):
+        clear.main()
+    assert not out.exists() and not list(tmp_path.glob(".clear-report.json*"))
+    monkeypatch.setattr(clear, "_scalar_key", original)
+    clear.main()
+    result = json.loads(out.read_bytes())
+    assert result["complete"] and result["source_sha256"] == pin
+    assert result["resource_quote"]["launch_available_bytes"] == 3_741_725_288
+    assert set(result["profiles"]) == {"fixed", "restricted"}
+
+
 def _public_rope_fixture():
     weights = np.full((trained.CHANNELS, trained.WIDTH), 127 / 128, dtype=np.float32)
     bias = np.full(trained.CHANNELS, 3_000_000 / 8192, dtype=np.float32)
