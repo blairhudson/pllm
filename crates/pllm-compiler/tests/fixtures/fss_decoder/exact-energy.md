@@ -321,6 +321,94 @@ RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j 1 \
   -p pllm-compiler exact_energy_completion_owned_sources_masks_and_retirement -- --nocapture
 ```
 
-The generated Python reference suite passed (19 tests). This native packet has
-not been built or run; whole-topology admission and trained completion remain
-unqualified.
+The generated Python reference suite passed (19 tests). Frozen native commit
+`ef1c7a02` passed (one test, six cases, 72.91 s). It checked accepted RMS
+parity and both selections; active, padding and late-feedback refusals
+withheld both final outputs. Completed walks used 4,037 one-use records per
+holder with three disjoint file-backed source owners. Replay and finish faults
+closed and drained the transport queues without returning a client result.
+The fixture reported 67 kernels, 1,088 source disk bytes per owner and
+270,336 replay-guard bytes per holder. The compiler's 16,455,462-byte
+reservation is a logical quote for this fixture, not observed RSS or the
+batch/window peak. The fixture uses the scalar admit/transport harness.
+Cleanup passed, swapouts were unchanged, and the slot was released
+(`target/fusefss-ef1c7a02.wycP2dfI/validation.log`).
+
+## Full-geometry quote-only gate
+
+The `exact_energy_full_geometry_quote_only` test freezes the source-independent
+part of the candidate quote under the separate generated exact-energy identity.
+The SDK must reject that identity. For layout only the test reuses the checked
+SDK preflight with public Qwen geometry: width 896, tied vocabulary 151,936,
+24 layers, 49 RMS sites, two padded rows at each of two selections, active
+prefixes 1 then 2. All 196 protected RMS visits are priced, including padding.
+The layout yields 3,973,580,800 bytes of certified Q12 files and row statistics
+per owner, or 11,920,742,400 bytes for dealer plus both holders. The native
+source ingestion and compile/preparation phase bounds are separate from the
+whole-request transport peak. The test prints the fixed batch plus frozen
+receive charges and the remaining cap for a kernel using Wavefront receive.
+
+Next runnable **geometry-only** command, after the native slot is free, with
+`CARGO_TARGET_DIR` pointed at a fresh disposable path:
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler --lib exact_energy_full_geometry_quote_only -- --nocapture
+```
+
+**Missing input for a complete quote:** a sealed, immutable full-width
+public source (or a separately implemented and validated quote-only
+certificate interface). `Program` still consumes recorded producer energies
+and re-admits each changed RMS against actual Q12 gamma. The tree establishes
+the accepted input energy ceiling, but it does not establish the output energy
+after the signed-floor affine multiplication or the zero fallback. The
+embedding range and maximum row energy must cover token zero and all possible
+feedback IDs. Recompute the `energy.rs` ledger through the gamma and
+gamma-scaled projection certificates, projection/bias bounds, RoPE,
+attention, MLP, residual producers, and the final tied head. Those facts
+depend on immutable coefficient values, with any needed reads on the same
+bound source. Neither the legacy coordinate-clipped ledger nor identity
+gamma/zero body values can stand in for the pinned source. A generated
+full-width source could qualify its own bound quote only.
+
+**Required complete quote path:** reuse the funded source qualification
+lifetime from `examples/papers/fusefss_resource_quote.py` and the real
+`Source`/`Program` compile and material visitor. The existing Python
+`describe_tensor` launcher cannot select the test-only profile; its
+`compare-linear` arms are legacy floors, and a completed description is not
+the transport scan. A separately bound candidate quote must call
+`admit_with_receive_diagnostic` with `BatchV1` and `FrozenWindow`, then pass
+the scan's scalar counts and window reservations to `price_transport`.
+Require compiler/scan record and kernel agreement and retain the first hard
+refusal. Partial counters cannot be used to price a complete tape. The
+geometry test does not mock this path or issue a transport admission record.
+
+* **Disk:** price each Decoder v2 tape with `MaterialTape.price` (maximum
+  packet, cumulative packet bytes and single whole-request record count; 40
+  bytes of framing per record). Add both full indexed guards and the source
+  cost above, plus 2 GiB free-space reserve. Before any tape/guard the exact
+  source-plus-reserve floor is 14,068,226,048 bytes. With the current 32 GiB
+  tape cap and actual last guard tier (2,214,592,512 bytes/holder at up to
+  `2^25` records), the cap envelope is 87,216,887,808 bytes; it cannot establish
+  fit or refusal. The all-tree substitution delta above is exact for the
+  isolated row kernels. Apply it to the whole-request count before rounding,
+  and reprice changed non-RMS kernels rather than assuming their counts.
+  Compare the complete quote to fresh free space on native `TMPDIR`; the
+  older 35.041 GB and 151.5 GB quotes do not establish fit.
+* **Peak:** use the scan's maximum live kernel bound: two worker owners,
+  dealer export, 16 frame-copy slots, Wavefront extra, and two native frozen
+  receive windows where used (8 records / 64 KiB each). Add three program
+  metadata and cache owners, two live-array owners, fixed admission slack,
+  and native plus Python batch-v1 overlap as in `transport_diagnostics.rs`.
+  Check the resulting 64 MiB combined cap; do not add batch or native receive
+  twice. Price Python receive/tape bridge and process owners using the
+  existing topology estimator; a static reservation cannot qualify 8 GiB
+  sampled aggregate RSS, 5 GiB launch / 1 GiB ongoing headroom or zero swapouts.
+* **Time:** the 5,400 s deadline leaves 2,040 s against the historical
+  ~3,360 s local generated estimate, before import/retirement and the new
+  work. The isolated tree delta alone gives ~263 s of serialization if both
+  tape bodies cross the dealer's shared 40 Mbps uplink, and a ~431 s
+  latency estimate for 10,780 extra serialized rounds at 40 ms RTT. These
+  are independent estimates. Use full scan counters and an ordinary timed
+  run (100/40 Mbps per party for WAN comparisons) to qualify elapsed time;
+  neither logical work units nor the generated debug test measures it.

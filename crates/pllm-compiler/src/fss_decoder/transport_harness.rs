@@ -13,5 +13,9 @@ macro_rules! transport_test_observer {
 
 include!("../../../pllm-runtime/src/fss_decoder/transport.rs");
 
+pub(super) fn quote_fixed_windows() -> (BatchResources, ReceiveResources) {
+    (BatchResources::new().unwrap(), ReceiveResources::new().unwrap())
+}
+
 #[path = "transport_tests.rs"]
 pub(super) mod tests;
