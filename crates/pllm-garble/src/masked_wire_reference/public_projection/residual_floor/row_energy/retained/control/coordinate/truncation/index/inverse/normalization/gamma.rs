@@ -1,4 +1,4 @@
-//! Retained generated public affine coefficient stage. Each principal scales
+//! Retained public affine coefficient stage. Each principal scales
 //! only its own first-floor words; a fresh GapARS converts Q24 back to Q12.
 use super::*;
 
@@ -11,7 +11,7 @@ const GAMMA: Staging = Staging {
 };
 
 /// From trusted local schedule metadata, never from an incoming record.
-/// `source` identifies the immutable generated source; `norm_site` is the
+/// `source` identifies the immutable public source; `norm_site` is the
 /// retained row's semantic operation ID.
 #[derive(Clone, Copy)]
 pub struct PublicGammaPin {
@@ -20,11 +20,11 @@ pub struct PublicGammaPin {
     pub commitment: [u8; 32],
 }
 
-/// Borrowed immutable public coefficients. Only the generated signed-i16
-/// floor-Q12, ordered-width, paired-custody profile is supported here.
+/// Borrowed immutable public signed-i16 floor-Q12 coefficients in lane order.
 pub struct PublicGamma<'a> {
     pin: PublicGammaPin,
     codes: &'a [i16; WIDTH],
+    energy_guard: Option<u64>,
 }
 
 impl<'a> PublicGamma<'a> {
@@ -34,21 +34,60 @@ impl<'a> PublicGamma<'a> {
         norm_site: [u8; 32],
         codes: &[i16; WIDTH],
     ) -> Result<[u8; 32], Error> {
+        Self::commitment_inner(source, norm_site, codes, None)
+    }
+
+    /// Commit coefficients against the authenticated producer's energy guard.
+    /// This does not attest checkpoint bytes or supply a producer capability.
+    pub fn commitment_at_guard(
+        source: [u8; 32],
+        norm_site: [u8; 32],
+        guard: u64,
+        codes: &[i16; WIDTH],
+    ) -> Result<[u8; 32], Error> {
+        Self::commitment_inner(source, norm_site, codes, Some(guard))
+    }
+
+    fn commitment_inner(
+        source: [u8; 32],
+        norm_site: [u8; 32],
+        codes: &[i16; WIDTH],
+        guard: Option<u64>,
+    ) -> Result<[u8; 32], Error> {
         if source == [0; 32] || norm_site == [0; 32] {
             return Err(Error::Context);
         }
-        let mut hash = Sha256::new()
-            .chain_update(b"pllm.sigma.generated-public-gamma.v1\0")
+        let (hash, normalized_bound) = if let Some(guard) = guard {
+            energy_limit(WIDTH, guard)?;
+            // If D is the lower endpoint of the inverse table bucket in
+            // units of 128, then 128 * E < D * 129 / 128. E is at least
+            // the admitted guard. Bound the largest inverse accordingly.
+            let square_limit = ((WIDTH as u128) << 48) * 129 / (u128::from(guard) * 128);
+            let inverse_bound = (square_limit.isqrt() as u64).min(native::TABLE_MAX);
+            (
+                Sha256::new()
+                    .chain_update(b"pllm.sigma.retained-public-gamma-energy-guard.v1\0")
+                    .chain_update(native::TABLE_SHA256)
+                    .chain_update(guard.to_le_bytes()),
+                (BOUND * inverse_bound).div_ceil(1 << SHIFT),
+            )
+        } else {
+            (
+                Sha256::new().chain_update(b"pllm.sigma.generated-public-gamma.v1\0"),
+                NORMALIZED_BOUND,
+            )
+        };
+        let mut hash = hash
             .chain_update(b"signed-i16-le-floor-q12|paired-retained-gapars50-12\0")
             .chain_update(source)
             .chain_update(norm_site)
             .chain_update((WIDTH as u64).to_le_bytes())
-            .chain_update(NORMALIZED_BOUND.to_le_bytes())
+            .chain_update(normalized_bound.to_le_bytes())
             .chain_update(PRODUCT_LIMIT.to_le_bytes());
         for &code in codes {
             // This absolute proof covers both signed endpoints, including the
             // extra unit that floor can add on the negative side.
-            if NORMALIZED_BOUND * u64::from(code.unsigned_abs()) >= PRODUCT_LIMIT {
+            if normalized_bound * u64::from(code.unsigned_abs()) >= PRODUCT_LIMIT {
                 return Err(Error::Domain);
             }
             hash.update(code.to_le_bytes());
@@ -57,10 +96,31 @@ impl<'a> PublicGamma<'a> {
     }
 
     pub fn bind(pin: PublicGammaPin, codes: &'a [i16; WIDTH]) -> Result<Self, Error> {
-        if Self::commitment(pin.source, pin.norm_site, codes)? != pin.commitment {
+        Self::bind_inner(pin, codes, None)
+    }
+
+    pub fn bind_at_guard(
+        pin: PublicGammaPin,
+        guard: u64,
+        codes: &'a [i16; WIDTH],
+    ) -> Result<Self, Error> {
+        Self::bind_inner(pin, codes, Some(guard))
+    }
+
+    fn bind_inner(
+        pin: PublicGammaPin,
+        codes: &'a [i16; WIDTH],
+        energy_guard: Option<u64>,
+    ) -> Result<Self, Error> {
+        if Self::commitment_inner(pin.source, pin.norm_site, codes, energy_guard)? != pin.commitment
+        {
             return Err(Error::Context);
         }
-        Ok(Self { pin, codes })
+        Ok(Self {
+            pin,
+            codes,
+            energy_guard,
+        })
     }
 
     fn scale(&self, tile: usize, words: &[u64]) -> Zeroizing<[u64; MAX_LANES]> {
@@ -91,6 +151,7 @@ impl GammaSchedule {
     fn new(
         row: Position,
         row_issuance: [u8; 32],
+        producer: Binding,
         previous: NormalizationPosition,
         predecessor: [u8; 32],
         gamma: &PublicGamma<'_>,
@@ -98,6 +159,11 @@ impl GammaSchedule {
         lanes: impl Iterator<Item = usize>,
     ) -> Result<Self, Error> {
         if gamma.pin.norm_site != row.operation
+            || gamma.energy_guard.is_some_and(|guard| {
+                !producer.managed
+                    || guard != producer.guard
+                    || Some(gamma.pin.source) != producer.public_source
+            })
             || [[0; 32], row_issuance, previous.issuance].contains(&next.issuance)
             || [[0; 32], previous.output_wire].contains(&next.output_wire)
         {
@@ -246,6 +312,7 @@ impl<'b, Link: ControlLink> AcceptedNormalization<'b, Link> {
         let schedule = GammaSchedule::new(
             row.position,
             row.issuance,
+            row.dealer.binding,
             self.0.position,
             self.0.binding,
             gamma,
@@ -309,6 +376,7 @@ impl<'b, Link: ControlLink> PendingNormalization<'b, Link> {
         let schedule = GammaSchedule::new(
             row.position,
             row.issuance,
+            row.input.binding,
             self.position,
             self.binding,
             gamma,
@@ -382,6 +450,72 @@ impl<Link: ControlLink> PendingGamma<'_, Link> {
     ) -> Result<(), Error> {
         self.predecessor.wait_for_retirement()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gamma_guard_must_match_retained_energy_owner() {
+    let source = [1; 32];
+    let site = [2; 32];
+    let guard = 15032;
+    let codes = [i16::MIN; WIDTH];
+    assert!(matches!(
+        PublicGamma::commitment(source, site, &codes),
+        Err(Error::Domain)
+    ));
+    assert!(matches!(
+        PublicGamma::commitment_at_guard(source, site, 0, &codes),
+        Err(Error::Domain)
+    ));
+    let commitment = PublicGamma::commitment_at_guard(source, site, guard, &codes).unwrap();
+    let pin = PublicGammaPin {
+        source,
+        norm_site: site,
+        commitment,
+    };
+    assert!(matches!(
+        PublicGamma::bind_at_guard(pin, guard + 1, &codes),
+        Err(Error::Context)
+    ));
+    let gamma = PublicGamma::bind_at_guard(pin, guard, &codes).unwrap();
+    let schedule = |producer_guard, public_source| {
+        GammaSchedule::new(
+            Position {
+                plan: [3; 32],
+                request: [4; 32],
+                session: [5; 32],
+                operation: site,
+                first_tensor_index: 0,
+                consumer: [6; 32],
+                use_ordinal: 0,
+            },
+            [7; 32],
+            Binding {
+                digest: [8; 32],
+                managed: true,
+                guard: producer_guard,
+                public_source,
+            },
+            NormalizationPosition {
+                issuance: [9; 32],
+                output_wire: [10; 32],
+            },
+            [11; 32],
+            &gamma,
+            GammaPosition {
+                issuance: [12; 32],
+                output_wire: [13; 32],
+            },
+            (0..TILES).map(tile_lanes),
+        )
+    };
+    assert!(schedule(guard, Some(source)).is_ok());
+    assert!(matches!(schedule(1, Some(source)), Err(Error::Context)));
+    assert!(matches!(
+        schedule(guard, Some([99; 32])),
+        Err(Error::Context)
+    ));
+    assert!(matches!(schedule(guard, None), Err(Error::Context)));
 }
 
 #[cfg(test)]

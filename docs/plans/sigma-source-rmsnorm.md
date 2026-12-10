@@ -62,9 +62,13 @@ The largest reachable `T` with the candidate guard is `4,103,703`, giving
 `|floor(x_i T / 4096)| <= 525,273,984`. Multiplying by any admitted gamma code
 gives a magnitude at most `17,212,177,907,712`, strictly below `2^48`; the
 first product also stays below `2^48`. These are whole-range results
-conditional on the input contract and candidate guard. The existing generated
-native gamma binding instead uses the whole-table maximum `502,196,753` and
-can admit only `|gamma_code| <= 4378` by that bound.
+conditional on the input contract and candidate guard. The legacy native gamma
+binding uses the whole-table maximum `502,196,753` and can admit only
+`|gamma_code| <= 4378`. The guarded binding instead derives a conservative
+inverse bound from `128 E < (129/128) D` and the producer's public guard.
+Both dealer and evaluator require a match against the retained producer's
+guard, source and semantic site before gamma material I/O. Its commitment
+also binds the ordered codes and inverse table digest.
 
 For an ideal real RMSNorm of the **same quantized inputs and gamma**, first-stage
 normalized error from the table and floor is bounded by
@@ -79,10 +83,23 @@ Zero, signed near-epsilon and larger generated rows also match that envelope
 against an independent high-precision mean-square RMSNorm formula. This bound
 does not compare against original floating activations or checkpoint outputs.
 
+## Local checkpoint comparison
+
+The source-only experiment loads the pinned trained gamma and compares the two
+cast orders on generated rows. Run from the repository root with
+`python -m benchmarks.research.sigma_source_rmsnorm <snapshot>`.
+The largest trained gamma magnitude is `3.25` (`13312` in Q12).
+
+| Generated row | Different lanes out of 896 | Max absolute error (Q12 codes) |
+| --- | ---: | ---: |
+| Zero | 0 | 0 |
+| Near epsilon | 639 | 32 |
+| Signed | 770 | 112 |
+| Endpoints | 0 | 0 |
+
 ## Blocker
 
-`c394d5e6` binds the generated-only `PublicGamma` contract. Managed
-fixed-link routing still uses the legacy one-code producer. There is no
+Managed fixed-link routing still uses the legacy one-code producer. There is no
 authenticated runtime handoff for the source pin, rounded checkpoint epsilon
 or a proof that the protected predecessor at this Qwen site fits the signed
 Q12 input envelope. The generated process adapter takes clear gate, up and
@@ -91,13 +108,6 @@ still give the dealer trained prompt-derived operands. The live path needs
 consuming, role-local producer backing, with no reconstruction at admission.
 Its range proof must cover the complete dot products, residual and first
 floor, or use a protected range check with an explicitly approved release
-contract. Observed clear row extrema cannot serve as the proof.
-
-The trained gamma reaches `3.25` (`13312` in Q12), outside the existing
-generated gamma admission bound. The managed schedule must bind the actual
-guard and source-bound gamma, and derive the product bound from the admitted
-positive energy range. The source-only experiment compares the two cast orders
-on generated rows with trained gamma; it can run from the repository root
-with `python -m benchmarks.research.sigma_source_rmsnorm <snapshot>`. Neither
-that comparison nor the fixed-point enclosure certifies trained request
-parity or enables activation.
+contract. Observed clear row extrema cannot serve as the proof. The source-only
+comparison and native generated fixture do not certify trained request parity
+or enable activation.

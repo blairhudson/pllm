@@ -208,7 +208,10 @@ fn owned_generated_rejects_wrong_source_site_projection_position_role_and_issuan
         produce(
             &projection,
             context,
-            EnergyProfile::Generated(pin.commitment),
+            EnergyProfile::Generated {
+                source: pin.source,
+                commitment: pin.commitment,
+            },
             &[0],
             &[0],
             &[0; WIDTH],

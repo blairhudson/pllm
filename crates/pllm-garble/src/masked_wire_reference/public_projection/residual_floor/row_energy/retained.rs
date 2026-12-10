@@ -82,14 +82,17 @@ impl GeneratedEnergyPin {
 #[derive(Clone, Copy)]
 enum EnergyProfile {
     Legacy,
-    Generated([u8; 32]),
+    Generated {
+        source: [u8; 32],
+        commitment: [u8; 32],
+    },
 }
 
 impl EnergyProfile {
     fn guard(self) -> u64 {
         match self {
             Self::Legacy => GUARD,
-            Self::Generated(_) => GENERATED_ENERGY_GUARD,
+            Self::Generated { .. } => GENERATED_ENERGY_GUARD,
         }
     }
 
@@ -102,7 +105,7 @@ impl EnergyProfile {
     fn addend_binding(self, projection_binding: [u8; 32]) -> [u8; 32] {
         match self {
             Self::Legacy => projection_binding,
-            Self::Generated(commitment) => Sha256::new()
+            Self::Generated { commitment, .. } => Sha256::new()
                 .chain_update(b"pllm.sigma.generated-rmsnorm-addend.v1\0")
                 .chain_update(projection_binding)
                 .chain_update(commitment)
@@ -162,6 +165,8 @@ pub struct Admission<'b> {
 struct Binding {
     digest: [u8; 32],
     managed: bool,
+    guard: u64,
+    public_source: Option<[u8; 32]>,
 }
 
 impl<'b> Admission<'b> {
@@ -199,7 +204,10 @@ impl<'b> Admission<'b> {
             return Err(Error::Context);
         }
         Ok(Self {
-            profile: EnergyProfile::Generated(pin.commitment),
+            profile: EnergyProfile::Generated {
+                source: pin.source,
+                commitment: pin.commitment,
+            },
             ..Self::new(position, projection, principal, budget)
         })
     }
@@ -473,9 +481,13 @@ fn bind(
         .chain_update(BOUND.to_le_bytes())
         .chain_update(profile.guard().to_le_bytes())
         .chain_update(limit.to_le_bytes());
-    if let EnergyProfile::Generated(commitment) = profile {
-        hash.update(commitment);
-    }
+    let public_source = match profile {
+        EnergyProfile::Legacy => None,
+        EnergyProfile::Generated { source, commitment } => {
+            hash.update(commitment);
+            Some(source)
+        }
+    };
     if let Some(issuance) = issuance {
         hash.update(b"pllm.masked-wire.managed-issuance.v1\0");
         hash.update(issuance);
@@ -484,6 +496,8 @@ fn bind(
     Binding {
         digest: wire.binding,
         managed: issuance.is_some(),
+        guard: profile.guard(),
+        public_source,
     }
 }
 

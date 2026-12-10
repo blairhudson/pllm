@@ -228,16 +228,18 @@ both gamma receipts.
 
 For the guarded energy `16,376`, the independent integer oracle gives truncation
 `255`, lookup index `8141`, inverse code `3931097`, and first-floor row
-`[-1920, -960, 0, 959]` repeated 224 times. Public gamma and the second signed
-floor give `[-2053, 1026, 0, -480, 0, -1, 0, 959]` repeated 112 times. All 896
+`[-1920, -960, 0, 959]` repeated 224 times. The fixture binds gamma to the
+producer's source, site, and guard, with generated coefficients that include
+Q12 codes `13312` and `-32768`. Public gamma and the second signed
+floor give `[-6240, 7680, 0, -480, 0, -1, 0, 959]` repeated 112 times. All 896
 lanes match; 224 differ from applying a single floor. The final signed
 little-endian `i64` row has SHA-256
-`e62c67dd5a1398d16d595cefd528c2e7b66cce5cf63ecfe26263d7cbf1657ece`.
+`b77392e0ea24af20298bf0724f276c4a76d9fe0492d0757ef311cb2bc2807865`.
 
 The late fault drops role 1's gamma receipt after role 0 stages. The dealer
 refuses acceptance and replay, neither evaluator emits terminal output,
 both children exit successfully, and all three reservation counters return to
-zero. Peak logical reservations were 2,690,764 B for the dealer and 1,327,918 B
+zero. Peak logical reservations were 2,691,036 B for the dealer and 1,328,190 B
 per evaluator. These are not RSS measurements.
 
 ```sh
@@ -248,7 +250,7 @@ CARGO_TARGET_DIR="$out/cargo" RUST_MIN_STACK=8388608 \
   -- --test-threads=1
 ```
 
-The retained filter passed 31 tests, with two child entry points ignored by the
-parent harness. Independent review cleared the generated, trusted-local-issuer
-fixture. This does not qualify a trained checkpoint, private gamma, or remote
-deployment.
+The broader `masked_wire_reference::public_projection` filter passed 39 tests,
+with two child entry points ignored by the parent harness. This covers the
+generated, trusted-local-issuer fixture. It does not qualify a trained
+checkpoint, private gamma, or remote deployment.

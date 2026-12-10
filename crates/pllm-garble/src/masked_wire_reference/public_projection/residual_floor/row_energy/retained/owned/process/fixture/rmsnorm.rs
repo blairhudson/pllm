@@ -5,7 +5,7 @@ use crate::masked_wire_reference::public_projection::residual_floor::row_energy:
     ProductPosition, PublicGamma, PublicGammaPin, TruncationPosition,
 };
 
-const GAMMA: [i16; 8] = [4378, -4378, 4095, -2047, 0, 1, -1, 4096];
+const GAMMA: [i16; 8] = [13312, -32768, 4095, -2047, 0, 1, -1, 4096];
 
 struct Successors {
     product: ProductPosition,
@@ -66,12 +66,18 @@ fn bind_gamma(schedule: Schedule, codes: &[i16; WIDTH]) -> Result<PublicGamma<'_
     if schedule.pin.source != source || schedule.position.operation != norm_site {
         return Err(Error::Context);
     }
-    PublicGamma::bind(
+    PublicGamma::bind_at_guard(
         PublicGammaPin {
             source,
             norm_site,
-            commitment: PublicGamma::commitment(source, norm_site, &gamma_codes())?,
+            commitment: PublicGamma::commitment_at_guard(
+                source,
+                norm_site,
+                GENERATED_ENERGY_GUARD,
+                &gamma_codes(),
+            )?,
         },
+        schedule.pin.guard,
         codes,
     )
 }
@@ -168,7 +174,7 @@ pub(super) fn compare(words: [u64; WIDTH], masks: &[u64]) {
         let gamma = i64::from(GAMMA[lane % GAMMA.len()]);
         let x = lane % floor.len();
         let expected = (first[x] * gamma).div_euclid(Q12);
-        assert_eq!(expected, [-2053, 1026, 0, -480, 0, -1, 0, 959][lane % 8]);
+        assert_eq!(expected, [-6240, 7680, 0, -480, 0, -1, 0, 959][lane % 8]);
         assert_eq!(
             signed(word.wrapping_sub(mask) & (RING - 1), OUTPUT_BITS),
             expected,
