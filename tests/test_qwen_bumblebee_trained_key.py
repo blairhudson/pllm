@@ -828,11 +828,27 @@ class _LiftLoopback:
 @pytest.mark.parametrize("late_fault", [False, True], ids=["terminal-parity", "last-lane-rollback"])
 def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypatch, late_fault):
     """In-process ownership control; readiness is not distributed atomic commit."""
+    _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, projected_query=False)
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_BFV_QK") != "1", reason="opt-in protected BFV QK composition")
+@pytest.mark.parametrize("late_fault", [False, True], ids=["terminal-qk", "last-q-lane-rollback"])
+def test_live_bfv_query_joins_resident_keys(pinned_sparse_source, monkeypatch, late_fault):
+    """Consume actual Q masks/decryptions without a rotated-Q terminal path."""
+    _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, projected_query=True)
+
+
+def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, projected_query):
     pytest.importorskip("tenseal")
     from pllm._native import generated_centered_lift_issue
     from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
     from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
     from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
+
+    if projected_query:
+        from multiprocessing import Pipe
+        from test_qwen_bumblebee_query_rope import _decode_client, _decode_provider, _generated_query, _plan, _scalar_decode
 
     pinned_sparse_source()
 
@@ -852,6 +868,9 @@ def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypa
     q_bounds = (((3, target),) * trained.DIM,) * 14
     operation = "generated.bfv.raw_qk"
     schedule = trained.SCHEDULE
+    if projected_query:
+        q_inputs, q_weights, q_scales, q_activation, q_bias = _generated_query()
+        rotation, q_bits, q_bias_codes, q_limits, q_units = _plan(q_weights, q_scales, q_activation[-1:], q_bias, (4,))
 
     async def run():
         loop = asyncio.get_running_loop()
@@ -874,7 +893,7 @@ def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypa
             def advance(self, frame):
                 self.steps += 1
                 if (late_fault and self.role == 0 and self.steps == 2
-                        and self.address == (bindings[-1].operation(), trained.CHANNELS - 1)):
+                        and self.address == last_address):
                     corruptions.append(self.address)
                     frame = frame[:-1]
                 return self.inner.advance(frame)
@@ -926,29 +945,40 @@ def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypa
             return accept
 
         async def configure(activation, quantized_weights, plans):
-            nonlocal bindings, v_rows, q_shares
+            nonlocal bindings, v_rows, q_shares, query, score_operation, last_address
             bindings = handoff.bind_bfv_rows(
                 model, session, request, activation, quantized_weights, plans, target_scale=target, shift=shift,
             )
-            for binding in bindings:
-                binding.quote_query_heads(q_bounds, accumulator_bits=64)
+            operations = b"".join(binding.operation() for binding in bindings)
+            exchanges = 5 * (2 * trained.CHANNELS + 1) + 1
+            if projected_query:
+                lanes = tuple(zip(map(int, q_limits[0]), q_units[0], strict=True))
+                query = handoff.QueryPlan(bindings, lanes, generation=5)
+                operations += query.operation()
+                exchanges += 2 * len(lanes) + 1
+                score_operation = query.score_operation()
+                last_address = query.operation(), len(lanes) - 1
+            else:
+                for binding in bindings:
+                    binding.quote_query_heads(q_bounds, accumulator_bits=64)
+                last_address = bindings[-1].operation(), trained.CHANNELS - 1
             admissions.append((activation, quantized_weights, plans))
             fingerprints = tuple(sha256(bytes([role])).hexdigest() for role in (0, 1))
             commitment = SharedSessionCommitment(
                 session.hex(), "generated-bfv-lift", model.hex(), request.hex(),
-                sha256(b"".join(binding.operation() for binding in bindings)).hexdigest(),
-                fingerprints, 5 * (2 * trained.CHANNELS + 1) + 1,
+                sha256(operations).hexdigest(), fingerprints, exchanges,
             )
             dealer = ReferenceDealer(session.hex())
             v_rows = [dealer.split(np.full(trained.KEY_SHAPE, row + 1, dtype=np.int64),
                                    f"value.{row}", scale=target.denominator) for row in range(5)]
-            q_shares = dealer.split(q, "query", scale=target.denominator)
-            triples = dealer.multiplication_triples(shape, operation)
+            if not projected_query:
+                q_shares = dealer.split(q, "query", scale=target.denominator)
+            triples = dealer.multiplication_triples(shape, score_operation)
             incoming, outgoing = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
             sockets.extend((_LiftLoopback(incoming, outgoing), _LiftLoopback(outgoing, incoming)))
             for role, socket in enumerate(sockets):
                 inventory = LocalPreprocessingInventory(session.hex(), role, capacity=1)
-                inventory.add_triple(operation, triples[role])
+                inventory.add_triple(score_operation, triples[role])
                 inventories.append(inventory)
                 compute = SharedComputeParty(
                     PartyRuntime(session.hex(), role, burn_ledger=PreprocessingBurnLedger(capacity=1)),
@@ -958,10 +988,11 @@ def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypa
                     ),
                     inventory, max_opening_elements=int(np.prod(shape)),
                 )
-                owners.append(handoff.NativeKeyCache(compute, bindings))
+                owners.append(handoff.NativeKeyCache(compute, bindings, query=query))
             return sink(0), sink(1)
 
-        bindings = v_rows = q_shares = None
+        bindings = v_rows = q_shares = query = last_address = None
+        score_operation = operation
 
         def configure_from_projection(*args):
             return asyncio.run_coroutine_threadsafe(configure(*args), loop).result()
@@ -970,8 +1001,29 @@ def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypa
             return trained._run_projection(
                 normalized, weights, bias, schedule, owned=True, generated_sinks=configure_from_projection,
             )
+
+        async def project_query():
+            def query_sink(role):
+                def accept(residues):
+                    assert owners[role]._cache.party == role
+                    future = asyncio.run_coroutine_threadsafe(
+                        owners[role].consume_query(query, role, residues, take_endpoint), loop,
+                    )
+                    return future.result()
+                return accept
+
+            client, provider = Pipe()
+            with client, provider:
+                return await asyncio.gather(
+                    asyncio.to_thread(_decode_client, client, None, q_inputs[-1], rotation, q_bias_codes, None,
+                                      consume=query_sink(0)),
+                    asyncio.to_thread(_decode_provider, provider, None, q_weights, rotation, None,
+                                      consume=query_sink(1)),
+                    return_exceptions=True,
+                )
+
         try:
-            if late_fault:
+            if late_fault and not projected_query:
                 with pytest.raises(ValueError, match="centered lift:"):
                     await asyncio.to_thread(project)
                 assert set(failures) == {0, 1}
@@ -989,15 +1041,34 @@ def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypa
                     assert row["masked_reply_noise_bits"] > 0 and row["terminal_only_bytes"] == 0
                     sizes = (135339, 135346) if row["phase"] == "prefill" else (135338, 135345)
                     assert (row["query_bytes"], row["reply_bytes"]) == sizes
-                output = await asyncio.gather(*(owner.raw_qk(q_shares[role], q_bounds, operation=operation)
-                                                for role, owner in enumerate(owners)))
-                completed = (tuple(row[0] for row in previous), output)
+                if projected_query:
+                    output = await project_query()
+                    if late_fault:
+                        assert isinstance(output[0], ValueError) and "centered lift:" in str(output[0])
+                        assert isinstance(output[1], EOFError)
+                        assert corruptions == [last_address]
+                        for role, owner in enumerate(owners):
+                            assert owner._next == 5
+                            assert all(old is actual for old, actual in
+                                       zip(previous[role], owner._cache.tensors(), strict=True))
+                            assert inventories[role].remaining == 0 and sockets[role].closed
+                            with pytest.raises(ValueError, match="owner unavailable"):
+                                owner.tensors()
+                    else:
+                        for result in output:
+                            if isinstance(result, BaseException):
+                                raise result
+                        completed = (None, output)
+                else:
+                    output = await asyncio.gather(*(owner.raw_qk(q_shares[role], q_bounds, operation=operation)
+                                                    for role, owner in enumerate(owners)))
+                    completed = (tuple(row[0] for row in previous), output)
         finally:
             for pair in pending.values():
                 for endpoint in pair.values():
                     endpoint.cancel()
             await asyncio.gather(*(owner.retire() for owner in owners))
-        assert not pending and not active and len(issued) == 640
+        assert not pending and not active and len(issued) == (1536 if projected_query else 640)
         assert all(socket.closed for socket in sockets)
         assert all(inventory.remaining == 0 for inventory in inventories)
         for owner in owners:
@@ -1022,8 +1093,20 @@ def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypa
             expected[0, head, row, lane] = round(Fraction(int(codes[0, head, row, lane]) * factor, 1 << shift))
         keys, output = completed
         assert expected.size == 640 and output[0].scale == output[1].scale == target.denominator ** 2
-        np.testing.assert_array_equal(reconstruct(*keys).view(np.int64), expected)
-        dot = [[sum(int(q[0, head, 0, lane]) * int(expected[0, head // 7, row, lane])
+        expected_q = q
+        if projected_query:
+            scalar_q = _scalar_decode(q_inputs[-1], q_weights, q_scales, q_activation[-1], q_bias, q_bits)
+            aligned = []
+            for channel, code in enumerate(scalar_q):
+                head, lane = divmod(channel, trained.DIM)
+                mate = head * trained.DIM + (lane + trained.DIM // 2) % trained.DIM
+                unit = Fraction(float(q_activation[-1])) * Fraction(float(max(q_scales[channel], q_scales[mate])))
+                factor = round(unit * (1 << shift) / (target * (1 << q_bits)))
+                aligned.append(round(Fraction(int(code) * factor, 1 << shift)))
+            expected_q = np.asarray(aligned).reshape(q.shape)
+        else:
+            np.testing.assert_array_equal(reconstruct(*keys).view(np.int64), expected)
+        dot = [[sum(int(expected_q[0, head, 0, lane]) * int(expected[0, head // 7, row, lane])
                     for lane in range(trained.DIM)) for row in range(5)] for head in range(14)]
         assert np.size(dot) == 70
         np.testing.assert_array_equal(reconstruct(*output).view(np.int64), np.array(dot)[None, :, None, :])

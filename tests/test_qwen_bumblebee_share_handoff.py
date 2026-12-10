@@ -3,6 +3,7 @@ from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -120,6 +121,54 @@ def test_public_gqa_bounds_match_per_head_kv_geometry(plan):
         plan.quote_query_heads(query, accumulator_bits=2)
     with pytest.raises(ValueError, match="invalid generated K binding"):
         replace(plan, lanes=plan.lanes[:-1])
+
+
+def test_query_plan_binds_full_k_schedule_and_exact_q_units(plan):
+    keys = tuple(replace(plan, phase=phase, position=position) for phase, position in key.SCHEDULE)
+    lanes = ((3, Fraction(1, 4)),) * (14 * key.DIM)
+    query = handoff.QueryPlan(keys, lanes, generation=5)
+    assert query.aligned_heads() == (((2, Fraction(1, 2)),) * key.DIM,) * 14
+    assert query.operation() not in {row.operation() for row in keys}
+    adjusted = replace(query, lanes=((3, Fraction(251, 1000)),) + lanes[1:])
+    assert adjusted.aligned_heads() == query.aligned_heads()
+    assert adjusted.operation() != query.operation()
+    changed_key = replace(keys[0], lanes=((3, Fraction(1, 2)),) + keys[0].lanes[1:])
+    assert replace(query, keys=(changed_key, *keys[1:])).operation() != query.operation()
+    with pytest.raises(ValueError, match="generation"):
+        replace(query, generation=4)
+    with pytest.raises(ValueError, match="identities"):
+        replace(query, keys=(replace(keys[0], request=b"x" * 32), *keys[1:]))
+    with pytest.raises(ValueError, match="centered BFV range"):
+        replace(query, lanes=((key.MODULUS, Fraction(1, 4)),) + lanes[1:])
+
+
+def test_query_refuses_uncommitted_resident_generation(plan):
+    keys = tuple(replace(plan, phase=phase, position=position) for phase, position in key.SCHEDULE)
+    query = handoff.QueryPlan(keys, ((3, Fraction(1, 4)),) * (14 * key.DIM), generation=len(keys))
+    events = []
+
+    async def close():
+        events.append("close")
+
+    commitment = SimpleNamespace(
+        model_fingerprint=plan.plan.hex(), session_id=plan.session.hex(), graph_fingerprint=plan.request.hex(),
+        scale_fingerprint=sha256(b"".join(binding.operation() for binding in keys) + query.operation()).hexdigest(),
+    )
+    owner = handoff.NativeKeyCache(SimpleNamespace(
+        peer=SimpleNamespace(state=SimpleNamespace(commitment=commitment, abort=events.append), close=close),
+        runtime=SimpleNamespace(session_id=plan.session.hex(), party=0),
+        preprocessing=SimpleNamespace(cancel=lambda: events.append("cancel")),
+    ), keys, query=query)
+    row = np.zeros((1, 14 * key.DIM), dtype=key.linear.SHARE_DTYPE)
+
+    def refuse_endpoint(*_):
+        pytest.fail("uncommitted resident generation reached lift")
+
+    with pytest.raises(ValueError, match="resident generation"):
+        asyncio.run(owner.consume_query(query, 0, row, refuse_endpoint))
+    assert events == ["generated Q join failed", "cancel", "close"]
+    with pytest.raises(ValueError, match="owner unavailable"):
+        asyncio.run(owner.consume_query(query, 0, row, refuse_endpoint))
 
 
 class _Socket:

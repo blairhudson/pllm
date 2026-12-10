@@ -6,6 +6,7 @@ import multiprocessing
 import os
 from pathlib import Path
 import struct
+from contextlib import nullcontext
 from tempfile import TemporaryDirectory
 from time import monotonic
 
@@ -13,6 +14,7 @@ import numpy as np
 import pytest
 
 from examples.benchmarks import qwen_bumblebee_linear as linear
+from examples.benchmarks.qwen_bumblebee_share_handoff import QUERY_BLOCKS as BLOCKS
 from examples.benchmarks import qwen_bumblebee_coefficient_pair as coefficient
 from pllm.runtime import coefficient_repacking as packing
 from pllm.runtime.framing import FrameError, decode_frame, encode_frame
@@ -25,7 +27,6 @@ WIDTH = HEADS * DIM
 MODULUS = linear.MODULUS
 TARGET, SHIFT = Fraction(1, 4096), 20
 DECODE = 4
-BLOCKS = ((0, 256), (256, 256), (512, 256), (768, 128))
 WIRE_BYTES = dict(zip((None, *BLOCKS), (135265, 135265, 135267, 135267, 135266), strict=True))
 NOISE = struct.Struct("!4I")
 ROLE_BYTES = WIDTH * linear.SHARE_DTYPE.itemsize
@@ -33,6 +34,10 @@ ROLE_BYTES = WIDTH * linear.SHARE_DTYPE.itemsize
 
 @pytest.fixture
 def generated_query():
+    return _generated_query()
+
+
+def _generated_query():
     rng = np.random.default_rng(519)
     inputs = rng.integers(-127, 128, (5, WIDTH), dtype=np.int64)
     weights = rng.integers(-7, 8, (WIDTH, WIDTH), dtype=np.int64)
@@ -209,11 +214,11 @@ def test_generated_q_decode_cohort(fault):
         assert _decode_replies(receive) == [payload] * len(BLOCKS)
 
 
-def _decode_provider(peer, terminal, weights, rotation, fault):
+def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
-    with peer, terminal, TemporaryDirectory(prefix="bumblebee-q-provider-") as scratch:
+    with peer, terminal if terminal is not None else nullcontext(), TemporaryDirectory(prefix="bumblebee-q-provider-") as scratch:
         path = Path(scratch)
         parameters = coefficient.load_frame(
             seal.EncryptionParameters(seal.SCHEME_TYPE.BFV), None, coefficient._receive(peer, coefficient.PARAMS_BYTES),
@@ -247,13 +252,17 @@ def _decode_provider(peer, terminal, weights, rotation, fault):
                 return
         if not peer.poll(linear.TIMEOUT) or peer.recv_bytes(1) != b"\x01":
             raise RuntimeError("client did not accept the Q cohort")
-        terminal.send_bytes(linear._rotate_codes(masks, *rotation).astype(linear.SHARE_DTYPE).tobytes())
+        rotated = linear._rotate_codes(masks, *rotation).astype(linear.SHARE_DTYPE)
+        if consume is None:
+            terminal.send_bytes(rotated.tobytes())
+        else:
+            return consume(rotated)
 
 
-def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault):
+def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consume=None):
     from tenseal import sealapi as seal
 
-    with peer, terminal, TemporaryDirectory(prefix="bumblebee-q-client-") as scratch:
+    with peer, terminal if terminal is not None else nullcontext(), TemporaryDirectory(prefix="bumblebee-q-client-") as scratch:
         path = Path(scratch)
         parameters = seal.EncryptionParameters(seal.SCHEME_TYPE.BFV)
         parameters.set_poly_modulus_degree(packing.DEGREE)
@@ -291,9 +300,12 @@ def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault):
                 payload, seal, context, decryptor, path, count,
             )
             noise.append(budget)
-        rotated = linear._rotate_codes((shares + bias_codes) % MODULUS, *rotation)
+        rotated = linear._rotate_codes((shares + bias_codes) % MODULUS, *rotation).astype(linear.SHARE_DTYPE)
         peer.send_bytes(b"\x01")
-        terminal.send_bytes(NOISE.pack(*noise) + rotated.astype(linear.SHARE_DTYPE).tobytes())
+        if consume is None:
+            terminal.send_bytes(NOISE.pack(*noise) + rotated.tobytes())
+        else:
+            return consume(rotated)
 
 
 def _scalar_decode(inputs, weights, scales, activation_scale, bias, bits):

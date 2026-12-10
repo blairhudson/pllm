@@ -111,6 +111,57 @@ def key_frame(binding, role, local_residues):
     return encode_frame(_header(binding, role), local_residues.tobytes())
 
 
+QUERY_BLOCKS = ((0, 256), (256, 256), (512, 256), (768, 128))
+
+
+@dataclass(frozen=True)
+class QueryPlan:
+    """One generated decode query against a committed resident K generation."""
+
+    keys: tuple[KeyPlan, ...]
+    lanes: tuple[tuple[int, Fraction], ...]
+    generation: int
+
+    def __post_init__(self):
+        if (type(self.keys) is not tuple or type(self.lanes) is not tuple
+                or any(type(lane) is not tuple for lane in self.lanes)
+                or tuple((k.phase, k.position) for k in self.keys) != key.SCHEDULE
+                or type(self.generation) is not int or self.generation != len(self.keys)
+                or len(self.lanes) != _QUERY_HEADS * key.DIM):
+            raise ValueError("invalid generated Q schedule, generation or geometry")
+        decode = self.keys[-1]
+        identity = decode.plan, decode.session, decode.request, decode.target_scale, decode.shift
+        if any((k.plan, k.session, k.request, k.target_scale, k.shift) != identity for k in self.keys):
+            raise ValueError("generated Q and resident K identities differ")
+        for k in self.keys:
+            k.quote_query_heads(self.heads(self.lanes), accumulator_bits=64)
+
+    @staticmethod
+    def heads(lanes):
+        return tuple(lanes[i:i + key.DIM] for i in range(0, len(lanes), key.DIM))
+
+    def operation(self):
+        decode = self.keys[-1]
+        data = [
+            "generated.bfv.decode_query.v1", self.generation, decode.position, _QUERY_HEADS, key.DIM,
+            QUERY_BLOCKS,
+            [k.operation().hex() for k in self.keys],
+            [[bound, scale.numerator, scale.denominator] for bound, scale in self.lanes],
+        ]
+        return sha256(json.dumps(data, separators=(",", ":")).encode()).digest()
+
+    def score_operation(self):
+        return f"{self.operation().hex()}.raw_qk"
+
+    def aligned_heads(self):
+        decode = self.keys[-1]
+        return self.heads(tuple(
+            (round(Fraction(bound * common_scale_factor(scale, decode.target_scale, decode.shift),
+                            1 << decode.shift)), decode.target_scale)
+            for bound, scale in self.lanes
+        ))
+
+
 @dataclass(frozen=True)
 class LocalKeyRow:
     binding: KeyPlan
@@ -154,29 +205,39 @@ class KeyHandoff:
         binding = self._binding
         operation = self._header["operation"]
         role = self._header["role"]
-        words = bytearray()
-        for lane, (residue, (_, scale)) in enumerate(zip(residues, binding.lanes, strict=True)):
-            factor = common_scale_factor(scale, binding.target_scale, binding.shift)
-            word = await lift_lane(
-                role, int(residue), key.MODULUS, factor, binding.shift,
-                {"plan": binding.plan, "session": binding.session, "operation": operation,
-                 "first_tensor_index": lane},
-            )
-            if type(word) is not int or not 0 <= word < 1 << 64:
-                raise ValueError("centered lift returned an invalid local ring64 share")
-            words += word.to_bytes(8, "little")
-        return LocalKeyRow(binding, role, bytes(words))
+        words = await _lift_residues(binding, operation, binding.lanes, role, residues, lift_lane)
+        return LocalKeyRow(binding, role, words)
+
+
+async def _lift_residues(binding, operation, lanes, role, residues, lift_lane):
+    words = bytearray()
+    for lane, (residue, (_, scale)) in enumerate(zip(residues, lanes, strict=True)):
+        factor = common_scale_factor(scale, binding.target_scale, binding.shift)
+        word = await lift_lane(
+            role, int(residue), key.MODULUS, factor, binding.shift,
+            {"plan": binding.plan, "session": binding.session, "operation": operation,
+             "first_tensor_index": lane},
+        )
+        if type(word) is not int or not 0 <= word < 1 << 64:
+            raise ValueError("centered lift returned an invalid local ring64 share")
+        words += word.to_bytes(8, "little")
+    return bytes(words)
 
 
 class NativeKeyCache:
     """Generated-only role-local centered lift and shared KV append."""
 
-    def __init__(self, compute, bindings):
+    def __init__(self, compute, bindings, *, query=None):
         self._bindings = tuple(bindings)
         schedule = tuple((binding.phase, binding.position) for binding in self._bindings)
         if not schedule or schedule != key.SCHEDULE[:len(schedule)]:
             raise ValueError("generated KV schedule must be a nonempty benchmark prefix")
         commitment = compute.peer.state.commitment
+        operations = b"".join(binding.operation() for binding in self._bindings)
+        if query is not None:
+            if query.keys != self._bindings:
+                raise ValueError("generated Q commitment differs from resident K schedule")
+            operations += query.operation()
         if (
             any(
                 binding.plan.hex() != commitment.model_fingerprint
@@ -184,14 +245,15 @@ class NativeKeyCache:
                 or binding.request.hex() != commitment.graph_fingerprint
                 for binding in self._bindings
             )
-            or commitment.scale_fingerprint
-            != sha256(b"".join(binding.operation() for binding in self._bindings)).hexdigest()
+            or commitment.scale_fingerprint != sha256(operations).hexdigest()
         ):
             raise ValueError("generated KV peer commitment differs")
         self._compute = compute
         self._next = 0
         self._busy = False
         self._retired = False
+        self._query = query
+        self._query_spent = False
         self._cache = SharedKVCache(compute.runtime.session_id, compute.runtime.party, len(schedule))
 
     async def append(self, binding, frame, value, take_endpoint):
@@ -257,6 +319,41 @@ class NativeKeyCache:
         finally:
             endpoint.cancel()
 
+    async def consume_query(self, binding, role, residues, take_endpoint):
+        """Lift a complete local BFV Q cohort and score against its committed K."""
+        if self._busy or self._retired:
+            raise ValueError("generated Q owner unavailable")
+        self._busy = True
+        peer = self._compute.peer
+        try:
+            if (self._query_spent or binding is None or binding != self._query
+                    or binding.generation != self._next or type(role) is not int or role != self._cache.party):
+                raise ValueError("generated Q binding or resident generation differs")
+            self._query_spent = True
+            shape = (1, _QUERY_HEADS, 1, key.DIM)
+            if (type(residues) is not np.ndarray or residues.shape != (1, _QUERY_HEADS * key.DIM)
+                    or residues.dtype != key.linear.SHARE_DTYPE or np.any(residues >= key.MODULUS)):
+                raise ValueError("noncanonical generated Q residues")
+            decode = binding.keys[-1]
+            operation = binding.operation()
+            words = await _lift_residues(
+                decode, operation, binding.lanes, role, residues[0],
+                lambda *lane: self._lift_lane(take_endpoint, *lane),
+            )
+            query = SharedTensor(self._cache.session_id, operation.hex(), role,
+                                 np.frombuffer(words, dtype="<u8").reshape(shape), decode.target_scale.denominator)
+            if await peer.exchange("centered_lift.q_ready", operation.hex(), b"") != b"":
+                raise ValueError("invalid generated Q readiness frame")
+            return await self._raw_qk(query, binding.aligned_heads(), operation=binding.score_operation())
+        except BaseException:
+            self._retired = True
+            peer.state.abort("generated Q join failed")
+            self._compute.preprocessing.cancel()
+            await peer.close()
+            raise
+        finally:
+            self._busy = False
+
     def tensors(self):
         if self._busy or self._retired:
             raise ValueError("generated KV owner unavailable")
@@ -270,7 +367,13 @@ class NativeKeyCache:
         await self._compute.peer.close()
 
     async def raw_qk(self, query, query_lanes, *, operation):
-        keys, _ = self.tensors()
+        self.tensors()
+        if self._query is not None:
+            raise ValueError("generated Q join requires the committed residue consumer")
+        return await self._raw_qk(query, query_lanes, operation=operation)
+
+    async def _raw_qk(self, query, query_lanes, *, operation):
+        keys, _ = self._cache.tensors()
         if (query.session_id != keys.session_id or query.party != keys.party or query.scale != keys.scale
                 or query.shape != (1, _QUERY_HEADS, 1, key.DIM)):
             raise ValueError("generated raw QK binding differs")
