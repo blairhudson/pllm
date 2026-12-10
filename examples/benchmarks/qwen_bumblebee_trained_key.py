@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -162,8 +163,6 @@ def _checkpoint_files():
 
 def _pinned_qk_files(cache_root):
     """Identify only the two exact cache entries; never enumerate or parse cache metadata."""
-    import stat
-
     from pllm.runtime.source_io import _stat_identity
 
     if not cache_root.is_absolute() or ".." in cache_root.parts:
@@ -179,7 +178,7 @@ def _pinned_qk_files(cache_root):
     def member_identity(name):
         entry = snapshot / name
         record = entry.lstat()
-        target = record
+        target_path, target = entry, record
         if stat.S_ISLNK(record.st_mode):
             link = os.readlink(entry)
             blobs = repo / "blobs"
@@ -189,12 +188,36 @@ def _pinned_qk_files(cache_root):
                     or any(char not in "0123456789abcdef" for char in blob)
                     or not stat.S_ISDIR(blobs.lstat().st_mode)):
                 raise ValueError("Q+K snapshot link must target a regular repository blob")
-            target = (blobs / blob).lstat()
+            target_path = blobs / blob
+            target = target_path.lstat()
         if not stat.S_ISREG(target.st_mode):
             raise ValueError("Q+K snapshot member must be a regular file")
-        return _stat_identity(record) + _stat_identity(target)
+        return target_path, _stat_identity(record) + _stat_identity(target)
 
-    return snapshot, member_identity("config.json"), member_identity("model.safetensors")
+    config, config_identity = member_identity("config.json")
+    _, shard_identity = member_identity("model.safetensors")
+    return snapshot, config, config_identity, shard_identity
+
+
+def _read_pinned_qk_config(path, identity, check_membership):
+    from pllm.runtime.source_io import _stat_identity
+
+    size = identity[9]
+    if not 0 < size <= STAGED_HEADER_LIMIT:
+        raise ValueError("Q+K config exceeds bounded read size")
+    check_membership()
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or _stat_identity(info) != identity[6:]:
+            raise ValueError("Q+K config changed before reading")
+        raw = os.read(fd, size)
+        if len(raw) != size or _stat_identity(os.fstat(fd)) != identity[6:]:
+            raise ValueError("Q+K config changed while reading")
+        check_membership()
+        return raw
+    finally:
+        os.close(fd)
 
 
 def _validate_checkpoint_config(config):
@@ -265,13 +288,13 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
         if whole_file_pins is None or cache_root is None:
             raise ValueError("Q+K staging requires a cache root and publisher config and shard pins")
         bound = _pinned_qk_files(cache_root)
-        root, config_identity, shard_identity = bound
+        root, config_path, config_identity, shard_identity = bound
         shard = root / "model.safetensors"
     else:
         root, shard = _checkpoint_files()
-        config_identity = source_io._checkpoint_identity(root / "config.json")
+        config_path = root / "config.json"
+        config_identity = source_io._checkpoint_identity(config_path)
         shard_identity = source_io._checkpoint_identity(shard)
-    config_path = root / "config.json"
     if shard_identity[9] != CHECKPOINT_BYTES:
         raise ValueError("checkpoint shard size changed before staging")
 
@@ -287,9 +310,10 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
             raise ValueError("checkpoint inventory or config identity changed")
 
     if include_query:
-        check_inventory()
-    config_bytes = source_io._read_range(config_path, config_identity, 0, config_identity[9],
-                                         limit=STAGED_HEADER_LIMIT)
+        config_bytes = _read_pinned_qk_config(config_path, config_identity, check_inventory)
+    else:
+        config_bytes = source_io._read_range(config_path, config_identity, 0, config_identity[9],
+                                             limit=STAGED_HEADER_LIMIT)
     config_pin = whole_file_pins[0] if whole_file_pins is not None else expected_config_digest
     if config_pin is not None and not compare_digest(sha256(config_bytes).hexdigest(), config_pin):
         raise ValueError("checkpoint config differs from publisher SHA-256")

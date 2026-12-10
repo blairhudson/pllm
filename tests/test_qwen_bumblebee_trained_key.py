@@ -636,7 +636,6 @@ def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitte
 ])
 def test_clear_qk_exact_cache_lookup(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, fault):
     from examples.benchmarks import qwen_bumblebee_clear_qk as audit
-    from pllm.runtime import source_io
 
     cache = tmp_path / "explicit-cache"
     source, _ = pinned_sparse_source()
@@ -680,16 +679,18 @@ def test_clear_qk_exact_cache_lookup(tmp_path, pinned_sparse_source, admitted_da
             admitted(scope)
             started.append(True)
 
-        def first_read(path, identity, offset, size, *, limit):
+        config_target = config.resolve()
+
+        def first_read(path, identity, check_membership):
             assert started == [True]
-            assert path == snapshot.resolve() / "config.json" and offset == 0 and size < limit
+            assert path == config_target and identity[9] < trained.STAGED_HEADER_LIMIT
             raise RuntimeError("reached pinned config read")
 
         monkeypatch.setattr(trained.ExecutionResourceScope, "start", start)
-        monkeypatch.setattr(source_io, "_read_range", first_read)
+        monkeypatch.setattr(trained, "_read_pinned_qk_config", first_read)
         error, match = RuntimeError, "reached pinned config read"
     else:
-        monkeypatch.setattr(source_io, "_read_range", unexpected)
+        monkeypatch.setattr(trained, "_read_pinned_qk_config", unexpected)
         monkeypatch.setattr(trained, "file_digest", unexpected)
         error = FileNotFoundError if fault == "missing_revision" else ValueError
         match = {"relative_cache": "absolute cache", "missing_revision": trained.linear.REVISION,
@@ -699,6 +700,64 @@ def test_clear_qk_exact_cache_lookup(tmp_path, pinned_sparse_source, admitted_da
     with pytest.raises(error, match=match):
         audit.publish(output, None, cache_root=Path("explicit-cache") if fault == "relative_cache" else cache)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("replacement", ["fifo", "regular", "membership_after_read"])
+def test_clear_qk_config_descriptor_rejects_replacement(
+        tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, replacement):
+    from examples.benchmarks import qwen_bumblebee_clear_qk as audit
+    from pllm.runtime import source_io
+
+    cache = tmp_path / "cache"
+    source, _ = pinned_sparse_source()
+    config = _cache_qk_fixture(cache, source).parent / "config.json"
+    target = config.resolve()
+    raw = target.read_bytes()
+    opened = []
+    original_open, original_read = os.open, os.read
+
+    def open_config(path, flags, *args, **kwargs):
+        if path != target:
+            return original_open(path, flags, *args, **kwargs)
+        # Assert before opening the FIFO so a blocking-open regression fails
+        # rather than hanging this test.
+        assert flags & os.O_NONBLOCK and flags & os.O_NOFOLLOW
+        if replacement != "membership_after_read":
+            target.rename(target.with_name("original-config"))
+            if replacement == "fifo":
+                os.mkfifo(target)
+            else:
+                target.write_bytes(raw)
+        fd = original_open(path, flags, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def read_config(fd, size):
+        if fd not in opened:
+            return original_read(fd, size)
+        assert replacement == "membership_after_read"
+        content = original_read(fd, size)
+        # Same descriptor and bytes, but a different logical snapshot entry.
+        config.unlink()
+        config.write_bytes(raw)
+        return content
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("changed config must not be parsed or stage the shard")
+
+    monkeypatch.setattr(os, "open", open_config)
+    monkeypatch.setattr(os, "read", read_config)
+    monkeypatch.setattr(source_io, "_checkpoint_json", unexpected)
+    monkeypatch.setattr(trained, "_stage_source", unexpected)
+    output = tmp_path / "audit.json"
+    error = "snapshot identity changed" if replacement == "membership_after_read" else "config changed before reading"
+    with pytest.raises(ValueError, match=error):
+        audit.publish(output, None, cache_root=cache)
+    fd, = opened
+    with pytest.raises(OSError):
+        os.fstat(fd)
+    assert not output.exists()
+    assert not list(tmp_path.glob(".audit.json-*"))
 
 
 def test_clear_qk_real_hash_refuses_substituted_query_payload(sparse_staged_source, monkeypatch):

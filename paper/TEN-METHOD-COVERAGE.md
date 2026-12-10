@@ -1863,7 +1863,10 @@ explicit `--cache-root` and the exact revision directory under
 relative Hugging Face links to regular hexadecimal-named blobs in
 that repository. Lookup does not enumerate entries, read cache metadata,
 or consult the checkout or Hub. The full-shard hash and selected reads use
-the same descriptor. The selected payload is 1,847,808 B: five
+the same descriptor. Config uses a bounded nonblocking open of the selected
+target, with regular-file and identity checks before reading and descriptor
+and membership checks before hashing and parsing the same bytes.
+The selected payload is 1,847,808 B: five
 `TOKENS` embedding rows, layer-0 input norm, K `128×896`/128 and Q
 `896×896`/896 weights/biases, with at most 28,672 B per tensor read.
 The distinct `pllm.bumblebee.layer0-qk.source.v1` SHA-256 includes
@@ -1911,8 +1914,10 @@ vetoes that leave no report or staging path. The generated sparse and
 dense CPU controls exercise direct ring64 acceptance and refusal,
 respectively, with exact-floor parity on both. The focused lightweight
 suite also exercises checkout shadowing, malformed ignored metadata,
-absent revision, and escaped snapshot/member/blob links. It passed 151
-tests; seven opt-in native tests were skipped.
+absent revision, and escaped snapshot/member/blob links. FIFO and regular-file
+replacement at open are refused before content reads; a membership change
+after reading also closes the descriptor and leaves no report. The suite
+passed 154 tests; seven opt-in native tests were skipped.
 
 From the frozen clean checkout, use an explicit absolute local
 `CACHE`, verified isolated `PYTHON`, and fresh `REPORT` in an existing
