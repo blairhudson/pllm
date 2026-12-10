@@ -34,7 +34,16 @@ fn signed(position: usize, column: usize, full: u16, nudge: u16) -> u16 {
 }
 
 fn seal() -> (Host, Vec<usize>) {
+    seal_with_q(weight)
+}
+
+fn seal_with_q(q_word: impl Fn(usize, usize) -> u16) -> (Host, Vec<usize>) {
     let mut fixture = Fixture::from_config(LAYER_CONFIG);
+    // Tied readout uses the original embedding descriptor, no synthetic alias.
+    assert!(!fixture
+        .tensors
+        .iter()
+        .any(|tensor| tensor.name == "lm_head.weight"));
     let shard_len = fixture.files[2].1.len();
     let seed = fixture.seed.as_mut().unwrap();
     seed.admit_collection(
@@ -62,7 +71,7 @@ fn seal() -> (Host, Vec<usize>) {
     for row in 0..SIDE {
         put(gamma + row * 2, 0x4100); // gamma = 8
         for column in 0..SIDE {
-            put(q + 2 * (row * SIDE + column), weight(row, column));
+            put(q + 2 * (row * SIDE + column), q_word(row, column));
         }
     }
     for (position, token) in ACCEPTED_TOKENS.into_iter().enumerate() {
@@ -123,6 +132,128 @@ fn sealed_first_norm_q_matches_independent_once_rounded_bf16_oracle() {
         format!("{:x}", hash.finalize()),
         "f7955ab2ea340b43374ea2d8fcb397a04eb569005b356616934831efb4c66331"
     );
+}
+
+#[test]
+fn sealed_bf16_public_tile_matches_integer_oracle_and_retires_on_fault() {
+    let (host, ordinals) = seal();
+    let reader = host.0.claim_reader().unwrap();
+    let q = Bf16Projection::bind(&reader, [2; 32], RawGraph::Prefill, ordinals[0]).unwrap();
+    let origin = q.tile_pin(0).unwrap();
+    let wrong_tile = q.tile_pin(1).unwrap();
+    let oracle_weight = |row, column| {
+        let bf16 = f32::from_bits(u32::from(weight(row, column)) << 16);
+        (bf16 * 256.0).round_ties_even() as i128
+    };
+    let tile = q.read_tile(origin).unwrap();
+    for (index, &actual) in tile.numeric().1.iter().enumerate() {
+        assert_eq!(
+            i128::from(actual),
+            oracle_weight(index / DIMENSION, index % DIMENSION)
+        );
+    }
+    drop(tile);
+    drop(q);
+    let baseline = used(&host.0);
+    let permutation = std::array::from_fn(|i| i as u32);
+    let ones = [1; SECONDARY_LENGTH];
+    let codes = identity_codes(&permutation, &ones);
+    let pins = codes.pins().unwrap();
+    let run = |lock, operation, pin| {
+        qualify_bf16_prefill_tile(
+            &reader,
+            lock,
+            operation,
+            pin,
+            pins,
+            codes,
+            &AtomicBool::new(false),
+        )
+    };
+    for (lock, operation, pin) in [
+        ([3; 32], ordinals[0], origin),
+        ([2; 32], ordinals[1], origin),
+        ([2; 32], ordinals[0], wrong_tile),
+    ] {
+        assert!(run(lock, operation, pin).is_err());
+        assert_eq!(used(&host.0), baseline);
+    }
+    let result = run([2; 32], ordinals[0], origin).unwrap();
+    let patterns: [[i128; 7]; 2] = [[-3, -2, -1, 0, 1, 2, 3], [-2, 1, -3, 0, 3, -1, 2]];
+    for (dots, pattern) in result.dots().iter().zip(patterns) {
+        for (row, &actual) in dots.iter().enumerate() {
+            let expected: i128 = (0..DIMENSION)
+                .map(|column| oracle_weight(row, column) * pattern[column % pattern.len()])
+                .sum();
+            assert_eq!(i128::from(actual), expected);
+        }
+    }
+    drop(result);
+    assert_eq!(used(&host.0), baseline);
+
+    for fault in [
+        LateFault::Reply(ReplyFault::Auxiliary),
+        LateFault::Reply(ReplyFault::SwapSlots),
+        LateFault::LostReceipt,
+        LateFault::Cancel,
+    ] {
+        let cancelled = AtomicBool::new(false);
+        let result = run_bf16_prefill_tile(
+            &reader,
+            [2; 32],
+            ordinals[0],
+            origin,
+            pins,
+            codes,
+            &cancelled,
+            Some(fault),
+        );
+        match fault {
+            LateFault::Reply(ReplyFault::Auxiliary) => {
+                assert!(matches!(
+                    result,
+                    Err(PairError::Capsule(CapsuleError::Rejected))
+                ));
+            }
+            LateFault::Reply(_) => {
+                assert!(matches!(
+                    result,
+                    Err(PairError::Capsule(CapsuleError::Binding))
+                ));
+            }
+            LateFault::LostReceipt => assert!(matches!(result, Err(PairError::LostReceipt))),
+            LateFault::Cancel => assert!(matches!(result, Err(PairError::Cancelled))),
+        }
+        assert_eq!(used(&host.0), baseline);
+    }
+}
+
+#[test]
+fn sealed_bf16_public_tile_refuses_wrap_without_releasing_dots() {
+    // Each Q8 weight fits the signed field lift, but its product with a
+    // magnitude-three input does not. Full source eligibility still passes.
+    let (host, ordinals) = seal_with_q(|_, _| 0x4a00);
+    let reader = host.0.claim_reader().unwrap();
+    let q = Bf16Projection::bind(&reader, [2; 32], RawGraph::Prefill, ordinals[0]).unwrap();
+    let origin = q.tile_pin(0).unwrap();
+    drop(q);
+    let baseline = used(&host.0);
+    let permutation = std::array::from_fn(|i| i as u32);
+    let ones = [1; SECONDARY_LENGTH];
+    let codes = identity_codes(&permutation, &ones);
+    assert!(matches!(
+        qualify_bf16_prefill_tile(
+            &reader,
+            [2; 32],
+            ordinals[0],
+            origin,
+            codes.pins().unwrap(),
+            codes,
+            &AtomicBool::new(false),
+        ),
+        Err(PairError::NoWrap)
+    ));
+    assert_eq!(used(&host.0), baseline);
 }
 
 #[test]

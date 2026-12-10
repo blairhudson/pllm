@@ -1110,6 +1110,51 @@ fn d32_invalid_scale_or_nonfinite_unused_element_is_terminal() {
     }
 }
 
+#[test]
+fn unscaled_scan_reads_one_frame_at_a_time_and_checks_unused_tail() {
+    for (dtype, width) in [("BF16", 2), ("F32", 4)] {
+        // Positive and negative fixtures share the same complete inventory.
+        for invalid in [None, Some(f32::INFINITY), Some(f32::MAX)] {
+            let mut fixture = Fixture::new();
+            let begin = fixture.tensors.last().unwrap().begin as usize;
+            let end = begin + FRAME + width;
+            let preceding_reads = fixture.tensors[..fixture.tensors.len() - 1]
+                .iter()
+                .map(|tensor| ((tensor.end - tensor.begin) as usize).div_ceil(FRAME))
+                .sum::<usize>();
+            fixture.reserve_edit(fixture.tensors.capacity(), end).unwrap();
+            let unused = fixture.tensors.last_mut().unwrap();
+            assert_eq!(unused.name, "zz_unused.weight");
+            unused.dtype = dtype.into();
+            unused.shape = vec![FRAME / width + 1];
+            unused.end = end as u64;
+            let data = fixture.data();
+            let mut body = exact_vec(end).unwrap();
+            body.extend_from_slice(&fixture.files[2].1[data..data + begin]);
+            body.resize(end, 0);
+            if let Some(value) = invalid {
+                let bytes = value.to_bits().to_le_bytes();
+                body[end - width..].copy_from_slice(&bytes[4 - width..]);
+            }
+            fixture.reemit(body).unwrap();
+            let host = fixture.collect(4096).unwrap();
+            UNSCALED_SCAN_READS.with(|reads| reads.set(0));
+            let result = host.finish();
+            assert_eq!(UNSCALED_SCAN_READS.with(|reads| reads.get()), preceding_reads + 2);
+            if invalid.is_some() {
+                assert!(matches!(result, Err(Error::Binding)));
+                assert!(host.finish().is_err());
+                assert!(host.claim_reader().is_err());
+            } else {
+                result.unwrap();
+                drop(host.claim_reader().unwrap());
+            }
+            host.retire().unwrap();
+            host.release_final_charges().unwrap();
+        }
+    }
+}
+
 // Stage 1 genuine raw-reader custody. Definitions only; not execution evidence.
 fn lookup_index(host: &RawHost) -> usize {
     let inspection=host.root.inspect_host().unwrap();

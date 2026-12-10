@@ -27,6 +27,8 @@ thread_local! {
     // Fail only the weight quotation, after its genuine bootstrap payment and
     // operation latch. Never alter inventory, custody, or the sticky failure.
     static WEIGHT_QUOTE_FAULT:std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Only the unscaled eligibility payload pass, excluding headers and tied-head reads.
+    static UNSCALED_SCAN_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl From<crate::original_import::ImportError> for Error {
@@ -70,6 +72,7 @@ pub(super) const ENERGY_FIRST_NORM_RESULT_BYTES: usize =
 const NAME: usize = 1024;
 const JSON_BYTES: usize = 1 << 20; // existing source-entry JSON cap, not a cap raise
 const FRAME: usize = 4096;
+const _: () = assert!(FRAME % 4 == 0); // tile into complete BF16 and F32 scalars
 const CANONICAL_WORK: usize = 1 << 28;
 
 const fn aligned_size(bytes:usize,alignment:usize)->usize {
@@ -497,6 +500,8 @@ impl PassLedger {
         // J bounds the index plus each actual <=JSON_BYTES shard header. We
         // cannot read headers before admission; reject excess before allocation.
         let j = plus(usize::try_from(files.get(1).ok_or(Error::Bounds)?.size).map_err(|_| Error::Bounds)?, mul(shards, JSON_BYTES)?)?;
+        // Keep the original prepaid one-read-per-element ceiling. Contiguous
+        // unscaled frames reduce calls without crediting any budget back.
         let reads = [ceil(c, FRAME)?, 1, mul(2, shards)?, tensors.len(), e,
             mul(2, p)?, 2, mul(2, ceil(h, FRAME)?)?].into_iter().try_fold(0, plus)?;
         let read_bytes = [c, j, mul(8, shards)?, mul(8, tensors.len())?, d,
@@ -1246,19 +1251,42 @@ fn validate_numeric_inventory(original:&OriginalSourcePlan,p:&CheckedInventory,f
     let mut workspace = SourceDecodeWorkspace::new();
     for tensor in &p.tensors {
         let file = &files[tensor.file]; let start = data_start(file)?;
+        let offset = start.checked_add(tensor.begin).ok_or(Error::Bounds)?;
+        let end = start.checked_add(tensor.end).ok_or(Error::Bounds)?;
+        let Some(index) = tensor.scale_index else {
+            // Reuse the already prepaid tied-head frame. The inventory proved
+            // exact scalar widths and contiguous extents before this pass.
+            let width = tensor.width() as usize;
+            if (end - offset) % width as u64 != 0 {
+                return Err(Error::Binding);
+            }
+            let mut position = offset;
+            while position < end {
+                let len = (end - position).min(FRAME as u64) as usize;
+                let bytes = &mut frame[..len];
+                #[cfg(test)]
+                UNSCALED_SCAN_READS.with(|reads| reads.set(reads.get() + 1));
+                file.read_unformatted(position, bytes).map_err(|_| Error::Binding)?;
+                for scalar in bytes.chunks_exact(width) {
+                    let value = raw::decode_finite(tensor.dtype, scalar, &mut workspace)
+                        .map_err(|_| Error::Binding)?;
+                    raw::q8(value).map_err(|_| Error::Binding)?;
+                }
+                position += len as u64;
+            }
+            continue;
+        };
+        let scale = p.tensors.get(index).ok_or(Error::Binding)?;
         for coordinate in 0..tensor.elements()? {
             let mut bytes = [0;4];
-            let offset = start.checked_add(tensor.begin).and_then(|n| n.checked_add((coordinate as u64).checked_mul(tensor.width())?)).ok_or(Error::Bounds)?;
+            let offset = offset.checked_add((coordinate as u64).checked_mul(tensor.width()).ok_or(Error::Bounds)?).ok_or(Error::Bounds)?;
             file.read(offset,&mut bytes[..tensor.width() as usize]).map_err(|_| Error::Binding)?;
-            let value = if let Some(index) = tensor.scale_index {
-                let scale = p.tensors.get(index).ok_or(Error::Binding)?;
-                let tile = raw::block128_scale_index(tensor.shape[0],tensor.shape[1],coordinate/tensor.shape[1],coordinate%tensor.shape[1]).map_err(|_| Error::Shape)?;
-                let mut scale_bytes=[0;2];
-                let scale_offset=data_start(&files[scale.file])?.checked_add(scale.begin).and_then(|n| n.checked_add((tile as u64).checked_mul(2)?)).ok_or(Error::Bounds)?;
-                files[scale.file].read(scale_offset,&mut scale_bytes).map_err(|_| Error::Binding)?;
-                raw::positive_bf16_scale(&scale_bytes,&mut workspace).map_err(|_| Error::Binding)?;
-                raw::scaled_e4m3fn(bytes[0],scale_bytes).map_err(|_| Error::Binding)?
-            } else { raw::decode_finite(tensor.dtype,&bytes[..tensor.width() as usize],&mut workspace).map_err(|_| Error::Binding)? };
+            let tile = raw::block128_scale_index(tensor.shape[0],tensor.shape[1],coordinate/tensor.shape[1],coordinate%tensor.shape[1]).map_err(|_| Error::Shape)?;
+            let mut scale_bytes=[0;2];
+            let scale_offset=data_start(&files[scale.file])?.checked_add(scale.begin).and_then(|n| n.checked_add((tile as u64).checked_mul(2)?)).ok_or(Error::Bounds)?;
+            files[scale.file].read(scale_offset,&mut scale_bytes).map_err(|_| Error::Binding)?;
+            raw::positive_bf16_scale(&scale_bytes,&mut workspace).map_err(|_| Error::Binding)?;
+            let value = raw::scaled_e4m3fn(bytes[0],scale_bytes).map_err(|_| Error::Binding)?;
             raw::q8(value).map_err(|_| Error::Binding)?;
         }
     }

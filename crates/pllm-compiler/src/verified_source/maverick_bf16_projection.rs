@@ -1,6 +1,9 @@
-//! Generated, in-process first-norm projection. Tile receipts are local to this
-//! request; there is no decoder-wide claim fixation or soundness composition.
-use super::super::super::bf16::{Bf16Projection, Bf16TilePin};
+//! In-process BF16 qualification. Tile receipts are local to these probes;
+//! there is no decoder-wide claim fixation or soundness composition.
+use super::super::super::bf16::{
+    decoder_schedule::DecoderSchedulePin, Bf16Projection, Bf16TilePin,
+};
+use super::super::super::{RawGraph, RawReader};
 use super::*;
 use pllm_core::field_float::column_partials::IntegerColumnPartials;
 use pllm_core::maverick_batch::{Header, Mode};
@@ -11,6 +14,8 @@ type Reducer = IntegerColumnPartials<SIDE, POSITIONS>;
 type InputsQ8 = [[i64; SIDE]; POSITIONS];
 type FieldInputs = [[u32; SIDE]; POSITIONS];
 type Bounds = [[u64; DIMENSION]; POSITIONS];
+type PairBounds = [[u64; DIMENSION]; BATCH_SIZE];
+type PairDots = [[i64; DIMENSION]; BATCH_SIZE];
 
 pub(in super::super::super) struct Bf16ProjectionRequest<'p, 'r, 'n, 'i> {
     source: &'p Bf16Projection<'r>,
@@ -46,6 +51,144 @@ enum LateFault {
     Reply(ReplyFault),
     LostReceipt,
     Cancel,
+}
+
+/// Local qualification of the first tile of an original prefill operation.
+/// Inputs are fixed, public Q8 codes. The dots are column partials, without bias.
+pub(in super::super::super) struct Bf16TileProbe<'r> {
+    dots: Zeroizing<PairDots>,
+    _source: Bf16Projection<'r>,
+    _charge: OwnedExternalCharge,
+}
+
+impl Bf16TileProbe<'_> {
+    pub(in super::super::super) fn dots(&self) -> &PairDots {
+        &self.dots
+    }
+}
+
+// Start with a reader claimed after the original host's full-inventory seal.
+// A trained caller must admit the resource policy before collecting any bytes;
+// this leaf has no file opener, lock provisioner or alternate admission path.
+pub(in super::super::super) fn qualify_bf16_prefill_tile<'r>(
+    reader: &'r RawReader,
+    lock: [u8; 32],
+    operation: usize,
+    origin: Bf16TilePin,
+    pins: CodePins,
+    codes: PairCodes<'_>,
+    cancelled: &AtomicBool,
+) -> Result<Bf16TileProbe<'r>, PairError> {
+    run_bf16_prefill_tile(
+        reader,
+        lock,
+        operation,
+        origin,
+        pins,
+        codes,
+        cancelled,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn run_bf16_prefill_tile<'r>(
+    reader: &'r RawReader,
+    lock: [u8; 32],
+    operation: usize,
+    origin: Bf16TilePin,
+    pins: CodePins,
+    codes: PairCodes<'_>,
+    cancelled: &AtomicBool,
+    #[cfg(test)] fault: Option<LateFault>,
+) -> Result<Bf16TileProbe<'r>, PairError> {
+    check_cancelled(cancelled)?;
+    reader.prepay_bootstrap(CODE_PIN_WORK)?;
+    let source = Bf16Projection::bind(reader, lock, RawGraph::Prefill, operation)?;
+    if source.tile_pin(0)? != origin || codes.pins()? != pins {
+        return Err(CapsuleError::Binding.into());
+    }
+    let schedule = DecoderSchedulePin::bind(reader, lock)?;
+    let plan = AllocationPlan::bounded()?;
+    let scratch = BRIDGE_BYTES
+        + 8 * (2 * size_of::<PairDots>()
+            + size_of::<PairBounds>()
+            + size_of::<[[u32; DIMENSION]; BATCH_SIZE]>())
+        + 4096;
+    let mut charge = {
+        let inspection = reader.inspect_idle()?;
+        admit_reader(
+            &inspection.parts(),
+            plan.planned_peak_bytes() + scratch,
+            capsule_work(plan, 1) + (8 * BATCH_SIZE * WORDS + 2 * scratch) as u64,
+        )?
+    };
+    let dots = {
+        let inputs: PairDots = [
+            std::array::from_fn(|column| (column % 7) as i64 - 3),
+            std::array::from_fn(|column| ((3 * column + 1) % 7) as i64 - 3),
+        ];
+        let field = inputs.map(|input| input.map(q8_to_field));
+        check_cancelled(cancelled)?;
+        let tile = source.read_tile(origin)?;
+        let (actual, weights) = tile.numeric();
+        if actual != origin {
+            return Err(CapsuleError::Binding.into());
+        }
+        let mut bounds = [[0; DIMENSION]; BATCH_SIZE];
+        for (input, bounds) in inputs.iter().zip(&mut bounds) {
+            for (row, bound) in weights.chunks_exact(DIMENSION).zip(bounds) {
+                *bound = abs_product_bound(row, input)?;
+            }
+        }
+        let matrix = Zeroizing::new(weights.map(q8_to_field));
+        drop(tile);
+        check_cancelled(cancelled)?;
+        let mut nonce = [0; 32];
+        getrandom::fill(&mut nonce).map_err(|_| CapsuleError::Randomness)?;
+        let context = bf16_context(
+            b"pllm.maverick.bf16.public-first-tile.v1\0",
+            nonce,
+            schedule.digest(),
+            origin,
+            0,
+            pins,
+        );
+        let (mut client, mut server, algebra) = split_pair(plan, context, codes, &matrix)?;
+        drop(matrix);
+        check_cancelled(cancelled)?;
+        let field = [&field[0][..], &field[1][..]];
+        #[cfg(test)]
+        if matches!(fault, Some(LateFault::LostReceipt)) {
+            return lose_receipt(&mut client, &mut server, field);
+        }
+        let session = client.session_id();
+        let accepted = verify_pair(
+            &mut client,
+            &mut server,
+            field,
+            #[cfg(test)]
+            fault.and_then(|fault| match fault {
+                LateFault::Reply(reply) => Some(reply),
+                _ => None,
+            }),
+        )?;
+        lift_pair(&accepted, algebra, session, 0, [&bounds[0], &bounds[1]])?
+    };
+    #[cfg(test)]
+    if matches!(fault, Some(LateFault::Cancel)) {
+        cancelled.store(true, Ordering::Release);
+    }
+    check_cancelled(cancelled)?;
+    charge
+        .resize_payload(4 * size_of::<PairDots>() + 4 * size_of::<Bf16TileProbe<'_>>())
+        .map_err(|_| Error::Bounds)?;
+    check_cancelled(cancelled)?;
+    Ok(Bf16TileProbe {
+        dots,
+        _source: source,
+        _charge: charge,
+    })
 }
 
 impl<'p, 'r, 'n, 'i> Bf16ProjectionRequest<'p, 'r, 'n, 'i> {
@@ -199,26 +342,13 @@ impl<'p, 'r, 'n, 'i> Bf16ProjectionRequest<'p, 'r, 'n, 'i> {
                         _ => None,
                     }),
                 )?;
-                let mut lifted = Zeroizing::new([[0; DIMENSION]; BATCH_SIZE]);
-                for (slot, output) in accepted.outputs().iter().enumerate() {
-                    let expected = Header {
-                        publication: algebra,
-                        session,
-                        attempt: attempt as u32,
-                        mode: Mode::Batch,
-                        slot: slot as u8,
-                    };
-                    if output.header() != expected || output.values().len() != DIMENSION {
-                        return Err(CapsuleError::Binding.into());
-                    }
-                    for ((partial, &residue), &bound) in lifted[slot]
-                        .iter_mut()
-                        .zip(output.values())
-                        .zip(&bounds[positions[slot] as usize])
-                    {
-                        *partial = lift(residue, bound)?;
-                    }
-                }
+                let lifted = lift_pair(
+                    &accepted,
+                    algebra,
+                    session,
+                    attempt as u32,
+                    positions.map(|position| &bounds[position as usize]),
+                )?;
                 reducer
                     .append(ordinal, &[&lifted[0], &lifted[1]])
                     .map_err(|_| CapsuleError::Binding)?;
@@ -235,22 +365,69 @@ impl<'p, 'r, 'n, 'i> Bf16ProjectionRequest<'p, 'r, 'n, 'i> {
     }
 
     fn context(&self, pin: Bf16TilePin, first: usize) -> [u8; 32] {
-        let mut hash = Sha256::new();
-        hash.update(b"pllm.maverick.bf16.first-norm-prefill.v1\0");
-        hash.update(self.nonce);
-        hash.update(self.schedule);
-        pin.bind_context(&mut hash);
-        hash.update((first as u64).to_le_bytes());
-        for code in self
-            .pins
-            .privacy
-            .into_iter()
-            .chain([self.pins.primary, self.pins.secondary])
-        {
-            hash.update(code);
-        }
-        hash.finalize().into()
+        bf16_context(
+            b"pllm.maverick.bf16.first-norm-prefill.v1\0",
+            self.nonce,
+            self.schedule,
+            pin,
+            first as u64,
+            self.pins,
+        )
     }
+}
+
+fn bf16_context(
+    domain: &[u8],
+    nonce: [u8; 32],
+    schedule: [u8; 32],
+    pin: Bf16TilePin,
+    first: u64,
+    pins: CodePins,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    hash.update(nonce);
+    hash.update(schedule);
+    pin.bind_context(&mut hash);
+    hash.update(first.to_le_bytes());
+    for code in pins
+        .privacy
+        .into_iter()
+        .chain([pins.primary, pins.secondary])
+    {
+        hash.update(code);
+    }
+    hash.finalize().into()
+}
+
+fn lift_pair(
+    accepted: &AcceptedBatch,
+    algebra: [u8; 32],
+    session: [u8; 32],
+    attempt: u32,
+    bounds: [&[u64; DIMENSION]; BATCH_SIZE],
+) -> Result<Zeroizing<PairDots>, PairError> {
+    let mut lifted = Zeroizing::new([[0; DIMENSION]; BATCH_SIZE]);
+    for (slot, output) in accepted.outputs().iter().enumerate() {
+        let expected = Header {
+            publication: algebra,
+            session,
+            attempt,
+            mode: Mode::Batch,
+            slot: slot as u8,
+        };
+        if output.header() != expected || output.values().len() != DIMENSION {
+            return Err(CapsuleError::Binding.into());
+        }
+        for ((partial, &residue), &bound) in lifted[slot]
+            .iter_mut()
+            .zip(output.values())
+            .zip(bounds[slot])
+        {
+            *partial = lift(residue, bound)?;
+        }
+    }
+    Ok(lifted)
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), PairError> {
