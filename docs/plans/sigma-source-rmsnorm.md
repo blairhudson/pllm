@@ -123,6 +123,53 @@ endpoint and gives `|floor(x / 4096)| <= 2^19`. The source contract only accepts
 the native producer shape it can prove. It does not accept packet-supplied
 ranges, observed extrema or a public pin as a substitute for the opaque rows.
 
+## Generated tiled qualification
+
+Commit `754a35dc19f868e34049924c85c648125ae670cc` qualified the generated
+ring50/Q24 O+skip producer through final protected gamma. It consumes the
+original producer owners with exact `256/256/256/128` coverage. The dealer and
+two evaluator roles use separate Unix endpoints and the same managed successors
+as the original cross-process fixture. The new fixture moves owners into
+role threads; it does not serialize or reissue them. It reduces masks and
+masked words separately to ring40 after proving signed range. Only terminal
+test-oracle output is reconstructed.
+
+For `S = 4096` and signed Q12 context `c`, coefficient `o_i`, and skip `s_i`,
+the independent signed `i128` oracle computes:
+
+1. `r_i = c * o_i + S * s_i` in Q24; `x_i = floor(r_i / S)` once.
+2. `E = 15032 + sum(x_i^2)` and table inverse `T` as specified above.
+3. `n_i = floor(x_i * T / S)`, then `y_i = floor(n_i * gamma_i / S)`.
+
+Both evaluators matched all 896 `y_i` exactly. Floors round toward negative
+infinity. Collapsing the two final floors changes 292 lanes in this fixture.
+Missing the second row receipt or replaying its receipt from another attempt
+blocks entry to the interval stage. Missing the second gamma receipt blocks
+terminal release. In all three cases neither evaluator nor dealer releases
+output, the request rejects reuse, and all per-attempt charges retire.
+This qualifies generated fixed-point composition only; the trained-gamma
+BF16 deviations above are separate measurements.
+
+Reproduce from that commit with Rust 1.85.1 and a disposable Cargo target:
+
+```sh
+mkdir -p target
+export CARGO_TARGET_DIR="$(mktemp -d "$PWD/target/sigma-gamma.XXXXXX")"
+export RUST_MIN_STACK=8388608
+(
+    set -e
+    for filter in generated_tiled_q24_managed_through_gamma generated_width_896_ \
+                  tiled_q24_ingress retained::owned::tests::; do
+        cargo +1.85.1 test --locked --offline -j1 -p pllm-garble --lib "$filter" \
+            -- --test-threads=1
+    done
+)
+```
+
+The four filters passed `1 + 2 + 3 + 5` tests, with zero failures or ignored
+tests. Build and tests ran under a 600-second batch ceiling. Rust, config and
+lock inputs matched before and after; the disposable target was removed.
+
 ## Remaining trained handoff
 
 The optional producer pin checks both graphs before reading gamma. It binds
@@ -145,3 +192,76 @@ authenticated role-local producer with a proven interval. The down projection
 still needs independently pinned checkpoint coefficient bytes and proven
 upstream ranges. A profile missing either must refuse. The source-backed
 route is not connected to trained execution.
+
+### Sufficient fixed-point certificate for layer 0
+
+Use inclusive signed code intervals, checked `i128` arithmetic, and
+`F([a,b]) = [floor(a/4096), floor(b/4096)]`. For a product interval use the
+min and max of all four endpoint products. For a public coefficient use the
+min and max of its two endpoint products. Check every operator's own
+pre-floor signed ring envelope before rescaling; a small result after a
+floor or later cancellation cannot certify an earlier ring operation.
+
+- **Attention context:** for each query/head/channel, bound Q24
+  `sum_{k in active keys} P_k * V_k` by the sum of product intervals from
+  same-request Q12 probability and retained-V owners, in active-key order.
+  Apply `F` once after summing. With only a uniform nonnegative `P_max`
+  and symmetric `V_max`, `K * P_max * V_max` bounds the magnitude before
+  the floor. Do not use exact unit softmax mass without a separate proof
+  for the integer outputs. Concatenate the resulting context intervals in
+  the approved full-head input order.
+- **Attention residual:** for row `i`, compute the biasless Q24 interval
+  `A_i = dot(O_i, C) + 4096 * Skip_i` from the Q12 context and original Q12
+  skip. Do not floor the O dot before the add. The current generated
+  producer holds `A_i` in ring50/Q24. A trained schedule must prove the
+  exact protected scale/custody handoff that supplies both the MLP input and
+  the final Q24 skip. If a schedule floors the attention row for the MLP
+  branch, that branch has interval `F(A_i)`; it cannot stand in for the
+  original Q24 skip. A Q12 skip lifted back to Q24 instead needs an
+  explicitly approved cast contract.
+- **Down projection:** bound each Q12 gated-product lane `G_j` by applying
+  the qualified SiLU interval and the declared fixed-point product/cast
+  schedule to the same-request gate and up intervals. For Q12 operands
+  with a single Q24→Q12 product floor this is `F(SiLU_j * Up_j)`, after
+  checking the Q24 product envelope. Any other native gate/up input
+  scales need their exact operator-specific transfer and floor checks.
+  Then compute `D_i = dot(Down_i, G)` in Q24 (zero dot shift, no bias).
+  The final Q24 interval is `D_i + A_i`, mapped explicitly from semantic
+  `[attention residual, down]` to native `[projection, residual]`.
+
+A cheap sufficient test uses independently derived Q12 row absolute sums
+`L_O[i] = sum_j |O_ij|`, `L_D[i] = sum_j |Down_ij|` and certified uniform
+Q12 magnitudes `C_max`, `Skip_max`, `G_max`. For every output row require
+
+```text
+C_max * L_O[i] + 4096 * Skip_max + G_max * L_D[i] <= 2^31.
+```
+
+This implies the signed Q12 input bound `2^19`, includes the negative floor
+endpoint, and fits the final ring40 quarter-ring envelope. It is a
+sufficient symmetric test, not a claim that all broader intervals fail.
+If loose, evaluate ordered signed coefficient/endpoints with the existing
+checked dot/add/floor arithmetic; preserve native guards and check exact
+signed endpoints. For tighter bounds, separate positive and negative
+coefficient sums where interval classes share endpoints, or use the full
+ordered coefficients for per-lane intervals.
+
+**Concrete blocker:** `NormProducerPin` binds semantic edges and the down
+shape/cast schedule. It cannot supply independently approved raw checkpoint
+and ordered quantized bytes for biasless O/down, so there are no verified
+signed row statistics. It also cannot supply full-head integer probability
+and retained-V intervals, protected original skip bounds, or gate/SiLU/up
+and product intervals bound to same-request owners. Generated ranges and
+sampled activations cannot fill those gaps.
+
+**Next gate:** extend the source-only pin/reference for both semantic phases
+with exact O/down tensor keys, source dtype/shape/raw digests, and independently
+approved ordered Q12 bytes/digests, layout, quantizer, accumulator/floor and
+cast schedule. First exercise it with synthetic pins and certified endpoint
+fixtures: reject changed bytes/layout, swapped operands, wrong cast, and
+missing owner certificates; verify checked row statistics and near-limit
+signed intervals against an independent integer oracle. A separately
+authorized checkpoint read could then verify just O/down and derive those
+statistics from pinned codes. The first trained material gate still needs
+qualified protected producers to furnish the input certificates; reject
+before issuance if any certificate is missing or any envelope fails.
