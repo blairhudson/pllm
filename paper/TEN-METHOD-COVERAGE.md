@@ -2743,6 +2743,142 @@ scope or the exact refusal; no fallback or unchanged retry. The first
 authorized success would cover only the pinned layer-0 protected
 Q/K-to-score slice, with both roles in one process.
 
+**Pinned protected floor25 QK result.** One authorized invocation from
+clean `48f043775a0ade2712c00142aabae1f1dae276f8` used the independently
+reviewed `ee0a915a2c92089e9d385a080272a8d56a1f560d` launcher. All five
+launcher hashes and import origins passed. Both cases verified the
+publisher-pinned revision `7ae557604adf67be50417f59c2c2f167def9a775`
+and Q+K commitment `4da7b571b393b322e759e7be0337fc85c4427fd4b63b1e7241825526de7acdad`
+using the same-descriptor reader, with plan digest
+`2e5ab5d54d638dc873c9dd06531f6cbde959a2da14c396df557d40e131542ba6`.
+The late-cohort case spent all **6,144** pairs, canceled unused Q-floor
+and score material, preserved five prior K/V rows byte-for-byte and
+inaccessible, and produced neither terminal openings nor a report.
+Fault evidence passed final resource acceptance, monitor join and scope
+release. In the score case both owners and peer sockets retired before
+terminal reconstruction; **70/70** signed scores matched the independent
+integer oracle without opening Q or K. Against independent FP64, NRMSE
+was **0.01656341%** and maximum absolute error/reference RMS was
+**0.05888705%**. The scope passed monitored aggregate-report handoff.
+
+| Observation | Late cohort | Score |
+|---|---:|---:|
+| Positive reply noise (20 K + 16 Q) | 21–22 bits | 21–23 bits |
+| Framed BFV (10,696,292 B K + 21,992,608 B Q) | 32,688,900 B | 32,688,900 B |
+| Inner lift (excludes peer envelopes and provisioning) | 11,249,664 B | 11,249,664 B |
+| Sampled aggregate peak RSS, one process with both roles | 258,703,360 B | 264,699,904 B |
+| Minimum sampled available memory | 11,434,082,304 B | 11,617,550,336 B |
+
+Packet wall time was **100.93 s**. At launch, available memory was
+11,753,652,224 B against 5,040,228,808 B required, with 50,854,420 KiB
+free on the scratch volume at the initial disk check. The 2 GiB ongoing
+reserve and 8 GiB sampled cap held. Pressure stayed normal, with no
+increase in swap used (2,294,087,680 B) or swapout count (92,303,281 pages)
+through monitored handoff and post-cleanup. Checkout, scratch and owned
+TenSEAL staging were removed, no owned process remained, and the slot
+was released.
+
+Authoritative evidence: [native.xml](../target/bumblebee-pinned-floor25-live.6iGP1RhG/native.xml)
+(`a0373c464173ec33548f2ab9b1669b3111c02b598c3f8445754c5dbe6f658e9b`).
+The outer archival glob missed the standalone score JSON before scratch
+cleanup. [score-report-from-junit.json](../target/bumblebee-pinned-floor25-live.6iGP1RhG/score-report-from-junit.json)
+(`78ceec348f51a64b59487dcd4fe913e4d2da5b5fe03d4cbcfaee2ea9ae309fa5`)
+is the score test's JUnit property, populated by reading the published
+aggregate JSON; it is not the original report file. No rerun occurred.
+See also [launcher log](../target/bumblebee-pinned-floor25-live.6iGP1RhG/launcher.log),
+[cleanup log](../target/bumblebee-pinned-floor25-live.6iGP1RhG/cleanup.log)
+and [post-cleanup host sample](../target/bumblebee-pinned-floor25-live.6iGP1RhG/postcleanup.json).
+Qualification covers only pinned layer-0 in-process protected QK with
+resident sentinel V, through the raw grouped score boundary.
+
+**Next protected attention slice: real resident V, then a shared score consumer.**
+
+1. **Extend the existing projection and KV handoff.** The Q+K reader
+   does not stage V. Extend its bounded range inventory to layer-0
+   `self_attn.v_proj.{weight,bias}` (BF16 `[128,896]` and `[128]`;
+   229,632 selected bytes). Keep the same publisher checks, config/shard
+   metadata and descriptor lifetime, and independently attest a distinct
+   Q+K+V commitment. V uses the same normalized 4+1 inputs and positions
+   as K, does not use RoPE, and needs its own projection/plane identity
+   and client-only bias addition. Reuse ordered four-product BFV delivery,
+   centered lift, `LocalRadixDot` and exact truncation; factor out the
+   common post-dot affine/scale step, with identity instead of rotation
+   for V. Require signed BFV no-wrap for every product, signed
+   recombination and bias bounds, and a strict exact-truncation gap
+   before issuance. Existing `SharedKVCache.append` and the consuming
+   handoff require equal K/V scale. Preserve stable shape and scale
+   independently per member, with group geometry and shared generation
+   unchanged; do not relabel V as K scale. Bind both completed row owners
+   to the same session, request, row and generation before readiness
+   and atomic local append. A late V refusal burns remaining inventory
+   and retires both roles without replacing either member of prior KV.
+   This readiness exchange does not establish distributed atomic commit.
+2. **Consume raw scores as shares before retirement.**
+   `_score_resident` already returns one `SharedTensor` per role, shaped
+   `[1,14,1,5]`, at denominator `S_q*S_k` for independent floor25
+   denominators `S_q` and `S_k`. Bind the downstream consumer to the
+   same KV generation and GQA mapping. Apply Qwen's exact head-dimension
+   factor `1/8` and a certified signed-floor conversion into the
+   consumer's fixed-point denominator `S`: desired code is
+   `floor(raw_score*S/(8*S_q*S_k))`. Combining shifts can avoid a
+   wider intermediate because the ratios are dyadic; validate
+   shift/width, signed bounds and scale metadata rather than dividing
+   each role's share or reinterpret-casting to a different real value.
+   `NetworkSharedAttention.run` currently recomputes QK and requires a
+   common Q/K/V scale. Extract its post-logit polynomial normalization
+   and tiled weighted-value contraction into shared consuming stages.
+   Its polynomial requires certified `abs(logit) <= 1/2`; ring64
+   certification of raw QK alone does not establish that range.
+   Preflight denominator, reciprocal, exact shifts and weighted signed
+   accumulators; for probability-word bound `B_p` and V-word bound
+   `B_v`, a five-token contraction needs `5*B_p*B_v` checked before
+   truncation. Preserve independent V denominator after the final
+   probability-scale floor. Use explicit peer-bound exact session
+   admission and one-use material, not the reference's default
+   probabilistic truncation. Score, probabilities, and V stay unopened;
+   only terminal context is compared after teardown in the generated
+   control.
+3. **SIGMA reuse choice.** The existing typed masked-wire
+   `CausalSoftmaxSpec` has signed Q12 in a 50-bit common-additive-masked
+   edge, signed38 source-code limits, and at most three original row
+   positions. Its weighted-values test already keeps probabilities and
+   V closed through downstream projection, but that path cannot
+   accept the five-token ring64 additive shares here. General use needs
+   a reviewed consuming share-to-common-mask conversion with native
+   edge/range owners and transitive dealer/evaluator separation, plus
+   wider-row softmax admission. Splitting a row into independent softmax
+   calls changes its max and denominator. Reuse shared additive
+   value contraction first; use SIGMA's integer/source oracles as
+   comparison inputs, without treating the polynomial as SIGMA or
+   widening either contract by configuration.
+
+**First generated packet proposal.** Use the same 4+1/GQA geometry,
+nonzero signed V at a deliberately different unit from K, and independent
+Q/K units. Use the same four ordered projection cohorts with generated
+BF16 inventory/substitution checks and a scalar V oracle; the composed
+test sees only terminal context. First regress swapped/stale V cohorts
+and refusal on the final V lane: certify all stages before issuance,
+preserve both caches, burn or cancel unused material, and withhold
+publication through monitor join. Then use a generated fixture with a
+certified polynomial-domain score bound to check exact integer context
+and independent FP64 attention error; include out-of-domain and
+wrong-unit early refusals. Exercise public causal exclusion on a prefill
+row separately, since every cached token is visible at decode position
+4. Keep a real monitored scope and pin ordinary launch inputs before
+any future native attempt.
+
+At unchanged K-sized four-product framing, a separate V setup quotes
+**20 additional replies, 10,696,292 B BFV, 2,560 lift pairs and
+4,687,360 B inner lift**; total composed quote becomes 56 replies,
+43,385,192 B BFV, and 8,704 pairs/15,937,024 B inner lift before floors,
+softmax and peer envelopes. A five-token decode alone adds 4,480
+lane products in value contraction. These are geometry quotes; future
+noise and exact-floor/softmax wire measurements, three-projection live
+allocation/admission (including peer frames and one-use material),
+and pinned V/softmax accuracy remain open. The current
+5,040,228,808 B launch quote applies only to the completed QK packet.
+No checkpoint, provider, native, or build work was needed for this audit.
+
 Reproduce the generated aggregate with the verified isolated Python:
 
 ```sh
