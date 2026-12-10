@@ -632,13 +632,8 @@ usage and swapouts were unchanged. Each terminal opening asserted child exit
 0, retirement acknowledgement and absence of the report; the completed
 report followed with no resource cleanup errors or residual provider.
 
-Actual cached-source access and execution need a separate exclusive slot
-and real admission: 24 GiB available at
-entry/provider launch, 16 GiB ongoing, at most 8 GiB sampled aggregate RSS,
-normal pressure and zero swap growth through retirement/publication. The
-generated run's observed headroom would not admit it. The unchanged
-trained comparator can run under the same slot and policy without code
-changes when actual headroom qualifies.
+That historical run used the stock 24/16 GiB thresholds. See the
+live-telemetry bounded control below for the current priced policy.
 
 **Generated native centered lift → retained KV → raw grouped QK (live,
 local).** `7880d56164afc9077d7dff4f6796fc51ef47c4c0` replaces the
@@ -857,11 +852,56 @@ Its versioned format is:
 
 Hash those records with SHA-256. The verifier uses only existing staged
 reads, keeps the descriptor and inventory checks, and refuses mismatches
-before normalization, BFV setup, or publication. The existing
-`test_live_sparse_bounded_cli_to_owned_provider[digest-bound]` arm uses a
-synthetic sparse pin and is the native integration packet for this change.
-The separately admitted trained diagnostic remains a terminal K/RoPE
-oracle, not a protected KV handoff.
+before normalization, BFV setup, or publication. The separately admitted
+trained diagnostic remains a terminal K/RoPE oracle.
+
+**Digest-bound synthetic sparse source, real telemetry (live, local).**
+Clean `637890439e826a2ab91ac393ae11ebb923bb8c6c` used the isolated
+`7880d561` wheel above (native SHA-256
+`df5dd7bd8d4f66840037913879ebdfa78c78bcab2cb0b053dfee9f929480f526`),
+Python 3.13.15 arm64, and TenSEAL 0.3.17. With `PYTHON` pointing to that
+installation and `../pytest-priced` fresh:
+
+```sh
+/usr/bin/time -l env PLLM_TEST_BUMBLEBEE_BOUNDED=1 \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  "$PYTHON" -E -s -m pytest -v -x -o pythonpath= --basetemp ../pytest-priced \
+  'tests/test_qwen_bumblebee_trained_key.py::test_live_sparse_bounded_to_owned_provider[digest-bound]'
+```
+
+**1 passed (4.80 s wall):** 640/640 exact integer oracle codes, 22-bit
+noise on all five replies, and 240,384 selected BF16 bytes. Setup was
+4,821,504 B; query/reply frames were 135,339/135,346 B per prefill row and
+135,338/135,345 B for decode. The provider exited cleanly and retirement
+was acknowledged before opening and publication. The report records
+`synthetic_sparse_fixture`, **226,607,104 B (216.11 MiB)** sampled aggregate
+RSS and zero swap growth. Pressure was normal and host swap counters
+were unchanged before/after. No real checkpoint was read.
+
+The bounded trained CLI uses the same live monitor with an allocation
+estimate of 2,056,286,440 B including 25% margin and full shard backing,
+plus a 2 GiB reserve: 4,203,770,088 B at entry/provider launch and
+2,147,483,648 B ongoing. The 8 GiB sampled aggregate RSS cap, normal
+pressure and zero swap growth apply through publication. The mapped
+comparator keeps 24/16 GiB. Synthetic RSS does not bound trained RSS.
+
+**Independent pin provenance.** The [publisher tree at the exact revision](
+https://huggingface.co/api/models/Qwen/Qwen2.5-0.5B-Instruct/tree/7ae557604adf67be50417f59c2c2f167def9a775)
+records LFS SHA-256 `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`
+for the 988,097,824 B `model.safetensors`. The publisher's [raw config](
+https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/raw/7ae557604adf67be50417f59c2c2f167def9a775/config.json)
+is 659 B, Git blob `0dbb161213629a23f0fc00ef286e6b1e366d180f`, SHA-256
+`18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45`.
+Both match the repository's [recorded file pins](../tests/fixtures/qwen25_checkpoint_files.json)
+and [FuseFSS oracle](../examples/papers/fusefss_qwen_oracle.py).
+In a separately supervised source-only step, verify exact sizes and
+whole-file SHA-256 using bounded streaming on a stable read-only snapshot.
+Derive the v1 range digest from those authenticated bytes, retaining file
+identity across verification and derivation; emit the pin only after both
+whole-file checks pass. Then schedule one offline `--bounded
+--expected-source-sha256 HEX` trained run with fresh output and real admission.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
@@ -882,9 +922,7 @@ material. Then connect each BFV role's local sink to its own endpoint
 and KV owner; a late-lane refusal must retire the owners and leave the
 original cache unchanged and inaccessible. This needs coordination on
 shared native owners; it does not require a new BFV or attention route.
-The trained
-24/16/8 GiB policy still applies to real checkpoint work. Trained
-attention also needs protected V and a qualified score-scale, softmax and
+Trained attention also needs protected V and a qualified score-scale, softmax and
 value path. Independent OT and BFV circuit privacy remain unqualified.
 
 Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
