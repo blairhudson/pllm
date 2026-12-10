@@ -105,6 +105,16 @@ def test_pinned_qwen_paper_workload_topology_admission(monkeypatch):
 
 @pytest.mark.slow
 @pytest.mark.skipif(
+    os.environ.get("PLLM_RUN_FSS_TOPOLOGY_ADMISSION") != "1",
+    reason="opt in to pinned Qwen native-priced complete-topology admission",
+)
+def test_pinned_qwen_private_feedback_topology_admission(monkeypatch):
+    """Price the minimal literal continuation without starting role processes."""
+    _complete_topology_admission(_qualified_qwen_source(1, monkeypatch, selections=2))
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(
     os.environ.get("PLLM_RUN_REAL_QWEN25") != "1",
     reason="opt in to the pinned cached real Qwen2.5 checkpoint",
 )
@@ -191,6 +201,7 @@ def _qualified_qwen_source(initial_rows, monkeypatch, *, selections=1):
 
     from examples.papers.fusefss import (
         qwen_checked_tensor_minimal_smoke,
+        qwen_checked_tensor_private_feedback,
         qwen_checked_tensor_smoke,
     )
 
@@ -211,6 +222,8 @@ def _qualified_qwen_source(initial_rows, monkeypatch, *, selections=1):
     )
     if initial_rows == 3 and selections == 1:
         assert experiment == qwen_checked_tensor_minimal_smoke()
+    if initial_rows == 1 and selections == 2:
+        experiment = qwen_checked_tensor_private_feedback()
     model = experiment.pipeline.model
     assert model.kind == "huggingface"
     assert model.source == "Qwen/Qwen2.5-0.5B-Instruct"

@@ -1,4 +1,4 @@
-"""Run one private FuseFSS selection on a three-token literal Qwen prefix."""
+"""Benchmark a literal pinned Qwen continuation through the native FuseFSS roles."""
 
 import argparse
 from pathlib import Path
@@ -16,6 +16,11 @@ from pllm.runtime.tokenizer_admission import (
     reserve_decoder_metadata,
 )
 from pllm.state import FixedCountPrivatePrefix
+
+if __package__:
+    from .fusefss import qwen_checked_tensor_private_feedback
+else:
+    from fusefss import qwen_checked_tensor_private_feedback
 
 MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
@@ -47,32 +52,45 @@ def experiment_for(model):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--private-feedback", action="store_true",
+                        help="Benchmark the one-token literal 'Hello' through two private selections.")
+    parser.add_argument("--timeout", type=int, default=900, help="Ordinary benchmark timeout in seconds.")
     args = parser.parse_args(argv)
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
 
     source = resolve_huggingface_source(MODEL, revision=REVISION, local_files_only=True)
     local_model = Model.path(str(source.path), model_id=MODEL)
-    experiment = experiment_for(local_model)
+    if args.private_feedback:
+        experiment = qwen_checked_tensor_private_feedback()
+        prefix = "Hello"
+    else:
+        experiment = experiment_for(local_model)
+        prefix = "user: hi"
+    rows = experiment.budget.max_input_tokens
+    outputs = experiment.budget.max_new_tokens
 
-    # Encode a literal continuation prefix; Qwen's chat template exceeds 3 tokens.
+    # Native local dispatch accepts literal continuation IDs. This cohort
+    # does not exercise ChatML rendering or qualify the Responses envelope.
     with reserve_decoder_metadata():
         snapshot = _capture_prompt_metadata(
-            local_model, policy=_DescriptorPolicy.FSS, capacity="decoder", input_rows=3, outputs=1,
+            local_model, policy=_DescriptorPolicy.FSS, capacity="decoder", input_rows=rows, outputs=outputs,
         )
         tokenizer = snapshot.tokenizer()
         try:
-            ids = tokenizer.encode("user: hi", add_bos=snapshot.tokenizer_descriptor["add_bos_token"])
+            ids = tokenizer.encode(prefix, add_bos=snapshot.tokenizer_descriptor["add_bos_token"])
         finally:
             tokenizer.close()
             del tokenizer, snapshot
-    if len(ids) != 3:
-        raise ValueError("pinned tokenizer did not produce the required three input tokens")
+    if len(ids) != rows:
+        raise ValueError("pinned tokenizer did not produce the required number of input tokens")
 
     report = run_loopback_benchmark(
         model=str(source.path), model_id=MODEL, tiny=False, experiment=experiment,
-        prompt={"kind": "token_ids", "ids": ids}, max_output_tokens=1, backend="native",
-        local_dispatch=True, timeout_seconds=900, repetitions=1, warmups=0,
+        prompt={"kind": "token_ids", "ids": ids}, max_output_tokens=outputs, backend="native",
+        local_dispatch=True, timeout_seconds=args.timeout, repetitions=1, warmups=0,
         capture_output_digest=True, progress=lambda message: print(message, flush=True),
     )
     write_atomic_json(args.output, report, replace=False)

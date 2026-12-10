@@ -167,6 +167,15 @@ def qwen_checked_tensor_minimal_smoke():
     return qwen_checked_tensor_smoke().with_params(budget__max_input_tokens=3)
 
 
+def qwen_checked_tensor_private_feedback():
+    """Minimal literal continuation: one initial token and two private selections."""
+    return qwen_checked_tensor_smoke().with_params(
+        name="fusefss-qwen-private-feedback",
+        budget__max_input_tokens=1,
+        budget__max_new_tokens=2,
+    )
+
+
 def qwen_empty_system():
     """Empty-system ChatML candidate; token count and material admission unverified."""
     return qwen_checked_tensor_smoke().with_params(
