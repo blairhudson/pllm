@@ -115,8 +115,7 @@ def _packed_residual(client, residual_input, rows):
     return pack_diagonal_zero(block, client.encoder.slot_count())
 
 
-def _layout(ordinal):
-    rows, prefix = SHAPES[ordinal]
+def _layout(rows, prefix):
     active = prefix - rows + _ROW + 1
     mask = (_KEY < active) & (_ROW < rows)
     return active, mask
@@ -130,29 +129,32 @@ def seal_nexus_base_correction(context):
     return square_chain_base_correction(context, NEXUS_DENOMINATOR.bit_length() - 1, input_depth=1)
 
 
-def output_projection_terms(rows, slots):
+def output_projection_terms(rows, slots, diagonals=(0.5, -0.25)):
     """Public two-diagonal O tile and its fused output mask."""
     mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
     tile = np.broadcast_to(mask, (FEATURES, POSITIONS, ROWS))
     copies, remainder = divmod(slots, tile.size)
     if not 1 <= rows <= ROWS or copies < 1 or remainder:
         raise ValueError("output projection differs from the CKKS diagonal layout")
-    return (
-        (0, (tile.ravel() * 0.5).tolist() * copies),
-        (ROTATIONS[1], (tile.ravel() * -0.25).tolist() * copies),
-    )
+    terms = []
+    for step, coefficients in zip((0, ROTATIONS[1]), diagonals, strict=True):
+        features = np.broadcast_to(coefficients, (FEATURES,))
+        terms.append((step, (tile * features[:, None, None]).ravel().tolist() * copies))
+    return tuple(terms)
 
 
-def _finish_context(a, context, rows, projected):
+def _finish_context(a, context, rows, projected, projection_diagonals):
     if projected:
-        return packed_diagonal_linear(a, context, output_projection_terms(rows, a.encoder.slot_count()))
+        terms = output_projection_terms(rows, a.encoder.slot_count(), projection_diagonals)
+        return packed_diagonal_linear(a, context, terms)
     mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
     return a.multiply_plain(context, _repeat(a, mask.astype(float)))
 
 
-def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False, base_correction=1.0):
-    rows, _ = SHAPES[ordinal]
-    active, mask = _layout(ordinal)
+def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False, base_correction=1.0,
+             shapes=SHAPES, projection_diagonals=(0.5, -0.25)):
+    rows, prefix = shapes[ordinal]
+    active, mask = _layout(rows, prefix)
     product = a.multiply(query, key)
     # Feature wraps are periodic: each feature receives the same diagonal scores.
     scores = sum_rotated(a, product, repeat(ROTATIONS[1], 7))
@@ -176,7 +178,7 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False, bas
     # Only diagonal-zero slots survive both reductions without crossing a
     # feature boundary. Clear the other lanes before returning the ciphertext.
     weighted = a.sum_products(((weights, value),), rotations=repeat(ROTATIONS[0], POSITIONS - 1))
-    return _finish_context(a, a.multiply(weighted, inverse), rows, projected)
+    return _finish_context(a, a.multiply(weighted, inverse), rows, projected, projection_diagonals)
 
 
 def add_residual(arithmetic, projected, load):
@@ -186,8 +188,8 @@ def add_residual(arithmetic, projected, load):
 
 
 def pack_attention_operands(query, key, value, scaling, *, ordinal, slots,
-                            nexus=False, resident=False, base_correction=1.0):
-    rows, prefix = SHAPES[ordinal]
+                            nexus=False, resident=False, base_correction=1.0, shapes=SHAPES):
+    rows, prefix = shapes[ordinal]
     first = prefix - rows if resident else 0
     if (query.shape != (rows, FEATURES) or key.shape != (prefix - first, FEATURES)
             or value.shape != key.shape or not all(np.isfinite(x).all() for x in (query, key, value))):
@@ -199,13 +201,13 @@ def pack_attention_operands(query, key, value, scaling, *, ordinal, slots,
     packed_keys = key if resident else key - key[0]
     if nexus:
         divisor = math.sqrt(NEXUS_DENOMINATOR)
-        q = q * (_nexus_base_scale(*_layout(ordinal), base_correction) / divisor)
+        q = q * (_nexus_base_scale(*_layout(rows, prefix), base_correction) / divisor)
         packed_keys = packed_keys / divisor
     else:
         q = q / 2
         if resident:
             # Invalid diagonals contain the anchor after subtraction.
-            q = q * _layout(ordinal)[1]
+            q = q * _layout(rows, prefix)[1]
     padding = ((0, 0), (first, POSITIONS - prefix))
     k = np.pad(packed_keys.T, padding)[:, _KEY]
     v = np.pad(value.T, padding)[:, _KEY]

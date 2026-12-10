@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import psutil
 import pytest
@@ -104,6 +105,34 @@ def test_packed_plan_rejects_unadmitted_arithmetic_before_ack(step, error, flags
     assert error in result.stderr
 
 
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
+def test_two_decodes_checks_last_plan_before_ack():
+    from struct import pack
+    from tempfile import TemporaryFile
+
+    from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
+    from examples.benchmarks.openfhe_refresh_roles import _limited_command
+    from examples.benchmarks.qwen_ckks_backend_residual import SLOTS, TWO_DECODE_SHAPES
+    from pllm.runtime.ckks_diagonal_chain import OUTPUT_DEPTH, evaluate
+
+    probe = Path(os.environ["PLLM_OPENFHE_PROBE"]).resolve()
+    with TemporaryFile() as plan:
+        for ordinal in range(2):
+            schedule = PackedSchedule(SLOTS, OUTPUT_DEPTH + 2)
+            result = evaluate(schedule, 0, 1, 2, ordinal=ordinal, projected=True, shapes=TWO_DECODE_SHAPES)
+            plan.write(schedule.encode(result))
+        plan.write(pack("<4H", 1, 0, 0, 3))  # Last plan refers to its own output.
+        plan.seek(0)
+        command = [str(probe), "refresh-evaluator-v1", str(plan.fileno()),
+                   "--packed-inputs", "--resident-kv", "--two-decodes"]
+        if sys.platform == "linux":
+            command = _limited_command(command, 7)
+        result = subprocess.run(command, input=b"", capture_output=True, pass_fds=(plan.fileno(),), timeout=10)
+    assert result.returncode != 0
+    assert result.stdout == b""
+    assert b"invalid packed right operand" in result.stderr
+
+
 def test_full_refresh_refuses_insufficient_headroom_before_launch(monkeypatch):
     from examples.benchmarks import openfhe_refresh_roles as roles
 
@@ -118,29 +147,54 @@ def test_full_refresh_refuses_insufficient_headroom_before_launch(monkeypatch):
         roles.run_roles(Path("probe"), b"")
 
 
+def test_packed_refresh_estimate_prices_payload_and_keeps_live_limits(monkeypatch):
+    from examples.benchmarks import openfhe_refresh_roles as roles
+    from pllm.runtime.benchmark_memory import ResourcePolicyReadings
+    from pllm.runtime import host_swap
+
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: {})
+    monkeypatch.setattr(ResourcePolicyReadings, "observe", lambda *args, **kwargs: None)
+    quote = roles.packed_refresh_memory_quote(1 << 20, 2 << 20)
+    monitor = roles.DarwinRefreshMemory(quote=quote)
+    assert quote["payload_allowance_bytes"] == 7 << 20
+    assert 8.5 * roles.GiB < monitor.policy.launch_available_bytes < 9 * roles.GiB
+    assert monitor.policy.ongoing_available_bytes == roles.GiB
+    assert monitor.policy.aggregate_rss_bytes == 8 * roles.GiB
+    assert monitor.policy.allowed_swap_growth_bytes == 0
+    with pytest.raises(ValueError, match="estimate exceeds"):
+        roles.packed_refresh_memory_quote(0, roles.GiB)
+
+
 @pytest.mark.parametrize("exited", [True, False])
 def test_native_refresh_only_omits_disappeared_task_after_exit(monkeypatch, exited):
     from examples.benchmarks import openfhe_refresh_roles as roles
     from pllm.runtime import host_swap
 
     def task_disappeared(pid):
+        if pid == 456:
+            return SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=256))
         raise psutil.NoSuchProcess(pid)
-
-    def wait(timeout):
-        if not exited:
-            raise subprocess.TimeoutExpired("probe", timeout)
 
     monitor = object.__new__(roles.DarwinRefreshMemory)
     monitor.policy = SimpleNamespace(interval_seconds=0.05, aggregate_rss_bytes=1024)
     monitor.controller = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=128))
     monitor.readings = SimpleNamespace(observe=lambda row, **kwargs: None)
+    monitor.missing_since = {}
     monitor.peak_rss = 0
-    child = SimpleNamespace(pid=123, poll=lambda: None, wait=wait)
+    child = Mock(pid=123)
+    child.poll.return_value = None
+    peer = Mock(pid=456)
+    peer.poll.return_value = None
+    ticks = iter([0, 1.1])
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: {})
     monkeypatch.setattr(psutil, "Process", task_disappeared)
+    monkeypatch.setattr(roles.time, "monotonic", lambda: next(ticks))
+    monitor.observe(child, peer)
+    assert monitor.peak_rss == 384
     if exited:
-        monitor.observe(child)
-        assert monitor.peak_rss == 128
+        child.poll.return_value = 0
+        monitor.observe(child, peer)
+        assert not monitor.missing_since
     else:
         with pytest.raises(RuntimeError, match="lost RSS for a live refresh role"):
             monitor.observe(child)

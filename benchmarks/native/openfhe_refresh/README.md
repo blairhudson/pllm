@@ -112,9 +112,12 @@ PLLM_OPENFHE_PROBE="$probe" uv run pytest -q tests/test_ckks_backend.py
 ```
 
 Run the full-size probe natively on macOS or Linux. On macOS the driver
-requires 9 GiB estimated available at launch, samples the driver and both
-roles every 50 ms, and rejects aggregate RSS above 8 GiB, less than 1 GiB
-ongoing headroom, memory pressure, or swap growth. This is a sampled guard,
+requires 9 GiB estimated available at launch for the residual-only probe.
+Packed attention instead quotes 6 GiB (rounded up from measured role-tree
+RSS), three fixture copies and two plan copies, adds a 25% margin and then
+1 GiB of host headroom. Both paths sample the driver and both roles every
+50 ms and reject aggregate RSS above 8 GiB, less than 1 GiB ongoing
+headroom, memory pressure, or swap growth. This is a sampled guard,
 not a hard allocator cap. On Linux the driver uses 9 GiB of available RAM
 and hard `RLIMIT_AS` limits (1 GiB client, 7 GiB evaluator), checks finite
 cgroup v2 headroom, and rejects swapout growth. Both paths require both
@@ -162,6 +165,22 @@ reduces neither the number nor the byte size of decode ciphertexts. The
 evaluator logs phase ciphertext bytes separately from setup and public plans.
 Add `--compare-full-prefix` to run both polynomial arms with fresh keys, check
 each against the dense oracle, and compare the decrypted outputs slot by slot.
+Add `--two-decodes` to evaluate four prefill tokens and two successive decode
+rows in one evaluator session. Both prior rows and the newly appended row
+contribute to the second decode. With `--compare-full-prefix`, a third arm
+zeroes the first append's K/V and must differ from the full-prefix oracle on
+the second decode. The client receives terminal results only after all
+three steps; this fixture supplies decode inputs in advance.
+
+To stage a trained Qwen2.5-0.5B layer-0 head from a local single-file
+Safetensors snapshot, add `--checkpoint "$snapshot"` to the resident
+command without `--compare-full-prefix`. Checkpoint staging is admitted
+separately before tensor reads: charge the full backing file plus 128 MiB
+for the driver and staging work, add the same 25% margin, then 1 GiB host
+headroom. Read only the embedding rows, RMSNorm weight, one Q/K/V head,
+and one O tile needed by the fixture. Staging ends before key setup.
+The probe uses float32 Q/K/V and RoPE and two trained O diagonals; it is
+a preplanned head slice with client-only terminal decryption.
 
 Run the shared residual experiment:
 

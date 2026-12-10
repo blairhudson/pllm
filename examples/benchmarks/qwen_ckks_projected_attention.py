@@ -29,11 +29,11 @@ from pllm.runtime.ckks_diagonal_chain import (
 )
 
 
-def generated_layer(*, with_inputs=False):
+def generated_layer(*, with_inputs=False, tokens=SHAPES[-1][1]):
     """Generate one 64-wide query head and its KV head from a 128-wide input."""
     rng = np.random.default_rng(625)
     hidden = 2 * FEATURES
-    inputs = rng.normal(0, 0.25, (SHAPES[-1][1], hidden))
+    inputs = rng.normal(0, 0.25, (tokens, hidden))
     q, k, v = [
         inputs @ rng.normal(0, 1 / np.sqrt(hidden), (hidden, FEATURES))
         + rng.normal(0, 0.025, FEATURES)

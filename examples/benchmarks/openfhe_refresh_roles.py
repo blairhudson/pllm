@@ -12,25 +12,54 @@ import time
 
 
 GiB = 1 << 30
+# Round up the measured native packed attention/resident refresh peaks.
+PACKED_REFRESH_RSS_BASIS = 6 * GiB
+REFRESH_RSS_CAP = 8 * GiB
+REFRESH_HOST_RESERVE = GiB
+
+
+def packed_refresh_memory_quote(fixture_bytes, plan_bytes):
+    """Estimate this profile's peak from the measured native role tree."""
+    # Charge all three potential fixture copies (driver, pipe write buffer,
+    # native input) and both plan copies (encoded and decoded).
+    payload = 3 * fixture_bytes + 2 * plan_bytes
+    return refresh_memory_quote(PACKED_REFRESH_RSS_BASIS, payload)
+
+
+def refresh_memory_quote(rss_basis, payload):
+    subtotal = rss_basis + payload
+    peak = subtotal + (subtotal + 3) // 4
+    if peak > REFRESH_RSS_CAP:
+        raise ValueError("refresh memory estimate exceeds the 8 GiB sampled RSS cap")
+    return {
+        "rss_basis_bytes": rss_basis,
+        "payload_allowance_bytes": payload,
+        "estimated_peak_bytes": peak,
+        "host_reserve_bytes": REFRESH_HOST_RESERVE,
+        "launch_available_bytes": peak + REFRESH_HOST_RESERVE,
+    }
 
 
 class DarwinRefreshMemory:
     """Check the native run with the shared Darwin resource readings."""
 
-    def __init__(self):
+    def __init__(self, *, quote=None):
         import psutil
 
         from pllm._benchmark_contract import BenchmarkResourcePolicy
         from pllm.runtime.benchmark_memory import ResourcePolicyReadings
         from pllm.runtime.host_swap import AVAILABLE_SOURCE
 
+        self.quote = quote
         self.policy = BenchmarkResourcePolicy(
-            launch_available_bytes=9 * GiB, ongoing_available_bytes=GiB,
-            aggregate_rss_bytes=8 * GiB, allowed_swap_growth_bytes=0,
+            launch_available_bytes=quote["launch_available_bytes"] if quote else 9 * GiB,
+            ongoing_available_bytes=REFRESH_HOST_RESERVE,
+            aggregate_rss_bytes=REFRESH_RSS_CAP, allowed_swap_growth_bytes=0,
             interval_seconds=0.05, availability_identity=AVAILABLE_SOURCE,
         )
         self.readings = ResourcePolicyReadings(self.policy)
         self.controller = psutil.Process()
+        self.missing_since = {}
         self.peak_rss = 0
         self.observe(launch=True)
 
@@ -43,29 +72,39 @@ class DarwinRefreshMemory:
         rss = self.controller.memory_info().rss
         for child in children:
             if child.poll() is not None:
+                self.missing_since.pop(child, None)
                 continue
             try:
-                rss += psutil.Process(child.pid).memory_info().rss
+                child_rss = psutil.Process(child.pid).memory_info().rss
             except psutil.NoSuchProcess as error:
-                # Darwin can drop task RSS before waitpid reports the exit.
-                # Only omit the sample after the owned child is reaped.
-                try:
-                    child.wait(timeout=self.policy.interval_seconds)
-                except subprocess.TimeoutExpired:
+                # Keep sampling the other role while Darwin finishes task exit.
+                # Never accept the run unless the missing child can be reaped.
+                if child.poll() is not None:
+                    self.missing_since.pop(child, None)
+                    continue
+                now = time.monotonic()
+                if now - self.missing_since.setdefault(child, now) > 1:
                     raise RuntimeError("lost RSS for a live refresh role") from error
+            else:
+                if child in self.missing_since:
+                    raise RuntimeError("refresh role RSS reappeared before retirement")
+                rss += child_rss
         self.peak_rss = max(self.peak_rss, rss)
         if rss > self.policy.aggregate_rss_bytes:
             raise RuntimeError(f"refresh sampled RSS {rss / GiB:.2f} GiB exceeds 8 GiB")
 
-    def report(self):
-        return {
-            "scope": "sampled driver and both roles; inter-sample peaks may be missed",
+    def report(self, *, scope="sampled driver and both roles; inter-sample peaks may be missed"):
+        report = {
+            "scope": scope,
             "policy": self.policy.to_spec(),
             "sampled_peak_aggregate_rss_bytes": self.peak_rss,
             "minimum_available_bytes": self.readings.minimum_available,
             "maximum_swap_used_growth_bytes": self.readings.maximum_used_growth,
             "maximum_swapout_growth_bytes": self.readings.maximum_swapout_growth,
         }
+        if self.quote is not None:
+            report["admission_estimate"] = self.quote
+        return report
 
 
 def _require_linux_headroom():
@@ -140,7 +179,7 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 
 
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
-              timeout=90, resource_report=None):
+              two_decodes=False, timeout=90, resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
@@ -153,6 +192,10 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         if packed_plan is None:
             raise ValueError("resident KV requires an admitted packed plan")
         mode.append("--resident-kv")
+    if two_decodes:
+        if packed_plan is None:
+            raise ValueError("two decodes require admitted packed plans")
+        mode.append("--two-decodes")
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
     monitor = None
@@ -162,7 +205,8 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         _require_linux_headroom()
         swapouts = _swapout_pages()
     elif not reduced:
-        monitor = DarwinRefreshMemory()
+        quote = packed_refresh_memory_quote(len(fixture), len(packed_plan)) if packed_plan is not None else None
+        monitor = DarwinRefreshMemory(quote=quote)
     deadline = time.monotonic() + timeout
     with ExitStack() as pipes, ExitStack() as children:
         request_read, request_write = os.pipe()
@@ -195,7 +239,7 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         if evaluator.returncode != 0 or client.returncode != 0:
             raise RuntimeError(f"refresh roles failed: client={client.returncode}, evaluator={evaluator.returncode}")
     if monitor is not None:
-        monitor.observe()
+        monitor.observe(client, evaluator)
         if resource_report is not None:
             resource_report.update(monitor.report())
     if swapouts is not None and _swapout_pages() != swapouts:

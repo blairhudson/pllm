@@ -443,6 +443,35 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   operator frames excluding evaluation keys and public plans, with no WAN
   timing inference.
 
+  A matched generated 4+2 run (`--two-decodes --compare-full-prefix`)
+  checked all 12,288 slots per arm. The resident/full-prefix difference
+  was at most `3.81e-6` overall and `2.33e-6` on the second decode.
+  Zeroing the first appended K/V row changed second-decode output by
+  `0.0358`, against a `5e-5` tolerance. All three fresh-key arms peaked
+  below 5.59 GiB sampled aggregate RSS without swap or swapout growth.
+  Each resident decode still uploaded 52,428,832 ciphertext bytes.
+
+  The native `--checkpoint` probe staged layer-0 tensors from local
+  Qwen2.5-0.5B-Instruct revision `7ae557604adf67be50417f59c2c2f167def9a775`.
+  Staging quoted 2.31 GiB launch availability (988,097,824-byte source
+  file, 128 MiB staging allowance, 25% margin, and 1 GiB host reserve).
+  The same 4+2 CKKS profile quoted 8.51 GiB separately (6 GiB role-tree
+  basis, 4,428,192 bytes of plan and fixture allowances, the same margin
+  and reserve). The probes retain the sampled 8 GiB aggregate RSS cap,
+  normal-pressure and zero-swap-growth requirements. These are scoped
+  estimates for the standalone probe.
+
+  One native checkpoint-backed 4+2 run checked all 12,288 slots within
+  `5e-5`; worst absolute error was `3.09e-7`. End-to-end time was 76.39 s;
+  the role tree peaked at 5.52 GiB sampled RSS with zero swap or swapout
+  growth. The fixture uses one trained Q/K/V head, float32 RMSNorm and
+  RoPE, two trained O diagonals, and predetermined input tokens. Reciprocal
+  feature scaling on the client preserves centered scores and keeps packed
+  operands in the existing numeric bounds. Full dense O, all heads, and
+  a complete trained block remain open. The straightforward single-rotation
+  chain for one dense 64×64 O tile already takes 303 packed operations
+  including attention; the current plan cap is 128.
+
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted
