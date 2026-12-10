@@ -1020,6 +1020,54 @@ OpenFHE pins matched. Build retirement, detached checkout removal,
 and pin recheck took 0.450 s.
 Logs: `target/rosetta-crt-composed-native.50fo0gqw/`.
 
+## Pinned finite sampler table check
+
+This opt-in diagnostic calls the installed OpenFHE 1.6.1 static archive's
+out-of-line `BinFHEContext::GenerateBinFHEContext` for the serial STD128/GINX
+Q25 profile. It reads the actual stored zero mass and all 39 inversion
+thresholds for each sigma=3.19 sampler (LWE, KSK, ring) as exact hexadecimal
+doubles. It never invokes a sampler or generates a key.
+
+```sh
+build=$(mktemp -d "$PWD/target/rosetta-sampler-table.XXXXXXXX")
+cmake -S benchmarks/native/openfhe_rosetta -B "$build" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" \
+  -DOpenFHE_DIR="$PWD/target/openfhe-v1.6.1/install/lib/OpenFHE"
+cmake --build "$build" --target pllm_openfhe_sampler_table --parallel 1
+"$build/pllm_openfhe_sampler_table" > "$build/tables.hex" &&
+  python3 -m benchmarks.research.rosetta_sampler_table < "$build/tables.hex"
+rm -r "$build"
+```
+
+Verified with AppleClang 21.0.0, macOS 27.2 SDK and macOS 27.2.1
+(`26B131`). The diagnostic object referenced the external context constructor
+and contained no sampler initialization or `SetStd` definitions. The table
+stdout SHA-256 was
+`a8a268a8befe2d7a852e2ef64b2a4891ddeb9f3e0f0538696d335b9a502995db`.
+Serial `libOPENFHEbinfhe_static.a` SHA-256:
+`f721d786aec236cffbf7bf1a6f1954c86ac95d2e5c36eca8bd306d9fb27d30f3`;
+`libOPENFHEcore_static.a`:
+`fa03ad534192711b791ecb8d850354c95782b6797d585f87f3e133fae3fc15ce`.
+The probe took 0.36 s and 70,352,896 B peak RSS. All 355 install files
+matched, the disposable build retired, pressure stayed normal, and swapouts
+were unchanged.
+
+The checker uses rational alternating-series intervals and outward dyadic
+rounding. All 120 stored values were within \(7.501\times10^{-17}\) of
+their ideal counterparts. For independent uniform 32-bit engine words,
+couple libc++'s two-word binary64 uniform draw to a continuous uniform in
+the same \(2^{-64}\) cell. Including inversion arithmetic, decision displacement
+is below \(2^{-51}\). At most 80 signed boundaries give disagreement below
+\(2^{-43}\). The continuous inversion law at the observed thresholds is
+symmetric. Mapping inversion exceptions to zero for moments bounds the
+finite-law mean by \(78\cdot2^{-43}\) and variance by **10.176100001**;
+such exceptions still fail closed during evaluation. The predictable-weight
+drift is below \(9.271\times10^{-8}\) Q25 code, so **\(B_1=833\)** and the
+strict **190 accepted / 191 refused** decisions hold under this model.
+This closes the stored-table variance check. Actual BLAKE2Xb stream behavior
+conditional on earlier epoch history remains outside the bound.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
