@@ -1162,7 +1162,7 @@ swap growth through publication, no cleanup errors or remaining processes.
 Evidence covers one generated decode row in-process per arm. No checkpoint,
 trained BFV, or separate-process security qualification.
 
-**Pinned CPU wide-codebook comparison (frozen, unrun).** Use clean
+**Pinned CPU wide-codebook comparison (passed).** The sole run used clean
 `cd37006c72ccd1a003c4d3b79e116b73ba1d400d`, the existing publisher-attested
 K/RoPE source and the same isolated `7880d561` Python/wheel binding. Verify
 wheel SHA-256 `215154c77a1f45b9b060aa0227ac7a0ec3e0e885eb04f92832919cf3241b0d42`,
@@ -1209,7 +1209,70 @@ replacement. Generated tests cover pin substitution, ties, exact zero,
 signed-bound refusals, final oracle mismatch, a swap veto after the private
 link, and a competing destination created at handoff. Veto leaves no public
 report; the exclusive link preserves the competing file. Trained BFV remains
-gated regardless of the CPU comparison outcome.
+gated pending protected validation.
+
+On that sole authorized run, the selected source pin matched publisher
+revision `7ae557604adf67be50417f59c2c2f167def9a775`. Python 3.13.15 arm64
+used the verified isolated `7880d561` wheel/native artifacts above; the
+diagnostic ran from the frozen source checkout.
+
+| Profile | Independent signed parity | NRMSE | Max error / FP64 reference RMS |
+|---|---:|---:|---:|
+| Fixed INT8-wide | 640/640 | 0.8529202440% | 5.0292621083% |
+| Radix-255-wide | 640/640 | 0.0086379792% | 0.0544673801% |
+| High-precision Q8 | Comparator | 0.0316720823% | 0.2165177930% |
+
+Both candidates passed the unchanged 5%, 25%, and Q8-plus-1-percentage-point
+screens. Elapsed time was 0.35 s. Sampled aggregate peak RSS was 81,346,560 B
+and minimum available memory was 11,622,154,240 B in the serialized window
+before final observation; OS max process RSS was 82,247,680 B. Live checks
+passed through final sampling and handoff before the no-replace public
+link. Pressure stayed normal with zero growth in swap-used and swapout
+counters; no staging, cleanup errors or diagnostic processes remained.
+[Local aggregate report](../target/bumblebee-wide-clear-commit.WzUO9v8z/wide-clear-report.json).
+This qualifies the pinned five-row CPU arithmetic and accuracy only. No
+BFV or lift work, provider, private output, or trained protocol ran.
+
+**Next trained K/RoPE gate (blocked on the supervised transport owner).**
+Use fixed INT8-wide first on the same attested four prefill rows and one
+decode row. Radix-255-wide is a separate explicit profile with no automatic
+fallback. `0f87bcda9eb3a0cfefbc4d6977ee9dec58200b78` freezes the generated
+source-to-row preflight: before setup, bind verified source identity,
+profile and public gamma-derived dyadic scale, request/session, scheduled
+phase/position, limb, weights/units, bias digest and signed bounds. Reject
+out-of-domain input before accepting any row. Signed BFV dot bounds are at
+most `896 × 127² = 14,451,584` per limb against the signed limit of
+536,846,336. Bias is added once by the client in that lane's raw dot units
+after the identity lift; both roles rotate their own ring64 share under
+the checked wide certificate. The sparse generated test compares all
+640 signed codes per profile, checks binding changes and rejects an invalid
+final row before setup. All 116 lightweight tests passed.
+
+The current native raw-dot driver admits only one generated decode row and
+rejects a live `resources` scope with consuming sinks. Its thread/socket
+adapter and test-local lift dealer are not a supervised five-row trained
+executor. Smallest unblock: a monitored five-row in-process driver that
+uses the admitted row/limb sequence, scopes one-use endpoint issuance and
+both socket owners, and proves both roles have retired before opening any
+row. Required success: 640 exact signed codes, unchanged FP64/Q8 screens,
+and positive native BFV noise on every reply. Required fault: fail the
+final lane before decode append readiness, burn issued material, retain
+the four prior KV rows unchanged and inaccessible, retire both roles,
+and publish no terminal output. Use the same no-replace publication gate.
+The in-memory role-only material importer does not provide a cross-process
+codec or authenticated direct dealer delivery; the separated BFV child
+has no raw-dot consuming mode. No separate-process or trained readiness.
+
+For existing generated framing, estimated five-row BFV traffic (one shared
+setup) is 6,290,569 B fixed INT8 or 7,644,422 B radix-255. Inner lift bodies
+are 1,171,840 B or 2,343,680 B for 640 or 1,280 lift pairs; outer peer
+frames, handshake, readiness and provisioning are excluded. Quote the
+new driver's live provisioning, retained rows and terminal scratch on top
+of the existing 4,203,770,088 B bounded trained launch floor; the CPU
+quote and generated RSS are not a trained memory estimate. Retain the
+2 GiB ongoing reserve, 8 GiB sampled aggregate cap, normal pressure and
+zero swap through retirement and final sample. No trained command is
+frozen until that driver and its incremental quote are reviewed.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
