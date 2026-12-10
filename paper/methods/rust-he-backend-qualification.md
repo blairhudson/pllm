@@ -632,7 +632,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   residual still needs a continuation profile to feed encrypted
   post-attention RMSNorm and MLP.
 
-  **Leveled continuation control (planned native execution).** The no-key
+  **Leveled continuation control.** The no-key
   OpenFHE probe admitted both `N=131072` profiles with 4,096 slots and two
   HYBRID digits: 53 Q and 20 P limbs at 43-bit scale (`QP=3497` bits), and
   54 Q and 20 P at 42-bit scale (`QP=3487` bits), against a 3,523-bit
@@ -699,7 +699,7 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   trained control. Generated weights use the same ring, depth, roles
   and packed layout, with sparse public projections to reduce work.
   `--quote-control 43` prints the checkpoint-free sizing estimate.
-  Neither generated nor trained live parity is recorded yet.
+  Generated live parity passed below; checkpoint-backed continuation is unrun.
 
   The one-thread generated control used probe SHA-256
   `a460440164e7f2fbdfd1d6520a98e6cbbe24c9845d6e8852a9ffa612cf76ba3c`
@@ -717,8 +717,8 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   or guard errors. No terminal plaintext or parity result was emitted.
   This is partial residency evidence for the existing all-key schedule.
 
-  **Stage-local evaluation keys: small custody control passed; generated
-  continuation unrun.**
+  **Stage-local evaluation keys: small custody control and generated
+  continuation passed.**
   The plan-staging high-water mark was 426 MB, versus 3.00 GB after
   importing keys and 3.96 GB sampled evaluator peak before QKV.
   Target key lifetime first. Each 43-bit evaluation key carries
@@ -768,7 +768,15 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
 
   On commit `783d0cefcbb0dd1b2b5b546467882db403b881d3`, offline CMake
   3.31.10 / LLVM 23.1.7 and locked Rust 1.85.1 release builds took
-  3.70 s and 1.31 s. The one-thread native `ingress` control passed
+  3.70 s and 1.31 s on arm64 macOS. The build used `cmake --build
+  "$INGRESS_OMP" --parallel 1` against the existing configured OpenMP
+  directory, then `cargo +1.85.1 build --offline --locked --release -j1
+  --manifest-path benchmarks/native/openfhe_refresh/Cargo.toml` with a
+  disposable `CARGO_TARGET_DIR`. `PLLM_OPENFHE_PROBE_LIBDIR` pointed to
+  `INGRESS_OMP`, `PLLM_OPENFHE_LIBDIR` to the pinned `install-omp/lib`,
+  and `PLLM_OPENFHE_OPENMP_LIBRARY` to
+  `/opt/homebrew/opt/llvm/lib/libomp.dylib`. The one-thread native
+  `ingress` control passed
   ten custody checks and three legacy malformed-record cases, exact
   ciphertext rotate/square and complex conjugation checks, and the
   eight-slot Rust oracle (maximum absolute error `2.674e-7`). The
@@ -803,16 +811,6 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   coefficients, so profile that stage before adding a new execution
   schedule. Neither change should relax validation or alter precision.
 
-  For the separately authorized generated run, reuse the pinned
-  binary without rebuilding. Keep the full 43-bit, 53 Q / 20 P
-  ring-131,072 geometry, sparse generated fixture (seed 1043), two
-  Q heads / one KV head, 896 input channels and 128-wide O/MLP.
-  Request one evaluator thread with `--evaluator-threads 1 --timeout 1800`
-  and no `--checkpoint`; reserve 35 minutes including preflight and
-  cleanup. At an assumed 100–500 MB/s, logical spool traffic alone
-  implies about 28–138 s, excluding hashing and key materialization;
-  single-thread arithmetic duration remains unmeasured for this leg.
-
   Using the common peak ciphertext and scratch allowances in every
   stage and crediting only the live-key count, estimated aggregate
   process RSS is 6.87/5.09/5.80/6.52/6.52 GiB for RMSNorm/QKV/repack/
@@ -826,27 +824,118 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   control's minimum sample was 2,129,414,670 B above the launch floor
   and is not a fresh admission sample.
 
-  Report registry
-  counts and sampled RSS immediately before retirement, after retirement
-  and after import for each stage, plus I/O counts and times. Check that
-  weak references to erased evaluation-key objects have expired; an
-  empty registry alone does not prove deallocation. QKV must
-  run with just two rotation keys and no relin; final reply requires
-  empty registries, retired scratch and only terminal decryption.
-  Require independent float64 causal softmax, exact RMSNorm and SiLU
-  oracle parity for `(rows, prefix) = (4,4), (1,5), (1,6)`: 4,096 slots
-  per phase (512/128/128 active and 3,584/3,968/3,968 padding), maximum
-  absolute error `5e-5` per phase. Check tower sequence
-  53→44→42→20→19→10→9→4→2, including the attention V input at 23,
-  and the existing level, scale and ciphertext-format checks. Require
-  both roles to exit zero and scratch and children to retire before
-  crediting parity. Keep launch headroom 9,219,061,234 B,
-  ongoing reserve 1 GiB, sampled aggregate RSS cap 8 GiB, normal
-  pressure and zero swap growth. A pressure refusal or keys remaining
-  live beyond their stage fails the control; do not repeat the old
-  schedule. No checkpoint in this stage.
+  **Generated live result (local, 2026-12-11).** Run from clean isolated
+  PLLM `783d0cefcbb0dd1b2b5b546467882db403b881d3`, tree
+  `9475b260ae053aa8df3b7d3759f6c98f53f30e3a`. The observed PLLM and
+  benchmark imports resolved inside that checkout, with Python 3.13.15,
+  NumPy 2.5.3 and psutil 7.2.2 supplied by the existing environment.
+  Reuse the offline CMake/locked Rust release probe fingerprinted above,
+  built against OpenFHE v1.6.1 `b59e1f291965f14fbee5172cd83a20f5b856204f`.
+  Probe, standalone archive and CMake cache, OpenFHE `pke`/`binfhe`/`core`
+  static archives and linked `libomp` fingerprints matched the ingress build
+  record; `otool -L` confirmed the intended `libomp` and system libraries.
+  No rebuild. From that checkout, with `PYTHON` pointing to the existing
+  interpreter, `PROBE` to the matching binary, and `SCRATCH` to a private
+  empty ignored directory with at least 3 GiB free:
 
-  An OpenMP build held the checkpoint, packed schedule, and admission
+  ```sh
+  PYTHONPATH="$PWD/python" PYTHONDONTWRITEBYTECODE=1 UV_OFFLINE=1 \
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 OMP_DYNAMIC=FALSE \
+    OMP_WAIT_POLICY=PASSIVE TMPDIR="$SCRATCH" \
+    "$PYTHON" -u -m examples.benchmarks.openfhe_ckks_continuation \
+    --openfhe-probe "$PROBE" --evaluator-threads 1 --timeout 1800
+  ```
+
+  Seed `1043`, sparse public weights, 896 input channels, two 64-wide Q
+  heads, one resident K/V head, and 128-wide O/residual/MLP. Fixture:
+  196,608 B; public plan: 106,108,308 B. The independent float64 oracle
+  uses causal softmax, exact RMSNorm and SiLU. All 4,096 slots per phase
+  passed `5e-5`, including 3,584/3,968/3,968 padding slots:
+
+  | Phase (rows, prefix) | Max absolute error | Phase seconds | Input RMSNorm + QKV/repack seconds | Evaluator cumulative high-water at QKV ready (B) |
+  | --- | ---: | ---: | ---: | ---: |
+  | Prefill (4, 4) | `4.196797829397747e-7` | 328.030 | 208.156 | 4,541,906,944 |
+  | Decode (1, 5) | `4.782534207513345e-7` | 308.628 | 189.359 | 4,655,562,752 |
+  | Decode (1, 6) | `4.792557157205779e-7` | 312.805 | 192.868 | 4,677,107,712 |
+
+  Total 960.14 s (960.22 s process wall). Both roles requested, applied,
+  and observed one thread at startup. Tower/scale/format checks passed
+  (53→44→42→20→19→10→9→4→2; attention V enters at 23). Each phase
+  installed 7/2/4/6/6 keys across the five stages above. QKV acquired no
+  replacements and held no relin key. Expired key owners retired before
+  replacements; point RSS did not always drop immediately. Evaluator
+  emptied registries and closed the spool before terminal reply; only the
+  client decrypted. Both roles exited zero; scratch was empty and removed.
+
+  Eleven preflight samples had 10,891,608,064–12,158,091,264 B available
+  against the 9,219,061,234 B generated launch floor. With 50 ms sampling,
+  peaks were 5,573,672,960 B aggregate (driver and roles), 901,152,768 B
+  client and 4,677,107,712 B evaluator. Available minimum was
+  7,810,416,640 B; normal pressure, zero swap-used or swapout growth, and
+  zero telemetry errors through retirement. Generated reserve remained
+  1 GiB and the sampled aggregate cap 8 GiB.
+
+  Logical evaluator spool traffic was 2,755,657,728 B written (8.87203 s)
+  and 11,022,630,912 B read, including 8,266,973,184 B reloads. Process
+  block counters were 0/0; physical spool I/O and allocation were
+  unmeasured. Ciphertext upload/download were 150,994,960/4,194,312 B per
+  phase (452,984,880/12,582,936 B total), excluding the public plan and
+  key ingress. The ordinary log, including transition RSS and time, is
+  `target/openfhe-v1.6.1/continuation-generated-stage-local.log` in the
+  isolated checkout. This qualifies generated partial-layer arithmetic
+  and successful custody only.
+
+  **First checkpoint-backed control (quote only).** Keep the same
+  43-bit profile, one thread, six fixed tokens and layer-0 slices listed
+  above. Add `--checkpoint "$LOCAL_SNAPSHOT"` to the command. Lock the
+  local `Qwen/Qwen2.5-0.5B-Instruct` snapshot at revision
+  `7ae557604adf67be50417f59c2c2f167def9a775`, with one unindexed
+  `model.safetensors` and `config.json`. Before launch, verify and freeze
+  the actual snapshot files against the same-revision pins in
+  [`gkm_width_audit.py`](../../examples/benchmarks/gkm_width_audit.py):
+  weights `fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe`,
+  config `18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45`
+  (SHA-256); use local files only. The continuation reader checks directory
+  revision name, config geometry, single-shard form and each selected
+  tensor's BF16 type and exact shape; it does not verify those hashes.
+  Before key generation, require plan admission and independent oracle
+  construction: trained post-norm gain 16, scaled RMS envelope `[0.5, 2]`
+  and SiLU gate envelope `[-3, 3]`, plus existing input and attention
+  range checks. Refuse on any mismatch.
+
+  Staging and native evaluation are sequential. Using the documented
+  988,097,824 B shard, the reader's staging quote is 1,402,894,440 B
+  including Python allowance and 25% margin. Retain the native quote of
+  7,379,858,930 B plus 64 MiB estimated spool cache and at least 3 GiB
+  scratch; trained plan shape and ciphertext/key traffic stay fixed.
+  These are estimates, not trained peaks. The current runner uses
+  diagnostic headroom floors even with `--checkpoint`. Before trained
+  launch, require a separately authorized exclusive slot and a supervisor
+  enforcing the existing trained **24 GiB launch / 16 GiB ongoing /
+  8 GiB sampled aggregate RSS / normal pressure / zero swap growth**
+  from checkpoint verification and staging through role and scratch
+  retirement, before crediting output. A one-time preflight is
+  insufficient. The generated run's preflight and minimum headroom
+  would both fail those trained floors. Recheck exact source/import,
+  native/link identity, process inventory and scratch; reuse the pinned
+  probe if matched. Require the same custody, tower and full-slot parity
+  checks; stop on refusal or fault.
+
+  Budget tens of minutes for the first trained control: roughly
+  25–45 minutes is a planning range, not a measured bound. The generated
+  baseline was 16 minutes; the older dense two-head attention-only
+  control took 10.7 minutes serial on the smaller 36-tower profile.
+  Dense checkpoint diagonals remove the sparse fixture's zero-diagonal
+  skips in QKV, O and the three MLP projections. The generated 1,800 s
+  deadline may expire; agree on the trained deadline and outer slot
+  separately. This still leaves full 14-Q/2-KV heads, 896-wide residual
+  and 4,864-wide MLP, all 24 layers and live cross-layer depth recovery,
+  real token input/output with logits and token selection/feedback, and
+  request-length KV lifecycle and end-to-end parity. THOR, NEXUS and
+  CacheMir still need their separate operator and custody qualification.
+
+  In the earlier 36-tower attention-only control, an OpenMP build
+  held the checkpoint, packed schedule, and admission
   limits fixed. On the same binary, the two-head control took
   643.93 s at one thread and 305.86 s at four threads (2.11× speedup).
   Both passed all 12,288 slots with worst error below `8.90e-8` and
