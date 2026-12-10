@@ -5,59 +5,18 @@ token reaches an invalid embedding only on private feedback. This is generated
 functionality and rejection coverage, not trained-model quality.
 """
 
-import json
-import struct
-
 import pytest
 
-from pllm import ExecutionBudget, Experiment, Model, OpenAI, _native
-from pllm.profiles import FuseFssSourceCpu
+from examples.papers.fusefss_smoke import checked_experiment
+from pllm import OpenAI, _native
 from pllm.runtime import fss_transport
 from test_fss_sdk import assert_retired
 
 
-CHECKED = "fusefss.dense-rope-checked-ranges-ring50-q12.v1"
 READY = all(callable(getattr(_native, name, None)) for name in (
     "FssSourceBuilder", "FssClientRequest", "FssRoleRequest", "fss_source_contract",
 ))
 pytestmark = pytest.mark.skipif(not READY, reason="requires installed native FSS bridge")
-
-
-def checked_experiment(path):
-    from examples.papers.fusefss_smoke import dense_experiment
-    from tokenizers import Tokenizer
-    from tokenizers.models import WordLevel
-
-    base = dense_experiment(path, requests=4)
-    root = path / "source"
-    config = json.loads((root / "config.json").read_bytes())
-    config["tie_word_embeddings"] = False
-    (root / "config.json").write_text(json.dumps(config))
-    Tokenizer(WordLevel({"user: safe": 0, "user: hello": 1, "<unk>": 2},
-                        unk_token="<unk>")).save(str(root / "tokenizer.json"))
-    data = (root / "model.safetensors").read_bytes()
-    length, = struct.unpack_from("<Q", data)
-    original = json.loads(data[8:8 + length])
-    tensors = {}
-    for name, spec in original.items():
-        count = (spec["data_offsets"][1] - spec["data_offsets"][0]) // 4
-        norm = "layernorm.weight" in name or name == "model.norm.weight"
-        tensors[name] = (spec["shape"], [4096 if norm else 0] * count)
-    # B=floor_sqrt((2^49-2)/2)=2^24-1. All values are exact F32 encodings.
-    tensors["model.embed_tokens.weight"] = ([3, 2], [0, 0, -256, 1024, 1 << 24, 1 << 24])
-    tensors["lm_head.weight"] = ([3, 2], [0, 0, 0, 0, -4096, 4096])
-    header, payload = {}, bytearray()
-    for name, (shape, codes) in sorted(tensors.items()):
-        raw = struct.pack("<" + "f" * len(codes), *(value / 4096 for value in codes))
-        header[name] = {"dtype": "F32", "shape": shape,
-                        "data_offsets": [len(payload), len(payload) + len(raw)]}
-        payload.extend(raw)
-    encoded = json.dumps(header, sort_keys=True, separators=(",", ":")).encode()
-    encoded += b" " * (-len(encoded) % 8)
-    (root / "model.safetensors").write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)
-    return Experiment("generated-fss-checked-sdk",
-        FuseFssSourceCpu(Model.path(str(root)), numeric_profile=CHECKED, capacity="decoder"),
-        base.deployment, ExecutionBudget(requests=4, max_input_tokens=2, max_new_tokens=2))
 
 
 @pytest.mark.slow

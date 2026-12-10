@@ -18,11 +18,13 @@ from pllm import Deployment, ExecutionBudget, Experiment, Model
 from pllm.configuration import Pipeline
 from pllm.kernels import Cpu
 from pllm.protocols import FuseFssSourceDecoder
+from pllm.profiles import FuseFssSourceCpu
 from pllm.roles import TrustedDealerTwoShareRoles
 from pllm.state import FixedCountPrivatePrefix
 
 NUMERIC_PROFILE = "fusefss.gpt2-complete-ring50-q12.v1"
 DENSE_PROFILE = "fusefss.dense-rope-ring50-q12.v1"
+CHECKED_PROFILE = "fusefss.dense-rope-checked-ranges-ring50-q12.v1"
 
 
 def experiment(path=Path("target/fusefss-smoke"), *, requests=8):
@@ -55,6 +57,34 @@ def dense_tensor_smoke(path=Path("target/fusefss-dense-delivery-smoke")):
     """Same Q12 source/workload with compact tensor templates and wider waves."""
     return dense_batch_smoke(path).with_params(
         name="generated-fss-dense-tensor", pipeline__components__linear__online_schedule="tensor-v1")
+
+
+def checked_experiment(path, *, requests=4, input_rows=2):
+    """Shared exact-Q12 fixture: ``safe`` selects 0 twice; ``hello`` rejects on feedback."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    base = dense_experiment(path, requests=requests)
+    root = Path(base.pipeline.model.source)
+    config = json.loads((root / "config.json").read_bytes())
+    config["tie_word_embeddings"] = False
+    (root / "config.json").write_text(json.dumps(config))
+    Tokenizer(WordLevel({"user: safe": 0, "user: hello": 1, "<unk>": 2},
+                        unk_token="<unk>")).save(str(root / "tokenizer.json"))
+    data = (root / "model.safetensors").read_bytes()
+    length, = struct.unpack_from("<Q", data)
+    tensors = {}
+    for name, spec in json.loads(data[8:8 + length]).items():
+        count = (spec["data_offsets"][1] - spec["data_offsets"][0]) // 4
+        norm = "layernorm.weight" in name or name == "model.norm.weight"
+        tensors[name] = (spec["shape"], [4096 if norm else 0] * count)
+    # The first feedback embedding for "hello" exceeds the checked Q12 norm bound.
+    tensors["model.embed_tokens.weight"] = ([3, 2], [0, 0, -256, 1024, 1 << 24, 1 << 24])
+    tensors["lm_head.weight"] = ([3, 2], [0, 0, 0, 0, -4096, 4096])
+    _write_tensors(root, tensors)
+    return Experiment("generated-fss-checked-sdk",
+        FuseFssSourceCpu(base.pipeline.model, numeric_profile=CHECKED_PROFILE, capacity="decoder"),
+        base.deployment, ExecutionBudget(requests=requests, max_input_tokens=input_rows, max_new_tokens=2))
 
 
 def _experiment(path, *, requests, dense, input_rows=1):
@@ -112,14 +142,7 @@ def _experiment(path, *, requests, dense, input_rows=1):
                                                 for r in range(offset, offset+2) for c in range(2)])
             if kind == 0:
                 tensors[base + ".bias"] = ([2], [((r+kind) % 5-2)*32 for r in range(offset, offset+2)])
-    header, payload = {}, bytearray()
-    for name, (shape, codes) in sorted(tensors.items()):
-        raw = struct.pack("<" + "f"*len(codes), *(code/4096 for code in codes))
-        header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [len(payload), len(payload)+len(raw)]}
-        payload.extend(raw)
-    encoded = json.dumps(header, sort_keys=True, separators=(",", ":")).encode()
-    encoded += b" " * (-len(encoded) % 8)
-    (root / "model.safetensors").write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)
+    _write_tensors(root, tensors)
     # Generic components__ overrides and resolve-time category validation are
     # intentional. The linear component still declares the whole decoder.
     return Experiment("generated-fss-dense-sdk" if dense else "generated-fss-f3-sdk",
@@ -131,3 +154,14 @@ def _experiment(path, *, requests, dense, input_rows=1):
         }),
         Deployment.local(root=str(path / "roles")),
         ExecutionBudget(requests=requests, max_input_tokens=input_rows, max_new_tokens=2))
+
+
+def _write_tensors(root, tensors):
+    header, payload = {}, bytearray()
+    for name, (shape, codes) in sorted(tensors.items()):
+        raw = struct.pack("<" + "f" * len(codes), *(code / 4096 for code in codes))
+        header[name] = {"dtype": "F32", "shape": shape, "data_offsets": [len(payload), len(payload) + len(raw)]}
+        payload.extend(raw)
+    encoded = json.dumps(header, sort_keys=True, separators=(",", ":")).encode()
+    encoded += b" " * (-len(encoded) % 8)
+    (root / "model.safetensors").write_bytes(struct.pack("<Q", len(encoded)) + encoded + payload)
