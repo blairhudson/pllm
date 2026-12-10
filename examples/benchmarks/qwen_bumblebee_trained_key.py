@@ -58,6 +58,7 @@ KEY_CHANNELS = attention_layout(
 ).astype(np.intp)
 KEY_CHANNELS.flags.writeable = False
 WEIGHT_BYTES = CHANNELS * (WIDTH + 4)
+RADIX_WEIGHT_BYTES = CHANNELS * (4 * WIDTH + 4)
 # Synthetic qualification envelope only. No independently qualified trained
 # activation-scale floor or error budget is available.
 GENERATED_ROPE_PROFILE = b"pllm.bumblebee.generated-bias-rope.v1\0"
@@ -524,14 +525,88 @@ def _receive(sock, limit, resources=None):
     return bytes(data)
 
 
+def _require_transport_end(sock, resources):
+    """Check EOF after the frozen radix schedule, before releasing the final product."""
+    deadline = monotonic() + linear.TIMEOUT
+    while True:
+        if resources is not None:
+            resources.check()
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("radix coefficient transport did not retire")
+        interval = linear.TIMEOUT if resources is None else resources.policy.interval_seconds
+        readable, _, _ = select.select([sock], [], [], min(interval, remaining))
+        if readable:
+            try:
+                extra = sock.recv(1)
+            except BlockingIOError:
+                continue
+            if extra:
+                raise ValueError("late radix coefficient frame")
+            return
+
+
 def _key_layout(residues):
     if residues.shape != (1, CHANNELS) or residues.dtype != linear.SHARE_DTYPE:
         raise ValueError("invalid coefficient share geometry")
     return residues[0, KEY_CHANNELS]
 
 
+def _radix_k_weights(raw):
+    from examples.benchmarks.qwen_bumblebee_wide_rope import RadixWeights
+
+    count = 4 * CHANNELS * WIDTH
+    if len(raw) != RADIX_WEIGHT_BYTES:
+        raise ValueError("wrong public radix K weight frame length")
+    return RadixWeights(np.frombuffer(raw[:count], "<i4").reshape(CHANNELS, WIDTH),
+                        np.frombuffer(raw[count:], "<f4"))
+
+
+def _radix_k_planes(bindings, weights):
+    planes = bindings[0].bfv_weight_planes(weights)
+    for binding in bindings[1:]:
+        binding.validate_weights(weights)
+        if binding.weight_limb_bounds != bindings[0].weight_limb_bounds:
+            raise ValueError("radix K rows disagree on weight plane bounds")
+    return planes
+
+
+def _radix_k_schedule(weights, rows):
+    from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
+
+    bindings = tuple(binding for binding, _ in rows)
+    if (any(type(b) is not RadixProjection or b.shape != KEY_SHAPE for b in bindings)
+            or tuple((b.phase, b.position) for b in bindings) != SCHEDULE
+            or any((b.plan, b.session, b.request, b.codebook) !=
+                   (bindings[0].plan, bindings[0].session, bindings[0].request, bindings[0].codebook)
+                   for b in bindings)):
+        raise ValueError("invalid supervised radix K schedule")
+    _radix_k_planes(bindings, weights)
+    products, input_rows, schedule = [], [], []
+    for binding, digits in rows:
+        if (type(digits) is not tuple or len(digits) != 2
+                or any(type(d) is not np.ndarray or d.shape != (WIDTH,) or d.dtype != np.int8
+                       or d.flags.writeable or np.any(d == -128) for d in digits)):
+            raise ValueError("invalid supervised radix K activation planes")
+        for product in binding.bfv_products():
+            products.append(product)
+            input_rows.append(digits[product.digits[0]])
+            schedule.append((binding.phase, binding.position))
+    return bindings, tuple(products), tuple(input_rows), tuple(schedule)
+
+
+def _radix_k_wire_quote(products, schedule):
+    setup = coefficient.PARAMS_BYTES + coefficient.GALOIS_BYTES + RADIX_WEIGHT_BYTES + 3 * 4
+    return setup + sum(
+        2 * (coefficient.CIPHERTEXT_BYTES + 4) + 5
+        + len(encode_frame(_header("coefficient_query", phase, pos, product)))
+        + len(encode_frame(_header("masked_coefficient_reply", phase, pos, product)))
+        for (phase, pos), product in zip(schedule, products, strict=True)
+    )
+
+
 def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, public_rope=False,
-              raw_bindings=None, limbs=None, resources=None):
+              raw_bindings=None, limbs=None, resources=None, radix=False):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
@@ -543,13 +618,18 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
         connection.setblocking(False)
         if terminal is not None:
             terminal.setblocking(False)
-        raw = _receive(connection, WEIGHT_BYTES, resources)
-        if len(raw) != WEIGHT_BYTES:
+        weight_bytes = RADIX_WEIGHT_BYTES if radix else WEIGHT_BYTES
+        raw = _receive(connection, weight_bytes, resources)
+        if len(raw) != weight_bytes:
             raise ValueError("wrong public K weight frame length")
         count = CHANNELS * WIDTH
-        weights = QuantizedWeight(np.frombuffer(raw[:count], np.int8).reshape(CHANNELS, WIDTH),
-                                   np.frombuffer(raw[count:], "<f4"), 8)
-        if raw_bindings is not None:
+        if radix:
+            weights = _radix_k_weights(raw)
+            planes = _radix_k_planes(raw_bindings, weights)
+        else:
+            weights = QuantizedWeight(np.frombuffer(raw[:count], np.int8).reshape(CHANNELS, WIDTH),
+                                        np.frombuffer(raw[count:], "<f4"), 8)
+        if not radix and raw_bindings is not None:
             for binding in raw_bindings:
                 binding.validate_weights(weights)
         if public_rope:
@@ -570,20 +650,27 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
         if limbs is None:
             limbs = (None,) * len(schedule)
         for row, ((phase, position), limb) in enumerate(zip(schedule, limbs, strict=True)):
-            request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES,
+        request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES,
                                resources)
             query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES, limb)
+            final = radix and row == len(schedule) - 1
             if raw_bindings is None:
                 rotation = (public_plans[row][0] if public_rope else
                             linear._generated_rotation(weights.values, weights.scales, (position,))[0])
             packed, share = coefficient._project_and_mask(
-                query, seal, native, context, keys, directory, weights.values, pack_owned=pack_owned,
+                query, seal, native, context, keys, directory,
+                limb.select_weight(planes) if radix else weights.values, pack_owned=pack_owned,
             )
             response = coefficient.save_frame(packed, directory / "reply", coefficient.CIPHERTEXT_BYTES)
             if pack_owned is not None:
                 del packed
             _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position, limb), response),
-                  resources)
+                   resources)
+            if radix and _receive(connection, 1, resources) != b"\x01":
+                raise ValueError("client did not accept the radix K reply")
+            if final:
+                _require_transport_end(connection, resources)
+                connection.shutdown(socket.SHUT_WR)
             if raw_bindings is None:
                 share = linear._rotate_codes(share, *rotation)
             rotated = _key_layout(share.astype(linear.SHARE_DTYPE))
@@ -757,10 +844,14 @@ def benchmark(resources, *, bounded=False, expected_source_digest=None):
 
 def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False,
                     generated_sinks=None, generated_public_rope=False, generated_raw_plan=None,
-                    generated_wide=None):
+                    generated_wide=None, generated_radix=None):
     if owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
         raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
-    wide = generated_wide is not None
+    radix = generated_radix is not None
+    wide = generated_wide is not None or radix
+    if radix and (generated_wide is not None or generated_sinks is None or generated_public_rope
+                  or resources is None or schedule != SCHEDULE):
+        raise ValueError("invalid supervised radix K transport")
     raw_dot = generated_raw_plan is not None or wide
     codebook = getattr(generated_raw_plan, "codebook", None)
     raw_scale = float(generated_raw_plan.input_scale) if generated_raw_plan is not None else None
@@ -779,7 +870,10 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                   quantize_activation_per_row(normalized, bits=8, scales=raw_scale))
     limbs = (None,) * len(schedule)
     bindings = None
-    if wide:
+    if radix:
+        weights, rows = generated_radix
+        bindings, limbs, input_rows, schedule = _radix_k_schedule(weights, rows)
+    elif wide:
         weights, rows = generated_wide
         bindings = tuple(binding for binding, _, _ in rows)
         if (generated_sinks is None or generated_public_rope or resources is None or schedule != SCHEDULE
@@ -805,12 +899,12 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
     if generated_raw_plan is not None:
         generated_raw_plan.validate_weights(weights)
         bindings = (generated_raw_plan,)
-    if wide:
+    if wide and not radix:
         for binding in bindings:
             binding.validate_weights(weights)
     if (2 * coefficient.DOT_COEFFICIENT >= coefficient.DEGREE
             or 2 * signed_dot_bound(WIDTH, 8, 8) >= MODULUS
-            or np.any(~np.any(weights.values, axis=1))):
+            or (not radix and np.any(~np.any(weights.values, axis=1)))):
         raise ValueError("trained coefficient K projection is outside its admitted geometry")
     setup = _public_rope_setup(bias, weights, schedule) if generated_public_rope else None
     public_plans = _read_public_rope_setup(setup, weights, schedule) if setup is not None else (None,) * len(schedule)
@@ -845,6 +939,7 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 _provider, child, None, schedule,
                 pack_owned=coefficient.packing.pack_lwes_owned, consume=consume_provider,
                 public_rope=generated_public_rope, raw_bindings=bindings, limbs=limbs, resources=resources,
+                radix=radix,
             )
         else:
             terminal, sender = (stack.enter_context(end) for end in socket.socketpair())
@@ -862,7 +957,8 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             child.close()
             sender.close()
         try:
-            _send(connection, weights.values.tobytes() + weights.scales.astype("<f4", copy=False).tobytes(), resources)
+            values = weights.values.astype("<i4", copy=False) if radix else weights.values
+            _send(connection, values.tobytes() + weights.scales.astype("<f4", copy=False).tobytes(), resources)
             if setup is not None:
                 _send(connection, setup, resources)
             _send(connection, parameter_frame, resources)
@@ -876,6 +972,7 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 payload = coefficient.save_frame(query, directory / "query", coefficient.CIPHERTEXT_BYTES)
                 request = encode_frame(_header("coefficient_query", phase, position, limb), payload)
                 _send(connection, request, resources)
+                final = radix and row == len(schedule) - 1
                 reply = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES,
                                  resources)
                 reply_payload = _payload(reply, "masked_coefficient_reply", phase, position,
@@ -885,6 +982,11 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 )
                 if wide and noise <= 0:
                     raise RuntimeError("generated wide BFV reply exhausted its noise budget")
+                if radix:
+                    _send(connection, b"\x01", resources)
+                if final:
+                    connection.shutdown(socket.SHUT_WR)
+                    _require_transport_end(connection, resources)
                 if not raw_dot:
                     rotation, _, bits, bias_codes, bound = plans[row]
                     client_share = linear._rotate_codes((client_share + bias_codes) % MODULUS, *rotation)
@@ -914,12 +1016,20 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             if generated_sinks is None and process.returncode != 0:
                 raise RuntimeError("trained K provider did not retire cleanly")
         finally:
+            if radix:
+                connection.close()
             if generated_sinks is None and resources is None and process.poll() is None:
                 process.kill()
                 process.wait(timeout=linear.TIMEOUT)
 
     if generated_sinks is not None:
-        return {"rows": records, "local_setup_bytes": len(parameter_frame) + len(galois_frame)}
+        stats = {"rows": records, "local_setup_bytes": len(parameter_frame) + len(galois_frame)}
+        if radix:
+            stats["framed_bfv_bytes"] = (stats["local_setup_bytes"] + RADIX_WEIGHT_BYTES + 3 * 4
+                                         + sum(r["query_bytes"] + r["reply_bytes"] + 13 for r in records))
+            if stats["framed_bfv_bytes"] != _radix_k_wire_quote(limbs, schedule):
+                raise RuntimeError("radix K traffic differs from its fixed framing")
+        return stats
 
     # This is the only opening. No reconstructed K is fed into another role or stage.
     if resources is not None:

@@ -226,6 +226,12 @@ class PublicWideRefusal(ValueError):
 RADIX_FLOOR_BITS = 25
 
 
+@dataclass(frozen=True)
+class RadixWeights:
+    values: np.ndarray
+    scales: np.ndarray
+
+
 def radix_dot_bounds(weight_digits):
     bounds = tuple(tuple(map(int, 127 * np.abs(digit.astype(np.int64)).sum(axis=1)))
                    for digit in weight_digits)
@@ -278,6 +284,45 @@ class RadixProjection:
 
     def product_order(self):
         return RadixProductOrder(self.operation())
+
+    def bfv_weight_planes(self, weights):
+        limit = PROFILES["radix255"]
+        if (weights.values.shape != (self.heads * key.DIM, key.WIDTH)
+                or weights.values.dtype != np.int32 or weights.scales.dtype != np.float32
+                or np.any((weights.values < -limit) | (weights.values > limit))):
+            raise ValueError("invalid full-word radix weights")
+        self.validate_weights(weights)
+        digits = _radix_digits(weights.values)
+        if radix_dot_bounds(digits) != self.weight_limb_bounds:
+            raise ValueError("radix weight planes differ from admitted bounds")
+        if any(np.any(~np.any(digit, axis=1)) for digit in digits):
+            raise PublicWideRefusal("owned BFV radix packing requires nonzero rows in each weight plane")
+        return tuple(_freeze_array(digit) for digit in digits)
+
+    def bfv_products(self):
+        return tuple(RadixBfvProduct(self, digits) for digits in RADIX_PRODUCTS)
+
+
+@dataclass(frozen=True)
+class RadixBfvProduct:
+    projection: RadixProjection
+    digits: tuple
+
+    def __post_init__(self):
+        self.operation()
+
+    def operation(self):
+        return self.projection.product_order().operation(*self.digits)
+
+    def select_weight(self, planes):
+        return planes[self.digits[1]]
+
+    def query_operation(self, join):
+        if (type(join) is not bytes or len(join) != 32
+                or self.projection.heads * key.DIM != key.WIDTH
+                or (self.projection.phase, self.projection.position) != key.SCHEDULE[-1]):
+            raise ValueError("invalid radix Q join operation")
+        return sha256(b"generated.bfv.radix255-query.v1\0" + join + self.operation()).digest()
 
 
 def admit_radix(plan, session, request, weights, bias, phase_position, codebook, *, heads):

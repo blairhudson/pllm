@@ -2277,6 +2277,68 @@ def test_generated_radix_exact_floor_join(fault, monkeypatch):
     asyncio.run(run())
 
 
+def test_generated_radix_k_transport_binding():
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    x, gamma, (_, (matrix, bias)) = precision._fixture()
+    weights = precision._radix_weights(matrix)
+    book = wide.codebook("radix255", gamma)
+    rows = []
+    for row, step in zip(x, trained.SCHEDULE, strict=True):
+        binding, _, _ = wide.admit_radix(b"p" * 32, b"s" * 32, b"r" * 32, weights, bias, step,
+                                        book, heads=trained.HEADS)
+        digits = tuple(wide._freeze_array(plane[0]) for plane in book.encode(row[None]))
+        rows.append((binding, digits))
+    bindings, products, inputs, schedule = trained._radix_k_schedule(weights, rows)
+    assert len(products) == len(inputs) == len(schedule) == 20
+    assert len({product.operation() for product in products}) == 20
+    for i, product in enumerate(products):
+        row, index = divmod(i, 4)
+        assert product.projection is bindings[row]
+        assert product.digits == wide.RADIX_PRODUCTS[index]
+        assert inputs[i] is rows[row][1][product.digits[0]]
+    raw = weights.values.astype("<i4").tobytes() + weights.scales.astype("<f4").tobytes()
+    planes = trained._radix_k_planes(bindings, trained._radix_k_weights(raw))
+    for product in products:
+        assert product.select_weight(planes) is planes[product.digits[1]]
+    with pytest.raises(ValueError, match="frame length"):
+        trained._radix_k_weights(raw[:-1])
+    with pytest.raises(ValueError):
+        trained._radix_k_planes(bindings, trained._radix_k_weights(b"\xff\xff\xff\x7f" + raw[4:]))
+    with pytest.raises(ValueError, match="schedule"):
+        trained._radix_k_schedule(weights, rows[:-1])
+    phase, pos = schedule[-1]
+    kind = "masked_coefficient_reply"
+    wire = encode_frame(trained._header(kind, phase, pos, products[-1]), b"\x00")
+    assert trained._payload(wire, kind, phase, pos, 1, products[-1]) == b"\x00"
+    for replay in (products[-2], products[-5]):
+        with pytest.raises(ValueError, match="expected phase"):
+            trained._payload(wire, kind, phase, pos, 1, replay)
+    legacy = encode_frame(trained._header(kind, phase, pos), b"\x00")
+    assert trained._payload(legacy, kind, phase, pos, 1) == b"\x00"
+    with pytest.raises(ValueError, match="expected phase"):
+        trained._payload(legacy, kind, phase, pos, 1, products[-1])
+    assert trained._radix_k_wire_quote(products, schedule) > 40 * trained.coefficient.CIPHERTEXT_BYTES
+
+
+@pytest.mark.parametrize("fault", [None, "late", "missing"])
+def test_generated_radix_k_transport_end(fault):
+    import socket
+
+    a, b = socket.socketpair()
+    with a, b:
+        if fault == "late":
+            a.sendall(b"x")
+        a.shutdown(socket.SHUT_WR)
+        if fault == "late":
+            with pytest.raises(ValueError, match="late radix"):
+                trained._require_transport_end(b, None)
+        elif fault == "missing":
+            with pytest.raises(EOFError, match="closed mid-frame"):
+                trained._receive(b, trained.coefficient.CIPHERTEXT_BYTES)
+        else:
+            trained._require_transport_end(b, None)
 @pytest.mark.parametrize("case", ["exact", "wrong-scale", "final-q-lane"])
 def test_generated_wide_qk_join(case):
     _check_wide_qk_join(case, native=False)

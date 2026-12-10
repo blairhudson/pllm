@@ -2281,20 +2281,45 @@ success/fault test definitions stub BFV and lift, exercise real
 exact-floor dealer/peer/compute/KV paths, and compare only retired
 terminal scores; they were not run during the FuseFSS exclusive window.
 
-**Executable-packet blocker:** the owned K BFV transport commits one
-weight matrix at setup and its supervised consumer admits one fixed-INT8
-digit per row. It cannot switch weight digits inside a row's
-`(0,0),(0,1),(1,0),(1,1)` schedule or attest the chosen digit plane
-against the full-word matrix. Four whole-schedule replays would put
-products out of row order and require retaining unfinished rows.
-The narrow transport change is to admit both digit matrices once,
-select the validated plane per tagged row/product at evaluation,
-and reuse the existing packed reply/consuming sink. Q already supports
-one operation-tagged four-block cohort; dispatch it once per product
-with its validated weight plane and feed the staged Q consumer.
-The separate 1,536-code projection-only oracle arm, measured per-reply
-noise/wire, live resource quote, and runnable native command remain
-pending that transport work and lightweight verification.
+**Ordered BFV transport extension (source only).** The owned K adapter
+now admits one full-word matrix and derives the two immutable weight
+planes from the committed bytes. It uses one setup, executes
+`(0,0),(0,1),(1,0),(1,1)` within each of the five rows, and releases
+role-local residues only after the client accepts the bound reply and
+checks positive noise. The last product additionally requires half-close
+in both directions. The existing Q adapter stages four complete
+four-block cohorts, each tagged with a distinct product-and-join
+commitment; it validates the whole cohort, checks all four noise
+budgets, and checks end-of-cohort before releasing client residues.
+Both use existing owned packing and separate consuming sinks. The
+one-limb framing and delivery are unchanged. This extension refuses
+all-zero digit rows before evaluation: the current owned packing
+evaluator has no zero-plaintext product path.
+
+The implemented transport uses 24 encrypted queries (20 K, 4 Q), 36
+masked replies (20 K, 16 Q), and 24 acknowledgments. Its fixed framing
+quote is about **32.69 MB per arm**: roughly 10.69 MB K (one setup,
+459,264 B committed weights), and 22.00 MB Q (four setups, one per
+product). K counts fixed frame bytes in the driver and checks them
+against its quote; Q computes its fixed framing quote, including
+Connection lengths. This conservative transport re-encrypts per
+product and uses the existing fresh Q setup; the 16.25 MB estimate
+above assumes setup and ciphertext reuse that this path does not use.
+Protected work is separately quoted above: 6,144 one-use lifts,
+1,536 exact-floor masks, 36,864 carry products, and 4,480 grouped
+multiply products on success; it excludes provisioning and peer
+envelopes. Dense positive noise on all 36 replies remains a live gate.
+
+Static test definitions exercise legacy framing, plane and schedule
+binding, missing/swapped/replayed Q blocks, and late trailing K/Q
+traffic or staged Q refusal. A runnable native packet still needs the
+supervised driver that provisions endpoints and binds these two
+adapters to the exact-floor owners, plus a separate 1,536-code
+projection-only oracle arm and live resource quote. The composed arm
+must retire both owners before its terminal score opening and retire
+on transport refusal without committing the failed row or emitting
+scores. The transport tests and the stubbed floor25 consumer tests
+were deferred during the FuseFSS exclusive window.
 
 Reproduce the generated aggregate with the verified isolated Python:
 

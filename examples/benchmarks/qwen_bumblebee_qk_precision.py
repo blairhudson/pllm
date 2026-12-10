@@ -1,6 +1,5 @@
 """Generated-only dense Q/K precision attribution and signed score comparison."""
 
-from dataclasses import dataclass
 import json
 
 import numpy as np
@@ -28,12 +27,6 @@ def _scores(query, keys):
                      for k in keys], axis=1)
 
 
-@dataclass(frozen=True)
-class ClearRadixWeights:
-    values: np.ndarray
-    scales: np.ndarray
-
-
 def _radix_weights(matrix):
     limit = wide.PROFILES["radix255"]
     if matrix.ndim != 2 or matrix.dtype != np.float32 or not np.all(np.isfinite(matrix)):
@@ -44,7 +37,7 @@ def _radix_weights(matrix):
         raise ValueError("invalid clear radix weight unit")
     codes = np.rint(matrix.astype(np.float64) / scales[:, None]).astype(np.int32)
     codes.flags.writeable = scales.flags.writeable = False
-    return ClearRadixWeights(codes, scales)
+    return wide.RadixWeights(codes, scales)
 
 
 def _radix_dot_words(digits, weight_digits, bounds):

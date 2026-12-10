@@ -1,10 +1,12 @@
 """Generated Q/RoPE numeric reference and opt-in one-row BFV control."""
 
+import asyncio
 from fractions import Fraction
 import math
 import multiprocessing
 import os
 from pathlib import Path
+import socket
 import struct
 from contextlib import nullcontext
 from tempfile import TemporaryDirectory
@@ -227,10 +229,16 @@ def test_generated_q_decode_cohort(fault):
         assert _decode_replies(receive) == [payload] * len(BLOCKS)
 
 
-def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None, operation=None):
+def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None, operation=None,
+                     radix_product=None, radix_join=None):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
+    if radix_product is not None:
+        if operation is not None:
+            raise ValueError("radix Q derives its own block operation")
+        operation = radix_product.query_operation(radix_join)
+        weights = radix_product.select_weight(radix_product.projection.bfv_weight_planes(weights))
     if operation is not None and (terminal is not None or consume is None):
         raise ValueError("raw Q BFV requires a role-local provider sink")
     with peer, terminal if terminal is not None else nullcontext(), TemporaryDirectory(prefix="bumblebee-q-provider-") as scratch:
@@ -267,6 +275,9 @@ def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None, 
                 return
         if not peer.poll(linear.TIMEOUT) or peer.recv_bytes(1) != b"\x01":
             raise RuntimeError("client did not accept the Q cohort")
+        if radix_product is not None:
+            _require_radix_q_end(peer)
+            _close_radix_q_send(peer)
         rotated = (masks if operation is not None else linear._rotate_codes(masks, *rotation)).astype(linear.SHARE_DTYPE)
         if consume is None:
             terminal.send_bytes(rotated.tobytes())
@@ -274,9 +285,16 @@ def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None, 
             return consume(rotated)
 
 
-def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consume=None, operation=None):
+def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consume=None, operation=None,
+                   radix_product=None, radix_join=None):
     from tenseal import sealapi as seal
 
+    if radix_product is not None:
+        if operation is not None:
+            raise ValueError("radix Q derives its own block operation")
+        operation = radix_product.query_operation(radix_join)
+        if inputs.shape != (WIDTH,) or inputs.dtype != np.int8 or np.any(inputs == -128):
+            raise ValueError("invalid supervised radix Q activation plane")
     if operation is not None and (terminal is not None or consume is None):
         raise ValueError("raw Q BFV requires a role-local client sink")
     with peer, terminal if terminal is not None else nullcontext(), TemporaryDirectory(prefix="bumblebee-q-client-") as scratch:
@@ -322,12 +340,189 @@ def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consu
         rotated = (shares if operation is not None else
                    linear._rotate_codes((shares + bias_codes) % MODULUS, *rotation)).astype(linear.SHARE_DTYPE)
         peer.send_bytes(b"\x01")
+        if radix_product is not None:
+            _close_radix_q_send(peer)
+            _require_radix_q_end(peer)
         if consume is None:
             terminal.send_bytes(NOISE.pack(*noise) + rotated.tobytes())
         else:
             if operation is not None:
                 return consume(rotated, tuple(noise))
             return consume(rotated)
+
+
+def _close_radix_q_send(peer):
+    # The existing duplex multiprocessing Pipe uses a socketpair.
+    endpoint = socket.socket(fileno=peer.fileno())
+    try:
+        endpoint.shutdown(socket.SHUT_WR)
+    finally:
+        endpoint.detach()
+
+
+def _require_radix_q_end(peer):
+    if not peer.poll(linear.TIMEOUT):
+        raise TimeoutError("radix Q product did not retire")
+    try:
+        peer.recv_bytes(1)
+    except EOFError:
+        return
+    except OSError as exc:
+        raise ValueError("late radix Q block") from exc
+    raise ValueError("late radix Q block")
+
+
+@pytest.fixture
+def radix_q_delivery():
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+    from examples.benchmarks import qwen_bumblebee_trained_key as key
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    rows, gamma, ((matrix, bias), (k_matrix, k_bias)) = precision._fixture()
+    book = wide.codebook("radix255", gamma)
+    weights = precision._radix_weights(matrix)
+    k_weights = precision._radix_weights(k_matrix)
+    identity = b"p" * 32, b"s" * 32, b"r" * 32
+    projection, _, _ = wide.admit_radix(*identity, weights, bias, key.SCHEDULE[-1], book, heads=HEADS)
+    keys = tuple(wide.admit_radix(*identity, k_weights, k_bias, step, book, heads=key.HEADS)[0]
+                 for step in key.SCHEDULE)
+    digits = tuple(wide._freeze_array(plane[0]) for plane in book.encode(rows[-1:]))
+    from examples.benchmarks.qwen_bumblebee_share_handoff import WideQueryPlan
+
+    return WideQueryPlan(keys, projection, len(keys)), weights, digits
+
+
+@pytest.mark.parametrize("fault", ["missing", "swapped", "replay", "late", None])
+def test_generated_radix_q_product_framing(fault, radix_q_delivery):
+    join, _, _ = radix_q_delivery
+    products = join.projection.bfv_products()
+    operations = tuple(product.query_operation(b"j" * 32) for product in products)
+    assert len(set(operations)) == 4
+    assert products[-1].query_operation(b"k" * 32) != operations[-1]
+    assert _radix_q_wire_quote(products, b"j" * 32) > 4 * WIDE_FRAME_BYTES
+    payload = bytes(coefficient.CIPHERTEXT_BYTES)
+    wires = [encode_frame(_decode_header(block, operations[-1]), payload) for block in BLOCKS]
+    if fault == "missing":
+        def missing():
+            if not wires:
+                raise EOFError
+            return wires.pop(0)
+
+        wires.pop()
+        with pytest.raises(EOFError, match="missing"):
+            _decode_replies(missing, operations[-1])
+    elif fault in ("swapped", "replay"):
+        if fault == "swapped":
+            wires[-2], wires[-1] = wires[-1], wires[-2]
+        else:
+            wires[-1] = encode_frame(_decode_header(BLOCKS[-1], operations[-2]), payload)
+        with pytest.raises(FrameError, match="lane interval"):
+            _decode_replies(iter(wires).__next__, operations[-1])
+    else:
+        assert _decode_replies(iter(wires).__next__, operations[-1]) == [payload] * 4
+        reader, writer = multiprocessing.Pipe()
+        with reader, writer:
+            if fault == "late":
+                writer.send_bytes(b"x")
+                with pytest.raises(ValueError, match="late radix Q"):
+                    _require_radix_q_end(reader)
+            else:
+                _close_radix_q_send(writer)
+                _require_radix_q_end(reader)
+
+
+def _radix_q_wire_quote(products, join):
+    # Small multiprocessing Connection messages use a four-byte length.
+    setup_and_ack = coefficient.PARAMS_BYTES + coefficient.GALOIS_BYTES + 1 + 3 * 4
+    return sum(
+        setup_and_ack + sum(
+            4 + coefficient.CIPHERTEXT_BYTES + len(encode_frame(_decode_header(block, operation)))
+            for block in (None, *BLOCKS)
+        )
+        for operation in (product.query_operation(join) for product in products)
+    )
+
+
+async def _deliver_radix_query(join, weights, digits, sinks, resources):
+    """Use one bounded duplex cohort per product; each share goes straight to its sink."""
+    from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
+
+    if (type(join.projection) is not RadixProjection or type(digits) is not tuple or len(digits) != 2
+            or any(type(plane) is not np.ndarray or plane.shape != (WIDTH,) or plane.dtype != np.int8
+                   or plane.flags.writeable or np.any(plane == -128) for plane in digits)):
+        raise ValueError("invalid supervised radix Q planes")
+    join.projection.bfv_weight_planes(weights)
+    products = join.projection.bfv_products()
+    operation = join.operation()
+    noise = []
+    for i, product in enumerate(products):
+        resources.check()
+        consume_client, consume_provider = sinks(product)
+
+        def client_sink(raw, budgets):
+            noise.extend(budgets)
+            return consume_client(raw)
+
+        client, provider = multiprocessing.Pipe()
+        with client, provider:
+            result = await asyncio.gather(
+                asyncio.to_thread(_decode_client, client, None, digits[product.digits[0]], None, None, None,
+                                  consume=client_sink, radix_product=product, radix_join=operation),
+                asyncio.to_thread(_decode_provider, provider, None, weights, None, None,
+                                  consume=consume_provider, radix_product=product, radix_join=operation),
+                return_exceptions=True,
+            )
+        for value in result:
+            if isinstance(value, BaseException):
+                raise value
+        if (len(noise) != (i + 1) * len(BLOCKS) or min(noise) <= 0
+                or (i < len(products) - 1 and result != [None, None])):
+            raise ValueError("incomplete or premature radix Q projection")
+    resources.check()
+    return result, tuple(noise), _radix_q_wire_quote(products, operation)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_generated_radix_q_staged_delivery(monkeypatch, radix_q_delivery, late):
+    from types import SimpleNamespace
+    import sys
+
+    join, weights, digits = radix_q_delivery
+    products = join.projection.bfv_products()
+    delivered = [[], []]
+    source = np.zeros((1, WIDTH), dtype=linear.SHARE_DTYPE)
+
+    def sink(product, role):
+        def consume(raw):
+            assert raw is source
+            delivered[role].append(product.operation())
+            return role if product == products[-1] else None
+        return consume
+
+    def client(peer, terminal, plane, rotation, bias, fault, *, consume, radix_product, radix_join):
+        assert plane is digits[radix_product.digits[0]]
+        if late and radix_product == products[-1]:
+            raise ValueError("late radix Q block")
+        return consume(source, (21,) * len(BLOCKS))
+
+    def provider(peer, terminal, public, rotation, fault, *, consume, radix_product, radix_join):
+        assert public is weights and radix_join == join.operation()
+        if late and radix_product == products[-1]:
+            raise EOFError("radix Q cohort refused")
+        return consume(source)
+
+    monkeypatch.setattr(sys.modules[__name__], "_decode_client", client)
+    monkeypatch.setattr(sys.modules[__name__], "_decode_provider", provider)
+    run = _deliver_radix_query(join, weights, digits, lambda p: (sink(p, 0), sink(p, 1)),
+                               SimpleNamespace(check=lambda: None))
+    if late:
+        with pytest.raises(ValueError, match="late radix Q block"):
+            asyncio.run(run)
+    else:
+        results, noise, wire = asyncio.run(run)
+        assert results == [0, 1] and noise == (21,) * 16
+        assert wire == _radix_q_wire_quote(products, join.operation())
+    assert delivered[0] == delivered[1] == [product.operation() for product in products[:3 if late else 4]]
 
 
 def _scalar_decode(inputs, weights, scales, activation_scale, bias, bits):
