@@ -44,25 +44,33 @@ def sparse_product(poly, terms):
     return result
 
 
-def polynomials():
-    random = Random(93)
+def accumulator(random):
     mask = list(EDGE_WORDS) + [random.randrange(Q) for _ in range(N - len(EDGE_WORDS))]
     masked = sparse_product(mask, SECRET)
     plaintext = [random.randrange(Q) for _ in range(N)]
     for index, edge in enumerate(reversed(EDGE_WORDS)):
         plaintext[index] = (edge - masked[index]) % Q
     body = [(x + y) % Q for x, y in zip(masked, plaintext, strict=True)]
-    rows = []
+    return mask, body
+
+
+def polynomials():
+    random = Random(93)
+    mask, body = accumulator(random)
+    rows = [poly for row in indicator_rows(1, random) for poly in row]
+    return (mask, body, *rows)
+
+
+def indicator_rows(bit, random):
     for index, error in enumerate(ERRORS):
         row_mask = [random.randrange(Q) for _ in range(N)]
         row_body = [value % Q for value in sparse_product(row_mask, SECRET)]
         for at, value in error:
             row_body[at] = (row_body[at] + value) % Q
-        # Indicator = 1: gadget enters the designated component only.
+        # Gadget enters the designated component only.
         component = (row_mask, row_body)[index % 2]
-        component[0] = (component[0] + G ** (1 + index // 2)) % Q
-        rows.extend((row_mask, row_body))
-    return (mask, body, *rows)
+        component[0] = (component[0] + bit * G ** (1 + index // 2)) % Q
+        yield row_mask, row_body
 
 
 def biased_digits(poly):

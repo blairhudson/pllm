@@ -6,6 +6,8 @@ use std::mem::{self, size_of};
 use pllm_core::coefficient_layout::CoefficientRing;
 use pllm_core::coefficient_ntt::{Error as NttError, NegacyclicNtt};
 
+mod rotation;
+
 const DEGREE: usize = 2048;
 const MODULUS: u64 = 18_014_398_509_404_161;
 const ROOT: u64 = 1_825_344_359_057_201;
@@ -85,10 +87,14 @@ fn external_product(
         );
         ntt.forward_into(&digit, &mut digit_spectrum)?;
         for (key, sum) in row.chunks_exact(DEGREE).zip(&mut sums) {
-            ntt.forward_into(key, &mut row_spectrum)?;
-            ntt.pointwise_mul_into(&digit_spectrum, &row_spectrum, &mut product)?;
-            ntt.pointwise_add_into(sum, &product, &mut row_spectrum)?;
-            mem::swap(sum, &mut row_spectrum);
+            accumulate(
+                ntt,
+                key,
+                &digit_spectrum,
+                sum,
+                &mut row_spectrum,
+                &mut product,
+            )?;
         }
     }
     // Reuse coefficient buffers for output. Both inverses must finish before
@@ -98,12 +104,43 @@ fn external_product(
     Ok([digit, product])
 }
 
-fn main() -> io::Result<()> {
-    let input = read_input(&mut io::stdin().lock())?;
+fn accumulate(
+    ntt: &NegacyclicNtt,
+    key: &[u64],
+    digit: &[u64],
+    sum: &mut Vec<u64>,
+    spectrum: &mut Vec<u64>,
+    product: &mut [u64],
+) -> Result<(), NttError> {
+    ntt.forward_into(key, spectrum)?;
+    ntt.pointwise_mul_into(digit, spectrum, product)?;
+    ntt.pointwise_add_into(sum, product, spectrum)?;
+    mem::swap(sum, spectrum);
+    Ok(())
+}
+
+fn ntt() -> io::Result<NegacyclicNtt> {
     let ring = CoefficientRing::new(DEGREE, MODULUS)
         .map_err(|error| io::Error::other(format!("CGGI ring: {error:?}")))?;
-    let ntt = NegacyclicNtt::new(ring, ROOT)
-        .map_err(|error| io::Error::other(format!("CGGI NTT setup: {error:?}")))?;
+    NegacyclicNtt::new(ring, ROOT)
+        .map_err(|error| io::Error::other(format!("CGGI NTT setup: {error:?}")))
+}
+
+fn main() -> io::Result<()> {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [flag, path] = arguments.as_slice() {
+        if flag == "--rotation-test" {
+            return rotation::run(path.as_ref());
+        }
+    }
+    if !arguments.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unexpected arguments",
+        ));
+    }
+    let input = read_input(&mut io::stdin().lock())?;
+    let ntt = ntt()?;
     let result = external_product(&ntt, &input)
         .map_err(|error| io::Error::other(format!("CGGI external product: {error:?}")))?;
     drop(input);

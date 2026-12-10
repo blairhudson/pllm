@@ -46,3 +46,53 @@ RSS for the locked build, 0.25 s and 5.86 MiB for one native product,
 and 2.28 s and 25.59 MiB for the independent Python check. These are
 command-level measurements, not aggregate host RSS. Command swap counts
 were zero.
+
+## Generated two-coordinate control
+
+After a separate native slot, use the same locked build above. Set
+`BIN="$CARGO_TARGET_DIR/release/pllm-rosetta-cggi-step"` and run:
+
+```sh
+.venv/bin/python -m benchmarks.research.cggi_rotation_fixture --native "$BIN"
+.venv/bin/python -m benchmarks.research.cggi_rotation_fixture --native "$BIN" \
+  --corrupt-late-row > target/rosetta-cggi-step/refusal.stdout \
+  2> target/rosetta-cggi-step/refusal.stderr
+status=$?
+test "$status" -eq 1 && test ! -s target/rosetta-cggi-step/refusal.stdout &&
+  grep -Fx 'verified late rotation-row refusal: exit 1, empty native stdout' \
+    target/rosetta-cggi-step/refusal.stderr
+```
+
+The second command must also print `verified late rotation-row refusal`
+on stderr. The wrapper verifies the row-15 digest failure and empty native
+stdout; a wrapper assertion traceback does not count as a pass.
+
+The native control shares the single-product decomposition and NTT row
+kernel. It uses a pinned read-only positional file handle and one 32 KiB
+row buffer; authenticated ordinals fix step, polarity, power and lane in
+this public versioned fixture. Both signed updates use the same pre-update
+digits. The private test transcript is emitted only after 16 reads
+(524,288 B), and includes both coefficient snapshots and the extracted
+sample. The Python wrapper checks 8,192 coefficients and 2,049 extracted
+words before the packed switch, compares all three switched words, then
+opens one terminal phase. No intermediate ciphertext is sent to wrapper
+stdout.
+
+Counted native vector peak is **240 KiB**: the planned 208 KiB working
+set plus one retained 32 KiB first-step snapshot. There are also 512 B
+of row tags, fixed metadata and stdio; these are source counts, not
+measured native RSS. The Python wrapper bounds the private transcript
+read to 81,945 bytes, releases it before opening the packed switch
+backing, and streams the switch image one row at a time. Fixture
+generation consumes separate tag allocations as described in the plan.
+
+Without native execution:
+
+```sh
+.venv/bin/python -m benchmarks.research.cggi_rotation_fixture --reference-only
+```
+
+The local Python reference and packed switch passed in 8.39 s with
+34.16 MiB command max RSS. The selected mask addressed **35,964 rows /
+503,496 B** of packed data. Native two-step parity and late native
+refusal await the next slot.

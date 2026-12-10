@@ -382,6 +382,7 @@ name = "pllm-rosetta-cggi-step"
 version = "0.1.0"
 dependencies = [
  "pllm-core",
+ "sha2",
 ]
 
 [[package]]
