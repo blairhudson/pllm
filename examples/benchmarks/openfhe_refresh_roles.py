@@ -223,8 +223,8 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
               two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, unary_dense=False, timeout=90,
               composed_attention=False, continuation_quote=None, continuation_evaluator_threads=4,
-              resource_report=None):
-    """Return plaintext only after both roles have retired successfully."""
+              resource_report=None, resources=None):
+    """Collect terminal tiles after both role exits; caller owns any supplied scope."""
     if (type(continuation_evaluator_threads) is not int or continuation_evaluator_threads not in (1, 4)
             or (continuation_evaluator_threads != 4 and continuation_quote is None)):
         raise ValueError("one evaluator thread requires the native continuation profile")
@@ -273,6 +273,8 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         if (sys.platform != "darwin" or attention_block != (2, 1) or not composed_attention
                 or packed_plan is None or reduced):
             raise ValueError("continuation requires Darwin and the composed two-head profile")
+    elif resources is not None:
+        raise ValueError("shared resource supervision requires the native continuation profile")
     if composed_attention:
         if attention_block is None or not evaluator_centered or unary or unary_dense:
             raise ValueError("composition requires evaluator-centered packed attention")
@@ -288,7 +290,7 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         evaluator_cmd = _limited_command(evaluator_cmd, 7)
         _require_linux_headroom()
         swapouts = _swapout_pages()
-    elif not reduced:
+    elif not reduced and resources is None:
         if continuation_quote is not None:
             quote = continuation_quote
         elif composed_attention:
@@ -297,7 +299,16 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
             quote = (packed_refresh_memory_quote(len(fixture), len(packed_plan), retained_bytes=retained_bytes)
                      if packed_plan is not None else None)
         monitor = DarwinRefreshMemory(quote=quote)
-    deadline = time.monotonic() + timeout
+    if resources is None:
+        deadline = time.monotonic() + timeout
+        launch = subprocess.Popen
+    else:
+        deadline = resources.operation_deadline(timeout)
+
+        def launch(*args, **kwargs):
+            resources.remaining(deadline)
+            return resources.launch(subprocess.Popen, *args, **kwargs)
+
     with _report_role_resources(monitor, resource_report) as owned, ExitStack() as pipes, ExitStack() as children:
         if monitor is not None:
             monitor.observe(launch=True)
@@ -319,19 +330,27 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
             evaluator_cmd.insert(len(evaluator_cmd) - len(mode), str(plan.fileno()))
         if continuation_evaluator_threads == 1:
             evaluator_cmd.append("--evaluator-threads=1")
-        evaluator = subprocess.Popen(
+        evaluator = launch(
             evaluator_cmd, stdin=request_read, stdout=reply_write, pass_fds=evaluator_fds,
         )
         owned[1] = evaluator
-        children.callback(_retire, evaluator, monitor, owned)
-        client = subprocess.Popen(
+        if resources is None:
+            children.callback(_retire, evaluator, monitor, owned)
+        client = launch(
             client_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             pass_fds=(request_write, reply_read),
         )
         owned[0] = client
-        children.callback(_retire, client, monitor, owned)
+        if resources is None:
+            children.callback(_retire, client, monitor, owned)
         pipes.close()
-        output = _collect(client, evaluator, fixture, deadline, monitor)
+        if resources is None:
+            output = _collect(client, evaluator, fixture, deadline, monitor)
+        else:
+            # The client reads its fixture before keygen. Both processes are
+            # registered and sampled before it receives any fixture bytes.
+            output, _ = resources.communicate(client, fixture, timeout=resources.remaining(deadline))
+            resources.communicate(evaluator, timeout=resources.remaining(deadline))
         if evaluator.returncode != 0 or client.returncode != 0:
             raise RuntimeError(f"refresh roles failed: client={client.returncode}, evaluator={evaluator.returncode}")
     if swapouts is not None and _swapout_pages() != swapouts:

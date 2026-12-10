@@ -15,7 +15,7 @@ import numpy as np
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
 from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote, run_roles
 from examples.benchmarks.qwen_ckks_attention_block import block_fixture
-from examples.benchmarks.qwen_ckks_backend_residual import CHECKPOINT_TOKENS, SLOTS, TWO_DECODE_SHAPES, checkpoint_reader
+from examples.benchmarks.qwen_ckks_backend_residual import CHECKPOINT_TOKENS, SLOTS, TWO_DECODE_SHAPES
 from examples.benchmarks.qwen_ckks_qkv import qkv_plan, read_qkv_projections
 from examples.benchmarks.qwen_ckks_rms_norm import HIDDEN, pack_rows, read_normalization_inputs
 from pllm.runtime.ckks_diagonal_chain import CONTEXT_CKKS_ATOL, FEATURES, mean_centered_attention_context
@@ -227,25 +227,31 @@ def quote_control(scale_bits):
     }
 
 
-def _trained_weights(checkpoint):
+def _locked_checkpoint_reader(checkpoint, resources):
+    raise ValueError("trained continuation requires a verified checkpoint reader bound to its slice reads")
+
+
+def _trained_weights(checkpoint, resources):
+    if resources is None:
+        raise ValueError("trained continuation requires shared resource supervision")
     if checkpoint.name != CHECKPOINT_REVISION:
         raise ValueError(f"expected local snapshot {CHECKPOINT_REVISION}")
-    config, read, monitor = checkpoint_reader(checkpoint)
     intermediate = 4864
-    if config.get("intermediate_size") != intermediate:
-        raise ValueError("checkpoint differs from the Qwen intermediate width")
-    embeddings, gamma = read_normalization_inputs(read)
     selected = slice(WIDTH)
-    projections = read_qkv_projections(read, 2, 1)
-    output = read("model.layers.0.self_attn.o_proj.weight", (HIDDEN, HIDDEN), selected)[:, selected].copy()
-    post_gamma = read("model.layers.0.post_attention_layernorm.weight", (HIDDEN,), selected)
-    mlp = tuple(
-        read(f"model.layers.0.mlp.{name}_proj.weight", shape, selected)[:, selected].copy()
-        for name, shape in (("gate", (intermediate, HIDDEN)), ("up", (intermediate, HIDDEN)),
-                            ("down", (HIDDEN, intermediate)))
-    )
+    with _locked_checkpoint_reader(checkpoint, resources) as (config, read):
+        if config.get("intermediate_size") != intermediate:
+            raise ValueError("checkpoint differs from the Qwen intermediate width")
+        embeddings, gamma = read_normalization_inputs(read)
+        projections = read_qkv_projections(read, 2, 1)
+        output = read("model.layers.0.self_attn.o_proj.weight", (HIDDEN, HIDDEN), selected)[:, selected].copy()
+        post_gamma = read("model.layers.0.post_attention_layernorm.weight", (HIDDEN,), selected)
+        mlp = tuple(
+            read(f"model.layers.0.mlp.{name}_proj.weight", shape, selected)[:, selected].copy()
+            for name, shape in (("gate", (intermediate, HIDDEN)), ("up", (intermediate, HIDDEN)),
+                                ("down", (HIDDEN, intermediate)))
+        )
     return (embeddings, gamma, projections, output, post_gamma, mlp,
-            config["rms_norm_eps"], config["rope_theta"], POST_NORM_GAIN, monitor)
+            config["rms_norm_eps"], config["rope_theta"], POST_NORM_GAIN)
 
 
 def _generated_weights():
@@ -259,12 +265,12 @@ def _generated_weights():
     identity = np.eye(WIDTH)
     output = (identity + np.roll(identity, 1, axis=1) / 4) / 64
     mlp = (identity / 4, np.roll(identity, 9, axis=1) / 8, np.roll(identity, 3, axis=1) / 4)
-    return embeddings, np.ones(HIDDEN), projections, output, np.ones(WIDTH), mlp, 1e-6, 1e6, 64, None
+    return embeddings, np.ones(HIDDEN), projections, output, np.ones(WIDTH), mlp, 1e-6, 1e6, 64
 
 
-def continuation_fixture(checkpoint=None):
-    staged = _trained_weights(checkpoint) if checkpoint is not None else _generated_weights()
-    embeddings, gamma, projections, output, post_gamma, mlp, epsilon, theta, gain, monitor = staged
+def continuation_fixture(checkpoint=None, *, resources=None):
+    staged = _trained_weights(checkpoint, resources) if checkpoint is not None else _generated_weights()
+    embeddings, gamma, projections, output, post_gamma, mlp, epsilon, theta, gain = staged
     qkv_plan_bytes, qkv = qkv_plan(
         embeddings, gamma, projections, epsilon, theta, input_towers=53, attention_layout=True,
         norm_rotation_keys=ROTATION_KEYS,
@@ -302,31 +308,29 @@ def continuation_fixture(checkpoint=None):
     tiles = np.frombuffer(residuals, dtype="<f8").reshape(len(TWO_DECODE_SHAPES), SLOTS)
     inputs = [pack_rows(embeddings[prefix - rows:prefix]) for rows, prefix in TWO_DECODE_SHAPES]
     fixture = np.stack((inputs, tiles), axis=1).astype("<f8", copy=False).tobytes()
-    staging = None
-    if monitor is not None:
-        monitor.observe()
-        staging = monitor.report(scope="checkpoint reads and completed public-plan staging; no native roles")
-    return fixture, plan, np.asarray(expected), staging, {
+    return fixture, plan, np.asarray(expected), None, {
         "post_norm_gain": gain,
         "scaled_post_norm_energy": [float(min(active_energy)), float(max(active_energy))],
         "maximum_abs_gate_per_phase": active_gate,
     }
 
 
-def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
+def _measure_live_control(probe, checkpoint, timeout, *, evaluator_threads, resources=None):
     start = perf_counter()
     quote = quote_control(43)
     if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < quote["key_spool"]["coefficient_bytes_on_disk"]:
         raise ValueError("insufficient temporary disk space for continuation evaluation keys")
-    fixture, plan, expected, staging, ranges = continuation_fixture(checkpoint)
+    fixture, plan, expected, staging, ranges = continuation_fixture(checkpoint, resources=resources)
     if len(plan) > quote["public_plan_bytes"]:
         raise ValueError("native plan exceeds its memory quote")
     memory = {}
     output = run_roles(
         probe, fixture, packed_plan=plan, resident_kv=True, two_decodes=True, attention_block=(2, 1),
         evaluator_centered=True, composed_attention=True, continuation_quote=quote["memory"],
-        continuation_evaluator_threads=evaluator_threads, timeout=timeout, resource_report=memory,
+        continuation_evaluator_threads=evaluator_threads, timeout=timeout, resource_report=memory, resources=resources,
     )
+    if resources is not None:
+        resources.check()
     actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
     errors = np.max(np.abs(actual - expected), axis=1)
     if not np.all(errors <= CONTEXT_CKKS_ATOL):
@@ -336,9 +340,39 @@ def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
         "checked_terminal_slots": actual.size,
         "requested_evaluator_threads": evaluator_threads,
         "maximum_abs_error_per_phase": errors.tolist(),
-        "ranges": ranges, "staging": staging, "memory": memory,
+        "ranges": ranges, "staging": staging,
+        **({"memory": memory} if resources is None else {}),
         "elapsed_seconds": perf_counter() - start,
     }
+
+
+def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
+    if checkpoint is None:
+        return _measure_live_control(probe, checkpoint, timeout, evaluator_threads=evaluator_threads)
+
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+    from pllm.runtime.fss_benchmark_audit import trained_resource_policy
+
+    resources = ExecutionResourceScope(trained_resource_policy())
+    entry = resources._scopefull
+    try:
+        resources.start()
+        report = _measure_live_control(
+            probe, checkpoint, timeout, evaluator_threads=evaluator_threads, resources=resources,
+        )
+        # Same success-only ordering as the ordinary runner. This CLI only
+        # publishes to stdout, so it needs no private file staging.
+        resources.begin_terminal()
+        entry.run(entry.records["retire"])
+        report["resource_policy"] = resources.freeze_diagnostics()
+        report = resources._action(entry.records["result"], lambda: report)
+        resources.publication_eligible()
+        resources.finish()
+        resources._success_handoff()
+        return report
+    except BaseException as exc:
+        entry.fail(exc)
+        raise
 
 
 def main():

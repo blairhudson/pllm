@@ -433,32 +433,34 @@ def test_native_refresh_requires_host_admission_before_spawning(monkeypatch):
         roles.run_roles(Path("probe"), b"")
 
 
+def _refresh_observation(available_gib, *, pressure="normal", swap_used=1000, swapout_pages=100):
+    from pllm.runtime import host_swap
+
+    page = 16384
+    available = available_gib << 30
+    return dict(
+        schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
+        counter_source=host_swap.COUNTER_SOURCE, page_size_source=host_swap.PAGE_SOURCE,
+        available_estimate_source=host_swap.AVAILABLE_SOURCE, free_source=host_swap.FREE_SOURCE,
+        headroom_metric="available_estimate_bytes", page_bytes=page,
+        free_count_including_speculative=available // page, inactive_count=0,
+        speculative_count=0, free_bytes=available, available_estimate_bytes=available,
+        physical_total_bytes=32 << 30, swap_used_bytes=swap_used, swapout_pages=swapout_pages,
+        swapout_bytes=swapout_pages * page, pageout_bytes_diagnostic=0, pressure=pressure,
+    )
+
+
 def test_refresh_pressure_refusal_reports_through_role_retirement(monkeypatch):
     from examples.benchmarks import openfhe_refresh_roles as roles
     from pllm.runtime.benchmark_memory import BenchmarkMemoryError
     from pllm.runtime import host_swap
 
-    page = 16384
-
-    def observation(available_gib, *, pressure="normal", swap_used=1000, swapout_pages=100):
-        available = available_gib * roles.GiB
-        return dict(
-            schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
-            counter_source=host_swap.COUNTER_SOURCE, page_size_source=host_swap.PAGE_SOURCE,
-            available_estimate_source=host_swap.AVAILABLE_SOURCE, free_source=host_swap.FREE_SOURCE,
-            headroom_metric="available_estimate_bytes", page_bytes=page,
-            free_count_including_speculative=available // page, inactive_count=0,
-            speculative_count=0, free_bytes=available, available_estimate_bytes=available,
-            physical_total_bytes=32 * roles.GiB, swap_used_bytes=swap_used, swapout_pages=swapout_pages,
-            swapout_bytes=swapout_pages * page, pageout_bytes_diagnostic=0, pressure=pressure,
-        )
-
     readings = iter([
-        observation(12),
-        observation(6, pressure="warning"),
-        observation(5, pressure="critical", swap_used=1100, swapout_pages=101),
-        observation(4, swap_used=1200, swapout_pages=102),
-        observation(7, swap_used=1300, swapout_pages=103),
+        _refresh_observation(12),
+        _refresh_observation(6, pressure="warning"),
+        _refresh_observation(5, pressure="critical", swap_used=1100, swapout_pages=101),
+        _refresh_observation(4, swap_used=1200, swapout_pages=102),
+        _refresh_observation(7, swap_used=1300, swapout_pages=103),
     ])
     monkeypatch.setattr(host_swap, "host_snapshot", lambda: next(readings))
     monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
@@ -485,7 +487,7 @@ def test_refresh_pressure_refusal_reports_through_role_retirement(monkeypatch):
     assert report["sampled_peak_evaluator_rss_bytes"] == 200
     assert report["minimum_available_bytes"] == 4 * roles.GiB
     assert report["maximum_swap_used_growth_bytes"] == 300
-    assert report["maximum_swapout_growth_bytes"] == 3 * page
+    assert report["maximum_swapout_growth_bytes"] == 3 * 16384
     assert report["client_exit_code"] == report["evaluator_exit_code"] == -9
     for process in (client, evaluator):
         process.kill.assert_called_once()
@@ -519,6 +521,177 @@ def test_continuation_thread_option_is_evaluator_only(monkeypatch, threads):
     assert client_cmd[-1] == "--continuation-43"
     assert "--evaluator-threads=1" not in client_cmd
     assert result == b"terminal"
+
+
+def _trained_continuation_cli(monkeypatch, experiment):
+    monkeypatch.setattr(sys, "argv", [
+        "continuation", "--openfhe-probe", "probe", "--checkpoint", experiment.CHECKPOINT_REVISION,
+        "--evaluator-threads", "1",
+    ])
+
+
+@pytest.mark.parametrize("available, message", [
+    (23, "available floor violated"),
+    (26, "requires a verified checkpoint reader bound to its slice reads"),
+])
+def test_trained_continuation_refuses_before_checkpoint_io(monkeypatch, capsys, available, message):
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    _trained_continuation_cli(monkeypatch, experiment)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(available))
+    monkeypatch.setattr(experiment.shutil, "disk_usage",
+                        Mock(return_value=SimpleNamespace(free=4 << 30)))
+    roles = Mock(side_effect=AssertionError("checkpoint gate must precede role launch"))
+    monkeypatch.setattr(experiment, "run_roles", roles)
+    reader = Mock(wraps=experiment._locked_checkpoint_reader)
+    monkeypatch.setattr(experiment, "_locked_checkpoint_reader", reader)
+    with pytest.raises(ResourcePolicyViolation if available == 23 else ValueError, match=message):
+        experiment.main()
+    assert reader.call_count == (available == 26)
+    roles.assert_not_called()
+    assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("refuse_client", [False, True])
+def test_trained_roles_use_scope_and_withhold_fixture_until_both_registered(monkeypatch, capsys, refuse_client):
+    from examples.benchmarks import openfhe_ckks_continuation as experiment, openfhe_refresh_roles as roles
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope, ResourcePolicyViolation
+
+    _trained_continuation_cli(monkeypatch, experiment)
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(roles, "DarwinRefreshMemory", Mock(side_effect=AssertionError("second monitor")))
+    monkeypatch.setattr(roles, "_retire", Mock(side_effect=AssertionError("second process owner")))
+    available = 26
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(available))
+    scope_launch, scope_communicate = ExecutionResourceScope.launch, ExecutionResourceScope.communicate
+    spawned, controller_fds, transfers = [], [], []
+
+    def launch(scope, factory, command, **kwargs):
+        nonlocal available
+        controller_fds.extend(kwargs["pass_fds"])
+        if command[1] == "refresh-evaluator-v1":
+            controller_fds.extend((kwargs["stdin"], kwargs["stdout"]))
+            script = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read(7))"
+            command = [sys.executable, "-c", script]
+        else:
+            if refuse_client:
+                available = 20  # Meets ongoing floor; second launch floor must veto.
+            script = (
+                "import os, sys; os.write(int(sys.argv[1]), sys.stdin.buffer.read());"
+                "sys.stdout.buffer.write(os.read(int(sys.argv[2]), 7))"
+            )
+            command = [sys.executable, "-c", script, *command[2:4]]
+        process = scope_launch(scope, factory, command, **kwargs)
+        spawned.append(process)
+        return process
+
+    def communicate(scope, process, body=None, *, timeout):
+        if body is not None:
+            assert len(spawned) == 2
+            assert {pid for pid, _ in scope.members} == {child.pid for child in spawned}
+            transfers.append(body)
+        return scope_communicate(scope, process, body, timeout=timeout)
+
+    def measure(probe, checkpoint, timeout, *, evaluator_threads, resources):
+        result = roles.run_roles(
+            probe, b"fixture", packed_plan=b"plan", resident_kv=True, two_decodes=True,
+            attention_block=(2, 1), evaluator_centered=True, composed_attention=True,
+            continuation_quote={}, continuation_evaluator_threads=evaluator_threads, resources=resources,
+        )
+        assert result == b"fixture"
+        return {"checked_terminal_slots": 1}
+
+    monkeypatch.setattr(ExecutionResourceScope, "launch", launch)
+    monkeypatch.setattr(ExecutionResourceScope, "communicate", communicate)
+    monkeypatch.setattr(experiment, "_measure_live_control", measure)
+    if refuse_client:
+        with pytest.raises(ResourcePolicyViolation, match="available floor violated"):
+            experiment.main()
+        assert len(spawned) == 1 and not transfers
+        assert not capsys.readouterr().out
+    else:
+        experiment.main()
+        assert len(spawned) == 2 and transfers == [b"fixture"]
+        assert '"checked_terminal_slots": 1' in capsys.readouterr().out
+    assert all(process.returncode is not None for process in spawned)
+    assert all(process.stdin is None or process.stdin.closed for process in spawned)
+    assert all(process.stdout is None or process.stdout.closed for process in spawned)
+    for fd in set(controller_fds):
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
+@pytest.mark.parametrize("fault", [None, "retirement", "final observation"])
+def test_trained_continuation_publishes_after_scope_handoff(monkeypatch, capsys, fault):
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+
+    _trained_continuation_cli(monkeypatch, experiment)
+    events, active = [], None
+
+    def measure(*args, resources, **kwargs):
+        nonlocal active
+        active = resources
+        return {"checked_terminal_slots": 1}
+
+    def snapshot():
+        final_sample = active is not None and active.final_request == 3
+        pressure = "warning" if fault == "final observation" and final_sample else "normal"
+        return _refresh_observation(26, pressure=pressure)
+
+    def instrument(name):
+        method = getattr(ExecutionResourceScope, name)
+
+        def wrapped(scope, *args, **kwargs):
+            assert not capsys.readouterr().out
+            events.append(name)
+            if name == "_retire" and fault == "retirement":
+                raise RuntimeError("injected retirement failure")
+            return method(scope, *args, **kwargs)
+
+        monkeypatch.setattr(ExecutionResourceScope, name, wrapped)
+
+    monkeypatch.setattr(experiment, "_measure_live_control", measure)
+    monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
+    for name in ("_retire", "publication_eligible", "finish", "_success_handoff"):
+        instrument(name)
+    if fault is None:
+        experiment.main()
+        assert events == ["_retire", "publication_eligible", "finish", "_success_handoff"]
+        assert active.finished and active.monitor_exited
+        assert '"checked_terminal_slots": 1' in capsys.readouterr().out
+    else:
+        with pytest.raises(RuntimeError, match="injected retirement failure|memory pressure refusal"):
+            experiment.main()
+        assert events == (["_retire"] if fault == "retirement" else ["_retire", "publication_eligible", "finish"])
+        assert not active.finished and active.monitor_exited
+        assert not capsys.readouterr().out
+
+
+def test_generated_continuation_keeps_diagnostic_cli(monkeypatch, capsys):
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+    from pllm.runtime import host_swap
+    import numpy as np
+
+    monkeypatch.setattr(sys, "argv", ["continuation", "--openfhe-probe", "probe"])
+    monkeypatch.setattr(host_swap, "host_snapshot", Mock(side_effect=AssertionError("unexpected shared scope")))
+    monkeypatch.setattr(experiment.shutil, "disk_usage",
+                        Mock(return_value=SimpleNamespace(free=4 << 30)))
+    expected = np.ones((3, 2), dtype="<f8")
+    fixture = Mock(return_value=(b"fixture", b"plan", expected, None, {}))
+    monkeypatch.setattr(experiment, "continuation_fixture", fixture)
+    run = Mock(return_value=expected.tobytes())
+    monkeypatch.setattr(experiment, "run_roles", run)
+    experiment.main()
+    fixture.assert_called_once_with(None, resources=None)
+    assert run.call_args.kwargs["resources"] is None
+    output = capsys.readouterr().out
+    assert '"checked_terminal_slots": 6' in output and '"memory": {}' in output
+    assert '"resource_policy"' not in output
 
 
 def test_continuation_spool_quote_preserves_guard_and_separates_io():
