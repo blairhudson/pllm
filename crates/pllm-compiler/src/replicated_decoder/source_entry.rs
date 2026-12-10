@@ -974,6 +974,10 @@ impl Drop for SourceRequestImport {
 #[cfg(test)]
 pub(in crate::replicated_decoder) struct CollectedReplayFrame(());
 
+/// Minted only after the owning importer validates the receipt and raw bytes.
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::replicated_decoder) struct AuthenticatedScannerReceipt(());
+
 #[cfg(test)]
 #[derive(Clone, Copy)]
 pub(in crate::replicated_decoder) enum CollectedReplayRows {
@@ -1544,6 +1548,40 @@ pub(in crate::replicated_decoder) mod i64le_eof_observation {
 impl CollectedReplay<'_> {
     fn pending(&self) -> Result<&Pending, Error> {
         self.import.0.as_ref().ok_or(Error::Retired)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::replicated_decoder) fn adopt_scanner_receipt(
+        self, receipt: super::super::source::ScannerReceipt<'_>,
+    ) -> Result<Self, Error> {
+        let pending = self.import.0.as_mut().ok_or(Error::Retired)?;
+        let root = pending.root.budget();
+        let directory = pending.directory.as_deref().ok_or(Error::Binding)?;
+        if !receipt.belongs_to(root, directory) {
+            return Err(Error::Binding);
+        }
+        let manifest = pending.manifest.payload();
+        let key = receipt.key();
+        let tensor = manifest.tensors.get(key).ok_or(Error::Binding)?;
+        if let Some(values) = &tensor.public_q18 {
+            // This experiment separately funds the inline comparison and SHA
+            // over the manifest values; the installed route does not use it.
+            let work = u64::try_from(values.len()).ok()
+                .and_then(|len| len.checked_mul(4096))
+                .and_then(|work| work.checked_add(4096))
+                .ok_or(Error::Bounds)?;
+            pending.original.prepay_primitive_work(&pending.controller, work)
+                .map_err(|_| Error::Bounds)?;
+        }
+        pending.importer.check_scanner_receipt(
+            &receipt, tensor, manifest.norms.get(key),
+        )?;
+        receipt.verify_raw(&pending.original, &pending.controller)?;
+        pending.importer.adopt_scanner_file(
+            AuthenticatedScannerReceipt(()),
+            receipt.into_encoded(),
+        )?;
+        Ok(self)
     }
 
     #[cfg(unix)]

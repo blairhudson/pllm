@@ -14,6 +14,8 @@ pub(super) use encode_and_append_norm;
 
 #[path = "source/compact_publisher.rs"]
 mod compact_publisher;
+#[cfg(all(test, target_os = "macos"))]
+pub(super) use compact_publisher::ScannerReceipt;
 #[path = "source/compact_publisher_scan.rs"]
 mod compact_publisher_scan;
 #[path = "source/ordered_raw_file.rs"]

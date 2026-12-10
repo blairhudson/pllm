@@ -323,6 +323,12 @@ macro_rules! replay_raw_frames {
     };
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[path = "compact_publisher_receipt.rs"]
+mod receipt;
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::replicated_decoder) use receipt::ScannerReceipt;
+
 pub(in crate::replicated_decoder) struct Collection {
     // Same genuine Header directory, not an ambient/client-selected path.
     directory: Arc<dyn pllm_core::public_file::SnapshotDirectory>,
@@ -2084,6 +2090,10 @@ impl CompactPublisher {
         // Feed original retained F32 bytes, never lossy reconstruction from Q18.
         let compiled = owner
             .finish(|state, import| {
+                #[cfg(all(test, target_os = "macos"))]
+                if let Some(mode) = receipt::selected() {
+                    return receipt::feed(mode, state, import);
+                }
                 #[cfg(test)]
                 if let Some(mode) = tests::structural_puma_seam::i64le::select() {
                     use tests::structural_puma_seam::i64le as witness;

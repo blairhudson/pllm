@@ -1542,6 +1542,49 @@ impl PublicSourceImport {
         Ok(())
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn check_scanner_receipt(
+        &self,
+        receipt: &super::source::ScannerReceipt<'_>,
+        producer: &SourceTensor,
+        producer_norms: Option<&source_norms::BlockNorms>,
+    ) -> Result<(), Error> {
+        let pending = self.0.as_ref().ok_or(Error::Retired)?;
+        let (key, tensor) = pending.tensors.get(pending.cursor).ok_or(Error::Binding)?;
+        if pending.offset != 0 || pending.writer.is_some() || pending.norm_scan.is_some()
+            || pending.i64le.is_some() || receipt.ordinal() != pending.cursor
+            || receipt.key() != key.as_str() || receipt.shape() != tensor.shape.as_slice()
+            || producer.shape != tensor.shape || producer.digest != tensor.digest
+            || producer.lower != tensor.lower || producer.upper != tensor.upper
+            || producer.row_l1 != tensor.row_l1
+            || producer.row_squared_norm != tensor.row_squared_norm
+            || producer.row_l1_squared_sum != tensor.row_l1_squared_sum
+            || pending.norm_state.norms.map().get(key) != producer_norms
+        {
+            return Err(Error::Binding);
+        }
+        receipt.check_encoded(tensor, producer)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn adopt_scanner_file(
+        &mut self,
+        _authenticated: super::program::source_entry::AuthenticatedScannerReceipt,
+        encoded: PublicFile,
+    ) -> Result<(), Error> {
+        let pending = self.0.as_mut().ok_or(Error::Retired)?;
+        let (name, tensor) = pending.tensors.get(pending.cursor).ok_or(Error::Binding)?;
+        let mut file = tensor.public_q18.is_none().then_some(encoded);
+        if let Some((file, key)) = prepare_completed_key(&mut pending.norm_state, &mut file, name)
+            .map_err(|_| Error::Binding)?
+        {
+            pending.files.insert(key, file);
+            KEY_FILE_PUBLICATIONS.with(|count| count.set(count.get() + 1));
+        }
+        pending.cursor += 1;
+        Ok(())
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn installed_published_file(&self, key: &str) -> Option<&PublicFile> {
         self.0.as_ref()?.files.get(key)

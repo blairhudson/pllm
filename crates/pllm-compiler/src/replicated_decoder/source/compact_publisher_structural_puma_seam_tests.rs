@@ -361,7 +361,7 @@ const Q_WEIGHT: &str = "model.layers.0.self_attn.q_proj.weight";
 const Q_BIAS: &str = "model.layers.0.self_attn.q_proj.bias";
 
 #[derive(Clone, Copy)]
-enum QFixture { SignedZero, AlternatingZero(bool), NonzeroCarry }
+pub(in crate::replicated_decoder::source::compact_publisher) enum QFixture { SignedZero, AlternatingZero(bool), NonzeroCarry }
 
 impl QFixture {
     fn raw(self, index: usize) -> f32 {
@@ -989,7 +989,7 @@ pub(in super::super) fn after_append(state: &Collection, key: &str, offset: usiz
 #[path = "compact_publisher_write_multiplicity_tests.rs"]
 pub(in super::super::super) mod write_multiplicity;
 
-fn owner(p: &Publisher) -> &SourceCollector<Collection> {
+pub(in crate::replicated_decoder::source::compact_publisher) fn owner(p: &Publisher) -> &SourceCollector<Collection> {
     let Stage::Collecting(owner) = &p.compact.as_deref().unwrap().stage else { panic!("not collecting") };
     owner
 }
@@ -1289,7 +1289,9 @@ fn feed_replay_fixture_with_q(
     Ok(())
 }
 
-fn with_two_offset_fixture(fixture: QFixture, body: impl FnOnce(&mut Publisher)) {
+pub(in crate::replicated_decoder::source::compact_publisher) fn with_two_offset_fixture(
+    fixture: QFixture, body: impl FnOnce(&mut Publisher),
+) {
     with_two_offset_publisher(|publisher| {
         feed_replay_fixture(publisher, fixture, Publisher::append_compact_typed).unwrap();
         body(publisher);
