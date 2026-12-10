@@ -956,7 +956,7 @@ and error tolerance for the declared 896-input/128-output geometry and
 five positions, then actual local admission and trained oracle/noise
 checks. The generated profile is unavailable from the trained CLI.
 
-**Frozen CPU precision diagnostic (trained execution pending).** The isolated
+**Frozen CPU precision diagnostic (trained BFV remains gated).** The isolated
 `pllm.bumblebee.layer0-k.clear.v2` diagnostic stages the same digest-bound
 source and compares three clear calculations over the same five positions:
 
@@ -987,7 +987,13 @@ metrics, aggregate error contributions
 category are published. Source, oracle and resource faults withhold the
 report. No private scales, activations or codes are published.
 
-For one future authorized invocation, use the verified isolated `PYTHON`
+The authorized run at `03412a602246eebf18f666e845b6ee0f555b4397`
+completed both candidates' integer-oracle checks; both returned the aggregate
+`accuracy` refusal. Q8 measured 0.03167% NRMSE and 0.21652% maximum error
+relative to reference RMS. These categories do not identify which candidate
+screen failed or which error contribution dominated.
+
+To reproduce that diagnostic, use the verified isolated `PYTHON`
 above, the clean frozen diagnostic source checkout, and a new `CLEAR_REPORT`
 in an existing directory:
 
@@ -1007,6 +1013,112 @@ The existing 2 GiB ongoing reserve, 8 GiB sampled aggregate RSS cap,
 normal pressure and zero swap growth apply through publication.
 This command has no provider or BFV stage. It does not activate the
 trained BFV CLI or qualify its noise, accuracy, or quantizer parity.
+
+**Generated raw-dot BFV to wide-ring RoPE (live, in process).**
+On clean `89daf7a618a591913d1a25708174d2f830ba39f5`, both arms of
+`tests/test_qwen_bumblebee_trained_key.py::test_live_generated_raw_dot_wide_rope`
+passed using `PLLM_TEST_BUMBLEBEE_WIDE_ROPE=1`, offline one-thread settings,
+TenSEAL 0.3.17, and the isolated `7880d561` wheel and native extension pinned
+above. An observation-only wrapper ran the exact pytest selector and options
+under the ordinary benchmark resource monitor. The measured
+[local report](../target/bumblebee-wide-live.CCY71imV/wide-report.json)
+is an ignored run artifact.
+
+- **Success:** one 896-input, 128-output decode row at public input step `1/64`.
+  The provider retained its BFV mask share; the client consumed only the
+  masked decryption. Each role used identity centered lift (`factor=2`,
+  `shift=1`). The client alone added bias in ring64, then both roles applied
+  public 16-fraction-bit RoPE to their local shares. After both roles retired,
+  all **128 signed codes** matched the independent integer oracle and the
+  separate FP64 screen passed. No raw dot or intermediate K was opened.
+- **Late-lane fault:** both roles retired after spending all **128 lift pairs**
+  (256 endpoints). Four prior KV rows stayed unchanged and inaccessible;
+  no terminal row was emitted.
+- **Per arm:** one reply with **22 bits** of invariant noise budget;
+  **5,207,407 B** BFV traffic (weights 115,204 B, parameters 516 B,
+  Galois keys 4,820,996 B, query 135,342 B, reply 135,349 B, each including
+  its four-byte transport prefix); **234,368 B** across 512 inner lift
+  frames. Outer peer envelopes, handshake, readiness and material delivery
+  were outside these byte counters.
+- **Both arms:** 2.21 s pytest, 2.49 s full wall; 163,414,016 B maximum
+  process RSS and 163,151,872 B sampled aggregate peak RSS with both
+  roles in one process. Per-role and SEAL-pool RSS were unmeasured. Live
+  admission enforced the 4,203,770,088 B launch floor, 2 GiB ongoing
+  reserve and 8 GiB sampled aggregate RSS cap through publication.
+  Minimum availability was 11,525,554,176 B, with normal pressure, zero
+  swap growth and no cleanup errors.
+
+This qualifies only the generated in-process K slice. No checkpoint,
+separate-process custody, grouped QK, trained accuracy, or trained BFV
+execution was exercised.
+
+**Next K precision gate: public codebook and two-limb raw dots.**
+Freeze the following comparison before evaluating any checkpoint slice:
+
+1. Use the existing public RMSNorm domain, ties-to-even with no clipping,
+   and the same exponent grid `[-24,16]` for both codebooks. For
+   `M=127` (INT8) and `M=32512` (two limbs), independently select the
+   smallest dyadic step `s=2^e` with
+   `(M*s)^2 >= 896*max(abs(gamma))^2*(1+2^-16)^2`, using exact
+   arithmetic on the finite public gamma metadata. An all-zero gamma
+   admits only zero input and selects the grid minimum. Locally enforce the
+   existing normalized-domain and code-range checks before setup. Publish
+   the step and profile, never per-row scales, codes or fallback choices.
+   Compare both with the same wide RoPE, weight codes and FP64 screens;
+   the old fixed-profile refusal combined activation, weight, bias and
+   BFV RoPE error, so it does not decide whether wide-RoPE INT8 suffices.
+2. For two limbs use `h=(q+127)//255`, `l=q-255*h`.
+   This is bijective over `[-32512,32512]` to `[-127,127]^2`;
+   every boundary and sign transition fits. Encrypt distinct low and high
+   queries under the same setup with independent randomness and fresh
+   provider masks, including when a limb is all zero. Bind limb name/order, the public codebook, weights,
+   phase/position, lane and fresh request/session to each cohort. For one
+   limb the certificate is `D_j=127*sum_k(abs(w_jk)) <= 14,451,584`,
+   below the signed BFV ceiling 536,846,336. Center-lift each limb
+   independently; each role computes `l_dot + 255*h_dot` on its own
+   ring64 shares. Do not scale or add limbs in BFV: the combined dot bound
+   `256*D_j` can reach 3,699,605,504.
+3. Encode bias once on the client as `round_even(bias_j/(s*s_wj))`
+   in raw dot units. With common public dyadic weight unit `S >= max(s_wj)`,
+   retain the existing wide plan: output step `s*S/2^16` and public
+   signed coefficients `d_j,c_j` including the corresponding weight-scale
+   ratios. Certify
+   `abs(d_j)*(256*D_j+abs(b_j)) + abs(c_j)*(256*D_partner+abs(b_partner)) < 2^63`
+   in widened integers before setup; replace `256` by `1` for INT8.
+   The coarse two-limb dot-only wide bound is 484,914,692,620,288; the
+   actual bias-inclusive checks are mandatory. Keep cache staging private
+   until both complete limb cohorts validate and pass readiness. A swapped,
+   missing or replayed high limb burns outstanding material and leaves the
+   prior KV rows untouched and inaccessible. Reconstruct only after both
+   owners retire. Grouped QK still needs its own signed accumulation proof.
+4. Error is an independent gate: public input error is at most `s/2`
+   per scalar and contributes at most `(s/2)*sum(abs(w_dequant_j))`
+   per raw projection lane. Two limbs give up to a 256-fold smaller step
+   on this grid; weight quantization is unchanged, bias is rounded once,
+   and f16 coefficient rounding remains. Apply the same 5% NRMSE,
+   25% max/reference-RMS and +1 percentage-point Q8 delta screens
+   (exact zero when the reference is zero). Do not select the codebook
+   by retuning the public domain or thresholds to these five rows.
+
+**Source quote, not a measurement:** two limb projections per row,
+1,534 Galois applications and 256 identity lift pairs per row. With the
+current pad sizes and one setup, decode is 5,478,098 B BFV plus
+468,736 B inner lift frames. Five rows are 7,643,642 B BFV plus
+2,343,680 B inner lift frames. These BFV totals include four-byte prefixes
+and assume the existing query/reply frame lengths; add any new limb
+headers, peer envelopes, readiness and provisioning separately. Sequential
+limbs can reuse evaluator scratch and retain a single extra 1 KiB ring64
+row per role; RSS/SEAL-pool peaks and elapsed time need measurement.
+Require positive invariant noise on every reply independently.
+
+First freeze a generated comparison: boundary/tie/range and canonical limb
+tests, one successful decode row compared to independent signed integer and
+FP64 oracles, and one final-lane or swapped-high-limb refusal after the low
+limb, with endpoints burned and no terminal row. The next checkpoint gate
+after generated qualification is an independently authorized CPU-only
+comparison on the existing pinned source, using unchanged live admission.
+Neither the INT8 adequacy of wide RoPE nor two-limb trained accuracy has been
+measured; trained BFV stays gated pending that comparison.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
