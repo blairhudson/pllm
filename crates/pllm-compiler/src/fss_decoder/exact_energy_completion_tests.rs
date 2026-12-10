@@ -14,6 +14,8 @@ const DENSE: i64 = 17_000_000;
 
 #[path = "exact_energy_descriptor_tests.rs"]
 mod descriptor;
+#[path = "exact_energy_quote_adapter_tests.rs"]
+mod quote_adapter;
 
 fn program(exact: bool, bad_padding: bool) -> Program {
     let (semantic, source) = file_source(bad_padding, SourceCase::Completion);
@@ -157,9 +159,18 @@ impl CandidateQuote {
 fn scan_imported_candidate(
     builder: SourceBuilder,
 ) -> Result<ImportedCandidatePrice, ImportedCandidateRefusal> {
+    scan_imported_candidate_checked(builder, &mut || Ok(()))
+}
+
+fn scan_imported_candidate_checked(
+    builder: SourceBuilder,
+    check: &mut impl FnMut() -> Result<(), ImportedCandidateRefusal>,
+) -> Result<ImportedCandidatePrice, ImportedCandidateRefusal> {
     use ImportedCandidateRefusal::*;
 
+    check()?;
     let imported = builder.seal_source().map_err(Seal)?;
+    check()?;
     if imported.outputs != 2
         || imported.resolved.is_some()
         || imported.numeric_profile != crate::fss_decoder::sdk::DENSE_ROPE_CHECKED_NUMERIC
@@ -168,6 +179,7 @@ fn scan_imported_candidate(
     }
     let ownership =
         compile_ownership(&imported.plan, &imported.source, imported.phases).map_err(Ownership)?;
+    check()?;
     let quote =
         CandidateQuote::compile_context(&imported.plan, imported.source).map_err(Compile)?;
     let binding = QuoteBinding::of(&quote.0);
@@ -186,7 +198,9 @@ fn scan_imported_candidate(
     let source_reservation_bytes = quote.0.source.reservation_bytes();
     // No additional descriptor or semantic plan lives through the scan.
     drop(imported.plan);
+    check()?;
     let scan = quote.scan(binding).map_err(Scan)?;
+    check()?;
     if scan.kernels() != resources.kernels
         || scan.primitive_requests_per_party() != resources.primitive_requests_per_party
     {
@@ -222,6 +236,7 @@ enum ImportedCandidateRefusal {
     Compile(crate::fss_decoder::AdmissionFailure<Error>),
     Scan(AdmissionFailure),
     Counts,
+    Cancelled,
 }
 
 struct ImportedCandidatePrice {

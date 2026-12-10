@@ -623,16 +623,41 @@ bound, not allocator or RSS evidence. The private selection record exposes
 the exact pins required by `_funded_source_qualification`; it is not a
 funded caller or public result.
 
-The remaining join needs the funded offline caller and private native
-quote-only terminal. `scan_imported_candidate` and the A50 profile switch
-are test-only; the SDK `seal` methods return executable program owners and
-cannot substitute. The terminal must take a single funded
-`SourceBuilder`, verify layout/dtype and rotary against that owner, consume
-`seal_source`, privately compile/scan, and return only its bounded scalar
-result after confirmed child and backing retirement. Keep the timestamp
-deadline and resource scope outside selection so pin reads and cleanup
-remain monitored. No checkpoint-bearing command is authorized by this
-packet.
+The generated private receipt adapter in `exact_energy_quote_adapter_tests.rs`
+checks the ingestion/reader overlap and compile-prepare bound before input
+copy. It holds the existing 64 MiB native cap as a conservative allowance
+until an actual scan price is available, then reports the actual scan price.
+It charges external owners independently and checks source backing plus the
+2 GiB scratch reserve before copy. The supplied numbers are lease amounts and
+free-space observations from a future supervisor; the adapter itself does not
+acquire either. It checks cooperative cancellation at seal, compile, scan and
+receipt handoffs; the existing compiler work and allocation limits still
+apply inside those phases. It consumes the draft, serializes a closed scalar
+schema into fixed staging, and copies at most 4 KiB into the caller's private
+result buffer. Seal refusal or cancellation, including after a complete scan,
+leaves that buffer empty. No Program, material or role handle can escape.
+
+Next **generated private receipt adapter** command, in a frozen checkout
+with fresh disposable `CARGO_TARGET_DIR` and `TMPDIR` after native approval:
+
+```sh
+RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler --lib exact_energy_generated_quote_adapter -- --nocapture
+```
+
+The remaining join is the monitored process boundary between exact-lock
+selection and this adapter. The adapter is test-only; existing PyO3 `seal`
+methods return program owners, bypass the candidate-only scalar contract,
+and cannot be used here. A private offline consumer must accept the selected
+config bytes and authenticated shard, verify native weight layout/dtype and
+rotary inventories, run within actual live leases, and accept the terminal
+marker only after reader close and child wait. Put into scope the process
+running *both* import and candidate scan; starting `ExecutionResourceScope`
+inside the existing Python reader would omit its native parent. Start the
+scope before pin reads and retain it through backing and child retirement;
+publish the private receipt only after successful scope finish. Keep the
+cooperative checks and an external process deadline. No checkpoint-bearing
+command is authorized by this packet.
 
 Review requirements for the remaining bridge:
 
