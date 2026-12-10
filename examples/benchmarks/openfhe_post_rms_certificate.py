@@ -17,13 +17,21 @@ class PublicSource:
     vocabulary_size: int
 
 
+def source_hasher():
+    return hashlib.sha256(b"openfhe-post-rms-public-source/v1\0")
+
+
+def hash_shape(digest, shape):
+    digest.update(struct.pack("<Q", len(shape)))
+    digest.update(struct.pack(f"<{len(shape)}Q", *shape))
+
+
 def source_digest(*arrays):
     """Commit the complete ordered vocabulary and the selected public tensors."""
-    digest = hashlib.sha256(b"openfhe-post-rms-public-source/v1\0")
+    digest = source_hasher()
     for array in arrays:
         array = np.asarray(array, dtype="<f8", order="C")
-        digest.update(struct.pack("<Q", array.ndim))
-        digest.update(struct.pack(f"<{array.ndim}Q", *array.shape))
+        hash_shape(digest, array.shape)
         digest.update(memoryview(array).cast("B"))
     return digest.hexdigest()
 

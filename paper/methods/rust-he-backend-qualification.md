@@ -1018,6 +1018,59 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   and terminal parity including padding. The checkpoint launcher and
   its trained refusal remain unchanged.
 
+  **Batched generated control.** `openfhe_post_rms_batch.py` copies and
+  hashes each ordered block before use, hashes the same owned operand
+  copies used by the arithmetic, and verifies the complete digest
+  before returning any report. At most 256 embedding rows enter the
+  numerical kernel at once. Binary64 products, adds, divide, and square
+  root are rounded outward with `nextafter`; the kernel assumes
+  IEEE-754 arithmetic with gradual underflow and avoids BLAS reductions.
+  Nonfinite intermediate arithmetic refuses; a conservative bound can
+  also refuse an exact endpoint rather than claim a fit. The independent
+  rational reference verifies containment, cancellation and signed
+  reductions. Missing uniform error refuses; a finite error too large
+  for the available margin yields `not-certified`.
+
+  A dense generated 256-row control on this host took 0.178 s without
+  tracing and used 11,946,880 B peak traced allocations in a separate
+  traced call (excludes imported runtime and caller-owned inputs).
+  The 151,936-row scan has 594 batches and 11.20 billion dot terms;
+  each interval term uses two products, two additions and four
+  `nextafter` roundings (about 89.62 billion element operations before
+  norms and bounds). Linear scaling of this control gives about 106 s
+  for the scan before pinned I/O; the 1–5 min envelope is an estimate.
+  The generated reference retains binary64 skip rows (155,582,464 B
+  at pinned size) and takes an in-memory array; a pinned adapter must
+  stream verified BF16 batches and retain 38,895,616 B of BF16 skip
+  rows, expanding only the current skip batch. Never materialize the
+  full embedding table as binary64. Observe one owned process from
+  before checkpoint discovery/open through digest, reads, both passes,
+  descriptor retirement, staged report, fresh final sample and
+  monitor join; publish only after acceptance. Reuse the existing
+  staged headroom floor and pressure/swap/RSS guards.
+
+  **Minimum upstream proof facts.** Bind token domain, causal and
+  padding layouts, checkpoint and geometry, packed program and
+  coefficient digests, and CKKS scale/tower parameters. For each head
+  require uniform `Vmax`, `δV`, approximate attention weight L1 norm
+  `A`, and L1 weight error `δp` relative to exact softmax. Then
+  `δhead <= A δV + Vmax δp + δweighted_sum`. Derive `δp` from
+  uniform Q/K bounds and their errors (including RoPE and centered
+  score error), the admitted score interval, and approximation,
+  positivity/denominator and CKKS evaluation bounds for the exp,
+  squaring and reciprocal recipe. `δV` needs the input RMS interval
+  over the public domain, its approximation bound, gamma/V norms,
+  and input/encoding/circuit errors. Finally require both O-block
+  operator norms and projection/skip/merge error, giving
+  `δres <= δskip + δprojection+merge + sum_h ||O_h||₂ δhead_h`.
+  With public exact residual norm bounds `L,U` and unscaled energy
+  interval `[a,b]` (`a > epsilon`), the available uniform error
+  budget is `min(L - sqrt(128(a-epsilon)), sqrt(128(b-epsilon)) - U)`,
+  verified with directed arithmetic. A negative budget cannot
+  certify even zero error. Current sampled generated parity provides
+  neither uniform trained score/denominator bounds nor per-node
+  CKKS error or uniform residual error; it cannot fill these inputs.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using

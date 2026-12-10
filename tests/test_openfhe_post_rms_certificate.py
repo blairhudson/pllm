@@ -5,6 +5,7 @@ import math
 import numpy as np
 import pytest
 
+from examples.benchmarks.openfhe_post_rms_batch import certify_batched
 from examples.benchmarks.openfhe_post_rms_certificate import (
     PublicSource, _outward_float, _sqrt_bounds, certify_generated, source_digest,
 )
@@ -90,3 +91,67 @@ def test_square_root_and_output_round_outward():
         assert hi - lo <= Fraction(1, 1 << 80)
         assert Fraction(_outward_float(exact, -1)) <= exact <= Fraction(_outward_float(exact, 1))
     assert _outward_float(Fraction(1) + Fraction(1, 1 << 60), 1) == math.nextafter(1, math.inf)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("error", [0, 0.25])
+def test_batch_encloses_exact_and_preserves_refusal(cancel, error):
+    data = public_tensors(cancel=cancel)
+    source = source_for(data)
+    exact = certify_generated(source, **data, upstream_error=error)
+    batch = certify_batched(source, **data, upstream_error=error, batch_rows=1)
+    low, high = batch.pop("scaled_energy_bounds")
+    exact_low, exact_high = exact.pop("scaled_energy_bounds")
+    assert low <= exact_low <= exact_high <= high
+    assert batch == exact
+    assert certify_batched(source, **data, upstream_error=error)["scaled_energy_bounds"] == [low, high]
+
+
+def test_batch_encloses_dense_signed_reductions():
+    rng = np.random.default_rng(43)
+    data = public_tensors()
+    data["gamma"] *= rng.choice([-1, 1], size=896)
+    for name in ("value_weight", "value_bias", "output_weight"):
+        data[name] = rng.uniform(-0.02, 0.02, size=data[name].shape)
+    source = source_for(data)
+    lo, hi = certify_batched(source, **data, upstream_error=0.005)["scaled_energy_bounds"]
+    exact_lo, exact_hi = certify_generated(source, **data, upstream_error=0.005)["scaled_energy_bounds"]
+    assert lo <= exact_lo <= exact_hi <= hi
+
+
+@pytest.mark.parametrize("target", [0.5, 2.0])
+def test_batch_interval_endpoints_are_conservative(target):
+    data = public_tensors()
+    data["output_weight"].fill(0)
+    edge = math.sqrt(target / 64**2 - 1e-6)
+    for step in (-1, 0, 1):
+        value = edge if not step else math.nextafter(edge, math.copysign(math.inf, step))
+        data["embeddings"].fill(value)
+        source = source_for(data)
+        exact = certify_generated(source, **data, upstream_error=0)
+        batch = certify_batched(source, **data, upstream_error=0)
+        low, high = batch["scaled_energy_bounds"]
+        exact_low, exact_high = exact["scaled_energy_bounds"]
+        assert low <= exact_low <= exact_high <= high
+        assert batch["status"] == "not-certified"
+
+
+@pytest.mark.parametrize("fault", ["overflow", "nonfinite", "incomplete", "missing error", "changed source", "batch cap"])
+def test_batch_refuses_invalid_inputs(fault):
+    data = public_tensors()
+    error, batch_rows = 0, 1
+    if fault == "overflow":
+        data["embeddings"][1, 3] = np.finfo(float).max
+    source = source_for(data)
+    if fault == "nonfinite":
+        data["embeddings"][1, 3] = np.nan
+    elif fault == "incomplete":
+        data["embeddings"] = data["embeddings"][:1]
+    elif fault == "missing error":
+        error = None
+    elif fault == "changed source":
+        data["embeddings"][1, 3] = 0
+    elif fault == "batch cap":
+        batch_rows = 257
+    with pytest.raises(ValueError, match="nonfinite|missing|digest|batch size"):
+        certify_batched(source, **data, upstream_error=error, batch_rows=batch_rows)
