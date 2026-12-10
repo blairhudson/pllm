@@ -445,12 +445,11 @@ def _radix_q_wire_quote(products, join):
 
 async def _deliver_radix_query(join, weights, digits, sinks, resources):
     """Use one bounded duplex cohort per product; each share goes straight to its sink."""
-    from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
+    from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection, validate_radix_activation_planes
 
-    if (type(join.projection) is not RadixProjection or type(digits) is not tuple or len(digits) != 2
-            or any(type(plane) is not np.ndarray or plane.shape != (WIDTH,) or plane.dtype != np.int8
-                   or plane.flags.writeable or np.any(plane == -128) for plane in digits)):
-        raise ValueError("invalid supervised radix Q planes")
+    if type(join.projection) is not RadixProjection:
+        raise ValueError("invalid supervised radix Q projection")
+    validate_radix_activation_planes(digits)
     join.projection.bfv_weight_planes(weights)
     products = join.projection.bfv_products()
     operation = join.operation()

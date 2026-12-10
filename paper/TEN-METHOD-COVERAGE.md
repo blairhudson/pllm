@@ -2488,8 +2488,37 @@ adapter (currently canonicality is checked at delivery), and connect
 the pinned reader inside the same monitored entry. A generated control
 should prove source/row/plane substitution refuses before material
 issuance and retain the projection, score and fault contracts before
-freezing an offline pinned command. No bridge or trained command is
-qualified in this static audit.
+freezing an offline pinned command.
+
+**Source-frozen bridge (static only).** The experimental
+`test_live_pinned_radix_floor25` entry requires
+`PLLM_TEST_BUMBLEBEE_PINNED_RADIX_QK=1` and a separate absolute
+`PLLM_BUMBLEBEE_PINNED_RADIX_CACHE`. It exposes only `late-cohort` and
+`score`; the prior generated projection diagnostic remains separately
+opted in. The controlled stage uses the same exact-revision, same-descriptor
+reader and hard-coded independent Q+K pin, then copies the checked FP32
+arrays into immutable storage. Both K and Q consume digits derived inside
+that stage from the same normalized rows; no caller-supplied planes or
+generated fallback enter this path. The plan binds publisher and selection
+digests, schedule, dtype, geometry and radix/floor, with separate Q/K
+units and fresh session/request identities. Both adapters share the
+pre-dealer plane check, and actual admission rechecks all limb, rotation
+and ring bounds. BFV's nonzero-weight-row requirement for each plane is
+also checked at that point; the CPU evidence alone does not establish it.
+
+The source-plus-join launch estimate is **5,040,228,808 B**: the previous
+4,956,278,728 B join floor already includes checkpoint backing; add
+67,160,064 B for reader and immutable FP32 snapshots, overlapping matrix
+work and FP64 oracle scratch, and hash scratch, plus 16,790,016 B margin.
+The policy retains the 2 GiB ongoing reserve and 8 GiB sampled cap with
+normal pressure and zero swap growth. Existing owner retirement, late
+cohort cancellation and no-report handoff gates are reused. Source-only
+regressions define digest and geometry substitution, invalid K/Q planes,
+BFV and ring bound refusal, resource veto before source or material issue,
+and generated success/fault with different Q/K units. These definitions
+are unexecuted. Launcher review and fresh authorization are still needed
+before any pinned execution; neither protected trained parity nor
+separate-process custody is qualified here.
 
 Reproduce the generated aggregate with the verified isolated Python:
 

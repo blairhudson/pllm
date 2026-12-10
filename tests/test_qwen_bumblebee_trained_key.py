@@ -2155,36 +2155,72 @@ def test_generated_radix_projection_only(monkeypatch):
 
 
 def _check_radix_floor_join(case, monkeypatch, resources=None):
-    from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
-    from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
-    from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+
+    x, gamma, sources = precision._fixture()
+    ids = b"p" * 32, os.urandom(32) if resources is not None else b"s" * 32, b"r" * 32
+    return _run_radix_floor_join(case, monkeypatch, x, gamma, sources, ids, resources)
+
+
+def _prepare_radix_floor25(x, gamma, sources, ids):
+    from examples.benchmarks import qwen_bumblebee_clear_diagnostic as clear
     from examples.benchmarks import qwen_bumblebee_qk_precision as precision
     from examples.benchmarks import qwen_bumblebee_wide_rope as wide
 
-    x, gamma, (q_source, k_source) = precision._fixture()
+    (qw, qb), (kw, kb) = sources
+    clear._validated_source(x, kw, kb, gamma)
+    if (qw.shape != (trained.WIDTH, trained.WIDTH) or qb.shape != (trained.WIDTH,)
+            or any(v.dtype != np.float32 or not np.all(np.isfinite(v)) for v in (qw, qb))):
+        raise ValueError("invalid radix Q source geometry or dtype")
+    if (len(ids) != 3 or any(type(identifier) is not bytes or len(identifier) != 32 or not any(identifier)
+                             for identifier in ids) or len(set(ids)) != 3):
+        raise ValueError("invalid radix plan, session or request identity")
+
     book = wide.codebook("radix255", gamma)
+    kweights, qweights = map(precision._radix_weights, (kw, qw))
+    steps = (*trained.SCHEDULE, trained.SCHEDULE[-1])
+    # Derive the planes here, from the owned normalized rows, rather than
+    # accepting supplied planes or exposing a digest of private activations.
+    admitted, prepared = [], []
+    for row, step, weights, bias, heads in zip(
+        (*x, x[-1]), steps, (kweights,) * len(trained.SCHEDULE) + (qweights,),
+        (kb,) * len(trained.SCHEDULE) + (qb,),
+        (trained.HEADS,) * len(trained.SCHEDULE) + (trained.WIDTH // trained.DIM,),
+        strict=True,
+    ):
+        binding, codes, weight_digits = wide.admit_radix(*ids, weights, bias, step, book, heads=heads)
+        planes = tuple(map(wide._freeze_array, book.encode(row[None])))
+        wide.validate_radix_activation_planes(planes)
+        admitted.append((binding, codes, weight_digits, weights))
+        prepared.append((binding, planes))
+    keys = tuple(binding for binding, _ in prepared[:-1])
+    q = prepared[-1][0]
+    join = handoff.WideQueryPlan(keys, q, len(keys))
+    # Both transports and signed ring bounds must admit before dealer issue.
+    trained._radix_k_schedule(kweights, prepared[:-1])
+    q.bfv_weight_planes(qweights)
+    return book, join, tuple(admitted), tuple(prepared)
+
+
+def _run_radix_floor_join(case, monkeypatch, x, gamma, sources, ids, resources):
+    from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
+    from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
+    from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    if case not in ("projection", "score", "late-cohort"):
+        raise ValueError("invalid radix qualification arm")
+    book, join, admitted, prepared = _prepare_radix_floor25(x, gamma, sources, ids)
+    if resources is not None:
+        resources.observe()
+    keys, q = join.keys, join.projection
     native = resources is not None
     fault = case == "late-cohort"
     projection = case == "projection"
-    plan, session, request = b"p" * 32, os.urandom(32) if native else b"s" * 32, b"r" * 32
-    sources = (k_source,) * 5 + (q_source,)
+    plan, session, request = ids
+    q_source, k_source = sources
+    sources = (k_source,) * len(keys) + (q_source,)
     rows = (*x, x[-1])
-    admitted = []
-    for i, ((matrix, bias), step) in enumerate(zip(sources, (*trained.SCHEDULE, trained.SCHEDULE[-1]), strict=True)):
-        heads = 14 if i == 5 else trained.HEADS
-        weights = precision._radix_weights(matrix)
-        binding, codes, digits = wide.admit_radix(plan, session, request, weights, bias, step, book, heads=heads)
-        admitted.append((binding, codes, digits, weights))
-    keys = tuple(a[0] for a in admitted[:-1])
-    q = admitted[-1][0]
-    join = handoff.WideQueryPlan(keys, q, 5)
-    prepared = tuple((binding, tuple(map(wide._freeze_array, book.encode(row[None]))))
-                     for (binding, _, _, _), row in zip(admitted, rows, strict=True))
-    # Prove both ordered weight/activation planes and all 70 signed score
-    # bounds before issuing even test-only dealer material.
-    trained._radix_k_schedule(admitted[0][3], prepared[:-1])
-    q.bfv_weight_planes(admitted[-1][3])
-    assert all(np.any(digit) for digit in prepared[-1][1])
     slots = join.exact_slots()
     assert sum(int(np.prod(slot.shape)) for slot in slots) == 1536
     assert sum(map(len, join.score_bounds)) == 70
@@ -2390,8 +2426,8 @@ def _check_radix_floor_join(case, monkeypatch, resources=None):
                         owner.tensors()
                     assert owner._next == 5
                     for current, original, saved in zip(owner._cache.tensors(), resident[r], prior[r], strict=True):
-                        assert current is original
-                        np.testing.assert_array_equal(current.values, saved)
+                    if current is not original or not np.array_equal(current.values, saved):
+                        raise ValueError("radix refusal changed prior resident K/V")
         finally:
             for endpoint in pending.values():
                 endpoint.cancel()
@@ -2409,14 +2445,16 @@ def _check_radix_floor_join(case, monkeypatch, resources=None):
             if projection:
                 for i, expected in enumerate(codes):
                     pair = result if i == len(keys) else [local[i] for local in projections]
-                    np.testing.assert_array_equal(reconstruct(*pair).view("<i8").ravel(), expected)
+                    if not np.array_equal(reconstruct(*pair).view("<i8").ravel(), expected):
+                        raise ValueError("radix projection signed code parity failed")
                 traffic["signed_projection_codes"] = sum(map(len, codes))
             else:
                 scores = [[sum(codes[-1][h * 64 + j] * k[h // 7 * 64 + j] for j in range(64))
                            for k in codes[:-1]] for h in range(14)]
                 assert all(t.scale == q.floor_scale * keys[0].floor_scale for t in result)
                 actual = reconstruct(*result).view("<i8")[0, :, 0, :]
-                np.testing.assert_array_equal(actual, scores)
+                if not np.array_equal(actual, scores):
+                    raise ValueError("radix terminal signed score parity failed")
                 traffic.update(_check_fp64_scores(x, (k_source, q_source), actual,
                                                   1 / (q.floor_scale * keys[0].floor_scale)))
         if native:
@@ -2520,13 +2558,9 @@ def test_generated_radix_refusal_requires_clean_scope(phase, admitted_darwin, mo
         os.getenv("PLLM_TEST_BUMBLEBEE_RADIX_QK") != "1", reason="opt-in late-cohort refusal")),
 ])
 def test_live_generated_radix_floor25(case, tmp_path, monkeypatch, record_property):
-    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
-
     output = tmp_path / "generated-radix-floor25.json"
     reserve = trained.resource_quote()["host_reserve_bytes"]
-    # Existing sequential K/Q allowance plus 128 MiB for radix planes and
-    # exact-floor material, with the same 25% margin.
-    floor = wide.supervised_generated_quote()["launch_available_bytes"] + 640 * trained.MIB
+    floor = _generated_radix_floor25_launch_bytes()
     policy = trained._priced_policy(floor - reserve, reserve)
 
     def run(resources):
@@ -2545,6 +2579,216 @@ def test_live_generated_radix_floor25(case, tmp_path, monkeypatch, record_proper
     assert ("signed_projection_codes" in report) == (case == "projection")
     assert ("signed_scores" in report) == (case == "score")
     record_property("generated_radix_floor25", json.dumps(report, allow_nan=False))
+
+
+_PINNED_RADIX_QK_SHA256 = "4da7b571b393b322e759e7be0337fc85c4427fd4b63b1e7241825526de7acdad"
+_PINNED_RADIX_PROFILE = "pllm.bumblebee.layer0-qk.protected-radix255-floor25.v1"
+
+
+def _generated_radix_floor25_launch_bytes():
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    # Sequential K/Q allowance plus radix planes and exact-floor material,
+    # with the same 25% margin as the underlying generated quote.
+    return wide.supervised_generated_quote()["launch_available_bytes"] + 640 * trained.MIB
+
+
+def _pinned_radix_floor25_quote():
+    base = trained.resource_quote()
+    join = _generated_radix_floor25_launch_bytes()
+    matrix_elements = (trained.WIDTH + trained.CHANNELS) * trained.WIDTH
+    # Charge both the reader's FP32 output and the immutable owned copy.
+    snapshot = 4 * (matrix_elements + trained.WIDTH + trained.CHANNELS
+                    + (len(trained.SCHEDULE) + 1) * trained.WIDTH)
+    # Overlap the two matrices at eight 8-byte equivalents each for validation,
+    # radix codes, temporary digit planes, rotation certificates and FP64 oracle.
+    matrix_work = 64 * matrix_elements
+    extra = 2 * snapshot + matrix_work + trained.MIB  # bounded whole-file hash scratch
+    margin = (extra + 3) // 4
+    return {"source_backing_already_charged_bytes": base["source_backing_bytes"],
+            "generated_join_launch_available_bytes": join, "immutable_source_bytes": snapshot,
+            "matrix_and_oracle_bytes": matrix_work, "hash_scratch_bytes": trained.MIB,
+            "source_join_margin_bytes": margin, "reserve_bytes": base["host_reserve_bytes"],
+            "launch_available_bytes": join + extra + margin}
+
+
+def _run_pinned_radix_floor25(case, monkeypatch, resources, cache_root):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    if case not in ("score", "late-cohort"):
+        raise ValueError("pinned radix entry permits terminal scores and refusal only")
+    if not cache_root.is_absolute():
+        raise ValueError("pinned radix cache path must be absolute")
+    resources.check()
+    x, gamma, k, q, accounting = trained._bounded_checkpoint(
+        include_query=True, cache_root=cache_root, expected_source_digest=_PINNED_RADIX_QK_SHA256,
+        whole_file_pins=(trained.PUBLISHER_CONFIG_SHA256, trained.PUBLISHER_SHARD_SHA256),
+    )
+    resources.observe()
+    source = accounting["verified_source_sha256"]
+    if source != _PINNED_RADIX_QK_SHA256:
+        raise ValueError("radix Q+K source differs from independently attested pin")
+    x, gamma, kw, kb, qw, qb = map(wide._freeze_array, (x, gamma, *k, *q))
+    plan = sha256(json.dumps([
+        _PINNED_RADIX_PROFILE, trained.linear.MODEL, trained.linear.REVISION,
+        trained.PUBLISHER_CONFIG_SHA256, trained.PUBLISHER_SHARD_SHA256, source,
+        trained.TOKENS, trained.SCHEDULE, "BF16", "float32",
+        trained.WIDTH, trained.WIDTH // trained.DIM, trained.HEADS, trained.DIM,
+        wide.RADIX, wide.RADIX_FLOOR_BITS,
+    ], separators=(",", ":")).encode()).digest()
+    ids = plan, os.urandom(32), os.urandom(32)
+    metrics = _run_radix_floor_join(case, monkeypatch, x, gamma, ((qw, qb), (kw, kb)), ids, resources)
+    return {**metrics, "profile": _PINNED_RADIX_PROFILE, "source_sha256": source,
+            "plan_sha256": plan.hex(), "resource_quote": _pinned_radix_floor25_quote()}
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_PINNED_RADIX_QK") != "1",
+                    reason="opt-in pinned radix floor25 terminal-only qualification")
+@pytest.mark.parametrize("case", ["late-cohort", "score"])
+def test_live_pinned_radix_floor25(case, tmp_path, monkeypatch, record_property):
+    cache_root = Path(os.environ["PLLM_BUMBLEBEE_PINNED_RADIX_CACHE"])
+    report_path = tmp_path / "pinned-radix-floor25.json"
+    quote = _pinned_radix_floor25_quote()
+    reserve = quote["reserve_bytes"]
+    policy = trained._priced_policy(quote["launch_available_bytes"] - reserve, reserve)
+
+    def run(resources):
+        result = _run_pinned_radix_floor25(case, monkeypatch, resources, cache_root)
+        if case == "late-cohort":
+            raise _ExpectedRadixRefusal(result)
+        return result
+
+    if case == "late-cohort":
+        report = _qualify_radix_refusal(policy, run)
+        assert report["terminal_openings"] == 0 and "signed_scores" not in report
+        assert not report_path.exists() and not list(tmp_path.glob(f".{report_path.name}-*"))
+    else:
+        trained._controlled_report(report_path, policy, run)
+        report = json.loads(report_path.read_text())
+        assert report["signed_scores"] == 70
+    assert "signed_projection_codes" not in report
+    record_property("pinned_radix_floor25", json.dumps(report, allow_nan=False))
+
+
+@pytest.mark.parametrize("fault", [
+    "digest", "swap-qk", "row-shape", "domain", "k-plane", "q-plane", "bfv-bound", "score-bound",
+    "entry-veto", "source-veto", "admission-veto",
+])
+def test_pinned_radix_refuses_before_provisioning(fault, tmp_path, monkeypatch):
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime import shared_mpc
+
+    x, gamma, (q, k) = precision._fixture()
+    digest = _PINNED_RADIX_QK_SHA256 if fault != "digest" else "0" * 64
+    if fault == "swap-qk":
+        q, k = k, q
+    if fault == "row-shape":
+        x = x[:-1]
+    if fault == "domain":
+        x[0, 0] = 2**16
+    if fault in ("k-plane", "q-plane"):
+        original = wide.Codebook.encode
+        calls = []
+
+        def encode(book, row):
+            low, high = original(book, row)
+            calls.append(None)
+            if len(calls) == (1 if fault == "k-plane" else 6):
+                low[0] = -128
+            return low, high
+
+        monkeypatch.setattr(wide.Codebook, "encode", encode)
+
+    def refuse_bound(*args, **kwargs):
+        raise ValueError("signed score bound refusal")
+
+    def no_dealer(*args, **kwargs):
+        pytest.fail("radix provisioning entered after invalid admission")
+
+    events = []
+
+    def source(**kwargs):
+        assert events == ["check"]
+        assert kwargs == {"include_query": True, "cache_root": tmp_path,
+                          "expected_source_digest": _PINNED_RADIX_QK_SHA256,
+                          "whole_file_pins": (trained.PUBLISHER_CONFIG_SHA256, trained.PUBLISHER_SHARD_SHA256)}
+        events.append("source returned after descriptor close")
+        return x, gamma, k, q, {"verified_source_sha256": digest}
+
+    monkeypatch.setattr(trained, "_bounded_checkpoint", source)
+    monkeypatch.setattr(shared_mpc, "ReferenceDealer", no_dealer)
+    if fault == "score-bound":
+        monkeypatch.setattr(handoff, "signed_qk_code_bound", refuse_bound)
+    if fault == "bfv-bound":
+        monkeypatch.setattr(trained, "MODULUS", 3)
+
+    def check():
+        events.append("check")
+        if fault == "entry-veto":
+            raise ValueError("resource scope veto")
+
+    def observe():
+        events.append("observe")
+        if (fault == "source-veto" or (fault == "admission-veto" and events.count("observe") == 2)):
+            raise ValueError("resource scope veto")
+
+    resources = SimpleNamespace(check=check, observe=observe)
+    with pytest.raises(ValueError, match={
+        "digest": "independently attested pin", "swap-qk": "geometry", "row-shape": "geometry",
+        "domain": "RMSNorm domain", "k-plane": "activation planes", "q-plane": "activation planes",
+        "bfv-bound": "signed BFV range", "score-bound": "signed score bound refusal",
+        "entry-veto": "resource scope veto", "source-veto": "resource scope veto",
+        "admission-veto": "resource scope veto",
+    }[fault]):
+        _run_pinned_radix_floor25("score", monkeypatch, resources, tmp_path)
+    expected = ["check"]
+    if fault != "entry-veto":
+        expected += ["source returned after descriptor close", "observe"]
+    if fault == "admission-veto":
+        expected.append("observe")
+    assert events == expected
+
+
+@pytest.mark.parametrize("case", ["score", "late-cohort"])
+def test_pinned_radix_bridge_generated_source(case, tmp_path, monkeypatch):
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+
+    x, gamma, (q, k) = precision._fixture()
+    q = tuple(v * np.float32(8) for v in q)
+    real_join = _run_radix_floor_join
+    real_prepare = _prepare_radix_floor25
+    monkeypatch.setattr(trained, "_bounded_checkpoint", lambda **_: (
+        x, gamma, k, q, {"verified_source_sha256": _PINNED_RADIX_QK_SHA256},
+    ))
+
+    def check_units(rows, norm, sources, ids):
+        prepared = real_prepare(rows, norm, sources, ids)
+        join = prepared[1]
+        assert join.projection.floor_scale != join.keys[0].floor_scale
+        assert all((b.plan, b.session, b.request) == ids for b in (*join.keys, join.projection))
+        return prepared
+
+    def stub_join(arm, patch, rows, norm, sources, ids, resources):
+        assert arm == case and resources is live
+        assert all(not v.flags.writeable for v in (rows, norm, *sources[0], *sources[1]))
+        assert not np.shares_memory(rows, x)
+        assert len(set(ids)) == 3
+        return real_join(arm, patch, rows, norm, sources, ids, None)
+
+    monkeypatch.setitem(globals(), "_run_radix_floor_join", stub_join)
+    monkeypatch.setitem(globals(), "_prepare_radix_floor25", check_units)
+    live = SimpleNamespace(check=lambda: None, observe=lambda: None)
+    report = _run_pinned_radix_floor25(case, monkeypatch, live, tmp_path)
+    assert report["source_sha256"] == _PINNED_RADIX_QK_SHA256
+    assert report["resource_quote"]["launch_available_bytes"] == 5_040_228_808
+    assert "signed_projection_codes" not in report
+    if case == "late-cohort":
+        assert report["prior_kv_rows_preserved"] == 5 and report["terminal_openings"] == 0
+        assert "signed_scores" not in report
+    else:
+        assert report["signed_scores"] == 70
 
 
 def test_generated_radix_k_transport_binding():

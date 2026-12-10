@@ -572,7 +572,7 @@ def _radix_k_planes(bindings, weights):
 
 
 def _radix_k_schedule(weights, rows):
-    from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
+    from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection, validate_radix_activation_planes
 
     bindings = tuple(binding for binding, _ in rows)
     if (any(type(b) is not RadixProjection or b.shape != KEY_SHAPE for b in bindings)
@@ -584,10 +584,7 @@ def _radix_k_schedule(weights, rows):
     _radix_k_planes(bindings, weights)
     products, input_rows, schedule = [], [], []
     for binding, digits in rows:
-        if (type(digits) is not tuple or len(digits) != 2
-                or any(type(d) is not np.ndarray or d.shape != (WIDTH,) or d.dtype != np.int8
-                       or d.flags.writeable or np.any(d == -128) for d in digits)):
-            raise ValueError("invalid supervised radix K activation planes")
+        validate_radix_activation_planes(digits)
         for product in binding.bfv_products():
             products.append(product)
             input_rows.append(digits[product.digits[0]])

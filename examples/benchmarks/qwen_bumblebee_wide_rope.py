@@ -346,6 +346,14 @@ def admit_radix(plan, session, request, weights, bias, phase_position, codebook,
     return RadixProjection(row, limb_bounds), encoded_bias, tuple(_freeze_array(d) for d in digits)
 
 
+def validate_radix_activation_planes(planes):
+    if (type(planes) is not tuple or len(planes) != 2
+            or any(type(plane) is not np.ndarray or plane.shape != (key.WIDTH,)
+                   or plane.dtype != np.int8 or plane.flags.writeable or np.any(plane == -128)
+                   for plane in planes)):
+        raise ValueError("invalid supervised radix activation planes")
+
+
 def admit(plan, session, request, weights, bias, *, public_codebook=None):
     return _plan_row(plan, session, request, weights, bias, key.SCHEDULE[-1], public_codebook)
 
