@@ -1060,7 +1060,7 @@ impl RawHost {
     #[cfg(feature = "lifecycle-test-support")]
     pub(in crate::replicated_decoder) fn test_maverick_tile(
         &self, selected: [u8; 32], late_fault: bool,
-    ) -> Result<[[i64; 64]; 2], Error> {
+    ) -> Result<Option<[[i64; 64]; 2]>, Error> {
         let reader = self.claim_reader()?;
         let operation = {
             let inspection = reader.inspect_idle()?;
@@ -1080,12 +1080,16 @@ impl RawHost {
                         == Some("model.layers.0.self_attn.q_proj.weight")
             }).ok_or(Error::Binding)?
         };
-        maverick_source_catalog::tile_pair::projection::bf16_projection::qualify_generated_tile(
+        use maverick_source_catalog::tile_pair::PairError;
+        match maverick_source_catalog::tile_pair::projection::bf16_projection::qualify_generated_tile(
             &reader, selected, operation, late_fault,
-        ).map_err(|error| match error {
-            maverick_source_catalog::tile_pair::PairError::Source(error) => error,
-            _ => Error::Binding,
-        })
+        ) {
+            Ok(dots) => Ok(Some(dots)),
+            // This fixture's local flag can only be set after the lift.
+            Err(PairError::Cancelled) if late_fault => Ok(None),
+            Err(PairError::Source(error)) => Err(error),
+            Err(_) => Err(Error::Binding),
+        }
     }
 
     #[cfg(feature = "lifecycle-test-support")]

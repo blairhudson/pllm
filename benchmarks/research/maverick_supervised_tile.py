@@ -19,6 +19,8 @@ from .maverick_numeric_encoding_oracle import decode_bf16, q8_i64
 _MODULE = "benchmarks.research.maverick_supervised_tile"
 _DOT_COUNT = 128
 _TIMEOUT = 600
+_CANCELLED_AFTER_LIFT = "generated Maverick cancelled after lift"
+_RETIRED_AFTER_LATE_CANCEL = 42  # Private worker exit status; both pipes stay empty.
 
 
 def _approval(text):
@@ -72,7 +74,14 @@ def _verify(holder, native, inventory, approval, late_fault):
     holder.finish()
     if tuple(native._test_raw_inventory(file) for file in range(3)) != inventory:
         raise ValueError("sealed inventory differs")
-    dots = native._test_maverick_tile(approval, late_fault)
+    try:
+        dots = native._test_maverick_tile(approval, late_fault)
+    except ValueError as error:
+        if late_fault and type(error) is ValueError and error.args == (_CANCELLED_AFTER_LIFT,):
+            return
+        raise
+    if late_fault:
+        raise ValueError("late cancellation did not withhold tile output")
     if type(dots) is not list or any(type(dot) is not int for dot in dots):
         raise ValueError("invalid generated dots")
     if tuple(dots) != _expected_dots():
@@ -111,6 +120,8 @@ def _run_owned_worker(approval, late_fault, publisher, reserve_cleanup_slot, mak
     snapshot = native._test_raw_snapshot()
     if not slot.closed or tuple(snapshot) != (5, 0, 0, 0, 0, 0, 0, 1, 0, 0):
         raise ValueError("source owner retirement unproven")
+    if late_fault:
+        return None
     return {"approval": approval.hex(), "verified_dots": _DOT_COUNT, "source_retired": True}
 
 
@@ -143,13 +154,14 @@ def run(approval, *, late_fault=False):
         request = json.dumps([pin.hex(), late_fault]).encode()
         stdout, stderr = scope.communicate(worker, request, timeout=_TIMEOUT)
         expected = {"approval": pin.hex(), "verified_dots": _DOT_COUNT, "source_retired": True}
-        if worker.returncode != 0 or stderr or len(stdout) > 256:
-            raise ValueError("generated tile worker failed; retirement or verification unproven")
-        if late_fault or stdout != json.dumps(expected).encode() + b"\n":
+        expected_status = _RETIRED_AFTER_LATE_CANCEL if late_fault else 0
+        expected_stdout = b"" if late_fault else json.dumps(expected).encode() + b"\n"
+        if worker.returncode != expected_status or stderr or stdout != expected_stdout:
             raise ValueError("generated tile worker did not prove verification and retirement")
         scope.begin_terminal()
         scope._scopefull.run(scope._scopefull.records["retire"])
-        diagnostics = scope.freeze_diagnostics()
+        if not late_fault:
+            diagnostics = scope.freeze_diagnostics()
         scope.finish()
         scope._success_handoff()
     except BaseException as error:
@@ -157,7 +169,8 @@ def run(approval, *, late_fault=False):
         scope.terminal_error = error
         scope._scopefull.fail(error, delivering_original=True, outward=error)
         raise
-    return {"control": "generated-d31-bf16-first-tile", **expected, "resources": diagnostics}
+    if not late_fault:
+        return {"control": "generated-d31-bf16-first-tile", **expected, "resources": diagnostics}
 
 
 def main():
@@ -166,13 +179,21 @@ def main():
         approval, late_fault = json.loads(sys.stdin.buffer.read(128))
         if type(late_fault) is not bool:
             raise ValueError("invalid generated fault flag")
-        print(json.dumps(_run_worker(_approval(approval), late_fault)))
+        try:
+            report = _run_worker(_approval(approval), late_fault)
+        except SystemExit as error:
+            raise ValueError("unexpected generated worker exit") from error
+        if report is None and late_fault:
+            raise SystemExit(_RETIRED_AFTER_LATE_CANCEL)
+        print(json.dumps(report))
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--approval", required=True)
     parser.add_argument("--late-fault", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(run(args.approval, late_fault=args.late_fault)))
+    report = run(args.approval, late_fault=args.late_fault)
+    if report is not None:
+        print(json.dumps(report))
 
 
 if __name__ == "__main__":

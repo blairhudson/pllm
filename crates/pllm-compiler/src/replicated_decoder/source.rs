@@ -403,7 +403,10 @@ impl Publisher {
     pub fn test_maverick_tile(
         &self, selected: [u8; 32], late_fault: bool,
     ) -> Result<[[i64; 64]; 2], String> {
-        self.raw_host()?.test_maverick_tile(selected, late_fault).map_err(|e| e.to_string())
+        self.raw_host()?
+            .test_maverick_tile(selected, late_fault)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "generated Maverick cancelled after lift".into())
     }
     #[cfg(feature = "lifecycle-test-support")]
     #[doc(hidden)]
