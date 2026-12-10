@@ -357,7 +357,8 @@ impl Drop for Scope {
     fn drop(&mut self) { ACTIVE.with(|slot| { slot.borrow_mut().take(); }); }
 }
 
-const Q_WEIGHT: &str = "model.layers.0.self_attn.q_proj.weight";
+pub(in crate::replicated_decoder::source::compact_publisher) const Q_WEIGHT: &str =
+    "model.layers.0.self_attn.q_proj.weight";
 const Q_BIAS: &str = "model.layers.0.self_attn.q_proj.bias";
 
 #[derive(Clone, Copy)]
@@ -1294,6 +1295,19 @@ pub(in crate::replicated_decoder::source::compact_publisher) fn with_two_offset_
 ) {
     with_two_offset_publisher(|publisher| {
         feed_replay_fixture(publisher, fixture, Publisher::append_compact_typed).unwrap();
+        body(publisher);
+    });
+}
+
+#[cfg(target_os = "macos")]
+pub(in crate::replicated_decoder::source::compact_publisher) fn with_two_offset_byte_raw_fixture(
+    fixture: QFixture,
+    body: impl FnOnce(&mut Publisher),
+) {
+    with_two_offset_publisher(|publisher| {
+        feed_replay_fixture(publisher, fixture, |p, key, offset, bytes| {
+            append_byte_raw_q(p, key, offset, bytes, |_, offset| offset)
+        }).unwrap();
         body(publisher);
     });
 }
