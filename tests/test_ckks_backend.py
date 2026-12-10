@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import psutil
 import pytest
@@ -389,9 +389,10 @@ def test_native_refresh_only_omits_disappeared_task_after_exit(monkeypatch, exit
     monitor = object.__new__(roles.DarwinRefreshMemory)
     monitor.policy = SimpleNamespace(interval_seconds=0.05, aggregate_rss_bytes=1024)
     monitor.controller = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=128))
-    monitor.readings = SimpleNamespace(observe=lambda row, **kwargs: None)
+    monitor.readings = SimpleNamespace(previous=None, observe=lambda row, **kwargs: None)
     monitor.missing_since = {}
     monitor.peak_rss = 0
+    monitor.role_peaks = [0, 0]
     child = Mock(pid=123)
     child.poll.return_value = None
     peer = Mock(pid=456)
@@ -401,6 +402,7 @@ def test_native_refresh_only_omits_disappeared_task_after_exit(monkeypatch, exit
     monkeypatch.setattr(psutil, "Process", task_disappeared)
     monkeypatch.setattr(roles.time, "monotonic", lambda: next(ticks))
     monitor.observe(child, peer)
+    assert monitor.role_peaks == [0, 256]
     assert monitor.peak_rss == 384
     if exited:
         child.poll.return_value = 0
@@ -429,6 +431,68 @@ def test_native_refresh_requires_host_admission_before_spawning(monkeypatch):
     monkeypatch.setattr(roles.subprocess, "Popen", unexpected_launch)
     with pytest.raises(BenchmarkMemoryError, match="native headroom refused"):
         roles.run_roles(Path("probe"), b"")
+
+
+def test_refresh_pressure_refusal_reports_through_role_retirement(monkeypatch):
+    from examples.benchmarks import openfhe_refresh_roles as roles
+    from pllm.runtime.benchmark_memory import BenchmarkMemoryError
+    from pllm.runtime import host_swap
+
+    page = 16384
+
+    def observation(available_gib, *, pressure="normal", swap_used=1000, swapout_pages=100):
+        available = available_gib * roles.GiB
+        return dict(
+            schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
+            counter_source=host_swap.COUNTER_SOURCE, page_size_source=host_swap.PAGE_SOURCE,
+            available_estimate_source=host_swap.AVAILABLE_SOURCE, free_source=host_swap.FREE_SOURCE,
+            headroom_metric="available_estimate_bytes", page_bytes=page,
+            free_count_including_speculative=available // page, inactive_count=0,
+            speculative_count=0, free_bytes=available, available_estimate_bytes=available,
+            physical_total_bytes=32 * roles.GiB, swap_used_bytes=swap_used, swapout_pages=swapout_pages,
+            swapout_bytes=swapout_pages * page, pageout_bytes_diagnostic=0, pressure=pressure,
+        )
+
+    readings = iter([
+        observation(12),
+        observation(6, pressure="warning"),
+        observation(5, pressure="critical", swap_used=1100, swapout_pages=101),
+        observation(4, swap_used=1200, swapout_pages=102),
+        observation(7, swap_used=1300, swapout_pages=103),
+    ])
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: next(readings))
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    rss = {None: 100, 1: 200, 2: 300}
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: SimpleNamespace(
+        memory_info=lambda: SimpleNamespace(rss=rss[pid]),
+    ))
+
+    evaluator = MagicMock(pid=1, returncode=None)
+    client = MagicMock(pid=2, returncode=None)
+    for process in (evaluator, client):
+        process.poll.side_effect = lambda process=process: process.returncode
+        process.kill.side_effect = lambda process=process: setattr(process, "returncode", -9)
+    monkeypatch.setattr(roles.subprocess, "Popen", Mock(side_effect=[evaluator, client]))
+    client.communicate.side_effect = AssertionError("pressure refusal must precede fixture delivery")
+
+    report = {}
+    with pytest.raises(BenchmarkMemoryError, match="memory pressure refusal") as failure:
+        roles.run_roles(Path("probe"), b"private fixture", resource_report=report)
+    assert report["status"] == "failed"
+    assert report["failing_pressure"] == "warning"
+    assert report["sampled_peak_aggregate_rss_bytes"] == 600
+    assert report["sampled_peak_client_rss_bytes"] == 300
+    assert report["sampled_peak_evaluator_rss_bytes"] == 200
+    assert report["minimum_available_bytes"] == 4 * roles.GiB
+    assert report["maximum_swap_used_growth_bytes"] == 300
+    assert report["maximum_swapout_growth_bytes"] == 3 * page
+    assert report["client_exit_code"] == report["evaluator_exit_code"] == -9
+    for process in (client, evaluator):
+        process.kill.assert_called_once()
+        process.wait.assert_called_once()
+    note, = failure.value.__notes__
+    assert '"status": "failed"' in note
+    assert "private fixture" not in note
 
 
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")

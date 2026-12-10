@@ -1,7 +1,8 @@
 """Local two-role driver for OpenFHE refresh conformance."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
@@ -76,16 +77,37 @@ class DarwinRefreshMemory:
         self.controller = psutil.Process()
         self.missing_since = {}
         self.peak_rss = 0
-        self.observe(launch=True)
+        self.role_peaks = [0, 0]
+        self.failing_pressure = None
+        self.cleanup_sample_errors = 0
 
     def observe(self, *children, launch=False):
-        import psutil
-
         from pllm.runtime.host_swap import host_snapshot
 
-        self.readings.observe(host_snapshot(), launch=launch)
+        previous = self.readings.previous
+        row = host_snapshot()
+        try:
+            self.readings.observe(row, launch=launch)
+        except Exception:
+            # Only report pressure from a sample accepted by the shared validator.
+            accepted = self.readings.previous
+            if (accepted is not previous and self.failing_pressure is None
+                    and accepted["pressure"] != "normal"):
+                self.failing_pressure = accepted["pressure"]
+            try:
+                self._observe_rss(children)
+            except Exception:
+                self.cleanup_sample_errors += 1
+            raise
+        self._observe_rss(children)
+
+    def _observe_rss(self, children):
+        import psutil
+
         rss = self.controller.memory_info().rss
-        for child in children:
+        for index, child in enumerate(children):
+            if child is None:
+                continue
             if child.poll() is not None:
                 self.missing_since.pop(child, None)
                 continue
@@ -104,6 +126,7 @@ class DarwinRefreshMemory:
                 if child in self.missing_since:
                     raise RuntimeError("refresh role RSS reappeared before retirement")
                 rss += child_rss
+                self.role_peaks[index] = max(self.role_peaks[index], child_rss)
         self.peak_rss = max(self.peak_rss, rss)
         if rss > self.policy.aggregate_rss_bytes:
             raise RuntimeError(f"refresh sampled RSS {rss / GiB:.2f} GiB exceeds 8 GiB")
@@ -116,6 +139,10 @@ class DarwinRefreshMemory:
             "minimum_available_bytes": self.readings.minimum_available,
             "maximum_swap_used_growth_bytes": self.readings.maximum_used_growth,
             "maximum_swapout_growth_bytes": self.readings.maximum_swapout_growth,
+            "sampled_peak_client_rss_bytes": self.role_peaks[0],
+            "sampled_peak_evaluator_rss_bytes": self.role_peaks[1],
+            "failing_pressure": self.failing_pressure,
+            "failure_telemetry_sample_or_guard_errors": self.cleanup_sample_errors,
         }
         if self.quote is not None:
             report["admission_estimate"] = self.quote
@@ -182,7 +209,7 @@ def _collect(client, evaluator, fixture, deadline, monitor):
             pending = None
 
     while evaluator.poll() is None:
-        monitor.observe(evaluator)
+        monitor.observe(client, evaluator)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("refresh evaluator exceeded the deadline")
@@ -261,7 +288,9 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
                      if packed_plan is not None else None)
         monitor = DarwinRefreshMemory(quote=quote)
     deadline = time.monotonic() + timeout
-    with ExitStack() as pipes, ExitStack() as children:
+    with _report_role_resources(monitor, resource_report) as owned, ExitStack() as pipes, ExitStack() as children:
+        if monitor is not None:
+            monitor.observe(launch=True)
         request_read, request_write = os.pipe()
         pipes.callback(os.close, request_read)
         pipes.callback(os.close, request_write)
@@ -281,28 +310,60 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         evaluator = subprocess.Popen(
             evaluator_cmd, stdin=request_read, stdout=reply_write, pass_fds=evaluator_fds,
         )
-        children.callback(_retire, evaluator)
+        owned[1] = evaluator
+        children.callback(_retire, evaluator, monitor, owned)
         client = subprocess.Popen(
             client_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             pass_fds=(request_write, reply_read),
         )
-        children.callback(_retire, client)
+        owned[0] = client
+        children.callback(_retire, client, monitor, owned)
         pipes.close()
         output = _collect(client, evaluator, fixture, deadline, monitor)
         if evaluator.returncode != 0 or client.returncode != 0:
             raise RuntimeError(f"refresh roles failed: client={client.returncode}, evaluator={evaluator.returncode}")
-    if monitor is not None:
-        monitor.observe(client, evaluator)
-        if resource_report is not None:
-            resource_report.update(monitor.report())
     if swapouts is not None and _swapout_pages() != swapouts:
         raise RuntimeError("swapouts changed during refresh")
     return output
 
 
-def _retire(process):
+@contextmanager
+def _report_role_resources(monitor, report):
+    owned = [None, None]
+    try:
+        yield owned
+        if monitor is not None:
+            monitor.observe(*owned)
+    except Exception as error:
+        if monitor is not None:
+            _sample_failure_cleanup(monitor, owned)
+            telemetry = {
+                **monitor.report(),
+                "status": "failed",
+                "client_exit_code": owned[0].returncode if owned[0] is not None else None,
+                "evaluator_exit_code": owned[1].returncode if owned[1] is not None else None,
+            }
+            if report is not None:
+                report.update(telemetry)
+            error.add_note("OpenFHE resource failure: " + json.dumps(telemetry, sort_keys=True))
+        raise
+    else:
+        if monitor is not None and report is not None:
+            report.update(monitor.report())
+
+
+def _sample_failure_cleanup(monitor, owned):
+    try:
+        monitor.observe(*owned)
+    except Exception:
+        monitor.cleanup_sample_errors += 1
+
+
+def _retire(process, monitor=None, owned=()):
     with process:
         if process.poll() is None:
+            if monitor is not None:
+                _sample_failure_cleanup(monitor, owned)
             process.kill()
         process.wait()
 

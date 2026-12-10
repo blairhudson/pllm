@@ -144,6 +144,7 @@ def checkpoint_reader(path):
     # Charge the entire backing file even though the reader touches only slices.
     # 128 MiB covers Python and NumPy staging beyond that file allowance.
     monitor = DarwinRefreshMemory(quote=refresh_memory_quote(128 << 20, checkpoint_bytes))
+    monitor.observe(launch=True)
     store = SafeTensorStore(path)
 
     def read(key, shape, selection):
