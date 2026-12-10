@@ -2072,6 +2072,89 @@ whether the added precision is worth a generated BFV adapter; if so,
 qualify one generated block's four signed replies, order/one-use and
 noise before the full protected join. No pinned pass is inferred.
 
+**Frozen pinned radix CPU comparison (unrun).** Executable source and
+generated regressions: `b583482c4ced4796f9b976fa1160b315b141844e`.
+Use the same absolute exact-revision cache and whole-file publisher pins;
+require the independently recorded Q+K selection commitment below.
+The existing bounded reader stages the same **1,847,808 tensor bytes**,
+with at most **28,672 B** per tensor read, and closes the authenticated
+descriptor before either CPU comparison. Source and schedule commitments
+bind unchanged normalized prefill 0–3 and decode 4 to the explicit
+radix-255 activation-and-weight profile and the two fixed shifts.
+No synthetic K rescaling, adaptive shift selection or fallback.
+
+The unchanged INT8 direct and floor16 controls retain their own raw BFV,
+ring64 and accuracy results. The radix comparison checks all four signed
+limb dots against the BFV modulus, exact recombination against the unsplit
+dot, and wide RoPE lanes against independent signed projection codes.
+Floor24 and floor25 each require inverse-unit divisibility and strict
+`<2^62` lane bounds, then compare 70 integer scores to a scalar floor
+oracle and certify each score box for ring64. The independent FP64
+reference uses the original pinned weights, bias and trigonometry.
+Each floor reports its own certificate count, status and 1%/5% screens;
+a refusal does not select the other profile. Report only commitments,
+certificate maxima/counts, aggregate error metrics, and resource
+counters; Q and K units remain separate internally, with neither units
+nor private arrays included in the report. Protected truncation is a
+quote only: 1,536 masks per arm, 35,328/36,864 carry products and
+1,155,072/1,204,224 B opening bodies for floor24/floor25, respectively.
+
+Extra checkpoint staging: **0 B**. Incremental CPU scratch quote:
+**39,583,744 B** (`48 * 896²` bytes for six 8-byte equivalents of the
+largest matrix while processing one projection at a time, plus 1 MiB
+for lane/score arrays, bounds and attribution vectors). Add **9,895,936 B**
+margin (25%) to price launch at **3,833,148,008 B**. This is an entry
+estimate, not measured RSS. Retain 2 GiB ongoing reserve, 8 GiB sampled
+aggregate cap, normal pressure, zero growth of swap-used and swapouts,
+descriptor retirement, final monitor handoff and atomic no-replace
+publication. Assert a fresh report destination and disk headroom; stop
+on preflight/runtime failure. The focused suite passed **168** tests,
+with seven opt-in native tests skipped. Generated cases cover fixed
+shift outcomes, CLI pin enforcement, same-descriptor retirement, bad
+inventory/ranges, K-only and shard pin rejection, mutation, and
+publication veto even after evaluation.
+
+Proposed independent review: compare only the three-file executable/test
+diff from `07c15c10` to the frozen source. Check that the new mode
+requires an independent Q+K pin, invokes the unchanged exact-cache
+reader and retirement/publication seams, leaves legacy mode unchanged,
+and binds fixed shifts, separate units/certificates, aggregate-only
+reporting and the added CPU quote. Before a separately authorized run,
+check exclusive admission, disk, live availability, pressure and
+baseline swap. Use a clean detached checkout at the frozen source,
+verified retained `a7574dec` isolated Python, explicit absolute `CACHE`
+and fresh absolute `REPORT` in an existing owned directory. This command
+checks import origins without resolving any checkpoint paths, then runs
+one CPU audit:
+
+```sh
+(
+  set -eu
+  unset PYTHONHOME PYTHONPATH HF_HUB_CACHE
+  export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1
+  export OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1
+  export NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1
+  "$PYTHON" -E -s -c '
+from pathlib import Path
+import sys, sysconfig
+import numpy, pllm
+from examples.benchmarks import qwen_bumblebee_clear_qk as audit
+from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+assert sys.prefix != sys.base_prefix and sys.version_info[:2] == (3, 13)
+site = Path(sysconfig.get_path("purelib")).resolve()
+assert site.is_relative_to(Path(sys.prefix).resolve())
+for module in (numpy, pllm):
+    assert Path(module.__file__).resolve().is_relative_to(site)
+for module in (audit, precision):
+    assert Path(module.__file__).resolve().parent == Path.cwd() / "examples/benchmarks"
+assert audit.resource_quote(radix=True)["launch_available_bytes"] == 3_833_148_008
+'
+  "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_clear_qk \
+    --cache-root "$CACHE" --output "$REPORT" --radix255-activation-weight \
+    --expected-qk-source-sha256 4da7b571b393b322e759e7be0337fc85c4427fd4b63b1e7241825526de7acdad
+)
+```
+
 Reproduce the generated aggregate with the verified isolated Python:
 
 ```sh
