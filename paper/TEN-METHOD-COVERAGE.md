@@ -1655,33 +1655,125 @@ peaks are not observable here.
 
 After slot authorization, use a clean checkout of the exact source
 above and the isolated Python 3.13.15 installation from the coherent
-lift-only pass. Its wheel archive was cleaned; verify the installed
-native and bounds hashes against the table and their import origins
-before running. Use the earlier dependencies-only `.pth` setup
-with the workspace site-packages for TenSEAL 0.3.17 (which is absent
-from the coherent lift-only environment). Verify `pllm`, `_native`,
-`shared_attention_bounds`, and `coefficient_repacking` resolve from the
-isolated installation, and the fixture/benchmarks resolve from the
-clean checkout. Require `pack_lwes_owned`,
-`coefficient_repacking_{extract,embed,divide}` and
-`generated_centered_lift_issue`. Verify TenSEAL's `_sealapi_cpp` hash
-above, `_tenseal_cpp` SHA-256
-`56aa375311ac47ee34c47296f8ccb372b79f42180827f1faee5166d8a4de81f7`
-and `libtenseal.dylib` SHA-256
-`307ceeb8c0f88e9f67fb29526eb14bb05f86721fb83a7c206463b0a19e28b313`
-in that dependency root. From the checkout with absolute verified
-`PYTHON`, fresh `SCRATCH` and fresh `JUNIT`, and no `PYTHONHOME` or
-`PYTHONPATH`:
+lift-only pass. Its wheel archive was cleaned. Use the offline cached
+TenSEAL 0.3.17 distribution solely as a source for an owned dependency
+directory with the `tenseal` package and its three pinned binaries.
+No `.pth`, workspace site root, or change to the retained isolated
+installation. From the clean checkout, set `ROOT` to the absolute main
+workspace, `PYTHON` to the absolute retained isolated interpreter,
+and `SCRATCH` and `JUNIT` to fresh absolute paths. With
+`BINDING_ONLY=1`, the exact launcher checks paths and hashes without
+importing PLLM or TenSEAL or starting pytest; with `BINDING_ONLY=0`
+it also checks real imports and required APIs before running pytest.
 
 ```sh
+set -eu
+test "$(git rev-parse HEAD)" = 5e5857686dcf2feccad8edbca960126cf6ccd1f0
+test -z "$(git status --porcelain --untracked-files=all)"
+unset PYTHONHOME PYTHONPATH
+SITE=$("$PYTHON" -E -s -c 'import sysconfig; print(sysconfig.get_path("platlib"))')
+WORKSPACE_SITE="$ROOT/.venv/lib/python3.13/site-packages"
+TEN_CACHE="$(uv cache dir)/wheels-v7/pypi/tenseal/0.3.17-cp313-cp313-macosx_14_0_arm64"
+TEN_ONLY=$(mktemp -d "$ROOT/target/bumblebee-tenseal-only.XXXXXXXX")
+trap 'rm -r "$TEN_ONLY"' EXIT
+cp -R "$TEN_CACHE/tenseal" "$TEN_ONLY/"
+cp "$TEN_CACHE/_sealapi_cpp.cpython-313-darwin.so" \
+  "$TEN_CACHE/_tenseal_cpp.cpython-313-darwin.so" "$TEN_CACHE/libtenseal.dylib" "$TEN_ONLY/"
+test -z "$(find "$TEN_ONLY" -type l -print)"
 /usr/bin/time -l env PLLM_TEST_BUMBLEBEE_WIDE_QK_BFV=1 \
   HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
   OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
   NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  SITE="$SITE" WORKSPACE_SITE="$WORKSPACE_SITE" TEN_ONLY="$TEN_ONLY" BINDING_ONLY="${BINDING_ONLY:-1}" \
   /usr/bin/perl -e 'alarm 120; exec @ARGV or die "exec: $!"' \
-  "$PYTHON" -E -s -m pytest -q -x -o pythonpath= --basetemp "$SCRATCH" \
+  "$PYTHON" -E -s -c '
+import hashlib, importlib, os, runpy, sys
+from importlib.machinery import PathFinder
+from pathlib import Path
+
+site, workspace, ten = (Path(os.environ[n]).resolve() for n in ("SITE", "WORKSPACE_SITE", "TEN_ONLY"))
+source = Path.cwd()
+assert site.is_relative_to(Path(sys.prefix).resolve())
+assert not any(Path(p).resolve().is_relative_to(workspace) for p in sys.path)
+assert [p for p in sys.path if PathFinder.find_spec("pllm", [p])] == [str(site)]
+assert not PathFinder.find_spec("tenseal")
+sys.path.append(str(ten))
+
+def origin(name, root, search=None):
+    spec = PathFinder.find_spec(name, search)
+    assert spec is not None and spec.origin is not None, name
+    path = Path(spec.origin).resolve()
+    assert path.is_relative_to(root), (name, path)
+    print(name, path, flush=True)
+    return path
+
+def package(name, root, search=None):
+    lookup = name if search is None else name.rsplit(".", 1)[-1]
+    spec = PathFinder.find_spec(lookup, search)
+    assert spec is not None and spec.submodule_search_locations, name
+    paths = [Path(path).resolve() for path in spec.submodule_search_locations]
+    assert all(path.is_relative_to(root) for path in paths), (name, paths)
+    if spec.origin is not None:
+        origin(name, root, search)
+    else:
+        print(name, paths, flush=True)
+    return list(map(str, paths))
+
+def pin(path, expected):
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert actual == expected, (path, actual)
+    print(actual, path, flush=True)
+
+pllm = package("pllm", site)
+runtime = package("pllm.runtime", site, pllm)
+pin(origin("pllm._native", site, pllm), "0c363a43b7cca0a7b71477ba0544617d04cf13f0ef24fa4109a4a2e81720b31e")
+pin(origin("pllm.runtime.shared_attention_bounds", site, runtime), "106070b4ede326ca39de02b2a61c37e43b4714ab0328b805b1dc01c445394dc9")
+origin("pllm.runtime.coefficient_repacking", site, runtime)
+tenseal = package("tenseal", ten)
+origin("tenseal.sealapi", ten, tenseal)
+pin(origin("_sealapi_cpp", ten), "218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14")
+pin(origin("_tenseal_cpp", ten), "56aa375311ac47ee34c47296f8ccb372b79f42180827f1faee5166d8a4de81f7")
+pin(ten / "libtenseal.dylib", "307ceeb8c0f88e9f67fb29526eb14bb05f86721fb83a7c206463b0a19e28b313")
+examples = package("examples", source)
+benchmarks = package("examples.benchmarks", source, examples)
+for name in ("trained_key", "wide_rope", "share_handoff", "coefficient_pair"):
+    origin(f"examples.benchmarks.qwen_bumblebee_{name}", source, benchmarks)
+for name in ("trained_key", "query_rope"):
+    origin(f"test_qwen_bumblebee_{name}", source, [str(source / "tests")])
+
+binding_only = os.environ["BINDING_ONLY"]
+assert binding_only in {"0", "1"}
+if binding_only == "1":
+    assert not {"pllm", "pllm._native", "tenseal", "_sealapi_cpp", "_tenseal_cpp"} & sys.modules.keys()
+    print("Binding-only preflight passed; no PLLM or TenSEAL imports.")
+else:
+    for name, root in (
+        ("pllm", site), ("pllm._native", site),
+        ("pllm.runtime.shared_attention_bounds", site), ("pllm.runtime.coefficient_repacking", site),
+        ("tenseal", ten), ("tenseal.sealapi", ten), ("_sealapi_cpp", ten), ("_tenseal_cpp", ten),
+    ):
+        module = importlib.import_module(name)
+        assert Path(module.__file__).resolve().is_relative_to(root), (name, module.__file__)
+    assert sys.modules["tenseal"].__version__ == "0.3.17"
+    assert callable(sys.modules["pllm.runtime.shared_attention_bounds"].signed_qk_code_bound)
+    assert callable(sys.modules["pllm.runtime.coefficient_repacking"].pack_lwes_owned)
+    for symbol in ("generated_centered_lift_issue", "coefficient_repacking_extract",
+                   "coefficient_repacking_embed", "coefficient_repacking_divide"):
+        assert callable(getattr(sys.modules["pllm._native"], symbol))
+    runpy.run_module("pytest", run_name="__main__", alter_sys=True)
+' -q -x -o pythonpath= --basetemp "$SCRATCH" \
   --junitxml "$JUNIT" tests/test_qwen_bumblebee_trained_key.py::test_live_generated_bfv_wide_qk
 ```
+
+Binding-only evidence: the documented launcher passed from detached
+`5e585768`, resolving fixture files from that checkout, PLLM from the
+isolated installation, and TenSEAL from the owned directory. All five
+SHA-256 pins matched. Injecting the old workspace site root into
+`sys.path` failed before either package loaded. The checks produced no
+pytest scratch or JUnit file.
+[Binding log](../target/bumblebee-bfv-binding.18ovnpz9/binding-only.log),
+[rejection log](../target/bumblebee-bfv-binding.18ovnpz9/rejection.log).
+Actual binary loads and the two native cases await slot authorization.
 
 Before any trained QK command, separately authorize source-only Q+K
 attestation and CPU admission on the exact same pinned rows, checking Q
