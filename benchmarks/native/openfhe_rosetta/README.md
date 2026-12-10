@@ -320,7 +320,7 @@ pinned install/manifest and resource preflight as the encoder packet. Verify
 pins with ordinary `shasum -a 256 -c` before and after, from the manifest
 root. Record configure/build/probe timings, transcript bytes, sampled group
 RSS excluding cache, pressure, headroom, disk, swapouts and teardown. The
-synthetic transcript is 3,522 B; native timing and RSS are unmeasured. Use
+synthetic transcript is 3,522 B. Use
 the existing 180 s / 3 GiB limits and disposable outputs. Stop on mismatch.
 
 ```sh
@@ -340,6 +340,52 @@ for arm in historical-27 root aux digit scale level rotation order trailing; do
     grep -q '^intermediate profile check refused: artifact mismatch:' "$WORK/$arm.stderr" || exit 1
 done
 ```
+
+#### Native evidence: `34abee2a`
+
+One clean detached arm64 packet using CMake 3.31.10 and pinned static/serial
+OpenFHE 1.6.1 matched every predeclared artifact row. Installed setting 27
+reported Q/root `(135135233, 2413)`. Settings 33/34/35 reported
+`(8590983169, 50741)`, `(17180393473, 102945)`, and
+`(34362359809, 295322)`. All four matched the shared auxiliary tower,
+ordered Q/QP basis, one digit of width one, and both FIXEDMANUAL scales.
+The outer ordered bases and FLEXIBLEAUTO scale tables, level-3 carrier,
+level-18 compress, level-19 public rescale, rotation indices and BinFHE
+parameters matched the table and schedule above. The keyed transform
+schedule remains source reconstruction; the budget remains conditional.
+All profiles stay on HOLD.
+
+| Phase | Wall time (s) | Peak sampled group RSS (B) | Stdout (B) |
+| --- | ---: | ---: | ---: |
+| Python reference self-check | 0.650 | 23,527,424 | 79 |
+| CMake configure | 0.225 | 42,516,480 | 520 |
+| Serial Release build | 1.618 | 350,208,000 | 194 |
+| Sole no-key probe | 0.669 | 158,285,824 | 3,522 |
+| Positive verifier | 0.232 | 23,494,656 | 69 |
+
+All nine verifier faults exited 1 with empty stdout and the fixed
+`intermediate profile check refused: artifact mismatch:` prefix.
+
+| Fault | Wall time (s) | Mismatch |
+| --- | ---: | --- |
+| historical-27 | 0.293 | row 18 (Q) |
+| root | 0.283 | row 18 (Q) |
+| aux | 0.286 | row 19 (aux) |
+| digit | 0.278 | row 17 (geometry) |
+| scale | 0.289 | row 21 (scale1) |
+| level | 0.281 | row 12 (rescaled) |
+| rotation | 0.292 | row 14 (public-rotation) |
+| order | 0.290 | row 19 (aux) |
+| trailing | 0.280 | row count |
+
+Fault-arm peak sampled group RSS was 23,625,728 B. RSS is the sum over the
+current phase's process group, excluding host page cache. Minimum sampled
+free+inactive memory was 11,402,002,432 B and free disk 35,567,251,456 B.
+Pressure stayed normal; Swapouts remained at 92,303,281 pages. All 355
+install pins matched before and after via `shasum -a 256 -c` from the
+manifest root. No descendants survived any phase. Detached source, build,
+and transcripts were removed. No keys, ciphertexts, noise, or pad were
+sampled; no keyed setup or export ran.
 
 ### Standalone generated CKKS denominator (source-only packet)
 
