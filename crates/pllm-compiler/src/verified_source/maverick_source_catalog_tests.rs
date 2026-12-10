@@ -96,6 +96,80 @@ fn sealed_catalog_refuses_a_biased_original() {
 }
 
 #[test]
+fn sealed_bf16_tiles_bind_geometry_phase_and_bias() {
+    use bf16::{decoder_schedule::DecoderSchedulePin, Bf16Projection};
+
+    let mut config: serde_json::Value =
+        serde_json::from_slice(super::super::raw_fixture::CONFIG).unwrap();
+    config["hidden_size"] = 256.into();
+    config["intermediate_size"] = 128.into();
+    config["vocab_size"] = 256.into();
+    let (host, ordinals) = seal(&serde_json::to_vec(&config).unwrap());
+    let reader = host.0.claim_reader().unwrap();
+    let schedule = DecoderSchedulePin::bind(&reader, [2; 32]).unwrap();
+    assert!(matches!(
+        DecoderSchedulePin::bind(&reader, [3; 32]),
+        Err(Error::Binding)
+    ));
+    assert_eq!(
+        schedule,
+        DecoderSchedulePin::bind(&reader, [2; 32]).unwrap()
+    );
+    let first = ordinals[0];
+    assert!(matches!(
+        Bf16Projection::bind(&reader, [3; 32], RawGraph::Prefill, first),
+        Err(Error::Binding)
+    ));
+    let query = Bf16Projection::bind(&reader, [2; 32], RawGraph::Prefill, first).unwrap();
+    assert!(query.has_bias());
+    assert_eq!(query.tile_count().unwrap(), 16);
+    assert!(matches!(query.tile_pin(16), Err(Error::Shape)));
+    let pin = query.tile_pin(9).unwrap();
+    let other = Bf16Projection::bind(&reader, [2; 32], RawGraph::Prefill, ordinals[1]).unwrap();
+    assert!(matches!(other.read_tile(pin), Err(Error::Binding)));
+    let tile = query.read_tile(pin).unwrap();
+    let (actual, q8) = tile.numeric();
+    assert_eq!(actual, pin);
+    let mut dot = 0i128;
+    for (index, &word) in q8.iter().enumerate() {
+        let row = 128 + index / DIMENSION;
+        let column = 64 + index % DIMENSION;
+        let expected = [256, 512, 1024, 2048, 128, 64][(row * 256 + column) % 6];
+        assert_eq!(word, expected);
+        if index < DIMENSION {
+            dot += i128::from(word) * (index as i128 - 32);
+        }
+    }
+    assert_eq!(dot, 9984);
+    let plan = reader.inspect_idle().unwrap();
+    let decode_ordinal = plan
+        .parts()
+        .final_custody
+        .original
+        .plan()
+        .decode
+        .operations
+        .iter()
+        .position(|op| op.operator == ModelOperator::Linear)
+        .unwrap();
+    drop(plan);
+    let decode = Bf16Projection::bind(&reader, [2; 32], RawGraph::Decode, decode_ordinal).unwrap();
+    assert!(decode.has_bias());
+    assert!(matches!(decode.read_tile(pin), Err(Error::Binding)));
+    assert_eq!(
+        decode
+            .read_tile(decode.tile_pin(9).unwrap())
+            .unwrap()
+            .numeric()
+            .1,
+        q8
+    );
+    let (source, capsule) = bf16::serial_tile_quote().unwrap();
+    assert!(source >= 8 * DIMENSION * DIMENSION * size_of::<i64>());
+    assert!(capsule < pllm_core::maverick_batch::ALLOCATION_CEILING);
+}
+
+#[test]
 fn sealed_catalog_refuses_omission_reorder_and_wrong_pin_then_binds_all_originals() {
     let (host, ordinals) = sealed();
     assert_eq!(ordinals.len(), 8);

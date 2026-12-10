@@ -11,6 +11,8 @@ use pllm_models::ModelOperator;
 
 #[path = "maverick_tile_pair.rs"]
 pub(super) mod tile_pair;
+#[path = "maverick_bf16_source.rs"]
+pub(super) mod bf16;
 
 #[derive(Debug)]
 pub(super) enum JoinError {
@@ -497,11 +499,11 @@ fn bind_tensor(
         _ => return Err(Error::Binding),
     };
     source.update([dtype]);
-    hash_extent(&parts, tensor.tensor, &mut source)?;
+    hash_extent(&parts, tensor.tensor, 2, &mut source)?;
     if let Some(index) = expected.scale_index {
         let scale = inventory.tensors.get(index).ok_or(Error::Binding)?;
         check_scale(expected, scale)?;
-        hash_extent(&parts, index, &mut source)?;
+        hash_extent(&parts, index, 2, &mut source)?;
     }
     Ok((
         OriginalMatrix {
@@ -537,7 +539,12 @@ fn operation_digest(plan: [u8; 32], ordinal: usize) -> [u8; 32] {
     operation.finalize().into()
 }
 
-fn hash_extent(parts: &RawRegistration<'_>, index: usize, hash: &mut Sha256) -> Result<(), Error> {
+fn hash_extent(
+    parts: &RawRegistration<'_>,
+    index: usize,
+    rank: usize,
+    hash: &mut Sha256,
+) -> Result<(), Error> {
     let inventory = &parts.physical.inventory;
     let tensor = inventory.tensors.get(index).ok_or(Error::Binding)?;
     let pin = inventory.files.get(tensor.file).ok_or(Error::Binding)?;
@@ -550,7 +557,7 @@ fn hash_extent(parts: &RawRegistration<'_>, index: usize, hash: &mut Sha256) -> 
     let file = backing.file.as_ref().ok_or(Error::Binding)?;
     if !Arc::ptr_eq(&original, file)
         || file.size() != pin.size
-        || tensor.rank != 2
+        || tensor.rank != rank
         || tensor.begin >= tensor.end
         || tensor.end > pin.size
     {
