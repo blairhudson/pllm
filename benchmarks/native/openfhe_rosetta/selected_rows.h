@@ -1,4 +1,4 @@
-// One request per generated client process. EOF is required before the first draw.
+// One request per generated client process; validate its frame before any draw.
 constexpr size_t kPilotRows = 256;
 constexpr uint64_t kPilotQ = 1ULL << 35;
 
@@ -16,7 +16,7 @@ void store_pilot_word(char* bytes, UInt word) {
 
 void sample_selected_rows(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
                           const LWEPrivateKey& ring_key,
-                          const std::array<uint64_t, kBranchN + 1>& extraction) {
+                          const std::array<uint64_t, kBranchN + 1>& extraction, bool full) {
     const auto& params = binfhe.GetParams()->GetLWEParams();
     const NativeInteger modulus(kPilotQ);
     if (params->GetqKS() != modulus || params->GetBaseKS() != 32 ||
@@ -30,19 +30,20 @@ void sample_selected_rows(BinFHEContext& binfhe, const LWEPrivateKey& forward_ke
     struct Selection {
         uint32_t coordinate, position, digit, ordinal;
     };
-    std::array<Selection, kPilotRows> selected{};
-    size_t count = 0;
-    for (uint32_t i = 0; i < kBranchN && count < selected.size(); ++i) {
+    const size_t limit = full ? kBranchN * 7 : kPilotRows;
+    std::vector<Selection> selected;
+    selected.reserve(limit);
+    for (uint32_t i = 0; i < kBranchN && selected.size() < limit; ++i) {
         const auto converted = pilot_q_to_switch(extraction[i]);
-        for (uint32_t digit = 1; digit < 32 && count < selected.size(); ++digit) {
-            for (uint32_t position = 0; position < 7 && count < selected.size(); ++position) {
+        for (uint32_t digit = 1; digit < 32 && selected.size() < limit; ++digit) {
+            for (uint32_t position = 0; position < 7 && selected.size() < limit; ++position) {
                 if (((converted >> (5 * position)) & 31) == digit)
-                    selected[count++] = {i, position, digit, i * 217 + (digit - 1) * 7 + position};
+                    selected.push_back({i, position, digit, i * 217 + (digit - 1) * 7 + position});
             }
         }
     }
-    if (count != selected.size())
-        throw std::runtime_error("insufficient selected rows for pilot");
+    if (selected.size() < kPilotRows)
+        throw std::runtime_error("insufficient selected rows");
 
     auto target = forward_key->GetElement();
     auto source = ring_key->GetElement();
@@ -67,6 +68,8 @@ void sample_selected_rows(BinFHEContext& binfhe, const LWEPrivateKey& forward_ke
         if (!std::cout)
             throw std::runtime_error("selected pilot row write failed");
     }
+    if (full)
+        std::cout << "issued\n";
     std::cout.flush();
     if (!std::cout)
         throw std::runtime_error("selected pilot row flush failed");

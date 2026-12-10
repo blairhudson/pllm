@@ -119,11 +119,63 @@ def selected_pilot(client, directory, extraction, request, fault, deadline):
     return count
 
 
-def run(native, rotation, directory, late, pilot=False, fault=None):
+def selected_return(client, directory, extraction, request, fault, deadline):
+    issue = b"I" + extraction
+    if fault == "replay":
+        done, errors = client.communicate(issue * 2 + b"\n", timeout=max(0, deadline - monotonic()))
+        if client.returncode != 1 or done or b"invalid opaque terminal length" not in errors:
+            raise RuntimeError("selected return client did not refuse replay before issuance")
+        raise SystemExit("verified selected return replay refusal; zero row bytes")
+
+    client.stdin.write(issue + b"\n")
+    client.stdin.flush()
+    binding = hashlib.sha256(selected.RETURN_DOMAIN + request + extraction).digest()
+    path = directory / "selected-packed"
+    oracle = selected.ReturnOracle(extraction)
+    count = len(oracle.ordinals)
+    records = (read_exact(client.stdout, selected.RECORD.size, deadline) for _ in range(count))
+    manifest = selected.stage(path, binding, extraction, records, corrupt=fault == "late", oracle=oracle)
+    if read_exact(client.stdout, 7, deadline) != b"issued\n":
+        raise RuntimeError("invalid selected return issuance boundary")
+    if fault == "set":
+        manifest = replace(manifest, ordinals=(manifest.ordinals[1], *manifest.ordinals[1:]))
+
+    refusal = None
+    try:
+        words = selected.verify(path, binding, extraction, manifest, oracle)
+    except selected.RowMismatch as error:
+        last = tuple(selected.consumption_order(extraction))[-1]
+        if fault != "late" or error.verified != count - 1 or error.ordinal != last:
+            raise
+        refusal = f"verified selected return {error}"
+    except ValueError as error:
+        if fault != "set" or str(error) != "selected row manifest mismatch" or not path.exists():
+            raise
+        refusal = "verified selected return duplicate ordinal refusal before backing access"
+    if fault and refusal is None:
+        raise RuntimeError("selected return fault unexpectedly accepted")
+    if refusal:
+        done, errors = client.communicate(timeout=max(0, deadline - monotonic()))
+        if client.returncode or done or errors:
+            raise RuntimeError("selected return client did not retire without opening")
+        raise SystemExit(f"{refusal}; no terminal output")
+
+    terminal = struct.pack(f"<{selected.LAYOUT.width}Q", *words)
+    done, errors = client.communicate(b"T" + terminal, timeout=max(0, deadline - monotonic()))
+    if client.returncode or done != b"checked\n" or errors:
+        raise RuntimeError(f"selected return private terminal check failed: {errors.decode(errors='replace')}")
+    return count
+
+
+def run(native, rotation, directory, late, pilot=False, fault=None, full=False):
     slot = 1
     binding = secrets.token_hex(32)
     deadline = monotonic() + 180
-    client_mode = "--selected-row-client" if pilot else "--opaque-branch-client"
+    client_mode = "--opaque-branch-client"
+    if pilot:
+        client_mode = "--selected-row-client"
+    if full:
+        client_mode = "--selected-return-client"
     command = [native, client_mode, directory, str(slot), binding]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
         try:
@@ -174,6 +226,9 @@ def run(native, rotation, directory, late, pilot=False, fault=None):
             if pilot:
                 path.unlink()
                 return bundle, selected_pilot(client, directory, extracted, request, fault, deadline)
+            if full:
+                path.unlink()
+                return bundle, selected_return(client, directory, extracted, request, fault, deadline)
             # Client sees only the terminal extraction, after exact oracle acceptance.
             done, errors = client.communicate(extracted, timeout=max(0, deadline - monotonic()))
             if client.returncode or done != b"checked\n" or errors:
@@ -192,12 +247,23 @@ def main():
     parser.add_argument("--late-row", action="store_true")
     parser.add_argument("--selected-pilot", action="store_true")
     parser.add_argument("--pilot-fault", choices=("late", "set", "replay"))
+    parser.add_argument("--selected-return", action="store_true")
+    parser.add_argument("--return-fault", choices=("late", "set", "replay"))
     args = parser.parse_args()
     if (args.pilot_fault and not args.selected_pilot) or (args.selected_pilot and args.late_row):
         parser.error("use --pilot-fault only with --selected-pilot, separately from --late-row")
+    if (args.return_fault and not args.selected_return) or (
+        args.selected_return and (args.selected_pilot or args.late_row)
+    ):
+        parser.error("use --return-fault only with --selected-return, separately from other modes")
     with tempfile.TemporaryDirectory(prefix="rosetta-opaque-branch.", dir=Path("target").resolve()) as tmp:
         bundle = run(args.native.resolve(), args.rotation.resolve(), Path(tmp), args.late_row,
-                     args.selected_pilot, args.pilot_fault)
+                     args.selected_pilot, args.pilot_fault or args.return_fault, args.selected_return)
+    if args.selected_return:
+        bundle, count = bundle
+        print(f"selected return passed: {count} rows / {count * selected.LAYOUT.row_bytes} B; "
+              f"1306 exact Q25 words, private terminal bound; forward bundle {bundle} B")
+        return
     if args.selected_pilot:
         bundle, count = bundle
         print(f"selected row pilot passed: {count} rows / {count * selected.LAYOUT.row_bytes} B; "

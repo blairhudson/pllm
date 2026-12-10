@@ -307,6 +307,91 @@ and 355 installed OpenFHE inputs stayed hash-identical. Host pressure
 stayed normal and swapouts remained at 92,303,281. Logs:
 `target/rosetta-selected-native.02o8z784/`.
 
+### Generated full selected-row return for one branch
+
+`--selected-return` extends only slot 1, coordinate 0, the positive
+indicator branch. It derives the **complete** selected set from the
+exact 2,049-word extraction. The client validates one issuance frame
+before sampling, emits the sorted ordinals using the pilot sampler,
+and then accepts either EOF (retire without opening) or one terminal
+frame followed by EOF. Forward and rotation evaluators have already
+retired. The compact backing has no full-layout holes; its manifest
+binds the exact set to the export, rotation request, extraction and
+return domain.
+
+The consumer reads in **coordinate, low-to-high digit position** order,
+which differs from staging order. It uses the existing packed switch
+arithmetic. A streaming independent oracle derives ordinals by bit
+slicing, sums columns from the raw opaque words, and rounds the
+`2^35` result to Q25 with integer shift and wrap. Compare all 1,306
+words before sending the sole terminal frame. The pinned binary64
+Q-to-`2^35` witness remains active in the client: `9007199254964224`
+maps to `17179869185`, vs `17179869184` for exact half-up. The
+`2^35`-to-Q25 leg is exact in binary64; 511/512/513 round to
+0/1/1, and the corresponding upper-edge residues wrap at
+`2^35 - 512`.
+
+Only the original client opens the Q25 terminal result under its
+actual forward key. The declared gate is **absolute centered
+residual ≤ 2,048 Q25 units** against the exact half-up Q25 image of
+the partial-branch ideal. This is a generated trial acceptance
+bound, covering the combined ring residual, both conversions, and
+switch-row noise; no intermediate phase or component noise is
+opened. No ciphertext is published. This test covers one partial
+branch and its return; it does not perform the full first floor.
+
+After a separate native START, use the same clean detached build and
+disposable outputs as the pilot. Run each arm once under normal host
+pressure and the resource monitor:
+
+```sh
+(
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --selected-return || exit 1
+for fault in late set replay; do
+  .venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+    --native "$BIN" --rotation "$ROTATION" --selected-return --return-fault "$fault" \
+    >"target/rosetta-return-$fault.stdout" 2>"target/rosetta-return-$fault.stderr"
+  test "$?" -eq 1 && test ! -s "target/rosetta-return-$fault.stdout" || exit 1
+  case "$fault" in
+    late) expected='authenticated reads; no terminal output' ;;
+    set) expected='duplicate ordinal refusal before backing access; no terminal output' ;;
+    replay) expected='replay refusal; zero row bytes' ;;
+  esac
+  grep -F "$expected" "target/rosetta-return-$fault.stderr" || exit 1
+done
+)
+```
+
+Late corruption targets the last **consumed** ordinal and requires
+exactly `selected_count - 1` authenticated reads. Set corruption
+must refuse before opening the backing. Both close the original
+client's pipe without sending a terminal frame. Replay sends two
+issuance requests in the initial frame and must refuse before drawing
+or emitting rows. Stop on any unexpected fault, without retry.
+
+Per issuing arm, maximum 14,336 rows: 18,708,480 uniform mask
+words and 14,336 Gaussian errors; 149,839,872 B of raw row-pipe
+records plus 7 B issuance acknowledgement; 81,915,904 B packed
+backing and 516,096 B of logical ordinal/tag metadata. Additional
+traffic: 16,392 B extraction plus 2 framing bytes, and 10,448 B of
+terminal words plus opcode (positive only). Generation and packing
+retain one row at a time; native ordinal descriptors use at most
+224 KiB, and the Python owners retain ordinal/tag objects and fixed
+word accumulators rather than all row contents. Allow 80 MiB extra
+fixture scratch beyond the forward bundle and rotation backing.
+Trial limits: 180 s and 3 GiB sampled aggregate RSS per arm; these
+are admission limits, not full-return measurements. Pilot measured
+4.78 s and 1,165.12 MiB (positive); don't extrapolate its whole-arm
+time by row count because forward key generation dominates setup.
+The dense generated Python mock completed 13,874 rows in 18.84 s
+(145,011,048 B raw records, 79,276,036 B logical packed, 499,464 B
+ordinal/tag metadata), including staging, both exact word paths and
+mock terminal framing. A smaller mock refused the final consumed row
+after 335 authenticated reads and passed both early refusal arms.
+These timings exclude native sampling, forward export and rotation;
+full-return native wall time, peak RSS and noise remain unmeasured.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

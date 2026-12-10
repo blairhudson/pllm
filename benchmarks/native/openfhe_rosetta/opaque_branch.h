@@ -23,7 +23,7 @@ uint64_t branch_lut(uint64_t index) {
 }
 
 void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
-                       uint64_t mask, uint64_t body, bool pilot) {
+                       uint64_t mask, uint64_t body, bool pilot, bool full) {
     const auto coefficient = forward_key->GetElement()[0].ConvertToInt();
     if (coefficient != 0 && coefficient != 1 && coefficient != (1ULL << 35) - 1)
         throw std::runtime_error("invalid opaque branch key geometry");
@@ -71,12 +71,16 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
     if (!std::cout)
         throw std::runtime_error("opaque branch write failed");
 
-    // One exact extraction from the trusted launcher, then EOF. In pilot
-    // mode it selects rows and is never opened.
+    // One exact extraction from the trusted launcher. Selected modes
+    // never open it. Full mode uses a distinct request opcode and keeps the
+    // pipe open for at most one fixed-size terminal frame.
     std::array<unsigned char, (kBranchN + 1) * 8> bytes{};
     if (std::cin.peek() == EOF)
         return;
-    if (!std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) || std::cin.get() != EOF)
+    if (full && std::cin.get() != 'I')
+        throw std::runtime_error("invalid selected issuance opcode");
+    if (!std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
+        std::cin.get() != (full ? '\n' : EOF))
         throw std::runtime_error("invalid opaque terminal length");
     std::array<uint64_t, kBranchN + 1> extraction{};
     for (size_t i = 0; i <= kBranchN; ++i) {
@@ -87,18 +91,51 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
             throw std::runtime_error("noncanonical opaque terminal word");
         extraction[i] = word;
     }
-    if (pilot) {
-        sample_selected_rows(binfhe, forward_key, secret, extraction);
+    const auto offset = bit ? projected_mask : 0;
+    const auto index = (kBranchGrid + projected_body - offset % kBranchN) % kBranchGrid;
+    const auto value = branch_lut(index);
+    const auto ideal = offset < kBranchN ? value : kBranchQ - value;
+    if (pilot || full)
+        sample_selected_rows(binfhe, forward_key, secret, extraction, full);
+    if (pilot)
+        return;
+    if (full) {
+        if (std::cin.peek() == EOF)
+            return;
+        std::array<unsigned char, kForwardBytes> terminal{};
+        if (std::cin.get() != 'T' ||
+            !std::cin.read(reinterpret_cast<char*>(terminal.data()), terminal.size()) ||
+            std::cin.get() != EOF)
+            throw std::runtime_error("invalid selected terminal frame");
+        const NativeInteger modulus(kForwardQ);
+        auto target = forward_key->GetElement();
+        target.SwitchModulus(modulus);
+        NativeInteger phase(0), product(0);
+        for (size_t i = 0; i <= kForwardDimension; ++i) {
+            uint64_t word = 0;
+            for (size_t j = 0; j < 8; ++j)
+                word |= uint64_t(terminal[8 * i + j]) << (8 * j);
+            if (word >= kForwardQ)
+                throw std::runtime_error("noncanonical selected terminal word");
+            if (i < kForwardDimension)
+                product.ModAddFastEq(NativeInteger(word).ModMul(target[i], modulus), modulus);
+            else
+                phase = word;
+        }
+        // Compute exact half-up without overflowing the 64-bit ring word.
+        const auto scaled = static_cast<unsigned __int128>(ideal) * kForwardQ;
+        const NativeInteger expected(static_cast<uint64_t>((scaled + kBranchQ / 2) / kBranchQ) % kForwardQ);
+        const auto residual = phase.ModSub(product, modulus).ModSub(expected, modulus).ConvertToInt();
+        constexpr uint64_t noise_limit = 2048;
+        if (residual > noise_limit && residual < kForwardQ - noise_limit)
+            throw std::runtime_error("selected return exceeded private noise bound");
+        std::cout << "checked\n";
         return;
     }
     const NativeInteger modulus(kBranchQ);
     NativeInteger product(0), terminal(extraction.back());
     for (size_t i = 0; i < kBranchN; ++i)
         product.ModAddFastEq(NativeInteger(extraction[i]).ModMul(secret->GetElement()[i], modulus), modulus);
-    const auto offset = bit ? projected_mask : 0;
-    const auto index = (kBranchGrid + projected_body - offset % kBranchN) % kBranchGrid;
-    const auto value = branch_lut(index);
-    const auto ideal = offset < kBranchN ? value : kBranchQ - value;
     const auto residual = terminal.ModSub(product, modulus).ModSub(ideal, modulus).ConvertToInt();
     if (residual > kBranchNoiseLimit && residual < kBranchQ - kBranchNoiseLimit)
         throw std::runtime_error("opaque branch exceeded private noise bound");
