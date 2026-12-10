@@ -1,10 +1,13 @@
 """Screen public CKKS polynomials and quote the two-head continuation control."""
 
 import argparse
-import json
 from collections import Counter
+import json
+import os
 from pathlib import Path
+import shutil
 from struct import unpack_from
+import sys
 from time import perf_counter
 
 import numpy as np
@@ -26,6 +29,42 @@ ROTATION_CHAINS = {16: (4,) * 4, 1024: (512,) * 2}
 CHECKPOINT_REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
 POST_NORM_GAIN = 16
 WIDTH = 128
+KEY_SPOOL_CACHE_ALLOWANCE = 64 << 20
+CONTINUATION_LAUNCH_FLOOR = 9_219_061_234
+
+
+def key_spool_quote(key_bytes, phases):
+    def physical_rotations(plan):
+        return {step for rotation in plan["logical_rotations"]
+                for step in ROTATION_CHAINS.get(rotation, (rotation,))}
+
+    previous = set()
+    counts = []
+    imports = 0
+    relin = "relin"
+    for phase in phases:
+        stages = (
+            physical_rotations(phase["input_norm"]) | {relin},
+            {4, 32},
+            {-32, 1, 4, 2048},
+            physical_rotations(phase["attention"]) | {32, 256, relin},
+            physical_rotations(phase["post_attention_norm"]) | physical_rotations(phase["silu"]) | {32, 256, relin},
+        )
+        counts.append([len(stage) for stage in stages])
+        for stage in stages:
+            imports += len(stage - previous)
+            previous = stage
+    records = len(ROTATION_KEYS) + 1
+    return {
+        "coefficient_bytes_on_disk": records * key_bytes,
+        "pipe_binding_bytes": records * (8 + 32 + 32),
+        "read_bytes": imports * key_bytes,
+        "reload_bytes": (imports - records) * key_bytes,
+        "cache_allowance_bytes": (
+            KEY_SPOOL_CACHE_ALLOWANCE if sys.platform == "darwin" else key_bytes + KEY_SPOOL_CACHE_ALLOWANCE
+        ),
+        "stage_key_counts": counts,
+    }
 
 
 class RoundedArithmetic:
@@ -145,7 +184,6 @@ def quote_control(scale_bits):
         + 2 * phases[0]["terminal_towers"] + (q - 11) + (q - 30) + q
     )
     owners = {
-        "evaluator_keys": (len(ROTATION_KEYS) + 1) * key_bytes,
         "public_contexts_and_tables": 640 * mib,  # Two no-key peak RSS readings, rounded up.
         "driver_runtime": 128 * mib,
     }
@@ -157,6 +195,7 @@ def quote_control(scale_bits):
             "client_keygen_and_ordinary_key_scratch": 512 * mib,
         },
         "evaluation": {
+            "evaluator_keys_at_max_stage": 7 * key_bytes,
             "live_ciphertext_coefficients": 2 * max_live_towers * bytes_per_tower,
             "evaluator_hybrid_digits_and_accumulators": key_bytes,
             "evaluator_alignment_encoding_and_thread_scratch": 416 * mib,
@@ -165,6 +204,13 @@ def quote_control(scale_bits):
     }
     ingress_and_reply_allowance = 2 * mib
     phase_peak = max(sum(stage.values()) for stage in phase_owners.values())
+    spool = key_spool_quote(key_bytes, phases)
+    memory = refresh_memory_quote(
+        sum(owners.values()) + phase_peak, 2 * table_bytes + ingress_and_reply_allowance,
+    )
+    memory["launch_available_bytes"] = max(
+        CONTINUATION_LAUNCH_FLOOR, memory["launch_available_bytes"] + spool["cache_allowance_bytes"],
+    )
     return {
         "scope": "proposed local native control; analytic memory estimate, not sampled execution",
         "scale_bits": scale_bits,
@@ -173,10 +219,10 @@ def quote_control(scale_bits):
         "token_ids": CHECKPOINT_TOKENS,
         "rotation_keys": ROTATION_KEYS, "rotation_chains": ROTATION_CHAINS, "relinearization_keys": 1,
         "coefficient_bytes_per_key": key_bytes, "bootstrap_table_bytes": 0,
+        "key_spool": spool,
         "public_plan_bytes": table_bytes, "max_live_towers_allowance": max_live_towers,
         "common_owners_bytes": owners, "phase_owners_bytes": phase_owners,
-        "memory": refresh_memory_quote(sum(owners.values()) + phase_peak,
-                                       2 * table_bytes + ingress_and_reply_allowance),
+        "memory": memory,
         "phases": phases,
     }
 
@@ -270,6 +316,8 @@ def continuation_fixture(checkpoint=None):
 def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
     start = perf_counter()
     quote = quote_control(43)
+    if shutil.disk_usage(os.environ.get("TMPDIR", "/tmp")).free < quote["key_spool"]["coefficient_bytes_on_disk"]:
+        raise ValueError("insufficient temporary disk space for continuation evaluation keys")
     fixture, plan, expected, staging, ranges = continuation_fixture(checkpoint)
     if len(plan) > quote["public_plan_bytes"]:
         raise ValueError("native plan exceeds its memory quote")

@@ -1,6 +1,10 @@
 #pragma once
 
+#include <array>
+#include <cstdio>
 #include <istream>
+#include <map>
+#include <memory>
 #include <ostream>
 
 #include "openfhe.h"
@@ -22,6 +26,40 @@ lbcrypto::EvalKey<lbcrypto::DCRTPoly> read_eval_key_record(
 void require_end_of_key_stream(std::istream& stream);
 
 void write_eval_key(std::ostream& record, const lbcrypto::EvalKey<lbcrypto::DCRTPoly>& key);
+
+// Local inherited-pipe format. Zero identifies relin; other ids are automorphism
+// indices. The digest binds the byte record to its identity and run geometry;
+// the inherited pipe, not the digest, authenticates the client.
+class KeySpool {
+public:
+    using Context = lbcrypto::CryptoContext<lbcrypto::DCRTPoly>;
+    using Key = lbcrypto::EvalKey<lbcrypto::DCRTPoly>;
+    using Digest = std::array<unsigned char, 32>;
+
+    static void write(std::ostream& out, const Key& key, uint32_t id, const std::string& epoch);
+    KeySpool(std::istream& in, Context context, const std::vector<uint32_t>& indices);
+    Key load(uint32_t id);
+    void close();
+    const std::string& epoch() const { return epoch_; }
+    uint64_t written_bytes() const { return written_; }
+    uint64_t read_bytes() const { return read_; }
+    uint64_t reload_bytes() const { return reload_; }
+
+private:
+    struct Record {
+        uint64_t offset;
+        Digest digest;
+        bool loaded = false;
+    };
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file_{nullptr, &std::fclose};
+    Context context_;
+    std::map<uint32_t, Record> records_;
+    std::string epoch_;
+    uint64_t record_bytes_;
+    uint64_t written_ = 0;
+    uint64_t read_ = 0;
+    uint64_t reload_ = 0;
+};
 
 // Fixed-size evaluation-form RNS records, with geometry owned by the caller.
 std::vector<lbcrypto::DCRTPoly> read_polynomials(

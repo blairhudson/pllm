@@ -12,11 +12,15 @@
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <unistd.h>
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 namespace {
 
@@ -91,6 +95,8 @@ void check_refusal(std::string bytes, const CryptoContext<DCRTPoly>& context, co
     }
     throw std::runtime_error("malformed evaluation key was accepted");
 }
+
+void check_stage_key_faults(const CryptoContext<DCRTPoly>& context, const PrivateKey<DCRTPoly>& secret);
 
 void check_ingress(const double* slots, double* decoded) {
     CCParams<CryptoContextCKKSRNS> params;
@@ -189,6 +195,7 @@ void check_ingress(const double* slots, double* decoded) {
     Context::ClearEvalMultKeys(tag);
     Context::ClearEvalAutomorphismKeys(tag);
     std::copy(actual.begin(), actual.end(), decoded);
+    check_stage_key_faults(context, keys.secretKey);
 }
 
 CryptoContext<DCRTPoly> refresh_context(const RefreshProfile& profile, uint32_t ring = refresh_ring,
@@ -270,12 +277,20 @@ void check_refresh_public_setup(bool precision) {
     require_no_evaluation_keys();
 }
 
-void write_refresh_keys(std::ostream& sink, const PrivateKey<DCRTPoly>& secret, const std::vector<uint32_t>& indices) {
+void write_refresh_keys(std::ostream& sink, const PrivateKey<DCRTPoly>& secret,
+                        const std::vector<uint32_t>& indices, bool staged = false) {
+    const auto write = [&](const EvalKey<DCRTPoly>& key, uint32_t id) {
+        if (staged) {
+            pllm::openfhe::KeySpool::write(sink, key, id, secret->GetKeyTag());
+        } else {
+            pllm::openfhe::write_eval_key(sink, key);
+        }
+    };
     for (const auto index : indices) {
-        pllm::openfhe::write_eval_key(sink, generate_automorphism_key(secret, index));
+        write(generate_automorphism_key(secret, index), index);
         require_no_evaluation_keys();
     }
-    pllm::openfhe::write_eval_key(sink, secret->GetCryptoContext()->GetScheme()->EvalMultKeyGen(secret));
+    write(secret->GetCryptoContext()->GetScheme()->EvalMultKeyGen(secret), 0);
     require_no_evaluation_keys();
 }
 
@@ -464,6 +479,251 @@ void report_continuation_peak(const char* phase) {
     const auto bytes = uint64_t{1024} * usage.ru_maxrss;
 #endif
     std::cerr << "CKKS continuation: " << phase << " peak_rss_bytes=" << bytes << '\n';
+}
+
+void report_key_transition_memory(const char* point) {
+    report_continuation_peak(point);
+#ifdef __APPLE__
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count)
+            == KERN_SUCCESS) {
+        std::cerr << "CKKS continuation: point=" << point << " resident_bytes=" << info.resident_size << '\n';
+    }
+#endif
+}
+
+enum class KeyStage : unsigned { Norm, Qkv, Repack, Attention, Mlp, Count };
+
+class ContinuationKeys {
+public:
+    ContinuationKeys(std::istream& request, const CryptoContext<DCRTPoly>& context,
+                     const std::vector<uint32_t>& indices)
+        : context_(context), spool_(request, context, indices) {
+        require_no_evaluation_keys();
+        std::cerr << "CKKS continuation: eval_key_spool_written_bytes=" << spool_.written_bytes()
+                  << " spool_seconds="
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - opened_).count() << '\n';
+    }
+
+    ~ContinuationKeys() {
+        Context::ClearEvalAutomorphismKeys(tag());
+        Context::ClearEvalMultKeys(tag());
+    }
+
+    const std::string& tag() const { return spool_.epoch(); }
+
+    void enter(KeyStage stage) {
+        constexpr auto stages = static_cast<unsigned>(KeyStage::Count);
+        require(next_ < stages * two_decode_phases && next_ % stages == static_cast<unsigned>(stage),
+                "continuation evaluation key stage out of order");
+        const auto started = std::chrono::steady_clock::now();
+        std::set<uint32_t> desired;
+        for (const auto rotation : rotations(stage)) {
+            desired.insert(context_->FindAutomorphismIndex(rotation));
+        }
+        if (stage == KeyStage::Norm || stage == KeyStage::Attention || stage == KeyStage::Mlp) {
+            desired.insert(0);
+        }
+        std::cerr << "CKKS continuation: phase=" << next_ / stages << " key_stage=" << next_ % stages << '\n';
+        replace(desired);
+        ++next_;
+    }
+
+    void finish() {
+        require(next_ == static_cast<unsigned>(KeyStage::Count) * two_decode_phases,
+                "unfinished continuation key stages");
+        retire_except({});
+        require_no_evaluation_keys();
+        spool_.close();
+        std::cerr << "CKKS continuation: eval_key_spool_read_bytes=" << spool_.read_bytes()
+                  << " eval_key_spool_reload_bytes=" << spool_.reload_bytes() << '\n';
+    }
+
+private:
+    friend void check_stage_key_faults(const CryptoContext<DCRTPoly>&, const PrivateKey<DCRTPoly>&);
+
+    void replace(const std::set<uint32_t>& desired) {
+        report_key_transition_memory("evaluator before stage key retirement");
+        const auto started = std::chrono::steady_clock::now();
+        retire_except(desired);
+        report_key_transition_memory("evaluator after stage key retirement");
+        const auto read_before = spool_.read_bytes();
+        const auto reload_before = spool_.reload_bytes();
+        for (const auto id : desired) {
+            if (installed_.count(id)) {
+                continue;
+            }
+            auto key = spool_.load(id);
+            if (id == 0) {
+                Context::InsertEvalMultKey({std::move(key)}, tag());
+            } else if (rotations_->empty()) {
+                rotations_->emplace(id, std::move(key));
+                Context::InsertEvalAutomorphismKey(rotations_, tag());
+            } else {
+                rotations_->emplace(id, std::move(key));
+            }
+            installed_.insert(id);
+        }
+        std::set<uint32_t> actual;
+        if (!rotations_->empty()) {
+            const auto& registered = Context::GetEvalAutomorphismKeyMapPtr(tag());
+            require(registered == rotations_ && Context::GetAllEvalAutomorphismKeys().size() == 1,
+                    "unexpected continuation rotation registry owner");
+            for (const auto& [id, key] : *registered) {
+                require(key && key->GetKeyTag() == tag() && key->GetCryptoContext() == context_,
+                        "continuation rotation key differs");
+                actual.insert(id);
+            }
+        } else {
+            require(Context::GetAllEvalAutomorphismKeys().empty(), "unexpected continuation rotation registry");
+        }
+        if (desired.count(0)) {
+            const auto& mult = Context::GetEvalMultKeyVector(tag());
+            require(Context::GetAllEvalMultKeys().size() == 1 && mult.size() == 1 && mult.front() &&
+                        mult.front()->GetKeyTag() == tag() && mult.front()->GetCryptoContext() == context_,
+                    "unexpected continuation relin registry");
+            actual.insert(0);
+        } else {
+            require(Context::GetAllEvalMultKeys().empty(), "unexpected continuation relin key");
+        }
+        require(actual == desired && installed_ == desired, "continuation evaluation key set differs");
+        std::cerr << "CKKS continuation: installed_keys=" << actual.size()
+                  << " imports_bytes=" << spool_.read_bytes() - read_before
+                  << " reload_bytes=" << spool_.reload_bytes() - reload_before
+                  << " transition_seconds="
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count() << '\n';
+        report_key_transition_memory("evaluator after stage key import");
+    }
+
+    static std::vector<int32_t> rotations(KeyStage stage) {
+        switch (stage) {
+            case KeyStage::Norm: return {4, 32, 64, 256, 512, 2048};
+            case KeyStage::Qkv: return {4, 32};
+            case KeyStage::Repack: return {-32, 1, 4, 2048};
+            case KeyStage::Attention: return {4, 32, 64, 256, 512};
+            case KeyStage::Mlp: return {32, 64, 256, 512, 2048};
+            default: throw std::invalid_argument("invalid continuation evaluation key stage");
+        }
+    }
+
+    void retire_except(const std::set<uint32_t>& desired) {
+        for (auto it = installed_.begin(); it != installed_.end();) {
+            const auto id = *it;
+            if (desired.count(id)) {
+                ++it;
+                continue;
+            }
+            std::weak_ptr<EvalKey<DCRTPoly>::element_type> retired;
+            if (id == 0) {
+                retired = Context::GetEvalMultKeyVector(tag()).at(0);
+                Context::ClearEvalMultKeys(tag());
+            } else {
+                retired = rotations_->at(id);
+                rotations_->erase(id);
+                if (rotations_->empty()) {
+                    Context::ClearEvalAutomorphismKeys(tag());
+                }
+            }
+            require(retired.expired(), "continuation evaluation key owner survived retirement");
+            it = installed_.erase(it);
+        }
+    }
+
+    CryptoContext<DCRTPoly> context_;
+    const std::chrono::steady_clock::time_point opened_ = std::chrono::steady_clock::now();
+    pllm::openfhe::KeySpool spool_;
+    std::shared_ptr<AutomorphismKeys> rotations_ = std::make_shared<AutomorphismKeys>();
+    std::set<uint32_t> installed_;
+    unsigned next_ = 0;
+};
+
+void check_stage_key_faults(const CryptoContext<DCRTPoly>& context, const PrivateKey<DCRTPoly>& secret) {
+    using pllm::openfhe::KeySpool;
+    const auto id = context->FindAutomorphismIndex(1);
+    const auto wrong = context->FindAutomorphismIndex(2);
+    const auto& tag = secret->GetKeyTag();
+    std::ostringstream out(std::ios::binary);
+    KeySpool::write(out, generate_automorphism_key(secret, id), id, tag);
+    const auto rotation = out.str();
+    KeySpool::write(out, context->GetScheme()->EvalMultKeyGen(secret), 0, tag);
+    const auto good = out.str();
+    const auto refuse = [&](const std::string& bytes, const char* reason, bool faulted = false) {
+        std::istringstream input(bytes, std::ios::binary);
+        if (faulted) {
+            input.setstate(std::ios::badbit);
+        }
+        try {
+            ContinuationKeys owner(input, context, {id});
+        } catch (const std::runtime_error& error) {
+            require(error.what() == std::string(reason), "wrong staged key refusal");
+            require_no_evaluation_keys();
+            return;
+        }
+        throw std::runtime_error("malformed stage key stream accepted");
+    };
+    refuse(good.substr(0, 41), "short evaluation key spool input");
+    refuse(good, "wrong, duplicate or truncated evaluation key identity", true);
+    refuse(rotation + rotation, "wrong, duplicate or truncated evaluation key identity");
+    auto changed = good;
+    changed[0] ^= 2;
+    refuse(changed, "wrong, duplicate or truncated evaluation key identity");
+    changed = good;
+    changed.back() ^= 1;
+    refuse(changed, "evaluation key ingress digest mismatch");
+    changed = good;
+    changed[rotation.size() + 8] = tag.front() == '0' ? '1' : '0';
+    refuse(changed, "evaluation key epoch changed");
+
+    std::weak_ptr<EvalKey<DCRTPoly>::element_type> old_rotation, pending_relin;
+    {
+        std::istringstream input(good, std::ios::binary);
+        ContinuationKeys owner(input, context, {id});
+        owner.replace({id});
+        old_rotation = Context::GetEvalAutomorphismKeyMap(tag).at(id);
+        try {
+            owner.replace({0, wrong});  // Install relin, then fail the missing replacement.
+            throw std::runtime_error("missing replacement key accepted");
+        } catch (const std::out_of_range&) {
+            require(old_rotation.expired(), "old key survived replacement failure");
+            pending_relin = Context::GetEvalMultKeyVector(tag).at(0);
+        }
+        try {
+            owner.finish();
+            throw std::logic_error("pending stage released for output");
+        } catch (const std::runtime_error& error) {
+            require(error.what() == std::string("unfinished continuation key stages"), "wrong final stage refusal");
+        }
+    }
+    require(pending_relin.expired(), "pending replacement key survived owner cleanup");
+    require_no_evaluation_keys();
+    {
+        std::istringstream input(good, std::ios::binary);
+        ContinuationKeys owner(input, context, {id});
+        owner.replace({id});
+        old_rotation = Context::GetEvalAutomorphismKeyMap(tag).at(id);
+        owner.spool_.close();
+        try {
+            owner.replace({0});
+            throw std::logic_error("closed spool accepted for replacement");
+        } catch (const std::runtime_error& error) {
+            require(error.what() == std::string("evaluation key spool seek failed"), "wrong spool read refusal");
+            require(old_rotation.expired(), "old key survived spool read failure");
+        }
+    }
+    require_no_evaluation_keys();
+    {
+        std::istringstream input(good, std::ios::binary);
+        ContinuationKeys owner(input, context, {id});
+        owner.replace({id, 0});
+        old_rotation = Context::GetEvalAutomorphismKeyMap(tag).at(id);
+        pending_relin = Context::GetEvalMultKeyVector(tag).at(0);
+        // Exercise the final release barrier independently of the large schedule.
+        owner.next_ = static_cast<unsigned>(KeyStage::Count) * two_decode_phases;
+        owner.finish();
+        require(old_rotation.expired() && pending_relin.expired(), "key survived final release");
+        require_no_evaluation_keys();
+    }
 }
 
 void set_continuation_threads(const char* role, int requested) {
@@ -998,9 +1258,8 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
     require(request.is_open(), "could not open refresh request pipe");
     require(close(send) == 0, "could not close original refresh request descriptor");
-    write_refresh_keys(request, keys.secretKey, indices);
+    write_refresh_keys(request, keys.secretKey, indices, block.continuation);
     if (block.continuation) {
-        require_no_evaluation_keys();
         report_continuation_peak("client keys retired");
     }
     const auto encrypt_operand = [&](const double* start, uint32_t towers) {
@@ -1253,7 +1512,7 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
                            const PackedPlan& plan, const std::vector<double>& diagonals,
                            std::vector<ResidentKV>& cache, std::size_t phase, bool final_phase,
                            const ReadInput& read_input, Ciphertext<DCRTPoly>* results,
-                           std::vector<Ciphertext<DCRTPoly>> qkv = {}) {
+                           std::vector<Ciphertext<DCRTPoly>> qkv = {}, ContinuationKeys* keys = nullptr) {
     const bool composed = !qkv.empty();
     const auto rows = phase == 0 ? PackedBlock::max_rows : 1;
     const auto prefix = PackedBlock::max_rows + phase;
@@ -1269,6 +1528,19 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
     if (composed) {
         qkv[1].reset();
     }
+    constexpr auto lanes = PackedBlock::feature_stride / PackedBlock::max_rows;
+    const auto repack_query = [&](uint32_t head) {
+        return repack_attention_operand(context, qkv[0], AttentionOperand::Query, head % lanes, head / lanes,
+                                        rows, prefix, block);
+    };
+    std::vector<Ciphertext<DCRTPoly>> queries;
+    if (keys) {
+        for (uint32_t head = 0; head < block.heads; ++head) {
+            queries.push_back(repack_query(head));
+        }
+        qkv.clear();
+        keys->enter(KeyStage::Attention);
+    }
     std::vector<Ciphertext<DCRTPoly>> tiles(block.tiles());
     const auto head_coefficients = block.heads * PackedBlock::width * PackedBlock::width;
     const auto heads_per_group = block.heads / block.groups;
@@ -1276,11 +1548,8 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
         auto& state = cache[group];
         const auto key = state.negative_anchor ? context->EvalAdd(state.key, state.negative_anchor) : state.key;
         for (uint32_t head = group * heads_per_group; head < (group + 1) * heads_per_group; ++head) {
-            constexpr auto lanes = PackedBlock::feature_stride / PackedBlock::max_rows;
-            auto query = composed
-                ? repack_attention_operand(context, qkv[0], AttentionOperand::Query, head % lanes, head / lanes,
-                                            rows, prefix, block)
-                : read_input(block.score_towers());
+            auto query = keys ? std::move(queries[head])
+                              : (composed ? repack_query(head) : read_input(block.score_towers()));
             std::vector<Ciphertext<DCRTPoly>> inputs{std::move(query), key, state.value};
             if (!block.evaluator_centered) {
                 inputs.push_back(read_input(PackedBlock::shift_towers));
@@ -1380,11 +1649,13 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     }
     std::ifstream request("/dev/stdin", std::ios::binary);
     require(request.is_open(), "could not open refresh request pipe");
-    auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
-    Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
-    Context::InsertEvalMultKey({std::move(keys.mult)}, refresh_pipe_tag);
+    std::unique_ptr<ContinuationKeys> stage_keys;
     if (block.continuation) {
-        report_continuation_peak("evaluator keys imported");
+        stage_keys = std::make_unique<ContinuationKeys>(request, context, indices);
+    } else {
+        auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
+        Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
+        Context::InsertEvalMultKey({std::move(keys.mult)}, refresh_pipe_tag);
     }
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto entry_scale = crypto->GetScalingFactorReal(crypto->GetElementParams()->GetParams().size() - entry_towers);
@@ -1396,7 +1667,8 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     std::vector<ResidentKV> block_cache(block.groups);
     Ciphertext<DCRTPoly> cached_key, cached_value, negative_anchor;
     const auto read_packed_input = [&](uint32_t towers = packed_input_towers) {
-        auto input = read_refresh_ciphertext(request, context, refresh_pipe_tag, towers, slots, block.continuation);
+        const auto& tag = stage_keys ? stage_keys->tag() : refresh_pipe_tag;
+        auto input = read_refresh_ciphertext(request, context, tag, towers, slots, block.continuation);
         require(input->GetScalingFactor() == crypto->GetScalingFactorReal(input->GetLevel()),
                 "packed input differs from its nominal scale");
         return input;
@@ -1420,8 +1692,14 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
             const auto started = Clock::now();
             std::vector<Ciphertext<DCRTPoly>> qkv;
             if (composed) {
+                if (stage_keys) {
+                    stage_keys->enter(KeyStage::Norm);
+                }
                 auto normalized = evaluate_packed_plan(context, normalization_plans[phase],
                                                         {read_packed_input(unary_towers(unary))}, block.continuation);
+                if (stage_keys) {
+                    stage_keys->enter(KeyStage::Qkv);
+                }
                 qkv = evaluate_unary_dense(context, normalized, unary_projections[phase]);
                 if (block.continuation) {
                     for (const auto& operand : qkv) {
@@ -1430,16 +1708,18 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
                     unary_projections[phase] = {};
                     normalization_plans[phase] = {};
                     report_continuation_peak("evaluator QKV ready");
+                    stage_keys->enter(KeyStage::Repack);
                 }
                 std::cerr << "composed attention: phase=" << phase << " rms_norm_qkv_seconds="
                           << std::chrono::duration<double>(Clock::now() - started).count() << '\n';
             }
             evaluate_packed_block(context, block, plans[phase], block_diagonals, block_cache, phase,
                                   phase + 1 == phases, read_packed_input, results.data() + phase * outputs_per_phase,
-                                  std::move(qkv));
+                                  std::move(qkv), stage_keys.get());
             if (block.continuation) {
                 plans[phase] = {};
                 report_continuation_peak("evaluator post-attention residual ready");
+                stage_keys->enter(KeyStage::Mlp);
                 results[phase] = evaluate_mlp(context, std::move(results[phase]), post_normalization[phase], silu,
                                               mlp, phase == 0 ? PackedBlock::max_rows : 1);
                 post_normalization[phase] = {};
@@ -1499,11 +1779,12 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         evaluation_seconds[phase] = std::chrono::duration<double>(Clock::now() - started).count();
     }
     pllm::openfhe::require_end_of_key_stream(request);
-    Context::ClearEvalAutomorphismKeys(refresh_pipe_tag);
-    Context::ClearEvalMultKeys(refresh_pipe_tag);
-    if (block.continuation) {
-        require_no_evaluation_keys();
+    if (stage_keys) {
+        stage_keys->finish();
         report_continuation_peak("evaluator keys retired");
+    } else {
+        Context::ClearEvalAutomorphismKeys(refresh_pipe_tag);
+        Context::ClearEvalMultKeys(refresh_pipe_tag);
     }
     for (std::size_t i = 0; i < results.size(); ++i) {
         const auto towers = packed_output_towers(reduced, block, unary, i);

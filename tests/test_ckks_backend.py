@@ -521,6 +521,27 @@ def test_continuation_thread_option_is_evaluator_only(monkeypatch, threads):
     assert result == b"terminal"
 
 
+def test_continuation_spool_quote_preserves_guard_and_separates_io():
+    from examples.benchmarks.openfhe_ckks_continuation import quote_control
+    from examples.benchmarks.openfhe_refresh_roles import REFRESH_RSS_CAP
+
+    quote = quote_control(43)
+    spool = quote["key_spool"]
+    key_bytes = quote["coefficient_bytes_per_key"]
+    assert spool["stage_key_counts"] == [[7, 2, 4, 6, 6]] * 3
+    assert spool["coefficient_bytes_on_disk"] == 9 * key_bytes == 2_755_657_728
+    assert spool["pipe_binding_bytes"] == 648
+    assert spool["read_bytes"] == 36 * key_bytes == 11_022_630_912
+    assert spool["reload_bytes"] == 27 * key_bytes == 8_266_973_184
+    assert quote["phase_owners_bytes"]["evaluation"]["evaluator_keys_at_max_stage"] == 7 * key_bytes
+    memory = quote["memory"]
+    assert memory["estimated_peak_bytes"] < REFRESH_RSS_CAP
+    assert memory["launch_available_bytes"] >= 9_219_061_234
+    assert memory["launch_available_bytes"] >= (
+        memory["estimated_peak_bytes"] + memory["host_reserve_bytes"] + spool["cache_allowance_bytes"]
+    )
+
+
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
 def test_reduced_refresh_uses_both_roles_and_matches_the_squared_residual():
     import numpy as np

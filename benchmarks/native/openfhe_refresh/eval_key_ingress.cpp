@@ -1,9 +1,13 @@
 #include "eval_key_ingress.h"
+#include "utils/prng/blake2.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <fcntl.h>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace pllm::openfhe {
 namespace {
@@ -127,6 +131,205 @@ void write_eval_key(std::ostream& record, const lbcrypto::EvalKey<DCRTPoly>& key
     const auto shape = key_shape(key->GetCryptoContext());
     write_polynomials(record, key->GetAVector(), shape.basis, shape.digits);
     write_polynomials(record, key->GetBVector(), shape.basis, shape.digits);
+}
+
+namespace {
+
+void check(bool ok, const char* message) {
+    if (!ok) {
+        throw std::runtime_error(message);
+    }
+}
+
+using Word = std::array<unsigned char, 8>;
+
+Word little_endian(uint64_t value) {
+    Word word;
+    for (size_t i = 0; i < word.size(); ++i) {
+        word[i] = static_cast<unsigned char>(value >> (8 * i));
+    }
+    return word;
+}
+
+uint64_t record_size(const Shape& shape) {
+    return uint64_t{16} * shape.digits * shape.basis->GetRingDimension() * shape.basis->GetParams().size();
+}
+
+class RecordHash {
+public:
+    RecordHash(uint32_t id, const std::string& epoch, const Shape& shape) {
+        check(epoch.size() == 32 && epoch.find_first_not_of("0123456789abcdef") == std::string::npos,
+              "invalid evaluation key epoch");
+        check(blake2b_init(&state_, KeySpool::Digest{}.size()) == 0, "evaluation key digest init failed");
+        constexpr char domain[] = "pllm/openfhe/local-key-spool/v1";
+        update(domain, sizeof(domain));
+        update(epoch.data(), epoch.size());
+        for (auto value : {uint64_t{id}, uint64_t{shape.digits}, uint64_t{shape.basis->GetRingDimension()},
+                           record_size(shape)}) {
+            word(value);
+        }
+        for (const auto& limb : shape.basis->GetParams()) {
+            word(limb->GetModulus().ConvertToInt());
+            word(limb->GetRootOfUnity().ConvertToInt());
+        }
+    }
+
+    void update(const void* bytes, size_t size) {
+        check(blake2b_update(&state_, bytes, size) == 0, "evaluation key digest update failed");
+    }
+
+    KeySpool::Digest finish() {
+        KeySpool::Digest digest;
+        check(blake2b_final(&state_, digest.data(), digest.size()) == 0, "evaluation key digest final failed");
+        return digest;
+    }
+
+private:
+    void word(uint64_t value) {
+        const auto bytes = little_endian(value);
+        update(bytes.data(), bytes.size());
+    }
+    blake2b_state state_{};
+};
+
+class KeyWriteBuffer : public std::streambuf {
+public:
+    KeyWriteBuffer(std::ostream& out, RecordHash& hash) : out_(out), hash_(hash) {}
+
+private:
+    std::streamsize xsputn(const char* bytes, std::streamsize count) override {
+        if (!out_.write(bytes, count)) {
+            return 0;
+        }
+        hash_.update(bytes, count);
+        return count;
+    }
+    std::ostream& out_;
+    RecordHash& hash_;
+};
+
+class KeyReadBuffer : public std::streambuf {
+public:
+    KeyReadBuffer(std::FILE* file, RecordHash& hash, uint64_t size) : file_(file), hash_(hash), remaining_(size) {}
+    uint64_t remaining() const { return remaining_; }
+
+private:
+    std::streamsize xsgetn(char* bytes, std::streamsize count) override {
+        const auto got = std::fread(bytes, 1, std::min<uint64_t>(count, remaining_), file_);
+        hash_.update(bytes, got);
+        remaining_ -= got;
+        return got;
+    }
+    std::FILE* file_;
+    RecordHash& hash_;
+    uint64_t remaining_;
+};
+
+}  // namespace
+
+void KeySpool::write(std::ostream& out, const Key& key, uint32_t id, const std::string& epoch) {
+    check(key && key->GetKeyTag() == epoch, "evaluation key does not belong to the active epoch");
+    RecordHash hash(id, epoch, key_shape(key->GetCryptoContext()));
+    const auto identity = little_endian(id);
+    out.write(reinterpret_cast<const char*>(identity.data()), identity.size());
+    out.write(epoch.data(), epoch.size());
+    KeyWriteBuffer buffer(out, hash);
+    std::ostream record(&buffer);
+    write_eval_key(record, key);
+    const auto digest = hash.finish();
+    check(static_cast<bool>(out.write(reinterpret_cast<const char*>(digest.data()), digest.size())),
+          "evaluation key digest write failed");
+}
+
+KeySpool::KeySpool(std::istream& in, Context context, const std::vector<uint32_t>& indices)
+    : context_(std::move(context)), record_bytes_(record_size(key_shape(context_))) {
+    const auto shape = key_shape(context_);
+    auto order = indices;
+    order.push_back(0);
+    check(order.size() <= 9, "too many spool evaluation keys");
+    const auto* temp = std::getenv("TMPDIR");
+    std::string path = std::string(temp ? temp : "/tmp") + "/pllm-openfhe-keys.XXXXXX";
+    const auto fd = mkstemp(path.data());
+    check(fd >= 0, "cannot create private evaluation key spool");
+    if (unlink(path.c_str()) != 0) {
+        ::close(fd);
+        throw std::runtime_error("cannot unlink private evaluation key spool");
+    }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1
+#ifdef __APPLE__
+        || fcntl(fd, F_NOCACHE, 1) == -1
+#endif
+    ) {
+        ::close(fd);
+        throw std::runtime_error("cannot secure evaluation key spool");
+    }
+    file_.reset(fdopen(fd, "w+b"));
+    if (!file_) {
+        ::close(fd);
+        throw std::runtime_error("cannot open evaluation key spool");
+    }
+    Block block;
+    for (const auto id : order) {
+        const auto identity = little_endian(id);
+        Word received;
+        std::string epoch(32, '\0');
+        check(!records_.count(id) &&
+                  static_cast<bool>(in.read(reinterpret_cast<char*>(received.data()), received.size())) &&
+                  received == identity && static_cast<bool>(in.read(epoch.data(), epoch.size())),
+              "wrong, duplicate or truncated evaluation key identity");
+        if (records_.empty()) {
+            epoch_ = epoch;
+        }
+        check(epoch == epoch_, "evaluation key epoch changed");
+        RecordHash hash(id, epoch_, shape);
+        const auto offset = written_;
+        for (uint64_t remaining = record_bytes_; remaining;) {
+            const auto count = std::min<uint64_t>(remaining, block.size());
+            check(static_cast<bool>(in.read(reinterpret_cast<char*>(block.data()), count)),
+                  "short evaluation key spool input");
+            hash.update(block.data(), count);
+            check(std::fwrite(block.data(), 1, count, file_.get()) == count, "evaluation key spool write failed");
+            remaining -= count;
+            written_ += count;
+        }
+        const auto digest = hash.finish();
+        Digest claimed;
+        check(static_cast<bool>(in.read(reinterpret_cast<char*>(claimed.data()), claimed.size())) && claimed == digest,
+              "evaluation key ingress digest mismatch");
+        records_.emplace(id, Record{offset, digest});
+        check(std::fflush(file_.get()) == 0, "evaluation key spool flush failed");
+#ifdef __linux__
+        check(fdatasync(fd) == 0 && posix_fadvise(fd, offset, record_bytes_, POSIX_FADV_DONTNEED) == 0,
+              "evaluation key spool cache release failed");
+#endif
+    }
+}
+
+KeySpool::Key KeySpool::load(uint32_t id) {
+    auto& record = records_.at(id);
+    check(file_ && fseeko(file_.get(), static_cast<off_t>(record.offset), SEEK_SET) == 0,
+          "evaluation key spool seek failed");
+    RecordHash hash(id, epoch_, key_shape(context_));
+    KeyReadBuffer buffer(file_.get(), hash, record_bytes_);
+    std::istream input(&buffer);
+    auto key = read_eval_key_record(input, context_, epoch_);
+    check(buffer.remaining() == 0 && hash.finish() == record.digest, "evaluation key reload digest mismatch");
+#ifdef __linux__
+    check(posix_fadvise(fileno(file_.get()), record.offset, record_bytes_, POSIX_FADV_DONTNEED) == 0,
+          "evaluation key reload cache release failed");
+#endif
+    read_ += record_bytes_;
+    if (record.loaded) {
+        reload_ += record_bytes_;
+    }
+    record.loaded = true;
+    return key;
+}
+
+void KeySpool::close() {
+    if (file_) {
+        check(std::fclose(file_.release()) == 0, "evaluation key spool close failed");
+    }
 }
 
 }  // namespace pllm::openfhe
