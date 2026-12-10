@@ -1613,7 +1613,7 @@ remained and the slot was released.
 [binding](../target/bumblebee-wide-qk.7rZAKeHn/installed-binding.log),
 [cleanup](../target/bumblebee-wide-qk.7rZAKeHn/cleanup.log).
 
-**Next generated BFV integration packet (defined, not run).** Exact
+**Generated BFV integration packet (frozen definition).** Exact
 source `5e5857686dcf2feccad8edbca960126cf6ccd1f0`. Five actual masked
 K replies feed the existing supervised wide K owner; four actual
 masked Q block replies (256+256+256+128) feed the certified wide join.
@@ -1775,16 +1775,134 @@ pytest scratch or JUnit file.
 [rejection log](../target/bumblebee-bfv-binding.18ovnpz9/rejection.log).
 Actual binary loads and the two native cases await slot authorization.
 
-Before any trained QK command, separately authorize source-only Q+K
-attestation and CPU admission on the exact same pinned rows, checking Q
-bias/no-wrap, per-lane wide bounds, all 70 accumulators and signed and FP64
-oracles against predeclared score screens. Trained Q accuracy, its
-particular signed certificates and equal output scales are unverified.
-If the exact public certificate refuses, stop: any coarser precision
-needs a separately qualified protected conversion or lower-precision
-RoPE schedule and fresh FP64 evidence; an exact wider accumulator needs
-a wider multiplication and share contract. No implicit rescale, smaller
-observed bound or wraparound fallback.
+**Generated sparse BFV wide-QK native pass (local).** The single
+authorized `5e585768`/`fd94428e` run passed both cases (23.89 s wall).
+The success arm matched 70/70 independent signed scores after both
+roles and sockets retired, opening neither Q nor K; FP64 NRMSE was
+0.0002931%, and max error/reference RMS was 0.0008626%. The final-Q-lane
+fault spent all 1,536 lift pairs, canceled the unused triple, performed
+zero score multiplications, preserved five resident K/V rows by
+identity and value, and withheld the score result. Only fault counters
+were published. The success arm also spent 1,536 pairs.
+
+| Arm | K reply noise (bits) | Q reply noise (bits) | Case wall | Sampled aggregate peak RSS |
+| --- | --- | --- | ---: | ---: |
+| Success | 22/22/21/21/22 | 22/22/22/22 | 11.458 s | 197.61 MiB |
+| Final Q lane | 22/22/22/22/22 | 22/22/22/22 | 11.393 s | 222.97 MiB |
+
+Each arm used 6,290,569 B K and 5,498,152 B Q fixed framed BFV
+transport (K from completed telemetry; Q from completed sends and
+fixed frame sizes, not a packet capture); 2,812,416 B of inner lift
+payloads were counted at send. BFV includes setup/framing and the Q
+ack; inner lift excludes peer envelopes and provisioning. Score
+masked-opening traffic was not counted. RSS covers both roles in one
+process; serialized samples precede the final observation. Packet max
+RSS was 223.67 MiB. Entry headroom was 11,565,596,672 B with 50 GiB
+disk free; minimum sampled headroom was 11,475,173,376 B on success
+and 11,519,131,648 B on fault. Pressure was normal, with zero growth
+in swap usage and swapouts through handoff. Both report scopes showed
+no cleanup errors. Checkout, TenSEAL directory, pytest scratch and
+owned processes were gone before slot release.
+[Native log](../target/bumblebee-bfv-wide-qk-live.xzH7tjqj/native.log),
+[JUnit](../target/bumblebee-bfv-wide-qk-live.xzH7tjqj/native.xml),
+[exact report](../target/bumblebee-bfv-wide-qk-live.xzH7tjqj/exact-report.json),
+[fault counters](../target/bumblebee-bfv-wide-qk-live.xzH7tjqj/fault-counters.json),
+[cleanup](../target/bumblebee-bfv-wide-qk-live.xzH7tjqj/cleanup.log).
+
+**Dense signed-admission reference (clear generated only).** The
+existing public box certificate gives `D_i = 127 sum_j |w_ij|` for a
+fixed INT8 raw dot. Require `2 D_i < p` before BFV; add the public-bound
+client bias only after the identity lift. For each f16 RoPE lane,
+bound the two scaled terms by `|diag_i|(D_i+|bias_i|)` and
+`|cross_i|(D_partner+|bias_partner|)`; reject any lane outside signed
+ring64. Q and K each derive their own dyadic unit from the public
+RMSNorm activation bound and their matrix's per-output weight scales.
+K's unit stays fixed across the five rows; the score unit is the
+product of Q and K units. For each of 14 Q heads and five K rows,
+certify the sum of the 64 products of absolute lane bounds against
+`2^63-1`, using K head `h // 7`. These planning checks run before
+issuing lift endpoints or triples; a small observed score never
+overrides a refusal.
+
+The generated dense fixture has 896 nonzero codes per output row.
+Its maximum raw bound is 14,451,584 for both projections, which fits
+BFV; Q/K units are `2^-24`/`2^-25`. The f16 score certificate refuses:
+the largest of the 70 unshifted box sums is
+68,832,144,284,922,121,445,607,912 (signed 87 bits). The frozen clear
+positive control applies signed floor to *both* f16 words at shift
+16 before multiplying. With `D = 2^16`, `|floor(x/D)| ≤ ceil(B/D)`
+for `|x| ≤ B` including negative nonmultiples. Its largest signed
+score bound is 16,026,233,563,971,915; all 70 scores match the signed
+integer oracle, with 0.06274% FP64 NRMSE and 0.10340% max error/RMS.
+This fixture exercises a dense worst-case certificate; its observed
+accuracy is generated-only and is not a trained quantization choice.
+132 lightweight BumbleBee tests passed.
+
+| Candidate | Exact signed contract and accuracy | Online cost and reusable primitives |
+| --- | --- | --- |
+| Protected floor before QK | `x' = floor(x / D)` with new unit `D u`, including negatives; neither share can shift independently. For shifts `Dq,Dk`, bound added score error in original code units by `sum [Bq(Dk-1) + Bk(Dq-1) + (Dq-1)(Dk-1)]`, then multiply by `uq uk`. Require each original lane's strict `< 2^62` gap, supported scale divisibility, and all 70 shifted bounds. Verify against the unshifted exact score and FP64; floor adds directional bias. | Existing `SharedComputeParty.truncate_exact`: one masked opening plus `b-1` Beaver carry exchanges per `b`-bit shift. For 1,536 distinct lanes and `b=16` on both sides: 761,856 B opening array bodies, excluding headers, readiness, one-use preprocessing delivery and unchanged QK multiply. Up to 16 exchanges per independently shifted cohort (five K commits then Q if sequential). Optional FSS lowbits/exact highbits uses `2+(b-low_bits)` exchanges but needs separate key/bit-conversion admission. Existing garbled shared-rescale descriptor stops at 32 bits and cannot accept these wide lanes as-is. |
+| Widen before multiplying | Secure, exact signed extension of the *reconstructed value* from ring64 to ring128 without opening it; extending local words independently loses carry and sign. Multiply/sum modulo `2^128`, certify the signed sum against `2^127-1`, then interpret terminal words as signed; original f16 precision and units are retained. | Ideal ring128 Beaver score step: one exchange, 286,720 B opening bodies for `14×5×64` products, plus unpriced secure extension/carry and preprocessing. Current shared tensor, triple and opening APIs are ring64; no compatible widening and ring128 multiply path found. Ring64 multiplication followed by widening cannot recover high bits. |
+
+If direct f16 is refused on pinned matrices, first price the existing
+exact-floor path using separately predeclared Q/K shifts, rather than
+adopting shift 16 from generated data. A separately named lower
+public RoPE-coefficient precision can also be screened on CPU; it
+adds no peer round but changes the rotation itself. Neither option
+may run as an implicit fallback. Require generated protected exact
+parity, one-use and late-fault checks before a trained retry.
+
+**Pinned CPU-only Q+K audit proposal (execution blocked on source
+reader extension).** Current `_stage_source` authenticates the whole
+shard when requested but only selects K payload ranges, and its K-only
+digest does not authenticate Q. Reuse the bounded descriptor reader:
+verify the exact `7ae557604adf67be50417f59c2c2f167def9a775` revision
+and both publisher hashes above, validate all 290 BF16 inventory entries
+and retain file identity through reads. With the same verified
+descriptor, stage only the five `TOKENS` embedding rows, layer-0 input
+norm, K `128×896`/128 and Q `896×896`/896 weights/biases in ≤16-row
+chunks. Total selected payload is 1,847,808 B; derive a separately
+domain-bound `pllm.bumblebee.layer0-qk.source.v1` SHA-256 with model,
+revision, config, exact header and ordered offset/length/payload
+records. Close the shard before evaluation. Bind the reported
+schedule to that digest, fixed INT8, the same normalized rows,
+prefill positions 0–3 and decode 4, independent Q/K units, and
+K generation five. Never treat the accepted K digest as a Q pin.
+
+Freeze a CPU evaluator using the same bounded source owner and
+public certificate. Independently calculate all 1,536 signed f16
+projection codes (896 decode Q + five 128-lane K rows) and 70
+arbitrary-precision integer scores; independently compare raw GQA
+scores to FP64 using original BF16 weights and bias and the same
+normalized rows. Predeclare NRMSE ≤1%, max error/reference RMS ≤5%;
+report unshifted FP64 error and, for explicit alternative profiles,
+the separately bounded increment relative to the unshifted score.
+For zero reference RMS require zero error. Report refusal even if
+observed scores fit; include only digests, certificate maxima/counts,
+profile and schedule IDs, signed parity counts, aggregate errors,
+and resource counters. Keep live monitor and deferred no-replace
+publication through final handoff. Proposed entry floor: the
+3,741,725,288 B CPU diagnostic floor plus 40 MiB (32 MiB incremental
+Q staging/FP64 workspace plus 25% margin), or 3,783,668,328 B, with
+the existing 2 GiB ongoing reserve, 8 GiB sampled cap, normal pressure
+and zero swap growth.
+
+Freeze this invocation shape when the Q+K reader and evaluator are
+implemented and reviewed; `--audit-layer0-qk` does not yet exist.
+Use an absolute offline `CACHE`, isolated `PYTHON`, and fresh
+`REPORT` in an existing directory; no provider, dealer or native
+benchmark is part of the command.
+
+```sh
+env -u PYTHONHOME -u PYTHONPATH HF_HUB_CACHE="$CACHE" \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+  "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_clear_diagnostic \
+  --audit-layer0-qk --profile int8-wide-f16 --output "$REPORT"
+```
+
+No checkpoint was opened for this audit. Trained QK/V,
+separate-process custody and full generation remain unqualified.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The

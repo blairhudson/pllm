@@ -1627,7 +1627,7 @@ def _wide_qk_fixture(*, unsafe=False, bfv=False, session=b"s" * 32):
         w = np.zeros((channels, trained.WIDTH), dtype=np.float32)
         i = np.arange(channels)
         if unsafe:
-            w.fill(127)
+            w.fill(127 / divisor)
         else:
             # One nonzero projection per K head keeps the public signed
             # certificate feasible without reducing Q width or lifting fewer lanes.
@@ -1642,8 +1642,6 @@ def _wide_qk_fixture(*, unsafe=False, bfv=False, session=b"s" * 32):
                 w[rest, rest] = 1 / divisor
         bias = np.resize(np.array([0, 1, -2], dtype=np.float32), channels) / (4 * divisor)
         scales = np.full(channels, 1 / divisor, dtype=np.float32)
-        if unsafe:
-            scales.fill(1)
         codes = np.rint(w / scales[:, None]).astype(np.int8)
         codes.flags.writeable = scales.flags.writeable = bias.flags.writeable = False
         wb.append((trained.QuantizedWeight(codes, scales, 8), bias))
@@ -1666,6 +1664,54 @@ def test_generated_wide_qk_preflight_refuses_wrap_and_inconsistent_key_units():
     assert q.target_scale != rows[0].target_scale
     with pytest.raises(ValueError, match="identity or scale"):
         handoff.WideQueryPlan((*rows[:-1], replace(rows[-1], target_scale=q.target_scale)), q, generation=5)
+
+
+def test_generated_dense_wide_qk_exact_floor_reference():
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+    from pllm.runtime.shared_attention_bounds import signed_qk_code_bound
+
+    keys, (q, _), x, wb = _wide_qk_fixture(unsafe=True)
+    bindings = [k for k, _ in keys]
+    assert q.target_scale != bindings[0].target_scale
+    for row in [*bindings, q]:
+        assert set(row.dot_bounds) == {127 * 127 * trained.WIDTH}
+        assert 2 * max(row.dot_bounds) < trained.MODULUS
+        assert max(row.wide_bounds) < 1 << 62  # signed gap for exact truncation
+    with pytest.raises(ValueError, match="signed accumulator"):
+        handoff.WideQueryPlan(tuple(bindings), q, generation=5)
+
+    # Fixed generated reference, not a selected trained precision. Exact
+    # signed floor gives ceil(B / 2**16) as the absolute bound, including
+    # negative nonmultiples. No material, shares, or native calls here.
+    divisor = 1 << 16
+    q_codes = wide._scalar_oracle(x[-1], *wb[1], q.codebook, q.position, q.target_scale)
+    k_codes = [wide._scalar_oracle(row, *wb[0], key.codebook, key.position, key.target_scale)
+               for row, key in zip(x, bindings, strict=True)]
+    coarse_unit = q.target_scale * bindings[0].target_scale * divisor**2
+    scores = []
+    certificates = []
+    for h in range(14):
+        head = slice(h * trained.DIM, (h + 1) * trained.DIM)
+        k_head = slice((h // 7) * trained.DIM, (h // 7 + 1) * trained.DIM)
+        aq = q.wide_bounds[head]
+        row_scores = []
+        for values, key in zip(k_codes, bindings, strict=True):
+            ak = key.wide_bounds[k_head]
+            bounds = [[(b + divisor - 1) // divisor for b in lanes] for lanes in (aq, ak)]
+            certificate = signed_qk_code_bound(*bounds, accumulator_bits=64)
+            certificates.append(certificate)
+            q_words = q_codes[head]
+            k_words = values[k_head]
+            oracle = sum((a // divisor) * (b // divisor) for a, b in zip(q_words, k_words, strict=True))
+            actual = np.floor_divide(q_words, divisor) @ np.floor_divide(k_words, divisor)
+            assert actual == oracle and abs(oracle) <= certificate
+            unshifted = sum(a * b for a, b in zip(q_words, k_words, strict=True))
+            error_bound = (divisor - 1) * (sum(aq) + sum(ak)) + trained.DIM * (divisor - 1)**2
+            assert abs(oracle * divisor**2 - unshifted) <= error_bound
+            row_scores.append(oracle)
+        scores.append(row_scores)
+    assert len(certificates) == 70 and max(certificates) == 16_026_233_563_971_915
+    _check_wide_qk_fp64(x, wb, np.asarray(scores, dtype=np.int64), coarse_unit)
 
 
 @pytest.mark.parametrize("case", ["exact", "wrong-scale", "final-q-lane"])
