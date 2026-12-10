@@ -178,15 +178,16 @@ class WideQueryPlan:
     score_bounds: tuple = field(init=False)
 
     def __post_init__(self):
-        from examples.benchmarks.qwen_bumblebee_wide_rope import RawDotPlan
+        from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection, RawDotPlan
 
         q = self.projection
+        radix = type(q) is RadixProjection
         if (type(self.keys) is not tuple or type(self.generation) is not int
                 or self.generation != len(key.SCHEDULE) or len(self.keys) != self.generation
-                or type(q) is not RawDotPlan or any(type(k) is not RawDotPlan for k in self.keys)
+                or type(q) not in (RawDotPlan, RadixProjection) or any(type(k) is not type(q) for k in self.keys)
                 or (q.phase, q.position) != key.SCHEDULE[-1] or q.shape != _QUERY_SHAPE
                 or tuple((k.phase, k.position) for k in self.keys) != key.SCHEDULE
-                or q.codebook is None or q.codebook.profile != "int8"):
+                or q.codebook is None or q.codebook.profile != ("radix255" if radix else "int8")):
             raise ValueError("invalid wide Q schedule, generation or geometry")
         k_scale = self.keys[0].target_scale
         for projection in (q, *self.keys):
@@ -198,8 +199,8 @@ class WideQueryPlan:
                     != (q.plan, q.session, q.request, q.codebook)
                     or (not is_query and projection.target_scale != k_scale)):
                 raise ValueError("wide Q/K identity or scale differs")
-        q_heads = QueryPlan.heads(q.wide_bounds)
-        k_heads = tuple(QueryPlan.heads(k.wide_bounds) for k in self.keys)
+        q_heads = QueryPlan.heads(q.floor_bounds if radix else q.wide_bounds)
+        k_heads = tuple(QueryPlan.heads(k.floor_bounds if radix else k.wide_bounds) for k in self.keys)
         repeats = _QUERY_HEADS // key.HEADS
         object.__setattr__(self, "score_bounds", tuple(
             tuple(signed_qk_code_bound(head, row[i // repeats], accumulator_bits=64) for row in k_heads)
@@ -223,11 +224,35 @@ class WideQueryPlan:
         _check_query_residues(residues)
         return encode_frame(self.lane_header(role), residues.tobytes())
 
+    def exact_slots(self):
+        from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection, RADIX_FLOOR_BITS
+        from pllm.runtime.shared_mpc import ExactSessionSlot
+
+        if type(self.projection) is not RadixProjection:
+            return ()
+        return tuple(ExactSessionSlot(row.floor_operation(), row.shape, RADIX_FLOOR_BITS, "beaver")
+                     for row in (*self.keys, self.projection))
+
 
 def _check_query_residues(residues):
     if (type(residues) is not np.ndarray or residues.shape != (1, _QUERY_HEADS * key.DIM)
             or residues.dtype != key.linear.SHARE_DTYPE or np.any(residues >= key.MODULUS)):
         raise ValueError("noncanonical generated Q residues")
+
+
+def _radix_header(binding, role, digits, join):
+    if type(role) is not int or role not in (0, 1):
+        raise ValueError("invalid radix product role")
+    return {"kind": "generated.bfv.radix255-residue.v1", "operation": binding.product_order().operation(*digits),
+            "role": role, "join": join, "plan": binding.plan, "session": binding.session}
+
+
+def radix_frame(binding, role, digits, residues, *, join=None):
+    """Bind a validated BFV block cohort after role-local assembly."""
+    if (type(residues) is not np.ndarray or residues.shape != binding.shape
+            or residues.dtype != key.linear.SHARE_DTYPE or np.any(residues >= key.MODULUS)):
+        raise ValueError("noncanonical radix product residues")
+    return encode_frame(_radix_header(binding, role, digits, join), residues.tobytes())
 
 
 @dataclass(frozen=True)
@@ -306,6 +331,13 @@ class NativeKeyCache:
             raise ValueError("generated KV schedule must be a nonempty benchmark prefix")
         if query is not None and (type(query) is not (WideQueryPlan if raw else QueryPlan) or raw_decode):
             raise ValueError("Q binding does not support this KV schedule")
+        from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
+
+        radix = type(self._bindings[0]) is RadixProjection
+        if (radix and (query is None or compute.truncation_method != "exact"
+                       or compute.preprocessing.exact_admission is None
+                       or compute.preprocessing.exact_admission.slots != query.exact_slots())):
+            raise ValueError("radix join requires its peer-bound exact floor schedule")
         if (resident is not None) != raw_decode:
             raise ValueError("only a standalone wide decode requires a resident KV prefix")
         commitment = compute.peer.state.commitment
@@ -327,6 +359,7 @@ class NativeKeyCache:
         self._compute = compute
         self._next = 0
         self._low_dot = None
+        self._radix_dot = None
         self._busy = False
         self._retired = False
         self._query = query
@@ -343,7 +376,7 @@ class NativeKeyCache:
             for tensor in self._cache.tensors():
                 tensor.values.flags.writeable = False
 
-    async def append(self, binding, frame, value, take_endpoint, *, client_bias=None, limb=None):
+    async def append(self, binding, frame, value, take_endpoint, *, client_bias=None, limb=None, digits=None):
         """Take one native endpoint per lane; the dealer receives no residue."""
         if self._busy:
             raise ValueError("generated KV append already active")
@@ -353,7 +386,10 @@ class NativeKeyCache:
         peer = self._compute.peer
         role = self._cache.party
         try:
-            scale = binding.target_scale.denominator
+            from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
+
+            radix = type(binding) is RadixProjection
+            scale = binding.floor_scale if radix else binding.target_scale.denominator
             if (self._next >= len(self._bindings) or binding != self._bindings[self._next]
                     or binding.target_scale.numerator != 1 or scale < 2 or scale & (scale - 1)
                     or value.session_id != self._cache.session_id or value.party != role
@@ -362,27 +398,34 @@ class NativeKeyCache:
                 raise ValueError("generated KV append binding differs")
             operation = binding.operation().hex()
             coded = getattr(binding, "codebook", None) is not None
-            if coded != (limb is not None):
+            if not radix and (coded != (limb is not None) or digits is not None):
                 raise ValueError("generated raw-dot limb presence differs")
-            if limb is not None:
-                limbs = binding.limbs()
-                if limb != limbs[int(self._low_dot is not None)]:
-                    raise ValueError("generated raw-dot limb out of order")
-            row = await KeyHandoff(binding if limb is None else limb, role).consume(
-                frame, lambda *lane: self._lift_lane(take_endpoint, *lane),
-            )
-            words = row.kv_row()
-            if limb is not None and len(limbs) == 2:
-                if self._low_dot is None:
-                    self._low_dot = words
+            if radix:
+                if limb is not None:
+                    raise ValueError("radix K does not accept legacy limbs")
+                keys = await self._consume_radix(binding, frame, digits, take_endpoint, client_bias, join=None)
+                if keys is None:
                     return None
-                words = self._low_dot + limb.multiplier * words
-                self._low_dot = None
-            if binding.wire_kind != _KIND:
-                words = binding.wide_row(role, words, client_bias)
-            elif client_bias is not None:
-                raise ValueError("post-RoPE K cannot accept a second bias")
-            keys = SharedTensor(self._cache.session_id, operation, role, words, scale)
+            else:
+                if limb is not None:
+                    limbs = binding.limbs()
+                    if limb != limbs[int(self._low_dot is not None)]:
+                        raise ValueError("generated raw-dot limb out of order")
+                row = await KeyHandoff(binding if limb is None else limb, role).consume(
+                    frame, lambda *lane: self._lift_lane(take_endpoint, *lane),
+                )
+                words = row.kv_row()
+                if limb is not None and len(limbs) == 2:
+                    if self._low_dot is None:
+                        self._low_dot = words
+                        return None
+                    words = self._low_dot + limb.multiplier * words
+                    self._low_dot = None
+                if binding.wire_kind != _KIND:
+                    words = binding.wide_row(role, words, client_bias)
+                elif client_bias is not None:
+                    raise ValueError("post-RoPE K cannot accept a second bias")
+                keys = SharedTensor(self._cache.session_id, operation, role, words, scale)
             # Stage the complete row locally before either side commits.
             staged = SharedKVCache(self._cache.session_id, role, self._cache.maximum_tokens,
                                    self._cache.key, self._cache.value)
@@ -398,6 +441,7 @@ class NativeKeyCache:
                 return keys
         except BaseException:
             self._low_dot = None
+            self._clear_radix()
             self._retired = True
             peer.state.abort("generated KV append failed")
             self._compute.preprocessing.cancel()
@@ -428,7 +472,45 @@ class NativeKeyCache:
         finally:
             endpoint.cancel()
 
-    async def consume_query(self, binding, role, residues, take_endpoint, *, client_bias=None):
+    def _clear_radix(self):
+        if self._radix_dot is not None:
+            self._radix_dot.cancel()
+            self._radix_dot = None
+
+    async def _consume_radix(self, binding, frame, digits, take_endpoint, client_bias, *, join):
+        from examples.benchmarks.qwen_bumblebee_wide_rope import LocalRadixDot, RADIX_FLOOR_BITS, RADIX_PRODUCTS
+
+        role, session = self._cache.party, self._cache.session_id
+        if self._radix_dot is None:
+            self._radix_dot = LocalRadixDot(binding.product_order(), session, role, binding.shape)
+        if (type(digits) is not tuple or len(digits) != 2 or any(type(d) is not int for d in digits)
+                or digits != self._radix_dot.next_digits or type(frame) is not bytes):
+            raise ValueError("invalid staged radix product order or frame")
+        if digits != RADIX_PRODUCTS[-1] and client_bias is not None:
+            raise ValueError("radix bias is accepted only on the final product")
+        expected = _radix_header(binding, role, digits, join)
+        size = binding.heads * key.DIM * key.linear.SHARE_DTYPE.itemsize
+        decoded = decode_frame(frame, max_header=key.linear.SHARE_HEADER_LIMIT, max_payload=size)
+        if decoded.header != expected or type(decoded.header.get("role")) is not int or len(decoded.payload) != size:
+            raise ValueError("radix product frame binding differs")
+        residues = np.frombuffer(decoded.payload, dtype=key.linear.SHARE_DTYPE)
+        if np.any(residues >= key.MODULUS):
+            raise ValueError("noncanonical radix product residues")
+        operation = expected["operation"]
+        lanes = tuple((bound, binding.lift_scale) for bound in binding.weight_limb_bounds[digits[1]])
+        words = await _lift_residues(binding, operation, lanes, role, residues,
+                                     lambda *lane: self._lift_lane(take_endpoint, *lane))
+        dot = self._radix_dot.consume(SharedTensor(session, operation.hex(), role,
+                                                    np.frombuffer(words, dtype="<u8").reshape(binding.shape)))
+        if dot is None:
+            return None
+        self._clear_radix()
+        wide = SharedTensor(session, binding.operation().hex(), role,
+                            binding.wide_row(role, dot, client_bias), binding.target_scale.denominator)
+        return await self._compute.truncate_exact(wide, binding.floor_operation(),
+                                                  bits=RADIX_FLOOR_BITS, signed_bound=max(binding.wide_bounds))
+
+    async def consume_query(self, binding, role, residues, take_endpoint, *, client_bias=None, digits=None):
         """Lift a complete local BFV Q cohort and score against its committed K."""
         if self._busy or self._retired:
             raise ValueError("generated Q owner unavailable")
@@ -438,8 +520,22 @@ class NativeKeyCache:
             if (self._query_spent or binding is None or binding != self._query
                     or binding.generation != self._next or type(role) is not int or role != self._cache.party):
                 raise ValueError("generated Q binding or resident generation differs")
-            self._query_spent = True
+            from examples.benchmarks.qwen_bumblebee_wide_rope import RadixProjection
+
             wide = isinstance(binding, WideQueryPlan)
+            operation = binding.operation()
+            if wide and type(binding.projection) is RadixProjection:
+                query = await self._consume_radix(binding.projection, residues, digits, take_endpoint,
+                                                  client_bias, join=operation)
+                if query is None:
+                    return None
+                self._query_spent = True
+                if await peer.exchange("centered_lift.q_ready", operation.hex(), b"") != b"":
+                    raise ValueError("invalid generated Q readiness frame")
+                return await self._score_resident(query, operation=binding.score_operation())
+            if digits is not None:
+                raise ValueError("legacy Q does not accept radix products")
+            self._query_spent = True
             if wide:
                 size = key.WIDTH * key.linear.SHARE_DTYPE.itemsize
                 if type(residues) is not bytes:
@@ -452,7 +548,6 @@ class NativeKeyCache:
             _check_query_residues(residues)
             projection = binding.projection if wide else binding.keys[-1]
             lanes = projection.lanes if wide else binding.lanes
-            operation = binding.operation()
             words = await _lift_residues(
                 projection, operation, lanes, role, residues[0],
                 lambda *lane: self._lift_lane(take_endpoint, *lane),
@@ -470,6 +565,7 @@ class NativeKeyCache:
                 return await self._score_resident(query, operation=binding.score_operation())
             return await self._raw_qk(query, binding.aligned_heads(), operation=binding.score_operation())
         except BaseException:
+            self._clear_radix()
             self._retired = True
             peer.state.abort("generated Q join failed")
             self._compute.preprocessing.cancel()
@@ -488,6 +584,7 @@ class NativeKeyCache:
             raise ValueError("generated KV append already active")
         self._retired = True
         self._low_dot = None
+        self._clear_radix()
         self._compute.preprocessing.cancel()
         await self._compute.peer.close()
 

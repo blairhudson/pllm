@@ -47,14 +47,6 @@ def _radix_weights(matrix):
     return ClearRadixWeights(codes, scales)
 
 
-def _radix_dot_bounds(weight_digits):
-    bounds = tuple(tuple(map(int, 127 * np.abs(digit.astype(np.int64)).sum(axis=1)))
-                   for digit in weight_digits)
-    if any(2 * max(lane_bounds) >= key.MODULUS for lane_bounds in bounds):
-        raise wide.PublicWideRefusal("radix limb dot exceeds signed BFV range")
-    return bounds
-
-
 def _radix_dot_words(digits, weight_digits, bounds):
     """Clear model of centering each of four products before recombination."""
     raw = np.zeros(len(bounds[0]), dtype=np.int64)
@@ -92,7 +84,7 @@ def _projection_stages(rows, steps, source, book, heads, *, radix_weights=False,
         if book.profile != "radix255":
             raise ValueError("two-by-two reference requires radix activation digits")
         weight_digits = tuple(digit.astype(np.int64) for digit in wide._radix_digits(weights.values))
-        limb_bounds = _radix_dot_bounds(weight_digits)
+        limb_bounds = wide.radix_dot_bounds(weight_digits)
         digit_bounds = tuple(map(max, zip(*limb_bounds, strict=True)))
         raw_bounds = wide.PROFILES[book.profile] * np.abs(weights.values.astype(np.int64)).sum(axis=1)
     plans, words, stages = [], [], []

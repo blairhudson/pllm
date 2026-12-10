@@ -2264,6 +2264,38 @@ The bridge has not yet been wired to BFV delivery or the cache.
    sampled aggregate cap, normal pressure, zero swap growth and
    deferred no-replace publication through retirement.
 
+**Staged exact-floor consumer bridge (source only).** `admit_radix`
+derives both digit matrices and their public BFV bounds from committed
+full words. The same rotation planner certifies recombined bounds and
+wide lanes. The floor25 binding refuses a nondivisible inverse unit or
+lanes outside the strict `2^62` gap. `WideQueryPlan` independently binds
+Q and K units and preflights all 70 score bounds over floored lanes.
+Its six exact slots are checked against the preprocessing admission
+bound to the peer schedule digest. The cache consumes one ordered,
+role/session/row/digit-bound residue cohort at a time, rejects malformed
+cohorts before taking a lane endpoint, and applies the existing exact
+floor before K readiness/append or Q readiness/grouped multiply. A
+late Q refusal clears its accumulator, cancels remaining preprocessing
+and closes the peer without replacing earlier KV. The generated
+success/fault test definitions stub BFV and lift, exercise real
+exact-floor dealer/peer/compute/KV paths, and compare only retired
+terminal scores; they were not run during the FuseFSS exclusive window.
+
+**Executable-packet blocker:** the owned K BFV transport commits one
+weight matrix at setup and its supervised consumer admits one fixed-INT8
+digit per row. It cannot switch weight digits inside a row's
+`(0,0),(0,1),(1,0),(1,1)` schedule or attest the chosen digit plane
+against the full-word matrix. Four whole-schedule replays would put
+products out of row order and require retaining unfinished rows.
+The narrow transport change is to admit both digit matrices once,
+select the validated plane per tagged row/product at evaluation,
+and reuse the existing packed reply/consuming sink. Q already supports
+one operation-tagged four-block cohort; dispatch it once per product
+with its validated weight plane and feed the staged Q consumer.
+The separate 1,536-code projection-only oracle arm, measured per-reply
+noise/wire, live resource quote, and runnable native command remain
+pending that transport work and lightweight verification.
+
 Reproduce the generated aggregate with the verified isolated Python:
 
 ```sh

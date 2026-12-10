@@ -2144,6 +2144,139 @@ def test_generated_role_local_radix_dot(fault):
     np.testing.assert_array_equal(result.view("<i8"), expected)
 
 
+@pytest.mark.parametrize("fault", [False, True])
+def test_generated_radix_exact_floor_join(fault, monkeypatch):
+    """Stub BFV/lift delivery; exercise the real peer, exact floor, KV and score APIs."""
+    from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
+    from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
+    from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    x, gamma, (q_source, k_source) = precision._fixture()
+    book = wide.codebook("radix255", gamma)
+    plan, session, request = b"p" * 32, b"s" * 32, b"r" * 32
+    sources = (k_source,) * 5 + (q_source,)
+    rows = (*x, x[-1])
+    admitted = []
+    for i, ((matrix, bias), step) in enumerate(zip(sources, (*trained.SCHEDULE, trained.SCHEDULE[-1]), strict=True)):
+        heads = 14 if i == 5 else trained.HEADS
+        weights = precision._radix_weights(matrix)
+        binding, codes, digits = wide.admit_radix(plan, session, request, weights, bias, step, book, heads=heads)
+        admitted.append((binding, codes, digits, weights))
+    keys = tuple(a[0] for a in admitted[:-1])
+    q = admitted[-1][0]
+    join = handoff.WideQueryPlan(keys, q, 5)
+    slots = join.exact_slots()
+    assert sum(int(np.prod(slot.shape)) for slot in slots) == 1536
+    assert sum(map(len, join.score_bounds)) == 70
+    session_id = session.hex()
+    dealer = ReferenceDealer(session_id, opened_element_budget=1536)
+    admission = dealer.admit_exact_session(request.hex(), slots)
+    inventories = [LocalPreprocessingInventory(session_id, r, capacity=151) for r in (0, 1)]
+    for slot in slots:
+        for inventory, mask in zip(inventories, dealer.exact_truncation_masks(
+                slot.shape, slot.operation_id, bits=slot.bits), strict=True):
+            inventory.add_exact_truncation(slot.operation_id, mask)
+        for bit in range(1, slot.bits):
+            op = f"{slot.operation_id}.carry.{bit}"
+            for inventory, triple in zip(inventories, dealer.multiplication_triples(slot.shape, op), strict=True):
+                inventory.add_triple(op, triple)
+    for inventory, triple in zip(inventories, dealer.multiplication_triples(
+            (1, 14, 1, 5, 64), join.score_operation()), strict=True):
+        inventory.add_triple(join.score_operation(), triple)
+        inventory.bind_exact_admission(admission)
+
+    local_words = {}
+    fail_at = q.product_order().operation(*wide.RADIX_PRODUCTS[-1]), 895
+
+    async def lift(owner, _, role, residue, modulus, factor, shift, context):
+        operation, lane = context["operation"], context["first_tensor_index"]
+        assert (residue, modulus, factor, shift) == (0, trained.MODULUS, 2, 1)
+        if fault and (operation, lane) == fail_at:
+            raise ValueError("late generated lift refusal")
+        return int(local_words[operation][role].flat[lane])
+
+    monkeypatch.setattr(handoff.NativeKeyCache, "_lift_lane", lift)
+
+    async def run():
+        fingerprints = "a" * 64, "b" * 64
+        commitment = SharedSessionCommitment(
+            session_id, "generated-radix-floor25", plan.hex(), request.hex(),
+            sha256(b"".join(k.operation() for k in keys) + join.operation()).hexdigest(),
+            fingerprints, 2 * 6144 + 6 * 25 + 7, schedule_digest=admission.schedule_digest,
+        )
+        a, b = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
+        sockets = _LiftLoopback(a, b), _LiftLoopback(b, a)
+        owners, computes = [], []
+        for role, socket in enumerate(sockets):
+            compute = SharedComputeParty(
+                PartyRuntime(session_id, role, burn_ledger=PreprocessingBurnLedger(capacity=151)),
+                SharedPeerConnection(SharedSessionState(commitment, party=role), socket,
+                                     max_payload_bytes=1 << 20, timeout_seconds=5,
+                                     authenticated_peer_fingerprint=fingerprints[1 - role]),
+                inventories[role], max_opening_elements=4480, truncation="exact",
+            )
+            owners.append(handoff.NativeKeyCache(compute, keys, query=join))
+            computes.append(compute)
+        result = None
+        try:
+            for i, ((binding, codes, weight_digits, _), row) in enumerate(zip(admitted, rows, strict=True)):
+                query = i == 5
+                if query:
+                    resident = tuple(owner.tensors() for owner in owners)
+                    prior = tuple(tuple(t.values.copy() for t in kv) for kv in resident)
+                else:
+                    values = dealer.split(np.full(binding.shape, i + 1, dtype=np.int64),
+                                          f"sentinel.{i}", scale=binding.floor_scale)
+                activation = book.encode(row[None])
+                for digits in wide.RADIX_PRODUCTS:
+                    act, weight = digits
+                    product = binding.product_order().operation(*digits)
+                    dot = weight_digits[weight].astype(np.int64) @ activation[act].astype(np.int64)
+                    local_words[product] = tuple(t.values for t in dealer.split(dot, product.hex()))
+                    frames = tuple(handoff.radix_frame(
+                        binding, r, digits, np.zeros(binding.shape, dtype=trained.linear.SHARE_DTYPE),
+                        join=join.operation() if query else None,
+                    ) for r in (0, 1))
+                    bias = codes if digits == wide.RADIX_PRODUCTS[-1] else None
+                    calls = (owner.consume_query(join, r, frames[r], None,
+                                                 client_bias=bias if r == 0 else None, digits=digits)
+                             if query else owner.append(binding, frames[r], values[r], None,
+                                                        client_bias=bias if r == 0 else None, digits=digits)
+                             for r, owner in enumerate(owners))
+                    final_fault = query and fault and digits == wide.RADIX_PRODUCTS[-1]
+                    result = await asyncio.gather(*calls, return_exceptions=final_fault)
+                    del local_words[product]
+                    if digits != wide.RADIX_PRODUCTS[-1]:
+                        assert result == [None, None]
+            if fault:
+                assert all(str(exc) == "late generated lift refusal" for exc in result)
+                assert all(c.runtime.stats.multiplication_rounds == 5 * 24 for c in computes)
+                for r, owner in enumerate(owners):
+                    with pytest.raises(ValueError, match="owner unavailable"):
+                        owner.tensors()
+                    assert owner._next == 5
+                    for current, original, saved in zip(owner._cache.tensors(), resident[r], prior[r], strict=True):
+                        assert current is original
+                        np.testing.assert_array_equal(current.values, saved)
+        finally:
+            await asyncio.gather(*(owner.retire() for owner in owners))
+        assert all(s.closed for s in sockets)
+        assert all(inv.remaining == 0 for inv in inventories)
+        if not fault:
+            assert all(c.runtime.stats.multiplication_rounds == 6 * 24 + 1 for c in computes)
+            codes = [tuple(v // (1 << 25) for v in wide._scalar_oracle(
+                row, weights, bias, book, binding.position, binding.target_scale))
+                     for (binding, _, _, weights), row, (_, bias) in zip(admitted, rows, sources, strict=True)]
+            scores = [[sum(codes[-1][h * 64 + j] * k[h // 7 * 64 + j] for j in range(64))
+                       for k in codes[:-1]] for h in range(14)]
+            assert all(t.scale == q.floor_scale * keys[0].floor_scale for t in result)
+            np.testing.assert_array_equal(reconstruct(*result).view("<i8")[0, :, 0, :], scores)
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("case", ["exact", "wrong-scale", "final-q-lane"])
 def test_generated_wide_qk_join(case):
     _check_wide_qk_join(case, native=False)

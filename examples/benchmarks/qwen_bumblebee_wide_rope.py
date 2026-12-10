@@ -63,6 +63,10 @@ class LocalRadixDot:
     def cancel(self):
         self._pending = None
 
+    @property
+    def next_digits(self):
+        return None if self._pending is None else RADIX_PRODUCTS[self._next]
+
     def consume(self, product):
         if self._pending is None:
             raise ValueError("radix projection accumulator unavailable")
@@ -217,6 +221,84 @@ class RawDotPlan:
 
 class PublicWideRefusal(ValueError):
     """Public scale or signed certificate exceeds the supported envelope."""
+
+
+RADIX_FLOOR_BITS = 25
+
+
+def radix_dot_bounds(weight_digits):
+    bounds = tuple(tuple(map(int, 127 * np.abs(digit.astype(np.int64)).sum(axis=1)))
+                   for digit in weight_digits)
+    if any(2 * max(lanes) >= key.MODULUS for lanes in bounds):
+        raise PublicWideRefusal("radix limb dot exceeds signed BFV range")
+    return bounds
+
+
+@dataclass(frozen=True)
+class RadixProjection:
+    """Generated two-by-two projection and its fixed exact-floor contract."""
+
+    row: RawDotPlan
+    weight_limb_bounds: tuple
+
+    def __getattr__(self, name):
+        return getattr(self.row, name)
+
+    def __post_init__(self):
+        if (type(self.row) is not RawDotPlan or self.codebook is None or self.codebook.profile != "radix255"
+                or len(self.weight_limb_bounds) != 2
+                or any(len(lanes) != self.heads * key.DIM for lanes in self.weight_limb_bounds)
+                or len(self.wide_bounds) != self.heads * key.DIM
+                or any(type(b) is not int or not 0 <= 2 * b < key.MODULUS
+                       for lanes in self.weight_limb_bounds for b in lanes)
+                or self.dot_bounds != tuple(map(max, zip(*self.weight_limb_bounds, strict=True)))):
+            raise PublicWideRefusal("invalid radix limb bounds")
+        self.validate_scale()
+        if (self.target_scale.denominator % (1 << RADIX_FLOOR_BITS)
+                or any(type(b) is not int or not 0 <= b < 1 << 62 for b in self.wide_bounds)
+                or not any(self.wide_bounds)):
+            raise PublicWideRefusal("radix floor25 requires a strict signed gap and divisible inverse unit")
+
+    def operation(self):
+        data = ("generated.bfv.radix255-floor.v1", self.row.operation().hex(),
+                RADIX_FLOOR_BITS, self.weight_limb_bounds)
+        return sha256(json.dumps(data, separators=(",", ":")).encode()).digest()
+
+    @property
+    def floor_scale(self):
+        return self.target_scale.denominator >> RADIX_FLOOR_BITS
+
+    @property
+    def floor_bounds(self):
+        divisor = 1 << RADIX_FLOOR_BITS
+        return tuple((b + divisor - 1) // divisor for b in self.wide_bounds)
+
+    def floor_operation(self):
+        return f"{self.operation().hex()}.floor25"
+
+    def product_order(self):
+        return RadixProductOrder(self.operation())
+
+
+def admit_radix(plan, session, request, weights, bias, phase_position, codebook, *, heads):
+    channels = heads * key.DIM
+    limit = PROFILES["radix255"]
+    if (any(type(digest) is not bytes or len(digest) != 32 for digest in (plan, session, request))
+            or phase_position not in key.SCHEDULE or codebook.profile != "radix255"
+            or weights.values.shape != (channels, key.WIDTH) or weights.values.dtype != np.int32
+            or np.any((weights.values < -limit) | (weights.values > limit))
+            or weights.scales.shape != (channels,) or weights.scales.dtype != np.float32
+            or not np.all(np.isfinite(weights.scales) & (weights.scales > 0))
+            or bias.shape != (channels,) or bias.dtype != np.float32 or not np.all(np.isfinite(bias))):
+        raise ValueError("invalid generated radix projection geometry")
+    digits = _radix_digits(weights.values)
+    limb_bounds = radix_dot_bounds(digits)
+    raw_bounds = tuple(map(int, limit * np.abs(weights.values.astype(np.int64)).sum(axis=1)))
+    row, encoded_bias = _plan_rotation(
+        plan, session, request, weights, bias, phase_position, codebook, heads,
+        tuple(map(max, zip(*limb_bounds, strict=True))), raw_bounds,
+    )
+    return RadixProjection(row, limb_bounds), encoded_bias, tuple(_freeze_array(d) for d in digits)
 
 
 def admit(plan, session, request, weights, bias, *, public_codebook=None):
