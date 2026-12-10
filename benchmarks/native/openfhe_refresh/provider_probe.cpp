@@ -16,6 +16,7 @@ namespace {
 
 using namespace lbcrypto;
 using Context = CryptoContextImpl<DCRTPoly>;
+using AutomorphismKeys = std::map<uint32_t, EvalKey<DCRTPoly>>;
 
 static_assert(NATIVEINT == 64);
 static_assert(PARTIAL_SUM_RADIX == 4);
@@ -93,10 +94,9 @@ void check_ingress(const double* slots, double* decoded) {
         complex_input.emplace_back(slot, slot / 2);
     }
     auto encrypted_complex = context->Encrypt(keys.publicKey, context->MakeCKKSPackedPlaintext(complex_input));
-    using Rotations = std::map<uint32_t, EvalKey<DCRTPoly>>;
     const auto stage_key = [&](uint32_t index, ConstCiphertext<DCRTPoly> ciphertext,
                                Ciphertext<DCRTPoly>& control) {
-        Rotations single_key{{index, generate_automorphism_key(keys.secretKey, index)}};
+        AutomorphismKeys single_key{{index, generate_automorphism_key(keys.secretKey, index)}};
         require_no_evaluation_keys();
         control = context->EvalAutomorphism(ciphertext, index, single_key);
         return export_key(single_key.at(index));
@@ -127,11 +127,13 @@ void check_ingress(const double* slots, double* decoded) {
             "rejected import published evaluation keys");
 
     auto mult = import_key(std::move(mult_bytes), context, tag);
-    auto rotation = import_key(std::move(rotation_bytes), context, tag);
-    auto conjugation = import_key(std::move(conjugation_bytes), context, tag);
+    std::istringstream automorphisms(rotation_bytes + conjugation_bytes, std::ios::binary);
+    auto rotation = pllm::openfhe::read_eval_key_record(automorphisms, context, tag);
+    auto conjugation = pllm::openfhe::read_eval_key_record(automorphisms, context, tag);
+    pllm::openfhe::require_end_of_key_stream(automorphisms);
     require(mult->GetBVector().back().GetAllElements().back()[coefficient] == final_word,
             "last key coefficient changed");
-    auto map = std::make_shared<Rotations>();
+    auto map = std::make_shared<AutomorphismKeys>();
     map->emplace(rotation_index, std::move(rotation));
     map->emplace(conjugation_index, std::move(conjugation));
     Context::InsertEvalAutomorphismKey(std::move(map), tag);
@@ -207,10 +209,14 @@ CryptoContext<DCRTPoly> prepare_refresh_context() {
     return context;
 }
 
-void inspect_refresh_plan(uint32_t* indices, std::size_t count) {
-    const auto context = prepare_refresh_context();
+std::vector<uint32_t> refresh_key_indices(const CryptoContext<DCRTPoly>& context, std::size_t count) {
     const auto plan = context->GetScheme()->EvalBootstrapKeyMapIndices(context, refresh_slots);
     require(plan.size() == count, "unexpected refresh key map size");
+    return plan;
+}
+
+void inspect_refresh_plan(uint32_t* indices, std::size_t count) {
+    const auto plan = refresh_key_indices(prepare_refresh_context(), count);
     std::copy(plan.begin(), plan.end(), indices);
 }
 
@@ -220,23 +226,35 @@ void check_refresh_public_setup() {
     require_no_evaluation_keys();
 }
 
-void measure_refresh_key_generation(std::size_t expected_automorphisms) {
+void stream_refresh_keys(std::ostream& sink, std::size_t expected_automorphisms) {
     auto context = prepare_refresh_context();
     context->Enable(PKE);
     context->Enable(KEYSWITCH);
     context->Enable(LEVELEDSHE);
-    const auto indices = context->GetScheme()->EvalBootstrapKeyMapIndices(context, refresh_slots);
-    require(indices.size() == expected_automorphisms, "unexpected refresh key map size");
-    std::ofstream sink("/dev/null", std::ios::binary);
-    require(sink.is_open(), "could not open the key measurement sink");
+    const auto indices = refresh_key_indices(context, expected_automorphisms);
     const auto keys = context->KeyGen();
     for (const auto index : indices) {
         pllm::openfhe::write_eval_key(sink, generate_automorphism_key(keys.secretKey, index));
         require_no_evaluation_keys();
     }
     pllm::openfhe::write_eval_key(sink, context->GetScheme()->EvalMultKeyGen(keys.secretKey));
-    sink.close();
-    require(!sink.fail(), "could not finish the key measurement sink");
+    require_no_evaluation_keys();
+}
+
+void check_refresh_key_import(std::istream& stream, std::size_t expected_automorphisms) {
+    const auto context = prepare_refresh_context();
+    const auto indices = refresh_key_indices(context, expected_automorphisms);
+    context->EvalBootstrapPrecompute(refresh_slots);
+    // The local pipe supplies exactly the pinned plan in order. No live
+    // ciphertext or reusable publication uses this measurement-only tag.
+    const std::string tag("pllm-openfhe-refresh-import-v1");
+    AutomorphismKeys rotations;
+    for (const auto index : indices) {
+        rotations.emplace(index, pllm::openfhe::read_eval_key_record(stream, context, tag));
+    }
+    const auto mult = pllm::openfhe::read_eval_key_record(stream, context, tag);
+    pllm::openfhe::require_end_of_key_stream(stream);
+    require(rotations.size() == expected_automorphisms && mult, "incomplete refresh key import");
     require_no_evaluation_keys();
 }
 
@@ -356,9 +374,33 @@ extern "C" int pllm_openfhe_check_refresh_public_setup() noexcept {
     }
 }
 
-extern "C" int pllm_openfhe_measure_refresh_key_generation(std::size_t expected_automorphisms) noexcept {
+extern "C" int pllm_openfhe_stream_refresh_keys(std::size_t expected_automorphisms, bool discard) noexcept {
     try {
-        measure_refresh_key_generation(expected_automorphisms);
+        if (discard) {
+            std::ofstream sink("/dev/null", std::ios::binary);
+            require(sink.is_open(), "could not open the key measurement sink");
+            stream_refresh_keys(sink, expected_automorphisms);
+            sink.close();
+            require(!sink.fail(), "could not finish the key measurement sink");
+        } else {
+            stream_refresh_keys(std::cout, expected_automorphisms);
+            require(static_cast<bool>(std::cout.flush()), "could not finish the refresh key stream");
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_check_refresh_key_import(std::size_t expected_automorphisms) noexcept {
+    try {
+        // Use the binary file buffer for block reads from the inherited pipe.
+        std::ifstream stream("/dev/stdin", std::ios::binary);
+        require(stream.is_open(), "could not open the refresh key stream");
+        check_refresh_key_import(stream, expected_automorphisms);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

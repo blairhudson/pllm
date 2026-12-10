@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeSet,
     env,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     process::ExitCode,
 };
 
@@ -19,7 +19,8 @@ unsafe extern "C" {
     fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize) -> u32;
     fn pllm_openfhe_inspect_refresh_plan(indices: *mut u32, count: usize) -> i32;
     fn pllm_openfhe_check_refresh_public_setup() -> i32;
-    fn pllm_openfhe_measure_refresh_key_generation(expected_automorphisms: usize) -> i32;
+    fn pllm_openfhe_stream_refresh_keys(expected_automorphisms: usize, discard: bool) -> i32;
+    fn pllm_openfhe_check_refresh_key_import(expected_automorphisms: usize) -> i32;
     fn pllm_openfhe_check_residual(
         inputs: *const f64,
         input_words: usize,
@@ -156,14 +157,34 @@ fn check_refresh_public_setup() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn measure_refresh_key_generation() -> Result<(), &'static str> {
-    // The adapter generates and discards one serialized key at a time.
-    if unsafe { pllm_openfhe_measure_refresh_key_generation(REFRESH_AUTOMORPHISMS) } != 0 {
+fn stream_refresh_keys(discard: bool) -> Result<(), &'static str> {
+    if !discard && io::stdout().is_terminal() {
+        return Err("refresh keys require a binary output stream");
+    }
+    // The adapter generates and writes one serialized key at a time.
+    if unsafe { pllm_openfhe_stream_refresh_keys(REFRESH_AUTOMORPHISMS, discard) } != 0 {
         return Err("OpenFHE refresh key generation failed");
     }
+    if discard {
+        println!(
+            "refresh-keygen-setup: automorphisms={REFRESH_AUTOMORPHISMS}, \
+             relinearization=1, one_key_at_a_time=true, transforms_precomputed=false"
+        );
+    }
+    Ok(())
+}
+
+fn check_refresh_key_import() -> Result<(), &'static str> {
+    if io::stdin().is_terminal() {
+        return Err("refresh key import requires a binary input stream");
+    }
+    // The adapter owns the bounded key stream and retains all keys and tables.
+    if unsafe { pllm_openfhe_check_refresh_key_import(REFRESH_AUTOMORPHISMS) } != 0 {
+        return Err("OpenFHE refresh key import failed");
+    }
     println!(
-        "refresh-keygen-setup: automorphisms={REFRESH_AUTOMORPHISMS}, \
-         relinearization=1, one_key_at_a_time=true, transforms_precomputed=false"
+        "refresh-key-import-v1: automorphisms={REFRESH_AUTOMORPHISMS}, \
+         relinearization=1, transforms_precomputed=true"
     );
     Ok(())
 }
@@ -216,10 +237,13 @@ fn main() -> ExitCode {
         [mode] if mode == "profile" => inspect_profile(),
         [mode] if mode == "refresh-plan" => inspect_refresh_plan(),
         [mode] if mode == "refresh-public-setup" => check_refresh_public_setup(),
-        [mode] if mode == "refresh-keygen-setup" => measure_refresh_key_generation(),
+        [mode] if mode == "refresh-keygen-setup" => stream_refresh_keys(true),
+        [mode] if mode == "refresh-key-stream-v1" => stream_refresh_keys(false),
+        [mode] if mode == "refresh-key-import-v1" => check_refresh_key_import(),
         [mode] if mode == "residual-add-v1" => check_residual(),
         _ => Err("usage: pllm-openfhe-refresh-probe \
-              <ingress|profile|refresh-plan|refresh-public-setup|refresh-keygen-setup|residual-add-v1>"),
+              <ingress|profile|refresh-plan|refresh-public-setup|refresh-keygen-setup|\
+               refresh-key-stream-v1|refresh-key-import-v1|residual-add-v1>"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

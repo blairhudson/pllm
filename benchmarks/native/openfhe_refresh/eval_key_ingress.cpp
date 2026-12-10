@@ -95,19 +95,29 @@ void write_side(std::ostream& record, const std::vector<DCRTPoly>& side, const S
 
 }  // namespace
 
-lbcrypto::EvalKey<DCRTPoly> read_eval_key(
+lbcrypto::EvalKey<DCRTPoly> read_eval_key_record(
     std::istream& record, const lbcrypto::CryptoContext<DCRTPoly>& context, const std::string& expected_tag) {
     const auto shape = key_shape(context);
     auto a = read_side(record, shape);
     auto b = read_side(record, shape);
-    if (record.peek() != std::char_traits<char>::eof() || !record.eof() || record.bad()) {
-        throw std::invalid_argument("evaluation key record did not end at the expected length");
-    }
     auto result = std::make_shared<lbcrypto::EvalKeyRelinImpl<DCRTPoly>>(context);
     result->SetKeyTag(expected_tag);
     result->SetAVector(std::move(a));
     result->SetBVector(std::move(b));
     return result;
+}
+
+void require_end_of_key_stream(std::istream& stream) {
+    if (stream.peek() != std::char_traits<char>::eof() || !stream.eof() || stream.bad()) {
+        throw std::invalid_argument("evaluation key record did not end at the expected length");
+    }
+}
+
+lbcrypto::EvalKey<DCRTPoly> read_eval_key(
+    std::istream& record, const lbcrypto::CryptoContext<DCRTPoly>& context, const std::string& expected_tag) {
+    auto key = read_eval_key_record(record, context, expected_tag);
+    require_end_of_key_stream(record);
+    return key;
 }
 
 void write_eval_key(std::ostream& record, const lbcrypto::EvalKey<DCRTPoly>& key) {

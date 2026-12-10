@@ -269,10 +269,8 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
  floor is 3618.38 MiB. On the Apple Silicon host, two isolated probe processes
  peaked at 2354.13 and 2353.19 MiB RSS and took 2.04 and 1.72 seconds
  respectively (`/usr/bin/time -l`). System Swapouts did not increase in
- either measurement. This observes table construction and retirement without
- keys. Key generation and staging, evaluator import, live ciphertext and
- algebra scratch, separate-role custody, and reservation through retirement
- remain prerequisites for a refresh run.
+ either measurement. This observes table construction and retirement
+ without keys.
 
  **Client key generation.** The stock
  [bootstrap key generator](
@@ -298,6 +296,19 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
  wrote one key at a time to `/dev/null`, and kept both registries empty.
  It took 2.57 seconds, peaked at 231.17 MiB RSS and did not increase system
  Swapouts. No table construction, evaluator import or refresh ran.
+
+ **Combined evaluator setup measurement.** In the
+ [two-process pipe control](../../benchmarks/native/openfhe_refresh/README.md),
+ the client generated and streamed the same 19 records (1,354,760,192
+ coefficient bytes). The evaluator built the tables and decoded and retained
+ all 19 keys until EOF, with no secret key or registry publication. The
+ evaluator peak was 3640.00 MiB RSS and the client peak was 232.09 MiB RSS
+ (3.78 GiB summed separate maxima); elapsed time was 4.29 seconds for the
+ evaluator and 4.25 seconds for the client. System Swapouts did not
+ increase. An empty stream failed with a short-record refusal and no
+ success output. This measures only setup with a trusted local pipe and
+ fixed record order; the complete peak bound for live ciphertexts,
+ arithmetic scratch, reservations and retirement is still open.
 
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),

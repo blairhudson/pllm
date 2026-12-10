@@ -62,6 +62,12 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
   the next. It keeps the client registry empty and builds no bootstrap
   transform tables. It measures client-side setup, without evaluator import
   or refresh.
+- `refresh-key-stream-v1` and `refresh-key-import-v1` measure setup on two
+  local processes. The client sends one record at a time over a trusted pipe.
+  The evaluator builds the public tables, then retains the complete key set
+  in memory until it has validated the end of the stream. It has no secret
+  key and runs no encrypted operations. The pipe's fixed order binds the
+  records for this setup measurement only.
 - `residual-add-v1` is used by the shared SEAL/OpenFHE experiment. Both
   adapters encrypt an independently computed dense projection fixture and
   the original residual. They consume one projection level, downswitch the
@@ -69,6 +75,17 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
   per adapter handles both generated phases with its own keys. OpenFHE's
   adapter is in-process inside its local Rust probe; this command does not
   exercise remote key custody, full attention, or refresh.
+
+Run the two-process setup measurement with pipeline failure reporting enabled
+(`set -o pipefail` in Bash or Zsh):
+
+```sh
+probe="$work/cargo/release/pllm-openfhe-refresh-probe"
+/usr/bin/time -l "$probe" refresh-key-stream-v1 2> "$work/client-time.txt" |
+  /usr/bin/time -l "$probe" refresh-key-import-v1 2> "$work/evaluator-time.txt"
+```
+
+Run the shared residual experiment:
 
 ```sh
 PYTHONPATH=python .venv/bin/python -m examples.benchmarks.qwen_ckks_backend_residual \
