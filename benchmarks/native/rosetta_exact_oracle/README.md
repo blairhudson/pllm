@@ -1,0 +1,70 @@
+# ROSETTA exact CRT comparator spike
+
+Generated, dense 32-coordinate fixture only. The C++17 executable has no
+evaluator includes, libraries, or state. It independently decomposes the
+pre-update accumulator, performs linear DIF/DIT convolution under three
+auxiliary primes, folds the high half with a minus sign, then lifts via
+centered CRT before reducing modulo the pinned odd ring modulus. Both signed
+updates use the same pre-update digit spectra.
+
+Every folded coefficient sums at most `4*2048` signed products. Each digit
+has magnitude at most `2^17`, and row coefficients are canonical `<Q`.
+Twice the resulting bound is `38685626227501007823175680`, strictly below
+CRT modulus `471064322751194440790966273`. Prime products fit in `uint64_t`;
+the lift uses `unsigned __int128` and checks the centered bound.
+
+The little-endian input binds a version, fixed geometry, pinned ring
+modulus, 32 canonical shifts, and the initial accumulator. Each of 256
+fixed-size rows carries an ordinal and CRC-32 over the ordinal and
+coefficients. CRC-32 detects fixture corruption; it is not authentication.
+There are 8,424,736 request bytes and 1,064,968 transcript bytes. The
+comparator stages all output until every row passes validation and exact
+EOF is observed. It streams one branch's rows at a time.
+
+## Python control
+
+```sh
+.venv/bin/python -m benchmarks.research.rosetta_crt_oracle_fixture
+```
+
+This constructs signed digit and midpoint carry cases, dense maximum rows
+at the first coordinate, and shifts that exercise negacyclic wrap. The
+existing Python NTT computes every state; unchanged schoolbook checks
+coordinates 0 and 31. The expected SHA-256 of the full transcript is
+`580123e45ccc7a601b215de0d7bfe8641ba038f0983e97fe1eb9e8379c564a7f`.
+
+## Future native packet
+
+From repository root, once native work is authorized:
+
+```sh
+(
+set -e
+build=$(mktemp -d "$PWD/target/rosetta-crt-build.XXXXXXXX")
+trap 'rm -rf "$build"' EXIT
+cmake -S benchmarks/native/rosetta_exact_oracle -B "$build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$build" --target pllm_rosetta_exact_oracle --parallel 1
+/usr/bin/time -l .venv/bin/python -m benchmarks.research.rosetta_crt_oracle_fixture \
+    --oracle "$build/pllm_rosetta_exact_oracle"
+for fault in late-crc short trailing geometry noncanonical; do
+    .venv/bin/python -m benchmarks.research.rosetta_crt_oracle_fixture \
+        --oracle "$build/pllm_rosetta_exact_oracle" --fault "$fault"
+done
+)
+```
+
+Use the installed absolute CMake path if `cmake` is not on `PATH`. The positive
+arm compares every one of 131,072 accumulator state words and all 2,049
+extraction words. Fault arms require exit 1 and empty comparator stdout;
+the late integrity fault targets row 255, and the noncanonical fault
+recomputes the CRC so the coefficient-range check must reject it. The
+driver times the isolated comparator invocation separately from Python and
+schoolbook checks; the outer `time` covers the full driver.
+
+With 25% planning margin, the unchanged 180 s cap allows a 144 s raw
+estimate. Reserving two measured 30.335 s non-oracle portions and 5 s
+integration overhead leaves 39.165 s per full oracle. With an 8.1 s
+schoolbook allowance per oracle, the 32-coordinate scalable component
+needs to measure at most 0.761 s before pricing a full-width test. Passing
+that threshold alone does not establish full-width timing, RSS, or
+two-PBS admission.

@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.20)
+project(pllm_rosetta_exact_oracle LANGUAGES CXX)
+
+add_executable(pllm_rosetta_exact_oracle oracle.cpp)
+target_compile_features(pllm_rosetta_exact_oracle PRIVATE cxx_std_17)
