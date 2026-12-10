@@ -646,13 +646,36 @@ schema into fixed staging, and copies at most 4 KiB into the caller's private
 result buffer. Seal refusal or cancellation, including after a complete scan,
 leaves that buffer empty. No Program, material or role handle can escape.
 
-Next **generated private receipt adapter** command, in a frozen checkout
-with fresh disposable `CARGO_TARGET_DIR` and `TMPDIR` after native approval:
+**Generated private receipt adapter validation (`b782ac48`).** The command
+below passed once in a clean detached checkout with fresh disposable Cargo
+and scratch directories: 1 passed, 3,252 filtered out, 0.42 s test time
+after a 90 s clean build.
 
 ```sh
 RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
   -p pllm-compiler --lib exact_energy_generated_quote_adapter -- --nocapture
 ```
+
+The test rejected funding one byte below the aggregate phase allowance and
+scratch one byte below source backing plus reserve, both before append.
+Incomplete seal, immediate cancellation, and cancellation after scan and
+serialization all left the fixed output buffer zeroed. The success case
+consumed the draft and returned a scalar receipt shorter than 4 KiB, with
+zeroed tail, `execution_admitted: false`, 4,037 records and 951 frames per
+holder, and a 25,635,226-byte quoted scan peak. The phase and disk arguments
+were synthetic. The test did not launch a reader, hold monitored leases, or
+measure importer RSS. Launch checks found 11,336,859,648 bytes available
+memory, 52,285,400 KiB available disk, normal pressure, and no competing
+native command. The ten baseline provider PIDs and the swapout counter
+(92,303,281) were unchanged at postflight; scratch was empty before removal.
+Verified removal of the detached checkout, Cargo target and scratch, then
+released the slot. Local log: `target/fusefss-b782ac48.sIRJbEye/validation.log`.
+
+The independently reviewed canonical membership fix (`09091305`) closes
+the omission at both selection and pre-seal recheck. The generated late
+addition case reaches append, then refuses before seal and retires the
+descriptor and draft. This tests the lock and reader contract independently
+of the native receipt and resource scope.
 
 The remaining join is the monitored process boundary between exact-lock
 selection and this adapter. The adapter is test-only; existing PyO3 `seal`
@@ -667,6 +690,46 @@ scope before pin reads and retain it through backing and child retirement;
 publish the private receipt only after successful scope finish. Keep the
 cooperative checks and an external process deadline. No checkpoint-bearing
 command is authorized by this packet.
+
+**Supervised join blocker.** `ExecutionResourceScope.launch` adopts a direct
+child before returning, but `communicate` and `_LaunchEpisode._drain` use
+`Popen.communicate` and can collect unbounded stdout and stderr before the
+caller can reject the output. Slicing the returned bytes does not enforce
+the result limit, including during failure cleanup. A direct bounded
+`_OwnedPipe.read` is blocking I/O with no scope deadline or drain
+acknowledgement. The generated descriptor bridge also spawns its Python
+reader inside Rust; periodic descendant discovery does not establish
+custody before that child reads, or guarantee discovery of a short-lived
+reader. Move both child launches under the supervisor rather than relying
+on discovery or treating a terminal marker as a child wait.
+
+The smallest reusable transport addition is a bounded owned-child result
+operation in `ExecutionResourceScope`. Read a fixed caller-supplied limit
+under the same operation deadline (with an overflow probe), disable captured
+stderr for this mode, preserve the trusted wait and pipe-close records, and
+prevent every cleanup path from falling back to unbounded drain. Alternatively
+provide the same contract through a separate scope-owned, fixed-size result
+channel with no captured pipes. Keep tool/test output off that channel.
+
+The existing memory and disk ledgers can fund the join; scalar arguments to
+`fund` remain checks, not lease handles. `_funded_source_qualification`
+resolves before funding and starts its watchdog after that, so it does not
+provide the needed outer supervision. Reuse its admission-rooted
+`reserve_cleanup_slot` pattern to hold both actual ledger contexts and the
+scratch owner, acquire conservative generated bounds before lock selection
+under the active scope, and release only after affirmative process and
+scratch retirement. In particular, an ordinary disk context exits and
+refunds even when the body raises; `finally: exit_stack.close()` after an
+uncertain `scope.retire()` would release backing capacity without custody
+proof. Final scope telemetry and the deadline must still pass before the
+private result leaves the supervisor.
+
+Required generated controls for the joined packet: lease refusal before
+copy, late lock/frame refusal, lost or oversized result, and final telemetry
+or deadline refusal after a valid result is staged. Verify both child waits
+and scratch retirement, plus retained leases on uncertain cleanup. The
+standalone adapter command above does not exercise this join; no joined
+native selector is frozen.
 
 Review requirements for the remaining bridge:
 
