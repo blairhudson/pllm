@@ -90,6 +90,20 @@ def _pair_plan(weights, scales):
 
 def _evaluate_request(request, seal, native, context, keys, directory, weights, rotation):
     payload = _open_pair_frame(request, "coefficient_query", CIPHERTEXT_BYTES)
+    packed, share = _project_and_mask(payload, seal, native, context, keys, directory, weights)
+    reply = save_frame(packed, directory / "reply", CIPHERTEXT_BYTES)
+    rotated = linear._rotate_codes(share, *rotation).astype(linear.SHARE_DTYPE)
+    return encode_frame(_header("masked_coefficient_reply"), reply), encode_frame(
+        _header("rotated_provider_pair"), rotated.tobytes(),
+    )
+
+
+def _project_and_mask(payload, seal, native, context, keys, directory, weights):
+    """Pack one row's dot products in channel order and split them into BFV shares."""
+    count = len(weights)
+    padded, _, expected_operations = packing.geometry(DEGREE, count)
+    if count < 2 or padded != count:
+        raise ValueError("keyless projection requires a power-of-two channel count")
     query = load_frame(seal.Ciphertext(), context, payload, directory / "query", CIPHERTEXT_BYTES)
     if query.size() != 2 or query.parms_id() != context.first_parms_id() or query.is_ntt_form():
         raise ValueError("expected a fresh size-two BFV ciphertext in coefficient form")
@@ -99,23 +113,17 @@ def _evaluate_request(request, seal, native, context, keys, directory, weights, 
         product = seal.Ciphertext()
         evaluator.multiply_plain(query, _polynomial(seal, row[::-1]), product)
         products.append(product)
-    # Exactly two inputs already form a power of two: pack_lwes needs no public
-    # encryptor for padding. The provider only receives params and Galois keys.
+    # A power of two needs no public encryptor for padding.
     packed, addresses, operations = packing.pack_lwes(
         seal, native, context, evaluator, None, keys, products,
-        [(owner, DOT_COEFFICIENT) for owner in range(len(PAIR))],
+        [(owner, DOT_COEFFICIENT) for owner in range(count)],
         payload[8:24], directory / "rns",
     )
-    if addresses != PACKED_ADDRESSES or operations != AUTOMORPHISMS:
+    if addresses != [(0, i) for i in range(count)] or operations != expected_operations:
         raise RuntimeError("native PackLWEs disagrees with the expected coefficient schedule")
     mask = [secrets.randbelow(MODULUS) for _ in range(DEGREE)]
     evaluator.sub_plain_inplace(packed, _polynomial(seal, mask))
-    reply = save_frame(packed, directory / "reply", CIPHERTEXT_BYTES)
-    pair = np.array([[mask[coefficient] for _, coefficient in addresses]], dtype=np.int64)
-    rotated = linear._rotate_codes(pair, *rotation).astype(linear.SHARE_DTYPE)
-    return encode_frame(_header("masked_coefficient_reply"), reply), encode_frame(
-        _header("rotated_provider_pair"), rotated.tobytes(),
-    )
+    return packed, np.array([mask[:count]], dtype=np.int64)
 
 
 def _provider(connection, terminal):
@@ -143,17 +151,22 @@ def _provider(connection, terminal):
 
 def _decrypt_and_rotate(reply, seal, context, decryptor, directory, rotation):
     payload = _open_pair_frame(reply, "masked_coefficient_reply", CIPHERTEXT_BYTES)
+    pair, budget = _decrypt_coefficients(payload, seal, context, decryptor, directory, len(PAIR))
+    return linear._rotate_codes(pair, *rotation), budget
+
+
+def _decrypt_coefficients(payload, seal, context, decryptor, directory, count):
     masked = load_frame(seal.Ciphertext(), context, payload, directory / "masked", CIPHERTEXT_BYTES)
     budget = decryptor.invariant_noise_budget(masked)
     if budget <= 0:
-        raise RuntimeError("masked coefficient pair exhausted its BFV noise budget")
+        raise RuntimeError("masked coefficient projection exhausted its BFV noise budget")
     decoded = seal.Plaintext()
     decryptor.decrypt(masked, decoded)
-    pair = np.array([[
+    share = np.array([[
         decoded.data(coefficient) if coefficient < decoded.coeff_count() else 0
-        for _, coefficient in PACKED_ADDRESSES
+        for coefficient in range(count)
     ]], dtype=np.int64)
-    return linear._rotate_codes(pair, *rotation), budget
+    return share, budget
 
 
 def _terminal_codes(rotated_client, provider_frame):
