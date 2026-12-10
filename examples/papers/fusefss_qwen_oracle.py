@@ -1,0 +1,188 @@
+"""Independent integer oracle for the pinned FuseFSS 1+2 continuation."""
+
+import hashlib
+import importlib.util
+import json
+import math
+from pathlib import Path
+import resource
+import struct
+import sys
+import time
+
+import numpy as np
+
+
+WEIGHTS = "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe"
+CONFIG = "18e18afcaccafade98daf13a54092927904649e1dd4eba8299ab717d5d94ff45"
+TOKENIZER = "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539"
+INPUT = 9707
+WIDTH, HEADS, KV_HEADS, HEAD_WIDTH = 896, 14, 2, 64
+MLP, LAYERS, VOCAB = 4864, 24, 151936
+ROWS_PER_READ = 256
+ONE = 4096
+HALF = 1 << 49
+
+
+def scalar_reference():
+    path = (Path(__file__).resolve().parents[2]
+            / "crates/pllm-compiler/tests/fixtures/fss_decoder/oracle.py")
+    spec = importlib.util.spec_from_file_location("fss_scalar_reference", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def quantize_bf16(raw):
+    """BF16 expands exactly to F32; power-of-two scaling is exact in F64."""
+    words = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
+    rounded = np.rint(words.view(np.float32).astype(np.float64) * ONE)
+    if not np.all((rounded >= -HALF) & (rounded < HALF)):
+        raise ValueError("invalid public Q12 weight")
+    return rounded.astype(np.int64)
+
+
+class Checkpoint:
+    def __init__(self, stream):
+        self.stream = stream
+        header_length, = struct.unpack("<Q", stream.read(8))
+        if not 0 < header_length <= 1 << 20:
+            raise ValueError("invalid safetensors header bound")
+        self.header = json.loads(stream.read(header_length))
+        self.data_offset = 8 + header_length
+
+    def rows(self, name, shape, start, stop):
+        entry = self.header[name]
+        begin, end = entry["data_offsets"]
+        width = math.prod(shape[1:])
+        if (tuple(entry["shape"]) != shape or not 0 <= start < stop <= shape[0]
+                or entry["dtype"] != "BF16" or end - begin != 2 * math.prod(shape)):
+            raise ValueError(f"unexpected oracle weight geometry: {name}")
+        self.stream.seek(self.data_offset + begin + 2 * start * width)
+        count = 2 * (stop - start) * width
+        raw = self.stream.read(count)
+        if len(raw) != count:
+            raise ValueError("truncated oracle weight")
+        return quantize_bf16(raw).reshape((stop - start,) + shape[1:])
+
+    def vector(self, name, width):
+        return self.rows(name, (width,), 0, width)
+
+    def project(self, x, name, outputs, *, bias=None):
+        features = x.shape[-1]
+        result = np.empty((len(x), outputs), dtype=np.int64)
+        for start in range(0, outputs, ROWS_PER_READ):
+            stop = min(outputs, start + ROWS_PER_READ)
+            weights = self.rows(name, (outputs, features), start, stop)
+            # Prove every product and every partial sum fits signed ring50.
+            if int(np.max(np.abs(x))) * int(np.max(np.abs(weights))) * features >= HALF:
+                raise ValueError("oracle dot exceeds signed ring50 bound")
+            result[:, start:stop] = x @ weights.T // ONE
+        if bias is not None:
+            result += self.vector(bias, outputs)
+        return ring(result)
+
+
+def ring(value):
+    if np.any((value < -HALF) | (value >= HALF)):
+        raise ValueError("oracle value outside signed ring50")
+    return value
+
+
+def rms(ref, x, gamma):
+    guard = math.isqrt((HALF - 2) // x.shape[-1])
+    if np.any(np.abs(x) > guard):
+        raise ValueError("oracle RMS row violates the checked-range profile")
+    return np.asarray(ref.norm(x.tolist(), gamma.tolist(), [0] * x.shape[-1],
+                               "rms", ref.Trace(), "rms"), dtype=np.int64)
+
+
+def rotary_tables(ref, theta, rows):
+    result = []
+    for function in (math.cos, math.sin):
+        result.append([
+            [ref.ieee_q12("f32", struct.pack(">f", function(
+                p * theta ** (-2 * (j % (HEAD_WIDTH // 2)) / HEAD_WIDTH))).hex())
+             for j in range(HEAD_WIDTH)] for p in range(rows)
+        ])
+    return result
+
+
+def attention(ref, tables, rope, prefix, q, k, v):
+    def heads(value, count):
+        return value.reshape(len(value), count, HEAD_WIDTH).transpose(1, 0, 2).tolist()
+
+    q = ref.rotary(heads(q, HEADS), *rope, ref.Trace(), "q")
+    k = ref.rotary(heads(k, KV_HEADS), *rope, ref.Trace(), "k")
+    v = heads(v, KV_HEADS)
+    result = []
+    for head, queries in enumerate(q):
+        kv = head // (HEADS // KV_HEADS)
+        values = list(zip(*v[kv]))
+        rows = []
+        for position, query in enumerate(queries):
+            scores = [ref.checked((ref.dot(query, key) // ONE) * 512) // ONE for key in k[kv]]
+            probs = ref.softmax(scores, min(position, prefix - 1), tables, ref.Trace(), "softmax")
+            rows.append([ref.dot(probs, column) // ONE for column in values])
+        result.append(rows)
+    return np.asarray(result, dtype=np.int64).transpose(1, 0, 2).reshape(len(q[0]), WIDTH)
+
+
+def logits(ref, checkpoint, prefix, tables, rope):
+    embedding = "model.embed_tokens.weight"
+    tokens = prefix + [0] * (2 - len(prefix))
+    x = np.concatenate([checkpoint.rows(embedding, (VOCAB, WIDTH), t, t + 1) for t in tokens])
+    for layer in range(LAYERS):
+        base = f"model.layers.{layer}."
+        a = rms(ref, x, checkpoint.vector(base + "input_layernorm.weight", WIDTH))
+        q, k, v = [
+            checkpoint.project(a, base + f"self_attn.{name}_proj.weight", width,
+                               bias=base + f"self_attn.{name}_proj.bias")
+            for name, width in (("q", WIDTH), ("k", KV_HEADS * HEAD_WIDTH), ("v", KV_HEADS * HEAD_WIDTH))
+        ]
+        merged = attention(ref, tables, rope, len(prefix), q, k, v)
+        x = ring(x + checkpoint.project(merged, base + "self_attn.o_proj.weight", WIDTH))
+        a = rms(ref, x, checkpoint.vector(base + "post_attention_layernorm.weight", WIDTH))
+        gate = checkpoint.project(a, base + "mlp.gate_proj.weight", MLP)
+        up = checkpoint.project(a, base + "mlp.up_proj.weight", MLP)
+        silu = np.asarray(ref.activation(gate.tolist(), tables["silu"], ref.Trace(), "silu"))
+        if int(np.max(np.abs(silu))) * int(np.max(np.abs(up))) >= HALF:
+            raise ValueError("oracle SiLU product exceeds signed ring50 bound")
+        x = ring(x + checkpoint.project(silu * up // ONE, base + "mlp.down_proj.weight", WIDTH))
+    final = rms(ref, x, checkpoint.vector("model.norm.weight", WIDTH))
+    return checkpoint.project(final[len(prefix) - 1:len(prefix)], embedding, VOCAB)[0]
+
+
+def run(snapshot):
+    from tokenizers import Tokenizer
+
+    config = (snapshot / "config.json").read_bytes()
+    tokenizer = (snapshot / "tokenizer.json").read_bytes()
+    if hashlib.sha256(config).hexdigest() != CONFIG or hashlib.sha256(tokenizer).hexdigest() != TOKENIZER:
+        raise ValueError("oracle config or tokenizer pin differs")
+    if Tokenizer.from_buffer(tokenizer).encode("Hello", add_special_tokens=False).ids != [INPUT]:
+        raise ValueError("oracle literal input differs")
+    ref = scalar_reference()
+    tables = ref.load_tables()
+    rope = rotary_tables(ref, json.loads(config)["rope_theta"], 2)
+    prefix, states = [INPUT], []
+    with (snapshot / "model.safetensors").open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != WEIGHTS:
+            raise ValueError("oracle checkpoint pin differs")
+        stream.seek(0)
+        checkpoint = Checkpoint(stream)
+        for _ in range(2):
+            scores = logits(ref, checkpoint, prefix, tables, rope)
+            token = int(np.argmax(scores))  # First maximum wins ties.
+            states.append({"prefix": prefix.copy(), "selected": token,
+                           "logits_sha256": hashlib.sha256(scores.astype("<i8").tobytes()).hexdigest()})
+            prefix.append(token)
+    return states
+
+
+if __name__ == "__main__":
+    started = time.monotonic()
+    states = run(Path(sys.argv[1]))
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    print(json.dumps({"states": states, "seconds": time.monotonic() - started,
+                      "rss_peak_bytes": rss * (1 if sys.platform == "darwin" else 1024)}))

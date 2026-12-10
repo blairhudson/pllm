@@ -49,21 +49,10 @@ def experiment_for(model):
     )
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--private-feedback", action="store_true",
-                        help="Benchmark the one-token literal 'Hello' through two private selections.")
-    parser.add_argument("--timeout", type=int, default=900, help="Ordinary benchmark timeout in seconds.")
-    args = parser.parse_args(argv)
-    if args.output.exists() or not args.output.parent.is_dir():
-        parser.error("--output must be a new file in an existing directory")
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
-
+def benchmark(*, private_feedback, timeout):
     source = resolve_huggingface_source(MODEL, revision=REVISION, local_files_only=True)
     local_model = Model.path(str(source.path), model_id=MODEL)
-    if args.private_feedback:
+    if private_feedback:
         experiment = qwen_checked_tensor_private_feedback()
         prefix = "Hello"
     else:
@@ -86,13 +75,30 @@ def main(argv=None):
             del tokenizer, snapshot
     if len(ids) != rows:
         raise ValueError("pinned tokenizer did not produce the required number of input tokens")
+    if private_feedback and ids != [9707]:
+        raise ValueError("pinned tokenizer did not produce the locked Hello token")
 
-    report = run_loopback_benchmark(
+    return run_loopback_benchmark(
         model=str(source.path), model_id=MODEL, tiny=False, experiment=experiment,
         prompt={"kind": "token_ids", "ids": ids}, max_output_tokens=outputs, backend="native",
-        local_dispatch=True, timeout_seconds=args.timeout, repetitions=1, warmups=0,
+        local_dispatch=True, timeout_seconds=timeout, repetitions=1, warmups=0,
         capture_output_digest=True, progress=lambda message: print(message, flush=True),
     )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--private-feedback", action="store_true",
+                        help="Benchmark the one-token literal 'Hello' through two private selections.")
+    parser.add_argument("--timeout", type=int, default=900, help="Ordinary benchmark timeout in seconds.")
+    args = parser.parse_args(argv)
+    if args.output.exists() or not args.output.parent.is_dir():
+        parser.error("--output must be a new file in an existing directory")
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+
+    report = benchmark(private_feedback=args.private_feedback, timeout=args.timeout)
     write_atomic_json(args.output, report, replace=False)
     print(f"FuseFSS benchmark passed: {args.output}")
 
