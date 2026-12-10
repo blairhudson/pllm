@@ -9,6 +9,7 @@
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -91,18 +92,7 @@ void print_terminal(const Context& context, const PrivateKey<DCRTPoly>& secret, 
     std::cout << '\n';
 }
 
-void run() {
-    std::vector<double> weights(kSlots);
-    bool has_maximum = false;
-    for (auto& weight : weights) {
-        if (!(std::cin >> weight) || !std::isfinite(weight) || weight <= 0.0 || weight > 1.0)
-            throw std::runtime_error("expected four positive maximum-shifted weights");
-        has_maximum = has_maximum || weight == 1.0;
-    }
-    if (!has_maximum || (std::cin >> std::ws).peek() != std::char_traits<char>::eof())
-        throw std::runtime_error("expected exactly four weights including one maximum");
-
-    const auto setup_begin = Clock::now();
+Context make_context() {
     CCParams<CryptoContextCKKSRNS> config;
     config.SetRingDim(kDegree);
     config.SetMultiplicativeDepth(kDepth);
@@ -115,11 +105,53 @@ void run() {
     config.SetSecretKeyDist(UNIFORM_TERNARY);
     config.SetSecurityLevel(HEStd_128_classic);
     auto context = GenCryptoContext(config);
+    const auto params = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    if (context->GetRingDimension() != kDegree || params->GetElementParams()->GetParams().size() != 21 ||
+        params->GetParamsP()->GetParams().size() != 8 || params->GetNumPartQ() != 2)
+        throw std::runtime_error("unexpected CKKS parameters; memory estimate invalid");
     context->Enable(PKE);
     context->Enable(KEYSWITCH);
     context->Enable(LEVELEDSHE);
     context->Enable(ADVANCEDSHE);
     context->Enable(SCHEMESWITCH);
+    return context;
+}
+
+void check_lwe_parameters(BinFHEContext& binfhe) {
+    const auto params = binfhe.GetParams();
+    const auto lwe = params->GetLWEParams();
+    const auto rgsw = params->GetRingGSWParams();
+    if (lwe->GetN() != 2048 || lwe->Getn() != 1305 || lwe->Getq().ConvertToInt() != 4096 ||
+        lwe->GetqKS().ConvertToInt() != (1ULL << 35) || lwe->GetBaseKS() != 32 ||
+        rgsw->GetBaseG() != (1U << 18) || rgsw->GetDigitsG() != 3 ||
+        binfhe.GetBeta().ConvertToInt() != 128)
+        throw std::runtime_error("unexpected BinFHE parameters; memory estimate invalid");
+}
+
+void check_parameters_without_keys() {
+    auto context = make_context();
+    BinFHEContext binfhe;
+    // Same parameter-only constructor called by the switch setup. Calling the
+    // switch setup itself would create an LWE secret key.
+    binfhe.GenerateBinFHEContext(STD128, false, kLogLweModulus, 0, GINX, false);
+    check_lwe_parameters(binfhe);
+    std::cout << "CKKS N=65536 Q=21 P=8 partitions=2; CGGI N=2048 n=1305 q=4096 qKS=2^35 "
+                 "baseKS=32 baseG=2^18 digitsG=3 beta=128; no keys generated\n";
+}
+
+void run() {
+    std::vector<double> weights(kSlots);
+    bool has_maximum = false;
+    for (auto& weight : weights) {
+        if (!(std::cin >> weight) || !std::isfinite(weight) || weight <= 0.0 || weight > 1.0)
+            throw std::runtime_error("expected four positive maximum-shifted weights");
+        has_maximum = has_maximum || weight == 1.0;
+    }
+    if (!has_maximum || (std::cin >> std::ws).peek() != std::char_traits<char>::eof())
+        throw std::runtime_error("expected exactly four weights including one maximum");
+
+    const auto setup_begin = Clock::now();
+    auto context = make_context();
 
     SchSwchParams switch_config;
     switch_config.SetSecurityLevelCKKS(HEStd_128_classic);
@@ -131,10 +163,7 @@ void run() {
     auto keys = context->KeyGen();
     {
         auto lwe_secret = context->EvalSchemeSwitchingSetup(switch_config);
-        const auto lwe_params = context->GetBinCCForSchemeSwitch()->GetParams()->GetLWEParams();
-        if (lwe_params->GetN() != 2048 || lwe_params->Getn() != 1305 || lwe_params->Getq().ConvertToInt() != 4096 ||
-            lwe_params->GetqKS().ConvertToInt() != (1ULL << 35) || lwe_params->GetBaseKS() != 32)
-            throw std::runtime_error("unexpected BinFHE parameters; memory estimate invalid");
+        check_lwe_parameters(*context->GetBinCCForSchemeSwitch());
         context->EvalSchemeSwitchingKeyGen(keys, lwe_secret);
     }
     const auto beta = context->GetBinCCForSchemeSwitch()->GetBeta().ConvertToInt();
@@ -162,9 +191,14 @@ void run() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
-        run();
+        if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
+            check_parameters_without_keys();
+        else if (argc == 1)
+            run();
+        else
+            throw std::runtime_error("usage: pllm_openfhe_rosetta [--parameters-only]");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
