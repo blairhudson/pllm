@@ -675,6 +675,47 @@ feedback, more than 4,096 consumed tape records and cleanup. Decoder also exerci
 file-backed source/replay owners and native-priced launch. Native tests compare
 all 186 complete Qwen semantic observations; these are generated-model checks.
 
+### Generated checked-range retirement
+
+On macOS arm64, clean `0637c92f2474fd5739e679750df458c8fdead0c2` passed both
+generated Decoder 1+2 retirement controls using an isolated installed wheel.
+From that checkout, provision Python 3.13 with
+`UV_PROJECT_ENVIRONMENT="$PWD/target/venv" uv sync --locked --no-install-project --no-install-package torch --python /path/to/python3.13`.
+Build with `uv run --offline --no-sync maturin build --release --locked -j 1`
+using that environment, a disposable `CARGO_TARGET_DIR`, `CARGO_NET_OFFLINE=true`,
+and explicit `--interpreter` and `--out` paths. Install the resulting wheel with
+`uv pip install --offline --no-deps --python target/venv/bin/python <wheel>`.
+
+With that interpreter, the focused installed-wheel suite passed **346 tests**
+(3 deselected):
+
+```sh
+env -u PYTHONPATH target/venv/bin/python -m pytest -x -o pythonpath= -q \
+  tests/test_local_role_stop.py tests/test_fusefss_phase_resources.py \
+  tests/test_fss_worker.py tests/test_fss_child_status.py tests/test_runtime_servers.py \
+  -k 'not test_actual_tiny and not test_role_process_construction_has_one_implementation'
+```
+
+Run each arm once, serially, from separate fresh output directories. Set `ROOT`
+to the absolute checkout path:
+
+```sh
+env PYTHONPATH="$ROOT" HF_HUB_OFFLINE=1 timeout -k 10s 120s \
+  "$ROOT/target/venv/bin/python" -m examples.papers.fusefss_phase_resources success
+env PYTHONPATH="$ROOT" HF_HUB_OFFLINE=1 timeout -k 10s 120s \
+  "$ROOT/target/venv/bin/python" -m examples.papers.fusefss_phase_resources late-reject
+```
+
+The 60 s request limit remained in force. Success took 6.301 s wall time,
+matched exact IDs `(0, 0)`, and published
+`target/fusefss-checked-decoder-phase-resources.json`. Late rejection took
+5.928 s, reached the numeric refusal at final disclosure, and withheld the
+report. Both arms recorded 3,965 writes and reads per holder; dealer and both
+holders acknowledged drain and were reaped with exit status 0. Swapouts and
+watchdog swap usage did not grow. Aggregate RSS coverage was incomplete.
+These are generated local loopback timings; trained and WAN qualification
+remain open.
+
 ## Qualification boundary and next gate
 
 No trained GPT-2/Qwen quality, matched paper performance or independent security
