@@ -135,8 +135,8 @@ The control does not generate encrypted material or claim native parity.
 
 [`lwe_packed_rows.py`](../../benchmarks/research/lwe_packed_rows.py)
 implements a bounded Python reference for the expanded-file path. It
-accepts canonical `a...,b` rows from an iterator, consumes them in
-coordinate/position/digit order and stores each in a fixed-width
+accepts canonical `a...,b` rows from an iterator, consumes them in pinned
+serial coordinate/digit/position order and stores each in a fixed-width
 LSB-first record. Records round up to a whole byte; unused high bits
 are zero. The fixed little-endian 112-byte `PLLMKSR1` header binds schema,
 epoch, 32-byte source and target IDs, dimensions, modulus and radix.
@@ -224,8 +224,83 @@ fixture's nested `A[i][digit-1][position]` and `B` vectors. It uses
    Proposed slot: 120 seconds, serial, no downloads, keygen, checkpoint
    or model. Require exact word parity and every refusal, record RSS
    and swaps; do not use this run to admit the full-size path. The
-   pinned `BTKeyGen`/bootstrap accessor integration and full allocation
-   qualification remain separate gates.
+  pinned `BTKeyGen`/bootstrap accessor integration and full allocation
+  qualification remain separate gates.
+
+### Parameter and ownership audit before a key-generating slot
+
+- **No smaller dimension at unchanged pinned parameters.** The
+  large-precision CGGI constructor uses the 54-bit ternary RLWE branch
+  at `logQ=25`: the nominal HEStd classical-128 table permits 27 bits
+  at `N=1024` and 54 at `N=2048`. It fixes the LWE dimension at 1305.
+  Its 27-bit `logQ=11` path and the separate low-precision `STD128`
+  convenience profile change the gadget/modulus ladder or LWE
+  dimension, `q`, `qKS`, sign margin and return basis. The `STD128`
+  name alone does not make those compatible. CKKS at depth 20 has
+  an estimated `log2(QP)` bound of `60+20*40+1+8*60=1341`, above
+  the `N=32768` ternary bound of 881. Even before auxiliary P, the
+  Q budget leaves only 20 bits at that dimension. HYBRID partition
+  changes alone cannot reach 32768. A shorter chain or different
+  precision would require re-deriving the level schedule, comparison
+  margin and return error. Treat these as different parameter studies.
+- **Keep generation order and ingest directly.** Pinned serial
+  `KeySwitchGen` visits `i → digit → position`. With the same uniform
+  mask draw, Gaussian error draw, source/target residues and modular
+  dot product, replace each vector append with a packed-row sink at
+  that point. The backing ordinal now matches that order, including
+  the reduced top extent, so it needs neither a transpose buffer nor
+  reorder reads during generation. This creates exactly one fixed-base
+  table. Simply streaming a serialization of the stock `BTKeyGen`
+  result retains the whole dense key and can add file cache at peak.
+  The native receiver must not reconstruct `LWESwitchingKeyImpl`;
+  the bootstrap's key-switch site needs the packed accessor instead.
+  The 32-bit fast path cannot represent either `qKS=2^35` or the
+  54-bit RGSW prime. Chunking a dense in-memory table without changing
+  ownership only shifts construction scratch.
+- **Load existing CKKS rotation keys on their actual use edges.**
+  The 27-key blanket inventory costs 58 MiB/key. Static generation
+  includes keys absent from the non-argmin evaluator path: the
+  negative sparse rotations and conjugation. Conservatively quote
+  22 reverse rotation keys (including fold keys) plus relinearization
+  as a phase-static peak, saving four full keys (232 MiB) if every
+  inactive key has retired. Forward uses baby rotations and the
+  sparse step at `+4`; reverse uses baby rotations, the wide fold
+  through 1024, then the radix-4 sparse fold. The radix-4 fold uses
+  one key at a time with shared pre-decomposed digits, so a narrow
+  per-call provider can stream identical key objects without changing
+  operations or rounding. Preserve the extended-basis accumulation
+  and once-per-fold-level mod-down. Replacing a rotation by repeated
+  smaller rotations, changing radix, or regenerating keys changes
+  the noise/compute contract. A native provider requires removing the
+  stock process-global all-keys assumption; some paths take a key map
+  by value, so deleting an entry does not guarantee the last owner
+  retired. Verify actual use/last-reference edges before removing
+  keys from generation. No RSS credit for allocator retention or
+  additional rotation-key file cache without measurement.
+- **Separate roles and key lifetimes without changing the graph.**
+  Use one request/epoch at a time. Client owns all secret keys, generates
+  public/evaluation material once, and transfers that material before
+  evaluation. Evaluator uses only authenticated immutable owners.
+  Build/publish one backing at a time; close writer and retire transfer
+  scratch before opening the next. For a shared local backing transfer
+  the pinned read descriptor and manifest, not a cloned file. Cross-host
+  transfer has two file/cache owners and must be metered separately.
+  Per request, phase order is forward conversion → CGGI → return
+  conversion → CKKS reciprocal/terminal ciphertext. The forward key
+  need not be resident during sign; likewise the CGGI key and
+  monomial tables are not used by the return. Give residency credit
+  only after proving the relevant context/map/shared owners retire
+  and charging reload I/O for later requests. Keep the encrypted
+  reverse conversion key under its existing client/evaluator trust
+  assumptions; moving it to the decrypting client mid-evaluation
+  would not be an equivalent ownership schedule.
+
+Parameter-only execution measures context construction and can confirm
+dimensions and modulus inventories. It cannot measure any of these
+key-residency savings. Next useful key-generating measurement would
+sample per-role peak and host cache at generation, publication,
+forward, sign, reverse and terminal barriers; it requires a separate
+handoff and a qualified allocation bound first.
 
 ## Minimum odd-prime graph interface
 

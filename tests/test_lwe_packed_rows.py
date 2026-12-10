@@ -35,8 +35,9 @@ def fixture_rows():
     return (
         dense.read(coordinate, position, digit)
         for coordinate in range(3)
+        for digit in range(1, 4)
         for position, extent in enumerate((4, 4, 2))
-        for digit in range(1, extent)
+        if digit < extent
     )
 
 
@@ -114,7 +115,7 @@ def test_late_corruption_does_not_publish_partial_result(backing_file, fault):
         published = []
         message = "short row read" if fault == "truncate" else "row authentication mismatch"
         with pytest.raises(ValueError, match=message):
-            published.append(switch_at_same_modulus(backing, (1, 0, 16), 0))
+            published.append(switch_at_same_modulus(backing, (1, 0, 12), 0))
         assert published == []
 
 

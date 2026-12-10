@@ -52,7 +52,6 @@ class Layout:
     bits: int
     row_bytes: int
     extents: tuple[int, ...]
-    starts: tuple[int, ...]
     rows_per_coordinate: int
     row_count: int
     file_bytes: int
@@ -73,11 +72,7 @@ class Layout:
         ):
             raise ValueError("invalid row backing descriptor")
         extents = geometry.digit_extents()
-        starts = []
-        rows_per_coordinate = 0
-        for extent in extents:
-            starts.append(rows_per_coordinate)
-            rows_per_coordinate += extent - 1
+        rows_per_coordinate = sum(extent - 1 for extent in extents)
         row_count = geometry.input_dimension * rows_per_coordinate
         bits = (geometry.modulus - 1).bit_length()
         width = geometry.output_dimension + 1
@@ -93,7 +88,7 @@ class Layout:
             geometry.input_dimension, geometry.output_dimension, geometry.modulus, geometry.base,
         )
         return cls(
-            header, width, geometry.modulus, bits, row_bytes, extents, tuple(starts),
+            header, width, geometry.modulus, bits, row_bytes, extents,
             rows_per_coordinate, row_count, file_bytes,
         )
 
@@ -104,7 +99,12 @@ class Layout:
             or not 0 < digit < self.extents[position]
         ):
             raise ValueError("nonexistent row")
-        return coordinate * self.rows_per_coordinate + self.starts[position] + digit - 1
+        # Match pinned serial generation: all lower positions for each digit,
+        # plus one top position for digits below the reduced top extent.
+        preceding_digits = digit - 1
+        offset = preceding_digits * (len(self.extents) - 1)
+        offset += min(preceding_digits, self.extents[-1] - 1)
+        return coordinate * self.rows_per_coordinate + offset + position
 
     def pack(self, words: tuple[int, ...]) -> bytes:
         if len(words) != self.width or any(
@@ -143,7 +143,7 @@ class Layout:
 def write_rows(
     output: BinaryIO, binding: Binding, limits: Limits, rows: Iterable[tuple[int, ...]],
 ) -> Manifest:
-    """Write to a fresh, unpublished file in coordinate/position/digit order."""
+    """Write to a fresh, unpublished file in coordinate/digit/position order."""
     layout = Layout.checked(binding, limits)
     tags = bytearray(layout.row_count * _TAG_BYTES)
     if output.write(layout.header) != _HEADER.size:
@@ -201,6 +201,7 @@ class PackedRows:
 
     def retire(self) -> None:
         self._fd = None
+        self._tags = b""
 
 
 @contextmanager
