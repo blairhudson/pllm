@@ -134,7 +134,8 @@ def test_two_decodes_checks_last_plan_before_ack():
 
 
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
-def test_dense_attention_block_rejects_short_final_diagonal_before_ack():
+@pytest.mark.parametrize("evaluator_centered", [False, True])
+def test_dense_attention_block_rejects_short_final_diagonal_before_ack(evaluator_centered):
     from tempfile import TemporaryFile
 
     import numpy as np
@@ -144,18 +145,137 @@ def test_dense_attention_block_rejects_short_final_diagonal_before_ack():
 
     probe = Path(os.environ["PLLM_OPENFHE_PROBE"]).resolve()
     qkv = [np.zeros((6, heads, FEATURES)) for heads in (2, 1, 1)]
-    _, encoded, _ = block_fixture(qkv, np.zeros((6, 2 * FEATURES)), np.eye(2 * FEATURES))
+    _, encoded, _ = block_fixture(
+        qkv, np.zeros((6, 2 * FEATURES)), np.eye(2 * FEATURES), evaluator_centered=evaluator_centered,
+    )
     with TemporaryFile() as plan:
         plan.write(encoded[:-1])
         plan.seek(0)
         command = [str(probe), "refresh-evaluator-v1", str(plan.fileno()),
                    "--packed-inputs", "--resident-kv", "--two-decodes", "--attention-block=2:1"]
+        if evaluator_centered:
+            command.append("--evaluator-centered")
         if sys.platform == "linux":
             command = _limited_command(command, 7)
         result = subprocess.run(command, input=b"", capture_output=True, pass_fds=(plan.fileno(),), timeout=10)
     assert result.returncode != 0
     assert result.stdout == b""
     assert b"short dense projection" in result.stderr
+
+
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
+def test_evaluator_centered_plan_rejects_excess_live_rns_towers_before_ack():
+    from tempfile import TemporaryFile
+
+    from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
+    from examples.benchmarks.openfhe_refresh_roles import BLOCK_SCORE_TOWERS, BLOCK_VALUE_TOWERS, _limited_command
+
+    schedule = PackedSchedule(4096, BLOCK_SCORE_TOWERS, value_towers=BLOCK_VALUE_TOWERS)
+    branches = [schedule.negate(0) for _ in range(9)]
+    total = 1
+    for branch in branches:
+        total = schedule.add(total, branch)
+    total = schedule.multiply(total, 2)
+    total = schedule.multiply(total, total)
+    total = schedule.multiply(total, total)
+    encoded = schedule.encode(total, output_towers=3)
+
+    probe = Path(os.environ["PLLM_OPENFHE_PROBE"]).resolve()
+    with TemporaryFile() as plan:
+        plan.write(encoded)
+        plan.seek(0)
+        command = [
+            str(probe), "refresh-evaluator-v1", str(plan.fileno()), "--packed-inputs",
+            "--resident-kv", "--two-decodes", "--attention-block=2:1", "--evaluator-centered",
+        ]
+        if sys.platform == "linux":
+            command = _limited_command(command, 7)
+        result = subprocess.run(command, input=b"", capture_output=True, pass_fds=(plan.fileno(),), timeout=10)
+    assert result.returncode != 0
+    assert result.stdout == b""
+    assert b"packed plan live RNS tower limit exceeded" in result.stderr
+
+
+def test_evaluator_centered_block_plan_uses_only_public_shapes_and_weights():
+    import numpy as np
+
+    from examples.benchmarks.qwen_ckks_attention_block import FEATURES, SLOTS, block_fixture
+
+    qkv = [np.zeros((6, heads, FEATURES)) for heads in (2, 1, 1)]
+    inputs, weights = np.zeros((6, 2 * FEATURES)), np.eye(2 * FEATURES)
+    old_request, _, _ = block_fixture(qkv, inputs, weights)
+    request, plan, expected = block_fixture(qkv, inputs, weights, evaluator_centered=True)
+    # Per phase: two query ciphertexts, one K/V pair, one residual.
+    assert len(request) == 3 * 5 * SLOTS * 8
+    # The private-offset profile has two extra operands per phase and a prefill anchor.
+    assert len(old_request) - len(request) == (3 * 2 + 1) * SLOTS * 8
+    rng = np.random.default_rng(42)
+    for operand in qkv:
+        operand[:] = rng.normal(0, 0.5, size=operand.shape)
+    changed_request, same_plan, changed = block_fixture(qkv, inputs, weights, evaluator_centered=True)
+    assert changed_request != request
+    assert same_plan == plan
+    assert not np.array_equal(changed, expected)
+    qkv[0][:] *= 1000
+    with pytest.raises(ValueError, match="mean-centered polynomial profile"):
+        block_fixture(qkv, inputs, weights, evaluator_centered=True)
+
+
+def test_mean_centered_softmax_range_and_reciprocal_bounds():
+    import numpy as np
+    from numpy.polynomial import Polynomial
+
+    from pllm.runtime.ckks_diagonal_chain import MEAN_CENTERED_SCORE_RANGE, _QUARTER_EXP
+    from pllm.runtime.ckks_softmax import bounded_reciprocal
+
+    low, high = MEAN_CENTERED_SCORE_RANGE
+    poly = Polynomial(_QUARTER_EXP)
+    # Extrema of the relative error solve P' - 4P = 0.
+    roots = (poly.deriv() - 4 * poly).roots()
+    points = roots.real[(np.abs(roots.imag) < 1e-12) & (roots.real >= low / 16) & (roots.real <= high / 16)]
+    points = np.r_[low / 16, points, high / 16]
+    assert np.max(np.abs(poly(points) * np.exp(-4 * points) - 1)) <= 2.5e-5
+
+    clear = SimpleNamespace(add_plain=np.add, multiply=np.multiply, negate=np.negative)
+    low, high = 0.999975, 10.613 * 1.000025
+    for steps in (2, 3, 4):
+        u = 2 * np.linspace(low, high, 1024) / (high + low)
+        inverse, factor, error = bounded_reciprocal(clear, u, steps, low, high)
+        assert np.max(np.abs(u * inverse / factor - 1)) <= error + 1e-13
+        low, high = (1 - error)**2 / 6, (1 + error)**2
+    assert error < 3e-6
+
+
+def test_mean_centered_softmax_keeps_inactive_scores_out_of_polynomial_powers(monkeypatch):
+    import numpy as np
+
+    from pllm.runtime import ckks_diagonal_chain as chain
+
+    rows, slots = 4, 4096
+    clear = SimpleNamespace(
+        encoder=SimpleNamespace(slot_count=lambda: slots),
+        add=np.add, add_plain=np.add, multiply=np.multiply, multiply_plain=np.multiply,
+        negate=np.negative, rotate=lambda x, step: np.roll(x, -step),
+    )
+    shape = (rows, chain.FEATURES)
+    operands = chain.pack_attention_operands(
+        np.full(shape, 4.0), np.full(shape, 6.0), np.full(shape, 0.25),
+        1 / 8, ordinal=0, slots=slots, resident=True,
+    )
+    polynomial = chain.polynomial
+
+    def check_centered(arithmetic, scores, coefficients):
+        # Every active row has constant, large raw scores. Both its centered
+        # active scores and its inactive scores must be zero at polynomial entry.
+        np.testing.assert_array_equal(scores, np.zeros(slots))
+        return polynomial(arithmetic, scores, coefficients)
+
+    monkeypatch.setattr(chain, "polynomial", check_centered)
+    actual = chain.mean_centered_attention_context(
+        clear, *operands, ordinal=0, shapes=chain.SHAPES,
+    )
+    diagonal_zero = actual.reshape(-1, chain.POSITIONS, chain.ROWS)[:, 0, :]
+    np.testing.assert_allclose(diagonal_zero, 0.25, atol=5e-6, rtol=0)
 
 
 def test_dense_projection_bsgs_wraps_across_distinct_output_halves():

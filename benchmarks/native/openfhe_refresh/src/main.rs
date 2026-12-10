@@ -54,6 +54,7 @@ unsafe extern "C" {
         phases: usize,
         heads: u32,
         groups: u32,
+        evaluator_centered: bool,
     ) -> i32;
     fn pllm_openfhe_refresh_evaluator(
         reduced: bool,
@@ -63,6 +64,7 @@ unsafe extern "C" {
         phases: usize,
         heads: u32,
         groups: u32,
+        evaluator_centered: bool,
     ) -> i32;
 }
 
@@ -327,7 +329,7 @@ fn run_refresh_client(
     packed_inputs: bool,
     resident_kv: bool,
     phases: usize,
-    block: (u32, u32),
+    block: (u32, u32, bool),
 ) -> Result<(), &'static str> {
     let slots = if reduced {
         REFRESH_SMOKE_SLOTS
@@ -342,8 +344,10 @@ fn run_refresh_client(
     let (heads, groups) = (block.0 as usize, block.1 as usize);
     let (vectors, outputs) = if heads != 0 {
         let tiles = heads / 2;
+        let head_inputs = if block.2 { 1 } else { 2 };
+        let anchors = if block.2 { 0 } else { groups };
         (
-            phases * (2 * groups + 2 * heads + tiles) + groups,
+            phases * (2 * groups + head_inputs * heads + tiles) + anchors,
             phases * 2 * tiles,
         )
     } else {
@@ -352,7 +356,14 @@ fn run_refresh_client(
             phases,
         )
     };
-    let inputs = read_residual_fixture(slots, vectors, if packed_inputs { 2.0 } else { 1.0 })?;
+    let bound = if block.2 {
+        32.0
+    } else if packed_inputs {
+        2.0
+    } else {
+        1.0
+    };
+    let inputs = read_residual_fixture(slots, vectors, bound)?;
     let mut output = vec![f64::NAN; outputs * slots];
     // The inherited pipes connect exactly one trusted local evaluator.
     let status = unsafe {
@@ -370,6 +381,7 @@ fn run_refresh_client(
             phases,
             block.0,
             block.1,
+            block.2,
         )
     };
     if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
@@ -384,7 +396,7 @@ fn run_refresh_evaluator(
     plan_fd: i32,
     resident_kv: bool,
     phases: usize,
-    block: (u32, u32),
+    block: (u32, u32, bool),
 ) -> Result<(), &'static str> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err("refresh evaluator requires binary input and output pipes");
@@ -398,6 +410,7 @@ fn run_refresh_evaluator(
             phases,
             block.0,
             block.1,
+            block.2,
         )
     } != 0
     {
@@ -423,7 +436,11 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|mode| mode == "refresh-client-v1" || mode == "refresh-evaluator-v1")
     {
-        let mut block = (0, 0);
+        let evaluator_centered = args.last().is_some_and(|arg| arg == "--evaluator-centered");
+        if evaluator_centered {
+            args.pop();
+        }
+        let mut block = (0, 0, false);
         if let Some(shape) = args
             .last()
             .and_then(|arg| arg.to_str()?.strip_prefix("--attention-block="))
@@ -437,11 +454,15 @@ fn main() -> ExitCode {
                         && (1..=2).contains(&groups)
                         && heads % groups == 0 =>
                 {
-                    block = (heads, groups);
+                    block = (heads, groups, evaluator_centered);
                 }
                 _ => return finish(Err("invalid packed attention block geometry")),
             }
             args.pop();
+        } else if evaluator_centered {
+            return finish(Err(
+                "evaluator-centered scores require a packed attention block",
+            ));
         }
         let two_decodes = args.last().is_some_and(|arg| arg == "--two-decodes");
         if two_decodes {

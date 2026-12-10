@@ -47,6 +47,28 @@ def reciprocal(a, u, iterations):
     return result
 
 
+def bounded_reciprocal(a, u, iterations, lower, upper):
+    """Return a scaled Chebyshev reciprocal, public scale, and relative error bound.
+
+    The encrypted u is already scaled to [2*lower/(lower+upper),
+    2*upper/(lower+upper)]. The quotient uses the Chebyshev doubling
+    identity to guarantee |u * result / scale - 1| <= error in clear
+    arithmetic, without encrypted divisions.
+    """
+    residual = a.add_plain(a.negate(u), 1.0)
+    amplitude = (upper - lower) / (upper + lower)
+    at_zero = 1.0
+    result = a.add_plain(residual, at_zero)
+    for _ in range(1, iterations):
+        amplitude = amplitude**2 / 2
+        at_zero = at_zero**2 - amplitude
+        residual = a.add_plain(a.multiply(residual, residual), -amplitude)
+        result = a.multiply(result, a.add_plain(residual, at_zero))
+    amplitude = amplitude**2 / 2
+    factor = at_zero**2 - amplitude
+    return result, factor, amplitude / factor
+
+
 def normalize(a, x, width, iterations, *, squared_probabilities=False):
     scaled = double_to(a, x, width) if squared_probabilities else a.multiply_plain(x, 1 / width)
     inverse = reciprocal(a, row_sum(a, scaled, width), iterations)

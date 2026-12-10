@@ -503,6 +503,24 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   per phase for both outputs. These are local measurements excluding
   evaluation-key and plan bytes from the operator counts.
 
+  The evaluator-centered comparison keeps the checkpoint, dense O, and
+  resident K/V schedule. It subtracts the active row mean on encrypted
+  scores, then approximates a quarter-exponential over centered scores in
+  `[-9, 13]`. Two normalized squares and a final reciprocal yield the
+  attention weights. Public denominator intervals and a scaled Chebyshev
+  reciprocal bound the approximation without an encrypted comparison or
+  intermediate refresh. The fixture checks the score interval independently;
+  the evaluator accepts encrypted Q/K/V without consuming fixture-derived
+  shifts, anchors, or feature gains. This profile uses 25 Q/K towers and
+  six V towers on the same context and key profile.
+
+  The 128-channel two-head control passed all 24,576 terminal slots with
+  worst signed error `4.71e-6` and squared error `1.33e-7`. It ran in
+  117.97 seconds locally, sampled 5.26 GiB aggregate RSS, and recorded
+  zero swap growth. Centering must leave inactive lanes at zero before
+  the polynomial powers: zeroing only the coefficients for those lanes
+  does not prevent their powers from amplifying CKKS noise.
+
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted

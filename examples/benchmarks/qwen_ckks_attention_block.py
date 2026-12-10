@@ -9,7 +9,7 @@ from time import perf_counter
 import numpy as np
 
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
-from examples.benchmarks.openfhe_refresh_roles import run_roles
+from examples.benchmarks.openfhe_refresh_roles import BLOCK_SCORE_TOWERS, BLOCK_VALUE_TOWERS, run_roles
 from examples.benchmarks.qwen_ckks_backend_residual import (
     CHECKPOINT_TOKENS,
     SLOTS,
@@ -19,11 +19,13 @@ from examples.benchmarks.qwen_ckks_backend_residual import (
 from pllm.runtime.ckks_diagonal_chain import (
     CONTEXT_CKKS_ATOL,
     FEATURES,
+    MEAN_CENTERED_SCORE_RANGE,
     OUTPUT_DEPTH,
     POSITIONS,
     ROWS,
     attention_context,
     dense_projection_diagonals,
+    mean_centered_attention_context,
     pack_attention_anchor,
     pack_attention_operands,
     pack_diagonal_zero,
@@ -55,24 +57,22 @@ def balanced_operands(q, k):
     return q * np.repeat(gain, q.shape[1] // k.shape[1], axis=0), k / gain
 
 
-def block_fixture(qkv, inputs, weights):
+def block_fixture(qkv, inputs, weights, *, evaluator_centered=False):
     q, k, v = (array.astype(np.float64) for array in qkv)
     heads, groups = q.shape[1], k.shape[1]
     grouped = np.arange(heads) // (heads // groups)
-    query, key = balanced_operands(q, k)
+    # Fixed gains preserve QK and bound packing magnitude without looking
+    # at the prompt, forecasting decode rows or measuring feature extrema.
+    query, key = (q * 8, k / 8) if evaluator_centered else balanced_operands(q, k)
     fixture, plans, expected = [], [], []
     for ordinal, (rows, prefix) in enumerate(TWO_DECODE_SHAPES):
         start = prefix - rows
         keep = np.arange(prefix) <= np.arange(start, prefix)[:, None]
-        scores = np.einsum("rhd,phd->hrp", q[start:prefix], (k[:prefix] - k[:1])[:, grouped]) / math.sqrt(FEATURES)
-        maxima = np.max(np.where(keep, scores, -np.inf), axis=2)
-        centered = scores - maxima[:, :, None]
-        if np.min(centered[:, keep]) < -SCORE_RANGE:
-            raise ValueError("checkpoint scores exceed the shifted polynomial profile")
-        # exp(score/2) = exp(4 * (score/8 + 1.25) - 5). Pack the
-        # base offset and the private maximum as one encrypted operand.
-        offsets = 1.25 - maxima / 8
-        probabilities = np.where(keep, np.exp(np.where(keep, centered, 0)), 0)
+        # Clear arithmetic here is the independent oracle and numeric
+        # fixture check. The evaluator-centered request never carries it.
+        scores = np.einsum("rhd,phd->hrp", q[start:prefix], k[:prefix, grouped]) / math.sqrt(FEATURES)
+        maxima = np.max(np.where(keep, scores, -np.inf), axis=2, keepdims=True)
+        probabilities = np.where(keep, np.exp(np.where(keep, scores - maxima, 0)), 0)
         denominator = probabilities.sum(axis=-1, keepdims=True)
         probabilities /= denominator
         heads_out = np.einsum("hrp,phd->rhd", probabilities, v[:prefix, grouped]).reshape(rows, -1)
@@ -85,11 +85,25 @@ def block_fixture(qkv, inputs, weights):
         packed = block.reshape(heads // 2, SLOTS)
         expected.append((packed, np.square(packed)))
 
-        program = PackedSchedule(SLOTS, OUTPUT_DEPTH + 2, score_shift=True)
-        result = attention_context(
-            program, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES,
-            score_shift=3, exponential=EXPONENTIAL, row_scale=lambda active: 2 / (active + 1),
-        )
+        if evaluator_centered:
+            means = np.where(keep, scores, 0).sum(axis=-1, keepdims=True) / keep.sum(axis=-1, keepdims=True)
+            centered = (scores - means)[:, keep]
+            lower, upper = MEAN_CENTERED_SCORE_RANGE
+            if centered.min() < lower or centered.max() > upper:
+                raise ValueError("checkpoint scores exceed the mean-centered polynomial profile")
+            program = PackedSchedule(SLOTS, BLOCK_SCORE_TOWERS, value_towers=BLOCK_VALUE_TOWERS)
+            result = mean_centered_attention_context(program, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES)
+        else:
+            anchored = scores - scores[:, :, :1]
+            anchored_maxima = np.max(np.where(keep, anchored, -np.inf), axis=2)
+            if (anchored - anchored_maxima[:, :, None])[:, keep].min() < -SCORE_RANGE:
+                raise ValueError("checkpoint scores exceed the shifted polynomial profile")
+            offsets = 1.25 - anchored_maxima / 8
+            program = PackedSchedule(SLOTS, OUTPUT_DEPTH + 2, score_shift=True)
+            result = attention_context(
+                program, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES,
+                score_shift=3, exponential=EXPONENTIAL, row_scale=lambda active: 2 / (active + 1),
+            )
         plans.append(program.encode(result, output_towers=3))
 
         dummy = query[start:prefix, 0]
@@ -99,14 +113,17 @@ def block_fixture(qkv, inputs, weights):
                 ordinal=ordinal, slots=SLOTS, resident=True, shapes=TWO_DECODE_SHAPES,
             )
             fixture.extend((packed_k, packed_v))
-            if ordinal == 0:
+            if ordinal == 0 and not evaluator_centered:
                 fixture.append(pack_attention_anchor(key[0, group], SLOTS))
         for head, group in enumerate(grouped):
             packed_q, _, _ = pack_attention_operands(
                 query[start:prefix, head], key[start:prefix, group], v[start:prefix, group],
-                1 / (4 * math.sqrt(FEATURES)), ordinal=ordinal, slots=SLOTS, resident=True, shapes=TWO_DECODE_SHAPES,
+                1 / ((8 if evaluator_centered else 4) * math.sqrt(FEATURES)),
+                ordinal=ordinal, slots=SLOTS, resident=True, shapes=TWO_DECODE_SHAPES,
             )
-            fixture.extend((packed_q, pack_score_shift(offsets[head], SLOTS, ordinal=ordinal, shapes=TWO_DECODE_SHAPES)))
+            fixture.append(packed_q)
+            if not evaluator_centered:
+                fixture.append(pack_score_shift(offsets[head], SLOTS, ordinal=ordinal, shapes=TWO_DECODE_SHAPES))
         for tile in range(heads // 2):
             residual = inputs[start:prefix, tile * 2 * FEATURES:(tile + 1) * 2 * FEATURES]
             first, second = np.split(residual, 2, axis=1)
@@ -115,7 +132,7 @@ def block_fixture(qkv, inputs, weights):
     return np.asarray(fixture, dtype="<f8").tobytes(), plan, np.asarray(expected)
 
 
-def benchmark(checkpoint, probe, *, head_count=None):
+def benchmark(checkpoint, probe, *, head_count=None, evaluator_centered=False):
     started = perf_counter()
     (qkv, inputs, weights), staging = checkpoint_layer(checkpoint, TWO_DECODE_SHAPES[-1][1], full_attention=True)
     if head_count is not None:
@@ -123,10 +140,11 @@ def benchmark(checkpoint, probe, *, head_count=None):
         qkv = q[:, :head_count], k[:, :1], v[:, :1]
         inputs, weights = inputs[:, :head_count * FEATURES], weights[:head_count * FEATURES, :head_count * FEATURES]
     heads, groups = qkv[0].shape[1], qkv[1].shape[1]
-    fixture, plan, expected = block_fixture(qkv, inputs, weights)
+    fixture, plan, expected = block_fixture(qkv, inputs, weights, evaluator_centered=evaluator_centered)
     memory = {}
     output = run_roles(probe, fixture, packed_plan=plan, resident_kv=True, two_decodes=True,
-                       attention_block=(heads, groups), timeout=900, resource_report=memory)
+                       attention_block=(heads, groups), evaluator_centered=evaluator_centered,
+                       timeout=900, resource_report=memory)
     actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
     errors = np.max(np.abs(actual - expected), axis=(2, 3))
     if not np.all(errors <= CONTEXT_CKKS_ATOL):
@@ -138,7 +156,12 @@ def benchmark(checkpoint, probe, *, head_count=None):
         "query_heads": heads,
         "kv_heads": groups,
         "hidden_channels": heads * FEATURES,
-        "score_stabilization": "client-computed row maximum, encrypted before sending",
+        "score_stabilization": (
+            "evaluator-computed encrypted row mean and staged normalization" if evaluator_centered
+            else "client-computed row maximum, encrypted before sending"
+        ),
+        "qk_input_towers": BLOCK_SCORE_TOWERS if evaluator_centered else OUTPUT_DEPTH + 2,
+        "context_towers": 3,
         "tolerance": CONTEXT_CKKS_ATOL,
         "results": [
             {"rows": rows, "causal_prefix": prefix, "slots_checked_per_output": expected[phase, 0].size,
@@ -156,8 +179,10 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--openfhe-probe", type=Path, required=True)
     parser.add_argument("--two-head-control", action="store_true", help="run only the first dense 128×128 tile")
+    parser.add_argument("--evaluator-centered", action="store_true", help="stabilize scores without a client shift")
     args = parser.parse_args()
-    report = benchmark(args.checkpoint, args.openfhe_probe.resolve(), head_count=2 if args.two_head_control else None)
+    report = benchmark(args.checkpoint, args.openfhe_probe.resolve(), head_count=2 if args.two_head_control else None,
+                       evaluator_centered=args.evaluator_centered)
     print(json.dumps(report, indent=2, allow_nan=False))
 
 

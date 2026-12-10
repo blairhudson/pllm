@@ -16,6 +16,11 @@ GiB = 1 << 30
 PACKED_REFRESH_RSS_BASIS = 6 * GiB
 REFRESH_RSS_CAP = 8 * GiB
 REFRESH_HOST_RESERVE = GiB
+BLOCK_SCORE_TOWERS = 25
+BLOCK_VALUE_TOWERS = 6
+# The wide plan allows 240 live RNS towers versus 206 in the measured
+# baseline block. Round the 34 MiB delta up for wider operation scratch.
+BLOCK_WIDE_WORKING_ALLOWANCE = 64 << 20
 
 
 def packed_refresh_memory_quote(fixture_bytes, plan_bytes, *, retained_bytes=0):
@@ -179,7 +184,7 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 
 
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
-              two_decodes=False, attention_block=None, timeout=90, resource_report=None):
+              two_decodes=False, attention_block=None, evaluator_centered=False, timeout=90, resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
@@ -197,18 +202,25 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
             raise ValueError("two decodes require admitted packed plans")
         mode.append("--two-decodes")
     retained_bytes = 0
+    if evaluator_centered and attention_block is None:
+        raise ValueError("evaluator-centered scores require a packed attention block")
     if attention_block is not None:
         heads, groups = attention_block
         if not (resident_kv and two_decodes and 2 <= heads <= 14 and heads % 2 == 0
                 and 1 <= groups <= 2 and heads % groups == 0):
             raise ValueError("invalid resident packed attention block")
         mode.append(f"--attention-block={heads}:{groups}")
+        if evaluator_centered:
+            mode.append("--evaluator-centered")
         # Each RNS tower is 1 MiB (two 65536-coefficient polynomials).
-        # Raw K/V, anchor and an update per group (16 towers each); each
-        # output tile can retain signed (4 towers) and squared (3 towers)
-        # replies for all three phases, plus a 2-tower accumulation.
-        # Include the projection's seven baby rotations and running sum.
-        retained_bytes = (4 * groups * 16 + heads // 2 * (3 * (4 + 3) + 2) + 8 * 3) << 20
+        # Price raw K/V and an update per group plus the baseline anchor.
+        cache_towers = groups * (BLOCK_SCORE_TOWERS + BLOCK_VALUE_TOWERS if evaluator_centered else 3 * 16)
+        cache_towers += BLOCK_SCORE_TOWERS if evaluator_centered else 16
+        # The dense projection keeps seven baby rotations and a running
+        # sum. Each tile holds an accumulation and both outputs per phase.
+        retained_bytes = (cache_towers + heads // 2 * (3 * (4 + 3) + 2) + 8 * 3) << 20
+        if evaluator_centered:
+            retained_bytes += BLOCK_WIDE_WORKING_ALLOWANCE
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
     monitor = None

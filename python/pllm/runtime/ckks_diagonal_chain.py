@@ -9,7 +9,15 @@ import numpy as np
 
 from .ckks_diagonal_attention import FEATURES, POSITIONS
 from .ckks_reference import packed_diagonal_linear, square_chain_base_correction, sum_rotated
-from .ckks_softmax import NEXUS_DENOMINATOR, THOR_EXP, polynomial, reciprocal, repeated_square
+from .ckks_softmax import (
+    NEXUS_DENOMINATOR,
+    THOR_EXP,
+    bounded_reciprocal,
+    double_to,
+    polynomial,
+    reciprocal,
+    repeated_square,
+)
 from .seal_frames import validate_frame
 
 ROWS = 4
@@ -32,6 +40,15 @@ NEXUS_RECIPROCAL_ITERATIONS = 3
 # At the fixed 2**40 plaintext scale, the last two masked coefficients can
 # encode as zero. On |score / 2| <= 1, their combined omission is below 2.3e-11.
 EXP_COEFFICIENTS = THOR_EXP[:14]
+MEAN_CENTERED_SCORE_RANGE = (-9, 13)
+# Degree-10 Chebyshev interpolation of exp(4*x) over [-9/16, 13/16],
+# converted to the power basis. Relative error stays below 2.5e-5.
+_QUARTER_EXP = (
+    0.9999972770859022, 3.999978260329782, 8.000356451962695,
+    10.667593795783619, 10.658928373631866, 8.52397714760734,
+    5.750302103568089, 3.2771627067124807, 1.4166558832970073,
+    0.739854088286195, 0.557185226603454,
+)
 _ROW = np.arange(ROWS)
 _DIAGONAL = np.arange(POSITIONS)
 _KEY = (_DIAGONAL[:, None] + _ROW) % POSITIONS
@@ -173,6 +190,68 @@ def _finish_context(a, context, rows, projected, projection_diagonals):
         return packed_diagonal_linear(a, context, terms)
     mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
     return a.multiply_plain(context, _repeat(a, mask.astype(float)))
+
+
+def _doubling_sum(a, value, stages):
+    for steps in stages:
+        shifted = value
+        for step in steps:
+            shifted = a.rotate(shifted, step)
+        value = a.add(value, shifted)
+    return value
+
+
+def _diagonal_sum(a, value):
+    # Rotations 4 and 16 suffice for the 4→8→16 slot steps.
+    return _doubling_sum(a, value, ((ROWS,), (ROWS, ROWS), (4 * ROWS,)))
+
+
+def _bounded_scale(a, value, coefficient):
+    exponent = max(0, math.frexp(coefficient)[1] - 1)
+    return a.multiply_plain(double_to(a, value, 1 << exponent), _repeat(a, coefficient / 2**exponent))
+
+
+def _normalized_square(a, weights, iterations, lower, upper):
+    inverse, factor, error = bounded_reciprocal(a, _diagonal_sum(a, weights), iterations, lower, upper)
+    # With at most six entries, sum(p²) is between sum(p)²/6 and sum(p)².
+    low, high = (1 - error)**2 / 6, (1 + error)**2
+    # Scale the squared numerator in parallel with the reciprocal.
+    square = _bounded_scale(a, a.multiply(weights, weights), 2 / ((low + high) * factor**2))
+    return a.multiply(square, a.multiply(inverse, inverse)), low, high
+
+
+def mean_centered_attention_context(a, query, key, value, *, ordinal, shapes):
+    """Packed causal attention using only encrypted Q/K/V and public shapes.
+
+    Q carries the causal mask and 1/(16*sqrt(head_width)). This profile
+    covers up to six visible keys and mean-centered scores in [-9, 13].
+    The output occupies diagonal zero; the consumer masks the other lanes.
+    """
+    rows, prefix = shapes[ordinal]
+    if not 1 <= rows <= ROWS or not rows <= prefix <= 6:
+        raise ValueError("rows or keys exceed the mean-centered CKKS layout")
+    active, mask = _layout(rows, prefix)
+    product = a.multiply(query, key)
+    # Sum 8×8 features using only rotations present in the refresh map.
+    _, feature, group = ROTATIONS
+    partial = _doubling_sum(a, product, ((feature,), (2 * feature,), (2 * feature, 2 * feature)))
+    scores = _doubling_sum(a, partial, ((group,), (2 * group,), (4 * group,)))
+    # Keep the mean out of inactive slots before taking powers. Their
+    # centered scores need not satisfy the active interval, and multiplying
+    # by zero after taking powers is too late to avoid CKKS noise growth.
+    negative_mean = a.multiply_plain(_diagonal_sum(a, scores), _repeat(a, np.where(mask, -1 / active, 0)))
+    centered = a.add(scores, negative_mean)
+    # Jensen gives mean(exp(s/4)) >= 1; the secant on [-9, 13]
+    # bounds it above by 10.613. Include the polynomial error in both.
+    lower, upper = 0.999975, 10.613 * 1.000025
+    scale = 2 / (lower + upper)
+    coefficients = [_repeat(a, np.where(mask, c * scale / active, 0)) for c in _QUARTER_EXP]
+    quarter = polynomial(a, centered, coefficients)
+    half, lower, upper = _normalized_square(a, quarter, 2, lower, upper)
+    weights, lower, upper = _normalized_square(a, half, 3, lower, upper)
+    inverse, factor, _ = bounded_reciprocal(a, _diagonal_sum(a, weights), 4, lower, upper)
+    weighted = _diagonal_sum(a, a.multiply(weights, value))
+    return a.multiply(_bounded_scale(a, weighted, 1 / factor), inverse)
 
 
 def attention_context(a, query, key, value, *, ordinal, nexus=False, base_correction=1.0,

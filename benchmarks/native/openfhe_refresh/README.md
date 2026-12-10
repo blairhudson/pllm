@@ -198,13 +198,20 @@ The driver checks them only after both roles exit successfully. The oracle
 uses exact causal softmax and dense matrix multiplication and compares both
 outputs, including padding. `--two-head-control` runs a 128-channel submatrix.
 
-The client stages float32 Q/K/V and RoPE, computes the private row maxima,
-and sends encrypted shifts. The evaluator runs the attention polynomial on
-the shifted scores and receives only the public projection diagonals and
-packed arithmetic plan in clear. Inputs and both decode tokens are fixed in
-advance. This is a local attention-block experiment with client-side score
-stabilization; it does not run QKV projection or RMSNorm under encryption,
-evaluate the MLP, or generate tokens.
+Add `--evaluator-centered` to derive each active row's mean under encryption
+and use staged normalization to limit the exponential range. This profile
+uses 25 Q/K towers and six V towers; the packed plan admits at most 144
+operations and 240 live RNS towers before key setup. It sends no score
+shifts or K anchors. The default comparison uses client-computed encrypted
+row-max shifts and a prefill K anchor.
+
+Both profiles stage float32 Q/K/V and RoPE on the client. The evaluator
+receives the public projection diagonals and packed arithmetic plan in
+clear. The benchmark independently checks the numeric range of its fixed
+fixture; the evaluator does not prove that arbitrary inputs stay in range.
+Inputs and both decode tokens are fixed in advance. The experiment does not
+run QKV projection or RMSNorm under encryption, evaluate the MLP, or
+generate tokens.
 
 Run the shared residual experiment:
 

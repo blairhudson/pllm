@@ -10,10 +10,12 @@ from pllm.runtime.ckks_reference import sum_rotated
 
 
 class PackedSchedule:
-    def __init__(self, slots, input_towers, *, score_shift=False):
+    def __init__(self, slots, input_towers, *, score_shift=False, value_towers=None):
         self.encoder = SimpleNamespace(slot_count=lambda: slots)
         self.slots = slots
         self.towers = [input_towers] * 3
+        if value_towers is not None:
+            self.towers[2] = value_towers
         if score_shift:
             self.towers.append(input_towers - 1)
         self.records = []
