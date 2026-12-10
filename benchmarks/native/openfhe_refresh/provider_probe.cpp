@@ -216,8 +216,8 @@ CryptoContext<DCRTPoly> refresh_context(const RefreshProfile& profile, uint32_t 
     return context;
 }
 
-uint32_t inspect_refresh_profile(uint64_t* limbs, bool precision) {
-    const auto context = refresh_context(refresh_profile(precision));
+uint32_t copy_public_basis(const CryptoContext<DCRTPoly>& context, uint64_t* limbs) {
+    require_no_evaluation_keys();
     const auto crypto = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& qp = crypto->GetParamsQP();
     size_t index = 0;
@@ -228,13 +228,16 @@ uint32_t inspect_refresh_profile(uint64_t* limbs, bool precision) {
     return qp->GetModulus().GetMSB();
 }
 
+constexpr uint32_t composed_ring = 131072;
 constexpr uint32_t composed_towers = 36;
+constexpr RefreshProfile composed_profile{FLEXIBLEAUTO, 60, 57, 2, 54};
+constexpr RefreshProfile continuation_profile{FLEXIBLEAUTO, 60, 43, 2, 73};
+constexpr RefreshProfile continuation_extra_tower_profile{FLEXIBLEAUTO, 60, 42, 2, 74};
 
 CryptoContext<DCRTPoly> prepare_refresh_context(bool precision, bool reduced = false, bool bootstrap = true,
-                                               bool composed = false) {
-    constexpr RefreshProfile composed_profile{FLEXIBLEAUTO, 60, 57, 2, 54};
+                                                bool composed = false) {
     auto context = composed
-        ? refresh_context(composed_profile, 131072, refresh_slots, HEStd_128_classic, composed_towers)
+        ? refresh_context(composed_profile, composed_ring, refresh_slots, HEStd_128_classic, composed_towers)
         : (reduced ? refresh_context(refresh_profile(precision), refresh_smoke_ring, refresh_smoke_slots, HEStd_NotSet)
                    : refresh_context(refresh_profile(precision)));
     context->Enable(PKE);
@@ -1399,7 +1402,26 @@ extern "C" uint32_t pllm_openfhe_inspect_refresh_profile(uint64_t* limbs, std::s
         return 0;
     }
     try {
-        return inspect_refresh_profile(limbs, precision);
+        return copy_public_basis(refresh_context(refresh_profile(precision)), limbs);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Public parameter check only: do not enable encryption, key generation or FHE.
+extern "C" uint32_t pllm_openfhe_inspect_continuation_profile(uint64_t* limbs, std::size_t words,
+                                                            bool extra_tower) noexcept {
+    const auto& profile = extra_tower ? continuation_extra_tower_profile : continuation_profile;
+    const uint32_t towers = extra_tower ? 54 : 53;
+    if (limbs == nullptr || words != 2 * profile.qp_limbs) {
+        return 0;
+    }
+    try {
+        return copy_public_basis(refresh_context(profile, composed_ring, refresh_slots, HEStd_128_classic, towers),
+                                 limbs);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 0;

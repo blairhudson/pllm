@@ -28,6 +28,11 @@ enum UnaryMode {
 unsafe extern "C" {
     fn pllm_openfhe_check_ingress(slots: *const f64, decoded: *mut f64, count: usize) -> i32;
     fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize, precision: bool) -> u32;
+    fn pllm_openfhe_inspect_continuation_profile(
+        limbs: *mut u64,
+        words: usize,
+        extra_tower: bool,
+    ) -> u32;
     fn pllm_openfhe_inspect_refresh_plan(indices: *mut u32, count: usize, precision: bool) -> i32;
     fn pllm_openfhe_check_refresh_public_setup(precision: bool) -> i32;
     fn pllm_openfhe_stream_refresh_keys(
@@ -116,29 +121,62 @@ fn inspect_profile(precision: bool) -> Result<(), &'static str> {
     let qp_bits = unsafe {
         pllm_openfhe_inspect_refresh_profile(basis.as_mut_ptr().cast(), basis.len() * 2, precision)
     };
-    if qp_bits == 0 || qp_bits > 1747 {
+    print_public_basis(basis, RING, Q_LIMBS, qp_bits, 1747)
+}
+
+fn inspect_continuation_profile(extra_tower: bool) -> Result<(), &'static str> {
+    let (q_limbs, scale_bits) = if extra_tower { (54, 42) } else { (53, 43) };
+    let p_limbs = 20;
+    let ring = 131072;
+    let mut basis = vec![[0_u64; 2]; q_limbs + p_limbs];
+    // C++ checks the fixed shape before writing one modulus/root pair per limb.
+    let qp_bits = unsafe {
+        pllm_openfhe_inspect_continuation_profile(
+            basis.as_mut_ptr().cast(),
+            basis.len() * 2,
+            extra_tower,
+        )
+    };
+    print_public_basis(basis, ring, q_limbs, qp_bits, 3523)?;
+    let key_bytes = 2 * 2 * (q_limbs + p_limbs) as u64 * ring * size_of::<u64>() as u64;
+    println!(
+        "continuation: scale_bits={scale_bits}, hybrid_digits=2, \
+         coefficient_bytes_per_key={key_bytes}, bootstrap_tables=false, keys_generated=false"
+    );
+    Ok(())
+}
+
+fn print_public_basis(
+    basis: Vec<[u64; 2]>,
+    ring: u64,
+    q_limbs: usize,
+    qp_bits: u32,
+    limit_bits: u32,
+) -> Result<(), &'static str> {
+    if qp_bits == 0 || qp_bits > limit_bits {
         return Err("Qwen profile did not pass the 128-bit classical parameter check");
     }
+    let p_limbs = basis.len() - q_limbs;
     let mut seen = BTreeSet::new();
     for &[modulus, root] in &basis {
-        if modulus < 2 || modulus % (2 * RING) != 1 || !seen.insert(modulus) || root >= modulus {
+        if modulus < 2 || modulus % (2 * ring) != 1 || !seen.insert(modulus) || root >= modulus {
             return Err("Qwen profile returned an invalid modulus or root");
         }
         let mut power = u128::from(root);
-        for _ in 0..RING.ilog2() {
+        for _ in 0..ring.ilog2() {
             power = (power * power) % u128::from(modulus);
         }
         if power != u128::from(modulus - 1) {
             return Err("Qwen profile root has the wrong cyclotomic order");
         }
     }
-    println!("profile: ring={RING}, q={Q_LIMBS}, p={p_limbs}, qp_bits={qp_bits}, limit_bits=1747");
+    println!("profile: ring={ring}, q={q_limbs}, p={p_limbs}, qp_bits={qp_bits}, limit_bits={limit_bits}");
     println!("basis,index,modulus,root");
     for (index, [modulus, root]) in basis.into_iter().enumerate() {
-        let (basis, index) = if index < Q_LIMBS {
+        let (basis, index) = if index < q_limbs {
             ("Q", index)
         } else {
-            ("P", index - Q_LIMBS)
+            ("P", index - q_limbs)
         };
         println!("{basis},{index},{modulus},{root}");
     }
@@ -596,6 +634,8 @@ fn main() -> ExitCode {
     let result = match mode {
         Some("ingress") if !precision => check_ingress(),
         Some("profile") => inspect_profile(precision),
+        Some("continuation-profile") if !precision => inspect_continuation_profile(false),
+        Some("continuation-profile-extra-tower") if !precision => inspect_continuation_profile(true),
         Some("refresh-plan") => inspect_refresh_plan(precision),
         Some("refresh-public-setup") => check_refresh_public_setup(precision),
         Some("refresh-keygen-setup") => stream_refresh_keys(true, precision),
@@ -604,7 +644,8 @@ fn main() -> ExitCode {
         Some("refresh-smoke") => check_refresh_smoke(precision),
         Some("residual-add-v1") if !precision => check_residual(),
         _ => Err("usage: pllm-openfhe-refresh-probe \
-              <ingress|profile|refresh-plan|refresh-public-setup|refresh-keygen-setup|\
+              <ingress|profile|continuation-profile|continuation-profile-extra-tower|\
+               refresh-plan|refresh-public-setup|refresh-keygen-setup|\
                refresh-key-stream-v1|refresh-key-import-v1|refresh-smoke|residual-add-v1> [--precision]"),
     };
     finish(result)

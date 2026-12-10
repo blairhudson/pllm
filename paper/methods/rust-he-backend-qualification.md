@@ -632,6 +632,65 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   residual still needs a continuation profile to feed encrypted
   post-attention RMSNorm and MLP.
 
+  **Leveled continuation control (planned native execution).** The no-key
+  OpenFHE probe admitted both `N=131072` profiles with 4,096 slots and two
+  HYBRID digits: 53 Q and 20 P limbs at 43-bit scale (`QP=3497` bits), and
+  54 Q and 20 P at 42-bit scale (`QP=3487` bits), against a 3,523-bit
+  128-bit classical parameter limit. Neither quote generated keys or
+  bootstrap tables.
+
+  Start at 53 towers: input RMSNorm (9), QKV/RoPE (1), Q/K repack (1),
+  attention (22), dense O (1), post-attention RMSNorm (9), parallel
+  gate/up (1), SiLU (5), gate/up product (1), and down (1) consume 51
+  towers. The final addition joins the residual at two towers. The O
+  output already packs 128 features at stride 32, so the MLP needs no
+  layout rescale. SiLU evaluates on `gate/3`, produces `SiLU(gate)/2`,
+  and folds the factor of two into down weights. A clear slot-rounding
+  screen gave inverse-RMS and SiLU errors of `3.79e-7` and `5.62e-7` or
+  less at both scales. Prefer the higher-precision 43-bit scale for
+  this exact depth; the 42-bit profile leaves one additional tower.
+  Neither screen represents FFT, key-switch, scale-alignment, or trained
+  propagation error.
+
+  The control uses eight resident rotation keys (`-32, 1, 4, 32, 64,
+  256, 512, 2048`) and one relinearization key. Lower logical rotations
+  `16` and `1024` to four applications of `4` and two of `512`,
+  respectively, in the evaluator so the 136-operation attention wire
+  plan stays unchanged in size. Include repack keys `-32`, `1`, and
+  `2048`; MLP BSGS reuses `32` and `256`. Client streams one 292 MiB key
+  at a time; evaluator retains a single 2,628 MiB map. No bootstrapping
+  tables. The quote charges both public contexts (640 MiB from no-key
+  peaks rounded up), native transient scratch (1,024 MiB, including HYBRID
+  decomposition and accumulators, alignment clones, and simultaneous
+  client work), 1,586 MiB of live ciphertext coefficients, driver
+  overhead, and two copies of 101.76 MiB of public tables plus fixture
+  buffers. Within the evaluator's single operation, the two extended
+  digits and two extended accumulators alone cost up to 292 MiB.
+  Key generation retires before ciphertext evaluation; the quote
+  prices the larger of those live sets plus shared owners. With the
+  existing 25% margin the 43-bit estimate is 7,764.39 MiB, plus the
+  unchanged 1 GiB host reserve (42-bit estimate: 7,856.89 MiB plus
+  reserve). This is a sizing estimate. Keep the existing aggregate RSS,
+  host-pressure/headroom, and zero-swap checks; measure staging and
+  native peaks separately.
+
+  Use local BF16 Qwen2.5-0.5B-Instruct revision
+  `7ae557604adf67be50417f59c2c2f167def9a775`, layer 0, full 896-channel
+  input embeddings, first two query heads and first K/V head (width
+  64), the leading 128×128 O weight submatrix, first 128 post-attention
+  RMSNorm weights, and leading 128×128 gate/up/down submatrices
+  (trained intermediate width 4,864). Four prefill tokens followed by
+  two single-token resident decodes use tokens `9707, 11, 1495, 0,
+  198, 785`. Before roles start, verify scaled RMS energies and gate
+  ranges against the public polynomial envelopes and check an
+  independent float64 softmax/SwiGLU oracle. Only client decrypts the
+  three terminal tiles; compare all 12,288 slots at `5e-5`, including
+  padding. Native wiring still needs profile-specific per-level scale
+  admission, shifted tower schedules and liveness accounting, composed
+  rotations, and a dense MLP handoff; the reusable packed arithmetic
+  and checkpoint-free quote are available via
+  `python -m examples.benchmarks.openfhe_ckks_continuation --quote-control 43`.
+
   An OpenMP build held the checkpoint, packed schedule, and admission
   limits fixed. On the same binary, the two-head control took
   643.93 s at one thread and 305.86 s at four threads (2.11× speedup).
