@@ -6,7 +6,11 @@ Candidate: `Qwen/Qwen2.5-0.5B-Instruct` at
 layer 0's MLP down projection and residual add, `layer.0.mlp_residual`. The
 repository pins that revision and records a full checkpoint inventory digest in
 `tests/test_checkpoint_pin.py`; that digest is not a pin for the individual
-gamma tensor. No trained config or tensor bytes were inspected for this work.
+gamma tensor. The source-only comparison experiment
+`benchmarks/research/sigma_source_rmsnorm.py` pins the config and the ordered
+1,792 original BF16 gamma bytes separately. The local tensor bytes have SHA-256
+`4e108f6b8790ef9cfcec937bad3e8d318c4f90b2ea82a842ddaa0fe72451791c`;
+the local config matches the config hash in the repository inventory.
 
 `rms_norm_source_reference.admit_rms_norm_source` lowers exact, locally
 supplied config bytes through the ordinary semantic adapter and checks the
@@ -20,6 +24,14 @@ coefficient bytes are signed little-endian i16 `floor(gamma * 4096)`. Private,
 nonfinite, out-of-range, wrong-width and differently encoded weights refuse.
 The reader verifies bytes against the supplied pin; it does not establish the
 caller's trust, attest Hub provenance or authorize any runtime role.
+
+The optional `NormHandoffPin` checks the expected residual producer in both
+semantic phases before reading gamma. Its commitment binds the source pin,
+producer ID, actual rounded energy and quantized gamma digest. It identifies
+two distinct arithmetic schedules: FP32 RMS with BF16 casts before and after
+gamma for the checkpoint reference, and signed Q12 floors before and after
+gamma for the protected approximation. This is an independently pinned public
+expectation. It does not authenticate a live producer or certify its range.
 
 Tests use a distinct generated source ID, two layers of Qwen-shaped metadata,
 and a single generated vector saved as Safetensors, with no checkpoint pin
@@ -73,10 +85,19 @@ does not compare against original floating activations or checkpoint outputs.
 fixed-link routing still uses the legacy one-code producer. There is no
 authenticated runtime handoff for the source pin, rounded checkpoint epsilon
 or a proof that the protected predecessor at this Qwen site fits the signed
-Q12 input envelope. The managed schedule would need to carry the actual guard
-and source-bound gamma without inheriting the generated identity. An
-independent checkpoint-faithful oracle must account for
-the model's cast and gamma multiplication order; the separate
-`benchmarks/research/decoder_numeric_reference.py` BF16 oracle illustrates why
-the cast before gamma is observable. The ideal fixed-point oracle here cannot
-certify Qwen numerical parity. No trained execution or activation is implied.
+Q12 input envelope. The generated process adapter takes clear gate, up and
+residual operands in `Dealer::prepare`; replacing fixture weights there would
+still give the dealer trained prompt-derived operands. The live path needs
+consuming, role-local producer backing, with no reconstruction at admission.
+Its range proof must cover the complete dot products, residual and first
+floor, or use a protected range check with an explicitly approved release
+contract. Observed clear row extrema cannot serve as the proof.
+
+The trained gamma reaches `3.25` (`13312` in Q12), outside the existing
+generated gamma admission bound. The managed schedule must bind the actual
+guard and source-bound gamma, and derive the product bound from the admitted
+positive energy range. The source-only experiment compares the two cast orders
+on generated rows with trained gamma; it can run from the repository root
+with `python -m benchmarks.research.sigma_source_rmsnorm <snapshot>`. Neither
+that comparison nor the fixed-point enclosure certifies trained request
+parity or enables activation.

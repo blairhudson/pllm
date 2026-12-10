@@ -15,7 +15,8 @@ from safetensors.numpy import save_file
 from pllm.runtime import checkpoint_shards, source_io
 from pllm.runtime.delegated_source import _MetadataTensorStore
 from pllm.runtime.rms_norm_source_reference import (
-    NormEpsilonError, NormSourceError, NormSourcePin, admit_rms_norm_source,
+    NormEpsilonError, NormHandoffPin, NormSourceError, NormSourcePin,
+    admit_rms_norm_source,
 )
 from pllm.runtime.safetensors_store import SafeTensorStore
 from pllm.sources import _tiny_model_config
@@ -42,11 +43,11 @@ def _pin(config, raw, *, dtype="BF16", weight=WEIGHT, site=SITE):
 
 
 def _fixture(tmp_path, *, dtype="BF16", epsilon=b"1.000000e-6", values=None,
-             actual_key=WEIGHT):
+             actual_key=WEIGHT, model_dtype="bfloat16"):
     config = _tiny_model_config()
     config.update(hidden_size=WIDTH, num_hidden_layers=2, num_attention_heads=14,
                   num_key_value_heads=2, head_dim=64, intermediate_size=4864,
-                  rms_norm_eps="epsilon-token")
+                  rms_norm_eps="epsilon-token", torch_dtype=model_dtype)
     config = json.dumps(config).encode().replace(b'"epsilon-token"', epsilon)
     if values is None:
         values = np.resize([1, -1 / 8192, 1 / 8192, -8, 0.0, -0.0, 1.125], WIDTH)
@@ -55,6 +56,52 @@ def _fixture(tmp_path, *, dtype="BF16", epsilon=b"1.000000e-6", values=None,
     (tmp_path / "config.json").write_bytes(config)
     save_file({actual_key: tensor}, tmp_path / "model.safetensors")
     return config, raw
+
+
+def _handoff(pin, *, predecessor="layer.0.mlp_residual", guard=15032, gamma=None):
+    if gamma is None:
+        expected = (4096, -1, 0, -32768, 0, 0, 4608)
+        gamma = struct.pack("<896h", *(expected[i % len(expected)] for i in range(WIDTH)))
+    manifest = (
+        f'["{pin.commitment}","{predecessor}",{guard},"fp32-rms-bf16-before-gamma-bf16-after",'
+        f'"signed-floor-q12-before-gamma-signed-floor-q12-after","{hashlib.sha256(gamma).hexdigest()}"]'
+    )
+    digest = hashlib.sha256(b"pllm.rms-norm-source-handoff.v1\0" + manifest.encode()).hexdigest()
+    return NormHandoffPin(predecessor, digest)
+
+
+def test_handoff_binds_residual_producer_and_ordered_arithmetic(tmp_path):
+    config, raw = _fixture(tmp_path)
+    pin = _pin(config, raw)
+    handoff = _handoff(pin)
+    reference = admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin, handoff=handoff)
+    assert reference.handoff == handoff
+    assert reference.rounded_epsilon_energy == 15032
+
+
+def test_handoff_rejects_another_residual_even_with_valid_digest(tmp_path):
+    config, raw = _fixture(tmp_path)
+    pin = _pin(config, raw)
+    handoff = _handoff(pin, predecessor="layer.0.attn_residual")
+    with pytest.raises(NormSourceError, match="predecessor"):
+        admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin, handoff=handoff)
+
+
+@pytest.mark.parametrize("tensor_dtype,model_dtype", [("BF16", "float32"), ("F32", "bfloat16")])
+def test_handoff_rejects_unsupported_cast_source(tmp_path, tensor_dtype, model_dtype):
+    config, raw = _fixture(tmp_path, dtype=tensor_dtype, model_dtype=model_dtype)
+    pin = _pin(config, raw, dtype=tensor_dtype)
+    with pytest.raises(NormSourceError, match="cast order"):
+        admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin, handoff=_handoff(pin))
+
+
+@pytest.mark.parametrize("substitution", [{"guard": 1}, {"gamma": bytes(2 * WIDTH)}])
+def test_handoff_rejects_numeric_substitution(tmp_path, substitution):
+    config, raw = _fixture(tmp_path)
+    pin = _pin(config, raw)
+    with pytest.raises(NormSourceError, match="handoff commitment"):
+        admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin,
+                              handoff=_handoff(pin, **substitution))
 
 
 @pytest.mark.parametrize("dtype", ["BF16", "F16", "F32"])

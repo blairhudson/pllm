@@ -23,6 +23,8 @@ _MAX_ENERGY = _WIDTH * (1 << 19) ** 2
 _CUSTODY = "public:dealer,evaluator-0,evaluator-1"
 _QUANTIZER = "signed-i16-le-floor-q12"
 _ROUNDING = "nearest-ties-even-sum-q24"
+_CHECKPOINT_CAST_ORDER = "fp32-rms-bf16-before-gamma-bf16-after"
+_PROTECTED_CAST_ORDER = "signed-floor-q12-before-gamma-signed-floor-q12-after"
 
 
 class NormSourceError(ValueError):
@@ -49,11 +51,20 @@ class NormSourcePin:
 
 
 @dataclass(frozen=True, slots=True)
+class NormHandoffPin:
+    """Trusted public expectations for a residual-to-normalization edge."""
+
+    predecessor: str
+    commitment: str
+
+
+@dataclass(frozen=True, slots=True)
 class NormSourceReference:
     pin: NormSourcePin
     exact_epsilon_energy: Fraction
     rounded_epsilon_energy: int
     gamma_q12_le: bytes
+    handoff: NormHandoffPin | None = None
 
 
 def _epsilon(value: object) -> Fraction:
@@ -73,13 +84,16 @@ def _epsilon(value: object) -> Fraction:
 
 
 def admit_rms_norm_source(
-    config: bytes, store: SafeTensorStore, pin: NormSourcePin,
+    config: bytes, store: SafeTensorStore, pin: NormSourcePin, *,
+    handoff: NormHandoffPin | None = None,
 ) -> NormSourceReference:
     """Bind a flat HF decoder config and one ordered public gamma vector.
 
     The owner supplies the independently pinned exact config and tensor hashes.
     Revision is bound into that commitment; this reader does not attest Hub
-    provenance or accept this profile as a native runtime schedule.
+    provenance or accept this profile as a native runtime schedule. The
+    optional handoff pins the semantic producer edge and both cast orders;
+    neither the pin nor the returned reference proves private values in range.
     """
     if (not all(type(part) is str and part for part in
                 (pin.source, pin.revision, pin.site, pin.weight, pin.dtype, pin.custody,
@@ -114,12 +128,20 @@ def admit_rms_norm_source(
     if not 0 < rounded_energy < (1 << 50) - _MAX_ENERGY:
         raise NormEpsilonError("rounded epsilon leaves the positive ring50 energy domain")
 
+    if handoff is not None and (
+        type(handoff.predecessor) is not str or not handoff.predecessor
+        or pin.dtype != "BF16" or type(document) is not dict
+        or document.get("torch_dtype") != "bfloat16"
+    ):
+        raise NormSourceError("unsupported RMSNorm handoff source or cast order")
+
     try:
         plan = lower_model(config, batch=1, max_input_tokens=2, max_new_tokens=1).to_dict()
     except ValueError as exc:
         raise NormSourceError("cannot lower RMSNorm source config") from exc
     for phase in ("prefill", "decode"):
-        sites = [op for op in plan[phase]["operations"] if op["id"] == pin.site]
+        operations = plan[phase]["operations"]
+        sites = [op for op in operations if op["id"] == pin.site]
         if len(sites) != 1:
             raise NormSourceError("RMSNorm site absent or ambiguous")
         site = sites[0]
@@ -130,6 +152,12 @@ def admit_rms_norm_source(
             raise NormSourceError("RMSNorm semantic contract differs from its pin")
         if _epsilon(attrs.get("epsilon")) != epsilon:
             raise NormEpsilonError("semantic epsilon differs from the exact source value")
+        if handoff is not None:
+            producers = [op for op in operations if op["id"] == handoff.predecessor]
+            if (site["inputs"] != [handoff.predecessor] or len(producers) != 1
+                    or producers[0]["operator"] != "residual_add"
+                    or producers[0]["output_shape"] != site["output_shape"]):
+                raise NormSourceError(f"RMSNorm predecessor differs from its {phase} pin")
 
     try:
         raw = store.read_float_vector_bytes(pin.weight, width=_WIDTH, dtype=pin.dtype)
@@ -142,5 +170,14 @@ def admit_rms_norm_source(
     codes = np.floor(np.frombuffer(raw, dtype=FLOAT_DTYPES[pin.dtype]).astype(np.float64) * _Q12)
     if not np.all((codes >= -32768) & (codes <= 32767)):
         raise NormSourceError("RMSNorm gamma outside the signed i16 floor-Q12 domain")
-    return NormSourceReference(pin, exact_energy, rounded_energy,
-                               struct.pack(f"<{_WIDTH}h", *map(int, codes)))
+    gamma = struct.pack(f"<{_WIDTH}h", *map(int, codes))
+    if handoff is not None:
+        manifest = [pin.commitment, handoff.predecessor, rounded_energy,
+                    _CHECKPOINT_CAST_ORDER, _PROTECTED_CAST_ORDER, hashlib.sha256(gamma).hexdigest()]
+        commitment = hashlib.sha256(
+            b"pllm.rms-norm-source-handoff.v1\0"
+            + json.dumps(manifest, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        ).hexdigest()
+        if commitment != handoff.commitment:
+            raise NormSourceError("RMSNorm handoff commitment differs from its pin")
+    return NormSourceReference(pin, exact_energy, rounded_energy, gamma, handoff)
