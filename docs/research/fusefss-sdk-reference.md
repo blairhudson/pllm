@@ -1050,12 +1050,24 @@ HF_HUB_OFFLINE=1 uv run --no-sync python examples/papers/fusefss_qwen_minimal.py
   --private-feedback --output target/fusefss-qwen-1-plus-2-local.json
 ```
 
-This route requires at least 24 GiB available at launch, 16 GiB during the
-run, at most 8 GiB sampled aggregate RSS, zero additional swapouts, and the
-ordinary native disk/transport admission. Its topology quote reserved
-35.041 GB disk and 58.89 MiB transport; the 64 MiB cap was unchanged.
-The qualification host refused launch with 9.96 GiB available. The trained
-request remains unqualified. The generated native control extrapolates to
+For this exact 1+2 workload, the native metadata estimate is 4,107,871,120
+bytes at 25% allocation slack. The launch floor is 5 GiB, including the
+256 MiB oracle allowance and about 0.92 GiB extra headroom. The oracle retires
+before the topology starts; the independent 1 GiB ongoing floor covers the
+821,574,224-byte native margin and about 0.24 GiB extra headroom. The same
+Darwin availability identity, normal pressure, 8 GiB sampled aggregate RSS
+limit, and zero additional swapouts apply throughout.
+
+Use an absolute, writable `TMPDIR` for the shared Python/Rust scratch volume.
+Before the pinned cache lookup the launcher admits one maximum Q12 source
+(8 GiB) plus the 2 GiB free-space reserve there. The native topology then
+qualifies and retires its single source owner before freshly pricing and
+admitting three Q12 sources, two tapes, two replay guards and the 2 GiB
+reserve before child launch. Historical pricing was 35.041 GB disk and
+58.89 MiB transport; the 64 MiB cap is unchanged. The 151.5 GB metadata
+ceiling is not a full-topology price. The old 24 GiB floor refused launch
+with 9.96 GiB available. The trained request remains unqualified. The
+generated native control extrapolates to
 roughly 56 minutes locally before source import and retirement. Separately,
 the material bound alone implies roughly 60 minutes of dealer upload at a
 shared 40 Mbps; this is a bandwidth estimate, not a shaped WAN result.

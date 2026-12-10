@@ -367,7 +367,7 @@ def test_ordinary_response_target_reaches_shared_memory_gate(experiment, monkeyp
     monkeypatch.setattr("pllm.metrics.benchmark_memory", admission)
     target = BenchmarkTarget.response(experiment, scenario=Scenario.cold(max_output_tokens=3))
     meter = NS(inputs={"prompt": "hello"}, details={}, directory=tmp_path,
-               sampling=NS(repetitions=1, warmups=0, memory_bytes=8 << 30))
+               sampling=NS(repetitions=1, warmups=0, memory_bytes=8 << 30, resource_policy=None))
     with pytest.raises(TargetUnavailable, match="topology_memory_limit"):
         execute_target(target, meter)
     assert len(calls) == 1

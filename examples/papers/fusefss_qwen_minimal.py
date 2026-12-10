@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -54,33 +55,63 @@ def experiment_for(model):
 
 def benchmark_private_feedback(*, timeout, output):
     from pllm.metrics import BenchmarkCase, BenchmarkSuite, BenchmarkTarget, Sampling, Scenario
-    from pllm.metrics.benchmark_runner import _environment, benchmark_suite
-    from pllm.runtime.fss_benchmark_audit import pinned_snapshot, trained_resource_policy
+    from pllm.metrics.benchmark_runner import _ExecutionEpisode, _environment, benchmark_suite
+    from pllm.runtime.fss_benchmark_audit import (
+        ORACLE_RSS_BYTES, estimated_continuation_resource_policy, pinned_snapshot,
+    )
 
     case = BenchmarkCase("pinned-literal-1-plus-2", BenchmarkTarget.response(
         qwen_checked_tensor_private_feedback(), scenario=Scenario.cold(max_output_tokens=2),
         backend="native", local_dispatch=True, expected_input_tokens=1, expected_output_tokens=2,
     ))
     sampling = Sampling(processes=1, repetitions=1, warmups=0, timeout_seconds=timeout,
-                        memory_bytes=8 << 30, resource_policy=trained_resource_policy())
+                        memory_bytes=8 << 30, resource_policy=estimated_continuation_resource_policy())
     suite = BenchmarkSuite((case,), sampling=sampling, name="fusefss-qwen-private-feedback")
 
     def setup(entry):
+        import tempfile
+        from pllm.deployment.network import NetworkError
+        from pllm.deployment.resources import reserve_incremental_disk
         from pllm.runtime.benchmark_memory import BenchmarkMemoryError
+        from pllm.runtime.source_io import _DECODER_SOURCE_BYTES
 
         scope = entry.scope
         scope.observe(launch=True)  # Before even the pinned cache lookup.
-        snapshot = pinned_snapshot()
-        script = Path(__file__).with_name("fusefss_qwen_oracle.py").resolve()
-        child = scope.launch(subprocess.Popen, [sys.executable, "-I", str(script)],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             env=_environment(sampling.threads))
-        stdout, _ = scope.communicate(child, str(snapshot).encode(), timeout=120)
-        scope.retire()
-        if child.returncode != 0 or len(stdout) > 4096:
-            raise RuntimeError("pinned FuseFSS oracle failed")
+        # Python topology admission and Rust tempfile must price the same
+        # directory. Python can fall back if TMPDIR is unset or unusable.
+        native_tmp = Path(os.environ.get("TMPDIR", ""))
+        try:
+            directory = Path(tempfile.gettempdir()).resolve(strict=True)
+            if not native_tmp.is_absolute() or native_tmp.resolve(strict=True) != directory:
+                raise ValueError("native scratch directory differs")
+        except (OSError, ValueError, RuntimeError) as error:
+            raise NetworkError("DISK_OBSERVATION_UNAVAILABLE") from error
+
+        # Before opening the checkpoint its exact contract is unknown. Fund the
+        # decoder's maximum single Q12 source plus the ordinary disk reserve on
+        # the native scratch volume. Full graph admission follows qualification.
+        with reserve_incremental_disk(2 * _DECODER_SOURCE_BYTES,
+                                      directory=directory, minimum_free_bytes=2 << 30):
+            snapshot = pinned_snapshot()
+            script = Path(__file__).with_name("fusefss_qwen_oracle.py").resolve()
+            episode = _ExecutionEpisode(scope)
+            try:
+                child = scope.launch(subprocess.Popen, [sys.executable, "-I", str(script)],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     env=_environment(sampling.threads))
+                stdout, _ = scope.communicate(child, str(snapshot).encode(), timeout=120)
+                if child.returncode != 0 or len(stdout) > 4096:
+                    raise RuntimeError("pinned FuseFSS oracle failed")
+                episode.returned(stdout)
+            except BaseException as error:
+                episode.failed(error)
+                raise
+            finally:
+                # The read-only oracle creates no Q12 backing; its supervised
+                # retirement attempt comes before releasing the preflight charge.
+                episode.cleanup()
         oracle = json.loads(stdout)
-        if not 0 < oracle["rss_peak_bytes"] <= 256 << 20:
+        if not 0 < oracle["rss_peak_bytes"] <= ORACLE_RSS_BYTES:
             raise BenchmarkMemoryError("pinned FuseFSS oracle exceeded its RSS allowance")
         first, second = oracle["states"]
         if first["prefix"] != [9707] or second["prefix"] != [9707, first["selected"]]:
@@ -126,12 +157,16 @@ def main(argv=None):
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--private-feedback", action="store_true",
                         help="Benchmark the one-token literal 'Hello' through two private selections.")
+    parser.add_argument("--estimated-memory", action="store_true",
+                        help=argparse.SUPPRESS)  # Compatibility with earlier launch commands.
     parser.add_argument("--timeout", type=int, help="Ordinary benchmark timeout in seconds.")
     args = parser.parse_args(argv)
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
     if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.estimated_memory and not args.private_feedback:
+        parser.error("--estimated-memory requires --private-feedback")
 
     if args.private_feedback:
         run = benchmark_private_feedback(timeout=args.timeout or 5400, output=args.output)

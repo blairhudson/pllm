@@ -278,11 +278,16 @@ def execute_response(p, m):
     field = "prompts" if scenario.kind == "sequence" else "prompt"
     exact = None
     exact_options = {}
+    priced_continuation = False
     if "fss_expected_ids" in inputs:
-        from .fss_benchmark_audit import ExactContinuation, active_exact_check, trained_resource_policy
+        from .fss_benchmark_audit import (
+            ExactContinuation, active_exact_check, admits_continuation_resource_policy,
+            continuation_quote_fits, estimated_continuation_resource_policy,
+        )
 
-        if m.sampling.resource_policy != trained_resource_policy():
+        if not admits_continuation_resource_policy(m.sampling):
             raise TargetUnavailable("fss_trained_resource_policy_required", status="blocked")
+        priced_continuation = m.sampling.resource_policy == estimated_continuation_resource_policy()
         deadline = float(os.environ.pop("_PLLM_BENCHMARK_WORK_DEADLINE", "nan"))
         now = time.monotonic()
         if not math.isfinite(deadline) or deadline > now + m.sampling.timeout_seconds:
@@ -383,6 +388,8 @@ def execute_response(p, m):
     m.details["topology_admission"] = admission
     if not admission["admitted"]:
         raise TargetUnavailable("topology_memory_limit", status="blocked")
+    if priced_continuation and not continuation_quote_fits(m.sampling.resource_policy, admission):
+        raise TargetUnavailable("fss_continuation_quote_exceeds_policy", status="blocked")
     m.admit(128 << 20)
     refusal = None
 

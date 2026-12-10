@@ -932,9 +932,9 @@ def _prepare_suite(suite, inputs, output, *, _private_force=False):
                for case in suite.cases if case.target.kind == "response"
                or inputs is not None and case.name in inputs}
     if _requires_exact_response(suite, inputs):
-        from pllm.runtime.fss_benchmark_audit import trained_resource_policy
-        if suite.sampling.resource_policy != trained_resource_policy():
-            raise ValueError("exact FuseFSS response requires the trained benchmark resource policy")
+        from pllm.runtime.fss_benchmark_audit import admits_continuation_resource_policy
+        if not admits_continuation_resource_policy(suite.sampling, cases=len(suite.cases)):
+            raise ValueError("exact FuseFSS response requires the pinned benchmark resource policy")
     if any(not isinstance(v, Mapping) for v in inputs.values()) or len(canonical(inputs)) > 16 << 20:
         raise ValueError("private suite inputs must be bounded mappings")
     if output is not None and _private_force:
