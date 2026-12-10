@@ -161,8 +161,59 @@ supervision. Estimated raw payloads: three 58 MiB evaluation keys, 21 MiB
 source and 18 MiB output, or 213 MiB if all overlap. Serialization overhead,
 context, key setup and evaluation scratch are additional. The forward
 packet below measured up to 619.17 MiB group RSS for different work; there
-are no native timings or RSS measurements for this control. No reciprocal,
-forward export, PBS, checkpoint or trained claim is part of the packet.
+is no direct performance comparison. No reciprocal, forward export, PBS,
+checkpoint or trained claim is part of the packet.
+
+#### Native evidence: `d9266af5`
+
+The exact detached arm64 checkout passed the reference (0.060 s), pinned
+CMake 3.31.10 configuration (0.238 s), and serial Release build
+(AppleClang 21.0.0, 11.796 s, 1,441,841,152 B sampled group RSS).
+The positive arm passed the predeclared input and final metadata checks
+and the private `2^-13` check on all four logical lanes against
+`(11705/4096,0,0,0)`. No output metadata was chosen from the sample.
+
+| Arm | Exit | Wall (s) | Peak sampled group RSS (B) |
+| --- | ---: | ---: | ---: |
+| Positive | 0 | 2.184 | 814,432,256 |
+| Fixture | 1 | 0.860 | 402,063,360 |
+| Recipe | 1 | 0.861 | 402,079,744 |
+| Request | 1 | 0.822 | 402,063,360 |
+| Layout | 1 | 0.838 | 402,538,496 |
+| Context | 1 | 0.908 | 402,259,968 |
+| Malformed source | 1 | 0.804 | 402,194,432 |
+| Level | 1 | 1.527 | 814,284,800 |
+| Key | 1 | 1.509 | 814,366,720 |
+| Scale | 1 | 1.475 | 814,481,408 |
+| Slots | 1 | 1.501 | 814,399,488 |
+| Result | 1 | 1.686 | 819,773,440 |
+
+The positive evaluator was visible at samples from 1.271 to 1.725 s
+after launch; the owner was visible from 0.110 to 2.052 s. These are
+sample spans at roughly 0.11 s cadence, not operation timers. Group RSS
+sums launcher, owner and evaluator resident sizes on role arms and
+excludes host page cache. Peak positive live storage was 223,374,849 B
+logical / 223,383,552 B allocated. Logical file sizes were 1,675 B
+context, 22,023,321 B source, 121,646,241 B rotation keys, 60,824,841 B
+multiplication keys and 18,878,771 B result.
+
+The positive status requires the owner to complete its single decryption
+after evaluator reap and bundle unlink; the launcher emits status after
+owner reap and directory removal. All eleven faults had empty stdout and
+the exact fixed refusal on stderr. Six provenance faults refused before
+evaluator launch, four metadata faults used the evaluator's specific
+pre-serialization refusal, and the result fault refused at the digest
+gate after evaluator retirement. Those exit paths precede the only
+opening command; counts are established by the checked control paths,
+without a separate decryption tracer. No values, keys or ciphertext
+were published.
+
+Pressure stayed normal; minimum sampled free plus inactive memory was
+11,618,975,744 B and minimum free disk was 35,338,252,288 B.
+Swapouts stayed at 92,303,281 pages. No role or bundle remained; the
+detached checkout and disposable build were removed, and all 355
+installed OpenFHE file hashes matched. This validates one generated
+observed-error fixture only.
 
 ### Native evidence: `b62a826b`
 
