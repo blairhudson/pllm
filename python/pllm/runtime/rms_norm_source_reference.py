@@ -1,6 +1,7 @@
 """Source-bound width-896 RMSNorm reference admission; no execution authority."""
 
-from dataclasses import asdict, dataclass
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 import hashlib
@@ -29,6 +30,8 @@ _PROJECTION_PROFILE = "ring50-o-skip-q24:ring40-gated-down-q24:retained-signed-f
 _O_LAYOUT = "output-input"
 _DOWN_LAYOUT = "input-tile-256-output-input"
 _PHASES = ("prefill", "decode")
+_Q50_QUARTER = 1 << 48
+_Q40_QUARTER = 1 << 38
 
 
 class NormSourceError(ValueError):
@@ -111,6 +114,16 @@ class NormProjectionPin:
 
 
 @dataclass(frozen=True, slots=True)
+class ProjectionInputBounds:
+    """Reference metadata for ordered Q12 lanes, not a producer attestation."""
+
+    projection_commitment: str
+    phase: str
+    producer: str
+    lanes: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class NormProjectionReference:
     """Public row statistics and conditional arithmetic, without producer authority."""
 
@@ -118,6 +131,36 @@ class NormProjectionReference:
     # For each output row: (sum of negative codes, sum of positive codes).
     o_rows: tuple[tuple[int, int], ...]
     down_rows: tuple[tuple[int, int], ...]
+    o_q12_le: bytes = field(repr=False)
+
+    def ordered_q12_ranges(
+        self, *, phase: str, context: ProjectionInputBounds, skip: ProjectionInputBounds,
+        gate_bound: int, up_bound: int,
+    ) -> tuple[tuple[int, int], ...]:
+        """Prove conditional per-lane bounds against verified O coefficient order."""
+        if phase not in _PHASES:
+            raise NormSourceError("unknown projection range phase")
+        expected = self.pin.phases[_PHASES.index(phase)]
+        for bounds, producer, width in (
+            (context, expected.context, self.pin.o.shape[1]),
+            (skip, expected.skip, self.pin.o.shape[0]),
+        ):
+            if (not isinstance(bounds, ProjectionInputBounds)
+                    or bounds.projection_commitment != self.pin.commitment
+                    or bounds.phase != phase or bounds.producer != producer
+                    or len(bounds.lanes) != width):
+                raise NormSourceError("ordered projection input binding differs from its pin")
+            for interval in bounds.lanes:
+                _check_q12_input(interval, "ordered projection input")
+
+        # Both native Q12 context endpoints are <= 2^36 in magnitude;
+        # 8192 signed-i16 coefficients keep signed reductions within int64.
+        weights = np.frombuffer(self.o_q12_le, dtype="<i2").reshape(self.pin.o.shape)
+        lower, upper = np.asarray(context.lanes, dtype=np.int64).T
+        a, b = weights * lower, weights * upper
+        dots = zip(map(int, np.minimum(a, b).sum(axis=1)),
+                   map(int, np.maximum(a, b).sum(axis=1)), strict=True)
+        return self._floor_ranges(dots, skip.lanes, gate_bound, up_bound)
 
     def q12_ranges(
         self, *, context: tuple[int, int], skip: tuple[int, int],
@@ -130,30 +173,34 @@ class NormProjectionReference:
         check models the final add, not a direct narrowing of the O+skip row
         to a standalone RMSNorm input.
         """
-        quarter50 = 1 << 48
-        quarter40 = 1 << 38
-        _check_interval(context, -(quarter50 // _Q12), (quarter50 - 1) // _Q12,
-                        "attention context")
-        _check_interval(skip, -(quarter50 // _Q12), (quarter50 - 1) // _Q12,
-                        "lifted skip")
+        _check_q12_input(context, "attention context")
+        _check_q12_input(skip, "lifted skip")
+        dots = (
+            (pos * context[0] + neg * context[1], pos * context[1] + neg * context[0])
+            for neg, pos in self.o_rows
+        )
+        return self._floor_ranges(dots, (skip,) * len(self.o_rows), gate_bound, up_bound)
+
+    def _floor_ranges(
+        self, dots: Iterable[tuple[int, int]], skips: Iterable[tuple[int, int]],
+        gate_bound: int, up_bound: int,
+    ) -> tuple[tuple[int, int], ...]:
         if (type(gate_bound) is not int or not 1 <= gate_bound <= 48
                 or type(up_bound) is not int or not 1 <= up_bound <= 128):
             raise NormSourceError("gate/up declarations outside the native domain")
         gated = gate_bound * up_bound * _Q12
-        lift_lo, lift_hi = (code * _Q12 for code in skip)
         ranges = []
-        for (o_neg, o_pos), (d_neg, d_pos) in zip(self.o_rows, self.down_rows, strict=True):
-            dot = (o_pos * context[0] + o_neg * context[1],
-                   o_pos * context[1] + o_neg * context[0])
-            _check_interval(dot, -quarter50, quarter50 - 1, "O dot")
+        for dot, skip, (d_neg, d_pos) in zip(dots, skips, self.down_rows, strict=True):
+            lift_lo, lift_hi = (code * _Q12 for code in skip)
+            _check_interval(dot, -_Q50_QUARTER, _Q50_QUARTER - 1, "O dot")
             attention = (dot[0] + lift_lo, dot[1] + lift_hi)
-            _check_interval(attention, -quarter50, quarter50 - 1, "O plus skip")
+            _check_interval(attention, -_Q50_QUARTER, _Q50_QUARTER - 1, "O plus skip")
             down = (d_pos - d_neg) * gated
             _check_interval((-down, down), -(1 << 39) + 1, (1 << 39) - 1, "down dot")
-            _check_interval((-down, down), -quarter40 + 1, quarter40 - 1, "retained down")
-            _check_interval(attention, -quarter40 + 1, quarter40 - 1, "retained residual")
+            _check_interval((-down, down), -_Q40_QUARTER + 1, _Q40_QUARTER - 1, "retained down")
+            _check_interval(attention, -_Q40_QUARTER + 1, _Q40_QUARTER - 1, "retained residual")
             total = (attention[0] - down, attention[1] + down)
-            _check_interval(total, -quarter40 + 1, quarter40 - 1, "retained sum")
+            _check_interval(total, -_Q40_QUARTER + 1, _Q40_QUARTER - 1, "retained sum")
             floor = (total[0] // _Q12, total[1] // _Q12)
             _check_interval(floor, -(1 << 19), 1 << 19, "retained Q12 floor")
             ranges.append(floor)
@@ -164,6 +211,10 @@ def _check_interval(interval: tuple[int, int], lo: int, hi: int, site: str) -> N
     lower, upper = interval
     if type(lower) is not int or type(upper) is not int or not lo <= lower <= upper <= hi:
         raise NormSourceError(f"{site} outside the native envelope")
+
+
+def _check_q12_input(interval: tuple[int, int], site: str) -> None:
+    _check_interval(interval, -(_Q50_QUARTER // _Q12), (_Q50_QUARTER - 1) // _Q12, site)
 
 
 def _bind_projection_phase(
@@ -196,7 +247,7 @@ def _q12_codes(raw: bytes, dtype: str, site: str) -> np.ndarray:
     return codes.astype("<i2")
 
 
-def _projection_rows(store: SafeTensorStore, pin: NormMatrixPin) -> tuple[tuple[int, int], ...]:
+def _verified_projection(store: SafeTensorStore, pin: NormMatrixPin) -> np.ndarray:
     try:
         raw = store.read_float_tensor_bytes(pin.weight, shape=pin.shape, dtype=pin.dtype)
     except (TensorStoreError, SafetensorError, DelegatedSourceError, OSError) as exc:
@@ -210,6 +261,10 @@ def _projection_rows(store: SafeTensorStore, pin: NormMatrixPin) -> tuple[tuple[
         digest.update(matrix[:, first:first + tile].tobytes(order="C"))
     if digest.hexdigest() != pin.q12_sha256:
         raise NormSourceError("ordered Q12 projection bytes differ from their pin")
+    return matrix
+
+
+def _projection_rows(matrix: np.ndarray) -> tuple[tuple[int, int], ...]:
     # Matrix dimensions are bounded, so these sums cannot overflow int64.
     negative = np.minimum(matrix, 0).sum(axis=1, dtype=np.int64)
     positive = np.maximum(matrix, 0).sum(axis=1, dtype=np.int64)
@@ -407,7 +462,9 @@ def admit_rms_norm_source(
             raise NormSourceError("RMSNorm handoff commitment differs from its pin")
     reference = None
     if projections is not None:
+        o = _verified_projection(store, projections.o)
+        down = _verified_projection(store, projections.down)
         reference = NormProjectionReference(
-            projections, _projection_rows(store, projections.o), _projection_rows(store, projections.down),
+            projections, _projection_rows(o), _projection_rows(down), o.tobytes(order="C"),
         )
     return NormSourceReference(pin, exact_energy, rounded_energy, gamma, handoff, reference)

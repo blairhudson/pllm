@@ -265,3 +265,24 @@ authorized checkpoint read could then verify just O/down and derive those
 statistics from pinned codes. The first trained material gate still needs
 qualified protected producers to furnish the input certificates; reject
 before issuance if any certificate is missing or any envelope fails.
+
+### Ordered range reference
+
+The generated Python reference verifies both matrices and retains the verified
+O coefficient order. `ordered_q12_ranges` accepts complete ordered Q12 context
+and skip intervals named by the selected phase, producer and projection
+commitment. It computes the O interval from signed coefficient endpoints,
+lifts each skip once to Q24, and applies the same separate ring and final floor
+checks as the uniform reference. Down still uses the whole-unit native
+gate/up envelope and verified down row sums. A generated corner-enumeration
+oracle covers all 896 outputs, including a row where the ordered proof fits
+and the uniform proof refuses.
+
+These inputs are reference metadata. They do not authenticate a row, prove
+lane order at runtime, or authorize tighter ranges in the native consumer.
+The next trained handoff needs independently verified O/down pins, then
+producer-issued ordered context/skip evidence bound to the actual phase,
+request, row and one-use masks. The context proof must cover the trained
+head/key layout and retained V; the down proof still needs protected gate/up
+owners and exact casts. Native admission must refuse before material when
+any link is missing or out of range.

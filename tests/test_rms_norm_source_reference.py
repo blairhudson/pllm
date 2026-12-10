@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from decimal import Decimal, localcontext
 from fractions import Fraction
 import hashlib
+from itertools import product
 import json
 import math
 import struct
@@ -16,7 +17,7 @@ from pllm.runtime import checkpoint_shards, rms_norm_source_reference, source_io
 from pllm.runtime.delegated_source import _MetadataTensorStore
 from pllm.runtime.rms_norm_source_reference import (
     NormEpsilonError, NormHandoffPin, NormMatrixPin, NormProducerPin, NormProjectionPhase,
-    NormProjectionPin, NormSourceError, NormSourcePin,
+    NormProjectionPin, NormSourceError, NormSourcePin, ProjectionInputBounds,
     admit_rms_norm_source,
 )
 from pllm.runtime.safetensors_store import SafeTensorStore
@@ -184,6 +185,50 @@ def test_projection_certificate_refuses_intermediate_overrun_even_when_sum_fits(
     assert context * (2 * Q) + Q * skip == 0
     with pytest.raises(NormSourceError, match="O dot outside"):
         result.q12_ranges(context=(context, context), skip=(skip, skip), gate_bound=1, up_bound=1)
+
+
+def test_ordered_projection_bounds_match_integer_oracle_where_uniform_bounds_fail(tmp_path):
+    config, source, handoff, pin = _projection_fixture(tmp_path)
+    reference = admit_rms_norm_source(config, SafeTensorStore(tmp_path), source,
+                                      handoff=handoff, projections=pin).projections
+    phase = pin.phases[1]
+    big = 1 << 31
+    context = ProjectionInputBounds(
+        pin.commitment, phase.phase, phase.context,
+        ((big, big + 2), (2 * big + 1, 2 * big + 3)) + ((0, 0),) * (WIDTH - 2),
+    )
+    skip = ProjectionInputBounds(
+        pin.commitment, phase.phase, phase.skip, ((-2, -1),) + ((0, 0),) * (WIDTH - 1),
+    )
+    actual = reference.ordered_q12_ranges(phase="decode", context=context, skip=skip,
+                                          gate_bound=1, up_bound=1)
+    # Independent oracle: enumerate each relevant corner using the fixture's
+    # integer coefficients, without using row stats or interval helpers.
+    row0 = [(2 * c0 - c1 + Q * s) // Q
+            for c0, c1, s in product(*context.lanes[:2], skip.lanes[0])]
+    row1 = [(-g0 + 3 * g256) // Q for g0, g256 in product((-Q, Q), repeat=2)]
+    row2 = [sum(4 * Q * g for g in values) // Q for values in ((-Q,) * 16, (Q,) * 16)]
+    assert actual == tuple((min(row), max(row)) for row in (row0, row1, row2)) + (
+        (0, 0),
+    ) * (WIDTH - 3)
+    with pytest.raises(NormSourceError, match="retained Q12 floor"):
+        reference.q12_ranges(context=(0, 2 * big + 3), skip=(-2, 0), gate_bound=1, up_bound=1)
+
+    for wrong in (
+        None,
+        replace(context, phase="prefill"),
+        replace(context, producer=phase.gated),
+        replace(context, projection_commitment="0" * 64),
+        replace(context, lanes=context.lanes[:-1]),
+    ):
+        with pytest.raises(NormSourceError, match="ordered projection input binding"):
+            reference.ordered_q12_ranges(phase="decode", context=wrong, skip=skip,
+                                         gate_bound=1, up_bound=1)
+    with pytest.raises(NormSourceError, match="ordered projection input outside"):
+        reference.ordered_q12_ranges(
+            phase="decode", context=context, skip=replace(skip, lanes=((2, 1),) + skip.lanes[1:]),
+            gate_bound=1, up_bound=1,
+        )
 
 
 @pytest.mark.parametrize("override", [{"phase": "prefill"}, {"o": "layer.0.down_proj"}])
