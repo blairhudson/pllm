@@ -9,7 +9,9 @@ pub const GENERATED_ENERGY_GUARD: u64 = 15_032;
 
 mod control;
 mod owned;
+mod producer_range;
 mod source_producer;
+pub use producer_range::checked_projection_residual_range;
 pub use source_producer::{SourceProducer, SourceProducerPin};
 pub use owned::{LocalGeneratedEnergy, LocalGeneratedRequest};
 pub use control::{

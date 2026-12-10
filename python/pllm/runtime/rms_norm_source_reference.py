@@ -25,6 +25,7 @@ _QUANTIZER = "signed-i16-le-floor-q12"
 _ROUNDING = "nearest-ties-even-sum-q24"
 _CHECKPOINT_CAST_ORDER = "fp32-rms-bf16-before-gamma-bf16-after"
 _PROTECTED_CAST_ORDER = "signed-floor-q12-before-gamma-signed-floor-q12-after"
+_PRODUCER_CAST_ORDER = "signed-q12-by-q12-dot-q24-add-q24-floor-to-q12"
 
 
 class NormSourceError(ValueError):
@@ -56,6 +57,65 @@ class NormHandoffPin:
 
     predecessor: str
     commitment: str
+    producer: "NormProducerPin | None" = None
+
+
+@dataclass(frozen=True, slots=True)
+class NormProducerPin:
+    """Expected semantic edges and numeric schedule, without live authority."""
+
+    attention_residual: str
+    attention_inputs: tuple[str, str]
+    down_projection: str
+    down_input: str
+    down_weight: str
+    down_shape: tuple[int, int]
+    dot_shift: int
+    cast_order: str
+    commitment: str
+
+
+def _bind_producer(handoff: NormHandoffPin, operations: list, residual: dict) -> None:
+    pin = handoff.producer
+    assert pin is not None
+    if (pin.cast_order != _PRODUCER_CAST_ORDER or type(pin.dot_shift) is not int
+            or pin.dot_shift != 0):
+        raise NormSourceError("unsupported RMSNorm producer cast order")
+
+    def edge(edge_id):
+        matches = [op for op in operations if op["id"] == edge_id]
+        if len(matches) != 1:
+            raise NormSourceError("RMSNorm producer edge absent or ambiguous")
+        return matches[0]
+
+    attention = edge(pin.attention_residual)
+    down = edge(pin.down_projection)
+    upstream = edge(pin.down_input)
+    shape = residual["output_shape"]
+    if (residual["inputs"] != [pin.attention_residual, pin.down_projection]
+            or residual["attributes"].get("dropout") is not None
+            or attention["operator"] != "residual_add"
+            or len(pin.attention_inputs) != 2 or pin.attention_inputs[0] == pin.attention_inputs[1]
+            or attention["inputs"] != list(pin.attention_inputs)
+            or any(edge(input_id)["output_shape"] != shape for input_id in pin.attention_inputs)
+            or attention["attributes"].get("dropout") is not None
+            or down["operator"] != "linear" or down["inputs"] != [pin.down_input]
+            or down["attributes"].get("weight") != pin.down_weight
+            or down["attributes"].get("bias") is not None
+            or upstream["operator"] != "multiply"
+            or attention["output_shape"] != shape or down["output_shape"] != shape
+            or upstream["output_shape"][:-1] != shape[:-1]
+            or pin.down_shape != (shape[-1], upstream["output_shape"][-1])):
+        raise NormSourceError("RMSNorm semantic producer differs from its pin")
+
+    manifest = [handoff.commitment, pin.attention_residual, pin.attention_inputs, pin.down_projection,
+                pin.down_input, pin.down_weight, pin.down_shape, pin.dot_shift, pin.cast_order]
+    commitment = hashlib.sha256(
+        b"pllm.rms-norm-source-producer.v1\0"
+        + json.dumps(manifest, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+    if pin.commitment != commitment:
+        raise NormSourceError("RMSNorm producer commitment differs from its pin")
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +218,8 @@ def admit_rms_norm_source(
                     or producers[0]["operator"] != "residual_add"
                     or producers[0]["output_shape"] != site["output_shape"]):
                 raise NormSourceError(f"RMSNorm predecessor differs from its {phase} pin")
+            if handoff.producer is not None:
+                _bind_producer(handoff, operations, producers[0])
 
     try:
         raw = store.read_float_vector_bytes(pin.weight, width=_WIDTH, dtype=pin.dtype)

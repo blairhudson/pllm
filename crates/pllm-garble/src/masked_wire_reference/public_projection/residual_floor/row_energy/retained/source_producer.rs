@@ -156,7 +156,7 @@ impl SourceProducerPin {
         {
             return Err(Error::Context);
         }
-        let mut sum_bound = 0;
+        let mut bounds = [0; 2];
         let mut hash = Sha256::new()
             .chain_update(b"pllm.sigma.source-producer.q24-add-to-q12-floor.v1\0")
             .chain_update(self.source)
@@ -165,22 +165,27 @@ impl SourceProducerPin {
             .chain_update(gamma.digest())
             .chain_update(self.guard.to_le_bytes())
             .chain_update([N, OUTPUT_BITS, SHIFT]);
-        for (id, projection) in self.predecessors.into_iter().zip(projections) {
+        for ((id, projection), bound) in self
+            .predecessors
+            .into_iter()
+            .zip(projections)
+            .zip(&mut bounds)
+        {
             if projection.outputs != WIDTH {
                 return Err(Error::Domain);
             }
-            let bound = SIGNED_MAX - projection.residual_limit;
-            sum_bound += bound;
+            *bound = SIGNED_MAX - projection.residual_limit;
             hash = hash
                 .chain_update(id)
                 .chain_update(projection.digest)
                 .chain_update(bound.to_le_bytes());
         }
-        // The symmetric interval includes -2^31 exactly. Its positive
-        // endpoint is also inside the asymmetric Q24 preimage of BOUND.
-        if sum_bound >= QUARTER_RING || sum_bound > BOUND << SHIFT {
-            return Err(Error::Domain);
-        }
+        let [projection, residual] = bounds.map(|bound| {
+            let bound = i128::from(bound);
+            [-bound, bound]
+        });
+        super::producer_range::checked_residual_floor(projection, residual)?;
+        let sum_bound = bounds[0] + bounds[1];
         let limit = energy_limit(WIDTH, self.guard)?;
         Ok(hash
             .chain_update(sum_bound.to_le_bytes())

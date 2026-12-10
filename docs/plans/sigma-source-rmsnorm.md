@@ -125,11 +125,23 @@ ranges, observed extrema or a public pin as a substitute for the opaque rows.
 
 ## Remaining trained handoff
 
-The candidate residual is itself the earlier attention residual, rather than
-an independently gated projection. No authenticated protected producer yet
-supplies that edge in this native custody with a usable bound. The down
-projection also needs a range proof for its actual checkpoint coefficients
-and upstream private domain. A source profile that cannot prove both bounds
-must refuse; a protected check would require an explicit release contract.
-The existing clear-input generated process adapter cannot stand in for either
-trained edge. The source-backed route is not connected to trained execution.
+The optional producer pin checks both graphs before reading gamma. It binds
+the MLP add's semantic order `[attention residual, down projection]`, the
+attention add's ordered operands, the down input, weight key and shape, and
+the Q12-by-Q12 dot/Q24 add/Q12 floor schedule. Native ingress names its
+operands in `[projection, residual]` order. A runtime importer must make
+that mapping explicitly.
+
+The checked interval step multiplies each ordered coefficient by both input
+endpoints, adds signed row minima and maxima in checked i128, applies any
+declared dot floor, adds the Q24 residual, and checks the final signed Q12
+floor and quarter-ring envelope. Existing native ingress uses that same
+last check on intervals derived from complete native projections. The
+standalone dot step yields public arithmetic only: caller-supplied intervals
+cannot enter a material API or establish execution provenance.
+
+The real residual is the earlier attention residual. It still needs an
+authenticated role-local producer with a proven interval. The down projection
+still needs independently pinned checkpoint coefficient bytes and proven
+upstream ranges. A profile missing either must refuse. The source-backed
+route is not connected to trained execution.

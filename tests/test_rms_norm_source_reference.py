@@ -12,10 +12,10 @@ import numpy as np
 import pytest
 from safetensors.numpy import save_file
 
-from pllm.runtime import checkpoint_shards, source_io
+from pllm.runtime import checkpoint_shards, rms_norm_source_reference, source_io
 from pllm.runtime.delegated_source import _MetadataTensorStore
 from pllm.runtime.rms_norm_source_reference import (
-    NormEpsilonError, NormHandoffPin, NormSourceError, NormSourcePin,
+    NormEpsilonError, NormHandoffPin, NormProducerPin, NormSourceError, NormSourcePin,
     admit_rms_norm_source,
 )
 from pllm.runtime.safetensors_store import SafeTensorStore
@@ -77,6 +77,81 @@ def test_handoff_binds_residual_producer_and_ordered_arithmetic(tmp_path):
     reference = admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin, handoff=handoff)
     assert reference.handoff == handoff
     assert reference.rounded_epsilon_energy == 15032
+
+
+def _producer(handoff, **overrides):
+    fields = dict(
+        attention_residual="layer.0.attention_residual",
+        attention_inputs=("token_lookup", "layer.0.o_proj"),
+        down_projection="layer.0.down_proj",
+        down_input="layer.0.gated_multiply",
+        down_weight="model.layers.0.mlp.down_proj.weight",
+        down_shape=(896, 4864),
+        dot_shift=0,
+        cast_order="signed-q12-by-q12-dot-q24-add-q24-floor-to-q12",
+    )
+    fields.update(overrides)
+    manifest = json.dumps([handoff.commitment, *fields.values()], separators=(",", ":")).encode()
+    digest = hashlib.sha256(b"pllm.rms-norm-source-producer.v1\0" + manifest).hexdigest()
+    return NormProducerPin(**fields, commitment=digest)
+
+
+def test_handoff_binds_ordered_residual_and_down_projection(tmp_path):
+    config, raw = _fixture(tmp_path)
+    pin = _pin(config, raw)
+    handoff = _handoff(pin)
+    handoff = replace(handoff, producer=_producer(handoff))
+    reference = admit_rms_norm_source(config, SafeTensorStore(tmp_path), pin, handoff=handoff)
+    assert reference.handoff == handoff
+
+
+def test_producer_rejects_decode_only_residual_reordering(tmp_path, monkeypatch):
+    config, raw = _fixture(tmp_path)
+    pin = _pin(config, raw)
+    handoff = _handoff(pin)
+    plan = rms_norm_source_reference.lower_model(
+        config, batch=1, max_input_tokens=2, max_new_tokens=1,
+    ).to_dict()
+    residual = next(op for op in plan["decode"]["operations"] if op["id"] == handoff.predecessor)
+    residual["inputs"].reverse()
+
+    class ReorderedPlan:
+        def to_dict(self):
+            return plan
+
+    monkeypatch.setattr(rms_norm_source_reference, "lower_model", lambda *a, **kw: ReorderedPlan())
+    with pytest.raises(NormSourceError, match="semantic producer"):
+        admit_rms_norm_source(
+            config, SafeTensorStore(tmp_path), pin,
+            handoff=replace(handoff, producer=_producer(handoff)),
+        )
+
+
+@pytest.mark.parametrize("override, message", [
+    ({"attention_inputs": ("layer.0.o_proj", "token_lookup")}, "semantic producer"),
+    ({"down_projection": "layer.0.o_proj"}, "semantic producer"),
+    ({"down_input": "layer.0.silu"}, "semantic producer"),
+    ({"down_weight": "foreign.weight"}, "semantic producer"),
+    ({"down_shape": (4864, 896)}, "semantic producer"),
+    ({"cast_order": "truncation-toward-zero"}, "cast order"),
+    ({"dot_shift": 1}, "cast order"),
+    ({}, "producer commitment"),
+])
+def test_producer_refuses_unproven_edges_and_casts_before_tensor_read(tmp_path, override, message):
+    config, raw = _fixture(tmp_path)
+    pin = _pin(config, raw)
+    handoff = _handoff(pin)
+    producer = _producer(handoff, **override)
+    if not override:
+        producer = replace(producer, commitment="0" * 64)
+
+    class NoTensorReads:
+        def read_float_vector_bytes(self, *args, **kwargs):
+            pytest.fail("producer must refuse before any tensor read")
+
+    with pytest.raises(NormSourceError, match=message):
+        admit_rms_norm_source(config, NoTensorReads(), pin,
+                              handoff=replace(handoff, producer=producer))
 
 
 def test_handoff_rejects_another_residual_even_with_valid_digest(tmp_path):
