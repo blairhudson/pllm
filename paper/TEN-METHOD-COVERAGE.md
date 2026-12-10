@@ -1163,7 +1163,7 @@ Evidence covers one generated decode row in-process per arm. No checkpoint,
 trained BFV, or separate-process security qualification.
 
 **Pinned CPU wide-codebook comparison (frozen, unrun).** Use clean
-`42616a6bc847ba2fcbc1cf65f8f72cf83c776126`, the existing publisher-attested
+`cd37006c72ccd1a003c4d3b79e116b73ba1d400d`, the existing publisher-attested
 K/RoPE source and the same isolated `7880d561` Python/wheel binding. Verify
 wheel SHA-256 `215154c77a1f45b9b060aa0227ac7a0ec3e0e885eb04f92832919cf3241b0d42`,
 installed `_native.abi3.so` SHA-256
@@ -1202,12 +1202,14 @@ Admission uses the existing clear diagnostic quote: 3,741,725,288 B at launch,
 including 988,097,824 B source backing within the 1,258,616,096 B staging
 charge, 16 MiB CPU scratch, 318,848,328 B margin and 2 GiB reserve. Retain
 2 GiB ongoing, 8 GiB sampled aggregate RSS, normal pressure and zero swap
-growth through publication. Accept the report only with a successful process
-exit and clean resource result: a post-link monitor refusal can leave an
-aggregate file under the shared publisher. Generated tests cover pin
-substitution, ties, exact zero, signed-bound refusals, final oracle mismatch
-and swap growth after report staging but before publication. Trained BFV
-remains gated regardless of the CPU comparison outcome.
+growth through the sealed report and final monitor sample. The controller
+stages the report in an owned private directory on the destination filesystem.
+Only after successful handoff does it atomically link the final path without
+replacement. Generated tests cover pin substitution, ties, exact zero,
+signed-bound refusals, final oracle mismatch, a swap veto after the private
+link, and a competing destination created at handoff. Veto leaves no public
+report; the exclusive link preserves the competing file. Trained BFV remains
+gated regardless of the CPU comparison outcome.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
