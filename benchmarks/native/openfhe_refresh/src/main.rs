@@ -40,6 +40,16 @@ unsafe extern "C" {
         output: *mut f64,
         output_words: usize,
     ) -> i32;
+    fn pllm_openfhe_refresh_client(
+        inputs: *const f64,
+        input_words: usize,
+        output: *mut f64,
+        output_words: usize,
+        send: i32,
+        receive: i32,
+        reduced: bool,
+    ) -> i32;
+    fn pllm_openfhe_refresh_evaluator(reduced: bool) -> i32;
 }
 
 fn check_ingress() -> Result<(), &'static str> {
@@ -250,10 +260,10 @@ fn check_refresh_smoke(precision: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn check_residual() -> Result<(), &'static str> {
+fn read_residual_fixture(slots: usize, max_abs: f64) -> Result<Vec<f64>, &'static str> {
     // Two full generated real-slot vectors per phase. Validate the full
     // fixture before creating the session and only write a complete reply.
-    let mut bytes = vec![0_u8; 2 * RESIDUAL_PHASES * RESIDUAL_SLOTS * size_of::<f64>()];
+    let mut bytes = vec![0_u8; 2 * RESIDUAL_PHASES * slots * size_of::<f64>()];
     let mut input = io::stdin().lock();
     input
         .read_exact(&mut bytes)
@@ -265,9 +275,17 @@ fn check_residual() -> Result<(), &'static str> {
         .chunks_exact(size_of::<f64>())
         .map(|word| f64::from_le_bytes(word.try_into().unwrap()))
         .collect();
-    if slots.iter().any(|&slot| !(-1.0..=1.0).contains(&slot)) {
-        return Err("residual fixture slot is outside [-1, 1]");
+    if slots
+        .iter()
+        .any(|&slot| !(-max_abs..=max_abs).contains(&slot))
+    {
+        return Err("residual fixture slot is outside the admitted range");
     }
+    Ok(slots)
+}
+
+fn check_residual() -> Result<(), &'static str> {
+    let slots = read_residual_fixture(RESIDUAL_SLOTS, 1.0)?;
     let mut output = vec![f64::NAN; RESIDUAL_PHASES * RESIDUAL_SLOTS];
     // Input and output are distinct buffers with the lengths passed below.
     let status = unsafe {
@@ -281,6 +299,46 @@ fn check_residual() -> Result<(), &'static str> {
     if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
         return Err("OpenFHE residual conformance failed");
     }
+    write_residual_output(output)
+}
+
+fn run_refresh_client(send: i32, receive: i32, reduced: bool) -> Result<(), &'static str> {
+    let slots = if reduced {
+        REFRESH_SMOKE_SLOTS
+    } else {
+        RESIDUAL_SLOTS
+    };
+    let inputs = read_residual_fixture(slots, 1.0)?;
+    let mut output = vec![f64::NAN; RESIDUAL_PHASES * slots];
+    // The inherited pipes connect exactly one trusted local evaluator.
+    let status = unsafe {
+        pllm_openfhe_refresh_client(
+            inputs.as_ptr(),
+            inputs.len(),
+            output.as_mut_ptr(),
+            output.len(),
+            send,
+            receive,
+            reduced,
+        )
+    };
+    if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
+        return Err("OpenFHE refresh client failed");
+    }
+    write_residual_output(output)
+}
+
+fn run_refresh_evaluator(reduced: bool) -> Result<(), &'static str> {
+    if io::stdin().is_terminal() || io::stdout().is_terminal() {
+        return Err("refresh evaluator requires binary input and output pipes");
+    }
+    if unsafe { pllm_openfhe_refresh_evaluator(reduced) } != 0 {
+        return Err("OpenFHE refresh evaluator failed");
+    }
+    Ok(())
+}
+
+fn write_residual_output(output: Vec<f64>) -> Result<(), &'static str> {
     let mut reply = Vec::with_capacity(output.len() * size_of::<f64>());
     for slot in output {
         reply.extend_from_slice(&slot.to_le_bytes());
@@ -293,6 +351,31 @@ fn check_residual() -> Result<(), &'static str> {
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|mode| mode == "refresh-client-v1" || mode == "refresh-evaluator-v1")
+    {
+        let reduced = args.last().is_some_and(|arg| arg == "--reduced");
+        if reduced {
+            args.pop();
+        }
+        let result = match args.as_slice() {
+            [mode, send, receive] if mode == "refresh-client-v1" => {
+                match (
+                    send.to_str().and_then(|arg| arg.parse().ok()),
+                    receive.to_str().and_then(|arg| arg.parse().ok()),
+                ) {
+                    (Some(send), Some(receive)) => run_refresh_client(send, receive, reduced),
+                    _ => Err("invalid refresh role pipe descriptors"),
+                }
+            }
+            [mode] if mode == "refresh-evaluator-v1" => run_refresh_evaluator(reduced),
+            _ => Err(
+                "expected refresh-client-v1 SEND_FD RECEIVE_FD or refresh-evaluator-v1 [--reduced]",
+            ),
+        };
+        return finish(result);
+    }
     let precision = args.last().is_some_and(|arg| arg == "--precision");
     if precision {
         args.pop();
@@ -315,6 +398,10 @@ fn main() -> ExitCode {
               <ingress|profile|refresh-plan|refresh-public-setup|refresh-keygen-setup|\
                refresh-key-stream-v1|refresh-key-import-v1|refresh-smoke|residual-add-v1> [--precision]"),
     };
+    finish(result)
+}
+
+fn finish(result: Result<(), &'static str>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

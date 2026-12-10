@@ -331,9 +331,25 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
  is 4796.38 MiB. In the two-process setup measurement with `--precision`,
  the evaluator peaked at 4822.34 MiB RSS and the client at 318.73 MiB RSS
  (5.02 GiB summed separate maxima). Elapsed time was 6.34 and 6.27 seconds,
- respectively, with no increase in system Swapouts. This is setup evidence;
- Qwen-size refresh still requires the complete evaluation bound and a test
- against the shared Qwen residual-squared oracle.
+ respectively, with no increase in system Swapouts. This measures setup.
+
+ **Two-process conformance candidate.** The separate client and evaluator
+ exercised the same bounded key ingress on a reduced ring. The evaluator
+ received only evaluation keys and ciphertexts. It added the two inputs,
+ refreshed and squared them, and returned two rescaled four-tower
+ ciphertexts. The client decrypted only those terminal outputs. Across
+ 512 slots including padding, maximum error against the squared sum was
+ `1.83×10⁻⁶` in the recorded run. The full-size arm uses the same logical
+ packing and independent Qwen oracle as the shallow residual experiment,
+ with an additional square in the oracle. Its execution guard sets hard
+ Linux address-space caps of 1 GiB for the client and 7 GiB for the
+ evaluator, with separate host/cgroup headroom checks and a swapout check
+ through retirement. These caps bound the roles, including allocator
+ retention; they do not establish that full-size refresh fits.
+
+ The local Linux VM reported 7.75 GiB total and 3.26 GiB available against
+ the 9 GiB launch floor. The runner refused before starting either role.
+ Qwen-size accuracy and consumption under these caps remain unmeasured.
 
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),

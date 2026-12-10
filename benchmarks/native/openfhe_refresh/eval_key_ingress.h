@@ -23,4 +23,12 @@ void require_end_of_key_stream(std::istream& stream);
 
 void write_eval_key(std::ostream& record, const lbcrypto::EvalKey<lbcrypto::DCRTPoly>& key);
 
+// Fixed-size evaluation-form RNS records, with geometry owned by the caller.
+std::vector<lbcrypto::DCRTPoly> read_polynomials(
+    std::istream& record, const std::shared_ptr<lbcrypto::DCRTPoly::Params>& basis,
+    std::size_t count);
+void write_polynomials(std::ostream& record, const std::vector<lbcrypto::DCRTPoly>& polynomials,
+                       const std::shared_ptr<lbcrypto::DCRTPoly::Params>& basis,
+                       std::size_t count);
+
 }  // namespace pllm::openfhe

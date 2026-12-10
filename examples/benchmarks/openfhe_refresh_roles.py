@@ -1,0 +1,113 @@
+"""Local two-role driver for OpenFHE refresh conformance."""
+
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+
+def _require_host_headroom():
+    memory = Path("/proc/meminfo").read_text()
+    available = next(
+        int(line.split()[1]) * 1024 for line in memory.splitlines() if line.startswith("MemAvailable:")
+    )
+    if available < (9 << 30):
+        raise ValueError(f"refresh host has {available / (1 << 30):.2f} GiB available; needs 9 GiB")
+    mount = Path("/sys/fs/cgroup")
+    membership = Path("/proc/self/cgroup").read_text().splitlines()
+    relative = next((line.removeprefix("0::").lstrip("/") for line in membership if line.startswith("0::")), "")
+    cgroup = mount / relative
+    for group in (cgroup, *cgroup.parents):
+        if mount != group and mount not in group.parents:
+            break
+        limit = group / "memory.max"
+        if not limit.exists():
+            continue
+        cap = limit.read_text().strip()
+        if cap != "max":
+            remaining = int(cap) - int((group / "memory.current").read_text())
+            if remaining < (8 << 30) + (64 << 20):
+                raise ValueError("refresh cgroup needs 8 GiB for both roles and 64 MiB for the driver")
+
+
+def _limited_command(command, gib):
+    limit = shutil.which("prlimit") if sys.platform == "linux" else None
+    if limit is None:
+        raise ValueError("full-size refresh requires Linux prlimit")
+    size = gib << 30
+    return [limit, f"--as={size}:{size}", "--", *command]
+
+
+def _swapout_pages():
+    return next(
+        int(line.split()[1]) for line in Path("/proc/vmstat").read_text().splitlines()
+        if line.startswith("pswpout ")
+    )
+
+
+def run_roles(probe, fixture, *, reduced=False, timeout=90):
+    """Return plaintext only after both roles have retired successfully."""
+    mode = ["--reduced"] if reduced else []
+    evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
+    swapouts = None
+    if not reduced:
+        evaluator_cmd = _limited_command(evaluator_cmd, 7)
+        _require_host_headroom()
+        swapouts = _swapout_pages()
+    deadline = time.monotonic() + timeout
+    with ExitStack() as pipes, ExitStack() as children:
+        request_read, request_write = os.pipe()
+        pipes.callback(os.close, request_read)
+        pipes.callback(os.close, request_write)
+        reply_read, reply_write = os.pipe()
+        pipes.callback(os.close, reply_read)
+        pipes.callback(os.close, reply_write)
+        client_cmd = [str(probe), "refresh-client-v1", str(request_write), str(reply_read), *mode]
+        if not reduced:
+            client_cmd = _limited_command(client_cmd, 1)
+        evaluator = subprocess.Popen(evaluator_cmd, stdin=request_read, stdout=reply_write)
+        children.callback(_retire, evaluator)
+        client = subprocess.Popen(
+            client_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            pass_fds=(request_write, reply_read),
+        )
+        children.callback(_retire, client)
+        pipes.close()
+        output, _ = client.communicate(fixture, timeout=max(0, deadline - time.monotonic()))
+        status = evaluator.wait(timeout=max(0, deadline - time.monotonic()))
+        if status != 0 or client.returncode != 0:
+            raise RuntimeError(f"refresh roles failed: client={client.returncode}, evaluator={status}")
+    if swapouts is not None and _swapout_pages() != swapouts:
+        raise RuntimeError("swapouts changed during refresh")
+    return output
+
+
+def _retire(process):
+    with process:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("probe", type=Path)
+    parser.add_argument("--reduced", action="store_true")
+    args = parser.parse_args()
+    slots = 256 if args.reduced else 4096
+    length = 2 * 2 * slots * 8
+    fixture = sys.stdin.buffer.read(length + 1)
+    if len(fixture) != length:
+        parser.error("wrong refresh fixture length")
+    output = run_roles(args.probe.resolve(), fixture, reduced=args.reduced)
+    if len(output) != 2 * slots * 8:
+        parser.error("wrong refresh output length")
+    sys.stdout.buffer.write(output)
+
+
+if __name__ == "__main__":
+    main()

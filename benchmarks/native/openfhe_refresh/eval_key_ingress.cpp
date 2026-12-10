@@ -17,7 +17,6 @@ using Block = std::array<unsigned char, 4096>;
 struct Shape {
     std::shared_ptr<Params> basis;
     uint32_t digits;
-    uint32_t degree;
 };
 
 Shape key_shape(const lbcrypto::CryptoContext<DCRTPoly>& context) {
@@ -25,23 +24,27 @@ Shape key_shape(const lbcrypto::CryptoContext<DCRTPoly>& context) {
     if (!params || params->GetKeySwitchTechnique() != lbcrypto::HYBRID) {
         throw std::invalid_argument("evaluation key requires a local HYBRID CKKS context");
     }
-    return {params->GetParamsQP(), params->GetNumPartQ(), context->GetRingDimension()};
+    return {params->GetParamsQP(), params->GetNumPartQ()};
 }
 
-std::vector<DCRTPoly> read_side(std::istream& record, const Shape& shape) {
+}  // namespace
+
+std::vector<DCRTPoly> read_polynomials(
+    std::istream& record, const std::shared_ptr<Params>& basis, std::size_t count) {
+    const auto degree = basis->GetRingDimension();
     Block block;
     std::vector<DCRTPoly> result;
-    result.reserve(shape.digits);
-    for (uint32_t digit = 0; digit < shape.digits; ++digit) {
-        DCRTPoly poly(shape.basis, Format::EVALUATION, false);
-        const auto& towers = shape.basis->GetParams();
+    result.reserve(count);
+    for (std::size_t digit = 0; digit < count; ++digit) {
+        DCRTPoly poly(basis, Format::EVALUATION, false);
+        const auto& towers = basis->GetParams();
         for (uint32_t tower = 0; tower < towers.size(); ++tower) {
             const auto& params = towers[tower];
             auto modulus = params->GetModulus();
             const auto bound = modulus.ConvertToInt();
-            NativeVector values(shape.degree, modulus);
-            for (uint32_t start = 0; start < shape.degree;) {
-                const auto count = std::min<std::size_t>(shape.degree - start, block.size() / 8);
+            NativeVector values(degree, modulus);
+            for (uint32_t start = 0; start < degree;) {
+                const auto count = std::min<std::size_t>(degree - start, block.size() / 8);
                 if (!record.read(reinterpret_cast<char*>(block.data()), count * 8)) {
                     throw std::invalid_argument("short evaluation key record");
                 }
@@ -66,18 +69,20 @@ std::vector<DCRTPoly> read_side(std::istream& record, const Shape& shape) {
     return result;
 }
 
-void write_side(std::ostream& record, const std::vector<DCRTPoly>& side, const Shape& shape) {
-    if (side.size() != shape.digits) {
+void write_polynomials(std::ostream& record, const std::vector<DCRTPoly>& polynomials,
+                       const std::shared_ptr<Params>& basis, std::size_t count) {
+    if (polynomials.size() != count) {
         throw std::invalid_argument("evaluation key digit count differs");
     }
+    const auto degree = basis->GetRingDimension();
     Block block;
-    for (const auto& poly : side) {
-        if (poly.GetFormat() != Format::EVALUATION || *poly.GetParams() != *shape.basis) {
+    for (const auto& poly : polynomials) {
+        if (poly.GetFormat() != Format::EVALUATION || *poly.GetParams() != *basis) {
             throw std::invalid_argument("evaluation key basis or format differs");
         }
         for (const auto& limb : poly.GetAllElements()) {
-            for (uint32_t start = 0; start < shape.degree;) {
-                const auto count = std::min<std::size_t>(shape.degree - start, block.size() / 8);
+            for (uint32_t start = 0; start < degree;) {
+                const auto count = std::min<std::size_t>(degree - start, block.size() / 8);
                 for (std::size_t i = 0; i < count; ++i) {
                     auto word = limb[start + i].ConvertToInt();
                     for (unsigned byte = 0; byte < 8; ++byte) {
@@ -93,13 +98,11 @@ void write_side(std::ostream& record, const std::vector<DCRTPoly>& side, const S
     }
 }
 
-}  // namespace
-
 lbcrypto::EvalKey<DCRTPoly> read_eval_key_record(
     std::istream& record, const lbcrypto::CryptoContext<DCRTPoly>& context, const std::string& expected_tag) {
     const auto shape = key_shape(context);
-    auto a = read_side(record, shape);
-    auto b = read_side(record, shape);
+    auto a = read_polynomials(record, shape.basis, shape.digits);
+    auto b = read_polynomials(record, shape.basis, shape.digits);
     auto result = std::make_shared<lbcrypto::EvalKeyRelinImpl<DCRTPoly>>(context);
     result->SetKeyTag(expected_tag);
     result->SetAVector(std::move(a));
@@ -122,8 +125,8 @@ lbcrypto::EvalKey<DCRTPoly> read_eval_key(
 
 void write_eval_key(std::ostream& record, const lbcrypto::EvalKey<DCRTPoly>& key) {
     const auto shape = key_shape(key->GetCryptoContext());
-    write_side(record, key->GetAVector(), shape);
-    write_side(record, key->GetBVector(), shape);
+    write_polynomials(record, key->GetAVector(), shape.basis, shape.digits);
+    write_polynomials(record, key->GetBVector(), shape.basis, shape.digits);
 }
 
 }  // namespace pllm::openfhe

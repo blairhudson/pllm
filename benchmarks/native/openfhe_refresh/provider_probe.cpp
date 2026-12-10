@@ -2,15 +2,21 @@
 #include "scheme/ckksrns/ckksrns-fhe.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -20,6 +26,7 @@ using AutomorphismKeys = std::map<uint32_t, EvalKey<DCRTPoly>>;
 
 static_assert(NATIVEINT == 64);
 static_assert(PARTIAL_SUM_RADIX == 4);
+static_assert(sizeof(double) == sizeof(uint64_t));
 constexpr std::size_t residual_slots = 4096;
 constexpr std::size_t residual_phases = 2;
 constexpr uint32_t refresh_ring = 65536;
@@ -221,10 +228,16 @@ uint32_t inspect_refresh_profile(uint64_t* limbs, bool precision) {
     return qp->GetModulus().GetMSB();
 }
 
-CryptoContext<DCRTPoly> prepare_refresh_context(bool precision) {
-    auto context = refresh_context(refresh_profile(precision));
+CryptoContext<DCRTPoly> prepare_refresh_context(bool precision, bool reduced = false) {
+    auto context = reduced ? refresh_context(refresh_profile(precision), refresh_smoke_ring,
+                                             refresh_smoke_slots, HEStd_NotSet)
+                           : refresh_context(refresh_profile(precision));
+    context->Enable(PKE);
+    context->Enable(KEYSWITCH);
+    context->Enable(LEVELEDSHE);
+    context->Enable(ADVANCEDSHE);
     context->Enable(FHE);
-    context->EvalBootstrapSetup(refresh_budget, {4, 4}, refresh_slots, 0, false);
+    context->EvalBootstrapSetup(refresh_budget, {4, 4}, reduced ? refresh_smoke_slots : refresh_slots, 0, false);
     require_no_evaluation_keys();
     return context;
 }
@@ -246,35 +259,42 @@ void check_refresh_public_setup(bool precision) {
     require_no_evaluation_keys();
 }
 
-void stream_refresh_keys(std::ostream& sink, std::size_t expected_automorphisms, bool precision) {
-    auto context = prepare_refresh_context(precision);
-    context->Enable(PKE);
-    context->Enable(KEYSWITCH);
-    context->Enable(LEVELEDSHE);
-    const auto indices = refresh_key_indices(context, expected_automorphisms);
-    const auto keys = context->KeyGen();
+void write_refresh_keys(std::ostream& sink, const PrivateKey<DCRTPoly>& secret, const std::vector<uint32_t>& indices) {
     for (const auto index : indices) {
-        pllm::openfhe::write_eval_key(sink, generate_automorphism_key(keys.secretKey, index));
+        pllm::openfhe::write_eval_key(sink, generate_automorphism_key(secret, index));
         require_no_evaluation_keys();
     }
-    pllm::openfhe::write_eval_key(sink, context->GetScheme()->EvalMultKeyGen(keys.secretKey));
+    pllm::openfhe::write_eval_key(sink, secret->GetCryptoContext()->GetScheme()->EvalMultKeyGen(secret));
     require_no_evaluation_keys();
+}
+
+void stream_refresh_keys(std::ostream& sink, std::size_t expected_automorphisms, bool precision) {
+    const auto context = prepare_refresh_context(precision);
+    write_refresh_keys(sink, context->KeyGen().secretKey, refresh_key_indices(context, expected_automorphisms));
+}
+
+struct RefreshKeys {
+    std::shared_ptr<AutomorphismKeys> rotations = std::make_shared<AutomorphismKeys>();
+    EvalKey<DCRTPoly> mult;
+};
+
+RefreshKeys read_refresh_keys(std::istream& stream, const CryptoContext<DCRTPoly>& context,
+                             const std::vector<uint32_t>& indices, const std::string& tag) {
+    RefreshKeys keys;
+    for (const auto index : indices) {
+        keys.rotations->emplace(index, pllm::openfhe::read_eval_key_record(stream, context, tag));
+    }
+    keys.mult = pllm::openfhe::read_eval_key_record(stream, context, tag);
+    return keys;
 }
 
 void check_refresh_key_import(std::istream& stream, std::size_t expected_automorphisms, bool precision) {
     const auto context = prepare_refresh_context(precision);
     const auto indices = refresh_key_indices(context, expected_automorphisms);
     context->EvalBootstrapPrecompute(refresh_slots);
-    // The local pipe supplies exactly the pinned plan in order. No live
-    // ciphertext or reusable publication uses this measurement-only tag.
-    const std::string tag("pllm-openfhe-refresh-import-v1");
-    AutomorphismKeys rotations;
-    for (const auto index : indices) {
-        rotations.emplace(index, pllm::openfhe::read_eval_key_record(stream, context, tag));
-    }
-    const auto mult = pllm::openfhe::read_eval_key_record(stream, context, tag);
+    const auto keys = read_refresh_keys(stream, context, indices, "pllm-openfhe-refresh-import-v1");
     pllm::openfhe::require_end_of_key_stream(stream);
-    require(rotations.size() == expected_automorphisms && mult, "incomplete refresh key import");
+    require(keys.rotations->size() == expected_automorphisms && keys.mult, "incomplete refresh key import");
     require_no_evaluation_keys();
 }
 
@@ -328,6 +348,135 @@ uint32_t check_refresh_smoke(const double* slots, double* decoded, bool precisio
     Context::ClearEvalAutomorphismKeys(tag);
     std::copy(actual.begin(), actual.end(), decoded);
     return ciphertext_towers(squared);
+}
+
+void require_refresh_memory_limit(bool evaluator, bool reduced) {
+    if (reduced) {
+        return;
+    }
+#if defined(__linux__)
+    const rlim_t cap = (evaluator ? 7ULL : 1ULL) << 30;
+    rlimit memory{};
+    require(getrlimit(RLIMIT_AS, &memory) == 0 && memory.rlim_cur <= cap && memory.rlim_max <= cap,
+            "Qwen refresh requires an inherited hard address-space limit (client 1 GiB, evaluator 7 GiB)");
+#else
+    throw std::runtime_error("Qwen refresh requires enforced Linux address-space limits");
+#endif
+}
+
+const std::string refresh_pipe_tag("pllm-openfhe-local-refresh-v1");
+
+std::vector<uint32_t> refresh_role_indices(const CryptoContext<DCRTPoly>& context, uint32_t slots, bool reduced) {
+    auto indices = context->GetScheme()->EvalBootstrapKeyMapIndices(context, slots);
+    require(!indices.empty() && (reduced || indices.size() == 18), "unexpected refresh role key map");
+    return indices;
+}
+
+std::shared_ptr<DCRTPoly::Params> ciphertext_basis(const CryptoContext<DCRTPoly>& context, uint32_t towers) {
+    const auto& q = context->GetCryptoParameters()->GetElementParams();
+    return std::make_shared<DCRTPoly::Params>(q->GetCyclotomicOrder(), q->GetParamPartition(0, towers - 1));
+}
+
+// The trusted local pipes have fixed request count, bases and shapes.
+// Encode only scale and RNS coefficients: no deserialized context or length.
+void write_refresh_ciphertext(std::ostream& wire, const CryptoContext<DCRTPoly>& context,
+                              ConstCiphertext<DCRTPoly> ciphertext, uint32_t towers, uint32_t slots) {
+    const auto scale = ciphertext->GetScalingFactor();
+    require(ciphertext_towers(ciphertext) == towers && ciphertext->GetSlots() == slots &&
+                ciphertext->GetNoiseScaleDeg() == 1 && scale >= 0x1p54 && scale <= 0x1p60,
+            "unexpected refresh ciphertext state");
+    uint64_t word;
+    std::memcpy(&word, &scale, sizeof(word));
+    for (unsigned byte = 0; byte < 8; ++byte) {
+        wire.put(static_cast<char>(word >> (8 * byte)));
+    }
+    pllm::openfhe::write_polynomials(wire, ciphertext->GetElements(), ciphertext_basis(context, towers), 2);
+}
+
+Ciphertext<DCRTPoly> read_refresh_ciphertext(std::istream& wire, const CryptoContext<DCRTPoly>& context,
+                                            const std::string& tag, uint32_t towers, uint32_t slots) {
+    uint64_t word = 0;
+    for (unsigned byte = 0; byte < 8; ++byte) {
+        const auto value = wire.get();
+        require(value != std::char_traits<char>::eof(), "short refresh ciphertext scale");
+        word |= uint64_t{static_cast<unsigned char>(value)} << (8 * byte);
+    }
+    double scale;
+    std::memcpy(&scale, &word, sizeof(scale));
+    require(scale >= 0x1p54 && scale <= 0x1p60, "refresh ciphertext scale outside the profile");
+    auto ciphertext = std::make_shared<CiphertextImpl<DCRTPoly>>(context, tag, CKKS_PACKED_ENCODING);
+    ciphertext->SetElements(pllm::openfhe::read_polynomials(wire, ciphertext_basis(context, towers), 2));
+    ciphertext->SetSlots(slots);
+    ciphertext->SetLevel(context->GetCryptoParameters()->GetElementParams()->GetParams().size() - towers);
+    ciphertext->SetNoiseScaleDeg(1);
+    ciphertext->SetScalingFactor(scale);
+    return ciphertext;
+}
+
+constexpr uint32_t entry_towers = 2;
+constexpr uint32_t terminal_towers = 4;
+
+void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced) {
+    require_refresh_memory_limit(false, reduced);
+    const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
+    const auto context = prepare_refresh_context(true, reduced);
+    const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry_towers;
+    const auto keys = context->KeyGen();
+    const auto indices = refresh_role_indices(context, slots, reduced);
+    std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
+    require(request.is_open(), "could not open refresh request pipe");
+    require(close(send) == 0, "could not close original refresh request descriptor");
+    write_refresh_keys(request, keys.secretKey, indices);
+    for (std::size_t operand = 0; operand < 2 * residual_phases; ++operand) {
+        const auto* start = inputs + operand * slots;
+        const auto plaintext = context->MakeCKKSPackedPlaintext(std::vector<double>(start, start + slots), 1, level);
+        const auto ciphertext = context->Encrypt(keys.publicKey, plaintext);
+        write_refresh_ciphertext(request, context, ciphertext, entry_towers, slots);
+    }
+    request.close();
+    require(!request.fail(), "could not finish refresh request");
+
+    std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
+    require(reply.is_open(), "could not open refresh reply pipe");
+    require(close(receive) == 0, "could not close original refresh reply descriptor");
+    for (std::size_t phase = 0; phase < residual_phases; ++phase) {
+        const auto ciphertext = read_refresh_ciphertext(reply, context, keys.secretKey->GetKeyTag(), terminal_towers, slots);
+        Plaintext plaintext;
+        require(context->Decrypt(keys.secretKey, ciphertext, &plaintext).isValid, "refresh terminal decryption failed");
+        const auto actual = plaintext->GetRealPackedValue();
+        require(actual.size() == slots, "wrong refresh terminal slot count");
+        std::copy(actual.begin(), actual.end(), decoded + phase * slots);
+    }
+    pllm::openfhe::require_end_of_key_stream(reply);
+}
+
+void refresh_evaluator(bool reduced) {
+    require_refresh_memory_limit(true, reduced);
+    const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
+    const auto context = prepare_refresh_context(true, reduced);
+    context->EvalBootstrapPrecompute(slots);
+    std::ifstream request("/dev/stdin", std::ios::binary);
+    require(request.is_open(), "could not open refresh request pipe");
+    auto keys = read_refresh_keys(request, context, refresh_role_indices(context, slots, reduced), refresh_pipe_tag);
+    Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
+    Context::InsertEvalMultKey({std::move(keys.mult)}, refresh_pipe_tag);
+    const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
+    const auto entry_scale = crypto->GetScalingFactorReal(crypto->GetElementParams()->GetParams().size() - entry_towers);
+    std::array<Ciphertext<DCRTPoly>, residual_phases> results;
+    for (auto& result : results) {
+        const auto projection = read_refresh_ciphertext(request, context, refresh_pipe_tag, entry_towers, slots);
+        const auto residual = read_refresh_ciphertext(request, context, refresh_pipe_tag, entry_towers, slots);
+        require(projection->GetScalingFactor() == entry_scale && residual->GetScalingFactor() == entry_scale,
+                "refresh inputs differ from the nominal entry scale");
+        result = refresh_then_square(context, context->EvalAdd(projection, residual));
+    }
+    pllm::openfhe::require_end_of_key_stream(request);
+    Context::ClearEvalAutomorphismKeys(refresh_pipe_tag);
+    Context::ClearEvalMultKeys(refresh_pipe_tag);
+    for (const auto& result : results) {
+        write_refresh_ciphertext(std::cout, context, result, terminal_towers, slots);
+    }
+    require(static_cast<bool>(std::cout.flush()), "could not finish refresh reply");
 }
 
 // This evaluator receives ciphertexts and a public context, with no decryption key.
@@ -506,6 +655,37 @@ extern "C" int pllm_openfhe_check_residual(
     }
     try {
         check_residual(inputs, output);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_refresh_client(
+    const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
+    int send, int receive, bool reduced) noexcept {
+    const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
+    if (inputs == nullptr || output == nullptr || input_words != 2 * residual_phases * slots ||
+        output_words != residual_phases * slots || send <= 2 || receive <= 2 || send == receive) {
+        return 1;
+    }
+    try {
+        refresh_client(inputs, output, send, receive, reduced);
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" int pllm_openfhe_refresh_evaluator(bool reduced) noexcept {
+    try {
+        refresh_evaluator(reduced);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -99,6 +99,33 @@ probe="$work/cargo/release/pllm-openfhe-refresh-probe"
 For the precision arm, append `--precision` to both commands and use
 separate timing files. The arms have different key bases.
 
+### Encrypted refresh conformance
+
+The local two-role probe streams evaluation keys and fixed-size ciphertexts
+over private inherited pipes. It adds each packed projection and residual
+at the two-tower entry level, refreshes, squares and rescales, and requires
+four terminal towers. The client owns the secret key and decrypts only the
+two terminal ciphertexts. Reduced-ring arithmetic covers this process path:
+
+```sh
+PLLM_OPENFHE_PROBE="$probe" uv run pytest -q tests/test_ckks_backend.py
+```
+
+Build the probe on Linux for the full-size run. The runner requires at least
+9 GiB of `MemAvailable` and, if cgroup v2 memory is finite, at least 8 GiB
+plus 64 MiB of available cgroup budget. It sets hard `RLIMIT_AS` limits of
+1 GiB for the client and 7 GiB for the evaluator (both verify them before
+setup), requires both roles to exit successfully, and rejects swapout
+growth. On an admitted host, run the shared Qwen prefill/decode oracle:
+
+```sh
+uv run python -m examples.benchmarks.qwen_ckks_backend_residual \
+  --backend openfhe-refresh --openfhe-probe "$probe"
+```
+
+This explicitly selects the conformance candidate; shallow comparisons and
+the shared CKKS schedule do not select it.
+
 Run the shared residual experiment:
 
 ```sh
