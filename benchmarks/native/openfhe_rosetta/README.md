@@ -275,6 +275,38 @@ packing wall time, peak RSS, and actual allocation before pricing
 the complete selected set. Stop at unexpected failures, including a
 zero projected shift.
 
+Native evidence for exact `9fa8df8f`: built from a clean detached
+tree with CMake 3.31.10 Release (serial) and Rust 1.85.1 Release
+(`--locked --offline -j1`). Configure took 0.24 s / 80.53 MiB, CMake
+build 12.51 s / 1,361.11 MiB, and Cargo build 46.09 s / 867.05 MiB
+(Darwin sampled process-group RSS).
+
+| Arm | Wall time | Peak group RSS | Peak sampled fixture allocation |
+| --- | ---: | ---: | ---: |
+| Positive | 4.78 s | 1,165.12 MiB | 336,711,680 B |
+| Late row | 4.21 s | 1,161.36 MiB | 336,834,560 B |
+| Wrong selected set | 4.03 s | 1,162.28 MiB | 336,855,040 B |
+| Replay | 3.79 s | 1,161.38 MiB | 335,716,352 B |
+
+Positive matched all 256 selected ordinals and the independent
+packing oracle; all 256 positioned reads authenticated. Late
+rejected ordinal 8,192 after 255 authenticated reads. Set rejected
+the duplicate ordinal before opening the backing. Replay rejected
+duplicate extraction before issuing any row bytes. Each refusal
+exited 1 with empty public stdout. No arm opened the extraction or
+returned a ciphertext.
+
+Positive forward bundle was 335,576,068 B logical. Each issuing arm
+staged 2,675,712 B of row-pipe records into 1,462,784 B of logical
+packed backing plus 9,216 B of ordinal/tag payload. Sampled packed
+allocation peaks were 1,126,400 B (positive), 1,249,280 B (late),
+and 1,269,760 B (set); these samples do not establish final allocated
+size because the backing is short-lived. Each role retired, all
+fixture and build directories and the isolated checkout were removed,
+and 355 installed OpenFHE inputs stayed hash-identical. Host pressure
+stayed normal and swapouts remained at 92,303,281. Logs:
+`target/rosetta-selected-native.02o8z784/`.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
