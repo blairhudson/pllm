@@ -24,8 +24,8 @@ uint64_t branch_lut(uint64_t index) {
 
 void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
                        const std::array<uint64_t, kForwardDimension + 1>& words,
-                       bool pilot, bool full, bool two_sign, bool batch) {
-    constexpr size_t batch_coordinates = 32;
+                       bool pilot, bool full, bool two_sign, size_t batch_coordinates) {
+    const bool batch = batch_coordinates != 0;
     const size_t coordinates = batch ? batch_coordinates : 1;
     const auto& forward_secret = forward_key->GetElement();
     for (size_t i = 0; i < coordinates; ++i) {

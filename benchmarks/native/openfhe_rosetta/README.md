@@ -621,6 +621,91 @@ were removed in 0.93 s including rehash. All 355 OpenFHE install
 pins matched. Pressure stayed normal and swapouts stayed at
 92,303,281. Logs: `target/rosetta-batch-native.5c_flymm/`.
 
+### Full-coordinate actual-key rotation: preflight refused
+
+The separate `--full-rotation-batch` mode extends the same rotation to
+all 1,305 Q25 mask lanes, including zero shifts. The original forward
+and ring keys stay with the client. The evaluator gets both indicators
+per coordinate in a fresh, full-width domain, in coordinate/polarity/row
+order. The client holds one four-row indicator and retires before
+evaluation. The evaluator holds one accumulator, pre-update digits and
+one positioned row at a time. There is no dense key object. The
+independent oracle checks every final accumulator and extraction word
+and compares transform vs. schoolbook at coordinates 0 and 1,304.
+Neither arm returns a terminal ciphertext or opens a phase.
+
+| Full-width inventory | Bytes / work |
+| --- | ---: |
+| Rotation image and evaluator fetch | 10,440 rows / 342,097,920 B (326.25 MiB) |
+| Client pipe including encrypted accumulator and timer | 342,130,696 B |
+| Row-tag payload | 334,080 B |
+| Q25 export | 10,622 B |
+| Oracle backing reread (positive only) | 342,097,920 B |
+| Producer row sampling | 21,381,120 uniform and as many Gaussian coefficients, plus 2,048 each for the accumulator |
+| Evaluator transforms | 31,320 NTTs |
+
+The backing itself accounts for 1,026,293,760 B of logical
+write/read traffic in the positive arm (one write and two reads) and
+684,195,840 B in the late arm (one write and one read). Client pipe
+bytes and bundle traffic are separate; logical reads are not
+physical disk I/O.
+
+Using the 32-coordinate bundle and allocation measurements, the
+bundle and full rotation backing would coexist at **677,683,200 B
+(646.29 MiB)** allocated if the complete backing allocates one-to-one
+as the 32-coordinate file did. This is a forecast, not an APFS
+measurement at full extent. Provision for the full working set in
+page cache as well as sampled process-group RSS: 3 GiB process cap
+plus 646.29 MiB warm cache is about **3.63 GiB** of host headroom
+before other activity (hold disk and cache estimates separately).
+No streaming credit is taken for eviction. Live group RSS for the
+full arm remains unmeasured; the 32-coordinate peak was 1,163.25 MiB.
+
+| Positive phase | Full-width estimate |
+| --- | ---: |
+| Setup and forward export | 1.95 s fixed |
+| Native `RGSWEncrypt` | 1.31 s, included in staging |
+| Backing hash/write | 0.20 s, included in staging |
+| Overlapped staging | 1.75 s |
+| Evaluator | 17.37 s |
+| Python transforms and observed oracle overhead | 156.40 s |
+| Two schoolbook checkpoints | 7.58 s fixed |
+| Total including measured base retirement/cleanup | **185.07 s** |
+
+The estimate scales coordinate-dependent work by 1,305/32. A
+source-only Python probe (32 coordinates, dense canonical polynomials
+from `Random(891)`, `reference_step`, shifts `(191*i + 9) % 4096`)
+timed 2.893 s for transforms and 7.576 s for the two schoolbook
+checkpoints. Scaling the pure transform time in isolation would
+underprice the measured native packet: its whole 32-coordinate oracle
+took 11.411 s. The quote therefore scales the residual after the
+fixed schoolbook charge, retaining observed decode and run overhead.
+Full-size I/O, cache and cleanup may cost more. No full-size timing or
+allocation measurement was made. The same scaling of the shorter
+fault arm gives about 10.51 s (1.69 s setup, 1.63 s staging,
+7.18 s evaluator, 0.01 s retirement/cleanup, no oracle); the
+paired packet is gated by the positive arm.
+
+Both public CLI invocations below currently exit 1 before creating
+fixtures or launching binaries: the packet quote exceeds 180 s.
+Keep the 180 s / 3 GiB limits. Requalify the estimate before an
+explicit native START, then use the same pinned builds and preflight
+with these invocations, once each. Positive must match all 4,096/2,049
+words; the fault must name ordinal **10,439 after 10,439 authenticated
+reads** and exit 1 with empty stdout. Wrapper preflight refusal is
+not evidence of evaluator fault coverage.
+
+```sh
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --full-rotation-batch
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --full-rotation-batch --late-row
+```
+
+The 32-coordinate command and domain remain unchanged. Lightweight
+mock checks verified both row counts, domain bindings, final-row
+mutation and full-width preflight refusal without staging key files.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

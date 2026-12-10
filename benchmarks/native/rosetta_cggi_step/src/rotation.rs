@@ -25,7 +25,7 @@ const DENSE_DOMAIN: &[u8] = b"pllm/cggi-public-dense-first-floor/v1\0";
 const OPAQUE_DOMAIN: &[u8] = b"pllm/cggi-opaque-positive-branch/v1\0";
 const TWO_SIGN_DOMAIN: &[u8] = b"pllm/cggi-opaque-two-sign-branch/v1\0";
 const BATCH_DOMAIN: &[u8] = b"pllm/cggi-opaque-two-sign-32/v1\0";
-const BATCH_COORDINATES: usize = 32;
+const FULL_BATCH_DOMAIN: &[u8] = b"pllm/cggi-opaque-two-sign-1305/v1\0";
 const BETA: u64 = 128;
 const ACTIVE: [usize; 2] = [0, INGRESS_DIMENSION - 1];
 type PolynomialPair = [Vec<u64>; COMPONENTS];
@@ -223,9 +223,10 @@ pub fn first_floor(path: &Path, dense: bool) -> io::Result<()> {
     write_transcript(count, None, &accumulator)
 }
 
-pub fn opaque_branch(path: &Path, both_signs: bool, batch: bool) -> io::Result<()> {
+pub fn opaque_branch(path: &Path, both_signs: bool, batch_coordinates: usize) -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let coordinates = if batch { BATCH_COORDINATES } else { 1 };
+    let batch = batch_coordinates != 0;
+    let coordinates = batch_coordinates.max(1);
     let mut shifts = Vec::with_capacity(coordinates);
     let mut encoded_shifts = Vec::with_capacity(coordinates * 8);
     for _ in 0..coordinates {
@@ -241,7 +242,12 @@ pub fn opaque_branch(path: &Path, both_signs: bool, batch: bool) -> io::Result<(
     let mut bytes = vec![0; OUTPUT_BYTES];
     input.read_exact(&mut bytes)?;
     let (domain, row_count) = if batch {
-        (BATCH_DOMAIN, 2 * ROWS * coordinates)
+        let domain = if coordinates == INGRESS_DIMENSION {
+            FULL_BATCH_DOMAIN
+        } else {
+            BATCH_DOMAIN
+        };
+        (domain, 2 * ROWS * coordinates)
     } else if both_signs {
         (TWO_SIGN_DOMAIN, 2 * ROWS)
     } else {

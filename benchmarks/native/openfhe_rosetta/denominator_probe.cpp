@@ -228,6 +228,8 @@ int main(int argc, char** argv) {
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::TwoSignReturn);
         else if (argc == 5 && mode == "--rotation-batch-client")
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::RotationBatch);
+        else if (argc == 5 && mode == "--full-rotation-batch-client")
+            forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::FullRotationBatch);
         else if (argc == 6 && std::string_view(argv[1]) == "--forward-evaluator")
             forward_evaluator(argv[2], forward_slot(argv[3]), argv[4], argv[5]);
         else if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
@@ -243,6 +245,7 @@ int main(int argc, char** argv) {
                  "|--selected-row-client DIR SLOT BINDING|--selected-return-client DIR SLOT BINDING"
                  "|--two-sign-return-client DIR SLOT BINDING"
                  "|--rotation-batch-client DIR SLOT BINDING"
+                 "|--full-rotation-batch-client DIR SLOT BINDING"
                  "|--forward-evaluator DIR SLOT BINDING SOURCE");
         return 0;
     } catch (const std::exception& error) {

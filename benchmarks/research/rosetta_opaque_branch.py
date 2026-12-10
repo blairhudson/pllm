@@ -21,7 +21,10 @@ from benchmarks.research.cggi_rotation_fixture import rotated
 DOMAIN = b"pllm/cggi-opaque-positive-branch/v1\0"
 TWO_SIGN_DOMAIN = b"pllm/cggi-opaque-two-sign-branch/v1\0"
 BATCH_DOMAIN = b"pllm/cggi-opaque-two-sign-32/v1\0"
+FULL_BATCH_DOMAIN = b"pllm/cggi-opaque-two-sign-1305/v1\0"
 BATCH_COORDINATES = 32
+FULL_BATCH_COORDINATES = forward.PAYLOAD_BYTES // 8 - 1
+BATCH_TIMEOUT = 180
 PAIR = 2 * ring.N * 8
 ROWS = 4
 EXTRACTION = struct.Struct(f"<{ring.N + 1}Q")
@@ -113,17 +116,18 @@ def batch_reference(accumulator, shifts, path, deadline):
     return encode_extraction(acc)
 
 
-def stage_batch(client, path, export, shift_words, accumulator, corrupt, deadline):
-    descriptor = hashlib.sha256(BATCH_DOMAIN + export).digest()
-    binding = hashlib.sha256(BATCH_DOMAIN + descriptor + shift_words + accumulator).digest()
-    count = BATCH_COORDINATES * 2 * ROWS
+def stage_batch(client, path, export, shift_words, accumulator, corrupt, deadline, coordinates=BATCH_COORDINATES):
+    domain = FULL_BATCH_DOMAIN if coordinates == FULL_BATCH_COORDINATES else BATCH_DOMAIN
+    descriptor = hashlib.sha256(domain + export).digest()
+    binding = hashlib.sha256(domain + descriptor + shift_words + accumulator).digest()
+    count = coordinates * 2 * ROWS
     tags = bytearray()
     backing_time = 0.0
     with path.open("xb", buffering=0) as output:
         for ordinal in range(count):
             row = read_exact(client.stdout, PAIR, deadline)
             start = monotonic()
-            tags.extend(hashlib.sha256(BATCH_DOMAIN + binding + struct.pack("<Q", ordinal) + row).digest())
+            tags.extend(hashlib.sha256(domain + binding + struct.pack("<Q", ordinal) + row).digest())
             if corrupt and ordinal == count - 1:
                 row = row[:-1] + bytes([row[-1] ^ 1])
             if output.write(row) != PAIR:
@@ -291,22 +295,36 @@ def handoff(client, source, export):
     client.stdin.flush()
 
 
-def run_batch(native, rotation, directory, corrupt, deadline):
+def full_batch_wall_quote():
+    # Calibrate against 89b114f2's genuine 32-coordinate wall times.
+    # A separate dense Python probe measured the two endpoint schoolbook
+    # checks. Scale the remaining oracle time, including residual overhead.
+    scale = FULL_BATCH_COORDINATES / BATCH_COORDINATES
+    schoolbook = 7.576
+    oracle = schoolbook + (11.411 - schoolbook) * scale
+    return 1.953 + (0.043 + 0.426) * scale + oracle + 0.008 + 0.006
+
+
+def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_COORDINATES):
     slot = 1
     binding = secrets.token_hex(32)
-    command = [native, "--rotation-batch-client", directory, str(slot), binding]
+    full = coordinates == FULL_BATCH_COORDINATES
+    client_mode = "--full-rotation-batch-client" if full else "--rotation-batch-client"
+    rotation_mode = "--opaque-full-rotation-batch-test" if full else "--opaque-rotation-batch-test"
+    command = [native, client_mode, directory, str(slot), binding]
     path = directory / "opaque-rotation"
     setup_start = monotonic()
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
         try:
             bundle, source, export, offset = send_export(client, native, directory, slot, binding, deadline)
-            shifts = tuple(-mask % GRID for mask in struct.unpack_from(f"<{BATCH_COORDINATES}Q", export, offset))
-            shift_words = struct.pack(f"<{BATCH_COORDINATES}Q", *shifts)
+            shifts = tuple(-mask % GRID for mask in struct.unpack_from(f"<{coordinates}Q", export, offset))
+            shift_words = struct.pack(f"<{coordinates}Q", *shifts)
             start = monotonic()
             setup_time = start - setup_start
             handoff(client, source, export)
             accumulator = read_exact(client.stdout, PAIR, deadline)
-            request, backing_time = stage_batch(client, path, export, shift_words, accumulator, corrupt, deadline)
+            request, backing_time = stage_batch(client, path, export, shift_words, accumulator, corrupt,
+                                                deadline, coordinates)
             sampling_ns, = struct.unpack("<Q", read_exact(client.stdout, 8, deadline))
             stage_time = monotonic() - start
             start = monotonic()
@@ -320,13 +338,13 @@ def run_batch(native, rotation, directory, corrupt, deadline):
                 client.wait()
 
     info = path.stat()
-    count = BATCH_COORDINATES * 2 * ROWS
+    count = coordinates * 2 * ROWS
     if info.st_size != count * PAIR:
         raise RuntimeError("wrong staged rotation batch size")
     bundle_allocated = sum(entry.stat().st_blocks * 512 for entry in directory.iterdir() if entry != path)
     start = monotonic()
     result = subprocess.run(
-        [rotation, "--opaque-rotation-batch-test", path], input=request,
+        [rotation, rotation_mode, path], input=request,
         capture_output=True, timeout=max(0, deadline - monotonic()),
     )
     evaluator_time = monotonic() - start
@@ -437,24 +455,33 @@ def main():
     parser.add_argument("--pilot-fault", choices=("late", "set", "replay"))
     parser.add_argument("--selected-return", action="store_true")
     parser.add_argument("--two-sign", action="store_true")
-    parser.add_argument("--rotation-batch", action="store_true")
+    batch = parser.add_mutually_exclusive_group()
+    batch.add_argument("--rotation-batch", action="store_true")
+    batch.add_argument("--full-rotation-batch", action="store_true")
     parser.add_argument("--return-fault", choices=("late", "set", "replay", "brk"))
     args = parser.parse_args()
     if args.public_signed_effects:
         if any((args.native, args.late_row, args.selected_pilot, args.pilot_fault,
-                args.selected_return, args.two_sign, args.return_fault, args.rotation_batch)):
+                args.selected_return, args.two_sign, args.return_fault, args.rotation_batch, args.full_rotation_batch)):
             parser.error("--public-signed-effects only accepts optional --rotation")
         public_signed_effects(args.rotation.resolve() if args.rotation else None)
         return
     if not args.native or not args.rotation:
         parser.error("--native and --rotation are required outside the public signed-effect control")
-    if args.rotation_batch:
+    if args.rotation_batch or args.full_rotation_batch:
         if any((args.selected_pilot, args.pilot_fault, args.selected_return, args.two_sign, args.return_fault)):
-            parser.error("--rotation-batch only accepts --late-row in addition to binary paths")
-        deadline = monotonic() + 180
+            parser.error("rotation batch modes only accept --late-row in addition to binary paths")
+        if args.full_rotation_batch:
+            quote = full_batch_wall_quote()
+            if quote >= BATCH_TIMEOUT:
+                raise SystemExit(f"full rotation batch preflight refused: positive-arm estimate {quote:.2f} s "
+                                 f"exceeds {BATCH_TIMEOUT} s cap")
+        coordinates = FULL_BATCH_COORDINATES if args.full_rotation_batch else BATCH_COORDINATES
+        count = coordinates * 2 * ROWS
+        deadline = monotonic() + BATCH_TIMEOUT
         with tempfile.TemporaryDirectory(prefix="rosetta-opaque-branch.", dir=Path("target").resolve()) as tmp:
             timings, sizes = run_batch(args.native.resolve(), args.rotation.resolve(), Path(tmp),
-                                       args.late_row, deadline)
+                                       args.late_row, deadline, coordinates)
             cleanup_start = monotonic()
         if monotonic() >= deadline:
             raise TimeoutError("rotation batch cleanup exceeded deadline")
@@ -462,9 +489,10 @@ def main():
         print(sizes, file=sys.stderr)
         print(f"fixture cleanup {monotonic() - cleanup_start:.3f} s", file=sys.stderr)
         if args.late_row:
-            raise SystemExit("verified rotation batch late-row refusal: ordinal 255 after 255 verified reads; "
+            last = count - 1
+            raise SystemExit(f"verified rotation batch late-row refusal: ordinal {last} after {last} verified reads; "
                              "no output or opening")
-        print("rotation batch passed: 32 coordinates, 256 rows, 4096 exact accumulator and "
+        print(f"rotation batch passed: {coordinates} coordinates, {count} rows, 4096 exact accumulator and "
               "2049 extraction words; no return or opening")
         return
     if (args.pilot_fault and not args.selected_pilot) or (args.selected_pilot and args.late_row):
