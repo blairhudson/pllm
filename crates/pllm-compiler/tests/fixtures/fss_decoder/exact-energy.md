@@ -801,3 +801,43 @@ Review requirements for the remaining bridge:
   are independent estimates. Use full scan counters and an ordinary timed
   run (100/40 Mbps per party for WAN comparisons) to qualify elapsed time;
   neither logical work units nor the generated debug test measures it.
+
+### Generated supervision packet and native child boundary
+
+`supervised_quote.py` is a fixture-only supervisor. It starts
+`ExecutionResourceScope` before lock selection, takes a cleanup slot, and
+charges 256 MiB of incremental memory and 1 MiB of scratch with a 2 GiB
+free-space reserve. Both children are direct scope launches; each sees its
+input only after process adoption. The authenticated reader emits an ordered,
+F32-only frame stream capped at 32 KiB and must retire successfully before
+the native input can be staged. The scratch transfer is a private,
+atomically renamed local file with a 16 KiB config cap. Deadline and policy
+checks surround the filesystem calls; they are not kernel I/O deadlines.
+The scalar receipt is capped at 4 KiB. Late lock, child-exit, cancellation,
+schema, overflow, cleanup, or final telemetry failure withholds the receipt.
+Unconfirmed scratch retirement retains the cleanup slot and both charges.
+
+```sh
+.venv/bin/python -m pytest -q tests/test_fss_supervised_quote.py
+```
+
+The lightweight packet uses actual child processes, authenticated descriptor
+reads and real ledger reservation objects, with mocked capacity/telemetry
+observations and a Python stand-in for the native terminal. It does not
+validate native draft custody, rotary binding, or measured RSS.
+
+The remaining interface is one private, generated-only native child entry
+point for `fund` and `quote_only` in `exact_energy_quote_adapter_tests.rs`.
+Those are currently in-process Rust test functions; the existing descriptor
+test instead owns its reader inside Rust. The child must accept the
+post-adoption packet (little-endian u32 config length, exact locked config,
+ordered `<u32 ordinal, u32 element offset, u32 byte length>` F32 frames,
+`done` followed by EOF), the supervisor's phase funding and device bound,
+and a deadline. The child must recompute the width-2, one-layer `(1,2,2,3)`
+builder and sorted shapes from the config, verify each frame independently
+against that inventory, bind the existing generated rotary fixture to the
+same plan, and verify pre-append funding and same-device scratch. It must
+consume the builder and backing before emitting the raw receipt on stdout.
+Rust test-harness chatter cannot share that stream. No new shared
+bounded-result API or checkpoint-bearing command is required for this
+generated transport packet.

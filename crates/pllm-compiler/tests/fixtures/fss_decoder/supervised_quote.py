@@ -1,0 +1,241 @@
+"""Generated-only exact-lock supervision. No pinned selector or SDK entry."""
+
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from pllm.deployment.resources import (
+    reserve_cleanup_slot, reserve_incremental_disk, reserve_incremental_memory,
+)
+from pllm.runtime._authenticated_safetensors import _append_sealed_shard
+from pllm.runtime._authenticated_source_file import _SelectedFile
+from pllm.runtime._fss_qualification_lock import _select_lock
+from pllm.runtime.benchmark_resources import ExecutionResourceScope
+from pllm.runtime.fss_benchmark_audit import estimated_continuation_resource_policy
+
+
+SHARD_BYTES = 16 << 10
+FRAME_BYTES = 32 << 10
+CONFIG_BYTES = 16 << 10
+RESULT_BYTES = 4 << 10
+MEMORY_BYTES = 256 << 20  # Generated native cap (64 MiB) plus reader/control allowance.
+SCRATCH_BYTES = 1 << 20  # Generated backing, transfer packet and metadata.
+RESERVE_BYTES = 2 << 30
+PROFILE = "fusefss.generated-exact-energy-ring50-q12.v1"
+LAYOUT = [1, 2, 2, 3]
+SCHEMA = "pllm.fss.source-qualification-quote.v1"
+DIGESTS = ("source", "plan", "input_digest")
+COUNTS = ("work", "source_disk_bytes", "source_reservation_bytes", "ingestion_peak_bytes",
+          "compile_prepare_peak_bytes", "records_per_holder", "frames_per_holder",
+          "largest_packet_bytes", "cumulative_packet_bytes_per_holder",
+          "guard_disk_bytes_per_holder", "scan_peak_bytes", "native_batch_bytes",
+          "python_batch_bytes", "native_receive_bytes", "python_receive_bytes")
+FRAME = struct.Struct("<III")
+
+
+def _write_input(path, *parts):
+    pending = path.with_suffix(".pending")
+    with pending.open("xb") as stream:
+        for part in parts:
+            stream.write(part)
+    pending.rename(path)
+
+
+def _await_input(path, deadline):
+    while time.monotonic() < deadline:
+        if path.is_file():
+            return
+        time.sleep(0.01)
+    raise TimeoutError("generated input deadline expired")
+
+
+def _read_shard(path, deadline, output):
+    _await_input(path, deadline)
+    with path.open("rb") as stream:
+        raw = stream.read(SHARD_BYTES + 1)
+    if len(raw) > SHARD_BYTES:
+        raise ValueError("generated reader input exceeds bound")
+    selected, shard, shapes = json.loads(raw)
+    blob, basename, size, identity, digest = selected
+    row = _SelectedFile(blob, basename, size, tuple(identity), bytes.fromhex(digest))
+    inventory = {name: (tuple(shape), "F32") for name, shape in shapes.items()}
+    ordinals = {name: index for index, name in enumerate(sorted(shapes))}
+
+    class Sink:
+        def append(self, name, dtype, offset, data):
+            if dtype != "F32":
+                raise ValueError("generated frame dtype differs")
+            output.write(FRAME.pack(ordinals[name], offset, len(data)))
+            output.write(data)
+
+        def cancel(self):
+            pass  # Partial frames cannot satisfy the parent's child/terminal checks.
+
+    _append_sealed_shard(
+        shard, row, inventory, file_limit=SHARD_BYTES, header_limit=SHARD_BYTES,
+        make_builder=Sink, finish=lambda *_: output.write(b"done"),
+        cancelled=lambda: time.monotonic() >= deadline,
+    )
+
+
+def _check_frames(raw, inventory):
+    offset = 0
+    for ordinal, shape in enumerate(inventory.values()):
+        size = math.prod(shape) * 4
+        if (offset + FRAME.size + size > len(raw)
+                or FRAME.unpack_from(raw, offset) != (ordinal, 0, size)):
+            raise ValueError("generated frame order, offset or extent differs")
+        offset += FRAME.size + size
+    if len(raw) != offset + 4 or not raw.endswith(b"done"):
+        raise ValueError("generated frame terminal differs")
+
+
+def _receipt(raw):
+    row = json.loads(raw)
+    if (type(row) is not dict or set(row) != {
+            "schema", "profile", "execution_admitted", "layout", *DIGESTS, *COUNTS}
+            or row["schema"] != SCHEMA or row["profile"] != PROFILE
+            or row["execution_admitted"] is not False
+            or row["layout"] != LAYOUT
+            or any(type(n) is not int for n in row["layout"])
+            or any(type(row[k]) is not list or len(row[k]) != 32
+                   or any(type(n) is not int or not 0 <= n < 256 for n in row[k])
+                   for k in DIGESTS)
+            or any(type(row[k]) is not int or not 0 <= row[k] < 1 << 53 for k in COUNTS)):
+        raise ValueError("generated scalar receipt differs")
+    return row
+
+
+def supervise_generated(root, model, pins, inventory, *, reader, quote, directory,
+                        timeout, snapshot=None, cancelled=lambda: False):
+    """Run fixed trusted fixture commands. Return public scalars after handoff.
+
+    Child arguments end with input path and monotonic deadline. A child may start
+    before PID adoption, but its atomically published input cannot be accessed
+    before launch returns. The quote child additionally receives admitted memory
+    bytes, scratch charge plus reserve, and device before the path and deadline.
+    Its input is u32 config length, exact config, ordered F32 frames and terminal.
+    """
+    if model.source != "fixture/generated" or model.local_files_only is not True:
+        raise ValueError("generated fixture source required")
+    if type(timeout) not in (float, int) or not 0 < timeout <= 600:
+        raise ValueError("generated quote requires finite deadline at most 600s")
+    scope = ExecutionResourceScope(estimated_continuation_resource_policy(), snapshot=snapshot)
+    entry = scope._scopefull
+    deadline = scope.clock() + timeout
+    slot = scratch = memory = disk_manager = disk = None
+    drain_started = False
+
+    def check():
+        scope.remaining(deadline)
+        scope.check()
+        return cancelled()
+
+    def running():
+        if check():
+            raise RuntimeError("generated qualification cancelled")
+
+    def retire():
+        nonlocal scratch
+        # Run the journalled aggregate without health vetoing physical cleanup.
+        # A failed ACK retains the same slot, lease contexts and directory.
+        entry.run(entry.records["retire"])
+        if scratch is not None:
+            shutil.rmtree(scratch)
+            if scratch.exists():
+                raise RuntimeError("generated scratch retirement unconfirmed")
+            scratch = None
+        if disk is not None and not disk.closed:
+            disk_manager.__exit__(None, None, None)
+            if not disk.closed:
+                raise RuntimeError("generated disk lease retirement unconfirmed")
+        if memory is not None:
+            memory.close()
+
+    def drain():
+        nonlocal drain_started
+        drain_started = True
+        slot.drain()
+
+    def collect(command, path, limit, *parts):
+        running()
+        process = scope.launch(subprocess.Popen, [*command, str(path), str(deadline)],
+                               result_limit=limit, cwd=scratch,
+                               env={**os.environ, "TMPDIR": str(scratch),
+                                    "PYTHONDONTWRITEBYTECODE": "1"})
+        running()
+        _write_input(path, *parts)
+        running()
+        return scope.collect_bounded_result(process, timeout=scope.remaining(deadline))
+
+    try:
+        scope.start()
+        slot = reserve_cleanup_slot()
+        slot.retain(scope, retire)
+        memory = reserve_incremental_memory(MEMORY_BYTES)
+        memory.__enter__()
+        disk_manager = reserve_incremental_disk(
+            SCRATCH_BYTES, directory=directory, minimum_free_bytes=RESERVE_BYTES)
+        disk = disk_manager.__enter__()
+        running()
+        scratch = Path(tempfile.mkdtemp(prefix="generated-fss-", dir=directory))
+        if scratch.stat().st_dev != disk.observation.device:
+            raise ValueError("generated scratch device differs from admitted lease")
+        selection = _select_lock(root, model, pins, source_limit=SHARD_BYTES, cancelled=check)
+        if not 0 < len(selection.config) <= CONFIG_BYTES:
+            raise ValueError("generated config exceeds transfer envelope")
+        inventory = dict(sorted(inventory.items()))
+        if (not inventory or len(inventory) > 64
+                or any(not 1 <= len(shape) <= 2
+                       or any(type(dim) is not int or not 0 < dim <= SHARD_BYTES for dim in shape)
+                       for shape in inventory.values())
+                or sum(FRAME.size + 4 * math.prod(shape) for shape in inventory.values()) + 4
+                > FRAME_BYTES):
+            raise ValueError("generated inventory exceeds frame envelope")
+        blob = selection.blob
+        metadata = json.dumps(((blob.path, blob.basename, blob.size, blob.identity,
+                                blob.sha256.hex()), selection.shard_name, inventory)).encode()
+        if len(metadata) > SHARD_BYTES:
+            raise ValueError("generated reader input exceeds bound")
+        frames = collect(reader, scratch / "reader.json", FRAME_BYTES, metadata)
+        _check_frames(frames, inventory)
+        running()
+        selection.recheck()
+        funded_quote = (*quote, str(MEMORY_BYTES), str(SCRATCH_BYTES + RESERVE_BYTES),
+                        str(disk.observation.device))
+        raw = collect(funded_quote, scratch / "quote.packet", RESULT_BYTES,
+                      struct.pack("<I", len(selection.config)), selection.config, frames)
+        result = _receipt(raw)
+        running()
+        selection.recheck()
+        drain()
+        entry.run(entry.records["result"].bind(lambda: None))
+        running()
+        scope.finish()
+        running()
+        scope._success_handoff()
+        return result
+    except BaseException as error:
+        try:
+            scope.begin_terminal(error)
+        except BaseException:
+            pass
+        if slot is not None and not drain_started:
+            try:
+                drain()
+            except BaseException:
+                pass  # The slot retains exact custody; preserve original refusal.
+        scope._failure_handoff(error, error)
+        raise
+
+
+if __name__ == "__main__":
+    path, end = sys.argv[1:]
+    _read_shard(Path(path), float(end), sys.stdout.buffer)
