@@ -31,6 +31,9 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
 /usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-plan
 /usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-public-setup
 /usr/bin/time -l "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-keygen-setup
+"$work/cargo/release/pllm-openfhe-refresh-probe" profile --precision
+"$work/cargo/release/pllm-openfhe-refresh-probe" refresh-plan --precision
+"$work/cargo/release/pllm-openfhe-refresh-probe" refresh-smoke --precision
 ```
 
 - `ingress` runs a small, same-process HYBRID rotate/square control. The
@@ -42,7 +45,7 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
   short, trailing and out-of-range records. The caller owns authenticated
   context and record-role binding; this smoke test does not exercise separate
   processes or provide a whole-import memory bound.
-- `profile` generates the public Qwen-candidate context, checks the
+- `profile` generates the public Qwen-size context, checks the
   cyclotomic order of each returned root, and prints the ordered Q/P basis.
   It does not generate keys, precompute bootstrap transforms, or encrypt
   anything. See the [qualification notes](../../../paper/methods/rust-he-backend-qualification.md)
@@ -68,6 +71,14 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
   in memory until it has validated the end of the stream. It has no secret
   key and runs no encrypted operations. The pipe's fixed order binds the
   records for this setup measurement only.
+- `refresh-smoke` is an arithmetic control at ring degree 4096, without a
+  security claim. It starts with two towers, refreshes, squares and rescales,
+  then decrypts once. Rust checks all 256 real slots, including 32 zeros.
+  The baseline 40-bit profile failed this control. `--precision` selects
+  the 57-bit `FLEXIBLEAUTO` profile, which passed and left four towers.
+  At Qwen size `profile --precision` passes OpenFHE's standard parameter
+  check; setup commands with `--precision` measure this profile's separate
+  memory cost. No Qwen-size refresh is enabled.
 - `residual-add-v1` is used by the shared SEAL/OpenFHE experiment. Both
   adapters encrypt an independently computed dense projection fixture and
   the original residual. They consume one projection level, downswitch the
@@ -84,6 +95,9 @@ probe="$work/cargo/release/pllm-openfhe-refresh-probe"
 /usr/bin/time -l "$probe" refresh-key-stream-v1 2> "$work/client-time.txt" |
   /usr/bin/time -l "$probe" refresh-key-import-v1 2> "$work/evaluator-time.txt"
 ```
+
+For the precision arm, append `--precision` to both commands and use
+separate timing files. The arms have different key bases.
 
 Run the shared residual experiment:
 

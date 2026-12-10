@@ -8,19 +8,32 @@ use std::{
 const SLOTS: usize = 8;
 const Q_LIMBS: usize = 25;
 const P_LIMBS: usize = 9;
+const PRECISION_P_LIMBS: usize = 5;
 const RING: u64 = 65536;
 const SLOT_TOLERANCE: f64 = 1e-5;
 const RESIDUAL_SLOTS: usize = 4096;
 const RESIDUAL_PHASES: usize = 2;
 const REFRESH_AUTOMORPHISMS: usize = 18;
+const REFRESH_SMOKE_SLOTS: usize = 256;
 
 unsafe extern "C" {
     fn pllm_openfhe_check_ingress(slots: *const f64, decoded: *mut f64, count: usize) -> i32;
-    fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize) -> u32;
-    fn pllm_openfhe_inspect_refresh_plan(indices: *mut u32, count: usize) -> i32;
-    fn pllm_openfhe_check_refresh_public_setup() -> i32;
-    fn pllm_openfhe_stream_refresh_keys(expected_automorphisms: usize, discard: bool) -> i32;
-    fn pllm_openfhe_check_refresh_key_import(expected_automorphisms: usize) -> i32;
+    fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize, precision: bool) -> u32;
+    fn pllm_openfhe_inspect_refresh_plan(indices: *mut u32, count: usize, precision: bool) -> i32;
+    fn pllm_openfhe_check_refresh_public_setup(precision: bool) -> i32;
+    fn pllm_openfhe_stream_refresh_keys(
+        expected_automorphisms: usize,
+        discard: bool,
+        precision: bool,
+    ) -> i32;
+    fn pllm_openfhe_check_refresh_key_import(expected_automorphisms: usize, precision: bool)
+        -> i32;
+    fn pllm_openfhe_check_refresh_smoke(
+        slots: *const f64,
+        decoded: *mut f64,
+        count: usize,
+        precision: bool,
+    ) -> u32;
     fn pllm_openfhe_check_residual(
         inputs: *const f64,
         input_words: usize,
@@ -55,16 +68,22 @@ fn check_ingress() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn inspect_profile() -> Result<(), &'static str> {
-    let mut basis = [[0_u64; 2]; Q_LIMBS + P_LIMBS];
-    // The probe writes at most 34 consecutive modulus/root pairs.
-    let qp_bits =
-        unsafe { pllm_openfhe_inspect_refresh_profile(basis.as_mut_ptr().cast(), basis.len() * 2) };
+fn inspect_profile(precision: bool) -> Result<(), &'static str> {
+    let p_limbs = if precision {
+        PRECISION_P_LIMBS
+    } else {
+        P_LIMBS
+    };
+    let mut basis = vec![[0_u64; 2]; Q_LIMBS + p_limbs];
+    // The probe writes one modulus/root pair per admitted limb.
+    let qp_bits = unsafe {
+        pllm_openfhe_inspect_refresh_profile(basis.as_mut_ptr().cast(), basis.len() * 2, precision)
+    };
     if qp_bits == 0 || qp_bits > 1747 {
         return Err("Qwen profile did not pass the 128-bit classical parameter check");
     }
     let mut seen = BTreeSet::new();
-    for [modulus, root] in basis {
+    for &[modulus, root] in &basis {
         if modulus < 2 || modulus % (2 * RING) != 1 || !seen.insert(modulus) || root >= modulus {
             return Err("Qwen profile returned an invalid modulus or root");
         }
@@ -76,7 +95,7 @@ fn inspect_profile() -> Result<(), &'static str> {
             return Err("Qwen profile root has the wrong cyclotomic order");
         }
     }
-    println!("profile: ring={RING}, q={Q_LIMBS}, p={P_LIMBS}, qp_bits={qp_bits}, limit_bits=1747");
+    println!("profile: ring={RING}, q={Q_LIMBS}, p={p_limbs}, qp_bits={qp_bits}, limit_bits=1747");
     println!("basis,index,modulus,root");
     for (index, [modulus, root]) in basis.into_iter().enumerate() {
         let (basis, index) = if index < Q_LIMBS {
@@ -89,10 +108,11 @@ fn inspect_profile() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn inspect_refresh_plan() -> Result<(), &'static str> {
+fn inspect_refresh_plan(precision: bool) -> Result<(), &'static str> {
     let mut actual = [0; REFRESH_AUTOMORPHISMS];
     // The probe writes exactly the expected number of indices, or returns failure.
-    let status = unsafe { pllm_openfhe_inspect_refresh_plan(actual.as_mut_ptr(), actual.len()) };
+    let status =
+        unsafe { pllm_openfhe_inspect_refresh_plan(actual.as_mut_ptr(), actual.len(), precision) };
     if status != 0 {
         return Err("could not read the OpenFHE public refresh key plan");
     }
@@ -111,15 +131,20 @@ fn inspect_refresh_plan() -> Result<(), &'static str> {
         return Err("OpenFHE refresh key indices differ from the independent rotation schedule");
     }
 
-    // Each HYBRID key has A/B, two digits, and one polynomial per QP limb.
+    // Each HYBRID key has A/B and one polynomial per digit and QP limb.
+    let (digits, p_limbs) = if precision {
+        (5, PRECISION_P_LIMBS)
+    } else {
+        (2, P_LIMBS)
+    };
     let limb_bytes = RING as usize * size_of::<u64>();
-    let payload_per_key = 2 * 2 * (Q_LIMBS + P_LIMBS) * limb_bytes;
+    let payload_per_key = 2 * digits * (Q_LIMBS + p_limbs) * limb_bytes;
     let total_key_payload = (actual.len() + 1) * payload_per_key;
     // Three collapsed four-layer transforms in each direction. Each stage
     // holds 31 diagonals on the stage's Q prefix and the full P basis.
-    let transform_payload = 31 * (24 + 23 + 22 + 8 + 7 + 6 + 6 * P_LIMBS) * limb_bytes;
+    let transform_payload = 31 * (24 + 23 + 22 + 8 + 7 + 6 + 6 * p_limbs) * limb_bytes;
     // Four full roots/preconditioner arrays and two log-sized inverse arrays.
-    let ntt_payload = (Q_LIMBS + P_LIMBS) * (4 * limb_bytes + 2 * RING.ilog2() as usize * 8);
+    let ntt_payload = (Q_LIMBS + p_limbs) * (4 * limb_bytes + 2 * RING.ilog2() as usize * 8);
     // Each sparse transform plaintext retains the concatenated complex slots.
     let complex_bytes = 2 * size_of::<f64>();
     let transform_slots_payload = 6 * 31 * (2 * RESIDUAL_SLOTS) * complex_bytes;
@@ -148,21 +173,21 @@ fn inspect_refresh_plan() -> Result<(), &'static str> {
     Ok(())
 }
 
-fn check_refresh_public_setup() -> Result<(), &'static str> {
+fn check_refresh_public_setup(precision: bool) -> Result<(), &'static str> {
     // The adapter builds only the pinned public context and bootstrap tables.
-    if unsafe { pllm_openfhe_check_refresh_public_setup() } != 0 {
+    if unsafe { pllm_openfhe_check_refresh_public_setup(precision) } != 0 {
         return Err("OpenFHE public refresh setup failed");
     }
     println!("refresh-public-setup: transforms_precomputed=true, evaluation_keys=0");
     Ok(())
 }
 
-fn stream_refresh_keys(discard: bool) -> Result<(), &'static str> {
+fn stream_refresh_keys(discard: bool, precision: bool) -> Result<(), &'static str> {
     if !discard && io::stdout().is_terminal() {
         return Err("refresh keys require a binary output stream");
     }
     // The adapter generates and writes one serialized key at a time.
-    if unsafe { pllm_openfhe_stream_refresh_keys(REFRESH_AUTOMORPHISMS, discard) } != 0 {
+    if unsafe { pllm_openfhe_stream_refresh_keys(REFRESH_AUTOMORPHISMS, discard, precision) } != 0 {
         return Err("OpenFHE refresh key generation failed");
     }
     if discard {
@@ -174,17 +199,53 @@ fn stream_refresh_keys(discard: bool) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn check_refresh_key_import() -> Result<(), &'static str> {
+fn check_refresh_key_import(precision: bool) -> Result<(), &'static str> {
     if io::stdin().is_terminal() {
         return Err("refresh key import requires a binary input stream");
     }
     // The adapter owns the bounded key stream and retains all keys and tables.
-    if unsafe { pllm_openfhe_check_refresh_key_import(REFRESH_AUTOMORPHISMS) } != 0 {
+    if unsafe { pllm_openfhe_check_refresh_key_import(REFRESH_AUTOMORPHISMS, precision) } != 0 {
         return Err("OpenFHE refresh key import failed");
     }
     println!(
         "refresh-key-import-v1: automorphisms={REFRESH_AUTOMORPHISMS}, \
          relinearization=1, transforms_precomputed=true"
+    );
+    Ok(())
+}
+
+fn check_refresh_smoke(precision: bool) -> Result<(), &'static str> {
+    let slots: [f64; REFRESH_SMOKE_SLOTS] = std::array::from_fn(|index| {
+        if index < 224 {
+            ((index % 33) as f64 - 16.0) / 128.0
+        } else {
+            0.0
+        }
+    });
+    let mut decoded = [f64::NAN; REFRESH_SMOKE_SLOTS];
+    // The probe reads the fixed synthetic slot vector and writes the complete terminal output.
+    let towers = unsafe {
+        pllm_openfhe_check_refresh_smoke(
+            slots.as_ptr(),
+            decoded.as_mut_ptr(),
+            decoded.len(),
+            precision,
+        )
+    };
+    if towers == 0 {
+        return Err("OpenFHE refresh arithmetic smoke failed");
+    }
+    let mut max_error = 0.0_f64;
+    for (slot, actual) in slots.into_iter().zip(decoded) {
+        let error = (actual - slot * slot).abs();
+        if !error.is_finite() || error > 5e-5 {
+            return Err("OpenFHE refresh/square output differs from the Rust oracle");
+        }
+        max_error = max_error.max(error);
+    }
+    println!(
+        "refresh-smoke: {REFRESH_SMOKE_SLOTS} slots matched, max_error={max_error:.3e}, \
+         entry_towers=2, terminal_towers={towers}, security_qualified=false"
     );
     Ok(())
 }
@@ -231,19 +292,28 @@ fn check_residual() -> Result<(), &'static str> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
-    let result = match args.as_slice() {
-        [mode] if mode == "ingress" => check_ingress(),
-        [mode] if mode == "profile" => inspect_profile(),
-        [mode] if mode == "refresh-plan" => inspect_refresh_plan(),
-        [mode] if mode == "refresh-public-setup" => check_refresh_public_setup(),
-        [mode] if mode == "refresh-keygen-setup" => stream_refresh_keys(true),
-        [mode] if mode == "refresh-key-stream-v1" => stream_refresh_keys(false),
-        [mode] if mode == "refresh-key-import-v1" => check_refresh_key_import(),
-        [mode] if mode == "residual-add-v1" => check_residual(),
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let precision = args.last().is_some_and(|arg| arg == "--precision");
+    if precision {
+        args.pop();
+    }
+    let mode = args
+        .first()
+        .filter(|_| args.len() == 1)
+        .and_then(|arg| arg.to_str());
+    let result = match mode {
+        Some("ingress") if !precision => check_ingress(),
+        Some("profile") => inspect_profile(precision),
+        Some("refresh-plan") => inspect_refresh_plan(precision),
+        Some("refresh-public-setup") => check_refresh_public_setup(precision),
+        Some("refresh-keygen-setup") => stream_refresh_keys(true, precision),
+        Some("refresh-key-stream-v1") => stream_refresh_keys(false, precision),
+        Some("refresh-key-import-v1") => check_refresh_key_import(precision),
+        Some("refresh-smoke") => check_refresh_smoke(precision),
+        Some("residual-add-v1") if !precision => check_residual(),
         _ => Err("usage: pllm-openfhe-refresh-probe \
               <ingress|profile|refresh-plan|refresh-public-setup|refresh-keygen-setup|\
-               refresh-key-stream-v1|refresh-key-import-v1|residual-add-v1>"),
+               refresh-key-stream-v1|refresh-key-import-v1|refresh-smoke|residual-add-v1> [--precision]"),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

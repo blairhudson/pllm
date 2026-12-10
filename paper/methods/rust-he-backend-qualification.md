@@ -229,7 +229,7 @@ https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd
 The wrapper must reject duplicates, omissions, and noncanonical coefficients,
 and retire a partially imported evaluator without returning a result.
 
-**Qualification order.** This is the first candidate for a whole-lifetime
+ **Qualification order.** Establish a whole-lifetime
 quote: count setup, context/NTT caches, packed inputs and padding,
 key-switch/rotation scratch, and bootstrap polynomial temporaries under a
 fixed single-thread build, then check full reservation through child exit.
@@ -310,6 +310,31 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
  fixed record order; the complete peak bound for live ciphertexts,
  arithmetic scratch, reservations and retirement is still open.
 
+ **Accuracy screen and revised candidate.** The 40-bit `FIXEDMANUAL`
+ profile is now a setup baseline. At reduced ring degree 4096 and 256 real
+ slots, it restored towers but the refreshed square failed terminal
+ decryption. The control
+ is too small to qualify security or Qwen-size accuracy. A separate
+ `FLEXIBLEAUTO` arm with a 58-bit first modulus, 57-bit scale moduli, and
+ five HYBRID digits passed six fresh reduced-ring runs. Each run started with
+ two towers, kept four after an encrypted square and rescale, and matched all
+ 256 terminal slots (including 32 zeros) with maximum observed absolute
+ error `2.17×10⁻⁶` against the `5×10⁻⁵` target. The control decrypted only the
+ terminal square in the passing arm.
+
+ At Qwen size (65536 ring degree, 4096 sparse slots), the precision profile
+ passed OpenFHE's 128-bit classical parameter check: 25 Q plus five P
+ limbs, 1726 actual QP bits against a 1747-bit limit. Both profiles planned
+ the same 18 automorphism indices plus one relinearization key. The
+ precision profile has 150 MiB per key and 2850 MiB of cumulative key
+ coefficients; the retained-array estimate including transforms and caches
+ is 4796.38 MiB. In the two-process setup measurement with `--precision`,
+ the evaluator peaked at 4822.34 MiB RSS and the client at 318.73 MiB RSS
+ (5.02 GiB summed separate maxima). Elapsed time was 6.34 and 6.27 seconds,
+ respectively, with no increase in system Swapouts. This is setup evidence;
+ Qwen-size refresh still requires the complete evaluation bound and a test
+ against the shared Qwen residual-squared oracle.
+
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted
@@ -321,7 +346,10 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-advancedshe.cpp#L722-L814)
  retains 11 distinct two-component power ciphertexts (`k=7`, `m=4`,
  `T2[0]` aliases `T.back()`) plus recursive evaluation and relinearization
- scratch. Its power buffers do not overlap the CtS hoist, but raised input
+  scratch. The 312 MiB subtotal prices the two-digit baseline; for the
+  five-digit precision profile the same scope is
+  `4×24 + (4×5+8)×(24+5)` limbs (454 MiB). The Chebyshev power buffers
+  do not overlap the CtS hoist, but raised input
  and transforms stay live. These are buffer counts for specific source
  scopes; they do not bound allocator retention or whole-process peak.
 

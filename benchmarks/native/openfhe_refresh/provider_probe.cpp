@@ -24,7 +24,24 @@ constexpr std::size_t residual_slots = 4096;
 constexpr std::size_t residual_phases = 2;
 constexpr uint32_t refresh_ring = 65536;
 constexpr uint32_t refresh_slots = 4096;
+constexpr uint32_t refresh_smoke_ring = 4096;
+constexpr uint32_t refresh_smoke_slots = 256;
 const std::vector<uint32_t> refresh_budget = {3, 3};
+
+struct RefreshProfile {
+    ScalingTechnique scaling;
+    uint32_t first_modulus;
+    uint32_t scale_modulus;
+    uint32_t digits;
+    std::size_t qp_limbs;
+};
+
+constexpr RefreshProfile baseline_refresh{FIXEDMANUAL, 48, 40, 2, 34};
+constexpr RefreshProfile precision_refresh{FLEXIBLEAUTO, 58, 57, 5, 30};
+
+const RefreshProfile& refresh_profile(bool precision) {
+    return precision ? precision_refresh : baseline_refresh;
+}
 
 void require(bool condition, const char* message) {
     if (!condition) {
@@ -166,31 +183,34 @@ void check_ingress(const double* slots, double* decoded) {
     std::copy(actual.begin(), actual.end(), decoded);
 }
 
-CryptoContext<DCRTPoly> refresh_context() {
+CryptoContext<DCRTPoly> refresh_context(const RefreshProfile& profile, uint32_t ring = refresh_ring,
+                                        uint32_t slots = refresh_slots,
+                                        SecurityLevel security = HEStd_128_classic) {
     const auto bootstrap_depth = FHECKKSRNS::GetBootstrapDepth(refresh_budget, UNIFORM_TERNARY);
     require(bootstrap_depth == 20, "unexpected bootstrap depth");
 
     CCParams<CryptoContextCKKSRNS> params;
-    params.SetRingDim(refresh_ring);
-    params.SetBatchSize(refresh_slots);
+    params.SetRingDim(ring);
+    params.SetBatchSize(slots);
     params.SetMultiplicativeDepth(bootstrap_depth + 4);
-    params.SetFirstModSize(48);
-    params.SetScalingModSize(40);
-    params.SetScalingTechnique(FIXEDMANUAL);
+    params.SetFirstModSize(profile.first_modulus);
+    params.SetScalingModSize(profile.scale_modulus);
+    params.SetScalingTechnique(profile.scaling);
     params.SetKeySwitchTechnique(HYBRID);
-    params.SetNumLargeDigits(2);
-    params.SetSecurityLevel(HEStd_128_classic);
+    params.SetNumLargeDigits(profile.digits);
+    params.SetSecurityLevel(security);
     params.SetSecretKeyDist(UNIFORM_TERNARY);
     auto context = GenCryptoContext(params);
     const auto crypto = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
-    require(context->GetRingDimension() == refresh_ring && crypto->GetNumPartQ() == 2 &&
-                crypto->GetElementParams()->GetParams().size() == 25 && crypto->GetParamsQP()->GetParams().size() == 34,
+    require(context->GetRingDimension() == ring && crypto->GetNumPartQ() == profile.digits &&
+                crypto->GetElementParams()->GetParams().size() == 25 &&
+                crypto->GetParamsQP()->GetParams().size() == profile.qp_limbs,
             "unexpected refresh basis shape");
     return context;
 }
 
-uint32_t inspect_refresh_profile(uint64_t* limbs) {
-    const auto context = refresh_context();
+uint32_t inspect_refresh_profile(uint64_t* limbs, bool precision) {
+    const auto context = refresh_context(refresh_profile(precision));
     const auto crypto = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto& qp = crypto->GetParamsQP();
     size_t index = 0;
@@ -201,8 +221,8 @@ uint32_t inspect_refresh_profile(uint64_t* limbs) {
     return qp->GetModulus().GetMSB();
 }
 
-CryptoContext<DCRTPoly> prepare_refresh_context() {
-    auto context = refresh_context();
+CryptoContext<DCRTPoly> prepare_refresh_context(bool precision) {
+    auto context = refresh_context(refresh_profile(precision));
     context->Enable(FHE);
     context->EvalBootstrapSetup(refresh_budget, {4, 4}, refresh_slots, 0, false);
     require_no_evaluation_keys();
@@ -215,19 +235,19 @@ std::vector<uint32_t> refresh_key_indices(const CryptoContext<DCRTPoly>& context
     return plan;
 }
 
-void inspect_refresh_plan(uint32_t* indices, std::size_t count) {
-    const auto plan = refresh_key_indices(prepare_refresh_context(), count);
+void inspect_refresh_plan(uint32_t* indices, std::size_t count, bool precision) {
+    const auto plan = refresh_key_indices(prepare_refresh_context(precision), count);
     std::copy(plan.begin(), plan.end(), indices);
 }
 
-void check_refresh_public_setup() {
-    const auto context = prepare_refresh_context();
+void check_refresh_public_setup(bool precision) {
+    const auto context = prepare_refresh_context(precision);
     context->EvalBootstrapPrecompute(refresh_slots);
     require_no_evaluation_keys();
 }
 
-void stream_refresh_keys(std::ostream& sink, std::size_t expected_automorphisms) {
-    auto context = prepare_refresh_context();
+void stream_refresh_keys(std::ostream& sink, std::size_t expected_automorphisms, bool precision) {
+    auto context = prepare_refresh_context(precision);
     context->Enable(PKE);
     context->Enable(KEYSWITCH);
     context->Enable(LEVELEDSHE);
@@ -241,8 +261,8 @@ void stream_refresh_keys(std::ostream& sink, std::size_t expected_automorphisms)
     require_no_evaluation_keys();
 }
 
-void check_refresh_key_import(std::istream& stream, std::size_t expected_automorphisms) {
-    const auto context = prepare_refresh_context();
+void check_refresh_key_import(std::istream& stream, std::size_t expected_automorphisms, bool precision) {
+    const auto context = prepare_refresh_context(precision);
     const auto indices = refresh_key_indices(context, expected_automorphisms);
     context->EvalBootstrapPrecompute(refresh_slots);
     // The local pipe supplies exactly the pinned plan in order. No live
@@ -256,6 +276,58 @@ void check_refresh_key_import(std::istream& stream, std::size_t expected_automor
     pllm::openfhe::require_end_of_key_stream(stream);
     require(rotations.size() == expected_automorphisms && mult, "incomplete refresh key import");
     require_no_evaluation_keys();
+}
+
+uint32_t ciphertext_towers(ConstCiphertext<DCRTPoly> ciphertext) {
+    return ciphertext->GetElements().front().GetNumOfElements();
+}
+
+Ciphertext<DCRTPoly> refresh_then_square(const CryptoContext<DCRTPoly>& context,
+                                         ConstCiphertext<DCRTPoly> depleted) {
+    require(ciphertext_towers(depleted) == 2 && depleted->GetNoiseScaleDeg() == 1,
+            "refresh requires a two-tower input with nominal scale degree");
+    auto refreshed = context->EvalBootstrap(depleted);
+    require(ciphertext_towers(refreshed) > ciphertext_towers(depleted), "refresh did not restore depth");
+    if (refreshed->GetNoiseScaleDeg() == 2) {
+        context->GetScheme()->ModReduceInternalInPlace(refreshed, 1);
+    }
+    require(ciphertext_towers(refreshed) >= 3 && refreshed->GetNoiseScaleDeg() == 1,
+            "refreshed ciphertext cannot support the continuation");
+    auto squared = context->EvalSquare(refreshed);
+    context->GetScheme()->ModReduceInternalInPlace(squared, 1);
+    require(ciphertext_towers(squared) >= 2 && squared->GetNoiseScaleDeg() == 1,
+            "square and rescale did not preserve another level");
+    return squared;
+}
+
+uint32_t check_refresh_smoke(const double* slots, double* decoded, bool precision) {
+    // Synthetic arithmetic-only control. This reduced ring is not secure
+    // for the pinned chain. It cannot be selected for Qwen.
+    const auto context =
+        refresh_context(refresh_profile(precision), refresh_smoke_ring, refresh_smoke_slots, HEStd_NotSet);
+    context->Enable(PKE);
+    context->Enable(KEYSWITCH);
+    context->Enable(LEVELEDSHE);
+    context->Enable(ADVANCEDSHE);
+    context->Enable(FHE);
+    require_no_evaluation_keys();
+    context->EvalBootstrapSetup(refresh_budget, {4, 4}, refresh_smoke_slots);
+    const auto keys = context->KeyGen();
+    const auto tag = keys.secretKey->GetKeyTag();
+    context->EvalBootstrapKeyGen(keys.secretKey, refresh_smoke_slots);
+    context->EvalMultKeyGen(keys.secretKey);
+    const std::vector<double> input(slots, slots + refresh_smoke_slots);
+    const auto two_tower_level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - 2;
+    const auto encrypted = context->Encrypt(keys.publicKey, context->MakeCKKSPackedPlaintext(input, 1, two_tower_level));
+    Plaintext output;
+    const auto squared = refresh_then_square(context, encrypted);
+    require(context->Decrypt(keys.secretKey, squared, &output).isValid, "refresh smoke terminal decryption failed");
+    const auto actual = output->GetRealPackedValue();
+    require(actual.size() == input.size(), "refresh smoke returned the wrong slot count");
+    Context::ClearEvalMultKeys(tag);
+    Context::ClearEvalAutomorphismKeys(tag);
+    std::copy(actual.begin(), actual.end(), decoded);
+    return ciphertext_towers(squared);
 }
 
 // This evaluator receives ciphertexts and a public context, with no decryption key.
@@ -333,12 +405,12 @@ extern "C" int pllm_openfhe_check_ingress(const double* slots, double* decoded, 
 }
 
 // Rust supplies one modulus/root pair per QP limb. Zero indicates failure.
-extern "C" uint32_t pllm_openfhe_inspect_refresh_profile(uint64_t* limbs, std::size_t words) noexcept {
-    if (words != 2 * 34) {
+extern "C" uint32_t pllm_openfhe_inspect_refresh_profile(uint64_t* limbs, std::size_t words, bool precision) noexcept {
+    if (limbs == nullptr || words != 2 * refresh_profile(precision).qp_limbs) {
         return 0;
     }
     try {
-        return inspect_refresh_profile(limbs);
+        return inspect_refresh_profile(limbs, precision);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 0;
@@ -347,12 +419,12 @@ extern "C" uint32_t pllm_openfhe_inspect_refresh_profile(uint64_t* limbs, std::s
     }
 }
 
-extern "C" int pllm_openfhe_inspect_refresh_plan(uint32_t* indices, std::size_t count) noexcept {
+extern "C" int pllm_openfhe_inspect_refresh_plan(uint32_t* indices, std::size_t count, bool precision) noexcept {
     if (indices == nullptr || count != 18) {
         return 1;
     }
     try {
-        inspect_refresh_plan(indices, count);
+        inspect_refresh_plan(indices, count, precision);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
@@ -362,9 +434,9 @@ extern "C" int pllm_openfhe_inspect_refresh_plan(uint32_t* indices, std::size_t 
     }
 }
 
-extern "C" int pllm_openfhe_check_refresh_public_setup() noexcept {
+extern "C" int pllm_openfhe_check_refresh_public_setup(bool precision) noexcept {
     try {
-        check_refresh_public_setup();
+        check_refresh_public_setup(precision);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
@@ -374,16 +446,17 @@ extern "C" int pllm_openfhe_check_refresh_public_setup() noexcept {
     }
 }
 
-extern "C" int pllm_openfhe_stream_refresh_keys(std::size_t expected_automorphisms, bool discard) noexcept {
+extern "C" int pllm_openfhe_stream_refresh_keys(std::size_t expected_automorphisms, bool discard,
+                                               bool precision) noexcept {
     try {
         if (discard) {
             std::ofstream sink("/dev/null", std::ios::binary);
             require(sink.is_open(), "could not open the key measurement sink");
-            stream_refresh_keys(sink, expected_automorphisms);
+            stream_refresh_keys(sink, expected_automorphisms, precision);
             sink.close();
             require(!sink.fail(), "could not finish the key measurement sink");
         } else {
-            stream_refresh_keys(std::cout, expected_automorphisms);
+            stream_refresh_keys(std::cout, expected_automorphisms, precision);
             require(static_cast<bool>(std::cout.flush()), "could not finish the refresh key stream");
         }
         return 0;
@@ -395,18 +468,33 @@ extern "C" int pllm_openfhe_stream_refresh_keys(std::size_t expected_automorphis
     }
 }
 
-extern "C" int pllm_openfhe_check_refresh_key_import(std::size_t expected_automorphisms) noexcept {
+extern "C" int pllm_openfhe_check_refresh_key_import(std::size_t expected_automorphisms, bool precision) noexcept {
     try {
         // Use the binary file buffer for block reads from the inherited pipe.
         std::ifstream stream("/dev/stdin", std::ios::binary);
         require(stream.is_open(), "could not open the refresh key stream");
-        check_refresh_key_import(stream, expected_automorphisms);
+        check_refresh_key_import(stream, expected_automorphisms, precision);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
     } catch (...) {
         return 1;
+    }
+}
+
+extern "C" uint32_t pllm_openfhe_check_refresh_smoke(const double* slots, double* decoded, std::size_t count,
+                                                    bool precision) noexcept {
+    if (slots == nullptr || decoded == nullptr || count != refresh_smoke_slots) {
+        return 0;
+    }
+    try {
+        return check_refresh_smoke(slots, decoded, precision);
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 0;
+    } catch (...) {
+        return 0;
     }
 }
 
