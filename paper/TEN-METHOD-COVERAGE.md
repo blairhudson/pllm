@@ -456,6 +456,46 @@ exercises public W8A8 weights, 128 coefficient-packed BFV channels, K bias and
 share-local RoPE. The live generated prefill/decode control checks 256 terminal
 codes against a scalar oracle and positive BFV noise budgets after 767 packing
 automorphisms per row. The checkpoint-backed variant is defined but unqualified.
+The checkpoint command uses the ordinary sampled policy from source slicing through
+owned provider retirement, terminal opening and report publication: 24 GiB available
+at entry and each child launch, 16 GiB ongoing, 8 GiB aggregate sampled RSS, and zero
+swap-used or swapout growth. The operator estimates are separate: peak live phases
+are 1,122,315,552 bytes for checkpoint slicing, 149,762,048 for key setup,
+386,409,984 for the concurrent projection, and 167,772,160 for terminal opening and
+publication. Per-process peaks are estimated at 1,171,414,304 bytes for the client
+including the full pinned backing file, and 203,093,504 bytes for the provider;
+their simultaneous estimate with 25% margin is 1,718,134,760 bytes.
+
+The [centered lift](../crates/pllm-garble/src/shared_centered_lift.rs) takes one
+canonical residue per party in an odd plaintext modulus `p`. The circuit adds
+with a carry bit, reduces modulo `p`, then maps the result to
+`[-floor(p/2), floor(p/2)]`. The centered value never leaves the circuit. It returns
+fresh ring64 shares of `round_even(centered × factor / 2^shift)`. The one-use
+frames bind the plan, session, operation, lane and conversion parameters. Local
+inputs outside `[0,p)` burn that party’s material; the contract assumes an
+honest peer and does not prove remote input validity.
+
+The [common-scale bound](../python/pllm/runtime/shared_attention_bounds.py)
+chooses `factor = round_even(2^shift × source_unit / common_unit)` per lane.
+Each Q or K lane needs a public producer bound `B < p/2` and its own unit.
+The aligned lane bound is `round_even(B × factor / 2^shift)`. Sum the products
+of paired lane bounds for a QK score; reject if that sum exceeds the signed
+accumulator. Multiplying by `common_unit²` gives the bound in real units before
+the public `1/sqrt(head_dim)` factor. The bound includes a separate error
+certificate for multiplier approximation and rounding. GQA callers must pair
+lanes by the existing head mapping and certify each admitted query/key row pair.
+Observed activations are insufficient for producer admission.
+
+Generated centered-lift controls use the shared local-dealer random-OT path.
+The fresh Rust 1.85.1 centered-lift run passed both tests. The separate live BFV
+control used the prebuilt source-tree extension and verified 256 generated
+prefill/decode codes and positive reply noise, with evaluator exit zero and
+owned retirement before terminal opening. Its headroom and swap telemetry were
+mocked; it provides no trained resource result.
+The evaluator receives one label per input bit and decodes only its fresh output
+share. Independent base-OT evidence would require parties establishing their
+own correlations and is not present here. Ferret extension, authenticated OT
+transport, BFV circuit privacy, and trained QK execution are separate gates.
 Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
 head placement, and complete quality and lifecycle measurements remain missing.
 **Complete decoder: absent. Serving rank: unresolved.**

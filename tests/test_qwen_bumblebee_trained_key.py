@@ -115,15 +115,43 @@ def test_transport_rejects_oversized_prefix_and_truncated_body():
 
 
 @pytest.mark.he
-def test_live_full_width_key_with_bias_and_rotary(tmp_path, admitted_darwin):
+def test_live_full_width_key_with_bias_and_rotary(tmp_path, admitted_darwin, monkeypatch):
     pytest.importorskip("tenseal")
+
+    def refuse_checkpoint(*args, **kwargs):
+        pytest.fail("generated BFV control entered checkpoint mode")
+
+    monkeypatch.setattr(trained, "resolve_huggingface_source", refuse_checkpoint)
+    monkeypatch.setattr(trained, "benchmark", refuse_checkpoint)
     rng = np.random.default_rng(711)
     activation = rng.normal(0, 0.4, (2, trained.WIDTH)).astype(np.float32)
     weights = rng.normal(0, 0.025, (trained.CHANNELS, trained.WIDTH)).astype(np.float32)
     bias = rng.normal(0, 0.2, trained.CHANNELS).astype(np.float32)
     output = tmp_path / "generated-key.json"
-    trained._controlled_report(output, trained.TRAINED_POLICY, lambda resources:
-        trained._run_projection(activation, weights, bias, (("prefill", 0), ("decode", 4)), resources=resources))
+
+    def run(resources):
+        launched = []
+        launch = resources.launch
+        open_terminal = trained._open_terminal
+
+        def track_launch(*args, **kwargs):
+            process = launch(*args, **kwargs)
+            launched.append(process)
+            return process
+
+        def verify_retirement(*args):
+            provider, = launched
+            assert provider.returncode == 0
+            assert resources._scopefull.records["retire"].action_ack
+            return open_terminal(*args)
+
+        monkeypatch.setattr(resources, "launch", track_launch)
+        monkeypatch.setattr(trained, "_open_terminal", verify_retirement)
+        return trained._run_projection(
+            activation, weights, bias, (("prefill", 0), ("decode", 4)), resources=resources,
+        )
+
+    trained._controlled_report(output, trained.TRAINED_POLICY, run)
     report = json.loads(output.read_bytes())
     assert report["complete"]
     assert report["key_shape"] == [1, trained.HEADS, 2, trained.DIM]
