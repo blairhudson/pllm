@@ -8,6 +8,8 @@ mod frozen_activation_values;
 mod batching;
 #[path = "transport_diagnostics_admission_tests.rs"]
 mod diagnostics;
+#[path = "exact_energy_completion_tests.rs"]
+mod exact_energy_completion;
 use crate::fss_decoder::{Limits, Source, Tensor};
 use pllm_models::{DecoderPlan, DecoderWorkload, ModelOperator as Op};
 use serde_json::json;

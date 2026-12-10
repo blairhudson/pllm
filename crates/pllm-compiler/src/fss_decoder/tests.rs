@@ -1089,7 +1089,7 @@ fn complete_generated_gpt2_two_selections_native_dealer_workers() {
     check(1, "output_head", &[1315, 1276, -3084]);
 }
 
-fn dense_fixture() -> (serde_json::Value, DecoderPlan, Source) {
+pub(in crate::fss_decoder) fn dense_fixture() -> (serde_json::Value, DecoderPlan, Source) {
     dense_fixture_with_geometry(2, 2)
 }
 

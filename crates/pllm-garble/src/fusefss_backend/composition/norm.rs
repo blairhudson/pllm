@@ -454,3 +454,9 @@ fn compile_inner<'a>(
 #[cfg(test)]
 #[path = "norm_tests.rs"]
 mod tests;
+
+#[cfg(any(test, feature = "generated-exact-energy-tests"))]
+#[path = "norm_exact_energy.rs"]
+mod exact_energy;
+#[cfg(any(test, feature = "generated-exact-energy-tests"))]
+pub use exact_energy::compile_generated_checked_tree;

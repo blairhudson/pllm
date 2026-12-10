@@ -1776,6 +1776,28 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
                     return Ok(out);
                 }
                 for row in 0..x.len() / width {
+                    #[cfg(test)]
+                    if p.source.generated_exact_energy() {
+                        let binding = self.binding();
+                        let spec = norm::Spec {
+                            kind: norm::Kind::Rms,
+                            input_min: original_range.lo,
+                            input_max: original_range.hi,
+                            gamma,
+                            beta,
+                        };
+                        let input = &x[row * width..(row + 1) * width];
+                        let values = self.cached_kernel(input, width + 1, |tables| {
+                            norm::compile_generated_checked_tree(source, &spec, tables)
+                        })?;
+                        let pair = Zeroizing::new([*self.validity, values[width]]);
+                        let combined = self.kernel_context(&pair[..], 1, |budget| {
+                            Ok(kernels::validity_and(binding, budget)?.0)
+                        })?;
+                        *self.validity = combined[0];
+                        out[row * width..(row + 1) * width].copy_from_slice(&values[..width]);
+                        continue;
+                    }
                     let guarded = if p.checked_ranges() {
                         let binding = self.binding();
                         let rs = ranges(width, original_range)?;
@@ -2214,7 +2236,7 @@ impl<'a, 'd, 'c, 'b> Schedule<'a, 'd, 'c, 'b> {
 
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 #[cfg(test)]
 pub(super) fn selected_transport_fixture() -> crate::fss_decoder::import::ImportedProgram {

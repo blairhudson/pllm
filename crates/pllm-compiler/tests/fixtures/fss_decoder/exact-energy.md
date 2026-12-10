@@ -295,3 +295,32 @@ profile identities and routes intact; generated tests should use nontrivial
 gamma and explicitly ensure zero fallback for any supported nonzero beta.
 Only after this packet passes should a pinned-profile complete native quote
 and separate trained authorization be considered.
+
+## Generated one-layer completion packet
+
+`exact_energy_completion_owned_sources_masks_and_retirement` uses a test-only
+numeric profile, one dense RoPE layer, width two, and literal 1+2. Three
+independently imported Decoder-capacity sources must agree on content, layout
+and work while holding disjoint files. The ordinary compiler ledger, native
+resource quote, transport scan, dealer and both holder walks establish the
+schedule. The test covers an accepted sparse row beyond the legacy coordinate
+bound, dense active and padding refusal, late refusal through private feedback,
+material replay, and a fault at holder finish. It checks both selections and
+final masks, client withholding, per-holder record consumption, and terminal
+transport queues on fault. This transport harness uses serialized in-memory
+queues and the ordinary indexed file replay guard, not benchmark replay tapes.
+All RMS rows use an independent integer oracle. Selection expectations follow
+from zero generated body projections and the tied head. The test profile
+cannot be selected through the SDK.
+
+Native validation command (after slot release, from the frozen checkout, with
+`CARGO_TARGET_DIR` set to a fresh disposable path):
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler exact_energy_completion_owned_sources_masks_and_retirement -- --nocapture
+```
+
+The generated Python reference suite passed (19 tests). This native packet has
+not been built or run; whole-topology admission and trained completion remain
+unqualified.

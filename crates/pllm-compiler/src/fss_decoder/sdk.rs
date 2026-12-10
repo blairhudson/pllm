@@ -38,6 +38,8 @@ pub const STATE: &str = "pllm/fixed-count-private-prefix/v1";
 pub const GPT2_NUMERIC: &str = "fusefss.gpt2-complete-ring50-q12.v1";
 pub const DENSE_ROPE_NUMERIC: &str = "fusefss.dense-rope-ring50-q12.v1";
 pub const DENSE_ROPE_CHECKED_NUMERIC: &str = "fusefss.dense-rope-checked-ranges-ring50-q12.v1";
+pub(super) const GENERATED_EXACT_ENERGY_NUMERIC: &str =
+    "fusefss.generated-exact-energy-ring50-q12.v1";
 pub const MAX_CONFIG_BYTES: usize = 16 << 10;
 pub(crate) const MAX_EXPERIMENT_BYTES: usize = 32 << 10;
 const MAX_REQUESTS: u64 = 64;

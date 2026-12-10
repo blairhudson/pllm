@@ -1088,7 +1088,14 @@ impl Program {
                     }
                     let normalized = if energy.is_some() {
                         let mut input_energy = row_energy(input)?.ok_or(Error::Context)?;
-                        let norm_range = if checked_ranges {
+                        let norm_range = if source.generated_exact_energy() {
+                            if layer || beta.is_some() || width > 896 {
+                                return Err(Error::Unsupported);
+                            }
+                            input_energy = HALF as u128 - 2;
+                            let radius = input_energy.isqrt() as i128;
+                            Range::new(-radius, radius)?
+                        } else if checked_ranges {
                             let accepted = super::energy::rms_guard(width)?;
                             input_energy =
                                 input_energy.min(super::energy::scalar_energy(accepted, width)?);
@@ -1123,6 +1130,7 @@ impl Program {
                             .add(Range::new(b as i128, b as i128)?)?;
                         range = Some(range.map_or(r, |a| union(a, r)));
                     }
+                    let range = range.ok_or(Error::Context)?;
                     (
                         Code::Norm {
                             input,
@@ -1131,7 +1139,11 @@ impl Program {
                             layer,
                         },
                         copied(&n.shape)?,
-                        range.unwrap(),
+                        if source.generated_exact_energy() {
+                            union(range, Range::new(0, 0)?)
+                        } else {
+                            range
+                        },
                     )
                 }
                 Op::ResidualAdd | Op::Multiply => {
@@ -1600,7 +1612,10 @@ impl Program {
         }
         let mut hash = Sha256::new();
         hash.update(b"pllm.fss-decoder.program.fixed-T.full-prefix.v2\0rotary=floor(l*c)+floor((-r)*s),floor(r*c)+floor(l*s)\0");
-        if checked_ranges {
+        if source.generated_exact_energy() {
+            hash.update(super::sdk::GENERATED_EXACT_ENERGY_NUMERIC.as_bytes());
+            hash.update(b"rms-all-rows:energy<=2^49-2;fallback=whole-row-zero;sticky-a50-and;all-selections;final-unscaled-token-mask\0");
+        } else if checked_ranges {
             hash.update(super::sdk::DENSE_ROPE_CHECKED_NUMERIC.as_bytes());
             hash.update(b"rms-all-rows:abs(x)<=floor_sqrt((2^49-2)/width);fallback=whole-row-zero;sticky-a50-and;all-selections;final-unscaled-token-mask;aggregate-share-only.v1\0");
             for (index, node) in nodes.iter().enumerate() {
@@ -1763,7 +1778,11 @@ impl Program {
             return Err(Error::Context);
         }
         let energy = ledger.row(self.source.digest(), input, input_node)?;
-        let energy = if self.checked_ranges() {
+        let energy = if self.source.generated_exact_energy() {
+            // The protected tree establishes this premise even when the
+            // producer ledger's public upper bound exceeds it.
+            HALF as u128 - 2
+        } else if self.checked_ranges() {
             let width = *n.shape.last().ok_or(Error::Context)?;
             energy.min(super::energy::scalar_energy(
                 super::energy::rms_guard(width)?,
@@ -1869,7 +1888,9 @@ impl Program {
         self.vocabulary
     }
     pub fn profile(&self) -> &'static str {
-        if self.checked_ranges() {
+        if self.source.generated_exact_energy() {
+            super::sdk::GENERATED_EXACT_ENERGY_NUMERIC
+        } else if self.checked_ranges() {
             super::sdk::DENSE_ROPE_CHECKED_NUMERIC
         } else if self
             .nodes

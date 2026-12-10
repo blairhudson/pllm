@@ -664,6 +664,8 @@ pub struct Source {
     disk_bytes: u64,
     capacity: Capacity,
     checked_ranges: bool,
+    #[cfg(test)]
+    generated_exact_energy: bool,
 }
 impl Source {
     pub fn new(tensors: Vec<Tensor>) -> Result<Self, Error> {
@@ -731,6 +733,8 @@ impl Source {
             disk_bytes,
             capacity,
             checked_ranges: false,
+            #[cfg(test)]
+            generated_exact_energy: false,
         })
     }
     pub fn with_rotary(mut self, mut descriptors: Vec<RotaryCoefficients>) -> Result<Self, Error> {
@@ -809,6 +813,18 @@ impl Source {
     }
     pub fn checked_ranges(&self) -> bool {
         self.checked_ranges
+    }
+    #[cfg(test)]
+    pub(super) fn with_generated_exact_energy(mut self) -> Self {
+        self.checked_ranges = true;
+        self.generated_exact_energy = true;
+        self
+    }
+    pub(super) fn generated_exact_energy(&self) -> bool {
+        #[cfg(test)]
+        { self.generated_exact_energy }
+        #[cfg(not(test))]
+        { false }
     }
     pub fn tensors(&self) -> &[Tensor] {
         &self.tensors

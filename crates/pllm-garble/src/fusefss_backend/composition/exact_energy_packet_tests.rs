@@ -32,69 +32,10 @@ fn tables(budget: &Budget) -> cache::SourceTableCache<'_> {
 
 fn rms_checked_tree<'a>(
     tables: &cache::SourceTableCache<'a>,
-    budget: &'a Budget,
 ) -> Result<Plan<'a>, Error> {
     let radius = ENERGY_MAX.isqrt() as i64;
     let spec = assume(Kind::Rms, -radius, radius, &GAMMA, &BETA);
-    preflight_inner(&spec, inverse_max(WIDTH), Some(ENERGY_MAX))?;
-
-    let _scratch = budget.reserve(CONSTRUCTION_SCRATCH)?;
-    let mut partials = allocate(WIDTH, budget)?;
-    let mut screened = allocate(WIDTH, budget)?;
-    let mut outputs = allocate(WIDTH + 1, budget)?;
-    let mut b = Builder::new(
-        SOURCE,
-        b"generated-only-a50-checked-tree-rms-width896.v1",
-        &[BITS; WIDTH],
-        budget,
-    )?;
-    let z50 = b.constant(BITS, 0)?;
-    let sign = b.constant(BITS, HALF as u64)?;
-    let one = b.constant(BITS, 1)?;
-    for i in 0..WIDTH {
-        let x = b.input(i)?;
-        let ordered = b.add(x, sign)?;
-        let below = b.lt_unsigned(ordered, (HALF - i128::from(radius)) as u64)?;
-        let below_upper = b.lt_unsigned(ordered, (HALF + i128::from(radius) + 1) as u64)?;
-        let member = b.select(below, z50, below_upper)?;
-        let kept = b.select(member, x, z50)?;
-        screened.push(kept);
-        let square = b.multiply(kept, kept)?;
-        partials.push((square, member));
-    }
-    while partials.len() > 1 {
-        let length = partials.len();
-        for i in 0..length / 2 {
-            let (left, left_ok) = partials[2 * i];
-            let (right, right_ok) = partials[2 * i + 1];
-            // Children are in [0, ENERGY_MAX], including invalid zeros.
-            // Their unsigned sum fits A50 even when bit 49 is set.
-            let sum = b.add(left, right)?;
-            let fits = b.lt_unsigned(sum, ENERGY_MAX as u64 + 1)?;
-            let children_ok = b.select(left_ok, right_ok, z50)?;
-            let valid = b.select(children_ok, fits, z50)?;
-            partials[i] = (b.select(valid, sum, z50)?, valid);
-        }
-        if length % 2 != 0 {
-            partials[length / 2] = partials[length - 1];
-        }
-        partials.truncate(length.div_ceil(2));
-    }
-    let (energy, valid) = partials[0];
-    // The proof includes room for epsilon. Invalid zero energy gives S = 1.
-    let s = b.add(energy, one)?;
-    let bucket = index(&mut b, s)?;
-    let table = b.source_table(tables, cache::Kind::Rsqrt { k: WIDTH })?;
-    let inverse = b.lookup(bucket.index, table)?;
-    for kept in screened {
-        let x = b.select(valid, kept, z50)?;
-        let raw = b.multiply(x, inverse)?;
-        let q = floor12(&mut b, raw)?;
-        let affine = b.mul_public(q, word(4096))?;
-        outputs.push(floor12(&mut b, affine)?);
-    }
-    outputs.push(valid);
-    b.finish(&outputs)
+    compile_generated_checked_tree(SOURCE, &spec, tables)
 }
 
 #[derive(Default)]
@@ -179,7 +120,7 @@ fn quote_exact_a50_rms_generated_row() {
         old.add("old RMS", &plan);
     }
     {
-        let plan = rms_checked_tree(&tables, &budget).unwrap();
+        let plan = rms_checked_tree(&tables).unwrap();
         new.add("candidate checked-tree RMS", &plan);
         println!(
             "candidate row temporary registers={CONSTRUCTION_SCRATCH} bytes; source cache={:?}",
@@ -214,7 +155,7 @@ fn quote_exact_a50_rms_generated_row() {
 fn protected_exact_a50_rms_generated_boundaries() {
     let budget = Budget::new(MAX_ALLOCATION_BYTES).unwrap();
     let tables = tables(&budget);
-    let plan = rms_checked_tree(&tables, &budget).unwrap();
+    let plan = rms_checked_tree(&tables).unwrap();
     let old_radius = (ENERGY_MAX / WIDTH as u128).isqrt() as i64;
     let mut sparse = [0; WIDTH];
     sparse[0] = -old_radius - 1;

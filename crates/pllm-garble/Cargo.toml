@@ -8,6 +8,9 @@ authors.workspace = true
 description = "Reference mixed-modulus arithmetic garbling for PLLM research"
 publish = false
 
+[features]
+generated-exact-energy-tests = []
+
 [dependencies]
 aes.workspace = true
 getrandom.workspace = true
