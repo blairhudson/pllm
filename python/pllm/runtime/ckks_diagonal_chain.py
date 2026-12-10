@@ -160,27 +160,27 @@ def output_projection_terms(rows, slots, diagonals=(0.5, -0.25)):
     return tuple(terms)
 
 
-def dense_projection_diagonals(weights, *, baby_count=8):
-    """Prepare BSGS diagonals for repeated input heads and two output groups per tile.
+def dense_projection_diagonals(weights, *, input_width=FEATURES, tile_width=2 * FEATURES, baby_count=8):
+    """Prepare BSGS diagonals for repeated input groups and packed output tiles.
 
-    Each encrypted input head repeats across both halves. A giant step shifts
-    the whole two-group tile, so counter-rotate each diagonal over both halves.
-    Diagonal-zero and inactive-row masking are applied by the evaluator.
+    An input group repeats across its entire output tile. A giant step shifts
+    the whole tile, so counter-rotate each diagonal across that tile. Optional
+    leading dimensions carry independent coefficients for interleaved lanes.
     """
-    tile_width = 2 * FEATURES
-    if (weights.ndim != 2 or weights.shape[0] % tile_width or weights.shape[1] % FEATURES
-            or FEATURES % baby_count or not np.isfinite(weights).all()):
+    if (weights.ndim < 2 or tile_width < 1 or input_width < 1 or baby_count < 1
+            or weights.shape[-2] % tile_width or weights.shape[-1] % input_width
+            or tile_width % input_width or input_width % baby_count or not np.isfinite(weights).all()):
         raise ValueError("dense weights differ from the CKKS diagonal layout")
-    outputs, inputs = weights.shape
-    diagonals = np.empty((inputs // FEATURES, outputs // tile_width, FEATURES, tile_width))
+    lanes = weights.shape[:-2]
+    outputs, inputs = weights.shape[-2] // tile_width, weights.shape[-1] // input_width
+    groups = weights.reshape(*lanes, outputs, tile_width, inputs, input_width).swapaxes(-3, -2)
+    diagonals = np.empty((*lanes, inputs, outputs, input_width, tile_width))
     feature = np.arange(tile_width)
-    for step in range(FEATURES):
+    for step in range(input_width):
         giant = step // baby_count * baby_count
         row = (feature - giant) % tile_width
-        column = (row + step) % FEATURES
-        diagonals[:, :, step, :] = weights.reshape(-1, tile_width, inputs // FEATURES, FEATURES)[
-            :, row, :, column
-        ].transpose(2, 1, 0)
+        column = (row + step) % input_width
+        diagonals[..., step, :] = groups[..., row, column].swapaxes(-3, -2)
     return diagonals
 
 

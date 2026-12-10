@@ -26,36 +26,49 @@ def pack_rows(features):
     return packed.ravel()
 
 
-def normalization_fixture(embeddings, gamma, epsilon):
+def normalization_oracle(embeddings, gamma, epsilon):
     # Independent float64 RMSNorm applied to checkpoint BF16 values widened
     # on read. No BF16 activation rounding is emulated in this profile.
     energy = np.mean(embeddings.astype(np.float64)**2, axis=1, keepdims=True) + epsilon
     lower, upper = SCALED_ENERGY_RANGE
     if np.any(energy * INPUT_GAIN**2 < lower) or np.any(energy * INPUT_GAIN**2 > upper):
         raise ValueError("fixture exceeds the public CKKS RMSNorm energy profile")
-    expected = embeddings / np.sqrt(energy) * gamma
+    return embeddings / np.sqrt(energy) * gamma
+
+
+def normalization_plan(gamma, epsilon, rows, *, input_towers=UNARY_INPUT_TOWERS):
+    program = PackedSchedule(SLOTS, input_towers, unary=True)
+    result = packed_rms_norm(
+        program, 0, gamma, active_rows=rows, row_stride=ROWS, epsilon=epsilon,
+        input_gain=INPUT_GAIN, rotation_keys=ROTATIONS,
+    )
+    return program.encode(result, output_towers=input_towers - (UNARY_INPUT_TOWERS - OUTPUT_TOWERS))
+
+
+def normalization_fixture(embeddings, gamma, epsilon):
+    expected = normalization_oracle(embeddings, gamma, epsilon)
     inputs, plans, outputs = [], [], []
     for rows, prefix in TWO_DECODE_SHAPES:
         block = slice(prefix - rows, prefix)
-        program = PackedSchedule(SLOTS, UNARY_INPUT_TOWERS, unary=True)
-        result = packed_rms_norm(
-            program, 0, gamma, active_rows=rows, row_stride=ROWS, epsilon=epsilon,
-            input_gain=INPUT_GAIN, rotation_keys=ROTATIONS,
-        )
         inputs.append(pack_rows(embeddings[block]))
-        plans.append(program.encode(result, output_towers=OUTPUT_TOWERS))
+        plans.append(normalization_plan(gamma, epsilon, rows))
         reference = pack_rows(expected[block])
         outputs.append((reference, np.square(reference)))
     return np.asarray(inputs).tobytes(), b"".join(plans), np.asarray(outputs)
 
 
-def benchmark(checkpoint, probe):
-    started = perf_counter()
-    config, read, monitor = checkpoint_reader(checkpoint)
+def read_normalization_inputs(read):
     embeddings = np.concatenate([
         read("model.embed_tokens.weight", (151936, HIDDEN), slice(token, token + 1)) for token in CHECKPOINT_TOKENS
     ])
     gamma = read("model.layers.0.input_layernorm.weight", (HIDDEN,), slice(None))
+    return embeddings, gamma
+
+
+def benchmark(checkpoint, probe):
+    started = perf_counter()
+    config, read, monitor = checkpoint_reader(checkpoint)
+    embeddings, gamma = read_normalization_inputs(read)
     epsilon = config["rms_norm_eps"]
     fixture, plan, expected = normalization_fixture(embeddings, gamma, epsilon)
     staging = monitor.report(

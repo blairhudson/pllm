@@ -231,7 +231,7 @@ uint32_t inspect_refresh_profile(uint64_t* limbs, bool precision) {
     return qp->GetModulus().GetMSB();
 }
 
-CryptoContext<DCRTPoly> prepare_refresh_context(bool precision, bool reduced = false) {
+CryptoContext<DCRTPoly> prepare_refresh_context(bool precision, bool reduced = false, bool bootstrap = true) {
     auto context = reduced ? refresh_context(refresh_profile(precision), refresh_smoke_ring,
                                              refresh_smoke_slots, HEStd_NotSet)
                            : refresh_context(refresh_profile(precision));
@@ -239,8 +239,10 @@ CryptoContext<DCRTPoly> prepare_refresh_context(bool precision, bool reduced = f
     context->Enable(KEYSWITCH);
     context->Enable(LEVELEDSHE);
     context->Enable(ADVANCEDSHE);
-    context->Enable(FHE);
-    context->EvalBootstrapSetup(refresh_budget, {4, 4}, reduced ? refresh_smoke_slots : refresh_slots, 0, false);
+    if (bootstrap) {
+        context->Enable(FHE);
+        context->EvalBootstrapSetup(refresh_budget, {4, 4}, reduced ? refresh_smoke_slots : refresh_slots, 0, false);
+    }
     require_no_evaluation_keys();
     return context;
 }
@@ -453,6 +455,13 @@ constexpr uint32_t packed_input_count = 3;
 constexpr uint32_t unary_input_towers = 11;
 constexpr uint32_t max_packed_operations = 128;
 constexpr uint32_t max_live_packed_values = 24;
+constexpr uint32_t unary_dense_live_towers = 184;
+
+enum class UnaryMode : uint8_t { None, Refresh, Dense };
+
+uint32_t unary_towers(UnaryMode mode) {
+    return unary_input_towers + (mode == UnaryMode::Dense);
+}
 
 struct PackedBlock {
     uint32_t heads;
@@ -510,12 +519,13 @@ bool is_binary(PackedOp op) {
 
 PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& context,
                             const std::vector<uint32_t>& indices, uint32_t slots, uint32_t retained_ciphertexts,
-                            const PackedBlock& block, bool unary = false) {
+                            const PackedBlock& block, UnaryMode unary) {
     const auto count = read_u16(wire);
     const auto operation_cap = block.evaluator_centered ? 144 : max_packed_operations;
     require(count > 0 && count <= operation_cap, "packed plan operation limit exceeded");
-    auto towers = unary ? std::vector<uint32_t>{unary_input_towers}
-                        : std::vector<uint32_t>{block.score_towers(), block.score_towers(), block.value_towers()};
+    auto towers = unary == UnaryMode::None
+        ? std::vector<uint32_t>{block.score_towers(), block.score_towers(), block.value_towers()}
+        : std::vector<uint32_t>{unary_towers(unary)};
     if (block.heads && !block.evaluator_centered) {
         towers.push_back(PackedBlock::shift_towers);
     }
@@ -554,7 +564,7 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
         towers.push_back(step.towers);
         plan.steps.push_back(std::move(step));
     }
-    const auto output_towers = block.heads ? PackedBlock::context_towers : entry_towers;
+    const auto output_towers = block.heads || unary == UnaryMode::Dense ? PackedBlock::context_towers : entry_towers;
     require(towers.back() == output_towers, block.heads ? "packed context differs from its scheduled tower count"
                                                        : "packed output did not reach the refresh entry");
     auto uses = plan.uses;
@@ -572,7 +582,9 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
         require(++live <= max_live_packed_values, "packed plan live ciphertext limit exceeded");
         live_towers += step.towers;
         require(!block.evaluator_centered || live_towers <= PackedBlock::wide_live_towers,
-                "packed plan live RNS tower limit exceeded");
+                 "packed plan live RNS tower limit exceeded");
+        require(unary != UnaryMode::Dense || live_towers <= unary_dense_live_towers,
+                 "unary dense plan live RNS tower limit exceeded");
         retire(step.left);
         if (is_binary(step.op)) {
             retire(step.rhs);
@@ -646,12 +658,53 @@ std::vector<double> read_block_diagonals(std::istream& wire, const PackedBlock& 
     return diagonals;
 }
 
+constexpr uint32_t unary_dense_stride = 4;
+constexpr uint32_t unary_dense_width = refresh_slots / unary_dense_stride;
+constexpr uint32_t unary_dense_tiles = 2;
+
+std::vector<uint32_t> operator_indices(const CryptoContext<DCRTPoly>& context, uint32_t slots, bool reduced,
+                                       int32_t projection_rotation, UnaryMode unary) {
+    if (unary != UnaryMode::Dense) {
+        return refresh_role_indices(context, slots, reduced, projection_rotation);
+    }
+    // Keys for the interleaved RMSNorm axis and the dense baby/giant steps.
+    std::vector<uint32_t> indices;
+    for (auto rotation : {4, 16, 32, 64, 256, 512}) {
+        indices.push_back(context->FindAutomorphismIndex(rotation));
+    }
+    return indices;
+}
+
+struct DenseProjectionPlan {
+    std::vector<double> diagonals;
+    std::vector<double> biases;
+    uint32_t rows;
+};
+
+DenseProjectionPlan read_unary_dense(std::istream& wire, uint32_t rows) {
+    DenseProjectionPlan projection{
+        std::vector<double>(unary_dense_tiles * unary_dense_width * unary_dense_width * rows),
+        std::vector<double>(unary_dense_tiles * refresh_slots),
+        rows,
+    };
+    for (auto& coefficient : projection.diagonals) {
+        coefficient = read_f64(wire, "short unary dense projection");
+        require(coefficient >= -2 && coefficient <= 2, "unary dense coefficient outside the profile");
+    }
+    for (auto& bias : projection.biases) {
+        bias = read_f64(wire, "short unary dense bias");
+        require(bias >= -256 && bias <= 256, "unary dense bias outside the profile");
+    }
+    return projection;
+}
+
 void accumulate_dense_projection(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> input,
-                                 const double* diagonals, uint32_t rows,
-                                 std::vector<Ciphertext<DCRTPoly>>& tiles) {
-    constexpr auto width = PackedBlock::width;
-    constexpr auto stride = PackedBlock::feature_stride;
+                                  const double* diagonals, uint32_t rows, uint32_t width, uint32_t stride,
+                                  bool row_dependent,
+                                  std::vector<Ciphertext<DCRTPoly>>& tiles) {
     constexpr auto baby_count = PackedBlock::baby_count;
+    const auto tile_width = refresh_slots / stride;
+    const auto coefficient_rows = row_dependent ? rows : 1;
     std::array<Ciphertext<DCRTPoly>, baby_count - 1> rotated;
     rotated[0] = context->EvalRotate(input, stride);
     for (uint32_t baby = 1; baby < rotated.size(); ++baby) {
@@ -665,16 +718,21 @@ void accumulate_dense_projection(const CryptoContext<DCRTPoly>& context, ConstCi
                 sum = context->EvalRotate(sum, stride * baby_count);
             }
             for (uint32_t baby = 0; baby < baby_count; ++baby) {
-                const auto offset = (giant * baby_count + baby) * 2 * width;
-                for (uint32_t feature = 0; feature < 2 * width; ++feature) {
-                    std::fill_n(slots.begin() + feature * stride, rows, diagonals[offset + feature]);
+                const auto offset = (giant * baby_count + baby) * tile_width * coefficient_rows;
+                for (uint32_t feature = 0; feature < tile_width; ++feature) {
+                    const auto coefficients = diagonals + offset + feature * coefficient_rows;
+                    if (row_dependent) {
+                        std::copy_n(coefficients, rows, slots.begin() + feature * stride);
+                    } else {
+                        std::fill_n(slots.begin() + feature * stride, rows, *coefficients);
+                    }
                 }
                 const auto plaintext = context->MakeCKKSPackedPlaintext(slots, 1, input->GetLevel());
                 auto term = context->EvalMult(baby == 0 ? input : rotated[baby - 1], plaintext);
                 sum = sum ? context->EvalAdd(sum, term) : std::move(term);
             }
         }
-        diagonals += 2 * width * width;
+        diagonals += tile_width * width * coefficient_rows;
         context->GetScheme()->ModReduceInternalInPlace(sum, 1);
         require(ciphertext_towers(sum) == entry_towers && sum->GetNoiseScaleDeg() == 1,
                 "dense projection differs from the refresh entry basis");
@@ -715,18 +773,21 @@ uint32_t terminal_towers(bool reduced) {
     return reduced ? 4 : 3;
 }
 
-std::size_t packed_output_count(const PackedBlock& block, bool unary) {
-    return block.heads ? block.outputs() : (unary ? 2 : 1);
+std::size_t packed_output_count(const PackedBlock& block, UnaryMode unary) {
+    return block.heads ? block.outputs() : (unary == UnaryMode::None ? 1 : 2);
 }
 
-uint32_t packed_output_towers(bool reduced, const PackedBlock& block, bool unary, std::size_t index) {
-    const auto signed_tiles = block.heads ? block.tiles() : static_cast<uint32_t>(unary);
+uint32_t packed_output_towers(bool reduced, const PackedBlock& block, UnaryMode unary, std::size_t index) {
+    if (unary == UnaryMode::Dense) {
+        return entry_towers;
+    }
+    const auto signed_tiles = block.heads ? block.tiles() : static_cast<uint32_t>(unary == UnaryMode::Refresh);
     return terminal_towers(reduced) + (index % packed_output_count(block, unary) < signed_tiles);
 }
 
-char packed_admission(std::size_t phases, bool resident_kv, const PackedBlock& block, bool unary) {
-    if (unary) {
-        return 80 + phases;
+char packed_admission(std::size_t phases, bool resident_kv, const PackedBlock& block, UnaryMode unary) {
+    if (unary != UnaryMode::None) {
+        return (unary == UnaryMode::Dense ? 84 : 80) + phases;
     }
     if (block.evaluator_centered) {
         return 40 + block.heads * 2 + block.groups;
@@ -741,12 +802,12 @@ bool valid_refresh_schedule(std::size_t phases, bool packed_inputs, bool residen
 
 void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced,
                     int32_t projection_rotation, bool packed_inputs, bool resident_kv, std::size_t phases,
-                    const PackedBlock& block, bool unary) {
+                    const PackedBlock& block, UnaryMode unary) {
     require_refresh_memory_limit(false, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
-    const auto context = prepare_refresh_context(true, reduced);
+    const auto context = prepare_refresh_context(true, reduced, unary != UnaryMode::Dense);
     const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry_towers;
-    const auto indices = refresh_role_indices(context, slots, reduced, projection_rotation);
+    const auto indices = operator_indices(context, slots, reduced, projection_rotation, unary);
     if (packed_inputs) {
         // A buffered read can wait for ciphertext bytes that are only written
         // after the client has seen this one-byte admission response.
@@ -766,8 +827,8 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     };
     const double* block_input = inputs;
     for (std::size_t phase = 0; phase < phases; ++phase) {
-        if (unary) {
-            encrypt_operand(inputs + phase * slots, unary_input_towers);
+        if (unary != UnaryMode::None) {
+            encrypt_operand(inputs + phase * slots, unary_towers(unary));
             continue;
         }
         if (block.heads) {
@@ -884,7 +945,8 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
                 inputs.push_back(read_input(PackedBlock::shift_towers));
             }
             auto activation = evaluate_packed_plan(context, plan, std::move(inputs));
-            accumulate_dense_projection(context, activation, diagonals.data() + head * head_coefficients, rows, tiles);
+            accumulate_dense_projection(context, activation, diagonals.data() + head * head_coefficients, rows,
+                                         PackedBlock::width, PackedBlock::feature_stride, false, tiles);
         }
         if (final_phase) {
             state = {};
@@ -906,15 +968,16 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
 }
 
 void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
-                       bool resident_kv, std::size_t phases, const PackedBlock& block, bool unary) {
+                       bool resident_kv, std::size_t phases, const PackedBlock& block, UnaryMode unary) {
     using Clock = std::chrono::steady_clock;
     const auto setup_start = Clock::now();
     require_refresh_memory_limit(true, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
-    const auto context = prepare_refresh_context(true, reduced);
-    const auto indices = refresh_role_indices(context, slots, reduced, projection_rotation);
+    const auto context = prepare_refresh_context(true, reduced, unary != UnaryMode::Dense);
+    const auto indices = operator_indices(context, slots, reduced, projection_rotation, unary);
     const bool packed_inputs = plan_fd >= 0;
     std::vector<PackedPlan> plans;
+    std::vector<DenseProjectionPlan> unary_projections;
     std::vector<double> block_diagonals;
     if (packed_inputs) {
         std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
@@ -922,18 +985,25 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         plans.reserve(phases);
         for (uint32_t phase = 0; phase < phases; ++phase) {
             // Reserve the residual, held replies and (if resident) raw K/V and anchor.
-            const auto retained_ciphertexts = unary ? 2 * phase : 1 + phase + (resident_kv ? 3 : 0);
+            const auto retained_ciphertexts = unary != UnaryMode::None ? 2 * phase : 1 + phase + (resident_kv ? 3 : 0);
             plans.push_back(read_packed_plan(plan, context, indices, slots, block.heads ? 2 : retained_ciphertexts,
                                              block, unary));
         }
         if (block.heads) {
             block_diagonals = read_block_diagonals(plan, block, context, indices);
         }
+        if (unary == UnaryMode::Dense) {
+            for (uint32_t phase = 0; phase < phases; ++phase) {
+                unary_projections.push_back(read_unary_dense(plan, phase == 0 ? unary_dense_stride : 1));
+            }
+        }
         pllm::openfhe::require_end_of_key_stream(plan);
         require(static_cast<bool>(std::cout.put(packed_admission(phases, resident_kv, block, unary)).flush()),
                 "could not admit the packed plan");
     }
-    context->EvalBootstrapPrecompute(slots);
+    if (unary != UnaryMode::Dense) {
+        context->EvalBootstrapPrecompute(slots);
+    }
     std::ifstream request("/dev/stdin", std::ios::binary);
     require(request.is_open(), "could not open refresh request pipe");
     auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
@@ -955,12 +1025,25 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         return input;
     };
     for (std::size_t phase = 0; phase < phases; ++phase) {
-        if (unary) {
+        if (unary != UnaryMode::None) {
             const auto started = Clock::now();
-            const auto output = evaluate_packed_plan(context, plans[phase], {read_packed_input(unary_input_towers)});
-            auto refreshed = refresh_ciphertext(context, output, true);
-            results[phase * outputs_per_phase + 1] = square_rescaled(context, refreshed);
-            results[phase * outputs_per_phase] = std::move(refreshed);
+            const auto output = evaluate_packed_plan(context, plans[phase], {read_packed_input(unary_towers(unary))});
+            if (unary == UnaryMode::Dense) {
+                const auto& projection = unary_projections[phase];
+                std::vector<Ciphertext<DCRTPoly>> tiles(unary_dense_tiles);
+                accumulate_dense_projection(context, output, projection.diagonals.data(), projection.rows,
+                                             unary_dense_width, unary_dense_stride, true, tiles);
+                for (std::size_t tile = 0; tile < tiles.size(); ++tile) {
+                    const auto bias = projection.biases.begin() + tile * slots;
+                    auto plaintext = context->MakeCKKSPackedPlaintext(
+                        std::vector<double>(bias, bias + slots), 1, tiles[tile]->GetLevel());
+                    results[phase * outputs_per_phase + tile] = context->EvalAdd(tiles[tile], plaintext);
+                }
+            } else {
+                auto refreshed = refresh_ciphertext(context, output, true);
+                results[phase * outputs_per_phase + 1] = square_rescaled(context, refreshed);
+                results[phase * outputs_per_phase] = std::move(refreshed);
+            }
             evaluation_seconds[phase] = std::chrono::duration<double>(Clock::now() - started).count();
             continue;
         }
@@ -1047,8 +1130,8 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
                 + block.groups * frame_bytes(block.value_towers())
                 + (block.head_inputs() - 1) * block.heads * frame_bytes(PackedBlock::shift_towers)
                 + block.tiles() * frame_bytes(entry_towers)
-            : (unary ? frame_bytes(unary_input_towers)
-                     : packed_input_count * frame_bytes(packed_input_towers) + frame_bytes(entry_towers));
+            : (unary != UnaryMode::None ? frame_bytes(unary_towers(unary))
+                                       : packed_input_count * frame_bytes(packed_input_towers) + frame_bytes(entry_towers));
         const auto anchors = block.heads ? block.anchors() : static_cast<uint32_t>(resident_kv);
         const auto anchor_bytes = anchors * frame_bytes(block.score_towers());
         uint64_t download = 0;
@@ -1249,11 +1332,13 @@ extern "C" int pllm_openfhe_check_residual(
 extern "C" int pllm_openfhe_refresh_client(
     const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
     int send, int receive, bool reduced, int32_t projection_rotation, bool packed_inputs,
-    bool resident_kv, std::size_t phases, uint32_t heads, uint32_t groups, bool evaluator_centered, bool unary) noexcept {
+    bool resident_kv, std::size_t phases, uint32_t heads, uint32_t groups, bool evaluator_centered, uint8_t mode) noexcept {
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
-    const auto vectors = unary ? 1 : (projection_rotation != 0 || packed_inputs ? 4 : 2);
+    const auto unary = static_cast<UnaryMode>(mode);
+    const auto vectors = unary != UnaryMode::None ? 1 : (projection_rotation != 0 || packed_inputs ? 4 : 2);
     const PackedBlock block{heads, groups, evaluator_centered};
-    if (unary && (!packed_inputs || resident_kv || reduced || projection_rotation || heads)) {
+    if (unary > UnaryMode::Dense ||
+        (unary != UnaryMode::None && (!packed_inputs || resident_kv || reduced || projection_rotation || heads))) {
         return 1;
     }
     if (heads ? (!block.valid() || !resident_kv || reduced || projection_rotation || phases != two_decode_phases)
@@ -1280,12 +1365,14 @@ extern "C" int pllm_openfhe_refresh_client(
 
 extern "C" int pllm_openfhe_refresh_evaluator(
     bool reduced, int32_t projection_rotation, int plan_fd, bool resident_kv, std::size_t phases,
-    uint32_t heads, uint32_t groups, bool evaluator_centered, bool unary) noexcept {
+    uint32_t heads, uint32_t groups, bool evaluator_centered, uint8_t mode) noexcept {
     try {
         const PackedBlock block{heads, groups, evaluator_centered};
         require(heads ? (block.valid() && resident_kv && !reduced && !projection_rotation && phases == two_decode_phases)
                       : groups == 0 && !evaluator_centered, "invalid packed attention block");
-        require(!unary || (plan_fd >= 0 && !resident_kv && !reduced && !projection_rotation && !heads),
+        const auto unary = static_cast<UnaryMode>(mode);
+        require(unary <= UnaryMode::Dense &&
+                    (unary == UnaryMode::None || (plan_fd >= 0 && !resident_kv && !reduced && !projection_rotation && !heads)),
                 "invalid unary packed plan");
         require(valid_refresh_schedule(phases, plan_fd >= 0, resident_kv), "invalid refresh phase schedule");
         refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv, phases, block, unary);

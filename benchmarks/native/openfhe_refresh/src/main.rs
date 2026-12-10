@@ -16,6 +16,14 @@ const RESIDUAL_PHASES: usize = 2;
 const REFRESH_AUTOMORPHISMS: usize = 18;
 const REFRESH_SMOKE_SLOTS: usize = 256;
 
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum UnaryMode {
+    None,
+    Refresh,
+    Dense,
+}
+
 unsafe extern "C" {
     fn pllm_openfhe_check_ingress(slots: *const f64, decoded: *mut f64, count: usize) -> i32;
     fn pllm_openfhe_inspect_refresh_profile(limbs: *mut u64, words: usize, precision: bool) -> u32;
@@ -55,7 +63,7 @@ unsafe extern "C" {
         heads: u32,
         groups: u32,
         evaluator_centered: bool,
-        unary: bool,
+        unary: u8,
     ) -> i32;
     fn pllm_openfhe_refresh_evaluator(
         reduced: bool,
@@ -66,7 +74,7 @@ unsafe extern "C" {
         heads: u32,
         groups: u32,
         evaluator_centered: bool,
-        unary: bool,
+        unary: u8,
     ) -> i32;
 }
 
@@ -332,14 +340,14 @@ fn run_refresh_client(
     resident_kv: bool,
     phases: usize,
     block: (u32, u32, bool),
-    unary: bool,
+    unary: UnaryMode,
 ) -> Result<(), &'static str> {
     let slots = if reduced {
         REFRESH_SMOKE_SLOTS
     } else {
         RESIDUAL_SLOTS
     };
-    let vectors_per_phase = if unary {
+    let vectors_per_phase = if unary != UnaryMode::None {
         1
     } else if packed_inputs || projection_rotation != 0 {
         4
@@ -358,7 +366,7 @@ fn run_refresh_client(
     } else {
         (
             vectors_per_phase * phases + usize::from(resident_kv),
-            phases * (1 + usize::from(unary)),
+            phases * (1 + usize::from(unary != UnaryMode::None)),
         )
     };
     let bound = if block.2 {
@@ -387,7 +395,7 @@ fn run_refresh_client(
             block.0,
             block.1,
             block.2,
-            unary,
+            unary as u8,
         )
     };
     if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
@@ -403,7 +411,7 @@ fn run_refresh_evaluator(
     resident_kv: bool,
     phases: usize,
     block: (u32, u32, bool),
-    unary: bool,
+    unary: UnaryMode,
 ) -> Result<(), &'static str> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err("refresh evaluator requires binary input and output pipes");
@@ -418,7 +426,7 @@ fn run_refresh_evaluator(
             block.0,
             block.1,
             block.2,
-            unary,
+            unary as u8,
         )
     } != 0
     {
@@ -444,8 +452,12 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|mode| mode == "refresh-client-v1" || mode == "refresh-evaluator-v1")
     {
-        let unary = args.last().is_some_and(|arg| arg == "--unary-packed");
-        if unary {
+        let unary = match args.last().and_then(|arg| arg.to_str()) {
+            Some("--unary-packed") => UnaryMode::Refresh,
+            Some("--unary-dense") => UnaryMode::Dense,
+            _ => UnaryMode::None,
+        };
+        if unary != UnaryMode::None {
             args.pop();
         }
         let evaluator_centered = args.last().is_some_and(|arg| arg == "--evaluator-centered");
@@ -516,7 +528,7 @@ fn main() -> ExitCode {
         if block.0 != 0 && !(resident_kv && two_decodes) {
             return finish(Err("attention block requires a resident 4+2 packed plan"));
         }
-        if unary && (!packed_inputs || resident_kv || block.0 != 0) {
+        if unary != UnaryMode::None && (!packed_inputs || resident_kv || block.0 != 0) {
             return finish(Err("unary operator requires its own packed plan"));
         }
         let result = match args.as_slice() {
@@ -546,7 +558,7 @@ fn main() -> ExitCode {
                 false,
                 phases,
                 block,
-                false,
+                UnaryMode::None,
             ),
             [mode, fd] if mode == "refresh-evaluator-v1" && packed_inputs => {
                 match fd.to_str().and_then(|fd| fd.parse::<i32>().ok()) {

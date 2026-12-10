@@ -213,6 +213,19 @@ Inputs and both decode tokens are fixed in advance. The experiment does not
 run QKV projection or RMSNorm under encryption, evaluate the MLP, or
 generate tokens.
 
+Qualify encrypted input RMSNorm, dense QKV, and RoPE separately:
+
+```sh
+PYTHONPATH=python .venv/bin/python -m examples.benchmarks.qwen_ckks_qkv \
+  --openfhe-probe "$probe" --checkpoint "$snapshot"
+```
+
+The probe encrypts six checkpoint embedding rows in three phases (4+1+1).
+It folds public RoPE into Q/K projection diagonals and bias, leaving
+encrypted Q and K/V in two terminal tiles per phase. Only the client
+decrypts. The benchmark compares every slot against dense projection
+followed by RoPE. No bootstrap tables are allocated in this mode.
+
 Run the shared residual experiment:
 
 ```sh

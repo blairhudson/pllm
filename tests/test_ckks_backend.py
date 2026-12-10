@@ -85,6 +85,7 @@ def test_resident_refresh_requires_backend_owned_state(monkeypatch):
         ((0, 0, 1), b"packed output did not reach the refresh entry", ()),
         ((0, 0, 1), b"packed output did not reach the refresh entry", ("--resident-kv",)),
         ((0, 0, 1), b"invalid packed right operand", ("--unary-packed",)),
+        ((0, 0, 1), b"invalid packed right operand", ("--unary-dense",)),
     ],
 )
 def test_packed_plan_rejects_unadmitted_arithmetic_before_ack(step, error, flags):
@@ -303,26 +304,30 @@ def test_mean_centered_softmax_keeps_inactive_scores_out_of_polynomial_powers(mo
     np.testing.assert_allclose(diagonal_zero, 0.25, atol=5e-6, rtol=0)
 
 
-def test_dense_projection_bsgs_wraps_across_distinct_output_halves():
+@pytest.mark.parametrize("lane_count", [None, 4])
+def test_dense_projection_bsgs_wraps_across_distinct_output_halves(lane_count):
     import numpy as np
 
     from pllm.runtime.ckks_diagonal_chain import FEATURES, dense_projection_diagonals
 
     rng = np.random.default_rng(42)
-    activation = rng.normal(size=(2, FEATURES))
-    weights = rng.normal(size=(4 * FEATURES, 2 * FEATURES))
+    lanes = () if lane_count is None else (lane_count,)
+    activation = rng.normal(size=(*lanes, 2, FEATURES))
+    weights = rng.normal(size=(*lanes, 4 * FEATURES, 2 * FEATURES))
     coefficients = dense_projection_diagonals(weights)
     tiles = []
     for tile in range(2):
-        output = np.zeros(2 * FEATURES)
-        for head, block in enumerate(activation):
-            repeated = np.tile(block, 2)
+        output = np.zeros((*lanes, 2 * FEATURES))
+        for head in range(2):
+            block = activation[..., head, :]
+            repeated = np.concatenate((block, block), axis=-1)
             for step in range(FEATURES):
                 giant = step // 8 * 8
-                term = np.roll(repeated, -(step - giant)) * coefficients[head, tile, step]
-                output += np.roll(term, -giant)
-        tiles.extend(output)
-    np.testing.assert_allclose(tiles, weights @ activation.ravel(), atol=1e-12, rtol=0)
+                term = np.roll(repeated, -(step - giant), axis=-1) * coefficients[..., head, tile, step, :]
+                output += np.roll(term, -giant, axis=-1)
+        tiles.append(output)
+    expected = np.einsum("...oi,...i->...o", weights, activation.reshape(*lanes, 2 * FEATURES))
+    np.testing.assert_allclose(np.concatenate(tiles, axis=-1), expected, atol=1e-12, rtol=0)
 
 
 def test_full_refresh_refuses_insufficient_headroom_before_launch(monkeypatch):

@@ -546,6 +546,23 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   run took 68.48 s and sampled 5.56 GiB aggregate peak RSS with zero swap
   growth. A prior attempt stopped at the swap-growth guard.
 
+  The [dense QKV/RoPE probe](../../examples/benchmarks/qwen_ckks_qkv.py)
+  extends encrypted RMSNorm through all 14 query heads and two K/V heads
+  with the same checkpoint and tokens. It interleaves four token lanes
+  across 1,024 feature positions, packs Q in one tile and K/V in another,
+  and uses the shared baby-step/giant-step projection. Folding the public
+  position-dependent RoPE into the Q/K weights and biases keeps the
+  projection and RoPE at one level. There is no refresh or intermediate
+  opening: 12 input towers become two at the terminal QKV tiles.
+  The client checked all 24,576 slots, including padding, against
+  independent dense float64 projection followed by RoPE. Worst error
+  was `1.01e-6` against `5e-5`. The local run took 27.03 s and sampled
+  2.09 GiB peak aggregate RSS with zero swap growth. Operator ciphertext
+  upload was 12 MiB and download 4 MiB per phase, excluding keys and the
+  97.59 MiB public plan across all three phases. This tests QKV/RoPE
+  separately from attention; no encrypted repacking or K/V append into
+  the attention schedule is exercised.
+
   The fixture independently checks the public energy interval; arbitrary
   prompts and BF16 activation rounding remain outside this result.
   Refreshing the RMSNorm output restores enough depth for a projection,
