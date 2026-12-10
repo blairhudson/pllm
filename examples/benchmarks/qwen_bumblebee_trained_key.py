@@ -1,7 +1,8 @@
 """Checkpoint-backed layer-0 K: coefficient BFV, bias and share-local RoPE."""
 
 import argparse
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
 import json
 import math
 from pathlib import Path
@@ -337,13 +338,18 @@ def _key_layout(residues):
     return residues[0, KEY_CHANNELS]
 
 
-def _provider(connection, terminal, schedule, *, pack_owned=None):
+def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
-    with connection, terminal, TemporaryDirectory(prefix="pllm-full-key-provider-") as scratch:
+    with (
+        connection,
+        terminal if terminal is not None else nullcontext(),
+        TemporaryDirectory(prefix="pllm-full-key-provider-") as scratch,
+    ):
         connection.setblocking(False)
-        terminal.setblocking(False)
+        if terminal is not None:
+            terminal.setblocking(False)
         raw = _receive(connection, WEIGHT_BYTES)
         if len(raw) != WEIGHT_BYTES:
             raise ValueError("wrong public K weight frame length")
@@ -373,7 +379,10 @@ def _provider(connection, terminal, schedule, *, pack_owned=None):
                 del packed
             _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position), response))
             rotated = _key_layout(linear._rotate_codes(share, *rotation).astype(linear.SHARE_DTYPE))
-            _send(terminal, encode_frame(_header("rotated_provider_key", phase, position), rotated.tobytes()))
+            if consume is None:
+                _send(terminal, encode_frame(_header("rotated_provider_key", phase, position), rotated.tobytes()))
+            else:
+                consume(phase, position, rotated)
 
 
 def _biased_plan(weights, bias, activation_scale, position):
@@ -391,8 +400,9 @@ def _biased_plan(weights, bias, activation_scale, position):
     return rotation, scales, bits, codes, bound
 
 
-def _check_oracle(key, positions, activation, weights, bias, fractions, fp_activation, fp_weights):
+def _scalar_key_codes(positions, activation, weights, bias, fractions):
     """Independent head/lane, dot-product and bias oracle; no framing or layout reuse."""
+    result = np.empty((1, HEADS, len(positions), DIM), dtype=np.int64)
     for row, (position, bits) in enumerate(zip(positions, fractions, strict=True)):
         scale = float(activation.scales[row])
         inputs = activation.values[row].tolist()
@@ -410,9 +420,16 @@ def _check_oracle(key, positions, activation, weights, bias, fractions, fp_activ
                     dot = sum(x * w for x, w in zip(inputs, weights.values[channel].tolist(), strict=True))
                     bias_code = round(float(bias[channel]) / (scale * weight_scale))
                     expected += (dot + bias_code) * round(factor * weight_scale / denominator * unit)
-                if key[0, head, row, lane] != expected:
-                    raise RuntimeError(f"checkpoint K disagrees with scalar oracle at {(position, head, lane)}")
+                result[0, head, row, lane] = expected
+    return result
 
+
+def _check_oracle(key, positions, activation, weights, bias, fractions, fp_activation, fp_weights):
+    expected = _scalar_key_codes(positions, activation, weights, bias, fractions)
+    differences = np.argwhere(key != expected)
+    if differences.size:
+        _, head, row, lane = differences[0]
+        raise RuntimeError(f"checkpoint K disagrees with scalar oracle at {(positions[row], head, lane)}")
     fp = (fp_activation.astype(np.float64) @ fp_weights.astype(np.float64).T + bias).reshape(-1, HEADS, DIM)
     angle = np.asarray(positions)[:, None, None] / linear.QWEN_THETA ** (np.arange(DIM // 2) / (DIM // 2))
     left, right = np.split(fp, 2, axis=2)
@@ -448,9 +465,11 @@ def benchmark(resources, *, bounded=False):
     }
 
 
-def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False):
+def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False, generated_sinks=None):
     if owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
         raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
+    if generated_sinks is not None and (not owned or schedule != SCHEDULE or resources is not None):
+        raise ValueError("generated K consumers require the full owned in-process control")
     from tenseal import sealapi as seal
 
     activation = quantize_activation_per_row(normalized, bits=8)
@@ -460,6 +479,8 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             or np.any(~np.any(weights.values, axis=1))):
         raise ValueError("trained coefficient K projection is outside its admitted geometry")
     plans = [_biased_plan(weights, bias, a, pos) for a, (_, pos) in zip(activation.scales, schedule, strict=True)]
+    if generated_sinks is not None:
+        consume_client, consume_provider = generated_sinks(activation, weights, plans)
     parameters = seal.EncryptionParameters(seal.SCHEME_TYPE.BFV)
     parameters.set_poly_modulus_degree(coefficient.DEGREE)
     parameters.set_coeff_modulus(seal.CoeffModulus.Create(coefficient.DEGREE, list(coefficient.COEFFICIENT_BITS)))
@@ -472,23 +493,31 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
 
     shares, records = [], []
     with ExitStack() as stack:
+        if generated_sinks is not None:
+            worker = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="generated-bfv-provider"))
         directory = Path(stack.enter_context(TemporaryDirectory(prefix="pllm-full-key-client-")))
-        sockets = [stack.enter_context(end) for end in (*socket.socketpair(), *socket.socketpair())]
-        connection, child, terminal, sender = sockets
+        connection, child = (stack.enter_context(end) for end in socket.socketpair())
         connection.setblocking(False)
-        terminal.setblocking(False)
         parameter_frame = coefficient.save_frame(parameters, directory / "parameters", coefficient.PARAMS_BYTES)
         galois_frame = coefficient.save_frame(galois, directory / "galois", coefficient.GALOIS_BYTES)
-        fds = (child.fileno(), sender.fileno())
-        provider_mode = "--owned-provider" if owned else "--provider"
-        command = [sys.executable, "-m", "examples.benchmarks.qwen_bumblebee_trained_key",
-                   provider_mode, str(fds[0]), str(fds[1]), json.dumps(schedule)]
-        if resources is None:
-            process = subprocess.Popen(command, pass_fds=fds, stdin=subprocess.DEVNULL)
+        if generated_sinks is not None:
+            provider_task = worker.submit(
+                _provider, child, None, schedule,
+                pack_owned=coefficient.packing.pack_lwes_owned, consume=consume_provider,
+            )
         else:
-            process = resources.launch(subprocess.Popen, command, pass_fds=fds, stdin=subprocess.DEVNULL)
-        child.close()
-        sender.close()
+            terminal, sender = (stack.enter_context(end) for end in socket.socketpair())
+            terminal.setblocking(False)
+            fds = (child.fileno(), sender.fileno())
+            provider_mode = "--owned-provider" if owned else "--provider"
+            command = [sys.executable, "-m", "examples.benchmarks.qwen_bumblebee_trained_key",
+                       provider_mode, str(fds[0]), str(fds[1]), json.dumps(schedule)]
+            if resources is None:
+                process = subprocess.Popen(command, pass_fds=fds, stdin=subprocess.DEVNULL)
+            else:
+                process = resources.launch(subprocess.Popen, command, pass_fds=fds, stdin=subprocess.DEVNULL)
+            child.close()
+            sender.close()
         try:
             _send(connection, weights.values.tobytes() + weights.scales.astype("<f4", copy=False).tobytes(), resources)
             _send(connection, parameter_frame, resources)
@@ -512,25 +541,35 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 rotated = _key_layout(
                     linear._rotate_codes((client_share + bias_codes) % MODULUS, *rotation).astype(linear.SHARE_DTYPE),
                 )
-                frame = _receive(terminal, PREFIX.size + linear.SHARE_HEADER_LIMIT + SHARE_BYTES, resources)
-                raw = _payload(frame, "rotated_provider_key", phase, position, SHARE_BYTES)
-                shares.append((rotated, np.frombuffer(raw, dtype=linear.SHARE_DTYPE).reshape(rotated.shape)))
+                terminal_bytes = 0
+                if generated_sinks is None:
+                    frame = _receive(terminal, PREFIX.size + linear.SHARE_HEADER_LIMIT + SHARE_BYTES, resources)
+                    raw = _payload(frame, "rotated_provider_key", phase, position, SHARE_BYTES)
+                    shares.append((rotated, np.frombuffer(raw, dtype=linear.SHARE_DTYPE).reshape(rotated.shape)))
+                    terminal_bytes = len(frame)
+                else:
+                    consume_client(phase, position, rotated)
                 records.append({
                     "phase": phase, "position": position, "rotation_fraction_bits": bits,
                     "signed_code_bound_with_bias": bound, "masked_reply_noise_bits": noise,
-                    "query_bytes": len(request), "reply_bytes": len(reply), "terminal_only_bytes": len(frame),
+                    "query_bytes": len(request), "reply_bytes": len(reply), "terminal_only_bytes": terminal_bytes,
                     "local_operator_seconds": perf_counter() - started,
                 })
-            if resources is None:
+            if generated_sinks is not None:
+                provider_task.result(timeout=linear.TIMEOUT)
+            elif resources is None:
                 process.wait(timeout=linear.TIMEOUT)
             else:
                 resources.communicate(process, timeout=linear.TIMEOUT)
-            if process.returncode != 0:
+            if generated_sinks is None and process.returncode != 0:
                 raise RuntimeError("trained K provider did not retire cleanly")
         finally:
-            if resources is None and process.poll() is None:
+            if generated_sinks is None and resources is None and process.poll() is None:
                 process.kill()
                 process.wait(timeout=linear.TIMEOUT)
+
+    if generated_sinks is not None:
+        return {"rows": records, "local_setup_bytes": len(parameter_frame) + len(galois_frame)}
 
     # This is the only opening. No reconstructed K is fed into another role or stage.
     if resources is not None:

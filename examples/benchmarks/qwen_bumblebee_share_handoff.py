@@ -73,6 +73,26 @@ class KeyPlan:
         )
 
 
+def bind_bfv_rows(plan, session, request, activation, weights, projections, *, target_scale, shift):
+    """Bind the actual admitted BFV coefficient units and bias-inclusive public bounds."""
+    bindings = []
+    for (phase, position), activation_scale, projection in zip(
+        key.SCHEDULE, activation.scales, projections, strict=True,
+    ):
+        (diagonal, cross, partner), _, bits, bias, bound = projection
+        dot = 127 * np.abs(weights.values.astype(np.int64)).sum(axis=1) + np.abs(bias)
+        lane_bounds = np.abs(diagonal[0]) * dot + np.abs(cross[0]) * dot[partner]
+        if int(lane_bounds.max()) != bound:
+            raise ValueError("generated BFV lane bounds differ from projection admission")
+        scales = np.maximum(weights.scales, weights.scales[partner])
+        lanes = tuple(
+            (int(limit), Fraction(float(activation_scale)) * Fraction(float(scale)) / (1 << bits))
+            for limit, scale in zip(lane_bounds, scales, strict=True)
+        )
+        bindings.append(KeyPlan(plan, session, request, phase, position, lanes, target_scale, shift))
+    return tuple(bindings)
+
+
 def _header(binding, role):
     if type(role) is not int or role not in (0, 1):
         raise ValueError("invalid generated K role")

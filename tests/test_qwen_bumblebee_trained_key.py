@@ -1,18 +1,23 @@
+import asyncio
+from fractions import Fraction
+from hashlib import sha256
 import json
 import os
 import struct
 import subprocess
 import sys
 from collections import Counter
+from threading import get_ident
 from types import SimpleNamespace
 from weakref import WeakSet, ref
 
 import numpy as np
 import pytest
 
+from examples.benchmarks import qwen_bumblebee_share_handoff as handoff
 from examples.benchmarks import qwen_bumblebee_trained_key as trained
 from pllm.runtime.framing import encode_frame
-from pllm.runtime.quantization import quantize_weight_per_row
+from pllm.runtime.quantization import quantize_activation_per_row, quantize_weight_per_row
 from pllm.runtime.host_swap import host_snapshot
 from pllm.runtime.safetensors_store import FLOAT_DTYPES, SafeTensorStore
 
@@ -599,6 +604,49 @@ def test_bias_is_in_range_before_encrypted_projection():
         trained._biased_plan(weights, bias, 2.0 ** -50, 4)
 
 
+def test_bfv_lift_binding_quotes_exact_lane_units_and_bias():
+    from pllm.runtime.quantization import QuantizedWeight
+
+    scales = np.ldexp(np.arange(1, trained.CHANNELS + 1, dtype=np.float32), -13)
+    weights = QuantizedWeight(np.tile(np.array([[63, -127]], dtype=np.int8), (trained.CHANNELS, 1)), scales, 8)
+    activation = SimpleNamespace(scales=np.ldexp(np.arange(1, 6, dtype=np.float32), -9))
+    bias = np.full(trained.CHANNELS, 2.0 ** -18, dtype=np.float32)
+    plans = [trained._biased_plan(weights, bias, scale, position)
+             for (_, position), scale in zip(trained.SCHEDULE, activation.scales, strict=True)]
+    identity = (bytes(32), bytes([1]) * 32, bytes([2]) * 32)
+    target, shift = Fraction(1, 4096), 20
+    bindings = handoff.bind_bfv_rows(*identity, activation, weights, plans, target_scale=target, shift=shift)
+    assert len({binding.operation() for binding in bindings}) == 5
+    for row, binding in enumerate(bindings):
+        (diagonal, cross, _), _, bits, bias_codes, _ = plans[row]
+        for lane, (bound, unit) in enumerate(binding.lanes):
+            partner = lane ^ (trained.DIM // 2)
+            assert unit == Fraction((row + 1) * (max(lane, partner) + 1), 1 << (22 + bits))
+            assert bound == (
+                abs(int(diagonal[0, lane])) * (127 * 190 + abs(int(bias_codes[lane])))
+                + abs(int(cross[0, lane])) * (127 * 190 + abs(int(bias_codes[partner])))
+            )
+    bad = [(*plans[0][:-1], plans[0][-1] + 1), *plans[1:]]
+    with pytest.raises(ValueError, match="lane bounds differ"):
+        handoff.bind_bfv_rows(*identity, activation, weights, bad, target_scale=target, shift=shift)
+
+
+def test_bounded_sparse_fixture_admits_generated_lift_and_qk_units(pinned_sparse_source):
+    pinned_sparse_source()
+    normalized, weights, bias, _ = trained._bounded_checkpoint()
+    activation = quantize_activation_per_row(normalized, bits=8)
+    quantized = quantize_weight_per_row(weights, bits=8)
+    plans = [trained._biased_plan(quantized, bias, scale, position)
+             for (_, position), scale in zip(trained.SCHEDULE, activation.scales, strict=True)]
+    target, shift = Fraction(1, 4096), 20
+    bindings = handoff.bind_bfv_rows(
+        bytes(32), bytes(32), bytes(32), activation, quantized, plans, target_scale=target, shift=shift,
+    )
+    for binding in bindings:
+        quotes = binding.quote_query_heads((((3, target),) * trained.DIM,) * 14, accumulator_bits=64)
+        assert len(quotes) == 14 and all(bound > 0 for bound, _, _ in quotes)
+
+
 def test_operator_quote_keeps_source_process_and_policy_limits_distinct():
     quote = trained.resource_quote()
     assert quote["phase_live_bytes_estimate"]["checkpoint_slice"] > trained.CHECKPOINT_BYTES
@@ -751,6 +799,236 @@ def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_sourc
     assert [(row["phase"], row["position"]) for row in result["rows"]] == list(trained.SCHEDULE)
     assert all(row["masked_reply_noise_bits"] > 0 and row["query_bytes"] and row["reply_bytes"]
                for row in result["rows"])
+
+
+class _LiftLoopback:
+    def __init__(self, incoming, outgoing):
+        self.incoming, self.outgoing = incoming, outgoing
+        self.closed = False
+
+    async def send(self, payload):
+        assert not self.closed
+        await self.outgoing.put(payload)
+
+    async def recv(self, maximum_bytes):
+        payload = await self.incoming.get()
+        if payload is None:
+            raise EOFError("generated lift peer retired")
+        assert len(payload) <= maximum_bytes
+        return payload
+
+    async def close(self):
+        if not self.closed:
+            self.closed = True
+            self.outgoing.put_nowait(None)
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_BFV_LIFT") != "1", reason="opt-in BFV-to-lift composition")
+@pytest.mark.parametrize("late_fault", [False, True], ids=["terminal-parity", "last-lane-rollback"])
+def test_live_bounded_bfv_consumes_local_residues(pinned_sparse_source, monkeypatch, late_fault):
+    """In-process ownership control; readiness is not distributed atomic commit."""
+    pytest.importorskip("tenseal")
+    from pllm._native import generated_centered_lift_issue
+    from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
+    from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
+    from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
+
+    pinned_sparse_source()
+
+    def refuse(*_args, **_kwargs):
+        pytest.fail("generated composition entered the slice, subprocess, or BFV terminal route")
+
+    monkeypatch.setattr(trained, "_checkpoint", refuse)
+    monkeypatch.setattr(trained, "SafeTensorStore", refuse)
+    monkeypatch.setattr(trained, "_open_terminal", refuse)
+    monkeypatch.setattr(trained.subprocess, "Popen", refuse)
+    normalized, weights, bias, staging = trained._bounded_checkpoint()
+    assert staging["tensor_read_bytes"] == 240384
+    shape = (1, 14, 1, 5, trained.DIM)
+    q = (np.arange(14 * trained.DIM, dtype=np.int64) % 7 - 3).reshape(1, 14, 1, trained.DIM)
+    request, model, session = (sha256(label).digest() for label in (b"bfv lift request", b"bfv lift model", os.urandom(32)))
+    target, shift = Fraction(1, 4096), 20
+    q_bounds = (((3, target),) * trained.DIM,) * 14
+    operation = "generated.bfv.raw_qk"
+    schedule = trained.SCHEDULE
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        owners, sockets, inventories = [], [], []
+        pending, issued, active, failures = {}, set(), set(), {}
+        previous = [None, None]
+        thread_ids = [None, None]
+        admissions = []
+        corruptions = []
+        completed = None
+
+        class Endpoint:
+            def __init__(self, inner, role, address):
+                self.inner, self.role, self.address = inner, role, address
+                self.steps = 0
+
+            def start(self, *args):
+                return self.inner.start(*args)
+
+            def advance(self, frame):
+                self.steps += 1
+                if (late_fault and self.role == 0 and self.steps == 2
+                        and self.address == (bindings[-1].operation(), trained.CHANNELS - 1)):
+                    corruptions.append(self.address)
+                    frame = frame[:-1]
+                return self.inner.advance(frame)
+
+            def cancel(self):
+                self.inner.cancel()
+                active.remove((self.address, self.role))
+
+        def take_endpoint(role, modulus, factor, bits, context):
+            address = (context["operation"], context["first_tensor_index"])
+            if address not in pending:
+                assert not pending and address not in issued
+                issued.add(address)
+                pending[address] = dict(enumerate(generated_centered_lift_issue(
+                    modulus, factor, bits, context["plan"], context["session"], *address,
+                )))
+            endpoint = pending[address].pop(role)
+            if not pending[address]:
+                del pending[address]
+            active.add((address, role))
+            return Endpoint(endpoint, role, address)
+
+        async def consume(role, phase, position, frame):
+            row = next(index for index, entry in enumerate(schedule) if entry == (phase, position))
+            owner = owners[role]
+            value = v_rows[row][role]
+            try:
+                await owner.append(bindings[row], frame, value, take_endpoint)
+            except Exception as exc:
+                failures[role] = exc
+                raise
+            retained = owner.tensors()
+            assert all(tensor.party == role and tensor.shape[2] == row + 1 for tensor in retained)
+            np.testing.assert_array_equal(retained[1].values[:, :, -1:, :], value.values)
+            if previous[role]:
+                for current, prior in zip(retained, previous[role], strict=True):
+                    np.testing.assert_array_equal(current.values[:, :, :-1, :], prior.values)
+            previous[role] = retained
+
+        def sink(role):
+            def accept(phase, position, residues):
+                same_role_thread = thread_ids[role]
+                thread_ids[role] = get_ident()
+                assert same_role_thread in (None, thread_ids[role])
+                assert thread_ids[role] != thread_ids[1 - role]
+                binding = bindings[schedule.index((phase, position))]
+                frame = handoff.key_frame(binding, role, residues)
+                asyncio.run_coroutine_threadsafe(consume(role, phase, position, frame), loop).result()
+            return accept
+
+        async def configure(activation, quantized_weights, plans):
+            nonlocal bindings, v_rows, q_shares
+            bindings = handoff.bind_bfv_rows(
+                model, session, request, activation, quantized_weights, plans, target_scale=target, shift=shift,
+            )
+            for binding in bindings:
+                binding.quote_query_heads(q_bounds, accumulator_bits=64)
+            admissions.append((activation, quantized_weights, plans))
+            fingerprints = tuple(sha256(bytes([role])).hexdigest() for role in (0, 1))
+            commitment = SharedSessionCommitment(
+                session.hex(), "generated-bfv-lift", model.hex(), request.hex(),
+                sha256(b"".join(binding.operation() for binding in bindings)).hexdigest(),
+                fingerprints, 5 * (2 * trained.CHANNELS + 1) + 1,
+            )
+            dealer = ReferenceDealer(session.hex())
+            v_rows = [dealer.split(np.full(trained.KEY_SHAPE, row + 1, dtype=np.int64),
+                                   f"value.{row}", scale=target.denominator) for row in range(5)]
+            q_shares = dealer.split(q, "query", scale=target.denominator)
+            triples = dealer.multiplication_triples(shape, operation)
+            incoming, outgoing = asyncio.Queue(maxsize=2), asyncio.Queue(maxsize=2)
+            sockets.extend((_LiftLoopback(incoming, outgoing), _LiftLoopback(outgoing, incoming)))
+            for role, socket in enumerate(sockets):
+                inventory = LocalPreprocessingInventory(session.hex(), role, capacity=1)
+                inventory.add_triple(operation, triples[role])
+                inventories.append(inventory)
+                compute = SharedComputeParty(
+                    PartyRuntime(session.hex(), role, burn_ledger=PreprocessingBurnLedger(capacity=1)),
+                    SharedPeerConnection(
+                        SharedSessionState(commitment, party=role), socket, max_payload_bytes=1 << 20,
+                        authenticated_peer_fingerprint=fingerprints[1 - role], timeout_seconds=3,
+                    ),
+                    inventory, max_opening_elements=int(np.prod(shape)),
+                )
+                owners.append(handoff.NativeKeyCache(compute, bindings))
+            return sink(0), sink(1)
+
+        bindings = v_rows = q_shares = None
+
+        def configure_from_projection(*args):
+            return asyncio.run_coroutine_threadsafe(configure(*args), loop).result()
+
+        def project():
+            return trained._run_projection(
+                normalized, weights, bias, schedule, owned=True, generated_sinks=configure_from_projection,
+            )
+        try:
+            if late_fault:
+                with pytest.raises(ValueError, match="centered lift:"):
+                    await asyncio.to_thread(project)
+                assert set(failures) == {0, 1}
+                assert isinstance(failures[1], EOFError)
+                assert corruptions == [(bindings[-1].operation(), trained.CHANNELS - 1)]
+                for role, owner in enumerate(owners):
+                    assert owner._next == 4
+                    assert all(old is actual for old, actual in
+                               zip(previous[role], owner._cache.tensors(), strict=True))
+            else:
+                projection = await asyncio.to_thread(project)
+                assert projection["local_setup_bytes"] == trained.coefficient.PARAMS_BYTES + trained.coefficient.GALOIS_BYTES
+                assert [(r["phase"], r["position"]) for r in projection["rows"]] == list(schedule)
+                for row in projection["rows"]:
+                    assert row["masked_reply_noise_bits"] > 0 and row["terminal_only_bytes"] == 0
+                    sizes = (135339, 135346) if row["phase"] == "prefill" else (135338, 135345)
+                    assert (row["query_bytes"], row["reply_bytes"]) == sizes
+                output = await asyncio.gather(*(owner.raw_qk(q_shares[role], q_bounds, operation=operation)
+                                                for role, owner in enumerate(owners)))
+                completed = (tuple(row[0] for row in previous), output)
+        finally:
+            for pair in pending.values():
+                for endpoint in pair.values():
+                    endpoint.cancel()
+            await asyncio.gather(*(owner.retire() for owner in owners))
+        assert not pending and not active and len(issued) == 640
+        assert all(socket.closed for socket in sockets)
+        assert all(inventory.remaining == 0 for inventory in inventories)
+        for owner in owners:
+            with pytest.raises(ValueError, match="owner unavailable"):
+                owner.tensors()
+        if late_fault:
+            assert completed is None
+            return
+
+        activation, quantized_weights, plans = admissions[0]
+        fractions = [plan[2] for plan in plans]
+        codes = trained._scalar_key_codes([position for _, position in schedule], activation,
+                                          quantized_weights, bias, fractions)
+        expected = np.empty_like(codes)
+        for head, row, lane in np.ndindex(codes.shape[1:]):
+            channel = head * trained.DIM + lane
+            partner = head * trained.DIM + ((lane + trained.DIM // 2) % trained.DIM)
+            scale = Fraction(float(max(quantized_weights.scales[channel], quantized_weights.scales[partner])))
+            unit = Fraction(float(activation.scales[row])) * scale / (1 << fractions[row])
+            factor = round(unit * (1 << shift) / target)
+            assert bindings[row].lanes[channel][1] == unit
+            expected[0, head, row, lane] = round(Fraction(int(codes[0, head, row, lane]) * factor, 1 << shift))
+        keys, output = completed
+        assert expected.size == 640 and output[0].scale == output[1].scale == target.denominator ** 2
+        np.testing.assert_array_equal(reconstruct(*keys).view(np.int64), expected)
+        dot = [[sum(int(q[0, head, 0, lane]) * int(expected[0, head // 7, row, lane])
+                    for lane in range(trained.DIM)) for row in range(5)] for head in range(14)]
+        assert np.size(dot) == 70
+        np.testing.assert_array_equal(reconstruct(*output).view(np.int64), np.array(dot)[None, :, None, :])
+
+    asyncio.run(run())
 
 
 @pytest.mark.he
