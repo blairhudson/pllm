@@ -257,7 +257,7 @@ mod proven_full_frame_lane_quote {
         let scan = include_str!("compact_publisher_scan.rs");
         let append = scan.split_once("fn append_proven(").unwrap().1;
         let fixed = append.split_once(
-            "if bytes.len() == CHUNK * 4 && gamma.is_none() && norms.is_none() {"
+            "if gamma.is_none() && norms.is_none() {"
         ).unwrap().1;
         let fill = fixed.split_once("let fill = ").unwrap().1.split_once("})();").unwrap().0;
         assert_eq!(compact(fill), compact(r#"

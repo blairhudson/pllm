@@ -24,7 +24,7 @@ fn assert_sealed(writer: PublicFileWriter, expected: &[u8]) {
     assert_eq!(file.digest(), digest(expected));
 }
 
-const FIXED_COLUMNS: usize = 96;
+const FIXED_COLUMNS: usize = 95;
 const FIXED_ELEMENTS: usize = FIXED_COLUMNS * FIXED_COLUMNS;
 
 fn fixed_matrix() -> (Vec<u8>, Vec<i64>, Vec<u8>) {
@@ -68,7 +68,7 @@ fn assert_only_first_frame_written(mut writer: PublicFileWriter, encoded: &[u8])
 
 #[test]
 fn geometry_candidate_fixed_frames_and_short_tail_match_independent_bytes_and_rows() {
-    assert_eq!((CHUNK, CHUNK % FIXED_COLUMNS, FIXED_ELEMENTS - 2 * CHUNK), (4096, 64, 1024));
+    assert_eq!((CHUNK, CHUNK % FIXED_COLUMNS, FIXED_ELEMENTS - 2 * CHUNK), (4096, 11, 833));
     let (input, words, expected) = fixed_matrix();
     let mut old = Scan::new_typed(FIXED_ELEMENTS, Some(FIXED_COLUMNS)).unwrap();
     let mut new = GeometryCandidate::new(FIXED_ELEMENTS, Some(FIXED_COLUMNS)).unwrap();
@@ -85,14 +85,14 @@ fn geometry_candidate_fixed_frames_and_short_tail_match_independent_bytes_and_ro
         old.append_typed(offset, frame, &mut ow, None, None).unwrap();
         new.append(offset, frame, &mut nw, None, None).unwrap();
         same_state(&old, &new.scan);
-        assert_eq!(new.dispatches, [0, index + 1, (index + 1).min(2)]);
+        assert_eq!(new.dispatches, [0, index + 1, index + 1]);
         assert_eq!(new.scan.offset, end);
         assert!(!new.scan.retired);
         assert_fixed_prefix(&new.scan, &words[..end], &expected);
         #[cfg(all(test, unix))]
         {
             byte.append_proven_bytes(offset, frame, Some(&mut bw)).unwrap();
-            assert_eq!(byte.dispatches, [[0, 1, 1], [0, 2, 2], [0, 3, 2]][index]);
+            assert_eq!(byte.dispatches, [0, index + 1, index + 1]);
             same_state(&new.scan, &byte.scan);
         }
         offset = end;
@@ -115,6 +115,36 @@ fn geometry_candidate_fixed_frames_and_short_tail_match_independent_bytes_and_ro
         assert_eq!(actual, expected);
         assert_eq!(file.digest(), digest(&expected));
     }
+}
+
+#[test]
+fn geometry_candidate_short_tail_refusal_hashes_only_its_valid_prefix() {
+    let (mut raw, words, expected) = fixed_matrix();
+    let invalid = FIXED_ELEMENTS - 1;
+    raw[invalid * 4..].copy_from_slice(&0x4a80_0001u32.to_le_bytes());
+    let mut checked = Scan::new_typed(FIXED_ELEMENTS, Some(FIXED_COLUMNS)).unwrap();
+    let mut candidate = GeometryCandidate::new(FIXED_ELEMENTS, Some(FIXED_COLUMNS)).unwrap();
+    let mut checked_writer = PublicFileWriter::new_computed(expected.len() as u64).unwrap();
+    let mut candidate_writer = PublicFileWriter::new_computed(expected.len() as u64).unwrap();
+    let tail = 2 * CHUNK;
+    for offset in [0, CHUNK] {
+        let frame = &raw[offset * 4..(offset + CHUNK) * 4];
+        checked.append_typed(offset, frame, &mut checked_writer, None, None).unwrap();
+        candidate.append(offset, frame, &mut candidate_writer, None, None).unwrap();
+    }
+    assert_eq!(checked.append_typed(tail, &raw[tail * 4..], &mut checked_writer, None, None),
+        Err(Error::Bounds));
+    assert_eq!(candidate.append(tail, &raw[tail * 4..], &mut candidate_writer, None, None),
+        Err(Error::Bounds));
+    assert_eq!(candidate.dispatches, [0, 3, 3]);
+    same_state(&checked, &candidate.scan);
+    assert_fixed_prefix(&candidate.scan, &words[..invalid], &expected);
+    assert_eq!(candidate.scan.offset, tail);
+    assert!(matches!(candidate.finish(), Err(Error::Bounds)));
+    let mut committed = expected;
+    committed[tail * 8..].fill(0xa5);
+    candidate_writer.write_typed(&committed[tail * 8..]).unwrap();
+    assert_sealed(candidate_writer, &committed);
 }
 
 #[test]
@@ -295,12 +325,12 @@ fn geometry_candidate_observes_executed_dispatch_not_preappend_proof_presence() 
     assert_eq!(candidate.dispatches, [0, 0, 0]);
     candidate.append(0, &1f32.to_le_bytes(), &mut writer, None, None).unwrap();
     // Clearing proof inside append before dispatch cannot satisfy this assertion.
-    assert_eq!(candidate.dispatches, [0, 1, 0]);
+    assert_eq!(candidate.dispatches, [0, 1, 1]);
     // Explicit test-local control: the same qualifying scanner really executes
     // checked fallback when its proof is absent, rather than reporting its shape.
     candidate.proof = None;
     candidate.append(1, &2f32.to_le_bytes(), &mut writer, None, None).unwrap();
-    assert_eq!(candidate.dispatches, [1, 1, 0]);
+    assert_eq!(candidate.dispatches, [1, 1, 1]);
     let summary = candidate.finish().unwrap();
     assert_eq!(summary.row_l1, Some(3 * ONE as u64));
     assert_eq!(summary.digest, writer.finish().unwrap().digest());

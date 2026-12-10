@@ -1845,7 +1845,7 @@ fn feed_geometry_o(p: &mut Publisher, refuse: bool, keep_encoded_file: bool) -> 
             let active = state.geometry_active.as_ref().unwrap();
             assert_eq!(active.encoded.is_some(), keep_encoded_file);
             let (dispatch, end, row_sum, square, l1, energy) = active.candidate.observation();
-            assert_eq!(dispatch, if offset == 0 { [0, 1, 1] } else { [0, 2, 1] });
+            assert_eq!(dispatch, if offset == 0 { [0, 1, 1] } else { [0, 2, 2] });
             assert_eq!(end, if offset == 0 { 4096 } else { 4356 });
             if offset == 0 {
                 assert_eq!((row_sum, square, l1, energy), (4, 4, 66, 62 * 66 * 66));
@@ -2018,6 +2018,55 @@ fn geometry_byte_o_commitment_only_rejects_changed_retained_f32_before_publicati
 fn geometry_byte_o_raw_refusal_retires_actual_active_token_and_older_snapshots() {
     check_geometry_o_raw_refusal(true);
     check_geometry_o_raw_refusal(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn geometry_byte_o_late_encoder_refusal_retires_without_publication() {
+    for bad in [0x7fc0_0000u32, 0x4a80_0001] {
+        let _probe = collected_header_probe::Scope::arm();
+        let mut retired = None;
+        let publications = PublicSourceImport::key_file_publications_for_tests();
+        retire_after(replay_publisher(66), |p| {
+            p.compact_start().unwrap();
+            let budget = owner(p).payload().unwrap().root.try_clone().unwrap();
+            let directory = Arc::downgrade(owner(p).directory());
+            let path = owner(p).directory().path().to_owned();
+            let mut first_frame = false;
+            let mut tail = false;
+            let result = feed_replay_fixture(p, QFixture::SignedZero, |p, key, offset, bytes| {
+                if key != O_WEIGHT { return p.append_compact_typed(key, offset, bytes); }
+                let mut frame: Vec<_> = (offset..offset + bytes.len() / 4)
+                    .flat_map(|i| o_raw(i).to_le_bytes()).collect();
+                if offset == 0 {
+                    append_geometry_o(p, offset, &frame, true, |_, offset| offset)?;
+                    first_frame = true;
+                    return Ok(());
+                }
+                assert!(first_frame);
+                assert_eq!((offset, frame.len()), (CHUNK, 260 * 4));
+                let last = frame.len() - 4;
+                frame[last..].copy_from_slice(&bad.to_le_bytes());
+                tail = true;
+                append_geometry_o(p, offset, &frame, true, |_, _| panic!("reached raw append"))
+            });
+            assert!(tail);
+            assert_eq!(result, Err(Error::Bounds));
+            let collector = owner(p);
+            assert!(matches!(collector.payload(), Err(Error::Retired)));
+            assert!(collector.manifest().tensors.is_empty() && collector.manifest().norms.is_empty());
+            assert_eq!(append_geometry_o(p, CHUNK, &o_raw(CHUNK).to_le_bytes(), true,
+                |_, _| panic!("retired scanner reentered")), Err(Error::Binding));
+            assert!(p.seal(&[0, 1, 1, 2]).is_err());
+            assert!(p.manifest().is_err());
+            retired = Some((budget, directory, path));
+        });
+        let (budget, directory, path) = retired.unwrap();
+        assert!(directory.upgrade().is_none());
+        assert!(!path.exists());
+        assert_eq!(budget.budget().used_bytes(), observer_only_bytes());
+        assert_eq!(PublicSourceImport::key_file_publications_for_tests(), publications);
+    }
 }
 
 #[cfg(unix)]

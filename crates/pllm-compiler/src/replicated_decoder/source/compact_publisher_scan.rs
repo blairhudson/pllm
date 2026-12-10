@@ -536,14 +536,14 @@ impl GeometryCandidate {
             || gamma.as_ref().is_some_and(|g| g.len() != scan.elements)
         { return Err(Error::Bounds); }
         let mut encoded = Zeroizing::new([[0u8; 8]; CHUNK]);
-        let frame = if bytes.len() == CHUNK * 4 && gamma.is_none() && norms.is_none() {
+        let frame = if gamma.is_none() && norms.is_none() {
             // SAFETY: [u8; 4] has alignment 1, no padding, and accepts every
             // bit pattern. This borrows the original F32 bytes without copying.
             let split = unsafe { bytes.align_to::<[u8; 4]>() };
             let ([], lanes, []) = split else {
                 return Err(Error::Bounds);
             };
-            if lanes.len() != CHUNK { return Err(Error::Bounds); }
+            if lanes.len() != bytes.len() / 4 { return Err(Error::Bounds); }
             self.dispatches[2] += 1;
             let fill = (|| -> Result<(), usize> {
                 for (i, (raw, out)) in lanes.iter().zip(encoded.iter_mut()).enumerate() {
@@ -554,7 +554,7 @@ impl GeometryCandidate {
                 }
                 Ok(())
             })();
-            let frame = encoded.as_flattened();
+            let frame = &encoded.as_flattened()[..lanes.len() * 8];
             // Recover the valid prefix for an encoder refusal, not for an unwind
             // during fill or hashing. Neither failure can commit a frame.
             match fill {
