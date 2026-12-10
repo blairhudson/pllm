@@ -1128,8 +1128,10 @@ Lightweight tests cover endpoint, ties-to-even, domain and frame binding,
 and high-limb faults. Final-high-lane failure spends all 256 pairs; swapped
 high binding is refused after spending the 128 low pairs, before taking
 any high endpoints. Both keep the four prior KV rows inaccessible and
-produce no terminal row. Four native opt-in arms (fixed INT8, radix-255,
-final-high-lane fault, swapped-high fault) are defined but unrun:
+produce no terminal row. All four native arms passed at clean
+`24a25648c97ae691cf602f631352f30fc01edf3b`, using the pinned isolated
+`7880d561` wheel/native extension and TenSEAL 0.3.17. An observation-only
+wrapper ran this selector under the live resource monitor:
 
 ```sh
 env PLLM_TEST_BUMBLEBEE_PUBLIC_CODEBOOK=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
@@ -1139,10 +1141,73 @@ env PLLM_TEST_BUMBLEBEE_PUBLIC_CODEBOOK=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=
   tests/test_qwen_bumblebee_trained_key.py::test_live_generated_public_codebook_rope
 ```
 
-The next checkpoint gate after generated qualification is an independently authorized CPU-only
-comparison on the existing pinned source, using unchanged live admission.
-Neither the INT8 adequacy of wide RoPE nor two-limb trained accuracy has been
-measured; trained BFV stays gated pending that comparison.
+| Generated decode case | BFV bytes | Inner lift bytes | Reply noise (bits) | Case wall | Cumulative process RSS high-water (B) |
+|---|---:|---:|---:|---:|---:|
+| Fixed INT8 | 5,207,485 | 234,368 | 22 | 1.040 s | 165,478,400 |
+| Radix-255 | 5,478,254 | 468,736 | 22, 22 | 2.021 s | 166,805,504 |
+| Final-high-lane fault | 5,478,254 | 468,736 | 22, 22 | 1.951 s | 166,838,272 |
+| Swapped-high fault | 5,478,254 | 234,368 | 21, 21 | 1.770 s | 185,466,880 |
+
+Both successes matched 128/128 signed codes and passed the independent FP64
+screens, opening only after role retirement. In both faults, roles retired,
+inventories cleared, four original KV rows stayed unchanged and inaccessible,
+and no terminal row was emitted. Final-high spent 256 pairs; swapped-high
+spent 128 low pairs and took no high endpoints. BFV traffic counts setup and
+prefixes; lift bodies exclude peer envelopes, handshake, readiness and
+provisioning. Both roles ran in one process; no per-role, independent per-case,
+or SEAL-pool RSS measurement. Full packet: 7.18 s, 185,450,496 B sampled
+aggregate peak RSS, 11,211,636,736 B minimum available, normal pressure, zero
+swap growth through publication, no cleanup errors or remaining processes.
+[Local report](../target/bumblebee-codebook-live.X64BVxJj/codebook-report.json).
+Evidence covers one generated decode row in-process per arm. No checkpoint,
+trained BFV, or separate-process security qualification.
+
+**Pinned CPU wide-codebook comparison (frozen, unrun).** Use clean
+`42616a6bc847ba2fcbc1cf65f8f72cf83c776126`, the existing publisher-attested
+K/RoPE source and the same isolated `7880d561` Python/wheel binding. Verify
+wheel SHA-256 `215154c77a1f45b9b060aa0227ac7a0ec3e0e885eb04f92832919cf3241b0d42`,
+installed `_native.abi3.so` SHA-256
+`df5dd7bd8d4f66840037913879ebdfa78c78bcab2cb0b053dfee9f929480f526`,
+and installed package and checkout origins before launch. The evaluator uses
+NumPy/Python only; it does not dispatch to the native quantizer or BFV provider.
+Run only after independent authorization and live host/disk/exclusivity
+preflight, with a new `WIDE_CLEAR_REPORT` in an existing directory:
+
+```sh
+env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
+  "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_wide_rope \
+    --expected-source-sha256 036ad42b96af14e6792fca23eb8aab6eebbb5b1ba976fa423883533050358c92 \
+    --output "$WIDE_CLEAR_REPORT"
+```
+
+The reader rechecks config, header and selected ranges against the pin
+derived during publisher attestation. It closes staging before evaluation.
+For each profile the public RMSNorm gamma bound selects the smallest dyadic
+step on the frozen `2^-24` to `2^16` grid covering signed codes up to
+127 or 32,512 with domain slack. Both use the same binary32 INT8 weight
+quantization rule, generated signed BFV limb bounds, bias rounded once in
+raw projection units, and wide 16-fraction-bit coefficients. The vector path
+recombines limb dots before bias and RoPE; an independent Python-integer
+oracle uses unsplit activation words on all 640 signed codes per admitted
+profile. The existing adaptive Q8 baseline and independent FP64 reference
+are unchanged. Screens stay at 5% NRMSE, 25% maximum error/reference RMS,
+and 1 percentage point NRMSE delta to Q8. At zero reference, exact zero is
+required and delta is unavailable. Reports contain finite aggregate results,
+exact-code counts or fixed refusal categories; no rows, codes, or private
+scales. No fallback.
+
+Admission uses the existing clear diagnostic quote: 3,741,725,288 B at launch,
+including 988,097,824 B source backing within the 1,258,616,096 B staging
+charge, 16 MiB CPU scratch, 318,848,328 B margin and 2 GiB reserve. Retain
+2 GiB ongoing, 8 GiB sampled aggregate RSS, normal pressure and zero swap
+growth through publication. Accept the report only with a successful process
+exit and clean resource result: a post-link monitor refusal can leave an
+aggregate file under the shared publisher. Generated tests cover pin
+substitution, ties, exact zero, signed-bound refusals, final oracle mismatch
+and swap growth after report staging but before publication. Trained BFV
+remains gated regardless of the CPU comparison outcome.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
