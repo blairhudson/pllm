@@ -947,6 +947,77 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   and mocked terminal check test the contract; they do not establish a
   trained error budget or new encrypted parity.
 
+  **Public all-vocabulary certificate, generated reference only.**
+  `examples/benchmarks/openfhe_post_rms_certificate.py` binds the complete
+  ordered miniature vocabulary and the selected input gamma, V weight and
+  bias, and O weights by SHA-256, and binds the fixed generated geometry
+  and profile. It uses exact rational arithmetic and an enclosing binary
+  grid for square roots. For each head, extrema over the entire vocabulary
+  enclose that head's projected V convex hull in a coordinate box. For
+  each skip row, the sum of the two boxes shifted by that skip encloses
+  every causal attention output for that row. The distance to the box
+  gives a lower norm bound; its farthest corner gives an upper bound.
+  This deliberately ignores correlations between heads and tokens, so
+  failure to certify cannot prove a real row falls outside the interval.
+  Subtract/add a required uniform upstream L2 error at the norm bounds,
+  then square, divide by 128, add epsilon and scale. Only global bounds,
+  status and public bindings are reported. The generated cancellation
+  witness attains the epsilon floor, and a separate two-token witness
+  fits the unchanged generated `[0.5,2]` interval.
+
+  **Proposed one-shot pinned certificate pass (not yet implemented or
+  authorized).** After review of a batched outward-rounded backend and
+  a bound for the upstream error, use this plan-only interface:
+
+  ```sh
+  HF_HUB_OFFLINE=1 UV_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    timeout -k 10s 300s .venv/bin/python -u \
+    -m examples.benchmarks.openfhe_post_rms_certificate \
+    --checkpoint "$LOCAL_PINNED_QWEN_SNAPSHOT" \
+    --profile openfhe-post-rms/checkpoint-v1 \
+    --uniform-upstream-bound "$REVIEWED_RESIDUAL_ERROR_CERTIFICATE"
+  ```
+
+  One process, one worker, ascending public vocabulary IDs, pinned
+  snapshot and config digests above. Verify the digest and stream reads
+  from the same held descriptors through final identity and resource
+  checks. No selected prompt/decode tokens, Q/K, MLP tensors, evaluator,
+  keys, private range reports, or retry. Retain only the first 128 BF16
+  skip channels per vocabulary entry (38,895,616 B), per-head projected
+  extrema, and the current batch (e.g. 256 rows); once the extrema are
+  final, scan the retained skip buffer and retire it before publication.
+  Logical source work: 988,097,824 B for the shard digest, 272,269,312 B
+  for token embeddings, and 149,376 B for the small BF16 tensors,
+  totaling 1,260,516,512 B plus bounded config/header reads. Center dot
+  products require 11.20 billion multiply-add pairs; enclosing dot
+  errors with absolute dot sums roughly doubles this to 44.81 GFLOP,
+  plus row norms and box distances. Bound the error of the actual
+  binary64 reduction and outward-bound root/divide, or use a verified
+  directed kernel. Do not use the generated rational reference for this
+  full-size scan.
+
+  Planning envelope: 512 MiB process basis (including interpreter,
+  monitor, skip cache, interval working arrays and slack), 25% margin,
+  the full shard/config page-cache allowance, and 1 GiB host reserve
+  total about 2.55 GiB. Keep the existing **2,894,798,112 B** staged
+  launch floor, normal pressure, 1 GiB ongoing reserve, 8 GiB sampled
+  aggregate RSS and zero swap growth through final publication. No
+  spool or runtime scratch is needed. A single-worker budgeting rate of
+  0.25–2 GFLOP/s for the interval work gives about 22–180 s for arithmetic;
+  plan 1–5 min including digest/I/O and monitor overhead. These are
+  unmeasured planning estimates; size the actual reviewed implementation
+  before authorizing the one shot.
+
+  The required upstream evidence must bind the checkpoint, packed
+  geometry, public token domain, causal shapes, scale/levels and circuit
+  digests to a uniform residual L2 error. A generated terminal maximum
+  cannot supply that bound. Even `fits` certifies only post-RMS energy:
+  qualifying terminal error separately requires a verified approximation
+  bound including coefficient rounding, CKKS propagation through RMS and
+  SiLU, gate/up/down norm bounds, the independent gate-envelope check,
+  and terminal parity including padding. The checkpoint launcher and
+  its trained refusal remain unchanged.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
