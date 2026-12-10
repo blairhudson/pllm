@@ -282,6 +282,50 @@ charges `<0.00049153` Q25 codes, leaving its previously quoted `>41.1938` and
 all profiles remain on HOLD pending error certification and joint-view
 parameter review.
 
+#### Native evidence: `04f5a39c`
+
+One clean detached arm64 packet used CMake 3.31.10 and pinned OpenFHE 1.6.1
+static/serial Release. The no-key probe emitted exactly 29,362,029 bytes.
+All four installed `MakeAuxPlaintext` objects met the directed normalized
+total `l1 <= 5.8164e-14` against the `1e-8` limit. Full-support, ordered
+Q/P basis, level, degree and scale checks passed. Both public carriers
+matched every down and bottom word, including zero `c1`.
+
+| Phase | Wall (s) | Peak sampled process-group RSS (bytes) |
+| --- | ---: | ---: |
+| Python self-check | 0.308 | 118,210,560 |
+| CMake configure | 0.209 | 49,479,680 |
+| Serial Release build | 1.625 | 352,485,376 |
+| No-key probe | 0.639 | 242,335,744 |
+| Positive verifier | 0.239 | 53,116,928 |
+| Layout | 0.182 | 82,690,048 |
+| Diagonal order | 0.201 | 53,149,696 |
+| QP order | 0.178 | 53,084,160 |
+| One-ULP scale | 0.187 | 53,084,160 |
+| Early word | 0.182 | 57,311,232 |
+| Late word | 0.209 | 82,542,592 |
+| Off-grid word | 0.187 | 53,100,544 |
+| Last byte removed | 0.054 | 311,296 |
+| One byte appended | 0.032 | 311,296 |
+
+All nine verifier faults exited 1 with empty stdout. Layout, QP order and
+scale failed metadata/basis; diagonal order and the two on-grid words
+failed the defect bound; the off-grid word failed support; both length
+arms failed size. The length arms used the actual probe frame with the last
+byte removed or a single ASCII `0` appended, invoking the ordinary verifier
+without `--fault`.
+
+RSS sums sampled process-group members and excludes host page cache;
+brief arms can end between samples. Pressure stayed normal, swapouts
+remained 92,303,281, and sampled free-plus-inactive memory and disk never
+fell below 11,452,448,768 and 35,479,871,488 bytes respectively. All 355
+installed pins passed `shasum -a 256 -c` from the manifest root before and
+after. No surviving arm descendants; detached checkout, disposable build
+and transcripts removed. This qualifies the explicit public artifact and
+public-carrier arithmetic only. It gives no keyed rotation or HYBRID phase
+bound, stock-cache parity, export validation, or new headroom credit.
+All profiles remain on HOLD.
+
 ### No-key intermediate switch provenance (source-only packet)
 
 `pllm_openfhe_intermediate` uses the public `CCParams` block from
