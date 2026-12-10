@@ -1557,6 +1557,7 @@ extern "C" int pllm_openfhe_refresh_evaluator(
                                : (plan_fd >= 0 && !resident_kv && !reduced && !projection_rotation && !heads))),
                 "invalid unary packed plan");
         require(valid_refresh_schedule(phases, plan_fd >= 0, resident_kv), "invalid refresh phase schedule");
+        std::cerr << "OpenFHE evaluator thread limit: " << OpenFHEParallelControls.GetNumThreads() << '\n';
         refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv, phases, block, unary);
         return 0;
     } catch (const std::exception& error) {

@@ -36,6 +36,16 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
 "$work/cargo/release/pllm-openfhe-refresh-probe" refresh-smoke --precision
 ```
 
+For a thread-count comparison, build a separate OpenFHE Release profile
+with `-DWITH_OPENMP=ON` and configure the C++ adapter against that install
+using the same OpenMP-capable compiler. Link the matching runtime by passing
+its absolute library path as `PLLM_OPENFHE_OPENMP_LIBRARY` to Cargo. Keep
+the adapter build, OpenFHE install, and Cargo output directories separate
+from the serial build. Run the same probe binary with `OMP_NUM_THREADS=1`
+and `OMP_NUM_THREADS=4`, `OMP_DYNAMIC=FALSE`, and `OMP_WAIT_POLICY=PASSIVE`.
+The evaluator prints its OpenFHE thread limit to stderr. The checkpoint,
+oracle, and resource policy are independent of this setting.
+
 - `ingress` runs a small, same-process HYBRID rotate/square control. The
   imported keys reproduce the ciphertext coefficients, level and scale of
   the original keys; Rust checks all eight terminal plaintext slots. The

@@ -632,6 +632,18 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   residual still needs a continuation profile to feed encrypted
   post-attention RMSNorm and MLP.
 
+  An OpenMP build held the checkpoint, packed schedule, and admission
+  limits fixed. On the same binary, the two-head control took
+  643.93 s at one thread and 305.86 s at four threads (2.11× speedup).
+  Both passed all 12,288 slots with worst error below `8.90e-8` and
+  zero swap growth. The full 14-head four-thread run took 891.08 s
+  locally, 45.5% less time than the earlier 1,636.21 s serial build
+  (which used a different compiler build). All 86,016 slots passed
+  with worst error `3.63e-7`, 5.30 GiB sampled aggregate peak RSS,
+  and zero swap or swapout growth. Upload and download were unchanged.
+  Each decode phase still took about 4.9 minutes: roughly 1.5 minutes
+  in RMSNorm/QKV and 3.4 minutes in repacking, attention, and projection.
+
   In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted
