@@ -93,8 +93,36 @@ def pinned_sparse_source(sparse_staged_source, monkeypatch):
     return create
 
 
-def test_bounded_trained_entry_reuses_projection_and_closes_source(pinned_sparse_source, monkeypatch):
+def _independent_k_source_pin(path):
+    config = (path.parent / "config.json").read_bytes()
+    data = (
+        b"pllm.bumblebee.layer0-k.source.v1\0Qwen/Qwen2.5-0.5B-Instruct\0"
+        b"7ae557604adf67be50417f59c2c2f167def9a775\0"
+        + struct.pack("<QQ", path.stat().st_size, len(config)) + config
+    )
+    with path.open("rb") as file:
+        (header_length,) = struct.unpack("<Q", file.read(8))
+        header = json.loads(file.read(header_length))
+        base = 8 + header_length
+        ranges = [(0, 8), (8, header_length)]
+        for tensor, first, count, row_bytes in [
+            *(("model.embed_tokens.weight", token, 1, 1792) for token in (9707, 11, 1495, 0, 198)),
+            ("model.layers.0.input_layernorm.weight", 0, 1, 1792),
+            *(("model.layers.0.self_attn.k_proj.weight", row, 16, 1792) for row in range(0, 128, 16)),
+            ("model.layers.0.self_attn.k_proj.bias", 0, 1, 256),
+        ]:
+            ranges.append((base + header[tensor]["data_offsets"][0] + first * row_bytes, count * row_bytes))
+        digest = sha256(data)
+        for offset, size in ranges:
+            file.seek(offset)
+            digest.update(struct.pack("<QQ", offset, size) + file.read(size))
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("bind_source", [False, True], ids=["default", "digest-bound"])
+def test_bounded_trained_entry_reuses_projection_and_closes_source(pinned_sparse_source, monkeypatch, bind_source):
     path, header_bytes = pinned_sparse_source()
+    pin = _independent_k_source_pin(path) if bind_source else None
     expected = trained._checkpoint()
     monkeypatch.setattr(trained, "SafeTensorStore", lambda *_: pytest.fail("candidate used slice fallback"))
     pread = os.pread
@@ -117,12 +145,13 @@ def test_bounded_trained_entry_reuses_projection_and_closes_source(pinned_sparse
         return {"exact_terminal_codes_checked": 640, "rows": ["same projection/oracle entry"]}
 
     monkeypatch.setattr(trained, "_run_projection", project)
-    report = trained.benchmark(resources, bounded=True)
+    report = trained.benchmark(resources, bounded=True, expected_source_digest=pin)
     assert report["exact_terminal_codes_checked"] == 640
     assert report["resource_quote"] == trained.resource_quote()
     assert report["bounded_source_staging"]["metadata_read_bytes"] == 8 + header_bytes
     assert report["bounded_source_staging"]["config_read_bytes"] == (path.parent / "config.json").stat().st_size
     assert report["bounded_source_staging"]["tensor_read_bytes"] == 240384
+    assert report["bounded_source_staging"].get("verified_source_sha256") == pin
     assert path.stat().st_size == trained.CHECKPOINT_BYTES
     assert len(trained._pinned_tensor_shapes()) == 290
     base = 8 + header_bytes
@@ -135,6 +164,29 @@ def test_bounded_trained_entry_reuses_projection_and_closes_source(pinned_sparse
         *((16 * row, weight + first * row) for first in range(0, trained.CHANNELS, 16)),
         (2 * trained.CHANNELS, weight + trained.CHANNELS * row),
     ]
+
+
+@pytest.mark.parametrize("fault", ["config", "header", "payload"])
+def test_bounded_source_digest_refuses_same_geometry_substitution(pinned_sparse_source, monkeypatch, fault):
+    path, length = pinned_sparse_source()
+    expected = _independent_k_source_pin(path)
+    if fault == "config":
+        config = path.parent / "config.json"
+        config.write_bytes(config.read_bytes().replace(b", ", b",\n", 1))
+    else:
+        offset = length + 7 if fault == "header" else 8 + length + 9707 * 1792
+        with path.open("r+b") as file:
+            file.seek(offset)
+            original = file.read(1)
+            file.seek(offset)
+            if fault == "header":
+                assert original == b" "
+                file.write(b"\n")
+            else:
+                file.write(bytes([original[0] ^ 1]))
+    monkeypatch.setattr(trained, "_run_projection", lambda *_a, **_kw: pytest.fail("projection started"))
+    with pytest.raises(ValueError, match="source digest differs"):
+        trained.benchmark(None, bounded=True, expected_source_digest=expected)
 
 
 @pytest.mark.parametrize("fault", ["wrong accessed", "missing accessed", "unused overlap", "index", "config"])
@@ -171,12 +223,14 @@ def test_bounded_trained_entry_fails_before_projection(pinned_sparse_source, mon
         os.fstat(calls[0][0])
 
 
-@pytest.mark.parametrize("bounded", [False, True])
-def test_trained_cli_keeps_comparator_default_and_policy(tmp_path, monkeypatch, bounded):
+@pytest.mark.parametrize(("bounded", "pin"), [(False, None), (True, None), (True, "a" * 64)])
+def test_trained_cli_keeps_comparator_default_and_policy(tmp_path, monkeypatch, bounded, pin):
     output = tmp_path / "result.json"
     args = ["benchmark", "--output", str(output)]
     if bounded:
         args.append("--bounded")
+    if pin is not None:
+        args.extend(["--expected-source-sha256", pin])
     monkeypatch.setattr(sys, "argv", args)
     resources = object()
     calls = []
@@ -185,13 +239,26 @@ def test_trained_cli_keeps_comparator_default_and_policy(tmp_path, monkeypatch, 
         assert path == output and policy is trained.TRAINED_POLICY
         run(resources)
 
-    def benchmark(scope, *, bounded):
-        calls.append((scope, bounded))
+    def benchmark(scope, *, bounded, expected_source_digest=None):
+        calls.append((scope, bounded, expected_source_digest))
 
     monkeypatch.setattr(trained, "_controlled_report", report)
     monkeypatch.setattr(trained, "benchmark", benchmark)
     trained.main()
-    assert calls == [(resources, bounded)]
+    assert calls == [(resources, bounded, pin)]
+
+
+@pytest.mark.parametrize("options", [
+    ["--expected-source-sha256", "a" * 64],
+    ["--bounded", "--expected-source-sha256", "z" * 64],
+])
+def test_invalid_source_pin_cli_does_not_enter_admission(tmp_path, monkeypatch, options):
+    output = tmp_path / "result.json"
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--output", str(output), *options])
+    monkeypatch.setattr(trained, "_controlled_report", lambda *_: pytest.fail("entered admission"))
+    with pytest.raises(SystemExit, match="2"):
+        trained.main()
+    assert not output.exists()
 
 
 def test_staged_source_matches_sparse_slice_route(sparse_staged_source, monkeypatch):
@@ -762,11 +829,16 @@ def test_live_full_width_key_with_bias_and_rotary(tmp_path, admitted_darwin, mon
 
 @pytest.mark.he
 @pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_BOUNDED") != "1", reason="opt-in sparse bounded BFV integration")
-def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch):
+@pytest.mark.parametrize("bind_source", [False, True], ids=["default", "digest-bound"])
+def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, bind_source):
     pytest.importorskip("tenseal")
-    pinned_sparse_source()
+    source, _ = pinned_sparse_source()
+    pin = _independent_k_source_pin(source) if bind_source else None
     output = tmp_path / "generated-bounded.json"
-    monkeypatch.setattr(sys, "argv", ["benchmark", "--bounded", "--output", str(output)])
+    args = ["benchmark", "--bounded", "--output", str(output)]
+    if pin is not None:
+        args.extend(["--expected-source-sha256", pin])
+    monkeypatch.setattr(sys, "argv", args)
     monkeypatch.setattr(trained, "SafeTensorStore", lambda *_: pytest.fail("candidate used slice fallback"))
     providers = []
     opened = []
@@ -794,6 +866,7 @@ def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_sourc
     result = json.loads(output.read_bytes())
     assert result["complete"] and result["exact_terminal_codes_checked"] == sum(opened) == 640
     assert result["bounded_source_staging"]["tensor_read_bytes"] == 240384
+    assert result["bounded_source_staging"].get("verified_source_sha256") == pin
     assert result["resource_policy"]["sampled_peak_aggregate_rss_bytes"] > 0
     assert result["local_setup_bytes"] == trained.coefficient.PARAMS_BYTES + trained.coefficient.GALOIS_BYTES
     assert [(row["phase"], row["position"]) for row in result["rows"]] == list(trained.SCHEDULE)

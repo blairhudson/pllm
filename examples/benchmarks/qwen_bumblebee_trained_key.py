@@ -3,6 +3,8 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext
+from hashlib import sha256
+from hmac import compare_digest
 import json
 import math
 from pathlib import Path
@@ -158,9 +160,17 @@ def _pinned_tensor_shapes():
     return shapes
 
 
-def _bounded_checkpoint():
+def _source_digest(value):
+    if type(value) is not str or len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+        raise ValueError("expected a lowercase SHA-256 hex digest")
+    return value
+
+
+def _bounded_checkpoint(*, expected_source_digest=None):
     from pllm.runtime import source_io
 
+    if expected_source_digest is not None:
+        _source_digest(expected_source_digest)
     root, shard = _checkpoint_files()
     config_path = root / "config.json"
     config_identity = source_io._checkpoint_identity(config_path)
@@ -175,22 +185,32 @@ def _bounded_checkpoint():
                 or source_io._checkpoint_identity(config_path) != config_identity):
             raise ValueError("checkpoint inventory or config identity changed")
 
-    config = source_io._checkpoint_json(
-        source_io._read_range(config_path, config_identity, 0, config_identity[9],
-                              limit=STAGED_HEADER_LIMIT), "checkpoint config",
-    )
+    config_bytes = source_io._read_range(config_path, config_identity, 0, config_identity[9],
+                                         limit=STAGED_HEADER_LIMIT)
+    config = source_io._checkpoint_json(config_bytes, "checkpoint config")
     _validate_checkpoint_config(config)
     if (config.get("num_hidden_layers"), config.get("intermediate_size"),
             config.get("tie_word_embeddings")) != (24, 4864, True):
         raise ValueError("checkpoint differs from the pinned tensor inventory")
+    digest = None
+    if expected_source_digest is not None:
+        domain = f"pllm.bumblebee.layer0-k.source.v1\0{linear.MODEL}\0{linear.REVISION}\0"
+        digest = sha256(domain.encode())
+        digest.update(struct.pack("<QQ", CHECKPOINT_BYTES, len(config_bytes)))
+        digest.update(config_bytes)
     (inputs, gamma, weights, bias), accounting = _stage_source(
         shard, _pinned_tensor_shapes(), identity=shard_identity, check_inventory=check_inventory,
+        digest=digest,
     )
+    if digest is not None:
+        if not compare_digest(digest.hexdigest(), expected_source_digest):
+            raise ValueError("bounded K source digest differs from independently supplied pin")
+        accounting["verified_source_sha256"] = expected_source_digest
     accounting["config_read_bytes"] = config_identity[9]
     return _normalize(inputs, gamma, config["rms_norm_eps"]), weights, bias, accounting
 
 
-def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None):
+def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None, digest=None):
     """Validate all physical ranges, stage only selected tensors with one descriptor."""
     import os
 
@@ -221,6 +241,9 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None)
             if len(raw) != count:
                 raise ValueError("staged source short read")
             check_identity()
+            if digest is not None:
+                digest.update(struct.pack("<QQ", offset, count))
+                digest.update(raw)
             return raw
 
         def read_metadata(_name, _entry, offset, count):
@@ -442,10 +465,12 @@ def _check_oracle(key, positions, activation, weights, bias, fractions, fp_activ
     return float(np.max(np.abs(actual - fp.reshape(-1, CHANNELS))))
 
 
-def benchmark(resources, *, bounded=False):
+def benchmark(resources, *, bounded=False, expected_source_digest=None):
     started = perf_counter()
+    if expected_source_digest is not None and not bounded:
+        raise ValueError("source digest pin requires bounded checkpoint staging")
     if bounded:
-        normalized, fp_weights, bias, accounting = _bounded_checkpoint()
+        normalized, fp_weights, bias, accounting = _bounded_checkpoint(expected_source_digest=expected_source_digest)
     else:
         normalized, fp_weights, bias = _checkpoint()
     resources.observe()
@@ -618,10 +643,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--bounded", action="store_true", help="Use bounded checkpoint staging and owned BFV packing")
+    parser.add_argument("--expected-source-sha256", type=_source_digest,
+                        help="Independently supplied SHA-256 for the bounded K source transcript")
     args = parser.parse_args()
+    if args.expected_source_sha256 is not None and not args.bounded:
+        parser.error("--expected-source-sha256 requires --bounded")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    _controlled_report(args.output, TRAINED_POLICY, lambda resources: benchmark(resources, bounded=args.bounded))
+    _controlled_report(args.output, TRAINED_POLICY, lambda resources: benchmark(
+        resources, bounded=args.bounded, expected_source_digest=args.expected_source_sha256,
+    ))
     print(args.output)
 
 

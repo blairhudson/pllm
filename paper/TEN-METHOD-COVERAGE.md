@@ -836,11 +836,53 @@ Swap use and swapouts stayed at 2,336,030,720 B and 92,303,281 pages.
 This generated-only run used no checkpoint or trained admission and
 does not qualify separate-process custody.
 
+**Bounded trained K source pin.** Supply `--expected-source-sha256 HEX`
+alongside `--bounded` to verify the config and every byte used by the
+layer-0 K/RoPE diagnostic before projection starts. Obtain `HEX` from an
+independently authenticated checkpoint artifact; a digest calculated from
+the same unverified local cache does not establish provenance. The
+transcript does not cover unused tensor payloads or qualify the full shard.
+Its versioned format is:
+
+1. UTF-8 `pllm.bumblebee.layer0-k.source.v1`, model ID, and revision,
+   each followed by one NUL byte.
+2. Shard file size and raw config length as two little-endian `u64`
+   values, followed by the raw config bytes.
+3. For each bounded read, little-endian `u64` offset and length followed by
+   the raw bytes. Read order is the 8-byte Safetensors header length and
+   full raw header, embedding rows for token IDs `9707,11,1495,0,198`,
+   the layer-0 input RMSNorm vector, K weights in eight consecutive
+   16-row chunks, and the K bias vector. Physical offsets come from the
+   full validated header.
+
+Hash those records with SHA-256. The verifier uses only existing staged
+reads, keeps the descriptor and inventory checks, and refuses mismatches
+before normalization, BFV setup, or publication. The existing
+`test_live_sparse_bounded_cli_to_owned_provider[digest-bound]` arm uses a
+synthetic sparse pin and is the native integration packet for this change.
+The separately admitted trained diagnostic remains a terminal K/RoPE
+oracle, not a protected KV handoff.
+
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
 existing issuer returns two in-memory endpoints; it exposes no such
 cross-process import. Existing peer session and inventory owners can
-consume admitted frames and triples once provisioned. The trained
+consume admitted frames and triples once provisioned. First qualify one
+generated lane with the dealer sending each role's fresh endpoint directly
+over preassigned role channels. Reuse `material_wire::MaterialPacket`
+and reserved reads for bounded native ownership; the masked-wire material
+receiver is a precedent, not an importer for centered lift. Bind the
+recipient, authenticated peer, session, request, plan, lane, numeric
+contract and expiry before single-use import. Wrong role, replay or a
+partial transfer burns admission and retires both roles. Prove dealer
+retirement before either role takes its local test residue, and both
+role retirements before opening terminal output shares. The controller
+supervises lifecycle and receives no intermediate residue or endpoint
+material. Then connect each BFV role's local sink to its own endpoint
+and KV owner; a late-lane refusal must retire the owners and leave the
+original cache unchanged and inaccessible. This needs coordination on
+shared native owners; it does not require a new BFV or attention route.
+The trained
 24/16/8 GiB policy still applies to real checkpoint work. Trained
 attention also needs protected V and a qualified score-scale, softmax and
 value path. Independent OT and BFV circuit privacy remain unqualified.
