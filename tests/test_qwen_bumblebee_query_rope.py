@@ -1,12 +1,21 @@
-"""Generated Python Q/RoPE numeric reference. No native BFV Q or trained inference."""
+"""Generated Q/RoPE numeric reference and opt-in one-row BFV control."""
 
 from fractions import Fraction
 import math
+import multiprocessing
+import os
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+from time import monotonic
 
 import numpy as np
 import pytest
 
 from examples.benchmarks import qwen_bumblebee_linear as linear
+from examples.benchmarks import qwen_bumblebee_coefficient_pair as coefficient
+from pllm.runtime import coefficient_repacking as packing
+from pllm.runtime.framing import FrameError, decode_frame, encode_frame
 from pllm.runtime.rotary_coefficients import default_rotary_coefficients
 from pllm.runtime.shared_attention_bounds import common_scale_factor, common_scale_qk_bound
 
@@ -15,6 +24,11 @@ HEADS, DIM = 14, 64
 WIDTH = HEADS * DIM
 MODULUS = linear.MODULUS
 TARGET, SHIFT = Fraction(1, 4096), 20
+DECODE = 4
+BLOCKS = ((0, 256), (256, 256), (512, 256), (768, 128))
+WIRE_BYTES = dict(zip((None, *BLOCKS), (135265, 135265, 135267, 135267, 135266), strict=True))
+NOISE = struct.Struct("!4I")
+ROLE_BYTES = WIDTH * linear.SHARE_DTYPE.itemsize
 
 
 @pytest.fixture
@@ -132,3 +146,225 @@ def test_generated_query_admission_rejects_bad_shape_scale_and_wrap(generated_qu
     values[field] = replace(values[field])
     with pytest.raises(ValueError, match=error):
         _plan(values["weights"], values["scales"], values["activation"], values["bias"], tuple(range(5)))
+
+
+def _decode_header(block):
+    first, count = (0, WIDTH) if block is None else block
+    return {
+        "kind": "q_query" if block is None else "q_reply",
+        "position": DECODE, "heads": HEADS, "head_dim": DIM,
+        "first_lane": first, "lanes": count, "first_coefficient": 0,
+    }
+
+
+def _decode_payload(wire, block):
+    frame = decode_frame(wire, max_header=linear.SHARE_HEADER_LIMIT, max_payload=coefficient.CIPHERTEXT_BYTES)
+    if (len(wire) != WIRE_BYTES[block] or frame.header != _decode_header(block)
+            or len(frame.payload) != coefficient.CIPHERTEXT_BYTES):
+        raise FrameError(f"generated decode Q block does not match lane interval {block}")
+    return frame.payload
+
+
+def _decode_replies(receive):
+    # Require the whole framed cohort before decrypting any block. Only masked
+    # serialized replies are retained here; native ciphertexts load one at a time.
+    wires = []
+    for first, _ in BLOCKS:
+        try:
+            wires.append(receive())
+        except EOFError as exc:
+            raise EOFError(f"missing generated Q block at lane {first}") from exc
+    return [_decode_payload(wire, block) for wire, block in zip(wires, BLOCKS, strict=True)]
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "swapped"])
+def test_generated_q_decode_cohort(fault):
+    payload = bytes(coefficient.CIPHERTEXT_BYTES)
+    wires = [encode_frame(_decode_header(block), payload) for block in BLOCKS]
+    assert [len(wire) for wire in wires] == [WIRE_BYTES[block] for block in BLOCKS]
+    assert len(encode_frame(_decode_header(None), payload)) == WIRE_BYTES[None]
+    assert sum(WIRE_BYTES.values()) == 676330
+    assert [packing.geometry(packing.DEGREE, count)[2] for _, count in BLOCKS] == [1279, 1279, 1279, 767]
+    assert [lane for first, count in BLOCKS for lane in range(first, first + count)] == list(range(WIDTH))
+    assert all(first % DIM == count % DIM == 0 for first, count in BLOCKS)
+    if fault == "missing":
+        wires.pop()
+    elif fault == "swapped":
+        wires[-2], wires[-1] = wires[-1], wires[-2]
+    queue = iter(wires)
+
+    def receive():
+        wire = next(queue, None)
+        if wire is None:
+            raise EOFError
+        return wire
+
+    if fault == "missing":
+        with pytest.raises(EOFError, match="lane 768"):
+            _decode_replies(receive)
+    elif fault == "swapped":
+        with pytest.raises(FrameError, match="lane interval"):
+            _decode_replies(receive)
+    else:
+        assert _decode_replies(receive) == [payload] * len(BLOCKS)
+
+
+def _decode_provider(peer, terminal, weights, rotation, fault):
+    from tenseal import sealapi as seal
+    from pllm import _native as native
+
+    with peer, terminal, TemporaryDirectory(prefix="bumblebee-q-provider-") as scratch:
+        path = Path(scratch)
+        parameters = coefficient.load_frame(
+            seal.EncryptionParameters(seal.SCHEME_TYPE.BFV), None, coefficient._receive(peer, coefficient.PARAMS_BYTES),
+            path / "params", coefficient.PARAMS_BYTES,
+        )
+        context = coefficient._context(seal, parameters)
+        keys = coefficient.load_frame(
+            seal.GaloisKeys(), context, coefficient._receive(peer, coefficient.GALOIS_BYTES),
+            path / "keys", coefficient.GALOIS_BYTES,
+        )
+        query = _decode_payload(coefficient._receive(peer, coefficient.CIPHERTEXT_BYTES), None)
+        masks = np.empty((1, WIDTH), dtype=np.int64)
+        pending = None
+        for block in BLOCKS:
+            first, count = block
+            span = slice(first, first + count)
+            packed, masks[:, span] = coefficient._project_and_mask(
+                query, seal, native, context, keys, path, weights[span], pack_owned=packing.pack_lwes_owned,
+            )
+            body = coefficient.save_frame(packed, path / "reply", coefficient.CIPHERTEXT_BYTES)
+            del packed
+            wire = encode_frame(_decode_header(block), body)
+            if fault == "missing" and block == BLOCKS[-1]:
+                return
+            if fault == "swapped" and block == BLOCKS[-2]:
+                pending = wire
+                continue
+            peer.send_bytes(wire)
+            if pending is not None:
+                peer.send_bytes(pending)
+                return
+        if not peer.poll(linear.TIMEOUT) or peer.recv_bytes(1) != b"\x01":
+            raise RuntimeError("client did not accept the Q cohort")
+        terminal.send_bytes(linear._rotate_codes(masks, *rotation).astype(linear.SHARE_DTYPE).tobytes())
+
+
+def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault):
+    from tenseal import sealapi as seal
+
+    with peer, terminal, TemporaryDirectory(prefix="bumblebee-q-client-") as scratch:
+        path = Path(scratch)
+        parameters = seal.EncryptionParameters(seal.SCHEME_TYPE.BFV)
+        parameters.set_poly_modulus_degree(packing.DEGREE)
+        parameters.set_coeff_modulus(seal.CoeffModulus.Create(packing.DEGREE, list(coefficient.COEFFICIENT_BITS)))
+        parameters.set_plain_modulus(MODULUS)
+        context = coefficient._context(seal, parameters)
+        keygen = seal.KeyGenerator(context)
+        public, keys = seal.PublicKey(), seal.GaloisKeys()
+        keygen.create_public_key(public)
+        keygen.create_galois_keys(list(coefficient.GALOIS_ELEMENTS), keys)
+        query = seal.Ciphertext()
+        seal.Encryptor(context, public).encrypt(coefficient._polynomial(seal, inputs), query)
+        for owner, name, size in (
+            (parameters, "params", coefficient.PARAMS_BYTES),
+            (keys, "keys", coefficient.GALOIS_BYTES),
+        ):
+            peer.send_bytes(coefficient.save_frame(owner, path / name, size))
+        body = coefficient.save_frame(query, path / "query", coefficient.CIPHERTEXT_BYTES)
+        del query
+        peer.send_bytes(encode_frame(_decode_header(None), body))
+        try:
+            replies = _decode_replies(lambda: coefficient._receive(peer, coefficient.CIPHERTEXT_BYTES))
+        except (EOFError, FrameError) as exc:
+            if (fault == "missing" and isinstance(exc, EOFError) and str(exc).endswith(f"lane {BLOCKS[-1][0]}")
+                    or fault == "swapped" and isinstance(exc, FrameError) and str(exc).endswith(str(BLOCKS[-2]))):
+                return
+            raise
+        if fault:
+            raise RuntimeError("invalid Q cohort was accepted")
+        shares = np.empty((1, WIDTH), dtype=np.int64)
+        decryptor = seal.Decryptor(context, keygen.secret_key())
+        noise = []
+        for (first, count), payload in zip(BLOCKS, replies, strict=True):
+            shares[:, first:first + count], budget = coefficient._decrypt_coefficients(
+                payload, seal, context, decryptor, path, count,
+            )
+            noise.append(budget)
+        rotated = linear._rotate_codes((shares + bias_codes) % MODULUS, *rotation)
+        peer.send_bytes(b"\x01")
+        terminal.send_bytes(NOISE.pack(*noise) + rotated.astype(linear.SHARE_DTYPE).tobytes())
+
+
+def _scalar_decode(inputs, weights, scales, activation_scale, bias, bits):
+    dots = [sum(a * w for a, w in zip(inputs.tolist(), row, strict=True))
+            for row in weights.tolist()]
+    biased = [dot + round(Fraction(float(b)) / (Fraction(float(activation_scale)) * Fraction(float(scale))))
+              for dot, b, scale in zip(dots, bias, scales, strict=True)]
+    output = []
+    for channel in range(WIDTH):
+        head, lane = divmod(channel, DIM)
+        mate = head * DIM + (lane + DIM // 2) % DIM
+        angle = DECODE / linear.QWEN_THETA ** ((lane % (DIM // 2)) / (DIM // 2))
+        scale = max(float(scales[channel]), float(scales[mate]))
+        diagonal = round(math.cos(angle) * float(scales[channel]) / scale * (1 << bits))
+        sign = -1 if lane < DIM // 2 else 1
+        cross = round(sign * math.sin(angle) * float(scales[mate]) / scale * (1 << bits))
+        output.append(diagonal * biased[channel] + cross * biased[mate])
+    return np.asarray(output, dtype=np.int64)
+
+
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_NATIVE_Q") != "1", reason="opt-in generated native BFV Q")
+@pytest.mark.parametrize("fault", [None, "missing", "swapped"])
+def test_live_generated_q_decode_owned_blocks(generated_query, fault, record_property):
+    inputs, weights, scales, activation, bias = generated_query
+    rotation, bits, bias_codes, bounds, _ = _plan(weights, scales, activation[-1:], bias, (DECODE,))
+    spawn = multiprocessing.get_context("spawn")
+    client, provider = spawn.Pipe()
+    client_output, client_sink = spawn.Pipe(duplex=False)
+    provider_output, provider_sink = spawn.Pipe(duplex=False)
+    roles = (
+        spawn.Process(target=_decode_provider, args=(provider, provider_sink, weights, rotation, fault)),
+        spawn.Process(target=_decode_client, args=(client, client_sink, inputs[-1], rotation, bias_codes, fault)),
+    )
+    start = monotonic()
+    deadline = start + linear.TIMEOUT
+    started = []
+    try:
+        for role in roles:
+            role.start()
+            started.append(role)
+        for endpoint in (client, provider, client_sink, provider_sink):
+            endpoint.close()
+        for role in roles:
+            role.join(max(0, deadline - monotonic()))
+        assert [role.exitcode for role in roles] == [0, 0]
+        record_property("role_wall_seconds", monotonic() - start)
+        if fault:
+            for output in (client_output, provider_output):
+                with pytest.raises(EOFError):
+                    output.recv_bytes(ROLE_BYTES + NOISE.size)
+            return
+        client_result = client_output.recv_bytes(ROLE_BYTES + NOISE.size)
+        provider_result = provider_output.recv_bytes(ROLE_BYTES)
+        assert len(client_result) == ROLE_BYTES + NOISE.size and len(provider_result) == ROLE_BYTES
+        noise_budgets = NOISE.unpack_from(client_result)
+        assert all(budget > 0 for budget in noise_budgets)
+        record_property("reply_noise_bits", ",".join(map(str, noise_budgets)))
+        record_property("query_and_reply_frame_bytes", sum(WIRE_BYTES.values()))
+        left = np.frombuffer(client_result, dtype=linear.SHARE_DTYPE, offset=NOISE.size).astype(np.int64)
+        right = np.frombuffer(provider_result, dtype=linear.SHARE_DTYPE)
+        assert np.all(left < MODULUS) and np.all(right < MODULUS)
+        opened = (left + right) % MODULUS
+        opened[opened > MODULUS // 2] -= MODULUS
+        expected = _scalar_decode(inputs[-1], weights, scales, activation[-1], bias, bits)
+        assert np.all(np.abs(expected) <= bounds[0])
+        np.testing.assert_array_equal(opened, expected)
+    finally:
+        for role in started:
+            if role.is_alive():
+                role.kill()
+            role.join()
+            role.close()
+        for endpoint in (client, provider, client_sink, provider_sink, client_output, provider_output):
+            endpoint.close()
