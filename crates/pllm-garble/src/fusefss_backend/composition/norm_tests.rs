@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "exact_energy_packet_tests.rs"]
+mod exact_energy_packet;
+
 fn inverse_max(k: usize) -> u64 {
     ((1u128 << 48) * k as u128).isqrt() as u64
 }

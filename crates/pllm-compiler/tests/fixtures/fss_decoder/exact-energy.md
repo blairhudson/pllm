@@ -90,3 +90,67 @@ windows and fresh one-use material, and price three source owners, two tapes,
 two replay guards, and reserve. Historical pinned topology figures cannot
 qualify either alternative. No checkpoint or native execution informed these
 estimates.
+
+## Test-only A59 lowering and next packet
+
+`crates/pllm-garble/src/fusefss_backend/composition/exact_energy_packet_tests.rs`
+constructs a generated full width-896 row from existing protected Builder
+operations. The rotated A50 comparisons establish inclusive membership.
+Select zero per failing coordinate, sign-extend to A59, square and locally
+sum shares plus one. The sum is unsigned: it can exceed the signed A59
+maximum but cannot reach `2^59`. Combine `S < 2^49` with balanced membership
+in A59, select safe `S = 1` on failure, then narrow both safe S and the proven
+bit to A50. Reuse the source reciprocal index, immutable lookup, and signed
+floors. Correlated source preflight proves the raw inverse product and affine
+bounds against the screened interval and post-check energy bound. Gate the
+coordinates with the validity bit before normalization so the generated
+zero-beta RMS outputs zero on failure. No bound, checkpoint location, or
+activation crosses a runtime interface.
+
+The norm node in the live tensor-v1 profile already prices each cross-coordinate
+row with `wavefront::Schedule::new` on a scalar Plan. Repeating a pointwise
+template does not add cross-lane edges; the candidate uses the same row Plan
+and scheduler construction, rather than quoting independent lanes as one
+reduction. The generated test prices the actual plan's wire records, packet
+bounds, material, frames, rounds, peak/native wave scratch and indexed file
+transport overlaps. It compares the replacement against old whole-row guard
+plus cached RMS and includes the existing sticky AND on both sides. The
+request still needs the current final token mask and aggregate validity gate;
+these are unchanged in the replacement calculation. Candidate row validity
+and intermediate shares stay private; fresh material and existing replay
+guards still apply; no private early exit.
+
+| Scope | Old records per holder | Candidate records per holder | Added tape framing bytes per holder |
+| --- | ---: | ---: | ---: |
+| One generated row | 10,137 | 11,934 | 71,880 |
+| One RMS site, fixed 1+2 | 40,548 | 47,736 | 287,520 |
+| 49 sites, 196 visits | 1,986,852 | 2,339,064 | 14,088,480 |
+
+These are static instruction counts, including unchanged sticky AND. Two
+added secrets per coordinate (screen and sign extension), plus five
+post-reduction secrets, account for the delta of 1,797 per row. The A59 square
+replaces the A50 square. The all-site **standalone** indexed guard extent is
+138,412,032 bytes old versus 276,824,064 bytes new per holder. Whole-topology
+extent must instead use `R_new = R_base + 352212` before rounding:
+`G(R_new) = 33 * next_power_of_two(2 * R_new)` per holder. Given exact old and
+new row packet totals `P_old` and `P_new`, add
+`2 * (196 * (P_new - P_old) + 14088480 + G(R_new) - G(R_base))`
+to the complete existing disk quote. Three source backing owners, file
+headers, and reserve stay funded. Wire/frame/round deltas use the corresponding
+per-row measured schedule prices; scratch uses overlapping peaks and the
+request-wide provider windows, not visit multiplication.
+
+After native validation is authorized, run the packet from the repository root
+with a disposable `CARGO_TARGET_DIR` under `target/`:
+
+```sh
+RUST_MIN_STACK=8388608 cargo +1.85.1 test -j 1 -p pllm-garble \
+  exact_energy_packet -- --nocapture --test-threads=1
+```
+
+The packet defines a real-plan quote and protected two-role generated boundary
+cases; neither Rust test was built or run here. Actual frame, round, material
+and scratch numbers stay pending that command. Generated affine is unity with
+zero beta; a later source profile must separately bind real affine and
+unconditional producer certificates, or use the protected fallback. Do not
+route either from the current profile or reuse the generated quote as admission.
