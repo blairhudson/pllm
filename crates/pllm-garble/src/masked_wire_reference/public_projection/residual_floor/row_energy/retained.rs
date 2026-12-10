@@ -9,6 +9,8 @@ pub const GENERATED_ENERGY_GUARD: u64 = 15_032;
 
 mod control;
 mod owned;
+mod source_producer;
+pub use source_producer::{SourceProducer, SourceProducerPin};
 pub use owned::{LocalGeneratedEnergy, LocalGeneratedRequest};
 pub use control::{
     AcceptedGamma, AcceptedIndex, AcceptedInterval, AcceptedInverse, AcceptedNormalization,
@@ -18,6 +20,7 @@ pub use control::{
     InversePosition, InverseResources, ManagedRequest, NormalizationDealer, NormalizationPosition,
     NormalizationResources, ProductDealer, ProductPosition, ProductResources, PublicGamma,
     PublicGammaPin, TruncationDealer, TruncationPosition, TruncationResources, CONTROL_BYTES,
+    SourceDealerRequest, SourceEvaluatorRequest,
 };
 pub(in crate::masked_wire_reference) use control::{
     IntervalMaskLoan, IntervalReadLoan, IntervalValueLoan,
@@ -86,6 +89,12 @@ enum EnergyProfile {
         source: [u8; 32],
         commitment: [u8; 32],
     },
+    Source {
+        source: [u8; 32],
+        commitment: [u8; 32],
+        guard: u64,
+        gamma: [u8; 32],
+    },
 }
 
 impl EnergyProfile {
@@ -93,6 +102,7 @@ impl EnergyProfile {
         match self {
             Self::Legacy => GUARD,
             Self::Generated { .. } => GENERATED_ENERGY_GUARD,
+            Self::Source { guard, .. } => guard,
         }
     }
 
@@ -111,6 +121,9 @@ impl EnergyProfile {
                 .chain_update(commitment)
                 .finalize()
                 .into(),
+            // Source-backed rows sum original masks/values locally, with no
+            // clear-residual addend frame.
+            Self::Source { .. } => projection_binding,
         }
     }
 }
@@ -167,6 +180,7 @@ struct Binding {
     managed: bool,
     guard: u64,
     public_source: Option<[u8; 32]>,
+    expected_gamma: Option<[u8; 32]>,
 }
 
 impl<'b> Admission<'b> {
@@ -481,11 +495,15 @@ fn bind(
         .chain_update(BOUND.to_le_bytes())
         .chain_update(profile.guard().to_le_bytes())
         .chain_update(limit.to_le_bytes());
-    let public_source = match profile {
-        EnergyProfile::Legacy => None,
+    let (public_source, expected_gamma) = match profile {
+        EnergyProfile::Legacy => (None, None),
         EnergyProfile::Generated { source, commitment } => {
             hash.update(commitment);
-            Some(source)
+            (Some(source), None)
+        }
+        EnergyProfile::Source { source, commitment, gamma, .. } => {
+            hash.update(commitment);
+            (Some(source), Some(gamma))
         }
     };
     if let Some(issuance) = issuance {
@@ -498,6 +516,7 @@ fn bind(
         managed: issuance.is_some(),
         guard: profile.guard(),
         public_source,
+        expected_gamma,
     }
 }
 

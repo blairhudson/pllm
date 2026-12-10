@@ -28,6 +28,19 @@ pub struct PublicGamma<'a> {
 }
 
 impl<'a> PublicGamma<'a> {
+    pub(in crate::masked_wire_reference) fn matches_source(
+        &self,
+        source: [u8; 32],
+        site: [u8; 32],
+        guard: u64,
+    ) -> bool {
+        self.pin.source == source && self.pin.norm_site == site && self.energy_guard == Some(guard)
+    }
+
+    pub(in crate::masked_wire_reference) fn digest(&self) -> [u8; 32] {
+        self.pin.commitment
+    }
+
     /// Commit already-quantized ordered signed-i16 floor-Q12 encodings.
     pub fn commitment(
         source: [u8; 32],
@@ -159,6 +172,9 @@ impl GammaSchedule {
         lanes: impl Iterator<Item = usize>,
     ) -> Result<Self, Error> {
         if gamma.pin.norm_site != row.operation
+            || producer.expected_gamma.is_some_and(|expected| {
+                gamma.pin.commitment != expected || gamma.energy_guard != Some(producer.guard)
+            })
             || gamma.energy_guard.is_some_and(|guard| {
                 !producer.managed
                     || guard != producer.guard
@@ -478,7 +494,7 @@ fn gamma_guard_must_match_retained_energy_owner() {
         Err(Error::Context)
     ));
     let gamma = PublicGamma::bind_at_guard(pin, guard, &codes).unwrap();
-    let schedule = |producer_guard, public_source| {
+    let schedule = |producer_guard, public_source, expected_gamma| {
         GammaSchedule::new(
             Position {
                 plan: [3; 32],
@@ -495,6 +511,7 @@ fn gamma_guard_must_match_retained_energy_owner() {
                 managed: true,
                 guard: producer_guard,
                 public_source,
+                expected_gamma,
             },
             NormalizationPosition {
                 issuance: [9; 32],
@@ -509,13 +526,21 @@ fn gamma_guard_must_match_retained_energy_owner() {
             (0..TILES).map(tile_lanes),
         )
     };
-    assert!(schedule(guard, Some(source)).is_ok());
-    assert!(matches!(schedule(1, Some(source)), Err(Error::Context)));
+    assert!(schedule(guard, Some(source), None).is_ok());
+    assert!(schedule(guard, Some(source), Some(commitment)).is_ok());
     assert!(matches!(
-        schedule(guard, Some([99; 32])),
+        schedule(1, Some(source), None),
         Err(Error::Context)
     ));
-    assert!(matches!(schedule(guard, None), Err(Error::Context)));
+    assert!(matches!(
+        schedule(guard, Some([99; 32]), None),
+        Err(Error::Context)
+    ));
+    assert!(matches!(
+        schedule(guard, Some(source), Some([99; 32])),
+        Err(Error::Context)
+    ));
+    assert!(matches!(schedule(guard, None, None), Err(Error::Context)));
 }
 
 #[cfg(test)]

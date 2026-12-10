@@ -97,17 +97,39 @@ The largest trained gamma magnitude is `3.25` (`13312` in Q12).
 | Signed | 770 | 112 |
 | Endpoints | 0 | 0 |
 
-## Blocker
+These are deviations from the checkpoint-style BF16 arithmetic using generated
+inputs. Separately, the generated native process fixture matched its independent
+fixed-point oracle on all 896 lanes. That fixture used generated gamma and did
+not exercise source-backed ingress.
 
-Managed fixed-link routing still uses the legacy one-code producer. There is no
-authenticated runtime handoff for the source pin, rounded checkpoint epsilon
-or a proof that the protected predecessor at this Qwen site fits the signed
-Q12 input envelope. The generated process adapter takes clear gate, up and
-residual operands in `Dealer::prepare`; replacing fixture weights there would
-still give the dealer trained prompt-derived operands. The live path needs
-consuming, role-local producer backing, with no reconstruction at admission.
-Its range proof must cover the complete dot products, residual and first
-floor, or use a protected range check with an explicitly approved release
-contract. Observed clear row extrema cannot serve as the proof. The source-only
-comparison and native generated fixture do not certify trained request parity
-or enable activation.
+## Consuming source-backed ingress
+
+The managed source-backed route accepts two complete native Q24 projections,
+ordered as projection and residual. The trusted request owner pins the
+checkpoint handoff digest, norm site, both semantic edges, ordered projection
+digests, epsilon energy and guarded gamma commitment. The owner and both
+evaluators must agree on the source and one-use request binding before invoking
+their producer drivers. Each predecessor uses its own tile contexts. The
+handoff consumes both original rows, adds only masks on the dealer and only
+masked words on each evaluator, and derives the sum wire from the two
+predecessor nonces. It sends no clear residual and no separate residual addend.
+Use only with the existing authenticated, honest-but-curious role adapters.
+
+For each projection, the existing checked gate/up envelope and complete
+coefficient row sums give a worst-case absolute Q24 bound. Admission adds the
+two bounds and requires the sum to be strictly below the quarter ring and at
+most `2^31`. This symmetric bound safely includes the negative signed-floor
+endpoint and gives `|floor(x / 4096)| <= 2^19`. The source contract only accepts
+the native producer shape it can prove. It does not accept packet-supplied
+ranges, observed extrema or a public pin as a substitute for the opaque rows.
+
+## Remaining trained handoff
+
+The candidate residual is itself the earlier attention residual, rather than
+an independently gated projection. No authenticated protected producer yet
+supplies that edge in this native custody with a usable bound. The down
+projection also needs a range proof for its actual checkpoint coefficients
+and upstream private domain. A source profile that cannot prove both bounds
+must refuse; a protected check would require an explicit release contract.
+The existing clear-input generated process adapter cannot stand in for either
+trained edge. The source-backed route is not connected to trained execution.
