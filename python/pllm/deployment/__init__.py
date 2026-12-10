@@ -22,9 +22,26 @@ from pllm.deployment.network import (
     discover,
     async_discover,
 )
-from pllm.deployment.execution import (
-    ExecutionBinding, LiveExecutionBinding, ExecutionLease, open_execution, async_open_execution,
-)
+
+# Resource and placement declarations can be used without the live client.
+_EXECUTION_EXPORTS = frozenset({
+    "ExecutionBinding", "LiveExecutionBinding", "ExecutionLease",
+    "open_execution", "async_open_execution",
+})
+
+
+def __getattr__(name):
+    if name in _EXECUTION_EXPORTS:
+        from pllm.deployment import execution
+
+        value = getattr(execution, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(globals().keys() | _EXECUTION_EXPORTS)
 
 
 __all__ = [

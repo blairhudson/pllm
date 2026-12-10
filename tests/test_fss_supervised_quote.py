@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import struct
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,46 @@ from test_benchmark_resource_policy import _install_registry_domain, observation
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "crates/pllm-compiler/tests/fixtures/fss_decoder"
+
+
+def test_generated_supervised_quote_preflight_without_native(tmp_path):
+    subprocess.run(
+        [sys.executable, "-IB", "-c", """
+import sys
+from pathlib import Path
+
+source, fixture = map(Path, sys.argv[1:])
+sys.path[:0] = [str(fixture), str(source)]
+
+class NoNative:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "pllm._native":
+            raise ModuleNotFoundError("native extension absent", name=fullname)
+
+sys.meta_path.insert(0, NoNative())
+import numpy
+import psutil
+import pllm
+from pllm.runtime import _authenticated_safetensors, benchmark_resources
+import run_supervised_quote
+import supervised_quote
+
+assert "pllm._native" not in sys.modules
+assert numpy.__version__ and psutil.__version__
+for module in (pllm, _authenticated_safetensors, benchmark_resources):
+    assert Path(module.__file__).resolve().is_relative_to(source)
+for module in (run_supervised_quote, supervised_quote):
+    assert Path(module.__file__).resolve().is_relative_to(fixture)
+policy = supervised_quote.estimated_continuation_resource_policy()
+assert (policy.launch_available_bytes, policy.ongoing_available_bytes,
+        policy.aggregate_rss_bytes, policy.allowed_swap_growth_bytes,
+        policy.interval_seconds, policy.availability_identity) == (
+    5 << 30, 1 << 30, 8 << 30, 0, 0.1,
+    "pllm.darwin.HOST_VM_INFO64.rev1.free_count+inactive_count.v1",
+)
+""", str(ROOT / "python"), str(FIXTURE)],
+        cwd=tmp_path, check=True, timeout=15,
+    )
 
 
 @pytest.mark.parametrize("fault", [

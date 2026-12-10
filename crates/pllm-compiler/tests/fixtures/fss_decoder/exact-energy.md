@@ -850,6 +850,37 @@ Python environment with its existing dependencies (including NumPy and
 psutil):
 
 ```sh
+PYTHONPATH="$PWD/python:$PWD/crates/pllm-compiler/tests/fixtures/fss_decoder" \
+  "$PLLM_GENERATED_BRIDGE_PYTHON" -B - <<'PY'
+import importlib.util
+from pathlib import Path
+import numpy, psutil, pllm, run_supervised_quote, supervised_quote
+from pllm.runtime import _authenticated_safetensors, benchmark_resources
+
+root = Path.cwd()
+for module in (pllm, _authenticated_safetensors, benchmark_resources):
+    assert Path(module.__file__).resolve().is_relative_to(root / "python")
+for module in (run_supervised_quote, supervised_quote):
+    assert Path(module.__file__).resolve().is_relative_to(
+        root / "crates/pllm-compiler/tests/fixtures/fss_decoder")
+assert importlib.util.find_spec("pllm._native") is None
+policy = supervised_quote.estimated_continuation_resource_policy()
+assert (policy.launch_available_bytes, policy.ongoing_available_bytes,
+        policy.aggregate_rss_bytes, policy.allowed_swap_growth_bytes) == (
+    5 << 30, 1 << 30, 8 << 30, 0)
+print(numpy.__version__, psutil.__version__, policy)
+PY
+```
+
+The `843437c4` attempt stopped at Python import preflight before Cargo. The
+shared policy and generated launcher now import without the extension. This
+preflight is import-only: on Darwin the shared deployment memory lease still
+calls `benchmark_memory.host_memory()`, which requires
+`pllm._native.macos_host_memory()`. Resolve that runtime dependency before
+starting the native packet on a clean Darwin checkout. The selector and
+guarded command remain:
+
+```sh
 RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
   -p pllm-compiler --lib exact_energy_generated_supervised_quote -- --ignored --nocapture
 ```

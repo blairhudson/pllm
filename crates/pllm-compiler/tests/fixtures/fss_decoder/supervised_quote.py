@@ -17,8 +17,8 @@ from pllm.deployment.resources import (
 from pllm.runtime._authenticated_safetensors import _append_sealed_shard
 from pllm.runtime._authenticated_source_file import _SelectedFile
 from pllm.runtime._fss_qualification_lock import _select_lock
+from pllm.runtime._fss_resource_policy import estimated_continuation_resource_policy
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
-from pllm.runtime.fss_benchmark_audit import estimated_continuation_resource_policy
 
 
 SHARD_BYTES = 16 << 10

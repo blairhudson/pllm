@@ -3,6 +3,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from .client import ProtocolError
+from ._fss_resource_policy import estimated_continuation_resource_policy, trained_resource_policy
 
 
 active_exact_check = ContextVar("fss_exact_benchmark_check", default=None)
@@ -39,29 +40,6 @@ def is_pinned_continuation(experiment):
                 "numeric_profile": "fusefss.dense-rope-checked-ranges-ring50-q12.v1",
                 "capacity": "decoder", "material_delivery": "batch-v1", "online_schedule": "tensor-v1",
             })
-
-
-def trained_resource_policy():
-    from pllm.metrics import BenchmarkResourcePolicy
-
-    return BenchmarkResourcePolicy(
-        launch_available_bytes=24 << 30, ongoing_available_bytes=16 << 30,
-        aggregate_rss_bytes=8 << 30, allowed_swap_growth_bytes=0,
-        interval_seconds=0.1,
-        availability_identity="pllm.darwin.HOST_VM_INFO64.rev1.free_count+inactive_count.v1",
-    )
-
-
-def estimated_continuation_resource_policy():
-    """Workload-priced floors for the pinned literal 1+2 benchmark."""
-    from dataclasses import replace
-
-    # The native 25%-margined topology estimate is 4,107,871,120 bytes.
-    # Fund the 256 MiB oracle and round up to 5 GiB (~0.92 GiB extra).
-    # The oracle retires before the topology starts. A 1 GiB ongoing floor
-    # independently covers the native 821,574,224-byte margin (~0.24 GiB extra).
-    return replace(trained_resource_policy(),
-                   launch_available_bytes=5 << 30, ongoing_available_bytes=1 << 30)
 
 
 def admits_continuation_resource_policy(sampling, *, cases=1):

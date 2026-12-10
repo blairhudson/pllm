@@ -11,7 +11,7 @@ from pathlib import Path
 
 from pllm import model_loader
 
-from . import fss_benchmark_audit, source_io
+from . import source_io
 from ._authenticated_source_file import _SelectedFile, _check_cancel
 
 
@@ -47,7 +47,8 @@ class _QualificationLock:
 
 def _select_pinned_lock(model, *, cancelled):
     """Pinned-only entry. Scope, watchdog, and phase funding belong to caller."""
-    audit = fss_benchmark_audit
+    from . import fss_benchmark_audit as audit
+
     if (model.kind != "huggingface" or model.source != audit.MODEL
             or model.revision != audit.REVISION or model.local_files_only is not True):
         raise ValueError("FuseFSS qualification requires the offline pinned model")
