@@ -2,7 +2,7 @@
 //! Ring50/Q24 output; no floor, cast to another ring, or intermediate opening.
 use super::*;
 use crate::masked_wire_reference::public_projection::residual_floor::row_energy::retained::checked_dot_range;
-use crate::masked_wire_reference::{mask, signed};
+use crate::masked_wire_reference::{mask, signed, N};
 use pllm_core::streamed_matrix::{accumulate_resident, MatrixGeometry, MatrixLayout};
 use std::sync::{Arc, Mutex};
 
@@ -42,6 +42,26 @@ pub struct GeneratedTiledProjectionResidualPin<const T: usize = 4> {
     pub operands: [[u8; 32]; 2],
     pub recipient: [u8; 32],
     pub coefficients: [u8; 32],
+}
+
+impl<const T: usize> GeneratedTiledProjectionResidualPin<T> {
+    pub(in crate::masked_wire_reference) fn digest(&self) -> [u8; 32] {
+        let mut hash = Sha256::new()
+            .chain_update(b"pllm.sigma.generated-o-residual.pin.v1\0")
+            .chain_update(self.session)
+            .chain_update(self.context.digest())
+            .chain_update(self.projection_operation)
+            .chain_update(self.operands[0])
+            .chain_update(self.operands[1])
+            .chain_update(self.recipient)
+            .chain_update(self.coefficients)
+            .chain_update((T as u64).to_le_bytes());
+        for (skip, output) in self.skip_tiles.iter().zip(self.output_tiles) {
+            hash.update(skip.digest());
+            hash.update(output.digest());
+        }
+        hash.finalize().into()
+    }
 }
 
 /// Ordered, canonical signed-ring50 Q12 codes in [hidden, context] layout.
@@ -177,6 +197,7 @@ type Shared<C, const T: usize> = role_coordination::CoordinationFor<C, RoleState
 
 pub struct ProjectionResidualDealer<C: AllocationContext, const T: usize = 1> {
     shared: Arc<Shared<C, T>>,
+    pin_digest: [u8; 32],
     released: bool,
 }
 
@@ -493,6 +514,7 @@ fn issue_row<'w, C: AllocationContext, const T: usize>(
     Ok((
         ProjectionResidualDealer {
             shared,
+            pin_digest: pin.digest(),
             released: false,
         },
         roles,
@@ -517,6 +539,67 @@ impl<C: AllocationContext> ProjectionResidualDealer<C> {
 }
 
 impl<C: AllocationContext> ProjectionResidualDealer<C, 4> {
+    pub(in crate::masked_wire_reference) fn matches_pin(
+        &self,
+        expected: &GeneratedTiledProjectionResidualPin,
+    ) -> bool {
+        self.pin_digest == expected.digest()
+    }
+
+    /// Consume the exact generated producer and narrow three separately held
+    /// rows into preallocated retained storage. Reducing each masked word and
+    /// mask modulo 2^40 preserves their difference in that ring; the checked
+    /// Q24 envelope preserves the signed interpretation. No floor here.
+    pub(in crate::masked_wire_reference) fn into_retained_q24(
+        self,
+        roles: [ProjectionResidualRole<'_, C, 4>; 2],
+        [dealer, left, right]: &mut [Zeroizing<Vec<u64>>; 3],
+    ) -> Result<[u8; 32], Error> {
+        if [dealer.len(), left.len(), right.len()] != [TILED_WIDTH; 3] {
+            return Err(Error::Context);
+        }
+        let pin_digest = self.pin_digest;
+        let (masks, [left_tiles, right_tiles]) = self.finish_pair(roles)?;
+        let mut hash = Sha256::new()
+            .chain_update(b"pllm.sigma.generated-o-residual.retained-q24.v1\0")
+            .chain_update(pin_digest);
+        let mut first = 0;
+        for (((mask_owner, left_owner), right_owner), lanes) in masks
+            .into_iter()
+            .zip(left_tiles)
+            .zip(right_tiles)
+            .zip(TILED_LANES)
+        {
+            let binding = mask_owner.binding;
+            if binding != left_owner.binding
+                || binding != right_owner.binding
+                || [left_owner.role, right_owner.role] != [0, 1]
+            {
+                return Err(Error::Context);
+            }
+            let range = binding.interval.ok_or(Error::Domain)?;
+            if !range.fits(N) || !fits_norm_q24(range) {
+                return Err(Error::Domain);
+            }
+            let end = first + lanes;
+            for (source, target) in [
+                (mask_owner.backing.values(), &mut dealer[first..end]),
+                (left_owner.backing.values(), &mut left[first..end]),
+                (right_owner.backing.values(), &mut right[first..end]),
+            ] {
+                if source.len() != lanes {
+                    return Err(Error::Context);
+                }
+                for (word, output) in source.iter().zip(target) {
+                    *output = word & mask(N);
+                }
+            }
+            hash.update(binding.digest());
+            first = end;
+        }
+        Ok(hash.finalize().into())
+    }
+
     /// Release all three principals together; no individual tile or role has
     /// a finish route. Failure after taking any owner drops it locally.
     pub fn finish_pair(

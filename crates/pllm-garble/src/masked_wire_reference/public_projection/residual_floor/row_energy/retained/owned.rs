@@ -7,6 +7,8 @@ use std::{sync::mpsc, thread};
 mod interval;
 #[cfg(all(test, unix))]
 mod process;
+mod tiled;
+pub use tiled::LocalTiledNormRequest;
 
 const LAYOUT: Layout = Layout::Unfused;
 const MATERIAL: MaterialEncoding = MaterialEncoding::Seeded;
@@ -180,11 +182,7 @@ impl<'b> Attempt<'_, '_, 'b> {
                 (&right_slot.admission, right.row, right.storage),
             ],
         )?;
-        let (dealer, [l, r]) = prepared.retire_packets().into_input([Some(l), Some(r)])?;
-        Ok(LocalGeneratedEnergy {
-            dealer,
-            evaluators: [left.into_input(l)?, right.into_input(r)?],
-        })
+        finish_energy(prepared, [(left, l), (right, r)])
     }
 
     fn prepare(
@@ -263,6 +261,17 @@ impl<'b> Attempt<'_, '_, 'b> {
             _rows: rows_storage,
         })
     }
+}
+
+fn finish_energy<'b>(
+    prepared: Prepared<'b>,
+    [(left, l), (right, r)]: [(Completed<'b>, Ready<'b>); 2],
+) -> Result<LocalGeneratedEnergy<'b>, Error> {
+    let (dealer, [l, r]) = prepared.retire_packets().into_input([Some(l), Some(r)])?;
+    Ok(LocalGeneratedEnergy {
+        dealer,
+        evaluators: [left.into_input(l)?, right.into_input(r)?],
+    })
 }
 
 struct ProducedRow<'b> {
@@ -353,6 +362,8 @@ fn evaluate_pair<'b>(
     prepared: &Prepared<'_>,
     [left, right]: [Evaluator<'_, 'b>; 2],
 ) -> Result<[(Completed<'b>, Ready<'b>); 2], Error> {
+    #[cfg(test)]
+    let drop_completion = tiled::drop_test_completion();
     let (send_a, recv_b) = mpsc::sync_channel(1);
     let (send_b, recv_a) = mpsc::sync_channel(1);
     thread::scope(|scope| {
@@ -384,6 +395,10 @@ fn evaluate_pair<'b>(
                         Ok(())
                     },
                     |outgoing, expected| {
+                        #[cfg(test)]
+                        if drop_completion && role == 0 && expected == 32 {
+                            return Err(Error::Context);
+                        }
                         send.send(Zeroizing::new(outgoing.to_vec()))
                             .map_err(|_| Error::Context)?;
                         let incoming = receive.recv().map_err(|_| Error::Context)?;

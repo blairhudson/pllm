@@ -1,0 +1,162 @@
+//! Local generated bridge from the original typed O+skip owners into the
+//! retained RMSNorm floor and row-energy stage.
+use super::*;
+use crate::masked_wire_reference::typed::public_projection_residual::{
+    GeneratedTiledProjectionResidualPin, ProjectionResidualDealer, ProjectionResidualRole,
+};
+use crate::shared_allocation::AllocationContext;
+
+pub struct LocalTiledNormRequest<'b, C: AllocationContext>(Option<Attempt<'b, C>>);
+
+struct Attempt<'b, C: AllocationContext> {
+    slots: [Slot<'b>; 3],
+    producer: ProjectionResidualDealer<C, 4>,
+    _lease: Lease<'b>,
+}
+
+impl<'b, C: AllocationContext> LocalTiledNormRequest<'b, C> {
+    /// Admit the expected producer from the local generated schedule. The
+    /// typed session is request-unique, and the residual's designated consumer
+    /// must be this norm site. No external frame can create an admission.
+    pub fn admit(
+        position: Position,
+        expected: &GeneratedTiledProjectionResidualPin,
+        producer: ProjectionResidualDealer<C, 4>,
+        [dealer, left, right]: [&'b arithmetic::Budget; 3],
+    ) -> Result<Self, Error> {
+        let identity = expected.output_tiles[0].identity();
+        let source = identity.source().checkpoint();
+        if [
+            source,
+            position.plan,
+            position.request,
+            position.session,
+            position.operation,
+            position.consumer,
+        ]
+        .contains(&[0; 32])
+            || position.session != expected.session
+            || position.plan != identity.plan()
+            || position.operation != expected.recipient
+            || position.first_tensor_index != identity.first_tensor_index()
+            || !producer.matches_pin(expected)
+        {
+            return Err(Error::Context);
+        }
+        let lease = dealer
+            .reserve(size_of::<Attempt<'_, C>>())
+            .map_err(arithmetic_error)?;
+        let mut issuance = [0; 32];
+        getrandom::fill(&mut issuance).map_err(|_| Error::Randomness)?;
+        let producer_pin = expected.digest();
+        let commitment = edge_binding(position, producer_pin, issuance);
+        let slot = |budget, principal| Slot {
+            admission: Admission {
+                position: Some(position),
+                source,
+                profile: EnergyProfile::Generated { source, commitment },
+                principal,
+                issuance: None,
+                budget,
+            },
+            expected_backing: commitment,
+        };
+        let slots = [
+            slot(dealer, ROLES[0]),
+            slot(left, ROLES[1]),
+            slot(right, ROLES[2]),
+        ];
+        Ok(Self(Some(Attempt {
+            slots,
+            producer,
+            _lease: lease,
+        })))
+    }
+
+    /// Consume one scheduled attempt and the paired typed producer. Return
+    /// opaque retained energy and floor owners only after bilateral receipt.
+    pub fn execute(
+        &mut self,
+        roles: [ProjectionResidualRole<'_, C, 4>; 2],
+    ) -> Result<LocalGeneratedEnergy<'b>, Error> {
+        self.0.take().ok_or(Error::Consumed)?.execute(roles)
+    }
+}
+
+impl<'b, C: AllocationContext> Attempt<'b, C> {
+    fn execute(
+        mut self,
+        roles: [ProjectionResidualRole<'_, C, 4>; 2],
+    ) -> Result<LocalGeneratedEnergy<'b>, Error> {
+        let [dealer, left, right] = &mut self.slots;
+        let dealer_storage = dealer.admission.reserve_dealer(WIDTH)?;
+        let left_storage = left.admission.reserve_evaluator(WIDTH)?;
+        let right_storage = right.admission.reserve_evaluator(WIDTH)?;
+        let allocate = |slot: &Slot<'b>| {
+            let budget = slot.admission.budget;
+            let lease = budget
+                .reserve(WIDTH * size_of::<u64>())
+                .map_err(arithmetic_error)?;
+            let mut row = Zeroizing::new(
+                crate::shared_allocation::allocate(WIDTH, budget).map_err(arithmetic_error)?,
+            );
+            row.resize(WIDTH, 0);
+            Ok::<_, Error>((row, lease))
+        };
+        let [(d, _d), (l, _l), (r, _r)] = [allocate(dealer)?, allocate(left)?, allocate(right)?];
+        let mut rows = [d, l, r];
+        let nonce = self
+            .producer
+            .into_retained_q24(roles, &mut rows)
+            .map_err(arithmetic_error)?;
+        let accept = |slot: &mut Slot<'b>, masks| {
+            let position = slot.admission.position.ok_or(Error::Consumed)?;
+            let binding = slot.expected_backing;
+            slot.accept(Produced {
+                principal: slot.admission.principal,
+                wire: Wire {
+                    binding,
+                    nonce,
+                    session: position.session,
+                    first: position.first_tensor_index,
+                },
+                backing: Release {
+                    binding,
+                    nonce,
+                    masks,
+                    magic: RESIDUAL_OUTPUT,
+                },
+            })
+        };
+        let [d, l, r] = rows;
+        let (position, wire, backing) = accept(dealer, d)?;
+        let left_row = accept(left, l)?;
+        let right_row = accept(right, r)?;
+        let limit = energy_limit(WIDTH, GENERATED_ENERGY_GUARD)?;
+        let prepared =
+            dealer
+                .admission
+                .prepare_backing(position, wire, backing, limit, dealer_storage)?;
+        let pair = evaluate_pair(
+            &prepared,
+            [
+                (&left.admission, left_row, left_storage),
+                (&right.admission, right_row, right_storage),
+            ],
+        )?;
+        finish_energy(prepared, pair)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DROP_COMPLETION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn drop_test_completion() -> bool {
+    DROP_COMPLETION.with(|drop| drop.replace(false))
+}
+
+#[cfg(test)]
+mod tests;
