@@ -539,8 +539,75 @@ pool high-water marks or RSS. The release schedule leaves setup, one encrypted
 query, one masked reply and one terminal share per row unchanged in size and
 format. Terminal reconstruction still follows provider exit and owned
 retirement; the controller retains 512 bytes per role per row in terminal
-shares (5,120 bytes total). Native parity and noise measurements for the
-proposed schedule are pending implementation.
+shares (5,120 bytes total).
+
+**Generated native differential (`da2fc9f2`).** One local run, serial arms,
+one-thread caps, prebuilt source-tree extension, Python 3.13.15 arm64 and
+TenSEAL 0.3.17. Each arm passed its independent 640-code oracle; all codes
+matched across arms. Both providers exited successfully and retired before
+terminal opening or report publication.
+
+| Metric | Baseline | Owned |
+| --- | ---: | ---: |
+| Sampled peak aggregate RSS (bytes) | 278,429,696 | 242,450,432 |
+| Sum of timed rows (s) | 3.818790 | 3.862238 |
+| Reply noise (bits, prefill 0–3 then decode 4) | 22, 22, 22, 22, 22 | 21, 22, 21, 21, 21 |
+| Symbolic peak ciphertext bodies, excluding prior-row reply | 452 | 130 |
+
+Elapsed wall time was 8.52 s (pytest: 8.32 s). Per-row times in order were
+0.7911, 0.7526, 0.7426, 0.7699, 0.7625 s (baseline) and
+0.7660, 0.7769, 0.7577, 0.7910, 0.7707 s (owned). Both arms sent
+4,821,504 bytes of BFV setup, plus 115,200 bytes of public weights. Each
+prefill row had 135,339 query, 135,346 reply and 686 terminal-share frame
+bytes; decode had 135,338, 135,345 and 685 bytes, respectively. These are
+frame lengths before the outer transport length prefix. Actual host pressure
+was normal before and after; available estimate rose from 10,767,876,096 to
+12,150,669,312 bytes. Swap used (2,336,030,720 bytes) and swapouts
+(92,303,281 pages) were unchanged. Test admission telemetry was mocked; RSS
+was sampled across the controller and owned processes, with no per-role
+breakdown or SEAL pool high-water measurement.
+
+The one-bit noise difference was observed across separately keyed and
+encrypted arms. Each arm creates a fresh secret and Galois keys, encrypts
+fresh queries, and samples fresh plaintext masks with `secrets.randbelow`.
+Those inputs were not held fixed, so the measured difference cannot be
+attributed to retirement order. The symbolic control checks the same
+per-output operation tree. A scheduling-only noise comparison would need
+the same serialized keys and query plus the same mask in both arms of a
+generated control.
+
+**Next supervised trained slice.** Scope is pinned layer-0 full-width K
+with four prefill rows and one decode row and the independent 640-code
+terminal oracle. The generated arm RSS figures are aggregate role-pair
+baselines, not trained estimates by themselves. The bounded reader accounts
+for 240,384 BF16 payload bytes, at most 65,544 metadata bytes including the
+length prefix under its generated cap, 28,672 bytes per tensor read, and
+480,768 bytes of live FP32 arrays (477,184 after normalization and gamma
+retirement). The owned evaluator's 130 symbolic bodies are 16.25 MiB;
+the generated measured RSS already includes evaluator allocations, so do not
+add that body subtotal again. Starting from the owned sample, adding the FP32
+arrays, maximum raw metadata and largest payload buffer, then applying 25%
+gives a **289.71 MiB planning subtotal**. This omits unmeasured source cache,
+parsed metadata and normalization scratch, pool high-water and inter-sample
+peaks. Keep the existing conservative trained quote: 988,097,824 bytes of
+checkpoint backing plus 386,409,984 bytes of estimated projection phase
+(149,762,048 client setup, 203,093,504 provider peak, 33,554,432
+allowance), or **1,638.54 MiB with 25% margin**. These per-role figures
+are source estimates. Neither quote changes admission.
+
+The generated reader presently requires exactly four header entries. To try
+the bounded variant on the pinned shard, first authorize a benchmark-only
+handoff that validates the complete header and range inventory under a
+bounded pinned schema, separately validates the four selected BF16 tensors,
+and exercises a sparse fixture with unrelated header entries. Then wire
+that reader and the owned packer into one opt-in trained control; retain the
+existing comparator and policy. Actual cached-source access and execution
+need a separate exclusive slot and real admission: 24 GiB available at
+entry/provider launch, 16 GiB ongoing, at most 8 GiB sampled aggregate RSS,
+normal pressure and zero swap growth through retirement/publication. The
+generated run's observed headroom would not admit it. The unchanged
+trained comparator can run under the same slot and policy without code
+changes when actual headroom qualifies.
 
 Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
 head placement, and complete quality and lifecycle measurements remain missing.
