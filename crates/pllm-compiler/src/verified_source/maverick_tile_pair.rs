@@ -20,6 +20,8 @@ pub(in super::super) enum PairError {
     Capsule(CapsuleError),
     NoWrap,
     Cancelled,
+    #[cfg(test)]
+    LostReceipt,
 }
 
 impl From<Error> for PairError {
@@ -236,27 +238,38 @@ impl PairProtocol {
         codes: PairCodes<'_>,
         matrix: &[u32; WORDS],
     ) -> Result<Self, PairError> {
-        let intended = SetupInputs {
-            matrices: [matrix; BATCH_SIZE],
-            privacy_codes: codes.privacy,
-            primary_code: codes.primary,
-            secondary_code: codes.secondary,
-        };
-        let publication = preprocess(plan, intended)?.validate(intended)?;
-        let binding = PairBinding {
-            tile,
-            codes: expected_codes,
-            algebra: publication.view().binding,
-        };
-        let (client, server) = publication.split_with_context(tile.context(expected_codes))?;
+        let (client, server, algebra) =
+            split_pair(plan, tile.context(expected_codes), codes, matrix)?;
         Ok(Self {
             client,
             server,
-            binding,
+            binding: PairBinding {
+                tile,
+                codes: expected_codes,
+                algebra,
+            },
             #[cfg(test)]
             fault: None,
         })
     }
+}
+
+fn split_pair(
+    plan: AllocationPlan,
+    context: [u8; 32],
+    codes: PairCodes<'_>,
+    matrix: &[u32; WORDS],
+) -> Result<(Client, Server, [u8; 32]), CapsuleError> {
+    let intended = SetupInputs {
+        matrices: [matrix; BATCH_SIZE],
+        privacy_codes: codes.privacy,
+        primary_code: codes.primary,
+        secondary_code: codes.secondary,
+    };
+    let publication = preprocess(plan, intended)?.validate(intended)?;
+    let algebra = publication.view().binding;
+    let (client, server) = publication.split_with_context(context)?;
+    Ok((client, server, algebra))
 }
 
 impl PublishedTilePair<'_, '_> {
@@ -302,41 +315,61 @@ impl PublishedTilePair<'_, '_> {
 
 impl PairProtocol {
     fn verify(&mut self, field: [&[u32]; BATCH_SIZE]) -> Result<AcceptedBatch, CapsuleError> {
-        let (batch, requests) = self.client.issue_batch(field)?;
-        let first = self.server.evaluate(requests[0].view())?;
-        let last = self.server.evaluate(requests[1].view())?;
-        let last = last.view();
-        #[cfg(test)]
-        let mut original = Zeroizing::new([0; DIMENSION]);
-        #[cfg(test)]
-        let last = if self.fault == Some(ReplyFault::Original) {
-            perturb(&mut *original, last.values);
-            pllm_core::maverick_batch::ReplyView {
-                values: &*original,
-                ..last
-            }
-        } else {
-            last
-        };
-        let (batch, challenge) = self
-            .client
-            .begin_verification(batch, &[first.view(), last])?;
-        let auxiliary = self.server.project(challenge.view())?;
-        let auxiliary = auxiliary.view();
-        #[cfg(test)]
-        let mut values = Zeroizing::new([0; REPETITIONS * SECONDARY_DIMENSION]);
-        #[cfg(test)]
-        let auxiliary = if self.fault == Some(ReplyFault::Auxiliary) {
-            perturb(&mut *values, auxiliary.values);
-            pllm_core::maverick_batch::AuxiliaryReplyView {
-                values: &*values,
-                ..auxiliary
-            }
-        } else {
-            auxiliary
-        };
-        self.client.finish_batch(batch, auxiliary)
+        verify_pair(
+            &mut self.client,
+            &mut self.server,
+            field,
+            #[cfg(test)]
+            self.fault,
+        )
     }
+}
+
+fn verify_pair(
+    client: &mut Client,
+    server: &mut Server,
+    field: [&[u32]; BATCH_SIZE],
+    #[cfg(test)] fault: Option<ReplyFault>,
+) -> Result<AcceptedBatch, CapsuleError> {
+    let (batch, requests) = client.issue_batch(field)?;
+    let first = server.evaluate(requests[0].view())?;
+    let last = server.evaluate(requests[1].view())?;
+    let last = last.view();
+    #[cfg(test)]
+    let mut original = Zeroizing::new([0; DIMENSION]);
+    #[cfg(test)]
+    let last = if fault == Some(ReplyFault::Original) {
+        perturb(&mut *original, last.values);
+        pllm_core::maverick_batch::ReplyView {
+            values: &*original,
+            ..last
+        }
+    } else {
+        last
+    };
+    let originals = [first.view(), last];
+    #[cfg(test)]
+    let originals = if fault == Some(ReplyFault::SwapSlots) {
+        [originals[1], originals[0]]
+    } else {
+        originals
+    };
+    let (batch, challenge) = client.begin_verification(batch, &originals)?;
+    let auxiliary = server.project(challenge.view())?;
+    let auxiliary = auxiliary.view();
+    #[cfg(test)]
+    let mut values = Zeroizing::new([0; REPETITIONS * SECONDARY_DIMENSION]);
+    #[cfg(test)]
+    let auxiliary = if fault == Some(ReplyFault::Auxiliary) {
+        perturb(&mut *values, auxiliary.values);
+        pllm_core::maverick_batch::AuxiliaryReplyView {
+            values: &*values,
+            ..auxiliary
+        }
+    } else {
+        auxiliary
+    };
+    client.finish_batch(batch, auxiliary)
 }
 
 #[cfg(test)]
@@ -344,6 +377,7 @@ impl PairProtocol {
 enum ReplyFault {
     Original,
     Auxiliary,
+    SwapSlots,
 }
 
 #[cfg(test)]

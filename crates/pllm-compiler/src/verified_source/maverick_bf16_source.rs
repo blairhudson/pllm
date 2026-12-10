@@ -34,6 +34,23 @@ pub(in super::super) struct Bf16TilePin {
     column: usize,
 }
 
+impl Bf16TilePin {
+    pub(in super::super) fn matches_extent(self, extent: CapsuleTile) -> bool {
+        [
+            self.row as u64,
+            self.column as u64,
+            DIMENSION as u64,
+            DIMENSION as u64,
+        ] == [extent.row, extent.column, extent.rows, extent.columns]
+    }
+
+    pub(in super::super) fn bind_context(self, hash: &mut Sha256) {
+        hash.update(self.projection);
+        hash.update((self.row as u64).to_le_bytes());
+        hash.update((self.column as u64).to_le_bytes());
+    }
+}
+
 pub(in super::super) struct Bf16Tile<'p, 'r> {
     words: Zeroizing<[i64; WORDS]>,
     pin: Bf16TilePin,
@@ -144,9 +161,42 @@ impl<'r> Bf16Projection<'r> {
         self.bias
     }
 
+    pub(in super::super) fn first_norm_prefill<'a>(
+        &self,
+        norm: &'a RawFirstNormActivation,
+        shape: [usize; 3],
+        lock: [u8; 32],
+    ) -> Result<(&'a [u16], decoder_schedule::DecoderSchedulePin), Error> {
+        if !matches!(self.tensor.graph, RawGraph::Prefill) || self.bias {
+            return Err(Error::Binding);
+        }
+        if norm.shape() != shape || self.tensor.shape() != [shape[2], shape[2]] {
+            return Err(Error::Shape);
+        }
+        let words = norm.words_for_linear(&self.tensor)?;
+        let schedule = decoder_schedule::DecoderSchedulePin::bind(self.tensor.reader, lock)?;
+        Ok((words, schedule))
+    }
+
     pub(in super::super) fn tile_count(&self) -> Result<usize, Error> {
         let [rows, columns] = self.tensor.shape();
         mul(rows / DIMENSION, columns / DIMENSION)
+    }
+
+    pub(in super::super) fn prefill_geometry(&self) -> ([usize; 2], OriginalMatrix) {
+        let [rows, columns] = self.tensor.shape();
+        (
+            [rows, columns],
+            OriginalMatrix {
+                // The BF16 projection digest commits to both the physical extent
+                // and selected operation in the original graph.
+                operation: self.digest,
+                source: self.digest,
+                rows: rows as u64,
+                columns: columns as u64,
+                usage: Use::EightPositions,
+            },
+        )
     }
 
     pub(in super::super) fn tile_pin(&self, ordinal: usize) -> Result<Bf16TilePin, Error> {

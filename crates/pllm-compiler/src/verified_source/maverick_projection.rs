@@ -8,6 +8,9 @@ use pllm_core::field_float::column_partials::ColumnPartials;
 #[path = "maverick_qkv.rs"]
 pub(in super::super::super) mod qkv;
 
+#[path = "maverick_bf16_projection.rs"]
+pub(in super::super::super) mod bf16_projection;
+
 const SIDE: usize = 256;
 const POSITIONS: usize = 8;
 const PAIRS_PER_TILE: usize = POSITIONS / BATCH_SIZE;

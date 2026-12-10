@@ -12,7 +12,7 @@ impl Drop for Host {
 }
 
 // Bias-free body; Qwen2 has Q/K/V biases even with attention_bias false.
-const LAYER_CONFIG: &[u8] = br#"{
+pub(super) const LAYER_CONFIG: &[u8] = br#"{
         "model_type":"qwen3","hidden_size":256,"intermediate_size":128,
         "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,
         "head_dim":128,"vocab_size":256,"max_position_embeddings":16,

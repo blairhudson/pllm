@@ -7,6 +7,10 @@ use super::*;
 pub(in super::super::super) struct DecoderSchedulePin([u8; 32]);
 
 impl DecoderSchedulePin {
+    pub(in super::super::super) fn digest(self) -> [u8; 32] {
+        self.0
+    }
+
     pub(in super::super::super) fn bind(
         reader: &RawReader,
         approved_lock: [u8; 32],
