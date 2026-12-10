@@ -78,7 +78,7 @@ PLLM_OPENFHE_PROBE_LIBDIR="$work/ingress" PLLM_OPENFHE_LIBDIR="$work/install/lib
   the 57-bit `FLEXIBLEAUTO` profile, which passed and left four towers.
   At Qwen size `profile --precision` passes OpenFHE's standard parameter
   check; setup commands with `--precision` measure this profile's separate
-  memory cost. No Qwen-size refresh is enabled.
+  memory cost without running refresh.
 - `residual-add-v1` is used by the shared SEAL/OpenFHE experiment. Both
   adapters encrypt an independently computed dense projection fixture and
   the original residual. They consume one projection level, downswitch the
@@ -103,9 +103,9 @@ separate timing files. The arms have different key bases.
 
 The local two-role probe streams evaluation keys and fixed-size ciphertexts
 over private inherited pipes. It adds each packed projection and residual
-at the two-tower entry level, refreshes, squares and rescales, and requires
-four terminal towers. The client owns the secret key and decrypts only the
-two terminal ciphertexts. Reduced-ring arithmetic covers this process path:
+at the two-tower entry level, refreshes, squares and rescales. The client
+owns the secret key and decrypts only the two terminal ciphertexts.
+Reduced-ring arithmetic covers this process path:
 
 ```sh
 PLLM_OPENFHE_PROBE="$probe" uv run pytest -q tests/test_ckks_backend.py
@@ -130,6 +130,17 @@ the shared CKKS schedule do not select it. Full-size runs use two bootstrap
 iterations with six correction bits. They enter with two towers and return
 three after the encrypted square and rescale. The reduced-ring control uses
 one bootstrap iteration and returns four towers.
+
+Select `--backend openfhe-projected-refresh` to encrypt the unprojected
+generated context and execute the public O tile in the evaluator before the
+same residual and refresh path. Both CKKS adapters use the shared projection
+rotation and masked diagonals. OpenFHE rotates and multiplies at three
+towers, then rescales the sum to two towers. Nonzero unused context lanes
+check that the O tile clears both inactive rows and off-diagonal slots.
+The feature-stride rotation already has a key in the admitted refresh
+plan. The evaluator reports setup (tables and streamed key import) and
+prefill/decode arithmetic times on stderr; the benchmark reports the
+same all-slot oracle and RSS checks.
 
 Run the shared residual experiment:
 

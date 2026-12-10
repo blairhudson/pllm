@@ -138,9 +138,11 @@ def _collect(client, evaluator, fixture, deadline, monitor):
     return output
 
 
-def run_roles(probe, fixture, *, reduced=False, timeout=90, resource_report=None):
+def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, timeout=90, resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
+    if projection_rotation is not None:
+        mode.append(f"--projection-rotation={projection_rotation}")
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
     monitor = None

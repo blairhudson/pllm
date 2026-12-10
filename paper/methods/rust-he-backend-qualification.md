@@ -376,6 +376,28 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   This qualifies the real-slot refresh slice; encrypted attention, trained
   execution and scheme conversion are outside its scope.
 
+  The projected-refresh arm moves the generated Qwen O tile inside that
+  evaluator session. It encrypts context and residual separately, applies
+  the shared masked two-diagonal projection with the existing step-32 key,
+  and drops from three towers to the two-tower residual level. No
+  intermediate plaintext crosses the role boundary. The generated context
+  fixture has nonzero unused lanes so the all-slot oracle also verifies
+  output masking. Two fresh-key native macOS runs each checked all 8,192
+  slots; worst absolute error was `3.23e-6` against `5e-5`. Evaluator
+  setup took 6.37–6.61 s, prefill arithmetic 19.78–20.19 s, and decode
+  arithmetic 19.90–20.05 s. Peak sampled aggregate RSS was 5.56 GiB
+  with zero swap or swapout growth. The existing six SEAL
+  projection/residual comparison arms also passed after sharing the mask
+  and diagonal definition.
+
+  A depth trace through the shared THOR attention recipe (including O)
+  counted 14 levels in both phases, implying a 16-tower input for a
+  two-tower refresh boundary. It uses rotations 4, 32 and 256, all present
+  in the bootstrap plan. The trace includes six mixed-level products and
+  four mixed-level additions per phase. Porting the recipe requires
+  checking OpenFHE `FLEXIBLEAUTO` alignment on those branches; the
+  same-level O-tile result does not establish that contract.
+
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted

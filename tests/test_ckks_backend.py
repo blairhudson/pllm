@@ -38,6 +38,17 @@ def test_every_comparison_profile_is_admitted_before_setup(monkeypatch):
         experiment.benchmark(arms, require_refresh=True)
 
 
+def test_projected_refresh_requires_projection_capability():
+    from examples.benchmarks import qwen_ckks_backend_residual as experiment
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("a residual-only profile must refuse projected refresh before backend setup")
+
+    profile = experiment.OPENFHE_REFRESH
+    with pytest.raises(ValueError, match="lacks: packed-public-projection"):
+        experiment.benchmark([(profile, unexpected_call)], projected=True, scale_bits=profile.scale_bits)
+
+
 def test_full_refresh_refuses_insufficient_headroom_before_launch(monkeypatch):
     from examples.benchmarks import openfhe_refresh_roles as roles
 
@@ -115,3 +126,24 @@ def test_reduced_refresh_uses_both_roles_and_matches_the_squared_residual():
     reply = run_roles(probe, operands.tobytes(), reduced=True)
     actual = np.frombuffer(reply, dtype="<f8").reshape(2, 256)
     np.testing.assert_allclose(actual, np.square(operands.sum(axis=1)), rtol=0, atol=5e-5)
+
+
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
+def test_reduced_projected_refresh_executes_both_public_diagonals():
+    import numpy as np
+
+    from examples.benchmarks.openfhe_refresh_roles import run_roles
+
+    probe = Path(os.environ["PLLM_OPENFHE_PROBE"]).resolve()
+    lanes = np.arange(256)
+    operands = np.zeros((2, 4, 256), dtype="<f8")
+    operands[0, 0] = (lanes % 33 - 16) / 64
+    operands[1, 0] = (lanes % 19 - 9) / 48
+    operands[0, 1, ::3] = 0.125
+    operands[1, 1, 2::4] = -0.1
+    operands[0, 2, ::3] = operands[1, 2, 2::4] = 0.5
+    operands[0, 3, ::3] = operands[1, 3, 2::4] = -0.25
+    reply = run_roles(probe, operands.tobytes(), reduced=True, projection_rotation=1)
+    actual = np.frombuffer(reply, dtype="<f8").reshape(2, 256)
+    projected = operands[:, 2] * operands[:, 0] + operands[:, 3] * np.roll(operands[:, 0], -1, axis=1)
+    np.testing.assert_allclose(actual, np.square(projected + operands[:, 1]), rtol=0, atol=5e-5)

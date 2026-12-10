@@ -18,9 +18,11 @@ from pllm.runtime.ckks_diagonal_chain import (
     FEATURES,
     OUTPUT_CHANNEL_OFFSET,
     POSITIONS,
+    ROTATIONS,
     ROWS,
     SHAPES,
     add_residual,
+    output_projection_terms,
     pack_diagonal_zero,
 )
 
@@ -35,6 +37,10 @@ OPENFHE = Profile("openfhe-1.6.1-ckks-residual-v1", SLOTS, SCALE_BITS, SECURITY_
 # Explicit conformance candidate; never selected for shallow runs.
 OPENFHE_REFRESH = Profile("openfhe-1.6.1-ckks-real-refresh-v1", SLOTS, 57, SECURITY_BITS,
                            frozenset({Capability.RESIDUAL_ADD, Capability.REAL_REFRESH}))
+OPENFHE_PROJECTED_REFRESH = Profile(
+    "openfhe-1.6.1-ckks-projected-refresh-v1", SLOTS, OPENFHE_REFRESH.scale_bits, SECURITY_BITS,
+    OPENFHE_REFRESH.capabilities | {Capability.PACKED_PUBLIC_PROJECTION},
+)
 
 
 def seal_residual(operands):
@@ -77,19 +83,25 @@ def openfhe_residual(executable, operands):
     return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
 
 
-def openfhe_refresh(executable, operands, *, resource_report):
+def openfhe_refresh(executable, operands, *, resource_report, projected=False):
     fixture = np.asarray(operands, dtype="<f8")
-    reply = run_roles(executable, fixture.tobytes(), resource_report=resource_report)
+    reply = run_roles(
+        executable, fixture.tobytes(), resource_report=resource_report,
+        projection_rotation=ROTATIONS[1] if projected else None,
+    )
     if len(reply) != len(operands) * SLOTS * fixture.itemsize:
         raise ValueError("OpenFHE refresh output length differs from the admitted profile")
     return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
 
 
-def benchmark(backends, *, require_refresh=False, scale_bits=SCALE_BITS):
+def benchmark(backends, *, require_refresh=False, projected=False, scale_bits=SCALE_BITS):
     backends = tuple(backends)
     if not backends:
         raise ValueError("select at least one CKKS backend")
     capabilities = {Capability.RESIDUAL_ADD}
+    if projected:
+        require_refresh = True
+        capabilities.add(Capability.PACKED_PUBLIC_PROJECTION)
     if require_refresh:
         capabilities.add(Capability.REAL_REFRESH)
     # Admit every selected arm before generating inputs or opening a session.
@@ -101,11 +113,21 @@ def benchmark(backends, *, require_refresh=False, scale_bits=SCALE_BITS):
     operands, expected_outputs = [], []
     for rows, prefix in SHAPES:
         start = prefix - rows
-        projection = oracle(q[start:prefix], k[:prefix], v[:prefix], nexus=False, projected=True)
+        phase_qkv = q[start:prefix], k[:prefix], v[:prefix]
+        projection = oracle(*phase_qkv, nexus=False, projected=True)
+        source = oracle(*phase_qkv, nexus=False, projected=False) if projected else projection
         residual = inputs[start:prefix, OUTPUT_CHANNEL_OFFSET:OUTPUT_CHANNEL_OFFSET + FEATURES]
-        if max(np.abs(projection).max(), np.abs(residual).max()) > 1:
+        if max(np.abs(source).max(), np.abs(residual).max()) > 1:
             raise ValueError("generated residual fixture exceeds the admitted input range")
-        operands.append((pack_diagonal_zero(projection, SLOTS), pack_diagonal_zero(residual, SLOTS)))
+        packed_source = pack_diagonal_zero(source, SLOTS)
+        diagonals = ()
+        if projected:
+            diagonals = tuple(coefficients for _, coefficients in output_projection_terms(rows, SLOTS))
+            support = pack_diagonal_zero(np.ones_like(source), SLOTS)
+            # Match attention's need for an output mask: unused input lanes
+            # are nonzero, and the independent oracle still expects zeros.
+            packed_source = np.where(support, packed_source, 0.125)
+        operands.append((packed_source, pack_diagonal_zero(residual, SLOTS), *diagonals))
 
         # Dense oracle places valid rows independently of the shared packer.
         expected = np.zeros(SLOTS)
@@ -134,17 +156,19 @@ def benchmark(backends, *, require_refresh=False, scale_bits=SCALE_BITS):
             })
         if failures:
             raise ValueError(f"{profile.id} output error exceeds {CONTEXT_CKKS_ATOL:g}: {', '.join(failures)}")
-    return {
-        "scope": ("local generated Qwen2 residual add, refresh, square and rescale; clear dense projection fixture"
-                  if require_refresh else "local generated Qwen2 residual add; clear dense projection fixture"),
-        "tolerance": CONTEXT_CKKS_ATOL,
-        "results": results,
-    }
+    scope = "local generated Qwen2 residual add; clear dense projection fixture"
+    if projected:
+        scope = "local generated Qwen2 encrypted O tile, residual add, refresh, square and rescale; clear context fixture"
+    elif require_refresh:
+        scope = "local generated Qwen2 residual add, refresh, square and rescale; clear dense projection fixture"
+    return {"scope": scope, "tolerance": CONTEXT_CKKS_ATOL, "results": results}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend", choices=("seal", "openfhe", "both", "openfhe-refresh"), default="both")
+    parser.add_argument(
+        "--backend", choices=("seal", "openfhe", "both", "openfhe-refresh", "openfhe-projected-refresh"), default="both",
+    )
     parser.add_argument("--openfhe-probe", type=Path)
     parser.add_argument("--require-refresh", action="store_true", help="require qualified real-slot refresh")
     args = parser.parse_args()
@@ -156,18 +180,20 @@ def main():
             parser.error("--openfhe-probe is required for OpenFHE")
         executable = args.openfhe_probe.resolve()
         backends.append((OPENFHE, lambda operands: openfhe_residual(executable, operands)))
-    refresh = args.backend == "openfhe-refresh"
+    refresh = args.backend in ("openfhe-refresh", "openfhe-projected-refresh")
+    projected = args.backend == "openfhe-projected-refresh"
     resource_report = {}
     if refresh:
         if args.openfhe_probe is None:
             parser.error("--openfhe-probe is required for OpenFHE refresh")
         executable = args.openfhe_probe.resolve()
-        backends.append((OPENFHE_REFRESH, lambda operands: openfhe_refresh(
-            executable, operands, resource_report=resource_report,
+        profile = OPENFHE_PROJECTED_REFRESH if projected else OPENFHE_REFRESH
+        backends.append((profile, lambda operands: openfhe_refresh(
+            executable, operands, resource_report=resource_report, projected=projected,
         )))
     try:
         report = benchmark(
-            backends, require_refresh=args.require_refresh or refresh,
+            backends, require_refresh=args.require_refresh or refresh, projected=projected,
             scale_bits=OPENFHE_REFRESH.scale_bits if refresh else SCALE_BITS,
         )
     except ValueError as error:

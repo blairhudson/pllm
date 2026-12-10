@@ -6,6 +6,7 @@ from enum import Enum
 
 class Capability(Enum):
     RESIDUAL_ADD = "residual-add"
+    PACKED_PUBLIC_PROJECTION = "packed-public-projection"
     REAL_REFRESH = "real-refresh"
     CKKS_TO_FHEW = "ckks-to-fhew"
     FHEW_TO_CKKS = "fhew-to-ckks"

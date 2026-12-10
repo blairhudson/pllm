@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -371,15 +372,43 @@ void require_refresh_memory_limit(bool evaluator, bool reduced) {
 
 const std::string refresh_pipe_tag("pllm-openfhe-local-refresh-v1");
 
-std::vector<uint32_t> refresh_role_indices(const CryptoContext<DCRTPoly>& context, uint32_t slots, bool reduced) {
+std::vector<uint32_t> refresh_role_indices(const CryptoContext<DCRTPoly>& context, uint32_t slots, bool reduced,
+                                           int32_t projection_rotation) {
     auto indices = context->GetScheme()->EvalBootstrapKeyMapIndices(context, slots);
     require(!indices.empty() && (reduced || indices.size() == 18), "unexpected refresh role key map");
+    if (projection_rotation != 0) {
+        require(projection_rotation > 0 && static_cast<uint32_t>(projection_rotation) < slots,
+                "projection rotation is outside the packed slots");
+        const auto index = context->FindAutomorphismIndex(projection_rotation);
+        require(std::find(indices.begin(), indices.end(), index) != indices.end(),
+                "projection rotation requires a key outside the admitted refresh plan");
+    }
     return indices;
 }
 
 std::shared_ptr<DCRTPoly::Params> ciphertext_basis(const CryptoContext<DCRTPoly>& context, uint32_t towers) {
     const auto& q = context->GetCryptoParameters()->GetElementParams();
     return std::make_shared<DCRTPoly::Params>(q->GetCyclotomicOrder(), q->GetParamPartition(0, towers - 1));
+}
+
+void write_f64(std::ostream& wire, double value) {
+    uint64_t word;
+    std::memcpy(&word, &value, sizeof(word));
+    for (unsigned byte = 0; byte < 8; ++byte) {
+        wire.put(static_cast<char>(word >> (8 * byte)));
+    }
+}
+
+double read_f64(std::istream& wire, const char* short_record) {
+    uint64_t word = 0;
+    for (unsigned byte = 0; byte < 8; ++byte) {
+        const auto value = wire.get();
+        require(value != std::char_traits<char>::eof(), short_record);
+        word |= uint64_t{static_cast<unsigned char>(value)} << (8 * byte);
+    }
+    double value;
+    std::memcpy(&value, &word, sizeof(value));
+    return value;
 }
 
 // The trusted local pipes have fixed request count, bases and shapes.
@@ -390,24 +419,13 @@ void write_refresh_ciphertext(std::ostream& wire, const CryptoContext<DCRTPoly>&
     require(ciphertext_towers(ciphertext) == towers && ciphertext->GetSlots() == slots &&
                 ciphertext->GetNoiseScaleDeg() == 1 && scale >= 0x1p54 && scale <= 0x1p60,
             "unexpected refresh ciphertext state");
-    uint64_t word;
-    std::memcpy(&word, &scale, sizeof(word));
-    for (unsigned byte = 0; byte < 8; ++byte) {
-        wire.put(static_cast<char>(word >> (8 * byte)));
-    }
+    write_f64(wire, scale);
     pllm::openfhe::write_polynomials(wire, ciphertext->GetElements(), ciphertext_basis(context, towers), 2);
 }
 
 Ciphertext<DCRTPoly> read_refresh_ciphertext(std::istream& wire, const CryptoContext<DCRTPoly>& context,
                                             const std::string& tag, uint32_t towers, uint32_t slots) {
-    uint64_t word = 0;
-    for (unsigned byte = 0; byte < 8; ++byte) {
-        const auto value = wire.get();
-        require(value != std::char_traits<char>::eof(), "short refresh ciphertext scale");
-        word |= uint64_t{static_cast<unsigned char>(value)} << (8 * byte);
-    }
-    double scale;
-    std::memcpy(&scale, &word, sizeof(scale));
+    const auto scale = read_f64(wire, "short refresh ciphertext scale");
     require(scale >= 0x1p54 && scale <= 0x1p60, "refresh ciphertext scale outside the profile");
     auto ciphertext = std::make_shared<CiphertextImpl<DCRTPoly>>(context, tag, CKKS_PACKED_ENCODING);
     ciphertext->SetElements(pllm::openfhe::read_polynomials(wire, ciphertext_basis(context, towers), 2));
@@ -420,27 +438,66 @@ Ciphertext<DCRTPoly> read_refresh_ciphertext(std::istream& wire, const CryptoCon
 
 constexpr uint32_t entry_towers = 2;
 
+using ProjectionDiagonals = std::array<std::vector<double>, 2>;
+
+ProjectionDiagonals read_projection_diagonals(std::istream& wire, uint32_t slots) {
+    ProjectionDiagonals diagonals;
+    for (auto& diagonal : diagonals) {
+        diagonal.resize(slots);
+        for (auto& value : diagonal) {
+            value = read_f64(wire, "short public projection diagonal");
+            require(value >= -1 && value <= 1, "public projection coefficient outside the profile");
+        }
+    }
+    return diagonals;
+}
+
+Ciphertext<DCRTPoly> packed_projection(const CryptoContext<DCRTPoly>& context, ConstCiphertext<DCRTPoly> input,
+                                       int32_t rotation, const ProjectionDiagonals& diagonals) {
+    const auto level = input->GetLevel();
+    const auto term = [&](ConstCiphertext<DCRTPoly> ciphertext, const std::vector<double>& coefficients) {
+        return context->EvalMult(ciphertext, context->MakeCKKSPackedPlaintext(coefficients, 1, level));
+    };
+    auto projection = context->EvalAdd(term(input, diagonals[0]),
+                                       term(context->EvalRotate(input, rotation), diagonals[1]));
+    context->GetScheme()->ModReduceInternalInPlace(projection, 1);
+    require(ciphertext_towers(projection) == entry_towers && projection->GetNoiseScaleDeg() == 1,
+            "packed projection did not reach the residual level");
+    return projection;
+}
+
 uint32_t terminal_towers(bool reduced) {
     // Iterative correction consumes an additional tower before the square.
     return reduced ? 4 : 3;
 }
 
-void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced) {
+void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced,
+                    int32_t projection_rotation) {
     require_refresh_memory_limit(false, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const auto context = prepare_refresh_context(true, reduced);
     const auto level = context->GetCryptoParameters()->GetElementParams()->GetParams().size() - entry_towers;
+    const auto indices = refresh_role_indices(context, slots, reduced, projection_rotation);
     const auto keys = context->KeyGen();
-    const auto indices = refresh_role_indices(context, slots, reduced);
     std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
     require(request.is_open(), "could not open refresh request pipe");
     require(close(send) == 0, "could not close original refresh request descriptor");
     write_refresh_keys(request, keys.secretKey, indices);
-    for (std::size_t operand = 0; operand < 2 * residual_phases; ++operand) {
-        const auto* start = inputs + operand * slots;
-        const auto plaintext = context->MakeCKKSPackedPlaintext(std::vector<double>(start, start + slots), 1, level);
-        const auto ciphertext = context->Encrypt(keys.publicKey, plaintext);
-        write_refresh_ciphertext(request, context, ciphertext, entry_towers, slots);
+    const auto encrypt_operand = [&](const double* start, uint32_t towers) {
+        const auto plaintext = context->MakeCKKSPackedPlaintext(
+            std::vector<double>(start, start + slots), 1, level + entry_towers - towers);
+        write_refresh_ciphertext(request, context, context->Encrypt(keys.publicKey, plaintext), towers, slots);
+    };
+    for (std::size_t phase = 0; phase < residual_phases; ++phase) {
+        const bool projected = projection_rotation != 0;
+        const auto* start = inputs + phase * (projected ? 4 : 2) * slots;
+        encrypt_operand(start, projected ? entry_towers + 1 : entry_towers);
+        encrypt_operand(start + slots, entry_towers);
+        if (projected) {
+            for (const auto* coefficient = start + 2 * slots; coefficient != start + 4 * slots; ++coefficient) {
+                write_f64(request, *coefficient);
+            }
+        }
     }
     request.close();
     require(!request.fail(), "could not finish refresh request");
@@ -460,25 +517,40 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     pllm::openfhe::require_end_of_key_stream(reply);
 }
 
-void refresh_evaluator(bool reduced) {
+void refresh_evaluator(bool reduced, int32_t projection_rotation) {
+    using Clock = std::chrono::steady_clock;
+    const auto setup_start = Clock::now();
     require_refresh_memory_limit(true, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const auto context = prepare_refresh_context(true, reduced);
+    const auto indices = refresh_role_indices(context, slots, reduced, projection_rotation);
     context->EvalBootstrapPrecompute(slots);
     std::ifstream request("/dev/stdin", std::ios::binary);
     require(request.is_open(), "could not open refresh request pipe");
-    auto keys = read_refresh_keys(request, context, refresh_role_indices(context, slots, reduced), refresh_pipe_tag);
+    auto keys = read_refresh_keys(request, context, indices, refresh_pipe_tag);
     Context::InsertEvalAutomorphismKey(std::move(keys.rotations), refresh_pipe_tag);
     Context::InsertEvalMultKey({std::move(keys.mult)}, refresh_pipe_tag);
     const auto crypto = std::static_pointer_cast<CryptoParametersCKKSRNS>(context->GetCryptoParameters());
     const auto entry_scale = crypto->GetScalingFactorReal(crypto->GetElementParams()->GetParams().size() - entry_towers);
+    const auto setup_seconds = std::chrono::duration<double>(Clock::now() - setup_start).count();
+    const bool projected = projection_rotation != 0;
+    std::array<double, residual_phases> evaluation_seconds{};
     std::array<Ciphertext<DCRTPoly>, residual_phases> results;
-    for (auto& result : results) {
-        const auto projection = read_refresh_ciphertext(request, context, refresh_pipe_tag, entry_towers, slots);
+    for (std::size_t phase = 0; phase < results.size(); ++phase) {
+        const auto input_towers = projected ? entry_towers + 1 : entry_towers;
+        auto projection = read_refresh_ciphertext(request, context, refresh_pipe_tag, input_towers, slots);
         const auto residual = read_refresh_ciphertext(request, context, refresh_pipe_tag, entry_towers, slots);
+        const auto diagonals = projected ? read_projection_diagonals(request, slots) : ProjectionDiagonals{};
+        const auto started = Clock::now();
+        if (projected) {
+            const auto input_scale = crypto->GetScalingFactorReal(projection->GetLevel());
+            require(projection->GetScalingFactor() == input_scale, "projection input differs from its nominal scale");
+            projection = packed_projection(context, projection, projection_rotation, diagonals);
+        }
         require(projection->GetScalingFactor() == entry_scale && residual->GetScalingFactor() == entry_scale,
                 "refresh inputs differ from the nominal entry scale");
-        result = refresh_then_square(context, context->EvalAdd(projection, residual), !reduced);
+        results[phase] = refresh_then_square(context, context->EvalAdd(projection, residual), !reduced);
+        evaluation_seconds[phase] = std::chrono::duration<double>(Clock::now() - started).count();
     }
     pllm::openfhe::require_end_of_key_stream(request);
     Context::ClearEvalAutomorphismKeys(refresh_pipe_tag);
@@ -487,6 +559,11 @@ void refresh_evaluator(bool reduced) {
         write_refresh_ciphertext(std::cout, context, result, terminal_towers(reduced), slots);
     }
     require(static_cast<bool>(std::cout.flush()), "could not finish refresh reply");
+    if (projected) {
+        std::cerr << "projected-refresh evaluator: setup_seconds=" << setup_seconds
+                  << " prefill_seconds=" << evaluation_seconds[0]
+                  << " decode_seconds=" << evaluation_seconds[1] << '\n';
+    }
 }
 
 // This evaluator receives ciphertexts and a public context, with no decryption key.
@@ -676,14 +753,15 @@ extern "C" int pllm_openfhe_check_residual(
 
 extern "C" int pllm_openfhe_refresh_client(
     const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
-    int send, int receive, bool reduced) noexcept {
+    int send, int receive, bool reduced, int32_t projection_rotation) noexcept {
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
-    if (inputs == nullptr || output == nullptr || input_words != 2 * residual_phases * slots ||
+    const auto vectors = projection_rotation != 0 ? 4 : 2;
+    if (inputs == nullptr || output == nullptr || input_words != vectors * residual_phases * slots ||
         output_words != residual_phases * slots || send <= 2 || receive <= 2 || send == receive) {
         return 1;
     }
     try {
-        refresh_client(inputs, output, send, receive, reduced);
+        refresh_client(inputs, output, send, receive, reduced, projection_rotation);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
@@ -693,9 +771,9 @@ extern "C" int pllm_openfhe_refresh_client(
     }
 }
 
-extern "C" int pllm_openfhe_refresh_evaluator(bool reduced) noexcept {
+extern "C" int pllm_openfhe_refresh_evaluator(bool reduced, int32_t projection_rotation) noexcept {
     try {
-        refresh_evaluator(reduced);
+        refresh_evaluator(reduced, projection_rotation);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

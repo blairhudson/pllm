@@ -131,17 +131,24 @@ def _nexus_base_scale(context, active, mask):
     return np.where(mask, math.exp(correction) * (NEXUS_ROW_SCALE / active) ** (1 / NEXUS_DENOMINATOR), 0)
 
 
-def _finish_context(a, context, rows, projected):
+def output_projection_terms(rows, slots):
+    """Public two-diagonal O tile and its fused output mask."""
     mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
-    if not projected:
-        return a.multiply_plain(context, _repeat(a, mask.astype(float)))
-    # Fixed generated O block: y[f] = x[f]/2 - x[(f+1) % FEATURES]/4.
-    # Feature-stride rotation preserves row and diagonal, including wrap in
-    # the periodic tile. Fuse the existing output mask into both diagonals.
-    return packed_diagonal_linear(a, context, (
-        (0, _repeat(a, mask * 0.5)),
-        (ROTATIONS[1], _repeat(a, mask * -0.25)),
-    ))
+    tile = np.broadcast_to(mask, (FEATURES, POSITIONS, ROWS))
+    copies, remainder = divmod(slots, tile.size)
+    if not 1 <= rows <= ROWS or copies < 1 or remainder:
+        raise ValueError("output projection differs from the CKKS diagonal layout")
+    return (
+        (0, (tile.ravel() * 0.5).tolist() * copies),
+        (ROTATIONS[1], (tile.ravel() * -0.25).tolist() * copies),
+    )
+
+
+def _finish_context(a, context, rows, projected):
+    if projected:
+        return packed_diagonal_linear(a, context, output_projection_terms(rows, a.encoder.slot_count()))
+    mask = (_DIAGONAL[:, None] == 0) & (_ROW < rows)
+    return a.multiply_plain(context, _repeat(a, mask.astype(float)))
 
 
 def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False):
