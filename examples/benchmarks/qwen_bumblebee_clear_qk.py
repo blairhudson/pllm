@@ -143,13 +143,13 @@ def diagnose(x, gamma, key_source, query_source, *, source_sha256):
             }}
 
 
-def publish(output, expected_source):
+def publish(output, expected_source, *, cache_root):
     quote = resource_quote()
     policy = key._priced_policy(quote["launch_available_bytes"] - quote["reserve_bytes"], quote["reserve_bytes"])
 
     def run(resources):
         x, gamma, k, q, accounting = key._bounded_checkpoint(
-            include_query=True, expected_source_digest=expected_source,
+            include_query=True, cache_root=cache_root, expected_source_digest=expected_source,
             whole_file_pins=(key.PUBLISHER_CONFIG_SHA256, key.PUBLISHER_SHARD_SHA256),
         )
         resources.observe()
@@ -163,12 +163,15 @@ def publish(output, expected_source):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--expected-qk-source-sha256", type=key._source_digest)
     args = parser.parse_args()
     if args.output.exists() or args.output.is_symlink() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    publish(args.output, args.expected_qk_source_sha256)
+    if not args.cache_root.is_absolute() or ".." in args.cache_root.parts:
+        parser.error("--cache-root must be an absolute path without parent traversal")
+    publish(args.output, args.expected_qk_source_sha256, cache_root=args.cache_root)
 
 
 if __name__ == "__main__":

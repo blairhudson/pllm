@@ -1856,7 +1856,13 @@ parity, one-use and late-fault checks before a trained retry.
 uses the existing bounded descriptor reader at exact
 `7ae557604adf67be50417f59c2c2f167def9a775`. It verifies both publisher
 hashes above and all 290 BF16 inventory entries, and retains file
-identity through reads. The full-shard hash and selected reads use
+identity through reads. After admission, exact lookup uses only the
+explicit `--cache-root` and the exact revision directory under
+`models--Qwen--Qwen2.5-0.5B-Instruct/snapshots/`, reading `config.json` and
+`model.safetensors`. Those entries must be regular files or ordinary
+relative Hugging Face links to regular hexadecimal-named blobs in
+that repository. Lookup does not enumerate entries, read cache metadata,
+or consult the checkout or Hub. The full-shard hash and selected reads use
 the same descriptor. The selected payload is 1,847,808 B: five
 `TOKENS` embedding rows, layer-0 input norm, K `128×896`/128 and Q
 `896×896`/896 weights/biases, with at most 28,672 B per tensor read.
@@ -1904,7 +1910,9 @@ descriptor retirement before evaluation, and late oracle/resource
 vetoes that leave no report or staging path. The generated sparse and
 dense CPU controls exercise direct ring64 acceptance and refusal,
 respectively, with exact-floor parity on both. The focused lightweight
-suite passed 144 tests; the seven opt-in native tests were skipped.
+suite also exercises checkout shadowing, malformed ignored metadata,
+absent revision, and escaped snapshot/member/blob links. It passed 151
+tests; seven opt-in native tests were skipped.
 
 From the frozen clean checkout, use an explicit absolute local
 `CACHE`, verified isolated `PYTHON`, and fresh `REPORT` in an existing
@@ -1912,12 +1920,12 @@ directory. Run only in a separately authorized window. On refusal
 or environmental failure, retain the reason and stop.
 
 ```sh
-env -u PYTHONHOME -u PYTHONPATH HF_HUB_CACHE="$CACHE" \
+env -u PYTHONHOME -u PYTHONPATH -u HF_HUB_CACHE \
   HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
   OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
   NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
   "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_clear_qk \
-  --output "$REPORT"
+  --cache-root "$CACHE" --output "$REPORT"
 ```
 
 No checkpoint was opened for this audit. Trained QK/V,

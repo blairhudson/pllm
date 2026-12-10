@@ -521,6 +521,22 @@ def _independent_k_source_pin(path, *, include_query=False):
     return digest.hexdigest()
 
 
+def _cache_qk_fixture(cache, path):
+    repo = cache / "models--Qwen--Qwen2.5-0.5B-Instruct"
+    snapshot = repo / "snapshots" / trained.linear.REVISION
+    snapshot.mkdir(parents=True)
+    blobs = repo / "blobs"
+    blobs.mkdir()
+    blob = blobs / ("b" * 64)
+    path.resolve().rename(blob)
+    config_blob = blobs / ("c" * 40)
+    (path.parent / "config.json").rename(config_blob)
+    (snapshot / "config.json").symlink_to(f"../../blobs/{config_blob.name}")
+    shard = snapshot / "model.safetensors"
+    shard.symlink_to(f"../../blobs/{blob.name}")
+    return shard
+
+
 @pytest.mark.parametrize("fault", [
     None, "missing", "swapped", "range", "shard_pin", "k_pin", "late_mutation", "late_refusal", "handoff",
 ])
@@ -537,6 +553,8 @@ def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitte
             entries[q_weight], entries[q_bias] = entries[q_bias], entries[q_weight]
 
     path, header_length = pinned_sparse_source(entries_change)
+    cache = tmp_path / "cache"
+    path = _cache_qk_fixture(cache, path)
     stream_pin = sha256(b"generated shard hash stand-in")
     monkeypatch.setattr(trained, "PUBLISHER_CONFIG_SHA256",
                         sha256((path.parent / "config.json").read_bytes()).hexdigest())
@@ -596,7 +614,7 @@ def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitte
 
     output = tmp_path / "audit.json"
     if fault is None:
-        audit.publish(output, selected)
+        audit.publish(output, selected, cache_root=cache)
         report = json.loads(output.read_text())
         assert report["source"]["tensor_read_bytes"] == 1_847_808
         assert report["source"]["largest_tensor_read_bytes"] == 28_672
@@ -605,12 +623,82 @@ def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitte
     else:
         error = RuntimeError if fault in {"late_refusal", "handoff"} else ValueError
         with pytest.raises(error):
-            audit.publish(output, selected)
+            audit.publish(output, selected, cache_root=cache)
         assert not output.exists()
     assert bool(evaluated) == (fault in {None, "late_refusal", "handoff"})
     assert not list(tmp_path.glob(".audit.json-*"))
     with pytest.raises(OSError):
         os.fstat(opened[0])
+
+
+@pytest.mark.parametrize("fault", [
+    None, "relative_cache", "missing_revision", "snapshot_link", "config_escape", "shard_escape", "blob_link",
+])
+def test_clear_qk_exact_cache_lookup(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, fault):
+    from examples.benchmarks import qwen_bumblebee_clear_qk as audit
+    from pllm.runtime import source_io
+
+    cache = tmp_path / "explicit-cache"
+    source, _ = pinned_sparse_source()
+    shard = _cache_qk_fixture(cache, source)
+    snapshot = shard.parent
+    config = snapshot / "config.json"
+    shadow = tmp_path / "Qwen" / "Qwen2.5-0.5B-Instruct"
+    shadow.mkdir(parents=True)
+    (shadow / "config.json").write_bytes(b"invalid checkout-relative config")
+    monkeypatch.chdir(tmp_path)
+    (snapshot / "unrelated.json").write_bytes(b"invalid metadata")
+    (snapshot / "model.safetensors.index.json").write_bytes(b"not used by the exact member reader")
+    (snapshot.parent.parent / "refs").write_bytes(b"invalid cache metadata")
+    if fault in {"missing_revision", "snapshot_link"}:
+        other = snapshot.with_name("0" * 40)
+        snapshot.rename(other)
+        if fault == "snapshot_link":
+            snapshot.symlink_to(other, target_is_directory=True)
+    if fault in {"config_escape", "shard_escape", "blob_link"}:
+        member = config if fault == "config_escape" else shard
+        blob = member.resolve()
+        if fault == "blob_link":
+            outside = tmp_path / "outside-blob"
+            blob.rename(outside)
+            blob.symlink_to(outside)
+        else:
+            member.unlink()
+            member.symlink_to(shadow / "config.json")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("audit must not use legacy lookup or read on path refusal")
+
+    monkeypatch.setattr(trained, "resolve_huggingface_source", unexpected)
+    if fault is None:
+        # Stop at the first content read; assert that exact lookup already ran
+        # under admission and selected the explicit cache despite the shadow.
+        admitted = trained.ExecutionResourceScope.start
+        started = []
+
+        def start(scope):
+            admitted(scope)
+            started.append(True)
+
+        def first_read(path, identity, offset, size, *, limit):
+            assert started == [True]
+            assert path == snapshot.resolve() / "config.json" and offset == 0 and size < limit
+            raise RuntimeError("reached pinned config read")
+
+        monkeypatch.setattr(trained.ExecutionResourceScope, "start", start)
+        monkeypatch.setattr(source_io, "_read_range", first_read)
+        error, match = RuntimeError, "reached pinned config read"
+    else:
+        monkeypatch.setattr(source_io, "_read_range", unexpected)
+        monkeypatch.setattr(trained, "file_digest", unexpected)
+        error = FileNotFoundError if fault == "missing_revision" else ValueError
+        match = {"relative_cache": "absolute cache", "missing_revision": trained.linear.REVISION,
+                 "snapshot_link": "real directories", "config_escape": "repository blob",
+                 "shard_escape": "repository blob", "blob_link": "regular file"}[fault]
+    output = tmp_path / "audit.json"
+    with pytest.raises(error, match=match):
+        audit.publish(output, None, cache_root=Path("explicit-cache") if fault == "relative_cache" else cache)
+    assert not output.exists()
 
 
 def test_clear_qk_real_hash_refuses_substituted_query_payload(sparse_staged_source, monkeypatch):
