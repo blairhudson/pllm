@@ -649,6 +649,128 @@ def test_trained_ckks_reads_verified_slice_from_same_descriptor(monkeypatch, syn
             os.fstat(fd)
 
 
+@pytest.mark.parametrize("case", ["fit", "miss", "nonfinite", "digest", "replacement", "budget", "launch", "late"])
+def test_monitored_public_ideal_screen(monkeypatch, tmp_path, capsys, case):
+    import numpy as np
+    from examples.benchmarks import openfhe_ckks_continuation as experiment
+    from examples.benchmarks import openfhe_post_rms_ideal_screen as screen
+    from pllm.runtime import host_swap
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope, ResourcePolicyViolation
+    from pllm.runtime.safetensors_store import FLOAT_DTYPES
+
+    checkpoint = tmp_path / experiment.CHECKPOINT_REVISION
+    checkpoint.mkdir()
+    config = json.dumps(dict(model_type="qwen2", hidden_size=896, num_attention_heads=14,
+                             num_key_value_heads=2, vocab_size=151936, num_hidden_layers=24,
+                             rope_theta=1e6, rms_norm_eps=1e-6)).encode()
+    bf16 = FLOAT_DTYPES["BF16"]
+    prefix = "model.layers.0.self_attn."
+    x = np.full((2, 896), 1 / 16, dtype=bf16)
+    if case == "nonfinite":
+        x[1, 0] = np.nan
+    weights = {
+        "model.embed_tokens.weight": x,
+        "model.layers.0.input_layernorm.weight": np.ones(896, dtype=bf16),
+        prefix + "v_proj.weight": np.zeros((128, 896), dtype=bf16),
+        prefix + "v_proj.bias": np.zeros(128, dtype=bf16),
+        prefix + "o_proj.weight": np.zeros((896, 896), dtype=bf16),
+    }
+    if case == "miss":
+        weights[prefix + "v_proj.bias"][0] = 1
+        weights[prefix + "o_proj.weight"][:128, 0] = -1 / 16
+    header, payload = {}, bytearray()
+    for key, tensor in weights.items():
+        start = len(payload)
+        payload.extend(tensor.tobytes())
+        header[key] = dict(dtype="BF16", shape=tensor.shape, data_offsets=[start, len(payload)])
+    header = json.dumps(header).encode()
+    shard = len(header).to_bytes(8, "little") + header + payload
+    (checkpoint / "config.json").write_bytes(config)
+    blob = tmp_path / "blob"
+    blob.write_bytes(shard)
+    (checkpoint / "model.safetensors").symlink_to(blob)
+    monkeypatch.setattr(experiment, "CHECKPOINT_BYTES", len(shard))
+    monkeypatch.setattr(experiment, "CHECKPOINT_TENSORS", len(weights))
+    monkeypatch.setattr(experiment, "CHECKPOINT_SHA256",
+                        "0" * 64 if case == "digest" else hashlib.sha256(shard).hexdigest())
+    monkeypatch.setattr(experiment, "CONFIG_SHA256", hashlib.sha256(config).hexdigest())
+    monkeypatch.setattr(screen, "VOCABULARY_SIZE", 2)
+    monkeypatch.setattr(screen, "MAX_BATCH_ROWS", 1)
+    monkeypatch.setattr(sys, "argv", ["ideal-screen", "--checkpoint", str(checkpoint)])
+    monkeypatch.setattr(experiment, "run_roles", Mock(side_effect=AssertionError("native role launch")))
+    available = 0 if case == "launch" else 12
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: _refresh_observation(available))
+    before_start = ExecutionResourceScope.start
+    active = []
+    elapsed = 0
+    pread = os.pread
+    reads = []
+
+    def start(scope):
+        active.append(scope)
+        before_start(scope)
+
+    def read(fd, count, offset):
+        nonlocal elapsed
+        raw = pread(fd, count, offset)
+        reads.append((fd, count, offset))
+        if case == "replacement" and count == 896 * 2 and offset > len(header):
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(shard)
+            replacement.replace(blob)
+        if case == "budget":
+            elapsed = 286
+        return raw
+
+    monkeypatch.setattr(ExecutionResourceScope, "start", start)
+    monkeypatch.setattr(os, "pread", read)
+    monkeypatch.setattr(screen, "monotonic", lambda: elapsed)
+    if case == "late":
+        before_finish = ExecutionResourceScope.finish
+
+        def finish(scope):
+            nonlocal available
+            for fd in {fd for fd, _, _ in reads}:
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+            available = 0
+            return before_finish(scope)
+
+        monkeypatch.setattr(ExecutionResourceScope, "finish", finish)
+    faults = {
+        "nonfinite": (ValueError, "nonfinite"), "digest": (ValueError, "SHA-256"),
+        "replacement": (ValueError, "identity changed"), "budget": (TimeoutError, "work budget"),
+        "launch": (ResourcePolicyViolation, "available floor"), "late": (ResourcePolicyViolation, "available floor"),
+    }
+    if case in faults:
+        exc, match = faults[case]
+        with pytest.raises(exc, match=match):
+            screen.main()
+        assert not capsys.readouterr().out
+        if case == "launch":
+            assert not reads
+    else:
+        screen.main()
+        report = json.loads(capsys.readouterr().out)
+        assert report["status"] == ("fits-ideal" if case == "fit" else "not-certified")
+        assert "no CKKS error qualification" in report["scope"]
+        assert report["profile"]["gain"] == 16
+        assert "resource_policy" not in report and "resource_quote" not in report
+        assert {fd for fd, _, _ in reads[1:]} == {reads[-1][0]}
+        if case == "fit":
+            assert 0 < report["available_uniform_residual_error_l2"] < 1
+        else:
+            assert "available_uniform_residual_error_l2" not in report
+    if case == "launch":
+        assert active[0].thread is None
+    else:
+        assert active[0].monitor_exited
+    assert not experiment.run_roles.called
+    for fd in {fd for fd, _, _ in reads}:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
 @pytest.mark.parametrize("fault, match", [
     ("config digest", "config.json SHA-256"),
     ("weight digest", "model.safetensors SHA-256"),

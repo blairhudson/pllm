@@ -364,7 +364,7 @@ def _locked_checkpoint_reader(checkpoint, resources):
         )
         bf16 = checkpoint_shards.FLOAT_DTYPES["BF16"]
 
-        def read(key, shape, selection):
+        def read(key, shape, selection, *, preserve_bf16=False):
             spec = specs.get(key)
             if spec is None or spec[1:3] != (shape, "BF16"):
                 raise ValueError(f"checkpoint {key} differs from the admitted tensor profile")
@@ -373,7 +373,8 @@ def _locked_checkpoint_reader(checkpoint, resources):
                 raise ValueError("checkpoint requires a nonempty contiguous BF16 row slice")
             row_bytes = prod(shape[1:]) * bf16.itemsize
             raw = shard_range(spec[3] + start * row_bytes, (stop - start) * row_bytes)
-            return np.frombuffer(raw, dtype=bf16).reshape((stop - start, *shape[1:])).astype(np.float32)
+            block = np.frombuffer(raw, dtype=bf16).reshape((stop - start, *shape[1:]))
+            return block if preserve_bf16 else block.astype(np.float32)
 
         yield config, read
         _checkpoint_inventory(checkpoint)

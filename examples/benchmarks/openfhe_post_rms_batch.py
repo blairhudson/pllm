@@ -70,13 +70,16 @@ def _project(block, gamma, value_weight, value_bias, output_weight, epsilon):
     )
 
 
-def _energy_bounds(batches, gamma, value_weight, value_bias, output_weight, epsilon, error, gain):
+def _energy_bounds(batches, gamma, value_weight, value_bias, output_weight, epsilon, error, gain, *, check=None):
     skips = []
     box_lo = np.full((2, WIDTH), np.inf)
     box_hi = np.full((2, WIDTH), -np.inf)
     for block in batches:
         skips.append(block[:, :WIDTH].copy())
-        for head, (lo, hi) in enumerate(_project(block, gamma, value_weight, value_bias, output_weight, epsilon)):
+        binary64 = np.asarray(block, dtype=np.float64)
+        if not np.isfinite(binary64).all():
+            raise ValueError("missing or nonfinite public source facts")
+        for head, (lo, hi) in enumerate(_project(binary64, gamma, value_weight, value_bias, output_weight, epsilon)):
             box_lo[head] = np.minimum(box_lo[head], lo.min(axis=0))
             box_hi[head] = np.maximum(box_hi[head], hi.max(axis=0))
 
@@ -84,6 +87,9 @@ def _energy_bounds(batches, gamma, value_weight, value_bias, output_weight, epsi
     hi = _up(box_hi[0] + box_hi[1])
     minimum, maximum = math.inf, 0
     for skip in skips:
+        if check is not None:
+            check()
+        skip = np.asarray(skip, dtype=np.float64)
         left, right = _down(skip + lo), _up(skip + hi)
         near = np.maximum(0, np.maximum(left, -right))
         far = np.maximum(np.abs(left), np.abs(right))

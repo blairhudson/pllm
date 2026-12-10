@@ -1071,6 +1071,40 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   neither uniform trained score/denominator bounds nor per-node
   CKKS error or uniform residual error; it cannot fill these inputs.
 
+  **Executable next gate: ideal public-model screen only.** This
+  separate diagnostic intentionally uses zero upstream inflation. A
+  `not-certified` result means the box enclosure cannot establish the
+  frozen range; it does not establish that any actual row violates it.
+  A `fits-ideal` result reports only the lower bound on global residual
+  L2 error margin available to a future proof. Neither outcome changes
+  trained admission or qualifies CKKS/terminal error. Once separately
+  authorized, verify the isolated controller import and its installed
+  resource-observer `pllm/_native.abi3.so` SHA-256
+  `3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f`
+  before invoking once:
+
+  ```sh
+  HF_HUB_OFFLINE=1 UV_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+    PYTHONPATH="$PWD/python:$PWD" timeout -k 10s 300s \
+    .venv/bin/python -u -m examples.benchmarks.openfhe_post_rms_ideal_screen \
+    --checkpoint "$LOCAL_PINNED_QWEN_SNAPSHOT"
+  ```
+
+  Use the above exact config/shard SHA-256 pins and revision. The same
+  verified descriptors supply all reads; recheck path/descriptor identity
+  around each bounded read and at retirement. The 256-row streams retain
+  only the first 128 channels in BF16 (38,895,616 B) plus current working
+  arrays, with no spool. Full-row O reads add 196,608 B over the
+  selected-column byte estimate, for 1,260,713,120 B of logical reads
+  plus config/header. No prompt, feedback, row decisions, or individual
+  statistics are emitted. The work budget is 285 s checked through
+  staging, and the outer timeout bounds a stalled call. The scope uses
+  live host observations (2,894,798,112 B launch, 1 GiB ongoing, 8 GiB
+  sampled aggregate RSS, normal pressure and zero swap growth). Both
+  descriptors retire before the report is staged in memory; fresh final
+  acceptance and monitor join precede the single stdout report. No
+  checkpoint payload has been accessed for this gate yet.
+
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
   plan (106,108,308 B) measured 632,799,232 B maximum RSS using
