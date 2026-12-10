@@ -142,6 +142,196 @@ fn codes(mask: &Mask<C>, output: &Output<C>) -> Vec<u64> {
         .unwrap()
 }
 
+mod attention_values {
+    use super::*;
+
+    const V: [[i64; 2]; 3] = [[-1, 1], [101, -103], [1, -1]];
+
+    fn issued_values(
+        upper: i128,
+    ) -> (
+        OwnedBudget,
+        Result<
+            (
+                GeneratedAttentionValuesDealer<C>,
+                [GeneratedAttentionValuesRole<C>; 2],
+            ),
+            Error,
+        >,
+        [Output<C>; 2],
+        [CommonMaskedFor<C, Ring>; 2],
+    ) {
+        let (root, mut dealer, spec, _, (mask, coordinator, roles)) = issued(&[0, 99, 1], &[0, 2]);
+        let (probability, frames) = complete(roles, &spec);
+        drop(frames);
+        let descriptor = |wire, producer, shape: &[usize]| {
+            EdgeDescriptor::new(
+                EdgeIdentity::new(dealer.source, dealer.plan, producer, [wire; 32], 0),
+                Shape::new(shape).unwrap(),
+                Numeric::new(50, 12, Interpretation::Signed).unwrap(),
+                Representation::CommonAdditiveMasked,
+                None,
+            )
+            .unwrap()
+        };
+        let value = descriptor(21, [20; 32], &[3, 2]);
+        let output = descriptor(22, spec.next, &[2]);
+        let (value_mask, values) = dealer
+            .prepare_root(value, BoundRange::new(-104, upper).unwrap(), spec.next)
+            .unwrap()
+            .encode(V.as_flattened())
+            .unwrap();
+        let child = generated_attention_values(
+            &mut dealer,
+            mask,
+            coordinator,
+            value_mask,
+            output,
+            [23; 32],
+        );
+        (root, child, probability, values)
+    }
+
+    fn advance_round(
+        roles: &mut [GeneratedAttentionValuesRole<C>; 2],
+        frames: [GeneratedAttentionValuesFrame<C>; 2],
+    ) -> [GeneratedAttentionValuesFrame<C>; 2] {
+        let [left, right] = frames;
+        [
+            roles[0]
+                .advance(right.bytes().unwrap(), &mut || false)
+                .unwrap()
+                .unwrap(),
+            roles[1]
+                .advance(left.bytes().unwrap(), &mut || false)
+                .unwrap()
+                .unwrap(),
+        ]
+    }
+
+    fn final_frames(
+        roles: &mut [GeneratedAttentionValuesRole<C>; 2],
+        p: [Output<C>; 2],
+        v: [CommonMaskedFor<C, Ring>; 2],
+    ) -> [GeneratedAttentionValuesFrame<C>; 2] {
+        let [p0, p1] = p;
+        let [v0, v1] = v;
+        let first = [
+            roles[0].begin(p0, v0, &mut || false).unwrap(),
+            roles[1].begin(p1, v1, &mut || false).unwrap(),
+        ];
+        let second = advance_round(roles, first);
+        advance_round(roles, second)
+    }
+
+    #[test]
+    fn sparse_attention_values_floor_only_after_signed_contraction() {
+        let (_root, child, p, v) = issued_values(104);
+        let (dealer, mut roles) = child.unwrap();
+        let [left, right] = final_frames(&mut roles, p, v);
+        assert!(roles[0]
+            .advance(right.bytes().unwrap(), &mut || false)
+            .unwrap()
+            .is_none());
+        assert!(roles[1]
+            .advance(left.bytes().unwrap(), &mut || false)
+            .unwrap()
+            .is_none());
+        let mask = dealer.finish().unwrap();
+        let [left, right] = roles;
+        // For active scores [0,1], E=[4095,4096], Z=127, R=2064.
+        // Independent integer oracle; no helper from the protected schedule.
+        let expected =
+            [0, 1].map(|channel| (2063 * V[0][channel] + 2064 * V[2][channel]).div_euclid(4096));
+        assert_eq!(expected, [0, -1]);
+        for role in [left, right] {
+            let output = role.finish().unwrap();
+            assert_eq!(output.binding, mask.binding);
+            for ((&word, &mask), want) in output
+                .backing
+                .values()
+                .iter()
+                .zip(mask.backing.values())
+                .zip(expected)
+            {
+                assert_eq!(
+                    word.wrapping_sub(mask) & ((1 << 50) - 1),
+                    (want as u64) & ((1 << 50) - 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_final_receipt_or_cancellation_retires_both_roles() {
+        for cancel in [false, true] {
+            let (_root, child, p, v) = issued_values(104);
+            let (dealer, mut roles) = child.unwrap();
+            let [left_frame, right_frame] = final_frames(&mut roles, p, v);
+            assert!(roles[0]
+                .advance(right_frame.bytes().unwrap(), &mut || false)
+                .unwrap()
+                .is_none());
+            let [left, mut right] = roles;
+            if cancel {
+                assert!(matches!(
+                    right.advance(left_frame.bytes().unwrap(), &mut || true),
+                    Err(Error::Consumed)
+                ));
+            }
+            assert!(matches!(left.finish(), Err(Error::Consumed)));
+            assert!(matches!(left_frame.bytes(), Err(Error::Consumed)));
+            assert!(matches!(right.finish(), Err(Error::Consumed)));
+            assert!(matches!(dealer.finish(), Err(Error::Consumed)));
+        }
+    }
+
+    #[test]
+    fn wrong_role_burns_inputs_and_out_of_range_refuses_issuance() {
+        let (_root, child, [p0, _p1], [_v0, v1]) = issued_values(104);
+        let (dealer, [mut left, right]) = child.unwrap();
+        assert!(matches!(
+            left.begin(p0, v1, &mut || false),
+            Err(Error::Context)
+        ));
+        assert!(matches!(right.finish(), Err(Error::Consumed)));
+        assert!(matches!(dealer.finish(), Err(Error::Consumed)));
+
+        let (_root, child, _p, _v) = issued_values(1i128 << 46);
+        assert!(matches!(child, Err(Error::Domain)));
+    }
+
+    #[test]
+    fn replayed_product_frame_cannot_enter_floor() {
+        let (_root, child, [p0, p1], [v0, v1]) = issued_values(104);
+        let (dealer, [mut left, mut right]) = child.unwrap();
+        let _left_frame = left.begin(p0, v0, &mut || false).unwrap();
+        let peer = right.begin(p1, v1, &mut || false).unwrap();
+        let floor = left
+            .advance(peer.bytes().unwrap(), &mut || false)
+            .unwrap()
+            .unwrap();
+        assert!(left.advance(peer.bytes().unwrap(), &mut || false).is_err());
+        assert!(matches!(floor.bytes(), Err(Error::Consumed)));
+        assert!(matches!(right.finish(), Err(Error::Consumed)));
+        assert!(matches!(dealer.finish(), Err(Error::Consumed)));
+    }
+
+    #[test]
+    fn same_layout_value_from_another_dealer_cannot_enter_multiplication() {
+        let (_root, child, [p0, _p1], _values) = issued_values(104);
+        let (_foreign_root, _foreign_child, _foreign_p, [foreign_v0, _foreign_v1]) =
+            issued_values(104);
+        let (dealer, [mut left, right]) = child.unwrap();
+        assert!(matches!(
+            left.begin(p0, foreign_v0, &mut || false),
+            Err(Error::Context)
+        ));
+        assert!(matches!(right.finish(), Err(Error::Consumed)));
+        assert!(matches!(dealer.finish(), Err(Error::Consumed)));
+    }
+}
+
 #[test]
 fn actual_root_matches_literal_integer_cases_and_public_inactive_positions() {
     // Independent selected literal facts: E(1)=4095, E(1279)=2995,

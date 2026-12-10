@@ -28,6 +28,10 @@ pub use clear::{
 pub use quote::{
     CausalSoftmaxResources, CausalSoftmaxWork, PublicFloorWork as CausalSoftmaxPublicFloorWork,
 };
+pub use region::values::{
+    attention_values as generated_attention_values, ValuesDealer as GeneratedAttentionValuesDealer,
+    ValuesFrame as GeneratedAttentionValuesFrame, ValuesRole as GeneratedAttentionValuesRole,
+};
 pub use spec::{CausalSoftmaxSpec, CausalSoftmaxWorkLimit};
 
 pub type CausalSoftmaxInput = OwnedCharged<Zeroizing<Vec<i64>>>;

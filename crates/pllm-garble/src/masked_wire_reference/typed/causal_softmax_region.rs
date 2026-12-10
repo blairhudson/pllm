@@ -10,6 +10,9 @@ use ledger::{Ledger, Read};
 use std::rc::Rc;
 use std::sync::Mutex;
 
+#[path = "causal_softmax_values.rs"]
+pub(super) mod values;
+
 pub(super) type Slot<C> = custody::RoleSlotFor<C, State<C>>;
 pub(super) type Shared<C> = custody::CoordinationFor<C, State<C>>;
 
@@ -157,6 +160,7 @@ pub struct Output<C: AllocationContext> {
     slot: Arc<Slot<C>>,
     shared: Arc<Shared<C>>,
     role: u8,
+    consumed: bool,
 }
 pub struct Mask<C: AllocationContext> {
     #[allow(dead_code)] // Original material custody; these are not metadata-only masks.
@@ -508,7 +512,9 @@ impl<C: AllocationContext> Output<C> {
 }
 impl<C: AllocationContext> Drop for Output<C> {
     fn drop(&mut self) {
-        self.shared.abort();
+        if !self.consumed {
+            self.shared.abort();
+        }
     }
 }
 impl<C: AllocationContext> Role<C> {
@@ -573,6 +579,7 @@ impl<C: AllocationContext> Role<C> {
                 slot: Arc::clone(&self.slot),
                 shared: Arc::clone(&self.shared),
                 role: self.role,
+                consumed: false,
             })
         });
         self.handed_off = result.is_ok();
