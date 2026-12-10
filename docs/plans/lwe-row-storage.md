@@ -365,6 +365,105 @@ The live client checks this bound and the decoded segment from its
 sole terminal opening. These toy errors, biased input construction,
 small keys and trusted local ingress do not qualify CGGI or STD128.
 
+### Pinned-scale bridge: one CGGI external product
+
+**Next experiment (design only).** Independently implement one 64-bit
+external product in PLLM Rust at the [pinned OpenFHE profile][openfhe-profile]:
+`Q=18014398509404161`, `N=2048`, `G=2^18`, three gadget digits,
+`q=2N=4096`, index dimension 1305, and switch modulus `2^35`.
+Use one encrypted indicator matrix (one half of a BRK entry, four rows
+of two polynomials), one already encrypted accumulator, and no LWE
+switching key. One row alone would miss interleaving and carry behavior;
+the four-row product costs 128 KiB of fixture data and tests both.
+No `BTKeyGen`, full rotation, trained input, or upstream runtime dependency.
+
+| Boundary | Changes from `1037848b` |
+|---|---|
+| Decomposition | Pinned `rgsw-acc-common.h` uses balanced excess-H digits, centers with the literal `x < (Q >> 1)` test, drops digit zero, interleaves mask/body at weights `G,G²`, and leaves the top window unmasked to keep carry. In particular `x=(Q>>1)-1` can produce top digit `+G/2`; masking it would change sign. The toy uses all seven unsigned radix-256 digits and exact reconstruction. |
+| Update | Pinned `rgsw-acc-cggi.cpp` decomposes the current accumulator once per LWE coefficient, then adds `Ext(D(C),K+)·(X^u−1) + Ext(D(C),K−)·(X^(−u)−1)` to it. `K+`, `K−` encode `[s_i=+1]`, `[s_i=−1]`, and `u=(-a_i mod q)·(2N/q)`. The toy decomposes a rotated difference for one binary CMUX. Dropping the low digit means moving the monomial inside decomposition need not preserve words. Pinned `BootstrapFuncCore` builds `(0,m)` with `m[j·(2N/q)]=floor(Q/fmod)·f(b−j)`; the toy uses an existing encrypted LUT with the opposite polynomial orientation. A later encrypted accumulator must bind orientation explicitly: for `P[j]=f(-j)` on the full grid, multiply both encrypted components by `X^b` before the mask loop. |
+| Extraction | Same exact constant-coefficient identity after inverse NTT: `(a₀,−aₙ₋₁,…,−a₁; b₀)` under the original ring-secret vector, phase `b₀−〈a_ext,s〉`. Pinned `BootstrapFunc` transposes the mask before converting to coefficients; this does not transpose or replace the secret. Its full return is `Q→2^35`, dense switch to dimension 1305, then `→fmod`; the toy returns two mask words at 4096. Keep pinned binary64 at those switches for compatibility and exact half-up separately labeled. Neither switch is needed to prove external-product parity. |
+| Sampling | Pinned index and ring keys are uniform ternary. Each BRK row uses an independent uniform mask over `Q` and discrete Gaussian coefficient error (`σ=3.19` configured); the gadget is added to the mask on even rows and body on odd rows, with the unshifted mask used for `a·s`. Pinned switch rows independently use uniform masks and configured Gaussian errors at `2^35`. The toy uses binary index bits, ±1 ring secret, bounded uniform integer errors and grid-biased LWE masks. The parity fixture uses public deterministic vectors and prescribed signed errors; sampling, tails, RNG, and key lifecycle need separate qualification. |
+
+**Reuse and ingress.** `crates/pllm-core/src/coefficient_ntt.rs` already has
+`CoefficientRing`/`NegacyclicNtt` geometry validation, caller-owned
+forward/inverse buffers and pointwise operations. Use natural-order
+evaluation internally (`ψ=1825344359057201`, with `ψ^2048=-1 mod Q`),
+and canonical coefficient words for interchange; do not assume upstream
+root choice or slot ordering matches. The backend does not supply signed
+decomposition, CGGI key generation, or a machine constant-time claim.
+Reuse `coefficient_extraction::extract` with its `[body,mask]` input and
+body-first output when checking the terminal constant. Its existing
+public relation check uses `b+〈a,s〉`; use an independent **minus-phase**
+oracle for CGGI. `coefficient_repacking::extract_lwe` is fixed to degree
+4096 and is not the bridge.
+
+Reuse the bounded positional-read and sealed-owner mechanics in
+`crates/pllm-core/src/public_file.rs`; `FixedFile::read_bytes` shows the
+64-KiB capped caller-buffer contract, but its coefficient/statistics
+schema is unnecessary. Keep `lwe_packed_rows.py`'s exact length,
+descriptor/epoch binding, per-row digest and fail-before-publication
+rules, without reusing its scalar bit packing. Read one 32-KiB polynomial
+pair at a time into a reusable buffer. Bind degree, prime, gadget,
+coefficient domain, key/epoch, selector polarity and row order;
+verify row digest and canonical words before use. Digest must come from
+trusted fixture ingress; a self-declared digest cannot authenticate a
+peer or key. Short and late-corrupt rows must return no ciphertext.
+
+**Budget and oracle.** Per product: 4 digit forwards, 8 key-polynomial
+forwards (streamed coefficient input), 2 result inverses, and 8 pointwise
+products of length 2048. With the current PLLM NTT quote this is
+157,696 butterflies and 393,216 modular multiplies including pointwise
+products, plus pointwise sums and `4N` emitted digits. One serial
+buffer schedule quotes **256 KiB** aggregate kernel buffers: 32 KiB input,
+64 KiB digits, 32 KiB row bytes, 64 KiB for decoded polynomial, digit
+spectrum, row spectrum and product, 32 KiB running sums, 32 KiB output.
+This excludes reader metadata, file cache, setup, independent oracle
+and process/runtime RSS; retire product scratch before optional extraction.
+Measure these separately in any later native run.
+
+Use a public fixture with centering endpoints, low-digit ties, a top
+carry, signed errors and dense polynomials. Reference digits come from
+signed Euclidean remainders and an unmasked top quotient, not the biased
+bit-window path. Compute both coefficient outputs by independent
+negacyclic schoolbook convolution (8 products, 33,554,432 terms with
+reduction at each accumulation); require equality at every coefficient
+before any decode. Also check constant extraction against a direct
+negacyclic diagonal and expected **approximate** product phase:
+`bit·(round_G(b)−round_G(a)·s)+Σ D_i·e_i` at `Q`, where `round_G`
+retains the weighted high digits. Do not compare against exact
+`bit·(b−a·s)` with the dropped digit erased from the error budget.
+Runtime evaluator takes ciphertext and row material only; test-secret
+arithmetic is in the separate public reference or at client terminal check.
+A later single-index ternary update can add the second 128-KiB matrix
+and test both `X^±u−1` branches; keep it outside this first parity gate.
+
+**Source of a real window.** Admit only from a reviewed public numeric
+contract bound to the input encoding, key parameters, gain, scale,
+rescale/conversion schedule and public LUT edges. Carry forward a
+uniform upstream CKKS/encoding error bound, qualified sampling tails,
+key-switch and component-rounding bounds (or a reviewed protected
+whole-phase correction), and a request-wide failure budget. The
+off-grid fixture's public residual sum uses only ciphertext words
+but is conditional on its client phase-radius promise. Unconstrained
+coefficient rounding at ternary dimension 1305 has a worst-case
+653-cell bound using half-up, before upstream error; it cannot give a
+uniform sub-half-cell window. For the selector probe, account for the
+pinned nominal threshold offset separately from noise; when exact
+segment identity is unnecessary, bound the reciprocal discrepancy
+through the entire ambiguity window using the public secant slopes.
+Calibration on public synthetic inputs can check the bounds but
+cannot establish a guarantee for private inputs. For exact selection
+and floor, use the [ROSETTA encoded-grid margins][rosetta-window]
+and require protected HomComp/whole-phase correction under those
+bounds. Continuous private inputs can lie arbitrarily close to an
+edge; no public range bound alone can certify per-row distance.
+Do not reveal a denominator, segment, distance, or secret-dependent
+refusal to the evaluator. Without a uniform guarantee or a reviewed
+protected boundary, exact live admission remains blocked.
+
+[openfhe-profile]: ../../benchmarks/native/openfhe_rosetta/README.md
+[rosetta-window]: rosetta-reciprocal-round-trip.md#3-representations-homcomp-and-floor-without-a-roundingclamp-shortcut
+
 ### Parameter and ownership audit before a key-generating slot
 
 - **No smaller dimension at unchanged pinned parameters.** The
