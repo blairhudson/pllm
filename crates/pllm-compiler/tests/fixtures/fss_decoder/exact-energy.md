@@ -857,7 +857,7 @@ set -eu
 mkdir -p target
 packet=$(mktemp -d "$PWD/target/fusefss-supervised.XXXXXXXX")
 export UV_PROJECT_ENVIRONMENT="$packet/build-env"
-uv sync --locked --offline --python 3.13 --no-install-project
+uv sync --locked --offline --python 3.13 --no-install-project --no-install-package torch
 RUSTUP_TOOLCHAIN=1.85.1 CARGO_TARGET_DIR="$packet/wheel-cargo" \
   uv run --offline --no-sync maturin build --release --locked --offline -j 1 \
   --interpreter "$packet/build-env/bin/python" --out "$packet/wheels"
@@ -870,6 +870,8 @@ uv pip install --offline --python "$PLLM_GENERATED_BRIDGE_PYTHON" \
 uv pip install --offline --no-deps --python "$PLLM_GENERATED_BRIDGE_PYTHON" \
   "$packet"/wheels/*.whl
 ```
+
+Torch is a development dependency and is not used by the generated quote.
 
 Before Cargo, confirm the frozen commit and clean tracked state, establish
 exclusive slot and pressure/swap/disk baselines, and run this origin and
