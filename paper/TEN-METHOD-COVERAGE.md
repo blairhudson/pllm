@@ -595,19 +595,79 @@ checkpoint backing plus 386,409,984 bytes of estimated projection phase
 allowance), or **1,638.54 MiB with 25% margin**. These per-role figures
 are source estimates. Neither quote changes admission.
 
-The generated reader presently requires exactly four header entries. To try
-the bounded variant on the pinned shard, first authorize a benchmark-only
-handoff that validates the complete header and range inventory under a
-bounded pinned schema, separately validates the four selected BF16 tensors,
-and exercises a sparse fixture with unrelated header entries. Then wire
-that reader and the owned packer into one opt-in trained control; retain the
-existing comparator and policy. Actual cached-source access and execution
-need a separate exclusive slot and real admission: 24 GiB available at
+**Generated bounded entrypoint (live, local).** `b7ad6645` added `--bounded`
+with a 290-entry pinned BF16 schema, complete range validation and four
+selected tensor reads. The original slice reader and packer remain the
+default. `e5196926` adds the isolated live test with a full-size sparse
+safetensors fixture and local snapshot symlink. From the repository root:
+
+```sh
+env PLLM_TEST_BUMBLEBEE_BOUNDED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 PYTHONPATH=python \
+  .venv/bin/python -m pytest -q \
+  tests/test_qwen_bumblebee_trained_key.py::test_live_sparse_bounded_cli_to_owned_provider
+```
+
+One pass in 4.22 s pytest / 4.43 s wall (3.797 s summed operator rows), on
+Python 3.13.15 arm64 and TenSEAL 0.3.17. Effective benchmark, test and Python
+runtime inputs matched `e5196926`. The actual SEAL `Ciphertext` class came
+from `_sealapi_cpp.cpython-313-darwin.so` (SHA-256
+`218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14`);
+source-tree `python/pllm/_native.abi3.so` SHA-256 was
+`f9de6f7347b4f6be0f01e9f244a7a4a732f985f78aba456eb9778a9fbde0da6f`.
+Both binaries were unchanged after the run.
+
+The `--bounded` CLI entrypoint launched one real `--owned-provider` child.
+It matched all **640 exact integer oracle codes** and retained **21 bits
+of reply noise** on each of five rows. Setup was 4,821,504 B; query/reply/
+terminal-only frames were 135,339/135,346/686 B per prefill row and
+135,338/135,345/685 B for decode, before outer length prefixes. Staging
+read 240,384 B of tensor payload and 32,288 B of shard metadata; file cache
+and SEAL pool high-water were unmeasured. Aggregate controller/owned-process
+RSS was sampled at **240,156,672 B (229.03 MiB)**. Admission telemetry was
+mocked for this generated test only; separately observed host pressure was
+normal before/after, headroom was 11,134,402,560 → 11,608,686,592 B, and swap
+usage and swapouts were unchanged. Each terminal opening asserted child exit
+0, retirement acknowledgement and absence of the report; the completed
+report followed with no resource cleanup errors or residual provider.
+
+Actual cached-source access and execution need a separate exclusive slot
+and real admission: 24 GiB available at
 entry/provider launch, 16 GiB ongoing, at most 8 GiB sampled aggregate RSS,
 normal pressure and zero swap growth through retirement/publication. The
 generated run's observed headroom would not admit it. The unchanged
 trained comparator can run under the same slot and policy without code
 changes when actual headroom qualifies.
+
+**Next protected handoff (design).** `64da2d05` checks the generated
+role-local K envelope and public bounds with a transport callback. Replace
+the callback in a generated control with one role-local owner of
+`CenteredLiftParty`. Use `issue_centered_lift` in a separate test dealer,
+distributing one one-use endpoint per role and lane; the dealer sees no live
+residues. Derive each existing circuit `Context` from the agreed plan and
+session, the handoff's request/position/geometry/exact-scale operation digest
+and its lane index. Bind the endpoint to the authenticated peer role before
+accepting the envelope. Drive `start`/`advance` over opaque frames; accept only
+local `Progress::Complete` words. Reject crossed roles, lanes or requests,
+changed scales, replay and partial failure; cancel outstanding material
+and commit no partial KV row. Circuit `Progress::Open` is an internal
+protocol phase; it must not release a reconstructed activation.
+
+For the first integration, choose a power-of-two reciprocal target unit so
+ring64 words can enter `SharedTensor` and party-local `SharedKVCache` without
+requantizing. Supply a separately generated share of V at that same scale
+for atomic K/V append. Check role/session/scale, capacity, append order,
+and unchanged prior rows across decode; retain original positions in the
+request schedule. Reuse the shared attention multiply and sum path for
+raw grouped QK: 14 query heads select two KV heads in groups of seven.
+Use public `common_scale_qk_bound` before scheduling products. Test KV
+retention and QK independently: compare cache contents to the expected
+per-role words, then open only terminal test outputs after retirement and
+compare aligned K and raw QK against independent integer ties-to-even and
+dot-product oracles. This avoids claiming the separate score truncation,
+softmax, or sparse-retention path. The dealer fixture qualifies neither
+Ferret nor circuit privacy.
 
 Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
 head placement, and complete quality and lifecycle measurements remain missing.
