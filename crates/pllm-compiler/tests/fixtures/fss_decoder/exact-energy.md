@@ -881,39 +881,24 @@ above, with no editable install. The launchers ignore `PYTHONPATH` and
 user site packages while keeping their own fixture directory importable.
 
 ```sh
-"$PLLM_GENERATED_BRIDGE_PYTHON" -EsB - "$PWD" "$packet/runtime" "$packet"/wheels/*.whl <<'PY'
-from importlib.metadata import distribution
-import json
-from pathlib import Path
-import sys
-
-root, runtime, archive = (Path(arg).resolve() for arg in sys.argv[1:])
-fixture = root / "crates/pllm-compiler/tests/fixtures/fss_decoder"
-assert Path(sys.prefix).resolve() == runtime
-assert Path(sys.executable) == runtime / "bin/python"
-sys.path[0] = str(fixture)
-import numpy, psutil, pllm, run_supervised_quote, supervised_quote
-from pllm import _native
-from pllm.runtime import _authenticated_safetensors, benchmark_memory, benchmark_resources
-
-wheel = distribution("pllm.run")
-assert json.loads(wheel.read_text("direct_url.json"))["url"] == archive.as_uri()
-installed = {wheel.locate_file(entry).resolve() for entry in wheel.files}
-for module in (pllm, _native, _authenticated_safetensors, benchmark_memory, benchmark_resources):
-    origin = Path(module.__file__).resolve()
-    assert origin.is_relative_to(runtime) and origin in installed
-    print(origin)
-for module in (run_supervised_quote, supervised_quote):
-    assert Path(module.__file__).resolve().parent == fixture
-policy = supervised_quote.estimated_continuation_resource_policy()
-assert (policy.launch_available_bytes, policy.ongoing_available_bytes,
-        policy.aggregate_rss_bytes, policy.allowed_swap_growth_bytes) == (
-    5 << 30, 1 << 30, 8 << 30, 0)
-sample = benchmark_memory.host_memory()
-assert sample.availability_source == "macos_mach_dispatch_v2" and sample.pressure == "normal"
-print(numpy.__version__, psutil.__version__, policy, sample)
-PY
+fixture="$PWD/crates/pllm-compiler/tests/fixtures/fss_decoder"
+verifier="$fixture/verify_quote_wheel.py"
+verify_wheel() (
+  environment=$1
+  shift
+  test -s "$verifier" || exit 1
+  output=$("$environment/bin/python" -EsB "$verifier" "$fixture" "$environment" \
+    "$packet"/wheels/*.whl "$@") || exit 1
+  printf '%s\n' "$output"
+  printf '%s\n' "$output" | grep -Fxq "Verified wheel origins: $environment"
+)
+verify_wheel "$packet/runtime" --darwin-telemetry
 ```
+
+Invoke the verifier directly from the frozen checkout; do not source
+extracted Markdown or process-substitution output. Require exit zero and
+the final `Verified wheel origins:` line for the requested environment
+in the log.
 
 The `843437c4` attempt stopped at Python import preflight before Cargo.
 `b69f8f98` fixed clean source imports; the installed runtime still provides
@@ -1086,15 +1071,15 @@ passed. The full source-only selection stopped during collection because
 For streaming qualification, first run both locked syncs and build and
 install the same-frozen-commit release wheel as above. Install that exact
 wheel into the locked Torch-free build environment as well. Verify its
-wheel provenance and package/native origins there using the preflight
-above with the build interpreter and build environment path in place of
-the runtime ones. Run the scoped tests from the frozen checkout with
+wheel provenance and package/native origins there using `verify_wheel`.
+Run the scoped tests from the frozen checkout with
 pytest's checkout `pythonpath` disabled. Explicit source-only subprocess
 fixtures retain their own import paths.
 
 ```sh
 uv pip install --offline --no-deps --python "$packet/build-env/bin/python" \
   "$packet"/wheels/*.whl
+verify_wheel "$packet/build-env"
 ```
 
 After verifying build environment origins:
@@ -1110,7 +1095,8 @@ After verifying build environment origins:
 ```
 
 Only after the suite passes, verify the isolated runtime origins and
-actual Darwin `host_memory` sample using the runtime preflight above.
+actual Darwin `host_memory` sample with
+`verify_wheel "$packet/runtime" --darwin-telemetry`.
 Recheck exclusivity, memory, disk, pressure and swap before the build,
 scoped suite, and native selector. Use the runtime-only Python for Cargo:
 
@@ -1180,8 +1166,73 @@ CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=83
   -- --exact --nocapture
 ```
 
-The selector checks the native inventory digest and rotary parity
-without reading weights. Native validation of this packet is pending.
-The pinned physical manifest and authenticated native preflight totals
-still need to be supplied for a real exact-lock attempt; no full-width
-source-derived compile/scan, RSS, or deadline fit has been established.
+**Observed native result (`e2b2f216`).** The exact non-ignored selector
+passed in 0.17 s (1 passed, 3,256 filtered out; clean build 1m35s).
+It checked the generated 290-entry inventory digest, 48 rotary tables,
+and manifest-pin, square-tensor orientation, and rotary-digest refusals.
+The isolated runtime printed the installed package/native origins and
+sampled 10,912,940,032 available bytes with normal Darwin pressure.
+Pre-Cargo: 12,326,600,704 available memory bytes, 52,305,190,912 free disk
+bytes. Swapouts stayed at 92,303,281, pressure stayed normal, provider and
+party inventory was unchanged, scratch was empty, disposable paths were
+removed, and the slot was released. Log:
+`target/fusefss-e2b2f216-metadata.N87zRN8O/validation.log`.
+
+**Scoped Python result and provenance gap (`e2b2f216`).** The log records
+both offline installs from the same wheel path, and 380 tests passed in
+12.06 s, including the classified-refusal and lease checks above.
+The command used the absolute fresh build interpreter, `-EsB` (ignores
+Python environment variables and user site; suppresses bytecode writes),
+and `-o pythonpath=` (disables the repository's `python` path injection).
+`tests/test_benchmark_timeouts.py` imports `_native` at collection; the
+clean checkout has only its `.pyi`, and no suite conftest injects a
+replacement. These support installed-wheel imports, but the build-env
+origin check produced no evidence: `sed` had no input-file argument,
+and sourcing its empty output succeeded. The runtime origin check ran
+separately. The earlier `6e139d3e` streaming log has the same build-env
+provenance gap; its native result and runtime preflight stand.
+
+Smallest remaining gate: on a clean checkout of the frozen test source,
+install the exact same-source wheel into the locked Torch-free
+environment and run the corrected build-env verifier, then the same
+scoped pytest command if qualifying the Python pass under that explicit
+gate. For `e2b2f216`, take the verifier from this runbook revision but point
+its fixture argument at the frozen `e2b2f216` checkout. The prior archive
+and venv were retired; if no matching artifact
+is available, rebuild only the same-source wheel. No Cargo selector
+rerun is needed for Python provenance.
+
+**Inputs still needed for an authenticated full-width quote.** Reuse the
+offline `Qwen/Qwen2.5-0.5B-Instruct` revision
+`7ae557604adf67be50417f59c2c2f167def9a775` and the four SHA-256 values in
+`fss_benchmark_audit.SNAPSHOT_PINS` (config, tokenizer, checkpoint, and
+SourceLock). Under the scope and pre-copy reservations, `_select_pinned_lock`
+requires exact canonical membership, one unindexed Safetensors member,
+and its declared SHA-256 and exact extent bound by the pinned lock. The
+declaration does not authenticate the blob's content.
+
+- Supply a separately reviewed, bounded physical-manifest byte string and
+  its SHA-256 pin: those four lock pins, exact shard extent, every tensor
+  name with exact storage shape, layout/orientation and dtype, and the
+  SHA-256 of the cosine/sine F32 windows for each rotary ID. Do not promote
+  the synthetic all-BF16 list or synthetic shard size to a real pin.
+- Bind independently derived native metadata to the exact config and the
+  checked ring50 Q12 profile at `(1, 2, 896, 151936)`, decoder capacity,
+  sequence bound 2. Check names, shapes, orientation, rotary ID/shape/theta
+  and host-vs-native coefficient digests (48 `[2, 64]` tables, theta
+  1,000,000 at generated geometry). Authenticate native ingestion peak,
+  source backing extent, compile/prepare peak and scan allocation bounds
+  before releasing the reader, with the `2^38` work cap unchanged.
+- Reuse the retained descriptor to hash the full blob and verify header
+  and leaf reads on that descriptor against the lock and manifest.
+  Budget descriptor hash/preads, spool frames, native backing, overlap,
+  scratch and reserve before copying. Recheck lock membership/identity
+  and match the private spool digest before consuming seal.
+- After seal, derive actual quantized range/energy certificates
+  (including affine gamma and downstream producers) from the source.
+  Price the candidate compile/scan work and peak, material records,
+  frames, tapes/replay guards and transport windows at full geometry.
+  Bind a private full-width quote terminal that retires source backing
+  before receipt release and keeps the existing scope through final
+  telemetry. Metadata parity alone establishes neither source-derived
+  compile/scan fit nor live RSS or deadline fit.
