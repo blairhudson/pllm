@@ -1311,7 +1311,7 @@ and [JUnit](../target/bumblebee-five-row-live.ZmbeHRuv/native.xml).
 Generated evidence only; no checkpoint or trained BFV execution.
 
 **Pinned trained packet (frozen for review, unrun).** Use clean
-`fffa700eeb7d7697dea3c76aee7ec99f71654aae`, isolated Python 3.13.15 and the
+`2fd1c7930fcbcf3df679415f65811af0e532b8d1`, isolated Python 3.13.15 and the
 `7880d561` wheel, `_native.abi3.so`, and TenSEAL 0.3.17 pins above. Verify
 artifact hashes and import origins, no competing native work, and live host
 and disk admission before launch. Uses only the local
@@ -1333,7 +1333,9 @@ independent signed codes and unchanged aggregate FP64/Q8 screens after
 retirement. The single aggregate report includes fault counters only after
 success. Monitoring covers source staging, both arms, retirement, oracles
 and private report sealing through final sample and handoff. The final
-no-replace link exposes the sealed report only after that gate.
+no-replace link exposes the sealed report only after that gate. Per-arm
+snapshots leave diagnostics live; the final report includes success-arm
+extrema even when RSS rises and headroom falls after the fault arm.
 
 The generated floor already charges 988,097,824 B checkpoint backing and
 bounded reader scratch. Add 480,768 B for immutable source arrays plus
