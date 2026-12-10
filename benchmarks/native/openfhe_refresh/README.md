@@ -149,8 +149,19 @@ the plan's operation count, live ciphertext count, levels, and rotations
 before acknowledging it and importing any evaluation keys. The existing
 refresh key set supplies all required rotations. Each prefill/decode phase
 adds its encrypted residual at two towers, refreshes, and squares/rescales;
-only the client decrypts the final ciphertexts. Decode sends its complete
-packed prefix in this experiment.
+only the client decrypts the final ciphertexts. `--backend openfhe-nexus-refresh`
+uses the shared NEXUS repeated-squaring recipe instead of the THOR polynomial.
+Both send the complete packed prefix on decode.
+
+`--backend openfhe-resident-refresh` uses the CacheMir-style resident variant
+of the polynomial recipe. Prefill also sends an encrypted anchor. The evaluator
+retains the encrypted K/V and negated anchor in the original OpenFHE context
+across the prefill refresh. Decode sends only the new logical K/V row, padded
+into fixed-size ciphertexts, and merges it with the retained state. This
+reduces neither the number nor the byte size of decode ciphertexts. The
+evaluator logs phase ciphertext bytes separately from setup and public plans.
+Add `--compare-full-prefix` to run both polynomial arms with fresh keys, check
+each against the dense oracle, and compare the decrypted outputs slot by slot.
 
 Run the shared residual experiment:
 

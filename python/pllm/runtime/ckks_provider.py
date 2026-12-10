@@ -251,9 +251,11 @@ def _serve(channel, directory):
                 if resident:
                     resident_pair = (key, value)
                     key = arithmetic.add(key, negative_anchor)
+                nexus = base == NEXUS_DIAGONAL_ATTENTION
                 result = chain.evaluate(
                     arithmetic, query, key, value, ordinal=ordinal,
-                    nexus=base == NEXUS_DIAGONAL_ATTENTION, projected=projected,
+                    nexus=nexus, projected=projected,
+                    base_correction=chain.seal_nexus_base_correction(arithmetic.context) if nexus else 1.0,
                 )
                 del key, value
                 if residual is not None:

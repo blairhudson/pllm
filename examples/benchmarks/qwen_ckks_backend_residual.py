@@ -26,6 +26,7 @@ from pllm.runtime.ckks_diagonal_chain import (
     add_residual,
     evaluate,
     output_projection_terms,
+    pack_attention_anchor,
     pack_attention_operands,
     pack_diagonal_zero,
 )
@@ -48,6 +49,14 @@ OPENFHE_PROJECTED_REFRESH = Profile(
 OPENFHE_ATTENTION_REFRESH = Profile(
     "openfhe-1.6.1-ckks-attention-refresh-v1", SLOTS, OPENFHE_REFRESH.scale_bits, SECURITY_BITS,
     OPENFHE_PROJECTED_REFRESH.capabilities | {Capability.PACKED_ATTENTION},
+)
+OPENFHE_NEXUS_REFRESH = Profile(
+    "openfhe-1.6.1-ckks-nexus-refresh-v1", SLOTS, OPENFHE_REFRESH.scale_bits, SECURITY_BITS,
+    OPENFHE_ATTENTION_REFRESH.capabilities,
+)
+OPENFHE_RESIDENT_REFRESH = Profile(
+    "openfhe-1.6.1-ckks-resident-refresh-v1", SLOTS, OPENFHE_REFRESH.scale_bits, SECURITY_BITS,
+    OPENFHE_ATTENTION_REFRESH.capabilities | {Capability.RESIDENT_ENCRYPTED_KV},
 )
 
 
@@ -91,23 +100,31 @@ def openfhe_residual(executable, operands):
     return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
 
 
-def openfhe_refresh(executable, operands, *, resource_report, projected=False, packed_plan=None):
-    fixture = np.asarray(operands, dtype="<f8")
+def openfhe_refresh(executable, operands, *, resource_report, projected=False, packed_plan=None, anchor=None):
+    fixture = np.asarray(operands, dtype="<f8").tobytes()
+    if anchor is not None:
+        fixture += np.asarray(anchor, dtype="<f8").tobytes()
     reply = run_roles(
-        executable, fixture.tobytes(), resource_report=resource_report,
+        executable, fixture, resource_report=resource_report,
         projection_rotation=ROTATIONS[1] if projected and packed_plan is None else None,
-        packed_plan=packed_plan,
+        packed_plan=packed_plan, resident_kv=anchor is not None,
     )
-    if len(reply) != len(operands) * SLOTS * fixture.itemsize:
+    if len(reply) != len(operands) * SLOTS * np.dtype("<f8").itemsize:
         raise ValueError("OpenFHE refresh output length differs from the admitted profile")
     return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
 
 
-def benchmark(backends, *, require_refresh=False, projected=False, attention=False, scale_bits=SCALE_BITS):
+def benchmark(backends, *, require_refresh=False, projected=False, attention=False, nexus=False, resident=False,
+              scale_bits=SCALE_BITS):
     backends = tuple(backends)
     if not backends:
         raise ValueError("select at least one CKKS backend")
     capabilities = {Capability.RESIDUAL_ADD}
+    if resident:
+        if nexus:
+            raise ValueError("resident diagonal cache requires the polynomial softmax schedule")
+        capabilities.add(Capability.RESIDENT_ENCRYPTED_KV)
+    attention = attention or nexus or resident
     if attention:
         projected = True
         capabilities.add(Capability.PACKED_ATTENTION)
@@ -122,18 +139,21 @@ def benchmark(backends, *, require_refresh=False, projected=False, attention=Fal
                       capabilities=capabilities)
 
     (q, k, v), inputs = generated_layer(with_inputs=True)
+    anchor = pack_attention_anchor(k[0], SLOTS) if resident else None
     operands, expected_outputs, plans = [], [], []
     for ordinal, (rows, prefix) in enumerate(SHAPES):
         start = prefix - rows
         phase_qkv = q[start:prefix], k[:prefix], v[:prefix]
-        projection = oracle(*phase_qkv, nexus=False, projected=True)
+        projection = oracle(*phase_qkv, nexus=nexus, projected=True)
         residual = inputs[start:prefix, OUTPUT_CHANNEL_OFFSET:OUTPUT_CHANNEL_OFFSET + FEATURES]
         packed_residual = pack_diagonal_zero(residual, SLOTS)
         if attention:
             program = PackedSchedule(SLOTS, OUTPUT_DEPTH + 2)
-            plans.append(program.encode(evaluate(program, 0, 1, 2, ordinal=ordinal, projected=True)))
+            plans.append(program.encode(evaluate(program, 0, 1, 2, ordinal=ordinal, nexus=nexus, projected=True)))
+            key_start = start if resident else 0
             packed_qkv = pack_attention_operands(
-                *phase_qkv, 1 / np.sqrt(FEATURES), ordinal=ordinal, slots=SLOTS,
+                phase_qkv[0], k[key_start:prefix], v[key_start:prefix], 1 / np.sqrt(FEATURES),
+                ordinal=ordinal, slots=SLOTS, nexus=nexus, resident=resident,
             )
             operands.append((*packed_qkv, packed_residual))
         else:
@@ -161,7 +181,8 @@ def benchmark(backends, *, require_refresh=False, projected=False, attention=Fal
 
     results = []
     for profile, run_session in backends:
-        outputs = np.asarray(run_session(operands, b"".join(plans)) if attention else run_session(operands))
+        arguments = (operands, b"".join(plans)) if attention else (operands,)
+        outputs = np.asarray(run_session(*arguments, anchor=anchor) if resident else run_session(*arguments))
         if outputs.shape != (len(SHAPES), SLOTS) or not np.isfinite(outputs).all():
             raise ValueError(f"{profile.id} returned an invalid output")
         failures = []
@@ -178,7 +199,9 @@ def benchmark(backends, *, require_refresh=False, projected=False, attention=Fal
             raise ValueError(f"{profile.id} output error exceeds {CONTEXT_CKKS_ATOL:g}: {', '.join(failures)}")
     scope = "local generated Qwen2 residual add; clear dense projection fixture"
     if attention:
-        scope = "local generated Qwen2 encrypted one-head attention, O tile, residual add, refresh, square and rescale"
+        recipe = "CacheMir resident K/V" if resident else ("NEXUS" if nexus else "THOR")
+        scope = (f"local generated Qwen2 encrypted one-head {recipe} attention, O tile, residual add, refresh, "
+                 "square and rescale")
     elif projected:
         scope = "local generated Qwen2 encrypted O tile, residual add, refresh, square and rescale; clear context fixture"
     elif require_refresh:
@@ -186,15 +209,48 @@ def benchmark(backends, *, require_refresh=False, projected=False, attention=Fal
     return {"scope": scope, "tolerance": CONTEXT_CKKS_ATOL, "results": results}
 
 
+def compare_resident_refresh(executable):
+    decoded, arms = [], {}
+    for name, profile in (("full_prefix", OPENFHE_ATTENTION_REFRESH), ("resident", OPENFHE_RESIDENT_REFRESH)):
+        memory = {}
+
+        def run(operands, plan, anchor=None):
+            actual = openfhe_refresh(executable, operands, resource_report=memory, packed_plan=plan, anchor=anchor)
+            decoded.append(actual)
+            return actual
+
+        arms[name] = benchmark(
+            [(profile, run)], attention=True, resident=name == "resident", scale_bits=profile.scale_bits,
+        )
+        arms[name]["memory"] = memory
+    baseline, resident = decoded
+    errors = np.max(np.abs(baseline - resident), axis=1)
+    if np.any(errors > CONTEXT_CKKS_ATOL):
+        raise ValueError("resident K/V differs from the encrypted full-prefix baseline")
+    return {"arms": arms, "tolerance": CONTEXT_CKKS_ATOL,
+            "max_abs_difference": {"prefill": float(errors[0]), "decode": float(errors[1])}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--backend", choices=("seal", "openfhe", "both", "openfhe-refresh",
-                              "openfhe-projected-refresh", "openfhe-attention-refresh"), default="both",
+                              "openfhe-projected-refresh", "openfhe-attention-refresh",
+                              "openfhe-nexus-refresh", "openfhe-resident-refresh"), default="both",
     )
     parser.add_argument("--openfhe-probe", type=Path)
     parser.add_argument("--require-refresh", action="store_true", help="require qualified real-slot refresh")
+    parser.add_argument("--compare-full-prefix", action="store_true", help="compare resident K/V with full-prefix resend")
     args = parser.parse_args()
+    if args.compare_full_prefix:
+        if args.backend != "openfhe-resident-refresh" or args.openfhe_probe is None:
+            parser.error("--compare-full-prefix requires --backend openfhe-resident-refresh and --openfhe-probe")
+        try:
+            report = compare_resident_refresh(args.openfhe_probe.resolve())
+        except ValueError as error:
+            parser.error(str(error))
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return
     backends = []
     if args.backend in ("seal", "both"):
         backends.append((SEAL, seal_residual))
@@ -203,7 +259,9 @@ def main():
             parser.error("--openfhe-probe is required for OpenFHE")
         executable = args.openfhe_probe.resolve()
         backends.append((OPENFHE, lambda operands: openfhe_residual(executable, operands)))
-    attention = args.backend == "openfhe-attention-refresh"
+    nexus = args.backend == "openfhe-nexus-refresh"
+    resident = args.backend == "openfhe-resident-refresh"
+    attention = args.backend == "openfhe-attention-refresh" or nexus or resident
     refresh = attention or args.backend in ("openfhe-refresh", "openfhe-projected-refresh")
     projected = args.backend == "openfhe-projected-refresh"
     resource_report = {}
@@ -212,14 +270,19 @@ def main():
             parser.error("--openfhe-probe is required for OpenFHE refresh")
         executable = args.openfhe_probe.resolve()
         profile = OPENFHE_PROJECTED_REFRESH if projected else OPENFHE_REFRESH
-        if attention:
+        if resident:
+            profile = OPENFHE_RESIDENT_REFRESH
+        elif nexus:
+            profile = OPENFHE_NEXUS_REFRESH
+        elif attention:
             profile = OPENFHE_ATTENTION_REFRESH
-        backends.append((profile, lambda operands, plan=None: openfhe_refresh(
-            executable, operands, resource_report=resource_report, projected=projected, packed_plan=plan,
+        backends.append((profile, lambda operands, plan=None, anchor=None: openfhe_refresh(
+            executable, operands, resource_report=resource_report, projected=projected, packed_plan=plan, anchor=anchor,
         )))
     try:
         report = benchmark(
             backends, require_refresh=args.require_refresh or refresh, projected=projected, attention=attention,
+            nexus=nexus, resident=resident,
             scale_bits=OPENFHE_REFRESH.scale_bits if refresh else SCALE_BITS,
         )
     except ValueError as error:

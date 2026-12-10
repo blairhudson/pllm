@@ -38,6 +38,19 @@ def _capacity(context, ciphertext):
     return 2 * context.key_context_data().parms().poly_modulus_degree() * len(limbs) * 8 + 4096
 
 
+def square_chain_base_correction(context, squarings, *, input_depth):
+    """Cancel SEAL's approximate fixed-scale normalization across squarings."""
+    level = context.first_context_data()
+    for _ in range(input_depth):
+        level = level.next_context_data()
+    correction = 0.0
+    for step in range(1, squarings + 1):
+        prime = level.parms().coeff_modulus()[-1].value()
+        correction += math.log(prime / 2**40) / 2**step
+        level = level.next_context_data()
+    return math.exp(correction)
+
+
 class Arithmetic:
     """Public evaluator operations. Never receives a client or a secret key."""
 

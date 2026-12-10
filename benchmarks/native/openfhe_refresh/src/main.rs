@@ -50,9 +50,14 @@ unsafe extern "C" {
         reduced: bool,
         projection_rotation: i32,
         packed_inputs: bool,
+        resident_kv: bool,
     ) -> i32;
-    fn pllm_openfhe_refresh_evaluator(reduced: bool, projection_rotation: i32, plan_fd: i32)
-        -> i32;
+    fn pllm_openfhe_refresh_evaluator(
+        reduced: bool,
+        projection_rotation: i32,
+        plan_fd: i32,
+        resident_kv: bool,
+    ) -> i32;
 }
 
 fn check_ingress() -> Result<(), &'static str> {
@@ -265,11 +270,11 @@ fn check_refresh_smoke(precision: bool) -> Result<(), &'static str> {
 
 fn read_residual_fixture(
     slots: usize,
-    vectors_per_phase: usize,
+    vectors: usize,
     max_abs: f64,
 ) -> Result<Vec<f64>, &'static str> {
     // Validate all vectors before creating the session.
-    let mut bytes = vec![0_u8; vectors_per_phase * RESIDUAL_PHASES * slots * size_of::<f64>()];
+    let mut bytes = vec![0_u8; vectors * slots * size_of::<f64>()];
     let mut input = io::stdin().lock();
     input
         .read_exact(&mut bytes)
@@ -291,7 +296,7 @@ fn read_residual_fixture(
 }
 
 fn check_residual() -> Result<(), &'static str> {
-    let slots = read_residual_fixture(RESIDUAL_SLOTS, 2, 1.0)?;
+    let slots = read_residual_fixture(RESIDUAL_SLOTS, 2 * RESIDUAL_PHASES, 1.0)?;
     let mut output = vec![f64::NAN; RESIDUAL_PHASES * RESIDUAL_SLOTS];
     // Input and output are distinct buffers with the lengths passed below.
     let status = unsafe {
@@ -314,6 +319,7 @@ fn run_refresh_client(
     reduced: bool,
     projection_rotation: i32,
     packed_inputs: bool,
+    resident_kv: bool,
 ) -> Result<(), &'static str> {
     let slots = if reduced {
         REFRESH_SMOKE_SLOTS
@@ -327,7 +333,7 @@ fn run_refresh_client(
     };
     let inputs = read_residual_fixture(
         slots,
-        vectors_per_phase,
+        vectors_per_phase * RESIDUAL_PHASES + usize::from(resident_kv),
         if packed_inputs { 2.0 } else { 1.0 },
     )?;
     let mut output = vec![f64::NAN; RESIDUAL_PHASES * slots];
@@ -343,6 +349,7 @@ fn run_refresh_client(
             reduced,
             projection_rotation,
             packed_inputs,
+            resident_kv,
         )
     };
     if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
@@ -355,11 +362,14 @@ fn run_refresh_evaluator(
     reduced: bool,
     projection_rotation: i32,
     plan_fd: i32,
+    resident_kv: bool,
 ) -> Result<(), &'static str> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err("refresh evaluator requires binary input and output pipes");
     }
-    if unsafe { pllm_openfhe_refresh_evaluator(reduced, projection_rotation, plan_fd) } != 0 {
+    if unsafe { pllm_openfhe_refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv) }
+        != 0
+    {
         return Err("OpenFHE refresh evaluator failed");
     }
     Ok(())
@@ -382,6 +392,10 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|mode| mode == "refresh-client-v1" || mode == "refresh-evaluator-v1")
     {
+        let resident_kv = args.last().is_some_and(|arg| arg == "--resident-kv");
+        if resident_kv {
+            args.pop();
+        }
         let mut projection_rotation = 0;
         if let Some(step) = args
             .last()
@@ -404,6 +418,9 @@ fn main() -> ExitCode {
         if packed_inputs && (reduced || projection_rotation != 0) {
             return finish(Err("packed plans use the full-size refresh profile"));
         }
+        if resident_kv && !packed_inputs {
+            return finish(Err("resident KV requires an admitted packed plan"));
+        }
         let result = match args.as_slice() {
             [mode, send, receive] if mode == "refresh-client-v1" => {
                 match (
@@ -416,16 +433,17 @@ fn main() -> ExitCode {
                         reduced,
                         projection_rotation,
                         packed_inputs,
+                        resident_kv,
                     ),
                     _ => Err("invalid refresh role pipe descriptors"),
                 }
             }
             [mode] if mode == "refresh-evaluator-v1" && !packed_inputs => {
-                run_refresh_evaluator(reduced, projection_rotation, -1)
+                run_refresh_evaluator(reduced, projection_rotation, -1, false)
             }
             [mode, fd] if mode == "refresh-evaluator-v1" && packed_inputs => {
                 match fd.to_str().and_then(|fd| fd.parse::<i32>().ok()) {
-                    Some(fd) if fd >= 3 => run_refresh_evaluator(false, 0, fd),
+                    Some(fd) if fd >= 3 => run_refresh_evaluator(false, 0, fd, resident_kv),
                     _ => Err("invalid packed plan descriptor"),
                 }
             }

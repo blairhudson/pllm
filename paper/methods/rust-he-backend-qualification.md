@@ -408,6 +408,41 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   decode arithmetic 22.25–22.89 s. Total local runtime was 51.83–52.97 s,
   with 5.54 GiB peak sampled aggregate RSS and zero swap or swapout growth.
 
+  The NEXUS repeated-squaring recipe also ran through the same refresh
+  session and slot oracle (`--backend openfhe-nexus-refresh`). Each phase
+  recorded 81 packed operations and six live plan ciphertexts at peak,
+  versus 117 operations and 16 live ciphertexts for the THOR recipe. Both
+  enter refresh with two towers and retain three after the square and
+  rescale. Across three fresh-key native runs the NEXUS arm checked all
+  8,192 slots per run, with `3.16e-6` worst absolute error against `5e-5`,
+  49.27–50.59 s total local runtime, 5.54 GiB peak sampled aggregate RSS,
+  and zero swap or swapout growth. Timings are from separate local runs,
+  rather than interleaved trials.
+
+  The CacheMir-style arm (`--backend openfhe-resident-refresh`) retains
+  encrypted K/V and the encrypted centering anchor on the evaluator across
+  prefill refresh. Decode merges a single new logical row into that state;
+  it does not resend the four prefill rows. The same polynomial attention,
+  projection, residual, refresh, and square/rescale recipe checks all 8,192
+  slots with client-only terminal decryption. Three fresh-key native runs
+  had worst oracle error `3.001e-6` against `5e-5`, took 52.55–53.41 s,
+  and peaked at 5.62 GiB sampled aggregate RSS with zero swap or swapout
+  growth. This is a single append on generated prepacked Q/K/V.
+
+  A sequential fresh-key comparison (`--compare-full-prefix`) used the same
+  polynomial recipe and dense oracle in both arms. Resident K/V and full
+  prefix resend differed by at most `3.09e-6` in prefill and `3.70e-6` in
+  decode, across all 4,096 slots per phase. Sampled aggregate RSS peaked at
+  5.59 GiB for resident K/V and 5.51 GiB for full-prefix resend, with zero
+  swap or swapout growth in both arms.
+
+  Fixed-size frames make the decode ciphertext upload 52,428,832 bytes
+  whether it carries the new row or the full prefix. Resident prefill
+  uploads 69,206,056 bytes, including an extra encrypted anchor of 16,777,224
+  bytes. Each phase downloads 3,145,736 ciphertext bytes. These are local
+  operator frames excluding evaluation keys and public plans, with no WAN
+  timing inference.
+
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted
@@ -461,11 +496,10 @@ session setup. This is local residual-add evidence; the projection fixture
 is computed in the clear and OpenFHE's evaluator runs inside the local probe.
 
 Expose only the public slot layout, admitted level/scale state, and
-arithmetic the experiment needs. Backend-dependent
-rescale corrections still need to be explicit: for example, the current
-NEXUS schedule reads SEAL's dropped primes to compensate for scale
-normalization. Preserve that numeric recipe when moving parameter access
-behind the adapter.
+arithmetic the experiment needs. The shared NEXUS recipe takes an explicit
+public correction for repeated squaring. SEAL derives it from its dropped
+primes to compensate for normalization to `2^40`; OpenFHE uses its native
+level-dependent scales and a unit correction.
 
 Keep SEAL available for existing shallow CKKS experiments. Qualify
 OpenFHE refresh and scheme conversion as separate optional capabilities;

@@ -469,7 +469,7 @@ bool is_binary(PackedOp op) {
 }
 
 PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& context,
-                            const std::vector<uint32_t>& indices, uint32_t slots) {
+                            const std::vector<uint32_t>& indices, uint32_t slots, bool resident_kv) {
     const auto count = read_u16(wire);
     require(count > 0 && count <= max_packed_operations, "packed plan operation limit exceeded");
     PackedPlan plan{{}, std::vector<uint32_t>(packed_input_count + count)};
@@ -511,7 +511,7 @@ PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& c
     auto uses = plan.uses;
     require(std::all_of(uses.begin(), uses.end() - 1, [](uint32_t use) { return use > 0; }),
             "unused packed value");
-    uint32_t live = packed_input_count;
+    uint32_t live = packed_input_count + (resident_kv ? 3 : 0);  // Reserve K, V and the encrypted anchor.
     for (const auto& step : plan.steps) {
         require(++live <= max_live_packed_values, "packed plan live ciphertext limit exceeded");
         live -= --uses[step.left] == 0;
@@ -600,7 +600,7 @@ uint32_t terminal_towers(bool reduced) {
 }
 
 void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced,
-                    int32_t projection_rotation, bool packed_inputs) {
+                    int32_t projection_rotation, bool packed_inputs, bool resident_kv) {
     require_refresh_memory_limit(false, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const auto context = prepare_refresh_context(true, reduced);
@@ -610,7 +610,8 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
         // A buffered read can wait for ciphertext bytes that are only written
         // after the client has seen this one-byte admission response.
         char admitted = 0;
-        require(read(receive, &admitted, 1) == 1 && admitted == 1, "evaluator did not admit the packed plan");
+        require(read(receive, &admitted, 1) == 1 && admitted == (resident_kv ? 2 : 1),
+                "evaluator did not admit the packed plan");
     }
     const auto keys = context->KeyGen();
     std::ofstream request("/dev/fd/" + std::to_string(send), std::ios::binary);
@@ -630,6 +631,10 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
                 encrypt_operand(start + operand * slots, packed_input_towers);
             }
             encrypt_operand(start + packed_input_count * slots, entry_towers);
+            if (resident_kv && phase == 0) {
+                const auto fixture_end = (packed_input_count + 1) * residual_phases * slots;
+                encrypt_operand(inputs + fixture_end, packed_input_towers);
+            }
         } else {
             encrypt_operand(start, projected ? entry_towers + 1 : entry_towers);
             encrypt_operand(start + slots, entry_towers);
@@ -658,7 +663,7 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     pllm::openfhe::require_end_of_key_stream(reply);
 }
 
-void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd) {
+void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd, bool resident_kv) {
     using Clock = std::chrono::steady_clock;
     const auto setup_start = Clock::now();
     require_refresh_memory_limit(true, reduced);
@@ -671,10 +676,10 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd) {
         std::ifstream plan("/dev/fd/" + std::to_string(plan_fd), std::ios::binary);
         require(plan.is_open() && close(plan_fd) == 0, "could not open packed plan");
         for (auto& phase : plans) {
-            phase = read_packed_plan(plan, context, indices, slots);
+            phase = read_packed_plan(plan, context, indices, slots, resident_kv);
         }
         pllm::openfhe::require_end_of_key_stream(plan);
-        require(static_cast<bool>(std::cout.put(1).flush()), "could not admit the packed plan");
+        require(static_cast<bool>(std::cout.put(resident_kv ? 2 : 1).flush()), "could not admit the packed plan");
     }
     context->EvalBootstrapPrecompute(slots);
     std::ifstream request("/dev/stdin", std::ios::binary);
@@ -688,21 +693,26 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd) {
     const bool projected = projection_rotation != 0;
     std::array<double, residual_phases> evaluation_seconds{};
     std::array<Ciphertext<DCRTPoly>, residual_phases> results;
+    Ciphertext<DCRTPoly> cached_key, cached_value, negative_anchor;
+    const auto read_packed_input = [&] {
+        auto input = read_refresh_ciphertext(request, context, refresh_pipe_tag, packed_input_towers, slots);
+        require(input->GetScalingFactor() == crypto->GetScalingFactorReal(input->GetLevel()),
+                "packed input differs from its nominal scale");
+        return input;
+    };
     for (std::size_t phase = 0; phase < results.size(); ++phase) {
         Ciphertext<DCRTPoly> projection;
         std::vector<Ciphertext<DCRTPoly>> inputs;
         if (packed_inputs) {
             for (uint32_t operand = 0; operand < packed_input_count; ++operand) {
-                auto input = read_refresh_ciphertext(request, context, refresh_pipe_tag, packed_input_towers, slots);
-                require(input->GetScalingFactor() == crypto->GetScalingFactorReal(input->GetLevel()),
-                        "packed input differs from its nominal scale");
-                inputs.push_back(std::move(input));
+                inputs.push_back(read_packed_input());
             }
         } else {
             const auto input_towers = projected ? entry_towers + 1 : entry_towers;
             projection = read_refresh_ciphertext(request, context, refresh_pipe_tag, input_towers, slots);
         }
         const auto residual = read_refresh_ciphertext(request, context, refresh_pipe_tag, entry_towers, slots);
+        auto anchor = resident_kv && phase == 0 ? read_packed_input() : nullptr;
         const auto diagonals = projected ? read_projection_diagonals(request, slots) : ProjectionDiagonals{};
         const auto started = Clock::now();
         if (projected) {
@@ -710,6 +720,25 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd) {
             require(projection->GetScalingFactor() == input_scale, "projection input differs from its nominal scale");
             projection = packed_projection(context, projection, projection_rotation, diagonals);
         } else if (packed_inputs) {
+            if (resident_kv) {
+                auto& key = inputs[1];
+                auto& value = inputs[2];
+                if (phase == 0) {
+                    cached_key = key;
+                    cached_value = value;
+                    negative_anchor = context->EvalNegate(anchor);
+                    anchor.reset();
+                } else {
+                    key = context->EvalAdd(cached_key, key);
+                    value = context->EvalAdd(cached_value, value);
+                    cached_key.reset();
+                    cached_value.reset();
+                }
+                key = context->EvalAdd(key, negative_anchor);
+                if (phase != 0) {
+                    negative_anchor.reset();
+                }
+            }
             projection = evaluate_packed_plan(context, plans[phase], std::move(inputs));
         }
         require(projection->GetScalingFactor() == entry_scale && residual->GetScalingFactor() == entry_scale,
@@ -728,6 +757,16 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd) {
         std::cerr << "refresh evaluator: setup_seconds=" << setup_seconds
                   << " prefill_seconds=" << evaluation_seconds[0]
                   << " decode_seconds=" << evaluation_seconds[1] << '\n';
+    }
+    if (packed_inputs) {
+        // The wire writes one f64 scale and two fixed-width RNS polynomials.
+        const auto ring = crypto->GetElementParams()->GetRingDimension();
+        const auto frame_bytes = [ring](uint32_t towers) { return 8 + 2ULL * ring * towers * 8; };
+        const auto request_bytes = packed_input_count * frame_bytes(packed_input_towers) + frame_bytes(entry_towers);
+        const auto anchor_bytes = resident_kv ? frame_bytes(packed_input_towers) : 0;
+        std::cerr << "refresh operator ciphertext bytes: prefill_upload=" << request_bytes + anchor_bytes
+                  << " decode_upload=" << request_bytes << " download_per_phase="
+                  << frame_bytes(terminal_towers(reduced)) << '\n';
     }
 }
 
@@ -918,15 +957,16 @@ extern "C" int pllm_openfhe_check_residual(
 
 extern "C" int pllm_openfhe_refresh_client(
     const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
-    int send, int receive, bool reduced, int32_t projection_rotation, bool packed_inputs) noexcept {
+    int send, int receive, bool reduced, int32_t projection_rotation, bool packed_inputs, bool resident_kv) noexcept {
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const auto vectors = projection_rotation != 0 || packed_inputs ? 4 : 2;
-    if (inputs == nullptr || output == nullptr || input_words != vectors * residual_phases * slots ||
+    if ((resident_kv && !packed_inputs) || inputs == nullptr || output == nullptr ||
+        input_words != (vectors * residual_phases + resident_kv) * slots ||
         output_words != residual_phases * slots || send <= 2 || receive <= 2 || send == receive) {
         return 1;
     }
     try {
-        refresh_client(inputs, output, send, receive, reduced, projection_rotation, packed_inputs);
+        refresh_client(inputs, output, send, receive, reduced, projection_rotation, packed_inputs, resident_kv);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
@@ -936,9 +976,11 @@ extern "C" int pllm_openfhe_refresh_client(
     }
 }
 
-extern "C" int pllm_openfhe_refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd) noexcept {
+extern "C" int pllm_openfhe_refresh_evaluator(
+    bool reduced, int32_t projection_rotation, int plan_fd, bool resident_kv) noexcept {
     try {
-        refresh_evaluator(reduced, projection_rotation, plan_fd);
+        require(!resident_kv || plan_fd >= 0, "resident KV requires an admitted packed plan");
+        refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

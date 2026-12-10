@@ -63,16 +63,29 @@ def test_attention_refresh_requires_attention_capability():
         )
 
 
+def test_resident_refresh_requires_backend_owned_state(monkeypatch):
+    from examples.benchmarks import qwen_ckks_backend_residual as experiment
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("resident KV refusal must precede fixture and backend setup")
+
+    monkeypatch.setattr(experiment, "generated_layer", unexpected_call)
+    profile = experiment.OPENFHE_ATTENTION_REFRESH
+    with pytest.raises(ValueError, match="lacks: resident-encrypted-kv"):
+        experiment.benchmark([(profile, unexpected_call)], resident=True, scale_bits=profile.scale_bits)
+
+
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
 @pytest.mark.parametrize(
-    ("step", "error"),
+    ("step", "error", "flags"),
     [
-        ((0, 0, 3), b"invalid packed right operand"),  # The add refers to its own output.
-        ((5, 0, 5), b"packed rotation needs another key"),
-        ((0, 0, 1), b"packed output did not reach the refresh entry"),
+        ((0, 0, 3), b"invalid packed right operand", ()),  # The add refers to its own output.
+        ((5, 0, 5), b"packed rotation needs another key", ()),
+        ((0, 0, 1), b"packed output did not reach the refresh entry", ()),
+        ((0, 0, 1), b"packed output did not reach the refresh entry", ("--resident-kv",)),
     ],
 )
-def test_packed_plan_rejects_unadmitted_arithmetic_before_ack(step, error):
+def test_packed_plan_rejects_unadmitted_arithmetic_before_ack(step, error, flags):
     from struct import pack
     from tempfile import TemporaryFile
 
@@ -82,7 +95,7 @@ def test_packed_plan_rejects_unadmitted_arithmetic_before_ack(step, error):
     with TemporaryFile() as plan:
         plan.write(pack("<4H", 1, *step))
         plan.seek(0)
-        command = [str(probe), "refresh-evaluator-v1", str(plan.fileno()), "--packed-inputs"]
+        command = [str(probe), "refresh-evaluator-v1", str(plan.fileno()), "--packed-inputs", *flags]
         if sys.platform == "linux":
             command = _limited_command(command, 7)
         result = subprocess.run(command, input=b"", capture_output=True, pass_fds=(plan.fileno(),), timeout=10)

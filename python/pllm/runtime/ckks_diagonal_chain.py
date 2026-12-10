@@ -8,7 +8,7 @@ from itertools import repeat
 import numpy as np
 
 from .ckks_diagonal_attention import FEATURES, POSITIONS
-from .ckks_reference import packed_diagonal_linear, sum_rotated
+from .ckks_reference import packed_diagonal_linear, square_chain_base_correction, sum_rotated
 from .ckks_softmax import NEXUS_DENOMINATOR, THOR_EXP, polynomial, reciprocal, repeated_square
 from .seal_frames import validate_frame
 
@@ -122,17 +122,12 @@ def _layout(ordinal):
     return active, mask
 
 
-def _nexus_base_scale(context, active, mask):
-    # Snapping each squared ciphertext back to 2**40 multiplies its decoded
-    # value by 2**40 / dropped_prime. Fold the reciprocal geometric product
-    # into the base using only public parameters. Skip the initial Q·K level.
-    level = context.first_context_data().next_context_data()
-    correction = 0.0
-    for step in range(1, NEXUS_DENOMINATOR.bit_length()):
-        prime = level.parms().coeff_modulus()[-1].value()
-        correction += math.log(prime / 2**40) / 2**step
-        level = level.next_context_data()
-    return np.where(mask, math.exp(correction) * (NEXUS_ROW_SCALE / active) ** (1 / NEXUS_DENOMINATOR), 0)
+def _nexus_base_scale(active, mask, correction):
+    return np.where(mask, correction * (NEXUS_ROW_SCALE / active) ** (1 / NEXUS_DENOMINATOR), 0)
+
+
+def seal_nexus_base_correction(context):
+    return square_chain_base_correction(context, NEXUS_DENOMINATOR.bit_length() - 1, input_depth=1)
 
 
 def output_projection_terms(rows, slots):
@@ -155,7 +150,7 @@ def _finish_context(a, context, rows, projected):
     return a.multiply_plain(context, _repeat(a, mask.astype(float)))
 
 
-def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False):
+def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False, base_correction=1.0):
     rows, _ = SHAPES[ordinal]
     active, mask = _layout(ordinal)
     product = a.multiply(query, key)
@@ -165,7 +160,7 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False):
     del product
     if nexus:
         # Q already carries the public base scale and a zero on masked lanes.
-        base = a.add_plain(scores, _repeat(a, _nexus_base_scale(a.context, active, mask)))
+        base = a.add_plain(scores, _repeat(a, _nexus_base_scale(active, mask, base_correction)))
         weights = repeated_square(a, base)
         iterations = NEXUS_RECIPROCAL_ITERATIONS
     else:
@@ -191,7 +186,7 @@ def add_residual(arithmetic, projected, load):
 
 
 def pack_attention_operands(query, key, value, scaling, *, ordinal, slots,
-                            nexus=False, resident=False, context=None):
+                            nexus=False, resident=False, base_correction=1.0):
     rows, prefix = SHAPES[ordinal]
     first = prefix - rows if resident else 0
     if (query.shape != (rows, FEATURES) or key.shape != (prefix - first, FEATURES)
@@ -204,7 +199,7 @@ def pack_attention_operands(query, key, value, scaling, *, ordinal, slots,
     packed_keys = key if resident else key - key[0]
     if nexus:
         divisor = math.sqrt(NEXUS_DENOMINATOR)
-        q = q * (_nexus_base_scale(context, *_layout(ordinal)) / divisor)
+        q = q * (_nexus_base_scale(*_layout(ordinal), base_correction) / divisor)
         packed_keys = packed_keys / divisor
     else:
         q = q / 2
@@ -215,6 +210,10 @@ def pack_attention_operands(query, key, value, scaling, *, ordinal, slots,
     k = np.pad(packed_keys.T, padding)[:, _KEY]
     v = np.pad(value.T, padding)[:, _KEY]
     return tuple(_pack_plane(plane, slots) for plane in (q, k, v))
+
+
+def pack_attention_anchor(key, slots):
+    return _pack_plane(key[:, None, None], slots)
 
 
 class EncryptedDiagonalAttention:
@@ -236,14 +235,15 @@ class EncryptedDiagonalAttention:
         first = prefix - rows if self.resident_cache else 0
         q, k, v = pack_attention_operands(
             query, key, value, scaling, ordinal=ordinal, slots=self.client.encoder.slot_count(),
-            nexus=self.nexus, resident=self.resident_cache, context=self.client.context if self.nexus else None,
+            nexus=self.nexus, resident=self.resident_cache,
+            base_correction=seal_nexus_base_correction(self.client.context) if self.nexus else 1.0,
         )
         residual = None if residual_input is None else _packed_residual(self.client, residual_input, rows)
         try:
             request = self.client.request(q, unit_bound=False)
             operands = [self.client.encrypt_frame(x) for x in (k, v)]
             if self.resident_cache and first == 0:
-                operands.append(self.client.encrypt_frame(_repeat(self.client, key[0, :, None, None])))
+                operands.append(self.client.encrypt_frame(pack_attention_anchor(key[0], self.client.encoder.slot_count())))
             request = b"".join((request, *operands))
             del operands
             if residual is not None:

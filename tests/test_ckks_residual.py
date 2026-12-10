@@ -151,8 +151,8 @@ def test_invalid_serialized_residual_retires_after_projection(monkeypatch, tmp_p
         resources.append(ref(anchor))
         return anchor
 
-    def project(arithmetic, query, key, value, *, ordinal, nexus, projected):
-        assert ordinal == 0 and projected and not nexus
+    def project(arithmetic, query, key, value, *, ordinal, nexus, projected, base_correction):
+        assert ordinal == 0 and projected and not nexus and base_correction == 1.0
         result = ckks.packed_diagonal_linear(arithmetic, value, ((0, 0.5),))
         assert arithmetic.level(result) == 0
         resources.extend((ref(key), ref(result)))

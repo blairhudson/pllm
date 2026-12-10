@@ -8,6 +8,7 @@ class Capability(Enum):
     RESIDUAL_ADD = "residual-add"
     PACKED_PUBLIC_PROJECTION = "packed-public-projection"
     PACKED_ATTENTION = "packed-attention"
+    RESIDENT_ENCRYPTED_KV = "resident-encrypted-kv"
     REAL_REFRESH = "real-refresh"
     CKKS_TO_FHEW = "ckks-to-fhew"
     FHEW_TO_CKKS = "fhew-to-ckks"

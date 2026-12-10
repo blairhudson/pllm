@@ -139,7 +139,7 @@ def _collect(client, evaluator, fixture, deadline, monitor):
     return output
 
 
-def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None,
+def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
               timeout=90, resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
@@ -149,6 +149,10 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         if reduced or projection_rotation is not None:
             raise ValueError("packed plans use the full-size refresh profile")
         mode.append("--packed-inputs")
+    if resident_kv:
+        if packed_plan is None:
+            raise ValueError("resident KV requires an admitted packed plan")
+        mode.append("--resident-kv")
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
     monitor = None
