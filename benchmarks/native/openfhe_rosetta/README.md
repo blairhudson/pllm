@@ -52,6 +52,35 @@ On macOS arm64 the serial Release probe built against the installed pin.
 0.49 s elapsed, 137,625,600 bytes peak RSS, zero reported swaps. This
 measures parameter construction only.
 
+### Exact-data row switch control
+
+`pllm_openfhe_row_parity` is a separate target. It links the pinned static
+OpenFHE library and calls the dense `LWEEncryptionScheme::KeySwitch` and
+`SwitchCTtoqn` overloads with a `ConstLWESwitchingKey` and `qKS=2^35`.
+It checks that the 32-bit fast path is ineligible and observes native
+intermediate words above `UINT32_MAX`. The deterministic public fixture
+uses three source and two destination mask coefficients, with the pinned
+54-bit source prime, base 32, seven full digits and final modulus 4096.
+No key generation, CKKS context, training checkpoint or bootstrap runs.
+
+For 659 inputs, including every reachable row, end-of-range words and
+final modulus half-ties, it compares packed and native dense arithmetic
+against a direct row-sum oracle and exact integer rounding at both
+modulus switches. The fixture packs rows into bytes in memory; the
+Python file-backed reader and native sampler integration are separate.
+The `--short-row` fault removes the final byte and selects that row
+after a prior successful read. It must exit 1, leave stdout empty and
+emit `short packed row read` on stderr.
+
+Stock source modulus switching uses binary64. At source coefficient
+`9007199254964224`, the exact mapped word is `17179869184`; pinned
+rounding is predicted to yield `17179869185`. The fixture checks this
+known discrepancy separately, including its effect on the complete
+switch: exact `[1,1575,235]`, pinned `[1,1183,2175]`. Cohort parity
+cannot qualify a replacement for all source coefficients. A genuine
+switch must define its rounding policy explicitly and account for the
+effect on the numeric contract.
+
 ### Whole-process allocation quote
 
 OpenFHE source pin: `b59e1f291965f14fbee5172cd83a20f5b856204f`,
