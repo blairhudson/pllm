@@ -389,8 +389,38 @@ The dense generated Python mock completed 13,874 rows in 18.84 s
 ordinal/tag metadata), including staging, both exact word paths and
 mock terminal framing. A smaller mock refused the final consumed row
 after 335 authenticated reads and passed both early refusal arms.
-These timings exclude native sampling, forward export and rotation;
-full-return native wall time, peak RSS and noise remain unmeasured.
+These mock timings exclude native sampling, forward export and rotation.
+
+Native evidence for exact `5233b299`: configured in 0.26 s / 28.84
+MiB, built serial CMake 3.31.10 Release in 11.77 s / 1,362.22 MiB,
+and built Rust 1.85.1 Release (`--locked --offline -j1`) in 45.35 s /
+883.22 MiB. RSS is Darwin sampled process-group RSS.
+
+| Arm | Wall time | Peak group RSS | Issued rows | Raw records | Logical packed | Ordinal/tag payload |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Positive | 24.72 s | 1,164.38 MiB | 13,859 | 144,854,268 B | 79,190,326 B | 498,924 B |
+| Late row | 24.67 s | 1,171.17 MiB | 13,858 | 144,843,816 B | 79,184,612 B | 498,888 B |
+| Wrong selected set | 18.95 s | 1,165.14 MiB | 13,902 | 145,303,704 B | 79,436,028 B | 500,472 B |
+| Replay | 4.10 s | 1,161.66 MiB | 0 | 0 B | 0 B | 0 B |
+
+The positive arm matched the complete selected set and all 1,306
+Q25 words before the single client opening passed the private
+±2,048-unit gate. The late arm rejected ordinal 444,289 after
+13,857 authenticated reads. The malformed set was refused before
+backing access; replay was refused before any row issuance. Each
+refusal exited 1 with empty public stdout and no terminal frame or
+opening.
+
+The sampled backing-growth spans were 14.69 s, 15.15 s and 15.07 s
+for positive, late and set. These cover overlapping sampling and
+packing; sampler-only time was not instrumented. Peak sampled
+packed allocation was 84,762,624 B, 84,893,696 B and 83,943,424 B
+respectively, distinct from logical packed size. Peak sampled total
+fixture allocation was 420,478,976 B (late); replay staged no packed
+backing. All roles retired and the fixtures, disposable builds and
+detached checkout were removed. All 355 OpenFHE install hashes
+matched. Pressure stayed normal and swapouts remained at
+92,303,281. Logs: `target/rosetta-return-native.gz6lulcl/`.
 
 ## Admission blocker
 
