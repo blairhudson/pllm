@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -9,6 +10,7 @@ namespace {
 constexpr std::size_t N = 2048;
 constexpr std::size_t Width = 2 * N;
 constexpr std::size_t Coordinates = 32;
+constexpr std::size_t FullCoordinates = 1305;
 constexpr uint64_t Q = 18014398509404161;
 constexpr int64_t Half = 1 << 17;
 constexpr int64_t Base = 2 * Half;
@@ -247,18 +249,23 @@ void append(std::vector<char>& transcript, uint64_t value) {
 std::vector<char> compare() {
     std::array<unsigned char, 32> header{};
     read_exact(header);
-    const std::array<unsigned char, 8> magic{'R', 'C', 'R', 'T', '3', '2', 1, 0};
-    for (std::size_t k = 0; k < magic.size(); ++k)
-        if (header[k] != magic[k])
-            throw std::runtime_error("invalid request version");
+    const std::array<unsigned char, 8> dense_magic{'R', 'C', 'R', 'T', '3', '2', 1, 0};
+    const std::array<unsigned char, 8> full_magic{'R', 'C', 'R', 'T', 'F', 'W', 1, 0};
+    const bool full = std::equal(full_magic.begin(), full_magic.end(), header.begin());
+    if (!full && !std::equal(dense_magic.begin(), dense_magic.end(), header.begin()))
+        throw std::runtime_error("invalid request version");
+    const auto coordinates = full ? FullCoordinates : Coordinates;
     if (word(header.data() + 8) != N || word(header.data() + 16) != Q
-        || word(header.data() + 24) != Coordinates)
+        || word(header.data() + 24) != coordinates)
         throw std::runtime_error("wrong geometry");
-    std::array<unsigned char, Coordinates * 8> shifts{};
-    read_exact(shifts);
-    for (std::size_t k = 0; k < Coordinates; ++k)
-        if (word(shifts.data() + 8 * k) >= Width)
+    std::array<uint64_t, FullCoordinates> shifts{};
+    for (std::size_t k = 0; k < coordinates; ++k) {
+        std::array<unsigned char, 8> encoded{};
+        read_exact(encoded);
+        shifts[k] = word(encoded.data());
+        if (shifts[k] >= Width)
             throw std::runtime_error("noncanonical shift");
+    }
     Pair acc{};
     for (auto& poly : acc) {
         std::array<unsigned char, N * 8> encoded{};
@@ -271,13 +278,20 @@ std::vector<char> compare() {
     Convolution<P2, 244412522> conv2;
     const Recombine recombine;
     std::vector<char> transcript;
-    transcript.reserve((Coordinates * 2 * N + N + 1) * 8);
-    for (std::size_t i = 0; i < Coordinates; ++i) {
+    transcript.reserve(((full ? 3 : Coordinates) * 2 * N + N + 1) * 8);
+    const auto append_state = [&] {
+        for (const auto& poly : acc)
+            for (const auto value : poly)
+                append(transcript, value);
+    };
+    for (std::size_t i = 0; i < coordinates; ++i) {
+        if (full && i + 1 == coordinates)
+            append_state();  // Last checkpoint input.
         const auto digits = decompose(acc);
         conv0.prepare(digits);
         conv1.prepare(digits);
         conv2.prepare(digits);
-        const auto shift = word(shifts.data() + 8 * i);
+        const auto shift = shifts[i];
         for (std::size_t branch = 0; branch < 2; ++branch) {
             const auto rows = read_rows(i, branch);
             const auto r0 = conv0.multiply(rows), r1 = conv1.multiply(rows), r2 = conv2.multiply(rows);
@@ -287,9 +301,8 @@ std::vector<char> compare() {
                     delta[lane][k] = recombine(r0[lane][k], r1[lane][k], r2[lane][k]);
             apply(acc, delta, branch ? (Width - shift) % Width : shift);
         }
-        for (const auto& poly : acc)
-            for (const auto value : poly)
-                append(transcript, value);
+        if (!full || i == 0 || i + 1 == coordinates)
+            append_state();
     }
     if (std::cin.peek() != std::char_traits<char>::eof() || !std::cin.eof() || std::cin.bad())
         throw std::runtime_error("expected exact request EOF");

@@ -1,6 +1,7 @@
 # ROSETTA exact CRT comparator spike
 
-Generated, dense 32-coordinate fixture only. The C++17 executable has no
+Generated dense 32-coordinate fixture and opt-in full-width calibration.
+The C++17 executable has no
 evaluator includes, libraries, or state. It independently decomposes the
 pre-update accumulator, performs linear DIF/DIT convolution under three
 auxiliary primes, folds the high half with a minus sign, then lifts via
@@ -13,7 +14,7 @@ Twice the resulting bound is `38685626227501007823175680`, strictly below
 CRT modulus `471064322751194440790966273`. Prime products fit in `uint64_t`;
 the lift uses `unsigned __int128` and checks the centered bound.
 
-The little-endian input binds a version, fixed geometry, pinned ring
+The little-endian 32-coordinate input declares a version, fixed geometry, pinned ring
 modulus, 32 canonical shifts, and the initial accumulator. Each of 256
 fixed-size rows carries an ordinal and CRC-32 over the ordinal and
 coefficients. CRC-32 detects fixture corruption; it is not authentication.
@@ -99,3 +100,62 @@ Free plus inactive memory before the arms was 12,151,865,344 B and free
 disk was 36,217,421,824 B. Pressure stayed normal and swapouts unchanged
 at 92,303,281. All processes and fixtures retired; detached source and
 build removal took 0.243 s. Logs: `target/rosetta-crt-native.j32_ozc9/`.
+
+## Future full-width calibration packet
+
+`--full` uses separate `RCRTFW` magic and exactly 1,305 coordinate
+records / 10,440 rows. The comparator reads every row once and stages
+only the first output and the last input/output states, plus the final
+extraction. Python rereads the two endpoint row batches for the unchanged
+schoolbook checkpoints. A separate full Python NTT pass over the same
+file checks every emitted state word and all extraction words; it runs
+only for validation.
+
+With separate native authorization, run once per arm from a clean
+detached commit using CMake 3.31.10 (use its installed absolute path if
+needed), under the existing 180 s / 3 GiB per-arm limits:
+
+```sh
+(
+set -e
+build=$(mktemp -d "$PWD/target/rosetta-crt-full-build.XXXXXXXX")
+trap 'rm -rf "$build"' EXIT
+cmake -S benchmarks/native/rosetta_exact_oracle -B "$build" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$build" --target pllm_rosetta_exact_oracle --parallel 1
+/usr/bin/time -l .venv/bin/python -m benchmarks.research.rosetta_crt_oracle_fixture \
+    --oracle "$build/pllm_rosetta_exact_oracle" --full
+for fault in late-crc trailing; do
+    /usr/bin/time -l .venv/bin/python -m benchmarks.research.rosetta_crt_oracle_fixture \
+        --oracle "$build/pllm_rosetta_exact_oracle" --full --fault "$fault"
+done
+)
+```
+
+The positive arm prints fixture generation, serialized handoff
+(encode, CRC, buffered write/flush), comparator wall including launch and
+I/O, endpoint schoolbook including reads, validation-only full NTT,
+cleanup, and whole-arm wall separately. Compare **handoff + comparator +
+endpoint schoolbook** against **39.165 s**. That target leaves 5 s of other
+integration overhead within the existing 25% planning margin. No random
+fixture generation or full Python NTT belongs in the standalone oracle
+score. Both still count against the live calibration deadline. The
+32-coordinate measurements scale to approximately 112 s for the whole
+positive arm; this is a calibration planning estimate, not an admission
+gate or a full-width timing result.
+
+The positive request is 342,266,440 B: one file write and one complete
+comparator read. Schoolbook reads 524,480 B across two positioned batches,
+and full NTT rereads at most one request's worth. Comparator stdout is
+114,696 B; the fault arms read through the final row and emit no stdout
+(the trailing arm adds one input byte). CRC-32 is fixture corruption
+detection. Faults require exit 1 and row 10,439 for CRC or exact-EOF
+diagnostics for trailing input. No arm holds a second backing file.
+
+Allow 512 MiB for simultaneous fixture/cache residency, separate from the
+3 GiB aggregate RSS cap, and at least 1 GiB free disk for the fixture and
+disposable build. Before launch and before each arm, check normal pressure,
+at least 3.5 GiB free plus inactive memory, and free disk. During each arm
+sample group and comparator RSS, pressure, swapouts and fixture allocation;
+abort on a cap breach, nonnormal pressure, or swapout growth. Check exact
+role, backing, build and checkout retirement before release. Do not retry
+an unchanged unexpected failure.
