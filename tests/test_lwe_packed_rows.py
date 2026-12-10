@@ -1,0 +1,144 @@
+from dataclasses import replace
+from itertools import product
+
+import pytest
+
+from benchmarks.research.lwe_key_switch_rows import Geometry, switch_at_same_modulus
+from benchmarks.research.lwe_packed_rows import (
+    Binding,
+    Layout,
+    Limits,
+    PackedRows,
+    publish_rows,
+    write_rows,
+)
+
+
+BINDING = Binding(1, b"a" * 32, b"b" * 32, Geometry(3, 2, 32, 4))
+LIMITS = Limits(file_bytes=4096, row_bytes=80, tag_bytes=2048)
+
+
+class DenseRows:
+    geometry = BINDING.geometry
+
+    def read(self, coordinate, position, digit):
+        # Canonical public fixture with a partial top position; no generator secrets.
+        return (
+            (31 + 13 * coordinate + 7 * position - digit) % 32,
+            (11 * coordinate + 23 * position + 17 * digit) % 32,
+            (26 + coordinate + position + digit) % 32,
+        )
+
+
+def fixture_rows():
+    dense = DenseRows()
+    return (
+        dense.read(coordinate, position, digit)
+        for coordinate in range(3)
+        for position, extent in enumerate((4, 4, 2))
+        for digit in range(1, extent)
+    )
+
+
+def test_backing_matches_dense_for_every_fixture_mask(tmp_path):
+    dense = DenseRows()
+    with publish_rows(tmp_path, BINDING, LIMITS, fixture_rows()) as backing:
+        for mask in product(range(32), repeat=3):
+            body = (7 * mask[0] + mask[2]) % 32
+            assert switch_at_same_modulus(backing, mask, body) == switch_at_same_modulus(
+                dense, mask, body
+            )
+        with pytest.raises(ValueError, match="nonexistent row"):
+            backing.read(0, 2, 2)
+    with pytest.raises(ValueError, match="retired"):
+        backing.read(0, 0, 1)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.fixture
+def backing_file(tmp_path):
+    path = tmp_path / "rows"
+    with path.open("xb") as output:
+        manifest = write_rows(output, BINDING, LIMITS, fixture_rows())
+    return path, manifest
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"epoch": 2},
+        {"source_id": b"c" * 32},
+        {"target_id": b"c" * 32},
+        {"geometry": replace(BINDING.geometry, base=8)},
+    ],
+)
+def test_rejects_wrong_manifest_binding(backing_file, change):
+    path, manifest = backing_file
+    with path.open("rb") as reader:
+        with pytest.raises(ValueError, match="manifest binding mismatch"):
+            PackedRows(reader.fileno(), manifest, replace(BINDING, **change), LIMITS)
+
+
+def test_rejects_modified_file_descriptor_and_writable_handle(backing_file):
+    path, manifest = backing_file
+    with path.open("r+b") as writer:
+        with pytest.raises(ValueError, match="invalid row backing file"):
+            PackedRows(writer.fileno(), manifest, BINDING, LIMITS)
+        writer.seek(8)
+        writer.write(b"\x02")  # Change on-disk epoch without altering the trusted manifest.
+    with path.open("rb") as reader:
+        with pytest.raises(ValueError, match="invalid row backing file"):
+            PackedRows(reader.fileno(), manifest, BINDING, LIMITS)
+
+
+@pytest.mark.parametrize("fault", ["truncate", "mutate", "swap"])
+def test_late_corruption_does_not_publish_partial_result(backing_file, fault):
+    path, manifest = backing_file
+    layout = Layout.checked(BINDING, LIMITS)
+    with path.open("rb") as reader:
+        backing = PackedRows(reader.fileno(), manifest, BINDING, LIMITS)
+        with path.open("r+b") as writer:
+            last = layout.file_bytes - layout.row_bytes
+            writer.seek(last)
+            if fault == "truncate":
+                writer.truncate(layout.file_bytes - 1)
+            elif fault == "mutate":
+                original = writer.read(1)[0]
+                writer.seek(last)
+                writer.write(bytes((original ^ 1,)))
+            else:
+                writer.seek(last - layout.row_bytes)
+                neighbor = writer.read(layout.row_bytes)
+                writer.write(neighbor)
+        assert backing.read(0, 0, 1) == DenseRows().read(0, 0, 1)
+        published = []
+        message = "short row read" if fault == "truncate" else "row authentication mismatch"
+        with pytest.raises(ValueError, match=message):
+            published.append(switch_at_same_modulus(backing, (1, 0, 16), 0))
+        assert published == []
+
+
+@pytest.mark.parametrize("modulus", [2, 31, 32, 257, 2**35, 2**64 - 1])
+def test_exact_packing_matches_independent_bit_oracle(modulus):
+    binding = replace(BINDING, geometry=Geometry(1, 3, modulus, modulus))
+    wide = Limits(file_bytes=2**80, row_bytes=80, tag_bytes=2**80)
+    # Keep backing geometry tiny even when the words need 64 bits.
+    layout = Layout.checked(replace(binding, geometry=replace(binding.geometry, base=2)), wide)
+    words = (modulus - 1, 0, modulus // 2, 1)
+    expected = sum(word << (layout.bits * i) for i, word in enumerate(words))
+    encoded = layout.pack(words)
+    assert encoded == expected.to_bytes(layout.row_bytes, "little")
+    assert layout.unpack(encoded) == words
+
+
+def test_generation_inventory_or_budget_failure_retires_stage(tmp_path):
+    with pytest.raises(ValueError, match="missing row"):
+        with publish_rows(tmp_path, BINDING, LIMITS, ()):
+            pytest.fail("partial backing published")
+    with pytest.raises(ValueError, match="extra row"):
+        with publish_rows(tmp_path, BINDING, LIMITS, (*fixture_rows(), None)):
+            pytest.fail("overlong backing published")
+    with pytest.raises(ValueError, match="exceeds limits"):
+        with publish_rows(tmp_path, BINDING, replace(LIMITS, tag_bytes=671), fixture_rows()):
+            pytest.fail("overbudget backing published")
+    assert list(tmp_path.iterdir()) == []

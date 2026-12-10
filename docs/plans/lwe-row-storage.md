@@ -74,8 +74,10 @@ untrusted co-tenants. Keep backing lifetime, permissions, and deletion
 under the evaluation-key owner. Generation and transfer must avoid
 making a second whole file or populating a whole-file page cache.
 
-**Choose seeded masks** for lowest host residency, conditional on
-cryptographic review. Start with one independently random 256-bit public
+**Implement immutable expanded rows first:** the storage change preserves
+every sampled STD128 row. Seeded masks remain research-only pending
+independent cryptographic review. The hypothetical seeded design starts
+with one independently random 256-bit public
 seed per table/epoch; independently seeded records would retain 16.95 MiB
 including bodies. Use a versioned, length-framed SHAKE256 domain binding
 the manifest and `(i,j,d)`. Separate this domain and seed from secret
@@ -128,6 +130,102 @@ and bit-packed literal row bodies. It covers all 32³ input masks at modulus 32,
 including skipped zeros and the partial top digit, compares ciphertext
 words against independent dense indexing/sums, and rejects a short row.
 The control does not generate encrypted material or claim native parity.
+
+### Immutable packed backing implementation
+
+[`lwe_packed_rows.py`](../../benchmarks/research/lwe_packed_rows.py)
+implements a bounded Python reference for the expanded-file path. It
+accepts canonical `a...,b` rows from an iterator, consumes them in
+coordinate/position/digit order and stores each in a fixed-width
+LSB-first record. Records round up to a whole byte; unused high bits
+are zero. The fixed little-endian 112-byte `PLLMKSR1` header binds schema,
+epoch, 32-byte source and target IDs, dimensions, modulus and radix.
+Digit extents and checked offsets derive from the header geometry. A
+trusted manifest supplies the expected binding and one SHA-256 digest
+per row over `header || ordinal_u64_le || record`. Digests are held
+apart from the file to prevent rewriting a row together with its
+authenticator. A separate role deployment would authenticate this
+manifest through its existing key channel; the Python control uses a
+trusted in-process manifest.
+
+The publisher creates a private temporary file, writes sequentially
+without a dense backing or Python buffered writer, closes the writer,
+pins one read-only descriptor, and unlinks the file before evaluation.
+Reads use bounded `pread`; file identity never depends on reopening by
+path. Each row is length- and digest-checked before use. Corruption
+after a valid earlier row leaves only local scratch; no result is
+published. Descriptor validation rejects writable files, wrong length
+or header, wrong epoch/keys/geometry, and oversized layouts before use.
+The owner retires the accessor when the descriptor's scope ends.
+
+Pinned-profile quote for this layout:
+
+- File: **2,539,393,136 bytes** including header, with **14,221,312 bytes**
+  of in-memory digest directory. At publication the mutable builder and
+  immutable directory can overlap: charge **28,442,624 bytes** once,
+  plus current/next rows, packing, hash state, read and accumulators.
+  No dense or second file backing is assumed. The earlier scratch quote
+  remains and a further 1 MiB is provisioned for these row buffers and
+  metadata (native plan; Python object RSS is unqualified).
+- Selector process provision after replacement: **4.27 GiB**, or
+  **5.34 GiB with 25% margin**, before model or separate roles. This
+  sums worst generation directory overlap and evaluation provisions.
+- Buffered I/O admits up to **2.365 GiB** of additional host file/dirty
+  cache. The same file passes directly from writer to reader, so those
+  are the same pages, with no credit for eviction, no second staging
+  file, and no claim about filesystem ancillary/kernel allocations.
+  Combined planning subtotal with margin on both is **8.30 GiB host
+  pressure**, separate from process RSS. A split client/provider
+  transfer must charge concurrent source/destination cache (up to
+  4.73 GiB extra for these two files alone), both process peaks, and
+  queued buffers unless measured/proven otherwise. The 8 GiB trained
+  RSS cap and independent host headroom/pressure limits remain.
+
+### Small native parity slot
+
+Add a separate `pllm_openfhe_lwe_row_parity` target to the existing
+probe CMake project. Link the pinned serial, 64-bit OpenFHE install
+only for the dense oracle; do not invoke any parameter/key setup that
+generates secrets or material. The target uses public arithmetic
+fixture rows and constructs `LWESwitchingKeyImpl` directly from the
+fixture's nested `A[i][digit-1][position]` and `B` vectors. It uses
+`LWECryptoParams` and `LWECiphertextImpl` directly, then calls
+`LWEEncryptionScheme::KeySwitch` with these deterministic words.
+
+1. For `(N,n,qKS,radix)=(3,2,32,4)`, use the Python test fixture
+   exactly and scan all 32³ masks. Compare three native paths word for
+   word: pinned dense oracle, dense through the new row accessor, and
+   packed-file through the same accessor/arithmetic. Use row order and
+   format above; verify a partial top digit, zero digits, and modulo
+   wrap. For `(3,2,2^35,32)`, use deterministic public rows spanning
+   35 bits and compare fixed cases with max residues, one nonzero
+   digit at each position, and all digits populated. Also compare the
+   complete `ModSwitch(qKS) → KeySwitch → ModSwitch(qOut)` sequence
+   for that fixture with `qOut=4096`, passing `ModSwitch` through the
+   same pinned implementation on both paths so the parity target tests
+   substitution without changing rounding.
+2. For the packed path, inject a header epoch mismatch, manifest
+   descriptor mismatch, altered/swapped row and a short last row.
+   Make at least one valid earlier row readable, then verify the
+   enclosing switch refuses without exporting any output. Use
+   read-only `pread`, fixed checked limits (1 MiB total fixture files
+   and 1 MiB tags), and one thread. Neither full STD128 generation nor
+   native key custody is exercised.
+3. In an exclusive short slot after source review, configure against
+   the existing install and build only the parity target:
+
+   ```sh
+   cmake -S benchmarks/native/openfhe_rosetta -B target/openfhe-lwe-row-parity \
+     -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/target/openfhe-v1.6.1/install"
+   cmake --build target/openfhe-lwe-row-parity --target pllm_openfhe_lwe_row_parity --parallel 1
+   /usr/bin/time -l target/openfhe-lwe-row-parity/pllm_openfhe_lwe_row_parity
+   ```
+
+   Proposed slot: 120 seconds, serial, no downloads, keygen, checkpoint
+   or model. Require exact word parity and every refusal, record RSS
+   and swaps; do not use this run to admit the full-size path. The
+   pinned `BTKeyGen`/bootstrap accessor integration and full allocation
+   qualification remain separate gates.
 
 ## Minimum odd-prime graph interface
 
