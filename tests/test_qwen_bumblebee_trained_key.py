@@ -2426,8 +2426,8 @@ def _run_radix_floor_join(case, monkeypatch, x, gamma, sources, ids, resources):
                         owner.tensors()
                     assert owner._next == 5
                     for current, original, saved in zip(owner._cache.tensors(), resident[r], prior[r], strict=True):
-                    if current is not original or not np.array_equal(current.values, saved):
-                        raise ValueError("radix refusal changed prior resident K/V")
+                        if current is not original or not np.array_equal(current.values, saved):
+                            raise ValueError("radix refusal changed prior resident K/V")
         finally:
             for endpoint in pending.values():
                 endpoint.cancel()
@@ -2688,6 +2688,12 @@ def test_pinned_radix_refuses_before_provisioning(fault, tmp_path, monkeypatch):
         x = x[:-1]
     if fault == "domain":
         x[0, 0] = 2**16
+    if fault == "score-bound":
+        # Saturate both balanced weight digits across every input lane.
+        # Each limb dot fits BFV and each wide lane fits the floor contract,
+        # but summing the 64 floored lane products cannot fit signed ring64.
+        for weights, _ in (q, k):
+            weights.fill(np.float32(1 / 16))
     if fault in ("k-plane", "q-plane"):
         original = wide.Codebook.encode
         calls = []
@@ -2700,9 +2706,6 @@ def test_pinned_radix_refuses_before_provisioning(fault, tmp_path, monkeypatch):
             return low, high
 
         monkeypatch.setattr(wide.Codebook, "encode", encode)
-
-    def refuse_bound(*args, **kwargs):
-        raise ValueError("signed score bound refusal")
 
     def no_dealer(*args, **kwargs):
         pytest.fail("radix provisioning entered after invalid admission")
@@ -2719,8 +2722,6 @@ def test_pinned_radix_refuses_before_provisioning(fault, tmp_path, monkeypatch):
 
     monkeypatch.setattr(trained, "_bounded_checkpoint", source)
     monkeypatch.setattr(shared_mpc, "ReferenceDealer", no_dealer)
-    if fault == "score-bound":
-        monkeypatch.setattr(handoff, "signed_qk_code_bound", refuse_bound)
     if fault == "bfv-bound":
         monkeypatch.setattr(trained, "MODULUS", 3)
 
@@ -2738,7 +2739,7 @@ def test_pinned_radix_refuses_before_provisioning(fault, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match={
         "digest": "independently attested pin", "swap-qk": "geometry", "row-shape": "geometry",
         "domain": "RMSNorm domain", "k-plane": "activation planes", "q-plane": "activation planes",
-        "bfv-bound": "signed BFV range", "score-bound": "signed score bound refusal",
+        "bfv-bound": "signed BFV range", "score-bound": "QK signed accumulator bound exceeds its ring",
         "entry-veto": "resource scope veto", "source-veto": "resource scope veto",
         "admission-veto": "resource scope veto",
     }[fault]):
@@ -2749,6 +2750,14 @@ def test_pinned_radix_refuses_before_provisioning(fault, tmp_path, monkeypatch):
     if fault == "admission-veto":
         expected.append("observe")
     assert events == expected
+
+
+def test_generated_radix_floor25_exercises_both_query_planes():
+    from examples.benchmarks import qwen_bumblebee_qk_precision as precision
+
+    x, gamma, sources = precision._fixture()
+    _, _, _, prepared = _prepare_radix_floor25(x, gamma, sources, (b"p" * 32, b"s" * 32, b"r" * 32))
+    assert all(np.any(plane) for plane in prepared[-1][1])
 
 
 @pytest.mark.parametrize("case", ["score", "late-cohort"])

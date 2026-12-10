@@ -2516,9 +2516,19 @@ cohort cancellation and no-report handoff gates are reused. Source-only
 regressions define digest and geometry substitution, invalid K/Q planes,
 BFV and ring bound refusal, resource veto before source or material issue,
 and generated success/fault with different Q/K units. These definitions
-are unexecuted. Launcher review and fresh authorization are still needed
-before any pinned execution; neither protected trained parity nor
-separate-process custody is qualified here.
+now pass in the same lightweight three-file selection documented above:
+**205 passed, 7 skipped, 28 deselected**, with
+`PLLM_TEST_BUMBLEBEE_PINNED_RADIX_QK=0`. The ring refusal uses dense
+generated Q/K weights with both radix digits saturated: BFV limb and
+wide-lane certificates admit, the real signed ring64 score certificate
+rejects, and the dealer tripwire stays uncalled. Separate coverage checks
+both generated Q activation planes are nonzero. The rollback check
+compares every prior local K/V tensor after late refusal. Collection-only
+with the radix opt-ins enabled found six cases across
+`test_live_generated_radix_floor25`, `test_live_pinned_radix_floor25`, and
+`test_live_pinned_trained_wide_packet`; none executed. Pinned launcher
+review and fresh authorization remain required; protected trained parity
+and separate-process custody remain unqualified.
 
 Reproduce the generated aggregate with the verified isolated Python:
 
