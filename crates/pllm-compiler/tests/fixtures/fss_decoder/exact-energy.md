@@ -1014,21 +1014,80 @@ Python spool models I/O bytes, not native work units. Reuse consuming
 native backing before bounded stdout, then retire both children and
 scratch and pass final scope checks before delivering any scalar result.
 
-The missing bridge is the private native admitted-inventory/dtype and
-rotary handoff (`source_shapes` carries shapes, not an approved per-tensor
-dtype map), plus the streamed native decoder wired to actual
-phase-specific leases and the existing scalar terminal. The Python
-reference tests exercise mixed BF16/F32 and multi-frame transfer,
-pre-copy disk refusal, source digest failure, changed dtype/offset/length,
-truncation, trailing data, payload mutation and cancellation. No pinned
-caller, native streaming selector, live quote, or checkpoint-bearing
-command is frozen.
+### Generated supervised native streaming packet
+
+The private libtest child now derives sorted physical shapes and layouts
+from `SourceBuilder::admitted()` and joins them with a closed fixture dtype
+policy (BF16 vectors, F32 matrices). The independently authenticated
+reader checks those exact dtypes against the generated shard header. The
+child also checks its ordered rotary IDs, extents, theta and operation
+attributes against the admitted plan before opening the spool. It
+generates bounded F32 windows using the host-libm formula and reuses
+`append_rotary`. The success assertion compares the final source digest
+with the original fixture's canonical Q12 tensors and F32 rotary bytes.
+
+The reader writes one private `0600` spool and stages a separate 32-byte
+digest after close. Only after successful reader exit and exact-lock
+recheck does the supervisor transfer that digest and locked config to
+the child. The reader and supervisor never build a whole-stream buffer
+on this path. The native child checks exact spool length, scratch device,
+single link, private mode, and descriptor identity in the scope-created
+private directory. It reads bounded headers plus one reusable at-most
+64 KiB payload, hashes the exact bytes it appends, and checks terminal,
+EOF, digest and final descriptor identity before closing and sealing.
+Data appended before a late digest refusal stays private; the draft
+drops without sealing or returning a receipt. This custody protocol
+assumes trusted processes inside the private scratch directory.
+
+The scope holds the existing 256 MiB memory lease and 1 MiB scratch
+lease plus 2 GiB free-space reserve before selecting the generated lock.
+The native funding check charges 2 MiB alongside native ingestion for
+the reader/stream buffers and separately retains 128 MiB for external
+owners. The reader's quoted raw peak must fit 1 MiB; the rotary append
+pair is bounded to 64 KiB combined. The disk check includes one spool
+(`payload + 17*frames + 4`), 64 KiB for control files and filesystem slack,
+and 1,088 logical bytes of native source backing at fixture geometry.
+The native check deducts spool and control charges before funding backing
+and reserve; neither lease is refunded while either child or scratch may
+still be live. These figures are bounds, not measured RSS or allocated
+disk blocks. Successful output is a ≤4 KiB scalar receipt after native
+backing retirement; the scope publishes only after both children and
+scratch retire and final telemetry passes.
+
+The opt-in packet defines expected success (4,037 records, 951 frames,
+25,635,226-byte scan reservation) and fail-closed controls for config
+digest (41), rotary (42), authenticated NaN append (44), same-length late
+payload corruption (45), late file truncation (46) and dtype mismatch
+(47). The separate native continuation control checks a 64 KiB frame
+plus a short BF16 tail and refusal on tail truncation after the first
+append. With a same-frozen-commit release wheel and the installed-runtime
+Darwin preflight above, the exact native selector for later review is:
+
+```sh
+CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=8388608 \
+  /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler --lib exact_energy_generated_streaming_quote -- --ignored --nocapture
+```
+
+Native build and validation are pending. Full width still needs an
+independently pinned per-tensor dtype/physical layout contract
+(`source_shapes` carries shapes, not dtypes), a funded exact-lock caller
+that exchanges that contract before allowing transfer, and pinned
+rotary-head geometry parity against `_rotary_frames`. The native quote terminal
+rejects resolved ownership and non-fixture vocabulary/layout, and the
+supervisor intentionally admits only the synthetic source, 16 KiB shard
+and 32 KiB spool. The full-width path needs its own reviewed private
+terminal binding, bounded control inventory, and actual overlapping disk,
+allocation and native `2^38` work pricing including source-derived
+producer bounds and scan. No checkpoint target or command is enabled.
 
 ```sh
 .venv/bin/python -m pytest -q tests/test_authenticated_safetensors.py \
   tests/test_authenticated_source_file.py tests/test_fss_supervised_quote.py \
   tests/test_bounded_owned_result.py tests/test_benchmark_resource_policy.py \
+  tests/test_benchmark_timeouts.py \
   crates/pllm-compiler/tests/fixtures/fss_decoder/test_exact_energy_reference.py
 ```
 
-324 lightweight tests passed, including 11 new generated spool cases.
+365 lightweight tests passed, including generated spool handoff,
+pre-copy disk refusal and late telemetry withholding.

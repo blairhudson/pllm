@@ -93,11 +93,13 @@ assert origins.splitlines() == [sys.prefix, pllm.__file__]
     )
 
 
-@pytest.mark.parametrize("fault", [
-    None, "memory", "disk", "lock", "reader", "frame", "quote", "cancel", "receipt",
-    "oversize", "late_veto", "scratch_unknown",
-])
-def test_generated_supervised_quote(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize(("streaming", "fault"), [
+    (False, fault) for fault in (
+        None, "memory", "disk", "lock", "reader", "frame", "quote", "cancel", "receipt",
+        "oversize", "late_veto", "scratch_unknown",
+    )
+] + [(True, fault) for fault in (None, "stream_disk", "late_veto")])
+def test_generated_supervised_quote(tmp_path, monkeypatch, streaming, fault):
     monkeypatch.syspath_prepend(str(FIXTURE))
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(ROOT / "python"), str(FIXTURE))))
     import supervised_quote as join
@@ -168,6 +170,9 @@ raw = buf.getvalue()
     receipt = json.dumps(result if fault != "receipt" else result | {"extra": 1}).encode()
     if fault == "oversize":
         receipt = receipt.ljust(join.RESULT_BYTES + 1)
+    legacy = struct.pack("<IIIf", 0, 0, 4, 1.5) + b"done"
+    spool = struct.pack("<IBQIf", 0, 0, 0, 4, 1.5) + b"done"
+    control = hashlib.sha256(spool).digest() if streaming else legacy
     quote_code = f"""
 import os, struct, sys, time
 from pathlib import Path
@@ -183,7 +188,10 @@ assert (int(memory), int(disk), int(device)) == (
 _await_input(path, time.monotonic() + float(budget))
 with path.open("rb") as stream:
     packet = stream.read(32769)
-assert packet == {struct.pack("<I", len(config)) + config + struct.pack("<IIIf", 0, 0, 4, 1.5) + b"done"!r}
+assert packet == {struct.pack("<I", len(config)) + config + control!r}
+if {streaming!r}:
+    assert path.with_name("reader.frames").read_bytes() == {spool!r}
+    assert path.with_name("reader.frames").stat().st_mode & 0o077 == 0
 os.write(1, b"test harness banner must not reach result\\n")
 os.write(3, {receipt!r})
 sys.exit({2 if fault == "quote" else 0})
@@ -207,7 +215,7 @@ sys.exit({2 if fault == "quote" else 0})
 
     def track_launch(owner, factory, args, **kwargs):
         funded()
-        input_path = Path(args[-3] if launched else args[-2])
+        input_path = Path(args[-(4 if streaming else 3)] if launched else args[-2])
         assert not input_path.exists()
         if launched:
             assert psutil.pid_exists(launched[0].pid)
@@ -233,10 +241,11 @@ sys.exit({2 if fault == "quote" else 0})
 
     def run():
         return join.supervise_generated(
-            root, model, pins, {"x": (1,)}, reader=reader,
+            root, model, pins, {"x": ((1,), "F32") if streaming else (1,)}, reader=reader,
             quote=("/bin/sh", "-c", CHILD, "generated-quote", sys.executable, str(quote_script)),
             directory=scratch,
             timeout=10, snapshot=snapshot,
+            stream_backing=(join.SCRATCH_BYTES if fault == "stream_disk" else 0) if streaming else None,
             cancelled=lambda: fault == "cancel" and len(launched) == 2
             and launched[0].stdout.closed,
         )
@@ -251,6 +260,7 @@ sys.exit({2 if fault == "quote" else 0})
             "cancel": "cancelled", "receipt": "scalar receipt differs",
             "oversize": "exceeds byte limit", "late_veto": "observation|pressure",
             "scratch_unknown": "scratch retirement unconfirmed",
+            "stream_disk": "generated streaming disk envelope",
         }
         with pytest.raises((ValueError, RuntimeError, OSError), match=expected[fault]):
             run()

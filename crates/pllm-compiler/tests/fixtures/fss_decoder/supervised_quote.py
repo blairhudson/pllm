@@ -20,6 +20,8 @@ from pllm.runtime._fss_qualification_lock import _select_lock
 from pllm.runtime._fss_resource_policy import estimated_continuation_resource_policy
 from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
+from qualification_frames import WeightSpool
+
 
 SHARD_BYTES = 16 << 10
 FRAME_BYTES = 32 << 10
@@ -27,6 +29,7 @@ CONFIG_BYTES = 16 << 10
 RESULT_BYTES = 4 << 10
 MEMORY_BYTES = 256 << 20  # Generated native cap (64 MiB) plus reader/control allowance.
 SCRATCH_BYTES = 1 << 20  # Generated backing, transfer packet and metadata.
+STREAM_CONTROL_BYTES = 64 << 10  # Control files, 32-byte digest and filesystem slack.
 RESERVE_BYTES = 2 << 30
 PROFILE = "fusefss.generated-exact-energy-ring50-q12.v1"
 LAYOUT = [1, 2, 2, 3]
@@ -56,7 +59,7 @@ def _await_input(path, deadline):
     raise TimeoutError("generated input deadline expired")
 
 
-def _read_shard(path, deadline, output):
+def _read_shard(path, deadline, output, *, streaming=False):
     _await_input(path, deadline)
     with path.open("rb") as stream:
         raw = stream.read(SHARD_BYTES + 1)
@@ -65,6 +68,14 @@ def _read_shard(path, deadline, output):
     selected, shard, shapes = json.loads(raw)
     blob, basename, size, identity, digest = selected
     row = _SelectedFile(blob, basename, size, tuple(identity), bytes.fromhex(digest))
+    if streaming:
+        spool = WeightSpool.quote(shapes)
+        price = spool.reader_quote(file_bytes=row.size, header_limit=SHARD_BYTES)
+        if row.size > SHARD_BYTES or price.bridge_payload_peak_bytes > 1 << 20:
+            raise ValueError("generated streaming reader envelope")
+        return spool.ingest(shard, row, output, header_limit=SHARD_BYTES,
+                            funded_disk_bytes=FRAME_BYTES,
+                            cancelled=lambda: time.monotonic() >= deadline)
     inventory = {name: (tuple(shape), "F32") for name, shape in shapes.items()}
     ordinals = {name: index for index, name in enumerate(sorted(shapes))}
 
@@ -119,14 +130,15 @@ def _receipt(raw):
 
 
 def supervise_generated(root, model, pins, inventory, *, reader, quote, directory,
-                        timeout, snapshot=None, cancelled=lambda: False):
+                        timeout, snapshot=None, cancelled=lambda: False, stream_backing=None):
     """Run fixed trusted fixture commands. Return public scalars after handoff.
 
-    Reader arguments end with input path, output path and monotonic deadline.
+    Reader arguments end with paths, monotonic deadline and optional spool mode.
     Neither child receives its input until both are adopted. The quote child
     receives admitted memory bytes, scratch charge plus reserve, device,
     config pin, input path, and remaining seconds at launch. Its input is
-    u32 config length, exact config, F32 frames and terminal.
+    u32 config length, exact config, then legacy F32 frames or the streaming
+    spool's private digest. A native-derived backing charge selects streaming.
     """
     if model.source != "fixture/generated" or model.local_files_only is not True:
         raise ValueError("generated fixture source required")
@@ -186,6 +198,8 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
         packet = scratch / "quote.packet"
         reader_input = scratch / "reader.json"
         reader_output = scratch / "reader.frames"
+        streaming = stream_backing is not None
+        env["PLLM_FSS_QUOTE_STREAM"] = "1" if streaming else "0"
         quote_child = scope.launch(
             subprocess.Popen,
             [*quote, str(MEMORY_BYTES), str(SCRATCH_BYTES + RESERVE_BYTES),
@@ -194,7 +208,8 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
             result_limit=RESULT_BYTES, cwd=scratch, env=env,
         )
         reader_child = scope.launch(
-            subprocess.Popen, [*reader, str(reader_input), str(reader_output), str(deadline)],
+            subprocess.Popen, [*reader, str(reader_input), str(reader_output), str(deadline),
+                               *(["--streaming"] if streaming else [])],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             cwd=scratch, env=env,
         )
@@ -203,7 +218,13 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
         if not 0 < len(selection.config) <= CONFIG_BYTES:
             raise ValueError("generated config exceeds transfer envelope")
         inventory = dict(sorted(inventory.items()))
-        if (not inventory or len(inventory) > 64
+        if streaming:
+            spool = WeightSpool.quote(inventory)
+            # One spool, its small digest and two private control files.
+            if (spool.disk_bytes > FRAME_BYTES or stream_backing < 0
+                    or spool.disk_bytes + stream_backing + STREAM_CONTROL_BYTES > SCRATCH_BYTES):
+                raise ValueError("generated streaming disk envelope")
+        elif (not inventory or len(inventory) > 64
                 or any(not 1 <= len(shape) <= 2
                        or any(type(dim) is not int or not 0 < dim <= SHARD_BYTES for dim in shape)
                        for shape in inventory.values())
@@ -220,11 +241,17 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
         scope.communicate(reader_child, timeout=scope.remaining(deadline))
         if reader_child.returncode != 0:
             raise RuntimeError("generated reader child failed")
-        with reader_output.open("rb") as stream:
-            frames = stream.read(FRAME_BYTES + 1)
-        if len(frames) > FRAME_BYTES:
-            raise ValueError("generated reader frames exceed bound")
-        _check_frames(frames, inventory)
+        if streaming:
+            with reader_output.with_suffix(".digest").open("rb") as stream:
+                frames = stream.read(33)
+            if len(frames) != 32:
+                raise ValueError("generated spool digest envelope")
+        else:
+            with reader_output.open("rb") as stream:
+                frames = stream.read(FRAME_BYTES + 1)
+            if len(frames) > FRAME_BYTES:
+                raise ValueError("generated reader frames exceed bound")
+            _check_frames(frames, inventory)
         running()
         selection.recheck()
         _write_input(packet, struct.pack("<I", len(selection.config)), selection.config, frames)
@@ -255,7 +282,14 @@ def supervise_generated(root, model, pins, inventory, *, reader, quote, director
 
 
 if __name__ == "__main__":
-    path, output, end = sys.argv[1:]
+    path, output, end, *mode = sys.argv[1:]
+    if mode not in ([], ["--streaming"]):
+        raise ValueError("invalid generated reader mode")
     _await_input(Path(path), float(end))
-    with Path(output).open("xb") as stream:
-        _read_shard(Path(path), float(end), stream)
+    def private_open(path, flags):
+        return os.open(path, flags, 0o600)
+
+    with open(output, "xb", opener=private_open if mode else None) as stream:
+        digest = _read_shard(Path(path), float(end), stream, streaming=bool(mode))
+    if mode:
+        _write_input(Path(output).with_suffix(".digest"), digest)

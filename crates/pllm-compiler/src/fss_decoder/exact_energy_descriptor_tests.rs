@@ -68,6 +68,15 @@ pub(super) fn fixture_shard(
     inventory: &[(String, Vec<usize>)],
     bad_value: bool,
 ) -> [u8; 32] {
+    fixture_shard_with_dtypes(path, inventory, bad_value, |_| "F32")
+}
+
+pub(super) fn fixture_shard_with_dtypes(
+    path: &Path,
+    inventory: &[(String, Vec<usize>)],
+    bad_value: bool,
+    dtype: impl Fn(&[usize]) -> &'static str,
+) -> [u8; 32] {
     let (_, source) = file_source(false, SourceCase::NonzeroBody);
     let mut header = serde_json::Map::new();
     let mut weights = Vec::new();
@@ -77,18 +86,25 @@ pub(super) fn fixture_shard(
         let mut values = vec![0; tensor.len()];
         tensor.read_range(0, &mut values).unwrap();
         let start = weights.len();
+        let wire_dtype = dtype(shape);
         for (index, code) in values.into_iter().enumerate() {
             let value = if bad_value && ordinal == 1 && index == 0 {
                 f32::NAN // Authenticated source bytes; native IEEE refusal.
             } else {
                 code as f32 / 4096.0
             };
-            weights.extend_from_slice(&value.to_le_bytes());
+            if wire_dtype == "BF16" {
+                assert_eq!(value.to_bits() & 0xffff, 0);
+                weights.extend_from_slice(&((value.to_bits() >> 16) as u16).to_le_bytes());
+            } else {
+                assert_eq!(wire_dtype, "F32");
+                weights.extend_from_slice(&value.to_le_bytes());
+            }
         }
         header.insert(
             name.clone(),
             serde_json::json!({
-                "dtype": "F32", "shape": shape, "data_offsets": [start, weights.len()],
+                "dtype": wire_dtype, "shape": shape, "data_offsets": [start, weights.len()],
             }),
         );
     }
