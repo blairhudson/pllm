@@ -1065,15 +1065,7 @@ within the terminal deadline, the expected child status, and empty
 scratch. A drain failure surfaces with the original child refusal as
 its cause, even if process-scope release succeeded. The separate native
 continuation control checks a 64 KiB frame plus a short BF16 tail and
-refusal on tail truncation after the first append. With a same-frozen-commit
-release wheel and the installed-runtime
-Darwin preflight above, the exact native selector for later review is:
-
-```sh
-CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=8388608 \
-  /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
-  -p pllm-compiler --lib exact_energy_generated_streaming_quote -- --ignored --nocapture
-```
+refusal on tail truncation after the first append.
 
 Native build and validation are pending. Full width still needs an
 independently pinned per-tensor dtype/physical layout contract
@@ -1087,15 +1079,43 @@ terminal binding, bounded control inventory, and actual overlapping disk,
 allocation and native `2^38` work pricing including source-derived
 producer bounds and scan. No checkpoint target or command is enabled.
 
+On clean `6e139d3e`, the standalone post-scratch lease-close regression
+passed. The full source-only selection stopped during collection because
+`test_benchmark_timeouts.py` imports `pllm._native`.
+
+For streaming qualification, first run both locked syncs and build and
+install the same-frozen-commit release wheel as above. Install that exact
+wheel into the locked Torch-free build environment as well. Verify its
+wheel provenance and package/native origins there using the preflight
+above with the build interpreter and build environment path in place of
+the runtime ones. Run the scoped tests from the frozen checkout with
+pytest's checkout `pythonpath` disabled. Explicit source-only subprocess
+fixtures retain their own import paths.
+
 ```sh
-.venv/bin/python -m pytest -q tests/test_authenticated_safetensors.py \
+uv pip install --offline --no-deps --python "$packet/build-env/bin/python" \
+  "$packet"/wheels/*.whl
+```
+
+After verifying build environment origins:
+
+```sh
+/usr/bin/timeout 60s "$packet/build-env/bin/python" -EsB -m pytest -o pythonpath= \
+  -q tests/test_authenticated_safetensors.py \
   tests/test_authenticated_source_file.py tests/test_fss_supervised_quote.py \
   tests/test_bounded_owned_result.py tests/test_benchmark_resource_policy.py \
   tests/test_benchmark_timeouts.py \
   crates/pllm-compiler/tests/fixtures/fss_decoder/test_exact_energy_reference.py
 ```
 
-368 lightweight tests passed, including generated spool handoff,
-pre-copy disk refusal, late telemetry withholding, and refusal checks
-with a missing monitor join acknowledgement or an error after that
-acknowledgement.
+Only after the suite passes, verify the isolated runtime origins and
+actual Darwin `host_memory` sample using the runtime preflight above.
+Recheck exclusivity, memory, disk, pressure and swap before the build,
+scoped suite, and native selector. Use the runtime-only Python for Cargo:
+
+```sh
+mkdir "$packet/scratch"
+CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=8388608 \
+  /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler --lib exact_energy_generated_streaming_quote -- --ignored --nocapture
+```
