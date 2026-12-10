@@ -159,3 +159,41 @@ sample group and comparator RSS, pressure, swapouts and fixture allocation;
 abort on a cap breach, nonnormal pressure, or swapout growth. Check exact
 role, backing, build and checkout retirement before release. Do not retry
 an unchanged unexpected failure.
+
+### Native full-width result
+
+Exact detached `8c9f9852316d00771bcdac43cd51bc8ad4695c35`, CMake
+3.31.10 and AppleClang 21.0.0: configure took 0.219 s and serial
+Release build 0.700 s. The positive arm verified all 10,440 rows,
+matched the first output and last input/output checkpoint states against
+full Python NTT, and passed unchanged schoolbook at both endpoints.
+All 4,096 final accumulator and 2,049 extraction words matched.
+Transcript SHA-256: `0b5e12780ad19a234a3b31450f00d1a6643d5dfde5cfd67c1c1825c3ab4b729a`.
+
+| Measurement | Positive | Late CRC | Trailing byte |
+| --- | ---: | ---: | ---: |
+| Fixture generation (includes handoff) | 5.828 s | 6.284 s | 6.238 s |
+| Handoff encode/CRC/write | 0.536 s | 0.538 s | 0.540 s |
+| Comparator including I/O | 7.339 s | 7.212 s | 7.270 s |
+| Endpoint schoolbook including reads | 7.946 s | — | — |
+| Validation-only full Python NTT | 78.886 s | — | — |
+| Fixture cleanup | 0.007 s | 0.005 s | 0.005 s |
+| Driver wall including startup | 100.092 s | 13.601 s | 13.603 s |
+| Peak sampled process-group RSS | 36,323,328 B | 32,489,472 B | 32,374,784 B |
+| Peak sampled comparator RSS | 2,359,296 B | 2,359,296 B | 2,359,296 B |
+| Request logical bytes | 342,266,440 | 342,266,440 | 342,266,441 |
+| Peak sampled fixture allocation | 353,042,432 B | 352,845,824 B | 352,813,056 B |
+| Comparator stdout bytes | 114,696 | 0 | 0 |
+
+The measured standalone oracle score was **15.822 s** against **39.165 s**,
+including handoff, comparator and both endpoint checks. This is generated
+standalone evidence only; evaluator integration and two-PBS timing remain
+unmeasured. The late CRC arm rejected row 10,439; the trailing arm rejected
+the extra byte at EOF. Both comparator invocations exited 1. CRC is
+fixture corruption detection.
+
+Pre-arm free plus inactive memory stayed above 12.0 GB and pre-arm free
+disk above 35.8 GB. Pressure remained normal, swapouts stayed at
+92,303,281 and all processes and fixtures retired. The detached source
+and disposable build were removed in 0.666 s.
+Logs: `target/rosetta-crt-full-native.nnt1p6jx/`.
