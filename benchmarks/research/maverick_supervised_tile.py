@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from hashlib import sha256
 import json
+import platform
 import subprocess
 import sys
 
@@ -21,6 +22,27 @@ _DOT_COUNT = 128
 _TIMEOUT = 600
 _CANCELLED_AFTER_LIFT = "generated Maverick cancelled after lift"
 _RETIRED_AFTER_LATE_CANCEL = 42  # Private worker exit status; both pipes stay empty.
+_MIB = 1 << 20
+_MAX_FIXTURE_FILE_BYTES = _MIB
+
+# One supervisor and one serial worker, Darwin arm64 CPython 3.13. Import-only
+# high-water observations on this profile were 34,275,328 and 64,356,352 bytes
+# respectively (separate processes, existing wheel). Leave room for watcher,
+# Python allocator, native library/runtime, and cleanup beyond those imports.
+# The 64 MiB native program admission covers the live source, fixture/import
+# staging and single tile/capsule together; it is a logical charge, not RSS.
+_GENERATED_PEAK_MIB = {
+    "controller_runtime": 128,
+    "worker_runtime": 256,
+    "native_source_import_and_tile": 64,
+    "stack_and_native_allocation_overhead": 16,
+    "pipes_oracle_and_report_staging": 16,
+    "sealed_file_cache": 3,  # Three generated files, at most 1 MiB each.
+}
+_GENERATED_PEAK_BYTES = sum(_GENERATED_PEAK_MIB.values()) * _MIB
+_ONGOING_RESERVE_BYTES = 2 << 30
+# Budget 1 GiB for the estimated peak plus uncertainty (541 MiB margin).
+_LAUNCH_MARGIN_BYTES = (1 << 30) - _GENERATED_PEAK_BYTES
 
 
 def _approval(text):
@@ -49,7 +71,7 @@ def _expected_dots():
 
 def _admit_inventory(holder, native):
     inventory = tuple(native._test_raw_inventory(file) for file in range(3))
-    if not all(0 < size <= 1 << 20 and len(digest) == 32 and 0 < count <= 64
+    if not all(0 < size <= _MAX_FIXTURE_FILE_BYTES and len(digest) == 32 and 0 < count <= 64
                for size, digest, count in inventory):
         raise ValueError("unexpected generated inventory")
     if len({count for _, _, count in inventory}) != 1:
@@ -126,12 +148,18 @@ def _run_owned_worker(approval, late_fault, publisher, reserve_cleanup_slot, mak
 
 
 def _resource_scope():
+    if (sys.platform, platform.machine(), sys.implementation.name, sys.version_info[:2],
+            getattr(sys, "abiflags", None)) != ("darwin", "arm64", "cpython", (3, 13), ""):
+        raise ValueError("unsupported generated tile resource profile")
+
     from pllm._benchmark_contract import RESOURCE_AVAILABILITY
     from pllm.metrics import BenchmarkResourcePolicy
     from pllm.runtime.benchmark_resources import ExecutionResourceScope
 
     return ExecutionResourceScope(BenchmarkResourcePolicy(
-        launch_available_bytes=24 << 30, ongoing_available_bytes=16 << 30,
+        launch_available_bytes=(_ONGOING_RESERVE_BYTES + _GENERATED_PEAK_BYTES
+                                + _LAUNCH_MARGIN_BYTES),
+        ongoing_available_bytes=_ONGOING_RESERVE_BYTES,
         aggregate_rss_bytes=8 << 30, allowed_swap_growth_bytes=0,
         interval_seconds=0.1,
         availability_identity=RESOURCE_AVAILABILITY,
@@ -160,8 +188,12 @@ def run(approval, *, late_fault=False):
             raise ValueError("generated tile worker did not prove verification and retirement")
         scope.begin_terminal()
         scope._scopefull.run(scope._scopefull.records["retire"])
+        report = None
         if not late_fault:
             diagnostics = scope.freeze_diagnostics()
+            report = {"control": "generated-d31-bf16-first-tile", **expected,
+                      "resources": diagnostics}
+            scope.publication_eligible()
         scope.finish()
         scope._success_handoff()
     except BaseException as error:
@@ -169,8 +201,7 @@ def run(approval, *, late_fault=False):
         scope.terminal_error = error
         scope._scopefull.fail(error, delivering_original=True, outward=error)
         raise
-    if not late_fault:
-        return {"control": "generated-d31-bf16-first-tile", **expected, "resources": diagnostics}
+    return report
 
 
 def main():

@@ -80,6 +80,56 @@ class WorkerFixture:
 
 
 class SupervisedTileTests(unittest.TestCase):
+    def test_unsupported_profile_stops_before_supervision(self):
+        with (patch.object(control.platform, "machine", return_value="x86_64"),
+              patch.object(control.subprocess, "Popen") as spawn,
+              self.assertRaisesRegex(ValueError, "unsupported generated tile resource profile")):
+            control.run(PIN)
+        spawn.assert_not_called()
+
+    def test_generated_launch_floor_rejects_before_worker_creation(self):
+        from pllm._benchmark_contract import RESOURCE_AVAILABILITY
+        from pllm.runtime import benchmark_resources, host_swap
+
+        # Build a structurally valid sample one page below launch admission,
+        # while still above the ongoing reserve.
+        page = 16384
+        available = (3 << 30) - page
+        observation = dict(
+            schema="pllm.host_swap_observation.v1", abi=host_swap.ABI,
+            counter_source=host_swap.COUNTER_SOURCE,
+            available_estimate_source=RESOURCE_AVAILABILITY, free_source=host_swap.FREE_SOURCE,
+            page_size_source=host_swap.PAGE_SOURCE, headroom_metric="available_estimate_bytes",
+            page_bytes=page, free_count_including_speculative=available // page,
+            inactive_count=0, speculative_count=0, free_bytes=available,
+            available_estimate_bytes=available, physical_total_bytes=32 << 30,
+            swap_used_bytes=0, swapout_pages=0, swapout_bytes=0, pageout_bytes_diagnostic=0,
+            pressure="normal",
+        )
+        with (patch.object(sys, "platform", "darwin"),
+              patch.object(sys, "version_info", (3, 13)),
+              patch.object(sys, "abiflags", "", create=True),
+              patch.object(control.platform, "machine", return_value="arm64"),
+              patch.object(host_swap, "host_snapshot", return_value=observation),
+              patch.object(benchmark_resources.ExecutionResourceScope, "launch") as launch,
+              patch("builtins.print") as output,
+              patch.object(sys, "argv", ["tile", "--approval", PIN])):
+            scope = control._resource_scope()
+            with (patch.object(control, "_resource_scope", return_value=scope),
+                  self.assertRaisesRegex(
+                      benchmark_resources.ResourcePolicyViolation, "phase=launch",
+                  )):
+                control.main()
+        policy = scope.policy
+        self.assertEqual(policy.launch_available_bytes, 3 << 30)
+        self.assertEqual(policy.ongoing_available_bytes, 2 << 30)
+        self.assertEqual(policy.aggregate_rss_bytes, 8 << 30)
+        self.assertEqual(policy.allowed_swap_growth_bytes, 0)
+        self.assertEqual(policy.interval_seconds, 0.1)
+        self.assertEqual(policy.availability_identity, RESOURCE_AVAILABILITY)
+        launch.assert_not_called()
+        output.assert_not_called()
+
     def test_worker_exact_inventory_and_retirement(self):
         fixture = WorkerFixture()
         self.assertEqual(fixture.run(), {
@@ -211,9 +261,33 @@ class SupervisedTileTests(unittest.TestCase):
                         if late_fault:
                             self.assertIsNone(report)
                             scope.freeze_diagnostics.assert_not_called()
+                            scope.publication_eligible.assert_not_called()
                         else:
                             self.assertEqual(report["verified_dots"], 128)
                             self.assertTrue(report["source_retired"])
+                            scope.publication_eligible.assert_called_once()
                         scope._scopefull.run.assert_called_once_with("retire")
                         scope.finish.assert_called_once()
                         scope._success_handoff.assert_called_once()
+
+    def test_cli_withholds_report_on_late_resource_veto(self):
+        from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+        for veto in ("publication_eligible", "finish", "_success_handoff"):
+            with self.subTest(veto=veto):
+                scope = Mock()
+                scope._scopefull.records = {"retire": "retire"}
+                scope.launch.return_value.returncode = 0
+                scope.communicate.return_value = (
+                    b'{"approval": "' + PIN.encode()
+                    + b'", "verified_dots": 128, "source_retired": true}\n', b"",
+                )
+                getattr(scope, veto).side_effect = ResourcePolicyViolation("late resource veto")
+                with (patch.object(control, "_resource_scope", return_value=scope),
+                      patch.object(sys, "argv", ["tile", "--approval", PIN]),
+                      patch("builtins.print") as output,
+                      self.assertRaisesRegex(ResourcePolicyViolation, "late resource veto")):
+                    control.main()
+                scope._scopefull.run.assert_called_once_with("retire")
+                scope._scopefull.fail.assert_called_once()
+                output.assert_not_called()
