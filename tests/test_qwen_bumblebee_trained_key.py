@@ -1751,9 +1751,10 @@ def _run_pinned_wide_packet(output, monkeypatch, *, stub):
         if not stub:
             assert len(noises) == len(trained.SCHEDULE) and min(noises) > 0
             assert sum(frames) == 6_290_569
+        resources.observe()
         return {**result, "bfv_bytes": sum(frames), "reply_noise_bits": noises,
                 "wall_seconds": perf_counter() - started,
-                "resource_policy_through_arm": resources.freeze_diagnostics()}
+                "resource_policy_through_arm": resources.diagnostics()}
 
     wide.publish_pinned_packet(output, arm)
 
@@ -1799,6 +1800,29 @@ def test_pinned_trained_wide_packet_sparse(tmp_path, pinned_sparse_source, admit
         return prepare(*arrays, **bindings)
 
     monkeypatch.setattr(wide, "prepare_pinned_rows", observe_preflight)
+    if mutation is None:
+        import psutil
+
+        snapshot = host_swap.host_snapshot()
+        terminal = wide.terminal
+        success_started = False
+        fault_headroom, success_headroom = 32 << 30, 6 << 30
+        fault_rss, success_rss = 128 << 20, 320 << 20
+
+        def open_success_row(*args):
+            nonlocal success_started
+            success_started = True
+            return terminal(*args)
+
+        def sample_host():
+            available = success_headroom if success_started else fault_headroom
+            inactive = available // snapshot["page_bytes"] - snapshot["free_count_including_speculative"]
+            return {**snapshot, "available_estimate_bytes": available, "inactive_count": inactive}
+
+        monkeypatch.setattr(wide, "terminal", open_success_row)
+        monkeypatch.setattr(host_swap, "host_snapshot", sample_host)
+        monkeypatch.setattr(psutil.Process, "memory_info",
+                            lambda _proc: SimpleNamespace(rss=success_rss if success_started else fault_rss))
     if mutation == "config":
         config.write_bytes(config.read_bytes() + b"\n")
     if mutation == "tensor":
@@ -1846,6 +1870,12 @@ def test_pinned_trained_wide_packet_sparse(tmp_path, pinned_sparse_source, admit
     fault, success = admitted
     assert fault["request"] != success["request"] and fault["session"] != success["session"]
     assert {arm["profile"] for arm in admitted} == {"int8"}
+    early = report["fault"]["resource_policy_through_arm"]
+    assert early["sampled_peak_aggregate_rss_bytes"] == fault_rss
+    assert early["minimum_available_bytes"] == fault_headroom
+    for key in ("resource_policy_through_arm", "resource_policy"):
+        assert report[key]["sampled_peak_aggregate_rss_bytes"] == success_rss
+        assert report[key]["minimum_available_bytes"] == success_headroom
 
 
 def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, projected_query,
