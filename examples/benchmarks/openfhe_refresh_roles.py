@@ -18,11 +18,11 @@ REFRESH_RSS_CAP = 8 * GiB
 REFRESH_HOST_RESERVE = GiB
 
 
-def packed_refresh_memory_quote(fixture_bytes, plan_bytes):
+def packed_refresh_memory_quote(fixture_bytes, plan_bytes, *, retained_bytes=0):
     """Estimate this profile's peak from the measured native role tree."""
     # Charge all three potential fixture copies (driver, pipe write buffer,
     # native input) and both plan copies (encoded and decoded).
-    payload = 3 * fixture_bytes + 2 * plan_bytes
+    payload = 3 * fixture_bytes + 2 * plan_bytes + retained_bytes
     return refresh_memory_quote(PACKED_REFRESH_RSS_BASIS, payload)
 
 
@@ -179,7 +179,7 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 
 
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
-              two_decodes=False, timeout=90, resource_report=None):
+              two_decodes=False, attention_block=None, timeout=90, resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
@@ -196,6 +196,19 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         if packed_plan is None:
             raise ValueError("two decodes require admitted packed plans")
         mode.append("--two-decodes")
+    retained_bytes = 0
+    if attention_block is not None:
+        heads, groups = attention_block
+        if not (resident_kv and two_decodes and 2 <= heads <= 14 and heads % 2 == 0
+                and 1 <= groups <= 2 and heads % groups == 0):
+            raise ValueError("invalid resident packed attention block")
+        mode.append(f"--attention-block={heads}:{groups}")
+        # Each RNS tower is 1 MiB (two 65536-coefficient polynomials).
+        # Raw K/V, anchor and an update per group (16 towers each); each
+        # output tile can retain signed (4 towers) and squared (3 towers)
+        # replies for all three phases, plus a 2-tower accumulation.
+        # Include the projection's seven baby rotations and running sum.
+        retained_bytes = (4 * groups * 16 + heads // 2 * (3 * (4 + 3) + 2) + 8 * 3) << 20
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
     monitor = None
@@ -205,7 +218,8 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         _require_linux_headroom()
         swapouts = _swapout_pages()
     elif not reduced:
-        quote = packed_refresh_memory_quote(len(fixture), len(packed_plan)) if packed_plan is not None else None
+        quote = (packed_refresh_memory_quote(len(fixture), len(packed_plan), retained_bytes=retained_bytes)
+                 if packed_plan is not None else None)
         monitor = DarwinRefreshMemory(quote=quote)
     deadline = time.monotonic() + timeout
     with ExitStack() as pipes, ExitStack() as children:

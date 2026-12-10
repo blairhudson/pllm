@@ -133,6 +133,53 @@ def test_two_decodes_checks_last_plan_before_ack():
     assert b"invalid packed right operand" in result.stderr
 
 
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
+def test_dense_attention_block_rejects_short_final_diagonal_before_ack():
+    from tempfile import TemporaryFile
+
+    import numpy as np
+
+    from examples.benchmarks.openfhe_refresh_roles import _limited_command
+    from examples.benchmarks.qwen_ckks_attention_block import FEATURES, block_fixture
+
+    probe = Path(os.environ["PLLM_OPENFHE_PROBE"]).resolve()
+    qkv = [np.zeros((6, heads, FEATURES)) for heads in (2, 1, 1)]
+    _, encoded, _ = block_fixture(qkv, np.zeros((6, 2 * FEATURES)), np.eye(2 * FEATURES))
+    with TemporaryFile() as plan:
+        plan.write(encoded[:-1])
+        plan.seek(0)
+        command = [str(probe), "refresh-evaluator-v1", str(plan.fileno()),
+                   "--packed-inputs", "--resident-kv", "--two-decodes", "--attention-block=2:1"]
+        if sys.platform == "linux":
+            command = _limited_command(command, 7)
+        result = subprocess.run(command, input=b"", capture_output=True, pass_fds=(plan.fileno(),), timeout=10)
+    assert result.returncode != 0
+    assert result.stdout == b""
+    assert b"short dense projection" in result.stderr
+
+
+def test_dense_projection_bsgs_wraps_across_distinct_output_halves():
+    import numpy as np
+
+    from pllm.runtime.ckks_diagonal_chain import FEATURES, dense_projection_diagonals
+
+    rng = np.random.default_rng(42)
+    activation = rng.normal(size=(2, FEATURES))
+    weights = rng.normal(size=(4 * FEATURES, 2 * FEATURES))
+    coefficients = dense_projection_diagonals(weights)
+    tiles = []
+    for tile in range(2):
+        output = np.zeros(2 * FEATURES)
+        for head, block in enumerate(activation):
+            repeated = np.tile(block, 2)
+            for step in range(FEATURES):
+                giant = step // 8 * 8
+                term = np.roll(repeated, -(step - giant)) * coefficients[head, tile, step]
+                output += np.roll(term, -giant)
+        tiles.extend(output)
+    np.testing.assert_allclose(tiles, weights @ activation.ravel(), atol=1e-12, rtol=0)
+
+
 def test_full_refresh_refuses_insufficient_headroom_before_launch(monkeypatch):
     from examples.benchmarks import openfhe_refresh_roles as roles
 

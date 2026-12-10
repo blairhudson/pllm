@@ -124,8 +124,8 @@ def openfhe_refresh(executable, operands, *, resource_report, projected=False, p
     return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
 
 
-def checkpoint_layer(path, tokens):
-    """Stage one Qwen2.5-0.5B layer-0 head using bounded local tensor slices."""
+def checkpoint_layer(path, tokens, *, full_attention=False):
+    """Stage local Qwen2.5-0.5B layer-0 attention tensors without loading the model."""
     import sys
 
     from pllm.runtime.rotary_coefficients import default_rotary_coefficients
@@ -162,7 +162,7 @@ def checkpoint_layer(path, tokens):
     all_values = slice(None)
     gamma = read(f"{layer}.input_layernorm.weight", (896,), all_values)
     normalized = inputs / np.sqrt(np.mean(inputs**2, axis=1, keepdims=True) + config["rms_norm_eps"]) * gamma
-    head = slice(0, FEATURES)
+    head = slice(None) if full_attention else slice(0, FEATURES)
     qkv = []
     for projection, width in (("q", 896), ("k", 128), ("v", 128)):
         prefix = f"{layer}.self_attn.{projection}_proj"
@@ -170,15 +170,19 @@ def checkpoint_layer(path, tokens):
         bias = read(f"{prefix}.bias", (width,), head)
         qkv.append(normalized @ weight.T + bias)
     cos, sin = default_rotary_coefficients(np.arange(tokens), FEATURES, config["rope_theta"])
-    for index in (0, 1):
-        left, right = np.split(qkv[index], 2, axis=1)
-        qkv[index] = qkv[index] * cos[0, 0] + np.concatenate((-right, left), axis=1) * sin[0, 0]
+    for index, value in enumerate(qkv):
+        value = value.reshape(tokens, -1, FEATURES)
+        if index < 2:
+            left, right = np.split(value, 2, axis=-1)
+            value = value * cos[0, 0, :, None, :] + np.concatenate((-right, left), axis=-1) * sin[0, 0, :, None, :]
+        qkv[index] = value if full_attention else value[:, 0]
     block = slice(OUTPUT_CHANNEL_OFFSET, OUTPUT_CHANNEL_OFFSET + FEATURES)
-    output = read(f"{layer}.self_attn.o_proj.weight", (896, 896), (block, head))
-    rows = np.arange(FEATURES)
-    diagonals = output[rows, rows], output[rows, (rows + 1) % FEATURES]
+    output = read(f"{layer}.self_attn.o_proj.weight", (896, 896), (head if full_attention else block, head))
+    if not full_attention:
+        rows = np.arange(FEATURES)
+        output = output[rows, rows], output[rows, (rows + 1) % FEATURES]
     monitor.observe()
-    return (qkv, inputs, diagonals), monitor.report(
+    return (qkv, inputs, output), monitor.report(
         scope="driver sampled before and between checkpoint reads; inter-sample peaks may be missed",
     )
 

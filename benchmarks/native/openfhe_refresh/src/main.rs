@@ -52,6 +52,8 @@ unsafe extern "C" {
         packed_inputs: bool,
         resident_kv: bool,
         phases: usize,
+        heads: u32,
+        groups: u32,
     ) -> i32;
     fn pllm_openfhe_refresh_evaluator(
         reduced: bool,
@@ -59,6 +61,8 @@ unsafe extern "C" {
         plan_fd: i32,
         resident_kv: bool,
         phases: usize,
+        heads: u32,
+        groups: u32,
     ) -> i32;
 }
 
@@ -323,6 +327,7 @@ fn run_refresh_client(
     packed_inputs: bool,
     resident_kv: bool,
     phases: usize,
+    block: (u32, u32),
 ) -> Result<(), &'static str> {
     let slots = if reduced {
         REFRESH_SMOKE_SLOTS
@@ -334,12 +339,21 @@ fn run_refresh_client(
     } else {
         2
     };
-    let inputs = read_residual_fixture(
-        slots,
-        vectors_per_phase * phases + usize::from(resident_kv),
-        if packed_inputs { 2.0 } else { 1.0 },
-    )?;
-    let mut output = vec![f64::NAN; phases * slots];
+    let (heads, groups) = (block.0 as usize, block.1 as usize);
+    let (vectors, outputs) = if heads != 0 {
+        let tiles = heads / 2;
+        (
+            phases * (2 * groups + 2 * heads + tiles) + groups,
+            phases * 2 * tiles,
+        )
+    } else {
+        (
+            vectors_per_phase * phases + usize::from(resident_kv),
+            phases,
+        )
+    };
+    let inputs = read_residual_fixture(slots, vectors, if packed_inputs { 2.0 } else { 1.0 })?;
+    let mut output = vec![f64::NAN; outputs * slots];
     // The inherited pipes connect exactly one trusted local evaluator.
     let status = unsafe {
         pllm_openfhe_refresh_client(
@@ -354,6 +368,8 @@ fn run_refresh_client(
             packed_inputs,
             resident_kv,
             phases,
+            block.0,
+            block.1,
         )
     };
     if status != 0 || output.iter().any(|slot| !slot.is_finite()) {
@@ -368,12 +384,21 @@ fn run_refresh_evaluator(
     plan_fd: i32,
     resident_kv: bool,
     phases: usize,
+    block: (u32, u32),
 ) -> Result<(), &'static str> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err("refresh evaluator requires binary input and output pipes");
     }
     if unsafe {
-        pllm_openfhe_refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv, phases)
+        pllm_openfhe_refresh_evaluator(
+            reduced,
+            projection_rotation,
+            plan_fd,
+            resident_kv,
+            phases,
+            block.0,
+            block.1,
+        )
     } != 0
     {
         return Err("OpenFHE refresh evaluator failed");
@@ -398,6 +423,26 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|mode| mode == "refresh-client-v1" || mode == "refresh-evaluator-v1")
     {
+        let mut block = (0, 0);
+        if let Some(shape) = args
+            .last()
+            .and_then(|arg| arg.to_str()?.strip_prefix("--attention-block="))
+        {
+            match shape.split_once(':').and_then(|(heads, groups)| {
+                Some((heads.parse::<u32>().ok()?, groups.parse::<u32>().ok()?))
+            }) {
+                Some((heads, groups))
+                    if (2..=14).contains(&heads)
+                        && heads % 2 == 0
+                        && (1..=2).contains(&groups)
+                        && heads % groups == 0 =>
+                {
+                    block = (heads, groups);
+                }
+                _ => return finish(Err("invalid packed attention block geometry")),
+            }
+            args.pop();
+        }
         let two_decodes = args.last().is_some_and(|arg| arg == "--two-decodes");
         if two_decodes {
             args.pop();
@@ -435,6 +480,9 @@ fn main() -> ExitCode {
         if two_decodes && !packed_inputs {
             return finish(Err("two decodes require admitted packed plans"));
         }
+        if block.0 != 0 && !(resident_kv && two_decodes) {
+            return finish(Err("attention block requires a resident 4+2 packed plan"));
+        }
         let result = match args.as_slice() {
             [mode, send, receive] if mode == "refresh-client-v1" => {
                 match (
@@ -449,16 +497,19 @@ fn main() -> ExitCode {
                         packed_inputs,
                         resident_kv,
                         phases,
+                        block,
                     ),
                     _ => Err("invalid refresh role pipe descriptors"),
                 }
             }
             [mode] if mode == "refresh-evaluator-v1" && !packed_inputs => {
-                run_refresh_evaluator(reduced, projection_rotation, -1, false, phases)
+                run_refresh_evaluator(reduced, projection_rotation, -1, false, phases, block)
             }
             [mode, fd] if mode == "refresh-evaluator-v1" && packed_inputs => {
                 match fd.to_str().and_then(|fd| fd.parse::<i32>().ok()) {
-                    Some(fd) if fd >= 3 => run_refresh_evaluator(false, 0, fd, resident_kv, phases),
+                    Some(fd) if fd >= 3 => {
+                        run_refresh_evaluator(false, 0, fd, resident_kv, phases, block)
+                    }
                     _ => Err("invalid packed plan descriptor"),
                 }
             }

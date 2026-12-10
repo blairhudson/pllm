@@ -182,6 +182,30 @@ and one O tile needed by the fixture. Staging ends before key setup.
 The probe uses float32 Q/K/V and RoPE and two trained O diagonals; it is
 a preplanned head slice with client-only terminal decryption.
 
+To run the full layer-0 attention block on the same checkpoint:
+
+```sh
+PYTHONPATH=python .venv/bin/python -m examples.benchmarks.qwen_ckks_attention_block \
+  --openfhe-probe "$probe" --checkpoint "$snapshot"
+```
+
+One session runs 14 query heads and two resident K/V heads across four prefill
+tokens and two decode steps. A bounded baby-step/giant-step diagonal projection
+mixes all heads into seven encrypted tiles covering 896 output channels. Each
+tile adds its encrypted residual, refreshes, and branches into the signed
+output and a square/rescale control. The client opens only terminal outputs.
+The driver checks them only after both roles exit successfully. The oracle
+uses exact causal softmax and dense matrix multiplication and compares both
+outputs, including padding. `--two-head-control` runs a 128-channel submatrix.
+
+The client stages float32 Q/K/V and RoPE, computes the private row maxima,
+and sends encrypted shifts. The evaluator runs the attention polynomial on
+the shifted scores and receives only the public projection diagonals and
+packed arithmetic plan in clear. Inputs and both decode tokens are fixed in
+advance. This is a local attention-block experiment with client-side score
+stabilization; it does not run QKV projection or RMSNorm under encryption,
+evaluate the MLP, or generate tokens.
+
 Run the shared residual experiment:
 
 ```sh

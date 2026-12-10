@@ -467,10 +467,41 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   growth. The fixture uses one trained Q/K/V head, float32 RMSNorm and
   RoPE, two trained O diagonals, and predetermined input tokens. Reciprocal
   feature scaling on the client preserves centered scores and keeps packed
-  operands in the existing numeric bounds. Full dense O, all heads, and
-  a complete trained block remain open. The straightforward single-rotation
-  chain for one dense 64×64 O tile already takes 303 packed operations
-  including attention; the current plan cap is 128.
+  operands in the existing numeric bounds. This single-head schedule covers
+  neither dense O nor grouped-query attention.
+
+  The separate `examples.benchmarks.qwen_ckks_attention_block` probe uses
+  the same layer-0 checkpoint and 4+2 workload. It shares the packed causal
+  attention recipe and sends K/V once per KV group per phase, with a single
+  new row per group on decode. A fixed-degree polynomial covers stabilized
+  scores in `[-20, 0]`. The client computes the row maxima and encrypts the
+  shifts; this requires client access to the Q/K fixture but reveals no
+  maxima to the evaluator. An independent oracle uses exact causal softmax
+  and the full dense O matrix.
+
+  The dense projection traverses the 14 input heads and streams fixed-size
+  diagonal products into seven 128-channel output tiles. Baby-step/giant-step
+  rotation reuses 32- and 256-slot keys from the bootstrap map. Each attention
+  plan stays below the 128-record limit; the separate projection is bounded
+  by the admitted head/tile count and exactly 64 diagonals per input head
+  and tile. Plans, rotation availability, and projection coefficients are
+  checked before the client generates keys. After residual addition and
+  refresh, each tile produces the signed attention residual and its
+  square/rescale continuation. The client opens both only after the
+  evaluator has finished all three phases. Inputs are preplanned;
+  this path does not include encrypted Q/K/V projection or RMSNorm,
+  an MLP, or autoregressive generation.
+
+  One native full-block run matched 86,016 signed slots and 86,016
+  square-control slots, including padding. Worst absolute errors were
+  `5.43e-6` and `2.43e-6` respectively, against `5e-5`. Three modulus
+  towers remained after square/rescale. The run took 633.29 s end to end;
+  evaluator phase times were 208.17, 205.53, and 211.59 s. Peak sampled
+  aggregate RSS was 5.53 GiB with zero swap or swapout growth; the launch
+  quote was 8.91 GiB including the 1 GiB host reserve. Operator ciphertexts
+  uploaded 544 MiB at prefill and 512 MiB per decode, and downloaded 49 MiB
+  per phase for both outputs. These are local measurements excluding
+  evaluation-key and plan bytes from the operator counts.
 
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),

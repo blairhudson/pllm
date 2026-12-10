@@ -10,10 +10,12 @@ from pllm.runtime.ckks_reference import sum_rotated
 
 
 class PackedSchedule:
-    def __init__(self, slots, input_towers):
+    def __init__(self, slots, input_towers, *, score_shift=False):
         self.encoder = SimpleNamespace(slot_count=lambda: slots)
         self.slots = slots
         self.towers = [input_towers] * 3
+        if score_shift:
+            self.towers.append(input_towers - 1)
         self.records = []
 
     def level(self, value):
@@ -56,7 +58,7 @@ class PackedSchedule:
         products = (self.multiply(left, right) for left, right in pairs)
         return sum_rotated(self, reduce(self.add, products), rotations)
 
-    def encode(self, result):
-        if result != len(self.towers) - 1 or self.towers[result] != 2:
-            raise ValueError("packed schedule must finish at the two-tower refresh entry")
+    def encode(self, result, *, output_towers=2):
+        if result != len(self.towers) - 1 or self.towers[result] != output_towers:
+            raise ValueError("packed schedule did not finish at its scheduled tower count")
         return pack("<H", len(self.records)) + b"".join(self.records)

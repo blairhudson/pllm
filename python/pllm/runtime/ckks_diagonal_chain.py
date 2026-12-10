@@ -143,6 +143,30 @@ def output_projection_terms(rows, slots, diagonals=(0.5, -0.25)):
     return tuple(terms)
 
 
+def dense_projection_diagonals(weights, *, baby_count=8):
+    """Prepare BSGS diagonals for repeated input heads and two output groups per tile.
+
+    Each encrypted input head repeats across both halves. A giant step shifts
+    the whole two-group tile, so counter-rotate each diagonal over both halves.
+    Diagonal-zero and inactive-row masking are applied by the evaluator.
+    """
+    tile_width = 2 * FEATURES
+    if (weights.ndim != 2 or weights.shape[0] % tile_width or weights.shape[1] % FEATURES
+            or FEATURES % baby_count or not np.isfinite(weights).all()):
+        raise ValueError("dense weights differ from the CKKS diagonal layout")
+    outputs, inputs = weights.shape
+    diagonals = np.empty((inputs // FEATURES, outputs // tile_width, FEATURES, tile_width))
+    feature = np.arange(tile_width)
+    for step in range(FEATURES):
+        giant = step // baby_count * baby_count
+        row = (feature - giant) % tile_width
+        column = (row + step) % FEATURES
+        diagonals[:, :, step, :] = weights.reshape(-1, tile_width, inputs // FEATURES, FEATURES)[
+            :, row, :, column
+        ].transpose(2, 1, 0)
+    return diagonals
+
+
 def _finish_context(a, context, rows, projected, projection_diagonals):
     if projected:
         terms = output_projection_terms(rows, a.encoder.slot_count(), projection_diagonals)
@@ -151,8 +175,8 @@ def _finish_context(a, context, rows, projected, projection_diagonals):
     return a.multiply_plain(context, _repeat(a, mask.astype(float)))
 
 
-def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False, base_correction=1.0,
-             shapes=SHAPES, projection_diagonals=(0.5, -0.25)):
+def attention_context(a, query, key, value, *, ordinal, nexus=False, base_correction=1.0,
+                      shapes=SHAPES, score_shift=None, exponential=EXP_COEFFICIENTS, row_scale=None):
     rows, prefix = shapes[ordinal]
     active, mask = _layout(rows, prefix)
     product = a.multiply(query, key)
@@ -168,8 +192,11 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False, bas
     else:
         # Fold the causal mask and row scale into the half-exponential so
         # that squaring leaves enough depth to mask the final context.
-        scale = np.sqrt(np.where(mask, ROW_SCALE / active, 0.0))
-        coefficients = [_repeat(a, coefficient * scale) for coefficient in EXP_COEFFICIENTS]
+        if score_shift is not None:
+            scores = a.add(scores, score_shift)
+        scales = ROW_SCALE / active if row_scale is None else row_scale(active)
+        scale = np.sqrt(np.where(mask, scales, 0.0))
+        coefficients = [_repeat(a, coefficient * scale) for coefficient in exponential]
         root = polynomial(a, scores, coefficients)
         weights = a.multiply(root, root)
         iterations = RECIPROCAL_ITERATIONS
@@ -178,7 +205,22 @@ def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False, bas
     # Only diagonal-zero slots survive both reductions without crossing a
     # feature boundary. Clear the other lanes before returning the ciphertext.
     weighted = a.sum_products(((weights, value),), rotations=repeat(ROTATIONS[0], POSITIONS - 1))
-    return _finish_context(a, a.multiply(weighted, inverse), rows, projected, projection_diagonals)
+    return a.multiply(weighted, inverse)
+
+
+def evaluate(a, query, key, value, *, ordinal, nexus=False, projected=False, base_correction=1.0,
+             shapes=SHAPES, projection_diagonals=(0.5, -0.25)):
+    context = attention_context(a, query, key, value, ordinal=ordinal, nexus=nexus,
+                                base_correction=base_correction, shapes=shapes)
+    return _finish_context(a, context, shapes[ordinal][0], projected, projection_diagonals)
+
+
+def pack_score_shift(shifts, slots, *, ordinal, shapes=SHAPES):
+    rows, prefix = shapes[ordinal]
+    if shifts.shape != (rows,) or not np.isfinite(shifts).all():
+        raise ValueError("score shifts differ from the CKKS attention rows")
+    padded = np.pad(shifts, (0, ROWS - rows))
+    return _pack_plane(padded * _layout(rows, prefix)[1], slots)
 
 
 def add_residual(arithmetic, projected, load):
