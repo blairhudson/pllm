@@ -2,11 +2,13 @@
 
 import argparse
 import hashlib
+import os
 import struct
 import subprocess
 import tempfile
 from pathlib import Path
 from random import Random
+from time import perf_counter
 
 from benchmarks.research import cggi_external_product_fixture as ring
 from benchmarks.research.cggi_rotation_fixture import (
@@ -41,36 +43,64 @@ def ingress():
     return (*mask, (27 << 12) + 1923)
 
 
-def rotation_rows():
+def dense_case():
+    random = Random(2191)
+    mask = tuple(random.randrange(GRID, MODULUS) for _ in range(DIM))
+    secret = tuple(random.randrange(-1, 2) for _ in range(DIM))
+    body = (N - 1 - BETA + sum(word * s for word, s in zip(mask, secret, strict=True))) % MODULUS
+    residues = tuple(word % GRID for word in mask)
+    stats = (
+        sum(word != 0 for word in residues),
+        len(set(residues)),
+        sum(word >= N for word in residues),
+        tuple(secret.count(sign) for sign in (-1, 0, 1)),
+    )
+    if stats != (DIM, 1110, 664, (435, 428, 442)):
+        raise AssertionError(f"dense ingress distribution differs: {stats}")
+    return (*mask, body), tuple(enumerate(secret)), stats
+
+
+def rotation_rows(coordinates=ACTIVE):
     random = Random(431)
-    for _, secret in ACTIVE:
+    for _, secret in coordinates:
         for branch in (1, -1):
             yield from ring.indicator_rows(int(secret == branch), random)
 
 
-def reference(words):
+def initial_accumulator(words, coordinates):
     body = (words[-1] + BETA) % GRID
     high = MODULUS - GRID // 4
     lut = tuple((Q // MODULUS) * (high if (body - j) % GRID < N else GRID // 4) for j in range(N))
-    phase = (body - sum(words[index] * secret for index, secret in ACTIVE)) % GRID
+    phase = (body - sum(words[index] * secret for index, secret in coordinates)) % GRID
     if phase != N - 1 or pinned(words[0], MODULUS, GRID) == words[0] % GRID:
         raise AssertionError("fixture lost its phase edge or projection witness")
-    shift = sum(-(words[i] % GRID) * s for i, s in ACTIVE)
-    if shift != -4 or rotated(lut, shift)[0] != (Q // MODULUS) * high:
+    shift = -sum(words[i] % GRID * s for i, s in coordinates)
+    if rotated(lut, shift)[0] != (Q // MODULUS) * high:
         raise AssertionError("signed wrap no longer lands on the negative LUT branch")
+    return (0,) * N, lut
 
-    acc = ((0,) * N, lut)
-    rows = iter(rotation_rows())
-    for index, _ in ACTIVE:
+
+def rotate_reference(words, acc, coordinates, rows, *, transform=False, schoolbook_at=()):
+    for index, _ in coordinates:
         digits = ring.paired_digits(acc, ring.euclidean_digits)
         for exponent in (-words[index] % GRID, words[index] % GRID):
             matrix = tuple(poly for _ in range(4) for poly in next(rows))
-            delta = ring.schoolbook(digits, matrix)
+            if transform:
+                delta = ring.ntt_product(digits, matrix)
+                if index in schoolbook_at:
+                    for got, want in zip(delta, ring.schoolbook(digits, matrix), strict=True):
+                        require_words(got, want, f"schoolbook coordinate {index} branch {exponent}")
+            else:
+                delta = ring.schoolbook(digits, matrix)
             acc = tuple(
                 tuple((a + b - c) % Q for a, b, c in zip(poly, rotated(d, exponent), d, strict=True))
                 for poly, d in zip(acc, delta, strict=True)
             )
     return acc
+
+
+def reference(words):
+    return rotate_reference(words, initial_accumulator(words, ACTIVE), ACTIVE, rotation_rows())
 
 
 def oracle_extract(acc):
@@ -102,7 +132,7 @@ def mask_terms(index, power, digit):
     return ((0, value), (lane, value ^ 0x5AA551234), (DIM - 1, (3 * value + 19) % SWITCH_Q))
 
 
-def switch_oracle(extracted, selection):
+def switch_oracle(extracted, selection, target_coordinates=ACTIVE):
     mask = [0] * DIM
     for coordinate, power, digit in selection:
         for lane, value in mask_terms(coordinate, power, digit):
@@ -110,8 +140,67 @@ def switch_oracle(extracted, selection):
     phase = pinned(extracted[-1], Q, SWITCH_Q) - sum(
         pinned(extracted[index], Q, SWITCH_Q) * secret for index, secret in ring.SECRET
     )
-    body = phase + mask[0] - mask[-1]
+    body = phase + sum(mask[i] * s for i, s in target_coordinates)
     return tuple(pinned(word % SWITCH_Q, SWITCH_Q, MODULUS) for word in (*mask, body))
+
+
+def dense_reference():
+    words, coordinates, stats = dense_case()
+    accumulator = rotate_reference(
+        words, initial_accumulator(words, coordinates), coordinates, rotation_rows(coordinates),
+        transform=True, schoolbook_at=(0, DIM - 1),
+    )
+    extracted = oracle_extract(accumulator)
+    selection = tuple(selected_rows(extracted))
+    returned = switch_oracle(extracted, selection, coordinates)
+    lut_phase = MODULUS - GRID // 4
+    returned_phase = (returned[-1] - sum(returned[i] * s for i, s in coordinates)) % MODULUS
+    error = (lut_phase - returned_phase + MODULUS // 2) % MODULUS - MODULUS // 2
+    ordinal = Layout.checked(BINDING, LIMITS).ordinal(*selection[-1])
+    # Fixed toy errors and omitted low gadget digits: this pins one
+    # deterministic transcript, not a general noise bound.
+    if (len(selection), ordinal, error) != (13_863, 444_338, 2):
+        raise AssertionError(f"dense transcript differs: {len(selection)} rows, last {ordinal}, error {error}")
+    print(f"projected lanes: {stats[0]}/{DIM} active, {stats[1]} distinct, {stats[2]} in upper half")
+    print(f"public ternary key (-1/0/+1): {stats[3]}")
+    print(f"two schoolbook checkpoints, both branches; packed rows: {len(selection)}, last ordinal: {ordinal}")
+    print(f"expected extracted/returned words: {len(extracted)}/{len(returned)}; q25 subtraction error {error:+d}")
+
+
+def dense_batch(directory):
+    """Exercise the first 32 coordinates through one bounded positioned stream."""
+    words, coordinates, _ = dense_case()
+    batch = coordinates[:32]
+    start = perf_counter()
+    backing = directory / "batch.rows"
+    tags = []
+    with backing.open("xb", buffering=0) as output:
+        for mask, body in rotation_rows(batch):
+            payload = RING_ROW.pack(*mask, *body)
+            tags.append(rotation_tag(len(tags), payload))
+            if output.write(payload) != RING_ROW.size:
+                raise OSError("short batch write")
+    write_elapsed = perf_counter() - start
+    with backing.open("rb", buffering=0) as reader:
+        stat = os.fstat(reader.fileno())
+        backing.unlink()
+
+        def rows():
+            for ordinal, tag in enumerate(tags):
+                payload = os.pread(reader.fileno(), RING_ROW.size, ordinal * RING_ROW.size)
+                if len(payload) != RING_ROW.size or rotation_tag(ordinal, payload) != tag:
+                    raise ValueError(f"invalid batch row {ordinal}")
+                row = RING_ROW.unpack(payload)
+                yield row[:N], row[N:]
+
+        stream = rows()
+        start = perf_counter()
+        rotate_reference(words, initial_accumulator(words, coordinates), batch, stream, transform=True)
+        if next(stream, None) is not None or len(tags) != len(batch) * 8:
+            raise AssertionError("batch row count differs")
+        read_elapsed = perf_counter() - start
+    print(f"batch: {len(batch)} coordinates, {len(tags)} rows, {stat.st_size} B logical, "
+          f"{stat.st_blocks * 512} B allocated; stage {write_elapsed:.3f} s; read+oracle {read_elapsed:.3f} s")
 
 
 def stage_switch(path, layout, selection, corrupt):
@@ -177,13 +266,17 @@ def checked_switch(path, extracted, selection, manifest, corrupt):
     return result
 
 
+def rotation_tag(ordinal, row):
+    return hashlib.sha256(ROTATION_DOMAIN + ordinal.to_bytes(8, "little") + row).digest()
+
+
 def native_rotation(directory, binary, words, fault):
     backing = directory / "rotation.rows"
     tags = bytearray()
     with backing.open("xb", buffering=0) as output:
         for ordinal, (mask, body) in enumerate(rotation_rows()):
             row = RING_ROW.pack(*mask, *body)
-            tags.extend(hashlib.sha256(ROTATION_DOMAIN + ordinal.to_bytes(8, "little") + row).digest())
+            tags.extend(rotation_tag(ordinal, row))
             if output.write(row) != RING_ROW.size:
                 raise OSError("short rotation row write")
     epoch = EPOCH + (fault == "epoch")
@@ -263,12 +356,20 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--native", type=Path)
     mode.add_argument("--reference-only", action="store_true")
+    mode.add_argument("--dense-reference", action="store_true")
+    mode.add_argument("--dense-batch", action="store_true")
     parser.add_argument("--fault", choices=("modulus", "epoch", "late-row"))
     args = parser.parse_args()
     if args.fault and args.native is None:
         parser.error("--fault requires --native")
-    with tempfile.TemporaryDirectory(dir="target") as tmp:
-        run(Path(tmp), args.native.resolve() if args.native else None, args.fault)
+    if args.dense_reference:
+        dense_reference()
+    else:
+        with tempfile.TemporaryDirectory(dir="target") as tmp:
+            if args.dense_batch:
+                dense_batch(Path(tmp))
+            else:
+                run(Path(tmp), args.native.resolve() if args.native else None, args.fault)
 
 
 if __name__ == "__main__":

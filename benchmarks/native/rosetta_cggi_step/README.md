@@ -146,6 +146,75 @@ transcript; public stdout must still be empty. This is generated
 arithmetic and ownership coverage, not CKKS export or sampler/noise
 parity.
 
+### Dense oracle and admission sample
+
+```sh
+/usr/bin/time -l .venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --dense-batch
+/usr/bin/time -l .venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --dense-reference
+```
+
+`--dense-batch` writes, closes, reopens read-only and unlinks a
+32-coordinate backing. The Python consumer authenticates positioned
+reads before running both branches. It measured 256 rows, 8,388,608 B
+logical and allocated, 0.242 s staging and 3.405 s reading plus
+transform arithmetic (3.68 s wall, 28.75 MiB command max RSS).
+This includes Python transforms and buffered filesystem activity;
+it does not measure cold disk or native throughput. Scaling this
+sample gives about 149 s per full arm for staging and Python streamed
+arithmetic alone, before schoolbook checks, packed switching, native
+evaluation or build. Plan for a separate multi-minute slot and budget
+from actual stage timings. No full backing is created by either
+Python command: the full oracle generates rotation rows in memory
+one branch at a time and computes the packed return in closed form.
+The fixed seed yields 1,305 nonzero projected coordinates, 1,110
+distinct residues, and 664 in the upper half of the grid. The public
+ternary target key has 435 negative, 428 zero, and 442 positive lanes.
+The ring rows reuse fixed toy errors from the external-product
+fixture, not a qualified noise sampler.
+
+The full Python arm took 149.67 s at 30.64 MiB command max RSS,
+including both branch products at each of the first and last
+coordinates checked word-for-word against schoolbook. It predicts
+13,863 packed reads (79,213,182 B), with final ordinal 444,338 and
+terminal `2^25` subtraction error +2. The planned late failure must
+authenticate 13,862 preceding reads. These are oracle predictions;
+the full arm did not read a packed backing or invoke native code.
+
+Planned native CLI after a separately authorized adapter change:
+
+```sh
+.venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --dense --native "$BIN"
+.venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --dense --native "$BIN" --fault modulus
+.venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --dense --native "$BIN" --fault epoch
+.venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --dense --native "$BIN" --fault late-row
+```
+
+The existing binary still accepts only the two-coordinate frame.
+Give the dense fixture its own public key identity and row domain;
+never admit its backing under the two-coordinate binding.
+The planned dense positive arm must check 10,440 positioned reads,
+all 4,096 accumulator, 2,049 extraction and 1,306 return words before
+opening the synthetic subtraction. Wrong modulus and epoch should
+refuse a malformed descriptor before opening a backing, without
+generating a full fixture for those arms. Late corruption must fail
+the final selected packed ordinal after all prior reads authenticate
+and leave public stdout empty. Materialize only selected packed slots
+for this specific input; an unfilled slot is never an implicit zero row.
+
+For real export, reuse the [probe's](../openfhe_rosetta/denominator_probe.cpp)
+`EvalCKKStoFHEW(difference, kSlots)` result immediately before
+`EvalSign`. Bind the canonical ordered mask/body frame to source slot,
+scale, parameter digest, modulus, epoch and the same target LWE key
+used by the packed return. Keep the exported `2^25` words unchanged
+until the common first-floor path applies `+128` and reduces onto the
+4096 grid. This fixture supplies known-phase generated words at that
+seam; it neither implements a second CKKS adapter nor measures the
+export's approximation error. First use an isolated synthetic CKKS
+source with known inputs and terminal-only comparison; live denominator
+use still needs a public error bound and matching key/noise contracts.
+
+### Two-coordinate reproduction
+
 Lightweight oracle:
 
 ```sh
@@ -229,13 +298,8 @@ Allow the whole 2.697 GiB extent of both images and manifests for disk
 and cache planning, plus the disposable build and host reserve. The
 [streaming plan](../../../docs/plans/lwe-row-storage.md#pinned-full-stream-cost-and-bridge)
 counts 29 MiB of staged owners, excluding interpreter, oracle, and
-runtime overhead. Local Python spot measurements (no disk) were
-0.210 s for 256 generated rotation rows and 0.096 s for 33 transforms.
-Linear estimates give roughly 9 s of rotation row generation and
-91 s of Python transforms per full arm, before oracle arithmetic,
-serialization, disk, native evaluation, or packed switching. The
-two-minute splice slot is not a dense-run budget. Price the dense
-slot after measuring a representative streamed batch.
+runtime overhead. Use the [streamed batch](#dense-oracle-and-admission-sample)
+for timing estimates. The two-minute splice slot is not a dense-run budget.
 
 Dense generated parity would qualify traversal, owners, and first
 subtraction at the expected CKKS-export **shape**. Actual CKKS export
