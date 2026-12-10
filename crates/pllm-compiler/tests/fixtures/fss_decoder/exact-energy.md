@@ -348,8 +348,17 @@ source ingestion and compile/preparation phase bounds are separate from the
 whole-request transport peak. The test prints the fixed batch plus frozen
 receive charges and the remaining cap for a kernel using Wavefront receive.
 
-Next runnable **geometry-only** command, after the native slot is free, with
-`CARGO_TARGET_DIR` pointed at a fresh disposable path:
+Frozen `df885bd0` geometry-only validation passed (1 test, 0.14 s; 91 s clean
+build). It measured the quote code, with no source open, compile/scan, or
+request. The source ingestion and compile/preparation quotes were 16,708,449
+and 46,134,985 bytes. Fixed batch and receive windows charged 13,341,856
+bytes, leaving 53,767,008 bytes before other owners. The largest guard tier
+priced 2,214,592,512 bytes per holder and refused one record beyond `2^25`.
+Swapouts were unchanged; scratch, detached checkout, and Cargo target were
+removed (`target/fusefss-df885bd0.JyaungXH/validation.log`).
+
+Geometry-only reproduction, with `CARGO_TARGET_DIR` pointed at a fresh
+disposable path:
 
 ```sh
 RUST_MIN_STACK=8388608 cargo +1.85.1 test --locked --offline -j 1 \
@@ -371,17 +380,53 @@ bound source. Neither the legacy coordinate-clipped ledger nor identity
 gamma/zero body values can stand in for the pinned source. A generated
 full-width source could qualify its own bound quote only.
 
-**Required complete quote path:** reuse the funded source qualification
-lifetime from `examples/papers/fusefss_resource_quote.py` and the real
-`Source`/`Program` compile and material visitor. The existing Python
+**Generated source-bound compile/scan gate:** `exact_energy_source_bound_compile_scan`
+uses the existing fixed-file importer and real `Source`/`Program` compile
+and material visitor. It consumes the compiled candidate to return public
+scan counters only. Its quote binds source digest and full committed program
+digest (including profile, semantic plan, ledger and schedule) plus explicit
+layout; a different valid source with the same geometry cannot reuse that
+binding. Generated width-2, one-layer inputs have a nonzero body, signed
+weights and biases, nonunit gamma, and a possible embedding row above the
+tree energy ceiling. Construction verifies the true producer bound, checks
+RMS against the tree's safe energy and radius, and propagates signed affine
+floors and zero fallback through the downstream ledger. The weighted
+projection certificate uses the same closed reciprocal table and normalized
+output bound, whose input premise here comes from the tree. The legacy
+coordinate guard is never a premise for a candidate certificate. Missing
+gamma and validly encoded but overflowing gamma must fail in compile. The
+test owns no dealer, holder or material endpoint.
+
+Next **source-bound** native command, with `CARGO_TARGET_DIR` and `TMPDIR`
+pointed at fresh disposable paths after the native slot is free:
+
+```sh
+RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offline -j 1 \
+  -p pllm-compiler --lib exact_energy_source_bound_compile_scan -- --nocapture
+```
+
+This packet freezes the assertions, not their native results. Its scan uses
+real `BatchV1` and `FrozenWindow` owners and emits a complete quote only after
+kernel and record counts agree. Before freeze, the 19 generated reference
+cases, existing tape framing/ceiling regression, formatting and diff checks
+passed. Disk numbers are the Decoder v2
+external-AAD formula from `MaterialTape.price` applied to actual scan counts,
+plus two guards, three source owners and the free-space reserve. The native
+scan peak already includes native receive and native/Python batch. It prints
+Python receive separately and does not claim a process/RSS price. Quote
+compile and scan time are local wall time for this fixture. Tape serialization
+and serialized round latency are separate estimates, not request elapsed time.
+
+**Full-width follow-up:** reuse the funded source qualification lifetime
+from `examples/papers/fusefss_resource_quote.py` with a sealed full-geometry
+source and the same candidate compile/scan. The existing Python
 `describe_tensor` launcher cannot select the test-only profile; its
 `compare-linear` arms are legacy floors, and a completed description is not
-the transport scan. A separately bound candidate quote must call
-`admit_with_receive_diagnostic` with `BatchV1` and `FrozenWindow`, then pass
-the scan's scalar counts and window reservations to `price_transport`.
-Require compiler/scan record and kernel agreement and retain the first hard
-refusal. Partial counters cannot be used to price a complete tape. The
-geometry test does not mock this path or issue a transport admission record.
+the transport scan. Pass the full scan's scalar counts and window
+reservations to `price_transport` for a whole-topology quote. Keep the first
+hard refusal; partial counters cannot price a complete tape. Full-width
+source facts, scan totals, Python/process peak, and online deadline remain
+unpriced.
 
 * **Disk:** price each Decoder v2 tape with `MaterialTape.price` (maximum
   packet, cumulative packet bytes and single whole-request record count; 40

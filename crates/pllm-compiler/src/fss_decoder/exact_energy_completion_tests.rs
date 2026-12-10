@@ -12,10 +12,38 @@ const SPARSE: i64 = 18_000_000;
 const DENSE: i64 = 17_000_000;
 
 fn program(exact: bool, bad_padding: bool) -> Program {
+    let (semantic, source) = file_source(bad_padding, SourceCase::Completion);
+    let source = if exact {
+        source.with_generated_exact_energy()
+    } else {
+        source.with_checked_ranges()
+    };
+    Program::compile_with_schedule(
+        &semantic,
+        source,
+        2,
+        Limits::for_capacity(Capacity::Decoder),
+        OnlineSchedule::TensorV1,
+    )
+    .unwrap()
+}
+
+#[derive(Clone, Copy)]
+enum SourceCase {
+    Completion,
+    NonzeroBody,
+    MissingGamma,
+    InvalidGamma,
+}
+
+fn file_source(bad_padding: bool, case: SourceCase) -> (DecoderPlan, Source) {
     let (_, semantic, source) = dense_fixture();
     let tensors = source
         .tensors
         .iter()
+        .filter(|tensor| {
+            !matches!(case, SourceCase::MissingGamma) || tensor.id() != "model.norm.weight"
+        })
         .map(|tensor| {
             let mut codes = vec![0; tensor.len()];
             if tensor.id() == "model.embed_tokens.weight" {
@@ -24,7 +52,13 @@ fn program(exact: bool, bad_padding: bool) -> Program {
                     codes.swap(0, 4);
                     codes.swap(1, 5);
                 }
-            } else if tensor.id().ends_with("norm.weight") {
+            } else if matches!(case, SourceCase::InvalidGamma) && tensor.id() == "model.norm.weight"
+            {
+                // Valid signed A50 Q12 source code, unsafe raw gamma product.
+                codes.fill(1 << 47);
+            } else if tensor.id().ends_with("norm.weight")
+                || matches!(case, SourceCase::NonzeroBody)
+            {
                 codes.copy_from_slice(tensor.values().unwrap());
             }
             let payload: Vec<_> = codes
@@ -45,19 +79,194 @@ fn program(exact: bool, bad_padding: bool) -> Program {
         .unwrap()
         .with_rotary(source.rotary)
         .unwrap();
-    let source = if exact {
-        source.with_generated_exact_energy()
-    } else {
-        source.with_checked_ranges()
+    (semantic, source)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuoteBinding {
+    profile: &'static str,
+    source: [u8; 32],
+    plan: [u8; 32],
+    layout: (usize, usize, usize, usize),
+}
+
+impl QuoteBinding {
+    fn of(program: &Program) -> Self {
+        Self {
+            profile: program.profile(),
+            source: program.source_digest(),
+            plan: program.digest(),
+            layout: (
+                program.initial,
+                program.sequence,
+                program.selections,
+                program.vocabulary(),
+            ),
+        }
+    }
+}
+
+/// Diagnostic-only entry. Owns the freshly derived ledger and never yields a
+/// Program, endpoint, or material handle. A receipt only identifies the quote.
+struct CandidateQuote(Program);
+
+impl CandidateQuote {
+    fn compile(semantic: &DecoderPlan, source: Source) -> Result<Self, Error> {
+        if source.capacity() != Capacity::Decoder || source.disk_backing()?.is_empty() {
+            return Err(Error::Context);
+        }
+        let program = Program::compile_with_schedule(
+            semantic,
+            source.with_generated_exact_energy(),
+            2,
+            Limits::for_capacity(Capacity::Decoder),
+            OnlineSchedule::TensorV1,
+        )?;
+        Ok(Self(program))
+    }
+
+    fn scan(self, binding: QuoteBinding) -> Result<Admission, AdmissionFailure> {
+        if binding != QuoteBinding::of(&self.0) {
+            return Err(AdmissionFailure::new(
+                AdmissionStage::Manifest,
+                Error::Context,
+            ));
+        }
+        admit_with_receive_diagnostic(
+            &self.0,
+            context(&self.0),
+            MaterialDelivery::BatchV1,
+            MaterialReceive::FrozenWindow,
+        )
+    }
+}
+
+#[test]
+fn exact_energy_source_bound_compile_scan() {
+    let (semantic, source) = file_source(false, SourceCase::NonzeroBody);
+    let source_digest = source.digest();
+    let start = std::time::Instant::now();
+    let quote = CandidateQuote::compile(&semantic, source).unwrap();
+    let compile_seconds = start.elapsed().as_secs_f64();
+    let program = &quote.0;
+    let binding = QuoteBinding::of(program);
+    assert_eq!(
+        binding.profile,
+        crate::fss_decoder::sdk::GENERATED_EXACT_ENERGY_NUMERIC
+    );
+    assert_eq!(binding.source, source_digest);
+    assert_eq!(binding.layout, (1, 2, 2, 3));
+
+    let node = |id| {
+        semantic
+            .prefill
+            .operations
+            .iter()
+            .position(|op| op.id == id)
+            .unwrap()
     };
-    Program::compile_with_schedule(
-        &semantic,
-        source,
-        2,
-        Limits::for_capacity(Capacity::Decoder),
-        OnlineSchedule::TensorV1,
-    )
-    .unwrap()
+    let input_norm = node("layer.0.input_norm");
+    let final_norm = node("final_norm");
+    let ledger = program.energy.as_ref().unwrap();
+    let row = |index| {
+        ledger
+            .row(source_digest, index, &program.nodes[index])
+            .unwrap()
+    };
+    let Code::Norm { input, .. } = program.nodes[input_norm].code else {
+        unreachable!()
+    };
+    assert_eq!(row(input), 2 * (DENSE as u128).pow(2));
+    for index in [input_norm, final_norm] {
+        assert_eq!(
+            program.norm_row_energy(index).unwrap(),
+            Some((1u128 << 49) - 2)
+        );
+        assert!(row(index) > 0);
+        let range = program.nodes[index].range;
+        assert!(range.lo <= 0 && range.hi >= 0);
+    }
+    let head = node("output_head");
+    // OutputHead reads a LastToken node, so verify an actual immediate
+    // norm-to-projection certificate as well as the downstream head bound.
+    assert!(program.nodes.iter().enumerate().any(|(index, n)| {
+        ledger
+            .affine(source_digest, index, n)
+            .unwrap()
+            .is_some_and(|proof| proof.matches(input_norm, &program.nodes[input_norm]))
+            && row(index) > 0
+    }));
+    assert!(row(head) > 0);
+
+    let resources = program.resources();
+    let source_bytes = 3 * program.source_disk_bytes();
+    let start = std::time::Instant::now();
+    let scan = quote.scan(binding).unwrap();
+    let scan_seconds = start.elapsed().as_secs_f64();
+    let records = scan.primitive_requests_per_party();
+    assert_eq!(records, resources.primitive_requests_per_party);
+    assert_eq!(scan.kernels(), resources.kernels);
+    assert_eq!(scan.guard_capacity(), records);
+    assert_eq!(scan.material_delivery(), MaterialDelivery::BatchV1);
+    let batch = scan.delivery_batch().unwrap();
+    let receive = scan.material_receive().unwrap();
+    assert_ne!(scan.transcript_digest(), [0; 32]);
+    assert!(scan.combined_reservation_bytes() <= MAX_ALLOCATION_BYTES);
+
+    // Decoder external-AAD v2 disk bound, same 24-byte header and 16-byte
+    // tag as MaterialTape.price. No packet, tape, or guard is created here.
+    let packet = scan.largest_packet_bytes() as u64;
+    let cumulative = scan.cumulative_packet_bytes_per_party_bound() as u64;
+    let records = records as u64;
+    let tape = cumulative.min(records * packet) + 40 * records;
+    assert!(tape <= 32 << 30);
+    let guard = scan.guard_disk_bytes();
+    let disk = source_bytes + 2 * (tape + guard) + (2 << 30);
+    let frames = scan.frames_per_party();
+    println!(
+        "generated source-bound 1+2: records={records} largest_packet={packet} \
+         cumulative_packet={cumulative} tape_per_holder={tape} guard_per_holder={guard} \
+         source_three_owners={source_bytes} scratch_with_reserve={disk} \
+         combined_native_batch_peak={} batch_native={} batch_python={} \
+         receive_native_per_holder={} receive_python_per_holder={} \
+         frames_per_party={frames} work={} compile_s={compile_seconds:.6} scan_s={scan_seconds:.6} \
+         dealer_40mbps_tape_serialization_estimate_s={:.6} \
+         rounds_40ms_rtt_estimate_s={:.6}",
+        scan.combined_reservation_bytes(),
+        batch.native_reservation_bytes(),
+        batch.python_overlap_bytes(),
+        receive.native_reservation_bytes(),
+        receive.python_overlap_bytes(),
+        resources.work,
+        2. * tape as f64 * 8. / 40_000_000.,
+        frames as f64 * 0.04,
+    );
+
+    // Token-zero contents differ; geometry and profile do not. Refuse the
+    // prior quote before starting the new owner's transport scan.
+    let (_, changed) = file_source(true, SourceCase::NonzeroBody);
+    let changed = CandidateQuote::compile(&semantic, changed).unwrap();
+    let other = QuoteBinding::of(&changed.0);
+    assert_eq!(other.profile, binding.profile);
+    assert_eq!(other.layout, binding.layout);
+    assert_ne!(other.source, binding.source);
+    assert_ne!(other.plan, binding.plan);
+    assert!(matches!(
+        changed.scan(binding),
+        Err(AdmissionFailure {
+            stage: AdmissionStage::Manifest,
+            error: Error::Context,
+            ..
+        })
+    ));
+
+    for case in [SourceCase::MissingGamma, SourceCase::InvalidGamma] {
+        let (_, source) = file_source(false, case);
+        assert!(matches!(
+            CandidateQuote::compile(&semantic, source),
+            Err(Error::Domain)
+        ));
+    }
 }
 
 fn oracle(row: [i64; 2], gamma: [i64; 2]) -> [i64; 2] {
