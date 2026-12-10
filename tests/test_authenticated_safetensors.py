@@ -1,0 +1,175 @@
+import hashlib
+import json
+import os
+from dataclasses import replace
+
+import pytest
+
+from pllm.runtime import source_io
+from pllm.runtime import _authenticated_source_file as source
+from pllm.runtime._authenticated_safetensors import _append_sealed_shard
+
+
+LEAF = source._LEAF_BYTES
+
+
+class Builder:
+    def __init__(self, fault):
+        self.fault = fault
+        self.frames = []
+        self.cancelled = False
+        self.sealed = False
+
+    def append(self, name, dtype, offset, data):
+        self.frames.append((name, dtype, offset, len(data), hashlib.sha256(data).digest()))
+        if len(self.frames) == 1 and self.fault:
+            self.fault()
+
+    def cancel(self):
+        self.cancelled = True
+
+    def finish(self, quote):
+        self.sealed = True
+        return quote
+
+
+def _fixture(tmp_path, *, gap=0):
+    # A local HF lock name can differ from the resolved blob basename.
+    path = tmp_path.resolve() / "blob"
+    header = json.dumps({
+        "__metadata__": {"padding": " " * LEAF},
+        "z": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+        "a": {"dtype": "BF16", "shape": [1, LEAF // 2 + 1],
+              "data_offsets": [4 + gap, LEAF + 6 + gap]},
+    }).encode()
+    payload = b"\x00\x00\x80\x3f" + bytes(gap) + b"\x80\x3f" * (LEAF // 2 + 1)
+    contents = len(header).to_bytes(8, "little") + header + payload
+    path.write_bytes(contents)
+    row = source._SelectedFile(str(path), path.name, len(contents),
+                               source_io._stat_identity(path.stat()),
+                               hashlib.sha256(contents).digest())
+    inventory = {"z": ((1,), "F32"), "a": ((1, LEAF // 2 + 1), "BF16")}
+    return path, row, inventory
+
+
+def _import(row, inventory, builder, *, cancelled=None):
+    return _append_sealed_shard("weights.safetensors", row, inventory, file_limit=4 * LEAF,
+                                header_limit=2 * LEAF, make_builder=builder,
+                                finish=lambda sink, price: sink.finish(price),
+                                cancelled=cancelled)
+
+
+def test_verified_order_frames_and_pass_bounds(tmp_path, monkeypatch):
+    _, row, inventory = _fixture(tmp_path)
+    pread = os.pread
+    open_file = os.open
+    opens = []
+    reads = []
+
+    def track_open(path, *args, **kwargs):
+        opens.append(path)
+        return open_file(path, *args, **kwargs)
+
+    def track(fd, count, offset):
+        reads.append((fd, count, offset))
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(os, "pread", track)
+    monkeypatch.setattr(os, "open", track_open)
+    sink = Builder(None)
+    price = _import(row, inventory, lambda: sink)
+    assert sink.sealed and not sink.cancelled
+    assert sink.frames == [
+        ("a", "BF16", 0, LEAF, hashlib.sha256(b"\x80\x3f" * (LEAF // 2)).digest()),
+        ("a", "BF16", LEAF // 2, 2, hashlib.sha256(b"\x80\x3f").digest()),
+        ("z", "F32", 0, 4, hashlib.sha256(b"\x00\x00\x80\x3f").digest()),
+    ]
+    assert opens == [row.path] and len({fd for fd, _, _ in reads}) == 1
+    seal, later = reads[:price.seal_pread_calls], reads[price.seal_pread_calls:]
+    assert [(count, offset) for _, count, offset in seal] == [
+        (min(LEAF, row.size - offset), offset) for offset in range(0, row.size, LEAF)
+    ] + [(1, row.size)]
+    assert sum(count for _, count, _ in seal) == price.seal_requested_bytes == row.size + 1
+    assert len(later) <= price.range_pread_calls == 2 * price.range_calls
+    assert all(count <= LEAF for _, count, _ in later)
+    leaf_bytes = sum(count for _, count, _ in later)
+    assert 0 < leaf_bytes <= price.range_leaf_bytes
+    assert price.hash_input_bytes == 2 * row.size + price.range_leaf_bytes
+    assert price.bridge_payload_peak_bytes == 32 * 3 + 4 * LEAF
+
+
+@pytest.mark.parametrize("fault", ["digest", "shape", "dtype", "gap", "replacement"])
+def test_rejects_before_builder(tmp_path, fault):
+    path, row, inventory = _fixture(tmp_path, gap=int(fault == "gap"))
+    if fault == "digest":
+        row = replace(row, sha256=b"\0" * 32)
+    elif fault == "shape":
+        inventory["a"] = ((LEAF // 2 + 1, 1), "BF16")
+    elif fault == "dtype":
+        inventory["a"] = (inventory["a"][0], "F16")
+    elif fault == "replacement":
+        other = path.with_suffix(".replacement")
+        other.write_bytes(path.read_bytes())
+        other.replace(path)
+    with pytest.raises((ValueError, source._SourceFileError)):
+        _import(row, inventory, lambda: pytest.fail("created a builder after refusal"))
+
+
+@pytest.mark.parametrize("fault", ["replacement", "mutation", "truncation", "append", "cancel"])
+def test_late_failure_cancels_staged_builder_without_seal(tmp_path, fault):
+    path, row, inventory = _fixture(tmp_path)
+    cancelled = False
+
+    def fail():
+        nonlocal cancelled
+        if fault == "replacement":
+            other = path.with_suffix(".replacement")
+            other.write_bytes(path.read_bytes())
+            other.replace(path)
+        elif fault == "mutation":
+            with path.open("r+b") as stream:
+                stream.seek(-2, os.SEEK_END)
+                stream.write(b"\x00")
+        elif fault == "truncation":
+            os.truncate(path, row.size - 1)
+        elif fault == "append":
+            raise ValueError("append failure")
+        else:
+            cancelled = True
+
+    sink = Builder(fail)
+    with pytest.raises((ValueError, source._SourceFileError)):
+        _import(row, inventory, lambda: sink, cancelled=lambda: cancelled)
+    assert sink.frames and sink.cancelled and not sink.sealed
+
+
+def test_leaf_bytes_are_authority_even_without_identity_change(tmp_path, monkeypatch):
+    _, row, inventory = _fixture(tmp_path)
+    pread = os.pread
+    sink = Builder(None)
+
+    def corrupt_late_read(fd, count, offset):
+        block = pread(fd, count, offset)
+        if sink.frames and block:
+            return block[:-1] + bytes([block[-1] ^ 1])
+        return block
+
+    monkeypatch.setattr(os, "pread", corrupt_late_read)
+    with pytest.raises(source._SourceFileError, match="leaf SHA-256 mismatch"):
+        _import(row, inventory, lambda: sink)
+    assert len(sink.frames) == 1 and sink.cancelled and not sink.sealed
+
+
+def test_mutation_after_last_append_refuses_before_finish(tmp_path):
+    path, row, inventory = _fixture(tmp_path)
+
+    class LastAppendBuilder(Builder):
+        def append(self, *args):
+            super().append(*args)
+            if len(self.frames) == 3:
+                os.truncate(path, row.size - 1)
+
+    sink = LastAppendBuilder(None)
+    with pytest.raises(ValueError, match="identity changed before import completion"):
+        _import(row, inventory, lambda: sink)
+    assert len(sink.frames) == 3 and sink.cancelled and not sink.sealed

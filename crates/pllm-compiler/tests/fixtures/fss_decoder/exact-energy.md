@@ -470,8 +470,17 @@ at seal, compares the direct and sealed plan/source/profile bindings, and
 derives the permitted work, copy and peak differences from the direct
 fixture's spare descriptor slots. It retains the packet/frame/guard/window
 assertions. The terminal returns scalar prices and digests, without a
-program, transport admission, or executable SDK descriptor. Corrected
-native validation requires a separate slot. Disk
+program, transport admission, or executable SDK descriptor.
+Frozen `7d9a3f06` native validation passed (1 test, 0.38 s; clean build
+90 s): direct/sealed work 87,450,958 / 87,449,614, tensor/rotary slack
+192 / 256 bytes, sealed peak 25,635,226 bytes, 4,037 records and 951 frames
+per holder. Incomplete seal, separately bounded ingestion, and scalar
+packet/frame/guard/window assertions passed.
+`target/fusefss-7d9a3f06.rndlYjnU/validation.log` retained. The zsh
+cleanup trap could not resolve `find` or `tee`; manual postflight confirmed
+removal of disposable worktree, Cargo target and scratch, normal pressure,
+unchanged swapouts and slot release. Use absolute utility paths in a future
+restricted-PATH wrapper. Disk
 numbers above are the Decoder v2
 external-AAD formula from `MaterialTape.price` applied to actual scan counts,
 plus two guards, three source owners and the free-space reserve. The native
@@ -480,8 +489,9 @@ Python receive separately and does not claim a process/RSS price. Quote
 compile and scan time are local wall time for this fixture. Tape serialization
 and serialized round latency are separate estimates, not request elapsed time.
 
-**Pinned full-width packet is blocked:** the repository lacks a funded,
-descriptor-backed pinned import bridge into this private terminal.
+**Pinned full-width packet is blocked:** an inactive descriptor-backed
+single-shard reader now exists, but lacks a funded exact-pin caller and a
+native adapter into this private terminal.
 `runtime/source_io.py::_read_range` opens the path for each frame and
 compares `lstat`/`stat`/`fstat` identity; its source lock hashes a separate
 open. This is not a digest and import on the same retained descriptor.
@@ -490,7 +500,53 @@ private prefixes and is not the bounded source importer. The Python native
 `describe_tensor` terminal cannot select the candidate and cannot run its
 transport scan. Do not repurpose either command as the candidate quote.
 
-Review requirements for the missing bridge:
+The generated bridge reuses `_AuthenticatedSourceFile` (the dormant
+source-generation owner), `checkpoint_shards.parse_shards` and the source
+lock's regular-file identity and SHA-256 contract. BumbleBee exact-descriptor
+staging demonstrates the logical/physical descriptor join and uses the same
+shard parser; its separate `file_digest` pass and timestamp checks do not
+authenticate bytes read later. Here, one bounded descriptor pass commits the
+whole-file digest and the digest of each 64 KiB leaf from the same read
+buffers. Later header and weight reads verify every touched leaf before
+constructing an immutable `bytes` frame. The builder consumes that frame
+synchronously. Path replacement cannot retarget the descriptor; in-place
+mutation cannot substitute a different frame unless it defeats SHA-256.
+Identity/truncation checks are additional refusals, not proof of
+immutability or of path stability after the last observation. Mutation of
+already-verified bytes cannot change frames already appended. Any observed
+mismatch or read/append failure prevents the terminal and cancels the builder.
+
+Size-only reader pricing: for file size `S`, leaf size `L=65536`,
+effective header limit `H=min(header_limit,max(0,S-8))`, and `T` tensors,
+reserve `ceil(S/L)+1` seal reads requesting `S+1` bytes, followed by at
+most `C=1+ceil(H/L)+floor(S/L)+T` logical range calls (at most `2C`
+positioned reads and `2CL` requested bytes). SHA-256 input is bounded by
+`2S+2CL` (whole pass, leaf table construction and reauthentication).
+The leaf table retains `32*ceil(S/L)` bytes. Reserve the maximum of the
+reader seal peak, its range peak plus `H`, and table plus `2H` for header
+assembly. At the 4 GiB file and 4 MiB header ceilings the bridge payload
+bound is 10 MiB; this excludes JSON objects, inventory/control, page
+cache, native source work/ownership and config/tokenizer/rotary phases.
+These bounds price I/O and hash work; they do not measure time or RSS.
+
+Generated reader and source-owner regressions passed (50 tests). Command
+(no native execution):
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m pytest -q -p no:cacheprovider \
+  tests/test_authenticated_safetensors.py tests/test_authenticated_source_file.py
+```
+
+The next native dependency is a private adapter owning `SourceBuilder` and
+consuming it with `seal_source` into the checked-A50 scalar terminal. The
+Python builder only exposes legacy compile/describe consumers. The adapter
+must join the exact local lock (including bounded config, tokenizer and
+logical-entry-to-resolved-blob bindings), fund reader/native lifetimes
+together, and supply native layout/dtype and rotary inventory. The generated
+Python sink validates descriptor-to-append; the frozen Rust test separately
+validates append-to-terminal.
+
+Review requirements for the remaining bridge:
 
 1. Reuse the exact local revision and config/checkpoint/source-lock pins in
    `runtime/fss_benchmark_audit.py`. Bound config (16 KiB), file count, weight
