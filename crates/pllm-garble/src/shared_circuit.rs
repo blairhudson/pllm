@@ -60,6 +60,21 @@ pub enum Progress {
     Complete(Zeroizing<Vec<u64>>),
 }
 
+/// A move-only handoff of fresh material. No wire codec or peer material.
+pub(crate) struct RoleMaterial {
+    party: Party,
+    recipient: [u8; 32],
+}
+
+impl RoleMaterial {
+    pub(crate) fn import(self, role: u8, recipient: [u8; 32]) -> Result<Party, Error> {
+        if self.party.id != role || self.recipient != recipient {
+            return Err(Error::Context);
+        }
+        Ok(self.party)
+    }
+}
+
 fn domain(_: String) -> Error {
     Error::Domain
 }
@@ -269,6 +284,16 @@ pub(crate) fn issue_widths(
 }
 
 impl Party {
+    pub(crate) fn into_role_material(self, recipient: [u8; 32]) -> Result<RoleMaterial, Error> {
+        if self.phase != 0 || self.material.is_none() {
+            return Err(Error::Consumed);
+        }
+        Ok(RoleMaterial {
+            party: self,
+            recipient,
+        })
+    }
+
     pub fn cancel(&mut self) {
         self.material = None;
     }
