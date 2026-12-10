@@ -703,13 +703,13 @@ custody before that child reads, or guarantee discovery of a short-lived
 reader. Move both child launches under the supervisor rather than relying
 on discovery or treating a terminal marker as a child wait.
 
-The smallest reusable transport addition is a bounded owned-child result
-operation in `ExecutionResourceScope`. Read a fixed caller-supplied limit
-under the same operation deadline (with an overflow probe), disable captured
-stderr for this mode, preserve the trusted wait and pipe-close records, and
-prevent every cleanup path from falling back to unbounded drain. Alternatively
-provide the same contract through a separate scope-owned, fixed-size result
-channel with no captured pipes. Keep tool/test output off that channel.
+`ExecutionResourceScope.launch(..., result_limit=4096)` now opts a direct child
+into a separate bounded stdout path with stdin and stderr disabled. The
+collector checks one overflow byte, requires exit status zero and owned
+process retirement, and rechecks resources and deadline before returning
+private staged bytes. Bounded output is closed without draining on teardown.
+The caller still must retire non-process owners and pass the final scope
+decision before publishing. Keep tool/test output off that channel.
 
 The existing memory and disk ledgers can fund the join; scalar arguments to
 `fund` remain checks, not lease handles. `_funded_source_qualification`

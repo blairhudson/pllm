@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import math
+import select
 import signal
 import subprocess
 import threading
@@ -19,12 +20,14 @@ from .benchmark_memory import BenchmarkMemoryError as _BenchmarkMemoryError
 _TRUSTED_POPEN = subprocess.Popen
 _TRUSTED_POPEN_INIT = _TRUSTED_POPEN.__init__
 _TRUSTED_POPEN_WAIT = _TRUSTED_POPEN.wait
+_TRUSTED_POPEN_POLL = _TRUSTED_POPEN.poll
 _TRUSTED_CLIENT_POPEN_INIT = _TRUSTED_CLIENT_POPEN.__init__
 
 
 _POLICY_MAX_IDENTITIES = 256
 _POLICY_OBSERVATION_SECONDS = 0.5
 _POLICY_CLEANUP_SECONDS = 30.0
+_MAX_OWNED_RESULT_BYTES = 64 << 10
 _POLICY_SCOPE = "controller_registered_helpers_workers_observed_owned_descendants.v1"
 _POLICY_WINDOW = "before_final_observation"
 _POLICY_LIMITATIONS = ("Periodic sequential sampled RSS may miss short children/inter-sample peaks; "
@@ -528,11 +531,13 @@ class _OwnedPipe:
 class _LaunchEpisode:
     """One admitted process acquisition, with non-replayed required cleanup."""
 
-    def __init__(self, scope, factory, initializer, args, kwargs):
+    def __init__(self, scope, factory, initializer, args, kwargs, result_limit):
         self.scope = scope
         self.entry = scope._scopefull
         self.previous = self.entry.launches
         self.process = self.birth = None
+        self.result_limit = result_limit
+        self.result_started = False
         self.initialized = False
         self.pipes = [None, None, None]
         self.adapters = [None, None, None]
@@ -618,6 +623,10 @@ class _LaunchEpisode:
             timeout=self.scope.remaining(self.scope.operation_deadline(30.0)))
 
     def _drain(self):
+        if self.result_limit is not None:
+            # No captured stderr or pending input. Close the result pipe
+            # without reading, including after partial capture or launch.
+            return
         if not self.records["adapters"].action_ack:
             # Partial ctor/adapter installation never authorizes Popen-internal
             # closes. Cleanup still attempts trusted wait and each raw close.
@@ -1345,9 +1354,18 @@ class ExecutionResourceScope:
                 raise
             raise ResourcePolicyViolation("resource monitor startup failed") from exc
 
-    def launch(self, factory, *args, **kwargs):
+    def launch(self, factory, *args, result_limit=None, **kwargs):
         self._claim_entry()
         self.check()
+        if result_limit is not None:
+            if (type(result_limit) is not int or not 1 <= result_limit <= _MAX_OWNED_RESULT_BYTES
+                    or factory is not _TRUSTED_POPEN
+                    or kwargs.keys() & {"stdin", "stdout", "stderr", "bufsize", "text",
+                                        "encoding", "errors", "universal_newlines"}
+                    or kwargs.get("shell")):
+                raise ValueError("bounded result requires direct binary child with scope-owned stdio")
+            kwargs.update(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, bufsize=0)
         with self._state():
             active = self.state == "ACTIVE"
         if not active:
@@ -1362,7 +1380,7 @@ class ExecutionResourceScope:
             initializer = _TRUSTED_CLIENT_POPEN_INIT
         else:
             raise ResourcePolicyViolation("untrusted controlled process constructor")
-        owner = _LaunchEpisode(self, factory, initializer, args, kwargs)
+        owner = _LaunchEpisode(self, factory, initializer, args, kwargs, result_limit)
         try:
             with self._owned(deadline):
                 if len(self.members) + 1 >= _POLICY_MAX_IDENTITIES:
@@ -1385,13 +1403,19 @@ class ExecutionResourceScope:
                 raise
             raise ResourcePolicyViolation("owned process launch failed") from exc
 
-    def communicate(self, process, body=None, *, timeout):
+    def _pipe_owner(self, process):
         owner = self._scopefull.launches
         while owner is not None and owner.process is not process:
             owner = owner.previous
         if (owner is None or not owner.initialized
                 or not owner.records["adapters"].action_ack):
-            raise ResourcePolicyViolation("communicate requires initialized owned process and pipe adapters")
+            raise ResourcePolicyViolation("pipe operation requires initialized owned process and pipe adapters")
+        return owner
+
+    def communicate(self, process, body=None, *, timeout):
+        owner = self._pipe_owner(process)
+        if owner.result_limit is not None:
+            raise ResourcePolicyViolation("bounded child requires collect_bounded_result")
         deadline = self.clock() + timeout
         first = True
         while True:
@@ -1427,6 +1451,71 @@ class ExecutionResourceScope:
             self.check()
             self.observe()
             return result
+
+    def collect_bounded_result(self, process, *, timeout):
+        """Collect once, retire owned processes, and return private staged bytes.
+
+        The limit covers stdout (+ one private overflow byte); stdin/stderr
+        are disabled. The caller still owns the scope's final finish/handoff,
+        including any other backing owners, before publication.
+        """
+        owner = self._pipe_owner(process)
+        if (owner.result_limit is None or owner.result_started
+                or not owner.records["adopt"].action_ack):
+            raise ResourcePolicyViolation("bounded result requires a fresh adopted child")
+        if type(timeout) not in (float, int) or not 0 < timeout <= threading.TIMEOUT_MAX:
+            raise ValueError("bounded result requires a finite positive timeout")
+        owner.result_started = True
+        deadline = self.operation_deadline(timeout)
+        try:
+            self.check()
+            fd = owner.pipes[1].fileno()
+            os.set_blocking(fd, False)
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
+            count = 0
+            next_check = self.clock() + self.policy.interval_seconds
+            with memoryview(bytearray(owner.result_limit + 1)) as result:
+                while True:
+                    now = self.clock()
+                    if now >= next_check:
+                        self.check()
+                        next_check = now + self.policy.interval_seconds
+                    interval = min(self.remaining(deadline), next_check - now)
+                    if not poll.poll(math.ceil(interval * 1000)):
+                        continue
+                    self.remaining(deadline)
+                    with result[count:] as tail:
+                        try:
+                            size = os.readv(fd, [tail])
+                        except BlockingIOError:
+                            continue
+                    if not size:
+                        break
+                    count += size
+                    if count > owner.result_limit:
+                        raise ResourcePolicyViolation("owned child result exceeds byte limit")
+
+                # EOF alone is insufficient. Poll until wait can acknowledge
+                # without spending or replaying the terminal wait on a stall.
+                while _TRUSTED_POPEN_POLL(process) is None:
+                    self.check()
+                    time.sleep(min(self.remaining(deadline), self.policy.interval_seconds))
+                self.remaining(deadline)
+                self.check()
+                status = self._scopefull.run(owner.records["wait"])
+                if status != 0:
+                    raise ResourcePolicyViolation("bounded result child failed")
+                self.retire()
+                self.observe()
+                self.check()
+                self.remaining(deadline)
+                return bytes(result[:count])
+        except BaseException as exc:
+            entry = self._scopefull
+            self._fail_safely(exc, entry.records["failure"])
+            entry.attempt(entry.records["retire"])
+            raise
 
     def _cleanup_error(self, error):
         self._root_primary(error, "cleanup")
