@@ -91,13 +91,15 @@ def resource_quote():
     # and serialization, rather than subtracting symbolic ownership savings.
     provider = runtime + setup + (3 * CHANNELS + 16) * cipher + 3 * WEIGHT_BYTES
     launcher = 32 * MIB  # Child launch and controller transport/report scratch.
-    terminal = runtime + launcher + source_work + len(SCHEDULE) * (8 * SHARE_BYTES)
+    # Opening follows provider retirement, but the client projection frame
+    # still owns its SEAL context, keys, padded frames and final ciphertext.
+    terminal_work = len(SCHEDULE) * (8 * SHARE_BYTES)
     # File cache can overlap later phases even after all source descriptors close.
     phases = {
         "checkpoint_slice": CHECKPOINT_BYTES + runtime + source_work,
         "key_setup_and_provider_launch": CHECKPOINT_BYTES + client + runtime + setup + launcher,
         "projection_and_retirement": CHECKPOINT_BYTES + client + provider + launcher,
-        "terminal_open_and_publication": CHECKPOINT_BYTES + terminal,
+        "terminal_open_and_publication": CHECKPOINT_BYTES + client + launcher + terminal_work,
     }
     subtotal = max(phases.values())
     # Round up 25% for unmeasured pools, allocator overhead, and native overlap.
@@ -111,6 +113,7 @@ def resource_quote():
         "source_work_bytes_estimate": source_work,
         "key_staging_bytes_per_role_estimate": setup,
         "launcher_and_report_bytes_estimate": launcher,
+        "terminal_oracle_bytes_estimate": terminal_work,
         "margin_bytes": margin,
         "aggregate_peak_with_25_percent_margin_bytes": subtotal + margin,
         "host_reserve_bytes": reserve,
@@ -516,9 +519,8 @@ def benchmark(resources, *, bounded=False, expected_source_digest=None):
                  "No circuit-privacy, malicious-input, or distributed-OT claim.",
         "token_fixture": TOKENS,
         **_run_projection(normalized, fp_weights, bias, SCHEDULE, resources=resources, owned=bounded),
-        **({"bounded_source_staging": accounting} if bounded else {}),
+        **({"bounded_source_staging": accounting, "resource_quote": resource_quote()} if bounded else {}),
         "checkpoint_slice_seconds": checkpoint_seconds,
-        "resource_quote": resource_quote(),
     }
 
 
@@ -699,7 +701,14 @@ def _controlled_report(path, policy, run):
         report = run(resources)
         resources.begin_terminal()
         entry.run(entry.records["retire"])
-        document = {**report, "complete": True, "resource_policy": resources.freeze_diagnostics()}
+        document = {
+            **report, "complete": True,
+            "resource_policy": {
+                **resources.freeze_diagnostics(),
+                "launch_available_bytes": policy.launch_available_bytes,
+                "ongoing_available_bytes": policy.ongoing_available_bytes,
+            },
+        }
         document = resources._action(entry.records["result"], lambda: document)
         deadline = resources.operation_deadline(30)
         stage = _ReportStage(path, document, resources, exclusive=True).prepare(resources, deadline)

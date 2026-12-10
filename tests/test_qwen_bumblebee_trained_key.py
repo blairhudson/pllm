@@ -251,6 +251,14 @@ def test_trained_cli_keeps_comparator_default_and_policy(tmp_path, monkeypatch, 
     assert calls == [(resources, bounded, pin)]
 
 
+def test_mapped_benchmark_report_excludes_bounded_quote(monkeypatch):
+    monkeypatch.setattr(trained, "_checkpoint", lambda: (None, None, None))
+    monkeypatch.setattr(trained, "_run_projection", lambda *_a, **_kw: {})
+    report = trained.benchmark(SimpleNamespace(observe=lambda: None))
+    assert "resource_quote" not in report
+    assert "bounded_source_staging" not in report
+
+
 @pytest.mark.parametrize("options", [
     ["--expected-source-sha256", "a" * 64],
     ["--bounded", "--expected-source-sha256", "z" * 64],
@@ -725,6 +733,11 @@ def test_operator_quote_keeps_source_process_and_policy_limits_distinct():
     peak = (trained.CHECKPOINT_BYTES + sum(quote["process_peak_bytes_estimate"].values())
             + quote["launcher_and_report_bytes_estimate"])
     assert peak == phases["projection_and_retirement"] == max(phases.values())
+    assert phases["terminal_open_and_publication"] == (
+        trained.CHECKPOINT_BYTES + quote["process_peak_bytes_estimate"]["client"]
+        + quote["launcher_and_report_bytes_estimate"] + quote["terminal_oracle_bytes_estimate"]
+    )
+    assert phases["terminal_open_and_publication"] < peak
     assert quote["margin_bytes"] == (peak + 3) // 4
     assert quote["aggregate_peak_with_25_percent_margin_bytes"] == peak + quote["margin_bytes"]
     assert policy.launch_available_bytes == peak + quote["margin_bytes"] + policy.ongoing_available_bytes
@@ -813,6 +826,8 @@ def test_owned_process_and_exclusive_publication(tmp_path, admitted_darwin):
     trained._controlled_report(output, trained.MAPPED_POLICY, run)
     report = json.loads(output.read_bytes())
     assert report["complete"] and report["value"] == 42
+    assert report["resource_policy"]["launch_available_bytes"] == 24 << 30
+    assert report["resource_policy"]["ongoing_available_bytes"] == 16 << 30
     assert report["resource_policy"]["sampled_peak_aggregate_rss_bytes"] > 0
     with pytest.raises(FileExistsError):
         trained._controlled_report(output, trained.MAPPED_POLICY, run)
@@ -943,6 +958,8 @@ def test_live_sparse_bounded_to_owned_provider(tmp_path, pinned_sparse_source, m
     assert result["bounded_source_staging"]["tensor_read_bytes"] == 240384
     assert result["bounded_source_staging"].get("verified_source_sha256") == pin
     observed = result["resource_policy"]
+    assert observed["launch_available_bytes"] == policy.launch_available_bytes
+    assert observed["ongoing_available_bytes"] == policy.ongoing_available_bytes
     assert 0 < observed["sampled_peak_aggregate_rss_bytes"] <= policy.aggregate_rss_bytes
     assert observed["maximum_swap_used_growth_bytes"] == observed["maximum_swapout_growth_bytes"] == 0
     assert result["resource_quote"] == trained.resource_quote()
