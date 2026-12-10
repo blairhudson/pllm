@@ -383,6 +383,73 @@ odd-M secret-shared carry/reduction and exact phase map composed with
 joint randomized Q25 LWE formation, revealing only the final ciphertext.
 No runtime or trust/routing change. Both HYBRID profiles remain on HOLD.
 
+### Generated authenticated split-owner ingress
+
+Run `.venv/bin/python -B -m pytest -q tests/test_rosetta_split_owner_ingress.py`.
+Each owner signs one blinded phase-share commitment with its own pinned
+Ed25519 identity. These fixture signing identities have no connection to HE,
+LWE, or HYBRID keys. The verifier reads two fixed 96-byte frames (commitment,
+signature) and returns only the issuance digest and two commitments. Request,
+exact carrier digest, plan, lane, both key-domain/epoch digests, moduli,
+material ID and ordered signer keys are bound into the digest; the role
+ordinal is bound into the commitment and signature. The honest owner accepts
+only canonical `0 <= phase < M` and keeps its phase and independent fresh
+32-byte blind local. Tests use deterministic public witnesses. SHA-256 with
+these private blinds is a computational hiding commitment under the hash
+assumption; signatures authenticate the commitment only. An authorized signer
+can sign opaque bytes without demonstrating a valid share. A negative control
+exercises exactly that limit.
+
+The verifier consumes one **locally admitted** pair, using the shared
+`PreprocessingBurnLedger` / `SQLitePreprocessingBurnLedger`. Burn precedes
+frame inspection; neither frame can select a material ID. The burn key
+excludes the context, so re-signing the same material under a new epoch or
+request cannot revive it. Wrong roles, malformed or tampered frames, replay
+and ledger failure produce one refusal and no record. The tests check
+simultaneous admission and database reopen after failure. Durability requires
+a rollback-protected database; the fixture does not supply remote issuance,
+transport, owner separation, secret erasure or a downstream consumption token.
+
+**Reuse audit.** `shared_session.SharedPeerConnection` provides bounded
+sequenced frames and bilateral commitment/nonces over an externally
+authenticated transport; `replicated_peer` binds directed role epochs with
+bounded queues and owned close, but its current protocol is replicated
+decoder-specific. `shared_mpc.PartyRuntime` has party-local one-use ring-64
+material and masked openings, not this modulus conversion.
+`authenticated_mpc.AuthenticatedMPC` is an in-process two-share simulator;
+`material_wire` checks corruption, not origin. PUMA's Boolean conversion
+requires three replicated parties. `pllm_garble::shared_circuit` is the closest
+two-party reference: fixed bounded Boolean wires, dealer-aided random OT,
+one-use role state, and masked output shares. Its framing is not peer
+authentication; it has no committed-private-input check, joint Q25 sampler
+or ciphertext-only publication barrier. `coefficient_torus_conversion`
+rounds components, not the secret phase.
+
+**Next executable slice.** Extend the bounded two-party circuit reference
+under a serialized native slot to accept committed canonical phase inputs
+and one Q25 blinding/body contribution per owner (start with public test masks
+and noise). Bind the circuit to the same issuance and check that the private
+inputs match both attestations; an honest-signer adapter alone does not prevent
+active input substitution. Budget commitment verification or use a reviewed
+committed-input mechanism before claiming the circuit fits. For canonical
+shares `p0,p1`, `p0+p1 < 2M < 2^61`; subtract `M` conditionally on the
+secret carry. For reduced `p`, compute
+`floor((Q25*p + floor(M/2))/M) mod Q25` in secret (up to 86 numerator
+bits). Odd `M` precludes ties; subtracting `M` from `p` for the centered
+representative changes the unwrapped rounded result by exactly `Q25`.
+
+For an actual output, generate a fresh jointly uniform public `A` under a
+reviewed sampler/abort policy and let each owner contribute `A·s_i + e_i`
+in Q25 using its target-key share and certified noise contribution. The
+circuit adds both contributions and the public alignment to the rounded
+wires, and masks the resulting **body**, not a separately reconstructible
+phase. The evaluator can receive only `(A,B)` after authenticated completion
+and retirement of both owners' one-use material. Exercise witness
+substitution, wrong epochs, carry/wrap, rounding edges and injected
+pre-publication failure before any sampler or trained checkpoint work.
+No fresh LWE sample, sampler certificate or HYBRID evidence is produced by
+the ingress test; both export profiles remain on HOLD.
+
 ### No-key intermediate switch provenance (source-only packet)
 
 `pllm_openfhe_intermediate` uses the public `CCParams` block from

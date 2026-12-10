@@ -1,0 +1,201 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from hashlib import sha256
+from struct import pack
+from threading import Barrier
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+
+from benchmarks.research.rosetta_split_owner import M, N, Q25, extract_constant, phase_share
+from benchmarks.research.rosetta_split_owner_ingress import (
+    FRAME_BYTES,
+    IngressBinding,
+    IngressRefused,
+    admit_owner_inputs,
+    attest_owner_input,
+)
+from pllm.runtime.shared_mpc import PreprocessingBurnLedger, SQLitePreprocessingBurnLedger
+
+
+@pytest.fixture
+def owners():
+    return tuple(Ed25519PrivateKey.from_private_bytes(bytes([i]) * 32) for i in (1, 2))
+
+
+@pytest.fixture
+def issuance(owners):
+    # Public carrier with nonzero wrapped term x^(N-1) * x = -1.
+    body = (11,) + (0,) * (N - 1)
+    mask = (0,) * (N - 1) + (31,)
+    carrier = sha256(b"generated BA constant lane/" + pack(f">{2 * N}Q", *body, *mask))
+    return IngressBinding(
+        request=sha256(b"generated request").digest(),
+        source=carrier.digest(),
+        plan=sha256(b"generated exact odd-M to Q25 profile").digest(),
+        source_epoch=sha256(b"generated dense key domain and epoch").digest(),
+        target_epoch=sha256(b"generated forward key domain and epoch").digest(),
+        material_id=sha256(b"generated single issuance").digest(),
+        lane=0,
+        owner_keys=tuple(key.public_key().public_bytes_raw() for key in owners),
+    ), extract_constant(body, mask)
+
+
+@pytest.fixture
+def owner_frames(issuance, owners):
+    binding, (body, mask) = issuance
+    # Dense key shares sum to a unit at index 1. No phase recombination in admission.
+    phase0 = phase_share(M - 1, mask, (0, 7) + (0,) * (N - 2))
+    phase1 = phase_share((body + 1) % M, mask, (0, M - 6) + (0,) * (N - 2))
+    assert (phase0, phase1) == (M - 218, 198)
+    blinds = tuple(sha256(label).digest() for label in (b"fixture blind A", b"fixture blind B"))
+    phases = (phase0, phase1)
+    frames = tuple(attest_owner_input(binding, i, owners[i], phases[i], blinds[i])
+                   for i in (0, 1))
+    return frames, phases, blinds
+
+
+def refuse(issued, frames, ledger):
+    with pytest.raises(IngressRefused, match="^split-owner ingress refused$"):
+        admit_owner_inputs(issued, frames, ledger)
+
+
+def flip(value, index):
+    return value[:index] + bytes([value[index] ^ 1]) + value[index + 1:]
+
+
+def test_admits_only_two_public_commitments(issuance, owner_frames, owners):
+    binding, _ = issuance
+    frames, phases, blinds = owner_frames
+    ledger = PreprocessingBurnLedger(capacity=1)
+    result = admit_owner_inputs(binding, frames, ledger)
+
+    # Independent encoding and signature check from the public wire spec.
+    domain = b"pllm/rosetta/split-owner-ingress/v1/"
+    digest = sha256(b"".join((
+        domain, b"binding/", pack(">IQQ", 0, M, Q25), binding.request,
+        binding.source, binding.plan, binding.source_epoch, binding.target_epoch,
+        binding.material_id, *binding.owner_keys,
+    ))).digest()
+    assert result.binding_digest == digest
+    for role, (phase, blind, frame) in enumerate(zip(phases, blinds, frames, strict=True)):
+        assert len(frame) == FRAME_BYTES == 96
+        commitment = sha256(domain + b"phase/" + digest + bytes([role])
+                            + blind + phase.to_bytes(8, "big")).digest()
+        assert result.commitments[role] == frame[:32] == commitment
+        Ed25519PublicKey.from_public_bytes(binding.owner_keys[role]).verify(
+            frame[32:], domain + b"attest/" + digest + bytes([role]) + commitment,
+        )
+        assert attest_owner_input(binding, role, owners[role], phase, flip(blind, 0))[:32] != commitment
+    assert result.__slots__ == ("binding_digest", "commitments")
+    refuse(binding, frames, ledger)
+
+
+@pytest.mark.parametrize("field", [
+    "request", "source", "plan", "source_epoch", "target_epoch", "material_id",
+    "lane", "owner_keys",
+])
+def test_context_substitution_burns_locally_admitted_material(
+    issuance, owner_frames, owners, field,
+):
+    binding, _ = issuance
+    frames, phases, blinds = owner_frames
+    wrong = {"lane": 1, "owner_keys": tuple(reversed(binding.owner_keys))}
+    if field not in wrong:
+        wrong[field] = flip(getattr(binding, field), 0)
+    issued = replace(binding, **{field: wrong[field]})
+    ledger = PreprocessingBurnLedger(capacity=2)
+    refuse(issued, frames, ledger)
+    issued_owners = owners[::-1] if field == "owner_keys" else owners
+    resigned = tuple(attest_owner_input(issued, i, issued_owners[i], phases[i], blinds[i])
+                     for i in (0, 1))
+    refuse(issued, resigned, ledger)
+    if field != "material_id":
+        refuse(binding, frames, ledger)
+    else:
+        assert admit_owner_inputs(binding, frames, ledger).binding_digest == binding.digest()
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda a, b: (b, a),
+    lambda a, b: (a, a),
+    lambda a, b: (flip(a, 0), b),
+    lambda a, b: (a, flip(b, 95)),
+    lambda a, b: (a[:-1], b),
+    lambda a, b: (a, b + b"\x00"),
+    lambda a, b: (a, bytearray(b)),
+    lambda a, b: (a,),
+])
+def test_frame_fault_burns_before_any_partial_admission(issuance, owner_frames, mutate):
+    binding, _ = issuance
+    frames, _, _ = owner_frames
+    ledger = PreprocessingBurnLedger(capacity=1)
+    refuse(binding, mutate(*frames), ledger)
+    refuse(binding, frames, ledger)
+
+
+@pytest.mark.parametrize("role,signer,phase,blind", [
+    (True, 1, 0, bytes(32)),
+    (0, 1, 0, bytes(32)),
+    (0, 0, -1, bytes(32)),
+    (0, 0, M, bytes(32)),
+    (0, 0, False, bytes(32)),
+    (0, 0, 0, bytes(31)),
+])
+def test_owner_encoding_rejects_invalid_local_inputs(issuance, owners, role, signer, phase, blind):
+    binding, _ = issuance
+    with pytest.raises(ValueError, match="^invalid split-owner input$"):
+        attest_owner_input(binding, role, owners[signer], phase, blind)
+
+
+def test_authenticated_owner_can_attest_opaque_bytes_without_proving_a_share(
+    issuance, owner_frames, owners,
+):
+    binding, _ = issuance
+    frames, _, _ = owner_frames
+    unrelated = bytes(32)
+    signed = owners[0].sign(
+        b"pllm/rosetta/split-owner-ingress/v1/attest/" + binding.digest() + b"\x00" + unrelated
+    )
+    result = admit_owner_inputs(
+        binding, (unrelated + signed, frames[1]), PreprocessingBurnLedger(capacity=1),
+    )
+    assert result.commitments[0] == unrelated
+
+
+def test_material_replay_race_has_exactly_one_winner(issuance, owner_frames):
+    binding, _ = issuance
+    frames, _, _ = owner_frames
+    ledger = PreprocessingBurnLedger(capacity=1)
+    barrier = Barrier(2)
+
+    def attempt():
+        barrier.wait(timeout=5)
+        try:
+            return admit_owner_inputs(binding, frames, ledger)
+        except IngressRefused:
+            return None
+
+    with ThreadPoolExecutor(2) as workers:
+        results = list(workers.map(lambda _: attempt(), range(2)))
+    assert sum(result is not None for result in results) == 1
+
+
+def test_burn_persists_after_failure_and_reopen(issuance, owner_frames, tmp_path):
+    binding, _ = issuance
+    frames, _, _ = owner_frames
+    path = tmp_path / "ingress.sqlite3"
+    ledger = SQLitePreprocessingBurnLedger(path)
+    try:
+        refuse(binding, frames[::-1], ledger)
+    finally:
+        ledger.close()
+    reopened = SQLitePreprocessingBurnLedger(path)
+    try:
+        refuse(binding, frames, reopened)
+    finally:
+        reopened.close()
+    refuse(binding, frames, reopened)
