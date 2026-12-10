@@ -847,6 +847,58 @@ grep -F 'authenticated reads; no terminal output or opening' target/rosetta-comp
 )
 ```
 
+Native evidence for exact `40c8580d`: pinned CMake configure took
+0.23 s / 82.81 MiB sampled group RSS, serial Release build
+12.00 s / 1,368.42 MiB, and Rust 1.85.1 Release
+(`--locked --offline -j1`) 44.14 s / 872.98 MiB. Both arms
+authenticated all 10,440 rotation rows and matched all 4,096
+accumulator and 2,049 extraction words, with independent schoolbook
+checks at coordinates 0 and 1,304. The positive arm authenticated
+13,886 KSK rows and matched all 1,306 Q25 words. The fault rejected
+the final consumed ordinal 444,205 after 13,899 of 13,900 rows
+authenticated, exiting 1 with empty stdout. Neither arm opened a
+phase or published ciphertext.
+
+| Phase or measurement | Positive | Late KSK |
+| --- | ---: | ---: |
+| Total wall time | 112.97 s | 115.42 s |
+| Setup and forward export | 1.983 s | 1.621 s |
+| Native rotation-row sampling | 1.266 s | 1.328 s |
+| Rotation backing hash/write | 0.243 s | 0.249 s |
+| Overlapped rotation staging | 1.538 s | 1.604 s |
+| Native rotation evaluator | 7.087 s | 6.933 s |
+| Independent rotation oracle | 82.635 s | 85.316 s |
+| Rotation backing retirement | 0.010 s | 0.007 s |
+| KSK issuance/staging | 14.389 s | 14.488 s |
+| Owner retirement | 0.008 s | 0.005 s |
+| KSK verification | 5.232 s | 5.383 s |
+| Fixture cleanup | 0.007 s | 0.005 s |
+| Peak Darwin sampled group RSS | 1,164.36 MiB | 1,160.62 MiB |
+| Peak sampled RSS with KSK backing present | 609,189,888 B | 606,158,848 B |
+| Rotation backing allocated | 357,171,200 B | 349,437,952 B |
+| Peak rotation-phase fixture allocation | 692,756,480 B | 685,023,232 B |
+| KSK pipe bytes including marker | 145,136,479 B | 145,282,807 B |
+| KSK logical backing / fetched | 79,344,604 B | 79,424,600 B |
+| KSK backing allocated | 84,176,896 B | 84,058,112 B |
+| KSK ordinal/tag payload | 499,896 B | 500,400 B |
+| Peak KSK-phase fixture allocation | 419,762,176 B | 419,643,392 B |
+
+Both arms measured a 10,622 B export, 342,130,696 B client rotation
+pipe, 334,080 B rotation row tags, and 342,097,920 B of logical
+rotation backing and evaluator reads. The forward bundle measured
+335,576,068 B logical / 335,585,280 B allocated. Backing staging
+was sequential: rotation backing was unlinked before KSK issuance,
+and no sample saw both files. File-cache residency was not measured.
+The owner retired after one issuance, before KSK verification.
+
+Pre-arm free plus inactive memory was 12,191,203,328 B and
+12,611,731,456 B against the 4,026,531,840 B cap-plus-cache
+requirement; free disk exceeded 36 GB. Pressure stayed normal and
+swapouts stayed at 92,303,281. All roles exited, all 355 installed
+OpenFHE pins matched, and detached source, fixtures and disposable
+builds were removed. Final teardown including rehash took 0.37 s.
+Logs: `target/rosetta-composed-native._4s309am/`.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
