@@ -206,6 +206,82 @@ already included against this rounded oracle. The 190-code ingress allowance
 would leave over 186.949 codes for export and any remaining ingress terms;
 no export bound is established.
 
+### Explicit four-slot StC artifacts (source-only no-key packet)
+
+`pllm_openfhe_explicit_stc` makes four period-eight complex diagonals using
+the cyclic `column=(row+shift)%8` contract, repeated to 32,768 public encoder
+slots. `MakeAuxPlaintext` encodes at level 19, degree one on the first two Q
+towers and all eight ordered P towers. The gain is binary64 `(M/S20)/4096`.
+The probe inspects coefficient-domain copies of the actual read-only objects
+and passes those same objects to `EvalMultExt` without re-encoding. This is an
+explicit transform; it does not read or validate stock `m_U0Pre`.
+
+Two public level-19 carriers start at `S19`: `(11705/4096, 0, 0, 0)` and
+the coefficient impulse `-2^37 X^4096`. Both have zero `c1`. The probe calls
+public `MakeCKKSPackedPlaintext`, `KeySwitchExt`, polynomial
+`AutomorphismTransform` (indices `5,25,125,625`), `EvalMultExt`,
+`EvalAddExtInPlace`, `KeySwitchDown`, and `ModReduceInternalInPlace`.
+The `+4` fold cancels odd 4,096-grid indices, leaving the 8,192 grid.
+The verifier pins metadata and exact words at down (two Q towers, level 19,
+degree two) and after the centered final drop (bottom M, level 20, degree one),
+including zero `c1` at both boundaries. The public automorphisms model the
+permutations only; they do not execute keyed rotations or the keyed Horner
+helper. With zero P limbs after extension, this `KeySwitchDown` does not
+measure keyed HYBRID phase error. The carriers start after alignment; the
+producer, scalar alignment, threshold and `+14` adjustment are outside this
+packet.
+
+The independent Python verifier derives the ordered prime/root basis from the
+public profile, reconstructs retained words by exact CRT, checks every
+off-grid residue is zero, and bounds the four-diagonal normalized total
+`l1 <= 1e-8` using directed inverse-root intervals. It separately computes
+signed negacyclic automorphisms, products, fold, division by P and centered
+last-limb rounding. Refusal arms change layout, whole-diagonal order,
+modulus/root order, scale by one ULP, an early or late on-grid word, or an
+off-grid word. A transcript is public diagnostic data; only the verifier
+publishes a pass, after all checks. Synthetic parity and mutations are
+lightweight checks; they do not establish installed artifact parity.
+
+Future packet, after native authorization: use a clean checkout, the pinned
+arm64 static serial OpenFHE 1.6.1 install and pinned `CMAKE`, and the same
+355-input `shasum -a 256 -c` check from the manifest root before and after.
+Build once and probe once. Stop on any unexpected mismatch; keep predeclared
+expectations fixed. Use disposable outputs; retire them after recording
+build, probe and verifier times, transcript bytes, sampled process-group RSS
+(excluding page cache), and teardown. Preserve the 180 s / 3 GiB limits,
+normal pressure, live headroom/disk checks and zero swap growth.
+
+```sh
+python3 -B -m benchmarks.research.rosetta_explicit_stc --self-check || exit 1
+WORK=$(mktemp -d "$PWD/target/rosetta-explicit-stc.XXXXXXXX") || exit 1
+"$CMAKE" -S benchmarks/native/openfhe_rosetta -B "$WORK/build" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_SYSROOT="$(xcrun --show-sdk-path)" -DOpenFHE_DIR="$OPENFHE_DIR" || exit 1
+"$CMAKE" --build "$WORK/build" --target pllm_openfhe_explicit_stc --parallel 1 || exit 1
+"$WORK/build/pllm_openfhe_explicit_stc" > "$WORK/artifacts" || exit 1
+test "$(wc -c < "$WORK/artifacts" | tr -d ' ')" = 29362029 || exit 1
+python3 -B -m benchmarks.research.rosetta_explicit_stc < "$WORK/artifacts" || exit 1
+for arm in layout diagonal-order order scale early late off-grid; do
+  python3 -B -m benchmarks.research.rosetta_explicit_stc --fault "$arm" \
+    < "$WORK/artifacts" > "$WORK/$arm.stdout" 2> "$WORK/$arm.stderr"
+  status=$?
+  test "$status" -eq 1 && test ! -s "$WORK/$arm.stdout" &&
+    grep -q '^explicit StC verifier refused:' "$WORK/$arm.stderr" || exit 1
+done
+```
+
+Estimated payload: 20 MiB of diagonal RNS words, 10 MiB per live extended
+two-polynomial carrier, plus copies, retained lane buffers, the encoder/CRT
+tables and arithmetic scratch. The 28.002 MiB frame holds 3,670,016 residues;
+a full pass scans 3,669,120 off-grid words and checks 896 retained residues.
+Budget frame buffering and copies in both processes and a full frame read
+for every fault arm; these are arithmetic/storage counts, not timing or
+RSS results. At the predeclared defect limit the existing conditional ledger
+charges `<0.00049153` Q25 codes, leaving its previously quoted `>41.1938` and
+`>74.2105` for settings 34 and 35. No headroom credit for synthetic parity;
+all profiles remain on HOLD pending error certification and joint-view
+parameter review.
+
 ### No-key intermediate switch provenance (source-only packet)
 
 `pllm_openfhe_intermediate` uses the public `CCParams` block from
