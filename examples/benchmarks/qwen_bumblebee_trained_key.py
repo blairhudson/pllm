@@ -433,7 +433,8 @@ def _key_layout(residues):
     return residues[0, KEY_CHANNELS]
 
 
-def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, public_rope=False, raw_plan=None):
+def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, public_rope=False,
+              raw_bindings=None, limbs=None, resources=None):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
@@ -445,14 +446,15 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
         connection.setblocking(False)
         if terminal is not None:
             terminal.setblocking(False)
-        raw = _receive(connection, WEIGHT_BYTES)
+        raw = _receive(connection, WEIGHT_BYTES, resources)
         if len(raw) != WEIGHT_BYTES:
             raise ValueError("wrong public K weight frame length")
         count = CHANNELS * WIDTH
         weights = QuantizedWeight(np.frombuffer(raw[:count], np.int8).reshape(CHANNELS, WIDTH),
                                    np.frombuffer(raw[count:], "<f4"), 8)
-        if raw_plan is not None:
-            raw_plan.validate_weights(weights)
+        if raw_bindings is not None:
+            for binding in raw_bindings:
+                binding.validate_weights(weights)
         if public_rope:
             public_plans = _read_public_rope_setup(
                 _receive(connection, PUBLIC_ROPE_BYTES), weights, schedule,
@@ -460,19 +462,21 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
         directory = Path(scratch)
         parameters = coefficient.load_frame(
             seal.EncryptionParameters(seal.SCHEME_TYPE.BFV), None,
-            _receive(connection, coefficient.PARAMS_BYTES), directory / "parameters",
+            _receive(connection, coefficient.PARAMS_BYTES, resources), directory / "parameters",
             coefficient.PARAMS_BYTES,
         )
         context = coefficient._context(seal, parameters)
         keys = coefficient.load_frame(
-            seal.GaloisKeys(), context, _receive(connection, coefficient.GALOIS_BYTES),
+            seal.GaloisKeys(), context, _receive(connection, coefficient.GALOIS_BYTES, resources),
             directory / "galois", coefficient.GALOIS_BYTES,
         )
-        limbs = raw_plan.limbs() if getattr(raw_plan, "codebook", None) is not None else (None,) * len(schedule)
+        if limbs is None:
+            limbs = (None,) * len(schedule)
         for row, ((phase, position), limb) in enumerate(zip(schedule, limbs, strict=True)):
-            request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES)
+            request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES,
+                               resources)
             query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES, limb)
-            if raw_plan is None:
+            if raw_bindings is None:
                 rotation = (public_plans[row][0] if public_rope else
                             linear._generated_rotation(weights.values, weights.scales, (position,))[0])
             packed, share = coefficient._project_and_mask(
@@ -481,8 +485,9 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
             response = coefficient.save_frame(packed, directory / "reply", coefficient.CIPHERTEXT_BYTES)
             if pack_owned is not None:
                 del packed
-            _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position, limb), response))
-            if raw_plan is None:
+            _send(connection, encode_frame(_header("masked_coefficient_reply", phase, position, limb), response),
+                  resources)
+            if raw_bindings is None:
                 share = linear._rotate_codes(share, *rotation)
             rotated = _key_layout(share.astype(linear.SHARE_DTYPE))
             if consume is None:
@@ -654,33 +659,58 @@ def benchmark(resources, *, bounded=False, expected_source_digest=None):
 
 
 def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, owned=False,
-                    generated_sinks=None, generated_public_rope=False, generated_raw_plan=None):
+                    generated_sinks=None, generated_public_rope=False, generated_raw_plan=None,
+                    generated_wide=None):
     if owned and not callable(getattr(coefficient.packing, "pack_lwes_owned", None)):
         raise RuntimeError("owned packing requires the shared pack_lwes_owned API")
-    raw_dot = generated_raw_plan is not None
+    wide = generated_wide is not None
+    raw_dot = generated_raw_plan is not None or wide
     codebook = getattr(generated_raw_plan, "codebook", None)
-    raw_scale = float(generated_raw_plan.input_scale) if raw_dot else None
-    if raw_dot and (generated_sinks is None or generated_public_rope or schedule != SCHEDULE[-1:]
+    raw_scale = float(generated_raw_plan.input_scale) if generated_raw_plan is not None else None
+    if generated_raw_plan is not None and (wide or generated_sinks is None or generated_public_rope or schedule != SCHEDULE[-1:]
                     or normalized.shape != (1, WIDTH)
                     or not math.isfinite(raw_scale) or raw_scale <= 0
                      or (codebook is None and np.any(np.abs(normalized.astype(np.float64)) > 127 * raw_scale))):
         raise ValueError("invalid generated raw dot projection")
-    if generated_sinks is not None and (not owned or (not raw_dot and schedule != SCHEDULE) or resources is not None):
+    if generated_sinks is not None and (not owned or (not raw_dot and schedule != SCHEDULE)
+                                        or (resources is not None and not wide)):
         raise ValueError("generated K consumers require the full owned in-process control")
     if generated_public_rope and not owned:
         raise ValueError("generated public RoPE requires owned packing")
 
-    activation = None if codebook is not None else quantize_activation_per_row(normalized, bits=8, scales=raw_scale)
+    activation = (None if wide or codebook is not None else
+                  quantize_activation_per_row(normalized, bits=8, scales=raw_scale))
     limbs = (None,) * len(schedule)
-    if codebook is not None:
+    bindings = None
+    if wide:
+        weights, rows = generated_wide
+        bindings = tuple(binding for binding, _, _ in rows)
+        if (generated_sinks is None or generated_public_rope or resources is None or schedule != SCHEDULE
+                or tuple((b.phase, b.position) for b in bindings) != schedule
+                or bindings[0].codebook is None or bindings[0].codebook.profile != "int8"
+                or any((b.plan, b.session, b.request, b.codebook) !=
+                       (bindings[0].plan, bindings[0].session, bindings[0].request, bindings[0].codebook)
+                       for b in bindings)):
+            raise ValueError("invalid supervised generated wide projection")
+        limbs = tuple(binding.limbs()[0] for binding in bindings)
+        input_rows = tuple(digit for _, _, (digit,) in rows)
+        if any(row.shape != (WIDTH,) or row.dtype != np.int8 or row.flags.writeable or np.any(row == -128)
+               for row in input_rows):
+            raise ValueError("invalid supervised generated wide digits")
+    elif codebook is not None:
         input_rows = codebook.encode(normalized)
         limbs = generated_raw_plan.limbs()
         schedule = schedule * len(limbs)
     else:
         input_rows = activation.values
-    weights = quantize_weight_per_row(fp_weights, bits=8)
-    if raw_dot:
+    if not wide:
+        weights = quantize_weight_per_row(fp_weights, bits=8)
+    if generated_raw_plan is not None:
         generated_raw_plan.validate_weights(weights)
+        bindings = (generated_raw_plan,)
+    if wide:
+        for binding in bindings:
+            binding.validate_weights(weights)
     if (2 * coefficient.DOT_COEFFICIENT >= coefficient.DEGREE
             or 2 * signed_dot_bound(WIDTH, 8, 8) >= MODULUS
             or np.any(~np.any(weights.values, axis=1))):
@@ -717,7 +747,7 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
             provider_task = worker.submit(
                 _provider, child, None, schedule,
                 pack_owned=coefficient.packing.pack_lwes_owned, consume=consume_provider,
-                public_rope=generated_public_rope, raw_plan=generated_raw_plan,
+                public_rope=generated_public_rope, raw_bindings=bindings, limbs=limbs, resources=resources,
             )
         else:
             terminal, sender = (stack.enter_context(end) for end in socket.socketpair())
@@ -756,6 +786,8 @@ def _run_projection(normalized, fp_weights, bias, schedule, *, resources=None, o
                 client_share, noise = coefficient._decrypt_coefficients(
                     reply_payload, seal, local, decryptor, directory, CHANNELS,
                 )
+                if wide and noise <= 0:
+                    raise RuntimeError("generated wide BFV reply exhausted its noise budget")
                 if not raw_dot:
                     rotation, _, bits, bias_codes, bound = plans[row]
                     client_share = linear._rotate_codes((client_share + bias_codes) % MODULUS, *rotation)

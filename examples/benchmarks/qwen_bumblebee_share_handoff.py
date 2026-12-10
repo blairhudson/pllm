@@ -235,13 +235,16 @@ class NativeKeyCache:
     def __init__(self, compute, bindings, *, query=None, resident=None):
         self._bindings = tuple(bindings)
         schedule = tuple((binding.phase, binding.position) for binding in self._bindings)
-        raw = len(self._bindings) == 1 and self._bindings[0].wire_kind != _KIND
-        if not schedule or schedule != (key.SCHEDULE[-1:] if raw else key.SCHEDULE[:len(schedule)]):
+        raw = bool(self._bindings) and self._bindings[0].wire_kind != _KIND
+        raw_decode = raw and schedule == key.SCHEDULE[-1:]
+        if (not schedule or any((binding.wire_kind != _KIND) != raw for binding in self._bindings)
+                or schedule != (key.SCHEDULE[-1:] if raw_decode else key.SCHEDULE[:len(schedule)])
+                or (raw and not raw_decode and schedule != key.SCHEDULE)):
             raise ValueError("generated KV schedule must be a nonempty benchmark prefix")
         if raw and query is not None:
             raise ValueError("wide raw-dot K has no admitted QK scale")
-        if (resident is not None) != raw:
-            raise ValueError("wide decode requires an explicit resident KV prefix")
+        if (resident is not None) != raw_decode:
+            raise ValueError("only a standalone wide decode requires a resident KV prefix")
         commitment = compute.peer.state.commitment
         operations = b"".join(binding.operation() for binding in self._bindings)
         if query is not None:
@@ -266,8 +269,8 @@ class NativeKeyCache:
         self._query = query
         self._query_spent = False
         self._cache = SharedKVCache(compute.runtime.session_id, compute.runtime.party,
-                                    len(key.SCHEDULE) if raw else len(schedule))
-        if raw:
+                                     len(key.SCHEDULE) if raw_decode else len(schedule))
+        if raw_decode:
             for keys, values in resident:
                 if keys.shape != key.KEY_SHAPE or keys.scale != self._bindings[0].target_scale.denominator:
                     raise ValueError("wide decode resident row differs")

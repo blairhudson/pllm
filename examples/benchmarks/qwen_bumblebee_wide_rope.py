@@ -270,6 +270,35 @@ def prepare_pinned_rows(x, w, bias, gamma, *, source_sha256, session, request, p
     return weights, _admitted_rows(x, weights, bias.astype(np.float32), book, (plan, session, request))
 
 
+def supervised_generated_quote():
+    """Increment over the existing bounded projection quote; estimates, not RSS."""
+    rows, lanes = len(key.SCHEDULE), key.CHANNELS
+    # Five digit arrays, encoded bias, and a rounded allowance for Python
+    # binding and signed-certificate objects (including Fraction units).
+    staging = rows * (key.WIDTH + 8 * lanes) + 2 * key.MIB
+    # shared_circuit.rs allocation model at MAX_WIRES, 31 input bits
+    # (30-bit plaintext modulus plus carry), 64 output bits. Allow a
+    # previous endpoint to finish while its peer starts the next pair.
+    provisioning = 2 * (65_536 * 384 + 1024 * (31 + 64) + key.MIB)
+    # Four max-sized peer payload buffers plus queue/frame/copy slack.
+    peer = 8 * key.MIB
+    # Both roles' staged rows, prior/current K/V generations, oracle
+    # vectors, one widened weight matrix and Python scalar scratch.
+    terminal = 2 * rows * lanes * 8 * 5 + 8 * lanes * key.WIDTH + key.MIB
+    subtotal = staging + provisioning + peer + terminal
+    base = key.resource_quote()
+    margin = (subtotal + 3) // 4
+    return {"row_staging_bytes": staging, "overlapping_pair_provisioning_bytes": provisioning,
+            "peer_buffer_allowance_bytes": peer, "terminal_and_kv_bytes": terminal,
+            "increment_with_margin_bytes": subtotal + margin,
+            "launch_available_bytes": base["launch_available_bytes"] + subtotal + margin}
+
+
+def supervised_generated_policy():
+    reserve = key.resource_quote()["host_reserve_bytes"]
+    return key._priced_policy(supervised_generated_quote()["launch_available_bytes"] - reserve, reserve)
+
+
 def _clear_rows(x, weights, bias, book):
     actual = np.empty((len(key.SCHEDULE), key.CHANNELS), dtype=np.float64)
     ids = (bytes(32),) * 3  # CPU arithmetic only; no transport identities.

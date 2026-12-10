@@ -1531,7 +1531,7 @@ def _wide_oracles(recovered, binding, x, weights, bias, quantized):
     for i in range(trained.CHANNELS):
         lane = i % 64
         j = i - lane + ((lane + 32) % 64)
-        angle = 4 / (1_000_000 ** ((lane % 32) / 32))
+        angle = binding.position / (1_000_000 ** ((lane % 32) / 32))
         c, s = math.cos(angle), math.sin(angle) * (-1 if lane < 32 else 1)
         integer.append(round(c * float(units[i] / binding.target_scale)) * biased[i]
                        + round(s * float(units[j] / binding.target_scale)) * biased[j])
@@ -1659,8 +1659,60 @@ def test_live_generated_public_codebook_rope(monkeypatch, profile, late_fault):
                               wide_rope=True, profile=profile)
 
 
+@pytest.mark.parametrize("late_fault", [False, True], ids=["exact", "final-lane-rollback"])
+def test_generated_supervised_wide_rows(tmp_path, admitted_darwin, monkeypatch, late_fault):
+    _check_supervised_wide_rows(tmp_path, monkeypatch, late_fault, stub=True)
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_SUPERVISED_WIDE") != "1", reason="opt-in supervised wide BFV")
+@pytest.mark.parametrize("late_fault", [False, True], ids=["exact", "final-lane-rollback"])
+def test_live_generated_supervised_wide_rows(tmp_path, monkeypatch, late_fault, record_property):
+    report = _check_supervised_wide_rows(tmp_path, monkeypatch, late_fault, stub=False)
+    if report is not None:
+        record_property("supervised_wide", json.dumps(report, allow_nan=False))
+
+
+def _check_supervised_wide_rows(tmp_path, monkeypatch, late_fault, *, stub):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    output = tmp_path / "supervised-wide.json"
+    policy = wide.supervised_generated_policy()
+    terminal = wide.terminal
+    opened = []
+
+    def terminal_after_retirement(binding, client, provider):
+        assert not late_fault and not output.exists()
+        opened.append((binding.phase, binding.position))
+        return terminal(binding, client, provider)
+
+    monkeypatch.setattr(wide, "terminal", terminal_after_retirement)
+
+    def run(resources):
+        return _check_generated_bfv_join(
+            None, monkeypatch, late_fault, projected_query=False, wide_rope=True,
+            stub=stub, profile="int8", resources=resources,
+        )
+
+    if late_fault:
+        with pytest.raises(ValueError, match="centered lift:"):
+            trained._controlled_report(output, policy, run)
+        assert not opened and not list(tmp_path.iterdir())
+        return None
+
+    trained._controlled_report(output, policy, run)
+    assert opened == list(trained.SCHEDULE)
+    report = json.loads(output.read_bytes())
+    assert report["complete"] and report["exact_terminal_codes_checked"] == 640
+    assert report["spent_lift_pairs"] == 640 and report["source_kind"] == "generated"
+    assert not report["resource_policy"]["cleanup_errors"]
+    assert list(tmp_path.iterdir()) == [output]
+    return report
+
+
 def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, projected_query,
-                              wide_rope=False, stub=False, profile=None):
+                               wide_rope=False, stub=False, profile=None, resources=None):
+    supervised = resources is not None
     if not stub:
         pytest.importorskip("tenseal")
         from pllm._native import generated_centered_lift_issue
@@ -1681,7 +1733,10 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
     monkeypatch.setattr(trained, "_checkpoint", refuse)
     monkeypatch.setattr(trained, "SafeTensorStore", refuse)
     monkeypatch.setattr(trained, "_open_terminal", refuse)
-    monkeypatch.setattr(trained.subprocess, "Popen", refuse)
+    # Block the benchmark's child path without patching subprocess globally:
+    # telemetry must remain live in the native opt-in.
+    from types import SimpleNamespace
+    monkeypatch.setattr(trained, "subprocess", SimpleNamespace(Popen=refuse, DEVNULL=None))
     if wide_rope:
         monkeypatch.setattr(trained, "_bounded_checkpoint", refuse)
         wide, normalized, weights, bias, wide_weights = _wide_fixture()
@@ -1694,8 +1749,25 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
     target, shift = Fraction(1, 4096), 20
     q_bounds = (((3, target),) * trained.DIM,) * 14
     operation = "generated.bfv.raw_qk"
-    schedule = trained.SCHEDULE[-1:] if wide_rope else trained.SCHEDULE
-    if wide_rope:
+    schedule = trained.SCHEDULE[-1:] if wide_rope and not supervised else trained.SCHEDULE
+    if supervised:
+        normalized = np.roll(np.tile(normalized, (len(schedule), 1)), 3, axis=1)
+        for i in range(len(schedule)):
+            normalized[i] = np.roll(normalized[i], i) * (i + 1) / 8
+        gamma = np.full(trained.WIDTH, 1 / 32, dtype=np.float32)
+        # Dyadic inputs inside the generated RMSNorm domain, with a small
+        # nonzero input quantization error in every row.
+        normalized = np.rint(normalized * 2) / 64
+        normalized[:, 0] += np.float32(1 / 65536)
+        wide_weights, prepared = wide.prepare_pinned_rows(
+            normalized, weights, bias, gamma, source_sha256=sha256(b"generated-schedule").hexdigest(),
+            session=session, request=request, profile=profile,
+        )
+        raw_plan = prepared[0][0]
+        model = raw_plan.plan
+        target = raw_plan.target_scale
+        limbs = tuple(binding.limbs()[0] for binding, _, _ in prepared)
+    elif wide_rope:
         public = None
         if profile is not None:
             public = wide.codebook(profile, np.ones(trained.WIDTH, dtype=np.float32))
@@ -1712,8 +1784,11 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
         # Precomputed synthetic shares exercise the Python lifecycle, not a native protocol.
         rng = np.random.default_rng(75)
         residues, outputs = {}, {}
-        activations = (public.encode(normalized) if public is not None else
-                       ((normalized[0] * 64).astype(np.int64),))
+        if supervised:
+            activations = tuple(digits[0] for _, _, digits in prepared)
+        else:
+            activations = (public.encode(normalized) if public is not None else
+                           ((normalized[0] * 64).astype(np.int64),))
         for limb, words in zip(limbs, activations, strict=True):
             op = limb.operation()
             dots = wide_weights.values.astype(np.int64) @ words
@@ -1757,6 +1832,8 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
         corruptions = []
         completed = None
         lift_sizes = []
+        staged_rows = ([], [])
+        refusal = None
 
         class Endpoint:
             def __init__(self, inner, role, address):
@@ -1784,6 +1861,13 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 active.remove((self.address, self.role))
 
         def take_endpoint(role, modulus, factor, bits, context):
+            if supervised:
+                resources.check()
+                row, lane = divmod(len(issued) - bool(pending), trained.CHANNELS)
+                if (row >= len(limbs) or context["operation"] != limbs[row].operation()
+                        or context["first_tensor_index"] != lane
+                        or context["plan"] != model or context["session"] != session):
+                    raise ValueError("generated lift provisioning order differs")
             address = (context["operation"], context["first_tensor_index"])
             if address not in pending:
                 assert not pending and address not in issued
@@ -1796,6 +1880,8 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             if not pending[address]:
                 del pending[address]
             active.add((address, role))
+            if supervised:
+                assert len(active) <= 3
             return Endpoint(endpoint, role, address)
 
         async def consume(role, phase, position, frame, limb=None):
@@ -1804,21 +1890,27 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             value = v_rows[row][role]
             try:
                 if wide_rope:
+                    client_bias = None
+                    if role == 0:
+                        client_bias = prepared[row][1] if supervised else encoded_bias
                     wide_rows[role] = await owner.append(
                         bindings[row], frame, value, take_endpoint, limb=limb,
-                        client_bias=encoded_bias if role == 0 else None,
+                        client_bias=client_bias,
                     )
                     if wide_rows[role] is None:
                         assert all(old is current for old, current in
                                    zip(previous[role], owner.tensors(), strict=True))
                         return
+                    if supervised:
+                        staged_rows[role].append(wide_rows[role])
+                        wide_rows[role] = None
                 else:
                     await owner.append(bindings[row], frame, value, take_endpoint)
             except Exception as exc:
                 failures[role] = exc
                 raise
             retained = owner.tensors()
-            length = len(trained.SCHEDULE) if wide_rope else row + 1
+            length = len(trained.SCHEDULE) if wide_rope and not supervised else row + 1
             assert all(tensor.party == role and tensor.shape[2] == length for tensor in retained)
             np.testing.assert_array_equal(retained[1].values[:, :, -1:, :], value.values)
             if previous[role]:
@@ -1840,12 +1932,17 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
 
         async def configure(activation, quantized_weights, plans):
             nonlocal bindings, v_rows, q_shares, query, score_operation, last_address
-            bindings = (raw_plan,) if wide_rope else handoff.bind_bfv_rows(
-                model, session, request, activation, quantized_weights, plans, target_scale=target, shift=shift,
-            )
+            if supervised:
+                bindings = tuple(binding for binding, _, _ in prepared)
+            elif wide_rope:
+                bindings = (raw_plan,)
+            else:
+                bindings = handoff.bind_bfv_rows(
+                    model, session, request, activation, quantized_weights, plans, target_scale=target, shift=shift,
+                )
             operations = b"".join(binding.operation() for binding in bindings)
             exchanges = len(schedule) * (2 * trained.CHANNELS + 1) + 1
-            if wide_rope:
+            if wide_rope and not supervised:
                 exchanges += (len(limbs) - 1) * 2 * trained.CHANNELS
             if projected_query:
                 lanes = tuple(zip(map(int, q_limits[0]), q_units[0], strict=True))
@@ -1887,11 +1984,11 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                     inventory, max_opening_elements=int(np.prod(shape)),
                 )
                 resident = (tuple((v_rows[i][role], v_rows[i][role]) for i in range(len(trained.SCHEDULE) - 1))
-                            if wide_rope else None)
+                            if wide_rope and not supervised else None)
                 owners.append(handoff.NativeKeyCache(compute, bindings, query=query, resident=resident))
-                if wide_rope:
+                if resident is not None:
                     previous[role] = owners[role].tensors()
-            if wide_rope:
+            if wide_rope and not supervised:
                 v_rows = v_rows[-1:]
             return sink(0), sink(1)
 
@@ -1903,15 +2000,17 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
 
         def project():
             return trained._run_projection(
-                normalized, weights, bias, schedule, owned=True, generated_sinks=configure_from_projection,
-                generated_raw_plan=raw_plan if wide_rope else None,
+                normalized, weights, bias, schedule, resources=resources, owned=True,
+                generated_sinks=configure_from_projection,
+                generated_raw_plan=raw_plan if wide_rope and not supervised else None,
+                generated_wide=(wide_weights, prepared) if supervised else None,
             )
 
         async def project_wide_fixture():
             await configure(None, None, None)
-            for limb in limbs:
+            for i, limb in enumerate(limbs):
                 framed_limb = limbs[0] if late_fault == "swapped" and limb == limbs[-1] else limb
-                results = await asyncio.gather(*(consume(role, *schedule[0], handoff.key_frame(
+                results = await asyncio.gather(*(consume(role, *schedule[i if supervised else 0], handoff.key_frame(
                     framed_limb, role, residues[limb.operation()][role]), limb if profile else None)
                     for role in (0, 1)), return_exceptions=True)
                 if isinstance(results[0], BaseException):
@@ -1943,11 +2042,12 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                 await project_wide_fixture()
             elif late_fault and not projected_query:
                 match = "K handoff binding differs" if late_fault == "swapped" else "centered lift:"
-                with pytest.raises(ValueError, match=match):
+                with pytest.raises(ValueError, match=match) as refused:
                     if stub:
                         await project_wide_fixture()
                     else:
                         await asyncio.to_thread(project)
+                refusal = refused.value
                 assert set(failures) == {0, 1}
                 if late_fault == "swapped":
                     assert isinstance(failures[1], ValueError) and not corruptions
@@ -1955,14 +2055,14 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
                     assert isinstance(failures[1], EOFError)
                     assert corruptions == [last_address]
                 for role, owner in enumerate(owners):
-                    assert owner._next == (0 if wide_rope else 4)
+                    assert owner._next == (0 if wide_rope and not supervised else 4)
                     assert owner._low_dot is None
                     assert all(old is actual for old, actual in
                                zip(previous[role], owner._cache.tensors(), strict=True))
             else:
                 projection = await asyncio.to_thread(project)
                 assert projection["local_setup_bytes"] == trained.coefficient.PARAMS_BYTES + trained.coefficient.GALOIS_BYTES
-                expected_rows = schedule * (len(limbs) if wide_rope else 1)
+                expected_rows = schedule * (len(limbs) if wide_rope and not supervised else 1)
                 assert [(r["phase"], r["position"]) for r in projection["rows"]] == list(expected_rows)
                 for row in projection["rows"]:
                     assert row["masked_reply_noise_bits"] > 0 and row["terminal_only_bytes"] == 0
@@ -1996,6 +2096,7 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
             for pair in pending.values():
                 for endpoint in pair.values():
                     endpoint.cancel()
+            pending.clear()
             await asyncio.gather(*(owner.retire() for owner in owners))
         expected_pairs = 1536 if projected_query else (len(limbs) if wide_rope else len(schedule)) * 128
         if late_fault == "swapped":
@@ -2006,6 +2107,35 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
         for owner in owners:
             with pytest.raises(ValueError, match="owner unavailable"):
                 owner.tensors()
+        if supervised:
+            from examples.benchmarks import qwen_bumblebee_clear_diagnostic as clear
+
+            resources.retire()
+            resources.observe()
+            if late_fault:
+                assert [len(rows) for rows in staged_rows] == [4, 4]
+                for rows in staged_rows:
+                    rows.clear()
+                raise refusal
+            assert [len(rows) for rows in staged_rows] == [5, 5]
+            if not stub:
+                assert sum(lift_sizes) == 1_171_840
+                assert (trained.WEIGHT_BYTES + projection["local_setup_bytes"] + 12
+                        + sum(r["query_bytes"] + r["reply_bytes"] + 8 for r in projection["rows"])) == 6_290_569
+            actual = np.empty((len(schedule), trained.CHANNELS), dtype=np.float64)
+            for i, (binding, client, provider) in enumerate(zip(bindings, *staged_rows, strict=True)):
+                resources.check()
+                codes = wide.terminal(binding, client, provider)
+                _wide_oracles(codes, binding, normalized[i:i + 1], weights, bias, wide_weights)
+                actual[i] = codes.ravel() * float(binding.target_scale)
+            _, _, _, reference, rms, baseline = clear._references(
+                normalized.astype(np.float64), weights.astype(np.float64), bias.astype(np.float64),
+            )
+            return {"complete": True, "source_kind": "generated", "profile": profile,
+                    "exact_terminal_codes_checked": 640, "spent_lift_pairs": len(issued),
+                    "inner_lift_bytes": sum(lift_sizes), "rows": [] if stub else projection["rows"],
+                    "high_precision_q8": baseline, "accuracy": clear._screen(actual, reference, rms, baseline),
+                    "resource_quote": wide.supervised_generated_quote()}
         if late_fault:
             assert completed is None and wide_rows == [None, None]
             return
@@ -2053,7 +2183,7 @@ def _check_generated_bfv_join(pinned_sparse_source, monkeypatch, late_fault, *, 
         assert np.size(dot) == 70
         np.testing.assert_array_equal(reconstruct(*output).view(np.int64), np.array(dot)[None, :, None, :])
 
-    asyncio.run(run())
+    return asyncio.run(run())
 
 
 @pytest.mark.he
