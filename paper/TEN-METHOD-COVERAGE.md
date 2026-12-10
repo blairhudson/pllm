@@ -1851,54 +1851,73 @@ adds no peer round but changes the rotation itself. Neither option
 may run as an implicit fallback. Require generated protected exact
 parity, one-use and late-fault checks before a trained retry.
 
-**Pinned CPU-only Q+K audit proposal (execution blocked on source
-reader extension).** Current `_stage_source` authenticates the whole
-shard when requested but only selects K payload ranges, and its K-only
-digest does not authenticate Q. Reuse the bounded descriptor reader:
-verify the exact `7ae557604adf67be50417f59c2c2f167def9a775` revision
-and both publisher hashes above, validate all 290 BF16 inventory entries
-and retain file identity through reads. With the same verified
-descriptor, stage only the five `TOKENS` embedding rows, layer-0 input
-norm, K `128×896`/128 and Q `896×896`/896 weights/biases in ≤16-row
-chunks. Total selected payload is 1,847,808 B; derive a separately
-domain-bound `pllm.bumblebee.layer0-qk.source.v1` SHA-256 with model,
-revision, config, exact header and ordered offset/length/payload
-records. Close the shard before evaluation. Bind the reported
-schedule to that digest, fixed INT8, the same normalized rows,
-prefill positions 0–3 and decode 4, independent Q/K units, and
-K generation five. Never treat the accepted K digest as a Q pin.
+**Pinned CPU-only Q+K audit (frozen, not run on the checkpoint).**
+[`qwen_bumblebee_clear_qk.py`](../examples/benchmarks/qwen_bumblebee_clear_qk.py)
+uses the existing bounded descriptor reader at exact
+`7ae557604adf67be50417f59c2c2f167def9a775`. It verifies both publisher
+hashes above and all 290 BF16 inventory entries, and retains file
+identity through reads. The full-shard hash and selected reads use
+the same descriptor. The selected payload is 1,847,808 B: five
+`TOKENS` embedding rows, layer-0 input norm, K `128×896`/128 and Q
+`896×896`/896 weights/biases, with at most 28,672 B per tensor read.
+The distinct `pllm.bumblebee.layer0-qk.source.v1` SHA-256 includes
+model, revision, config, exact header and ordered
+offset/length/payload records (embeddings, norm, K weight/bias,
+then Q weight/bias). The K-only digest cannot authorize Q. The first
+audit derives the Q+K commitment from publisher-authenticated bytes;
+when an independently obtained *Q+K* range pin is available,
+`--expected-qk-source-sha256` also checks it before evaluation.
 
-Freeze a CPU evaluator using the same bounded source owner and
-public certificate. Independently calculate all 1,536 signed f16
-projection codes (896 decode Q + five 128-lane K rows) and 70
-arbitrary-precision integer scores; independently compare raw GQA
-scores to FP64 using original BF16 weights and bias and the same
-normalized rows. Predeclare NRMSE ≤1%, max error/reference RMS ≤5%;
-report unshifted FP64 error and, for explicit alternative profiles,
-the separately bounded increment relative to the unshifted score.
-For zero reference RMS require zero error. Report refusal even if
-observed scores fit; include only digests, certificate maxima/counts,
-profile and schedule IDs, signed parity counts, aggregate errors,
-and resource counters. Keep live monitor and deferred no-replace
-publication through final handoff. Proposed entry floor: the
+The reader closes before CPU evaluation. The schedule digest binds
+that commitment to fixed INT8, the agreed token/position rows
+(prefill 0–3, decode 4), cache generation five and the explicit
+shift-16 comparison. Q and K derive separate public dyadic units;
+all five K rows use one K unit. For both `int8-wide-f16` and
+`int8-wide-f16-floor16`, check BFV raw-dot and wide-lane admission,
+1,536 signed projection codes and 70 independent signed scores.
+The shift profile additionally requires the strict exact-truncation
+gap and inverse-scale divisibility. An arbitrary-precision CPU score
+can still be evaluated when ring64 refuses; its observed magnitude
+never upgrades that refusal. Compare each profile to an independent
+FP64 raw GQA oracle using original BF16 weights/biases and the same
+normalized rows (NRMSE ≤1%; max error/reference RMS ≤5%; exact zero
+when reference RMS is zero). Separately bound the shift's increment
+against the unshifted integer score. The report publishes only
+commitments, public certificate maxima/counts, parity counts,
+aggregate errors and resource counters. Provider/peer/truncation
+execution is excluded. The shift quote is 1,536 one-use mask
+elements, 23,040 one-use carry products, 16 exchanges per cohort,
+and 761,856 B of opening array bodies both directions; envelopes and
+material delivery are excluded. Shift 16 is an explicit comparison,
+not a fallback or an admitted trained setting.
+
+Keep the live monitor and deferred no-replace publication through
+final handoff. Entry floor: the
 3,741,725,288 B CPU diagnostic floor plus 40 MiB (32 MiB incremental
 Q staging/FP64 workspace plus 25% margin), or 3,783,668,328 B, with
 the existing 2 GiB ongoing reserve, 8 GiB sampled cap, normal pressure
-and zero swap growth.
+and zero swap growth. Generated controls cover independently
+constructed range commitments, missing/swapped inventory entries,
+invalid ranges, shard-pin/K-only-pin rejection, same-shape Q payload
+substitution with real generated-shard hashing, last-Q-read mutation,
+descriptor retirement before evaluation, and late oracle/resource
+vetoes that leave no report or staging path. The generated sparse and
+dense CPU controls exercise direct ring64 acceptance and refusal,
+respectively, with exact-floor parity on both. The focused lightweight
+suite passed 144 tests; the seven opt-in native tests were skipped.
 
-Freeze this invocation shape when the Q+K reader and evaluator are
-implemented and reviewed; `--audit-layer0-qk` does not yet exist.
-Use an absolute offline `CACHE`, isolated `PYTHON`, and fresh
-`REPORT` in an existing directory; no provider, dealer or native
-benchmark is part of the command.
+From the frozen clean checkout, use an explicit absolute local
+`CACHE`, verified isolated `PYTHON`, and fresh `REPORT` in an existing
+directory. Run only in a separately authorized window. On refusal
+or environmental failure, retain the reason and stop.
 
 ```sh
 env -u PYTHONHOME -u PYTHONPATH HF_HUB_CACHE="$CACHE" \
   HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
   OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
   NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 \
-  "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_clear_diagnostic \
-  --audit-layer0-qk --profile int8-wide-f16 --output "$REPORT"
+  "$PYTHON" -E -s -m examples.benchmarks.qwen_bumblebee_clear_qk \
+  --output "$REPORT"
 ```
 
 No checkpoint was opened for this audit. Trained QK/V,

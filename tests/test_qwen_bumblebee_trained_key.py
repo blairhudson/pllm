@@ -490,10 +490,11 @@ def test_live_generated_public_bias_rope(tmp_path, monkeypatch, late_fault):
     assert sum(opened) == 640 and all(proc.poll() == 0 for _, proc in providers)
 
 
-def _independent_k_source_pin(path):
+def _independent_k_source_pin(path, *, include_query=False):
     config = (path.parent / "config.json").read_bytes()
     data = (
-        b"pllm.bumblebee.layer0-k.source.v1\0Qwen/Qwen2.5-0.5B-Instruct\0"
+        (b"pllm.bumblebee.layer0-qk.source.v1" if include_query else b"pllm.bumblebee.layer0-k.source.v1")
+        + b"\0Qwen/Qwen2.5-0.5B-Instruct\0"
         b"7ae557604adf67be50417f59c2c2f167def9a775\0"
         + struct.pack("<QQ", path.stat().st_size, len(config)) + config
     )
@@ -507,6 +508,10 @@ def _independent_k_source_pin(path):
             ("model.layers.0.input_layernorm.weight", 0, 1, 1792),
             *(("model.layers.0.self_attn.k_proj.weight", row, 16, 1792) for row in range(0, 128, 16)),
             ("model.layers.0.self_attn.k_proj.bias", 0, 1, 256),
+            *([
+                *(("model.layers.0.self_attn.q_proj.weight", row, 16, 1792) for row in range(0, 896, 16)),
+                ("model.layers.0.self_attn.q_proj.bias", 0, 1, 1792),
+            ] if include_query else []),
         ]:
             ranges.append((base + header[tensor]["data_offsets"][0] + first * row_bytes, count * row_bytes))
         digest = sha256(data)
@@ -514,6 +519,116 @@ def _independent_k_source_pin(path):
             file.seek(offset)
             digest.update(struct.pack("<QQ", offset, size) + file.read(size))
     return digest.hexdigest()
+
+
+@pytest.mark.parametrize("fault", [
+    None, "missing", "swapped", "range", "shard_pin", "k_pin", "late_mutation", "late_refusal", "handoff",
+])
+def test_clear_qk_source_and_publication(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, fault):
+    from examples.benchmarks import qwen_bumblebee_clear_qk as audit
+
+    def entries_change(entries):
+        q_weight, q_bias = trained.STAGED_QUERY_WEIGHT, trained.STAGED_QUERY_BIAS
+        if fault == "missing":
+            del entries[q_weight]
+        if fault == "range":
+            entries[q_weight]["data_offsets"][1] -= 2
+        if fault == "swapped":
+            entries[q_weight], entries[q_bias] = entries[q_bias], entries[q_weight]
+
+    path, header_length = pinned_sparse_source(entries_change)
+    stream_pin = sha256(b"generated shard hash stand-in")
+    monkeypatch.setattr(trained, "PUBLISHER_CONFIG_SHA256",
+                        sha256((path.parent / "config.json").read_bytes()).hexdigest())
+    monkeypatch.setattr(trained, "PUBLISHER_SHARD_SHA256",
+                        "0" * 64 if fault == "shard_pin" else stream_pin.hexdigest())
+    selected = None
+    if fault not in {"missing", "range", "swapped"}:
+        selected = _independent_k_source_pin(path, include_query=True)
+        k_pin = _independent_k_source_pin(path)
+        assert selected != k_pin
+        if fault == "k_pin":
+            selected = k_pin
+    opened = []
+    pread = os.pread
+    last_offset = None
+    if fault == "late_mutation":
+        with path.open("rb") as file:
+            file.read(8)
+            header = json.loads(file.read(header_length))
+        last_offset = 8 + header_length + header[trained.STAGED_QUERY_BIAS]["data_offsets"][0]
+
+    def verify(stream, algorithm):
+        assert algorithm == "sha256"
+        opened.append(stream.fileno())
+        return stream_pin
+
+    def read(fd, size, offset):
+        assert opened == [fd]
+        raw = pread(fd, size, offset)
+        if offset == last_offset:
+            stamp = path.stat()
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+        return raw
+
+    evaluated = []
+
+    def diagnose(x, gamma, k, q, *, source_sha256):
+        with pytest.raises(OSError):
+            os.fstat(opened[0])
+        assert [x.shape, gamma.shape, *(a.shape for a in (*k, *q))] == [
+            (5, 896), (896,), (128, 896), (128,), (896, 896), (896,),
+        ]
+        assert all(not a.flags.writeable for a in (x, gamma, *k, *q))
+        assert source_sha256 == selected
+        evaluated.append(True)
+        if fault == "late_refusal":
+            raise RuntimeError("late signed oracle refusal")
+        return {"signed_projection_codes": 1536}
+
+    monkeypatch.setattr(trained, "file_digest", verify)
+    monkeypatch.setattr(os, "pread", read)
+    monkeypatch.setattr(audit, "diagnose", diagnose)
+    if fault == "handoff":
+        def veto(_):
+            raise RuntimeError("late resource veto")
+        monkeypatch.setattr(trained.ExecutionResourceScope, "_success_handoff", veto)
+
+    output = tmp_path / "audit.json"
+    if fault is None:
+        audit.publish(output, selected)
+        report = json.loads(output.read_text())
+        assert report["source"]["tensor_read_bytes"] == 1_847_808
+        assert report["source"]["largest_tensor_read_bytes"] == 28_672
+        assert report["source"]["verified_source_sha256"] == selected
+        assert report["complete"] and report["signed_projection_codes"] == 1536
+    else:
+        error = RuntimeError if fault in {"late_refusal", "handoff"} else ValueError
+        with pytest.raises(error):
+            audit.publish(output, selected)
+        assert not output.exists()
+    assert bool(evaluated) == (fault in {None, "late_refusal", "handoff"})
+    assert not list(tmp_path.glob(".audit.json-*"))
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+
+
+def test_clear_qk_real_hash_refuses_substituted_query_payload(sparse_staged_source, monkeypatch):
+    shapes = {**trained.STAGED_TENSORS, trained.STAGED_EMBEDDING: (5, 896),
+              trained.STAGED_QUERY_WEIGHT: (896, 896), trained.STAGED_QUERY_BIAS: (896,)}
+    monkeypatch.setattr(trained, "STAGED_TENSORS", shapes)
+    monkeypatch.setattr(trained, "TOKENS", tuple(range(5)))
+    path, header_len = sparse_staged_source()
+    shard_pin = sha256(path.read_bytes()).hexdigest()
+    arrays, counters = trained._stage_source(path, shapes, expected_shard_digest=shard_pin, include_query=True)
+    assert arrays[-2].shape == (896, 896) and counters["tensor_read_bytes"] == 1_847_808
+    with path.open("r+b") as file:
+        file.read(8)
+        header = json.loads(file.read(header_len))
+        file.seek(8 + header_len + header[trained.STAGED_QUERY_WEIGHT]["data_offsets"][0])
+        file.write(b"\xff\xff")
+    with pytest.raises(ValueError, match="shard differs from publisher"):
+        trained._stage_source(path, shapes, expected_shard_digest=shard_pin, include_query=True)
 
 
 def test_attest_sparse_source_reuses_open_shard_and_range_transcript(pinned_sparse_source, monkeypatch):
@@ -1712,6 +1827,27 @@ def test_generated_dense_wide_qk_exact_floor_reference():
         scores.append(row_scores)
     assert len(certificates) == 70 and max(certificates) == 16_026_233_563_971_915
     _check_wide_qk_fp64(x, wb, np.asarray(scores, dtype=np.int64), coarse_unit)
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_clear_qk_cpu_admission(dense):
+    from examples.benchmarks import qwen_bumblebee_clear_qk as audit
+
+    _, _, x, candidates = _wide_qk_fixture(unsafe=dense, bfv=True)
+    source = [(weights.values * weights.scales[:, None], bias) for weights, bias in candidates]
+    report = audit.diagnose(x, np.ones(trained.WIDTH, dtype=np.float32), *source, source_sha256="a" * 64)
+    assert report["signed_projection_codes"] == 1536
+    exact = report["profiles"]["int8-wide-f16"]
+    floor = report["profiles"]["int8-wide-f16-floor16"]
+    assert floor["signed_scores"] == exact["signed_scores"] == 70
+    if dense:
+        assert exact["status"] == "ring64_refusal" and exact["ring64_certified_scores"] == 0
+        assert floor["status"] == "pass" and floor["ring64_certified_scores"] == 70
+    else:
+        assert exact["status"] == "pass" and exact["ring64_certified_scores"] == 70
+    assert floor["maximum_floor_delta"] <= floor["maximum_floor_delta_bound"]
+    assert report["protected_floor_estimate"]["opening_array_bytes_both_directions"] == 761_856
+    assert audit.resource_quote()["launch_available_bytes"] == 3_783_668_328
 
 
 @pytest.mark.parametrize("case", ["exact", "wrong-scale", "final-q-lane"])

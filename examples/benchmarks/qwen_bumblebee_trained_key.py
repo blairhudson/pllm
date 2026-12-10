@@ -73,6 +73,8 @@ STAGED_EMBEDDING = "model.embed_tokens.weight"
 STAGED_NORM = "model.layers.0.input_layernorm.weight"
 STAGED_WEIGHT = "model.layers.0.self_attn.k_proj.weight"
 STAGED_BIAS = "model.layers.0.self_attn.k_proj.bias"
+STAGED_QUERY_WEIGHT = "model.layers.0.self_attn.q_proj.weight"
+STAGED_QUERY_BIAS = "model.layers.0.self_attn.q_proj.bias"
 STAGED_TENSORS = {
     STAGED_EMBEDDING: (151936, WIDTH),
     STAGED_NORM: (WIDTH,),
@@ -216,11 +218,13 @@ def _source_digest(value):
 
 
 def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
-                        expected_config_digest=None, include_norm=False):
+                         expected_config_digest=None, include_norm=False, include_query=False):
     from pllm.runtime import source_io
 
     if expected_source_digest is not None:
         _source_digest(expected_source_digest)
+    if include_query and whole_file_pins is None:
+        raise ValueError("Q+K staging requires publisher config and shard pins")
     root, shard = _checkpoint_files()
     config_path = root / "config.json"
     config_identity = source_io._checkpoint_identity(config_path)
@@ -247,14 +251,27 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
         raise ValueError("checkpoint differs from the pinned tensor inventory")
     digest = None
     if expected_source_digest is not None or whole_file_pins is not None:
-        domain = f"pllm.bumblebee.layer0-k.source.v1\0{linear.MODEL}\0{linear.REVISION}\0"
+        selection = "qk" if include_query else "k"
+        domain = f"pllm.bumblebee.layer0-{selection}.source.v1\0{linear.MODEL}\0{linear.REVISION}\0"
         digest = sha256(domain.encode())
         digest.update(struct.pack("<QQ", CHECKPOINT_BYTES, len(config_bytes)))
         digest.update(config_bytes)
-    (inputs, gamma, weights, bias), accounting = _stage_source(
+    arrays, accounting = _stage_source(
         shard, _pinned_tensor_shapes(), identity=shard_identity, check_inventory=check_inventory,
         digest=digest, expected_shard_digest=None if whole_file_pins is None else whole_file_pins[1],
+        include_query=include_query,
     )
+    inputs, gamma, weights, bias, *query = arrays
+    if include_query:
+        selected = digest.hexdigest()
+        if expected_source_digest is not None and not compare_digest(selected, expected_source_digest):
+            raise ValueError("bounded Q+K source digest differs from independently supplied pin")
+        accounting.update(verified_source_sha256=selected, config_read_bytes=len(config_bytes),
+                          authenticated_shard_bytes=shard_identity[9])
+        normalized = _normalize(inputs, gamma, config["rms_norm_eps"])
+        for array in (normalized, gamma, weights, bias, *query):
+            array.flags.writeable = False
+        return normalized, gamma, (weights, bias), tuple(query), accounting
     if whole_file_pins is not None:
         return {
             "model": linear.MODEL, "revision": linear.REVISION,
@@ -272,7 +289,7 @@ def _bounded_checkpoint(*, expected_source_digest=None, whole_file_pins=None,
 
 
 def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None, digest=None,
-                  expected_shard_digest=None):
+                  expected_shard_digest=None, include_query=False):
     """Validate all physical ranges, stage only selected tensors with one descriptor."""
     import os
 
@@ -348,20 +365,25 @@ def _stage_source(path, expected_shapes, *, identity=None, check_inventory=None,
 
         inputs = np.empty((len(TOKENS), WIDTH), dtype=np.float32)
         norm = np.empty(WIDTH, dtype=np.float32)
-        weights = np.empty((CHANNELS, WIDTH), dtype=np.float32)
-        biases = np.empty(CHANNELS, dtype=np.float32)
         for index, token in enumerate(TOKENS):
             stage_rows(STAGED_EMBEDDING, inputs[index], token, token + 1)
         stage_rows(STAGED_NORM, norm, 0, 1)
-        for first in range(0, CHANNELS, STAGED_WEIGHT_ROWS):
-            stop = min(first + STAGED_WEIGHT_ROWS, CHANNELS)
-            stage_rows(STAGED_WEIGHT, weights[first:stop], first, stop)
-        stage_rows(STAGED_BIAS, biases, 0, 1)
+        def projection(weight_name, bias_name, channels):
+            weights = np.empty((channels, WIDTH), dtype=np.float32)
+            biases = np.empty(channels, dtype=np.float32)
+            for first in range(0, channels, STAGED_WEIGHT_ROWS):
+                stop = min(first + STAGED_WEIGHT_ROWS, channels)
+                stage_rows(weight_name, weights[first:stop], first, stop)
+            stage_rows(bias_name, biases, 0, 1)
+            return weights, biases
+
+        arrays = (inputs, norm, *projection(STAGED_WEIGHT, STAGED_BIAS, CHANNELS))
+        if include_query:
+            arrays += projection(STAGED_QUERY_WEIGHT, STAGED_QUERY_BIAS, WIDTH)
         check_identity()
     finally:
         os.close(fd)
 
-    arrays = (inputs, norm, weights, biases)
     return arrays, {
         "metadata_read_bytes": metadata_bytes,
         "tensor_read_bytes": tensor_bytes,
