@@ -787,21 +787,54 @@ swap used and swapouts stayed at 2,336,030,720 B and 92,303,281 pages.
 This generated control did not access a checkpoint or qualify trained Q,
 centered-lift process custody, or security.
 
-**Next protected QK boundary.** An in-process generated join can reuse the
-BFV Q owners and existing per-lane lift exchange, consume each role's Q
-residues after the entire block cohort is admitted, and score against its
-own retained K from the same request. Bind Q geometry, exact lane scales
-and bounds, decode position and cache generation under one committed
-schedule. Align Q directly to the admitted K unit using centered lift;
-quote signed per-head bounds on the original BFV units and pass the
-certified aligned Q bounds to raw grouped QK. No rotated Q opening or
-share-local upscale belongs in this join. Only the terminal raw score
-oracle opens results after retirement. The extra 896 lane pairs require
+**Generated BFV Q → centered lift → resident K → raw grouped QK
+(live, in-process).** `07ab13dda97e6e7fc5ea93cbe14b2df31be0d791`
+consumes each role's own Q residues after admission of the four ordered
+blocks and scores against that role's retained K. The commitment binds the
+full K schedule, Q geometry, exact lane scales and bounds, decode position
+and cache generation. Centered lift aligns Q directly to the admitted K
+unit; raw grouped QK consumes certified per-head bounds. Neither rotated Q
+nor K is opened. The extra 896 lane pairs require
 1,792 endpoints, 1,792 bilateral lift exchanges and 1,640,576 B of native
-lift frames (excluding outer transport and provisioning). A full local Q
-row is 3,584 B of BFV residues or 7,168 B as ring64 shares. The existing
-five-key raw QK still uses 4,480 scalar products for 70 scores; replacing
-the synthetic Q shares does not add a second multiply.
+lift frames (source-derived, excluding outer transport and provisioning).
+The five-key raw QK still uses 4,480 scalar products for 70 scores.
+
+Run from the clean detached source above using the same verified isolated
+`7880d561` wheel, native binary and TenSEAL 0.3.17 hashes as the Q/RoPE
+control. Python 3.13.15 arm64 loaded the runtime and native modules from
+the isolated wheel, benchmarks from the pinned checkout, and TenSEAL
+from the lower-priority dependency path. With `PYTHON` and host preflight
+as above, use fresh sibling output paths:
+
+```sh
+/usr/bin/time -l env PLLM_TEST_BUMBLEBEE_BFV_QK=1 \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  /usr/bin/perl -e 'alarm 120; exec @ARGV or die "exec: $!"' \
+  "$PYTHON" -E -s -m pytest -v -x -o pythonpath= --durations=2 \
+  --basetemp ../pytest-qk --junitxml=../qk-native.xml \
+  tests/test_qwen_bumblebee_trained_key.py::test_live_bfv_query_joins_resident_keys
+```
+
+**Both arms passed.** The success arm matched **70/70 raw QK scores**
+against an independent integer oracle after both roles retired. The final
+Q lane refusal spent all 1,536 issued Q+K lane pairs, cleared both local
+inventories and closed both role peers. The original five-row K/V objects
+were retained by identity but became inaccessible; no scores were
+emitted. Success/refusal took 13.15/12.95 s; total was 26.23 s pytest /
+**26.35 s wall**. `time -l` measured **191,381,504 B (182.52 MiB)** maximum
+RSS for the single pytest process containing both role threads. Per-role
+RSS and SEAL pools were not measured.
+
+Both arms asserted positive noise on all five K replies, 4,821,504 B of
+K setup, 135,339/135,346 B K query/reply per prefill row and
+135,338/135,345 B for decode, with zero K terminal bytes. Exact Q noise,
+Q traffic and total composed peer traffic were unmeasured. Host pressure
+was normal; available headroom was 11,837,997,056 → 11,800,903,680 B.
+Swap use and swapouts stayed at 2,336,030,720 B and 92,303,281 pages.
+This generated-only run used no checkpoint or trained admission and
+does not qualify separate-process custody.
 
 The installed separate-process path additionally needs authenticated
 role transport and one-use role-only phase-zero material delivery. The
