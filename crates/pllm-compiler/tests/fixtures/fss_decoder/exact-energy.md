@@ -615,6 +615,15 @@ that a late logical-link replacement prevents finishing the draft.
 SHA-1-only, direct-file (no ETag), indexed, and multi-shard weights refuse
 at selection. Trusted cache ancestors remain a requirement.
 
+Selection and the pre-finish recheck apply the canonical SourceLock
+membership predicate within the same bounded directory walk. A canonical
+member outside the decoder envelope (such as an extra `.txt`, `.model`,
+`.tiktoken`, or `vocab.*` file) refuses before stat or payload reads for that
+entry. Recognized members remain subject to the existing envelope and pin
+checks. Non-members such as `README.md` and `.gitattributes` still count
+toward the traversal cap but are not read. Generated late-addition checks
+verify descriptor close and draft cancellation before seal or quote.
+
 The reader quote now explicitly separates pre-builder header payload
 from the append overlap: during append, leaf-table bytes plus at most two
 64 KiB payload windows, before parser/control backing, pipe charges,

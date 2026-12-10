@@ -34,7 +34,10 @@ class _QualificationLock:
                 "checkpoint": self.checkpoint_digest, "source_lock": self.source_lock_digest}
 
     def recheck(self):
-        source_io._checkpoint_unchanged(self.root, self.source_limit, self.inventory, "decoder")
+        source_io._checkpoint_unchanged(
+            self.root, self.source_limit, self.inventory, "decoder",
+            required_member=model_loader._source_lock_name,
+        )
         blob, etag = model_loader._lock_hub_blob(
             self.root / self.shard_name, self.shard_name, self.root)
         if (str(blob) != self.blob.path or etag != self.blob.sha256.hex()
@@ -72,7 +75,9 @@ def _select_lock(root, model, pins, *, source_limit, cancelled):
             or not callable(cancelled)):
         raise ValueError("invalid offline FuseFSS qualification lock")
 
-    inventory = source_io._checkpoint_files(root, source_limit, "decoder")
+    inventory = source_io._checkpoint_files(
+        root, source_limit, "decoder", required_member=model_loader._source_lock_name,
+    )
     identities = dict(inventory)
     names = tuple(name for name in identities if model_loader._source_lock_name(name))
     shards = tuple(name for name in names if name.endswith(".safetensors"))

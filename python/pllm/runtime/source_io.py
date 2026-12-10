@@ -112,14 +112,17 @@ def _read_range(path, identity, offset, size, *, limit=_MAX_SOURCE_BYTES):
     return raw
 
 
-def _checkpoint_files(root: Path, source_bytes: int, capacity="capsule") -> tuple[tuple[str, tuple[int, ...]], ...]:
+def _checkpoint_files(
+    root: Path, source_bytes: int, capacity="capsule", *, required_member=None,
+) -> tuple[tuple[str, tuple[int, ...]], ...]:
     """Bound directory traversal and every file before any shared hashing/reader."""
     with os.scandir(root) as entries:
         return _bounded_inventory((entry.name for entry in entries), source_bytes, capacity,
-                                  lambda name: _checkpoint_identity(root / name))
+                                  lambda name: _checkpoint_identity(root / name),
+                                  required_member=required_member)
 
 
-def _bounded_inventory(names, source_bytes, capacity, identity_for):
+def _bounded_inventory(names, source_bytes, capacity, identity_for, *, required_member=None):
     """Apply shared inventory classification/bounds to a stream of all basenames."""
     result = []
     total = 0
@@ -140,8 +143,11 @@ def _bounded_inventory(names, source_bytes, capacity, identity_for):
         elif name.endswith(".safetensors"):
             limit = source_bytes + header_limit + 8
         elif expanded and not name.endswith((".bin", ".gguf", ".npz", ".json")):
-            # Shared source locking ignores documentation and unrelated
-            # derived artifacts. Never read them; traversal remains bounded.
+            # An exact-lock caller may require names this reader cannot budget.
+            # Refuse before probing the entry; do not silently omit a member.
+            if required_member is not None and required_member(name):
+                raise DelegatedSourceError(f"GKM unsupported source file: {name}")
+            # Ignore other unsupported artifacts without reading them.
             continue
         else:
             raise DelegatedSourceError(f"GKM unsupported source file: {name}")
@@ -161,9 +167,9 @@ def _bounded_inventory(names, source_bytes, capacity, identity_for):
     return tuple(sorted(result))
 
 
-def _checkpoint_unchanged(root, source_bytes, identities, capacity="capsule"):
+def _checkpoint_unchanged(root, source_bytes, identities, capacity="capsule", *, required_member=None):
     try:
-        current = _checkpoint_files(root, source_bytes, capacity)
+        current = _checkpoint_files(root, source_bytes, capacity, required_member=required_member)
     except (OSError, DelegatedSourceError) as exc:
         raise DelegatedSourceError("GKM source changed after admission") from exc
     if current != identities:

@@ -184,6 +184,67 @@ def test_exact_lock_etag_does_not_attest_blob_contents(generated_hub_lock):
         _import(selection.blob, inventory, unexpected_builder)
 
 
+@pytest.mark.parametrize("name", [
+    "extra.txt", "extra.model", "extra.tiktoken", "vocab.fixture",
+    "merges.txt", "vocab.json", "generation_config.json", "extra.json",
+    "extra.safetensors", "extra.safetensors.index.json",
+])
+def test_exact_lock_rejects_added_canonical_member(generated_hub_lock, name, monkeypatch):
+    root, _, _, model, pins, _ = generated_hub_lock
+    extra = root / name
+    extra.write_bytes(b"{}")
+    checkpoint, lock, _ = model_loader._source_lock(root, model)
+    assert checkpoint != pins["checkpoint"] and lock != pins["source_lock"]
+
+    if name in {"extra.txt", "extra.model", "extra.tiktoken", "vocab.fixture"}:
+        identity = source_io._checkpoint_identity
+
+        def admitted_identity(path):
+            assert path != extra, "unsupported entry probed before refusing membership"
+            return identity(path)
+
+        monkeypatch.setattr(source_io, "_checkpoint_identity", admitted_identity)
+    with pytest.raises(ValueError, match="unsupported source file|qualification lock|unindexed"):
+        _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+
+
+@pytest.mark.parametrize("name", ["extra.txt", "vocab.fixture", "merges.txt"])
+def test_exact_lock_retires_reader_and_draft_on_late_member(
+        generated_hub_lock, name, monkeypatch):
+    root, _, _, model, pins, inventory = generated_hub_lock
+    selection = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+    extra = root / name
+    sink = Builder(lambda: extra.write_bytes(b"{}"))
+    close = source._AuthenticatedSourceFile.close
+    retired = []
+
+    def record_close(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "close", record_close)
+
+    def finish(owner, price):
+        assert retired == [True]
+        selection.recheck()
+        return owner.finish(price)
+
+    with pytest.raises(source_io.DelegatedSourceError, match="changed"):
+        _append_sealed_shard(selection.shard_name, selection.blob, inventory,
+                             file_limit=4 * LEAF, header_limit=2 * LEAF,
+                             make_builder=lambda: sink, finish=finish, cancelled=lambda: False)
+    assert retired == [True] and sink.frames and sink.cancelled and not sink.sealed
+
+
+def test_exact_lock_ignores_nonmember_administrative_entries(generated_hub_lock):
+    root, _, _, model, pins, _ = generated_hub_lock
+    (root / "README.md").write_bytes(b"generated documentation")
+    selection = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+    (root / ".gitattributes").write_bytes(b"generated attributes")
+    selection.recheck()
+    assert selection.snapshot_pins == pins
+
+
 def test_exact_lock_rechecks_logical_binding_before_finish(generated_hub_lock):
     root, logical, blob, model, pins, inventory = generated_hub_lock
     selection = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
