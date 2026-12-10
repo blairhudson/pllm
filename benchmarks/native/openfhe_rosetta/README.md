@@ -1140,6 +1140,51 @@ native validation. \(B_1=833\) remains conditional on the ideal sampler
 model; the actual PRNG/history guarantee, terminal accuracy and trained CKKS
 ingress remain unqualified.
 
+Native result at exact `b32e9bdb97c8cff20d71d39c891439b08d0a3223`: all four
+arms produced their expected outcomes on the first attempt. Serial Release
+builds took 11.723 s (OpenFHE probe), 0.770 s (CRT), and 43.794 s (Rust
+1.85.1, locked/offline `-j1`), excluding CMake configure.
+
+| Arm | Wall (s) | Peak sampled group RSS (B) | Peak sampled live backing allocation (B) | Result |
+| --- | ---: | ---: | ---: | --- |
+| Positive | 76.470 | 117,276,672 | 357,302,272 | Both epochs and final private word comparison passed |
+| Substituted predecessor | 37.650 | 112,394,240 | 350,224,384 | Refused before epoch-two sampling |
+| Cross-epoch replay | 38.058 | 112,164,864 | 351,928,320 | Refused before epoch-two sampling |
+| Late epoch-two KSK | 76.259 | 117,374,976 | 349,044,736 | Refused ordinal 444,345 after 13,874 of 13,875 reads authenticated |
+
+| Arm / epoch | Rotation sampling (s) | Evaluator (s) | CRT incl. I/O (s) | Schoolbook (s) | Epoch wall (s) | KSK rows | Rotation / KSK allocated (B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Positive / 1 | 1.249 | 7.132 | 2.972 | 7.802 | 38.166 | 13,910 | 356,122,624 / 84,414,464 |
+| Positive / 2 | 1.249 | 6.902 | 2.703 | 7.979 | 37.788 | 13,859 | 357,302,272 / 84,381,696 |
+| Predecessor / 1 | 1.251 | 6.770 | 2.726 | 7.887 | 37.468 | 13,848 | 350,224,384 / 84,393,984 |
+| Replay / 1 | 1.252 | 6.837 | 2.703 | 8.041 | 37.860 | 13,915 | 351,928,320 / 84,336,640 |
+| Late KSK / 1 | 1.252 | 6.805 | 2.706 | 8.038 | 37.990 | 13,882 | 348,192,768 / 84,283,392 |
+| Late KSK / 2 | 1.262 | 6.737 | 2.692 | 8.193 | 38.090 | 13,875 | 349,044,736 / 84,385,792 |
+
+Each reached epoch passed the gated rotation checks over 10,440 authenticated
+rows, 4,096 accumulator words, and 2,049 extraction words. Each successful
+KSK return matched all 1,306 Q25 words. The positive used one forward owner
+through ingress admission and both norm-checked ring draws, with no redraw
+path. Evaluator/CRT exit and rotation unlink preceded KSK issuance; ring
+retirement and KSK reader closure preceded a verified transition. All three
+faults exited 1 with empty public stdout and no private terminal frame. No
+arm opened a post-ingress phase or published ciphertext.
+
+Each reached epoch wrote 342,097,920 logical rotation bytes and used
+5,714 packed bytes and 10,452 sampler pipe bytes per KSK row (plus a 7-byte
+issuance marker). The positive arm wrote 842,867,906 logical backing bytes
+across both epochs. Summed observed allocations were 882,221,056 B
+(841.35 MiB), within the 864 MiB charge without reclamation credit.
+Host-wide sampled file-backed pages varied by at most 409,796,608 B within
+an arm; this does not attribute cache residency to the run. Minimum sampled
+free+inactive was 11,799,035,904 B and minimum free disk 35,277,099,008 B.
+Pressure stayed normal and Darwin swapouts stayed at 92,303,281. Group RSS
+covers the launcher and its native children, including the comparator
+(2,408,448 B sampled comparator-only peak). No arm left a role or backing;
+the detached checkout and disposable build outputs retired, and all 355
+installed OpenFHE pins matched. Reference logs:
+`target/rosetta-guarded-native.7eu38bv7/`.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
