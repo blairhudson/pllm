@@ -660,19 +660,24 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   `2048`; MLP BSGS reuses `32` and `256`. Client streams one 292 MiB key
   at a time; evaluator retains a single 2,628 MiB map. No bootstrapping
   tables. The quote charges both public contexts (640 MiB from no-key
-  peaks rounded up), native transient scratch (1,024 MiB, including HYBRID
-  decomposition and accumulators, alignment clones, and simultaneous
-  client work), 1,586 MiB of live ciphertext coefficients, driver
-  overhead, and two copies of 101.76 MiB of public tables plus fixture
-  buffers. Within the evaluator's single operation, the two extended
-  digits and two extended accumulators alone cost up to 292 MiB.
-  Key generation retires before ciphertext evaluation; the quote
-  prices the larger of those live sets plus shared owners. With the
-  existing 25% margin the 43-bit estimate is 7,764.39 MiB, plus the
-  unchanged 1 GiB host reserve (42-bit estimate: 7,856.89 MiB plus
-  reserve). This is a sizing estimate. Keep the existing aggregate RSS,
-  host-pressure/headroom, and zero-swap checks; measure staging and
-  native peaks separately.
+  peaks rounded up), driver overhead, and two copies of the 101.19 MiB
+  encoded public plan plus fixture buffers. The import phase charges
+  one in-flight client key (292 MiB) and 512 MiB for key generation,
+  ordinary keys, and scratch, overlapping the evaluator's full key map
+  and staged tables. During evaluation, it charges both native
+  roles at one client thread and up to four evaluator threads: 1,586 MiB
+  of live ciphertext coefficients, 292 MiB for HYBRID digits and
+  accumulators, 416 MiB allowance for concurrent evaluator alignment,
+  encoding and thread scratch, and 320 MiB for overlapping client
+  encryption and its secret key. The client releases its public key
+  before streaming and generates no evaluation keys after ingress starts.
+  The evaluator releases per-phase plans at last use, retires resident
+  KV after the final decode and clears the key registry before reply.
+  With the existing 25% margin the 43-bit estimate is 7.59 GiB, plus the
+  unchanged 1 GiB host reserve. This is a sizing estimate; phase RSS
+  high-water marks and sampled aggregate role-tree RSS still need native
+  measurement. Existing pressure, headroom, zero-swap and 8 GiB sampled
+  aggregate RSS gates apply.
 
   Use local BF16 Qwen2.5-0.5B-Instruct revision
   `7ae557604adf67be50417f59c2c2f167def9a775`, layer 0, full 896-channel
@@ -685,11 +690,32 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   ranges against the public polynomial envelopes and check an
   independent float64 softmax/SwiGLU oracle. Only client decrypts the
   three terminal tiles; compare all 12,288 slots at `5e-5`, including
-  padding. Native wiring still needs profile-specific per-level scale
-  admission, shifted tower schedules and liveness accounting, composed
-  rotations, and a dense MLP handoff; the reusable packed arithmetic
-  and checkpoint-free quote are available via
-  `python -m examples.benchmarks.openfhe_ckks_continuation --quote-control 43`.
+  padding. The 43-bit native path checks fixed wire shape and exact
+  nominal scale at each wire level, validates the packed layout and
+  basis after each packed operation, and hands the live 19-tower
+  attention residual directly to the MLP. First run generated sparse
+  weights with `python -m examples.benchmarks.openfhe_ckks_continuation
+  --openfhe-probe PATH`, then add `--checkpoint LOCAL_SNAPSHOT` for the
+  trained control. Generated weights use the same ring, depth, roles
+  and packed layout, with sparse public projections to reduce work.
+  `--quote-control 43` prints the checkpoint-free sizing estimate.
+  Neither generated nor trained live parity is recorded yet.
+
+  The one-thread generated control used probe SHA-256
+  `a460440164e7f2fbdfd1d6520a98e6cbbe24c9845d6e8852a9ffa612cf76ba3c`
+  and `--evaluator-threads 1 --timeout 1800`. Both roles reported one
+  requested thread, OpenFHE limit one, and observed startup team one.
+  Eleven preflight samples showed normal pressure, 10,681,286,656–
+  11,841,060,864 B available, and stable swap counters. After key
+  import and before QKV readiness, Darwin pressure reached `warning`.
+  Evaluator high-water marks were 426,295,296 B after plan staging and
+  2,999,386,112 B after key import. The driver sampled peaks of
+  4,958,519,296 B aggregate, 896,483,328 B client and 3,958,964,224 B
+  evaluator. Minimum sampled available memory was 7,550,320,640 B;
+  both swap-growth counters stayed at zero through retirement. Both
+  roles were reaped at `-9`; two cleanup observations counted as sample
+  or guard errors. No terminal plaintext or parity result was emitted.
+  This is partial residency evidence for the existing all-key schedule.
 
   An OpenMP build held the checkpoint, packed schedule, and admission
   limits fixed. On the same binary, the two-head control took

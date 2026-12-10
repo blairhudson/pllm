@@ -78,14 +78,16 @@ def projection_table(projections, cosine, sine, *, attention_layout=False):
             + b"".join(pack_rows(part).tobytes() for part in np.split(offsets, 2, axis=1)))
 
 
-def qkv_plan(embeddings, gamma, projections, epsilon, theta, *, input_towers=INPUT_TOWERS, attention_layout=False):
+def qkv_plan(embeddings, gamma, projections, epsilon, theta, *, input_towers=INPUT_TOWERS, attention_layout=False,
+             norm_rotation_keys=None):
     normalized = normalization_oracle(embeddings, gamma, epsilon)
     cosine, sine = default_rotary_coefficients(np.arange(len(embeddings)), FEATURES, theta)
     cosine, sine = cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64)
     plans, tables = [], []
     for rows, prefix in TWO_DECODE_SHAPES:
         active = slice(prefix - rows, prefix)
-        plans.append(normalization_plan(gamma, epsilon, rows, input_towers=input_towers))
+        options = {} if norm_rotation_keys is None else {"rotation_keys": norm_rotation_keys}
+        plans.append(normalization_plan(gamma, epsilon, rows, input_towers=input_towers, **options))
         tables.append(projection_table(projections, cosine[active], sine[active], attention_layout=attention_layout))
     return b"".join((*plans, *tables)), qkv_oracle(normalized, projections, cosine, sine)
 

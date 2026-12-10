@@ -3,21 +3,29 @@
 import argparse
 import json
 from collections import Counter
+from pathlib import Path
 from struct import unpack_from
+from time import perf_counter
 
 import numpy as np
 
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
-from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote
-from examples.benchmarks.qwen_ckks_backend_residual import CHECKPOINT_TOKENS, SLOTS, TWO_DECODE_SHAPES
-from pllm.runtime.ckks_diagonal_chain import mean_centered_attention_context
-from pllm.runtime.ckks_mlp import ACTIVATION_SCALE, GATE_RANGE, packed_silu
+from examples.benchmarks.openfhe_refresh_roles import refresh_memory_quote, run_roles
+from examples.benchmarks.qwen_ckks_attention_block import block_fixture
+from examples.benchmarks.qwen_ckks_backend_residual import CHECKPOINT_TOKENS, SLOTS, TWO_DECODE_SHAPES, checkpoint_reader
+from examples.benchmarks.qwen_ckks_qkv import qkv_plan, read_qkv_projections
+from examples.benchmarks.qwen_ckks_rms_norm import HIDDEN, pack_rows, read_normalization_inputs
+from pllm.runtime.ckks_diagonal_chain import CONTEXT_CKKS_ATOL, FEATURES, mean_centered_attention_context
+from pllm.runtime.ckks_mlp import ACTIVATION_SCALE, GATE_RANGE, mlp_projection_diagonals, packed_silu
 from pllm.runtime.ckks_normalization import SCALED_ENERGY_RANGE, _INVERSE_RMS, packed_rms_norm
 from pllm.runtime.ckks_softmax import polynomial
 
 
 ROTATION_KEYS = (-32, 1, 4, 32, 64, 256, 512, 2048)
 ROTATION_CHAINS = {16: (4,) * 4, 1024: (512,) * 2}
+CHECKPOINT_REVISION = "7ae557604adf67be50417f59c2c2f167def9a775"
+POST_NORM_GAIN = 16
+WIDTH = 128
 
 
 class RoundedArithmetic:
@@ -87,6 +95,15 @@ def _schedule_quote(plan, output):
     }
 
 
+def post_plan(towers, gamma, rows, epsilon, gain):
+    post = PackedSchedule(SLOTS, towers, unary=True)
+    output = packed_rms_norm(
+        post, 0, gamma, active_rows=rows, row_stride=32, epsilon=epsilon,
+        input_gain=gain, rotation_keys=ROTATION_KEYS,
+    )
+    return post, output
+
+
 def quote_control(scale_bits):
     q = {43: 53, 42: 54}[scale_bits]
     phases = []
@@ -100,11 +117,7 @@ def quote_control(scale_bits):
         context = mean_centered_attention_context(
             attention, 0, 1, 2, ordinal=phase, shapes=TWO_DECODE_SHAPES,
         )
-        post = PackedSchedule(SLOTS, attention.towers[context] - 1, unary=True)
-        post_out = packed_rms_norm(
-            post, 0, np.ones(128), active_rows=rows, row_stride=32, epsilon=1e-6,
-            input_gain=1, rotation_keys=ROTATION_KEYS,
-        )
+        post, post_out = post_plan(attention.towers[context] - 1, np.ones(WIDTH), rows, 1e-6, 64)
         silu = PackedSchedule(SLOTS, post.towers[post_out] - 1, unary=True)
         activation = packed_silu(silu, 0)
         phases.append({
@@ -122,7 +135,8 @@ def quote_control(scale_bits):
     table_bytes = (
         8 * (2 * 1024**2 * sum(rows for rows, _ in TWO_DECODE_SHAPES)
              + 2 * SLOTS * len(phases) + 2 * 64 * 128 + 3 * 128**2)
-        + sum(value["plan_bytes"] for phase in phases for value in phase.values() if isinstance(value, dict))
+        + sum(phase[stage]["plan_bytes"] for phase in phases for stage in ("input_norm", "attention", "post_attention_norm"))
+        + phases[0]["silu"]["plan_bytes"]
     )
     # Input RMSNorm dominates liveness. Retain two prior terminal outputs and
     # one resident K/V group, as well as a full-basis ingress frame allowance.
@@ -133,21 +147,28 @@ def quote_control(scale_bits):
     owners = {
         "evaluator_keys": (len(ROTATION_KEYS) + 1) * key_bytes,
         "public_contexts_and_tables": 640 * mib,  # Two no-key peak RSS readings, rounded up.
-        "native_transient_scratch": 1024 * mib,  # Qualification allowance; see method record.
         "driver_runtime": 128 * mib,
     }
     # The client finishes emitting and drops the last key before encrypting
     # its first operand. The evaluator cannot enter the graph before then.
     phase_owners = {
-        "key_import": {"client_streamed_key": key_bytes},
-        "evaluation": {"live_ciphertext_coefficients": 2 * max_live_towers * bytes_per_tower},
+        "key_import": {
+            "client_streamed_key": key_bytes,
+            "client_keygen_and_ordinary_key_scratch": 512 * mib,
+        },
+        "evaluation": {
+            "live_ciphertext_coefficients": 2 * max_live_towers * bytes_per_tower,
+            "evaluator_hybrid_digits_and_accumulators": key_bytes,
+            "evaluator_alignment_encoding_and_thread_scratch": 416 * mib,
+            "client_ingress_encryption_and_secret_key": 320 * mib,
+        },
     }
     ingress_and_reply_allowance = 2 * mib
     phase_peak = max(sum(stage.values()) for stage in phase_owners.values())
     return {
         "scope": "proposed local native control; analytic memory estimate, not sampled execution",
         "scale_bits": scale_bits,
-        "query_heads": 2, "kv_heads": 1, "head_width": 64,
+        "query_heads": 2, "kv_heads": 1, "head_width": 64, "client_threads": 1, "evaluator_thread_limit": 4,
         "embedding_width": 896, "residual_width": 128, "intermediate_width": 128,
         "token_ids": CHECKPOINT_TOKENS,
         "rotation_keys": ROTATION_KEYS, "rotation_chains": ROTATION_CHAINS, "relinearization_keys": 1,
@@ -160,13 +181,136 @@ def quote_control(scale_bits):
     }
 
 
+def _trained_weights(checkpoint):
+    if checkpoint.name != CHECKPOINT_REVISION:
+        raise ValueError(f"expected local snapshot {CHECKPOINT_REVISION}")
+    config, read, monitor = checkpoint_reader(checkpoint)
+    intermediate = 4864
+    if config.get("intermediate_size") != intermediate:
+        raise ValueError("checkpoint differs from the Qwen intermediate width")
+    embeddings, gamma = read_normalization_inputs(read)
+    selected = slice(WIDTH)
+    projections = read_qkv_projections(read, 2, 1)
+    output = read("model.layers.0.self_attn.o_proj.weight", (HIDDEN, HIDDEN), selected)[:, selected].copy()
+    post_gamma = read("model.layers.0.post_attention_layernorm.weight", (HIDDEN,), selected)
+    mlp = tuple(
+        read(f"model.layers.0.mlp.{name}_proj.weight", shape, selected)[:, selected].copy()
+        for name, shape in (("gate", (intermediate, HIDDEN)), ("up", (intermediate, HIDDEN)),
+                            ("down", (HIDDEN, intermediate)))
+    )
+    return (embeddings, gamma, projections, output, post_gamma, mlp,
+            config["rms_norm_eps"], config["rope_theta"], POST_NORM_GAIN, monitor)
+
+
+def _generated_weights():
+    rng = np.random.default_rng(1043)
+    embeddings = rng.choice((-1 / 64, 1 / 64), size=(TWO_DECODE_SHAPES[-1][1], HIDDEN))
+    projections = []
+    for width in (WIDTH, FEATURES, FEATURES):
+        matrix = np.zeros((width, HIDDEN))
+        matrix[np.arange(width), np.arange(width)] = 0.125
+        projections.append((matrix, np.linspace(-0.01, 0.01, width)))
+    identity = np.eye(WIDTH)
+    output = (identity + np.roll(identity, 1, axis=1) / 4) / 64
+    mlp = (identity / 4, np.roll(identity, 9, axis=1) / 8, np.roll(identity, 3, axis=1) / 4)
+    return embeddings, np.ones(HIDDEN), projections, output, np.ones(WIDTH), mlp, 1e-6, 1e6, 64, None
+
+
+def continuation_fixture(checkpoint=None):
+    staged = _trained_weights(checkpoint) if checkpoint is not None else _generated_weights()
+    embeddings, gamma, projections, output, post_gamma, mlp, epsilon, theta, gain, monitor = staged
+    qkv_plan_bytes, qkv = qkv_plan(
+        embeddings, gamma, projections, epsilon, theta, input_towers=53, attention_layout=True,
+        norm_rotation_keys=ROTATION_KEYS,
+    )
+    q, k, v = (values.reshape(len(values), -1, FEATURES) for values in qkv)
+    residuals, attention_plan, attention_reference = block_fixture(
+        (q, k, v), embeddings[:, :WIDTH], output, evaluator_centered=True,
+        composed_attention=True, continuation=True,
+    )
+    parts, expected = [], []
+    active_energy, active_gate = [], []
+    for phase, (rows, _) in enumerate(TWO_DECODE_SHAPES):
+        post, result = post_plan(19, post_gamma, rows, epsilon, gain)
+        parts.append(post.encode(result, output_towers=10))
+        residual = attention_reference[phase, 0, 0].reshape(WIDTH, -1)[:, :rows].T
+        energy = np.mean(residual**2, axis=1, keepdims=True) + epsilon
+        scaled_energy = energy * gain**2
+        low, high = SCALED_ENERGY_RANGE
+        if not np.all((scaled_energy >= low) & (scaled_energy <= high)):
+            raise ValueError("post-attention residual exceeds the fixed RMS energy profile")
+        normalized = residual / np.sqrt(energy) * post_gamma
+        gate, up = (normalized @ weight.T for weight in mlp[:2])
+        if not np.all(np.abs(gate) <= GATE_RANGE):
+            raise ValueError("post-attention gate exceeds the fixed SiLU profile")
+        delta = (gate / (1 + np.exp(-gate)) * up) @ mlp[2].T
+        packed = np.zeros((WIDTH, SLOTS // WIDTH))
+        packed[:, :rows] = (residual + delta).T
+        expected.append(packed.ravel())
+        active_energy.extend(scaled_energy.ravel())
+        active_gate.append(float(np.max(np.abs(gate))))
+    silu = PackedSchedule(SLOTS, 9, unary=True)
+    parts.append(silu.encode(packed_silu(silu, 0), output_towers=4))
+    parts.extend(table.astype("<f8").tobytes() for table in mlp_projection_diagonals(*mlp, WIDTH, 8))
+    plan = b"".join((attention_plan, qkv_plan_bytes, *parts))
+    tiles = np.frombuffer(residuals, dtype="<f8").reshape(len(TWO_DECODE_SHAPES), SLOTS)
+    inputs = [pack_rows(embeddings[prefix - rows:prefix]) for rows, prefix in TWO_DECODE_SHAPES]
+    fixture = np.stack((inputs, tiles), axis=1).astype("<f8", copy=False).tobytes()
+    staging = None
+    if monitor is not None:
+        monitor.observe()
+        staging = monitor.report(scope="checkpoint reads and completed public-plan staging; no native roles")
+    return fixture, plan, np.asarray(expected), staging, {
+        "post_norm_gain": gain,
+        "scaled_post_norm_energy": [float(min(active_energy)), float(max(active_energy))],
+        "maximum_abs_gate_per_phase": active_gate,
+    }
+
+
+def live_control(probe, checkpoint, timeout, *, evaluator_threads=4):
+    start = perf_counter()
+    quote = quote_control(43)
+    fixture, plan, expected, staging, ranges = continuation_fixture(checkpoint)
+    if len(plan) > quote["public_plan_bytes"]:
+        raise ValueError("native plan exceeds its memory quote")
+    memory = {}
+    output = run_roles(
+        probe, fixture, packed_plan=plan, resident_kv=True, two_decodes=True, attention_block=(2, 1),
+        evaluator_centered=True, composed_attention=True, continuation_quote=quote["memory"],
+        continuation_evaluator_threads=evaluator_threads, timeout=timeout, resource_report=memory,
+    )
+    actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
+    errors = np.max(np.abs(actual - expected), axis=1)
+    if not np.all(errors <= CONTEXT_CKKS_ATOL):
+        raise ValueError(f"encrypted continuation differs from float64 softmax/SwiGLU: {errors.tolist()}")
+    return {
+        "scope": "local trained slices" if checkpoint is not None else "local generated sparse weights, full native geometry",
+        "checked_terminal_slots": actual.size,
+        "requested_evaluator_threads": evaluator_threads,
+        "maximum_abs_error_per_phase": errors.tolist(),
+        "ranges": ranges, "staging": staging, "memory": memory,
+        "elapsed_seconds": perf_counter() - start,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quote-control", type=int, choices=(42, 43), help="quote without native or checkpoint IO")
+    parser.add_argument("--openfhe-probe", type=Path, help="run the generated control unless a checkpoint is supplied")
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--timeout", type=int, default=2700)
+    parser.add_argument("--evaluator-threads", type=int, choices=(1, 4), default=4)
     args = parser.parse_args()
     if args.quote_control is not None:
         print(json.dumps(quote_control(args.quote_control), indent=2, allow_nan=False))
         return
+    if args.openfhe_probe is not None:
+        print(json.dumps(live_control(args.openfhe_probe.resolve(), args.checkpoint, args.timeout,
+                                      evaluator_threads=args.evaluator_threads),
+                         indent=2, allow_nan=False))
+        return
+    if args.checkpoint is not None:
+        parser.error("--checkpoint requires --openfhe-probe")
     print(json.dumps({
         "scope": "clear fixed-point rounding surrogate; no encrypted arithmetic or checkpoint",
         "gate_range": [-GATE_RANGE, GATE_RANGE],

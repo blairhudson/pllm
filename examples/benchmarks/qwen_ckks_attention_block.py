@@ -65,7 +65,8 @@ def balanced_operands(q, k):
     return q * np.repeat(gain, q.shape[1] // k.shape[1], axis=0), k / gain
 
 
-def block_fixture(qkv, inputs, weights, *, evaluator_centered=False, composed_attention=False):
+def block_fixture(qkv, inputs, weights, *, evaluator_centered=False, composed_attention=False,
+                  continuation=False):
     q, k, v = (array.astype(np.float64) for array in qkv)
     heads, groups = q.shape[1], k.shape[1]
     grouped = np.arange(heads) // (heads // groups)
@@ -99,7 +100,8 @@ def block_fixture(qkv, inputs, weights, *, evaluator_centered=False, composed_at
             lower, upper = MEAN_CENTERED_SCORE_RANGE
             if centered.min() < lower or centered.max() > upper:
                 raise ValueError("checkpoint scores exceed the mean-centered polynomial profile")
-            program = PackedSchedule(SLOTS, BLOCK_SCORE_TOWERS, value_towers=BLOCK_VALUE_TOWERS)
+            shift = 17 if continuation else 0
+            program = PackedSchedule(SLOTS, BLOCK_SCORE_TOWERS + shift, value_towers=BLOCK_VALUE_TOWERS + shift)
             result = mean_centered_attention_context(program, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES)
         else:
             anchored = scores - scores[:, :, :1]
@@ -112,7 +114,7 @@ def block_fixture(qkv, inputs, weights, *, evaluator_centered=False, composed_at
                 program, 0, 1, 2, ordinal=ordinal, shapes=TWO_DECODE_SHAPES,
                 score_shift=3, exponential=EXPONENTIAL, row_scale=lambda active: 2 / (active + 1),
             )
-        plans.append(program.encode(result, output_towers=3))
+        plans.append(program.encode(result, output_towers=20 if continuation else 3))
 
         if not composed_attention:
             dummy = query[start:prefix, 0]

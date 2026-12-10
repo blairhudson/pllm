@@ -222,8 +222,12 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
               two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, unary_dense=False, timeout=90,
-              composed_attention=False, resource_report=None):
+              composed_attention=False, continuation_quote=None, continuation_evaluator_threads=4,
+              resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
+    if (type(continuation_evaluator_threads) is not int or continuation_evaluator_threads not in (1, 4)
+            or (continuation_evaluator_threads != 4 and continuation_quote is None)):
+        raise ValueError("one evaluator thread requires the native continuation profile")
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
         mode.append(f"--projection-rotation={projection_rotation}")
@@ -265,10 +269,14 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         mode.append("--unary-dense" if unary_dense else "--unary-packed")
         retained_bytes = (UNARY_DENSE_WORKING_ALLOWANCE if unary_dense
                           else MAX_PACKED_VALUES * UNARY_INPUT_TOWERS << 20)
+    if continuation_quote is not None:
+        if (sys.platform != "darwin" or attention_block != (2, 1) or not composed_attention
+                or packed_plan is None or reduced):
+            raise ValueError("continuation requires Darwin and the composed two-head profile")
     if composed_attention:
         if attention_block is None or not evaluator_centered or unary or unary_dense:
             raise ValueError("composition requires evaluator-centered packed attention")
-        mode.append("--composed-attention")
+        mode.append("--continuation-43" if continuation_quote is not None else "--composed-attention")
         # The 131072 ring charges 2 MiB per ciphertext tower. Normalization's
         # admitted live-tower cap exceeds the projection/repack working sets.
         retained_bytes = (COMPOSED_NORMALIZATION_LIVE_TOWERS + cache_towers + 3 * heads) << 21
@@ -281,7 +289,9 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         _require_linux_headroom()
         swapouts = _swapout_pages()
     elif not reduced:
-        if composed_attention:
+        if continuation_quote is not None:
+            quote = continuation_quote
+        elif composed_attention:
             quote = refresh_memory_quote(COMPOSED_RSS_BASIS, 3 * len(fixture) + 2 * len(packed_plan) + retained_bytes)
         else:
             quote = (packed_refresh_memory_quote(len(fixture), len(packed_plan), retained_bytes=retained_bytes)
@@ -307,6 +317,8 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
             plan.seek(0)
             evaluator_fds = (plan.fileno(),)
             evaluator_cmd.insert(len(evaluator_cmd) - len(mode), str(plan.fileno()))
+        if continuation_evaluator_threads == 1:
+            evaluator_cmd.append("--evaluator-threads=1")
         evaluator = subprocess.Popen(
             evaluator_cmd, stdin=request_read, stdout=reply_write, pass_fds=evaluator_fds,
         )

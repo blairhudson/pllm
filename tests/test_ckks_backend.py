@@ -495,6 +495,32 @@ def test_refresh_pressure_refusal_reports_through_role_retirement(monkeypatch):
     assert "private fixture" not in note
 
 
+@pytest.mark.parametrize("threads", [1, 4])
+def test_continuation_thread_option_is_evaluator_only(monkeypatch, threads):
+    from examples.benchmarks import openfhe_refresh_roles as roles
+
+    monitor = Mock()
+    monkeypatch.setattr(roles, "DarwinRefreshMemory", lambda **kwargs: monitor)
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    client = MagicMock(returncode=0)
+    evaluator = MagicMock(returncode=0)
+    spawn = Mock(side_effect=[evaluator, client])
+    monkeypatch.setattr(roles.subprocess, "Popen", spawn)
+    monkeypatch.setattr(roles, "_collect", lambda *args: b"terminal")
+
+    result = roles.run_roles(
+        Path("probe"), b"fixture", packed_plan=b"plan", resident_kv=True, two_decodes=True,
+        attention_block=(2, 1), evaluator_centered=True, composed_attention=True,
+        continuation_quote={}, continuation_evaluator_threads=threads,
+    )
+    evaluator_cmd, client_cmd = [call.args[0] for call in spawn.call_args_list]
+    assert evaluator_cmd[2].isdigit()
+    assert evaluator_cmd[-1] == ("--evaluator-threads=1" if threads == 1 else "--continuation-43")
+    assert client_cmd[-1] == "--continuation-43"
+    assert "--evaluator-threads=1" not in client_cmd
+    assert result == b"terminal"
+
+
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
 def test_reduced_refresh_uses_both_roles_and_matches_the_squared_residual():
     import numpy as np

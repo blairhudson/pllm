@@ -32,6 +32,18 @@ def packed_silu(arithmetic, scaled_gate):
     return arithmetic.add(even, odd)
 
 
+def mlp_projection_diagonals(gate, up, down, width, baby_count):
+    """Return gate, up and down BSGS coefficients with public SiLU gains folded."""
+    def diagonals(weight, scale):
+        padded = np.zeros((width, width))
+        padded[:weight.shape[0], :weight.shape[1]] = weight * scale
+        return dense_projection_diagonals(
+            padded, input_width=width, tile_width=width, baby_count=baby_count,
+        )[0, 0]
+
+    return diagonals(gate, 1 / GATE_RANGE), diagonals(up, 1), diagonals(down, ACTIVATION_SCALE)
+
+
 def _dense_tiles(a, source, diagonals, active_rows, row_stride, baby_count):
     """Apply public BSGS tiles, sharing baby rotations and encoding one mask at a time."""
     babies = [source]
@@ -80,20 +92,12 @@ def packed_mlp_residual(a, residual, gamma, gate, up, down, *, active_rows, row_
             or row_stride not in rotation_keys or row_stride * baby_count not in rotation_keys):
         raise ValueError("invalid packed MLP baby/giant rotations")
 
-    def diagonals(weight, scale):
-        padded = np.zeros((width, width))
-        padded[:weight.shape[0], :weight.shape[1]] = weight * scale
-        return dense_projection_diagonals(
-            padded, input_width=width, tile_width=width, baby_count=baby_count,
-        )[0, 0]
-
-    gate_up = (diagonals(gate, 1 / GATE_RANGE), diagonals(up, 1))
-    down_tile = diagonals(down, ACTIVATION_SCALE)
+    gate_tile, up_tile, down_tile = mlp_projection_diagonals(gate, up, down, width, baby_count)
     normalized = packed_rms_norm(
         a, residual, gamma, active_rows=active_rows, row_stride=row_stride,
         epsilon=epsilon, input_gain=input_gain, rotation_keys=rotation_keys,
     )
-    gate_ct, up_ct = _dense_tiles(a, normalized, gate_up, active_rows, row_stride, baby_count)
+    gate_ct, up_ct = _dense_tiles(a, normalized, (gate_tile, up_tile), active_rows, row_stride, baby_count)
     gated = a.multiply(packed_silu(a, gate_ct), up_ct)
     delta, = _dense_tiles(a, gated, (down_tile,), active_rows, row_stride, baby_count)
     return a.add(residual, delta)

@@ -23,6 +23,7 @@ enum UnaryMode {
     Refresh,
     Dense,
     ComposedAttention,
+    Continuation,
 }
 
 unsafe extern "C" {
@@ -81,6 +82,7 @@ unsafe extern "C" {
         groups: u32,
         evaluator_centered: bool,
         unary: u8,
+        evaluator_threads: u8,
     ) -> i32;
 }
 
@@ -394,7 +396,10 @@ fn run_refresh_client(
         2
     };
     let (heads, groups) = (block.0 as usize, block.1 as usize);
-    let (vectors, outputs) = if unary == UnaryMode::ComposedAttention {
+    let (vectors, outputs) = if matches!(
+        unary,
+        UnaryMode::ComposedAttention | UnaryMode::Continuation
+    ) {
         (phases * (1 + heads / 2), phases * heads / 2)
     } else if heads != 0 {
         let tiles = heads / 2;
@@ -453,6 +458,7 @@ fn run_refresh_evaluator(
     phases: usize,
     block: (u32, u32, bool),
     unary: UnaryMode,
+    evaluator_threads: u8,
 ) -> Result<(), &'static str> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err("refresh evaluator requires binary input and output pipes");
@@ -468,6 +474,7 @@ fn run_refresh_evaluator(
             block.1,
             block.2,
             unary as u8,
+            evaluator_threads,
         )
     } != 0
     {
@@ -493,14 +500,32 @@ fn main() -> ExitCode {
         .first()
         .is_some_and(|mode| mode == "refresh-client-v1" || mode == "refresh-evaluator-v1")
     {
+        let evaluator_threads = match args
+            .last()
+            .and_then(|arg| arg.to_str()?.strip_prefix("--evaluator-threads="))
+        {
+            Some("1") => Some(1),
+            Some("4") => Some(4),
+            Some(_) => return finish(Err("continuation evaluator threads must be 1 or 4")),
+            None => None,
+        };
+        if evaluator_threads.is_some() {
+            args.pop();
+        }
         let unary = match args.last().and_then(|arg| arg.to_str()) {
             Some("--unary-packed") => UnaryMode::Refresh,
             Some("--unary-dense") => UnaryMode::Dense,
             Some("--composed-attention") => UnaryMode::ComposedAttention,
+            Some("--continuation-43") => UnaryMode::Continuation,
             _ => UnaryMode::None,
         };
         if unary != UnaryMode::None {
             args.pop();
+        }
+        if evaluator_threads.is_some()
+            && (unary != UnaryMode::Continuation || args[0] != "refresh-evaluator-v1")
+        {
+            return finish(Err("evaluator threads require the continuation evaluator"));
         }
         let evaluator_centered = args.last().is_some_and(|arg| arg == "--evaluator-centered");
         if evaluator_centered {
@@ -570,11 +595,17 @@ fn main() -> ExitCode {
         if block.0 != 0 && !(resident_kv && two_decodes) {
             return finish(Err("attention block requires a resident 4+2 packed plan"));
         }
-        if unary == UnaryMode::ComposedAttention {
+        if matches!(
+            unary,
+            UnaryMode::ComposedAttention | UnaryMode::Continuation
+        ) {
             if !packed_inputs || !block.2 {
                 return finish(Err(
                     "composition requires evaluator-centered packed attention",
                 ));
+            }
+            if unary == UnaryMode::Continuation && block != (2, 1, true) {
+                return finish(Err("continuation requires two query heads and one KV head"));
             }
         } else if unary != UnaryMode::None && (!packed_inputs || resident_kv || block.0 != 0) {
             return finish(Err("unary operator requires its own packed plan"));
@@ -607,12 +638,20 @@ fn main() -> ExitCode {
                 phases,
                 block,
                 UnaryMode::None,
+                4,
             ),
             [mode, fd] if mode == "refresh-evaluator-v1" && packed_inputs => {
                 match fd.to_str().and_then(|fd| fd.parse::<i32>().ok()) {
-                    Some(fd) if fd >= 3 => {
-                        run_refresh_evaluator(false, 0, fd, resident_kv, phases, block, unary)
-                    }
+                    Some(fd) if fd >= 3 => run_refresh_evaluator(
+                        false,
+                        0,
+                        fd,
+                        resident_kv,
+                        phases,
+                        block,
+                        unary,
+                        evaluator_threads.unwrap_or(4),
+                    ),
                     _ => Err("invalid packed plan descriptor"),
                 }
             }
