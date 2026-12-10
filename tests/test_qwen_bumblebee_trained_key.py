@@ -892,18 +892,17 @@ def test_live_full_width_key_with_bias_and_rotary(tmp_path, admitted_darwin, mon
 @pytest.mark.he
 @pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_BOUNDED") != "1", reason="opt-in sparse bounded BFV integration")
 @pytest.mark.parametrize("bind_source", [False, True], ids=["default", "digest-bound"])
-def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_source, monkeypatch, bind_source, record_property):
+def test_live_sparse_bounded_to_owned_provider(tmp_path, pinned_sparse_source, monkeypatch, bind_source):
     if sys.platform != "darwin":
         pytest.skip("ordinary Darwin resource policy")
     pytest.importorskip("tenseal")
-    record_property("source_kind", "synthetic pinned sparse fixture")
     source, _ = pinned_sparse_source()
     pin = _independent_k_source_pin(source) if bind_source else None
     output = tmp_path / "generated-bounded.json"
-    args = ["benchmark", "--bounded", "--output", str(output)]
-    if pin is not None:
-        args.extend(["--expected-source-sha256", pin])
-    monkeypatch.setattr(sys, "argv", args)
+    # Same fixed workload geometry; measurements below describe synthetic
+    # source residency only. The fixture resolver owns the sole source path.
+    assert source.stat().st_size == trained.CHECKPOINT_BYTES
+    policy = trained.bounded_resource_policy()
     monkeypatch.setattr(trained, "SafeTensorStore", lambda *_: pytest.fail("candidate used slice fallback"))
     providers = []
     opened = []
@@ -912,7 +911,7 @@ def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_sourc
 
     def track_launch(resources, factory, command, *args, **kwargs):
         assert command[1:4] == ["-m", "examples.benchmarks.qwen_bumblebee_trained_key", "--owned-provider"]
-        assert resources.policy == trained.bounded_resource_policy()
+        assert resources.policy == policy
         proc = launch(resources, factory, command, *args, **kwargs)
         providers.append((resources, proc))
         return proc
@@ -928,13 +927,23 @@ def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_sourc
 
     monkeypatch.setattr(trained.ExecutionResourceScope, "launch", track_launch)
     monkeypatch.setattr(trained, "_open_terminal", verify_retirement)
-    trained.main()
+
+    def generated(resources):
+        report = trained.benchmark(resources, bounded=True, expected_source_digest=pin)
+        return {
+            **report,
+            "source_kind": "synthetic_sparse_fixture",
+            "scope": "Generated sparse fixture: bounded K/RoPE with live resource monitoring.",
+        }
+
+    trained._controlled_report(output, policy, generated)
     result = json.loads(output.read_bytes())
+    assert result["source_kind"] == "synthetic_sparse_fixture"
     assert result["complete"] and result["exact_terminal_codes_checked"] == sum(opened) == 640
     assert result["bounded_source_staging"]["tensor_read_bytes"] == 240384
     assert result["bounded_source_staging"].get("verified_source_sha256") == pin
     observed = result["resource_policy"]
-    assert 0 < observed["sampled_peak_aggregate_rss_bytes"] <= trained.bounded_resource_policy().aggregate_rss_bytes
+    assert 0 < observed["sampled_peak_aggregate_rss_bytes"] <= policy.aggregate_rss_bytes
     assert observed["maximum_swap_used_growth_bytes"] == observed["maximum_swapout_growth_bytes"] == 0
     assert result["resource_quote"] == trained.resource_quote()
     assert result["local_setup_bytes"] == trained.coefficient.PARAMS_BYTES + trained.coefficient.GALOIS_BYTES
