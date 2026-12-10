@@ -39,10 +39,7 @@ def folded_projection(weights, bias, cosine, sine):
     )
 
 
-def qkv_fixture(embeddings, gamma, projections, epsilon, theta):
-    normalized = normalization_oracle(embeddings, gamma, epsilon)
-    cosine, sine = default_rotary_coefficients(np.arange(len(embeddings)), FEATURES, theta)
-    cosine, sine = cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64)
+def qkv_oracle(normalized, projections, cosine, sine):
     expected = []
     for index, (weights, bias) in enumerate(projections):
         # Independent order: dense float64 matmul, add bias, then rotate Q/K.
@@ -52,39 +49,72 @@ def qkv_fixture(embeddings, gamma, projections, epsilon, theta):
             value = (value.reshape(len(value), -1, FEATURES) * cosine[:, None]
                      + np.concatenate((-right, left), axis=-1) * sine[:, None]).reshape(value.shape)
         expected.append(value)
-    q, k, v = expected
+    return expected
 
-    inputs, plans, tables, oracle = [], [], [], []
+def projection_table(projections, cosine, sine, *, attention_layout=False):
+    rows = len(cosine)
+    matrices = np.zeros((rows, 2 * TILE_WIDTH, TILE_WIDTH))
+    offsets = np.zeros((rows, 2 * TILE_WIDTH))
+    groups = len(projections[1][1]) // FEATURES
+    lanes = TILE_WIDTH // (2 * FEATURES)
+    for index, (weights, bias) in enumerate(projections):
+        if attention_layout:
+            head, feature = np.indices((len(bias) // FEATURES, FEATURES))
+            if index == 0:
+                slots = (head // lanes) * (TILE_WIDTH // 2) + feature * lanes + head % lanes
+            else:
+                slots = TILE_WIDTH + feature * lanes + head + (index - 1) * groups
+            features = slots.ravel()
+        else:
+            start = (0, TILE_WIDTH, TILE_WIDTH + KV_WIDTH)[index]
+            features = slice(start, start + len(bias))
+        if index < 2:
+            weights, bias = folded_projection(weights, bias, cosine, sine)
+        matrices[:, features, :HIDDEN] = weights
+        offsets[:, features] = bias
+    diagonals = dense_projection_diagonals(matrices, input_width=TILE_WIDTH, tile_width=TILE_WIDTH)
+    # Evaluator consumes tile, diagonal, feature, then active row.
+    return (np.moveaxis(diagonals[:, 0], 0, -1).astype("<f8", copy=False).tobytes()
+            + b"".join(pack_rows(part).tobytes() for part in np.split(offsets, 2, axis=1)))
+
+
+def qkv_plan(embeddings, gamma, projections, epsilon, theta, *, input_towers=INPUT_TOWERS, attention_layout=False):
+    normalized = normalization_oracle(embeddings, gamma, epsilon)
+    cosine, sine = default_rotary_coefficients(np.arange(len(embeddings)), FEATURES, theta)
+    cosine, sine = cosine[0, 0].astype(np.float64), sine[0, 0].astype(np.float64)
+    plans, tables = [], []
     for rows, prefix in TWO_DECODE_SHAPES:
         active = slice(prefix - rows, prefix)
-        matrices = np.zeros((rows, 2 * TILE_WIDTH, TILE_WIDTH))
-        offsets = np.zeros((rows, 2 * TILE_WIDTH))
-        start_features = (0, TILE_WIDTH, TILE_WIDTH + KV_WIDTH)
-        for index, (start, (weights, bias)) in enumerate(zip(start_features, projections, strict=True)):
-            features = slice(start, start + len(bias))
-            if index < 2:
-                weights, bias = folded_projection(weights, bias, cosine[active], sine[active])
-            matrices[:, features, :HIDDEN] = weights
-            offsets[:, features] = bias
-        diagonals = dense_projection_diagonals(matrices, input_width=TILE_WIDTH, tile_width=TILE_WIDTH)
-        # Evaluator consumes tile, diagonal, feature, then active row.
-        tables.append(np.moveaxis(diagonals[:, 0], 0, -1).astype("<f8", copy=False).tobytes())
-        tables.append(b"".join(pack_rows(part).tobytes() for part in np.split(offsets, 2, axis=1)))
-        plans.append(normalization_plan(gamma, epsilon, rows, input_towers=INPUT_TOWERS))
+        plans.append(normalization_plan(gamma, epsilon, rows, input_towers=input_towers))
+        tables.append(projection_table(projections, cosine[active], sine[active], attention_layout=attention_layout))
+    return b"".join((*plans, *tables)), qkv_oracle(normalized, projections, cosine, sine)
+
+
+def qkv_fixture(embeddings, gamma, projections, epsilon, theta):
+    plan, (q, k, v) = qkv_plan(embeddings, gamma, projections, epsilon, theta)
+    inputs, oracle = [], []
+    for rows, prefix in TWO_DECODE_SHAPES:
+        active = slice(prefix - rows, prefix)
         inputs.append(pack_rows(embeddings[active]))
         oracle.append((pack_rows(q[active]), pack_rows(np.concatenate((k[active], v[active]), axis=1))))
-    return np.asarray(inputs).tobytes(), b"".join((*plans, *tables)), np.asarray(oracle)
+    return np.asarray(inputs).tobytes(), plan, np.asarray(oracle)
+
+
+def read_qkv_projections(read, heads=HIDDEN // FEATURES, groups=KV_WIDTH // FEATURES):
+    projections = []
+    for name, width, count in (("q", HIDDEN, heads), ("k", KV_WIDTH, groups), ("v", KV_WIDTH, groups)):
+        prefix = f"model.layers.0.self_attn.{name}_proj"
+        selected = slice(count * FEATURES)
+        projections.append((read(f"{prefix}.weight", (width, HIDDEN), selected),
+                             read(f"{prefix}.bias", (width,), selected)))
+    return projections
 
 
 def benchmark(checkpoint, probe):
     started = perf_counter()
     config, read, monitor = checkpoint_reader(checkpoint)
     embeddings, gamma = read_normalization_inputs(read)
-    projections = []
-    for name, width in (("q", HIDDEN), ("k", KV_WIDTH), ("v", KV_WIDTH)):
-        prefix = f"model.layers.0.self_attn.{name}_proj"
-        projections.append((read(f"{prefix}.weight", (width, HIDDEN), slice(None)),
-                            read(f"{prefix}.bias", (width,), slice(None))))
+    projections = read_qkv_projections(read)
     fixture, plan, expected = qkv_fixture(
         embeddings, gamma, projections, config["rms_norm_eps"], config["rope_theta"],
     )

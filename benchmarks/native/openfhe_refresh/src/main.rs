@@ -22,6 +22,7 @@ enum UnaryMode {
     None,
     Refresh,
     Dense,
+    ComposedAttention,
 }
 
 unsafe extern "C" {
@@ -355,7 +356,9 @@ fn run_refresh_client(
         2
     };
     let (heads, groups) = (block.0 as usize, block.1 as usize);
-    let (vectors, outputs) = if heads != 0 {
+    let (vectors, outputs) = if unary == UnaryMode::ComposedAttention {
+        (phases * (1 + heads / 2), phases * heads / 2)
+    } else if heads != 0 {
         let tiles = heads / 2;
         let head_inputs = if block.2 { 1 } else { 2 };
         let anchors = if block.2 { 0 } else { groups };
@@ -455,6 +458,7 @@ fn main() -> ExitCode {
         let unary = match args.last().and_then(|arg| arg.to_str()) {
             Some("--unary-packed") => UnaryMode::Refresh,
             Some("--unary-dense") => UnaryMode::Dense,
+            Some("--composed-attention") => UnaryMode::ComposedAttention,
             _ => UnaryMode::None,
         };
         if unary != UnaryMode::None {
@@ -528,7 +532,13 @@ fn main() -> ExitCode {
         if block.0 != 0 && !(resident_kv && two_decodes) {
             return finish(Err("attention block requires a resident 4+2 packed plan"));
         }
-        if unary != UnaryMode::None && (!packed_inputs || resident_kv || block.0 != 0) {
+        if unary == UnaryMode::ComposedAttention {
+            if !packed_inputs || !block.2 {
+                return finish(Err(
+                    "composition requires evaluator-centered packed attention",
+                ));
+            }
+        } else if unary != UnaryMode::None && (!packed_inputs || resident_kv || block.0 != 0) {
             return finish(Err("unary operator requires its own packed plan"));
         }
         let result = match args.as_slice() {

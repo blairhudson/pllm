@@ -226,6 +226,20 @@ encrypted Q and K/V in two terminal tiles per phase. Only the client
 decrypts. The benchmark compares every slot against dense projection
 followed by RoPE. No bootstrap tables are allocated in this mode.
 
+Add `--composed-attention` to `qwen_ckks_attention_block` to run
+encrypted input RMSNorm → dense QKV/RoPE → resident GQA → dense O →
+residual in one evaluator. The client sends encrypted embeddings and
+the same embeddings packed as encrypted residual tiles. The evaluator
+derives Q/K/V and the score shifts, and appends its own encrypted K/V
+across the two decode steps. Public projection coefficients place heads
+in separate lanes; an encrypted one-level layout transform feeds the
+existing attention schedule. The 131072 ring starts with 36 Q towers
+and uses two HYBRID digits under OpenFHE's 128-bit parameter check. It
+allocates no bootstrap tables and returns the signed two-tower residual
+without a square control. The same host-pressure, RSS and swap checks
+apply. Use `--two-head-control` for a faster control that keeps the
+full embedding width and truncates the attention output.
+
 Run the shared residual experiment:
 
 ```sh

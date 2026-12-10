@@ -160,8 +160,8 @@ def test_two_decodes_checks_last_plan_before_ack():
 
 
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
-@pytest.mark.parametrize("evaluator_centered", [False, True])
-def test_dense_attention_block_rejects_short_final_diagonal_before_ack(evaluator_centered):
+@pytest.mark.parametrize("evaluator_centered,composed_attention", [(False, False), (True, False), (True, True)])
+def test_dense_attention_block_rejects_short_final_diagonal_before_ack(evaluator_centered, composed_attention):
     from tempfile import TemporaryFile
 
     import numpy as np
@@ -173,6 +173,7 @@ def test_dense_attention_block_rejects_short_final_diagonal_before_ack(evaluator
     qkv = [np.zeros((6, heads, FEATURES)) for heads in (2, 1, 1)]
     _, encoded, _ = block_fixture(
         qkv, np.zeros((6, 2 * FEATURES)), np.eye(2 * FEATURES), evaluator_centered=evaluator_centered,
+        composed_attention=composed_attention,
     )
     with TemporaryFile() as plan:
         plan.write(encoded[:-1])
@@ -181,6 +182,8 @@ def test_dense_attention_block_rejects_short_final_diagonal_before_ack(evaluator
                    "--packed-inputs", "--resident-kv", "--two-decodes", "--attention-block=2:1"]
         if evaluator_centered:
             command.append("--evaluator-centered")
+        if composed_attention:
+            command.append("--composed-attention")
         if sys.platform == "linux":
             command = _limited_command(command, 7)
         result = subprocess.run(command, input=b"", capture_output=True, pass_fds=(plan.fileno(),), timeout=10)
@@ -231,15 +234,26 @@ def test_evaluator_centered_block_plan_uses_only_public_shapes_and_weights():
     inputs, weights = np.zeros((6, 2 * FEATURES)), np.eye(2 * FEATURES)
     old_request, _, _ = block_fixture(qkv, inputs, weights)
     request, plan, expected = block_fixture(qkv, inputs, weights, evaluator_centered=True)
+    residual, composed_plan, composed = block_fixture(
+        qkv, inputs, weights, evaluator_centered=True, composed_attention=True,
+    )
     # Per phase: two query ciphertexts, one K/V pair, one residual.
     assert len(request) == 3 * 5 * SLOTS * 8
+    assert len(residual) == 3 * SLOTS * 8
+    assert composed_plan == plan
+    np.testing.assert_array_equal(composed, expected)
     # The private-offset profile has two extra operands per phase and a prefill anchor.
     assert len(old_request) - len(request) == (3 * 2 + 1) * SLOTS * 8
     rng = np.random.default_rng(42)
     for operand in qkv:
         operand[:] = rng.normal(0, 0.5, size=operand.shape)
     changed_request, same_plan, changed = block_fixture(qkv, inputs, weights, evaluator_centered=True)
+    same_residual, _, changed_composed = block_fixture(
+        qkv, inputs, weights, evaluator_centered=True, composed_attention=True,
+    )
     assert changed_request != request
+    assert same_residual == residual
+    np.testing.assert_array_equal(changed_composed, changed)
     assert same_plan == plan
     assert not np.array_equal(changed, expected)
     qkv[0][:] *= 1000

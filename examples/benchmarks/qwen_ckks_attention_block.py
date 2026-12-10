@@ -9,13 +9,21 @@ from time import perf_counter
 import numpy as np
 
 from examples.benchmarks.openfhe_packed_schedule import PackedSchedule
-from examples.benchmarks.openfhe_refresh_roles import BLOCK_SCORE_TOWERS, BLOCK_VALUE_TOWERS, run_roles
+from examples.benchmarks.openfhe_refresh_roles import (
+    BLOCK_SCORE_TOWERS,
+    BLOCK_VALUE_TOWERS,
+    COMPOSED_INPUT_TOWERS,
+    run_roles,
+)
 from examples.benchmarks.qwen_ckks_backend_residual import (
     CHECKPOINT_TOKENS,
     SLOTS,
     TWO_DECODE_SHAPES,
     checkpoint_layer,
+    checkpoint_reader,
 )
+from examples.benchmarks.qwen_ckks_qkv import qkv_plan, read_qkv_projections
+from examples.benchmarks.qwen_ckks_rms_norm import HIDDEN, pack_rows, read_normalization_inputs
 from pllm.runtime.ckks_diagonal_chain import (
     CONTEXT_CKKS_ATOL,
     FEATURES,
@@ -57,7 +65,7 @@ def balanced_operands(q, k):
     return q * np.repeat(gain, q.shape[1] // k.shape[1], axis=0), k / gain
 
 
-def block_fixture(qkv, inputs, weights, *, evaluator_centered=False):
+def block_fixture(qkv, inputs, weights, *, evaluator_centered=False, composed_attention=False):
     q, k, v = (array.astype(np.float64) for array in qkv)
     heads, groups = q.shape[1], k.shape[1]
     grouped = np.arange(heads) // (heads // groups)
@@ -106,24 +114,25 @@ def block_fixture(qkv, inputs, weights, *, evaluator_centered=False):
             )
         plans.append(program.encode(result, output_towers=3))
 
-        dummy = query[start:prefix, 0]
-        for group in range(groups):
-            _, packed_k, packed_v = pack_attention_operands(
-                dummy, key[start:prefix, group], v[start:prefix, group], 1 / math.sqrt(FEATURES),
-                ordinal=ordinal, slots=SLOTS, resident=True, shapes=TWO_DECODE_SHAPES,
-            )
-            fixture.extend((packed_k, packed_v))
-            if ordinal == 0 and not evaluator_centered:
-                fixture.append(pack_attention_anchor(key[0, group], SLOTS))
-        for head, group in enumerate(grouped):
-            packed_q, _, _ = pack_attention_operands(
-                query[start:prefix, head], key[start:prefix, group], v[start:prefix, group],
-                1 / ((8 if evaluator_centered else 4) * math.sqrt(FEATURES)),
-                ordinal=ordinal, slots=SLOTS, resident=True, shapes=TWO_DECODE_SHAPES,
-            )
-            fixture.append(packed_q)
-            if not evaluator_centered:
-                fixture.append(pack_score_shift(offsets[head], SLOTS, ordinal=ordinal, shapes=TWO_DECODE_SHAPES))
+        if not composed_attention:
+            dummy = query[start:prefix, 0]
+            for group in range(groups):
+                _, packed_k, packed_v = pack_attention_operands(
+                    dummy, key[start:prefix, group], v[start:prefix, group], 1 / math.sqrt(FEATURES),
+                    ordinal=ordinal, slots=SLOTS, resident=True, shapes=TWO_DECODE_SHAPES,
+                )
+                fixture.extend((packed_k, packed_v))
+                if ordinal == 0 and not evaluator_centered:
+                    fixture.append(pack_attention_anchor(key[0, group], SLOTS))
+            for head, group in enumerate(grouped):
+                packed_q, _, _ = pack_attention_operands(
+                    query[start:prefix, head], key[start:prefix, group], v[start:prefix, group],
+                    1 / ((8 if evaluator_centered else 4) * math.sqrt(FEATURES)),
+                    ordinal=ordinal, slots=SLOTS, resident=True, shapes=TWO_DECODE_SHAPES,
+                )
+                fixture.append(packed_q)
+                if not evaluator_centered:
+                    fixture.append(pack_score_shift(offsets[head], SLOTS, ordinal=ordinal, shapes=TWO_DECODE_SHAPES))
         for tile in range(heads // 2):
             residual = inputs[start:prefix, tile * 2 * FEATURES:(tile + 1) * 2 * FEATURES]
             first, second = np.split(residual, 2, axis=1)
@@ -132,25 +141,59 @@ def block_fixture(qkv, inputs, weights, *, evaluator_centered=False):
     return np.asarray(fixture, dtype="<f8").tobytes(), plan, np.asarray(expected)
 
 
-def benchmark(checkpoint, probe, *, head_count=None, evaluator_centered=False):
+def composed_fixture(checkpoint, head_count):
+    config, read, monitor = checkpoint_reader(checkpoint)
+    embeddings, gamma = read_normalization_inputs(read)
+    heads, groups = (head_count, 1) if head_count is not None else (HIDDEN // FEATURES, 2)
+    projections = read_qkv_projections(read, heads, groups)
+    hidden = heads * FEATURES
+    weights = read("model.layers.0.self_attn.o_proj.weight", (HIDDEN, HIDDEN), slice(hidden))[:, :hidden]
+    qkv_evaluation, qkv = qkv_plan(
+        embeddings, gamma, projections, config["rms_norm_eps"], config["rope_theta"],
+        input_towers=COMPOSED_INPUT_TOWERS, attention_layout=True,
+    )
+    q, k, v = (values.reshape(len(values), -1, FEATURES) for values in qkv)
+    residual, attention_plan, expected = block_fixture(
+        (q, k, v), embeddings[:, :hidden], weights, evaluator_centered=True, composed_attention=True,
+    )
+    tiles = np.frombuffer(residual, dtype="<f8").reshape(len(TWO_DECODE_SHAPES), heads // 2, SLOTS)
+    inputs = np.stack([pack_rows(embeddings[prefix - rows:prefix]) for rows, prefix in TWO_DECODE_SHAPES])
+    fixture = np.concatenate((inputs[:, None], tiles), axis=1).tobytes()
+    monitor.observe()
+    staging = monitor.report(
+        scope="driver sampled before and between checkpoint reads and after planning; inter-sample peaks may be missed",
+    )
+    return fixture, attention_plan + qkv_evaluation, expected[:, :1], staging, heads, groups
+
+
+def benchmark(checkpoint, probe, *, head_count=None, evaluator_centered=False, composed_attention=False):
     started = perf_counter()
-    (qkv, inputs, weights), staging = checkpoint_layer(checkpoint, TWO_DECODE_SHAPES[-1][1], full_attention=True)
-    if head_count is not None:
-        q, k, v = qkv
-        qkv = q[:, :head_count], k[:, :1], v[:, :1]
-        inputs, weights = inputs[:, :head_count * FEATURES], weights[:head_count * FEATURES, :head_count * FEATURES]
-    heads, groups = qkv[0].shape[1], qkv[1].shape[1]
-    fixture, plan, expected = block_fixture(qkv, inputs, weights, evaluator_centered=evaluator_centered)
+    if composed_attention:
+        fixture, plan, expected, staging, heads, groups = composed_fixture(checkpoint, head_count)
+        evaluator_centered = True
+    else:
+        (qkv, inputs, weights), staging = checkpoint_layer(checkpoint, TWO_DECODE_SHAPES[-1][1], full_attention=True)
+        if head_count is not None:
+            q, k, v = qkv
+            qkv = q[:, :head_count], k[:, :1], v[:, :1]
+            inputs, weights = inputs[:, :head_count * FEATURES], weights[:head_count * FEATURES, :head_count * FEATURES]
+        heads, groups = qkv[0].shape[1], qkv[1].shape[1]
+        fixture, plan, expected = block_fixture(qkv, inputs, weights, evaluator_centered=evaluator_centered)
     memory = {}
     output = run_roles(probe, fixture, packed_plan=plan, resident_kv=True, two_decodes=True,
                        attention_block=(heads, groups), evaluator_centered=evaluator_centered,
-                       timeout=900, resource_report=memory)
+                       composed_attention=composed_attention, timeout=2700 if composed_attention else 900,
+                       resource_report=memory)
     actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
     errors = np.max(np.abs(actual - expected), axis=(2, 3))
     if not np.all(errors <= CONTEXT_CKKS_ATOL):
         raise ValueError(f"encrypted attention differs from exact causal softmax and dense O oracle: {errors.tolist()}")
     return {
-        "scope": "local checkpoint-backed Qwen2 layer-0 GQA, dense O, residual, refresh, square and rescale",
+        "scope": (
+            "local checkpoint-backed Qwen2 layer-0 input RMSNorm, dense QKV/RoPE, resident GQA, dense O and residual"
+            if composed_attention else
+            "local checkpoint-backed Qwen2 layer-0 GQA, dense O, residual, refresh, square and rescale"
+        ),
         "checkpoint": str(checkpoint.name),
         "token_ids": CHECKPOINT_TOKENS,
         "query_heads": heads,
@@ -163,10 +206,12 @@ def benchmark(checkpoint, probe, *, head_count=None, evaluator_centered=False):
         "qk_input_towers": BLOCK_SCORE_TOWERS if evaluator_centered else OUTPUT_DEPTH + 2,
         "context_towers": 3,
         "tolerance": CONTEXT_CKKS_ATOL,
+        "input_towers": COMPOSED_INPUT_TOWERS if composed_attention else None,
         "results": [
             {"rows": rows, "causal_prefix": prefix, "slots_checked_per_output": expected[phase, 0].size,
-             "max_abs_error": float(signed), "square_max_abs_error": float(squared)}
-            for phase, ((rows, prefix), (signed, squared)) in enumerate(zip(TWO_DECODE_SHAPES, errors, strict=True))
+             "max_abs_error": float(error[0]),
+             **({"square_max_abs_error": float(error[1])} if not composed_attention else {})}
+            for phase, ((rows, prefix), error) in enumerate(zip(TWO_DECODE_SHAPES, errors, strict=True))
         ],
         "memory": memory,
         "checkpoint_staging": staging,
@@ -180,9 +225,11 @@ def main():
     parser.add_argument("--openfhe-probe", type=Path, required=True)
     parser.add_argument("--two-head-control", action="store_true", help="run only the first dense 128×128 tile")
     parser.add_argument("--evaluator-centered", action="store_true", help="stabilize scores without a client shift")
+    parser.add_argument("--composed-attention", action="store_true",
+                        help="consume encrypted embeddings and compose RMSNorm/QKV/RoPE without bootstrapping")
     args = parser.parse_args()
     report = benchmark(args.checkpoint, args.openfhe_probe.resolve(), head_count=2 if args.two_head_control else None,
-                       evaluator_centered=args.evaluator_centered)
+                        evaluator_centered=args.evaluator_centered, composed_attention=args.composed_attention)
     print(json.dumps(report, indent=2, allow_nan=False))
 
 

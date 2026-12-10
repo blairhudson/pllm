@@ -19,6 +19,7 @@ REFRESH_HOST_RESERVE = GiB
 BLOCK_SCORE_TOWERS = 25
 BLOCK_VALUE_TOWERS = 6
 UNARY_INPUT_TOWERS = 11
+COMPOSED_INPUT_TOWERS = 36
 MAX_PACKED_VALUES = 24
 # Native dense-plan admission allows 184 live towers, plus at most four
 # two-tower replies held from prior phases. Dense rotations run after that plan.
@@ -26,6 +27,10 @@ UNARY_DENSE_WORKING_ALLOWANCE = (184 + 8) << 20
 # The wide plan allows 240 live RNS towers versus 206 in the measured
 # baseline block. Round the 34 MiB delta up for wider operation scratch.
 BLOCK_WIDE_WORKING_ALLOWANCE = 64 << 20
+# Eleven full-basis two-digit QP keys. Separate allowance for the two
+# contexts, client key streaming, native operation scratch and the driver.
+COMPOSED_RSS_BASIS = (11 * 216 + 1536) << 20
+COMPOSED_NORMALIZATION_LIVE_TOWERS = 540
 
 
 def packed_refresh_memory_quote(fixture_bytes, plan_bytes, *, retained_bytes=0):
@@ -190,7 +195,7 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
               two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, unary_dense=False, timeout=90,
-              resource_report=None):
+              composed_attention=False, resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
@@ -233,6 +238,13 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         mode.append("--unary-dense" if unary_dense else "--unary-packed")
         retained_bytes = (UNARY_DENSE_WORKING_ALLOWANCE if unary_dense
                           else MAX_PACKED_VALUES * UNARY_INPUT_TOWERS << 20)
+    if composed_attention:
+        if attention_block is None or not evaluator_centered or unary or unary_dense:
+            raise ValueError("composition requires evaluator-centered packed attention")
+        mode.append("--composed-attention")
+        # The 131072 ring charges 2 MiB per ciphertext tower. Normalization's
+        # admitted live-tower cap exceeds the projection/repack working sets.
+        retained_bytes = (COMPOSED_NORMALIZATION_LIVE_TOWERS + cache_towers + 3 * heads) << 21
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
     monitor = None
@@ -242,8 +254,11 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         _require_linux_headroom()
         swapouts = _swapout_pages()
     elif not reduced:
-        quote = (packed_refresh_memory_quote(len(fixture), len(packed_plan), retained_bytes=retained_bytes)
-                 if packed_plan is not None else None)
+        if composed_attention:
+            quote = refresh_memory_quote(COMPOSED_RSS_BASIS, 3 * len(fixture) + 2 * len(packed_plan) + retained_bytes)
+        else:
+            quote = (packed_refresh_memory_quote(len(fixture), len(packed_plan), retained_bytes=retained_bytes)
+                     if packed_plan is not None else None)
         monitor = DarwinRefreshMemory(quote=quote)
     deadline = time.monotonic() + timeout
     with ExitStack() as pipes, ExitStack() as children:

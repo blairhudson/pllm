@@ -585,10 +585,32 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   additional level for layout conversion, passed with 18 P towers
   (3,136 QP bits). Each full-basis evaluation key has 216 MiB of
   coefficients. Forty Q towers also passed (3,484 QP bits); 44 were
-  refused. This is a path to test terminal attention without the
-  resident bootstrap tables. It does not yet price the full key set
-  for layout conversion, bound resident memory, or qualify the
-  composed encrypted block.
+  refused.
+
+  The [composed attention probe](../../examples/benchmarks/qwen_ckks_attention_block.py)
+  uses the 36-tower profile without bootstrap tables. Nine levels
+  perform RMSNorm, one projects dense QKV with folded RoPE, and one
+  repacks the interleaved heads into the admitted 25-tower Q/K
+  attention layout (V is downswitched to six towers). The evaluator
+  builds and retains encrypted K/V, derives its own score
+  stabilization, and returns only the signed dense O plus residual
+  at two towers. The client sends embeddings and separately packed
+  encrypted residual tiles; no plaintext QKV or intermediate
+  ciphertext is needed from it. The same two non-bootstrapping
+  roles stream ten rotation keys and one relinearization key. The
+  key coefficient subtotal is 2,376 MiB. Admission adds room for the
+  roles and scratch, live ciphertext and fixture/plan copies, a 25%
+  margin and 1 GiB host reserve, with the same sampled 8 GiB RSS cap.
+
+  The checkpoint-backed two-head control kept the full embedding
+  width and used a 128×128 O submatrix. It matched all 12,288 terminal
+  slots, including padding, across prefill and two resident decode
+  steps. Worst error was `8.90e-8` against `5e-5`. The native run took
+  629.74 s and sampled 5.29 GiB aggregate peak RSS against a 6.49 GiB
+  estimate, with zero swap or swapout growth. Operator upload was
+  76 MiB and download 4 MiB per phase, excluding keys and public plans.
+  This is a fixed-token attention control without an MLP or token
+  generation.
 
   In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
