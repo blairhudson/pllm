@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -10,6 +11,157 @@ from examples.benchmarks import qwen_bumblebee_trained_key as trained
 from pllm.runtime.framing import encode_frame
 from pllm.runtime.quantization import quantize_weight_per_row
 from pllm.runtime.host_swap import host_snapshot
+from pllm.runtime.safetensors_store import FLOAT_DTYPES, SafeTensorStore
+
+
+@pytest.fixture
+def sparse_staged_source(tmp_path):
+    path = tmp_path / "model.safetensors"
+    header = {}
+    end = 0
+    for key, shape in trained.STAGED_TENSORS.items():
+        start = end
+        end += 2 * int(np.prod(shape))
+        header[key] = {"dtype": "BF16", "shape": list(shape), "data_offsets": [start, end]}
+
+    def write(change=None):
+        entries = json.loads(json.dumps(header))
+        if change:
+            change(entries)
+        encoded = json.dumps(entries).encode()
+        encoded += b" " * (-len(encoded) % 8)
+        with path.open("wb") as file:
+            file.write(struct.pack("<Q", len(encoded)))
+            file.write(encoded)
+            base = file.tell()
+            file.truncate(base + end)
+            rng = np.random.default_rng(154)
+
+            def payload(shape):
+                data = rng.normal(size=shape).astype(FLOAT_DTYPES["BF16"])
+                data.flat[0] = -0.0
+                return data.tobytes()
+
+            for key, shape in trained.STAGED_TENSORS.items():
+                file.seek(base + header[key]["data_offsets"][0])
+                if shape[0] == 151936:
+                    for token in trained.TOKENS:
+                        file.seek(base + token * trained.WIDTH * 2)
+                        file.write(payload((trained.WIDTH,)))
+                else:
+                    file.write(payload(shape))
+        return path, len(encoded)
+
+    return write
+
+
+def test_staged_source_matches_sparse_slice_route(sparse_staged_source, monkeypatch):
+    path, header_bytes = sparse_staged_source()
+    store = SafeTensorStore(path.parent)
+    embed, *other = trained.STAGED_TENSORS
+    expected = [
+        np.concatenate([store.get_slice(embed, slice(token, token + 1)) for token in trained.TOKENS]),
+        *(store.get_slice(key, slice(None)) for key in other),
+    ]
+    import safetensors
+
+    def refuse_fallback(*args, **kwargs):
+        pytest.fail("bounded control used the SafeTensorStore mmap route")
+
+    monkeypatch.setattr(safetensors, "safe_open", refuse_fallback)
+    pread = os.pread
+    calls = []
+
+    def capture(fd, count, offset):
+        calls.append((fd, count, offset))
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(os, "pread", capture)
+    actual, accounting = trained._stage_generated_source(path)
+    for got, want in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
+        assert got.dtype == np.float32 and got.flags.c_contiguous
+        assert got.flat[0] == 0 and np.signbit(got.flat[0])
+    assert accounting == {
+        "metadata_read_bytes": 8 + header_bytes,
+        "tensor_read_bytes": 240384,
+        "largest_tensor_read_bytes": 28672,
+        "retained_fp32_array_bytes": 480768,
+        "file_cache_measured": False,
+    }
+    fd = calls[0][0]
+    assert all(call[0] == fd for call in calls)
+    base = 8 + header_bytes
+    row = 2 * trained.WIDTH
+    gamma = base + 151936 * row
+    weight = gamma + row
+    assert [(count, offset) for _, count, offset in calls] == [
+        (8, 0), (header_bytes, 8),
+        *((row, base + token * row) for token in trained.TOKENS),
+        (row, gamma),
+        *((16 * row, weight + first * row) for first in range(0, trained.CHANNELS, 16)),
+        (2 * trained.CHANNELS, weight + trained.CHANNELS * row),
+    ]
+    assert sum(call[1] for call in calls) == accounting["metadata_read_bytes"] + accounting["tensor_read_bytes"]
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+@pytest.mark.parametrize(("field", "value", "error"), [
+    ("shape", [128, 895], "shape or dtype"),
+    ("dtype", "F16", "requires BF16"),
+    ("data_offsets", [0, 128 * 896 * 2], "overlapping or gapped"),
+    ("data_offsets", [2**64, 2**64 + 128 * 896 * 2], "byte range"),
+])
+def test_staged_source_rejects_invalid_geometry(sparse_staged_source, monkeypatch, field, value, error):
+    key = "model.layers.0.self_attn.k_proj.weight"
+    path, _ = sparse_staged_source(lambda entries: entries[key].update({field: value}))
+    pread = os.pread
+    calls = []
+
+    def capture(fd, count, offset):
+        calls.append(offset)
+        return pread(fd, count, offset)
+
+    monkeypatch.setattr(os, "pread", capture)
+    with pytest.raises(ValueError, match=error):
+        trained._stage_generated_source(path)
+    assert calls == [0, 8]
+
+
+@pytest.mark.parametrize(("fault", "stop_after"), [
+    ("oversized_header", 1), ("short_header", 2), ("short_read", 3),
+    ("replaced_path", 3), ("changed_target", 3),
+])
+def test_staged_source_fails_closed_and_retires_fd(sparse_staged_source, monkeypatch, fault, stop_after):
+    path, _ = sparse_staged_source()
+    pread = os.pread
+    calls = []
+
+    def inject(fd, count, offset):
+        calls.append((fd, offset))
+        raw = pread(fd, count, offset)
+        if offset == 0 and fault == "oversized_header":
+            return struct.pack("<Q", trained.STAGED_HEADER_LIMIT + 1)
+        if offset == 8 and fault == "short_header":
+            return raw[:-1]
+        if offset > 8:
+            if fault == "short_read":
+                return raw[:-1]
+            if fault == "replaced_path":
+                path.rename(path.with_suffix(".old"))
+                sparse_staged_source()
+            else:
+                with path.open("r+b") as writable:
+                    writable.truncate(path.stat().st_size - 1)
+        return raw
+
+    monkeypatch.setattr(os, "pread", inject)
+    with pytest.raises(ValueError, match="header exceeds|short read|identity changed"):
+        trained._stage_generated_source(path)
+    assert len(calls) == stop_after
+    with pytest.raises(OSError):
+        os.fstat(calls[0][0])
 
 
 @pytest.mark.parametrize("change", [

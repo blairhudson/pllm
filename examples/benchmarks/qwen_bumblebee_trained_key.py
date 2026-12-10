@@ -54,6 +54,18 @@ KEY_CHANNELS.flags.writeable = False
 WEIGHT_BYTES = CHANNELS * (WIDTH + 4)
 CHECKPOINT_BYTES = 988_097_824
 MIB = 1 << 20
+STAGED_HEADER_LIMIT = 64 << 10
+STAGED_WEIGHT_ROWS = 16
+STAGED_EMBEDDING = "model.embed_tokens.weight"
+STAGED_NORM = "model.layers.0.input_layernorm.weight"
+STAGED_WEIGHT = "model.layers.0.self_attn.k_proj.weight"
+STAGED_BIAS = "model.layers.0.self_attn.k_proj.bias"
+STAGED_TENSORS = {
+    STAGED_EMBEDDING: (151936, WIDTH),
+    STAGED_NORM: (WIDTH,),
+    STAGED_WEIGHT: (CHANNELS, WIDTH),
+    STAGED_BIAS: (CHANNELS,),
+}
 TRAINED_POLICY = BenchmarkResourcePolicy(
     launch_available_bytes=24 << 30, ongoing_available_bytes=16 << 30,
     aggregate_rss_bytes=8 << 30, allowed_swap_growth_bytes=0,
@@ -114,6 +126,88 @@ def _checkpoint():
     normalized = inputs / np.sqrt(np.mean(inputs ** 2, axis=1, keepdims=True) + config["rms_norm_eps"]) * gamma
     key = f"{layer}.self_attn.k_proj"
     return normalized, read(f"{key}.weight", (CHANNELS, WIDTH)), read(f"{key}.bias", (CHANNELS,))
+
+
+def _stage_generated_source(path):
+    """Generated single-shard control only; the trained entry still uses _checkpoint."""
+    import os
+
+    from pllm.runtime import checkpoint_shards, source_io
+
+    identity = source_io._checkpoint_identity(path)
+    size = identity[9]
+    bf16 = checkpoint_shards.FLOAT_DTYPES["BF16"]
+    metadata_bytes = tensor_bytes = largest_tensor_read = 0
+
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        def check_identity():
+            if (source_io._stat_identity(os.fstat(fd)) != identity[6:]
+                    or source_io._checkpoint_identity(path) != identity):
+                raise ValueError("staged source identity changed")
+
+        def read_exact(offset, count, limit):
+            if not 0 <= offset <= size or not 0 < count <= min(limit, size - offset):
+                raise ValueError("staged source read exceeds bounded range")
+            check_identity()
+            raw = os.pread(fd, count, offset)
+            if len(raw) != count:
+                raise ValueError("staged source short read")
+            check_identity()
+            return raw
+
+        def read_metadata(_name, _entry, offset, count):
+            nonlocal metadata_bytes
+            raw = read_exact(offset, count, STAGED_HEADER_LIMIT)
+            metadata_bytes += count
+            return raw
+
+        specs = checkpoint_shards.parse_shards(
+            [(path.name, size)], file_size=lambda size: size,
+            read_range=read_metadata, read_index=None,
+            parse_json=lambda raw, label, _limit: source_io._checkpoint_json(raw, label),
+            validate_shape=lambda key, shape: tuple(shape) == STAGED_TENSORS.get(key),
+            tensor_count=len(STAGED_TENSORS), max_rank=2,
+            header_limit=STAGED_HEADER_LIMIT, metadata_limit=STAGED_HEADER_LIMIT, fail=ValueError,
+        )
+        if any(spec[2] != "BF16" for spec in specs.values()):
+            raise ValueError("staged source requires BF16 tensors")
+
+        def stage_rows(key, output, first, stop):
+            nonlocal tensor_bytes, largest_tensor_read
+            _, shape, _, offset, extent = specs[key]
+            row_bytes = (shape[1] if len(shape) == 2 else shape[0]) * bf16.itemsize
+            count = (stop - first) * row_bytes
+            if first < 0 or first * row_bytes + count > extent:
+                raise ValueError("staged slice exceeds tensor range")
+            raw = read_exact(offset + first * row_bytes, count, STAGED_WEIGHT_ROWS * WIDTH * bf16.itemsize)
+            output[...] = np.frombuffer(raw, dtype=bf16).reshape(output.shape)
+            tensor_bytes += count
+            largest_tensor_read = max(largest_tensor_read, count)
+
+        inputs = np.empty((len(TOKENS), WIDTH), dtype=np.float32)
+        norm = np.empty(WIDTH, dtype=np.float32)
+        weights = np.empty((CHANNELS, WIDTH), dtype=np.float32)
+        biases = np.empty(CHANNELS, dtype=np.float32)
+        for index, token in enumerate(TOKENS):
+            stage_rows(STAGED_EMBEDDING, inputs[index], token, token + 1)
+        stage_rows(STAGED_NORM, norm, 0, 1)
+        for first in range(0, CHANNELS, STAGED_WEIGHT_ROWS):
+            stop = min(first + STAGED_WEIGHT_ROWS, CHANNELS)
+            stage_rows(STAGED_WEIGHT, weights[first:stop], first, stop)
+        stage_rows(STAGED_BIAS, biases, 0, 1)
+        check_identity()
+    finally:
+        os.close(fd)
+
+    arrays = (inputs, norm, weights, biases)
+    return arrays, {
+        "metadata_read_bytes": metadata_bytes,
+        "tensor_read_bytes": tensor_bytes,
+        "largest_tensor_read_bytes": largest_tensor_read,
+        "retained_fp32_array_bytes": sum(value.nbytes for value in arrays),
+        "file_cache_measured": False,
+    }
 
 
 def _header(kind, phase, position):
