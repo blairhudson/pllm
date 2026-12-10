@@ -111,12 +111,14 @@ two terminal ciphertexts. Reduced-ring arithmetic covers this process path:
 PLLM_OPENFHE_PROBE="$probe" uv run pytest -q tests/test_ckks_backend.py
 ```
 
-Build the probe on Linux for the full-size run. The runner requires at least
-9 GiB of `MemAvailable` and, if cgroup v2 memory is finite, at least 8 GiB
-plus 64 MiB of available cgroup budget. It sets hard `RLIMIT_AS` limits of
-1 GiB for the client and 7 GiB for the evaluator (both verify them before
-setup), requires both roles to exit successfully, and rejects swapout
-growth. On an admitted host, run the shared Qwen prefill/decode oracle:
+Run the full-size probe natively on macOS or Linux. On macOS the driver
+requires 9 GiB estimated available at launch, samples the driver and both
+roles every 50 ms, and rejects aggregate RSS above 8 GiB, less than 1 GiB
+ongoing headroom, memory pressure, or swap growth. This is a sampled guard,
+not a hard allocator cap. On Linux the driver uses 9 GiB of available RAM
+and hard `RLIMIT_AS` limits (1 GiB client, 7 GiB evaluator), checks finite
+cgroup v2 headroom, and rejects swapout growth. Both paths require both
+roles to exit successfully. Run the shared Qwen prefill/decode oracle:
 
 ```sh
 uv run python -m examples.benchmarks.qwen_ckks_backend_residual \
@@ -124,7 +126,10 @@ uv run python -m examples.benchmarks.qwen_ckks_backend_residual \
 ```
 
 This explicitly selects the conformance candidate; shallow comparisons and
-the shared CKKS schedule do not select it.
+the shared CKKS schedule do not select it. Full-size runs use two bootstrap
+iterations with six correction bits. They enter with two towers and return
+three after the encrypted square and rescale. The reduced-ring control uses
+one bootstrap iteration and returns four towers.
 
 Run the shared residual experiment:
 

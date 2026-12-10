@@ -303,10 +303,12 @@ uint32_t ciphertext_towers(ConstCiphertext<DCRTPoly> ciphertext) {
 }
 
 Ciphertext<DCRTPoly> refresh_then_square(const CryptoContext<DCRTPoly>& context,
-                                         ConstCiphertext<DCRTPoly> depleted) {
+                                         ConstCiphertext<DCRTPoly> depleted, bool correct_error = false) {
     require(ciphertext_towers(depleted) == 2 && depleted->GetNoiseScaleDeg() == 1,
             "refresh requires a two-tower input with nominal scale degree");
-    auto refreshed = context->EvalBootstrap(depleted);
+    // Use six correction bits conservatively for the full-size precision arm.
+    // The correction evaluates the encrypted error without client readout.
+    auto refreshed = correct_error ? context->EvalBootstrap(depleted, 2, 6) : context->EvalBootstrap(depleted);
     require(ciphertext_towers(refreshed) > ciphertext_towers(depleted), "refresh did not restore depth");
     if (refreshed->GetNoiseScaleDeg() == 2) {
         context->GetScheme()->ModReduceInternalInPlace(refreshed, 1);
@@ -359,8 +361,11 @@ void require_refresh_memory_limit(bool evaluator, bool reduced) {
     rlimit memory{};
     require(getrlimit(RLIMIT_AS, &memory) == 0 && memory.rlim_cur <= cap && memory.rlim_max <= cap,
             "Qwen refresh requires an inherited hard address-space limit (client 1 GiB, evaluator 7 GiB)");
+#elif defined(__APPLE__)
+    // The native macOS driver uses sampled host and RSS admission.
+    (void)evaluator;
 #else
-    throw std::runtime_error("Qwen refresh requires enforced Linux address-space limits");
+    throw std::runtime_error("full-size refresh requires the macOS or Linux driver");
 #endif
 }
 
@@ -414,7 +419,11 @@ Ciphertext<DCRTPoly> read_refresh_ciphertext(std::istream& wire, const CryptoCon
 }
 
 constexpr uint32_t entry_towers = 2;
-constexpr uint32_t terminal_towers = 4;
+
+uint32_t terminal_towers(bool reduced) {
+    // Iterative correction consumes an additional tower before the square.
+    return reduced ? 4 : 3;
+}
 
 void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced) {
     require_refresh_memory_limit(false, reduced);
@@ -440,7 +449,8 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     require(reply.is_open(), "could not open refresh reply pipe");
     require(close(receive) == 0, "could not close original refresh reply descriptor");
     for (std::size_t phase = 0; phase < residual_phases; ++phase) {
-        const auto ciphertext = read_refresh_ciphertext(reply, context, keys.secretKey->GetKeyTag(), terminal_towers, slots);
+        const auto ciphertext = read_refresh_ciphertext(reply, context, keys.secretKey->GetKeyTag(),
+                                                        terminal_towers(reduced), slots);
         Plaintext plaintext;
         require(context->Decrypt(keys.secretKey, ciphertext, &plaintext).isValid, "refresh terminal decryption failed");
         const auto actual = plaintext->GetRealPackedValue();
@@ -468,13 +478,13 @@ void refresh_evaluator(bool reduced) {
         const auto residual = read_refresh_ciphertext(request, context, refresh_pipe_tag, entry_towers, slots);
         require(projection->GetScalingFactor() == entry_scale && residual->GetScalingFactor() == entry_scale,
                 "refresh inputs differ from the nominal entry scale");
-        result = refresh_then_square(context, context->EvalAdd(projection, residual));
+        result = refresh_then_square(context, context->EvalAdd(projection, residual), !reduced);
     }
     pllm::openfhe::require_end_of_key_stream(request);
     Context::ClearEvalAutomorphismKeys(refresh_pipe_tag);
     Context::ClearEvalMultKeys(refresh_pipe_tag);
     for (const auto& result : results) {
-        write_refresh_ciphertext(std::cout, context, result, terminal_towers, slots);
+        write_refresh_ciphertext(std::cout, context, result, terminal_towers(reduced), slots);
     }
     require(static_cast<bool>(std::cout.flush()), "could not finish refresh reply");
 }

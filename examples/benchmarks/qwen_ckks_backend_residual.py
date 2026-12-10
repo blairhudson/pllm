@@ -1,4 +1,4 @@
-"""Run the same generated Qwen residual add against two local CKKS adapters."""
+"""Compare local CKKS residual adapters or check OpenFHE refresh and continuation."""
 
 import argparse
 import hashlib
@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from examples.benchmarks.qwen_ckks_projected_attention import generated_layer, oracle
 from examples.benchmarks.openfhe_refresh_roles import run_roles
+from examples.benchmarks.qwen_ckks_projected_attention import generated_layer, oracle
 from pllm.runtime import ckks_reference
 from pllm.runtime.ckks_backend import Capability, Profile
 from pllm.runtime.ckks_diagonal_chain import (
@@ -77,9 +77,9 @@ def openfhe_residual(executable, operands):
     return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
 
 
-def openfhe_refresh(executable, operands):
+def openfhe_refresh(executable, operands, *, resource_report):
     fixture = np.asarray(operands, dtype="<f8")
-    reply = run_roles(executable, fixture.tobytes())
+    reply = run_roles(executable, fixture.tobytes(), resource_report=resource_report)
     if len(reply) != len(operands) * SLOTS * fixture.itemsize:
         raise ValueError("OpenFHE refresh output length differs from the admitted profile")
     return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
@@ -122,14 +122,18 @@ def benchmark(backends, *, require_refresh=False, scale_bits=SCALE_BITS):
         outputs = np.asarray(run_session(operands))
         if outputs.shape != (len(SHAPES), SLOTS) or not np.isfinite(outputs).all():
             raise ValueError(f"{profile.id} returned an invalid output")
+        failures = []
         for (rows, prefix), actual, expected in zip(SHAPES, outputs, expected_outputs, strict=True):
+            phase = "prefill" if prefix == rows else "decode"
             max_error = float(np.max(np.abs(actual - expected)))
             if max_error > CONTEXT_CKKS_ATOL:
-                raise ValueError(f"{profile.id} output error {max_error:.3g} exceeds tolerance")
+                failures.append(f"{phase}={max_error:.6g}")
             results.append({
-                "profile": profile.id, "phase": "prefill" if prefix == rows else "decode",
+                "profile": profile.id, "phase": phase,
                 "rows": rows, "slots_checked": SLOTS, "max_abs_error": max_error,
             })
+        if failures:
+            raise ValueError(f"{profile.id} output error exceeds {CONTEXT_CKKS_ATOL:g}: {', '.join(failures)}")
     return {
         "scope": ("local generated Qwen2 residual add, refresh, square and rescale; clear dense projection fixture"
                   if require_refresh else "local generated Qwen2 residual add; clear dense projection fixture"),
@@ -153,11 +157,14 @@ def main():
         executable = args.openfhe_probe.resolve()
         backends.append((OPENFHE, lambda operands: openfhe_residual(executable, operands)))
     refresh = args.backend == "openfhe-refresh"
+    resource_report = {}
     if refresh:
         if args.openfhe_probe is None:
             parser.error("--openfhe-probe is required for OpenFHE refresh")
         executable = args.openfhe_probe.resolve()
-        backends.append((OPENFHE_REFRESH, lambda operands: openfhe_refresh(executable, operands)))
+        backends.append((OPENFHE_REFRESH, lambda operands: openfhe_refresh(
+            executable, operands, resource_report=resource_report,
+        )))
     try:
         report = benchmark(
             backends, require_refresh=args.require_refresh or refresh,
@@ -165,6 +172,8 @@ def main():
         )
     except ValueError as error:
         parser.error(str(error))
+    if resource_report:
+        report["memory"] = resource_report
     print(json.dumps(report, indent=2, allow_nan=False))
 
 

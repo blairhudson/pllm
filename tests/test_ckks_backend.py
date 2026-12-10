@@ -1,6 +1,9 @@
 import os
 from pathlib import Path
+import subprocess
+from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from pllm.runtime.ckks_backend import Capability, Profile
@@ -41,10 +44,59 @@ def test_full_refresh_refuses_insufficient_headroom_before_launch(monkeypatch):
     def unexpected_launch(*args, **kwargs):
         pytest.fail("refresh roles must not launch before host admission")
 
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(roles, "_limited_command", lambda command, gib: command)
     monkeypatch.setattr(Path, "read_text", lambda self: "MemAvailable: 3582192 kB\n")
     monkeypatch.setattr(roles.subprocess, "Popen", unexpected_launch)
     with pytest.raises(ValueError, match="needs 9 GiB"):
+        roles.run_roles(Path("probe"), b"")
+
+
+@pytest.mark.parametrize("exited", [True, False])
+def test_native_refresh_only_omits_disappeared_task_after_exit(monkeypatch, exited):
+    from examples.benchmarks import openfhe_refresh_roles as roles
+    from pllm.runtime import host_swap
+
+    def task_disappeared(pid):
+        raise psutil.NoSuchProcess(pid)
+
+    def wait(timeout):
+        if not exited:
+            raise subprocess.TimeoutExpired("probe", timeout)
+
+    monitor = object.__new__(roles.DarwinRefreshMemory)
+    monitor.policy = SimpleNamespace(interval_seconds=0.05, aggregate_rss_bytes=1024)
+    monitor.controller = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=128))
+    monitor.readings = SimpleNamespace(observe=lambda row, **kwargs: None)
+    monitor.peak_rss = 0
+    child = SimpleNamespace(pid=123, poll=lambda: None, wait=wait)
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: {})
+    monkeypatch.setattr(psutil, "Process", task_disappeared)
+    if exited:
+        monitor.observe(child)
+        assert monitor.peak_rss == 128
+    else:
+        with pytest.raises(RuntimeError, match="lost RSS for a live refresh role"):
+            monitor.observe(child)
+
+
+def test_native_refresh_requires_host_admission_before_spawning(monkeypatch):
+    from examples.benchmarks import openfhe_refresh_roles as roles
+    from pllm.runtime.benchmark_memory import BenchmarkMemoryError, ResourcePolicyReadings
+    from pllm.runtime import host_swap
+
+    def refuse(self, row, *, launch):
+        assert launch
+        raise BenchmarkMemoryError("native headroom refused")
+
+    def unexpected_launch(*args, **kwargs):
+        pytest.fail("refresh roles must not launch before native host admission")
+
+    monkeypatch.setattr(roles, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(host_swap, "host_snapshot", lambda: {})
+    monkeypatch.setattr(ResourcePolicyReadings, "observe", refuse)
+    monkeypatch.setattr(roles.subprocess, "Popen", unexpected_launch)
+    with pytest.raises(BenchmarkMemoryError, match="native headroom refused"):
         roles.run_roles(Path("probe"), b"")
 
 

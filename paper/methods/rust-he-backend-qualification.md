@@ -347,9 +347,34 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
  through retirement. These caps bound the roles, including allocator
  retention; they do not establish that full-size refresh fits.
 
- The local Linux VM reported 7.75 GiB total and 3.26 GiB available against
- the 9 GiB launch floor. The runner refused before starting either role.
- Qwen-size accuracy and consumption under these caps remain unmeasured.
+  The local Linux VM reported 7.75 GiB total and 3.26 GiB available against
+  the 9 GiB launch floor. The runner refused before starting either role.
+  Qwen-size consumption under hard caps remains unmeasured.
+
+  **Native macOS run.** The full-size generated Qwen oracle also runs
+  directly on macOS. The driver uses the shared Mach availability, pressure
+  and swap readings, with a 9 GiB launch floor and a 1 GiB ongoing floor.
+  It samples aggregate driver plus client/evaluator RSS every 50 ms, and
+  rejects readings above 8 GiB or any swap growth. This is an observed
+  resource limit; it cannot bound growth between samples. On the same
+  57-bit parameter profile, a single bootstrap completed at full size with
+  client-only terminal decryption, but the squared residual missed
+  `5×10⁻⁵` (observed absolute error `2.63×10⁻⁴`).
+
+  OpenFHE's two-iteration correction (six correction bits) reuses the same
+  parameters and evaluation keys. The evaluator bootstraps the encrypted
+  error without client feedback. Two-tower inputs yield a three-tower
+  ciphertext after the square and rescale; the client decrypts the final
+  result. On Apple M5 (macOS 27.2.1), three fresh-key runs each matched all
+  4096 prefill and 4096 decode slots, including padding, to the
+  [shared oracle](../../examples/benchmarks/qwen_ckks_backend_residual.py).
+  Maximum absolute error was `3.15×10⁻⁶` in prefill and `2.87×10⁻⁶` in
+  decode. Sampled aggregate RSS peaked at 5.55 GiB across runs, with zero
+  swap growth. Each local command took 44.67–46.13 seconds including key
+  generation, setup, both phases and retirement. The generated fixture
+  supplies a clear-reference projection as input to client encryption.
+  This qualifies the real-slot refresh slice; encrypted attention, trained
+  execution and scheme conversion are outside its scope.
 
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),

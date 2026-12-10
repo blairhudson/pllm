@@ -10,7 +10,64 @@ import sys
 import time
 
 
-def _require_host_headroom():
+GiB = 1 << 30
+
+
+class DarwinRefreshMemory:
+    """Check the native run with the shared Darwin resource readings."""
+
+    def __init__(self):
+        import psutil
+
+        from pllm._benchmark_contract import BenchmarkResourcePolicy
+        from pllm.runtime.benchmark_memory import ResourcePolicyReadings
+        from pllm.runtime.host_swap import AVAILABLE_SOURCE
+
+        self.policy = BenchmarkResourcePolicy(
+            launch_available_bytes=9 * GiB, ongoing_available_bytes=GiB,
+            aggregate_rss_bytes=8 * GiB, allowed_swap_growth_bytes=0,
+            interval_seconds=0.05, availability_identity=AVAILABLE_SOURCE,
+        )
+        self.readings = ResourcePolicyReadings(self.policy)
+        self.controller = psutil.Process()
+        self.peak_rss = 0
+        self.observe(launch=True)
+
+    def observe(self, *children, launch=False):
+        import psutil
+
+        from pllm.runtime.host_swap import host_snapshot
+
+        self.readings.observe(host_snapshot(), launch=launch)
+        rss = self.controller.memory_info().rss
+        for child in children:
+            if child.poll() is not None:
+                continue
+            try:
+                rss += psutil.Process(child.pid).memory_info().rss
+            except psutil.NoSuchProcess as error:
+                # Darwin can drop task RSS before waitpid reports the exit.
+                # Only omit the sample after the owned child is reaped.
+                try:
+                    child.wait(timeout=self.policy.interval_seconds)
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("lost RSS for a live refresh role") from error
+        self.peak_rss = max(self.peak_rss, rss)
+        if rss > self.policy.aggregate_rss_bytes:
+            raise RuntimeError(f"refresh sampled RSS {rss / GiB:.2f} GiB exceeds 8 GiB")
+
+    def report(self):
+        return {
+            "scope": "sampled driver and both roles; inter-sample peaks may be missed",
+            "policy": self.policy.to_spec(),
+            "sampled_peak_aggregate_rss_bytes": self.peak_rss,
+            "minimum_available_bytes": self.readings.minimum_available,
+            "maximum_swap_used_growth_bytes": self.readings.maximum_used_growth,
+            "maximum_swapout_growth_bytes": self.readings.maximum_swapout_growth,
+        }
+
+
+def _require_linux_headroom():
     memory = Path("/proc/meminfo").read_text()
     available = next(
         int(line.split()[1]) * 1024 for line in memory.splitlines() if line.startswith("MemAvailable:")
@@ -49,15 +106,51 @@ def _swapout_pages():
     )
 
 
-def run_roles(probe, fixture, *, reduced=False, timeout=90):
+def _collect(client, evaluator, fixture, deadline, monitor):
+    if monitor is None:
+        output, _ = client.communicate(fixture, timeout=max(0, deadline - time.monotonic()))
+        evaluator.wait(timeout=max(0, deadline - time.monotonic()))
+        return output
+
+    interval = monitor.policy.interval_seconds
+    pending = fixture
+    while True:
+        monitor.observe(client, evaluator)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("refresh roles exceeded the deadline")
+        try:
+            output, _ = client.communicate(pending, timeout=min(interval, remaining))
+            break
+        except subprocess.TimeoutExpired:
+            # communicate() keeps its pending writes and buffered reads.
+            pending = None
+
+    while evaluator.poll() is None:
+        monitor.observe(evaluator)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("refresh evaluator exceeded the deadline")
+        try:
+            evaluator.wait(timeout=min(interval, remaining))
+        except subprocess.TimeoutExpired:
+            continue
+    return output
+
+
+def run_roles(probe, fixture, *, reduced=False, timeout=90, resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
-    if not reduced:
+    monitor = None
+    linux_limit = not reduced and sys.platform != "darwin"
+    if linux_limit:
         evaluator_cmd = _limited_command(evaluator_cmd, 7)
-        _require_host_headroom()
+        _require_linux_headroom()
         swapouts = _swapout_pages()
+    elif not reduced:
+        monitor = DarwinRefreshMemory()
     deadline = time.monotonic() + timeout
     with ExitStack() as pipes, ExitStack() as children:
         request_read, request_write = os.pipe()
@@ -67,7 +160,7 @@ def run_roles(probe, fixture, *, reduced=False, timeout=90):
         pipes.callback(os.close, reply_read)
         pipes.callback(os.close, reply_write)
         client_cmd = [str(probe), "refresh-client-v1", str(request_write), str(reply_read), *mode]
-        if not reduced:
+        if linux_limit:
             client_cmd = _limited_command(client_cmd, 1)
         evaluator = subprocess.Popen(evaluator_cmd, stdin=request_read, stdout=reply_write)
         children.callback(_retire, evaluator)
@@ -77,10 +170,13 @@ def run_roles(probe, fixture, *, reduced=False, timeout=90):
         )
         children.callback(_retire, client)
         pipes.close()
-        output, _ = client.communicate(fixture, timeout=max(0, deadline - time.monotonic()))
-        status = evaluator.wait(timeout=max(0, deadline - time.monotonic()))
-        if status != 0 or client.returncode != 0:
-            raise RuntimeError(f"refresh roles failed: client={client.returncode}, evaluator={status}")
+        output = _collect(client, evaluator, fixture, deadline, monitor)
+        if evaluator.returncode != 0 or client.returncode != 0:
+            raise RuntimeError(f"refresh roles failed: client={client.returncode}, evaluator={evaluator.returncode}")
+    if monitor is not None:
+        monitor.observe()
+        if resource_report is not None:
+            resource_report.update(monitor.report())
     if swapouts is not None and _swapout_pages() != swapouts:
         raise RuntimeError("swapouts changed during refresh")
     return output
