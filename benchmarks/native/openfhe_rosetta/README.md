@@ -78,8 +78,8 @@ done
 
 The positive arms cover opposite centered phases. The independent
 rational oracle predicts Q25 phases `6144`, `2048`, `-6144`, and
-`18432` before reduction modulo `2^25`. The initial fixture acceptance
-limit is 256 Q25 units, pending measurement; it is not a first-floor
+`18432` before reduction modulo `2^25`. The fixture acceptance
+limit is 256 Q25 units; it is not a first-floor
 margin bound. Each fault changes one descriptor field on an otherwise
 valid export and requires rejection before terminal decryption.
 
@@ -87,10 +87,36 @@ Provisionally allow 180 s per cold role pair, 3 GiB sampled aggregate
 RSS and a 1 GiB serialized forward bundle. Run arms sequentially and
 measure build charges separately. The automorphism payload estimate is
 232 MiB (rotations 1, 2, 4 and conjugation); key setup temporarily adds
-an estimated 58 MiB for multiplication. Serialization, allocator
-retention, and evaluator peak are unmeasured. This experiment stops
+an estimated 58 MiB for multiplication. This experiment stops
 at the Q25 boundary; it creates no blind-rotation or packed-switch
 backing and does not qualify first-floor composition.
+
+### Native evidence: `b62a826b`
+
+Absolute cached CMake 3.31.10 and AppleClang 21 configured against
+the pinned installed OpenFHE 1.6.1 package. The serial Release build
+took 11.74 s and peaked at 1,312.19 MiB sampled process-group RSS.
+All 361 source and installed input hashes matched before and after.
+
+| Arm | Result | Wall time (s) | Sampled group RSS (MiB) |
+| --- | --- | ---: | ---: |
+| Slot 1 (positive phase) | −12 Q25 units | 1.93 | 409.25 |
+| Slot 2 (negative phase) | −5 Q25 units | 1.57 | 618.25 |
+| Wrong slot | Exit 1; empty stdout | 1.55 | 618.27 |
+| Wrong epoch | Exit 1; empty stdout | 1.68 | 567.09 |
+| Wrong key ID | Exit 1; empty stdout | 1.54 | 619.17 |
+
+RSS was sampled about once per second. Darwin's separate command
+maximum-RSS measurements were 590.73–591.30 MiB across role arms.
+Each evaluator export carried 10,448 bytes of Q25 words plus a
+174-byte descriptor. The launcher sent those fields plus a 65-byte
+source commitment to the client (10,687 bytes before any refusal).
+Per arm the measured bundle was 335,576,068 B logical and
+335,585,280 B allocated. These are local file and pipe sizes.
+All three faults failed at the descriptor check before decryption.
+Both roles retired per arm, all five fixture directories and the
+disposable CMake directory were removed, and host pressure stayed
+normal with unchanged swapouts.
 
 ## Admission blocker
 
