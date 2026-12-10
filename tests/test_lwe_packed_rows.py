@@ -3,7 +3,7 @@ from itertools import product
 
 import pytest
 
-from benchmarks.research.lwe_key_switch_rows import Geometry, switch_at_same_modulus
+from benchmarks.research.lwe_key_switch_rows import Geometry, Rounding, switch_at_same_modulus, switch_extracted
 from benchmarks.research.lwe_packed_rows import (
     Binding,
     Layout,
@@ -12,10 +12,39 @@ from benchmarks.research.lwe_packed_rows import (
     publish_rows,
     write_rows,
 )
+from benchmarks.research.lwe_sampled_row_switch import GEOMETRY, SOURCE_MODULUS, TARGET_MODULUS, run
 
 
 BINDING = Binding(1, b"a" * 32, b"b" * 32, Geometry(3, 2, 32, 4))
 LIMITS = Limits(file_bytes=4096, row_bytes=80, tag_bytes=2048)
+
+
+def test_rounding_variants_match_the_native_full_switch_witness(tmp_path):
+    modulus = GEOMETRY.modulus
+    # Same public rows as the native witness, through the owned file accessor.
+    rows = (
+        (modulus - 1 - index * 69621, index * 470397257 % modulus,
+         (modulus // 2 + index * 128911231) % modulus)
+        for coordinate in range(3)
+        for digit in range(1, 32)
+        for position in range(7)
+        for index in [(coordinate * 32 + digit) * 7 + position]
+    )
+    binding = replace(BINDING, geometry=GEOMETRY)
+    limits = Limits(file_bytes=16384, row_bytes=32, tag_bytes=32768)
+    words = (9007199254964224, 0, 0, 0)
+    with publish_rows(tmp_path, binding, limits, rows) as backing:
+        assert switch_extracted(
+            backing, words, SOURCE_MODULUS, TARGET_MODULUS, Rounding.PINNED_BINARY64,
+        ) == (1, 1183, 2175)
+        assert switch_extracted(
+            backing, words, SOURCE_MODULUS, TARGET_MODULUS, Rounding.EXACT_HALF_UP,
+        ) == (1, 1575, 235)
+
+
+def test_sampled_rows_cross_local_role_boundary(tmp_path):
+    assert run(tmp_path) == (651, 1)
+    assert list(tmp_path.iterdir()) == []
 
 
 class DenseRows:

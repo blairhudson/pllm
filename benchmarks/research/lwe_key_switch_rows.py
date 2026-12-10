@@ -6,8 +6,10 @@ ciphertext word arithmetic and row addressing, not encryption or security.
 """
 
 from dataclasses import dataclass
+from enum import Enum
 from hashlib import shake_256
 from itertools import product
+from math import floor
 from typing import Protocol
 
 
@@ -33,6 +35,37 @@ class Rows(Protocol):
     def read(self, coordinate: int, position: int, digit: int) -> tuple[int, ...]:
         """Return one canonical row (mask words, then body), or fail."""
         ...
+
+
+class Rounding(Enum):
+    PINNED_BINARY64 = "pinned-binary64"
+    EXACT_HALF_UP = "exact-half-up"
+
+
+def switch_modulus(
+    words: tuple[int, ...], source: int, target: int, rounding: Rounding,
+) -> tuple[int, ...]:
+    if (
+        not 2 <= source < 2**64 or not 2 <= target < 2**64
+        or any(type(word) is not int or not 0 <= word < source for word in words)
+    ):
+        raise ValueError("invalid modulus or noncanonical input")
+    if rounding is Rounding.PINNED_BINARY64:
+        return tuple(floor(0.5 + float(word) * float(target) / float(source)) % target for word in words)
+    if rounding is Rounding.EXACT_HALF_UP:
+        return tuple(((2 * word * target + source) // (2 * source)) % target for word in words)
+    raise ValueError("unknown modulus-switch rounding")
+
+
+def switch_extracted(
+    rows: Rows, words: tuple[int, ...], source: int, target: int, rounding: Rounding,
+) -> tuple[int, ...]:
+    """Convert extracted mask+body through the bound row inventory."""
+    if len(words) != rows.geometry.input_dimension + 1:
+        raise ValueError("wrong extracted ciphertext dimension")
+    intermediate = switch_modulus(words, source, rows.geometry.modulus, rounding)
+    switched = switch_at_same_modulus(rows, intermediate[:-1], intermediate[-1])
+    return switch_modulus(switched, rows.geometry.modulus, target, rounding)
 
 
 def switch_at_same_modulus(

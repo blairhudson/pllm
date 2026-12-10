@@ -72,14 +72,18 @@ The `--short-row` fault removes the final byte and selects that row
 after a prior successful read. It must exit 1, leave stdout empty and
 emit `short packed row read` on stderr.
 
-Stock source modulus switching uses binary64. At source coefficient
-`9007199254964224`, the exact mapped word is `17179869184`; pinned
-rounding is predicted to yield `17179869185`. The fixture checks this
-known discrepancy separately, including its effect on the complete
-switch: exact `[1,1575,235]`, pinned `[1,1183,2175]`. Cohort parity
-cannot qualify a replacement for all source coefficients. A genuine
-switch must define its rounding policy explicitly and account for the
-effect on the numeric contract.
+Run at `8c75cb48` against the installed pin: serial build exit 0,
+0.81 s, 156,598,272 B peak RSS; positive exit 0, 0.22 s, 2,244,608 B;
+short-row exit 1, 0.00 s, 2,211,840 B and zero stdout bytes. All three
+reported zero swaps. Logs: `target/openfhe-rosetta-row-parity/`.
+
+At source coefficient `9007199254964224`, exact rounding emitted
+`17179869184`; stock binary64 emitted `17179869185`. Full switch
+outputs were exact `[1,1575,235]`, pinned `[1,1183,2175]`. The
+[owned row plan](../../../docs/plans/lwe-row-storage.md#native-evidence-and-rounding-contract)
+selects pinned binary64 for compatibility and keeps the exact oracle
+separate. The native run is a word-arithmetic control, not a key,
+resource or custody qualification for a real selector.
 
 ### Whole-process allocation quote
 

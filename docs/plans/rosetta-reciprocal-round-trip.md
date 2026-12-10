@@ -44,6 +44,13 @@ rotations against an independent polynomial oracle, including negacyclic sign
 changes, and rejects off-grid inputs before mutation. It does not implement
 `Quant4096`, derive an index from CKKS, or qualify keys, noise, or CKKS recovery.
 
+The separate [CKKS/CGGI selector row control](lwe-row-storage.md#native-evidence-and-rounding-contract)
+verified dense/packed post-extraction switching on a native fixture and
+recorded a binary64 rounding discrepancy against the exact oracle.
+Its compatibility mode preserves coefficientwise binary64 rounding;
+neither that mode nor exact coefficientwise rounding supplies ROSETTA's
+whole-phase `Quant4096`.
+
 ## 2. One exact proposed scalar function
 
 Define `RNE` as mathematical nearest integer, ties to even, including negatives;

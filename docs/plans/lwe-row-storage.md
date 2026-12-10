@@ -33,11 +33,26 @@ The pinned OpenFHE `lwe-pke.cpp::KeySwitch` references nested `GetElementsA/B`
 vectors for every selected row. Its 32-bit flat path cannot hold `qKS=2^35`.
 `BootstrapFunc` goes through sample extraction → modulus switch → key
 switch → modulus switch for each floor/final PBS. There is no public
-lazy-key hook: serial `KeySwitch` must consume `RowSource`, `RingGSWBTKey`
-must own a read-only backing handle rather than widening/materializing
-it, and `BTKeyGen` must build directly into the selected representation.
-The same accessor works with dense rows for parity. These are integration
-requirements, not modifications to the pinned source or its public API.
+lazy-key hook. The smallest owned integration is a standalone
+post-extraction switch: an independently implemented sampler writes one
+canonical row at a time; evaluation material owns the read-only row
+source; and the caller passes extracted ciphertext, source key identity
+and that PBS call's output modulus. The stock engine remains an oracle
+only. Do not patch, vendor, link it into the owned backend, or try to
+shoehorn a packed table into a stock `RingGSWBTKey`.
+
+At a usable selector entry point the owned CGGI accumulator/extraction
+must call this edge after transposing the mask polynomial and extracting
+coefficient zero under the bound ring secret. Stock `EvalSign` cannot
+delegate that seam. The fixed-base path needs one shared epoch owner for
+the BRK and row source, two extracted switches per floor at
+`fmod = 2^25, 2^21, 2^17, 2^13`, and one final switch at `fmod=4096`.
+Preserve the separate floor-to-floor modulus switches, LUT encodings
+and sign convention. Keep the CKKS/LWE conversions and trust graph
+independent of this substitution. The existing torus LWE/CMUX primitives
+can check aligned rotation conventions; they do not provide odd-prime
+CGGI accumulation or sampling. Qualify the owned prime-ring extraction
+and its key/noise contract before wiring a genuine PBS.
 
 ## Price and decision
 
@@ -180,52 +195,69 @@ Pinned-profile quote for this layout:
   4.73 GiB extra for these two files alone), both process peaks, and
   queued buffers unless measured/proven otherwise. The 8 GiB trained
   RSS cap and independent host headroom/pressure limits remain.
+- Genuine generation writes 444,416 records (~2.365 GiB), samples
+  579,962,880 independent mask words and 444,416 errors, and computes
+  one mask/secret product per mask word. Charge one SHA-256 digest per
+  record plus 14.22 MB of digest output; measure generation wall time
+  with sampler, hashing and filesystem writeback. The toy sampler is
+  not a timing proxy or a sampler-distribution claim.
+- Buffered evaluation reads/hashes up to 81,915,904 B per switch:
+  **2.75 GiB** per four-sign denominator, or **2.06 GiB** with the
+  padding sign omitted. At two 16-KiB pages per random read, the
+  corresponding cold-touch upper estimates are **15.75 GiB** and
+  **11.81 GiB** before readahead. These are accesses, not simultaneously
+  retained cache, device bytes or a bandwidth measurement. Measure
+  cold and warm device traffic and both roles' peaks by phase.
+- Retained non-table payload includes ~326.25 MiB BRK, 64 MiB CGGI
+  monomials, 1566 MiB CKKS evaluation keys and ~32 MiB for the two
+  conversion directions/intermediate context. Budget each live copy,
+  plus the 128 MiB tables/metadata, 128 MiB generation scratch,
+  1856 MiB evaluation scratch, and 192 MiB runtime/allocator provisions.
+  No phase-retirement credit without measured counts, reload I/O and
+  evidence that last owners and buffers have retired.
 
-### Small native parity slot
+### Native evidence and rounding contract
 
-Add a separate `pllm_openfhe_lwe_row_parity` target to the existing
-probe CMake project. Link the pinned serial, 64-bit OpenFHE install
-only for the dense oracle; do not invoke any parameter/key setup that
-generates secrets or material. The target uses public arithmetic
-fixture rows and constructs `LWESwitchingKeyImpl` directly from the
-fixture's nested `A[i][digit-1][position]` and `B` vectors. It uses
-`LWECryptoParams` and `LWECiphertextImpl` directly, then calls
-`LWEEncryptionScheme::KeySwitch` with these deterministic words.
+Native control at `8c75cb48` (OpenFHE pin `b59e1f291965f14fbee5172cd83a20f5b856204f`)
+passed all 659 dense/packed/integer full-switch cases at `qKS=2^35`;
+the native intermediate contained words above 32 bits. `--short-row`
+exited 1 with `short packed row read` and zero stdout bytes. See
+the [native probe](../../benchmarks/native/openfhe_rosetta/README.md#exact-data-row-switch-control)
+for timings and scope. The C++ control packs into memory; exhaustive
+small-mask and file-integrity tests exercise the separate owned Python
+accessor.
 
-1. For `(N,n,qKS,radix)=(3,2,32,4)`, use the Python test fixture
-   exactly and scan all 32³ masks. Compare three native paths word for
-   word: pinned dense oracle, dense through the new row accessor, and
-   packed-file through the same accessor/arithmetic. Use row order and
-   format above; verify a partial top digit, zero digits, and modulo
-   wrap. For `(3,2,2^35,32)`, use deterministic public rows spanning
-   35 bits and compare fixed cases with max residues, one nonzero
-   digit at each position, and all digits populated. Also compare the
-   complete `ModSwitch(qKS) → KeySwitch → ModSwitch(qOut)` sequence
-   for that fixture with `qOut=4096`, passing `ModSwitch` through the
-   same pinned implementation on both paths so the parity target tests
-   substitution without changing rounding.
-2. For the packed path, inject a header epoch mismatch, manifest
-   descriptor mismatch, altered/swapped row and a short last row.
-   Make at least one valid earlier row readable, then verify the
-   enclosing switch refuses without exporting any output. Use
-   read-only `pread`, fixed checked limits (1 MiB total fixture files
-   and 1 MiB tags), and one thread. Neither full STD128 generation nor
-   native key custody is exercised.
-3. In an exclusive short slot after source review, configure against
-   the existing install and build only the parity target:
+Use `pinned-binary64` for compatibility: convert each canonical
+coefficient and modulus to binary64; multiply, divide, add `0.5`, then
+floor and reduce modulo the target. Keep that operation order and
+rounding at both edges; no reassociation, contraction or whole-phase
+rounding. `exact-half-up` is an independent integer oracle and
+separately named numerical variant. At the native witness
+`9007199254964224` under the 54-bit prime, exact emits `17179869184`,
+where pinned binary64 emits `17179869185`. That selects different rows
+and changes final words from `[1,1575,235]` to `[1,1183,2175]`. Equal
+ciphertext words near this boundary require reproducing binary64,
+not choosing more accurate rounding. Neither behavior implements
+ROSETTA's whole-phase RNE.
 
-   ```sh
-   cmake -S benchmarks/native/openfhe_rosetta -B target/openfhe-lwe-row-parity \
-     -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/target/openfhe-v1.6.1/install"
-   cmake --build target/openfhe-lwe-row-parity --target pllm_openfhe_lwe_row_parity --parallel 1
-   /usr/bin/time -l target/openfhe-lwe-row-parity/pllm_openfhe_lwe_row_parity
-   ```
+### Sampled-row local ingress control
 
-   Proposed slot: 120 seconds, serial, no downloads, keygen, checkpoint
-   or model. Require exact word parity and every refusal, record RSS
-   and swaps; do not use this run to admit the full-size path. The
-  pinned `BTKeyGen`/bootstrap accessor integration and full allocation
-  qualification remain separate gates.
+Run `python -m benchmarks.research.lwe_sampled_row_switch` from the repo
+root. It samples 651 rows using uniform masks and bounded toy noise,
+streaming to the existing file publisher's writer and manifest format.
+The client holds the toy secrets, closes the writer, opens the
+read-only descriptor and unlinks the path. A separate exec'd evaluator
+gets only the descriptor, a fixed-size request and manifest on a
+private pipe. It validates bounds and row digests, uses `pinned-binary64`,
+and returns one terminal ciphertext. The client decrypts it once and
+checks the encoded message. The experiment uses toy dimensions,
+synthetic ciphertexts and local IPC; it does not qualify STD128
+sampling, a genuine PBS, hostile-child containment or trained custody.
+Local control passed in 0.06 s with 25,608,192 B max RSS reported by
+`/usr/bin/time -l` and zero reported swaps. This is not a sampled
+aggregate of simultaneous parent and evaluator RSS.
+For a real bootstrap, require the full role/channel binding, bounded
+ingress and explicit key epoch retirement described above.
 
 ### Parameter and ownership audit before a key-generating slot
 
