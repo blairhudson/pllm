@@ -16,6 +16,8 @@ import pytest
 
 from examples.benchmarks import qwen_bumblebee_share_handoff as handoff
 from examples.benchmarks import qwen_bumblebee_trained_key as trained
+from pllm.runtime.benchmark_memory import BenchmarkMemoryError, ResourcePolicyReadings
+from pllm.runtime.benchmark_resources import ResourcePolicyViolation
 from pllm.runtime.framing import encode_frame
 from pllm.runtime.quantization import quantize_activation_per_row, quantize_weight_per_row
 from pllm.runtime.host_swap import host_snapshot
@@ -236,7 +238,8 @@ def test_trained_cli_keeps_comparator_default_and_policy(tmp_path, monkeypatch, 
     calls = []
 
     def report(path, policy, run):
-        assert path == output and policy is trained.TRAINED_POLICY
+        assert path == output
+        assert policy == (trained.bounded_resource_policy() if bounded else trained.MAPPED_POLICY)
         run(resources)
 
     def benchmark(scope, *, bounded, expected_source_digest=None):
@@ -716,12 +719,71 @@ def test_bounded_sparse_fixture_admits_generated_lift_and_qk_units(pinned_sparse
 
 def test_operator_quote_keeps_source_process_and_policy_limits_distinct():
     quote = trained.resource_quote()
-    assert quote["phase_live_bytes_estimate"]["checkpoint_slice"] > trained.CHECKPOINT_BYTES
-    assert max(quote["phase_live_bytes_estimate"].values()) < sum(quote["process_peak_bytes_estimate"].values())
-    assert quote["aggregate_peak_with_25_percent_margin_bytes"] < trained.TRAINED_POLICY.aggregate_rss_bytes
-    assert trained.TRAINED_POLICY.launch_available_bytes == 24 << 30
-    assert trained.TRAINED_POLICY.ongoing_available_bytes == 16 << 30
-    assert trained.TRAINED_POLICY.allowed_swap_growth_bytes == 0
+    policy = trained.bounded_resource_policy()
+    phases = quote["phase_live_bytes_estimate"]
+    assert min(phases.values()) > quote["source_backing_bytes"] == trained.CHECKPOINT_BYTES
+    peak = (trained.CHECKPOINT_BYTES + sum(quote["process_peak_bytes_estimate"].values())
+            + quote["launcher_and_report_bytes_estimate"])
+    assert peak == phases["projection_and_retirement"] == max(phases.values())
+    assert quote["margin_bytes"] == (peak + 3) // 4
+    assert quote["aggregate_peak_with_25_percent_margin_bytes"] == peak + quote["margin_bytes"]
+    assert policy.launch_available_bytes == peak + quote["margin_bytes"] + policy.ongoing_available_bytes
+    assert policy.ongoing_available_bytes == quote["host_reserve_bytes"] > 0
+    assert policy.launch_available_bytes < trained.MAPPED_POLICY.launch_available_bytes == 24 << 30
+    assert trained.MAPPED_POLICY.ongoing_available_bytes == 16 << 30
+    assert policy.aggregate_rss_bytes == trained.MAPPED_POLICY.aggregate_rss_bytes == 8 << 30
+    assert policy.allowed_swap_growth_bytes == trained.MAPPED_POLICY.allowed_swap_growth_bytes == 0
+    assert policy.availability_identity == trained.MAPPED_POLICY.availability_identity == trained.AVAILABLE_SOURCE
+
+
+def test_bounded_cli_refuses_below_quote_or_bad_telemetry(tmp_path, admitted_darwin, monkeypatch):
+    from pllm.runtime import host_swap
+
+    output = tmp_path / "refused.json"
+    monkeypatch.setattr(sys, "argv", ["benchmark", "--bounded", "--output", str(output)])
+    monkeypatch.setattr(trained, "benchmark", lambda *_a, **_kw: pytest.fail("source staging started"))
+    snapshot = host_swap.host_snapshot()
+    page = snapshot["page_bytes"]
+    floor = trained.bounded_resource_policy().launch_available_bytes
+    below = (floor - 1) // page
+    low = {**snapshot, "available_estimate_bytes": below * page, "inactive_count": below,
+           "free_count_including_speculative": 0, "speculative_count": 0, "free_bytes": 0}
+    for row, cause_type, reason in [
+        (low, BenchmarkMemoryError, "available floor"),
+        ({**snapshot, "pressure": "warning"}, BenchmarkMemoryError, "memory pressure"),
+        ({**snapshot, "available_estimate_source": "wrong"}, RuntimeError, "resource identity"),
+    ]:
+        monkeypatch.setattr(host_swap, "host_snapshot", lambda: row.copy())
+        with pytest.raises(ResourcePolicyViolation) as refusal:
+            trained.main()
+        assert isinstance(refusal.value.__cause__, cause_type)
+        assert reason in str(refusal.value.__cause__)
+        assert not output.exists()
+
+
+def test_bounded_policy_accepts_priced_headroom_and_enforces_ongoing_guard(admitted_darwin):
+    from pllm.runtime import host_swap
+
+    row = host_swap.host_snapshot()
+    policy = trained.bounded_resource_policy()
+    page = row["page_bytes"]
+
+    def available(amount):
+        pages = (amount + page - 1) // page
+        return {**row, "available_estimate_bytes": pages * page, "inactive_count": pages,
+                "free_count_including_speculative": 0, "speculative_count": 0, "free_bytes": 0}
+
+    launch = available(policy.launch_available_bytes)
+    readings = ResourcePolicyReadings(policy)
+    readings.observe(launch, launch=True)
+    with pytest.raises(BenchmarkMemoryError, match="available floor"):
+        ResourcePolicyReadings(trained.MAPPED_POLICY).observe(launch, launch=True)
+    ongoing = available(policy.ongoing_available_bytes)
+    readings.observe(ongoing)
+    with pytest.raises(BenchmarkMemoryError, match="swap growth"):
+        readings.observe({**ongoing, "swap_used_bytes": ongoing["swap_used_bytes"] + 1})
+    with pytest.raises(BenchmarkMemoryError, match="available floor"):
+        readings.observe(available(policy.ongoing_available_bytes - page))
 
 
 @pytest.fixture
@@ -748,12 +810,12 @@ def test_owned_process_and_exclusive_publication(tmp_path, admitted_darwin):
         resources.observe()
         return {"value": 42}
 
-    trained._controlled_report(output, trained.TRAINED_POLICY, run)
+    trained._controlled_report(output, trained.MAPPED_POLICY, run)
     report = json.loads(output.read_bytes())
     assert report["complete"] and report["value"] == 42
     assert report["resource_policy"]["sampled_peak_aggregate_rss_bytes"] > 0
     with pytest.raises(FileExistsError):
-        trained._controlled_report(output, trained.TRAINED_POLICY, run)
+        trained._controlled_report(output, trained.MAPPED_POLICY, run)
     assert json.loads(output.read_bytes()) == report
 
     raced = tmp_path / "raced.json"
@@ -763,7 +825,7 @@ def test_owned_process_and_exclusive_publication(tmp_path, admitted_darwin):
         return {}
 
     with pytest.raises(FileExistsError):
-        trained._controlled_report(raced, trained.TRAINED_POLICY, concurrent_publication)
+        trained._controlled_report(raced, trained.MAPPED_POLICY, concurrent_publication)
     assert raced.read_bytes() == b"other writer"
     assert set(tmp_path.iterdir()) == {output, raced}
 
@@ -816,7 +878,7 @@ def test_live_full_width_key_with_bias_and_rotary(tmp_path, admitted_darwin, mon
             activation, weights, bias, (("prefill", 0), ("decode", 4)), resources=resources,
         )
 
-    trained._controlled_report(output, trained.TRAINED_POLICY, run)
+    trained._controlled_report(output, trained.MAPPED_POLICY, run)
     report = json.loads(output.read_bytes())
     assert report["complete"]
     assert report["key_shape"] == [1, trained.HEADS, 2, trained.DIM]
@@ -830,8 +892,11 @@ def test_live_full_width_key_with_bias_and_rotary(tmp_path, admitted_darwin, mon
 @pytest.mark.he
 @pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_BOUNDED") != "1", reason="opt-in sparse bounded BFV integration")
 @pytest.mark.parametrize("bind_source", [False, True], ids=["default", "digest-bound"])
-def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_source, admitted_darwin, monkeypatch, bind_source):
+def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_source, monkeypatch, bind_source, record_property):
+    if sys.platform != "darwin":
+        pytest.skip("ordinary Darwin resource policy")
     pytest.importorskip("tenseal")
+    record_property("source_kind", "synthetic pinned sparse fixture")
     source, _ = pinned_sparse_source()
     pin = _independent_k_source_pin(source) if bind_source else None
     output = tmp_path / "generated-bounded.json"
@@ -847,6 +912,7 @@ def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_sourc
 
     def track_launch(resources, factory, command, *args, **kwargs):
         assert command[1:4] == ["-m", "examples.benchmarks.qwen_bumblebee_trained_key", "--owned-provider"]
+        assert resources.policy == trained.bounded_resource_policy()
         proc = launch(resources, factory, command, *args, **kwargs)
         providers.append((resources, proc))
         return proc
@@ -867,7 +933,10 @@ def test_live_sparse_bounded_cli_to_owned_provider(tmp_path, pinned_sparse_sourc
     assert result["complete"] and result["exact_terminal_codes_checked"] == sum(opened) == 640
     assert result["bounded_source_staging"]["tensor_read_bytes"] == 240384
     assert result["bounded_source_staging"].get("verified_source_sha256") == pin
-    assert result["resource_policy"]["sampled_peak_aggregate_rss_bytes"] > 0
+    observed = result["resource_policy"]
+    assert 0 < observed["sampled_peak_aggregate_rss_bytes"] <= trained.bounded_resource_policy().aggregate_rss_bytes
+    assert observed["maximum_swap_used_growth_bytes"] == observed["maximum_swapout_growth_bytes"] == 0
+    assert result["resource_quote"] == trained.resource_quote()
     assert result["local_setup_bytes"] == trained.coefficient.PARAMS_BYTES + trained.coefficient.GALOIS_BYTES
     assert [(row["phase"], row["position"]) for row in result["rows"]] == list(trained.SCHEDULE)
     assert all(row["masked_reply_noise_bits"] > 0 and row["query_bytes"] and row["reply_bytes"]
@@ -1234,7 +1303,7 @@ def test_live_generated_owned_projection_differential(tmp_path, admitted_darwin,
                 activation, weights, bias, trained.SCHEDULE, resources=resources, owned=owned,
             )
 
-        trained._controlled_report(output, trained.TRAINED_POLICY, run)
+        trained._controlled_report(output, trained.MAPPED_POLICY, run)
         report = json.loads(output.read_bytes())
         assert report["complete"] and report["exact_terminal_codes_checked"] == 640
         assert len(codes) == len(trained.SCHEDULE)

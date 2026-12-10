@@ -69,7 +69,7 @@ STAGED_TENSORS = {
     STAGED_WEIGHT: (CHANNELS, WIDTH),
     STAGED_BIAS: (CHANNELS,),
 }
-TRAINED_POLICY = BenchmarkResourcePolicy(
+MAPPED_POLICY = BenchmarkResourcePolicy(
     launch_available_bytes=24 << 30, ongoing_available_bytes=16 << 30,
     aggregate_rss_bytes=8 << 30, allowed_swap_growth_bytes=0,
     interval_seconds=0.05, availability_identity=AVAILABLE_SOURCE,
@@ -77,26 +77,58 @@ TRAINED_POLICY = BenchmarkResourcePolicy(
 
 
 def resource_quote():
-    """Conservative component estimates; the policy separately enforces sampled RSS."""
+    """Price the fixed bounded K/RoPE source and its single provider."""
     cipher = coefficient.CIPHERTEXT_BYTES
-    client_setup = (128 * MIB + 3 * coefficient.GALOIS_BYTES + 8 * cipher)
-    provider_peak = (128 * MIB + 3 * coefficient.GALOIS_BYTES
-                     + (3 * CHANNELS + 16) * cipher + 3 * WEIGHT_BYTES)
+    # Per-role Python/NumPy/SEAL baseline allowance. Charge both native key
+    # material and serialized/staged copies using the padded setup-frame size.
+    runtime = 256 * MIB
+    setup = 3 * (coefficient.GALOIS_BYTES + coefficient.PARAMS_BYTES)
+    staged_fp32 = 4 * ((len(TOKENS) + 1 + CHANNELS) * WIDTH + CHANNELS)
+    # Include normalization/oracle scratch, config/header and a BF16 read chunk.
+    source_work = 4 * staged_fp32 + 2 * STAGED_HEADER_LIMIT + 2 * STAGED_WEIGHT_ROWS * WIDTH
+    client = runtime + setup + 8 * cipher + source_work
+    # Retain the larger pre-owned projection allowance for temporary ciphertexts
+    # and serialization, rather than subtracting symbolic ownership savings.
+    provider = runtime + setup + (3 * CHANNELS + 16) * cipher + 3 * WEIGHT_BYTES
+    launcher = 32 * MIB  # Child launch and controller transport/report scratch.
+    terminal = runtime + launcher + source_work + len(SCHEDULE) * (8 * SHARE_BYTES)
+    # File cache can overlap later phases even after all source descriptors close.
     phases = {
-        "checkpoint_slice": CHECKPOINT_BYTES + 128 * MIB,
-        "key_setup": client_setup,
-        "projection": client_setup + provider_peak + 32 * MIB,
-        "terminal_open_and_publication": 128 * MIB + 32 * MIB,
+        "checkpoint_slice": CHECKPOINT_BYTES + runtime + source_work,
+        "key_setup_and_provider_launch": CHECKPOINT_BYTES + client + runtime + setup + launcher,
+        "projection_and_retirement": CHECKPOINT_BYTES + client + provider + launcher,
+        "terminal_open_and_publication": CHECKPOINT_BYTES + terminal,
     }
-    # Mapped source pages can stay resident even after the slice handles close.
-    subtotal = CHECKPOINT_BYTES + phases["projection"]
+    subtotal = max(phases.values())
+    # Round up 25% for unmeasured pools, allocator overhead, and native overlap.
+    margin = (subtotal + 3) // 4
+    # Preserve a separate host cushion for concurrent host churn between samples.
+    reserve = 2 << 30
     return {
         "phase_live_bytes_estimate": phases,
-        "process_peak_bytes_estimate": {"client_with_source_backing": CHECKPOINT_BYTES + client_setup + 32 * MIB,
-                                        "provider": provider_peak},
-        "aggregate_peak_with_25_percent_margin_bytes": subtotal + (subtotal + 3) // 4,
-        "source_note": "Charges entire pinned backing file; excludes unrelated host processes.",
+        "process_peak_bytes_estimate": {"client": client, "provider": provider},
+        "source_backing_bytes": CHECKPOINT_BYTES,
+        "source_work_bytes_estimate": source_work,
+        "key_staging_bytes_per_role_estimate": setup,
+        "launcher_and_report_bytes_estimate": launcher,
+        "margin_bytes": margin,
+        "aggregate_peak_with_25_percent_margin_bytes": subtotal + margin,
+        "host_reserve_bytes": reserve,
+        "launch_available_bytes": subtotal + margin + reserve,
     }
+
+
+def bounded_resource_policy():
+    quote = resource_quote()
+    if quote["aggregate_peak_with_25_percent_margin_bytes"] > MAPPED_POLICY.aggregate_rss_bytes:
+        raise ValueError("bounded K/RoPE estimate exceeds sampled RSS cap")
+    return BenchmarkResourcePolicy(
+        launch_available_bytes=quote["launch_available_bytes"],
+        ongoing_available_bytes=quote["host_reserve_bytes"],
+        aggregate_rss_bytes=MAPPED_POLICY.aggregate_rss_bytes,
+        allowed_swap_growth_bytes=MAPPED_POLICY.allowed_swap_growth_bytes,
+        interval_seconds=MAPPED_POLICY.interval_seconds, availability_identity=AVAILABLE_SOURCE,
+    )
 
 
 def _checkpoint_files():
@@ -650,7 +682,8 @@ def main():
         parser.error("--expected-source-sha256 requires --bounded")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("--output must be a new file in an existing directory")
-    _controlled_report(args.output, TRAINED_POLICY, lambda resources: benchmark(
+    policy = bounded_resource_policy() if args.bounded else MAPPED_POLICY
+    _controlled_report(args.output, policy, lambda resources: benchmark(
         resources, bounded=args.bounded, expected_source_digest=args.expected_source_sha256,
     ))
     print(args.output)
