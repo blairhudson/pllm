@@ -640,34 +640,71 @@ generated run's observed headroom would not admit it. The unchanged
 trained comparator can run under the same slot and policy without code
 changes when actual headroom qualifies.
 
-**Next protected handoff (design).** `64da2d05` checks the generated
-role-local K envelope and public bounds with a transport callback. Replace
-the callback in a generated control with one role-local owner of
-`CenteredLiftParty`. Use `issue_centered_lift` in a separate test dealer,
-distributing one one-use endpoint per role and lane; the dealer sees no live
-residues. Derive each existing circuit `Context` from the agreed plan and
-session, the handoff's request/position/geometry/exact-scale operation digest
-and its lane index. Bind the endpoint to the authenticated peer role before
-accepting the envelope. Drive `start`/`advance` over opaque frames; accept only
-local `Progress::Complete` words. Reject crossed roles, lanes or requests,
-changed scales, replay and partial failure; cancel outstanding material
-and commit no partial KV row. Circuit `Progress::Open` is an internal
-protocol phase; it must not release a reconstructed activation.
+**Generated native centered lift → retained KV → raw grouped QK (live,
+local).** `7880d56164afc9077d7dff4f6796fc51ef47c4c0` replaces the
+`64da2d05` transport callback with one `CenteredLiftParty` endpoint per
+role and lane. The test-only dealer never receives live residues. Opaque
+frames bind the plan, session, request, position, exact scale, head geometry
+and lane. Each role stages its completed K row with a generated V share and
+commits to its local `SharedKVCache` after peer readiness. Shared multiply
+and sum compute raw QK with 14 query heads and two KV heads, seven query
+heads per KV head. The roles ran in one pytest process with an in-memory
+peer transport; there were no provider subprocesses.
 
-For the first integration, choose a power-of-two reciprocal target unit so
-ring64 words can enter `SharedTensor` and party-local `SharedKVCache` without
-requantizing. Supply a separately generated share of V at that same scale
-for atomic K/V append. Check role/session/scale, capacity, append order,
-and unchanged prior rows across decode; retain original positions in the
-request schedule. Reuse the shared attention multiply and sum path for
-raw grouped QK: 14 query heads select two KV heads in groups of seven.
-Use public `common_scale_qk_bound` before scheduling products. Test KV
-retention and QK independently: compare cache contents to the expected
-per-role words, then open only terminal test outputs after retirement and
-compare aligned K and raw QK against independent integer ties-to-even and
-dot-product oracles. This avoids claiming the separate score truncation,
-softmax, or sparse-retention path. The dealer fixture qualifies neither
-Ferret nor circuit privacy.
+The clean pinned checkout was unchanged before and after. The wheel was
+built from it with offline, locked Rust 1.85.1, Maturin release `-j 1`,
+and a disposable Cargo target. The validation reused that wheel:
+`pllm_run-0.1.0a2-cp311-abi3-macosx_11_0_arm64.whl`, SHA-256
+`215154c77a1f45b9b060aa0227ac7a0ec3e0e885eb04f92832919cf3241b0d42`.
+Installed `pllm/_native.abi3.so` SHA-256 was
+`df5dd7bd8d4f66840037913879ebdfa78c78bcab2cb0b053dfee9f929480f526`.
+Both `pllm` and `pllm._native` resolved in the isolated wheel installation;
+the benchmark and tests resolved in the pinned checkout. The first
+offline dependency resolution stopped on a missing compatible
+`cryptography` wheel. The passing invocation used an offline no-dependency
+install and appended the workspace virtualenv's site-packages via a plain
+path in the isolated virtualenv only. Verified fallback versions:
+cryptography 46.0.7, pytest 9.1.1, NumPy 2.5.3, and TenSEAL 0.3.17.
+
+From the pinned checkout, with `WHEEL` pointing to the verified wheel,
+`DEPS` to the absolute workspace site-packages path, and `../venv` a fresh
+sibling Python 3.13.15 arm64 virtualenv:
+
+```sh
+uv pip install --offline --no-deps --python ../venv/bin/python "$WHEEL"
+printf '%s\n' "$DEPS" > ../venv/lib/python3.13/site-packages/zz_workspace_dependencies.pth
+/usr/bin/time -l env PLLM_TEST_BUMBLEBEE_NATIVE_LIFT=1 \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  ../venv/bin/python -E -s -m pytest -q -x -o pythonpath= --basetemp ../pytest \
+  tests/test_qwen_bumblebee_share_handoff.py
+```
+
+**18 passed** in 1.56 s pytest / 1.67 s wall. Independent ties-to-even and
+integer dot-product oracles matched **640/640 K codes** and **70/70 raw
+QK scores**. The test checked per-role retained-prefix order and V shares,
+rollback and retirement after a mid-row crossed-lane fault, crossed-role
+retirement, and opaque-frame and append replays. Both roles and their
+loopback sockets retired before terminal comparisons; pending endpoints
+were cancelled. Peak process RSS from `time -l` was **69,074,944 B
+(65.88 MiB)**. Actual host pressure was normal before and after; available
+headroom was 11,381,784,576 → 11,363,745,792 B. Swap used (2,336,030,720 B)
+and swapouts (92,303,281 pages) were unchanged. Disabling plugin autoload
+produced one warning for an unused pytest-asyncio config option.
+
+**Next protected attention boundary.** The live BFV bounded control ends
+before this bridge, and this bridge starts with generated residues and
+generated Q/V shares. The smallest missing integration is to feed the
+bounded provider's actual role-local BFV K residues directly to centered
+lift and KV, with no intervening terminal reconstruction. A trained K
+run also needs real 24 GiB entry headroom. The next trained raw QK slice
+needs protected Q projection/RoPE, aligned public units and per-head
+integer bounds; trained attention also needs protected V and a qualified
+score-scale/softmax/value path. A source-only quote can count endpoint
+lanes, protocol frames, Beaver products and cache bytes and identify
+peak overlap by role. It cannot establish real admission, allocator/RSS
+peaks, trained numeric parity, independent OT, or BFV circuit privacy.
 
 Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
 head placement, and complete quality and lifecycle measurements remain missing.
