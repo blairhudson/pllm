@@ -117,12 +117,8 @@ Source reconstruction uses the newly selected Q tower to compute the running
 scale **before** choosing the next tower. The first three drops are
 `1099512938497`, `1099510054913`, `1099516870657`; the level-3 degree-2 scale is
 `0x1.000060002b400p+80`. This corrects the earlier audit's stale recurrence
-for prime selection; any downstream ledger using those old values needs
-recalculation. Synthetic reference words give a largest fixture bound
-of `<8e-13` normalized coefficient units. Installed-library word parity is
-still unmeasured. A successful packet would certify only these generated
-public artifacts, with the stated context and trusted harness; it does not
-certify encryption, relinearization, private decoding, or export.
+for prime selection. The packet certifies only these generated public
+artifacts with the stated context and trusted harness.
 
 Future packet: use a clean checkout, the ordinary pinned OpenFHE 1.6.1
 static/serial arm64 install (`OPENFHE_DIR`) and pinned `CMAKE`. Build only the
@@ -152,8 +148,63 @@ Use unchanged 180 s / 3 GiB group RSS limits and normal pressure, headroom,
 disk, zero swap growth, and pinned-input checks; record the build and probe
 time, sampled group RSS excluding cache, transcript bytes and teardown.
 The modeled transcript is under 16 KiB. A full Q polynomial holds 10.5 MiB
-of raw words, excluding context tables, transforms, and copies. Native timing
-and RSS for this packet are unmeasured.
+of raw words, excluding context tables, transforms, and copies.
+
+#### Native evidence: `0e19513f`
+
+One clean detached arm64 packet, CMake 3.31.10, pinned static/serial OpenFHE:
+configure 0.207 s; serial Release build 1.602 s; installed-library probe
+0.667 s, 13,325 B stdout; positive verifier 0.226 s, 468 B stdout. All 11
+artifact bounds passed the `1e-10` screen. Upward-rounded bounds in units of
+`1e-18`: scores `341061`, mask `443446`, `c3/c2/c1/c0`
+`101845/431654/3259/795865`, both alignments `3`, half-cell controls
+`227374/454747/227374`. The ordered Q/P basis and scale checks passed,
+including the corrected third drop and level-3 degree-2 scale above.
+
+All seven transcript mutations (layout, scale, basis, packed word, carry,
+alignment, half-cell) exited 1 with the expected artifact mismatch and empty
+stdout; each took 0.208–0.226 s. Sampled process-group RSS peaks, excluding
+host page cache, were 347,914,240 B for the build, 103,088,128 B for the probe,
+and 23,461,888 B across the verifier arms. Lowest sampled free+inactive
+headroom was 11,337,449,472 B, free disk 35,608,735,744 B; pressure stayed
+normal and Swapouts stayed at 92,303,281 pages. All 355 installed-file hashes
+matched with `shasum -a 256 -c` before and after. Detached checkout, build and
+transcript were removed. The earlier manifest-parser refusal never reached
+checkout or configure.
+
+#### Corrected conditional denominator recurrence
+
+Use coefficient sup-error and directed ideal coefficient norms from
+`coefficient_intervals` on the four exact Horner lane values at each step.
+For a product of ideal operands `a,b`, propagate
+`||a||₁ e_b + ||b||₁ e_a + 65536 e_a e_b`. Charge each scalar add by its
+verified artifact radius. For gain `g` use `|g|e + |g−1| ||a||∞`: apply both
+verified input alignments before their common drops, use
+`S_i² / B_i` for multiply metadata, and `B_i / (q_drop S_(i+1))` for
+rescale metadata (`B_i = binary64(S_i²)`). Rotation permutations preserve
+the sup-error; the two rotate/add steps propagate `4e + 2r₁ + r₂`.
+Then charge the third drop and the verified mask product. Exact four-slot
+projection uses eight stride-8192 words and costs at most `8e`. The ideal
+coefficients plus these radii stay below 4 and scales below `2^81`; all
+active Q products exceed `2^100`, satisfying centered phase no-wrap.
+
+| Terms included | Upper bound, denominator units | Q25 codes at 8,192/unit |
+| --- | ---: | ---: |
+| Verified public artifacts and scale gains only | `7.339e-11` | `6.013e-7` |
+| Also charge centered two-component rescale, `(65536+1)/(2 S_next)` per drop on each operand | `4.684e-6` | `0.03837` |
+| Also charge encryption and HYBRID premises below | `0.000372325` | `3.051` |
+
+The full subtotal assumes the dense ternary and supported-noise encryption
+charge `39(2·65536+1)/S₀`, centered componentwise drop rounding, and a
+per-HYBRID-switch radius below `4.4e-19` for sampled evaluation-key error
+and approximate modulus-down. These charges were not tested by the no-key
+packet; no independence credit is used. The conditional subtotal exceeds
+the `2^-13` observed-error target and excludes private decoder effects.
+At threshold 2, exact Q12 numerator `11705` gives phase `7026`; public `+14`
+preserves the original floor and moves residue `2930` to `2944`. Q12 is
+already included against this rounded oracle. The 190-code ingress allowance
+would leave over 186.949 codes for export and any remaining ingress terms;
+no export bound is established.
 
 ### Standalone generated CKKS denominator (source-only packet)
 
