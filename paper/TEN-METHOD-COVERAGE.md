@@ -693,18 +693,67 @@ headroom was 11,381,784,576 → 11,363,745,792 B. Swap used (2,336,030,720 B)
 and swapouts (92,303,281 pages) were unchanged. Disabling plugin autoload
 produced one warning for an unused pytest-asyncio config option.
 
-**Next protected attention boundary.** The live BFV bounded control ends
-before this bridge, and this bridge starts with generated residues and
-generated Q/V shares. The smallest missing integration is to feed the
-bounded provider's actual role-local BFV K residues directly to centered
-lift and KV, with no intervening terminal reconstruction. A trained K
-run also needs real 24 GiB entry headroom. The next trained raw QK slice
-needs protected Q projection/RoPE, aligned public units and per-head
-integer bounds; trained attention also needs protected V and a qualified
-score-scale/softmax/value path. A source-only quote can count endpoint
-lanes, protocol frames, Beaver products and cache bytes and identify
-peak overlap by role. It cannot establish real admission, allocator/RSS
-peaks, trained numeric parity, independent OT, or BFV circuit privacy.
+**Generated bounded BFV → centered lift → retained KV → raw grouped QK
+(live, local).** `3e93bb3186db0ee97907dae487fe1dfb2de37793` uses the
+bounded sparse fixture and owned coefficient packer. The evaluator thread
+consumes its rotated mask locally; only the client role owns the BFV secret
+key and consumes the rotated masked-decryption share with bias. No raw
+residue pair or BFV terminal frame is emitted. The lift and QK use local
+dealer material, and Q/V shares are generated.
+
+Run from a clean detached checkout at that commit with the isolated
+`7880d561` wheel, native hash, Python version and dependency fallback
+described above. `pllm` and `pllm._native` resolved from the isolated
+installation; benchmark modules resolved from the pinned checkout.
+Production wheel inputs were unchanged between the pins; the only changed
+Rust file under `crates/` is a `#[cfg(test)]` compiler fixture. TenSEAL's
+`_sealapi_cpp.cpython-313-darwin.so` SHA-256 was
+`218c23e6ce1291f5ef91f5db35be19fe6dbe901132366732acdb8895bde51b14`.
+Use a fresh sibling pytest scratch path:
+
+```sh
+/usr/bin/time -l env PLLM_TEST_BUMBLEBEE_BFV_LIFT=1 \
+  HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=1 \
+  OPENBLAS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 \
+  NUMEXPR_NUM_THREADS=1 RAYON_NUM_THREADS=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  ../venv/bin/python -E -s -m pytest -v -x -o pythonpath= --durations=2 \
+  --basetemp ../pytest-bfv-lift \
+  tests/test_qwen_bumblebee_trained_key.py::test_live_bounded_bfv_consumes_local_residues
+```
+
+**Both arms passed** (6.15 s success, 6.01 s refusal; 12.27 s pytest /
+12.39 s wall). Peak pytest process RSS across both arms was **142,245,888 B
+(135.66 MiB)**, measured by `time -l`. Success matched **640/640 K codes**
+and **70/70 raw QK scores** against independent integer oracles after both
+roles retired; KV ordering and V retention passed. BFV setup was
+4,821,504 B; query/reply assertions were 135,339/135,346 B per prefill
+row and 135,338/135,345 B for decode, excluding outer length prefixes.
+Terminal BFV traffic was zero. All five reply noise budgets were positive;
+exact bit counts and composed peer-wire totals were not recorded.
+Final-lane malformed labels were refused before the faulting role sent
+readiness. Both original four-row KV objects remained intact, endpoints
+and unused preprocessing retired, and nothing was opened or published.
+
+Source and native binary identities were stable. Actual pressure was normal
+before and after; available headroom was 11,687,051,264 → 11,662,639,104 B.
+Swap used and swapouts stayed at 2,336,030,720 B and 92,303,281 pages.
+This ordinary generated test used no checkpoint or trained admission.
+Same-process role ownership does not qualify separate-process custody;
+bilateral readiness does not establish distributed atomic commit.
+
+**Next protected attention boundary.** The next generated gate is direct
+role-to-role process transport and one-use endpoint provisioning, with
+separate retire acknowledgements before terminal opening. The existing
+centered-lift issuer returns two in-memory endpoints; the Python binding
+has no role-local export/import or cross-process provisioning API.
+Existing peer session and local inventory owners can consume admitted
+frames and triples once provisioned. The trained 24/16/8 GiB policy still
+applies to real checkpoint work. The legacy tiled layer-0 Q benchmark
+opens Q before attention; neither generated bridge produces protected Q
+from BFV projection/RoPE. Trained raw QK still needs that Q path, exact
+common-scale admission and per-head bounds. Trained attention also needs
+protected V and a qualified score-scale/softmax/value path. Independent OT
+and BFV circuit privacy remain unqualified.
 
 Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
 head placement, and complete quality and lifecycle measurements remain missing.
