@@ -3,6 +3,8 @@ import os
 import struct
 import subprocess
 import sys
+from collections import Counter
+from weakref import WeakSet
 
 import numpy as np
 import pytest
@@ -162,6 +164,111 @@ def test_staged_source_fails_closed_and_retires_fd(sparse_staged_source, monkeyp
     assert len(calls) == stop_after
     with pytest.raises(OSError):
         os.fstat(calls[0][0])
+
+
+@pytest.mark.parametrize("channels", [2, 128])
+def test_generated_reduction_retirement_preserves_tree(monkeypatch, channels):
+    """Symbolic ciphertext bodies; exercise current reducer without SEAL or native code."""
+    packing = trained.coefficient.packing
+    live = WeakSet()
+    expressions = {}
+    operations = Counter()
+    peak = 0
+
+    class Body:
+        def __init__(self):
+            nonlocal peak
+            live.add(self)
+            peak = max(peak, len(live))
+
+    def assign(out, operation, *args):
+        expression = (operation, *(arg.expression if isinstance(arg, Body) else arg for arg in args))
+        out.expression = expressions.setdefault(expression, len(expressions))
+        operations[operation] += 1
+
+    def make(operation, *args):
+        out = Body()
+        assign(out, operation, *args)
+        return out
+
+    class Seal:
+        Ciphertext = Body
+        Plaintext = str
+
+    class Evaluator:
+        @staticmethod
+        def multiply_plain(x, exponent, out):
+            assign(out, "shift", x, exponent)
+
+        @staticmethod
+        def apply_galois(x, element, _keys, out):
+            assign(out, "galois", x, element)
+
+        @staticmethod
+        def add(x, y, out):
+            assign(out, "add", x, y)
+
+        @staticmethod
+        def sub(x, y, out):
+            assign(out, "sub", x, y)
+
+    def divide(_seal, _native, _context, x, stride, _header, _path):
+        return make("divide", x, stride)
+
+    monkeypatch.setattr(packing, "_divide", divide)
+
+    def current():
+        query = make("query")
+        products = [make("dot", query, lane) for lane in range(channels)]
+        embedded = [make("embed", x) for x in products]
+        out, _, count = packing.interleave(
+            Seal, None, None, Evaluator, None, None, embedded, packing.DEGREE, None, None,
+            source_offset=0,
+        )
+        assert operations["galois"] == count
+        return out.expression
+
+    def proposed():
+        query = make("query")
+        frontier = []
+        for lane in range(channels):
+            x = make("dot", query, lane)
+            x = make("embed", x)
+            x = divide(None, None, None, x, packing.DEGREE, None, None)
+            h = channels
+            while h < packing.DEGREE:
+                x = make("add", x, make("galois", x, packing.DEGREE // h + 1))
+                h *= 2
+            frontier.append(x)
+        del query, x
+
+        h = channels // 2
+        while h:
+            for lane in range(h):
+                left, right = frontier[lane], frontier[lane + h]
+                frontier[lane] = frontier[lane + h] = None
+                shifted = make("shift", right, f"1x^{h}")
+                del right
+                total = make("add", left, shifted)
+                diff = make("sub", left, shifted)
+                del left, shifted
+                diff = make("galois", diff, packing.DEGREE // h + 1)
+                frontier[lane] = make("add", total, diff)
+                del total, diff
+            del frontier[h:]
+            h //= 2
+        return frontier[0].expression
+
+    expected = current()
+    assert peak == 3 * channels + channels // 2 + 4
+    assert not live
+    expected_ops = operations.copy()
+    operations.clear()
+    peak = 0
+    assert proposed() == expected
+    assert operations == expected_ops
+    assert peak == channels + 3
+    assert not live
 
 
 @pytest.mark.parametrize("change", [

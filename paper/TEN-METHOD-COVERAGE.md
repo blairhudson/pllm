@@ -496,6 +496,52 @@ The evaluator receives one label per input bit and decodes only its fresh output
 share. Independent base-OT evidence would require parties establishing their
 own correlations and is not present here. Ferret extension, authenticated OT
 transport, BFV circuit privacy, and trained QK execution are separate gates.
+
+Generated sparse source staging (`a6a830df`) matched the existing slice reader
+bit-for-bit. One descriptor read 240,384 BF16 tensor bytes, with a largest tensor
+read of 28,672 bytes and 480,768 bytes of FP32 arrays including gamma. Header
+bytes are tracked separately; kernel cache was not measured. The trained source
+path and resource policy are unchanged.
+
+For the 128-channel BFV K projection, each size-two ciphertext body is 128 KiB.
+The prior 448-body estimate counts lists alone at the first reduction barrier:
+128 products, 128 embedded LWE ciphertexts, 128 traced leaves and 64 results.
+Below are current and proposed evaluator owner counts for one row; key bodies,
+serialized copies, and allocator pools are separate.
+
+| Phase | Current | Proposed |
+| --- | --- | --- |
+| Projection | query + 128 products | query + traced prefix + one product |
+| Embedding | query + products + up to 128 embedded outputs | query + traced prefix + one product and its embedded output |
+| Trace | query + both 128-entry input lists + traced prefix + trace temporaries | query + traced prefix + input, Galois result and sum; at most 131 bodies |
+| First reduction level | 449 bodies at the level barrier, including query; 452 transient peak | retire query; reuse one 128-slot frontier; at most 130 bodies including pair temporaries |
+| Mask and send | query, products and packed output; prior reply can still be live | one packed output; release it after reply serialization |
+
+The current provider can also retain the previous row's packed reply until the
+next projection returns. The proposed schedule fuses each lane's
+product → extract/embed → RNS divide → trace, releasing each input at its last
+use. Reduce at strides 64, 32, …, 1 using the same `(j, j+h)` operands, shift,
+sum, difference and Galois element as the existing tree. Write the result into
+slot `j` only after detaching both inputs. Implementation can reuse the existing
+extract/embed, trace and pair operations with an owned leaf producer and one
+mutable frontier; no alternate tree or ciphertext batch is needed. The symbolic ownership test checks
+the exact ordered expression and operation counts against the existing reducer
+(767 Galois applications at width 128); logical peak falls from 452 to 131
+bodies (56.5 to 16.375 MiB), excluding a prior-row reply. This schedule is a
+control, not a change to the BFV path.
+
+Both roles still own 4.50 MiB of raw Galois key bodies during projection. The
+client additionally owns secret-key state and the serialized setup frame. The
+evaluator's per-lane RNS frame/load, 65,552-byte extracted LWE, serialization
+copies, Python objects and SEAL pools are outside the ciphertext body count.
+Released objects need not return pages to the OS; the control does not measure
+pool high-water marks or RSS. The release schedule leaves setup, one encrypted
+query, one masked reply and one terminal share per row unchanged in size and
+format. Terminal reconstruction still follows provider exit and owned
+retirement; the controller retains 512 bytes per role per row in terminal
+shares (5,120 bytes total). Native parity and noise measurements for the
+proposed schedule are pending implementation.
+
 Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
 head placement, and complete quality and lifecycle measurements remain missing.
 **Complete decoder: absent. Serving rank: unresolved.**
