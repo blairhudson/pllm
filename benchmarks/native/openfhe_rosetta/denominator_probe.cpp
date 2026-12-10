@@ -26,10 +26,6 @@ const std::vector<double> kThresholds{1.5, 2.0, 3.0, 0.0};
 const std::vector<double> kSlopeJumps{1.0 / 3.0, 1.0 / 6.0, 1.0 / 12.0, 0.0};
 
 struct Result {
-    Encrypted denominator;
-    Encrypted selectors;
-    Encrypted seed;
-    Encrypted reciprocal;
     Encrypted normalized;
     std::array<double, 3> switch_seconds;
 };
@@ -43,7 +39,7 @@ Encrypted sum_slots(const Context& context, const Encrypted& value) {
     return context->EvalAdd(pairs, context->EvalRotate(pairs, 2));
 }
 
-Result evaluate(const Context& context, const Encrypted& weights) {
+Result evaluate(const Context& context, const Encrypted& weights, std::vector<Encrypted>* diagnostics) {
     auto denominator = sum_slots(context, weights);
     auto thresholds = context->MakeCKKSPackedPlaintext(kThresholds, 1, denominator->GetLevel(), nullptr, kSlots);
     auto difference = context->EvalSub(denominator, thresholds);
@@ -64,17 +60,29 @@ Result evaluate(const Context& context, const Encrypted& weights) {
     const auto after_sign = Clock::now();
     auto selectors = context->EvalFHEWtoCKKS(lwe, kSlots, kSlots, 4, -1.0, 1.0);
     const auto after_return = Clock::now();
-    auto jumps = context->MakeCKKSPackedPlaintext(kSlopeJumps, 1, selectors->GetLevel(), nullptr, kSlots);
-    auto corrections = context->EvalMult(context->EvalMult(selectors, jumps), difference);
-    auto last_line = context->EvalAdd(context->EvalMult(denominator, -1.0 / 12.0), 7.0 / 12.0);
-    auto seed = context->EvalSub(last_line, sum_slots(context, corrections));
-    auto reciprocal = seed;
+    if (diagnostics) {
+        diagnostics->push_back(denominator);
+        diagnostics->push_back(selectors);
+    }
+    Encrypted reciprocal;
+    {
+        auto jumps = context->MakeCKKSPackedPlaintext(kSlopeJumps, 1, selectors->GetLevel(), nullptr, kSlots);
+        auto corrections = context->EvalMult(context->EvalMult(selectors, jumps), difference);
+        selectors.reset();
+        difference.reset();
+        auto last_line = context->EvalAdd(context->EvalMult(denominator, -1.0 / 12.0), 7.0 / 12.0);
+        reciprocal = context->EvalSub(last_line, sum_slots(context, corrections));
+    }
+    if (diagnostics)
+        diagnostics->push_back(reciprocal);
     for (unsigned i = 0; i < 2; ++i) {
         auto residual = context->EvalSub(2.0, context->EvalMult(denominator, reciprocal));
         reciprocal = context->EvalMult(reciprocal, residual);
     }
+    if (diagnostics)
+        diagnostics->push_back(reciprocal);
     auto normalized = context->EvalMult(weights, reciprocal);
-    return {denominator, selectors, seed, reciprocal, normalized,
+    return {normalized,
             {seconds(begin, after_forward), seconds(after_forward, after_sign), seconds(after_sign, after_return)}};
 }
 
@@ -139,7 +147,7 @@ void check_parameters_without_keys() {
                  "baseKS=32 baseG=2^18 digitsG=3 beta=128; no keys generated\n";
 }
 
-void run() {
+void run_synthetic(bool debug_opens) {
     std::vector<double> weights(kSlots);
     bool has_maximum = false;
     for (auto& weight : weights) {
@@ -175,7 +183,8 @@ void run() {
     plaintext.reset();
     weights.clear();
     const auto eval_begin = Clock::now();
-    const auto result = evaluate(context, input);
+    std::vector<Encrypted> diagnostics;
+    const auto result = evaluate(context, input, debug_opens ? &diagnostics : nullptr);
     const auto eval_end = Clock::now();
 
     std::cout << std::setprecision(17)
@@ -183,10 +192,8 @@ void run() {
     for (const auto duration : result.switch_seconds)
         std::cout << ' ' << duration;
     std::cout << '\n';
-    print_terminal(context, keys.secretKey, result.denominator);
-    print_terminal(context, keys.secretKey, result.selectors);
-    print_terminal(context, keys.secretKey, result.seed);
-    print_terminal(context, keys.secretKey, result.reciprocal);
+    for (const auto& ciphertext : diagnostics)
+        print_terminal(context, keys.secretKey, ciphertext);
     print_terminal(context, keys.secretKey, result.normalized);
 }
 }  // namespace
@@ -195,10 +202,13 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
             check_parameters_without_keys();
-        else if (argc == 1)
-            run();
+        else if (argc == 2 && std::string_view(argv[1]) == "--synthetic-terminal-only")
+            run_synthetic(false);
+        else if (argc == 2 && std::string_view(argv[1]) == "--synthetic-debug-opens")
+            run_synthetic(true);
         else
-            throw std::runtime_error("usage: pllm_openfhe_rosetta [--parameters-only]");
+            throw std::runtime_error(
+                "usage: pllm_openfhe_rosetta --parameters-only|--synthetic-terminal-only|--synthetic-debug-opens");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -22,8 +22,12 @@ STD128 BinFHE. The reverse switch homomorphically decrypts LWE using a CKKS
 encryption of the LWE secret. The in-process test gate exercises only an
 evaluator function without a secret-key argument; role isolation, key
 serialization, joint-key assumptions, and circuit privacy remain
-unqualified. One client opens five diagnostic ciphertexts after evaluation
-returns. Those openings are unsuitable for live deployment.
+unqualified. `--synthetic-debug-opens` opens the denominator, selectors,
+seed, reciprocal and normalized output after evaluation returns.
+`--synthetic-terminal-only` retains no diagnostic ciphertexts and opens
+only the normalized output. Both modes use synthetic weights and hold
+the two logical roles in one process. Both generate keys and require
+separate admission. No argument selects a key-generating mode by default.
 
 The clear oracle in `pllm.runtime.rosetta_segmented_reciprocal` separates
 the exact secant/Newton approximation budget (`1/24^4` absolute error)
@@ -149,12 +153,49 @@ separately can miss the intended cell by hundreds of cells. OpenFHE's
 they do not supply the odd-prime HomComp/phase-faithful index conversion
 from the [ROSETTA specification](../../../docs/plans/rosetta-reciprocal-round-trip.md).
 
-After admission, validate synthetic endpoint/interior and near-threshold
-cases first. Compare the terminal denominator with an independent sum,
-returned selector slots with the expected bits outside the phase margin,
-the seed and refined reciprocal with an exact clear circuit, and normalized
-weights with the direct clear softmax. Report each error separately with
-remaining RNS towers, scale, conversion timings, and resource readings.
-Only then bind the primitive to checkpoint-backed encrypted attention;
-the current client inputs are weights, not trained tokens or encrypted
-scores, and the probe has no KV state or token feedback.
+### Validation and role isolation gates
+
+After a separately admitted key-generating slot, start with a fixed
+synthetic cohort: interior denominators, values approaching 1 and 4
+within the four-positive-weight domain, and points bracketing 1.5, 2
+and 3 as well as their nominal CGGI boundaries at threshold minus
+1/64. Use an exact rational fixture oracle for the public sum, shifted
+selector bits and secant/refinement, and `w_i/sum(w)` for normalized
+output. Report selector mismatches outside the admitted phase margin,
+the ambiguity cases inside it, and normalized error separately.
+Check both synthetic modes on the same cohort; check that terminal-only
+emits exactly one ciphertext opening. For a word-level custody parity
+check, reuse the same authenticated key epoch and encrypted input in a
+version with isolated roles; compare ciphertext words before final
+client decryption. Separate executions with fresh keys only support
+numeric parity. Record towers, scale, timing, RSS and swaps alongside
+error. Synthetic diagnostics cannot serve as evidence of trained
+client/evaluator custody.
+
+For trained work, start an evaluator process without secret key
+handles, inherited client heap, or a decryption interface. Bind the
+channel to the context/manifest digest, role, request and fresh key
+epoch. Use authenticated transport for separate hosts; a local control
+can use a private bounded IPC channel with explicit peer/process
+ownership. Cap frames before allocating, accept each phase in order,
+and reject truncated or replayed requests before publishing a response.
+Transfer only encrypted input and authenticated evaluation material
+to the evaluator and only the terminal ciphertext back. The client
+decrypts once and computes metrics privately; no diagnostic opening can
+be requested on the evaluator channel. This IPC and checkpoint binding
+are not implemented by the probe.
+
+The current [packed-row planning quote](../../../docs/plans/lwe-row-storage.md)
+reserves 5.34 GiB process RSS with margin and 8.30 GiB combined host
+pressure before the model. It carries the context/NTT/RNS provision,
+64 MiB of CGGI monomials, 192 MiB runtime and allocator retention,
+128 MiB key-build scratch and 1856 MiB evaluator/terminal scratch
+from the dense quote. That is a single-process planning subtotal:
+role isolation may duplicate CKKS contexts/tables and allocator
+baselines. The next bound must include both roles, actual live tables
+and copies, transfer and queue overlap, and host cache. There is no
+resource credit yet for dropping the four diagnostic references.
+
+Only checkpoint-backed encrypted attention can establish trained
+coverage. Current inputs are weights; the probe has no trained tokens,
+encrypted scores, KV state or token feedback.
