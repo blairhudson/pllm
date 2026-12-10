@@ -124,11 +124,10 @@ def openfhe_refresh(executable, operands, *, resource_report, projected=False, p
     return np.frombuffer(reply, dtype="<f8").reshape(len(operands), SLOTS)
 
 
-def checkpoint_layer(path, tokens, *, full_attention=False):
-    """Stage local Qwen2.5-0.5B layer-0 attention tensors without loading the model."""
+def checkpoint_reader(path):
+    """Read bounded BF16 slices from the local Qwen2.5-0.5B checkpoint."""
     import sys
 
-    from pllm.runtime.rotary_coefficients import default_rotary_coefficients
     from pllm.runtime.safetensors_store import SafeTensorStore
 
     if sys.platform != "darwin":
@@ -154,6 +153,14 @@ def checkpoint_layer(path, tokens, *, full_attention=False):
         monitor.observe()
         return value
 
+    return config, read, monitor
+
+
+def checkpoint_layer(path, tokens, *, full_attention=False):
+    """Stage local Qwen2.5-0.5B layer-0 attention tensors without loading the model."""
+    from pllm.runtime.rotary_coefficients import default_rotary_coefficients
+
+    config, read, monitor = checkpoint_reader(path)
     inputs = np.concatenate([
         read("model.embed_tokens.weight", (151936, 896), slice(token, token + 1))
         for token in CHECKPOINT_TOKENS[:tokens]

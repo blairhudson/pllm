@@ -532,6 +532,28 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   49 MiB per phase. Only the client decrypts terminal outputs; Q/K/V and
   RoPE still enter as client-staged tensors for fixed tokens.
 
+  The [input RMSNorm probe](../../examples/benchmarks/qwen_ckks_rms_norm.py)
+  starts from encrypted embeddings for the same six checkpoint tokens.
+  It sums each width-896 row in a 1024-feature padded layout, adds the
+  checkpoint epsilon, and evaluates a degree-12 inverse RMS polynomial
+  using a fixed public energy interval and public gamma. The evaluator
+  neither receives nor opens row energy. RMSNorm uses nine levels
+  (11 towers in, two out). Refresh restores four towers, and a square
+  and rescale leaves three. Only the client opens the refreshed row and
+  its square. All 24,576 slots including padding met `5e-5` across
+  prefill and two decodes; worst signed and squared errors were `5.15e-6`
+  and `3.19e-6` against float64 RMSNorm on widened BF16 weights. The local
+  run took 68.48 s and sampled 5.56 GiB aggregate peak RSS with zero swap
+  growth. A prior attempt stopped at the swap-growth guard.
+
+  The fixture independently checks the public energy interval; arbitrary
+  prompts and BF16 activation rounding remain outside this result.
+  Refreshing the RMSNorm output restores enough depth for a projection,
+  but the qualified evaluator-centered attention path alone needs 25
+  Q/K towers. With one level for dense QKV, the unfused chain needs at least
+  35 input towers before any layout costs. A 35-tower Q chain alone exceeds
+  the current ring's 1747-bit security limit at the qualified 57-bit scale.
+
  In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted

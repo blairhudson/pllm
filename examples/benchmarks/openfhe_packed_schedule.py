@@ -10,10 +10,10 @@ from pllm.runtime.ckks_reference import sum_rotated
 
 
 class PackedSchedule:
-    def __init__(self, slots, input_towers, *, score_shift=False, value_towers=None):
+    def __init__(self, slots, input_towers, *, score_shift=False, value_towers=None, unary=False):
         self.encoder = SimpleNamespace(slot_count=lambda: slots)
         self.slots = slots
-        self.towers = [input_towers] * 3
+        self.towers = [input_towers] * (1 if unary else 3)
         if value_towers is not None:
             self.towers[2] = value_towers
         if score_shift:
@@ -42,6 +42,8 @@ class PackedSchedule:
         return self._append(6, value, 0, self.towers[value], self._coefficients(coefficients))
 
     def multiply_plain(self, value, coefficients):
+        if np.ndim(coefficients) == 0:
+            coefficients = np.full(self.slots, coefficients)
         return self._append(3, value, 0, self.towers[value] - 1, self._coefficients(coefficients))
 
     def _coefficients(self, coefficients):

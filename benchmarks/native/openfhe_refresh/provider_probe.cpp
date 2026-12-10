@@ -450,6 +450,7 @@ Ciphertext<DCRTPoly> read_refresh_ciphertext(std::istream& wire, const CryptoCon
 constexpr uint32_t entry_towers = 2;
 constexpr uint32_t packed_input_towers = 16;
 constexpr uint32_t packed_input_count = 3;
+constexpr uint32_t unary_input_towers = 11;
 constexpr uint32_t max_packed_operations = 128;
 constexpr uint32_t max_live_packed_values = 24;
 
@@ -509,11 +510,12 @@ bool is_binary(PackedOp op) {
 
 PackedPlan read_packed_plan(std::istream& wire, const CryptoContext<DCRTPoly>& context,
                             const std::vector<uint32_t>& indices, uint32_t slots, uint32_t retained_ciphertexts,
-                            const PackedBlock& block) {
+                            const PackedBlock& block, bool unary = false) {
     const auto count = read_u16(wire);
     const auto operation_cap = block.evaluator_centered ? 144 : max_packed_operations;
     require(count > 0 && count <= operation_cap, "packed plan operation limit exceeded");
-    std::vector<uint32_t> towers{block.score_towers(), block.score_towers(), block.value_towers()};
+    auto towers = unary ? std::vector<uint32_t>{unary_input_towers}
+                        : std::vector<uint32_t>{block.score_towers(), block.score_towers(), block.value_towers()};
     if (block.heads && !block.evaluator_centered) {
         towers.push_back(PackedBlock::shift_towers);
     }
@@ -713,7 +715,19 @@ uint32_t terminal_towers(bool reduced) {
     return reduced ? 4 : 3;
 }
 
-char packed_admission(std::size_t phases, bool resident_kv, const PackedBlock& block) {
+std::size_t packed_output_count(const PackedBlock& block, bool unary) {
+    return block.heads ? block.outputs() : (unary ? 2 : 1);
+}
+
+uint32_t packed_output_towers(bool reduced, const PackedBlock& block, bool unary, std::size_t index) {
+    const auto signed_tiles = block.heads ? block.tiles() : static_cast<uint32_t>(unary);
+    return terminal_towers(reduced) + (index % packed_output_count(block, unary) < signed_tiles);
+}
+
+char packed_admission(std::size_t phases, bool resident_kv, const PackedBlock& block, bool unary) {
+    if (unary) {
+        return 80 + phases;
+    }
     if (block.evaluator_centered) {
         return 40 + block.heads * 2 + block.groups;
     }
@@ -727,7 +741,7 @@ bool valid_refresh_schedule(std::size_t phases, bool packed_inputs, bool residen
 
 void refresh_client(const double* inputs, double* decoded, int send, int receive, bool reduced,
                     int32_t projection_rotation, bool packed_inputs, bool resident_kv, std::size_t phases,
-                    const PackedBlock& block) {
+                    const PackedBlock& block, bool unary) {
     require_refresh_memory_limit(false, reduced);
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
     const auto context = prepare_refresh_context(true, reduced);
@@ -737,7 +751,7 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
         // A buffered read can wait for ciphertext bytes that are only written
         // after the client has seen this one-byte admission response.
         char admitted = 0;
-        require(read(receive, &admitted, 1) == 1 && admitted == packed_admission(phases, resident_kv, block),
+        require(read(receive, &admitted, 1) == 1 && admitted == packed_admission(phases, resident_kv, block, unary),
                 "evaluator did not admit the packed plan");
     }
     const auto keys = context->KeyGen();
@@ -752,6 +766,10 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     };
     const double* block_input = inputs;
     for (std::size_t phase = 0; phase < phases; ++phase) {
+        if (unary) {
+            encrypt_operand(inputs + phase * slots, unary_input_towers);
+            continue;
+        }
         if (block.heads) {
             const auto emit = [&](uint32_t towers) {
                 encrypt_operand(block_input, towers);
@@ -802,12 +820,12 @@ void refresh_client(const double* inputs, double* decoded, int send, int receive
     std::ifstream reply("/dev/fd/" + std::to_string(receive), std::ios::binary);
     require(reply.is_open(), "could not open refresh reply pipe");
     require(close(receive) == 0, "could not close original refresh reply descriptor");
-    const auto outputs_per_phase = block.heads ? block.outputs() : 1;
+    const auto outputs_per_phase = packed_output_count(block, unary);
     const auto outputs = phases * outputs_per_phase;
     for (std::size_t i = 0; i < outputs; ++i) {
         // Block mode returns the signed residual and its square as two
         // terminal outputs. Neither is opened before the evaluator finishes.
-        const auto towers = terminal_towers(reduced) + (block.heads && i % outputs_per_phase < block.tiles());
+        const auto towers = packed_output_towers(reduced, block, unary, i);
         const auto ciphertext = read_refresh_ciphertext(reply, context, keys.secretKey->GetKeyTag(),
                                                         towers, slots);
         Plaintext plaintext;
@@ -888,7 +906,7 @@ void evaluate_packed_block(const CryptoContext<DCRTPoly>& context, const PackedB
 }
 
 void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
-                       bool resident_kv, std::size_t phases, const PackedBlock& block) {
+                       bool resident_kv, std::size_t phases, const PackedBlock& block, bool unary) {
     using Clock = std::chrono::steady_clock;
     const auto setup_start = Clock::now();
     require_refresh_memory_limit(true, reduced);
@@ -904,15 +922,15 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         plans.reserve(phases);
         for (uint32_t phase = 0; phase < phases; ++phase) {
             // Reserve the residual, held replies and (if resident) raw K/V and anchor.
-            const auto retained_ciphertexts = 1 + phase + (resident_kv ? 3 : 0);
+            const auto retained_ciphertexts = unary ? 2 * phase : 1 + phase + (resident_kv ? 3 : 0);
             plans.push_back(read_packed_plan(plan, context, indices, slots, block.heads ? 2 : retained_ciphertexts,
-                                              block));
+                                             block, unary));
         }
         if (block.heads) {
             block_diagonals = read_block_diagonals(plan, block, context, indices);
         }
         pllm::openfhe::require_end_of_key_stream(plan);
-        require(static_cast<bool>(std::cout.put(packed_admission(phases, resident_kv, block)).flush()),
+        require(static_cast<bool>(std::cout.put(packed_admission(phases, resident_kv, block, unary)).flush()),
                 "could not admit the packed plan");
     }
     context->EvalBootstrapPrecompute(slots);
@@ -926,7 +944,7 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     const auto setup_seconds = std::chrono::duration<double>(Clock::now() - setup_start).count();
     const bool projected = projection_rotation != 0;
     std::vector<double> evaluation_seconds(phases);
-    const auto outputs_per_phase = block.heads ? block.outputs() : 1;
+    const auto outputs_per_phase = packed_output_count(block, unary);
     std::vector<Ciphertext<DCRTPoly>> results(phases * outputs_per_phase);
     std::vector<ResidentKV> block_cache(block.groups);
     Ciphertext<DCRTPoly> cached_key, cached_value, negative_anchor;
@@ -937,6 +955,15 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
         return input;
     };
     for (std::size_t phase = 0; phase < phases; ++phase) {
+        if (unary) {
+            const auto started = Clock::now();
+            const auto output = evaluate_packed_plan(context, plans[phase], {read_packed_input(unary_input_towers)});
+            auto refreshed = refresh_ciphertext(context, output, true);
+            results[phase * outputs_per_phase + 1] = square_rescaled(context, refreshed);
+            results[phase * outputs_per_phase] = std::move(refreshed);
+            evaluation_seconds[phase] = std::chrono::duration<double>(Clock::now() - started).count();
+            continue;
+        }
         if (block.heads) {
             const auto started = Clock::now();
             evaluate_packed_block(context, block, plans[phase], block_diagonals, block_cache, phase,
@@ -998,7 +1025,7 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
     Context::ClearEvalAutomorphismKeys(refresh_pipe_tag);
     Context::ClearEvalMultKeys(refresh_pipe_tag);
     for (std::size_t i = 0; i < results.size(); ++i) {
-        const auto towers = terminal_towers(reduced) + (block.heads && i % outputs_per_phase < block.tiles());
+        const auto towers = packed_output_towers(reduced, block, unary, i);
         write_refresh_ciphertext(std::cout, context, results[i], towers, slots);
     }
     require(static_cast<bool>(std::cout.flush()), "could not finish refresh reply");
@@ -1020,12 +1047,14 @@ void refresh_evaluator(bool reduced, int32_t projection_rotation, int plan_fd,
                 + block.groups * frame_bytes(block.value_towers())
                 + (block.head_inputs() - 1) * block.heads * frame_bytes(PackedBlock::shift_towers)
                 + block.tiles() * frame_bytes(entry_towers)
-            : packed_input_count * frame_bytes(packed_input_towers) + frame_bytes(entry_towers);
+            : (unary ? frame_bytes(unary_input_towers)
+                     : packed_input_count * frame_bytes(packed_input_towers) + frame_bytes(entry_towers));
         const auto anchors = block.heads ? block.anchors() : static_cast<uint32_t>(resident_kv);
         const auto anchor_bytes = anchors * frame_bytes(block.score_towers());
-        const auto result_bytes = frame_bytes(terminal_towers(reduced));
-        const auto download = block.heads
-            ? block.tiles() * (result_bytes + frame_bytes(terminal_towers(reduced) + 1)) : result_bytes;
+        uint64_t download = 0;
+        for (std::size_t i = 0; i < outputs_per_phase; ++i) {
+            download += frame_bytes(packed_output_towers(reduced, block, unary, i));
+        }
         std::cerr << "refresh operator ciphertext bytes: prefill_upload=" << request_bytes + anchor_bytes
                   << " decode_upload_per_step=" << request_bytes << " decode_steps=" << phases - 1
                   << " download_per_phase=" << download << '\n';
@@ -1220,22 +1249,26 @@ extern "C" int pllm_openfhe_check_residual(
 extern "C" int pllm_openfhe_refresh_client(
     const double* inputs, std::size_t input_words, double* output, std::size_t output_words,
     int send, int receive, bool reduced, int32_t projection_rotation, bool packed_inputs,
-    bool resident_kv, std::size_t phases, uint32_t heads, uint32_t groups, bool evaluator_centered) noexcept {
+    bool resident_kv, std::size_t phases, uint32_t heads, uint32_t groups, bool evaluator_centered, bool unary) noexcept {
     const auto slots = reduced ? refresh_smoke_slots : refresh_slots;
-    const auto vectors = projection_rotation != 0 || packed_inputs ? 4 : 2;
+    const auto vectors = unary ? 1 : (projection_rotation != 0 || packed_inputs ? 4 : 2);
     const PackedBlock block{heads, groups, evaluator_centered};
+    if (unary && (!packed_inputs || resident_kv || reduced || projection_rotation || heads)) {
+        return 1;
+    }
     if (heads ? (!block.valid() || !resident_kv || reduced || projection_rotation || phases != two_decode_phases)
               : (groups != 0 || evaluator_centered)) {
         return 1;
     }
     if (!valid_refresh_schedule(phases, packed_inputs, resident_kv) || inputs == nullptr || output == nullptr ||
         input_words != (heads ? block.inputs(phases) : vectors * phases + resident_kv) * slots ||
-        output_words != phases * (heads ? block.outputs() : 1) * slots || send <= 2 || receive <= 2 || send == receive) {
+        output_words != phases * packed_output_count(block, unary) * slots ||
+        send <= 2 || receive <= 2 || send == receive) {
         return 1;
     }
     try {
         refresh_client(inputs, output, send, receive, reduced, projection_rotation, packed_inputs, resident_kv, phases,
-                       block);
+                       block, unary);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
@@ -1247,13 +1280,15 @@ extern "C" int pllm_openfhe_refresh_client(
 
 extern "C" int pllm_openfhe_refresh_evaluator(
     bool reduced, int32_t projection_rotation, int plan_fd, bool resident_kv, std::size_t phases,
-    uint32_t heads, uint32_t groups, bool evaluator_centered) noexcept {
+    uint32_t heads, uint32_t groups, bool evaluator_centered, bool unary) noexcept {
     try {
         const PackedBlock block{heads, groups, evaluator_centered};
         require(heads ? (block.valid() && resident_kv && !reduced && !projection_rotation && phases == two_decode_phases)
                       : groups == 0 && !evaluator_centered, "invalid packed attention block");
+        require(!unary || (plan_fd >= 0 && !resident_kv && !reduced && !projection_rotation && !heads),
+                "invalid unary packed plan");
         require(valid_refresh_schedule(phases, plan_fd >= 0, resident_kv), "invalid refresh phase schedule");
-        refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv, phases, block);
+        refresh_evaluator(reduced, projection_rotation, plan_fd, resident_kv, phases, block, unary);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

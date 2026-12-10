@@ -84,6 +84,7 @@ def test_resident_refresh_requires_backend_owned_state(monkeypatch):
         ((5, 0, 5), b"packed rotation needs another key", ()),
         ((0, 0, 1), b"packed output did not reach the refresh entry", ()),
         ((0, 0, 1), b"packed output did not reach the refresh entry", ("--resident-kv",)),
+        ((0, 0, 1), b"invalid packed right operand", ("--unary-packed",)),
     ],
 )
 def test_packed_plan_rejects_unadmitted_arithmetic_before_ack(step, error, flags):
@@ -103,6 +104,30 @@ def test_packed_plan_rejects_unadmitted_arithmetic_before_ack(step, error, flags
     assert result.returncode != 0
     assert result.stdout == b""
     assert error in result.stderr
+
+
+@pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")
+def test_unary_rms_norm_at_energy_endpoints():
+    import numpy as np
+
+    from examples.benchmarks.openfhe_refresh_roles import run_roles
+    from examples.benchmarks.qwen_ckks_rms_norm import HIDDEN, INPUT_GAIN, normalization_fixture
+
+    epsilon = 1e-6
+    energy = np.array([0.500001, 1.999999, 1.25, 0.75, 1.75, 0.6])
+    features = np.arange(HIDDEN)
+    signs = np.where(features % 2, 1, -1)
+    rows = np.sqrt(energy / INPUT_GAIN**2 - epsilon)[:, None] * signs
+    gamma = np.linspace(-1, 1, HIDDEN)
+    fixture, plan, expected = normalization_fixture(rows, gamma, epsilon)
+    output = run_roles(Path(os.environ["PLLM_OPENFHE_PROBE"]).resolve(), fixture, packed_plan=plan,
+                       unary=True, two_decodes=True)
+    actual = np.frombuffer(output, dtype="<f8").reshape(expected.shape)
+    np.testing.assert_allclose(actual, expected, atol=5e-5, rtol=0)
+
+    rows[-1] *= 2
+    with pytest.raises(ValueError, match="exceeds the public CKKS RMSNorm energy profile"):
+        normalization_fixture(rows, gamma, epsilon)
 
 
 @pytest.mark.skipif(not os.environ.get("PLLM_OPENFHE_PROBE"), reason="requires the standalone OpenFHE probe")

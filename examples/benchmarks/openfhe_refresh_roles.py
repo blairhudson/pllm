@@ -18,6 +18,8 @@ REFRESH_RSS_CAP = 8 * GiB
 REFRESH_HOST_RESERVE = GiB
 BLOCK_SCORE_TOWERS = 25
 BLOCK_VALUE_TOWERS = 6
+UNARY_INPUT_TOWERS = 11
+MAX_PACKED_VALUES = 24
 # The wide plan allows 240 live RNS towers versus 206 in the measured
 # baseline block. Round the 34 MiB delta up for wider operation scratch.
 BLOCK_WIDE_WORKING_ALLOWANCE = 64 << 20
@@ -184,7 +186,8 @@ def _collect(client, evaluator, fixture, deadline, monitor):
 
 
 def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed_plan=None, resident_kv=False,
-              two_decodes=False, attention_block=None, evaluator_centered=False, timeout=90, resource_report=None):
+              two_decodes=False, attention_block=None, evaluator_centered=False, unary=False, timeout=90,
+              resource_report=None):
     """Return plaintext only after both roles have retired successfully."""
     mode = ["--reduced"] if reduced else []
     if projection_rotation is not None:
@@ -221,6 +224,12 @@ def run_roles(probe, fixture, *, reduced=False, projection_rotation=None, packed
         retained_bytes = (cache_towers + heads // 2 * (3 * (4 + 3) + 2) + 8 * 3) << 20
         if evaluator_centered:
             retained_bytes += BLOCK_WIDE_WORKING_ALLOWANCE
+    if unary:
+        if packed_plan is None or resident_kv or attention_block is not None:
+            raise ValueError("unary operator requires its own packed plan")
+        mode.append("--unary-packed")
+        # Bound all live plan values by the largest input basis.
+        retained_bytes = MAX_PACKED_VALUES * UNARY_INPUT_TOWERS << 20
     evaluator_cmd = [str(probe), "refresh-evaluator-v1", *mode]
     swapouts = None
     monitor = None
