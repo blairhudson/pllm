@@ -1071,22 +1071,23 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   neither uniform trained score/denominator bounds nor per-node
   CKKS error or uniform residual error; it cannot fill these inputs.
 
-  **Executable next gate: ideal public-model screen only.** This
+  **Public-model screen (ideal residual only).** This
   separate diagnostic intentionally uses zero upstream inflation. A
   `not-certified` result means the box enclosure cannot establish the
   frozen range; it does not establish that any actual row violates it.
   A `fits-ideal` result reports only the lower bound on global residual
   L2 error margin available to a future proof. Neither outcome changes
-  trained admission or qualifies CKKS/terminal error. Once separately
-  authorized, verify the isolated controller import and its installed
+  trained admission or qualifies CKKS/terminal error. The frozen run
+  verified the isolated controller imports and installed
   resource-observer `pllm/_native.abi3.so` SHA-256
   `3c85c3f22afbc3dc6734fc771b0a0fc781d38eb5e61badeefb3295d59a00659f`
-  before invoking once:
+  before invoking once with the absolute Python path from the existing
+  environment. From the frozen checkout with `PYTHON_BIN` set to that path:
 
   ```sh
   HF_HUB_OFFLINE=1 UV_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
     PYTHONPATH="$PWD/python:$PWD" timeout -k 10s 300s \
-    .venv/bin/python -u -m examples.benchmarks.openfhe_post_rms_ideal_screen \
+    "$PYTHON_BIN" -u -m examples.benchmarks.openfhe_post_rms_ideal_screen \
     --checkpoint "$LOCAL_PINNED_QWEN_SNAPSHOT"
   ```
 
@@ -1102,8 +1103,103 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   live host observations (2,894,798,112 B launch, 1 GiB ongoing, 8 GiB
   sampled aggregate RSS, normal pressure and zero swap growth). Both
   descriptors retire before the report is staged in memory; fresh final
-  acceptance and monitor join precede the single stdout report. No
-  checkpoint payload has been accessed for this gate yet.
+  acceptance and monitor join precede the single stdout report.
+
+  Frozen commit `b7f193562d2958c1c4644ef86915c4b74720bd1f`, tree
+  `c773cf6abd988b74b4de612ed44269365f17773e`: the verified 151,936-entry
+  scan exited 0 with **`not-certified`**, scaled enclosure
+  `[0.00025599999999999993, 0.7052141270091181]` against `[0.5, 2.0]`.
+  The ideal upper bound fits; the lower certificate reaches the
+  epsilon-only floor. This says nothing about whether any actual row
+  violates the range. No positive upstream error margin was established.
+  The run took 98.20 s with `/usr/bin/time -l` maximum RSS 156,663,808 B.
+  Preflight had 55,370,924,032 B scratch free and
+  11,263,557,632–11,275,763,712 B available headroom. Post-retirement
+  headroom was 11,574,050,816 B. Pressure was normal at preflight and
+  retirement; swap used (2,294,087,680 B) and cumulative Swapouts
+  (92,303,281 pages) were unchanged at those observations. In-run
+  resource acceptance passed; the aggregate-only report does not
+  expose sampled minimum headroom. The isolated checkout was removed
+  and no screen or probe remained. Log:
+  `target/openfhe-v1.6.1/ideal-screen-bound-b7f19356.log`.
+  No unchanged retry.
+
+  **Tighter public-only lower certificate audit.** Let `s_i` be the
+  skip, `v_j` the shared V for vocabulary entry `j`, and `O_h` the
+  two output blocks. For each `i` find a nonzero direction `d_i`.
+  For a verified upper bound `D_i >= ||d_i||₂`, the ideal residual
+  has norm at least
+  `max(0, (d_i·s_i + sum_h min_j (O_hᵀd_i)·v_j) / D_i)`.
+  This uses the true projected V hulls instead of their coordinate
+  boxes; each head may still choose different convex weights. Without
+  the self constraint, optimizing unit directions gives the
+  distance of the shifted Minkowski sum from zero when the distance
+  is positive. Solver directions are proposals only: a verifier
+  recomputes all support minima, skip products and direction norms
+  with outward rounding, refusing nonfinite arithmetic. Exact
+  generated witness: with zero skip, shared V points `(1,0)` and `(0,1)`,
+  and both O blocks `I/2`, the box contains zero, while direction
+  `(1,1)` proves norm at least `1/sqrt(2)`.
+
+  Causal self inclusion further restricts each head. For a row at
+  position `t` (zero-based), if `score_other-score_self <= Δ_h(t)`
+  uniformly, the self weight is at least
+  `α_h(t) = 1/(1 + t exp(Δ_h(t)))`. In each directional minimum,
+  replace `m_h` by `m_h + α_h(t) ((O_hᵀd_i)·v_i - m_h)`.
+  This improves the bound only where self projects strictly above
+  the support minimum. A uniform score interval supplies a gap
+  bound; a sharper one can target the score difference directly.
+  Bound exact scores using the pinned Q/K biases and weights, input
+  normalization, position-specific RoPE, score scale and the
+  signed self term. A generic norm bound gives
+  `Δ <= 2 Qmax Kmax / sqrt(64)`; a large gap makes the improvement
+  negligible. Any ideal score gap used here is separate from the
+  approximate softmax and CKKS error proof above. In an exact
+  generated two-token example with equal logits, skip `1`, self V
+  `0`, other V `−1`, and both O blocks `1/2`, the free hull gives
+  lower bound zero and the self constraint raises it to `1/2`.
+  If both entries instead repeat the token with skip `1` and V
+  `−1`, the residual is exactly zero even with self inclusion.
+  These witnesses use rational values, with unused coordinates
+  zero; they establish possibility, not trained geometry.
+
+  **Necessary condition and cost.** For every public token allowed
+  in an all-equal causal prefix, the exact residual is
+  `s_i + (O_0 + O_1) v_i`, regardless of Q/K scores. The first
+  causal row has the same property. Any certificate over the full
+  vocabulary and all causal prefixes must therefore put every such
+  norm in `[0.4998719836…, 0.9999359980…]` even for zero upstream
+  error; for a positive **uniform L2 error budget** the endpoints
+  move inward by that budget. A directed check of this necessary
+  condition adds only `N` self projections/norms to the existing
+  streaming V pass. It needs neither an all-pairs scan nor any
+  selected prompt rows. An outward interval lying wholly outside
+  proves a failure of the public domain condition; an interval that
+  straddles an endpoint is inconclusive. No pinned check was
+  performed in this audit.
+
+  At pinned size, direct two-head support for one direction per
+  skip requires `2*N²` 64-wide dots (46.17 billion dots,
+  2.95 trillion dot terms), before search or outward rounding.
+  A fixed bank of `K` shared directions reduces verification to
+  `2*K*N` 64-wide support dots plus `K*N` 128-wide skip dots and
+  self corrections; it may miss separating directions. Exhaustive
+  QK bounds are likewise quadratic per allowed position pair
+  (15 strictly earlier pairs across six positions). Prefer a
+  streamed necessary-condition check and a small public direction
+  bank only if further work is justified. Any future prover must
+  bind the exact source digests and descriptor custody, vocabulary
+  and repetition rules, causal and padding geometry, slice and
+  RoPE/score parameters, and verifier arithmetic and direction
+  selection; publish only global status and bounds. No such
+  attestation exists for this trained slice.
+
+  Pause this trained continuation branch. Neither extra geometric
+  precision nor causal self weighting can repair a failed exact
+  repeated-token condition. Even an ideal fit would still require a
+  uniform upstream CKKS residual error proof within the verified
+  margin and the independent composed `5e-5` terminal error proof.
+  Keep the trained profile and resource contracts unchanged.
 
   Staging and native evaluation are sequential and use separate workload
   quotes. A generated clear fixture with the exact geometry and packed
