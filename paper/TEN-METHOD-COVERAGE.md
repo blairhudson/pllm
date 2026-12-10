@@ -2277,9 +2277,8 @@ cohorts before taking a lane endpoint, and applies the existing exact
 floor before K readiness/append or Q readiness/grouped multiply. A
 late Q refusal clears its accumulator, cancels remaining preprocessing
 and closes the peer without replacing earlier KV. The generated
-success/fault test definitions stub BFV and lift, exercise real
-exact-floor dealer/peer/compute/KV paths, and compare only retired
-terminal scores; they were not run during the FuseFSS exclusive window.
+success/fault tests stub BFV and lift, exercise real exact-floor
+dealer/peer/compute/KV paths, and compare only retired terminal scores.
 
 **Ordered BFV transport extension (source only).** The owned K adapter
 now admits one full-word matrix and derives the two immutable weight
@@ -2318,8 +2317,25 @@ adapters to the exact-floor owners, plus a separate 1,536-code
 projection-only oracle arm and live resource quote. The composed arm
 must retire both owners before its terminal score opening and retire
 on transport refusal without committing the failed row or emitting
-scores. The transport tests and the stubbed floor25 consumer tests
-were deferred during the FuseFSS exclusive window.
+scores.
+
+**Lightweight validation after FuseFSS released the slot.** The first
+passes exposed and corrected an indentation error in the K provider
+loop, an old private helper reference after moving the BFV certificate
+helper, and fixtures that indexed the already flat activation planes.
+The following selection passed **186 tests** (7 native opt-ins
+skipped, 23 HE cases deselected). It includes both stubbed floor25
+arms, ordered K/Q delivery and refusal controls, and the prior
+one-limb parity, transport and retirement controls. No real BFV,
+native lift, or checkpoint was exercised.
+
+```sh
+env PLLM_TEST_BUMBLEBEE_NATIVE_LIFT=0 PLLM_TEST_BUMBLEBEE_NATIVE_Q=0 \
+  OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+  VECLIB_MAXIMUM_THREADS=1 .venv/bin/python -m pytest -q --tb=short -m 'not he' \
+  tests/test_qwen_bumblebee_trained_key.py tests/test_qwen_bumblebee_query_rope.py \
+  tests/test_qwen_bumblebee_share_handoff.py
+```
 
 Reproduce the generated aggregate with the verified isolated Python:
 

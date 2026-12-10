@@ -386,7 +386,7 @@ def radix_q_delivery():
     projection, _, _ = wide.admit_radix(*identity, weights, bias, key.SCHEDULE[-1], book, heads=HEADS)
     keys = tuple(wide.admit_radix(*identity, k_weights, k_bias, step, book, heads=key.HEADS)[0]
                  for step in key.SCHEDULE)
-    digits = tuple(wide._freeze_array(plane[0]) for plane in book.encode(rows[-1:]))
+    digits = tuple(wide._freeze_array(plane) for plane in book.encode(rows[-1:]))
     from examples.benchmarks.qwen_bumblebee_share_handoff import WideQueryPlan
 
     return WideQueryPlan(keys, projection, len(keys)), weights, digits

@@ -650,7 +650,7 @@ def _provider(connection, terminal, schedule, *, pack_owned=None, consume=None, 
         if limbs is None:
             limbs = (None,) * len(schedule)
         for row, ((phase, position), limb) in enumerate(zip(schedule, limbs, strict=True)):
-        request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES,
+            request = _receive(connection, PREFIX.size + linear.SHARE_HEADER_LIMIT + coefficient.CIPHERTEXT_BYTES,
                                resources)
             query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES, limb)
             final = radix and row == len(schedule) - 1

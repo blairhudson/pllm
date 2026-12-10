@@ -2019,13 +2019,13 @@ def test_generated_radix_signed_carry_and_bfv_refusal(monkeypatch):
     assert digits[0].tolist() == [-127, 127, -127, -127, 127]
     assert digits[1].tolist() == [-127, -1, 0, 1, 127]
     weight_digits = tuple(digit.astype(np.int64) for digit in wide._radix_digits(weights))
-    bounds = precision._radix_dot_bounds(weight_digits)
+    bounds = wide.radix_dot_bounds(weight_digits)
     actual, = precision._radix_dot_words(digits, weight_digits, bounds)
     assert actual == sum(int(a) * int(w) for a, w in zip(activation, weights[0], strict=True))
     assert actual < 0
     monkeypatch.setattr(trained, "MODULUS", 2 * max(map(max, bounds)) - 1)
     with pytest.raises(wide.PublicWideRefusal, match="signed BFV range"):
-        precision._radix_dot_bounds(weight_digits)
+        wide.radix_dot_bounds(weight_digits)
 
 
 def test_generated_qk_score_rejects_wrong_unit_and_signed_gap():
@@ -2288,7 +2288,7 @@ def test_generated_radix_k_transport_binding():
     for row, step in zip(x, trained.SCHEDULE, strict=True):
         binding, _, _ = wide.admit_radix(b"p" * 32, b"s" * 32, b"r" * 32, weights, bias, step,
                                         book, heads=trained.HEADS)
-        digits = tuple(wide._freeze_array(plane[0]) for plane in book.encode(row[None]))
+        digits = tuple(wide._freeze_array(plane) for plane in book.encode(row[None]))
         rows.append((binding, digits))
     bindings, products, inputs, schedule = trained._radix_k_schedule(weights, rows)
     assert len(products) == len(inputs) == len(schedule) == 20
