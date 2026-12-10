@@ -28,6 +28,7 @@ MODULUS = linear.MODULUS
 TARGET, SHIFT = Fraction(1, 4096), 20
 DECODE = 4
 WIRE_BYTES = dict(zip((None, *BLOCKS), (135265, 135265, 135267, 135267, 135266), strict=True))
+WIDE_FRAME_BYTES = 676615
 NOISE = struct.Struct("!4I")
 ROLE_BYTES = WIDTH * linear.SHARE_DTYPE.itemsize
 
@@ -153,24 +154,26 @@ def test_generated_query_admission_rejects_bad_shape_scale_and_wrap(generated_qu
         _plan(values["weights"], values["scales"], values["activation"], values["bias"], tuple(range(5)))
 
 
-def _decode_header(block):
+def _decode_header(block, operation=None):
     first, count = (0, WIDTH) if block is None else block
     return {
         "kind": "q_query" if block is None else "q_reply",
         "position": DECODE, "heads": HEADS, "head_dim": DIM,
         "first_lane": first, "lanes": count, "first_coefficient": 0,
+        **({"operation": operation, "phase": "decode"} if operation is not None else {}),
     }
 
 
-def _decode_payload(wire, block):
+def _decode_payload(wire, block, operation=None):
     frame = decode_frame(wire, max_header=linear.SHARE_HEADER_LIMIT, max_payload=coefficient.CIPHERTEXT_BYTES)
-    if (len(wire) != WIRE_BYTES[block] or frame.header != _decode_header(block)
+    if ((operation is None and len(wire) != WIRE_BYTES[block])
+            or frame.header != _decode_header(block, operation)
             or len(frame.payload) != coefficient.CIPHERTEXT_BYTES):
         raise FrameError(f"generated decode Q block does not match lane interval {block}")
     return frame.payload
 
 
-def _decode_replies(receive):
+def _decode_replies(receive, operation=None):
     # Require the whole framed cohort before decrypting any block. Only masked
     # serialized replies are retained here; native ciphertexts load one at a time.
     wires = []
@@ -179,7 +182,17 @@ def _decode_replies(receive):
             wires.append(receive())
         except EOFError as exc:
             raise EOFError(f"missing generated Q block at lane {first}") from exc
-    return [_decode_payload(wire, block) for wire, block in zip(wires, BLOCKS, strict=True)]
+    return [_decode_payload(wire, block, operation) for wire, block in zip(wires, BLOCKS, strict=True)]
+
+
+def test_generated_wide_q_decode_binding():
+    operation = b"q" * 32
+    payload = bytes(coefficient.CIPHERTEXT_BYTES)
+    wires = [encode_frame(_decode_header(block, operation), payload) for block in BLOCKS]
+    assert _decode_replies(iter(wires).__next__, operation) == [payload] * len(BLOCKS)
+    with pytest.raises(FrameError, match="lane interval"):
+        _decode_replies(iter(wires).__next__, b"r" * 32)
+    assert sum(len(wire) for wire in wires) + len(encode_frame(_decode_header(None, operation), payload)) == WIDE_FRAME_BYTES
 
 
 @pytest.mark.parametrize("fault", [None, "missing", "swapped"])
@@ -214,10 +227,12 @@ def test_generated_q_decode_cohort(fault):
         assert _decode_replies(receive) == [payload] * len(BLOCKS)
 
 
-def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None):
+def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None, operation=None):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
+    if operation is not None and (terminal is not None or consume is None):
+        raise ValueError("raw Q BFV requires a role-local provider sink")
     with peer, terminal if terminal is not None else nullcontext(), TemporaryDirectory(prefix="bumblebee-q-provider-") as scratch:
         path = Path(scratch)
         parameters = coefficient.load_frame(
@@ -229,7 +244,7 @@ def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None):
             seal.GaloisKeys(), context, coefficient._receive(peer, coefficient.GALOIS_BYTES),
             path / "keys", coefficient.GALOIS_BYTES,
         )
-        query = _decode_payload(coefficient._receive(peer, coefficient.CIPHERTEXT_BYTES), None)
+        query = _decode_payload(coefficient._receive(peer, coefficient.CIPHERTEXT_BYTES), None, operation)
         masks = np.empty((1, WIDTH), dtype=np.int64)
         pending = None
         for block in BLOCKS:
@@ -240,7 +255,7 @@ def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None):
             )
             body = coefficient.save_frame(packed, path / "reply", coefficient.CIPHERTEXT_BYTES)
             del packed
-            wire = encode_frame(_decode_header(block), body)
+            wire = encode_frame(_decode_header(block, operation), body)
             if fault == "missing" and block == BLOCKS[-1]:
                 return
             if fault == "swapped" and block == BLOCKS[-2]:
@@ -252,16 +267,18 @@ def _decode_provider(peer, terminal, weights, rotation, fault, *, consume=None):
                 return
         if not peer.poll(linear.TIMEOUT) or peer.recv_bytes(1) != b"\x01":
             raise RuntimeError("client did not accept the Q cohort")
-        rotated = linear._rotate_codes(masks, *rotation).astype(linear.SHARE_DTYPE)
+        rotated = (masks if operation is not None else linear._rotate_codes(masks, *rotation)).astype(linear.SHARE_DTYPE)
         if consume is None:
             terminal.send_bytes(rotated.tobytes())
         else:
             return consume(rotated)
 
 
-def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consume=None):
+def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consume=None, operation=None):
     from tenseal import sealapi as seal
 
+    if operation is not None and (terminal is not None or consume is None):
+        raise ValueError("raw Q BFV requires a role-local client sink")
     with peer, terminal if terminal is not None else nullcontext(), TemporaryDirectory(prefix="bumblebee-q-client-") as scratch:
         path = Path(scratch)
         parameters = seal.EncryptionParameters(seal.SCHEME_TYPE.BFV)
@@ -282,9 +299,9 @@ def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consu
             peer.send_bytes(coefficient.save_frame(owner, path / name, size))
         body = coefficient.save_frame(query, path / "query", coefficient.CIPHERTEXT_BYTES)
         del query
-        peer.send_bytes(encode_frame(_decode_header(None), body))
+        peer.send_bytes(encode_frame(_decode_header(None, operation), body))
         try:
-            replies = _decode_replies(lambda: coefficient._receive(peer, coefficient.CIPHERTEXT_BYTES))
+            replies = _decode_replies(lambda: coefficient._receive(peer, coefficient.CIPHERTEXT_BYTES), operation)
         except (EOFError, FrameError) as exc:
             if (fault == "missing" and isinstance(exc, EOFError) and str(exc).endswith(f"lane {BLOCKS[-1][0]}")
                     or fault == "swapped" and isinstance(exc, FrameError) and str(exc).endswith(str(BLOCKS[-2]))):
@@ -300,11 +317,16 @@ def _decode_client(peer, terminal, inputs, rotation, bias_codes, fault, *, consu
                 payload, seal, context, decryptor, path, count,
             )
             noise.append(budget)
-        rotated = linear._rotate_codes((shares + bias_codes) % MODULUS, *rotation).astype(linear.SHARE_DTYPE)
+        if operation is not None and min(noise) <= 0:
+            raise RuntimeError("generated wide Q BFV reply exhausted its noise budget")
+        rotated = (shares if operation is not None else
+                   linear._rotate_codes((shares + bias_codes) % MODULUS, *rotation)).astype(linear.SHARE_DTYPE)
         peer.send_bytes(b"\x01")
         if consume is None:
             terminal.send_bytes(NOISE.pack(*noise) + rotated.tobytes())
         else:
+            if operation is not None:
+                return consume(rotated, tuple(noise))
             return consume(rotated)
 
 

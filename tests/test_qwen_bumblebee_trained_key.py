@@ -1615,10 +1615,10 @@ def test_generated_wide_qk_requires_its_own_signed_certificate():
         signed_qk_code_bound((1 << 62, 1 << 62), (1, 1), accumulator_bits=64)
 
 
-def _wide_qk_fixture(*, unsafe=False):
+def _wide_qk_fixture(*, unsafe=False, bfv=False, session=b"s" * 32):
     from examples.benchmarks import qwen_bumblebee_wide_rope as wide
 
-    ids = b"p" * 32, b"s" * 32, b"r" * 32
+    ids = b"p" * 32, session, b"r" * 32
     book = wide.codebook("int8", np.ones(trained.WIDTH, dtype=np.float32))
     x = np.array([((np.arange(trained.WIDTH) + i) % 9 - 4) / 4
                   for i in range(len(trained.SCHEDULE))], dtype=np.float32)
@@ -1635,11 +1635,18 @@ def _wide_qk_fixture(*, unsafe=False):
                 i = i[::trained.DIM]
             w[i, i] = 127 / divisor
             w[i, (i + 23) % trained.WIDTH] = -61 / divisor
+            if bfv and channels == trained.CHANNELS:
+                # SEAL rejects a zero plaintext multiplier. Keep every
+                # lane live without assuming a dense score certificate.
+                rest = np.flatnonzero(~np.any(w, axis=1))
+                w[rest, rest] = 1 / divisor
         bias = np.resize(np.array([0, 1, -2], dtype=np.float32), channels) / (4 * divisor)
         scales = np.full(channels, 1 / divisor, dtype=np.float32)
         if unsafe:
             scales.fill(1)
-        wb.append((trained.QuantizedWeight(np.rint(w / scales[:, None]).astype(np.int8), scales, 8), bias))
+        codes = np.rint(w / scales[:, None]).astype(np.int8)
+        codes.flags.writeable = scales.flags.writeable = bias.flags.writeable = False
+        wb.append((trained.QuantizedWeight(codes, scales, 8), bias))
     keys = tuple(wide._plan_row(*ids, *wb[0], step, book) for step in trained.SCHEDULE)
     query = wide.admit_query(*ids, *wb[1], public_codebook=book)
     return keys, query, x, wb
@@ -1673,7 +1680,33 @@ def test_live_generated_wide_qk_lift(case):
     _check_wide_qk_join(case, native=True)
 
 
-def _check_wide_qk_join(case, *, native):
+@pytest.mark.parametrize("case", ["exact", "final-q-lane"])
+def test_generated_sparse_bfv_wide_qk_arithmetic(case):
+    _check_wide_qk_join(case, native=False, bfv_fixture=True)
+
+
+@pytest.mark.he
+@pytest.mark.skipif(os.getenv("PLLM_TEST_BUMBLEBEE_WIDE_QK_BFV") != "1", reason="opt-in wide QK BFV")
+@pytest.mark.parametrize("case", ["exact", "final-q-lane"])
+def test_live_generated_bfv_wide_qk(case, tmp_path, record_property):
+    from examples.benchmarks import qwen_bumblebee_wide_rope as wide
+
+    output = tmp_path / "generated-bfv-wide-qk.json"
+    # Increment over the supervised K floor: 320 MiB for the 256-channel
+    # Q packing stage (including SEAL slack), 64 MiB for Q and score
+    # staging, then the same 25% margin. K and Q BFV stages are sequential.
+    floor = wide.supervised_generated_quote()["launch_available_bytes"] + 480 * trained.MIB
+    reserve = trained.resource_quote()["host_reserve_bytes"]
+    trained._controlled_report(
+        output, trained._priced_policy(floor - reserve, reserve),
+        lambda resources: _check_wide_qk_join(case, native=True, bfv_fixture=True, resources=resources),
+    )
+    report = json.loads(output.read_text())
+    assert ("signed_scores" in report) == (case == "exact")
+    record_property("generated_bfv_wide_qk", json.dumps(report, allow_nan=False))
+
+
+def _check_wide_qk_join(case, *, native, bfv_fixture=False, resources=None):
     from dataclasses import replace
     from examples.benchmarks import qwen_bumblebee_wide_rope as wide
     from pllm.runtime.shared_mpc import PartyRuntime, PreprocessingBurnLedger, ReferenceDealer, reconstruct
@@ -1683,17 +1716,32 @@ def _check_wide_qk_join(case, *, native):
     if native:
         from pllm._native import generated_centered_lift_issue
 
-    keys, (q, q_bias), x, wb = _wide_qk_fixture()
+    actual_bfv = native and bfv_fixture
+    if actual_bfv:
+        from multiprocessing import Pipe
+        from test_qwen_bumblebee_query_rope import WIDE_FRAME_BYTES, _decode_client, _decode_provider
+
+    keys, (q, q_bias), x, wb = _wide_qk_fixture(
+        bfv=bfv_fixture, session=os.urandom(32) if actual_bfv else b"s" * 32,
+    )
     bindings = tuple(binding for binding, _ in keys)
     join = handoff.WideQueryPlan(bindings, q, generation=5)
+    q.validate_weights(wb[1][0])
+    for binding in bindings:
+        binding.validate_weights(wb[0][0])
     op = join.operation()
     shape = (1, 14, 1, 5, trained.DIM)
     session = q.session.hex()
     rng = np.random.default_rng(76)
     residues, lift_words = {}, {}
     endpoint_order = []
+    traffic = {}
+    lift_bytes = 0
 
     def prepare(operation, row, weights):
+        endpoint_order.extend((operation, lane) for lane in range(len(weights.values)))
+        if actual_bfv:
+            return
         words, = q.codebook.encode(row[None])
         dots = weights.values.astype(np.int64) @ words
         odd_mask = rng.integers(trained.MODULUS, size=dots.size)
@@ -1702,7 +1750,6 @@ def _check_wide_qk_join(case, *, native):
         if not native:
             mask = rng.bit_generator.random_raw(dots.shape)
             lift_words[operation] = (dots.view("<u8") - mask, mask)
-        endpoint_order.extend((operation, lane) for lane in range(dots.size))
 
     for i, (k, _) in enumerate(keys):
         prepare(k.limbs()[0].operation(), x[i], wb[0][0])
@@ -1714,19 +1761,28 @@ def _check_wide_qk_join(case, *, native):
             self.round = 0
 
         def start(self, role, residue, modulus, factor, shift, plan, session, operation, lane):
+            nonlocal lift_bytes
             assert (role, modulus, factor, shift, plan, session, operation, lane) == (
                 self.role, trained.MODULUS, 2, 1, q.plan, q.session, self.operation, self.lane)
-            assert residue == residues[operation][role][lane]
+            if not actual_bfv:
+                assert residue == residues[operation][role][lane]
             args = role, residue, modulus, factor, shift, plan, session, operation, lane
-            return self.inner.start(*args) if native else b"input"
+            if not native:
+                return b"input"
+            payload = self.inner.start(*args)
+            lift_bytes += len(payload)
+            return payload
 
         def advance(self, payload):
+            nonlocal lift_bytes
             self.round += 1
             if case == "final-q-lane" and self.role == 0 and self.round == 2 and (
                     self.operation, self.lane) == endpoint_order[-1]:
                 payload = payload[:-1]
             if native:
-                return self.inner.advance(payload)
+                outbound, word = self.inner.advance(payload)
+                lift_bytes += len(outbound) if outbound is not None else 0
+                return outbound, word
             if self.round == 1:
                 assert payload == b"input"
                 return b"labels", None
@@ -1742,6 +1798,8 @@ def _check_wide_qk_join(case, *, native):
     issued, pending, retired = [], {}, set()
 
     def take(role, modulus, factor, shift, context):
+        if resources is not None:
+            resources.check()
         operation, lane = context["operation"], context["first_tensor_index"]
         address = operation, lane
         if not pending:
@@ -1783,14 +1841,42 @@ def _check_wide_qk_join(case, *, native):
 
         result = None
         try:
-            for i, (binding, bias) in enumerate(keys):
-                limb, = binding.limbs()
-                v = dealer.split(np.full(trained.KEY_SHAPE, i + 1, dtype=np.int64),
-                                 f"value.{i}", scale=binding.target_scale.denominator)
-                await asyncio.gather(*(owner.append(
-                    binding, handoff.key_frame(limb, r, residues[limb.operation()][r].reshape(trained.KEY_SHAPE)),
-                    v[r], take, limb=limb, client_bias=bias if r == 0 else None,
-                ) for r, owner in enumerate(owners)))
+            loop = asyncio.get_running_loop()
+            values = [dealer.split(np.full(trained.KEY_SHAPE, i + 1, dtype=np.int64),
+                                   f"value.{i}", scale=binding.target_scale.denominator)
+                      for i, (binding, _) in enumerate(keys)]
+
+            async def append(i, role, raw, limb):
+                binding, bias = keys[i]
+                await owners[role].append(
+                    binding, handoff.key_frame(limb, role, raw.reshape(trained.KEY_SHAPE)),
+                    values[i][role], take, limb=limb, client_bias=bias if role == 0 else None,
+                )
+
+            def key_sink(role):
+                def consume(phase, position, raw, limb):
+                    i = trained.SCHEDULE.index((phase, position))
+                    asyncio.run_coroutine_threadsafe(append(i, role, raw, limb), loop).result()
+                return consume
+
+            if actual_bfv:
+                w, bias = wb[0]
+                prepared = tuple((binding, local_bias, binding.codebook.encode(row[None]))
+                                 for (binding, local_bias), row in zip(keys, x, strict=True))
+                prepared = tuple((b, c, (wide._freeze_array(d[0]),)) for b, c, d in prepared)
+                k_stats = await asyncio.to_thread(
+                    trained._run_projection, x, None, bias, trained.SCHEDULE, resources=resources,
+                    owned=True, generated_sinks=lambda *_: (key_sink(0), key_sink(1)),
+                    generated_wide=(w, prepared),
+                )
+                traffic["k_reply_noise_bits"] = tuple(row["masked_reply_noise_bits"] for row in k_stats["rows"])
+                traffic["k_frames_bytes"] = (k_stats["local_setup_bytes"] + trained.WEIGHT_BYTES + 3 * 4
+                                              + sum(row["query_bytes"] + row["reply_bytes"] + 8
+                                                    for row in k_stats["rows"]))
+            else:
+                for i, (binding, _) in enumerate(keys):
+                    limb, = binding.limbs()
+                    await asyncio.gather(*(append(i, r, residues[limb.operation()][r], limb) for r in (0, 1)))
 
             resident = tuple(owner.tensors() for owner in owners)
             copies = tuple(tuple(t.values.copy() for t in pair) for pair in resident)
@@ -1804,9 +1890,42 @@ def _check_wide_qk_join(case, *, native):
                 frame_plan = handoff.WideQueryPlan(bindings, different_q, 5)
                 assert different_q.target_scale != q.target_scale
                 assert frame_plan.operation() != op
-            results = await asyncio.gather(*(owner.consume_query(
-                join, r, frame_plan.frame(r, residues[op][r][None]), take, client_bias=q_bias if r == 0 else None,
-            ) for r, owner in enumerate(owners)), return_exceptions=case != "exact")
+            async def consume_query(role, raw):
+                return await owners[role].consume_query(
+                    join, role, frame_plan.frame(role, raw), take, client_bias=q_bias if role == 0 else None,
+                )
+
+            def q_sink(role):
+                def consume(raw, noise=None):
+                    if noise is not None:
+                        traffic["q_reply_noise_bits"] = noise
+                    return asyncio.run_coroutine_threadsafe(consume_query(role, raw), loop).result()
+                return consume
+
+            if actual_bfv:
+                resources.check()
+                client, provider = Pipe()
+                digits, = q.codebook.encode(x[-1:])
+                with client, provider:
+                    results = await asyncio.gather(
+                        asyncio.to_thread(_decode_client, client, None, digits, None, None, None,
+                                          consume=q_sink(0), operation=op),
+                        asyncio.to_thread(_decode_provider, provider, None, wb[1][0].values, None, None,
+                                          consume=q_sink(1), operation=op),
+                        return_exceptions=True,
+                    )
+                if case == "exact":
+                    for item in results:
+                        if isinstance(item, BaseException):
+                            raise item
+                assert len(traffic["k_reply_noise_bits"]) == 5 and len(traffic["q_reply_noise_bits"]) == 4
+                assert min(traffic["k_reply_noise_bits"] + traffic["q_reply_noise_bits"]) > 0
+                traffic["q_frames_bytes"] = (WIDE_FRAME_BYTES + trained.coefficient.PARAMS_BYTES
+                                              + trained.coefficient.GALOIS_BYTES + 1 + 8 * 4)
+                resources.check()
+            else:
+                results = await asyncio.gather(*(consume_query(r, residues[op][r][None]) for r in (0, 1)),
+                                               return_exceptions=case != "exact")
             if case == "exact":
                 result = results
                 assert all(c.runtime.stats.multiplication_rounds == 1 for c in computes)
@@ -1825,12 +1944,17 @@ def _check_wide_qk_join(case, *, native):
                         np.testing.assert_array_equal(current.values, saved)
             assert len(issued) == len(endpoint_order) - (trained.WIDTH if case == "wrong-scale" else 0)
             assert not pending and len(retired) == 2 * len(issued)
+            traffic.update(lift_pairs=len(issued), inner_lift_sent_bytes=lift_bytes,
+                           multiplication_rounds=computes[0].runtime.stats.multiplication_rounds)
         finally:
             for endpoint in pending.values():
                 endpoint.cancel()
             await asyncio.gather(*(owner.retire() for owner in owners))
         assert all(socket.closed for socket in sockets)
         assert all(c.preprocessing.remaining == 0 for c in computes)
+        if resources is not None:
+            resources.begin_terminal()
+            resources.observe()
         if result is not None:
             k_codes = [wide._scalar_oracle(x[i], *wb[0], q.codebook, k.position, k.target_scale)
                        for i, k in enumerate(bindings)]
@@ -1840,9 +1964,36 @@ def _check_wide_qk_join(case, *, native):
             assert all(abs(s) <= bound for head, bounds in zip(expected, join.score_bounds, strict=True)
                        for s, bound in zip(head, bounds, strict=True))
             assert all(t.scale == q.target_scale.denominator * bindings[0].target_scale.denominator for t in result)
-            np.testing.assert_array_equal(reconstruct(*result).view("<i8"), np.array(expected)[None, :, None, :])
+            scores = reconstruct(*result).view("<i8")[0, :, 0, :]
+            np.testing.assert_array_equal(scores, expected)
+            if bfv_fixture:
+                traffic.update(_check_wide_qk_fp64(x, wb, scores, q.target_scale * bindings[0].target_scale))
+        if resources is not None:
+            resources.observe()
+        return traffic
 
-    asyncio.run(run())
+    return asyncio.run(run())
+
+
+def _check_wide_qk_fp64(x, wb, scores, unit):
+    def rotate(row, weights_bias, position):
+        w, b = weights_bias
+        projected = ((w.values.astype(np.float64) * w.scales[:, None]) @ row.astype(np.float64)
+                     + b).reshape(-1, trained.DIM)
+        lanes = np.arange(trained.DIM // 2)
+        angle = position / trained.linear.QWEN_THETA ** (2 * lanes / trained.DIM)
+        a, c = np.split(projected, 2, axis=1)
+        return np.concatenate((a * np.cos(angle) - c * np.sin(angle),
+                               c * np.cos(angle) + a * np.sin(angle)), axis=1)
+
+    query = rotate(x[-1], wb[1], trained.SCHEDULE[-1][1])
+    reference = np.stack([np.einsum("hd,hd->h", query, rotate(row, wb[0], position).repeat(7, axis=0))
+                          for row, (_, position) in zip(x, trained.SCHEDULE, strict=True)], axis=1)
+    errors = scores.astype(np.float64) * float(unit) - reference
+    rms = np.sqrt(np.mean(reference ** 2))
+    nrmse, max_error = np.sqrt(np.mean(errors ** 2)) / rms, np.max(np.abs(errors)) / rms
+    assert nrmse <= .01 and max_error <= .05
+    return {"signed_scores": reference.size, "score_nrmse": float(nrmse), "score_max_error_over_rms": float(max_error)}
 
 
 @pytest.mark.he
