@@ -469,15 +469,18 @@ fn generated_maverick_tile_requires_approval_and_seal_and_retires_after_late_fau
     assert!(matches!(RawHost::test_maverick_fixture([0; 32]), Err(Error::Binding)));
     assert!(matches!(RawHost::test_maverick_fixture([3; 32]), Err(Error::Binding)));
     let selected = [2; 32];
-    for late_fault in [false, true] {
+    // A sealed host issues one reader, even if tile approval fails after claim.
+    for (tile_lock, late_fault) in [([3; 32], true), (selected, false), (selected, true)] {
         let host = TestHost(RawHost::test_maverick_fixture(selected).unwrap());
         host.start(snapshot_directory::RawSnapshotDirectory::parent_device().unwrap()).unwrap();
         assert!(host.test_maverick_tile(selected, late_fault).is_err());
         host.ingest_fixture(public_file::MAX_CHUNK_BYTES).unwrap();
         host.finish().unwrap();
-        assert!(matches!(host.test_maverick_tile([3; 32], late_fault), Err(Error::Binding)));
-        let result = host.test_maverick_tile(selected, late_fault);
-        if late_fault {
+        let result = host.test_maverick_tile(tile_lock, late_fault);
+        if tile_lock != selected {
+            assert!(matches!(result, Err(Error::Binding)));
+            assert!(matches!(host.test_maverick_tile(selected, false), Err(Error::Retired)));
+        } else if late_fault {
             assert!(matches!(result, Ok(None)));
         } else {
             let weights = [256i64, 512, 1024, 2048, 128, 64];
