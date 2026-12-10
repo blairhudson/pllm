@@ -612,6 +612,26 @@ coefficient floor. The public planning command peaked at 76.6 MiB RSS; it
   This is a fixed-token attention control without an MLP or token
   generation.
 
+  The full checkpoint-backed run used 14 query heads, two resident K/V
+  heads, and the dense 896×896 O projection. All 86,016 terminal slots
+  across four prefill tokens and two decode steps, including padding,
+  matched the independent exact-softmax and dense-projection oracle
+  within `5e-5`; worst error was `3.63e-7`. The client alone decrypted
+  the terminal residuals. The native macOS run took 1,636.21 s locally
+  and sampled 5.24 GiB aggregate peak RSS against a 6.67 GiB estimate
+  (7.67 GiB launch requirement including host reserve), with zero swap
+  or swapout growth.
+
+  Operator ciphertext upload was 100 MiB and signed-output download
+  was 28 MiB per phase, excluding keys and 105.13 MiB of public plan
+  across the request. Upload fell 76.5% from the 426 MiB in the
+  evaluator-centered client-staged run; local elapsed time was 2.19×
+  higher. The runs differ in ring size, where RMSNorm and QKV execute,
+  and whether the output is refreshed and squared. This qualifies
+  fixed-token layer-0 attention with encrypted inputs; the two-tower
+  residual still needs a continuation profile to feed encrypted
+  post-attention RMSNorm and MLP.
+
   In the evaluator's [CtS transform](
  https://github.com/openfheorg/openfhe-development/blob/b59e1f291965f14fbee5172cd83a20f5b856204f/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp#L2597-L2656),
  price the raised input and transform clone separately. With four hoisted
