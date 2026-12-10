@@ -494,6 +494,37 @@ A sampled real-key arm executes both branches but may exercise only
 one nonzero indicator or neither. This gate does not cover more than
 one coordinate or perform either complete floor bootstrap.
 
+Native evidence for exact `d9771b1b`: CMake configure took 0.25 s /
+28.02 MiB, serial Release build 12.11 s / 1,342.83 MiB, and locked
+offline Rust 1.85.1 Release build (`-j1`) 45.68 s / 851.92 MiB.
+RSS is sampled Darwin process-group RSS.
+
+| Arm | Wall time | Peak RSS | Authenticated rotation rows | Issued switch rows | Peak allocated fixture bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Public signed effects, including one-sign parity | 11.89 s | 35.53 MiB | 36 | 0 | 262,144 |
+| Actual-key positive | 26.28 s | 1,162.64 MiB | 8 | 13,894 | 419,635,200 |
+| Final rotation row fault | 1.80 s | 1,161.12 MiB | 7 | 0 | 335,847,424 |
+| Final consumed switch row fault | 26.11 s | 1,161.73 MiB | 8 | 13,901 | 419,622,912 |
+
+The positive arm matched all 4,096 accumulator coefficients, 2,049
+extracted words and 1,306 Q25 return words before the sole client opening
+passed the private ±2,048 gate. Rotation row 7 was refused after seven
+verified reads, before switch-row issuance. Switch ordinal 444,288 was
+refused after 13,900 authenticated reads. Both faults exited 1 with empty
+stdout and withheld the terminal frame and opening.
+
+Each actual-key arm used a 10,622 B Q25 frame and 294,912 B client ring
+material, including 262,144 B of rotation rows. The forward bundle was
+335,576,068 B logical. For positive and late switch fault, respectively,
+raw switch traffic was 145,220,088 B and 145,293,252 B; logical packed
+bytes were 79,390,316 B and 79,430,314 B; ordinal/tag payloads were
+500,184 B and 500,436 B. Sampled peak packed allocations were 84,049,920 B
+and 84,037,632 B. The fault arms returned no terminal frame.
+
+All roles, fixtures, builds and detached source retired. All 355 installed
+OpenFHE pins matched; pressure stayed normal and swapouts stayed at
+92,303,281. Logs: `target/rosetta-two-sign-native.aq1y__34/`.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
