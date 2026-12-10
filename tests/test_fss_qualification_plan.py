@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -95,6 +96,47 @@ def test_pinned_geometry_source_quote_and_lock_handoff(contract):
     with pytest.raises(ValueError, match="lock differs"):
         plan.verify_selection(selection)
     selection.recheck.assert_called_once_with()
+
+
+def test_metadata_phase_binds_native_totals_and_funds_before_descriptor(contract, monkeypatch):
+    import qualification_plan
+
+    manifest, native, pins, config = contract
+    raw = json.dumps(manifest, sort_keys=True).encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    totals = {key: native[key] for key in (
+        "source_disk_bytes", "ingestion_peak_bound", "compile_prepare_peak_bound",
+        "scan_allocation_cap", "work_limit")}
+    bind = qualification_plan.QualificationPlan.bind_metadata
+    with pytest.raises(ValueError, match="preflight totals"):
+        bind(raw, digest, dict(native, ingestion_peak_bound=1), pins,
+             expected_native_totals=totals, aggregate_rss_bytes=8 << 30)
+    plan = bind(raw, digest, native, pins, expected_native_totals=totals,
+                aggregate_rss_bytes=8 << 30)
+    peak = 32 << 20
+    price = plan.metadata_price(native_metadata_peak=peak)
+    assert price.hash_bytes < plan.reader_hash_bytes
+    assert price.pread_bytes < plan.reader_pread_bytes
+    assert price.memory_bytes == (305 << 20)
+    assert price.disk_bytes == 1 << 20 < plan.disk_bytes
+    verify = Mock()
+    monkeypatch.setattr(qualification_plan, "_verify_shard_metadata", verify)
+    selection = SimpleNamespace(snapshot_pins=dict(pins, source_lock="0" * 64), config=config,
+                                blob=SimpleNamespace(size=plan.shard_bytes),
+                                shard_name="mock.safetensors", recheck=Mock())
+    args = dict(native_metadata_peak=peak, cancelled=lambda: False)
+    for field in ("memory_bytes", "disk_bytes", "pread_bytes", "pread_calls", "hash_bytes"):
+        grant = replace(price, **{field: getattr(price, field) - 1})
+        with pytest.raises(ValueError, match=f"{field} unfunded"):
+            plan.verify_metadata(selection, grant=grant, **args)
+    with pytest.raises(ValueError, match="lock differs"):
+        plan.verify_metadata(selection, grant=price, **args)
+    verify.assert_not_called()
+    selection.recheck.assert_not_called()
+    selection.snapshot_pins = pins
+    assert plan.verify_metadata(selection, grant=price, **args) == price
+    assert selection.recheck.call_count == 2
+    verify.assert_called_once()
 
 
 @pytest.mark.parametrize(("substitution", "reason"), [

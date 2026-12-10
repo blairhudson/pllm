@@ -1236,3 +1236,58 @@ declaration does not authenticate the blob's content.
   before receipt release and keeps the existing scope through final
   telemetry. Metadata parity alone establishes neither source-derived
   compile/scan fit nor live RSS or deadline fit.
+
+#### Authenticated metadata-only prerequisite (generated definition)
+
+`QualificationPlan.bind_metadata` checks the reviewed physical manifest
+against the native inventory and host rotary digests, and independently
+compares native backing, ingestion, compile/prepare, scan cap and work
+limit against reviewed expected totals. For a real packet, obtain physical
+shape and dtype expectations from authenticated publisher metadata or an
+independent reviewed inventory for the exact revision. Bind the exact
+manifest bytes and SHA-256 outside the attempted read. Bind the native
+totals and metadata-child peak bound to the exact config, profile and
+frozen executable in that same reviewed packet; a child may confirm these
+values, never supply its own expected values. The generated test inputs
+and the completed native geometry proof above do not supply real pins.
+
+For the later private caller, use the reviewed metadata price and grants
+before any lock selection or blob open. Start `ExecutionResourceScope`,
+hold cleanup ownership plus memory and disk leases (including the
+existing 2 GiB free-space reserve), and adopt the metadata children before
+releasing their inputs. Debit the bounded exact-lock observations
+separately: up to 32 MiB of non-shard metadata in the selected inventory,
+including a config capped at 16 KiB, plus resolver and membership/identity
+passes. These operations are outside the descriptor counters. Carry
+the private lock/config and the manifest pin to the native metadata
+preflight (`preflight_source_with_capacity`, without constructing a funded
+draft). Require its acknowledgement on a scope-owned handoff only
+after inventory, rotary, and totals match; an exit failure, unexpected
+acknowledgement, or deadline withholds reader input. Use the same offline
+`_select_pinned_lock` contract; revision, membership and four parent pins
+must match, with no resolver or network fallback.
+
+`fund_metadata` checks logical hash/pread bytes and calls, memory and disk
+grants. The reader peak reserves 16 MiB for verified header overlap,
+plus a separately bounded native metadata child, 256 MiB for external
+owners and 1 MiB of control overhead. This phase budgets 1 MiB logical
+disk for control, with no weight spool or native backing. Its descriptor
+quote includes the full SHA-256 pass, leaf-table hashes, the EOF probe,
+and at most two checked leaves for each prefix/header request; it has
+no tensor-range or append charge. “Metadata-only” still reads the whole
+file to verify the independently locked digest. It does not decode or
+transfer tensor values. `_verify_shard_metadata` reuses the same retained
+descriptor for that pass and verified header parsing, and closes it
+before returning. `verify_metadata` rechecks the lock before and after;
+only an aggregate price is staged.
+
+For publication, the private supervisor must confirm both child exits,
+descriptor and control scratch retirement, lease/cleanup drain and final
+scope telemetry within the terminal deadline. Emit only aggregate
+counts/bounds (tensor and rotary counts, hash/pread bytes and calls,
+memory and disk) under the existing 4 KiB receipt cap with
+`execution_admitted: false`; no source paths, offsets, names or digests.
+The new helpers define this reader phase and pricing; no real checkpoint
+launcher or authenticated native metadata acknowledgement is enabled by
+them. The later consuming source ingest/seal and source-derived scan
+need separate grants and validation.

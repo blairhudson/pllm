@@ -12,7 +12,11 @@ from pllm import model_loader
 from pllm.configuration import Model
 from pllm.runtime import checkpoint_shards, source_io
 from pllm.runtime import _authenticated_source_file as source
-from pllm.runtime._authenticated_safetensors import _append_sealed_shard, _import_bound
+from pllm.runtime._authenticated_safetensors import (
+    _append_sealed_shard,
+    _import_bound,
+    _verify_shard_metadata,
+)
 from pllm.runtime._fss_qualification_lock import _select_lock
 
 
@@ -96,7 +100,40 @@ def _import(row, inventory, builder, *, cancelled=None):
     return _append_sealed_shard("weights.safetensors", row, inventory, file_limit=4 * LEAF,
                                 header_limit=2 * LEAF, make_builder=builder,
                                 finish=lambda sink, price: sink.finish(price),
-                                cancelled=cancelled)
+                                 cancelled=cancelled)
+
+
+def test_metadata_authentication_reads_no_tensor_ranges_and_retires(tmp_path, monkeypatch):
+    path, row, inventory = _fixture(tmp_path)
+    header_end = 8 + int.from_bytes(path.read_bytes()[:8], "little")
+    read = source._AuthenticatedSourceFile.read_verified
+    close = source._AuthenticatedSourceFile.close
+    ranges, retired = [], []
+
+    def header_only(owner, offset, size, **kwargs):
+        assert offset + size <= header_end
+        ranges.append(offset)
+        return read(owner, offset, size, **kwargs)
+
+    def track_close(owner):
+        retired.append(close(owner))
+        return retired[-1]
+
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "read_verified", header_only)
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "close", track_close)
+    limits = dict(file_limit=4 * LEAF, header_limit=2 * LEAF)
+    result = _verify_shard_metadata("weights.safetensors", row, inventory, **limits)
+    assert ranges == [0, 8, 8 + LEAF] and retired == [True]
+    assert result.append_payload_peak_bytes == 0
+    assert result.hash_input_bytes < _import_bound(row.size, 2, 2 * LEAF).hash_input_bytes
+
+    with pytest.raises(ValueError, match="dtype"):
+        _verify_shard_metadata("weights.safetensors", row,
+                               {**inventory, "a": (inventory["a"][0], "F16")}, **limits)
+    with pytest.raises(RuntimeError, match="whole SHA-256 mismatch"):
+        _verify_shard_metadata("weights.safetensors", replace(row, sha256=bytes(32)),
+                               inventory, **limits)
+    assert retired == [True, True, True]
 
 
 @pytest.fixture
@@ -147,6 +184,29 @@ def test_generated_exact_lock_to_authenticated_frames(generated_hub_lock, monkey
                          file_limit=4 * LEAF, header_limit=2 * LEAF,
                          make_builder=lambda: sink, finish=finish, cancelled=lambda: False)
     assert sink.sealed and not sink.cancelled and len(sink.frames) == 3
+
+
+def test_generated_exact_lock_to_authenticated_metadata(generated_hub_lock, monkeypatch):
+    root, _, blob, model, pins, inventory = generated_hub_lock
+    seal = source._AuthenticatedSourceFile.seal
+    sealed = []
+
+    def track_seal(owner, **kwargs):
+        assert owner._row.path == str(blob)
+        sealed.append(owner)
+        return seal(owner, **kwargs)
+
+    monkeypatch.setattr(source._AuthenticatedSourceFile, "seal", track_seal)
+    wrong_revision = Model(model.source, revision="b" * 40, local_files_only=True)
+    with pytest.raises(ValueError, match="invalid offline"):
+        _select_lock(root, wrong_revision, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+    assert not sealed
+    lock = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+    quote = _verify_shard_metadata(lock.shard_name, lock.blob, inventory, file_limit=4 * LEAF,
+                                   header_limit=2 * LEAF)
+    lock.recheck()
+    assert len(sealed) == 1
+    assert quote.append_payload_peak_bytes == 0
 
 
 @pytest.fixture

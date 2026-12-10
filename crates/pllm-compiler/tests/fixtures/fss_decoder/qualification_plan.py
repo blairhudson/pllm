@@ -5,6 +5,8 @@ import json
 from dataclasses import dataclass
 
 from pllm.runtime import source_io
+from pllm.runtime._authenticated_safetensors import _import_bound, _verify_shard_metadata
+from pllm.runtime._authenticated_source_file import _check_cancel
 
 from qualification_frames import WeightSpool
 
@@ -17,6 +19,15 @@ WORK_LIMIT = 1 << 38
 CONTROL_BYTES = 4 * CONTRACT_BYTES  # control files, scratch metadata and block rounding
 EXTERNAL_MEMORY = 256 << 20  # retained supervisor/children and bounded control owners
 READER_OVERLAP = 16 << 20  # covers full reader table and two maximum header buffers
+
+
+@dataclass(frozen=True, slots=True)
+class MetadataPrice:
+    hash_bytes: int
+    pread_bytes: int
+    pread_calls: int
+    memory_bytes: int
+    disk_bytes: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,3 +143,58 @@ class QualificationPlan:
 
     def reader_inventory(self):
         return {name: (shape, dtype) for name, shape, dtype, *_ in self.spool.inventory}
+
+    @classmethod
+    def bind_metadata(cls, manifest, digest, native, pins, *, expected_native_totals,
+                      aggregate_rss_bytes):
+        """Bind native preflight scalars against an independent reviewed contract."""
+        keys = {"source_disk_bytes", "ingestion_peak_bound", "compile_prepare_peak_bound",
+                "scan_allocation_cap", "work_limit"}
+        if (expected_native_totals.keys() != keys
+                or any(type(expected_native_totals[key]) is not int
+                       or native.get(key) != expected_native_totals[key] for key in keys)):
+            raise ValueError("qualification native preflight totals differ")
+        return cls.bind(manifest, digest, native, pins, aggregate_rss_bytes=aggregate_rss_bytes)
+
+    def metadata_price(self, *, native_metadata_peak):
+        """Price overlap with an independently bounded native metadata child."""
+        if type(native_metadata_peak) is not int or not 0 < native_metadata_peak < (8 << 30):
+            raise ValueError("invalid native metadata peak bound")
+        quote = _import_bound(self.shard_bytes, len(self.spool.inventory), HEADER_BYTES,
+                              metadata_only=True)
+        if quote.bridge_payload_peak_bytes > READER_OVERLAP:
+            raise ValueError("qualification metadata reader exceeds overlap")
+        return MetadataPrice(
+            quote.hash_input_bytes, quote.seal_requested_bytes + quote.range_leaf_bytes,
+            quote.seal_pread_calls + quote.range_pread_calls,
+            native_metadata_peak + READER_OVERLAP + EXTERNAL_MEMORY + CONTROL_BYTES,
+            CONTROL_BYTES,
+        )
+
+    def fund_metadata(self, *, native_metadata_peak, grant):
+        """Check phase allowances before entering exact-lock selection."""
+        price = self.metadata_price(native_metadata_peak=native_metadata_peak)
+        for name, required in (
+                ("memory_bytes", price.memory_bytes), ("disk_bytes", price.disk_bytes),
+                ("pread_bytes", price.pread_bytes), ("hash_bytes", price.hash_bytes),
+                ("pread_calls", price.pread_calls)):
+            available = getattr(grant, name)
+            if type(available) is not int or available < required:
+                raise ValueError(f"qualification metadata {name} unfunded")
+        if grant.memory_bytes > 8 << 30:
+            raise ValueError("qualification metadata grant exceeds aggregate RSS cap")
+        return price
+
+    def verify_metadata(self, selection, *, native_metadata_peak, grant, cancelled):
+        """Private phase result; caller publishes only after scope retirement."""
+        price = self.fund_metadata(native_metadata_peak=native_metadata_peak, grant=grant)
+        _check_cancel(cancelled)
+        self.verify_selection(selection)
+        _verify_shard_metadata(
+            selection.shard_name, selection.blob, self.reader_inventory(),
+            file_limit=source_io._DECODER_SOURCE_BYTES, header_limit=HEADER_BYTES,
+            cancelled=cancelled,
+        )
+        selection.recheck()
+        _check_cancel(cancelled)
+        return price
