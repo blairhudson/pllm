@@ -443,11 +443,21 @@ The source's HE-to-share boundary includes circuit privacy, which the local adap
 **Measurements and missing contracts.** The [lookup cohort](../docs/evidence/research-repacked-embedding-cost.json) checks 3,456 integer outputs across eighteen fresh processes.
 The accepted family audit separately exercises active interleaving with 43 automorphisms and positive noise budgets.
 Neither result supplies full-vocabulary execution or complete decoder costs.
+The one-block lookup hides the row within its input table. Choosing a single block
+of the Qwen vocabulary in plaintext would reveal the token's block to the provider.
+The [all-block design](../docs/research/packed-embedding-reference.md#bounded-cost-evidence)
+would avoid that disclosure, but remains a cost estimate outside the one-block admission.
 
 The [clear requantization diagnostic](../docs/evidence/research-packed-embedding-quality-qwen25.json) fails exact logits/KV without execution of encrypted inference.
 The [ownership analysis](../docs/research/packed-embedding-reference.md) finds zero released tied-weight bytes while the client retains the output head.
 
-Full-width noise, distributed conversion, circuit privacy, nonlinear protocols, head placement, and complete quality and lifecycle measurements remain missing.
+The [layer-0 K component](../examples/benchmarks/qwen_bumblebee_trained_key.py) separately
+exercises public W8A8 weights, 128 coefficient-packed BFV channels, K bias and
+share-local RoPE. The live generated prefill/decode control checks 256 terminal
+codes against a scalar oracle and positive BFV noise budgets after 767 packing
+automorphisms per row. The checkpoint-backed variant is defined but unqualified.
+Full-vocabulary noise, distributed conversion, circuit privacy, nonlinear protocols,
+head placement, and complete quality and lifecycle measurements remain missing.
 **Complete decoder: absent. Serving rank: unresolved.**
 
 <a id="puma"></a>

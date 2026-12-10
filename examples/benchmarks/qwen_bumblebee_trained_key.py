@@ -14,6 +14,7 @@ import numpy as np
 from examples.benchmarks import qwen_bumblebee_coefficient_pair as coefficient
 from examples.benchmarks import qwen_bumblebee_linear as linear
 from pllm.runtime.framing import decode_frame, encode_frame
+from pllm.runtime.hf_hub import resolve_huggingface_source
 from pllm.runtime.quantization import (
     centered_residues,
     quantize_activation_per_row,
@@ -44,9 +45,7 @@ KEY_CHANNELS.flags.writeable = False
 
 
 def _checkpoint():
-    from huggingface_hub import snapshot_download
-
-    path = Path(snapshot_download(linear.MODEL, revision=linear.REVISION, local_files_only=True))
+    path = resolve_huggingface_source(linear.MODEL, revision=linear.REVISION, local_files_only=True).path
     config = json.loads((path / "config.json").read_text())
     fields = ("model_type", "hidden_size", "num_attention_heads", "num_key_value_heads", "vocab_size", "rope_theta")
     expected = ("qwen2", WIDTH, 14, HEADS, 151936, linear.QWEN_THETA)
@@ -94,7 +93,7 @@ def _key_layout(residues):
     return residues[0, KEY_CHANNELS]
 
 
-def _provider(connection, terminal, weights):
+def _provider(connection, terminal, weights, schedule):
     from tenseal import sealapi as seal
     from pllm import _native as native
 
@@ -110,7 +109,7 @@ def _provider(connection, terminal, weights):
             seal.GaloisKeys(), context, coefficient._receive(connection, coefficient.GALOIS_BYTES),
             directory / "galois", coefficient.GALOIS_BYTES,
         )
-        for phase, position in SCHEDULE:
+        for phase, position in schedule:
             request = coefficient._receive(connection, coefficient.CIPHERTEXT_BYTES)
             query = _payload(request, "coefficient_query", phase, position, coefficient.CIPHERTEXT_BYTES)
             rotation, *_ = linear._generated_rotation(weights.values, weights.scales, (position,))
@@ -173,18 +172,32 @@ def _check_oracle(key, positions, activation, weights, bias, fractions, fp_activ
 
 
 def benchmark():
-    from tenseal import sealapi as seal
-
     started = perf_counter()
     normalized, fp_weights, bias = _checkpoint()
+    checkpoint_seconds = perf_counter() - started
+    return {
+        "model": linear.MODEL, "revision": linear.REVISION, "operator": "layer 0 K+bias+RoPE",
+        "scope": "Checkpoint-sliced public-weight component. Fixed decode-position token fixture; "
+                 "RMSNorm inputs staged locally, no private feedback, resident KV or protected attention. "
+                 "Provider never receives token IDs, plaintext activations, activation scales or a secret key. "
+                 "Only the trusted terminal opens K, after provider retirement. "
+                 "No circuit-privacy, malicious-input, or distributed-OT claim.",
+        "token_fixture": TOKENS,
+        **_run_projection(normalized, fp_weights, bias, SCHEDULE),
+        "checkpoint_slice_seconds": checkpoint_seconds,
+    }
+
+
+def _run_projection(normalized, fp_weights, bias, schedule):
+    from tenseal import sealapi as seal
+
     activation = quantize_activation_per_row(normalized, bits=8)
     weights = quantize_weight_per_row(fp_weights, bits=8)
     if (2 * coefficient.DOT_COEFFICIENT >= coefficient.DEGREE
             or 2 * signed_dot_bound(WIDTH, 8, 8) >= MODULUS
             or np.any(~np.any(weights.values, axis=1))):
         raise ValueError("trained coefficient K projection is outside its admitted geometry")
-    plans = [_biased_plan(weights, bias, a, pos) for a, (_, pos) in zip(activation.scales, SCHEDULE, strict=True)]
-    source_seconds = perf_counter() - started
+    plans = [_biased_plan(weights, bias, a, pos) for a, (_, pos) in zip(activation.scales, schedule, strict=True)]
     parameters = seal.EncryptionParameters(seal.SCHEME_TYPE.BFV)
     parameters.set_poly_modulus_degree(coefficient.DEGREE)
     parameters.set_coeff_modulus(seal.CoeffModulus.Create(coefficient.DEGREE, list(coefficient.COEFFICIENT_BITS)))
@@ -204,14 +217,14 @@ def benchmark():
         )
         parameter_frame = coefficient.save_frame(parameters, directory / "parameters", coefficient.PARAMS_BYTES)
         galois_frame = coefficient.save_frame(galois, directory / "galois", coefficient.GALOIS_BYTES)
-        process = spawn.Process(target=_provider, args=(child, sender, weights))
+        process = spawn.Process(target=_provider, args=(child, sender, weights, schedule))
         process.start()
         child.close()
         sender.close()
         try:
             connection.send_bytes(parameter_frame)
             connection.send_bytes(galois_frame)
-            for row, (phase, position) in enumerate(SCHEDULE):
+            for row, (phase, position) in enumerate(schedule):
                 rotation, _, bits, bias_codes, bound = plans[row]
                 started = perf_counter()
                 query = seal.Ciphertext()
@@ -249,21 +262,15 @@ def benchmark():
     key = np.concatenate([_open_terminal(client, provider) for client, provider in shares], axis=2)
     if np.any(np.abs(key) > np.asarray([plan[4] for plan in plans])[None, None, :, None]):
         raise RuntimeError("terminal K exceeded its no-wrap certificate")
-    fp_error = _check_oracle(key, [position for _, position in SCHEDULE], activation, weights, bias,
+    fp_error = _check_oracle(key, [position for _, position in schedule], activation, weights, bias,
                              [plan[2] for plan in plans], normalized, fp_weights)
     return {
-        "model": linear.MODEL, "revision": linear.REVISION, "operator": "layer 0 K+bias+RoPE",
-        "scope": "Checkpoint-sliced public-weight component. Fixed decode-position token fixture; "
-                 "RMSNorm inputs staged locally, no private feedback, resident KV or protected attention. "
-                 "Provider never receives token IDs, plaintext activations, activation scales or a secret key. "
-                 "Only the trusted terminal opens K, after provider retirement. "
-                 "No circuit-privacy, malicious-input, or distributed-OT claim.",
-        "token_fixture": TOKENS, "layout": "batch_heads_sequence_feature", "key_shape": key.shape,
+        "layout": "batch_heads_sequence_feature", "key_shape": key.shape,
         "exact_terminal_codes_checked": key.size, "max_abs_error_vs_float_projection_and_rope": fp_error,
         "plaintext_modulus": MODULUS, "degree": coefficient.DEGREE,
         "coefficient_modulus_bits": coefficient.COEFFICIENT_BITS,
         "pack_automorphisms_per_row": AUTOMORPHISMS, "masked_coefficients_per_row": coefficient.DEGREE,
-        "source_seconds": source_seconds, "local_setup_bytes": len(parameter_frame) + len(galois_frame),
+        "local_setup_bytes": len(parameter_frame) + len(galois_frame),
         "rows": records,
     }
 

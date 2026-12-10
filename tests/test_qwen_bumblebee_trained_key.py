@@ -41,3 +41,19 @@ def test_bias_is_in_range_before_encrypted_projection():
     assert 0 < 2 * bound < trained.MODULUS
     with pytest.raises(ValueError, match="cannot be safely encoded"):
         trained._biased_plan(weights, bias, 2.0 ** -50, 4)
+
+
+@pytest.mark.he
+def test_live_full_width_key_with_bias_and_rotary():
+    pytest.importorskip("tenseal")
+    rng = np.random.default_rng(711)
+    activation = rng.normal(0, 0.4, (2, trained.WIDTH)).astype(np.float32)
+    weights = rng.normal(0, 0.025, (trained.CHANNELS, trained.WIDTH)).astype(np.float32)
+    bias = rng.normal(0, 0.2, trained.CHANNELS).astype(np.float32)
+    report = trained._run_projection(activation, weights, bias, (("prefill", 0), ("decode", 4)))
+    assert report["key_shape"] == (1, trained.HEADS, 2, trained.DIM)
+    assert report["exact_terminal_codes_checked"] == 2 * trained.CHANNELS
+    assert report["max_abs_error_vs_float_projection_and_rope"] < 0.03
+    assert report["pack_automorphisms_per_row"] == 767
+    assert [(r["phase"], r["position"]) for r in report["rows"]] == [("prefill", 0), ("decode", 4)]
+    assert all(r["masked_reply_noise_bits"] > 0 for r in report["rows"])
