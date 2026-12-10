@@ -524,12 +524,14 @@ positioned reads and `2CL` requested bytes). SHA-256 input is bounded by
 `2S+2CL` (whole pass, leaf table construction and reauthentication).
 The leaf table retains `32*ceil(S/L)` bytes. Reserve the maximum of the
 reader seal peak, its range peak plus `H`, and table plus `2H` for header
-assembly. At the 4 GiB file and 4 MiB header ceilings the bridge payload
+assembly. The parser releases the 8-byte prefix after length validation
+and before the header read; the maximum-header regression checks this
+lifetime directly. At the 4 GiB file and 4 MiB header ceilings the bridge payload
 bound is 10 MiB; this excludes JSON objects, inventory/control, page
 cache, native source work/ownership and config/tokenizer/rotary phases.
 These bounds price I/O and hash work; they do not measure time or RSS.
 
-Generated reader and source-owner regressions passed (50 tests). Command
+Generated reader and source-owner regressions passed (51 tests). Command
 (no native execution):
 
 ```sh
@@ -573,7 +575,7 @@ RUST_MIN_STACK=8388608 /usr/bin/timeout 600s cargo +1.85.1 test --locked --offli
   -p pllm-compiler --lib exact_energy_generated_descriptor_bridge -- --ignored --nocapture
 ```
 
-Lightweight checks: 50 Python reader/owner tests, four generated producer
+Lightweight checks: 51 Python reader/owner tests, four generated producer
 smoke cases (ordered success, digest refusal, late truncation and malformed
 offset), scoped Ruff, rustfmt and diff checks. Native bridge execution
 remains pending.

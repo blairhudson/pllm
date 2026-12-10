@@ -1,16 +1,49 @@
 import hashlib
 import json
 import os
+import weakref
 from dataclasses import replace
 
 import pytest
 
-from pllm.runtime import source_io
+from pllm.runtime import checkpoint_shards, source_io
 from pllm.runtime import _authenticated_source_file as source
-from pllm.runtime._authenticated_safetensors import _append_sealed_shard
+from pllm.runtime._authenticated_safetensors import _append_sealed_shard, _import_bound
 
 
 LEAF = source._LEAF_BYTES
+
+
+def test_maximum_header_does_not_overlap_prefix():
+    class Prefix(bytearray):
+        pass
+
+    limit = source_io._DECODER_HEADER_BYTES
+    prefix_ref = None
+
+    def read_range(_name, _entry, offset, count):
+        nonlocal prefix_ref
+        if offset == 0:
+            assert count == 8
+            prefix = Prefix(limit.to_bytes(count, "little"))
+            prefix_ref = weakref.ref(prefix)
+            return prefix
+        assert (offset, count) == (8, limit)
+        assert prefix_ref is not None and prefix_ref() is None
+        header = b'{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}'
+        return header.ljust(limit)
+
+    # Max-size header, generated in memory; no 4 GiB shard allocation or I/O.
+    specs = checkpoint_shards.parse_shards(
+        [("generated.safetensors", 8 + limit + 4)], file_size=int, read_range=read_range,
+        read_index=None, parse_json=lambda raw, *_: json.loads(raw),
+        validate_shape=lambda name, shape: name == "x" and shape == [1],
+        tensor_count=1, max_rank=1, header_limit=limit, metadata_limit=limit, fail=ValueError,
+    )
+    assert specs["x"] == ("generated.safetensors", (1,), "F32", 8 + limit, 4)
+    file_limit = source_io._DECODER_SOURCE_BYTES
+    leaf_table = (file_limit // LEAF) * 32
+    assert _import_bound(file_limit, 1, limit).bridge_payload_peak_bytes == leaf_table + 2 * limit
 
 
 class Builder:

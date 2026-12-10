@@ -45,6 +45,7 @@ def parse_shards(
         if (len(prefix) != 8 or not 0 < header_size <= header_limit
                 or header_size + 8 > size or header_bytes > metadata_limit):
             raise fail("Safetensors header exceeds its byte limit")
+        del prefix  # Do not overlap the prefix with full-header assembly.
         header = parse_json(read_range(name, entry, 8, header_size), "Safetensors header", header_limit)
         _parse_shard(header, name, header_size, size, specs, tensor_count, max_rank, validate_shape, fail)
         del header  # Release parsed metadata before reading the next shard or index.
