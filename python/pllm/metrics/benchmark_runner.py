@@ -294,13 +294,25 @@ def _execute_with_resources(case, sampling, inputs, salt, directory, resources):
     process = payload = None
     episode = _ExecutionEpisode(resources, finalize_client_payload)
     try:
+        env = _environment(sampling.threads)
+        env.pop("_PLLM_BENCHMARK_WORK_DEADLINE", None)
+        deadline = None
+        if case.target.kind == "response" and "fss_expected_ids" in inputs:
+            # Same host monotonic clock in both interpreters. Leave the ordinary
+            # process owner time to join after cooperative loopback teardown.
+            deadline = resources.clock() + sampling.timeout_seconds
+            retirement_grace = min(30.0, sampling.timeout_seconds / 3)
+            env["_PLLM_BENCHMARK_WORK_DEADLINE"] = str(deadline - retirement_grace)
         process = resources.launch(client_popen_factory(subprocess.Popen),
             [_interpreter(case.build.python), "-I", "-m", "pllm._benchmark_worker"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            cwd=directory, env=_environment(sampling.threads))
+            cwd=directory, env=env)
         episode.process = process
         try:
-            stdout, _ = resources.communicate(process, body, timeout=sampling.timeout_seconds)
+            timeout = sampling.timeout_seconds if deadline is None else deadline - resources.clock()
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(process.args, sampling.timeout_seconds)
+            stdout, _ = resources.communicate(process, body, timeout=timeout)
         except subprocess.TimeoutExpired:
             return episode.returned({"status": "timeout", "failure_code": "timeout"})
         if process.returncode or len(stdout) > 16 << 20:
@@ -919,6 +931,10 @@ def _prepare_suite(suite, inputs, output, *, _private_force=False):
               if case.target.kind == "response" else inputs[case.name])
                for case in suite.cases if case.target.kind == "response"
                or inputs is not None and case.name in inputs}
+    if _requires_exact_response(suite, inputs):
+        from pllm.runtime.fss_benchmark_audit import trained_resource_policy
+        if suite.sampling.resource_policy != trained_resource_policy():
+            raise ValueError("exact FuseFSS response requires the trained benchmark resource policy")
     if any(not isinstance(v, Mapping) for v in inputs.values()) or len(canonical(inputs)) > 16 << 20:
         raise ValueError("private suite inputs must be bounded mappings")
     if output is not None and _private_force:
@@ -931,6 +947,11 @@ def _prepare_suite(suite, inputs, output, *, _private_force=False):
     return inputs, salt, cohort, document
 
 
+def _requires_exact_response(suite, inputs):
+    return any(case.target.kind == "response" and "fss_expected_ids" in inputs[case.name]
+               for case in suite.cases)
+
+
 def _benchmark_suite(suite, *, inputs=None, output=None, _resources=None, _publication=None,
                      _private_force=False, _private_setup=None):
     """Balanced fresh workers; controlled setup begins inside terminal boundary."""
@@ -940,6 +961,7 @@ def _benchmark_suite(suite, *, inputs=None, output=None, _resources=None, _publi
         _resources._claim_entry()  # Pre-owner refusal, before controlled setup.
     document = None
     preparing = True
+    success_only = False
     if _resources is None:
         inputs, salt, cohort, document = _prepare_suite(suite, inputs, output)
         builds = {python: inspect_build(BuildRef(python)) for python in dict.fromkeys(c.build.python for c in suite.cases)}
@@ -962,11 +984,13 @@ def _benchmark_suite(suite, *, inputs=None, output=None, _resources=None, _publi
                 suite, inputs, output, _private_force=_private_force)
             inputs, salt, cohort, document = _resources._scopefull.run(
                 _resources._scopefull.records["setup"])
+            success_only = _requires_exact_response(suite, inputs)
             preparing = False
             builds = {python: inspect_build(BuildRef(python), _resources=_resources)
                       for python in dict.fromkeys(c.build.python for c in suite.cases)}
             document["resource_policy"] = _resources.diagnostics()
-            _policy_checkpoint(_resources, output, document)
+            if not success_only:
+                _policy_checkpoint(_resources, output, document)
         preparing = False
         for rep in range(suite.sampling.processes):
             cases = list(suite.cases)
@@ -1009,7 +1033,7 @@ def _benchmark_suite(suite, *, inputs=None, output=None, _resources=None, _publi
                     document["resource_policy"] = _resources.diagnostics()
                 if _resources is None:
                     _checkpoint(output, document)
-                else:
+                elif not success_only:
                     _policy_checkpoint(_resources, output, document)
         # Editable installs can mutate during a run. Such trials remain evidence,
         # but never become completed measurements attributed to a stale lock.
@@ -1033,11 +1057,17 @@ def _benchmark_suite(suite, *, inputs=None, output=None, _resources=None, _publi
                 lambda: BenchmarkRun(document))  # Immutable validation BEFORE decision.
             deadline = _resources.operation_deadline(30.0)
             _resources.remaining(deadline)
-            stage = None if output is None else _ReportStage(output, document, _resources).prepare(_resources, deadline)
+            if success_only and any(row["status"] != "completed" for row in document["results"]):
+                output = _resources._scopefull.output = None
+            stage = None
+            if output is not None:
+                writer = (_ReportStage(output, document, _resources, exclusive=True) if success_only
+                          else _ReportStage(output, document, _resources))
+                stage = writer.prepare(_resources, deadline)
             _resources.publication_eligible(publication=stage)
             # Sole final file publication. Scope remains the only owner through
             # ordinary CLI rendering/flush and the post-publication barrier.
-            if stage is not None:
+            if stage is not None and not success_only:
                 stage.publish()
             _resources.remaining(deadline)
             _resources.check()
@@ -1046,6 +1076,11 @@ def _benchmark_suite(suite, *, inputs=None, output=None, _resources=None, _publi
                     lambda: _publication(result, lambda: _resources.remaining(deadline)))
             _resources.remaining(deadline)
             _resources.finish(publication=stage)
+            if stage is not None and success_only:
+                # Stage under supervision; expose the exact result only after
+                # the final fresh sample and an observed monitor join.
+                _resources.remaining(deadline)
+                stage.publish()
             _resources._success_handoff()
             return result
         document["complete"] = True

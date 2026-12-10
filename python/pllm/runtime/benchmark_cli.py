@@ -1753,6 +1753,7 @@ def _run_once(
     capture_output_digest: bool = False,
     local_runtime=None,
     _numeric_request=None,
+    _work_deadline=None,
 ) -> dict[str, Any] | str:
     from .response_execution import _validate_output_digest_capture, _validate_request_temperature
     from .prompt_input import is_token_input, reject_prepared_input
@@ -1772,6 +1773,10 @@ def _run_once(
         payload["temperature"] = temperature
     started = time.monotonic()
     deadline = started + timeout_seconds
+    if _work_deadline is not None:
+        deadline = min(deadline, _work_deadline)
+        if started >= deadline:
+            raise LoopbackBenchmarkError("benchmark work deadline expired")
     if local_runtime is not None:
         from .response_execution import run_local
         barrier_window = None
@@ -1938,6 +1943,7 @@ def _run_loopback_benchmark(
     public_model_ready: bool = False,
     _input_bindings=None,
     _local_graceful_stop: bool = False,
+    _work_deadline: float | None = None,
 ) -> dict[str, Any] | str:
     from pllm.deployment.wan import BENCHMARK_WAN, WanConditions
     from .benchmark_delegated import admit_options, is_buffered
@@ -2190,6 +2196,10 @@ def _run_loopback_benchmark(
     numeric_refusal = False
     try:
         startup_deadline = time.monotonic() + timeout_seconds
+        if _work_deadline is not None:
+            startup_deadline = min(startup_deadline, _work_deadline)
+            if time.monotonic() >= startup_deadline:
+                raise LoopbackBenchmarkError("benchmark work deadline expired")
         if source_input is not None:
             source_input[2]()
         handle.start(startup_deadline)
@@ -2211,6 +2221,8 @@ def _run_loopback_benchmark(
             runtime = dashboard_app.state.dashboard_runtime
 
             def run_once(**options):
+                if _work_deadline is not None:
+                    options["_work_deadline"] = _work_deadline
                 history = getattr(runtime, "history", None)
                 if type(history) is not BenchmarkHistory or history.path != ":memory:":
                     return _run_once(client, handle, **options)
@@ -2511,6 +2523,7 @@ def run_loopback_benchmark(
     _input_bindings=None,
     _refusal_attempt=None,
     _local_graceful_stop: bool = False,
+    _work_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Run ordinary loopback roles; None preserves SDK sampling, 0 requests greedy."""
     from .prompt_input import admit_benchmark_prompts
@@ -2524,6 +2537,9 @@ def run_loopback_benchmark(
         from pllm._decoder_admission import require_decoder_experiment
         require_decoder_experiment(experiment)
     validate_benchmark_timeout(timeout_seconds, experiment=experiment)
+    if _work_deadline is not None and (not local_dispatch or not math.isfinite(_work_deadline)
+                                       or _work_deadline <= time.monotonic()):
+        raise LoopbackBenchmarkError("benchmark work deadline expired or invalid")
     with _DASHBOARD_LOCK:
         from .dashboard import _launch_primary, _lifecycle_carrier, _raise_dashboard_boundary
         from .planned_client import _WorkerOutcome, _capture_worker, _settle_owned
@@ -2568,6 +2584,7 @@ def run_loopback_benchmark(
             public_model_ready=public_model_ready,
             _input_bindings=_input_bindings,
             _local_graceful_stop=_local_graceful_stop,
+            _work_deadline=_work_deadline,
         )
         cleanup_owner.escaped_outcome = _lifecycle_carrier(
             cleanup_owner.captured_outcome, cache=escaped_cache)

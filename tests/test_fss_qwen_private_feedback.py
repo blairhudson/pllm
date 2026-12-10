@@ -37,18 +37,16 @@ def test_private_feedback_launcher_refuses_before_snapshot_or_child(tmp_path, mo
     assert not output.exists()
 
 
-def test_private_feedback_ordinary_policy_refuses_before_setup(tmp_path, monkeypatch):
-    from examples.papers.fusefss_qwen_minimal import benchmark_private_feedback
+@pytest.fixture
+def host_readings(monkeypatch):
     from pllm.runtime import fss_benchmark_audit, host_swap
-    from pllm.runtime.benchmark_memory import BenchmarkMemoryError
-    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
 
     page = 16384
-    available = (24 << 30) - page
-    samples = []
+    readings = SimpleNamespace(available=28 << 30, samples=[])
 
     def snapshot():
-        samples.append(available)
+        available = readings.available
+        readings.samples.append(available)
         return {
             "schema": "pllm.host_swap_observation.v1",
             "abi": host_swap.ABI, "counter_source": host_swap.COUNTER_SOURCE,
@@ -62,10 +60,21 @@ def test_private_feedback_ordinary_policy_refuses_before_setup(tmp_path, monkeyp
             "pressure": "normal",
         }
 
+    monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
+    return readings
+
+
+def test_private_feedback_ordinary_policy_refuses_before_setup(tmp_path, monkeypatch, host_readings):
+    from examples.papers.fusefss_qwen_minimal import benchmark_private_feedback
+    from pllm.runtime import fss_benchmark_audit
+    from pllm.runtime.benchmark_memory import BenchmarkMemoryError
+    from pllm.runtime.benchmark_resources import ResourcePolicyViolation
+
+    available = host_readings.available = (24 << 30) - 16384
+
     def unexpected_snapshot():
         pytest.fail("pinned snapshot accessed despite ordinary launch refusal")
 
-    monkeypatch.setattr(host_swap, "host_snapshot", snapshot)
     monkeypatch.setattr(fss_benchmark_audit, "pinned_snapshot", unexpected_snapshot)
     output = tmp_path / "report.json"
     with pytest.raises(ResourcePolicyViolation) as raised:
@@ -74,7 +83,128 @@ def test_private_feedback_ordinary_policy_refuses_before_setup(tmp_path, monkeyp
     assert "phase=launch" in str(raised.value)
     assert f"available={available} bytes" in str(raised.value)
     assert f"required={24 << 30} bytes" in str(raised.value)
-    assert samples and not output.exists()
+    assert host_readings.samples and not output.exists()
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_oracle_failure_joins_child_before_return(tmp_path, monkeypatch, host_readings, timeout):
+    import subprocess
+    import sys
+
+    from examples.papers.fusefss_qwen_minimal import benchmark_private_feedback
+    from pllm.metrics import benchmark_runner
+    from pllm.runtime import fss_benchmark_audit
+    from pllm.runtime.benchmark_resources import ExecutionResourceScope
+
+    children = []
+    launch = ExecutionResourceScope.launch
+    communicate = ExecutionResourceScope.communicate
+
+    def launch_fixture(scope, factory, argv, **kwargs):
+        assert argv[-1].endswith("/fusefss_qwen_oracle.py")
+        code = "import time; time.sleep(60)" if timeout else "raise SystemExit(2)"
+        child = launch(scope, factory, [sys.executable, "-I", "-c", code], **kwargs)
+        children.append(child)
+        return child
+
+    def communicate_fixture(scope, child, body, **kwargs):
+        assert kwargs["timeout"] == 120
+        return communicate(scope, child, body, timeout=0.1 if timeout else 120)
+
+    monkeypatch.setattr(fss_benchmark_audit, "pinned_snapshot", lambda: tmp_path)
+    monkeypatch.setattr(ExecutionResourceScope, "launch", launch_fixture)
+    monkeypatch.setattr(ExecutionResourceScope, "communicate", communicate_fixture)
+    monkeypatch.setattr(benchmark_runner, "inspect_build", lambda *a, **k:
+                        pytest.fail("worker build inspected after oracle failure"))
+    output = tmp_path / "report.json"
+    if timeout:
+        with pytest.raises(subprocess.TimeoutExpired):
+            benchmark_private_feedback(timeout=5400, output=output)
+    else:
+        with pytest.raises(RuntimeError, match="pinned FuseFSS oracle failed"):
+            benchmark_private_feedback(timeout=5400, output=output)
+    child, = children
+    assert child.returncode is not None
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("failure", ["missing_policy", "mismatch", "timeout", "late_policy", None])
+def test_exact_report_publishes_only_after_final_resource_decision(
+        failure, tmp_path, monkeypatch, host_readings):
+    from examples.papers.fusefss_qwen_minimal import qwen_checked_tensor_private_feedback
+    from pllm.metrics import BenchmarkCase, BenchmarkSuite, BenchmarkTarget, Sampling, Scenario
+    from pllm.metrics import benchmark_runner as runner
+    from pllm.runtime.client import ProtocolError
+    from pllm.runtime.fss_benchmark_audit import (
+        ExactContinuation, SNAPSHOT_PINS, TAPE_RECORDS, trained_resource_policy,
+    )
+    from pllm.runtime.fss_transport import FssResult
+
+    case = BenchmarkCase("literal", BenchmarkTarget.response(qwen_checked_tensor_private_feedback(),
+        scenario=Scenario.cold(max_output_tokens=2), backend="native", local_dispatch=True))
+    policy = None if failure == "missing_policy" else trained_resource_policy()
+    suite = BenchmarkSuite((case,), sampling=Sampling(processes=1, resource_policy=policy))
+    inputs = {case.name: {"prompt": {"kind": "token_ids", "ids": [9707]}, "fss_expected_ids": (17, 23)}}
+    build = {"attributes": {"fixture": True}, "digest": runner.digest({"fixture": True})}
+    monkeypatch.setattr(runner, "inspect_build", lambda *a, **k: build)
+    output = tmp_path / "report.json"
+    publish = runner._ReportStage.publish
+
+    def publish_after_join(stage):
+        assert stage.scope.finished and not stage.scope.thread.is_alive()
+        return publish(stage)
+
+    def execute(case, sampling, private, salt, directory, *, _resources):
+        assert failure != "missing_policy"
+        assert not output.exists()
+        if failure == "timeout":
+            return {"status": "timeout", "failure_code": "timeout"}
+        exact = ExactContinuation(private["fss_expected_ids"])
+        selected = (17, 24) if failure == "mismatch" else (17, 23)
+        try:
+            exact.check(FssResult(selected, TAPE_RECORDS),
+                        SimpleNamespace(snapshot_pins=SNAPSHOT_PINS), (9707,), 2)
+        except ProtocolError:
+            return {"status": "failed", "failure_code": "worker_failed"}
+        if failure == "late_policy":
+            from pllm.runtime.benchmark_resources import ExecutionResourceScope
+            finish = ExecutionResourceScope._finish
+
+            def refuse(scope, **kwargs):
+                host_readings.available = 15 << 30
+                return finish(scope, **kwargs)
+
+            monkeypatch.setattr(ExecutionResourceScope, "_finish", refuse)
+        return {
+            "status": "completed",
+            "samples": [{"index": 0, "kind": "measurement", "status": "completed",
+                         "duration_seconds": 1, "artifact_digest": None}],
+            "oracle": {"kind": "fss_exact_selection", "outcome": "passed", "checked_values": 2},
+            "admission": {"admitted": True, "required_bytes": 1, "limit_bytes": 1,
+                          "host_headroom_bytes": 1, "scope": "target_working_set", "reason": None},
+            "comparison": {f"{kind}_digest": build["digest"] for kind in
+                           ("source", "numeric", "privacy", "state", "workload", "output", "measurement")},
+        }
+
+    monkeypatch.setattr(runner, "_execute", execute)
+    monkeypatch.setattr(runner._ReportStage, "publish", publish_after_join)
+    if failure == "missing_policy":
+        with pytest.raises(ValueError, match="requires the trained benchmark resource policy"):
+            runner.benchmark_suite(suite, inputs=inputs, output=output)
+    elif failure == "late_policy":
+        from pllm.runtime.benchmark_memory import BenchmarkMemoryError
+
+        with pytest.raises(RuntimeError, match="resource-controlled benchmark incomplete") as refused:
+            runner.benchmark_suite(suite, inputs=inputs, output=output)
+        assert isinstance(refused.value.__cause__, BenchmarkMemoryError)
+        assert "available floor violated" in str(refused.value.__cause__)
+    else:
+        result = runner.benchmark_suite(suite, inputs=inputs, output=output)
+        assert result.results[0].to_dict()["status"] == {
+            None: "completed", "mismatch": "failed", "timeout": "timeout",
+        }[failure]
+    assert output.exists() is (failure is None)
+    assert list(tmp_path.iterdir()) == ([output] if failure is None else [])
 
 
 def test_bf16_oracle_rounding_matches_scalar_contract():

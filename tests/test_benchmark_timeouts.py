@@ -231,3 +231,18 @@ def test_per_run_deadline_includes_post_poll_and_record_without_refresh(monkeypa
             benchmark._run_once(client, NS(poll=lambda: None), prompt="hello", max_output_tokens=1,
                                 timeout_seconds=7200)
     assert len(paths) == {"post": 1, "snapshot": 2, "record": 3}[slow_phase]
+
+
+def test_supervised_run_deadline_includes_time_before_dispatch(monkeypatch):
+    clock = [99.0]
+    monkeypatch.setattr(benchmark, "time", NS(monotonic=lambda: clock[0]))
+
+    def respond(request):
+        assert request.url.path == "/api/run"
+        clock[0] = 101.0
+        return httpx.Response(200, json={})
+
+    with httpx.Client(transport=httpx.MockTransport(respond), base_url="http://unit") as client:
+        with pytest.raises(benchmark.LoopbackBenchmarkError, match="before timeout"):
+            benchmark._run_once(client, NS(poll=lambda: None), prompt="hello", max_output_tokens=1,
+                                timeout_seconds=7200, _work_deadline=100.0)

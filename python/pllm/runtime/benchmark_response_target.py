@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import math
+import os
 import statistics
+import time
 
 from pllm._benchmark_contract import Scenario, TargetUnavailable, digest
 
@@ -274,11 +277,19 @@ def execute_response(p, m):
         raise TargetUnavailable("response_requires_one_scenario_per_process")
     field = "prompts" if scenario.kind == "sequence" else "prompt"
     exact = None
+    exact_options = {}
     if "fss_expected_ids" in inputs:
         from .fss_benchmark_audit import ExactContinuation, active_exact_check, trained_resource_policy
 
         if m.sampling.resource_policy != trained_resource_policy():
             raise TargetUnavailable("fss_trained_resource_policy_required", status="blocked")
+        deadline = float(os.environ.pop("_PLLM_BENCHMARK_WORK_DEADLINE", "nan"))
+        now = time.monotonic()
+        if not math.isfinite(deadline) or deadline > now + m.sampling.timeout_seconds:
+            raise TargetUnavailable("fss_supervised_deadline_required", status="blocked")
+        if deadline <= now:
+            raise TargetUnavailable("timeout", status="timeout")
+        exact_options = {"_work_deadline": deadline, "_local_graceful_stop": True}
         exact = ExactContinuation(inputs["fss_expected_ids"])
     prompt = inputs[field]
     budget = p["model"]["experiment"].get("budget")
@@ -395,7 +406,7 @@ def execute_response(p, m):
                 memory_budget_bytes=m.sampling.memory_bytes,
                  local_dispatch=p.get("local_dispatch", False), _input_bindings=bindings,
                  public_model_ready=p.get("public_model_ready", False),
-                _refusal_attempt=attempt, **link_options)
+                _refusal_attempt=attempt, **link_options, **exact_options)
         except Exception as error:
             if error is attempt.marker:
                 refusal = error
