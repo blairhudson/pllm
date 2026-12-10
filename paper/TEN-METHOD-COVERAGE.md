@@ -2334,8 +2334,9 @@ env PLLM_TEST_BUMBLEBEE_NATIVE_LIFT=0 PLLM_TEST_BUMBLEBEE_NATIVE_Q=0 \
 ```
 
 **Frozen generated native floor25 packet for independent review.**
-Source: `8661b887e38dd6621cb79895cf06402d04625529`. The same lightweight
-selection passed **187 tests** (7 native opt-ins skipped, 26 HE cases
+Projection source: `8661b887e38dd6621cb79895cf06402d04625529`.
+Corrected score/fault source: `019b1222f38a1cf5a3144df3caf1dca4ffd20b83`.
+The same lightweight selection passed **191 tests** (7 native opt-ins skipped, 26 HE cases
 deselected); all three new native cases collected without running. The
 generated dense fixture covers four prefill K rows, one decode K row,
 and one full-width decode Q. Each BFV product, the recombined lane
@@ -2359,25 +2360,33 @@ available (prior sequential K/Q quote plus 128 MiB for radix planes and
 exact-floor inventory with 25% margin). Require the unchanged 2 GiB
 ongoing reserve, 8 GiB sampled aggregate RSS cap, normal pressure, zero
 swap growth, and observation through retirement. Successful publication
-requires final monitored handoff. The refusal records aggregate counters
-in test evidence and publishes no result file.
+requires final monitored handoff. The expected protocol refusal is
+handled inside a no-report scope. Its aggregate test evidence is emitted
+only after owned retirement, a live post-retirement sample, the final
+resource decision, monitor join, and confirmed scope release. Final
+samples can veto evidence; the reported diagnostics are pre-final
+extrema through retirement. Generated regressions cover clean release,
+retirement failure, final-observation veto and late monitor-join failure
+after the protocol refusal.
 
 For either separately authorized run, use the exact TenSEAL-only
 launcher above with `BINDING_ONLY=0` and these substitutions. Keep the
 isolated Python 3.13.15, all five hash checks, import and symbol
-assertions, offline variables, and thread limits. Use
-`8661b887e38dd6621cb79895cf06402d04625529` in the clean HEAD assertion
-and fresh owned `SCRATCH` and `JUNIT` per invocation. Require live
+assertions, offline variables, and thread limits. Use the case-specific
+source pin below in the clean HEAD assertion and fresh owned `SCRATCH`
+and `JUNIT` per invocation. Require live
 exclusivity, disk and host admission before launch. Replace `alarm 120`
 with `alarm 600`; add `qk_precision` and `clear_qk` to the launcher
 benchmark origin loop. Replace its old opt-in and pytest selector:
 
 ```text
 Projection authorization
+  HEAD=8661b887e38dd6621cb79895cf06402d04625529
   PLLM_TEST_BUMBLEBEE_RADIX_PROJECTION=1 PLLM_TEST_BUMBLEBEE_RADIX_QK=0
   'tests/test_qwen_bumblebee_trained_key.py::test_live_generated_radix_floor25[projection]'
 
 Terminal score/fault authorization
+  HEAD=019b1222f38a1cf5a3144df3caf1dca4ffd20b83
   PLLM_TEST_BUMBLEBEE_RADIX_PROJECTION=0 PLLM_TEST_BUMBLEBEE_RADIX_QK=1
   'tests/test_qwen_bumblebee_trained_key.py::test_live_generated_radix_floor25[late-cohort]'
   'tests/test_qwen_bumblebee_trained_key.py::test_live_generated_radix_floor25[score]'
