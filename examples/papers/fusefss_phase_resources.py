@@ -57,13 +57,14 @@ def _report_and_check_retirement(sampler, roles, *, timings, phases, rss, receip
           f"complete={sampled['complete']}, peak_bytes={sampled['sampled_total_peak_rss_bytes']}",
           flush=True)
 
-    # Wait status records OS exit only. SIGTERM alone does not prove that the
-    # topology initiated graceful shutdown or that the role drained.
+    owners = retirement.get("owners", ())
     if (retirement["observation_complete"] is not True
             or retirement["topology_close_outcome"] != "completed"
             or retirement["dashboard_topology_close_outcome"] != "completed"
-            or {role for owner in retirement["owners"]
+            or len(owners) != len(roles)
+            or {role for owner in owners
                 if owner["state"] == "retired" and owner["returncode"] == 0
+                and owner.get("graceful") is True and len(owner["roles"]) == 1
                 for role in owner["roles"]} != set(roles)):
         raise RuntimeError("missing clean ordinary provider retirement observation")
     if not timing_complete:
@@ -202,7 +203,8 @@ def run(arm, target):
                 report = run_loopback_benchmark(model=experiment.pipeline.model.source, model_id=None,
                     tiny=False, prompt=prompt, max_output_tokens=2, warmups=0, repetitions=1,
                     timeout_seconds=60, experiment=experiment, backend="native", progress=progress,
-                    local_dispatch=True, temperature=0, capture_output_digest=True)
+                    local_dispatch=True, temperature=0, capture_output_digest=True,
+                    _local_graceful_stop=True)
             except _LoopbackNumericRefusal:
                 if success:
                     raise

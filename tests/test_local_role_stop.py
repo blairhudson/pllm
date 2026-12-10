@@ -1,13 +1,17 @@
+import asyncio
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from pllm.runtime import _local_role_stop as stop
+from pllm.runtime import servers
 
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="inherited POSIX socketpair")
@@ -188,3 +192,144 @@ def test_adopt_closes_invalid_endpoint():
             stop.LocalRoleStopChild.adopt(fd, b"x" * stop._BINDING_BYTES)
         with pytest.raises(OSError):
             os.fstat(fd)
+
+
+def test_async_listener_only_times_out_after_first_byte(owner):
+    child, _ = spawn_double(owner)
+
+    async def exchange():
+        listener = asyncio.create_task(child.wait_for_stop(0.01))
+        await asyncio.sleep(0.03)
+        assert not listener.done()
+        owner.request_stop(deadline())
+        await asyncio.wait_for(listener, timeout=2)
+        child.acknowledge_drain(deadline())
+        owner.receive_ack(deadline())
+
+    try:
+        asyncio.run(exchange())
+    finally:
+        child.close()
+
+
+@pytest.mark.parametrize("outcome", ["clean", "held_reply", "drain_error", "lifespan_error"])
+def test_owned_python_server_requires_drain_and_lifespan(outcome):
+    channel = stop.LocalRoleStop()
+    fd, binding = channel.child_launch()
+    raw = object.__new__(servers.UsagePopen)
+    owner = servers._RoleProcessOwner("dealer", False, raw, servers._RoleStopOwner(channel))
+    child_code = """
+import asyncio
+from contextlib import asynccontextmanager, nullcontext
+import sys
+from starlette.applications import Starlette
+import uvicorn
+from pllm.runtime._local_role_stop import LocalRoleStopChild
+from pllm.runtime.delegated_worker import _Reservation
+from pllm.runtime.fss_worker import _RoleDrain, _run_local_graceful
+
+channel = LocalRoleStopChild.adopt(int(sys.argv[1]), bytes.fromhex(sys.argv[2]))
+drain = _RoleDrain()
+startup = uvicorn.Server.startup
+
+async def report_ready(server, sockets=None):
+    await startup(server, sockets)
+    assert server.started
+    print("ready", flush=True)
+
+uvicorn.Server.startup = report_ready
+
+@asynccontextmanager
+async def lifespan(app):
+    reservation = _Reservation(nullcontext(), observe_release=True)
+    drain.observe(reservation)
+    reply = reservation.lease()
+    yield
+    reservation.close()
+    if sys.argv[3] != "held_reply":
+        reply.close()
+    await asyncio.sleep(0)
+    drain.attempts = 1
+    drain.drained = int(sys.argv[3] != "drain_error")
+    drain.finish()
+    if sys.argv[3] == "lifespan_error":
+        raise RuntimeError("failed lifespan")
+
+try:
+    _run_local_graceful(Starlette(lifespan=lifespan), channel, drain,
+                        host="127.0.0.1", port=0, log_level="critical")
+finally:
+    channel.close()
+"""
+    env = {**os.environ, "PYTHONPATH": str(Path(stop.__file__).resolve().parents[2])}
+    try:
+        process = servers._spawn_role_process(
+            [sys.executable, "-c", child_code, str(fd), binding.hex(), outcome],
+            environment=env, stdout=subprocess.PIPE, pass_fds=(fd,),
+            _owner=owner, _supervised=False)
+        assert process is raw
+        channel.spawned()
+        assert select.select([process.stdout], [], [], 5)[0]
+        assert process.stdout.readline() == b"ready\n"
+        servers._stop_role_processes([process], _owners=[owner])
+        assert owner.stop.graceful is (outcome == "clean")
+        assert channel.fileno() == -1
+    finally:
+        channel.close()
+        if getattr(raw, "_child_created", False):
+            if raw.poll() is None:
+                raw.kill()
+            raw.wait(timeout=2)
+            raw.stdout.close()
+
+
+def test_stop_sends_to_every_exact_owner_before_wait_and_failure_is_sticky():
+    events = []
+    owners = []
+    processes = []
+    for role, result in (("dealer", "missing-ack"), ("worker_a", "uncertain-reap"),
+                         ("worker_b", "zero")):
+        def ack(_, role=role, result=result):
+            events.append(("ack", role))
+            if result == "missing-ack":
+                raise TimeoutError("no ack")
+
+        process = SimpleNamespace(
+            poll=lambda: None, wait=lambda **_: 0,
+            final_usage=lambda result=result: {"coverage": "unknown" if result == "uncertain-reap"
+                                               else "os_process_exit", "normal_exit": True},
+        )
+        endpoint = SimpleNamespace(
+            request_stop=lambda _, *, nonblocking, role=role: events.append(("stop", role)),
+            receive_ack=ack, close=lambda: None,
+        )
+        processes.append(process)
+        owners.append(servers._RoleProcessOwner(role, False, process, servers._RoleStopOwner(endpoint)))
+
+    servers._stop_role_channels(owners, processes, deadline(), None)
+    assert events[:3] == [("stop", owner.role) for owner in owners]
+    assert [owner.stop.graceful for owner in owners] == [False, False, True]
+    for owner in owners:
+        owner.stop.channel.receive_ack = lambda _: None
+    servers._stop_role_channels(owners, processes, deadline(), None)
+    assert len(events) == 6
+    assert [owner.stop.graceful for owner in owners] == [False, False, True]
+
+
+def test_signal_fallback_reap_cannot_become_graceful():
+    events = []
+    process = SimpleNamespace(returncode=None)
+    process.terminate = lambda: (events.append("term"), setattr(process, "returncode", 0))
+    process.poll = lambda: process.returncode
+    process.wait = lambda **_: process.returncode
+
+    def no_ack(_):
+        raise TimeoutError("stop acknowledgement lost")
+
+    endpoint = SimpleNamespace(request_stop=lambda *a, **kw: events.append("stop"),
+                               receive_ack=no_ack, close=lambda: None)
+    owner = servers._RoleProcessOwner("dealer", True, process, servers._RoleStopOwner(endpoint))
+    servers._stop_role_processes([process], _owners=[owner])
+    servers._stop_role_processes([process], _owners=[owner])
+    assert events == ["stop", "term"]
+    assert process.returncode == 0 and owner.stop.graceful is False

@@ -352,6 +352,7 @@ class DashboardConfig:
     memory_input_tokens: int | None = None
     request_timeout_seconds: float = 300.0
     _stage_public_model: bool = False
+    _local_graceful_stop: bool = False
 
     def __post_init__(self) -> None:
         _validate_request_temperature(self.temperature)
@@ -364,6 +365,9 @@ class DashboardConfig:
             raise ValueError("Docker image requires the Docker role backend")
         if self.backend not in {None, "native", "docker", "auto"}:
             raise ValueError("benchmark backend must be native, docker or auto")
+        if (type(self._local_graceful_stop) is not bool or self._local_graceful_stop
+                and (self.backend != "native" or self.wan is not None or self.docker)):
+            raise ValueError("local graceful stop requires native local FuseFSS")
 
 
 @dataclass(slots=True)
@@ -1707,6 +1711,7 @@ class DashboardRuntime:
                 **({"docker": True, "docker_image": self.config.docker_image} if use_docker else {}),
                 docker_network=self.config.docker_network,
                 wan=self.config.wan,
+                **({"_local_graceful_stop": True} if self.config._local_graceful_stop else {}),
                 **({"memory_budget_bytes": self.config.memory_budget_bytes,
                     "memory_safety_margin_percent": self.config.memory_safety_margin_percent}
                    if self._fss else {}),

@@ -5,6 +5,7 @@ only proves the exchange; the child must verify drain before issuing it and
 the supervisor must independently reap the same process.
 """
 
+import asyncio
 import math
 import os
 import secrets
@@ -16,6 +17,7 @@ from contextlib import suppress
 _STOP = b"LRS1S"
 _ACK = b"LRS1A"
 _BINDING_BYTES = 16
+ENV = "PLLM_LOCAL_ROLE_STOP"
 
 
 class LocalRoleStopError(RuntimeError):
@@ -50,10 +52,12 @@ class _Endpoint:
         if self._phase != phase:
             raise LocalRoleStopError("local role stop exchange out of order")
 
-    def _send(self, kind, deadline):
+    def _send(self, kind, deadline, *, nonblocking=False):
         remaining = memoryview(kind + self._binding)
         while remaining:
             _arm(self._channel, deadline)
+            if nonblocking:
+                self._channel.setblocking(False)
             count = self._channel.send(remaining)
             if not count:
                 raise LocalRoleStopError("short local role stop write")
@@ -99,11 +103,11 @@ class LocalRoleStop(_Endpoint):
         self._child.close()
         self._phase = "ready"
 
-    def request_stop(self, deadline):
+    def request_stop(self, deadline, *, nonblocking=False):
         """Send before waiting for any role; deadline is absolute monotonic time."""
         self._require("ready")
         try:
-            self._send(_STOP, deadline)
+            self._send(_STOP, deadline, nonblocking=nonblocking)
         except BaseException:
             self.close()
             raise
@@ -151,6 +155,29 @@ class LocalRoleStopChild(_Endpoint):
         self._require("ready")
         try:
             self._receive(_STOP, deadline)
+        except BaseException:
+            self.close()
+            raise
+        self._phase = "requested"
+
+    async def wait_for_stop(self, frame_seconds):
+        """Wait indefinitely for the first byte; bound the rest of the frame."""
+        self._require("ready")
+        loop = asyncio.get_running_loop()
+        self._channel.setblocking(False)
+        try:
+            frame = await loop.sock_recv(self._channel, 1)
+            if not frame:
+                raise LocalRoleStopError("truncated local role stop frame")
+            expected = _STOP + self._binding
+            async with asyncio.timeout(frame_seconds):
+                while len(frame) < len(expected):
+                    part = await loop.sock_recv(self._channel, len(expected) - len(frame))
+                    if not part:
+                        raise LocalRoleStopError("truncated local role stop frame")
+                    frame += part
+                if frame != expected or await loop.sock_recv(self._channel, 1):
+                    raise LocalRoleStopError("invalid local role stop frame")
         except BaseException:
             self.close()
             raise

@@ -1937,6 +1937,7 @@ def _run_loopback_benchmark(
     local_dispatch: bool = False,
     public_model_ready: bool = False,
     _input_bindings=None,
+    _local_graceful_stop: bool = False,
 ) -> dict[str, Any] | str:
     from pllm.deployment.wan import BENCHMARK_WAN, WanConditions
     from .benchmark_delegated import admit_options, is_buffered
@@ -2125,6 +2126,7 @@ def _run_loopback_benchmark(
             )) + 256)),
         request_timeout_seconds=timeout_seconds,
         _stage_public_model=public_model_ready,
+        _local_graceful_stop=_local_graceful_stop,
     )
     origin = f"http://127.0.0.1:{port}"
     dashboard_app = create_dashboard_app(config)
@@ -2508,6 +2510,7 @@ def run_loopback_benchmark(
     public_model_ready: bool = False,
     _input_bindings=None,
     _refusal_attempt=None,
+    _local_graceful_stop: bool = False,
 ) -> dict[str, Any]:
     """Run ordinary loopback roles; None preserves SDK sampling, 0 requests greedy."""
     from .prompt_input import admit_benchmark_prompts
@@ -2564,6 +2567,7 @@ def run_loopback_benchmark(
             local_dispatch=local_dispatch,
             public_model_ready=public_model_ready,
             _input_bindings=_input_bindings,
+            _local_graceful_stop=_local_graceful_stop,
         )
         cleanup_owner.escaped_outcome = _lifecycle_carrier(
             cleanup_owner.captured_outcome, cache=escaped_cache)

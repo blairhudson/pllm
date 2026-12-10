@@ -370,11 +370,18 @@ def _supervised_role_factory():
     return factory
 
 
+@dataclass(slots=True)
+class _RoleStopOwner:
+    channel: Any
+    graceful: bool | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class _RoleProcessOwner:
     role: str
     supervised: bool
     process: subprocess.Popen[Any]
+    stop: _RoleStopOwner | None = None
 
 
 def _spawn_role_process(
@@ -391,14 +398,15 @@ def _spawn_role_process(
 ) -> subprocess.Popen[Any]:
     """Common local-role launch boundary; supervised groups belong to the parent."""
     supervised = _supervised_role_group() if _supervised is None else _supervised
-    if supervised:
+    if supervised or _owner is not None:
         factory = _factory if _factory is not None else _supervised_role_factory()
+        if (_owner is None or _owner.supervised != supervised
+                or (not supervised and _owner.stop is None)
+                or type(_owner.process) is not UsagePopen or factory is not UsagePopen
+                or UsagePopen.__new__ is not object.__new__):
+            raise TopologyError("owned launch requires a prepublished topology owner")
     else:
         factory = provider_popen_factory(subprocess.Popen)
-    if supervised and (_owner is None or not _owner.supervised
-                       or type(_owner.process) is not UsagePopen or factory is not UsagePopen
-                       or UsagePopen.__new__ is not object.__new__):
-        raise TopologyError("supervised launch requires a prepublished topology owner")
     if discard_output:
         stdout = subprocess.DEVNULL
         stderr = subprocess.DEVNULL
@@ -413,7 +421,7 @@ def _spawn_role_process(
         start_new_session=not supervised,
         **({"pass_fds": pass_fds} if pass_fds else {}),
     )
-    if supervised:
+    if _owner is not None:
         # The actual topology already retains this exact raw object. Do not wrap
         # or subclass it: lifetime metrics and the sole reaper require its type.
         UsagePopen.__init__(_owner.process, command, **options)
@@ -425,10 +433,17 @@ def _stop_role_processes(processes: Iterable[subprocess.Popen[Any]], *,
                          _owners: Iterable[_RoleProcessOwner] = (), _observe=None) -> None:
     """Signal every role before waiting, with one grace/kill budget for the graph."""
     processes = tuple(processes)
-    supervised = {id(owner.process) for owner in _owners if owner.supervised}
+    owners = tuple(_owners)
+    supervised = {id(owner.process) for owner in owners if owner.supervised}
+    term_deadline = time.monotonic() + 5.0
     error: BaseException | None = None
-    for sig, seconds in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
-        deadline = time.monotonic() + seconds
+    if any(owner.stop is not None for owner in owners):
+        try:
+            _stop_role_channels(owners, processes, term_deadline - 2.5, _observe)
+        except BaseException as exc:
+            error = exc  # Still run the ordinary signal and reap passes.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        deadline = term_deadline if sig == signal.SIGTERM else time.monotonic() + 2.0
         for process in processes:
             try:
                 returncode = process.poll()
@@ -466,6 +481,57 @@ def _stop_role_processes(processes: Iterable[subprocess.Popen[Any]], *,
                     error = exc
     if error is not None:
         raise error
+
+
+def _stop_role_channels(owners, processes, deadline, observe):
+    """One graph deadline; unresolved owners remain eligible for signal cleanup."""
+    eligible = {id(process) for process in processes}
+    pending = []
+    try:
+        for owner in owners:
+            stop = owner.stop
+            if stop is None or stop.graceful is not None:
+                continue
+            stop.graceful = False  # Sticky unless this same exchange is proven.
+            if id(owner.process) not in eligible:
+                continue
+            try:
+                if owner.process.poll() is None:
+                    stop.channel.request_stop(deadline, nonblocking=True)
+                    pending.append(owner)
+            except (OSError, RuntimeError):
+                pass  # The existing fallback still owns cleanup.
+        for owner in pending:
+            try:
+                owner.stop.channel.receive_ack(deadline)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+                code = owner.process.wait(timeout=remaining)
+                if observe is not None:
+                    observe(owner.process, code, "wait")
+                # Popen can synthesize returncode 0 on ECHILD. Require the
+                # wait4 witness cached by this exact owner, not that sentinel.
+                usage = owner.process.final_usage()
+                owner.stop.graceful = (type(code) is int and code == 0
+                                  and usage["coverage"] == "os_process_exit"
+                                  and usage["normal_exit"] is True
+                                  and time.monotonic() <= deadline)
+            except (OSError, RuntimeError, subprocess.TimeoutExpired):
+                pass
+    finally:
+        primary = sys.exception()
+        close_error = None
+        for owner in owners:
+            if owner.stop is not None:
+                try:
+                    owner.stop.channel.close()
+                except OSError as error:
+                    owner.stop.graceful = False
+                    if close_error is None:
+                        close_error = error
+        if primary is None and close_error is not None:
+            raise close_error
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,6 +666,7 @@ class LocalTopology:
         "_ready_role_owners",
         "_supervised_role_group",
         "_role_popen_factory",
+        "_local_graceful_stop",
         "_progress",
         "_proprietary_protocol",
         "_requires_preparation",
@@ -678,14 +745,20 @@ class LocalTopology:
         memory_budget_bytes: int | None = None,
         memory_safety_margin_percent: int = 25,
         memory_enforced_wan: bool = False,
+        _local_graceful_stop: bool = False,
     ) -> None:
         # Launch configuration only; no permission, slot or group-ownership proof.
         # Capture before any startup acquisition, including source qualification.
         self._supervised_role_group = _supervised_role_group()
+        if (type(_local_graceful_stop) is not bool or _local_graceful_stop
+                and (os.name != "posix" or privacy_mode != "fss_public" or memory_enforced_wan
+                     or len(role_ids) != 3 or set(role_ids) != {"dealer", "worker_a", "worker_b"})):
+            raise ValueError("local graceful stop requires native local FuseFSS")
+        self._local_graceful_stop = _local_graceful_stop
         # Resolve once from the CURRENT launcher, not a second factory after
         # allocation. Foreign launchers keep their ordinary constructor path.
         self._role_popen_factory = (_supervised_role_factory()
-                                    if self._supervised_role_group else None)
+                                    if self._supervised_role_group or _local_graceful_stop else None)
         from .benchmark_memory import _memory_budget, _memory_margin
 
         memory_budget_bytes = _memory_budget(memory_budget_bytes)
@@ -1312,11 +1385,12 @@ class LocalTopology:
             if self._stopping.is_set():
                 raise TopologyError("local topology stopped during startup")
             supervised = getattr(self, "_supervised_role_group", False)
-            if supervised and role not in self._role_ids:
+            graceful = getattr(self, "_local_graceful_stop", False)
+            if (supervised or graceful) and role not in self._role_ids:
                 raise TopologyError("local role is not admitted")
-            if supervised and role in self._role_process_owners:
+            if (supervised or graceful) and role in self._role_process_owners:
                 raise TopologyError("local role process already owned")
-            if supervised and (self._role_popen_factory is not UsagePopen
+            if (supervised or graceful) and (self._role_popen_factory is not UsagePopen
                                or UsagePopen.__new__ is not object.__new__):
                 raise TopologyError("supervised roles require the existing exact UsagePopen owner")
             stdout: Any = None
@@ -1356,19 +1430,28 @@ class LocalTopology:
                         environment.pop(ENV, None)
                         options.clear()  # Diagnostics unavailable, never weaker guards.
             try:
-                if supervised:
+                if supervised or graceful:
+                    stop = None
+                    if graceful:
+                        from ._local_role_stop import ENV, LocalRoleStop
+
+                        stop = _RoleStopOwner(LocalRoleStop())
                     raw = object.__new__(UsagePopen)
-                    owner = _RoleProcessOwner(role, True, raw)
+                    owner = _RoleProcessOwner(role, supervised, raw, stop)
                     self._role_process_owners[role] = owner
                     options["_owner"] = owner
                     options["_factory"] = self._role_popen_factory
+                    if stop is not None:
+                        fd, binding = stop.channel.child_launch()
+                        environment[ENV] = f"{fd}:{binding.hex()}"
+                        options["pass_fds"] = (*options.get("pass_fds", ()), fd)
                 options["_supervised"] = supervised
                 process = _spawn_role_process(command, environment=environment,
                                               stdout=stdout, stderr=stderr, **options)
                 # Only a returned initializer establishes a usable Popen owner.
                 # Interrupted/failed construction remains sticky UNKNOWN, even if
                 # some of its fields later look like a dead process.
-                if supervised:
+                if supervised or graceful:
                     self._ready_role_owners.add(role)
             except BaseException:
                 if reader is not None:
@@ -1379,6 +1462,8 @@ class LocalTopology:
                     else:
                         self._child_source_status.pop(role, None)
                 raise
+            if graceful:
+                owner.stop.channel.spawned()
             if reader is not None:
                 reader.spawned()
             self._processes[role] = process
@@ -2172,6 +2257,10 @@ class LocalTopology:
                         self._retirement_close_error = True
                     with self._process_lock:
                         if generation is not None and generation == self._retirement_generation:
+                            if observation is not None and getattr(self, "_local_graceful_stop", False):
+                                for owner in self._role_process_owners.values():
+                                    observation.record_graceful(
+                                        id(owner.process), owner.stop is not None and owner.stop.graceful is True)
                             self._retirement_snapshot = (UNAVAILABLE if observation is None else
                                 observation.finish("error" if getattr(self, "_retirement_close_error", False)
                                                    else "completed"))
@@ -2223,6 +2312,7 @@ def build_roles(
     memory_limits: dict[str, int] | None = None,
     memory_budget_bytes: int | None = None,
     memory_safety_margin_percent: int = 25,
+    _local_graceful_stop: bool = False,
 ) -> LocalTopology:
     from pllm._decoder_admission import require_decoder_experiment, require_decoder_pipeline
 
@@ -2232,6 +2322,9 @@ def build_roles(
         require_decoder_pipeline(model)
     if type(docker) is not bool:
         raise TypeError("docker must be a boolean")
+    if (type(_local_graceful_stop) is not bool or _local_graceful_stop
+            and (docker or wan is not None or os.name != "posix")):
+        raise ValueError("local graceful stop requires native local FuseFSS")
     if wan is not None:
         from pllm.deployment import WanConditions
         if type(wan) is not WanConditions:
@@ -2400,6 +2493,8 @@ def build_roles(
         raise TypeError("progress must be callable")
     topology_type = LocalTopology
     extra = {}
+    if _local_graceful_stop:
+        extra["_local_graceful_stop"] = True
     if docker:
         from .docker_roles import DockerTopology
         topology_type = DockerTopology

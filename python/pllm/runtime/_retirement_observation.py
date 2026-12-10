@@ -49,6 +49,7 @@ class _Owner:
     pid: int | None
     returncode: int | None = None
     observation_kind: str | None = None
+    graceful: bool | None = None
 
 
 class Observation:
@@ -111,13 +112,20 @@ class Observation:
             raise ValueError("invalid retirement observation")
         self.owners[identity] = replace(owner, returncode=returncode, observation_kind=kind)
 
+    def record_graceful(self, identity, graceful):
+        owner = self.owners[identity]
+        if type(graceful) is not bool or graceful and (not owner.initialized or owner.returncode != 0):
+            raise ValueError("invalid graceful retirement observation")
+        self.owners[identity] = replace(owner, graceful=graceful)
+
     def finish(self, outcome):
         if self.failed or outcome not in ("incomplete", "error", "completed"):
             return UNAVAILABLE
         owners = [{"ordinal": owner.ordinal, "roles": list(owner.roles),
                    "initialized": owner.initialized, "pid": owner.pid,
                    "state": "retired" if owner.returncode is not None else "unknown",
-                   "returncode": owner.returncode, "observation_kind": owner.observation_kind}
+                   "returncode": owner.returncode, "observation_kind": owner.observation_kind,
+                   **({"graceful": owner.graceful} if owner.graceful is not None else {})}
                   for owner in self.owners.values()]
         complete = (all(owner.initialized and owner.returncode is not None for owner in self.owners.values())
                     and set(self.roles) == {role for owner in self.owners.values() for role in owner.roles})
@@ -166,6 +174,9 @@ def report(snapshot, dashboard_outcome="incomplete", *, topology_error=False):
                     raise ValueError("invalid terminal retirement observation")
             elif owner["state"] != "unknown" or owner["observation_kind"] is not None:
                 raise ValueError("invalid unknown retirement observation")
+            if "graceful" in owner and (type(owner["graceful"]) is not bool
+                    or owner["graceful"] and owner["returncode"] != 0):
+                raise ValueError("invalid graceful retirement observation")
         complete = covered == set(roles) and all(owner["initialized"] and owner["returncode"] is not None
                                                for owner in owners)
         if type(value["observation_complete"]) is not bool or value["observation_complete"] != complete:
@@ -181,7 +192,8 @@ def report(snapshot, dashboard_outcome="incomplete", *, topology_error=False):
         value = {key: value[key] for key in ("available", "scope", "configured_roles", "owners",
                  "observation_complete", "topology_close_outcome", "dashboard_topology_close_outcome")}
         value["owners"] = [{key: owner[key] for key in ("ordinal", "roles", "initialized", "pid",
-                           "state", "returncode", "observation_kind")} for owner in owners]
+                           "state", "returncode", "observation_kind", "graceful") if key in owner}
+                           for owner in owners]
         _encoded(value)
         return value
     except BaseException:

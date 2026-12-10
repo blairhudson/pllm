@@ -142,6 +142,28 @@ class _RetirementFailed(RuntimeError):
     """Attempt cleanup did not establish settlement."""
 
 
+class _RoleDrain:
+    """Loop-owned evidence for every attempt and reservation in this process."""
+
+    def __init__(self):
+        self.attempts = self.drained = self.roots = self.released = 0
+        self.failed = self.stop_requested = self.lifespan_complete = False
+
+    def observe(self, reservation):
+        self.roots += 1
+        reservation.release_observation._outcome.add_done_callback(self._settled)
+
+    def _settled(self, outcome):
+        if not outcome.cancelled() and outcome.result() is True:
+            self.released += 1
+        else:
+            self.failed = True
+
+    def finish(self):
+        self.lifespan_complete = (self.stop_requested and not self.failed and self.attempts == self.drained
+                                  and self.roots == self.released)
+
+
 class _AttemptCustody:
     """Prearm the original memory token before importing any attempt resources.
 
@@ -436,7 +458,8 @@ class _Attempt:
 
 def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                            peer_credentials, source_pins=None, ttl=300,
-                           tape_directory=None, source_status=None, _confirm_abort_retirement=False):
+                           tape_directory=None, source_status=None, _confirm_abort_retirement=False,
+                           _role_drain=None):
     """One independent dealer or holder; no reusable requests/reconnects/retries.
 
     Source disk is reserved from the locally recomputed native source contract
@@ -499,10 +522,29 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         payload = p.pack(value, limit=limit)
         return _PayloadResponse(payload, reservation, limit=limit, media_type="application/octet-stream")
 
+    def reserve(manager, *, observed=False):
+        try:
+            reservation = _Reservation(manager, observe_release=observed or _role_drain is not None)
+            if _role_drain is not None:
+                _role_drain.observe(reservation)
+            return reservation
+        except BaseException:
+            if _role_drain is not None:
+                _role_drain.failed = True
+            raise
+
     async def retire(attempt):
         nonlocal active, retired_sessions
         try:
             await attempt.close()
+        except BaseException:
+            if _role_drain is not None:
+                _role_drain.failed = True
+            raise
+        else:
+            if _role_drain is not None and not attempt.graceful_drained:
+                attempt.graceful_drained = True
+                _role_drain.drained += 1
         finally:
             if not _confirm_abort_retirement and active is attempt and attempt.reservation is None:
                 active = None
@@ -799,7 +841,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
             attempt.native_frame_cleanup_failed.set()
 
     def native_callback(function):
-        if role not in p.HOLDERS and not _confirm_abort_retirement:
+        if role not in p.HOLDERS and not _confirm_abort_retirement and _role_drain is None:
             return function
 
         @wraps(function)
@@ -1024,6 +1066,9 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         nonlocal active
         started = time.monotonic()
         attempt = _Attempt(reservation, ttl)
+        if _role_drain is not None:
+            _role_drain.attempts += 1
+            attempt.graceful_drained = False
         if attempt.custody is not None:
             attempt.custody.clean = False
         active = attempt
@@ -1304,7 +1349,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         try:
             # Cancel must never hold an original handler/reply lease while
             # waiting for that very reservation to settle.
-            control = _Reservation(reserve_incremental_memory(_RETIREMENT_CONTROL_MEMORY))
+            control = reserve(reserve_incremental_memory(_RETIREMENT_CONTROL_MEMORY))
             try:
                 async with asyncio.timeout(ttl):
                     await _body(request, 0)
@@ -1331,7 +1376,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
     def wrapped(function):
         async def endpoint(request):
             nonlocal active
-            if closing:
+            if closing or (_role_drain is not None and _role_drain.stop_requested):
                 return Response(status_code=503)
             action = request.path_params.get("action")
             is_peer = action in {"material", "material-batch", "seal", "peer"}
@@ -1364,7 +1409,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                                 and candidate.reservation is not None and candidate.phase != "closed"):
                             reservation = candidate.reservation
                         else:
-                            temporary = reservation = _Reservation(reserve_incremental_memory(role_memory))
+                            temporary = reservation = reserve(reserve_incremental_memory(role_memory))
                         lease = reservation.lease()
                         # Acquire the exported-body lease before cleanup can close
                         # its root; an existing handler lease cannot mint a new
@@ -1380,17 +1425,19 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     await admission_lock.acquire()
                     admission_owned = True
                     manager = reserve_incremental_memory(role_memory)
-                    observed = role in p.HOLDERS or _confirm_abort_retirement
+                    observed = role in p.HOLDERS or _confirm_abort_retirement or _role_drain is not None
                     if observed and isinstance(manager, _MemoryReservation):
                         manager = _AttemptCustody(manager, settle_disk=_confirm_abort_retirement)
-                    elif _confirm_abort_retirement:
+                    elif _confirm_abort_retirement or _role_drain is not None:
+                        if _role_drain is not None:
+                            _role_drain.failed = True
                         raise _RetirementFailed("FuseFSS abort retirement requires attempt custody")
-                    reservation = _Reservation(manager, observe_release=observed)
+                    reservation = reserve(manager, observed=observed)
                 elif function in (manifest, metrics):
                     if active is not None and not active.retiring:
                         reservation = active.reservation
                     else:
-                        temporary = reservation = _Reservation(reserve_incremental_memory(role_memory))
+                        temporary = reservation = reserve(reserve_incremental_memory(role_memory))
                 else:
                     attempt = active
                     if (attempt is None or attempt.retiring
@@ -1460,6 +1507,8 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                             if temporary is not None:
                                 temporary.close()
                         except BaseException as error:
+                            if _role_drain is not None:
+                                _role_drain.failed = True
                             if not operation_failed:
                                 raise
                             if observed:
@@ -1479,7 +1528,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         key = incoming["dealer"]
         if not authorized(request, key):
             return Response(status_code=401)
-        if closing or len(handlers) >= 8:
+        if closing or (_role_drain is not None and _role_drain.stop_requested) or len(handlers) >= 8:
             return Response(status_code=503)
         candidate = active
         request_id = request.path_params["request_id"]
@@ -1492,7 +1541,7 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
         handlers.add(task)
         control = None
         try:
-            control = _Reservation(reserve_incremental_memory(_RETIREMENT_CONTROL_MEMORY))
+            control = reserve(reserve_incremental_memory(_RETIREMENT_CONTROL_MEMORY))
             async with asyncio.timeout(max(0, expires - time.monotonic())):
                 value = p.unpack(await _body(request, _RETIREMENT_LIMIT), limit=_RETIREMENT_LIMIT)
                 identity = _retirement_identity(request_id, role, candidate.epochs, _hex(value["challenge"]))
@@ -1532,6 +1581,10 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 await asyncio.gather(*tuple(retirements), return_exceptions=True)
+            if _role_drain is not None:
+                # Allow release Future callbacks queued by the final lease to run.
+                await asyncio.sleep(0)
+                _role_drain.finish()
 
     async def healthz(request):
         return JSONResponse({"status": "healthy", "role": role})
@@ -1563,6 +1616,44 @@ def create_fss_worker_app(experiment, role, api_key, *, peer_connections,
     return app
 
 
+def _run_local_graceful(app, channel, drain, **options):
+    import uvicorn
+
+    class Server(uvicorn.Server):
+        stopped_locally = False
+        signalled = False
+
+        def handle_exit(self, sig, frame):
+            self.signalled = True
+            super().handle_exit(sig, frame)
+
+        async def serve(self, sockets=None):
+            async def listen():
+                try:
+                    await channel.wait_for_stop(1.0)
+                except (OSError, RuntimeError):
+                    return  # Supervisor owns signal fallback.
+                self.stopped_locally = True
+                drain.stop_requested = True
+                self.should_exit = True
+
+            listener = asyncio.create_task(listen())
+            try:
+                await super().serve(sockets)
+            finally:
+                listener.cancel()
+                await asyncio.gather(listener, return_exceptions=True)
+
+    # Keep Uvicorn's task drain unbounded internally; the existing supervisor
+    # deadline owns escalation, so a timed-out ASGI drain cannot report success.
+    server = Server(uvicorn.Config(app, lifespan="on", timeout_graceful_shutdown=None, **options))
+    server.run()
+    if (server.stopped_locally and server.started and not server.signalled and not server.force_exit
+            and drain.lifespan_complete and not drain.failed and server.lifespan.shutdown_event.is_set()
+            and not server.lifespan.shutdown_failed and not server.lifespan.error_occurred):
+        channel.acknowledge_drain(time.monotonic() + 1.0)
+
+
 def main():
     """Credentials are environment-only; local IP binding, no proxy/header trust."""
     parser = argparse.ArgumentParser()
@@ -1574,19 +1665,35 @@ def main():
     experiment = Experiment.from_spec(json.loads(os.environ["PLLM_ROLE_EXPERIMENT_JSON"]))
     capacity = _policy(experiment).capacity
     status = StatusWriter.from_environment()
+    from ._local_role_stop import ENV, LocalRoleStopChild
+
+    channel = drain = None
     try:
+        control = os.environ.pop(ENV, None)
+        if control is not None:
+            if not 34 <= len(control) <= 43:
+                raise ValueError("invalid local role stop launch metadata")
+            fd, binding = control.split(":", 1)
+            channel = LocalRoleStopChild.adopt(int(fd), bytes.fromhex(binding))
+            drain = _RoleDrain()
         app = create_fss_worker_app(experiment, args.role, os.environ["PLLM_FSS_API_KEY"],
             peer_connections=json.loads(os.environ["PLLM_FSS_PEERS_JSON"]),
             peer_credentials=json.loads(os.environ["PLLM_FSS_PEER_CREDENTIALS_JSON"]),
             source_pins=json.loads(os.environ["PLLM_FSS_SOURCE_PINS_JSON"])
                 if "PLLM_FSS_SOURCE_PINS_JSON" in os.environ else None,
             ttl=timeout_limit(capacity) if capacity == "decoder" else 300,
-            source_status=status)
-        import uvicorn
-        uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=False, log_level="warning",
-                    limit_concurrency=8, h11_max_incomplete_event_size=16 << 10,
-                    timeout_keep_alive=5, proxy_headers=False)
+            source_status=status, **({"_role_drain": drain} if drain is not None else {}))
+        options = dict(host="127.0.0.1", port=args.port, access_log=False, log_level="warning",
+                       limit_concurrency=8, h11_max_incomplete_event_size=16 << 10,
+                       timeout_keep_alive=5, proxy_headers=False)
+        if channel is None:
+            import uvicorn
+            uvicorn.run(app, **options)
+        else:
+            _run_local_graceful(app, channel, drain, **options)
     finally:
+        if channel is not None:
+            channel.close()
         if status is not None:
             status.close()
 
