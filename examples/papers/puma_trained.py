@@ -100,9 +100,17 @@ def benchmark():
     )
 
 
-def _price_smollm2(snapshot_path):
+def _price_native(candidate, sampling):
     from pllm.runtime.benchmark_memory import benchmark_memory
 
+    topology = benchmark_memory(candidate, backend="native", memory_budget_bytes=sampling.memory_bytes)
+    policy = replace(sampling.resource_policy,
+                     launch_available_bytes=topology["candidates"]["native"]["required_host_bytes"],
+                     ongoing_available_bytes=topology["runtime_floor_bytes"])
+    return replace(sampling, resource_policy=policy), topology
+
+
+def _price_smollm2(snapshot_path):
     model = Model.hf(
         str(Path(snapshot_path).resolve()), model_id="HuggingFaceTB/SmolLM2-135M-Instruct",
         revision="12fd25f77366fa6b3b4b768ec3050bf629380bac",
@@ -110,17 +118,13 @@ def _price_smollm2(snapshot_path):
         local_files_only=True,
     )
     candidate = experiment(model=model)
-    sampling = benchmark().sampling
-    topology = benchmark_memory(candidate, backend="native", memory_budget_bytes=sampling.memory_bytes)
-    policy = replace(sampling.resource_policy,
-                     launch_available_bytes=topology["candidates"]["native"]["required_host_bytes"],
-                     ongoing_available_bytes=topology["runtime_floor_bytes"])
+    sampling, topology = _price_native(candidate, benchmark().sampling)
     recipe = {
         "target": BenchmarkTarget.response(
             candidate, backend="native", scenario=Scenario.cold(max_output_tokens=2),
             local_dispatch=True, expected_input_tokens=32, expected_output_tokens=2,
         ),
-        "sampling": replace(sampling, resource_policy=policy),
+        "sampling": sampling,
         "inputs": {"prompt": "hello"},
     }
     return recipe, topology
@@ -271,19 +275,65 @@ def exact_token_benchmark(snapshot_path):
     )
 
 
-def qwen_source_cost_screen():
-    """Price the pinned 4+2 source stages from the checked-in public config."""
+def run_qwen(snapshot_path, *, output):
+    """Run the pinned 4+2 candidate with topology-priced memory floors."""
+    from pllm.metrics import benchmark_suite
+    from pllm.runtime.benchmark_memory import require_admission
+
+    recipe = exact_token_recipe(snapshot_path)
+    candidate = Experiment.from_spec(recipe["target"].to_spec()["parameters"]["model"]["experiment"])
+    sampling, topology = _price_native(candidate, recipe["sampling"])
+    require_admission(topology)
+    case = BenchmarkCase("puma-trained-exact-token", recipe["target"])
+    suite = BenchmarkSuite((case,), sampling=sampling, name=case.name)
+    return benchmark_suite(suite, inputs={case.name: recipe["inputs"]}, output=output)
+
+
+def _qwen_public_source_fixture():
     import json
 
-    from pllm import _native
     from pllm.runtime.replicated_source import _encode_config
 
     fixture = Path(__file__).resolve().parents[2] / "tests/fixtures/qwen25_0_5b_config.json"
     config = json.loads(fixture.read_bytes())
     recipe = exact_token_recipe("/synthetic/offline/qwen-4plus2/snapshot")
     candidate = Experiment.from_spec(recipe["target"].to_spec()["parameters"]["model"]["experiment"])
+    return candidate, config, _encode_config(config)
+
+
+def qwen_constructor_probe():
+    """Exercise the installed Compact SDK constructor with public metadata only."""
+    from pllm import _native
+
+    candidate, _, config = _qwen_public_source_fixture()
+    try:
+        owner = _native.ReplicatedPublisher._from_compact_source_request(
+            candidate.canonical_bytes(), config, 4, 2,
+            b"\x01" * 32, bytes.fromhex(candidate.pipeline.digest()),
+        )
+    except ValueError as error:
+        if error.args == ("PUMA truncation rejected: Bounds",):
+            return {"stage": "compact_publisher_prepare", "outcome": "bounds"}
+    except Exception:
+        # Do not include exception text or paths in a diagnostic report.
+        pass
+    else:
+        try:
+            owner.close()
+        except Exception:
+            return {"stage": "compact_publisher_close", "outcome": "unexpected_failure"}
+        return {"stage": "compact_publisher_prepare", "outcome": "prepared_and_closed"}
+    return {"stage": "compact_publisher_prepare", "outcome": "unexpected_failure"}
+
+
+def qwen_source_cost_screen():
+    """Price the pinned 4+2 source stages from the checked-in public config."""
+    import json
+
+    from pllm import _native
+    candidate, config, config_bytes = _qwen_public_source_fixture()
     contract = json.loads(_native.replicated_source_contract(
-        candidate.canonical_bytes(), _encode_config(config), 4, 2, "1" * 64, "2" * 64,
+        candidate.canonical_bytes(), config_bytes, 4, 2, "1" * 64, "2" * 64,
     ))
     shapes = contract["source_shapes"]
     lanes = [prod(shape) for shape in shapes.values()]
@@ -344,11 +394,28 @@ if __name__ == "__main__":
     import argparse
     import json
 
-    parser = argparse.ArgumentParser(description="Screen compact PUMA source costs.")
+    parser = argparse.ArgumentParser(description="Screen compact PUMA costs or run pinned Qwen 4+2.")
     screens = parser.add_mutually_exclusive_group(required=True)
     screens.add_argument("--estimate-smollm2", type=Path, metavar="SNAPSHOT")
     screens.add_argument("--qwen-source-cost", action="store_true")
+    screens.add_argument("--qwen-constructor-probe", action="store_true")
+    screens.add_argument("--run-qwen", type=Path, metavar="SNAPSHOT")
+    parser.add_argument("--output", type=Path, help="New report path for --run-qwen.")
     args = parser.parse_args()
-    screen = (qwen_source_cost_screen() if args.qwen_source_cost
-              else smollm2_resource_screen(args.estimate_smollm2))
-    print(json.dumps(screen, indent=2))
+    if (args.output is None) != (args.run_qwen is None):
+        parser.error("--run-qwen and --output must be used together")
+    if args.run_qwen is not None:
+        if args.output.exists() or not args.output.parent.is_dir():
+            parser.error("--output must be a new file in an existing directory")
+        result, = run_qwen(args.run_qwen, output=args.output).results
+        if result.to_dict()["status"] != "completed":
+            parser.exit(1, f"PUMA benchmark did not complete: {args.output}\n")
+    elif args.qwen_constructor_probe:
+        result = qwen_constructor_probe()
+        print(json.dumps(result, indent=2))
+        if result["outcome"] == "unexpected_failure":
+            parser.exit(1)
+    else:
+        screen = (qwen_source_cost_screen() if args.qwen_source_cost
+                  else smollm2_resource_screen(args.estimate_smollm2))
+        print(json.dumps(screen, indent=2))

@@ -27,6 +27,8 @@ with pytest.MonkeyPatch.context() as _example_path:
         exact_token_benchmark,
         exact_token_recipe,
         experiment,
+        qwen_constructor_probe,
+        run_qwen,
         smollm2_recipe,
     )
 
@@ -46,6 +48,88 @@ def test_smollm2_runner_floors_use_source_quote(monkeypatch, required, floor):
     assert policy.ongoing_available_bytes == floor
     assert policy.aggregate_rss_bytes == 8 << 30
     assert policy.allowed_swap_growth_bytes == 0
+
+
+def test_qwen_runner_keeps_exact_token_recipe_with_priced_floors(monkeypatch, tmp_path):
+    snapshot = tmp_path / "pinned"
+    output = tmp_path / "run.json"
+    recipe = exact_token_recipe(snapshot)
+    required, floor = 3 << 30, 512 << 20
+
+    def quote(candidate, *, backend, memory_budget_bytes):
+        expected = recipe["target"].to_spec()["parameters"]["model"]["experiment"]
+        assert candidate.to_spec() == expected
+        assert backend == "native" and memory_budget_bytes == 8 << 30
+        return {"admitted": True, "runtime_floor_bytes": floor,
+                "candidates": {"native": {"required_host_bytes": required}}}
+
+    def execute(suite, *, inputs, output):
+        case, = suite.cases
+        assert case.target == recipe["target"]
+        assert inputs == {case.name: recipe["inputs"]}
+        policy = suite.sampling.resource_policy
+        assert (policy.launch_available_bytes, policy.ongoing_available_bytes) == (required, floor)
+        assert policy.aggregate_rss_bytes == 8 << 30
+        assert policy.allowed_swap_growth_bytes == 0
+        return output
+
+    monkeypatch.setattr("pllm.runtime.benchmark_memory.benchmark_memory", quote)
+    monkeypatch.setattr("pllm.metrics.benchmark_suite", execute)
+    assert run_qwen(snapshot, output=output) == output
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        (ValueError("PUMA truncation rejected: Bounds"), "bounds"),
+        (ValueError("private source path"), "unexpected_failure"),
+        (RuntimeError("private source path"), "unexpected_failure"),
+    ],
+)
+def test_qwen_constructor_probe_reports_only_static_outcomes(monkeypatch, error, outcome):
+    from types import SimpleNamespace
+
+    from pllm import _native
+    from pllm.configuration import Experiment
+
+    def prepare(encoded, config, rows, outputs, source, composition):
+        candidate = Experiment.from_spec(
+            exact_token_recipe("/synthetic/offline/qwen-4plus2/snapshot")["target"]
+            .to_spec()["parameters"]["model"]["experiment"]
+        )
+        assert (encoded, rows, outputs, source, composition) == (
+            candidate.canonical_bytes(), 4, 2, b"\x01" * 32, bytes.fromhex(candidate.pipeline.digest()),
+        )
+        assert isinstance(config, bytes) and config
+        raise error
+
+    monkeypatch.setattr(_native, "ReplicatedPublisher", SimpleNamespace(_from_compact_source_request=prepare))
+    assert qwen_constructor_probe() == {"stage": "compact_publisher_prepare", "outcome": outcome}
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_qwen_constructor_probe_closes_prepared_owner(monkeypatch, close_fails):
+    from types import SimpleNamespace
+
+    from pllm import _native
+
+    closed = []
+
+    def close():
+        closed.append(True)
+        if close_fails:
+            raise ValueError("private cleanup detail")
+
+    def prepare(*args):
+        return SimpleNamespace(close=close)
+
+    monkeypatch.setattr(_native, "ReplicatedPublisher", SimpleNamespace(_from_compact_source_request=prepare))
+    result = qwen_constructor_probe()
+    assert closed == [True]
+    if close_fails:
+        assert result == {"stage": "compact_publisher_close", "outcome": "unexpected_failure"}
+    else:
+        assert result == {"stage": "compact_publisher_prepare", "outcome": "prepared_and_closed"}
 
 
 class StructuralModelSource:
