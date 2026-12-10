@@ -232,8 +232,8 @@ int main(int argc, char** argv) {
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::FullRotationBatch);
         else if (argc == 5 && mode == "--full-rotation-return-client")
             forward_client(argv[2], forward_slot(argv[3]), argv[4], ForwardMode::FullRotationReturn);
-        else if (argc == 3 && mode == "--guarded-owner")
-            guarded_owner(argv[2]);
+        else if (argc == 3 && (mode == "--guarded-owner" || mode == "--guarded-accuracy-owner"))
+            guarded_owner(argv[2], mode == "--guarded-accuracy-owner");
         else if (argc == 6 && std::string_view(argv[1]) == "--forward-evaluator")
             forward_evaluator(argv[2], forward_slot(argv[3]), argv[4], argv[5]);
         else if (argc == 2 && std::string_view(argv[1]) == "--parameters-only")
@@ -252,6 +252,7 @@ int main(int argc, char** argv) {
                   "|--full-rotation-batch-client DIR SLOT BINDING"
                   "|--full-rotation-return-client DIR SLOT BINDING"
                   "|--guarded-owner BINDING"
+                  "|--guarded-accuracy-owner BINDING"
                   "|--forward-evaluator DIR SLOT BINDING SOURCE");
         return 0;
     } catch (const std::exception& error) {

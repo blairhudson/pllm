@@ -52,7 +52,8 @@ void expect_guarded_header(const std::string& header) {
 void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
                        const std::array<uint64_t, kForwardDimension + 1>& words,
                        bool pilot, bool full, bool two_sign, size_t batch_coordinates, bool opaque_return,
-                       unsigned guarded_epoch = 0, const std::string& epoch_header = {}) {
+                       unsigned guarded_epoch = 0, const std::string& epoch_header = {},
+                       std::string* diagnostic_request = nullptr) {
     const bool batch = batch_coordinates != 0;
     const size_t coordinates = batch ? batch_coordinates : 1;
     const auto& forward_secret = forward_key->GetElement();
@@ -138,6 +139,8 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
         throw std::runtime_error("invalid selected issuance opcode");
     if (guarded_epoch)
         expect_guarded_header(epoch_header);
+    if (diagnostic_request && !std::cin.read(diagnostic_request->data(), diagnostic_request->size()))
+        throw std::runtime_error("short guarded diagnostic request");
     if (!std::cin.read(reinterpret_cast<char*>(bytes.data()), bytes.size()) ||
         std::cin.get() != (full ? '\n' : EOF))
         throw std::runtime_error("invalid opaque terminal length");

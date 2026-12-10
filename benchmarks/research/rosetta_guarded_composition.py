@@ -1,7 +1,9 @@
-"""Generated opaque two-PBS gate; standalone trusted launcher, no openings."""
+"""Generated opaque two-PBS gate with an opt-in private final diagnostic."""
 
 import argparse
+from contextlib import redirect_stderr
 import hashlib
+import os
 from pathlib import Path
 import re
 import secrets
@@ -26,6 +28,12 @@ RSS_CAP = 3 << 30
 # amplification in the existing CRT packet. No cache reclamation credit.
 CACHE_BYTES = 864 << 20
 WALL_QUOTE = 1.25 * (2 * 42.806 + 12)
+ACCURACY_PASS = "guarded generated terminal diagnostic passed (centered threshold: 833)"
+ACCURACY_FAIL = "guarded generated terminal diagnostic refused"
+ACCURACY_FAULTS = {
+    name: f"guarded generated terminal diagnostic verified {name} refusal; no opening"
+    for name in ("predecessor", "replay", "late-ksk", "terminal-frame", "terminal-replay")
+}
 
 
 def epoch_header(binding, epoch, predecessor, words):
@@ -50,7 +58,7 @@ def refuse_owner(client, deadline, expected):
         raise RuntimeError(f"unexpected guarded owner refusal: {errors!r}")
 
 
-def run_epoch(client, args, directory, deadline, header, words, previous, *, late):
+def run_epoch(client, args, directory, deadline, header, words, previous, *, late, terminal=False):
     start = monotonic()
     shifts = tuple(-x % guard.GRID for x in guard.low12(words)[:-1])
     shift_words = struct.pack(f"<{guard.FORWARD_WIDTH}Q", *shifts)
@@ -72,9 +80,10 @@ def run_epoch(client, args, directory, deadline, header, words, previous, *, lat
     )
     # Both child processes have exited and all checkpoint readers have closed.
     path.unlink()
+    request_id = hashlib.sha256(DOMAIN + request).digest() if terminal else b""
     count, refusal, returned, allocated = opaque.selected_return(
         client, directory, extraction, DOMAIN + request, "late" if late else None,
-        deadline, opaque=True, epoch_header=header,
+        deadline, opaque=True, epoch_header=header + request_id,
     )
     allocation = info.st_blocks * 512 + allocated
     if allocation > CACHE_BYTES // 2:
@@ -88,16 +97,40 @@ def run_epoch(client, args, directory, deadline, header, words, previous, *, lat
           f"{'KSK refused' if refusal else 'return exact 1306 words'}",
           file=sys.stderr)
     if refusal:
-        return refusal, None, None
+        return refusal, None, None, None
     packed = FRAME.pack(*guard.canonical(returned, FRAME.size // 8))
     receipt = hashlib.sha256(DOMAIN + request + extraction + packed).digest()
-    opaque.write_guarded(client.stdin, b"R" + header + packed, deadline)
-    return None, packed, receipt
+    opaque.write_guarded(client.stdin, b"R" + header + request_id + packed, deadline)
+    return None, packed, receipt, request_id
+
+
+def finish_diagnostic(client, deadline, fault, first, second, request_id, expected):
+    if fault == "terminal-frame":
+        changed = bytes([expected[0] ^ 1]) + expected[1:]
+        frame = b"D" + second + request_id + changed
+        refusal = b"unverified guarded final ciphertext"
+    elif fault == "terminal-replay":
+        frame = b"D" + first + request_id + expected
+        refusal = b"guarded epoch binding mismatch"
+    else:
+        frame = b"D" + second + request_id + expected
+        refusal = None
+    opaque.write_guarded(client.stdin, frame, deadline)
+    if refusal:
+        refuse_owner(client, deadline, refusal)
+        return ACCURACY_FAULTS[fault]
+    done, errors = finish_owner(client, deadline)
+    if (client.returncode, done, errors) == (1, b"", b"guarded private accuracy refused\n"):
+        return "guarded generated terminal diagnostic failed private threshold check"
+    if client.returncode or done != b"checked\n" or errors:
+        raise RuntimeError("guarded private diagnostic or owner retirement mismatch")
+    return None
 
 
 def compose(args, directory, deadline):
     binding = secrets.token_hex(32).encode()
-    command = [args.native, "--guarded-owner", binding.decode()]
+    mode = "--guarded-accuracy-owner" if args.terminal_accuracy else "--guarded-owner"
+    command = [args.native, mode, binding.decode()]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
         try:
             if opaque.read_exact(client.stdout, 6, deadline) != b"ready\n":
@@ -108,21 +141,30 @@ def compose(args, directory, deadline):
             predecessor = bytes(FRAME.size)
             previous = bytes(32)
             first = epoch_header(binding, 1, predecessor, words)
-            _, predecessor, previous = run_epoch(client, args, directory, deadline, first, words, previous, late=False)
+            _, predecessor, previous, _ = run_epoch(
+                client, args, directory, deadline, first, words, previous, late=False,
+            )
             words = guard.subtract(words, FRAME.unpack(predecessor))
             second = epoch_header(binding, 2, predecessor, words)
             if args.fault in ("predecessor", "replay"):
                 changed = substitute_predecessor(second) if args.fault == "predecessor" else first
                 opaque.write_guarded(client.stdin, b"B" + changed, deadline)
                 refuse_owner(client, deadline, b"guarded epoch binding mismatch")
+                if args.terminal_accuracy:
+                    return ACCURACY_FAULTS[args.fault]
                 return f"verified epoch-2 {args.fault} refusal before sampling; no opening or publication"
-            refusal, final_return, _ = run_epoch(
-                client, args, directory, deadline, second, words, previous, late=args.fault == "late-ksk",
+            refusal, final_return, _, request_id = run_epoch(
+                client, args, directory, deadline, second, words, previous,
+                late=args.fault == "late-ksk", terminal=args.terminal_accuracy,
             )
             if refusal:
                 refuse_owner(client, deadline, b"invalid guarded return opcode")
+                if args.terminal_accuracy:
+                    return ACCURACY_FAULTS["late-ksk"]
                 return f"epoch-2 {refusal}; no opening or publication"
             expected = FRAME.pack(*guard.subtract(words, FRAME.unpack(final_return)))
+            if args.terminal_accuracy:
+                return finish_diagnostic(client, deadline, args.fault, first, second, request_id, expected)
             done, errors = finish_owner(client, deadline)
             if client.returncode or errors or done != expected:
                 raise RuntimeError("guarded final words or owner retirement mismatch")
@@ -146,12 +188,7 @@ def preflight():
     return int(re.search(r"^Swapouts:\s+(\d+)\.", vm, re.M)[1])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    for option in ("native", "rotation", "crt-verifier"):
-        parser.add_argument("--" + option, type=lambda value: Path(value).resolve(), required=True)
-    parser.add_argument("--fault", choices=("predecessor", "replay", "late-ksk"))
-    args = parser.parse_args()
+def execute(args):
     swapouts = preflight()
     deadline = monotonic() + opaque.BATCH_TIMEOUT
     try:
@@ -160,9 +197,34 @@ def main():
     finally:
         if preflight() != swapouts or monotonic() >= deadline:
             raise RuntimeError("guarded teardown exceeded resource admission")
+    return refusal
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("native", "rotation", "crt-verifier"):
+        parser.add_argument("--" + option, type=lambda value: Path(value).resolve(), required=True)
+    parser.add_argument("--terminal-accuracy", action="store_true")
+    parser.add_argument("--fault", choices=("predecessor", "replay", "late-ksk", "terminal-frame", "terminal-replay"))
+    args = parser.parse_args()
+    if not args.terminal_accuracy:
+        if args.fault in ("terminal-frame", "terminal-replay"):
+            parser.error("terminal faults require --terminal-accuracy")
+        refusal = execute(args)
+        if refusal:
+            raise SystemExit(refusal)
+        print("guarded opaque two-PBS exact-word gate passed; no opening or ciphertext publication")
+        return
+    # Diagnostic mode exposes only fixed status, including on exceptional
+    # paths; keep row telemetry and child details off public streams.
+    try:
+        with open(os.devnull, "w") as quiet, redirect_stderr(quiet):
+            refusal = execute(args)
+    except (Exception, SystemExit):
+        refusal = ACCURACY_FAIL
     if refusal:
         raise SystemExit(refusal)
-    print("guarded opaque two-PBS exact-word gate passed; no opening or ciphertext publication")
+    print(ACCURACY_PASS)
 
 
 if __name__ == "__main__":

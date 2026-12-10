@@ -235,7 +235,9 @@ class OwnerReference:
         if not workers_retired or words != self._words or words != canonical(exact_words, FORWARD_WIDTH + 1):
             raise ValueError("unverified final ciphertext")
         self.final_openings += 1
-        if abs(centered(minus_phase(words, self._key) - self._target, Q25)) > PBS_ERROR:
+        phase = minus_phase(words, self._key)
+        nearest = (phase + GRID // 2) // GRID * GRID % Q25
+        if abs(centered(phase - self._target, Q25)) > PBS_ERROR or nearest != self._target:
             raise ValueError("private final residual exceeded")
         self._state = "retire"
 
@@ -295,7 +297,7 @@ def check_owner_reference():
     request = b"one-use"
     key = (1,) * MAX_FORWARD_NORM + (0,) * (FORWARD_WIDTH - MAX_FORWARD_NORM)
     zero_mask = (0,) * FORWARD_WIDTH
-    nominal = FAMILY_OFFSET
+    nominal = FAMILY_OFFSET + 17 * GRID
     w1 = (*zero_mask, 1024 - PBS_ERROR)
     w2 = (*zero_mask, 3071 + PBS_ERROR)
     ordinals = (100, 444233)
@@ -389,20 +391,29 @@ def check_owner_reference():
         owner, final = final_stage()
         # Preserve the phase while changing two canonical ciphertext words.
         wrong = (1, *final[1:-1], (final[-1] + 1) % Q25) if substitute else final
+        if substitute:
+            assert wrong != final and minus_phase(wrong, key) == minus_phase(final, key)
         refuses(lambda: owner.finish(wrong, final, workers_retired=substitute))
         refuses(owner.retire)
         assert owner.final_openings == 0
 
-    owner, u, second = stage_two()
-    owner.begin(second, u, lambda: draw(2))
-    # Exact words can pass while the privately opened residual fails.
-    outside = (*w2[:-1], w2[-1] + 1)
-    owner.verify_return(second, 2, outside, outside, rotation_retired=True, switch_retired=True,
-                        ordinals=ordinals, exact_ordinals=ordinals)
-    final = subtract(u, outside)
-    refuses(lambda: owner.finish(final, final, workers_retired=True))
-    refuses(owner.retire)
-    assert owner.final_openings == 1
+    for residual in (-834, -833, 833, 834):
+        owner, u, second = stage_two()
+        owner.begin(second, u, lambda: draw(2))
+        target = 17 * GRID
+        exact_return = (*zero_mask, (u[-1] - target - residual) % Q25)
+        owner.verify_return(second, 2, exact_return, exact_return, rotation_retired=True, switch_retired=True,
+                            ordinals=ordinals, exact_ordinals=ordinals)
+        final = subtract(u, exact_return)
+        assert minus_phase(final, key) == target + residual and owner.final_openings == 0
+        if abs(residual) == 833:
+            assert owner.finish(final, final, workers_retired=True) is None
+            assert owner.retire() == "checked"
+        else:
+            refuses(lambda: owner.finish(final, final, workers_retired=True))
+            refuses(owner.retire)
+        refuses(lambda: owner.finish(final, final, workers_retired=True))
+        assert owner.final_openings == 1
 
 
 def check_reference():

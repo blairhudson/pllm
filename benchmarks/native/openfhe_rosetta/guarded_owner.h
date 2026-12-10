@@ -35,7 +35,7 @@ uint64_t guarded_dot(const GuardedWords& words, const NativeVector& key) {
     return dot % kForwardQ;
 }
 
-void guarded_owner(std::string_view binding) {
+void guarded_owner(std::string_view binding, bool diagnostic) {
     if (!forward_hex(binding, 64))
         throw std::runtime_error("invalid guarded run/key binding");
     BinFHEContext binfhe;
@@ -61,22 +61,48 @@ void guarded_owner(std::string_view binding) {
 
     std::string predecessor(kForwardBytes, '\0');
     for (unsigned epoch = 1; epoch <= 2; ++epoch) {
+        const bool terminal = diagnostic && epoch == 2;
+        std::string request_id(terminal ? 32 : 0, '\0');
         const auto header = std::string(binding) + (epoch == 1 ? "1f1" : "2f2") +
             predecessor + guarded_bytes(input);
         if (std::cin.get() != 'B')
             throw std::runtime_error("invalid guarded begin opcode");
         expect_guarded_header(header);
-        run_opaque_branch(binfhe, key, input, false, true, true, kForwardDimension, true, epoch, header);
+        run_opaque_branch(binfhe, key, input, false, true, true, kForwardDimension, true, epoch, header,
+                          terminal ? &request_id : nullptr);
         std::cout << "ring retired\n" << std::flush;
         if (std::cin.get() != 'R')
             throw std::runtime_error("invalid guarded return opcode");
         expect_guarded_header(header);
+        if (terminal)
+            expect_guarded_header(request_id);
         const auto returned = read_guarded_words();
         predecessor = guarded_bytes(returned);
         for (size_t i = 0; i < input.size(); ++i)
             input[i] = (input[i] - returned[i]) % kForwardQ;
+        if (terminal) {
+            if (std::cin.get() != 'D')
+                throw std::runtime_error("invalid guarded diagnostic opcode");
+            expect_guarded_header(header);
+            expect_guarded_header(request_id);
+            if (read_guarded_words() != input)
+                throw std::runtime_error("unverified guarded final ciphertext");
+        }
     }
     if (std::cin.peek() != EOF)
         throw std::runtime_error("trailing guarded owner input");
-    std::cout << guarded_bytes(input);
+    if (!diagnostic) {
+        std::cout << guarded_bytes(input);
+        return;
+    }
+    // Derive the exact target from the fixed nominal ingress, independently
+    // of both LUT outputs and the observed final phase.
+    constexpr uint64_t expected = nominal / kBranchGrid * kBranchGrid;
+    const auto phase = (input.back() - guarded_dot(input, coefficients)) % kForwardQ;
+    const auto residual = static_cast<int64_t>((phase + kForwardQ / 2 - expected) % kForwardQ)
+        - static_cast<int64_t>(kForwardQ / 2);
+    const auto nearest = ((phase + kBranchGrid / 2) / kBranchGrid * kBranchGrid) % kForwardQ;
+    if (residual < -833 || residual > 833 || nearest != expected)
+        throw std::runtime_error("guarded private accuracy refused");
+    std::cout << "checked\n";
 }

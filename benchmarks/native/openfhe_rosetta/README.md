@@ -1185,6 +1185,63 @@ the detached checkout and disposable build outputs retired, and all 355
 installed OpenFHE pins matched. Reference logs:
 `target/rosetta-guarded-native.7eu38bv7/`.
 
+### Opt-in generated terminal diagnostic
+
+`--terminal-accuracy` keeps the same generated input, forward owner and two
+epochs. The trusted launcher sends a one-use terminal command only after
+both exact returns and backing/worker retirement checks. The owner compares
+the exact final subtraction words, the epoch-two header (session, epoch/LUT,
+predecessor and input) and the stored digest of the verified rotation request.
+Exact EOF is required before the owner computes one private phase. A different
+ciphertext with the same phase cannot pass the word comparison. The owner
+independently derives the target \(17 \times 4096\) from the nominal input and
+requires both centered error within ±833 inclusive and nearest Q25 grid point
+equal to the target. Only fixed status is published after owner retirement
+and cleanup. The default exact-word arm still has no final phase opening.
+
+Source-only controls model ±833 acceptance, ±834 refusal, same-phase
+substitution, replay, failed retirement and a late epoch-two KSK fault.
+After separate native START, use the same clean checkout, serial pinned
+builds, supervision and resource admission as above. Run each arm once:
+
+```sh
+(
+run_diagnostic() {
+  .venv/bin/python -m benchmarks.research.rosetta_guarded_composition \
+    --native "$BIN" --rotation "$ROTATION" --crt-verifier "$CRT" \
+    --terminal-accuracy "$@"
+}
+run_diagnostic >target/rosetta-diagnostic-positive.stdout 2>target/rosetta-diagnostic-positive.stderr || exit 1
+test "$(cat target/rosetta-diagnostic-positive.stdout)" = \
+  'guarded generated terminal diagnostic passed (centered threshold: 833)' || exit 1
+test ! -s target/rosetta-diagnostic-positive.stderr || exit 1
+for fault in predecessor replay late-ksk terminal-frame terminal-replay; do
+  run_diagnostic --fault "$fault" >"target/rosetta-diagnostic-$fault.stdout" 2>"target/rosetta-diagnostic-$fault.stderr"
+  test "$?" -eq 1 && test ! -s "target/rosetta-diagnostic-$fault.stdout" || exit 1
+  test "$(cat "target/rosetta-diagnostic-$fault.stderr")" = \
+    "guarded generated terminal diagnostic verified $fault refusal; no opening" || exit 1
+done
+)
+```
+
+Stop on any unexpected status, including private numerical refusal in the
+positive arm. Keep the same 180 s deadline, 3 GiB sampled aggregate RSS cap,
+and separate 864 MiB cumulative cache reserve. The final private command is
+31,444 B and the success reply is 8 B; no new backing. External process-group
+supervision should measure resources and retirement without collecting
+private pipe contents. For comparison, the previous guarded maximum
+117,374,976 B is **111.94 MiB**: the sum of Darwin `ps` RSS KiB × 1,024 for
+the launcher, OpenFHE owner and Rust evaluator in one sample in epoch two.
+Earlier CKKS-backed integrated CRT positive measured 1,221,574,656 B
+(1,164.98 MiB) aggregate, with the CKKS role/bundle in scope; it is a
+different input path. Neither RSS measurement includes host page cache.
+
+A pass is one observed generated diagnostic under a predeclared threshold.
+CKKS ingress still lacks a qualified protected phase/threshold contract:
+the current slots have 128 codes of margin against a 1,414-code bound.
+Actual sampler history, tail probability, security, and trained accuracy
+remain unqualified.
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS
