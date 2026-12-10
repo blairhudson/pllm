@@ -171,19 +171,82 @@ for fault in modulus epoch late-row; do
 done
 ```
 
-Observed source-stage evidence: the Python oracle took 8.04 s at
-29.45 MiB command max RSS and predicted **79,464,598 B** of packed
-reads, with zero subtraction phase error. A separate 560-row sample
-took 0.181 s to stage and 0.136 s to read/check, including its last-row
-refusal. Scale that sample only as a rough allowance: book **2 minutes**
-for the prior ~46 s cold build, two ~15–25 s substantive arms, two
-small descriptor refusals and cleanup. Budget **1.25 GiB build
-headroom**, **128 MiB runtime headroom** and **4 GiB free disk above
-the host reserve** for the disposable target and one sparse backing.
-The switch file has a 2.365 GiB logical extent; materialized row bytes
-are about 76 MiB, with additional filesystem allocation and cache
-unmeasured. Native rotation source counts remain 208 KiB of vector
-buffers plus 512 B of tags (48 NTTs). The staged switch has up to
-27.125 MiB of tag payload during finalization, then one 13.563 MiB
-tag owner and one decoded row at evaluation. These are planning
-figures, not measured native peaks.
+### Native evidence at `003f7caa`
+
+Rust 1.85.1, locked offline release build, `-j1`; one run per arm.
+Darwin `/usr/bin/time -l` reports command maximum RSS.
+
+| Command | Wall time | Max RSS |
+| --- | ---: | ---: |
+| Disposable release build | 44.71 s | 833.72 MiB |
+| Positive | 18.38 s | 56.59 MiB |
+| Wrong modulus | 0.07 s | 26.91 MiB |
+| Wrong epoch | 0.06 s | 26.91 MiB |
+| Late packed-row corruption | 17.44 s | 56.69 MiB |
+
+The positive arm verified all 4,096 accumulator, 2,049 extraction,
+and 1,306 return words before the terminal subtraction (zero `2^25`
+phase error). It read 16 rotation rows (524,288 B) and 13,907 packed
+rows (79,464,598 B). The 1,305 physical mask lanes had two nonzero
+projected coordinates. Wrong modulus and epoch each gave native exit
+1 with empty native and wrapper stdout. Late corruption gave wrapper
+exit 1 with empty stdout at ordinal 444,261 after 13,906 authenticated
+packed reads.
+
+The rotation backing was 524,288 B logical and allocated. The sparse
+switch backing was 2,539,393,136 B logical and 382,492,672 B allocated
+in both substantive arms (`st_blocks * 512` before unlink). Allocated
+bytes are filesystem use, not application I/O or measured cache
+residency. All four fixture directories and the disposable Cargo
+target were removed; no native process remained and host swapouts
+were unchanged.
+
+### Next generated gate: one dense first-floor PBS
+
+Keep the same public-key `2^25` ingress/return and one subtraction.
+Use independent deterministic uniform low words across all 1,305
+lanes, a full public ternary target secret with both signs and zeros,
+and choose the body for a known phase near a signed LUT transition.
+Assert the active count and retain high bits as a projection witness.
+Generate and authenticate all 10,440 rotation rows in ordinary
+coordinate/polarity order, including rows for zero-valued secret lanes;
+do not prune based on the secret. Use the positioned readers and one
+pre-update decomposition per coordinate. Stage selected packed rows
+at normal full-layout ordinals as in the existing fixture; unselected
+slots remain unqualified for other inputs. Keep the producer and
+evaluator lifetimes disjoint.
+
+Compare every final coefficient with the independent Python transform
+oracle and spot-check the transform arithmetic against schoolbook at
+fixed early and late coordinates. Check diagonal extraction, every
+packed return word, and terminal subtraction. Corrupt the final
+selected packed row and require the observed authenticated read count
+and empty public stdout.
+
+Full rotation is 342,097,920 B of logical reads and at most 31,320
+native NTTs; the packed switch adds up to 81,915,904 B of logical reads.
+Allow the whole 2.697 GiB extent of both images and manifests for disk
+and cache planning, plus the disposable build and host reserve. The
+[streaming plan](../../../docs/plans/lwe-row-storage.md#pinned-full-stream-cost-and-bridge)
+counts 29 MiB of staged owners, excluding interpreter, oracle, and
+runtime overhead. Local Python spot measurements (no disk) were
+0.210 s for 256 generated rotation rows and 0.096 s for 33 transforms.
+Linear estimates give roughly 9 s of rotation row generation and
+91 s of Python transforms per full arm, before oracle arithmetic,
+serialization, disk, native evaluation, or packed switching. The
+two-minute splice slot is not a dense-run budget. Price the dense
+slot after measuring a representative streamed batch.
+
+Dense generated parity would qualify traversal, owners, and first
+subtraction at the expected CKKS-export **shape**. Actual CKKS export
+must bind a slots-to-coefficients/key-switched sample at `2^25` to
+the same LWE key, epoch, slot, scale and phase convention, and verify
+its conversion margin without opening live denominators. Generated
+public masks and noiseless indicator rows give no evidence for pinned
+secret sampling, uniform/Gaussian row generation, composed noise
+tails, or role-separated key custody. The second floor LUT and
+remaining sign stages, ciphertext-only return to CKKS, and aggregate
+memory with trained Qwen still need separate evidence. The streaming
+plan's 4.86 GiB process and 7.56 GiB host-pressure estimates exclude
+Qwen, extra split-role baselines, and oracle; they do not qualify the
+trained envelope or the paper's odd-prime HomComp path.
