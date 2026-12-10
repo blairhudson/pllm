@@ -23,6 +23,10 @@ mod append_quote;
 #[allow(dead_code)] // Only the borrowed-ID map is charged through this module.
 mod constructor_retained;
 
+#[path = "compact_publisher_gamma_constructor.rs"]
+#[allow(dead_code)] // Isolated prepaid owner; no public compact route selects it yet.
+mod gamma_constructor;
+
 #[cfg(test)]
 #[path = "compact_publisher_constructor_work_quote.rs"]
 #[allow(dead_code)] // Test-only audit leaf, not runtime work or admission wiring.
