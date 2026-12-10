@@ -41,13 +41,15 @@ void forward_load(const Path& path, Value& value) {
 #include "opaque_branch.h"
 
 enum class ForwardMode {
-    Export, OpaqueBranch, SelectedRows, SelectedReturn, TwoSignReturn, RotationBatch, FullRotationBatch
+    Export, OpaqueBranch, SelectedRows, SelectedReturn, TwoSignReturn, RotationBatch, FullRotationBatch,
+    FullRotationReturn
 };
 
 void forward_client(const Path& directory, unsigned slot, std::string_view binding, ForwardMode mode) {
     const bool two_sign = mode == ForwardMode::TwoSignReturn;
-    const bool full = mode == ForwardMode::SelectedReturn || two_sign;
-    const size_t batch_coordinates = mode == ForwardMode::FullRotationBatch ? kForwardDimension :
+    const bool opaque_return = mode == ForwardMode::FullRotationReturn;
+    const bool full = mode == ForwardMode::SelectedReturn || two_sign || opaque_return;
+    const size_t batch_coordinates = (mode == ForwardMode::FullRotationBatch || opaque_return) ? kForwardDimension :
         mode == ForwardMode::RotationBatch ? 32 : 0;
     if ((full || batch_coordinates) && slot != 1)
         throw std::runtime_error("selected return requires slot 1");
@@ -123,7 +125,7 @@ void forward_client(const Path& directory, unsigned slot, std::string_view bindi
         throw std::runtime_error("unexpected forward secret geometry");
     if (opaque_branch) {
         run_opaque_branch(*binfhe, secret, words,
-                          mode == ForwardMode::SelectedRows, full, two_sign, batch_coordinates);
+                          mode == ForwardMode::SelectedRows, full, two_sign, batch_coordinates, opaque_return);
         return;
     }
     int64_t phase = words.back();

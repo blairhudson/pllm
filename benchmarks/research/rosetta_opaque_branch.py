@@ -25,6 +25,7 @@ FULL_BATCH_DOMAIN = b"pllm/cggi-opaque-two-sign-1305/v1\0"
 BATCH_COORDINATES = 32
 FULL_BATCH_COORDINATES = forward.PAYLOAD_BYTES // 8 - 1
 BATCH_TIMEOUT = 180
+COMPOSED_RETURN_DOMAIN = b"pllm/cggi-full-rotation-selected-return/v1\0"
 PAIR = 2 * ring.N * 8
 ROWS = 4
 EXTRACTION = struct.Struct(f"<{ring.N + 1}Q")
@@ -239,7 +240,7 @@ def selected_pilot(client, directory, extraction, request, fault, deadline):
     return count
 
 
-def selected_return(client, directory, extraction, request, fault, deadline):
+def selected_return(client, directory, extraction, request, fault, deadline, *, opaque=False):
     issue = b"I" + extraction
     if fault == "replay":
         done, errors = client.communicate(issue * 2 + b"\n", timeout=max(0, deadline - monotonic()))
@@ -247,6 +248,7 @@ def selected_return(client, directory, extraction, request, fault, deadline):
             raise RuntimeError("selected return client did not refuse replay before issuance")
         raise SystemExit("verified selected return replay refusal; zero row bytes")
 
+    start = monotonic()
     client.stdin.write(issue + b"\n")
     client.stdin.flush()
     binding = hashlib.sha256(selected.RETURN_DOMAIN + request + extraction).digest()
@@ -257,6 +259,13 @@ def selected_return(client, directory, extraction, request, fault, deadline):
     manifest = selected.stage(path, binding, extraction, records, corrupt=fault == "late", oracle=oracle)
     if read_exact(client.stdout, 7, deadline) != b"issued\n":
         raise RuntimeError("invalid selected return issuance boundary")
+    if opaque:
+        info = path.stat()
+        staging = monotonic() - start
+        start = monotonic()
+        retire_client(client, deadline)
+        retirement = monotonic() - start
+        start = monotonic()
     if fault == "set":
         manifest = replace(manifest, ordinals=(manifest.ordinals[1], *manifest.ordinals[1:]))
 
@@ -274,6 +283,16 @@ def selected_return(client, directory, extraction, request, fault, deadline):
         refusal = "verified selected return duplicate ordinal refusal before backing access"
     if fault and refusal is None:
         raise RuntimeError("selected return fault unexpectedly accepted")
+    if opaque:
+        verification = monotonic() - start
+        authenticated = count - int(refusal is not None)
+        sizes = (f"{count} issued KSK rows; {count * selected.RECORD.size + 7} B client pipe including marker; "
+                 f"{info.st_size} B logical/{info.st_blocks * 512} B allocated KSK backing; "
+                 f"{count * 36} B ordinal/tag payload; positioned KSK reads {authenticated} authenticated, "
+                 f"{info.st_size} B fetched")
+        timings = (f"KSK issuance/staging {staging:.3f} s; owner retirement {retirement:.3f} s; "
+                   f"KSK verification {verification:.3f} s")
+        return count, refusal, timings, sizes
     if refusal:
         done, errors = client.communicate(timeout=max(0, deadline - monotonic()))
         if client.returncode or done or errors:
@@ -306,6 +325,12 @@ def handoff(client, source, export):
     client.stdin.flush()
 
 
+def retire_client(client, deadline):
+    done, errors = client.communicate(timeout=max(0, deadline - monotonic()))
+    if client.returncode or done or errors:
+        raise RuntimeError("opaque client did not retire without opening")
+
+
 def full_batch_wall_quote():
     # Use the 32-coordinate native timing and the dense Python calibration
     # in the probe README. Keep fixed schoolbook work out of the lane slope.
@@ -319,11 +344,19 @@ def full_batch_wall_quote():
     )
 
 
-def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_COORDINATES):
+def full_return_wall_quote():
+    # bd6297e5 full rotation + c52f8785 two-sign same-key return, with
+    # duplicate setup left charged and 25% margin.
+    return 1.25 * (96.16 + 26.28)
+
+
+def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_COORDINATES, *, same_key=False):
     slot = 1
     binding = secrets.token_hex(32)
     full = coordinates == FULL_BATCH_COORDINATES
     client_mode = "--full-rotation-batch-client" if full else "--rotation-batch-client"
+    if same_key:
+        client_mode = "--full-rotation-return-client"
     rotation_mode = "--opaque-full-rotation-batch-test" if full else "--opaque-rotation-batch-test"
     command = [native, client_mode, directory, str(slot), binding]
     path = directory / "opaque-rotation"
@@ -337,25 +370,57 @@ def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_
             setup_time = start - setup_start
             handoff(client, source, export)
             accumulator = read_exact(client.stdout, PAIR, deadline)
-            request, backing_time = stage_batch(client, path, export, shift_words, accumulator, corrupt,
+            request, backing_time = stage_batch(client, path, export, shift_words, accumulator,
+                                                corrupt and not same_key,
                                                 deadline, coordinates)
             sampling_ns, = struct.unpack("<Q", read_exact(client.stdout, 8, deadline))
             stage_time = monotonic() - start
-            start = monotonic()
-            done, errors = client.communicate(timeout=max(0, deadline - monotonic()))
-            if client.returncode or done or errors:
-                raise RuntimeError("rotation batch client did not retire without opening")
-            retire_time = monotonic() - start
+            retire_time = None
+            if not same_key:
+                start = monotonic()
+                retire_client(client, deadline)
+                retire_time = monotonic() - start
+            count = coordinates * 2 * ROWS
+            info = path.stat()
+            bundle_allocated = sum(entry.stat().st_blocks * 512 for entry in directory.iterdir() if entry != path)
+            evaluator_time, oracle_time, extraction = evaluate_batch(
+                rotation, rotation_mode, path, count, info.st_size, request, accumulator, shifts,
+                corrupt and not same_key, deadline,
+            )
+            if same_key:
+                start = monotonic()
+                path.unlink()
+                backing_retirement = monotonic() - start
+                returned = selected_return(
+                    client, directory, extraction, COMPOSED_RETURN_DOMAIN + request,
+                    "late" if corrupt else None, deadline, opaque=True,
+                )
         finally:
             if client.poll() is None:
                 client.kill()
                 client.wait()
 
-    info = path.stat()
-    count = coordinates * 2 * ROWS
-    if info.st_size != count * PAIR:
+    timings = (
+        f"setup {setup_time:.3f} s; sampler {sampling_ns / 1e9:.3f} s; "
+        f"backing hash/write {backing_time:.3f} s; overlapped staging {stage_time:.3f} s; "
+        f"client retirement {'after issuance' if retire_time is None else f'{retire_time:.3f} s'}; "
+        f"evaluator {evaluator_time:.3f} s; oracle {'skipped' if oracle_time is None else f'{oracle_time:.3f} s'}"
+    )
+    sizes = (
+        f"export {len(export)} B; client ring and timing pipe {PAIR + info.st_size + 8} B; "
+        f"bundle {bundle} B logical/{bundle_allocated} B allocated; "
+        f"rotation backing {info.st_size} B logical/{info.st_blocks * 512} B allocated; "
+        f"row tags {count * 32} B; positioned reads {count - int(corrupt and not same_key)} authenticated, "
+        f"{count * PAIR} B fetched"
+    )
+    if same_key:
+        return timings, sizes, backing_retirement, returned
+    return timings, sizes
+
+
+def evaluate_batch(rotation, rotation_mode, path, count, size, request, accumulator, shifts, corrupt, deadline):
+    if size != count * PAIR:
         raise RuntimeError("wrong staged rotation batch size")
-    bundle_allocated = sum(entry.stat().st_blocks * 512 for entry in directory.iterdir() if entry != path)
     start = monotonic()
     result = subprocess.run(
         [rotation, rotation_mode, path], input=request,
@@ -363,6 +428,7 @@ def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_
     )
     evaluator_time = monotonic() - start
     oracle_time = None
+    extraction = None
     if corrupt:
         last = count - 1
         if result.returncode != 1 or result.stdout or f"rotation row {last} digest mismatch".encode() not in result.stderr:
@@ -375,19 +441,9 @@ def run_batch(native, rotation, directory, corrupt, deadline, coordinates=BATCH_
         if monotonic() >= deadline:
             raise TimeoutError("rotation batch deadline exceeded")
         oracle_time = monotonic() - start
-        if result.stdout != struct.pack("<2Q", count, info.st_size) + expected + extraction:
+        if result.stdout != struct.pack("<2Q", count, size) + expected + extraction:
             raise RuntimeError("rotation batch word or read-count mismatch")
-    return (
-        f"setup {setup_time:.3f} s; sampler {sampling_ns / 1e9:.3f} s; "
-        f"backing hash/write {backing_time:.3f} s; overlapped staging {stage_time:.3f} s; "
-        f"client retirement {retire_time:.3f} s; evaluator {evaluator_time:.3f} s; "
-        f"oracle {'skipped' if oracle_time is None else f'{oracle_time:.3f} s'}",
-        f"export {len(export)} B; client ring and timing pipe {PAIR + info.st_size + 8} B; "
-        f"bundle {bundle} B logical/{bundle_allocated} B allocated; "
-        f"rotation backing {info.st_size} B logical/{info.st_blocks * 512} B allocated; "
-        f"row tags {count * 32} B; positioned reads {count - int(corrupt)} authenticated, "
-        f"{count * PAIR} B fetched",
-    )
+    return evaluator_time, oracle_time, extraction
 
 
 def run(native, rotation, directory, late, pilot=False, fault=None, full=False, two_sign=False):
@@ -472,36 +528,54 @@ def main():
     batch = parser.add_mutually_exclusive_group()
     batch.add_argument("--rotation-batch", action="store_true")
     batch.add_argument("--full-rotation-batch", action="store_true")
+    batch.add_argument("--full-rotation-return", action="store_true")
+    parser.add_argument("--late-ksk", action="store_true")
     parser.add_argument("--return-fault", choices=("late", "set", "replay", "brk"))
     args = parser.parse_args()
+    if args.late_ksk and not args.full_rotation_return:
+        parser.error("--late-ksk requires --full-rotation-return")
     if args.public_signed_effects:
         if any((args.native, args.late_row, args.selected_pilot, args.pilot_fault,
-                args.selected_return, args.two_sign, args.return_fault, args.rotation_batch, args.full_rotation_batch)):
+                args.selected_return, args.two_sign, args.return_fault, args.rotation_batch, args.full_rotation_batch,
+                args.full_rotation_return)):
             parser.error("--public-signed-effects only accepts optional --rotation")
         public_signed_effects(args.rotation.resolve() if args.rotation else None)
         return
     if not args.native or not args.rotation:
         parser.error("--native and --rotation are required outside the public signed-effect control")
-    if args.rotation_batch or args.full_rotation_batch:
+    if args.rotation_batch or args.full_rotation_batch or args.full_rotation_return:
         if any((args.selected_pilot, args.pilot_fault, args.selected_return, args.two_sign, args.return_fault)):
-            parser.error("rotation batch modes only accept --late-row in addition to binary paths")
-        if args.full_rotation_batch:
-            quote = full_batch_wall_quote()
+            parser.error("rotation batch and composed return modes cannot be combined with partial selected modes")
+        if args.full_rotation_return and args.late_row:
+            parser.error("--full-rotation-return uses --late-ksk, not --late-row")
+        if not args.rotation_batch:
+            quote = full_return_wall_quote() if args.full_rotation_return else full_batch_wall_quote()
             if quote >= BATCH_TIMEOUT:
-                raise SystemExit(f"full rotation batch preflight refused: positive-arm estimate {quote:.2f} s "
+                mode = "full rotation return" if args.full_rotation_return else "full rotation batch"
+                raise SystemExit(f"{mode} preflight refused: positive-arm estimate {quote:.2f} s "
                                  f"exceeds {BATCH_TIMEOUT} s cap")
-        coordinates = FULL_BATCH_COORDINATES if args.full_rotation_batch else BATCH_COORDINATES
+        coordinates = BATCH_COORDINATES if args.rotation_batch else FULL_BATCH_COORDINATES
         count = coordinates * 2 * ROWS
         deadline = monotonic() + BATCH_TIMEOUT
         with tempfile.TemporaryDirectory(prefix="rosetta-opaque-branch.", dir=Path("target").resolve()) as tmp:
-            timings, sizes = run_batch(args.native.resolve(), args.rotation.resolve(), Path(tmp),
-                                       args.late_row, deadline, coordinates)
+            report = run_batch(args.native.resolve(), args.rotation.resolve(), Path(tmp),
+                               args.late_row or args.late_ksk, deadline, coordinates,
+                               same_key=args.full_rotation_return)
             cleanup_start = monotonic()
         if monotonic() >= deadline:
             raise TimeoutError("rotation batch cleanup exceeded deadline")
-        print(timings, file=sys.stderr)
-        print(sizes, file=sys.stderr)
+        print(report[0], file=sys.stderr)
+        print(report[1], file=sys.stderr)
         print(f"fixture cleanup {monotonic() - cleanup_start:.3f} s", file=sys.stderr)
+        if args.full_rotation_return:
+            _, _, backing_retirement, (ksk_count, refusal, ksk_timings, ksk_sizes) = report
+            print(f"rotation backing retirement {backing_retirement:.3f} s; {ksk_timings}", file=sys.stderr)
+            print(ksk_sizes, file=sys.stderr)
+            if refusal:
+                raise SystemExit(f"{refusal}; no terminal output or opening")
+            print(f"opaque full rotation return passed: {count} rotation rows, 4096 exact accumulator and "
+                  f"2049 extraction words, {ksk_count} selected rows, 1306 exact Q25 words; no opening or output ciphertext")
+            return
         if args.late_row:
             last = count - 1
             raise SystemExit(f"verified rotation batch late-row refusal: ordinal {last} after {last} verified reads; "

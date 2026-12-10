@@ -757,6 +757,96 @@ after each arm; fixtures, detached source and disposable builds were
 removed. Final teardown took 0.72 s including rehash.
 Logs: `target/rosetta-full-rotation-native.5nofrlt5/`.
 
+### Full-coordinate rotation with one opaque same-key return
+
+`--full-rotation-return` uses the same 10,440-row full rotation,
+independent transform, both schoolbook checkpoints and exact
+extraction. The isolated client keeps the original forward and ring
+keys while waiting for the accepted extraction; the evaluator has
+neither key. The launcher closes and unlinks the rotation backing
+before asking that client to issue the complete selected radix-32 row
+set once. It binds the compact rows to the verified rotation request
+and extraction under a distinct composition domain. After issuance
+the owner retires without accepting a terminal frame. The launcher
+authenticates the consumed rows and checks all 1,306 internal Q25
+words against the independent raw-row oracle before reporting parity.
+Neither arm opens any phase or publishes ciphertext bytes.
+
+**Private terminal envelope is not qualified.** For this generated
+LUT, the exact index uses the projected body plus 128 minus the
+signed-mask inner product modulo 4,096; 4,096 divides Q25, so this
+projection introduces no new rounding. Let \(w_F=\|s_F\|_1\) and
+\(w_R=\|s_R\|_1\) for the actual ternary forward and ring keys. The
+pinned Peikert tables at sigma 3.19 have support \(\pm39\). The
+retained digits and the omitted centered low digit have absolute
+bound \(H=2^{17}\). A conservative constant-phase bound in ring units
+is
+
+```
+E_ring = 39 + 1305 * 4 * (4 * 2048 * H * 39) + 2 * w_F * H * (1 + w_R)
+```
+
+The first term is initial accumulator noise. Each branch has four
+noise convolutions of length 2,048; the factor four outside the
+parentheses covers both signed branches and the norm of each
+monomial-minus-identity. Only nonzero key coefficients select a
+gadget contribution, so the omitted-digit error is charged over
+the actual signed support, bounded by the ring-key norm. The
+successive ideal rotations preserve the coefficient infinity norm.
+Converting to Q25 adds at most
+`(1 + w_R + 39 * 14_336)/1024 + (1 + w_F)/2 + 1/2`
+for binary64 Q-to-Q35 conversion (at most one cell per word), KSK
+draws (one per selected row), exact Q35-to-Q25 half-up conversion,
+and rounding the ideal. At maximum ternary support this gives
+**409,668 Q25 units**, already far beyond the generated LUT's
+approximately 1,024-unit sign margin. This calculation compares to
+the LUT on the exported sample, before any CKKS semantic error.
+No tighter predeclared bound is established by the partial probe or
+by exact ciphertext-word parity. This packet therefore deliberately
+uses the opaque gate only.
+
+**Per-arm quote:** 96.16 s measured full rotation plus 26.28 s
+measured two-sign same-key return, charging the latter in full
+despite repeated setup and rotation. With 25% margin the quote is
+**153.05 s** against the unchanged 180 s. The owner stays live
+through the oracle and until KSK issuance; the new overlap and
+full-composition RSS remain unmeasured. Enforce 3 GiB group RSS
+and measure backing retirement, KSK staging, owner retirement and
+KSK verification separately. The fault arm still executes the
+whole rotation and nearly all KSK verification.
+
+Rotation reads 342,097,920 B (plus a full oracle reread); KSK adds
+at most 14,336 rows, 149,839,879 B on the pipe including the marker,
+81,915,904 B logical packed backing and 516,096 B of ordinal/tag
+payload. Rotation and KSK files do not coexist, but conservatively
+charge **768 MiB** for cache overlap (measured peak 685,547,520 B
+rotation-phase fixture allocation including bundle, plus the full
+KSK backing and rounding allowance). Require at least **3.75 GiB**
+free plus inactive memory for that cache budget and the RSS cap,
+normal pressure, unchanged swapouts and disk headroom for builds
+and live fixture allocation. Cache residency remains unmeasured.
+
+After a separate native START under the same pinned builds, run each
+arm once; stop for any unexpected failure. Check full rotation parity
+on both arms. The fault must reject the independently derived final
+consumed KSK ordinal after exactly `issued_count - 1` authenticated
+reads, exit 1, and leave stdout empty.
+
+```sh
+(
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --full-rotation-return \
+  >target/rosetta-composed-positive.stdout 2>target/rosetta-composed-positive.stderr || exit 1
+grep -F '1306 exact Q25 words; no opening or output ciphertext' \
+  target/rosetta-composed-positive.stdout || exit 1
+.venv/bin/python -m benchmarks.research.rosetta_opaque_branch \
+  --native "$BIN" --rotation "$ROTATION" --full-rotation-return --late-ksk \
+  >target/rosetta-composed-late.stdout 2>target/rosetta-composed-late.stderr
+test "$?" -eq 1 && test ! -s target/rosetta-composed-late.stdout || exit 1
+grep -F 'authenticated reads; no terminal output or opening' target/rosetta-composed-late.stderr || exit 1
+)
+```
+
 ## Admission blocker
 
 The pinned single-process profile does not fit the trained 8 GiB RSS

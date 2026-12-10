@@ -1,4 +1,4 @@
-// Generated-only coordinate 0, positive indicator; no LWE return switch.
+// Generated-only opaque accumulator and selected return controls.
 constexpr size_t kBranchN = 2048;
 constexpr uint64_t kBranchQ = 18014398509404161;
 constexpr uint64_t kBranchGrid = 2 * kBranchN;
@@ -24,7 +24,7 @@ uint64_t branch_lut(uint64_t index) {
 
 void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
                        const std::array<uint64_t, kForwardDimension + 1>& words,
-                       bool pilot, bool full, bool two_sign, size_t batch_coordinates) {
+                       bool pilot, bool full, bool two_sign, size_t batch_coordinates, bool opaque_return) {
     const bool batch = batch_coordinates != 0;
     const size_t coordinates = batch ? batch_coordinates : 1;
     const auto& forward_secret = forward_key->GetElement();
@@ -90,7 +90,7 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
     std::cout.flush();
     if (!std::cout)
         throw std::runtime_error("opaque branch write failed");
-    if (batch) {
+    if (batch && !opaque_return) {
         if (std::cin.peek() != EOF)
             throw std::runtime_error("rotation batch does not accept terminal frames");
         return;
@@ -115,6 +115,12 @@ void run_opaque_branch(BinFHEContext& binfhe, const LWEPrivateKey& forward_key,
         if (word >= kBranchQ)
             throw std::runtime_error("noncanonical opaque terminal word");
         extraction[i] = word;
+    }
+    if (opaque_return) {
+        sample_selected_rows(binfhe, forward_key, secret, extraction, true);
+        if (std::cin.peek() != EOF)
+            throw std::runtime_error("opaque full return does not accept terminal frames");
+        return;
     }
     const auto coefficient = forward_secret[0].ConvertToInt();
     const auto offset = coefficient == 1 ? projected_mask :
