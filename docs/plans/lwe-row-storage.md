@@ -240,24 +240,47 @@ ciphertext words near this boundary require reproducing binary64,
 not choosing more accurate rounding. Neither behavior implements
 ROSETTA's whole-phase RNE.
 
-### Sampled-row local ingress control
+### Generated extraction and sampled-row local ingress
 
 Run `python -m benchmarks.research.lwe_sampled_row_switch` from the repo
-root. It samples 651 rows using uniform masks and bounded toy noise,
-streaming to the existing file publisher's writer and manifest format.
-The client holds the toy secrets, closes the writer, opens the
-read-only descriptor and unlinks the path. A separate exec'd evaluator
-gets only the descriptor, a fixed-size request and manifest on a
-private pipe. It validates bounds and row digests, uses `pinned-binary64`,
-and returns one terminal ciphertext. The client decrypts it once and
-checks the encoded message. The experiment uses toy dimensions,
-synthetic ciphertexts and local IPC; it does not qualify STD128
-sampling, a genuine PBS, hostile-child containment or trained custody.
-Local control passed in 0.06 s with 25,608,192 B max RSS reported by
-`/usr/bin/time -l` and zero reported swaps. This is not a sampled
-aggregate of simultaneous parent and evaluator RSS.
-For a real bootstrap, require the full role/channel binding, bounded
-ingress and explicit key epoch retirement described above.
+root; add `--rounding exact-half-up` for the independent rounding variant.
+The client constructs a degree-four coefficient-domain RLWE ciphertext
+`b = a*s + m` over the 54-bit prime with a schoolbook negacyclic product.
+It streams 868 sampled switch rows (uniform masks, bounded toy errors)
+through the existing packed writer. After closing the writer, it opens
+one read-only descriptor and unlinks the path. A separate exec'd evaluator
+gets that descriptor, a 137-byte request (key IDs, epoch, rounding ID,
+both polynomials), and 27,776 digest bytes over one private pipe. It
+checks exact frame size, mode, descriptor, canonical coefficients and
+selected row digests. A late corrupted selected row aborts with empty
+stdout, as do invalid mode, trailing input and noncanonical coefficients.
+
+The evaluator extracts `(a[0], -a[N-1], …, -a[1], b[0])` then passes it
+directly to the same packed switch, returning a single 24-byte terminal
+ciphertext on success. Only the client uses the target secret, once, to
+compare the decoded value to the generated constant coefficient. Public
+generated regressions separately check the exact extracted phase
+against the schoolbook product; the live evaluator does not open it.
+
+**Reuse audit.** The Python coefficient-extraction experiment now shares
+its constant-extraction arithmetic with this fixture. Rust already
+owns a bounded extraction kernel in `crates/pllm-core/src/coefficient_extraction.rs`;
+its `(b,a)` packing and additive phase relation require an explicit
+convention mapping before reuse with a `b−a·s` switch. The nearby
+`coefficient_torus_conversion.rs` and `torus_cmux.rs` cover torus
+conversion and aligned rotation, not prime-ring CGGI. Reuse the packed
+writer and toy sampler for this control. The Rust `torus_lwe.rs` sampler
+has fixed binary secrets, a different modulus, gadget and bounded errors;
+it supplies no STD128 ternary/Gaussian sampler contract.
+
+**Remaining accumulator gap.** The fixture generates the RLWE input at
+the client. Genuine CGGI still needs an evaluator-owned prime-ring LUT
+accumulator, ring-GSW evaluation-key generation, encrypted blind rotation
+with prime-ring external products, and a coefficient-domain handoff
+under the bound ring secret. Then qualify independent uniform/ternary/
+Gaussian sampling, noise and lifecycle, and the floor/final PBS schedule.
+The local run establishes only the post-accumulation boundary and bounded
+local IPC; it does not qualify STD128, a genuine PBS or trained custody.
 
 ### Parameter and ownership audit before a key-generating slot
 

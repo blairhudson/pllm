@@ -1,8 +1,10 @@
 from dataclasses import replace
 from itertools import product
+from random import Random
 
 import pytest
 
+from benchmarks.research.coefficient_extraction import extract_constant
 from benchmarks.research.lwe_key_switch_rows import Geometry, Rounding, switch_at_same_modulus, switch_extracted
 from benchmarks.research.lwe_packed_rows import (
     Binding,
@@ -12,7 +14,17 @@ from benchmarks.research.lwe_packed_rows import (
     publish_rows,
     write_rows,
 )
-from benchmarks.research.lwe_sampled_row_switch import GEOMETRY, SOURCE_MODULUS, TARGET_MODULUS, run
+from benchmarks.research.lwe_sampled_row_switch import (
+    GEOMETRY,
+    LIMITS as ROLE_LIMITS,
+    REQUEST,
+    SOURCE_MODULUS,
+    TARGET_MODULUS,
+    encrypt_polynomial,
+    invoke_evaluator,
+    run,
+    sampled_rows,
+)
 
 
 BINDING = Binding(1, b"a" * 32, b"b" * 32, Geometry(3, 2, 32, 4))
@@ -30,7 +42,7 @@ def test_rounding_variants_match_the_native_full_switch_witness(tmp_path):
         for position in range(7)
         for index in [(coordinate * 32 + digit) * 7 + position]
     )
-    binding = replace(BINDING, geometry=GEOMETRY)
+    binding = replace(BINDING, geometry=replace(GEOMETRY, input_dimension=3))
     limits = Limits(file_bytes=16384, row_bytes=32, tag_bytes=32768)
     words = (9007199254964224, 0, 0, 0)
     with publish_rows(tmp_path, binding, limits, rows) as backing:
@@ -42,9 +54,56 @@ def test_rounding_variants_match_the_native_full_switch_witness(tmp_path):
         ) == (1, 1575, 235)
 
 
-def test_sampled_rows_cross_local_role_boundary(tmp_path):
-    assert run(tmp_path) == (651, 1)
+@pytest.mark.parametrize("rounding", list(Rounding))
+def test_sampled_rows_cross_local_role_boundary(tmp_path, rounding):
+    assert run(tmp_path, rounding) == (868, 1)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_extracted_sample_recovers_generated_constant_exactly():
+    random = Random(17)
+    for _ in range(64):
+        mask, plaintext = (tuple(random.randrange(SOURCE_MODULUS) for _ in range(4)) for _ in range(2))
+        key = tuple(random.choice((-1, 0, 1)) for _ in range(4))
+        polynomial = encrypt_polynomial(mask, key, plaintext)
+        *sample_mask, body = extract_constant(mask, polynomial, SOURCE_MODULUS)
+        phase = (body - sum(a * s for a, s in zip(sample_mask, key, strict=True))) % SOURCE_MODULUS
+        assert phase == plaintext[0]
+
+
+@pytest.mark.parametrize("fault", ["trailing", "mode", "coefficient", "late-row"])
+def test_extraction_evaluator_refuses_without_ciphertext_release(tmp_path, fault):
+    binding = replace(BINDING, geometry=GEOMETRY)
+    path = tmp_path / "rows"
+    with path.open("xb") as writer:
+        manifest = write_rows(writer, binding, ROLE_LIMITS, sampled_rows((1, 0, -1, 1), (1, -1), Random(19)))
+    # Maps first extracted word to 1 and last to qKS-1, so both the first
+    # row and the last row are selected when the frame is valid.
+    unit = SOURCE_MODULUS // GEOMETRY.modulus
+    mask = (unit, unit, 0, 0)
+    if fault == "coefficient":
+        mask = (unit, unit, SOURCE_MODULUS, 0)
+    if fault == "late-row":
+        layout = Layout.checked(binding, ROLE_LIMITS)
+        with path.open("r+b") as writer:
+            writer.seek(layout.file_bytes - layout.row_bytes)
+            original = writer.read(1)
+            writer.seek(-1, 1)
+            writer.write(bytes((original[0] ^ 1,)))
+    header = REQUEST.pack(binding.epoch, binding.source_id, binding.target_id, 2 if fault == "mode" else 0,
+                          *mask, 0, 0, 0, 0)
+    payload = header + manifest.tags + (b"\0" if fault == "trailing" else b"")
+    with path.open("rb") as reader:
+        process = invoke_evaluator(reader.fileno(), payload)
+    diagnostics = {
+        "trailing": b"wrong switch manifest length",
+        "mode": b"unknown switch rounding",
+        "coefficient": b"noncanonical RLWE coefficient",
+        "late-row": b"row authentication mismatch",
+    }
+    assert process.returncode == 1
+    assert process.stdout == b""
+    assert diagnostics[fault] in process.stderr
 
 
 class DenseRows:

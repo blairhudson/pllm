@@ -107,7 +107,18 @@ def convolution_constant(b, a, secret, q):
 
 def candidate(backing, n, selected, q):
     at = 2 * n * selected
-    return [backing[at], backing[at + n]] + [(-backing[at + 2 * n - j]) % q for j in range(1, n)]
+    words = extract_constant(backing[at + n : at + 2 * n], backing[at : at + n], q)
+    return [words[-1], *words[:-1]]
+
+
+def extract_constant(mask, body, modulus):
+    """From coefficient-domain RLWE polynomials to canonical LWE mask, then body."""
+    degree = len(mask)
+    if not degree or degree & (degree - 1) or len(body) != degree or not 3 <= modulus < 2**61 or modulus % 2 == 0:
+        raise ValueError("invalid extraction geometry")
+    if any(not 0 <= value < modulus for polynomial in (mask, body) for value in polynomial):
+        raise ValueError("noncanonical RLWE coefficient")
+    return (mask[0], *((-value) % modulus for value in reversed(mask[1:])), body[0])
 
 
 def experiment():
