@@ -133,7 +133,10 @@ fn main() -> io::Result<()> {
             return rotation::run(path.as_ref());
         }
         if flag == "--first-floor-test" {
-            return rotation::first_floor(path.as_ref());
+            return rotation::first_floor(path.as_ref(), false);
+        }
+        if flag == "--dense-first-floor-test" {
+            return rotation::first_floor(path.as_ref(), true);
         }
     }
     if !arguments.is_empty() {

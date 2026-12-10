@@ -180,7 +180,7 @@ terminal `2^25` subtraction error +2. The planned late failure must
 authenticate 13,862 preceding reads. These are oracle predictions;
 the full arm did not read a packed backing or invoke native code.
 
-Planned native CLI after a separately authorized adapter change:
+Dense native reproduction (use the locked build above):
 
 ```sh
 .venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --dense --native "$BIN"
@@ -189,17 +189,38 @@ Planned native CLI after a separately authorized adapter change:
 .venv/bin/python -m benchmarks.research.cggi_first_floor_fixture --dense --native "$BIN" --fault late-row
 ```
 
-The existing binary still accepts only the two-coordinate frame.
-Give the dense fixture its own public key identity and row domain;
-never admit its backing under the two-coordinate binding.
-The planned dense positive arm must check 10,440 positioned reads,
-all 4,096 accumulator, 2,049 extraction and 1,306 return words before
-opening the synthetic subtraction. Wrong modulus and epoch should
-refuse a malformed descriptor before opening a backing, without
-generating a full fixture for those arms. Late corruption must fail
-the final selected packed ordinal after all prior reads authenticate
-and leave public stdout empty. Materialize only selected packed slots
-for this specific input; an unfilled slot is never an implicit zero row.
+Dense mode binds a distinct public key identity, epoch and rotation row
+domain. The positive arm authenticated 10,440 positioned rotation reads
+(342,097,920 B) and 13,863 packed reads (79,213,182 B). The independent
+Python transform ran in both substantive arms, checking both signed
+branch products against schoolbook at the first and last coordinates.
+Native parity was exact for 4,096 accumulator, 2,049 extraction and
+1,306 return words before terminal subtraction (phase error +2).
+Wrong modulus and epoch exited 1 with empty native and wrapper stdout,
+before opening a backing. The late arm rejected ordinal 444,338 after
+13,862 authenticated reads and exited 1 with empty wrapper stdout.
+Only selected packed slots were materialized for this input; unfilled
+slots are not implicit zero rows.
+
+Measured on Darwin with Rust 1.85.1 offline, locked release `-j1`:
+
+| Arm | Wall time | Sampled process-group peak RSS | `time -l` max RSS |
+| --- | ---: | ---: | ---: |
+| Disposable release build | 45.24 s | 809.25 MiB | 845.19 MiB |
+| Dense positive | 169.93 s | 58.69 MiB | 57.73 MiB |
+| Dense late packed corruption | 185.01 s | 58.78 MiB | 57.83 MiB |
+| Dense wrong modulus / epoch | 0.04 s each | 8.39 / 7.83 MiB | 26.61 / 26.63 MiB |
+
+RSS sampled about once per second can miss short peaks. Pressure
+stayed normal and host swapouts were unchanged. Rotation backing was
+342,097,920 B logical, 353,173,504 B allocated for positive and
+353,009,664 B for late refusal. Packed backing was 2,539,393,136 B
+logical and 377,430,016 B allocated in both arms (`st_blocks * 512`
+before unlink). The backings were staged sequentially; allocation
+figures do not measure page cache. The sparse positive and late
+controls still passed, with 16 rotation reads and zero phase error
+for the sparse first-floor positive. All fixture directories and the
+disposable Cargo target retired.
 
 For real export, reuse the [probe's](../openfhe_rosetta/denominator_probe.cpp)
 `EvalCKKStoFHEW(difference, kSlots)` result immediately before
@@ -270,7 +291,7 @@ residency. All four fixture directories and the disposable Cargo
 target were removed; no native process remained and host swapouts
 were unchanged.
 
-### Next generated gate: one dense first-floor PBS
+### Dense first-floor PBS scope
 
 Keep the same public-key `2^25` ingress/return and one subtraction.
 Use independent deterministic uniform low words across all 1,305
@@ -301,7 +322,7 @@ counts 29 MiB of staged owners, excluding interpreter, oracle, and
 runtime overhead. Use the [streamed batch](#dense-oracle-and-admission-sample)
 for timing estimates. The two-minute splice slot is not a dense-run budget.
 
-Dense generated parity would qualify traversal, owners, and first
+Dense generated parity qualifies traversal, owners, and first
 subtraction at the expected CKKS-export **shape**. Actual CKKS export
 must bind a slots-to-coefficients/key-switched sample at `2^25` to
 the same LWE key, epoch, slot, scale and phase convention, and verify

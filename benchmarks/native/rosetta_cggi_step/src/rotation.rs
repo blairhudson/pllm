@@ -19,6 +19,9 @@ const INGRESS_MODULUS: u64 = 1 << 25;
 const INGRESS_DIMENSION: usize = 1305;
 const FLOOR_EPOCH: u64 = 2;
 const FLOOR_KEY: &[u8; 32] = b"public CGGI first floor LWE key!";
+const DENSE_EPOCH: u64 = 3;
+const DENSE_KEY: &[u8; 32] = b"public CGGI dense floor LWE key!";
+const DENSE_DOMAIN: &[u8] = b"pllm/cggi-public-dense-first-floor/v1\0";
 const BETA: u64 = 128;
 const ACTIVE: [usize; 2] = [0, INGRESS_DIMENSION - 1];
 type PolynomialPair = [Vec<u64>; COMPONENTS];
@@ -39,7 +42,7 @@ fn decode(bytes: &[u8], words: &mut [u64]) -> io::Result<()> {
 
 struct Rows {
     file: File,
-    tags: [[u8; 32]; ROW_COUNT],
+    tags: Vec<[u8; 32]>,
     bytes: Vec<u8>,
     count: usize,
     domain: &'static [u8],
@@ -48,13 +51,13 @@ struct Rows {
 impl Rows {
     fn open(
         path: &Path,
-        tags: [[u8; 32]; ROW_COUNT],
+        tags: Vec<[u8; 32]>,
         bytes: Vec<u8>,
         domain: &'static [u8],
     ) -> io::Result<Self> {
         let file = File::open(path)?;
         let info = file.metadata()?;
-        if !info.is_file() || info.len() != (ROW_COUNT * OUTPUT_BYTES) as u64 {
+        if !info.is_file() || info.len() != (tags.len() * OUTPUT_BYTES) as u64 {
             return Err(invalid("wrong rotation backing geometry"));
         }
         Ok(Self {
@@ -107,8 +110,8 @@ fn write_words(out: &mut impl Write, words: impl IntoIterator<Item = u64>) -> io
     Ok(())
 }
 
-fn read_tags(input: &mut impl Read) -> io::Result<[[u8; 32]; ROW_COUNT]> {
-    let mut tags = [[0; 32]; ROW_COUNT];
+fn read_tags(input: &mut impl Read, count: usize) -> io::Result<Vec<[u8; 32]>> {
+    let mut tags = vec![[0; 32]; count];
     for tag in &mut tags {
         input.read_exact(tag)?;
     }
@@ -128,7 +131,7 @@ pub fn run(path: &Path) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut bytes = vec![0; OUTPUT_BYTES];
     input.read_exact(&mut bytes)?;
-    let tags = read_tags(&mut input)?;
+    let tags = read_tags(&mut input, ROW_COUNT)?;
     drop(input);
 
     let mut accumulator: [Vec<u64>; COMPONENTS] = std::array::from_fn(|_| vec![0; DEGREE]);
@@ -142,14 +145,19 @@ pub fn run(path: &Path) -> io::Result<()> {
     }
     drop(decoded);
     let rows = Rows::open(path, tags, bytes, DOMAIN)?;
-    let (accumulator, count, first_step) = rotate(accumulator, rows, SHIFTS, true)?;
+    let (accumulator, count, first_step) = rotate(accumulator, rows, &SHIFTS, true)?;
     let first_step = first_step.ok_or_else(|| invalid("missing first rotation step"))?;
     write_transcript(count, Some(&first_step), &accumulator)
 }
 
-pub fn first_floor(path: &Path) -> io::Result<()> {
+pub fn first_floor(path: &Path, dense: bool) -> io::Result<()> {
+    let (epoch, expected_key, domain, coordinates) = if dense {
+        (DENSE_EPOCH, DENSE_KEY, DENSE_DOMAIN, INGRESS_DIMENSION)
+    } else {
+        (FLOOR_EPOCH, FLOOR_KEY, FLOOR_DOMAIN, ACTIVE.len())
+    };
     let mut input = io::stdin().lock();
-    if read_word(&mut input)? != FLOOR_EPOCH {
+    if read_word(&mut input)? != epoch {
         return Err(invalid("wrong first-floor epoch"));
     }
     if read_word(&mut input)? != INGRESS_MODULUS {
@@ -157,27 +165,32 @@ pub fn first_floor(path: &Path) -> io::Result<()> {
     }
     let mut key = [0; 32];
     input.read_exact(&mut key)?;
-    if &key != FLOOR_KEY {
+    if &key != expected_key {
         return Err(invalid("wrong first-floor key identity"));
     }
-    let mut shifts = [0; ACTIVE.len()];
+    let mut shifts = Vec::with_capacity(coordinates);
     for i in 0..INGRESS_DIMENSION {
         let word = read_word(&mut input)?;
         if word >= INGRESS_MODULUS {
             return Err(invalid("noncanonical first-floor mask"));
         }
         let residue = word as usize % GRID;
-        match ACTIVE.iter().position(|&index| index == i) {
-            Some(lane) if residue != 0 => shifts[lane] = GRID - residue,
-            None if residue == 0 => (),
-            _ => return Err(invalid("outside sparse first-floor geometry")),
+        if dense {
+            // Always traverse both signed rows, even for a zero shift.
+            shifts.push((GRID - residue) % GRID);
+        } else if ACTIVE.contains(&i) == (residue != 0) {
+            if residue != 0 {
+                shifts.push(GRID - residue);
+            }
+        } else {
+            return Err(invalid("outside sparse first-floor geometry"));
         }
     }
     let body = read_word(&mut input)?;
     if body >= INGRESS_MODULUS {
         return Err(invalid("noncanonical first-floor body"));
     }
-    let tags = read_tags(&mut input)?;
+    let tags = read_tags(&mut input, coordinates * 2 * ROWS)?;
     drop(input);
 
     let body = ((body + BETA) % GRID as u64) as usize;
@@ -196,15 +209,15 @@ pub fn first_floor(path: &Path) -> io::Result<()> {
             })
             .collect(),
     ];
-    let rows = Rows::open(path, tags, vec![0; OUTPUT_BYTES], FLOOR_DOMAIN)?;
-    let (accumulator, count, _) = rotate(accumulator, rows, shifts, false)?;
+    let rows = Rows::open(path, tags, vec![0; OUTPUT_BYTES], domain)?;
+    let (accumulator, count, _) = rotate(accumulator, rows, &shifts, false)?;
     write_transcript(count, None, &accumulator)
 }
 
 fn rotate(
     mut accumulator: PolynomialPair,
     mut rows: Rows,
-    shifts: [usize; 2],
+    shifts: &[usize],
     retain_first: bool,
 ) -> io::Result<(PolynomialPair, u64, Option<PolynomialPair>)> {
     let ntt = ntt()?;
@@ -215,7 +228,7 @@ fn rotate(
     let mut sums: [Vec<u64>; COMPONENTS] = std::array::from_fn(|_| vec![0; DEGREE]);
     let mut first_step = None;
     let mut decoded = vec![0; DEGREE];
-    for (step, shift) in shifts.into_iter().enumerate() {
+    for (step, &shift) in shifts.iter().enumerate() {
         for (index, digit) in digits.iter_mut().enumerate() {
             decompose(
                 &accumulator[index % COMPONENTS],
@@ -251,7 +264,7 @@ fn rotate(
             first_step = Some(accumulator.clone());
         }
     }
-    if rows.count != ROW_COUNT {
+    if rows.count != rows.tags.len() {
         return Err(invalid("incomplete rotation row traversal"));
     }
     Ok((accumulator, rows.count as u64, first_step))
@@ -262,7 +275,7 @@ fn write_transcript(
     first_step: Option<&PolynomialPair>,
     accumulator: &PolynomialPair,
 ) -> io::Result<()> {
-    // No private transcript until both updates and all sixteen row checks pass.
+    // No private transcript until all updates and row checks pass.
     let [mask, body] = accumulator;
     let extracted = std::iter::once(mask[0])
         .chain(

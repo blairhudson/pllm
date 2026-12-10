@@ -23,12 +23,15 @@ N, Q = ring.N, ring.Q
 DIM, GRID, MODULUS, SWITCH_Q = 1305, 2 * N, 1 << 25, 1 << 35
 EPOCH, BETA = 2, 128
 KEY = b"public CGGI first floor LWE key!"
+DENSE_KEY = b"public CGGI dense floor LWE key!"
 ACTIVE = ((0, 1), (DIM - 1, -1))
 SOURCE_KEY = dict(ring.SECRET)
 ROTATION_DOMAIN = b"pllm/cggi-public-first-floor/v1\0"
+DENSE_DOMAIN = b"pllm/cggi-public-dense-first-floor/v1\0"
 PACKED_READS, LAST_ORDINAL = 13_907, 444_261
 GEOMETRY = Geometry(N, DIM, SWITCH_Q, 32)
 BINDING = Binding(EPOCH, b"public first-floor ring key".ljust(32), KEY, GEOMETRY)
+DENSE_BINDING = Binding(3, BINDING.source_id, DENSE_KEY, GEOMETRY)
 LIMITS = Limits(2_539_393_136, 5714, 14_221_312)
 LWE = struct.Struct(f"<{DIM + 1}Q")
 TRANSCRIPT_BYTES = COUNTS.size + RING_ROW.size + SAMPLE.size
@@ -144,27 +147,11 @@ def switch_oracle(extracted, selection, target_coordinates=ACTIVE):
     return tuple(pinned(word % SWITCH_Q, SWITCH_Q, MODULUS) for word in (*mask, body))
 
 
-def dense_reference():
-    words, coordinates, stats = dense_case()
-    accumulator = rotate_reference(
+def dense_reference(words, coordinates):
+    return rotate_reference(
         words, initial_accumulator(words, coordinates), coordinates, rotation_rows(coordinates),
         transform=True, schoolbook_at=(0, DIM - 1),
     )
-    extracted = oracle_extract(accumulator)
-    selection = tuple(selected_rows(extracted))
-    returned = switch_oracle(extracted, selection, coordinates)
-    lut_phase = MODULUS - GRID // 4
-    returned_phase = (returned[-1] - sum(returned[i] * s for i, s in coordinates)) % MODULUS
-    error = (lut_phase - returned_phase + MODULUS // 2) % MODULUS - MODULUS // 2
-    ordinal = Layout.checked(BINDING, LIMITS).ordinal(*selection[-1])
-    # Fixed toy errors and omitted low gadget digits: this pins one
-    # deterministic transcript, not a general noise bound.
-    if (len(selection), ordinal, error) != (13_863, 444_338, 2):
-        raise AssertionError(f"dense transcript differs: {len(selection)} rows, last {ordinal}, error {error}")
-    print(f"projected lanes: {stats[0]}/{DIM} active, {stats[1]} distinct, {stats[2]} in upper half")
-    print(f"public ternary key (-1/0/+1): {stats[3]}")
-    print(f"two schoolbook checkpoints, both branches; packed rows: {len(selection)}, last ordinal: {ordinal}")
-    print(f"expected extracted/returned words: {len(extracted)}/{len(returned)}; q25 subtraction error {error:+d}")
 
 
 def dense_batch(directory):
@@ -203,7 +190,7 @@ def dense_batch(directory):
           f"{stat.st_blocks * 512} B allocated; stage {write_elapsed:.3f} s; read+oracle {read_elapsed:.3f} s")
 
 
-def stage_switch(path, layout, selection, corrupt):
+def stage_switch(path, binding, layout, selection, corrupt, target_key):
     tags = bytearray(layout.row_count * 32)
     with path.open("xb", buffering=0) as output:
         if output.write(layout.header) != len(layout.header):
@@ -215,10 +202,11 @@ def stage_switch(path, layout, selection, corrupt):
             # all seven power slots because qKS is exactly 32**7.
             ordinal = coordinate * 217 + (digit - 1) * 7 + position
             mask = [0] * DIM
-            for lane, value in mask_terms(*entry):
+            terms = mask_terms(*entry)
+            for lane, value in terms:
                 mask[lane] = value
             gadget = SOURCE_KEY.get(coordinate, 0) * digit * 32**position
-            body = (mask[0] - mask[-1] + gadget) % SWITCH_Q
+            body = (sum(value * target_key.get(lane, 0) for lane, value in terms) + gadget) % SWITCH_Q
             payload = layout.pack((*mask, body))
             start = ordinal * 32
             tags[start:start + 32] = layout.tag(ordinal, payload)
@@ -227,7 +215,7 @@ def stage_switch(path, layout, selection, corrupt):
             output.seek(len(layout.header) + ordinal * layout.row_bytes)
             if output.write(payload) != layout.row_bytes:
                 raise OSError("short switch row write")
-    return Manifest(BINDING, bytes(tags))
+    return Manifest(binding, bytes(tags))
 
 
 class CheckedRows:
@@ -247,9 +235,9 @@ class CheckedRows:
         return row
 
 
-def checked_switch(path, extracted, selection, manifest, corrupt):
+def checked_switch(path, extracted, selection, binding, layout, manifest, corrupt):
     with path.open("rb", buffering=0) as handle:
-        rows = PackedRows(handle.fileno(), manifest, BINDING, LIMITS)
+        rows = PackedRows(handle.fileno(), manifest, binding, LIMITS)
         path.unlink()
         checked = CheckedRows(rows, selection)
         try:
@@ -257,7 +245,7 @@ def checked_switch(path, extracted, selection, manifest, corrupt):
         except ValueError as error:
             if not corrupt or str(error) != "row authentication mismatch" or checked.reads != len(selection) - 1:
                 raise
-            ordinal = Layout.checked(BINDING, LIMITS).ordinal(*selection[-1])
+            ordinal = layout.ordinal(*selection[-1])
             raise SystemExit(f"verified late packed refusal: ordinal {ordinal}, {checked.reads} successful reads")
         finally:
             rows.retire()
@@ -266,27 +254,35 @@ def checked_switch(path, extracted, selection, manifest, corrupt):
     return result
 
 
-def rotation_tag(ordinal, row):
-    return hashlib.sha256(ROTATION_DOMAIN + ordinal.to_bytes(8, "little") + row).digest()
+def rotation_tag(ordinal, row, domain=ROTATION_DOMAIN):
+    return hashlib.sha256(domain + ordinal.to_bytes(8, "little") + row).digest()
 
 
-def native_rotation(directory, binary, words, fault):
+def native_rotation(directory, binary, words, coordinates, fault, dense):
     backing = directory / "rotation.rows"
+    binding = DENSE_BINDING if dense else BINDING
+    domain = DENSE_DOMAIN if dense else ROTATION_DOMAIN
+    mode = "--dense-first-floor-test" if dense else "--first-floor-test"
+    descriptor_fault = fault in ("epoch", "modulus")
     tags = bytearray()
-    with backing.open("xb", buffering=0) as output:
-        for ordinal, (mask, body) in enumerate(rotation_rows()):
-            row = RING_ROW.pack(*mask, *body)
-            tags.extend(rotation_tag(ordinal, row))
-            if output.write(row) != RING_ROW.size:
-                raise OSError("short rotation row write")
-    epoch = EPOCH + (fault == "epoch")
+    if not descriptor_fault:
+        with backing.open("xb", buffering=0) as output:
+            for ordinal, (mask, body) in enumerate(rotation_rows(coordinates)):
+                row = RING_ROW.pack(*mask, *body)
+                tags.extend(rotation_tag(ordinal, row, domain))
+                if output.write(row) != RING_ROW.size:
+                    raise OSError("short rotation row write")
+    epoch = binding.epoch + (fault == "epoch")
     modulus = GRID if fault == "modulus" else MODULUS
-    request = struct.pack("<2Q32s", epoch, modulus, KEY) + LWE.pack(*words) + tags
+    request = struct.pack("<2Q32s", epoch, modulus, binding.target_id)
     with tempfile.TemporaryFile(dir=directory) as frame, tempfile.TemporaryFile(dir=directory) as errors:
         frame.write(request)
+        if not descriptor_fault:
+            frame.write(LWE.pack(*words))
+            frame.write(tags)
         frame.seek(0)
         with subprocess.Popen(
-            [binary, "--first-floor-test", backing], stdin=frame, stdout=subprocess.PIPE, stderr=errors,
+            [binary, mode, backing], stdin=frame, stdout=subprocess.PIPE, stderr=errors,
         ) as child:
             assert child.stdout is not None
             transcript = child.stdout.read(TRANSCRIPT_BYTES + 1)
@@ -296,57 +292,65 @@ def native_rotation(directory, binary, words, fault):
             status = child.wait()
         errors.seek(0)
         diagnostic = errors.read(1024)
-    backing.unlink()
-    if fault in ("epoch", "modulus"):
+    if descriptor_fault:
         if status != 1 or transcript or f"wrong first-floor {fault}".encode() not in diagnostic:
             raise AssertionError(f"first-floor {fault} was not refused at ingress")
         raise SystemExit(f"verified first-floor {fault} refusal: exit 1, empty native stdout")
+    backing.unlink()
     if status or len(transcript) != TRANSCRIPT_BYTES:
         raise ValueError(f"bad first-floor transcript: {status}, {len(transcript)} bytes: {diagnostic!r}")
     counts = COUNTS.unpack_from(transcript)
-    if counts != (ROW_COUNT, ROW_COUNT * RING_ROW.size):
+    row_count = len(coordinates) * ROW_COUNT // len(ACTIVE)
+    if counts != (row_count, row_count * RING_ROW.size):
         raise AssertionError("first-floor rotation read count differs")
     return RING_ROW.unpack_from(transcript, COUNTS.size), SAMPLE.unpack_from(transcript, COUNTS.size + RING_ROW.size)
 
 
-def run(directory, binary, fault):
-    words = ingress()
+def run(directory, binary, fault, dense=False):
+    words, coordinates, stats = dense_case() if dense else (ingress(), ACTIVE, None)
     if binary is not None:
-        accumulator_words, extracted = native_rotation(directory, binary, words, fault)
-    acc = reference(words)
+        accumulator_words, extracted = native_rotation(directory, binary, words, coordinates, fault, dense)
+    acc = dense_reference(words, coordinates) if dense else reference(words)
     expected = oracle_extract(acc)
-    layout = Layout.checked(BINDING, LIMITS)
+    binding = DENSE_BINDING if dense else BINDING
+    layout = Layout.checked(binding, LIMITS)
     selection = tuple(selected_rows(expected))
+    want_reads, want_ordinal = (13_863, 444_338) if dense else (PACKED_READS, LAST_ORDINAL)
     if (
-        len(selection) != PACKED_READS
-        or layout.ordinal(*selection[-1]) != LAST_ORDINAL
+        len(selection) != want_reads
+        or layout.ordinal(*selection[-1]) != want_ordinal
         or not any(power == 6 for _, power, _ in selection)
     ):
         raise AssertionError("missing full-width radix-32 coverage")
     if binary is None:
-        opened = switch_oracle(expected, selection)
+        opened = switch_oracle(expected, selection, coordinates)
     else:
         require_words(accumulator_words, (*acc[0], *acc[1]), "first-floor accumulator")
         require_words(extracted, expected, "first-floor extraction")
         del accumulator_words, acc
         path = directory / "switch.rows"
         corrupt = fault == "late-row"
-        manifest = stage_switch(path, layout, selection, corrupt)
-        opened = checked_switch(path, extracted, selection, manifest, corrupt)
+        manifest = stage_switch(path, binding, layout, selection, corrupt, dict(coordinates))
+        opened = checked_switch(path, extracted, selection, binding, layout, manifest, corrupt)
         del manifest
-        require_words(opened, switch_oracle(expected, selection), "first-floor switch")
+        require_words(opened, switch_oracle(expected, selection, coordinates), "first-floor switch")
     # Client-only public-fixture opening of the subtraction at q25.
-    source_phase = words[-1] + BETA - words[0] + words[-2]
-    result_phase = (source_phase - opened[-1] + opened[0] - opened[-2]) % MODULUS
+    source_phase = words[-1] + BETA - sum(words[i] * s for i, s in coordinates)
+    result_phase = (source_phase - opened[-1] + sum(opened[i] * s for i, s in coordinates)) % MODULUS
     target = (source_phase + GRID // 4) % MODULUS
     error = (result_phase - target + MODULUS // 2) % MODULUS - MODULUS // 2
-    if abs(error) > 4:
+    if (dense and error != 2) or (not dense and abs(error) > 4):
         raise AssertionError(f"unexpected first-floor subtraction phase error: {error}")
+    if stats is not None:
+        print(f"projected lanes: {stats[0]}/{DIM} active, {stats[1]} distinct, {stats[2]} in upper half")
+        print(f"public ternary key (-1/0/+1): {stats[3]}; both signed branches checked at first/last coordinate")
     if binary is None:
         print(f"public oracle: {len(selection)} selected rows / {len(selection) * layout.row_bytes} B")
         print(f"last packed ordinal: {layout.ordinal(*selection[-1])}; modulus: {MODULUS}")
     else:
-        print("parity: 4096 accumulator, 2049 extraction, 1306 return words; rotation: 16 rows / 524288 B")
+        rows = len(coordinates) * ROW_COUNT // len(ACTIVE)
+        print(f"parity: 4096 accumulator, 2049 extraction, 1306 return words; "
+              f"rotation: {rows} rows / {rows * RING_ROW.size} B")
         print(f"packed: {len(selection)} rows / {len(selection) * layout.row_bytes} B")
     print(f"first subtraction: q25 phase error {error:+d}")
 
@@ -358,18 +362,21 @@ def main():
     mode.add_argument("--reference-only", action="store_true")
     mode.add_argument("--dense-reference", action="store_true")
     mode.add_argument("--dense-batch", action="store_true")
+    parser.add_argument("--dense", action="store_true", help="use the dense geometry in native mode")
     parser.add_argument("--fault", choices=("modulus", "epoch", "late-row"))
     args = parser.parse_args()
     if args.fault and args.native is None:
         parser.error("--fault requires --native")
+    if args.dense and args.native is None:
+        parser.error("--dense requires --native")
     if args.dense_reference:
-        dense_reference()
+        run(None, None, None, dense=True)
     else:
         with tempfile.TemporaryDirectory(dir="target") as tmp:
             if args.dense_batch:
                 dense_batch(Path(tmp))
             else:
-                run(Path(tmp), args.native.resolve() if args.native else None, args.fault)
+                run(Path(tmp), args.native.resolve() if args.native else None, args.fault, args.dense)
 
 
 if __name__ == "__main__":
