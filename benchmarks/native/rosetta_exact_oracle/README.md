@@ -68,3 +68,34 @@ schoolbook allowance per oracle, the 32-coordinate scalable component
 needs to measure at most 0.761 s before pricing a full-width test. Passing
 that threshold alone does not establish full-width timing, RSS, or
 two-PBS admission.
+
+## Native 32-coordinate result
+
+Exact detached `f9c53f417812bfeb4a0cfbb0be46b601f6b1bdb5`, CMake
+3.31.10 and AppleClang 21.0.0: configure took 0.228 s and serial
+Release build 0.729 s. The positive arm matched all 131,072 state
+and 2,049 extraction words and the documented SHA-256. Both Python
+schoolbook checkpoints passed.
+
+| Arm | Comparator wall, including I/O | Driver wall | Peak sampled group RSS | Peak sampled comparator RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Positive | 0.436 s | 10.082 s | 41,598,976 B | 3,112,960 B |
+| Last CRC | 0.196 s | 0.429 s | 31,899,648 B | 3,145,728 B |
+| Short | 0.183 s | 0.407 s | 31,817,728 B | 3,145,728 B |
+| Trailing | 0.198 s | 0.436 s | 31,801,344 B | 3,211,264 B |
+| Geometry | 0.004 s | 0.237 s | 28,557,312 B | Too brief to sample |
+| Noncanonical | 0.195 s | 0.410 s | 31,997,952 B | 3,178,496 B |
+
+Python oracle time was 9.418 s, including 7.518 s schoolbook.
+Darwin RSS samples cover the driver process group and, separately, the
+comparator subprocess. The positive fixture was 8,424,736 B logical /
+8,425,472 B peak sampled allocation and emitted 1,064,968 B to the harness.
+All five faults exited 1 with zero comparator stdout, including row
+255 CRC corruption and a noncanonical last-row coefficient with valid CRC.
+
+The 0.436 s comparator wall is 0.325 s under the 0.761 s dense screening
+threshold. Full-width timing, RSS and two-PBS admission remain unmeasured.
+Free plus inactive memory before the arms was 12,151,865,344 B and free
+disk was 36,217,421,824 B. Pressure stayed normal and swapouts unchanged
+at 92,303,281. All processes and fixtures retired; detached source and
+build removal took 0.243 s. Logs: `target/rosetta-crt-native.j32_ozc9/`.
