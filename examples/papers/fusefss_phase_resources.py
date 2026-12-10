@@ -4,8 +4,9 @@ Run from the repository root, in fresh processes, with the native slot:
     uv run --no-sync python -m examples.papers.fusefss_phase_resources success
     uv run --no-sync python -m examples.papers.fusefss_phase_resources late-reject
 
-The success arm writes the ordinary loopback report to target/. Both arms print
-phase observations to stdout. The late rejection is the real checked-domain
+The success arm writes the ordinary loopback report to target/ after validation.
+Both arms print collected phase observations to stdout on a retirement refusal.
+The late rejection is the real checked-domain
 failure at final disclosure after both holders consumed their complete tapes.
 
 Disk planning estimate (both arms run serially): 2 GiB free-space reserve,
@@ -27,6 +28,46 @@ from time import monotonic
 from unittest.mock import patch
 
 from examples.papers.fusefss_smoke import checked_experiment
+
+
+def _report_and_check_retirement(sampler, roles, *, timings, phases, rss, receipts):
+    retirement = sampler.runtime.owned_provider_retirement
+    print("Ordinary provider retirement:", json.dumps(retirement, sort_keys=True))
+
+    def elapsed(start, end):
+        return phases[end] - phases[start]
+
+    print("Ordinary native timings:", json.dumps(timings, sort_keys=True))
+    timing_complete = (timings is not None and timings["preparation_seconds"] is not None
+                       and timings["online_seconds"] is not None)
+    if timing_complete:
+        envelope = elapsed("holder_online_envelope", "final_disclosure")
+        holder_times = timings["online_seconds_by_holder"].values()
+        print(f"Holder online envelope: {envelope:.6f}s; holder overlap bounded by "
+              f"[{max(0, sum(holder_times) - envelope):.6f}, {min(holder_times):.6f}]s")
+    for start, end in zip(phases, list(phases)[1:]):
+        samples, peak = rss.get(start, (0, None))
+        print(f"{start}: {elapsed(start, end):.6f}s, RSS samples={samples}, peak_bytes={peak}")
+    if "late_rejection" in phases:
+        print(f"Late rejection to ordinary benchmark settlement: "
+              f"{elapsed('late_rejection', 'benchmark_settled'):.6f}s")
+    print("Holder tape counts:", json.dumps(receipts, sort_keys=True))
+    sampled = sampler._report()
+    print(f"Ordinary RSS through settlement: samples={sampled['samples']}, "
+          f"complete={sampled['complete']}, peak_bytes={sampled['sampled_total_peak_rss_bytes']}",
+          flush=True)
+
+    # Wait status records OS exit only. SIGTERM alone does not prove that the
+    # topology initiated graceful shutdown or that the role drained.
+    if (retirement["observation_complete"] is not True
+            or retirement["topology_close_outcome"] != "completed"
+            or retirement["dashboard_topology_close_outcome"] != "completed"
+            or {role for owner in retirement["owners"]
+                if owner["state"] == "retired" and owner["returncode"] == 0
+                for role in owner["roles"]} != set(roles)):
+        raise RuntimeError("missing clean ordinary provider retirement observation")
+    if not timing_complete:
+        raise RuntimeError("missing completed native timing counters")
 
 
 def run(arm, target):
@@ -174,37 +215,9 @@ def run(arm, target):
         not (0 < row["records_read"] == row["records_written"]) for row in receipts.values()
     ):
         raise RuntimeError("both holders must have consumed their complete tapes")
+    _report_and_check_retirement(sampler_owner, fss_transport.ROLES, timings=timings,
+                                 phases=phases, rss=rss, receipts=receipts)
     runtime = sampler_owner.runtime
-    retirement = runtime.owned_provider_retirement
-    if (retirement["observation_complete"] is not True
-            or retirement["topology_close_outcome"] != "completed"
-            or retirement["dashboard_topology_close_outcome"] != "completed"
-            or {role for owner in retirement["owners"]
-                if owner["state"] == "retired" and owner["returncode"] == 0
-                for role in owner["roles"]} != set(fss_transport.ROLES)):
-        raise RuntimeError("missing clean ordinary provider retirement observation")
-    if timings is None or timings["preparation_seconds"] is None or timings["online_seconds"] is None:
-        raise RuntimeError("missing completed native timing counters")
-
-    def elapsed(start, end):
-        return phases[end] - phases[start]
-
-    envelope = elapsed("holder_online_envelope", "final_disclosure")
-    holder_times = timings["online_seconds_by_holder"].values()
-    print("Ordinary native timings:", json.dumps(timings, sort_keys=True))
-    print(f"Holder online envelope: {envelope:.6f}s; holder overlap bounded by "
-          f"[{max(0, sum(holder_times) - envelope):.6f}, {min(holder_times):.6f}]s")
-    for start, end in zip(phases, list(phases)[1:]):
-        samples, peak = rss.get(start, (0, None))
-        print(f"{start}: {elapsed(start, end):.6f}s, RSS samples={samples}, peak_bytes={peak}")
-    if expected_rejection:
-        print(f"Late rejection to ordinary benchmark settlement: "
-              f"{elapsed('late_rejection', 'benchmark_settled'):.6f}s")
-    print("Holder tape counts:", json.dumps(receipts, sort_keys=True))
-    sampled = sampler_owner._report()
-    print(f"Ordinary RSS through settlement: samples={sampled['samples']}, "
-          f"complete={sampled['complete']}, peak_bytes={sampled['sampled_total_peak_rss_bytes']}")
-    print("Ordinary provider retirement:", json.dumps(retirement, sort_keys=True))
     print("Ordinary provider lifetime usage:", json.dumps(provider_lifetime_usage(
         runtime._topology, fss_transport.ROLES, local_cpu_loopback=True,
         source_present=True), sort_keys=True))
