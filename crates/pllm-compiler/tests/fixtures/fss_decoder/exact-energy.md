@@ -677,8 +677,9 @@ addition case reaches append, then refuses before seal and retires the
 descriptor and draft. This tests the lock and reader contract independently
 of the native receipt and resource scope.
 
-The remaining join is the monitored process boundary between exact-lock
-selection and this adapter. The adapter is test-only; existing PyO3 `seal`
+The monitored process boundary between exact-lock selection and this
+adapter is now validated for generated inputs (below). The adapter is
+test-only; existing PyO3 `seal`
 methods return program owners, bypass the candidate-only scalar contract,
 and cannot be used here. A private offline consumer must accept the selected
 config bytes and authenticated shard, verify native weight layout/dtype and
@@ -728,8 +729,8 @@ Required generated controls for the joined packet: lease refusal before
 copy, late lock/frame refusal, lost or oversized result, and final telemetry
 or deadline refusal after a valid result is staged. Verify both child waits
 and scratch retirement, plus retained leases on uncertain cleanup. The
-standalone adapter command above does not exercise this join; no joined
-native selector is frozen.
+standalone adapter command above does not exercise this join; use the
+generated supervision selector below for those checks.
 
 Review requirements for the remaining bridge:
 
@@ -931,8 +932,103 @@ CARGO_TARGET_DIR="$packet/test-cargo" TMPDIR="$packet/scratch" RUST_MIN_STACK=83
 After postflight and retirement checks, clean both disposable Cargo targets
 and remove the packet's temporary wheel, venvs and scratch.
 
-This packet is defined but native validation is pending. It requires the
-4,037-record, 951-frame quote and a 25,635,226-byte quoted scan peak on
-success, plus empty publication and retired scratch for digest, rotary,
-frame, terminal, and authenticated NaN faults. It does not exercise
-the pinned checkpoint, live profile, provider, or trained execution.
+**Installed-wheel validation.** The command above passed on clean detached
+`73fa33c5cba24cd195d5e6e210a6c7e0d7afd21c` with the locked runtime sync
+correction `a5d1cff3`. Both offline Python 3.13.15 syncs passed before build
+(105 Torch-free build packages, 66 runtime dependencies, including
+`annotated-doc==0.0.5`). The release wheel built in 2m39s and installed
+without resolving dependencies. Distribution provenance and installed
+Python/native paths passed preflight. The actual Darwin sample reported
+10,741,841,920 available bytes and normal pressure. Before Cargo, the host
+gate observed 12,309,839,872 available bytes and 51,793,457,152 free disk
+bytes. Cargo Rust 1.85.1 was locked/offline with `-j 1` and a 600 s external
+timeout; the clean test build took 1m29s and the single selector passed in
+3.07 s (3,254 filtered out).
+
+The width-2, one-layer, generated 1+2 success returned a receipt shorter
+than 4 KiB with `execution_admitted: false`, 4,037 records and 951 frames
+per holder, and 25,635,226 bytes quoted scan peak. Five classified faults
+withheld the receipt: locked config digest (41), wrong rotary theta (42),
+wrong frame ordinal (43), trailing terminal bytes (43), and an
+authenticated NaN rejected on append (44). Reader exit precedes packet
+delivery; the native child's descriptor count returned to baseline, and
+the supervisor completed child retirement, scratch removal and final
+policy checks. Postflight found empty scratch, normal pressure, unchanged
+provider inventory and 92,303,281 swapouts before and after. Disposable
+checkout, wheel, venvs and both targets were removed; the slot was
+released. Local log:
+`target/fusefss-73fa33c5-sync.vi9JCL3O/validation.log`.
+
+This is live supervision of a small generated import and scan. The log
+does not report a measured aggregate RSS peak; it cannot qualify pinned
+source import, full-width producer bounds, transport fit or trained time.
+
+### Pinned offline weight transfer prerequisite
+
+The generated transfer assumes F32, one frame per tensor, at most 64
+tensors, a 16 KiB weight file, a 32 KiB packet, and a fixture rotary
+table. It reads the entire stream back into Python and stages a second
+disk copy. Neither that lifetime nor the 256 MiB / 1 MiB lease pair can
+be carried over as a full-width price. The pinned native layout has
+width 896, 151,936 tied vocabulary entries, 24 layers, and separate
+rotary inventories; the physical tensors require exact checkpoint
+dtype, shape and orientation, not a Python F32 conversion. A dtype
+allowed by `SourceBuilder` is not proof that it is the expected pinned
+dtype. Keep the config and tokenizer pins and the one-unindexed-shard
+rule in `_fss_qualification_lock`; no fixture helper resolves that pin.
+
+`qualification_frames.py` freezes the reusable weight-transfer contract
+for a single private spool. Reuse the retained descriptor and verified
+leaf reader; the writer never holds a tensor or the full stream. Frame
+headers independently bind ordinal, dtype tag, offset in source
+elements, and length. Exact membership and sizes come from an admitted
+physical inventory supplied to both ends. Expected chunks are at most
+64 KiB even if the whole transfer exceeds u32. The logical disk charge
+is payload + 17 bytes per frame + 4 bytes for the terminal. The spool
+write and one sequential read each cost that many bytes (plus the
+consumer's one-byte EOF probe). Each side hashes the exact spool once;
+the reader's digest must travel through a separate bounded custody
+handoff, and the consumer must match it before seal. This binds spool
+payloads as well as frame headers. Retained-descriptor hash/read work and
+header/append payload peaks come separately from `_import_bound`. These
+are pre-copy bounds, not actual allocator usage or a lease.
+
+The smallest next join is a test/benchmark-only native consumer of
+this single spool. Under an active scope and leases, independently
+derive and bind physical inventory/dtypes and rotary semantics from
+the pinned config and native layout before releasing the authenticated
+reader. Verify actual spool extent, device and exclusive private
+ownership; after successful reader exit and lock recheck, open once
+and read bounded frames directly into the funded native builder.
+Consume ordered F32 cosine/sine windows via the existing `_rotary_specs`
+and `_rotary_frames` procedure and `append_rotary`, checking IDs, shapes,
+theta and extents against the native admitted plan. Use one spool lease
+overlapping native source backing (3,973,580,800 bytes quoted at pinned
+geometry), metadata and disk reserve. Price reader header/control and
+spool buffers plus the waiting native child at reader peak; price
+native append buffers, backing and phase owners after reader retirement.
+Do not count projected sequential owner retirement as actual custody.
+Add native source and scan work under the existing `2^38` cap; the
+Python spool models I/O bytes, not native work units. Reuse consuming
+`seal_source`/candidate compile and scan, close the spool and retire
+native backing before bounded stdout, then retire both children and
+scratch and pass final scope checks before delivering any scalar result.
+
+The missing bridge is the private native admitted-inventory/dtype and
+rotary handoff (`source_shapes` carries shapes, not an approved per-tensor
+dtype map), plus the streamed native decoder wired to actual
+phase-specific leases and the existing scalar terminal. The Python
+reference tests exercise mixed BF16/F32 and multi-frame transfer,
+pre-copy disk refusal, source digest failure, changed dtype/offset/length,
+truncation, trailing data, payload mutation and cancellation. No pinned
+caller, native streaming selector, live quote, or checkpoint-bearing
+command is frozen.
+
+```sh
+.venv/bin/python -m pytest -q tests/test_authenticated_safetensors.py \
+  tests/test_authenticated_source_file.py tests/test_fss_supervised_quote.py \
+  tests/test_bounded_owned_result.py tests/test_benchmark_resource_policy.py \
+  crates/pllm-compiler/tests/fixtures/fss_decoder/test_exact_energy_reference.py
+```
+
+324 lightweight tests passed, including 11 new generated spool cases.

@@ -1,8 +1,10 @@
 import hashlib
+import io
 import json
 import os
 import weakref
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -145,6 +147,85 @@ def test_generated_exact_lock_to_authenticated_frames(generated_hub_lock, monkey
                          file_limit=4 * LEAF, header_limit=2 * LEAF,
                          make_builder=lambda: sink, finish=finish, cancelled=lambda: False)
     assert sink.sealed and not sink.cancelled and len(sink.frames) == 3
+
+
+@pytest.fixture
+def spool_type(monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "crates/pllm-compiler/tests/fixtures/fss_decoder"))
+    from qualification_frames import WeightSpool
+
+    return WeightSpool
+
+
+@pytest.mark.parametrize("fault", [
+    None, "disk", "reader_digest", "dtype", "offset", "length", "truncated", "trailing",
+    "payload", "cancel",
+])
+def test_exact_lock_weight_spool(generated_hub_lock, spool_type, fault):
+    root, _, _, model, pins, inventory = generated_hub_lock
+    selected = _select_lock(root, model, pins, source_limit=4 * LEAF, cancelled=lambda: False)
+    quote = spool_type.quote(inventory)
+    reader = quote.reader_quote(file_bytes=selected.blob.size, header_limit=2 * LEAF)
+    assert reader.append_payload_peak_bytes == 2 * LEAF + 3 * 32
+    assert reader.hash_input_bytes >= selected.blob.size
+    assert quote.frames == 3 and quote.disk_bytes == LEAF + 6 + 3 * 17 + 4
+    sink = io.BytesIO()
+    row = selected.blob
+    if fault == "reader_digest":
+        row = replace(row, sha256=bytes(32))
+
+    def ingest():
+        return quote.ingest(selected.shard_name, row, sink, header_limit=2 * LEAF,
+                            funded_disk_bytes=quote.disk_bytes - (fault == "disk"))
+
+    if fault in {"disk", "reader_digest"}:
+        with pytest.raises((ValueError, source._SourceFileError), match="unfunded|SHA-256"):
+            ingest()
+        assert not sink.getvalue()
+        return
+
+    digest = ingest()
+    selected.recheck()
+    raw = bytearray(sink.getvalue())
+    assert len(raw) == quote.disk_bytes
+    header_field = {"dtype": 4, "offset": 5, "length": 13}
+    if fault in header_field:
+        # Corrupt a continuation frame, after an otherwise valid append.
+        raw[17 + LEAF + header_field[fault]] ^= 1
+    elif fault == "truncated":
+        del raw[-5:]
+    elif fault == "trailing":
+        raw.extend(b"x")
+    elif fault == "payload":
+        raw[17] ^= 1
+
+    builder = Builder(None)
+
+    def consume():
+        quote.consume(io.BytesIO(raw), builder.append, expected_digest=digest,
+                      cancelled=lambda: fault == "cancel" and len(builder.frames) == 1)
+        builder.finish(quote)
+
+    if fault is None:
+        consume()
+        assert builder.sealed
+        assert [(name, dtype, offset, size) for name, dtype, offset, size, _ in builder.frames] == [
+            ("a", "BF16", 0, LEAF), ("a", "BF16", LEAF // 2, 2), ("z", "F32", 0, 4),
+        ]
+    else:
+        with pytest.raises((ValueError, RuntimeError), match="frame|terminal|digest|cancel"):
+            consume()
+        assert builder.frames and not builder.sealed
+
+
+def test_weight_spool_quotes_decoder_extents_without_payload(spool_type):
+    # Synthetic inventory spans more than u32 cumulative wire bytes.
+    limit = source_io._DECODER_SOURCE_BYTES
+    quote = spool_type.quote({"weight": ((limit // 2,), "BF16")})
+    assert quote.frames == limit // LEAF and quote.disk_bytes > 1 << 32
+    with pytest.raises(ValueError, match="payload"):
+        spool_type.quote({"weight": ((limit // 2 + 1,), "BF16")})
 
 
 @pytest.mark.parametrize("fault", [
