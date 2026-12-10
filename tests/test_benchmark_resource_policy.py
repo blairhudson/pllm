@@ -1058,9 +1058,17 @@ def test_uncertain_resource_observations_are_sticky(machine, kind):
 def test_observation_span_bound(machine):
     m = machine
     m.scope.start()
+    sequence, ack = m.scope.sample_sequence, m.scope.final_ack
+    m.scope.final_request = ack + 1
     m.hooks[100] = lambda: setattr(m, "now", m.now + 0.51)
-    with pytest.raises(resources.ResourcePolicyViolation, match="stale"):
+    with pytest.raises(resources.ResourcePolicyViolation, match="^resource observation failed$") as raised:
         m.scope.observe()
+    cause = raised.value.__cause__
+    assert isinstance(cause, resources.ResourcePolicyViolation)
+    assert str(cause) == "resource observation/traversal stale"
+    assert m.scope.sample_sequence == sequence and m.scope.final_ack == ack
+    assert not m.scope.ack_event.is_set()
+    assert m.scope.state != "DECIDED" and not m.scope.finished
 
 
 def test_monitor_exception_remains_suite_visible(machine):
@@ -1560,12 +1568,23 @@ def test_timed_lock_failure_diagnostics_never_reacquire_failed_lock(machine, whi
     if which == "state": m.scope.state_lock = lock
     else: m.scope.lock = lock
     operation = m.scope.check if which == "state" else m.scope.observe
-    with pytest.raises(resources.ResourcePolicyViolation): operation()
+    with pytest.raises(resources.ResourcePolicyViolation) as initial:
+        operation()
     first = m.scope.local_error
+    assert initial.value is first
     diagnostic = m.scope.diagnostics()
-    with pytest.raises(resources.ResourcePolicyViolation): m.scope.check()
+    if which == "state":
+        with pytest.raises(RuntimeError, match="^resource-controlled benchmark incomplete$") as repeated:
+            m.scope.check()
+        assert repeated.value is m.scope.terminal_failure
+        assert m.scope.custody_incomplete and m.scope._scopefull.primaryraw is first
+    else:
+        with pytest.raises(resources.ResourcePolicyViolation) as repeated:
+            m.scope.check()
+        assert repeated.value is first
     assert lock.calls == 1 and m.scope.local_error is first
-    assert diagnostic["first_failure"] is not None and diagnostic["cleanup_errors"]
+    assert diagnostic["first_failure"]["message"] == str(first)
+    assert diagnostic["cleanup_errors"]
     assert m.scope.state != "DECIDED"
 
 
@@ -2028,18 +2047,28 @@ def test_resource_diagnostic_failure_mapping_is_copied_by_value(machine):
     assert again["policy"] == policy().to_spec() and again["cleanup_errors"] == []
 
 
-def test_snapshot_label_does_not_claim_final_observation_extrema(machine):
+@pytest.mark.parametrize("final_available_gib", [20, 15], ids=["accepted", "below-ongoing-floor"])
+def test_snapshot_label_does_not_claim_final_observation_extrema(machine, final_available_gib):
     m = machine
     m.scope.start()
     before = m.scope.diagnostics()
-    m.row = available(20 * GiB)
-    m.scope.finish()
+    m.row = available(final_available_gib * GiB)
+    if final_available_gib < policy().ongoing_available_bytes // GiB:
+        with pytest.raises(resources.ResourcePolicyViolation, match="phase=ongoing"):
+            m.scope.finish()
+        assert m.scope.final_ack < m.scope.final_request
+        assert m.scope.state != "DECIDED" and not m.scope.finished
+    else:
+        m.scope.finish()
+        assert m.scope.final_ack == m.scope.final_request > 0
+        assert m.scope.state == "DECIDED" and m.scope.finished
     after = m.scope.diagnostics()
     assert before["snapshot_window"] == after["snapshot_window"] == "before_final_observation"
     assert before["minimum_available_bytes"] == 28 * GiB
     assert after["minimum_available_bytes"] == 28 * GiB
-    assert m.scope.readings.minimum_available == 20 * GiB
-    assert "outside the sampled scope" in before["limitations"]
+    assert m.scope.readings.minimum_available == final_available_gib * GiB
+    assert "Enforcement continues through publication and monitor retirement" in before["limitations"]
+    assert "serialized extrema precede final observations, not shutdown" in before["limitations"]
 
 
 def test_registry_capacity_blocks_owned_controller_launch_before_factory(machine):
