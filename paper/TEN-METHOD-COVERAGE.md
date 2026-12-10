@@ -2392,8 +2392,104 @@ Terminal score/fault authorization
   'tests/test_qwen_bumblebee_trained_key.py::test_live_generated_radix_floor25[score]'
 ```
 
-No native/provider run, build, checkpoint read or exclusive-slot use
-occurred in this follow-up.
+**Generated floor25 protected result.** The authorized projection-only
+invocation at `8661b887e38dd6621cb79895cf06402d04625529` used packet
+`e9098327c0446d1cfe0b8c91399dbdbadd7010e5`; after its teardown, the
+fault-then-score invocation at `019b1222f38a1cf5a3144df3caf1dca4ffd20b83`
+used packet `d14a3766693d716b82a2b9135e29b3c742108ed4`.
+Both used the `fd94428e04f0863dfe87024f5a2f66a522433aed` TenSEAL-only
+launcher, isolated Python 3.13.15, and the retained
+`a7574dec0f3939bd3141d27f3d340a21c0c11b66` wheel. Both passed
+the import-origin checks and all five hash checks. Retained evidence:
+
+- `target/bumblebee-floor25-projection-live.1DG5ciPt/`: `native.xml`,
+  `projection-report.json`, and launch, preflight, postflight and cleanup logs.
+- `target/bumblebee-floor25-score-live.P8ZAzTyb/`: `native.xml` (including
+  the no-report fault evidence), `score-report.json`, and corresponding logs.
+
+| Arm | Result after retirement | K/Q reply noise (bits) | Sampled aggregate peak RSS | Minimum sampled available bytes |
+|---|---|---|---:|---:|
+| Projection | 1,536/1,536 signed codes; no score product | 22 / 21–22 | 241.45 MiB | 10,597,957,632 |
+| Late cohort | Both roles refused; five prior K/V rows byte-identical and inaccessible, no terminal opening or result report | 21–22 / 22–23 | 248.66 MiB | 11,377,721,344 |
+| Score | 70/70 signed scores; Q and K stayed unopened; FP64 NRMSE 0.0931554%, max error/reference RMS 0.202374% | 21–22 / 21–22 | 251.92 MiB | 10,645,143,552 |
+
+Each arm measured 20 K and 16 Q positive reply budgets, **10,696,292 B
+K + 21,992,608 B Q = 32,688,900 B** framed BFV, and **11,249,664 B**
+inner lift traffic for **6,144** spent one-use pairs. Inner-lift traffic
+excludes peer envelopes, exact-floor work and provisioning. Projection and
+score completed six floors of 24 carry rounds each; only score executed
+the grouped multiplication. Fault completed five K floors, spent the
+final lift pair before refusing Q, and canceled unused Q-floor and score
+material. Scope release and final resource acceptance preceded fault
+evidence.
+
+The projection invocation took 51.50 s; fault followed by score took
+101.43 s. Entry headroom was 10,762,256,384 B and 11,614,388,224 B
+respectively against the 4,956,278,728 B floor; disk had 49 and 48 GiB free.
+Both retained the 600 s limits, 2 GiB ongoing reserve, 8 GiB sampled cap,
+normal pressure and zero growth in swap-used and swapouts through
+handoff. Both checkouts, pytest scratch directories and TenSEAL copies
+were removed; no owned process remained and the exclusive slot was
+released. RSS covers both roles in one process. This qualifies the
+generated floor25 Q/K-to-score slice with resident sentinel V; neither
+invocation opened a checkpoint.
+
+**Pinned protected floor25 continuation: source-to-provisioning gap.**
+No new arithmetic, checkpoint format or role protocol is needed. The
+minimal bridge is a single benchmark-only entry to the existing native
+floor25 exercise:
+
+1. Enter the monitored scope before resolving source. Reuse
+   `_bounded_checkpoint(include_query=True)` with absolute exact-revision
+   cache root, unchanged config/shard publisher pins and mandatory
+   Q+K commitment `4da7b571b393b322e759e7be0337fc85c4427fd4b63b1e7241825526de7acdad`.
+   Keep the Qwen2.5-0.5B-Instruct revision
+   `7ae557604adf67be50417f59c2c2f167def9a775`: authenticated BF16 layer-0
+   selection converted by the existing reader to immutable FP32 arrays,
+   width 896, 14 Q heads, 2 K heads, dimension 64, unchanged normalized
+   prefill 0–3 and decode 4. Verify selected bytes from the same
+   authenticated shard descriptor, then close it before admission. Use
+   those exact normalized K rows and their final decode row for Q.
+2. Bind the verified source identity to a protected floor25 plan digest
+   with revision, token schedule, fixed profile/shift, and geometry,
+   plus fresh, distinct session and request identities. Quantize K and Q
+   once each using `_radix_weights`; encode the two immutable activation
+   planes per row with the same public codebook. Use `admit_radix`,
+   `_radix_k_schedule`, Q plane validation and `WideQueryPlan` before any
+   dealer material or BFV setup. Preserve per-limb signed no-wrap,
+   recombined and wide-lane bounds, floor divisibility and strict signed
+   gap, distinct Q/K units, and all 70 signed ring64 score certificates
+   for that exact join. No dynamic shift, fallback, or reliance on a
+   past aggregate CPU report in place of live admission.
+3. Run the existing one-use owners, exact floor, and resident join.
+   Measure positive noise on all 36 replies and exact BFV/lift counters
+   above. Reuse the independent scalar floor/score oracle and original
+   FP64 matrix/bias/RoPE reference with the 1%/5% screens. Retire both
+   roles and peer sockets before score reconstruction. Open projection
+   codes only in a separately authorized diagnostic, if needed. Inject
+   final-Q-lane refusal with all five K/V rows preserved and no score or
+   result report; gate fault evidence on the corrected no-report
+   handoff. Publish only aggregate evidence after the final monitor
+   decision. Confirm owned retirement, disk and live limits with a
+   source-plus-join launch quote covering source verification,
+   simultaneous matrices/digit planes and terminal oracles; the
+   generated 4,956,278,728 B admission alone does not qualify that quote.
+
+The concrete missing interface is an immutable, source-bound input to
+`_check_radix_floor_join`: it currently unconditionally obtains
+`precision._fixture()` and uses a synthetic plan and request.
+`diagnose_radix` returns aggregate CPU diagnostics, not admitted
+projection bindings; `prepare_pinned_rows` supplies K-only INT8 weight
+codes and cannot supply the two-by-two Q/K product schedule. Neither may
+be substituted for that input. The smallest testable follow-up is to
+extract just the pre-dealer input preparation from the generated
+exercise, share its Q activation-plane validation with the delivery
+adapter (currently canonicality is checked at delivery), and connect
+the pinned reader inside the same monitored entry. A generated control
+should prove source/row/plane substitution refuses before material
+issuance and retain the projection, score and fault contracts before
+freezing an offline pinned command. No bridge or trained command is
+qualified in this static audit.
 
 Reproduce the generated aggregate with the verified isolated Python:
 
